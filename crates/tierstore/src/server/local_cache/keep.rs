@@ -424,6 +424,20 @@ impl Inner {
             .await
     }
 
+    /// [`put_through`](Self::put_through) of a body that names its SHA-256 ([`Sent::Checked`]):
+    /// what the upstream did.
+    pub(super) async fn put_through_checked(
+        self: &Arc<Self>,
+        key: &str,
+        len: u64,
+        body: PartBody<'_>,
+        sha256: TreeDigest,
+    ) -> Result<PutOutcome, Error> {
+        let sent = Sent::Checked(len, sha256);
+        let put = self.put_through(key, Some(len), body, sent);
+        put.await.map(|(outcome, _)| outcome)
+    }
+
     /// [`put_through`](Self::put_through) of a body whose request named `digests` of it, which go
     /// to the upstream's [`Backend::put_stream_digested`](crate::Backend::put_stream_digested)
     /// with the put (a put that names its SHA-256 sends that digest its own way).

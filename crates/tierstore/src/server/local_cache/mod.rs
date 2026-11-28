@@ -769,9 +769,7 @@ impl Backend for LocalCache {
         body: PartBody<'_>,
         sha256: TreeDigest,
     ) -> Result<PutOutcome, Error> {
-        let sent = Sent::Checked(len, sha256);
-        let put = self.inner.put_through(key, Some(len), body, sent);
-        put.await.map(|(outcome, _)| outcome)
+        self.inner.put_through_checked(key, len, body, sha256).await
     }
 
     /// A plain `PUT`: sent to the upstream as its plain put, and the cache keeps the new copy
