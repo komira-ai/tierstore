@@ -38,6 +38,7 @@ pub(super) fn settings() -> Settings {
     let long = Duration::from_secs(3600);
     Settings {
         mountpoint: PathBuf::from(MOUNT),
+        served: true,
         list_timeout: long,
         fill_timeout: long,
         mount_wait: long,
@@ -47,12 +48,18 @@ pub(super) fn settings() -> Settings {
     }
 }
 
-/// The source `index` of the run `run` of [`AGENT`].
+/// The source `index` of the run `run` of [`AGENT`], naming no attempt.
 pub(in crate::server) fn source(run: &str, index: u32) -> Option<Source> {
+    attempt_of(run, index, 0)
+}
+
+/// The source `index` of the attempt `attempt` of the run `run` of [`AGENT`].
+pub(in crate::server) fn attempt_of(run: &str, index: u32, attempt: u64) -> Option<Source> {
     Some(Source {
         agent: AGENT.to_owned(),
         run: run.to_owned(),
         index,
+        attempt,
     })
 }
 
@@ -118,7 +125,7 @@ pub(in crate::server) struct Rig {
 }
 
 impl Rig {
-    pub(super) async fn new(name: &str) -> Self {
+    pub(in crate::server) async fn new(name: &str) -> Self {
         Self::with(name, TreesConfig::default(), |_| {}).await
     }
 
@@ -138,6 +145,29 @@ impl Rig {
             key,
             provider,
         }
+    }
+
+    /// The same, over a tree store of `config`, with a `Mount` that waits at most `mount_wait` for
+    /// its tree and the reads of every preparation queued up to `max_queued_bytes`.
+    pub(in crate::server) async fn bounded(
+        name: &str,
+        config: TreesConfig,
+        mount_wait: Duration,
+        max_queued_bytes: u64,
+    ) -> Self {
+        Self::with(name, config, |settings| {
+            settings.mount_wait = mount_wait;
+            settings.max_queued_bytes = max_queued_bytes;
+        })
+        .await
+    }
+
+    /// The same, with the provider's mount at `mountpoint`.
+    pub(in crate::server) async fn mounted_under(name: &str, mountpoint: &Path) -> Self {
+        Self::with(name, TreesConfig::default(), |settings| {
+            settings.mountpoint = mountpoint.to_path_buf();
+        })
+        .await
     }
 
     /// Puts the version 1 bytes of `list` in the upstream under its key, and no sidecar (none is
@@ -182,6 +212,16 @@ impl Rig {
         )
     }
 
+    /// The path under the mount of the source `index` of the attempt `attempt` (1 or more) of
+    /// `run`, as the tree store places it.
+    pub(super) fn attempt_place_of(run: &str, index: u32, attempt: u64) -> String {
+        format!(
+            "mount-provider/{}/{}/a{attempt}/{index}",
+            hex::encode(AGENT),
+            hex::encode(run)
+        )
+    }
+
     /// Whether the cache holds the span of the blob `blob` of the pack.
     pub(super) fn holds(&self, blob: usize) -> bool {
         let (_, offset, size) = &self.bench.pack.blobs[blob];
@@ -192,13 +232,26 @@ impl Rig {
             .is_some()
     }
 
-    /// Prepares the source `index` of `run` with the pack's list, and mounts it.
-    pub(super) async fn mounted(&self, run: &str, index: u32) -> PathBuf {
+    /// Prepares the source `index` of `run` with the pack's list, and does not wait for it.
+    pub(in crate::server) fn prepared(&self, run: &str, index: u32) {
         self.provider
             .prepare(source(run, index), &self.key, READ_ONLY)
             .expect("prepared");
+    }
+
+    /// Prepares the source `index` of `run` with the pack's list, and mounts it.
+    pub(in crate::server) async fn mounted(&self, run: &str, index: u32) -> PathBuf {
+        self.mounted_attempt(run, index, 0).await
+    }
+
+    /// Prepares the source `index` of the attempt `attempt` of `run` with the pack's list, and
+    /// mounts it.
+    pub(super) async fn mounted_attempt(&self, run: &str, index: u32, attempt: u64) -> PathBuf {
         self.provider
-            .mount(source(run, index))
+            .prepare(attempt_of(run, index, attempt), &self.key, READ_ONLY)
+            .expect("prepared");
+        self.provider
+            .mount(attempt_of(run, index, attempt))
             .await
             .expect("mounted")
     }
@@ -240,7 +293,7 @@ async fn put_tree(bench: &Bench, v2: &[u8]) -> String {
 }
 
 /// The key of the L2 sidecar of the tree list `key`: `cas/l2/` and the same id.
-pub(super) fn sidecar_key_of(key: &str) -> String {
+pub(in crate::server) fn sidecar_key_of(key: &str) -> String {
     let digest = tree_list_digest(key).expect("a tree list key");
     sidecar_key(digest.as_bytes())
 }

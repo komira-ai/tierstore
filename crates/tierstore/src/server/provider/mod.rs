@@ -34,12 +34,31 @@
 //!   inodes; one the mount has to read again is `ENOENT`. The tree goes, and its packs are
 //!   unpinned and stay in the cache to be evicted in their turn, unless another source's placement
 //!   has it.
-//! - **`Sweep(agent, keep)`** releases every source of the agent whose run is not in `keep`, both
-//!   those this process prepared and the placements it finds under the agent's path.
+//! - **`Sweep(agent, keep, keep_attempts)`** releases every source of the agent whose run is not
+//!   kept, both those this process prepared and the placements it finds under the agent's path; a
+//!   run kept from an attempt on also loses its sources of earlier attempts.
+//!
+//! A source may name its attempt (`Source.attempt`, 1 or more: the agent counts the times it was
+//! given the same job). Two attempts of a run are two sources, each at a path of its own (module
+//! `names`), so a late `Release` of an earlier attempt, which the agent retries for a while, never
+//! removes the tree of a later attempt of the same job. A source that names no attempt (an agent
+//! that does not count them) is at the path it always was, and every call of it is as before; a
+//! `Mount` or a `Release` of a source that names its attempt also finds the same source placed
+//! without one, as a provider before attempts placed it.
 //!
 //! The first `Prepare` of a run stamps it in the cache, and a `Release` or a `Sweep` of a source of
 //! it forgets it: the request end of `tierstore_request_to_start_seconds`, whose other end is the
 //! first look of `tierstore fs` inside one of the run's trees (`local_cache/starts.rs`).
+//!
+//! The trees are served by the `fs` interface of the node's file, in this process, and the load
+//! refuses a file with a `mount-provider` entry and no `fs` entry (`tierstore fs` is no longer a
+//! process of its own, so a node of the earlier two-process layout would keep its `mountpoint`
+//! with nothing behind it). A provider whose `served` flag is clear anyway, which no file makes,
+//! answers every `Prepare` and `Mount` `UNAVAILABLE` with the reason `sources::no_fs` gives, and
+//! answers no directory under the mount, so the agent's start fails `input-unavailable` saying so
+//! instead of on a directory that is not there.
+//! Every answer `UNAVAILABLE` counts once under its reason in
+//! `tierstore_provider_unavailable_total{reason}` (`local_cache/provider_unavailable.rs`).
 //!
 //! Every call is idempotent by its source. Every read of the store has a bound,
 //! `params.fetch_timeout`; a read that passes it fails that file (an open reads it again) or, for
@@ -47,6 +66,7 @@
 //! `trees.ttl_max` from its preparation unless it is released, so a source an agent never released
 //! goes in its turn.
 
+pub(in crate::server) mod check;
 pub(super) mod config;
 mod groups;
 mod listener;
@@ -57,6 +77,12 @@ mod service;
 mod socket;
 mod sources;
 
+#[cfg(test)]
+mod attempts_tests;
+#[cfg(test)]
+mod check_tests;
+#[cfg(test)]
+mod check_upstream_tests;
 #[cfg(test)]
 mod groups_tests;
 #[cfg(test)]
@@ -72,6 +98,8 @@ mod prepare_list_tests;
 #[cfg(test)]
 mod prepare_tests;
 #[cfg(test)]
+mod prepare_turns_tests;
+#[cfg(test)]
 mod prepare_v2_tests;
 #[cfg(test)]
 mod release_tests;
@@ -85,6 +113,8 @@ mod sources_tests;
 mod start_tests;
 #[cfg(test)]
 pub(in crate::server) mod testing;
+#[cfg(test)]
+mod unavailable_tests;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -102,6 +132,10 @@ pub(super) const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// gives the call.
 pub(super) const MOUNT_WAIT: Duration = Duration::from_secs(25);
 
+/// What a `Mount` of a source this process holds nothing of, and finds no placement of, is
+/// answered (`UNAVAILABLE`): after a `Release`, the proof that the source's placement is gone.
+pub(in crate::server) const NOT_PREPARED_HERE: &str = "the source is not prepared here";
+
 /// The longest reason a refusal carries, in bytes, as the contract bounds it.
 pub(super) const MAX_REASON_BYTES: usize = 256;
 
@@ -110,10 +144,14 @@ pub(super) const MAX_REASON_BYTES: usize = 256;
 pub(super) struct ProviderFlags {
     /// The path of the socket.
     pub socket: PathBuf,
-    /// The mount of `tierstore fs`, under which a source's directory is answered.
+    /// The mount of the node's file system, under which a source's directory is answered.
     pub mountpoint: PathBuf,
     /// How long one read of the store may take.
     pub fetch_timeout: Duration,
+    /// Whether this process serves the file system at `mountpoint`: the node's file has an `fs`
+    /// interface, which every file that loads with a provider has (the load refuses one without).
+    /// A provider whose flag is clear answers every `Prepare` and `Mount` `UNAVAILABLE`.
+    pub served: bool,
 }
 
 /// Why a call is not answered with success: the three other answers of the contract.

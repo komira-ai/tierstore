@@ -401,7 +401,9 @@ short as an object of the bytes that came, 0 of them for a body that failed befo
 | name | type | labels | increments when |
 |---|---|---|---|
 | `tierstore_s3_put_failures_total` | counter | `reason`: `timeout`, `incomplete`, `bad_digest`, `too_large`, `busy`, `exists`, `upstream`, `other` | a `PUT` of an object on the S3 listener whose body the front streams (no `If-Match`, no `If-None-Match` but `*`) was answered with an error, by the code of the answer |
-| `tierstore_cache_upstream_short_objects_total` | counter | `result`: `removed`, `left`, `failed` | a single PUT the cache sent its S3 upstream got no answer (its body or its connection failed) and the one HEAD of the key after it found an object of another length than the put declared, or could not be made |
+| `tierstore_cache_upstream_short_objects_total` | counter | `result`: `removed`, `left`, `failed`, `skipped` | a single PUT the cache sent its S3 upstream got no answer (its body or its connection failed) and the one HEAD of the key after it found an object of another length than the put declared, or could not be made, or was not made |
+| `tierstore_cache_upstream_failed_aborts` | gauge | none | the multipart uploads of the cache's S3 upstream whose abort failed (or found no room to run), kept to be aborted again when the store next answers; at most 1024 |
+| `tierstore_cache_upstream_failed_aborts_dropped_total` | counter | none | a failed abort was dropped from that list (it was full, or the abort was sent 8 times) and is left to the bucket's lifecycle rule (`AbortIncompleteMultipartUpload`) |
 
 The reasons of a failed put on the front:
 
@@ -418,11 +420,20 @@ The results of the look after a single PUT that got no answer:
 
 - `removed`: the object carried the token that PUT sent as its metadata `x-amz-meta-write-token`, so the PUT made it; it was deleted on its entity tag.
 - `left`: the object did not carry that token: it was there before the put began (the store refused a create-only PUT on it), or another writer made it. It is left as it is.
-- `failed`: the HEAD or the DELETE failed, or the object had no entity tag; an object of the wrong length may have stayed.
+- `failed`: the HEAD or the DELETE failed, they did not end within 10 s, or the object had no entity tag; an object of the wrong length may have stayed.
+- `skipped`: the look was not made: 16 looks and aborts after failed writes were running already. An object of the wrong length may have stayed.
 
 An object of the length the put declared, or no object, counts nothing. A put the store answered
-(even with an error) is not looked after, and a body sent as a multipart upload never leaves an
-object of a failed put. The series stay 0 for an upstream that is not an S3 store.
+(even with an error) is not looked after, nor is one that never reached it (the connection could not
+be made), and a body sent as a multipart upload never leaves an object of a failed put. The series
+stay 0 for an upstream that is not an S3 store.
+
+The look, and the abort of a multipart upload that failed, run after the put has given its error, so
+the put's write permit is free as soon as the error is known: at most 16 of them run at once, each
+ends within 10 s, and an abort that fails is kept, at most 1024 of them, and sent again when the store
+next answers a request (after a pass that failed, the next waits 1 s, doubling to at most 60 s).
+A `tierstore_cache_upstream_failed_aborts` that stays above 0 says the store answers other requests
+but refuses the aborts.
 
 ### Build node: the reads the mount provider queues
 
@@ -444,6 +455,49 @@ are first opened, as with `"none"`. A release of a source drops its queued reads
 tierstore_provider_prefetch_queued_bytes > 200 * 1024 * 1024
 # Sources prepared with no read queued: their files are read when first opened.
 increase(tierstore_provider_prefetch_skipped_total[10m]) > 0
+```
+
+### Build node: the sources and preparations of the mount provider
+
+The mount provider holds a source from its `Prepare` to its `Release` or a `Sweep`, at most
+`trees.max_sources` of them: a `Prepare` of a new source past that is answered `UNAVAILABLE`. A
+preparation holds its tree's list whole (at most 256 MiB) and the walk of it while it reads the list
+and makes the tree, so at most `trees.prepare_concurrency` do that at once; the others wait for a
+turn, and a `Mount` of their source waits for them as for any preparation.
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_provider_sources` | gauge | none | the sources the provider holds now |
+| `tierstore_provider_preparing` | gauge | none | the preparations that read their list or make their tree now |
+| `tierstore_provider_prepare_refused_total` | counter | none | the `Prepare` calls of a new source refused because the provider held `trees.max_sources` |
+
+```promql
+# Sources that jobs prepare and never release or sweep: the table fills toward its bound.
+tierstore_provider_sources > 0.8 * 16384
+# Preparations at their bound: Mounts wait for a turn.
+tierstore_provider_preparing >= 8
+```
+
+### The bounds of the S3 front
+
+The S3 front holds at most `server.max_connections` connections open (past it, it accepts no more
+until one closes), streams at most `server.max_concurrent_reads` GETs of objects at once (past it,
+a GET is answered 503 `SlowDown`), and takes at most `server.max_concurrent_puts` request bodies
+at once, streamed or read whole (past it, a body waits `server.put_permit_wait` and is then
+answered 503 `SlowDown`). Every process with an S3 front has these series.
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_s3_connections_open` | gauge | none | the connections of the S3 front open now, those waiting for a request included |
+| `tierstore_s3_reads_in_flight` | gauge | none | the GETs of objects whose answers hold a permit now, from before the object is opened until the answer is over |
+| `tierstore_s3_reads_refused_total` | counter | none | the GETs answered 503 `SlowDown` because every permit of the reads was taken |
+| `tierstore_s3_bodies_in_flight` | gauge | none | the request bodies, streamed or read whole, that hold a permit now |
+
+```promql
+# Reads refused for want of a permit: raise server.max_concurrent_reads, or add nodes.
+increase(tierstore_s3_reads_refused_total[5m]) > 0
+# Connections near their bound: new clients wait in the listen queue.
+tierstore_s3_connections_open > 0.9 * 8192
 ```
 
 ### Build node: request to start
@@ -522,6 +576,32 @@ again:
 
 ```promql
 sum(increase(tierstore_l2_sidecar_missing_total[1h])) - sum(increase(tierstore_l2_sidecar_fallback_total[1h]))
+```
+
+### Build node: the mount provider's answers UNAVAILABLE
+
+The job agent asks the mount provider again after each `UNAVAILABLE` until its
+--mount-provider-wait has passed (120 s by default), and then fails the start
+`input-unavailable` with the last reason it was given. The family counts every such answer of
+the provider once, under its reason, so a node's own `/metricz` says why its starts wait or fail
+on the provider's side without a look at the jobs
+([operations](operations.md#the-mount-provider)). It is in the cache's block, with a `# TYPE`
+line and every reason, on every process with a cache, and stays at zero on one that serves no
+provider.
+
+| name | type | labels | what it says |
+|---|---|---|---|
+| `tierstore_provider_unavailable_total` | counter | `reason`: `no_fs`, `not_ready`, `not_prepared_here`, `tree_gone`, `read_failed`, `store_failed`, `not_released` | the provider's answers `UNAVAILABLE`: a `Prepare` or `Mount` of a provider whose mount no process serves (`no_fs`; a file with a mount provider and no `fs` interface is refused at load, so a node that started does not count it); a `Mount` whose tree was not placed within its wait (`not_ready`), of a source this process has no preparation and finds no placement of, as after a restart between the agent's `Prepare` and `Mount` (`not_prepared_here`), whose placement ended without a release (`tree_gone`), whose preparation could not read the tree's sidecar or list (`read_failed`) or whose tree the store could not make now, such as at `trees.max_placements` (`store_failed`); a `Release` or `Sweep` whose placement the store could not remove now (`not_released`). A `Prepare` refused at `trees.max_sources` is counted in `tierstore_provider_prepare_refused_total` instead |
+
+What it does not count: a start the agent fails on its own look at the directory the provider
+answered (the agent's failure text says so), and the waits a `Mount` ends with its directory.
+
+Starts held by a provider whose mount no process serves, over an hour (a node whose file has a
+mount provider and no `fs` interface does not start, so this stays at zero; any value above zero
+would mean every start through that node's provider fails):
+
+```promql
+sum by (instance) (increase(tierstore_provider_unavailable_total{reason="no_fs"}[1h]))
 ```
 
 ### Build node: tree attach on a lookup

@@ -111,13 +111,30 @@ pub enum Reason {
     /// (the two releases do not both list the capability, or a configuration update moves the
     /// mount point, the control socket or the runtime directory): a restart would drop the mount
     /// under running jobs. The params' `mode = "restart"` overrides it, for an operator who has
-    /// drained the node's jobs.
+    /// drained the node's jobs. On a Mac, also an update of the release on a node whose file has a
+    /// `mount-provider` interface and no `fs` interface: nothing would serve the provider's mount,
+    /// and the node is switched to one process first; no mode overrides that.
     ModeUnsupported,
+    /// `verify`: the node's mount provider refused a call of the mount check, for a tree of a
+    /// form the build service writes (with its L2 sidecar or without one): the node's jobs would
+    /// be refused the same way.
+    ProviderRefused,
+    /// `verify`: a tree the node's mount provider placed for the mount check was read back wrong
+    /// (through the mount, or on a Mac from the node's NFS front: a file missing or of other bytes,
+    /// a path of another kind or not in the tree, a directory outside the mount), a read of it was
+    /// answered with an error, or its placement outlived its release.
+    MountedTreeWrong,
+    /// `verify`: the node's mount provider answered a call of the mount check `UNAVAILABLE` (exit
+    /// 75): it is there, and has no room or no turn now (its placements, its sources or its
+    /// preparations are at their bound, or a tree was not placed within the call's wait). The
+    /// host, not the release: a deferral that lasts past `verify_deadline_secs` is the
+    /// environment's failure.
+    ProviderBusy,
 }
 
 impl Reason {
     /// Every reason.
-    pub const ALL: [Reason; 22] = [
+    pub const ALL: [Reason; 25] = [
         Reason::BadArgs,
         Reason::BadParams,
         Reason::Locked,
@@ -140,6 +157,9 @@ impl Reason {
         Reason::StateIo,
         Reason::HostFailed,
         Reason::ModeUnsupported,
+        Reason::ProviderRefused,
+        Reason::MountedTreeWrong,
+        Reason::ProviderBusy,
     ];
 
     /// The token in the JSON.
@@ -168,6 +188,9 @@ impl Reason {
             Reason::StateIo => "state_io",
             Reason::HostFailed => "host_failed",
             Reason::ModeUnsupported => "mode_unsupported",
+            Reason::ProviderRefused => "provider_refused",
+            Reason::MountedTreeWrong => "mounted_tree_wrong",
+            Reason::ProviderBusy => "provider_busy",
         }
     }
 
@@ -188,7 +211,8 @@ impl Reason {
             | Reason::UnitFailed
             | Reason::StateIo
             | Reason::HostFailed
-            | Reason::ModeUnsupported => Class::Environment,
+            | Reason::ModeUnsupported
+            | Reason::ProviderBusy => Class::Environment,
             Reason::OutOfOrder
             | Reason::NotVerified
             | Reason::Committed
@@ -197,8 +221,22 @@ impl Reason {
             | Reason::ProbeFailed
             | Reason::WrongBuild
             | Reason::ServiceManagerUnknown
-            | Reason::NoPreviousRelease => Class::Release,
+            | Reason::NoPreviousRelease
+            | Reason::ProviderRefused
+            | Reason::MountedTreeWrong => Class::Release,
         }
+    }
+}
+
+impl Done {
+    /// The same, with `first` before its detail, when there is anything to say first.
+    #[must_use]
+    pub(super) fn led_by(mut self, first: String) -> Done {
+        if !first.is_empty() {
+            let rest = self.report.detail.take().unwrap_or_default();
+            self.report.detail = Some(format!("{first}; {rest}"));
+        }
+        self
     }
 }
 

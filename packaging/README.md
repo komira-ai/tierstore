@@ -31,8 +31,7 @@ fails a build whose binary asks for a newer `GLIBC_` symbol version (`docs/ci-an
 | `tierstore-guard.service` | the nft guard the deb and rpm packages install at `/usr/lib/systemd/system`: it loads `/etc/tierstore/guard.nft` when the host has that file, and `tierstore@.service` wants it and starts after it ([The nft guard unit](#the-nft-guard-unit)) |
 | `config.toml` | the example of `/etc/tierstore/config.toml`, the configuration file of every Linux route (`tierstore.service`, `tierstore@.service`, hostkeeper's template): one `s3` interface, the keys, and an S3 bucket for each tier |
 | `hostkeeper/units/tierstore@.service` | the instance template of the update hook on Linux: `tierstore@a.service` and `tierstore@b.service`, each running `/usr/local/libexec/tierstore/tierstore`, the copy the hook makes of the binary of hostkeeper's release link `current`, and starting only under its marker file ([Moving to the update hook](#moving-to-the-update-hook)) |
-| `hostkeeper/units/tierstore.plist` | the LaunchDaemon of the update hook on a Mac: one job, labelled `tierstore`, running the same copy |
-| `hostkeeper/units/tierstore-fs.plist` | the LaunchDaemon of `tierstore fs` on a Mac, labelled `tierstore-fs`, running the same copy; the Mac's installer package installs it (`macos-pkg/tierstore-fs.plist`, the same file with the package's binary as the program) |
+| `hostkeeper/units/tierstore.plist` | the LaunchDaemon of the update hook on a Mac: one job, labelled `tierstore`, running the same copy, which serves the whole Mac, the file system of its `fs` interface included |
 
 The values in the unit are examples (`192.0.2.10`, `s3-hot.example`, the bucket names, the
 sizes): edit them to the setup's. `crates/tierstore/tests/packaging.rs` reads `tierstore.service`
@@ -208,7 +207,7 @@ bootout`, then `launchctl bootstrap`.
 The edits of the host's configuration file (the bucket, the tiers, the endpoints, `hot_store.budget`)
 go into `/etc/tierstore/config.toml` on Linux and `/usr/local/tierstore/etc/tierstore.toml` on a
 Mac, the files the two units name. `packaging/macos/tierstore.toml` is the example of that
-file for a Mac (only a read cache on loopback, its proxy id from hostkeeper's facts file, its upstream the storage nodes' S3 servers); `packaging/macos/fs.toml` is the example of `/usr/local/tierstore/etc/fs.toml`, the file of the `tierstore-fs` job; the declaration and plist that directory held for the earlier update path are removed.
+file for a Mac (only a read cache on loopback, its proxy id from hostkeeper's facts file, its upstream the storage nodes' S3 servers); the file has the Mac's `fs` interface, so that the one process serves the mount; the declaration and plist that directory held for the earlier update path are removed.
 
 ## Presigned PUT URLs
 
@@ -709,9 +708,10 @@ type   = "mount-provider"
 params = { socket = "/var/lib/tierstore/provider.sock", mountpoint = "/run/tierstore/fs" }
 ```
 
-`mountpoint` is the node's mount of `tierstore fs` (`fs.mountpoint` of `/etc/tierstore/fs.toml`),
-under which the provider places each job's tree; `tierstore fs` must run on the node for a job to
-read it. jobscheduler's agent on the node takes the socket and the provider's directory as a
+`mountpoint` is the node's file system mount, under which the provider places each job's tree:
+the `fs` interface's `params.mountpoint` in the same file. Since 0.3.196 `tierstore fs` is no longer
+a process of its own, so a file with a `mount-provider` entry and no `fs` interface has no process
+serving the mount, and the load refuses it. jobscheduler's agent on the node takes the socket and the provider's directory as a
 read-only mount root, in flags of its own:
 
 ```text
@@ -821,7 +821,7 @@ instead of running with settings it did not read.
 | `hot_store.budget` | the bytes the hot tier is meant to hold; the water marks are shares of it (`hot_store.high_water`, `hot_store.low_water`, `hot_store.critical`) |
 | `hot_store.usage_stale_after` | how old the usage that the reconciler publishes may be (2m by default, longer than `hot_store.lease_ttl`) before `/usagez` says 503 with the reason |
 | an `oci` interface | the registry front (read-only unless it asks for keys), off unless the file has one; see The OCI read front |
-| a `mount-provider` interface | a build node's mount provider for jobscheduler's agent: `params.socket` and the mount of `tierstore fs`; see The mount provider of a build node |
+| a `mount-provider` interface | a build node's mount provider for jobscheduler's agent: `params.socket` and the mount of the node's `fs` interface; see The mount provider of a build node |
 
 The drain on SIGTERM is two keys of `[server]`: `drain_lb_wait` is how long `/readyz` says 503
 while the server goes on accepting and serving (the settle, `10s`; `1s` on macOS), and `drain_deadline` is how long it
