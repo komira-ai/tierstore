@@ -304,7 +304,8 @@ fn cache_front(upstream: Arc<FaultyBackend>, dir: &TestDir) -> (Arc<Server>, Ser
 /// multipart upload, whose tag has a dash), for a key the cache keeps and for one it does not,
 /// create-only and plain. The tag comes from the answer to the write: no HEAD reaches the
 /// bucket after a put, which a cache that drops its upstream's answer would make the front
-/// send. A create-only put of a key that exists is 412 with no `ETag`.
+/// send, and none before a create-only one (the bucket refuses a key it holds by the PUT's
+/// `If-None-Match: *`). A create-only put of a key that exists is 412 with no `ETag`.
 #[tokio::test]
 async fn a_put_through_a_cache_that_writes_through_answers_the_upstreams_etag() {
     let s3 = FakeS3::start().await;
@@ -325,13 +326,8 @@ async fn a_put_through_a_cache_that_writes_through_answers_the_upstreams_etag() 
         let heads = upstream.calls_on(Op::Head, key);
         let put = call(&server, &config, "PUT", key, extra, body).await;
         let etag = landed(&put);
-        let plain = extra.is_empty();
         let asked = upstream.calls_on(Op::Head, key) - heads;
-        assert_eq!(
-            asked,
-            u64::from(!plain),
-            "{key}: only the HEAD before a create-only put"
-        );
+        assert_eq!(asked, 0, "{key}: no HEAD before or after the put");
         assert_eq!(
             etag,
             format!("\"{}\"", bucket.head(key).await.unwrap().tag),

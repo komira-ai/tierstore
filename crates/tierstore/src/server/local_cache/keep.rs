@@ -545,7 +545,8 @@ impl Inner {
     ) -> Result<Sha256Put, Error> {
         let sent = Sent::Checked(len, sha256, None);
         let put = self.put_through(key, Some(len), body, sent);
-        put.await.map(|(outcome, answer)| Sha256Put { outcome, answer })
+        put.await
+            .map(|(outcome, answer)| Sha256Put { outcome, answer })
     }
 
     /// [`put_through`](Self::put_through) of a body whose request named `digests` of it, which go
