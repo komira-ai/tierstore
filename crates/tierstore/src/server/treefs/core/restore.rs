@@ -8,7 +8,8 @@
 //! read waits for that read (`core/memory.rs`), and one that names another is answered. The results
 //! are then applied under the lifecycle lock in the order of the file, one thread, so the outcome
 //! does not depend on which read finished first; a restore that ends after a successor began to
-//! take over (`Core::hold`) applies nothing and leaves the file as it is, for the successor. The
+//! take over (`Core::hold`) makes them in memory only and leaves the file as it is, for the
+//! successor. The
 //! stall each attachment had in the file is given back to it (`attach.rs`).
 //!
 //! The FUSE frontend restores before it serves (its kernel keeps the requests of a restart and has
@@ -71,11 +72,21 @@ impl Restoring {
     }
 
     /// Whether a restore runs.
+    #[cfg(test)]
     fn running(&self) -> bool {
         self.trees
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_some()
+    }
+}
+
+/// Ends the restore of the [`Restoring`] it holds when it is dropped.
+struct Ended<'a>(&'a Restoring);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        self.0.end();
     }
 }
 
@@ -85,7 +96,7 @@ impl Core {
     /// end. A pair that cannot be attached now is kept in the file, not served, until its run
     /// attaches again or is detached. At most `concurrency` trees are read at once (at least one).
     /// The trees are read with no lock of the core held; a restore that ends while a successor
-    /// takes over applies nothing (module docs).
+    /// takes over writes no file (module docs).
     pub(in crate::server::treefs) fn restore(
         &self,
         saved: Vec<(TreeDigest, String)>,
@@ -111,14 +122,10 @@ impl Core {
             .filter(|(number, _)| seen.insert(*number))
             .collect();
         let failed = self.load_all(&trees, concurrency);
+        // A tree read here may have been freed since by the sweep of idle trees (no lock was held
+        // while it was read): it is attached all the same, and read again into memory by the
+        // first request that names it (`core/memory.rs`).
         let _lifecycle = locked(&self.lifecycle);
-        if self.is_held() {
-            tracing::warn!(
-                "tierstore fs: the attachments of the file were read while a successor takes \
-                 over: they are left in the file for it"
-            );
-            return;
-        }
         // The stalls the file gave, which nothing but a restore reads.
         let stalls = self.state().attachments.saved_stalls();
         for (digest, run, number) in numbered {
@@ -139,6 +146,15 @@ impl Core {
             if let Some(ms) = stalls.get(&(digest.to_string(), run.clone())) {
                 state.attachments.carry(&run, digest, *ms);
             }
+        }
+        // While a successor takes over (`Core::hold`) the file is its to read: the attachments
+        // are made in memory, for a hand-over that does not complete, and the file is left.
+        if self.is_held() {
+            tracing::warn!(
+                "tierstore fs: the attachments of the file were made again while a successor \
+                 takes over: the file is left as it is, for it"
+            );
+            return;
         }
         let snapshot = self.state().attachments.snapshot();
         if let Err(why) = self.write_attachments(&snapshot) {
@@ -166,8 +182,11 @@ impl Core {
             .spawn(move || {
                 let restored = saved.len();
                 let start = core.now();
-                core.restore(saved, concurrency);
-                core.restoring.end();
+                {
+                    // Ended however the restore ends, a panic included: nothing waits for ever.
+                    let _ended = Ended(&core.restoring);
+                    core.restore(saved, concurrency);
+                }
                 tracing::info!(
                     "tierstore fs: making the {restored} attachments of the file again behind \
                      the serving took {} ms",
@@ -185,6 +204,7 @@ impl Core {
     }
 
     /// Whether a restore runs behind the serving.
+    #[cfg(test)]
     pub(in crate::server::treefs) fn is_restoring(&self) -> bool {
         self.restoring.running()
     }

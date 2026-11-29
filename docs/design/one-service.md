@@ -608,7 +608,7 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
   virtual-build-fs.md 7.5, for a restarted server). The pause is the drain plus the new image's start up to its serving,
   which comes before it makes the attachments again (a start that made them first could take longer than the mount's
   dead timeout: each tree the cache does not hold waits for the cache's write role, which the new image takes only once
-  its start is done). The mount's `deadtimeout` (`fetch_timeout` plus 30 s, 90 s by default) must stay above the pause:
+  its start is done). The mount's `deadtimeout` (`fetch_timeout` plus `drain_wait` plus 20 s, 90 s by default) must stay above the pause:
   the load refuses a `params.nfs.dead_timeout` that is not more than `params.nfs.drain_wait` and `params.fetch_timeout`
   together (the drain, and the hold, which waits for an answer of the cache), and the margin above that sum is for what
   nothing in the file bounds (the exec, the opening of the cache). Repeated `NFS3ERR_JUKEBOX` answers do not help: the

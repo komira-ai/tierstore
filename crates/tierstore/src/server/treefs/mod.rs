@@ -15,9 +15,9 @@
 //!   pins, the placements, the put, the reports).
 //! - [`core`]: the operations of a filesystem on inode numbers, with no protocol in them.
 //! - `start`: what a start does before a frontend serves (the runtime directory, the core, the
-//!   attachments made again, before the serving or behind it, the control socket), and the signals that end the process. It has no
-//!   mount in it, so that the FUSE frontend and one without FUSE call it alike. `steps` says how
-//!   long each step of a start took.
+//!   attachments made again, before the serving or behind it, the control socket), and the
+//!   signals that end the process. It has no mount in it, so that the FUSE frontend and one
+//!   without FUSE call it alike. `steps` says how long each step of a start took.
 //! - `node_fs` and `run` (Linux): the FUSE frontend on `tsfuse` and the process around it;
 //!   `put_fs` (Linux): the put directory on `tsfuse`, to which `node_fs` passes the requests of
 //!   `put/`.

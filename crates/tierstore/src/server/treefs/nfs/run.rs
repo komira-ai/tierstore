@@ -201,8 +201,8 @@ impl Running {
 
     /// [`Running::start_serving`], with a core that calls the node's cache and tree store of
     /// `reach`, and from what `handed` holds when the image before this one handed it over. It
-    /// runs on a thread that may block: the attachments are made again through the cache, whose
-    /// answers are worked out on the runtime.
+    /// runs on a thread that may block (the mount's commands, the files of the runtime directory);
+    /// the attachments are made again behind the serving, on a thread of their own.
     ///
     /// # Errors
     /// As [`Running::start`].

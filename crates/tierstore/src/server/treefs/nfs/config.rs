@@ -15,7 +15,7 @@
 //! | `fs.nfs.handoff_ready_wait` | how long the running instance gives the new one after `done` to say `ready` (it covers the new one's whole start) before it serves on | `120s` |
 //! | `fs.nfs.drain_wait` | how long an instance that handed over waits for the clients to close their connections before it ends | `10s` |
 //! | `fs.nfs.jukebox_after` | how long a read waits for a fill before the client is told to ask again | `5s` |
-//! | `fs.nfs.dead_timeout` | how long the mount may be unresponsive before the kernel marks it dead and every call on it fails (`deadtimeout` of `mount_nfs`); more than `fs.fetch_timeout`, so that a fill the server still waits for never ends the mount, and more than `fs.nfs.drain_wait` and `fs.fetch_timeout` together, the longest a hand-over to the next image leaves the mount unanswered by what the file sets ([`check_handover`]) | `fs.fetch_timeout` and `30s` |
+//! | `fs.nfs.dead_timeout` | how long the mount may be unresponsive before the kernel marks it dead and every call on it fails (`deadtimeout` of `mount_nfs`); more than `fs.fetch_timeout`, so that a fill the server still waits for never ends the mount, and more than `fs.nfs.drain_wait` and `fs.fetch_timeout` together, the longest a hand-over to the next image leaves the mount unanswered by what the file sets ([`check_handover`]) | `fs.fetch_timeout` and `fs.nfs.drain_wait` and `20s` |
 //! | `fs.nfs.unmount_wait` | the most time each command of the mount and the unmount (`mount_nfs`, `umount`, `diskutil`, `mount`, `id`) and the process's own `unmount(2)` may take; at most `25s`, so that the four steps of an unmount fit in the `ExitTimeOut` of the package's job | `20s` |
 //!
 //! A key an earlier release read and this one does not is in [`REMOVED`]: a file that still sets it
@@ -64,10 +64,13 @@ const DEFAULT_READY_WAIT: Duration = Duration::from_secs(120);
 /// The wait for the clients when the file leaves out `fs.nfs.drain_wait`.
 const DEFAULT_DRAIN_WAIT: Duration = Duration::from_secs(10);
 
-/// How much longer than `fs.fetch_timeout` the mount may be unresponsive, when the file leaves out
-/// `fs.nfs.dead_timeout`: a fill that takes `fs.fetch_timeout` is answered with JUKEBOX until then,
-/// which the client counts as unresponsive, and the margin covers the answer after it.
-const DEAD_TIMEOUT_MARGIN: Duration = Duration::from_secs(30);
+/// How much longer than `fs.fetch_timeout` and `fs.nfs.drain_wait` together the mount may be
+/// unresponsive, when the file leaves out `fs.nfs.dead_timeout`: a fill that takes
+/// `fs.fetch_timeout` is answered with JUKEBOX until then, which the client counts as
+/// unresponsive, a hand-over to the next image may leave the mount unanswered for the two together
+/// ([`check_handover`]), and the margin covers the answer after them. With the default drain of
+/// 10 s it is the 30 s above `fs.fetch_timeout` of the releases before the drain counted.
+const DEAD_TIMEOUT_MARGIN: Duration = Duration::from_secs(20);
 
 /// The most `fs.nfs.dead_timeout` may be.
 const MOST_DEAD_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
@@ -158,30 +161,37 @@ impl Default for NfsSettings {
             handoff: None,
             ready_wait: DEFAULT_READY_WAIT,
             drain_wait: DEFAULT_DRAIN_WAIT,
-            dead_timeout: dead_timeout_after(super::super::config::DEFAULT_FETCH_TIMEOUT),
+            dead_timeout: dead_timeout_after(
+                super::super::config::DEFAULT_FETCH_TIMEOUT,
+                DEFAULT_DRAIN_WAIT,
+            ),
             unmount_wait: DEFAULT_UNMOUNT_WAIT,
         }
     }
 }
 
-/// The dead timeout of a file that leaves it out: `fetch_timeout` in whole seconds, rounded up, and
-/// the margin.
-fn dead_timeout_after(fetch_timeout: Duration) -> Duration {
-    let seconds = fetch_timeout.as_secs() + u64::from(fetch_timeout.subsec_nanos() > 0);
+/// The dead timeout of a file that leaves it out: `fetch_timeout` and `drain_wait` together in
+/// whole seconds, rounded up, and the margin.
+fn dead_timeout_after(fetch_timeout: Duration, drain_wait: Duration) -> Duration {
+    let both = fetch_timeout.saturating_add(drain_wait);
+    let seconds = both.as_secs() + u64::from(both.subsec_nanos() > 0);
     Duration::from_secs(seconds) + DEAD_TIMEOUT_MARGIN
 }
 
-/// `fs.nfs.dead_timeout`: the value given, or the default after `fetch_timeout`; one that is not
-/// more than `fetch_timeout` is refused, since the client would give up on the mount while the
-/// server still waits for a fill it may answer.
+/// `fs.nfs.dead_timeout`: the value given, or the default after `fetch_timeout` and `drain_wait`;
+/// one that is not more than `fetch_timeout` is refused, since the client would give up on the
+/// mount while the server still waits for a fill it may answer.
 /// `place` is where the table's keys are (`fs.nfs`), and `fetch_key` the key of the fetch timeout.
 fn dead_timeout_of(
     (place, fetch_key): (&str, &str),
     given: Option<Dur>,
-    fetch_timeout: Duration,
+    (fetch_timeout, drain_wait): (Duration, Duration),
 ) -> Result<Duration, ConfigError> {
     let key = format!("{place}.dead_timeout");
-    let value = given.map_or_else(|| dead_timeout_after(fetch_timeout), |dur| dur.0);
+    let value = given.map_or_else(
+        || dead_timeout_after(fetch_timeout, drain_wait),
+        |dur| dur.0,
+    );
     if value <= fetch_timeout {
         let why = format!(
             "{}ms is not more than {fetch_key} ({}ms): a fill that the server still waits \
@@ -208,8 +218,10 @@ fn dead_timeout_of(
 /// the mount's pins being told to the cache (an answer of the cache, at most `fetch_timeout`).
 /// The next image serves before it makes the attachments again (`core/restore.rs`), so its start
 /// adds no wait for the cache; what it adds (the exec, opening the cache and the tree store) is
-/// set by nothing in the file, and the margin above this sum is for it. `place` is where the
-/// table's keys are, and `fetch_key` the key of the fetch timeout.
+/// set by nothing in the file, and the margin above this sum is for it. A file that leaves the
+/// dead timeout out gets one above the sum ([`dead_timeout_after`]), so only a dead timeout the
+/// file gives is refused. `place` is where the table's keys are, and `fetch_key` the key of the
+/// fetch timeout.
 fn check_handover(
     (place, fetch_key): (&str, &str),
     dead_timeout: Duration,
@@ -344,7 +356,7 @@ impl NfsSettings {
     ) -> Result<Self, ConfigError> {
         let Some(table) = table else {
             return Ok(Self {
-                dead_timeout: dead_timeout_after(fetch_timeout),
+                dead_timeout: dead_timeout_after(fetch_timeout, DEFAULT_DRAIN_WAIT),
                 ..Self::default()
             });
         };
@@ -372,7 +384,11 @@ impl NfsSettings {
             DEFAULT_DRAIN_WAIT,
             (MS, HOUR),
         )?;
-        let dead_timeout = dead_timeout_of((place, &fetch_key), table.dead_timeout, fetch_timeout)?;
+        let dead_timeout = dead_timeout_of(
+            (place, &fetch_key),
+            table.dead_timeout,
+            (fetch_timeout, drain_wait),
+        )?;
         check_handover(
             (place, &fetch_key),
             dead_timeout,
