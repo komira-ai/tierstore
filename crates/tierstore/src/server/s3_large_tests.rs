@@ -41,13 +41,15 @@ fn front(addr: SocketAddr) -> S3Store {
 }
 
 /// The settings of a build node under `dir` over `fake`, whose `[cache]` root is `root`, with a
-/// boot id file of its own.
+/// boot id file of its own and no free floor, so that what is free on the machine's file system
+/// does not make the evictor remove what a test reads.
 fn with_cache(dir: &TestDir, fake: &FakeS3, root: &Path) -> CacheSettings {
     let table = format!("root = \"{}\"\nbudget = \"64MiB\"", root.display());
     let mut settings = cache_settings(&build_node_file(dir.path(), fake.endpoint(), &table));
     let boot = dir.path().join("boot_id");
     std::fs::write(&boot, "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0\n").unwrap();
     settings.read_path.as_mut().unwrap().boot_id_file = boot;
+    settings.cache.free_floor = 0;
     settings
 }
 
@@ -87,11 +89,7 @@ async fn s3_get_of_a_large_object_goes_through_the_engine_in_a_started_server() 
     let etag = direct.head(&key).await.unwrap().etag;
     // The design's example: the new cache's root is the directory of the old one.
     let root = dir.path().join("cache");
-    let table = format!("root = \"{}\"\nbudget = \"64MiB\"", root.display());
-    let mut settings = cache_settings(&build_node_file(dir.path(), fake.endpoint(), &table));
-    let boot = dir.path().join("boot_id");
-    std::fs::write(&boot, "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0\n").unwrap();
-    settings.read_path.as_mut().unwrap().boot_id_file = boot;
+    let settings = with_cache(&dir, &fake, &root);
     let (stop, stopped) = oneshot::channel::<()>();
     let (told, bound) = oneshot::channel::<Addresses>();
     let running = run_cache(

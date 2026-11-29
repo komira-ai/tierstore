@@ -15,8 +15,9 @@
 //!   journals are folded;
 //! - the evictor (section 7) behind the directory lock `packs-v2/.lock`: one process is the
 //!   evictor; a process that finds the lock held (the other side of a hand-over) runs without
-//!   evicting and tries the lock again at each pass ([`EVICT_EVERY`]). A pass removes whole
-//!   unheld entries by age, then punches cells of held ones, down to its target: the budget, or
+//!   evicting and tries the lock again at each pass ([`EVICT_EVERY`]). A pass commits the cells
+//!   published so far, then removes whole unheld entries by age, then punches cells of held ones,
+//!   down to its target: the budget, or
 //!   less when the file system of `cache.root` has less free space than `local_cache.free_floor`
 //!   percent of its size, by as much as is missing (`Evicting::target`). It has no grace window:
 //!   the only holder of this store is the S3 front of the same process, whose holds last as long
@@ -346,6 +347,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         budget,
         disk: parts.disk,
         free_floor: parts.free_floor,
+        committer: committer.clone(),
         cache,
         evictor: Mutex::new(None),
     });
@@ -479,6 +481,8 @@ struct Evicting {
     budget: u64,
     disk: Arc<dyn Disk>,
     free_floor: u8,
+    /// The node's committer, whose pending cells a pass commits first.
+    committer: Arc<Committer>,
     cache: Arc<Cache>,
     evictor: Mutex<Option<Evictor>>,
 }
@@ -540,11 +544,14 @@ impl Evicting {
         true
     }
 
-    /// One pass: the lock if it is not held yet, then the eviction down to the target.
+    /// One pass: the lock if it is not held yet, then the cells published so far committed, then
+    /// the eviction down to the target. The commit comes first so that no round of the committer
+    /// writes the journal of an entry the pass removed, which would be left without its data.
     fn pass(&self) -> Option<EvictReport> {
         if !self.take_lock() {
             return None;
         }
+        say_round(self.committer.commit_due(u64::MAX));
         let target = self.target();
         let evictor = locked(&self.evictor);
         evictor.as_ref()?.evict(target).ok()

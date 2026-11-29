@@ -302,7 +302,9 @@ async fn a_second_process_cannot_become_the_evictor() {
 /// Asserts that a pass keeps `free_floor` percent of the file system free: with a budget of
 /// 64 MiB, two objects of 3 MiB read, and a file system of 100 MiB with 7 MiB free (3 MiB short of
 /// its floor of 10), the target is 3 MiB and the pass removes one whole entry; with the floor free
-/// the target is the budget; with a space that cannot be read, the budget too.
+/// the target is the budget; with a space that cannot be read, the budget too. The entry removed
+/// had cells not yet committed: once the stack has stopped, no file of it is left (the pass
+/// commits first, so the committer's last round writes no journal of a removed entry).
 #[tokio::test]
 async fn a_pass_keeps_the_free_floor_of_the_file_system() {
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-floor");
@@ -324,6 +326,35 @@ async fn a_pass_keeps_the_free_floor_of_the_file_system() {
     assert_eq!(stack.target(), 64 * MIB);
     full.set(Quirk::SpaceFails);
     assert_eq!(stack.target(), 64 * MIB);
+    let store = Arc::downgrade(stack.store());
+    drop(front);
+    drop(stack);
+    gone(store).await;
+    let files = files_of(&dir.path().join("new/packs-v2"));
+    let packs = files
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "pack"));
+    assert_eq!(packs.count(), 1, "{files:?}");
+    for path in files.iter().filter(|path| path.extension().is_some()) {
+        assert!(
+            path.with_extension("pack").is_file(),
+            "{path:?} without its data: {files:?}"
+        );
+    }
+}
+
+/// Every file under `dir`, at any depth.
+fn files_of(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(files_of(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
 }
 
 /// Asserts that a stack whose root cannot be made (a file is in its place) is refused, saying
