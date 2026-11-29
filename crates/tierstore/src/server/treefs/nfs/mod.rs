@@ -14,6 +14,8 @@
 //!   which the tests drive as the loop of a process of its own).
 //! - `interface`: the front as the `fs` interface of the one process, started and stopped by the
 //!   start of a build node (`cache_cli.rs`), with a core that calls the node's cache.
+//! - `watch`: the look at the mount every few seconds while the front serves, which `/readyz`
+//!   answers by and which mounts the export again when it is gone.
 //!
 //! The frontend is built and tested on every target; the one process whose file has an `fs`
 //! interface serves it on macOS only, where Linux has FUSE (`run.rs` and `interface.rs` of the
@@ -28,6 +30,7 @@ mod handle;
 mod interface;
 mod mount;
 mod run;
+mod watch;
 
 #[cfg(test)]
 mod fixtures;

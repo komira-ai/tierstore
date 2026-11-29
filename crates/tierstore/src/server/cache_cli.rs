@@ -63,7 +63,9 @@
 //! too (see [`NfsService`]): after the cache and the tree store are open it serves the front (on the
 //! sockets it was handed, or on its own) and mounts the export where the `mount` listing does not
 //! show it mounted (the trees front bound before it), and only then takes or binds the S3 and OCI
-//! sockets; a start that fails after that leaves the mount where it is. A stop drains the fronts, serving the
+//! sockets; a start that fails after that leaves the mount where it is. While it serves, the watch
+//! of the mount looks every few seconds, makes `/readyz` say 503 `not mounted: <mount point>` while
+//! the mount is gone, and mounts the export again. A stop drains the fronts, serving the
 //! mount, and then unmounts while the NFS front still answers; an NFS server that stops by itself
 //! stops the fronts as a signal does, and the start ends in failure.
 //!
@@ -587,7 +589,12 @@ pub(super) async fn serve_front(
     let listen = config.listen;
     // The registry front reads what the S3 front reads: through the cache.
     let backend: Arc<dyn Backend> = Arc::new(cache.clone());
-    let server = Server::new(Arc::clone(&backend), config);
+    // `/readyz` of a Mac whose NFS front watches its mount says 503 while the mount is gone.
+    #[cfg(any(target_os = "macos", test))]
+    let ready_check = nfs_served.as_ref().and_then(NfsServed::ready_check);
+    #[cfg(not(any(target_os = "macos", test)))]
+    let ready_check = None;
+    let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check);
     let got = handed.map(|taken| Got::Taken(Box::new(taken))).or(sockets);
     let fronts_bound = async {
         bind_fronts(
@@ -618,7 +625,7 @@ pub(super) async fn serve_front(
             }
             #[cfg(any(target_os = "macos", test))]
             if let Some(served) = nfs_served {
-                served.abandon();
+                served.abandon().await;
             }
             return Err(why);
         }
