@@ -6,6 +6,8 @@ use crate::testdir::TestDir;
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const SAYS: &str = "tierstore 1.2.3+0123456789ab\n";
 const URL: &str = "https://packages.komira.ai/apt";
+/// What `apt-get update` says when a mirror does not answer.
+const FETCH: &str = "E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble/InRelease  Could not connect to archive.ubuntu.com:80\nE: Some index files failed to download. They have been ignored, or old ones used instead.";
 
 fn scratch(name: &str) -> TestDir {
     let beside = std::env::current_exe().expect("test binary");
@@ -36,6 +38,9 @@ struct Machine {
     running: bool,
     /// A command line (joined) containing this text is refused.
     refuse: Option<&'static str>,
+    /// From which `apt-get update` (1: the first) is a mirror unreachable? That update and every
+    /// later one say so and exit 0, as apt does, unless `--error-on=any` asks them to fail.
+    unreachable_from: Option<usize>,
 }
 
 impl Machine {
@@ -53,6 +58,7 @@ impl Machine {
             stray: Vec::new(),
             running: false,
             refuse: None,
+            unreachable_from: None,
         }
     }
 
@@ -64,6 +70,17 @@ impl Machine {
             stdout: String::new(),
             stderr: format!("refused: {text}\n"),
         })
+    }
+
+    /// Is the update `line`, just made, one that cannot reach its mirror?
+    fn unreachable(&self, line: &str) -> bool {
+        let made = self
+            .calls
+            .borrow()
+            .iter()
+            .filter(|c| c.as_str() == line)
+            .count();
+        self.unreachable_from.is_some_and(|from| made >= from)
     }
 
     fn calls(&self) -> Vec<String> {
@@ -142,6 +159,11 @@ impl Host for Machine {
             return Ok(refused);
         }
         match (name.as_str(), args.first().map(String::as_str)) {
+            ("apt-get", Some("update")) if self.unreachable(&line) => Ok(Answer {
+                ok: !args.iter().any(|a| a == "--error-on=any"),
+                stdout: String::new(),
+                stderr: format!("{FETCH}\n"),
+            }),
             ("dpkg", _) => answer(&format!("{}\n", self.arch)),
             ("dpkg-query", _) => answer(self.dpkg_version),
             ("apt-get", Some("install")) if line.contains("tierstore=") => {
@@ -219,6 +241,44 @@ fn a_clean_install_from_testing_is_checked_and_adds_the_repository_the_way_a_use
             .starts_with("check-apt: tierstore 1.2.3 installed from the suite testing on amd64;"),
         "{said:?}"
     );
+}
+
+#[test]
+fn an_update_that_could_not_fetch_an_index_fails_the_check_naming_the_mirror() {
+    // Catches: an `apt-get update` that could not reach a mirror read as a pass, so the check
+    // fails later saying only that a package has no installation candidate.
+    let dir = scratch("apt-unfetched");
+    let mut machine = Machine::new(&dir);
+    machine.unreachable_from = Some(1);
+    let e = check_apt(&machine, &apt(&dir)).unwrap_err().to_string();
+    assert_eq!(e, format!("apt-get update --error-on=any failed: {FETCH}"));
+    assert_eq!(
+        machine.calls(),
+        ["dpkg --print-architecture", "apt-get update --error-on=any"]
+    );
+    assert!(!dir.join(SOURCES).exists());
+}
+
+#[test]
+fn an_update_after_the_source_that_could_not_fetch_its_index_fails_before_the_install() {
+    // Catches: the update after the source is written reading an unreachable packages.komira.ai
+    // as a pass, so the install says only that the version is not found.
+    let dir = scratch("apt-unfetched-source");
+    let mut machine = Machine::new(&dir);
+    machine.minimized();
+    machine.unreachable_from = Some(2);
+    let e = check_apt(&machine, &apt(&dir)).unwrap_err().to_string();
+    assert_eq!(e, format!("apt-get update --error-on=any failed: {FETCH}"));
+    assert!(dir.join(SOURCES).exists());
+    assert_eq!(
+        machine
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("apt-get update"))
+            .count(),
+        2
+    );
+    assert!(!machine.calls().iter().any(|c| c.contains("tierstore=")));
 }
 
 #[test]
@@ -650,10 +710,10 @@ fn the_image_is_updated_and_upgraded_before_certificates_and_curl_are_installed(
     assert_eq!(
         calls,
         [
-            "apt-get update",
+            "apt-get update --error-on=any",
             "apt-get dist-upgrade -y -o Dpkg::Options::=--force-confold",
             "apt-get install -y --no-install-recommends ca-certificates curl",
-            "apt-get update",
+            "apt-get update --error-on=any",
             "apt-get install -y --no-install-recommends tierstore=1.2.3",
         ]
     );
