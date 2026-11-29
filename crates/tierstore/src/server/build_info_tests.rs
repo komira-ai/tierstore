@@ -1,6 +1,9 @@
 //! The text of `--capabilities` and of the build gauge, and the shape of what the build embeds.
 
-use super::{CAPABILITIES, COMMIT, RELEASE_VERSION, VERSION, capabilities_text, gauge};
+use super::{
+    CAPABILITIES, COMMIT, RELEASE_VERSION, VERSION, capabilities_text, config_gauge, config_sha256,
+    gauge,
+};
 
 /// A commit as the build embeds it: twelve lowercase hex digits, or `unknown` where git gave
 /// nothing.
@@ -91,4 +94,27 @@ fn the_crate_version_reaches_the_version_and_the_gauge() {
     assert!(parts.iter().all(|p| p.parse::<u64>().is_ok()), "{VERSION}");
     assert!(RELEASE_VERSION.starts_with(&format!("{VERSION}+")));
     assert!(gauge(VERSION, COMMIT, None).contains(&format!("version=\"{VERSION}\"")));
+}
+
+/// Asserts that the digest of a file is the SHA-256 of its bytes as 64 lowercase hex digits (the
+/// vectors of FIPS 180-2 for the empty text and `abc`), that one byte more changes it, and the text
+/// of the config gauge: a `TYPE` line, then one sample of value 1 whose one label is the digest.
+/// Catches a digest of anything but the bytes (a trimmed or parsed file, which two files that
+/// differ in a comment would share), uppercase or short hex, and a gauge that is not one sample.
+#[test]
+fn the_config_gauge_is_one_sample_with_the_sha256_of_the_file() {
+    assert_eq!(
+        config_sha256(""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        config_sha256("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_ne!(config_sha256("abc\n"), config_sha256("abc"));
+    assert_eq!(
+        config_gauge("ba7816bf"),
+        "# TYPE tierstore_config_info gauge\n\
+         tierstore_config_info{sha256=\"ba7816bf\"} 1\n"
+    );
 }

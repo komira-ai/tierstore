@@ -111,6 +111,7 @@ impl Ctx<'_, '_> {
         Look {
             instances: self.ports.instances,
             clock: self.ports.clock,
+            config: None,
         }
     }
 

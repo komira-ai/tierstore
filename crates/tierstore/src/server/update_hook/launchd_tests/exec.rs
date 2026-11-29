@@ -7,7 +7,7 @@ use super::fake::{
     path,
 };
 use crate::server::update_hook::{
-    HANDOFF_EXEC_CAPABILITY, LAUNCHD_PLIST, Marker, Reason, Record, Step,
+    Class, HANDOFF_EXEC_CAPABILITY, LAUNCHD_PLIST, Marker, Reason, Record, Step,
 };
 
 use Step::{Cleanup, Cutover, Prepare, Rollback, Verify};
@@ -328,4 +328,36 @@ fn a_release_that_cannot_be_asked_fails_the_steps_that_decide_the_way() {
     fake.fail_nth("host.capabilities", 1);
     assert_failed(&fake.host_run(Rollback), Reason::HostFailed);
     assert!(fake.record().updating);
+}
+
+/// Asserts that a staged binary's refusal of the node's file before a hand-over fails `prepare`
+/// with config_refused and records nothing, blamed on the environment for an update of the
+/// release (the node's file may be the one at fault) and on the release for a config package (the
+/// file is the package's own, and the binary that refuses it serves every node of the package).
+/// Catches a bad config package reported as a fault of the node, which hostkeeper keeps ordering
+/// on every Mac.
+#[test]
+fn a_refused_file_before_a_hand_over_is_the_releases_fault_only_for_a_config_package() {
+    for config in [false, true] {
+        let fake = Fake::new();
+        fake.set_capabilities(OLD, &[HANDOFF_EXEC_CAPABILITY]);
+        fake.set_capabilities(NEW, &[HANDOFF_EXEC_CAPABILITY]);
+        fake.set_refusal(NEW, "bad key");
+        let done = if config {
+            fake.run_for_config(Prepare)
+        } else {
+            fake.run(Prepare)
+        };
+        assert_failed(&done, Reason::ConfigRefused);
+        let blamed = if config {
+            Class::Release
+        } else {
+            Class::Environment
+        };
+        assert_eq!(done.report.class, blamed, "config package: {config}");
+        let said = done.report.detail.clone().unwrap_or_default();
+        assert!(said.contains("bad key"), "{said}");
+        assert_eq!(fake.record(), Record::idle(None));
+        assert!(fake.launchd_calls().is_empty());
+    }
 }

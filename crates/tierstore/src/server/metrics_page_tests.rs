@@ -51,12 +51,14 @@ fn drift(page: &str, metricz: &str) -> Vec<String> {
     unshown.chain(unnamed).collect()
 }
 
-/// The `/metricz` of a server with a proxy, the OCI front and a local cache.
+/// The `/metricz` of a server with a proxy, the OCI front and a local cache, started from a file
+/// (so it shows the file's digest).
 async fn every_block() -> String {
     let cache = CacheRig::new("tscache-metrics-page");
     let rig = Rig::with(1 << 20, |config| {
         config.oci_metrics = Some(Arc::new(OciMetrics::default()));
         config.cache = Some(cache.cache.clone());
+        config.config_sha256 = Some(super::build_info::config_sha256("[server]\n"));
     })
     .await;
     let request = Request::builder()
