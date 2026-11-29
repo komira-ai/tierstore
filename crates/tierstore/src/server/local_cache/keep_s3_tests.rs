@@ -3,7 +3,7 @@
 //! tag in the sidecar is only right if it is the one the upstream gives in a HEAD.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -11,6 +11,7 @@ use futures::StreamExt as _;
 use futures::stream;
 use objstore_s3::s3::fake::FakeS3;
 use tierstore_testkit::dir::TestDir;
+use tokio::sync::Semaphore;
 
 use super::layout::{Sidecar, meta_path, name_of};
 use super::metrics::read;
@@ -143,13 +144,15 @@ async fn a_put_over_s3_is_kept_with_the_upstreams_tag_also_when_sent_as_parts() 
     drained(&config).await;
 }
 
-/// Asserts that a put through the cache to an S3 upstream makes one HEAD (the one before the body)
-/// and not two: the tag and the time of the kept object are those of the answer to the put (the
+/// Asserts that a put through the cache to an S3 upstream makes no HEAD, neither before the body
+/// (with `head_before_put` left unset: the store refuses a key it holds by the put's own
+/// `If-None-Match: *`) nor for the keep: the tag and the time of the kept object are those of the
+/// answer to the put (the
 /// `ETag`, and the time the cache's clock showed when the answer arrived, since S3's answer has no
 /// `Last-Modified`), for a single PUT and for a multipart upload. The tag in each sidecar equals
 /// the tag a later HEAD of the upstream gives (the multipart one has a dash, no hash of the bytes
 /// could give it), and a HEAD and an open read through the cache give that tag with no call of the
-/// upstream. A cache that asks the upstream after the put makes two HEADs for each.
+/// upstream. Catches a cache that asks the upstream for the key before the put, or after it.
 #[tokio::test]
 async fn a_put_over_s3_makes_no_head_for_the_keep_and_keeps_the_upstreams_tag() {
     let s3 = FakeS3::start().await;
@@ -177,7 +180,7 @@ async fn a_put_over_s3_makes_no_head_for_the_keep_and_keeps_the_upstreams_tag() 
         let made = cache.put_stream(key, Some(bytes.len() as u64), pieces(bytes));
         assert_eq!(made.await, Ok(()), "{key}");
     }
-    assert_eq!(upstream.calls(Op::Head), 2);
+    assert_eq!(upstream.calls(Op::Head), 0);
     assert_eq!(read(&cache.counters().keeps_expired), 0);
 
     let heads = upstream.calls(Op::Head);
@@ -392,5 +395,113 @@ async fn a_plain_put_over_s3_replaces_the_object_and_keeps_the_upstreams_tag_als
             "{key}"
         );
     }
+    drained(&config).await;
+}
+
+/// A body that gives the first half of `bytes`, waits until the gate lets it go on, and then gives
+/// the rest; `taken` counts the bodies whose first half the upstream has read.
+fn held(bytes: Vec<u8>, gate: Arc<Semaphore>, taken: Arc<AtomicUsize>) -> PartBody<'static> {
+    let rest = Bytes::copy_from_slice(&bytes[bytes.len() / 2..]);
+    let first = Bytes::copy_from_slice(&bytes[..bytes.len() / 2]);
+    let later = async move {
+        let _ = taken.fetch_add(1, Ordering::SeqCst);
+        gate.acquire().await.expect("the gate stays open").forget();
+        Ok(rest)
+    };
+    stream::iter([Ok(first)]).chain(stream::once(later)).boxed()
+}
+
+/// Asserts that two create-only puts of one key through the cache to an S3 upstream, both under
+/// way at once with no HEAD before them (`head_before_put` unset), have exactly one winner: one is
+/// answered `Ok`, the other `AlreadyExists` (the store's `If-None-Match: *` decides), the object at
+/// the upstream is the winner's bytes, and once its keep has ended the cache serves the winner's
+/// bytes with no call of the upstream. Catches a cache whose put without a HEAD lets both win or
+/// keeps the loser's copy.
+#[tokio::test]
+async fn two_create_only_puts_of_a_key_over_s3_at_once_have_one_winner() {
+    let s3 = FakeS3::start().await;
+    let backend = s3_backend(&s3);
+    let upstream = Arc::new(FaultyBackend::new(backend.clone()));
+    let dir = TestDir::under(std::env::temp_dir(), "tscache-keep-s3-race");
+    let policies = vec![("cas/".to_owned(), true)];
+    let mut config = CacheConfig::new(dir.path().join("cache"), 64 << 20, policies);
+    config.write_through = true;
+    never_expires(&mut config);
+    let clock = Arc::new(TestClock::new());
+    let cache = LocalCache::open(
+        config.clone(),
+        upstream.clone(),
+        Arc::new(SystemDisk),
+        clock,
+    );
+    let cache = cache.unwrap();
+    let (gate, taken) = (Arc::new(Semaphore::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (one, two) = (vec![1u8; 1 << 20], vec![2u8; 1 << 20]);
+    let key = "cas/b/raced";
+    let len = Some(1 << 20);
+    let first = cache.put_stream(key, len, held(one.clone(), gate.clone(), taken.clone()));
+    let second = cache.put_stream(key, len, held(two.clone(), gate.clone(), taken.clone()));
+    let release = async {
+        crate::server::local_cache::testing::until("both bodies are half sent", || {
+            taken.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        gate.add_permits(2);
+    };
+    let (first, second, ()) = tokio::join!(first, second, release);
+    let refused = Err(Error::AlreadyExists(key.to_owned()));
+    let winner = match (&first, &second) {
+        (Ok(()), lost) if *lost == refused => &one,
+        (lost, Ok(())) if *lost == refused => &two,
+        other => panic!("not one winner: {other:?}"),
+    };
+    assert_eq!(backend.get(key, None).await.unwrap(), &winner[..]);
+    crate::server::local_cache::testing::until("the winner was kept", || cache.held().1 == 1).await;
+    assert_eq!(upstream.calls(Op::Head), 0);
+    let gets = upstream.calls(Op::Get);
+    assert_eq!(cache.get(key, None).await.unwrap(), &winner[..]);
+    assert_eq!(upstream.calls(Op::Get), gets);
+    drained(&config).await;
+}
+
+/// Asserts that a put that names its SHA-256 (the put of a staged file of the file system) through
+/// the cache to an S3 upstream makes no HEAD at all: none before it, and none for the keep, whose
+/// sidecar has the tag of the answer to the PUT (the tag a later HEAD of the upstream gives) and
+/// the digest the put named; the next read is a hit. Catches a keep that asks the upstream for the
+/// tag the answer to its PUT already gave (the answer was dropped on the way to the cache).
+#[tokio::test]
+async fn a_put_that_names_its_sha256_over_s3_makes_no_head_and_keeps_the_puts_tag() {
+    let s3 = FakeS3::start().await;
+    let backend = s3_backend(&s3);
+    let upstream = Arc::new(FaultyBackend::new(backend.clone()));
+    let dir = TestDir::under(std::env::temp_dir(), "tscache-keep-s3-sha256");
+    let policies = vec![("cas/".to_owned(), true)];
+    let mut config = CacheConfig::new(dir.path().join("cache"), 64 << 20, policies);
+    config.write_through = true;
+    never_expires(&mut config);
+    let clock = Arc::new(TestClock::new());
+    let cache = LocalCache::open(
+        config.clone(),
+        upstream.clone(),
+        Arc::new(SystemDisk),
+        clock,
+    );
+    let cache = cache.unwrap();
+
+    let bytes = pattern(3 << 20);
+    let (key, len) = ("cas/b/1/n/pack", bytes.len() as u64);
+    let sha256 = crate::TreeDigest::of(&bytes);
+    let made = cache
+        .put_stream_sha256(key, len, pieces(&bytes), sha256)
+        .await;
+    assert_eq!(made.map(|put| put.outcome), Ok(crate::PutOutcome::Created));
+    assert_eq!(upstream.calls(Op::Head), 0);
+    assert_eq!(cache.held(), (len, 1));
+    let path = meta_path(&config.path, &name_of(key).hex);
+    let kept: Sidecar = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(kept.tag, backend.head(key).await.unwrap().tag);
+    assert_eq!(kept.sha256, digest(&bytes));
+    assert_eq!(cache.get(key, None).await.unwrap(), bytes);
+    assert_eq!((upstream.calls(Op::Head), upstream.calls(Op::Get)), (0, 0));
     drained(&config).await;
 }

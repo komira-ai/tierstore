@@ -474,6 +474,7 @@ impl InProcess {
             Report::Requests(requests) => self.cache.requests_reported(*requests),
             Report::RunAttached(attach) => self.cache.run_attached(attach),
             Report::RunDetached(detach) => self.cache.run_detached(detach),
+            Report::PutCommitted(commit) => self.cache.put_committed(commit),
         }
     }
 

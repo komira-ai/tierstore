@@ -29,7 +29,7 @@ async fn kept(rig: &Rig, key: &str, sizes: &[usize]) -> Pack {
     let (len, sha256) = (bytes.len() as u64, TreeDigest::of(&bytes));
     let body = stream::once(async move { Ok(bytes) }).boxed();
     let put = rig.cache.put_stream_sha256(key, len, body, sha256).await;
-    assert_eq!(put.unwrap(), PutOutcome::Created);
+    assert_eq!(put.unwrap().outcome, PutOutcome::Created);
     assert!(rig.has_file(key), "the cache keeps the pack whole");
     pack
 }

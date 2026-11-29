@@ -168,7 +168,7 @@ These series count the writes of a cache node that sends them to the upstream (`
 |---|---|---|---|
 | `tierstore_cache_writes_through_total` | counter | none | the upstream took a whole-body create-only or plain put (not a completion) |
 | `tierstore_cache_write_exists_total` | counter | none | a put was answered "already exists" |
-| `tierstore_cache_keeps_expired_total` | counter | none | a put was answered before the copy kept on the node finished, because the copy took longer than the wait |
+| `tierstore_cache_keeps_expired_total` | counter | none | a put was answered before the copy kept on the node finished, because the copy took longer than `local_cache.keep_wait`; with the wait at its default, `0s`, the put never waits and nothing is counted |
 | `tierstore_cache_write_keep_skipped_total` | counter | `reason`: `budget`, `io`, `busy`, `head`, `deleted`, `slow`, `deadline`, `read_only` | the upstream took a put and the node did not keep a copy (`head`: the upstream's answer to the put gave no tag and the HEAD after it failed or gave another size; `deleted`: the object was deleted or replaced meanwhile, or another put of the key ran at the same time as a plain put); `read_only` is a node whose cache does not hold the lock of its directory, or lost it while the copy was made (see [operations](operations.md#the-cache-lock-and-read-only-mode)) |
 
 A key that the HEAD before a create-only put finds is answered "already exists" without a put reaching the upstream, and counts in `write_exists_total` as the upstream's own "already exists" does.
@@ -386,7 +386,7 @@ A body that fails part way, such as that of a client that goes away, fails the p
 
 What they do not count:
 
-- Before sending a create-only put, the cache sends the upstream a HEAD, unless `local_cache.head_before_put` is `false`; a plain put sends none. A key the HEAD finds is answered "already exists" without a put reaching the upstream: it counts in `write_exists_total` only, not as `put_failures` with reason `exists`. That reason counts the races the HEAD did not see.
+- Before sending a create-only put, the cache sends the upstream a HEAD when `local_cache.head_before_put` is `true`, or is left out and the upstream is a proxy of two tiers in the process (not an `s3` upstream); a plain put sends none. A key the HEAD finds is answered "already exists" without a put reaching the upstream: it counts in `write_exists_total` only, not as `put_failures` with reason `exists`. That reason counts the races the HEAD did not see.
 - A HEAD before a put that fails with anything but "not found" fails the put although no put was sent. It counts under `put_failures` with the reason its error maps to (`unavailable`, `full`, `other`), and in `upstream_reads_total{op="head"}`.
 - A part that fails, a delete, an abort and a part's retry are not failures here. A part that is accepted counts its bytes even if the upload is never completed, and a client's retry of an accepted part counts them twice.
 - A completion counts one put and no bytes of its own: the bytes are those of its parts.
@@ -870,6 +870,36 @@ The share of an attach's time that is its fetch, over an hour:
 
 ```promql
 sum(increase(tierstore_fs_run_attach_part_seconds_sum{part="fetch",outcome="ok"}[1h])) / sum(increase(tierstore_fs_run_attach_seconds_sum{outcome="ok"}[1h]))
+```
+
+### Commits of the put directory
+
+A commit is a rename of a `.part` name of the put directory to a final one, which uploads the
+staged file through the node's cache (`local_cache/commits.rs`). It is timed on the put directory's
+clock from the rename to its answer, and split into four parts that add up to it: the **wait** for
+another commit of the file or of the key to end; the **hash**, the check of the staged file and
+its SHA-256 (nothing to read when every write to the file was the next one, the whole file read
+again when one was not); the **upload**, the put through the cache, asked again while the answer
+allows (the PUT, and the link of the file into the cache; the copy the cache keeps is finished on a
+task of its own, which the commit does not wait for); and the **record**, the answer written to the
+put directory's journal and the staged name removed. A commit is reported once its upload has begun;
+a rename refused before it is not. The buckets are those of the attach histogram above.
+
+| name | type | labels | what it says |
+|---|---|---|---|
+| `tierstore_fs_put_commit_seconds` | histogram | `outcome`: `ok`, `failed`; `le` on `_bucket` | one sample per commit: the seconds from the rename to its answer. `ok` is a commit that answered success, `failed` one that did not (the upstream refused the bytes, or did not take them by the commit deadline) |
+| `tierstore_fs_put_commit_seconds_bucket` | counter | `outcome`, `le` | the commits of that outcome at or under `le` seconds |
+| `tierstore_fs_put_commit_seconds_sum` | counter | `outcome` | their seconds |
+| `tierstore_fs_put_commit_seconds_count` | counter | `outcome` | the commits of that outcome |
+| `tierstore_fs_put_commit_part_seconds` | histogram | `part`: `wait`, `hash`, `upload`, `record`; `outcome`: `ok`, `failed`; `le` on `_bucket` | one sample of each part per commit, under the commit's outcome: the seconds of that part |
+| `tierstore_fs_put_commit_part_seconds_bucket` | counter | `part`, `outcome`, `le` | those parts at or under `le` seconds |
+| `tierstore_fs_put_commit_part_seconds_sum` | counter | `part`, `outcome` | their seconds |
+| `tierstore_fs_put_commit_part_seconds_count` | counter | `part`, `outcome` | those parts: the commits of that outcome |
+
+The share of the commits' time that is their upload, over an hour:
+
+```promql
+sum(increase(tierstore_fs_put_commit_part_seconds_sum{part="upload",outcome="ok"}[1h])) / sum(increase(tierstore_fs_put_commit_seconds_sum{outcome="ok"}[1h]))
 ```
 
 ## Cache queries (v1)

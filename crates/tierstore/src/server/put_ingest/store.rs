@@ -130,7 +130,7 @@ where
     let broken = AtomicBool::new(false);
     let body = chunks(file, &broken);
     match cache.put_stream_sha256(key, size, body, sha256).await {
-        Ok(outcome) => Outcome::Stored(outcome),
+        Ok(put) => Outcome::Stored(put.outcome),
         Err(error) if broken.load(Ordering::Relaxed) => Outcome::Unreadable(error.to_string()),
         Err(Error::BadDigest(_)) => Outcome::Refused(Refusal::NotItsDigest),
         Err(Error::AlreadyExists(_)) => Outcome::Refused(Refusal::OtherBytes),

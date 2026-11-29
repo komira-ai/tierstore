@@ -266,7 +266,7 @@ fn a_build_node_file_has_the_defaults_of_the_flags_and_of_the_cache() {
     );
     assert_eq!(config.max_concurrent_fills, 4);
     assert_eq!(config.max_concurrent_keeps, 8);
-    assert_eq!(config.keep_wait, Duration::from_secs(5));
+    assert_eq!(config.keep_wait, Duration::ZERO);
     assert_eq!(config.keep_deadline, Duration::from_secs(60));
     assert!(
         !config.write_through,
@@ -520,6 +520,7 @@ fn the_water_marks_are_judged_at_their_edges() {
         cache_with("max_concurrent_fills = 6", "max_concurrent_fills = 64"),
         cache_with("max_concurrent_keeps = 3", "max_concurrent_keeps = 1"),
         cache_with("max_concurrent_keeps = 3", "max_concurrent_keeps = 64"),
+        cache_with("keep_wait  = \"45s\"", "keep_wait  = \"0s\""),
         cache_with("keep_wait  = \"45s\"", "keep_wait  = \"1ms\""),
         cache_with("keep_wait  = \"45s\"", "keep_wait  = \"5m\""),
         cache_with("keep_deadline = \"5m\"", "keep_deadline = \"45s\""),
@@ -565,10 +566,6 @@ fn the_water_marks_are_judged_at_their_edges() {
         (
             cache_with("max_concurrent_keeps = 3", "max_concurrent_keeps = 65"),
             "local_cache.max_concurrent_keeps",
-        ),
-        (
-            cache_with("keep_wait  = \"45s\"", "keep_wait  = \"0s\""),
-            "local_cache.keep_wait",
         ),
         (
             // A value that is not a duration is refused naming its key and the kind of value, and

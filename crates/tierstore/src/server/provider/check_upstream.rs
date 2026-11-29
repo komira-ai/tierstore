@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use super::{TREES, pack, pack_key};
 use crate::{
     Backend, BodyDigests, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer,
-    PutClaim, PutKind, PutOutcome, ReadBody, ShortObjects, Span, StoreCopy, TreeDigest,
+    PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects, Span, StoreCopy, TreeDigest,
     UploadedPart, UploadsAfter, Window,
 };
 
@@ -88,6 +88,10 @@ fn ranged(body: &Bytes, range: Option<ByteRange>) -> Result<Bytes, Error> {
 
 #[async_trait]
 impl Backend for CheckUpstream {
+    fn refuses_held_key_after_body(&self) -> bool {
+        self.inner.refuses_held_key_after_body()
+    }
+
     fn needs_length(&self) -> bool {
         self.inner.needs_length()
     }
@@ -176,7 +180,7 @@ impl Backend for CheckUpstream {
         len: u64,
         body: PartBody<'_>,
         sha256: TreeDigest,
-    ) -> Result<PutOutcome, Error> {
+    ) -> Result<Sha256Put, Error> {
         self.inner.put_stream_sha256(key, len, body, sha256).await
     }
 

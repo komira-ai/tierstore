@@ -5,9 +5,8 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 
-use crate::{
-    BodyDigests, Error, PutClaim, PutKind, PutOutcome, ShortObjects, StoreCopy, TreeDigest,
-};
+use crate::{BodyDigests, Error, PutClaim, PutKind, Sha256Put, ShortObjects};
+use crate::{StoreCopy, TreeDigest};
 
 /// The body of a part of a multipart upload, as the chunks it arrives in, so that a part of any
 /// size is stored without being held in memory whole.
@@ -21,9 +20,8 @@ pub type PartBody<'a> = BoxStream<'a, Result<Bytes, Error>>;
 /// not the whole of what was asked, and a reader must not take the body for complete.
 pub type ReadBody = BoxStream<'static, Result<Bytes, Error>>;
 
-/// [`Backend::open_read`] as a HEAD and then a streamed read of the range the size resolves the
-/// span to: the provided implementation, and what a backend that cannot ask for the span without
-/// the size does for that span.
+/// [`Backend::open_read`] as a HEAD and a streamed read of the range the size resolves the span
+/// to: the provided implementation, and what a backend that cannot ask for the span uses.
 pub(crate) async fn open_by_head<B: Backend + ?Sized>(
     backend: &B,
     key: &str,
@@ -41,8 +39,9 @@ pub(crate) async fn open_by_head<B: Backend + ?Sized>(
 
 /// The error of a multipart call that a backend does not override.
 fn not_supported(call: &str) -> Error {
-    let text = format!("{call}: this backend does not do multipart uploads");
-    Error::Unsupported(text)
+    Error::Unsupported(format!(
+        "{call}: this backend does not do multipart uploads"
+    ))
 }
 
 /// A byte range to read: `len` bytes from `offset`.
@@ -369,6 +368,12 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// Whether a create-only write of a key the backend holds is refused only after the whole body
+    /// was taken in (`true` for [`Proxy`](crate::Proxy)); `false`, the default, by `If-None-Match`.
+    fn refuses_held_key_after_body(&self) -> bool {
+        false
+    }
+
     /// Writes an object, only if the key does not exist (`If-None-Match: *`).
     ///
     /// # Errors
@@ -563,17 +568,16 @@ pub trait Backend: Send + Sync {
     }
 
     /// Writes an object of `len` bytes that hash to `sha256`, only if the key does not exist
-    /// (`If-None-Match: *`); and if it exists, answers [`PutOutcome::Existed`] when the object there
-    /// is `len` bytes that hash to `sha256` (the same put sent again after its answer was lost),
-    /// and [`Error::AlreadyExists`] when it is not.
+    /// (`If-None-Match: *`); and if it exists, answers [`crate::PutOutcome::Existed`] when the
+    /// object there is `len` bytes that hash to `sha256` (the same put sent again after its answer
+    /// was lost), and [`Error::AlreadyExists`] when it is not; one that made it gives its answer.
     ///
     /// The body is checked as it passes: one that is not `len` bytes hashing to `sha256` ends
     /// with [`Error::BadDigest`] in place of its last chunk, so the backend stores nothing (as for
     /// [`Backend::put_stream`]). The S3 backend also sends the digest for the store to check,
-    /// records it in the object's metadata and, for a key that exists, compares the digest a
-    /// HEAD reads back (the put of the file system's staged file through the cache, in the operations guide). The provided
-    /// implementation is [`Backend::put_stream`] of the checked body and, for a key that exists,
-    /// a read of the whole object to hash it.
+    /// records it in the object's metadata and, for a key that exists, compares the digest a HEAD
+    /// reads back. The provided implementation is [`Backend::put_stream_answered`] of the checked
+    /// body and, for a key that exists, a read of the whole object to hash it.
     ///
     /// # Errors
     /// [`Error::AlreadyExists`] if the key holds other bytes. [`Error::BadDigest`] if the body is
@@ -587,7 +591,7 @@ pub trait Backend: Send + Sync {
         len: u64,
         body: PartBody<'_>,
         sha256: TreeDigest,
-    ) -> Result<PutOutcome, Error> {
+    ) -> Result<Sha256Put, Error> {
         crate::put_sha256::put(self, key, len, body, sha256).await
     }
 

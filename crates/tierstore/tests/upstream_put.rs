@@ -250,9 +250,9 @@ async fn a_cut_put_leaves_nothing_and_the_put_sent_again_makes_the_object() {
     let missing = backend.head(k).await.unwrap_err();
     assert_eq!(missing, Error::NotFound(k.to_owned()));
     let made = backend.put_stream_sha256(k, len, body(&bytes), digest);
-    assert_eq!(made.await.unwrap(), PutOutcome::Created);
+    assert_eq!(made.await.unwrap().outcome, PutOutcome::Created);
     let again = backend.put_stream_sha256(k, len, body(&bytes), digest);
-    assert_eq!(again.await.unwrap(), PutOutcome::Existed);
+    assert_eq!(again.await.unwrap().outcome, PutOutcome::Existed);
     let other = pattern(3 << 20, 4);
     let differs = backend.put_stream_sha256(k, len, body(&other), sha(&other));
     assert_eq!(
@@ -290,14 +290,14 @@ async fn a_cut_multipart_put_leaves_nothing_and_the_put_sent_again_makes_the_obj
     let missing = backend.head(k).await.unwrap_err();
     assert_eq!(missing, Error::NotFound(k.to_owned()));
     let made = backend.put_stream_sha256(k, len, body(&bytes), digest);
-    assert_eq!(made.await.unwrap(), PutOutcome::Created);
+    assert_eq!(made.await.unwrap().outcome, PutOutcome::Created);
     let stored = store.head_sha256(&key(k)).await.unwrap();
     assert_eq!(
         (stored.checksum, stored.recorded),
         (None, Some(*digest.as_bytes()))
     );
     let again = backend.put_stream_sha256(k, len, body(&bytes), digest);
-    assert_eq!(again.await.unwrap(), PutOutcome::Existed);
+    assert_eq!(again.await.unwrap().outcome, PutOutcome::Existed);
     let mut other = bytes.clone();
     other[len as usize - 1] ^= 1;
     let differs = backend.put_stream_sha256(k, len, body(&other), sha(&other));

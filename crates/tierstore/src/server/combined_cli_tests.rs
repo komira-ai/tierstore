@@ -100,6 +100,9 @@ path = "{cold}"
 [local_cache]
 path   = "{cache}"
 budget = "1MiB"
+# The tests read what they put from the cache: each put waits for its copy.
+keep_wait     = "60s"
+keep_deadline = "60s"
 
 [[policy]]
 prefix = "cas/"

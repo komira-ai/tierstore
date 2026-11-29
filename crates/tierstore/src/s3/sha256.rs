@@ -18,9 +18,10 @@
 use objstore_s3::s3::{StoredSha256, part_size};
 use objstore_s3::{ObjectKey, ObjectStoreError};
 
-use super::{S3Backend, map_error, object_key, service_code, streamed};
+use super::{S3Backend, map_error, object_key, put_answer, service_code, streamed};
+use crate::put_sha256::Sha256Put;
 use crate::put_sha256::checked;
-use crate::{Error, PartBody, PutOutcome, TreeDigest};
+use crate::{Error, PartBody, TreeDigest};
 
 /// The codes with which a store refuses a body that is not what its checksum says: S3's, and
 /// MinIO's.
@@ -33,7 +34,7 @@ pub(super) async fn put(
     len: u64,
     body: PartBody<'_>,
     sha256: TreeDigest,
-) -> Result<PutOutcome, Error> {
+) -> Result<Sha256Put, Error> {
     let object = object_key(key)?;
     if part_size(len).is_none() {
         return Err(Error::TooLarge(key.to_owned()));
@@ -44,7 +45,8 @@ pub(super) async fn put(
     let sending = |len, source| store.put_stream_new_sha256(&object, len, source, digest);
     let sent = streamed(body, Some(len), backend.chunks_waiting, sending).await?;
     match sent {
-        Ok(_) => Ok(PutOutcome::Created),
+        // The answer's `ETag` is the tag a HEAD gives: a caller that keeps a copy needs no HEAD.
+        Ok(answer) => Ok(Sha256Put::created(put_answer(answer))),
         Err(ObjectStoreError::AlreadyExists(_)) => compare(backend, &object, len, digest).await,
         Err(error) => Err(refused(error, key)),
     }
@@ -64,15 +66,15 @@ fn refused(error: ObjectStoreError, key: &str) -> Error {
     map_error(error, key)
 }
 
-/// The answer to a write refused because the key exists: [`PutOutcome::Existed`] if the object is
-/// the one the write meant to make (module docs), [`Error::AlreadyExists`] if not, and
+/// The answer to a write refused because the key exists: [`crate::PutOutcome::Existed`] if the
+/// object is the one the write meant to make (module docs), [`Error::AlreadyExists`] if not, and
 /// [`Error::Conflict`] if it was deleted before the HEAD.
 async fn compare(
     backend: &S3Backend,
     object: &ObjectKey,
     len: u64,
     digest: &[u8; 32],
-) -> Result<PutOutcome, Error> {
+) -> Result<Sha256Put, Error> {
     let key = object.as_str();
     let stored = match backend.store.head_sha256(object).await {
         Ok(stored) => stored,
@@ -80,7 +82,7 @@ async fn compare(
         Err(other) => return Err(map_error(other, key)),
     };
     if same(&stored, len, digest) {
-        Ok(PutOutcome::Existed)
+        Ok(Sha256Put::existed())
     } else {
         Err(Error::AlreadyExists(key.to_owned()))
     }

@@ -13,7 +13,7 @@ use futures::stream;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-use super::fill::{Filled, Pending, Staged};
+use super::fill::{Filled, Pending};
 use super::keep::{Keeping, Writer, tee};
 use super::layout::{Sidecar, meta_path, name_of};
 use super::metrics::{SkippedKeep, read};
@@ -94,8 +94,8 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 /// Asserts that a create-only put under a kept prefix leaves the object in the cache before it is
 /// answered: the next read is a hit that makes no call to the upstream, the bytes are the
 /// body's, the sidecar says the tag the upstream gives the object in a HEAD, the size and the
-/// SHA-256 of the body, the put made one HEAD before the body and one after it, and the put is
-/// counted. It fails on a cache that passes the put through without keeping it.
+/// SHA-256 of the body, the put made one HEAD after it (none before: the rig's upstream refuses a
+/// key it holds by the put itself) and the put is counted. It fails on a cache that passes the put through without keeping it.
 #[tokio::test]
 async fn a_put_is_a_local_hit_with_the_tag_the_upstream_gave() {
     let rig = Rig::writing("tscache-keep-hit");
@@ -108,7 +108,7 @@ async fn a_put_is_a_local_hit_with_the_tag_the_upstream_gave() {
     let made = rig.cache.put_stream("cas/b/big", Some(300), whole(&bytes));
     assert_eq!(made.await, Ok(()));
 
-    assert_eq!(rig.calls(Op::Head), 4);
+    assert_eq!(rig.calls(Op::Head), 2);
     assert_eq!(rig.cache.held(), (313, 2));
     at_rest(&rig).await;
     assert_eq!(through(&rig), 2);
@@ -158,7 +158,7 @@ async fn a_cut_body_leaves_nothing_at_the_upstream_or_in_the_cache() {
     at_rest(&rig).await;
     assert_eq!(through(&rig), 0);
     assert_eq!(skipped(&rig, SkippedKeep::Head), 0);
-    assert_eq!(rig.calls(Op::Head), 1);
+    assert_eq!(rig.calls(Op::Head), 0);
 }
 
 /// Asserts that a key named by its content whose body hashes to another name is refused with an
@@ -272,19 +272,17 @@ async fn a_body_over_the_budget_or_of_no_length_is_not_kept_and_is_counted() {
 
 /// Asserts that a HEAD that fails after the upstream took the put gives a put that succeeds, an
 /// object at the upstream, nothing kept and a skip counted as `head`; and that a read of it then
-/// fills it as for any object. The HEAD before the body answers "not found", the one after fails.
+/// fills it as for any object. No HEAD is sent before the body; the one after fails.
 #[tokio::test]
 async fn a_failed_head_after_the_put_keeps_nothing_and_is_counted() {
     let rig = Rig::writing("tscache-keep-head");
     let key = "cas/b/headless";
-    rig.upstream
-        .fail_next_with(Op::Head, Error::NotFound(key.to_owned()));
     let down = Error::Unavailable("head".to_owned());
     rig.upstream.fail_next_with(Op::Head, down);
     let made = rig.cache.put_stream(key, Some(5), whole(b"bytes"));
     assert_eq!(made.await, Ok(()));
 
-    assert_eq!(rig.calls(Op::Head), 2);
+    assert_eq!(rig.calls(Op::Head), 1);
     assert_eq!(skipped(&rig, SkippedKeep::Head), 1);
     assert_eq!(through(&rig), 1);
     assert_eq!(rig.cache.held(), (0, 0));
@@ -324,7 +322,10 @@ async fn a_put_that_finds_every_keep_busy_succeeds_and_is_counted() {
         || taken.load(Ordering::SeqCst) >= 1,
     )
     .await;
-    assert_eq!(rig.staged_files(), 1);
+    until("the first put's stage file was made", || {
+        rig.staged_files() == 1
+    })
+    .await;
 
     let made = rig.cache.put_stream("cas/b/fast", Some(4), whole(b"fast"));
     assert_eq!(made.await, Ok(()));
@@ -808,8 +809,7 @@ async fn a_hung_disk_drops_the_copy_when_the_queued_bytes_pass_the_bound() {
 async fn a_finished_writer_takes_no_chunk_and_finishes_once() {
     let rig = Rig::writing("tscache-keep-writer");
     let inner = Arc::clone(&rig.cache.inner);
-    let staged = Staged::create(&inner).await.unwrap();
-    let mut writer = Writer::start(&inner, staged);
+    let mut writer = Writer::start(&inner);
     assert_eq!(writer.send(Bytes::from_static(b"abc")), Ok(()));
     let staged = writer.finish().await.unwrap();
     assert_eq!(writer.send(Bytes::from_static(b"x")), Err(SkippedKeep::Io));
@@ -920,14 +920,14 @@ async fn a_put_that_exists_is_counted_and_keeps_nothing() {
 }
 
 /// Asserts that a put under a prefix the cache does not keep is never kept: the upstream has it,
-/// the cache has no entry, no stage file is made, the put makes one HEAD only (the one before the
-/// body) and no skip is counted.
+/// the cache has no entry, no stage file is made, the put makes no HEAD (none before the body, as
+/// the rig's upstream refuses a key it holds by the put; none for a keep) and no skip is counted.
 #[tokio::test]
 async fn a_put_under_an_uncached_prefix_is_never_kept() {
     let rig = Rig::writing("tscache-keep-uncached");
     let made = rig.cache.put_stream("other/obj", Some(5), whole(b"bytes"));
     assert_eq!(made.await, Ok(()));
-    assert_eq!(rig.calls(Op::Head), 1);
+    assert_eq!(rig.calls(Op::Head), 0);
     assert_eq!(rig.cache.held(), (0, 0));
     assert!(!rig.has_file("other/obj"));
     at_rest(&rig).await;

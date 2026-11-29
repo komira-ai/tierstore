@@ -480,8 +480,9 @@ by a task of its own through a queue of at most 16 chunks and 4 MiB (the bytes b
 whatever the size of the chunks; at most `max_concurrent_keeps` times 4 MiB in all), so a slow or
 hung disk never makes the upload wait: the copy is dropped instead. Once the upstream has
 acknowledged the object, the rest of the keep runs on its own task, so a client that goes away at
-that point does not leave a half-made copy. The put waits for that task for `keep_wait` and is then
-answered; the task ends within `keep_deadline` with the object kept or abandoned. A read of a key
+that point does not leave a half-made copy. The put is answered when the upstream has answered
+(or, with `keep_wait` set, after waiting that long for the task at most); the task ends within
+`keep_deadline` with the object kept or abandoned. A read of a key
 whose copy is still being made never waits for it: it is answered from the upstream. The eviction
 pass that a kept object may call for runs on its own task, and the put does not wait for it. A link
 that is under way when a copy is abandoned cannot be called back and is undone when it ends; if its
@@ -630,7 +631,7 @@ put 403.
 | `local_cache.free_floor` | percent of the file system that is kept free (0 to 99, default 10): below it a pass evicts, even under the budget; it does not stop a fill, and `budget` may not be above the file system's size less the floor (exit status 2), unless its size cannot be read or is 0, which the start warns of and does not judge |
 | `local_cache.max_concurrent_fills` | the most fills that run at once (1 to 64, default 4); a miss that finds them all running is served from the upstream and kept nowhere |
 | `local_cache.max_concurrent_keeps` | the most puts (create-only or plain) that are copied into the cache at once (1 to 64, default 8), apart from the fills; a put that finds them all running succeeds and is not kept |
-| `local_cache.keep_wait` | the longest a put waits, once the upstream has the object, for its copy to be put in the cache (default `5s`, above 0). Past it the put is answered 200 and the copy is finished in the background; counted in `tierstore_cache_keeps_expired_total`. Safe because the upstream already holds the object: a read of it that misses costs only the trip, so read-your-write on the node is best effort past this wait |
+| `local_cache.keep_wait` | the longest a put waits, once the upstream has the object, for its copy to be put in the cache (default `0s`: the put is answered when the upstream has answered). Past it the put is answered 200 and the copy is finished in the background; counted in `tierstore_cache_keeps_expired_total`. Safe because the upstream already holds the object: a read of it that misses costs only the trip, so read-your-write on the node is best effort past this wait |
 | `local_cache.keep_deadline` | the longest a copy takes in all, from the upstream's acknowledgement (default `60s`, above 0 and not below `keep_wait`); a copy that is not done by then (a hung disk or upstream) is abandoned: its stage file is removed, its slot and room are given back, and it is counted as `deadline` |
 | `local_cache.write_through` | `false` by default: a read cache that refuses every write with 403 before the role of the key is looked at. `true`: the node takes the writes its keys may do and sends each to the upstream, which must be written with a key that may write; the upstream is not tested at start |
 | `local_cache.whole_fill_limit` | the most an object may be for a ranged read of it to fill the whole of it: a number or a size such as `"512MiB"`, from 1 byte to the `budget` (default 64 MiB); a larger object is passed through and kept nowhere. A fill reads 8 MiB at a time whatever the limit, so raising it does not raise the memory of the fills |
@@ -658,7 +659,7 @@ put 403.
 | `local_cache.hold_max` | the longest a hold of the prefetch queue lives (1m to 24h, default `4h`); the time a caller asks for is cut to it |
 | `local_cache.hold_max_count` | the most holds open at once (1 to 100000, default 256); one more is turned away |
 | `local_cache.revalidate_after` | how old a hit may be (since its entry was filled or last checked) before one HEAD to the upstream checks it, comparing the version and never reading the body; unset, the default, never checks, and `0s` checks every hit. A changed or missing object drops the entry and the read goes upstream; a HEAD that fails serves the cached copy and is logged and counted |
-| `local_cache.head_before_put` | `true` by default: a create-only put first asks the upstream for the key with one HEAD and refuses a key it holds before the body is read. `false`: the put goes to the upstream as it is; for an upstream that refuses a key it holds before it reads the body (a proxy whose format is `active-marks`), where the HEAD is three requests more for every put of a new key |
+| `local_cache.head_before_put` | `true`: a create-only put first asks the upstream for the key with one HEAD and refuses a key it holds before the body is read. `false`: the put goes to the upstream as it is; for an upstream that refuses a key it holds before it reads the body (a proxy whose format is `active-marks`), where the HEAD is three requests more for every put of a new key. Left out (the default), only a proxy of two tiers in the process is asked; an `s3` upstream is not, as S3 refuses a key it holds by the put's own `If-None-Match: *`. Set `true` for an `s3` upstream that is the front of a tierstore proxy under the entry protocol |
 | `cold_store.endpoints` | a list of exactly one endpoint, in place of `endpoint`: several are refused as not supported yet, since the cache reads from one upstream |
 
 `[cold_store]` is the upstream: any `kind` (an `s3` bucket, with `endpoint` and a `credentials_file`

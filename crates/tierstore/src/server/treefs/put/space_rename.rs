@@ -33,6 +33,8 @@ use super::super::error::PutError;
 use super::super::names::{PutDir, is_part};
 use super::super::store::{Rename, StagedStore};
 use super::PutSpace;
+use crate::server::local_cache::attaches::commits::PutCommit;
+use crate::server::local_cache::attaches::runs::RunOutcome;
 use crate::server::treefs::locked;
 
 /// The count of the commits whose thread runs, and what wakes a wait for none; and the uploads
@@ -297,8 +299,11 @@ impl PutSpace {
     }
 
     /// Renames until it is done: waits while the file or the key is busy for a while, then
-    /// uploads the file and records the answer.
+    /// uploads the file and records the answer. A commit that began its upload is reported, with
+    /// its parts, for the cache's metrics (`local_cache/commits.rs`).
     fn run(&self, plan: &Plan) -> Result<(), Errno> {
+        let started = self.clock.now();
+        let mut waited = 0_u64;
         let commit = loop {
             let seen = self.changes.seen();
             #[cfg(test)]
@@ -320,10 +325,12 @@ impl PutSpace {
                         let hook = locked(&self.before_wait).clone();
                         let _ = hook.map(|hook| hook());
                     }
-                    if !self
+                    let before = self.clock.now();
+                    let woke = self
                         .changes
-                        .wait(topic, seen, plan.deadline, self.clock.as_ref())
-                    {
+                        .wait(topic, seen, plan.deadline, self.clock.as_ref());
+                    waited += self.clock.now().saturating_sub(before);
+                    if !woke {
                         return Err(Self::refuse(plan, why));
                     }
                 }
@@ -335,6 +342,7 @@ impl PutSpace {
                 }
             }
         };
+        let begun = self.clock.now();
         let uploading = self.commits.upload();
         let outcome = self.uploader.put(
             (commit.key(), commit.sha256(), commit.size()),
@@ -342,9 +350,25 @@ impl PutSpace {
             plan.deadline,
         );
         drop(uploading);
+        let uploaded = self.clock.now();
         let finished = commit.finish(outcome).map_err(|error| super::errno(&error));
+        let ended = self.clock.now();
         self.changes
             .notify(&[Topic::File(plan.id), Topic::Key(&plan.key)]);
+        let hash = begun.saturating_sub(started).saturating_sub(waited);
+        let (upload, record) = (
+            uploaded.saturating_sub(begun),
+            ended.saturating_sub(uploaded),
+        );
+        self.uploader.report(PutCommit {
+            outcome: if finished.is_ok() {
+                RunOutcome::Ok
+            } else {
+                RunOutcome::Failed
+            },
+            ms: ended.saturating_sub(started),
+            parts: [waited, hash, upload, record],
+        });
         finished
     }
 }
