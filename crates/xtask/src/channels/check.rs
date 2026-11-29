@@ -282,6 +282,9 @@ pub(super) fn config_problems(root: &Path) -> Vec<String> {
     problems
 }
 
+/// `apt-get update`, failing when any index could not be fetched.
+const UPDATE: &[&str] = &["update", "--error-on=any"];
+
 /// The `check-apt` verb: the lines to print.
 ///
 /// # Errors
@@ -316,8 +319,11 @@ pub fn check_apt(host: &dyn Host, r: &Apt) -> Result<Vec<String>, Error> {
     // ("you have held broken packages"). So the installed packages are brought up to date before
     // anything is installed. `dist-upgrade` may install or remove packages to do so, which
     // `upgrade` never does; `--force-confold` keeps the image's configuration files, as there
-    // is nobody to answer dpkg's question.
-    must(host, r.apt_get, &["update"])?;
+    // is nobody to answer dpkg's question. `apt-get update` exits 0 when it could not fetch an
+    // index ("Some index files failed to download. They have been ignored"); `--error-on=any`
+    // makes that a failure that names the URL, where the next step would only say that a package
+    // "has no installation candidate".
+    must(host, r.apt_get, UPDATE)?;
     must(
         host,
         r.apt_get,
@@ -367,7 +373,7 @@ pub fn check_apt(host: &dyn Host, r: &Apt) -> Result<Vec<String>, Error> {
         )));
     }
     write(&r.root.join(SOURCES), source(r.apt_url, r.arch).as_bytes())?;
-    must(host, r.apt_get, &["update"])?;
+    must(host, r.apt_get, UPDATE)?;
     let excludes = r.root.join(DPKG_EXCLUDES);
     match std::fs::remove_file(&excludes) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
