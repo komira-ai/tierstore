@@ -12,7 +12,7 @@
 //! | `threads` | threads that serve the kernel's requests, and as many that make the opens that wait on a fill (`fetches.rs`), at most 252 | `16` |
 //! | `nfs` | the settings of the NFS frontend (macOS), see `nfs/config.rs` | its defaults |
 //! | `handoff_wait` | how long the hand-over of the mount may last, from the connect to the end | `120s` |
-//! | `reattach_concurrency` | how many trees a start reads the manifests of at once when it makes the attachments again, before it serves (1 reads them one after the other) | `16` |
+//! | `reattach_concurrency` | how many trees a start reads the manifests of at once when it makes the attachments again, before it serves on Linux and behind the serving on a Mac (1 reads them one after the other) | `16` |
 //! | `recover_wait` | after a restart on a kernel without resend: how long the connection may show requests no one answers before it is aborted | `30s` |
 //! | `tree_idle_secs` | how long, in seconds, a tree a lookup attached stays attached with no request naming it | `900` |
 //! | `tree_list_ram_bytes` | the most bytes of version 2 tree lists the mount keeps mapped before it releases those no run attaches and no request reads (`core/lists.rs`); at least a page, 4096 | `536870912` (512 MiB) |

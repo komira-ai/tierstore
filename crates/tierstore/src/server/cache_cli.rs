@@ -101,6 +101,7 @@ use super::local_cache::large::stack::for_build_node;
 use super::local_cache::trees::{TreeStore, TreesConfig};
 use super::local_cache::{CacheConfig, Disk, Every, LocalCache, Mode, SystemDisk, check_local};
 use super::oci::OciListener;
+use super::process::Source;
 use super::provider::check::CheckUpstream;
 use super::provider::{self, Provider, ProviderFlags};
 use super::put_ingest::PutIngest;
@@ -598,7 +599,7 @@ pub(super) async fn serve_front(
     let ready_check = nfs_served.as_ref().and_then(NfsServed::ready_check);
     #[cfg(not(any(target_os = "macos", test)))]
     let ready_check = None;
-    let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check);
+    let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check, Source::own());
     let got = handed.map(|taken| Got::Taken(Box::new(taken))).or(sockets);
     let fronts_bound = async {
         bind_fronts(

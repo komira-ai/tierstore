@@ -9,7 +9,9 @@
 //! An integration target of real OS adapters (`mount_nfs`, `umount`, the kernel's NFS client): it
 //! runs where macOS is tested beside a release (`beta.yml`), never in a pull request. Everything it
 //! makes is in a scratch directory; the mount has a dead timeout of seconds, so that a server that
-//! is gone ends it soon; no assertion is about time.
+//! is gone ends it soon (and a hand-over that leaves it unanswered longer ends it too); no
+//! assertion is about time. The hand-over tests say on stderr how long the mount went unanswered,
+//! a measurement for the reader of the log, which nothing asserts.
 
 #![cfg(target_os = "macos")]
 #![allow(
@@ -23,6 +25,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 use rustix::process::{Pid, Signal, kill_process};
@@ -38,6 +42,9 @@ const SERVING: &str = "tierstore fs: serving NFS on ";
 
 /// The line the NFS front says when the mount is there already and is not made again.
 const KEPT: &str = "is mounted already: the clients' mount goes on";
+
+/// The words of the line a start says once it has made the attachments of the file again.
+const RESTORED: &str = "attachments of the file again";
 
 /// The program number of NFS, and its procedure NULL.
 const NFS: u32 = 100_003;
@@ -81,7 +88,7 @@ impl Node {
              runtime_dir = {runtime:?}\ncontrol_socket = {control:?}\nclient_group = \"{gid}\"\n\
              owner = \"{uid}:{gid}\"\nfetch_timeout = \"2s\"\n\
              [interface.params.nfs]\nlisten = \"127.0.0.1:0\"\nmount = {mount}\n\
-             dead_timeout = \"5s\"\nunmount_wait = \"10s\"\n\n\
+             drain_wait = \"1s\"\ndead_timeout = \"5s\"\nunmount_wait = \"10s\"\n\n\
              [server]\nproxy_id = \"fs-interface\"\nbucket = \"b\"\naccess_key_file = {key:?}\n\
              drain_lb_wait = \"50ms\"\n\n\
              [local_cache]\npath = {cache:?}\nbudget = \"64MiB\"\n\n\
@@ -165,6 +172,14 @@ impl Running {
             if line.contains(words) {
                 return line;
             }
+        }
+    }
+
+    /// Returns once standard error has said a line that contains `words` `times` times in all,
+    /// counting the lines read before.
+    fn said_times(&mut self, words: &str, times: usize) {
+        while self.said.iter().filter(|line| line.contains(words)).count() < times {
+            let _ = self.said_with(words);
         }
     }
 
@@ -442,4 +457,138 @@ fn the_next_image_serves_a_new_file_with_the_mount_and_an_open_handle_kept() {
     drop(held);
     running.stop();
     assert!(!node.mounted(), "the stop unmounts");
+}
+
+/// What a reader of the mount saw: the lookups it made, and the first that failed otherwise than
+/// a name that is not there.
+#[derive(Default)]
+struct Reads {
+    made: AtomicU64,
+    stop: AtomicBool,
+    failed: std::sync::Mutex<Option<String>>,
+    /// The longest one lookup took, in milliseconds: said on stderr, never asserted.
+    longest_ms: AtomicU64,
+}
+
+/// Looks up name after name in `trees/` of the mount at `mountpoint`, each a new one (so the
+/// client asks the server every time: it keeps no answer for a name it never looked up), until
+/// told to stop or a lookup fails otherwise than with `NotFound`, the answer for a name that is
+/// not a tree.
+fn read_until_stopped(mountpoint: PathBuf, reads: Arc<Reads>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let trees = mountpoint.join("trees");
+        for n in 0u64.. {
+            if reads.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            // Measured for the log alone.
+            let asked = std::time::Instant::now();
+            let looked = std::fs::metadata(trees.join(format!("not-a-tree-{n}")));
+            let took = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let _ = reads.longest_ms.fetch_max(took, Ordering::SeqCst);
+            match looked {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                other => {
+                    *reads.failed.lock().unwrap() = Some(format!("lookup {n}: {other:?}"));
+                    return;
+                }
+            }
+            let _ = reads.made.fetch_add(1, Ordering::SeqCst);
+        }
+    })
+}
+
+/// Whether the `mount` listing has a file system mounted at `mountpoint`.
+fn listed(mountpoint: &Path) -> bool {
+    let out = Command::new("/sbin/mount").output().unwrap();
+    let on = format!(" on {} (", mountpoint.display());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| line.contains(&on))
+}
+
+/// Hands the mount of a node whose attachments file holds `unreadable` attachments (of trees no
+/// store has) over to the next image while a reader looks up names through the mount, one after
+/// the other, and asserts that no lookup failed, that lookups were answered after the next image
+/// had made its attachments again, and that the mount is still listed and served. Says on stderr
+/// how long the hand-over took from SIGUSR2 to the next image serving and how long the slowest
+/// lookup waited: the measurement of the gap, for the log.
+fn reader_sees_no_error_across_the_hand_over(name: &str, unreadable: usize) {
+    let node = Node::new(name, true);
+    // One tree read at a time, so that the restore takes as long as all its reads together.
+    let text = std::fs::read_to_string(&node.config).unwrap();
+    let text = text.replace(
+        "fetch_timeout = \"2s\"\n",
+        "fetch_timeout = \"2s\"\nreattach_concurrency = 1\n",
+    );
+    std::fs::write(&node.config, text).unwrap();
+    let mut running = Running::start(&node);
+    let _ = running.start_line();
+    let _ = running.said_with("mounted at");
+    running.said_times(RESTORED, 1);
+    // The next image reads this file: trees no store has, each read through the cache, which
+    // waits for its write role, then finds nothing.
+    let saved: String = (1..=unreadable)
+        .map(|n| format!("{n:064x} run-{n}\n"))
+        .collect();
+    std::fs::write(node.dir.path().join("run/attachments"), saved).unwrap();
+    let reads = Arc::new(Reads::default());
+    let reader = read_until_stopped(node.mountpoint(), Arc::clone(&reads));
+    while reads.made.load(Ordering::SeqCst) < 10 && reader_alive(&reader) {
+        std::thread::yield_now();
+    }
+
+    let signalled = std::time::Instant::now();
+    running.signal(Signal::USR2);
+    let _ = running.start_line();
+    let _ = running.nfs_address();
+    let serving_ms = signalled.elapsed().as_millis();
+    let _ = running.said_with(KEPT);
+    running.said_times(RESTORED, 2);
+    let restored_ms = signalled.elapsed().as_millis();
+    let after = reads.made.load(Ordering::SeqCst);
+    while reads.made.load(Ordering::SeqCst) < after + 10 && reader_alive(&reader) {
+        std::thread::yield_now();
+    }
+    reads.stop.store(true, Ordering::SeqCst);
+    reader.join().unwrap();
+    eprintln!(
+        "measured ({name}, {unreadable} unreadable attachments): SIGUSR2 to the next image \
+         serving NFS {serving_ms} ms, to its attachments made again {restored_ms} ms; the \
+         slowest lookup of the reader waited {} ms",
+        reads.longest_ms.load(Ordering::SeqCst)
+    );
+    assert_eq!(*reads.failed.lock().unwrap(), None, "{:?}", running.said);
+    assert!(
+        reads.made.load(Ordering::SeqCst) >= after + 10,
+        "lookups were answered after the restore"
+    );
+    assert!(listed(&node.mountpoint()), "the mount is listed");
+    assert!(node.mounted());
+    running.stop();
+}
+
+/// Whether the reader thread still runs: one that stopped has failed a lookup.
+fn reader_alive(reader: &std::thread::JoinHandle<()>) -> bool {
+    !reader.is_finished()
+}
+
+/// Asserts that a reader looping through the mount sees no error across a hand-over to the next
+/// image of a node with no attachment to make again (warm: the next image's start reads nothing
+/// through the cache), and that the mount stays listed.
+#[test]
+fn a_reader_sees_no_error_across_a_warm_hand_over() {
+    reader_sees_no_error_across_the_hand_over("fs-gap-warm", 0);
+}
+
+/// Asserts that a reader looping through the mount sees no error across a hand-over to the next
+/// image of a node whose attachments file holds trees that must be read through the cache, which
+/// takes the write role only once the next image's start is done (cold: each read waits for it up
+/// to the fetch timeout, and the ten of them, one at a time, take far longer than the mount's dead
+/// timeout), and that the mount stays listed. Catches a next image that makes its attachments
+/// again before it serves: the mount goes unanswered past its dead timeout, the kernel marks it
+/// dead, and the reader's lookup fails.
+#[test]
+fn a_reader_sees_no_error_across_a_cold_hand_over() {
+    reader_sees_no_error_across_the_hand_over("fs-gap-cold", 10);
 }

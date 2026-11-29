@@ -67,6 +67,15 @@ impl Front {
             .await
     }
 
+    /// Waits until the cache has kept `fills` objects.
+    async fn kept(&self, fills: u64) {
+        let counters = self.rig.cache.counters();
+        super::testing::until("the copy was kept", || {
+            super::metrics::read(&counters.fills) == fills
+        })
+        .await;
+    }
+
     /// Sends a request with no signature.
     async fn unsigned(&self, method: &str, uri: &str) -> Reply {
         let request = Request::builder().method(method).uri(uri);
@@ -76,13 +85,17 @@ impl Front {
 }
 
 /// Asserts that GET, ranged GET and HEAD of a key under a cache policy are served with the
-/// right status, headers and bytes, and that after the first read the upstream sees no more.
+/// right status, headers and bytes; that the first read is one GET of the upstream and no HEAD;
+/// and that once its copy is kept the upstream sees no more.
 #[tokio::test]
 async fn get_and_head_are_served_from_the_cache() {
     let front = Front::new("tscache-front-read").await;
     let uri = format!("/{BUCKET}/cas/b/obj");
     let first = front.send("GET", &uri, &[], b"").await;
     assert_eq!((first.status, first.body.as_str()), (StatusCode::OK, TEXT));
+    assert_eq!(front.rig.calls(Op::Get), 1);
+    assert_eq!(front.rig.calls(Op::Head), 0);
+    front.kept(1).await;
     let gets = front.rig.calls(Op::Get);
 
     let again = front.send("GET", &uri, &[], b"").await;
@@ -183,6 +196,8 @@ async fn metricz_shows_the_cache_block_on_a_cache_node_and_the_proxy_block_on_a_
     let uri = format!("/{BUCKET}/cas/b/obj");
     for _ in 0..2 {
         let _ = front.send("GET", &uri, &[], b"").await;
+        // The copy of the miss is kept after its last byte: the second read waits for it.
+        front.kept(1).await;
     }
     let reply = front.unsigned("GET", "/metricz").await;
     assert_eq!(reply.status, StatusCode::OK);
@@ -251,72 +266,23 @@ async fn a_get_is_streamed_in_frames_no_larger_than_the_chunk() {
     }
 }
 
-/// Asserts that a `cas/l` object whose bytes do not hash to its name, larger than the chunk, is
-/// answered with a body that ends with an error and less than its length, and not with a complete
-/// answer; and that an object no larger than the chunk is refused with a 503 before any byte is
-/// sent.
+/// Asserts that a `cas/l` object whose bytes do not hash to its name is never a complete answer:
+/// the upstream gives the body in one piece here, so the check is made before the first byte and
+/// the read is refused with a 503, larger than the chunk or not, and nothing is kept. (A body whose
+/// last piece comes after the first byte is cut before its length: see
+/// `tee_tests::a_body_that_does_not_hash_is_cut_on_the_wire_before_its_length`.)
 #[tokio::test]
-async fn a_body_that_fails_the_hash_is_a_broken_answer_not_a_clean_end() {
+async fn a_body_that_fails_the_hash_is_refused_before_any_byte() {
     let front = Front::with("tscache-front-mismatch", |config| config.fill_chunk = 10).await;
-    let name = format!(
-        "cas/l/{}",
-        crate::server::local_cache::testing::digest(b"other")
-    );
-    front.rig.put(&name, &[9u8; 100]).await;
-    // The upstream gives one chunk, so that the answer starts with the fill still running.
-    let gate = front.rig.tamper.hold();
-    gate.add_permits(1);
-    let uri = format!("/{BUCKET}/{name}");
-    let response = front
-        .server
-        .handle(sign(&front.config, "GET", &uri, &[], b""))
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    gate.add_permits(64);
-    let (seen, failed) = frames(response).await;
-    assert!(failed);
-    assert!(seen.concat().len() <= 90);
-
-    let small = format!(
-        "cas/l/{}",
-        crate::server::local_cache::testing::digest(b"other two")
-    );
-    front.rig.put(&small, &[9u8; 5]).await;
-    let uri = format!("/{BUCKET}/{small}");
-    let refused = front.send("GET", &uri, &[], b"").await;
-    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    for (other, len) in [("other", 100), ("other two", 5)] {
+        let name = format!(
+            "cas/l/{}",
+            crate::server::local_cache::testing::digest(other.as_bytes())
+        );
+        front.rig.put(&name, &vec![9u8; len]).await;
+        let uri = format!("/{BUCKET}/{name}");
+        let refused = front.send("GET", &uri, &[], b"").await;
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE, "{len}");
+    }
     assert_eq!(front.rig.cache.held(), (0, 0));
-}
-
-/// Asserts, on a duplex pipe (not a socket), that a `cas/l` object whose bytes do not hash to its
-/// name is cut before its length: the answer gives the length of the object, and the connection ends with
-/// less than that, so a client sees the answer as incomplete (the check of the hash is in the
-/// last chunk, which is not sent).
-#[tokio::test]
-async fn a_body_that_fails_the_hash_ends_the_connection_before_its_length() {
-    let front = Front::with("tscache-front-wire", |config| config.fill_chunk = 10).await;
-    let name = format!(
-        "cas/l/{}",
-        crate::server::local_cache::testing::digest(b"other")
-    );
-    front.rig.put(&name, &[9u8; 100]).await;
-    let uri = format!("/{BUCKET}/{name}");
-    // The upstream gives one chunk first, so that the answer starts with the fill still running.
-    let gate = front.rig.tamper.hold();
-    gate.add_permits(1);
-    let (server, config) = (Arc::clone(&front.server), front.config.clone());
-    let reading =
-        tokio::spawn(async move { crate::server::pipes::raw_get(&server, &config, &uri).await });
-    let counters = front.rig.cache.counters();
-    super::testing::until("the first chunk was given", || {
-        super::metrics::read(&counters.bytes_served_upstream) >= 10
-    })
-    .await;
-    gate.add_permits(64);
-    let answer = reading.await.unwrap();
-    assert!(
-        crate::server::pipes::is_cut(&answer),
-        "{} bytes",
-        answer.len()
-    );
 }
