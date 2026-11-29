@@ -381,7 +381,13 @@ impl PrefetchFailed {
             Stop::Upstream(_) => Self::Upstream,
             Stop::Mismatch => Self::BadDigest,
             Stop::Changed | Stop::Invalidated => Self::Changed,
-            Stop::Short | Stop::Local | Stop::Lost | Stop::TooLarge | Stop::Aborted => Self::Other,
+            Stop::Short
+            | Stop::Local
+            | Stop::Lost
+            | Stop::TooLarge
+            | Stop::Aborted
+            | Stop::Slow
+            | Stop::Cut => Self::Other,
         }
     }
 }
