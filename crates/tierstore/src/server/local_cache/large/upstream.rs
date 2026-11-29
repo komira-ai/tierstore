@@ -13,7 +13,15 @@
 //! (the oldest is forgotten first), so that its parts can send it. A part of a generation that is
 //! not remembered (an entry the journal restored after a restart, or one forgotten) asks HEAD
 //! first: the part is sent when the object's tag still names that generation, and is a `412`
-//! ([`UpstreamError::PreconditionFailed`]) when it names another.
+//! ([`UpstreamError::PreconditionFailed`]) when it names another. The front shows its clients the
+//! remembered tag ([`S3Upstream::tag`]), so a GET and a HEAD of the key show one `ETag`.
+//!
+//! **The generation of the bytes.** The generation a part answers with is the one the `ETag` of
+//! the store's answer names, never the one asked for: the engine refuses a part of another
+//! generation, and an answer without an `ETag` is refused here
+//! ([`UpstreamError::Transport`]), as nothing then says which object its bytes are of. So a
+//! store that did not keep the `If-Match` of a ranged GET still cannot put the bytes of another
+//! object in a fill, as long as it names the object its bytes are of.
 //!
 //! **Sources.** The store is one device, [`STORE`], which holds the whole of every object: a
 //! location has one source, a hot copy of the object from its first byte to its last.
@@ -112,6 +120,14 @@ impl S3Upstream {
         self.tags().by_generation.get(&id).cloned()
     }
 
+    /// The entity tag of `generation` of `key` without its quotes, as a HEAD of the key shows it,
+    /// if it is remembered.
+    #[must_use]
+    pub(crate) fn tag(&self, key: &str, generation: Generation) -> Option<String> {
+        let etag = self.remembered(key, generation)?;
+        Some(etag.trim_matches('"').to_owned())
+    }
+
     /// The tag of `generation` of `key`: remembered, or from a HEAD that finds the object still
     /// at that generation.
     async fn tag_of(&self, key: &PackKey, generation: Generation) -> Result<String, UpstreamError> {
@@ -163,9 +179,13 @@ impl Upstream for S3Upstream {
             .store
             .get_stream_if_match(&object, range, &etag);
         let read = read.await.map_err(|error| failed(&req.key, &error))?;
-        // The tag of the answer is the one the bytes are of; a store that sent no tag is taken to
-        // have kept the condition it was sent.
-        let generation = read.etag.as_deref().map_or(req.generation, generation_of);
+        // The tag of the answer is the one the bytes are of (see the module).
+        let Some(answered) = read.etag.as_deref() else {
+            let why = "the store's answer to the part has no ETag: which object its bytes are of \
+                       cannot be told";
+            return Err(transport(&req.key, why.to_owned()));
+        };
+        let generation = generation_of(answered);
         let key = req.key.clone();
         let body = read
             .body

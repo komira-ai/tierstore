@@ -1,7 +1,9 @@
 //! The upstream of the read path over an S3 cold store ([`S3Upstream`]) against the loopback S3
 //! service, which refuses a read with another entity tag (`412`) as S3 does and keeps every read
 //! it took with its `Range` and its `If-Match`: what `LOCATE` finds, the condition every part
-//! carries, and what each failure of the store is to the engine.
+//! carries, the tag the front shows, and what each failure of the store is to the engine. A
+//! hand-written loopback service stands for a store whose answer to a part has no `ETag`, or the
+//! `ETag` of another object.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +19,7 @@ use tierstore_fetch_api::upstream::{
     Upstream, UpstreamError,
 };
 use tierstore_format::ids::Generation;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::upstream::{RETRY_AFTER_MS, S3Upstream, STORE, generation_of};
 use crate::S3Backend;
@@ -28,8 +31,13 @@ const CONDITIONAL: Capabilities = Capabilities {
 
 /// A backend over the bucket of `s3`, signing with `key_id` and `secret`.
 fn backend_as(s3: &FakeS3, key_id: &str, secret: &str) -> Arc<S3Backend> {
+    backend_at(s3.endpoint(), key_id, secret)
+}
+
+/// A backend over the bucket of the service at `endpoint`, signing with `key_id` and `secret`.
+fn backend_at(endpoint: &str, key_id: &str, secret: &str) -> Arc<S3Backend> {
     let config = S3Config {
-        endpoint: s3.endpoint().to_owned(),
+        endpoint: endpoint.to_owned(),
         region: "us-east-1".to_owned(),
         bucket: "tier-test".to_owned(),
         addressing: Addressing::Auto,
@@ -344,6 +352,109 @@ fn a_generation_is_the_hex_of_the_tag_or_the_hash_of_its_text() {
     assert_eq!(parts.to_string(), "bef743256b772bd6e5d1bbc6827eccab");
     assert_ne!(parts, generation_of("0123456789abcdef0123456789abcdef-4"));
     assert_eq!(parts, generation_of("0123456789abcdef0123456789abcdef-3"));
+}
+
+/// Asserts that the tag of a generation `LOCATE` found is the store's entity tag without its
+/// quotes, as a HEAD of the key shows it, and that a generation not met has none.
+#[tokio::test]
+async fn the_tag_of_a_located_generation_is_the_stores_without_quotes() {
+    let (s3, _store, etag) = holding("cas/t", b"abcdefgh").await;
+    let up = upstream(&s3);
+    let g = found(up.locate(&pack("cas/t")).await.unwrap()).generation;
+    assert!(etag.starts_with('"'), "{etag}");
+    assert_eq!(up.tag("cas/t", g).as_deref(), Some(etag.trim_matches('"')));
+    assert_eq!(up.tag("cas/t", Generation([3; 16])), None);
+    assert_eq!(up.tag("cas/other", g), None);
+}
+
+/// The tag the hand-written service of [`scripted`] gives its one object on a HEAD.
+const TAGLESS: &str = "00112233445566778899aabbccddeeff";
+
+/// A service on loopback that answers a HEAD of any key with an object of 10 bytes whose tag is
+/// [`TAGLESS`], and any other request with the first 4 bytes of an object and the `ETag` `part`,
+/// or none: a store whose answer to a part cannot say which object its bytes are of, or says
+/// that they are of another object than the one asked for. Its endpoint.
+async fn scripted(part: Option<&'static str>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                    while let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = seen.starts_with(b"HEAD ");
+                        seen.drain(..end + 4);
+                        let answer = if head {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"{TAGLESS}\"\r\nContent-Length: 10\r\n\
+                                 Last-Modified: Wed, 21 Oct 2026 07:28:00 GMT\r\n\r\n"
+                            )
+                        } else {
+                            let tag = part.map(|tag| format!("ETag: \"{tag}\"\r\n"));
+                            format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\n\
+                                 {}Content-Length: 4\r\n\r\nabcd",
+                                tag.unwrap_or_default()
+                            )
+                        };
+                        if sock.write_all(answer.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    format!("http://{at}")
+}
+
+/// Asserts that a part whose answer has no `ETag` is refused as a failure of the transport that
+/// says so, though the store answered with bytes: nothing says they are of the object `LOCATE`
+/// found, whether or not the store kept the `If-Match` of the part.
+#[tokio::test]
+async fn a_part_whose_answer_has_no_etag_is_refused() {
+    let up = S3Upstream::new(backend_at(&scripted(None).await, "test-key", "test-secret"));
+    let location = found(up.locate(&pack("cas/u")).await.unwrap());
+    assert_eq!(location.generation, generation_of(TAGLESS));
+    let refused = up.get(part("cas/u", location.generation, 0, 4)).await;
+    let UpstreamError::Transport {
+        key,
+        device,
+        reason,
+    } = refused.err().unwrap()
+    else {
+        panic!("not a transport failure");
+    };
+    assert_eq!((key, device), (pack("cas/u"), STORE));
+    assert_eq!(
+        reason,
+        "the store's answer to the part has no ETag: which object its bytes are of cannot be told"
+    );
+}
+
+/// Asserts that a part answered with the `ETag` of another object than the one asked for (a store
+/// that did not keep the part's `If-Match`) answers with the generation that tag names, not the
+/// one asked for, so the engine refuses its bytes as of another generation.
+#[tokio::test]
+async fn a_part_answered_with_another_objects_etag_names_that_generation() {
+    const OTHER: &str = "ffeeddccbbaa99887766554433221100";
+    let up = S3Upstream::new(backend_at(
+        &scripted(Some(OTHER)).await,
+        "test-key",
+        "test-secret",
+    ));
+    let location = found(up.locate(&pack("cas/v")).await.unwrap());
+    let answered = up.get(part("cas/v", location.generation, 0, 4)).await;
+    let answered = answered.ok().unwrap();
+    assert_eq!(answered.generation, generation_of(OTHER));
+    assert_ne!(answered.generation, location.generation);
 }
 
 /// Asserts that a report of a bad cell sends nothing to the store.

@@ -9,10 +9,10 @@ use std::sync::Arc;
 use tierstore_fetch::EngineConfig;
 use tierstore_fetch_api::ids::PackKey;
 use tierstore_fetch_api::upstream::{DeviceRef, Located, Location, NotDefinitive, UpstreamError};
-use tierstore_format::ids::NodeId;
+use tierstore_format::ids::{Generation, NodeId};
 
-use super::testing::{HOLDER, LIMIT, LargeRig, MIB, generation, hot, object, span};
-use super::{LargeCounts, LargeObjects, LargeParts, MISS_TTL, S3_JOB};
+use super::testing::{HOLDER, LIMIT, LargeRig, MIB, collect, generation, hot, object, span};
+use super::{LargeCounts, LargeObjects, LargeParts, MISS_TTL, S3_JOB, TagOf};
 use crate::server::local_cache::RangeWant;
 use crate::server::local_cache::testing::{Rig, digest, pattern};
 use crate::{Backend as _, Error, Op};
@@ -299,6 +299,37 @@ async fn a_second_large_path_is_not_attached() {
     let attached = rig.rig.cache.large().unwrap();
     assert!(Arc::ptr_eq(attached, &rig.large));
     assert!(!Arc::ptr_eq(attached, &other));
+}
+
+/// Asserts that a path with a lookup of the upstream's tags shows its clients the tag the lookup
+/// gives the generation (a multipart upload's `<hex>-<parts>`, which no generation spells), and
+/// does not route a large object whose generation's tag the lookup does not know: that read is
+/// left to the path of `obj/` and counted as not routable.
+#[tokio::test]
+async fn a_path_with_tags_shows_the_upstreams_tag_and_leaves_an_unknown_one_to_obj() {
+    const TAG: &str = "0123456789abcdef0123456789abcdef-2";
+    let rig = LargeRig::new("routing-tags");
+    let bytes = object(2 * MIB, 14);
+    rig.stored("cas/tagged", &bytes, generation(14));
+    rig.stored("cas/forgotten", &bytes, generation(15));
+    let tags: TagOf = Arc::new(|key: &str, g: Generation| {
+        (key == "cas/tagged" && g == generation(14)).then(|| TAG.to_owned())
+    });
+    let parts = LargeParts {
+        engine: rig.engine.clone(),
+        upstream: rig.upstream.clone(),
+        store: rig.store.clone(),
+        holder: HOLDER,
+    };
+    let large = Arc::new(LargeObjects::new(parts).with_tags(Some(tags)));
+    let opened = large.open("cas/tagged", None, LIMIT, 0).await.unwrap();
+    let opened = opened.unwrap();
+    assert_eq!(opened.meta.tag, TAG);
+    assert_eq!(collect(opened.body).await.unwrap(), bytes.to_vec());
+    let left = large.open("cas/forgotten", None, LIMIT, 0).await.unwrap();
+    assert!(left.is_none());
+    let counts = large.counters().counts();
+    assert_eq!((counts.routed, counts.unroutable), (1, 1));
 }
 
 /// Asserts that a book of one object asks `LOCATE` at every read of two objects read in turn,

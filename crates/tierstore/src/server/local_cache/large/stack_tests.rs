@@ -1,8 +1,8 @@
 //! The read path of `[cache]` ([`stack::start`]) over the fake upstream of `tierstore-fetch-api`,
 //! attached to a cache and read through the real S3 front: what it builds on disk, the overlap
-//! budget, what it leaves alone, the evictor lock, the restart, the entries an earlier process
-//! left, and its families on `/metricz`. The evictor's and the committer's clock is injected and
-//! moved by hand; the engine's timers never fire in these tests.
+//! budget, the free space the evictor keeps, what it leaves alone, the evictor lock, the restart,
+//! the entries an earlier process left, and its families on `/metricz`. The evictor's and the
+//! committer's clock is injected and moved by hand; the engine's timers never fire in these tests.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,6 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
 use hyper::{Request, StatusCode};
 use tierstore_entry::inproc::InProcStore;
-use tierstore_evict::EvictConfig;
 use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
 use tierstore_fetch_api::fake::{FakeObject, FakeUpstream};
@@ -23,7 +22,7 @@ use tierstore_format::ids::Generation;
 use tierstore_journal::{BootId, FileKind};
 use tierstore_testkit::dir::TestDir;
 
-use super::super::testing::{Rig, wait_until};
+use super::super::testing::{FakeDisk, Quirk, Rig, wait_until};
 use super::stack::{self, Stack, StackParts, overlap_budget};
 use super::testing::{
     LIMIT, MIB, build_node_file, cache_settings, generation, hot, object, pack_id,
@@ -94,7 +93,15 @@ fn holding(objects: &[(&str, &Bytes, Generation)]) -> Arc<FakeUpstream> {
     upstream
 }
 
-/// The parts of a stack at `root` with `budget`, the layout of the release before in `legacy`.
+/// A disk whose file system is `total` bytes with `free` of them free.
+fn disk(total: u64, free: u64) -> Arc<FakeDisk> {
+    let disk = Arc::new(FakeDisk::new());
+    disk.set_space(total, free);
+    disk
+}
+
+/// The parts of a stack at `root` with `budget`, the layout of the release before in `legacy`,
+/// on a file system of 1 TiB that is half free.
 fn parts(root: &Path, budget: u64, legacy: &Path, upstream: &Arc<FakeUpstream>) -> StackParts {
     StackParts {
         root: root.to_owned(),
@@ -105,6 +112,9 @@ fn parts(root: &Path, budget: u64, legacy: &Path, upstream: &Arc<FakeUpstream>) 
         clock: Arc::new(ManualClock::new()),
         // The tests run the passes they look at themselves: the loop's first is an hour away.
         evict_every: Duration::from_secs(3600),
+        tags: None,
+        disk: disk(1 << 40, 1 << 39),
+        free_floor: 10,
     }
 }
 
@@ -200,11 +210,12 @@ fn the_budget_is_halved_while_digest_v1_files_exist() {
 }
 
 /// Asserts what the halved budget does: with `cache.budget` of 8 MiB and a digest-v1 file left,
-/// a pass of the evictor after the grace window, with two objects of 3 MiB read, removes one
-/// whole entry and leaves 3 MiB; with no digest-v1 file the same reads fit the budget and the pass
-/// removes nothing. No pass evicts before the grace window.
+/// the first pass of the evictor, with two objects of 3 MiB read and no time gone by on its
+/// clock, removes one whole entry and leaves 3 MiB (there is no grace window in which a restarted
+/// process holds more than its budget); with no digest-v1 file the same reads fit the budget and
+/// the pass removes nothing.
 #[tokio::test]
-async fn a_pass_after_the_grace_window_evicts_down_to_the_halved_budget() {
+async fn the_first_pass_evicts_down_to_the_halved_budget() {
     for (legacy_file, budget, removed, left) in
         [(true, 4 * MIB, 1, 3 * MIB), (false, 8 * MIB, 0, 6 * MIB)]
     {
@@ -217,17 +228,13 @@ async fn a_pass_after_the_grace_window_evicts_down_to_the_halved_budget() {
         }
         let (a, b) = (object(3 * MIB, 2), object(3 * MIB, 3));
         let upstream = holding(&[("cas/a", &a, generation(2)), ("cas/b", &b, generation(3))]);
-        let clock = ManualClock::new();
-        let mut stack_parts = parts(&dir.path().join("new"), 8 * MIB, &legacy, &upstream);
-        stack_parts.clock = Arc::new(clock.clone());
+        let stack_parts = parts(&dir.path().join("new"), 8 * MIB, &legacy, &upstream);
         let stack = stack::start(stack_parts).unwrap();
         assert_eq!(stack.budget(), budget);
         let front = Front::over(&format!("{name}-front"), &stack);
         assert_eq!(front.get("cas/a").await, (StatusCode::OK, a.to_vec()));
         assert_eq!(front.get("cas/b").await, (StatusCode::OK, b.to_vec()));
         settled(&stack).await;
-        assert!(stack.pass().is_none());
-        clock.advance(EvictConfig::GRACE_MS);
         let report = stack.pass().unwrap();
         assert_eq!(report.used_before, 6 * MIB);
         assert_eq!((report.entries_removed, report.used_after), (removed, left));
@@ -288,11 +295,35 @@ async fn a_second_process_cannot_become_the_evictor() {
     assert!(second.pass().is_none());
     assert!(!second.is_evictor());
     drop(first);
-    assert!(
-        second.pass().is_none(),
-        "the grace window of the new evictor"
-    );
+    assert!(second.pass().is_some(), "the new evictor passes at once");
     assert!(second.is_evictor());
+}
+
+/// Asserts that a pass keeps `free_floor` percent of the file system free: with a budget of
+/// 64 MiB, two objects of 3 MiB read, and a file system of 100 MiB with 7 MiB free (3 MiB short of
+/// its floor of 10), the target is 3 MiB and the pass removes one whole entry; with the floor free
+/// the target is the budget; with a space that cannot be read, the budget too.
+#[tokio::test]
+async fn a_pass_keeps_the_free_floor_of_the_file_system() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-floor");
+    let (a, b) = (object(3 * MIB, 5), object(3 * MIB, 6));
+    let upstream = holding(&[("cas/a", &a, generation(5)), ("cas/b", &b, generation(6))]);
+    let full = disk(100 * MIB, 7 * MIB);
+    let mut stack_parts = parts(&dir.path().join("new"), 64 * MIB, dir.path(), &upstream);
+    stack_parts.disk = full.clone();
+    let stack = stack::start(stack_parts).unwrap();
+    let front = Front::over("tsstack-floor-front", &stack);
+    assert_eq!(front.get("cas/a").await, (StatusCode::OK, a.to_vec()));
+    assert_eq!(front.get("cas/b").await, (StatusCode::OK, b.to_vec()));
+    settled(&stack).await;
+    assert_eq!(stack.target(), 3 * MIB);
+    let report = stack.pass().unwrap();
+    assert_eq!(report.used_before, 6 * MIB);
+    assert_eq!((report.entries_removed, report.used_after), (1, 3 * MIB));
+    full.set_space(100 * MIB, 10 * MIB);
+    assert_eq!(stack.target(), 64 * MIB);
+    full.set(Quirk::SpaceFails);
+    assert_eq!(stack.target(), 64 * MIB);
 }
 
 /// Asserts that a stack whose root cannot be made (a file is in its place) is refused, saying

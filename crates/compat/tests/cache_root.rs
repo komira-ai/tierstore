@@ -51,7 +51,7 @@ fn build_node_file(dir: &Path, cache: &str) -> OsString {
     let text = format!(
         "[server]\nlisten = \"127.0.0.1:0\"\nproxy_id = \"c1\"\nbucket = \"tier-bucket\"\n\
          access_key_file = \"{key}\"\n\n\
-         [local_cache]\npath = \"{cache_dir}\"\nbudget = \"1GiB\"\n\n\
+         [local_cache]\npath = \"{cache_dir}\"\nbudget = \"8MiB\"\n\n\
          [cold_store]\nkind = \"s3\"\nbucket = \"cold\"\nendpoint = \"http://cold.invalid\"\n\
          credentials_file = \"{credentials}\"\n\n{table}\n\
          [[policy]]\nprefix = \"cas/\"\ncache = true\n",
@@ -89,7 +89,9 @@ fn the_cache_table_is_read_here_and_refused_by_the_release_before() {
     let ok = format!("{:?}", ExitCode::SUCCESS);
     let refused = format!("{:?}", ExitCode::from(2));
     let root = dir.path().join("cache");
-    let table = format!("root = \"{}\"\nbudget = \"1GiB\"", root.display());
+    // Budgets of a few MiB: this branch checks them against the file system of the test's
+    // directory.
+    let table = format!("root = \"{}\"\nbudget = \"8MiB\"", root.display());
     let with = build_node_file(dir.path(), &table);
     assert_eq!(both(&with), (ok.clone(), refused));
     let without = build_node_file(dir.path(), "");

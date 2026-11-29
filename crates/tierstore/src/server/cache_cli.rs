@@ -358,7 +358,7 @@ pub(super) async fn serve_cache_on(
     );
     let cache = open(&settings.cache, &upstream, &disk, &run).await?;
     // Kept until the fronts have drained: dropping it commits and folds the new cache's entries.
-    let _read_path = for_build_node(settings, &cache)?;
+    let _read_path = for_build_node(settings, &cache, &disk)?;
     if settings.cache.write_through {
         config.cache_writes = true;
     }
