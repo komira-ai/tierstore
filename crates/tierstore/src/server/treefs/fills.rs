@@ -9,6 +9,7 @@ use tokio::runtime::Handle;
 
 use crate::server::local_cache::LocalCache;
 use crate::server::local_cache::TreeFilled;
+use crate::server::local_cache::attaches::commits::PutCommit;
 use crate::server::local_cache::attaches::runs::{RunAttach, RunDetach};
 use crate::server::local_cache::attaches::{Attach, Fetches, Levels};
 use crate::server::local_cache::descriptors::Descriptors;
@@ -163,6 +164,8 @@ pub(super) enum Report {
     RunAttached(RunAttach),
     /// A detach of a run (`local_cache/runs.rs`).
     RunDetached(RunDetach),
+    /// A commit of the put directory, and its parts (`local_cache/commits.rs`).
+    PutCommitted(PutCommit),
 }
 
 /// What the cache answered to a fill of a tree's new manifests (`local_cache/tree_fill.rs`).

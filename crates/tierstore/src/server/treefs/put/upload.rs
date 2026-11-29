@@ -24,6 +24,7 @@ use serde::Deserialize;
 use super::commit::PutOutcome;
 use super::names::Sha256Digest;
 use crate::Clock;
+use crate::server::local_cache::attaches::commits::PutCommit;
 use crate::server::local_cache::fs_holders::{Holder, HolderReport};
 use crate::server::treefs::fills::Report;
 use crate::server::treefs::in_process::InProcess;
@@ -149,6 +150,11 @@ impl Uploader {
                 refused,
             }));
         }
+    }
+
+    /// Tells the cache of this process of a commit, for its metrics.
+    pub(in crate::server) fn report(&self, commit: PutCommit) {
+        self.client.report(Report::PutCommitted(commit));
     }
 
     /// Puts the `size` bytes of the file at `path`, which hash to `sha256`, as the object `key`,

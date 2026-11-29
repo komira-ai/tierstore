@@ -50,11 +50,11 @@ async fn a_put_makes_the_object_and_the_same_put_again_finds_it() {
     let backend = MemoryBackend::new();
     let body = chunks(&[b"hello ", b"world"]);
     let made = backend.put_stream_sha256("k", 11, body, sha(b"hello world"));
-    assert_eq!(made.await.unwrap(), PutOutcome::Created);
+    assert_eq!(made.await.unwrap().outcome, PutOutcome::Created);
     assert_eq!(held(&backend, "k").await.unwrap(), "hello world");
     let again = chunks(&[b"hello world"]);
     let found = backend.put_stream_sha256("k", 11, again, sha(b"hello world"));
-    assert_eq!(found.await.unwrap(), PutOutcome::Existed);
+    assert_eq!(found.await.unwrap().outcome, PutOutcome::Existed);
 }
 
 /// Asserts that a key that holds other bytes is `AlreadyExists` and keeps them: bytes of the same
@@ -97,7 +97,7 @@ async fn a_body_that_is_not_its_digest_or_its_length_leaves_nothing() {
 async fn an_empty_object_is_checked_like_any_other() {
     let backend = MemoryBackend::new();
     let empty = backend.put_stream_sha256("e", 0, chunks(&[]), sha(b""));
-    assert_eq!(empty.await.unwrap(), PutOutcome::Created);
+    assert_eq!(empty.await.unwrap().outcome, PutOutcome::Created);
     assert_eq!(held(&backend, "e").await.unwrap(), "");
     let wrong = backend.put_stream_sha256("w", 0, chunks(&[]), sha(b"x"));
     assert_eq!(wrong.await.unwrap_err(), bad("w"));
@@ -229,4 +229,70 @@ fn the_digest_is_sha256() {
     assert_eq!(sha(b"abc").to_string(), known);
     let direct: [u8; 32] = Sha256::digest(b"abc").into();
     assert_eq!(sha(b"abc").as_bytes(), &direct);
+}
+
+/// A backend that takes every put of a whole body and answers it with the tag `answered`, as a
+/// backend whose answer to a write names the object's tag does.
+struct Answering;
+
+#[async_trait]
+impl Backend for Answering {
+    async fn put(&self, _key: &str, _body: Bytes) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn put_stream_answered(
+        &self,
+        _key: &str,
+        _len: Option<u64>,
+        body: PartBody<'_>,
+        _hot_only: bool,
+    ) -> Result<Option<crate::PutAnswer>, Error> {
+        let taken: Vec<Result<Bytes, Error>> = body.collect().await;
+        taken.into_iter().collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(crate::PutAnswer {
+            tag: "answered".to_owned(),
+            modified: Some(7),
+        }))
+    }
+
+    async fn put_if_match(&self, _key: &str, _body: Bytes, _etag: &str) -> Result<String, Error> {
+        Err(Error::Unsupported("not here".to_owned()))
+    }
+
+    async fn get(&self, key: &str, _range: Option<ByteRange>) -> Result<Bytes, Error> {
+        Err(Error::NotFound(key.to_owned()))
+    }
+
+    async fn head(&self, key: &str) -> Result<Meta, Error> {
+        Err(Error::NotFound(key.to_owned()))
+    }
+
+    async fn delete(&self, _key: &str) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn list(&self, _prefix: &str) -> Result<Vec<Listed>, Error> {
+        Ok(Vec::new())
+    }
+}
+
+/// Asserts that the provided put writes by the backend's own answered put and gives its answer, so
+/// that a backend whose answer names the tag (the proxy's, of the hot object) spares a caller that
+/// keeps a copy the HEAD after it; and that a body that is not its digest is still refused by the
+/// check on the way. Catches a provided put that drops the answer.
+#[tokio::test]
+async fn the_provided_put_gives_the_answer_of_the_write() {
+    let made = Answering.put_stream_sha256("k", 3, chunks(&[b"abc"]), sha(b"abc"));
+    let answer = crate::PutAnswer {
+        tag: "answered".to_owned(),
+        modified: Some(7),
+    };
+    let made = made.await.unwrap();
+    assert_eq!(
+        (made.outcome, made.answer),
+        (PutOutcome::Created, Some(answer))
+    );
+    let wrong = Answering.put_stream_sha256("k", 3, chunks(&[b"abd"]), sha(b"abc"));
+    assert_eq!(wrong.await.unwrap_err(), bad("k"));
 }

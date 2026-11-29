@@ -32,6 +32,7 @@ use std::sync::Mutex;
 use self::list_refusals::ListRefusals;
 use self::provider_unavailable::ProviderUnavailable;
 use super::attaches::Attaches;
+use super::attaches::commits::Commits;
 use super::attaches::runs::Runs;
 use super::descriptors::Held;
 use super::fs_bounds::Bounds;
@@ -98,6 +99,8 @@ pub(super) struct Starts {
     pub(super) requests: Answered,
     /// The attaches and detaches of runs the mounts report (`runs`).
     pub(super) runs: Runs,
+    /// The commits of the put directory the file system reports (`commits`).
+    pub(super) commits: Commits,
     /// The tree lists the mount provider refused (`list_refusals`).
     list_refusals: ListRefusals,
     /// The mount provider's answers `UNAVAILABLE`, by reason (`provider_unavailable`).
@@ -181,6 +184,7 @@ impl Starts {
         text.push_str(&self.holders.render());
         text.push_str(&self.requests.render());
         text.push_str(&self.runs.render());
+        text.push_str(&self.commits.render());
         text.push_str(&self.list_refusals.render());
         text.push_str(&self.provider_unavailable.render());
         text

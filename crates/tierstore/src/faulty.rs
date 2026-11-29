@@ -273,6 +273,10 @@ impl Backend for FaultyBackend {
         self.inner.needs_length()
     }
 
+    fn refuses_held_key_after_body(&self) -> bool {
+        self.inner.refuses_held_key_after_body()
+    }
+
     fn single_put_max(&self) -> Option<u64> {
         self.single_put_max.or_else(|| self.inner.single_put_max())
     }

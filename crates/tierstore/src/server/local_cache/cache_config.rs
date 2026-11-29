@@ -38,7 +38,7 @@ impl CacheConfig {
             scrub_tick: SCRUB_TICK,
             listing_calls: listing::LISTING_CALLS,
             revalidate_after: None,
-            head_before_put: true,
+            head_before_put: None,
         }
     }
 

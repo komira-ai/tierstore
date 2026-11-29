@@ -717,6 +717,13 @@ impl Backend for Proxy {
         self.inner.hot.needs_length() || self.inner.cold.needs_length()
     }
 
+    /// Under the entry protocol a create-only put of a key the hot tier holds is refused only
+    /// after the whole body has been written to that tier. A proxy that runs on markers refuses
+    /// before the body, and a cache over it is told so by its own `head_before_put = false`.
+    fn refuses_held_key_after_body(&self) -> bool {
+        true
+    }
+
     /// A put whose body is not held: the chunks go to the hot tier (or the cold tier of a full
     /// hot tier) as they arrive, and the object is created, create-only, only after the body has
     /// ended whole; a body that fails leaves no object and no journal entry. See [`Proxy`].

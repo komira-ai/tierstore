@@ -323,7 +323,12 @@ async fn every_listing_call_is_counted_and_nothing_else_is() {
 /// wrong reason, a refused put counted as taken, or bytes of a failed put.
 #[tokio::test]
 async fn each_put_counts_once_as_taken_or_under_its_reason() {
-    let rig = Rig::writing("tscache-up-puts");
+    // With the HEAD before a create-only put on, whose failures are counted here too (the test
+    // below has it off, where the upstream's put refuses a held key).
+    let rig = Rig::with("tscache-up-puts", |config| {
+        config.write_through = true;
+        config.head_before_put = Some(true);
+    });
     let put = |key: &'static str, body: PartBody<'static>, len: u64| {
         let cache = rig.cache.clone();
         async move { cache.put_stream(key, Some(len), body).await }
@@ -388,7 +393,7 @@ async fn each_put_counts_once_as_taken_or_under_its_reason() {
 async fn a_refusal_the_head_did_not_see_and_a_digest_found_bad_after_the_put_count_once() {
     let rig = Rig::with("tscache-up-put-races", |config| {
         config.write_through = true;
-        config.head_before_put = false;
+        config.head_before_put = Some(false);
     });
     rig.put("cas/b/there", b"held").await;
     let refused = rig.cache.put_stream("cas/b/there", Some(4), whole(b"held"));
