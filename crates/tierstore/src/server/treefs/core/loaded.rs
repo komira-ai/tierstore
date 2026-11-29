@@ -334,7 +334,7 @@ impl Loaded {
 }
 
 /// The trees in memory, by tree number.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Trees {
     map: ArcSwap<HashMap<u64, Arc<Loaded>>>,
     /// Held by a change of the map, for the copy and the swap: no request that reads takes it.

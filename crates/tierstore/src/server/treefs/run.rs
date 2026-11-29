@@ -76,7 +76,7 @@ fn serve_put(
         clock.clone(),
         Arc::new(std::thread::sleep),
     )
-    .reporting_as(&settings.mount_id);
+    .reporting_as(core.mount_id());
     let space = PutSpace::new(
         store,
         uploader,
