@@ -284,7 +284,6 @@ impl Rig for Model {
         let busy = u64::from(self.queues_stuck);
         Ok(Gauges {
             queued_bytes: Some(self.heap.max(busy)),
-            queue_depth: Some(0),
             preparing: Some(0),
         })
     }
