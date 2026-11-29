@@ -5,8 +5,9 @@
 //!
 //! A start, in order: the mount user's number is found; if `fs.nfs.handoff_socket` is given, a
 //! running instance is asked for its listening socket (`handoff`); the neutral start is done (the
-//! table of tree numbers of this boot reopened if there is one, the attachments made again, the
-//! control socket bound), with a core that counts no lookups, since NFS never forgets; the socket
+//! table of tree numbers of this boot reopened if there is one, the attachments begun to be made
+//! again behind the serving, the control socket bound), with a core that counts no lookups, since
+//! NFS never forgets; the socket
 //! is the running instance's or is bound; the protocols are served; and the export is mounted at
 //! `fs.mountpoint`, as the mount user, unless something is mounted there already (a mount outlives
 //! the server: a restart, or the instance this one replaces, left it, and its clients wait); a mount
@@ -69,7 +70,7 @@ use crate::server::treefs::core::Core;
 use crate::server::treefs::fills::Calls;
 #[cfg(test)]
 use crate::server::treefs::start::Signals;
-use crate::server::treefs::start::{Identity, Setup, io};
+use crate::server::treefs::start::{Identity, Restore, Setup, io};
 
 /// A patience that is a timer of `after`.
 fn timer(after: Duration) -> Patience {
@@ -238,7 +239,14 @@ impl Running {
             }
             (None, None) => (None, None),
         };
-        let setup = Setup::start((settings, reach), false, Identity::Boot(epoch), control)?;
+        // The attachments are made again behind the serving: the clients' kernel marks the mount
+        // dead once nothing has answered it for the dead timeout (`core/restore.rs`).
+        let setup = Setup::start(
+            (settings, reach),
+            (false, Restore::Behind),
+            Identity::Boot(epoch),
+            control,
+        )?;
         let reopened = setup.reopened;
         let listen = |source| NfsError::Listen {
             address: nfs.listen,

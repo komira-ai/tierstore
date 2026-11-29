@@ -270,8 +270,10 @@ fn the_dead_timeout_is_more_than_the_fetch_timeout() {
     );
     assert_eq!(fetch("2m", "").unwrap(), Duration::from_secs(150));
     assert_eq!(fetch("1500ms", "").unwrap(), Duration::from_secs(32));
+    // The drain of the hand-over is set short, so that only the fetch timeout bounds the value
+    // (the hand-over's own bound is the next test's).
     assert_eq!(
-        fetch("60s", "dead_timeout = \"61s\"").unwrap(),
+        fetch("60s", "dead_timeout = \"61s\"\ndrain_wait = \"1ms\"").unwrap(),
         Duration::from_secs(61)
     );
     assert_eq!(
@@ -292,6 +294,50 @@ fn the_dead_timeout_is_more_than_the_fetch_timeout() {
             .unwrap_err()
             .to_string(),
         "fs.nfs.dead_timeout: 10800000ms is more than 7200000ms"
+    );
+}
+
+/// Asserts that the dead timeout is more than the longest a hand-over to the next image leaves the
+/// mount unanswered by what the file sets, `fs.nfs.drain_wait` and `fs.fetch_timeout` together: the
+/// defaults (10 s and 60 s, under 90 s) load; a dead timeout one millisecond above the sum loads,
+/// one equal to it is refused at load with the keys and the sum, whole; a long drain refuses the
+/// default dead timeout, and so does a long fetch timeout with a dead timeout given. Catches a file
+/// whose update could leave the mount unanswered for longer than the kernel waits, which ends the
+/// mount and fails every job that reads it.
+#[test]
+fn the_dead_timeout_is_more_than_a_hand_over_leaves_the_mount_unanswered() {
+    let nfs = |fetch: &str, nfs: &str| {
+        let text = format!("[fs]\n{NEEDED}fetch_timeout = \"{fetch}\"\n\n[fs.nfs]\n{nfs}");
+        from_text(&text, &builders).map(|settings| settings.nfs)
+    };
+    let defaults = from_text(&format!("[fs]\n{NEEDED}"), &builders)
+        .unwrap()
+        .nfs;
+    assert_eq!(
+        (defaults.drain_wait, defaults.dead_timeout),
+        (Duration::from_secs(10), Duration::from_secs(90))
+    );
+    let above = nfs("60s", "drain_wait = \"10s\"\ndead_timeout = \"70001ms\"").unwrap();
+    assert_eq!(above.dead_timeout, Duration::from_millis(70_001));
+    assert_eq!(
+        nfs("60s", "drain_wait = \"10s\"\ndead_timeout = \"70s\"")
+            .unwrap_err()
+            .to_string(),
+        "fs.nfs.dead_timeout: 70000ms is not more than fs.nfs.drain_wait and fs.fetch_timeout \
+         together (70000ms): a hand-over to the next image may leave the mount unanswered that \
+         long, and the kernel would end the mount"
+    );
+    assert_eq!(
+        nfs("60s", "drain_wait = \"30s\"").unwrap_err().to_string(),
+        "fs.nfs.dead_timeout: 90000ms is not more than fs.nfs.drain_wait and fs.fetch_timeout \
+         together (90000ms): a hand-over to the next image may leave the mount unanswered that \
+         long, and the kernel would end the mount"
+    );
+    assert!(
+        nfs("100s", "dead_timeout = \"105s\"")
+            .unwrap_err()
+            .to_string()
+            .starts_with("fs.nfs.dead_timeout: 105000ms is not more than fs.nfs.drain_wait"),
     );
 }
 

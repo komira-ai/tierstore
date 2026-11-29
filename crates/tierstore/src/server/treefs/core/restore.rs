@@ -1,44 +1,109 @@
-//! The attachments made again at a start (`fs.reattach_concurrency`): before a frontend serves,
-//! every pair of tree digest and run the attachments file holds is attached in memory, which reads
-//! the tree's manifests (through the cache where the cache does not hold them: a fill is a
-//! request of its own, so reading them one tree after the other makes the start as long as the sum
-//! of the fills).
+//! The attachments made again at a start (`fs.reattach_concurrency`): every pair of tree digest
+//! and run the attachments file holds is attached in memory, which reads the tree's manifests
+//! (through the cache where the cache does not hold them: a fill is a request of its own, so
+//! reading them one tree after the other makes the start as long as the sum of the fills).
 //!
 //! The trees are read by at most `fs.reattach_concurrency` threads at once, each tree once however
-//! many runs attach it. The start still waits for all of them before it serves: a tree that is
-//! served while others are read would answer `ENOENT` for a path the job was given, and a client
-//! that retries a lookup on a hard mount waits for the mount either way. The results are applied
-//! in the order of the file, one thread, so the outcome does not depend on which read finished
-//! first. The stall each attachment had in the file is given back to it (`attach.rs`).
+//! many runs attach it, with no lock of the core held: a request that names one of them while it is
+//! read waits for that read (`core/memory.rs`), and one that names another is answered. The results
+//! are then applied under the lifecycle lock in the order of the file, one thread, so the outcome
+//! does not depend on which read finished first; a restore that ends after a successor began to
+//! take over (`Core::hold`) applies nothing and leaves the file as it is, for the successor. The
+//! stall each attachment had in the file is given back to it (`attach.rs`).
+//!
+//! The FUSE frontend restores before it serves (its kernel keeps the requests of a restart and has
+//! no timeout). The NFS frontend restores behind the serving ([`Core::restore_behind`]): its
+//! clients' kernel marks the mount dead once the server has not answered for the dead timeout, and
+//! a restore that reads trees through the cache can take longer than that, the more so in the next
+//! image of a process, whose cache takes the write role only once its start is done. A tree
+//! whose run attachment is not made yet is served all the same: every inode resolves through the
+//! table of tree numbers, read again for this boot, and a lookup that names a tree attaches it
+//! implicitly. Until the restore ends, an attach and a detach of a run wait for it
+//! ([`Core::wait_restored`]), so that none is undone by the restore's own.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::tree_manifest::TreeDigest;
 
 use super::{Core, locked};
+
+/// A restore behind the serving, while it runs: the trees of the file it attaches again, which the
+/// announcement tells the cache as attached (`core/live.rs`), and what an attach and a detach of a
+/// run wait on.
+#[derive(Debug, Default)]
+pub(in crate::server::treefs) struct Restoring {
+    /// The trees of the file while a restore runs; none when no restore runs.
+    trees: Mutex<Option<Vec<TreeDigest>>>,
+    /// Told when the restore ends.
+    ended: Condvar,
+}
+
+impl Restoring {
+    /// A restore of `trees` runs from now on.
+    fn begin(&self, trees: Vec<TreeDigest>) {
+        *self.trees.lock().unwrap_or_else(PoisonError::into_inner) = Some(trees);
+    }
+
+    /// The restore has ended: the waiters go on.
+    fn end(&self) {
+        *self.trees.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.ended.notify_all();
+    }
+
+    /// Returns once no restore runs.
+    fn wait(&self) {
+        let trees = self.trees.lock().unwrap_or_else(PoisonError::into_inner);
+        let _trees = self
+            .ended
+            .wait_while(trees, |trees| trees.is_some())
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// The trees of the file while a restore runs, else none.
+    pub(super) fn trees(&self) -> Vec<TreeDigest> {
+        self.trees
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// Whether a restore runs.
+    fn running(&self) -> bool {
+        self.trees
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+}
 
 impl Core {
     /// Attaches again what the attachments file held before a restart: each pair of tree digest
     /// and run whose tree can be read is attached in memory, and the file is written once at the
     /// end. A pair that cannot be attached now is kept in the file, not served, until its run
     /// attaches again or is detached. At most `concurrency` trees are read at once (at least one).
+    /// The trees are read with no lock of the core held; a restore that ends while a successor
+    /// takes over applies nothing (module docs).
     pub(in crate::server::treefs) fn restore(
         &self,
         saved: Vec<(TreeDigest, String)>,
         concurrency: usize,
     ) {
-        let _lifecycle = locked(&self.lifecycle);
-        let numbered: Vec<(TreeDigest, String, Result<u64, String>)> = saved
-            .into_iter()
-            .map(|(digest, run)| {
-                let number = self
-                    .table
-                    .number_of(&digest)
-                    .map_err(|error| error.to_string());
-                (digest, run, number)
-            })
-            .collect();
+        let numbered: Vec<(TreeDigest, String, Result<u64, String>)> = {
+            let _lifecycle = locked(&self.lifecycle);
+            saved
+                .into_iter()
+                .map(|(digest, run)| {
+                    let number = self
+                        .table
+                        .number_of(&digest)
+                        .map_err(|error| error.to_string());
+                    (digest, run, number)
+                })
+                .collect()
+        };
         let mut seen = HashSet::new();
         let trees: Vec<(u64, TreeDigest)> = numbered
             .iter()
@@ -46,7 +111,15 @@ impl Core {
             .filter(|(number, _)| seen.insert(*number))
             .collect();
         let failed = self.load_all(&trees, concurrency);
-        // Read under the lock of the state, which no request takes before the restore ends.
+        let _lifecycle = locked(&self.lifecycle);
+        if self.is_held() {
+            tracing::warn!(
+                "tierstore fs: the attachments of the file were read while a successor takes \
+                 over: they are left in the file for it"
+            );
+            return;
+        }
+        // The stalls the file gave, which nothing but a restore reads.
         let stalls = self.state().attachments.saved_stalls();
         for (digest, run, number) in numbered {
             let outcome = number.and_then(|number| match failed.get(&number) {
@@ -71,6 +144,49 @@ impl Core {
         if let Err(why) = self.write_attachments(&snapshot) {
             tracing::warn!("tierstore fs: cannot write the attachments file: {why}");
         }
+    }
+
+    /// [`Core::restore`] on a thread of its own, behind the serving (module docs). From the call
+    /// on, an attach and a detach of a run wait for it ([`Core::wait_restored`]), and the
+    /// announcement tells the cache the trees of the file as attached until it ends, so that the
+    /// pins of a tree it is still to attach are not taken away.
+    ///
+    /// # Errors
+    /// What the system said when the thread could not be started: the start fails then.
+    pub(in crate::server::treefs) fn restore_behind(
+        self: &Arc<Self>,
+        saved: Vec<(TreeDigest, String)>,
+        concurrency: usize,
+    ) -> std::io::Result<()> {
+        self.restoring
+            .begin(saved.iter().map(|(digest, _)| *digest).collect());
+        let core = Arc::clone(self);
+        let started = std::thread::Builder::new()
+            .name("fs-restore".to_owned())
+            .spawn(move || {
+                let restored = saved.len();
+                let start = core.now();
+                core.restore(saved, concurrency);
+                core.restoring.end();
+                tracing::info!(
+                    "tierstore fs: making the {restored} attachments of the file again behind \
+                     the serving took {} ms",
+                    core.now().saturating_sub(start)
+                );
+            });
+        // A thread that cannot be started fails the start, which drops the core.
+        started.map(drop)
+    }
+
+    /// Returns once no restore runs behind the serving: what an attach and a detach of a run do
+    /// first.
+    pub(super) fn wait_restored(&self) {
+        self.restoring.wait();
+    }
+
+    /// Whether a restore runs behind the serving.
+    pub(in crate::server::treefs) fn is_restoring(&self) -> bool {
+        self.restoring.running()
     }
 
     /// Writes the attachments file when a successor is to take over (`on`) and an attachment has a

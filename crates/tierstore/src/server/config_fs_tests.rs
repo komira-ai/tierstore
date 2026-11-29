@@ -416,6 +416,10 @@ fn the_fs_refusals_name_the_param() {
             "interface[1].params.nfs.dead_timeout: 60000ms is not more than interface[1].params.fetch_timeout (60000ms): a fill that the server still waits for would end the mount".to_owned(),
         ),
         (
+            fs("fetch_timeout = \"60s\"\n[interface.params.nfs]\ndrain_wait = \"30s\""),
+            "interface[1].params.nfs.dead_timeout: 90000ms is not more than interface[1].params.nfs.drain_wait and interface[1].params.fetch_timeout together (90000ms): a hand-over to the next image may leave the mount unanswered that long, and the kernel would end the mount".to_owned(),
+        ),
+        (
             fs("[interface.params.nfs]\nlisten = \"192.0.2.1:2049\""),
             "interface[1].params.nfs.listen: must be an IPv4 loopback address: the protocol has no authentication a network could rely on".to_owned(),
         ),

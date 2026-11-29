@@ -598,15 +598,21 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
 4. The new image reads the offer from that descriptor with the taker's code and checks it as a taker does (addresses cover
    its settings, paths equal, the lock is the file), reads its runtime state (the table of tree numbers is reopened for the
    same boot epoch, `nfs/boot.rs`; the mount is found and not made again, `nfs/run.rs`), and serves on the inherited
-   sockets. It holds the cache lock from the first instruction, and takes the write role as a take of the lock does today
-   (stage emptied, objects rescanned, index replaced) before its first cache write; fills wait for it (1.5).
+   sockets. It makes the attachments of the file again behind the serving (`treefs/core/restore.rs`): a request for a
+   tree is answered meanwhile through the reopened table, and only an attach or a detach of a run waits for them. It
+   holds the cache lock from the first instruction, and takes the write role as a take of the lock does today (stage
+   emptied, objects rescanned, index replaced) before its first cache write; fills wait for it (1.5).
 
 - **What jobs see.** NFSv3 has no open state, and handles are derived from the inode and the boot epoch
   (`server/treefs/nfs/handle.rs`), so an open file is read on after the pause with no error (Measured: macos E16 in
-  virtual-build-fs.md 7.5, for a restarted server). The pause is the drain plus the new image's start. The mount's
-  `deadtimeout` (`fetch_timeout` plus 30 s, 90 s by default) must stay above it; a start that must wait for the cache
-  answers NFS reads that need a fill with `NFS3ERR_JUKEBOX` after `params.nfs.jukebox_after` (5 s), so the client retries
-  and does not count the server dead.
+  virtual-build-fs.md 7.5, for a restarted server). The pause is the drain plus the new image's start up to its serving,
+  which comes before it makes the attachments again (a start that made them first could take longer than the mount's
+  dead timeout: each tree the cache does not hold waits for the cache's write role, which the new image takes only once
+  its start is done). The mount's `deadtimeout` (`fetch_timeout` plus 30 s, 90 s by default) must stay above the pause:
+  the load refuses a `params.nfs.dead_timeout` that is not more than `params.nfs.drain_wait` and `params.fetch_timeout`
+  together (the drain, and the hold, which waits for an answer of the cache), and the margin above that sum is for what
+  nothing in the file bounds (the exec, the opening of the cache). Repeated `NFS3ERR_JUKEBOX` answers do not help: the
+  client counts them as unresponsive too (`mutejukebox` in `mount_nfs(8)`).
 - **Compared with today**, where every update boots the fs job out (which unmounts: `launchd/fs.rs`), and every job that
   holds a tree then fails, this is a pause instead of a loss.
 - **Compared with Linux**, it is weaker in two ways. There is a gap: nothing is accepted from step 2 to the end of step 4

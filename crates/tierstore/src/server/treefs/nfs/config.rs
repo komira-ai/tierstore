@@ -15,7 +15,7 @@
 //! | `fs.nfs.handoff_ready_wait` | how long the running instance gives the new one after `done` to say `ready` (it covers the new one's whole start) before it serves on | `120s` |
 //! | `fs.nfs.drain_wait` | how long an instance that handed over waits for the clients to close their connections before it ends | `10s` |
 //! | `fs.nfs.jukebox_after` | how long a read waits for a fill before the client is told to ask again | `5s` |
-//! | `fs.nfs.dead_timeout` | how long the mount may be unresponsive before the kernel marks it dead and every call on it fails (`deadtimeout` of `mount_nfs`); more than `fs.fetch_timeout`, so that a fill the server still waits for never ends the mount | `fs.fetch_timeout` and `30s` |
+//! | `fs.nfs.dead_timeout` | how long the mount may be unresponsive before the kernel marks it dead and every call on it fails (`deadtimeout` of `mount_nfs`); more than `fs.fetch_timeout`, so that a fill the server still waits for never ends the mount, and more than `fs.nfs.drain_wait` and `fs.fetch_timeout` together, the longest a hand-over to the next image leaves the mount unanswered by what the file sets ([`check_handover`]) | `fs.fetch_timeout` and `30s` |
 //! | `fs.nfs.unmount_wait` | the most time each command of the mount and the unmount (`mount_nfs`, `umount`, `diskutil`, `mount`, `id`) and the process's own `unmount(2)` may take; at most `25s`, so that the four steps of an unmount fit in the `ExitTimeOut` of the package's job | `20s` |
 //!
 //! A key an earlier release read and this one does not is in [`REMOVED`]: a file that still sets it
@@ -202,6 +202,33 @@ fn dead_timeout_of(
     Ok(value)
 }
 
+/// Refuses a dead timeout that is not more than the longest time a hand-over to the next image of
+/// the process (SIGUSR2, `run.rs`) leaves the mount unanswered by what the file sets: the old
+/// image's drain of its NFS connections (`drain_wait`) and its hold of the core, which waits for
+/// the mount's pins being told to the cache (an answer of the cache, at most `fetch_timeout`).
+/// The next image serves before it makes the attachments again (`core/restore.rs`), so its start
+/// adds no wait for the cache; what it adds (the exec, opening the cache and the tree store) is
+/// set by nothing in the file, and the margin above this sum is for it. `place` is where the
+/// table's keys are, and `fetch_key` the key of the fetch timeout.
+fn check_handover(
+    (place, fetch_key): (&str, &str),
+    dead_timeout: Duration,
+    (drain_wait, fetch_timeout): (Duration, Duration),
+) -> Result<(), ConfigError> {
+    let longest = drain_wait.saturating_add(fetch_timeout);
+    if dead_timeout <= longest {
+        let why = format!(
+            "{}ms is not more than {place}.drain_wait and {fetch_key} together ({}ms): a \
+             hand-over to the next image may leave the mount unanswered that long, and the \
+             kernel would end the mount",
+            dead_timeout.as_millis(),
+            longest.as_millis()
+        );
+        return Err(invalid(&format!("{place}.dead_timeout"), why));
+    }
+    Ok(())
+}
+
 /// The address `text`, the value of `key`, names, which must be on loopback.
 fn listen_of(key: &str, text: &str) -> Result<SocketAddr, ConfigError> {
     let address: SocketAddr = text
@@ -338,6 +365,19 @@ impl NfsSettings {
             1,
             65_536,
         )?;
+        let fetch_key = format!("{fs}.fetch_timeout");
+        let drain_wait = span(
+            (place, "drain_wait"),
+            table.drain_wait,
+            DEFAULT_DRAIN_WAIT,
+            (MS, HOUR),
+        )?;
+        let dead_timeout = dead_timeout_of((place, &fetch_key), table.dead_timeout, fetch_timeout)?;
+        check_handover(
+            (place, &fetch_key),
+            dead_timeout,
+            (drain_wait, fetch_timeout),
+        )?;
         Ok(Self {
             listen: table
                 .listen
@@ -380,17 +420,8 @@ impl NfsSettings {
                 DEFAULT_READY_WAIT,
                 (MS, HOUR),
             )?,
-            drain_wait: span(
-                (place, "drain_wait"),
-                table.drain_wait,
-                DEFAULT_DRAIN_WAIT,
-                (MS, HOUR),
-            )?,
-            dead_timeout: dead_timeout_of(
-                (place, &format!("{fs}.fetch_timeout")),
-                table.dead_timeout,
-                fetch_timeout,
-            )?,
+            drain_wait,
+            dead_timeout,
             unmount_wait: span(
                 (place, "unmount_wait"),
                 table.unmount_wait,

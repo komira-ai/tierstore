@@ -70,14 +70,18 @@ impl Announcement {
 }
 
 impl Core {
-    /// Tells the node's cache the trees and the placements attached now (see the module), and
-    /// waits for both answers.
+    /// Tells the node's cache the trees and the placements attached now (see the module), with the
+    /// trees a restore behind the serving is still to attach, and waits for both answers.
     ///
     /// # Errors
     /// [`AskError`]: the cache did not take a request, or did not answer one, in
     /// `fs.fetch_timeout`.
     pub(in crate::server::treefs) fn tell_live(&self) -> Result<(), AskError> {
-        let attached = self.state().attachments.trees();
+        let mut attached = self.state().attachments.trees();
+        // A restore behind the serving attaches the trees of the file still (`core/restore.rs`).
+        attached.extend(self.restoring.trees());
+        attached.sort_by_key(ToString::to_string);
+        attached.dedup();
         let trees: Vec<String> = attached
             .iter()
             .filter(|digest| placement_of(digest).is_none())

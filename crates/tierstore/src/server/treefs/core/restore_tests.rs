@@ -121,3 +121,70 @@ fn a_restore_of_nothing_reads_nothing() {
     assert!(rig.core.attachments().is_empty());
     assert!(rig.upstream.asked("fill").is_empty());
 }
+
+/// Asserts the restore behind the serving: the call returns while the restore's fill is held at the
+/// upstream; meanwhile the core says it restores, tells the cache the trees of the file as attached
+/// (so that the pins of a tree it is still to attach stay), and a run's attach waits for it (it has
+/// not returned while the fill is held, and returns once it is let go, after the restore); then
+/// every tree of the file is attached, and the attach too.
+#[test]
+fn a_restore_behind_the_serving_returns_at_once_and_holds_the_attaches_of_runs() {
+    let (rig, roots) = many("tfs-restore-behind", 2);
+    let (behind, other) = (roots[0].clone(), roots[1].clone());
+    rig.upstream.gate_manifests();
+    rig.core
+        .restore_behind(vec![(digest(&behind), "run-0".to_owned())], 1)
+        .unwrap();
+    assert!(rig.core.is_restoring());
+    rig.upstream.wait_for_manifest_fills(1);
+    assert_eq!(rig.core.restoring.trees(), [digest(&behind)]);
+    let attached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let core = &rig.core;
+        let done = std::sync::Arc::clone(&attached);
+        let attaching = scope.spawn(move || {
+            let path = core.attach(&other, "run-late");
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            path
+        });
+        for _ in 0..10_000 {
+            std::thread::yield_now();
+        }
+        assert!(
+            !attached.load(std::sync::atomic::Ordering::SeqCst),
+            "the attach waits for the restore"
+        );
+        rig.upstream.permit_manifests(1_000);
+        assert!(attaching.join().unwrap().is_ok());
+    });
+    assert!(!rig.core.is_restoring());
+    assert!(rig.core.restoring.trees().is_empty());
+    let mut runs: Vec<String> = rig
+        .core
+        .attachments()
+        .into_iter()
+        .map(|(_, run)| run)
+        .collect();
+    runs.sort();
+    assert_eq!(runs, ["run-0", "run-late"]);
+}
+
+/// Asserts that a restore behind the serving that ends after a successor began to take over
+/// (`Core::hold`) attaches nothing and leaves the attachments file as it was, for the successor
+/// to read: the hold is made while the restore's fill is held, and the file is unchanged after.
+/// Catches a restore that writes the file under a successor that has read it.
+#[test]
+fn a_restore_that_ends_under_a_hold_leaves_the_file_to_the_successor() {
+    let (rig, roots) = many("tfs-restore-held", 1);
+    let file = rig.runtime.join("attachments");
+    let text = format!("{} run-0\n", roots[0]);
+    std::fs::write(&file, &text).unwrap();
+    rig.upstream.gate_manifests();
+    rig.core.restore_behind(saved(&roots), 1).unwrap();
+    rig.upstream.wait_for_manifest_fills(1);
+    rig.core.hold(true);
+    rig.upstream.permit_manifests(1_000);
+    crate::server::treefs::testing::until(|| !rig.core.is_restoring());
+    assert!(rig.core.attachments().is_empty());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+}
