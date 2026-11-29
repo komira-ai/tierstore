@@ -8,7 +8,9 @@
 //! named for longest out of memory first, with the steps of the sweep for idle trees
 //! ([`Core::drop_idle`]): marked as removed, taken out of the map under the lifecycle lock, freed
 //! after it. A request that names a tree taken out reads it again, as after the sweep, so the
-//! bound refuses nobody.
+//! bound refuses nobody. A tree named within the last [`RECENT_MS`] is never taken out for the
+//! bound, even when it is idle: a read that was just made (a read-ahead, an implicit attach) finds
+//! its tree in memory, and the idle bytes may pass the bound by the trees of that window.
 //!
 //! The bound is applied at the sweep, and after a read of a tree that no attach is in the middle
 //! of: a read that finds the lifecycle lock taken (an attach, a detach or the restore of the
@@ -26,9 +28,12 @@ use super::loaded::{MOST_PINNED, MOST_SPANS};
 use super::memory::Gone;
 use super::{Core, Loaded, locked};
 
+/// How long after a request names a tree it is kept in memory for the bound, in milliseconds.
+const RECENT_MS: u64 = 60_000;
+
 impl Core {
-    /// The idle trees among `all`, the one no request has named for longest first. `all` is the only holder besides the map, so a tree with another holder is a
-    /// request's.
+    /// The idle trees among `all`, the one no request has named for longest first. `all` is the
+    /// only holder besides the map, so a tree with another holder is a request's.
     fn idle_trees<'a>(&self, all: &'a [(u64, Arc<Loaded>)]) -> Vec<(u64, &'a Arc<Loaded>)> {
         let mut idle: Vec<(u64, u64, &Arc<Loaded>)> = all
             .iter()
@@ -41,8 +46,8 @@ impl Core {
             .collect()
     }
 
-    /// Takes idle trees out of memory, the one named longest ago first, until the idle trees hold
-    /// `most` heap bytes or fewer; what is to be freed after every lock is released. The caller
+    /// Takes idle trees out of memory, the one named longest ago first and none named within
+    /// [`RECENT_MS`], until the idle trees hold `most` heap bytes or fewer; what is to be freed after every lock is released. The caller
     /// holds the lifecycle lock and `all`, the trees as they were when it took the lock.
     fn trim_under(
         &self,
@@ -56,9 +61,13 @@ impl Core {
             .map(|(_, loaded)| loaded.tree.heap_bytes())
             .sum();
         let mut gone = Vec::new();
+        let now = self.now();
         for (number, loaded) in idle {
             if bytes <= most {
                 break;
+            }
+            if now.saturating_sub(loaded.used.load(Ordering::Acquire)) < RECENT_MS {
+                continue;
             }
             if !loaded.lookups.remove() {
                 continue;

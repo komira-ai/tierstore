@@ -402,8 +402,10 @@ fn the_counters_count_and_render() {
         plain.contains("tierstore_oci_front_info{mode=\"http\"} 1\n"),
         "{plain}"
     );
-    // Six routes by thirteen outcomes, six counters' type lines, four totals, the mode.
-    assert_eq!(text.lines().count(), 6 * 13 + 6 + 4 + 1);
+    // Six routes by thirteen outcomes, six counters' type lines, four totals, the mode, and the
+    // two bound families of the front (detached calls, and chunks of an upload: a gauge and a
+    // counter each, a type line and a value line apiece, so eight lines).
+    assert_eq!(text.lines().count(), 6 * 13 + 6 + 4 + 1 + 8);
 }
 
 /// Asserts a header value that cannot be one is replaced by an empty value, not a panic.

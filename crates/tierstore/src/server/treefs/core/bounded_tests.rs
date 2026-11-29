@@ -1,19 +1,20 @@
 //! The bounds of the core's maps and permits: the directories known and the read counts kept
 //! stay at their bounds and say each clear, and the reads of trees of manifests that run at once
-//! stay at the permits, the others waiting for one and then refused.
+//! stay at the permits, the others waiting for one, however long, and none refused.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::super::Looked;
 use super::super::fetched::Fetched;
 use super::super::placed::{TREE_READ, Unread};
 use super::super::{Core, locked};
-use super::{KnownDirs, MOST_TREE_READS, ReadCounts, TOO_MANY_READS, TreeReads};
-use crate::Mono;
-use crate::server::treefs::fills::Until;
-use crate::server::treefs::testing::{Rig, sample, until};
+use super::{KnownDirs, MOST_TREE_READS, ReadCounts, TreeReads};
+use crate::TreeDigest;
+use crate::server::treefs::ino;
+use crate::server::treefs::testing::{Built, Rig, image_named, sample, until};
 
 const RUN: &str = "run-1";
 
@@ -61,27 +62,25 @@ fn read_counts_stay_at_the_bound_and_a_cleared_tree_counts_from_one() {
     assert_eq!(counts.add(1), 2);
 }
 
-/// Asserts the permits: the reads that run never pass them, a read with no time left when none is
-/// free is refused and counted, and a permit given back is taken again.
+/// Asserts the permits: the reads that run never pass them, a read that finds none waits until one
+/// is given back (and is counted as waiting meanwhile), and a permit given back is taken again.
 #[test]
-fn permits_are_given_up_to_the_bound_and_a_read_with_no_time_is_refused() {
-    let clock = Mono::new();
-    let reads = TreeReads::default();
+fn permits_are_given_up_to_the_bound_and_a_read_waits_for_one_given_back() {
+    let reads = Arc::new(TreeReads::default());
     reads.limit_to(2);
-    let end = Until {
-        clock: &clock,
-        end_ms: 1_000,
-    };
-    let first = reads.enter(&end).unwrap();
-    let second = reads.enter(&end).unwrap();
+    let first = reads.enter();
+    let second = reads.enter();
     assert_eq!(reads.running(), 2);
-    clock.advance(Duration::from_secs(1));
-    assert!(reads.enter(&end).is_none());
-    assert_eq!((reads.running(), reads.refused()), (2, 1));
+    let waiter = {
+        let reads = Arc::clone(&reads);
+        std::thread::spawn(move || drop(reads.enter()))
+    };
+    until(|| reads.waiting() == 1);
+    assert_eq!(reads.running(), 2);
     drop(first);
-    let third = reads.enter(&end).unwrap();
-    assert_eq!((reads.running(), reads.refused()), (2, 1));
-    drop((second, third));
+    waiter.join().unwrap();
+    assert_eq!(reads.waiting(), 0);
+    drop(second);
     assert_eq!(reads.running(), 0);
 }
 
@@ -113,12 +112,11 @@ fn reading(rig: &Rig) -> std::thread::JoinHandle<Result<(), Unread>> {
     std::thread::spawn(move || core.read_tree(&digest, &Fetched::default()).map(drop))
 }
 
-/// Asserts that a read that finds no permit waits, and is refused with the busy words once the
-/// time its read is bounded by has passed (the clock is moved by the test); that the reads that
-/// run stay at the permit meanwhile; and that a read that comes once the permit is given back
-/// is served.
+/// Asserts that a read that finds no permit is not refused when the time of a read has passed
+/// while it waits (the clock is moved by the test): it is served when the permit is given back,
+/// the reads that run stay at the permit meanwhile, and a read that comes after is served.
 #[test]
-fn a_read_past_the_permits_is_refused_when_its_time_is_spent() {
+fn a_read_that_waits_past_the_time_of_a_read_is_served_not_refused() {
     let (rig, tokens) = parking("tfs-bounded-refused");
     rig.core.tree_reads.limit_to(1);
     let first = reading(&rig);
@@ -128,20 +126,13 @@ fn a_read_past_the_permits_is_refused_when_its_time_is_spent() {
     assert_eq!(rig.core.tree_reads.running(), 1);
 
     rig.clock.advance(TREE_READ + Duration::from_secs(1));
-    rig.core.tree_reads.wake();
-    assert_eq!(
-        second.join().unwrap(),
-        Err(Unread::Failed(TOO_MANY_READS.to_owned()))
-    );
-    assert_eq!(rig.core.tree_reads.refused(), 1);
-    assert_eq!(rig.core.tree_reads.running(), 1);
-
     tokens.send(()).unwrap();
     assert_eq!(first.join().unwrap(), Ok(()));
+    tokens.send(()).unwrap();
+    assert_eq!(second.join().unwrap(), Ok(()));
     assert_eq!(rig.core.tree_reads.running(), 0);
     tokens.send(()).unwrap();
     assert_eq!(reading(&rig).join().unwrap(), Ok(()));
-    assert_eq!(rig.core.tree_reads.refused(), 1);
 }
 
 /// Asserts that a read that finds no permit and has time left is served when the read that
@@ -161,6 +152,23 @@ fn a_read_that_waits_for_a_permit_is_served_when_it_is_given_back() {
     assert_eq!(first.join().unwrap(), Ok(()));
     assert_eq!(second.join().unwrap(), Ok(()));
     assert_eq!(most.load(Ordering::Acquire), 1);
-    assert_eq!(rig.core.tree_reads.refused(), 0);
+    assert_eq!(rig.core.tree_reads.running(), 0);
+}
+
+/// Asserts that the read of a tree whose root is a list takes no permit: with every permit taken
+/// (the bound at zero) the lookup of the list is answered, and none is counted running.
+#[test]
+fn the_read_of_a_list_root_takes_no_permit() {
+    let bytes = image_named("d0");
+    let digest = TreeDigest::of(&bytes);
+    let rig = Rig::new("tfs-bounded-list", Built::of(Vec::new()));
+    let _ = locked(&rig.upstream.built)
+        .manifests
+        .insert(digest.to_string(), bytes);
+    rig.core.tree_reads.limit_to(0);
+    assert!(matches!(
+        rig.core.lookup(ino::TREES, &digest.to_string()).unwrap(),
+        Looked::Found(_)
+    ));
     assert_eq!(rig.core.tree_reads.running(), 0);
 }

@@ -146,30 +146,31 @@ fn an_object_written_over_keeps_its_pins_and_a_removed_one_loses_them() {
     assert!(index.remove("x").is_none());
 }
 
-/// Asserts that the edges (the pairs of an owner and a blob it pins) stay at or under their bound
-/// and follow every change: with a bound of 4, two owners pin the same two blobs (4 edges), a third
-/// owner is refused for a blob already pinned and for a new one (nothing recorded), an owner that
-/// pins again what it pins costs nothing, a transfer to an owner that has none keeps 4 and one to an
-/// owner that has them already leaves 2, forgetting a blob and unpinning an owner take their edges
-/// away, and a pin is taken again once there is room. It would catch edges that grow past the
-/// bound by a second owner of a pinned blob, or a count that drifts.
+/// Asserts that the edges (the pairs of an owner and a blob it pins) follow every change and are
+/// never refused: two owners pin the same two blobs (4 edges), a third owner pins a blob already
+/// pinned and a new one (6 edges, both pinned), an owner that pins again what it pins costs nothing,
+/// a transfer to an owner that has none keeps the count and one to an owner that has them already
+/// takes the doubles away, and forgetting a blob and unpinning an owner take their edges away. It
+/// would catch a count that drifts, or a pin refused for the number of edges.
 #[test]
-fn the_edges_stay_under_their_bound_and_follow_every_way_they_change() {
+fn the_edges_follow_every_way_they_change_and_never_refuse_a_pin() {
     let mut pins = PinSet::default();
-    pins.edges_max = 4;
     let (a, b, c) = (owner("m", "a"), owner("m", "b"), owner("m", "c"));
     for blob in ["w", "x"] {
         assert_eq!(pins.pin(&a, blob, Some(1), 1000), Pinned::Yes);
         assert_eq!(pins.pin(&b, blob, Some(1), 1000), Pinned::Yes);
     }
     assert_eq!(pins.edges(), 4);
-    assert_eq!(pins.pin(&c, "w", Some(1), 1000), Pinned::Refused);
-    assert_eq!(pins.pin(&c, "y", Some(1), 1000), Pinned::Refused);
-    assert!(!pins.is_pinned("y"));
+    assert_eq!(pins.pin(&c, "w", Some(1), 1000), Pinned::Yes);
+    assert_eq!(pins.pin(&c, "y", Some(1), 1000), Pinned::Yes);
+    assert!(pins.is_pinned("y"));
+    assert_eq!(pins.edges(), 6);
     assert_eq!(pins.pin(&a, "w", Some(1), 1000), Pinned::Yes);
-    assert_eq!(pins.edges(), 4);
-    assert_eq!(pins.bytes(), 2);
+    assert_eq!(pins.edges(), 6);
+    assert_eq!(pins.bytes(), 3);
 
+    assert_eq!(pins.unpin(&c), 2);
+    assert_eq!(pins.edges(), 4);
     assert_eq!(pins.transfer(&a, &c), 2);
     assert_eq!(pins.edges(), 4);
     assert_eq!(pins.transfer(&b, &c), 2);

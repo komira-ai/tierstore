@@ -31,8 +31,9 @@
 //! trees. A blob the cache holds, or that is queued or running already, costs the call nothing
 //! against `hydrate_max_blobs` and `hydrate_max_bytes`: only the blobs and bytes newly queued
 //! count. For a hold every blob handed over is listed by the hold, though, and the hold lists at
-//! most `hydrate_max_blobs` of them (and all holds together a fixed number, `holds`): the walk is
-//! cut at the blob that would pass either. At most a fixed number of trees are walked at once over
+//! most `HOLD_LIST_MAX` of them (and all holds together `HOLD_BLOBS_NODE_MAX`), whatever
+//! `hydrate_max_blobs` is: the walk is cut at the blob that would pass either, which only reduces
+//! the prefetch and pins, since reads are served as ever. At most a fixed number of trees are walked at once over
 //! all holds; a hold's task waits for a turn before it takes its next tree.
 //!
 //! A call of the hydrate endpoint ([`LocalCache::hydrate`]) opens a hold for its trees, answers, and

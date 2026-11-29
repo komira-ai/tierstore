@@ -265,7 +265,7 @@ impl OciFront {
         name: &str,
         digest: &Digest,
     ) -> Result<(), Answer> {
-        let slot = self.detached_slot()?;
+        let slot = self.detached_slot().map_err(|refused| *refused)?;
         let key = self.prefix.key(digest);
         let detail = json!({ "digest": digest.text() });
         let path = format!("/v2/{name}/blobs/{}", digest.text());

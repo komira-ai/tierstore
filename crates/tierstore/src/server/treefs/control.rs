@@ -15,8 +15,9 @@
 //! set tree_list_ram_bytes <bytes>  {"ok":true,"tree_list_ram_bytes":<bytes>,"mount":"<id>"}
 //! ```
 //!
-//! A connection past [`MOST_CONNECTIONS`] open ones is answered `{"ok":false,"error":"busy"}` and
-//! closed; the client connects again.
+//! With [`MOST_CONNECTIONS`] connections open the socket accepts no more until one closes: the next
+//! client waits in the socket's backlog (its connect succeeds, its answer comes once a place is
+//! free) and none is refused.
 //!
 //! A request that is refused is answered `{"ok":false,"error":"<why>"}`. `attach` is answered when
 //! the tree's manifests are read and flattened. `detach` of a run that attached nothing is
@@ -35,7 +36,6 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use rustix::event::{PollFd, PollFlags, poll};
@@ -51,18 +51,20 @@ const MAX_LINE: usize = 64 * 1024;
 /// The most connections served at once, a thread each. A node has about 150 runs at a time and a
 /// run holds a connection only while it attaches or detaches; 256 is those and the connections of
 /// a hand-over and of `detach-all-except` with room to spare, and 256 threads of about 80 KB
-/// resident each are about 20 MB. A connection past it is answered [`BUSY`] and closed.
+/// resident each are about 20 MB. At the limit the accepting thread waits for a place to free
+/// before it accepts the next connection, which waits in the backlog.
 pub(super) const MOST_CONNECTIONS: usize = 256;
 
-/// What a connection past [`MOST_CONNECTIONS`] is answered.
-const BUSY: &str = "busy";
-
-/// The connections served now, and how many were refused.
+/// The connections served now, and whether the accepting thread is being stopped.
 #[derive(Debug)]
 struct Sessions {
-    live: AtomicUsize,
-    refused: AtomicU64,
+    /// (connections served, the accepting thread is to stop).
+    state: Mutex<(usize, bool)>,
+    freed: Condvar,
     limit: usize,
+    /// The most connections served at once since the start.
+    #[cfg(test)]
+    most: std::sync::atomic::AtomicUsize,
 }
 
 /// A connection's place among the served ones, given back when it is dropped.
@@ -71,39 +73,62 @@ struct Place(Arc<Sessions>);
 impl Sessions {
     fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
-            live: AtomicUsize::new(0),
-            refused: AtomicU64::new(0),
+            state: Mutex::new((0, false)),
+            freed: Condvar::new(),
             limit,
+            #[cfg(test)]
+            most: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
-    /// A place for one more connection, or none (counted as refused) when `limit` are served.
-    fn take(self: &Arc<Self>) -> Option<Place> {
-        let taken = self
-            .live
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
-                (live < self.limit).then_some(live + 1)
-            });
-        if taken.is_err() {
-            let _ = self.refused.fetch_add(1, Ordering::AcqRel);
-            return None;
-        }
-        Some(Place(Arc::clone(self)))
+    /// Waits until fewer than `limit` connections are served, and says whether the accepting
+    /// thread goes on: it does not when it is being stopped.
+    fn wait_for_room(&self) -> bool {
+        let state = self
+            .freed
+            .wait_while(super::locked(&self.state), |(live, stopped)| {
+                *live >= self.limit && !*stopped
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !state.1
     }
 
-    /// Tells the node the connections served now and the refusals since the start.
+    /// The place of a connection that was accepted after [`Sessions::wait_for_room`] said there
+    /// was room; only the accepting thread takes places, so the limit holds.
+    fn take(self: &Arc<Self>) -> Place {
+        let live = {
+            let mut state = super::locked(&self.state);
+            state.0 += 1;
+            state.0
+        };
+        #[cfg(test)]
+        let _ = self
+            .most
+            .fetch_max(live, std::sync::atomic::Ordering::AcqRel);
+        #[cfg(not(test))]
+        let _ = live;
+        Place(Arc::clone(self))
+    }
+
+    /// Makes the wait for room end with a stop, or, with `false`, lets the thread that is made
+    /// next wait again.
+    fn stopping(&self, stopped: bool) {
+        super::locked(&self.state).1 = stopped;
+        self.freed.notify_all();
+    }
+
+    /// Tells the node the connections served now; none is refused.
     fn report(&self, core: &Core) {
-        core.report_holder(
-            Holder::ControlConnections,
-            (self.live.load(Ordering::Acquire), self.limit),
-            self.refused.load(Ordering::Acquire),
-        );
+        let live = super::locked(&self.state).0;
+        core.report_holder(Holder::ControlConnections, (live, self.limit), 0);
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let _ = self.0.live.fetch_sub(1, Ordering::AcqRel);
+        let mut state = super::locked(&self.0.state);
+        state.0 = state.0.saturating_sub(1);
+        self.0.freed.notify_all();
     }
 }
 
@@ -356,10 +381,15 @@ impl Control {
         let listener = Arc::clone(&self.listener);
         let (core, gate) = (Arc::clone(&self.core), Arc::clone(&self.gate));
         let sessions = Arc::clone(&self.sessions);
+        sessions.stopping(false);
         let thread = std::thread::Builder::new()
             .name("fs-control".to_owned())
             .spawn(move || {
                 loop {
+                    // At the limit no connection is accepted: it waits in the backlog.
+                    if !sessions.wait_for_room() {
+                        return;
+                    }
                     let mut fds = [
                         PollFd::new(&*listener, PollFlags::IN),
                         PollFd::new(&stopped, PollFlags::IN),
@@ -372,14 +402,7 @@ impl Control {
                     }
                     // A connection that went away between the wait and the accept is not one.
                     listener.accept().into_iter().for_each(|(stream, _)| {
-                        let Some(place) = sessions.take() else {
-                            // The listener's connection does not block on Linux and may on BSD
-                            // and macOS: the answer is a few bytes and is never waited for.
-                            sessions.report(&core);
-                            let _ = stream.set_nonblocking(true);
-                            let _ = (&stream).write_all(answer(&refused(BUSY)).as_bytes());
-                            return;
-                        };
+                        let place = sessions.take();
                         sessions.report(&core);
                         // The listener does not block; on BSD and macOS a connection accepted from
                         // it does not either, and the session reads and waits.
@@ -416,8 +439,10 @@ impl Control {
     pub(in crate::server) fn pause(&mut self) {
         self.gate.close_and_drain();
         if let Some(Acceptor { stop, thread }) = self.acceptor.take() {
-            // The thread polls the read end; a byte on the write end wakes it.
+            // The thread polls the read end; a byte on the write end wakes it, and the stop of the
+            // sessions wakes it when it waits for a place.
             let _ = rustix::io::write(&stop, &[0]);
+            self.sessions.stopping(true);
             let _ = thread.join();
         }
     }
@@ -445,6 +470,7 @@ impl Drop for Control {
     fn drop(&mut self) {
         if let Some(Acceptor { stop, thread }) = self.acceptor.take() {
             let _ = rustix::io::write(&stop, &[0]);
+            self.sessions.stopping(true);
             let _ = thread.join();
         }
         let ours =

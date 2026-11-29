@@ -26,8 +26,11 @@
 //! A hold belongs to the key that opened it (the access key id): a call of another key for the id
 //! finds no hold. The expansion of its trees is one task per hold: the trees the calls added wait
 //! in the hold's list, the task takes them one at a time, and the blobs and bytes it queues count
-//! against `hydrate_max_blobs` and `hydrate_max_bytes` for the hold as a whole, and the hold lists
-//! at most `hydrate_max_blobs` blobs, those the cache held included. A hold carries a
+//! against `hydrate_max_blobs` and `hydrate_max_bytes` for the hold as a whole (only blobs newly
+//! queued count, as for any call), and the hold lists at most [`HOLD_LIST_MAX`] blobs, those the
+//! cache held included, and all holds together at most [`HOLD_BLOBS_NODE_MAX`]; a walk that
+//! reaches either is cut at that blob, which only reduces the prefetch and the pins of the hold:
+//! reads of the blobs are served as ever. A hold carries a
 //! generation, and every step of the task, the next tree, each manifest, each blob, finds the hold
 //! by id and generation, so that a task whose hold has ended stops, and never writes into a hold
 //! that took the name later.
@@ -73,11 +76,20 @@ pub(in crate::server) enum HoldError {
     NotADigest(String),
 }
 
+/// The most blobs one hold lists, those the cache held when the walk met them included: the
+/// walk is cut at the blob that would pass it (counted as `too_many_blobs`). It is far above the
+/// default `hydrate_max_blobs` (500,000, which counts only blobs newly queued) and holds several
+/// trees of a few hundred thousand blobs each. A cut only reduces the prefetch and the pins of the
+/// hold; reads of its blobs are served as ever.
+pub(super) const HOLD_LIST_MAX: usize = 2_000_000;
+
 /// The most blobs the open holds list in all, whatever each hold's own bound: the entries of
 /// `Hold::blobs` and a blob's place among those the holds wait for come to about 550 bytes each,
-/// so 4,000,000 entries are about 2.2 GiB; two holds of the default `hydrate_max_blobs` (500,000
-/// each) and a hundred holds of 40,000 fit, and a hold that would pass it is cut at the blobs.
-pub(super) const HOLD_BLOBS_NODE_MAX: usize = 4_000_000;
+/// so 16,000,000 entries are about 8.8 GB. Eight holds of [`HOLD_LIST_MAX`] fit, and so do the
+/// farm's concurrent holds (tens of holds of a few hundred thousand blobs, mostly the same blobs
+/// in each, each blob counted for each hold that lists it); a hold that would pass it is cut at
+/// the blobs, which only reduces its prefetch and pins.
+pub(super) const HOLD_BLOBS_NODE_MAX: usize = 16_000_000;
 
 /// The most trees that are expanded at once, over all holds. A walk keeps the manifests of one
 /// tree (a stack of them and the set of the directories it has opened), up to some 200 MB for a
@@ -92,7 +104,7 @@ pub(super) const WALKS_AT_ONCE: usize = 16;
 pub(super) enum HoldBlobError {
     /// The hold is gone, or is not for the tree, or the blob is not a digest.
     Hold(HoldError),
-    /// The hold lists `hydrate_max_blobs` blobs already, or the holds together list
+    /// The hold lists [`HOLD_LIST_MAX`] blobs already, or the holds together list
     /// [`HOLD_BLOBS_NODE_MAX`]: this blob is not listed, and not queued.
     Full,
 }
@@ -195,6 +207,9 @@ pub(super) struct Holds {
     by_id: HashMap<String, Hold>,
     /// The entries of `Hold::blobs` of all the holds.
     blobs_total: usize,
+    /// The most blobs one hold lists ([`HOLD_LIST_MAX`]): a blob that is new to its hold is refused
+    /// at it.
+    pub(super) list_max: usize,
     /// The most `blobs_total` may be: a blob that is new to its hold is refused at it.
     pub(super) blobs_node_max: usize,
     /// One permit for each tree that may be expanded now, over all holds (see [`WALKS_AT_ONCE`]).
@@ -213,6 +228,7 @@ impl Default for Holds {
         Self {
             by_id: HashMap::new(),
             blobs_total: 0,
+            list_max: HOLD_LIST_MAX,
             blobs_node_max: HOLD_BLOBS_NODE_MAX,
             walks: Arc::new(Semaphore::new(WALKS_AT_ONCE)),
             generations: 0,
@@ -235,15 +251,10 @@ fn owner_tree(id: &str, tree: &str) -> String {
 
 impl Holds {
     /// Notes that the hold `id` waits for `hex`, in `tree`: pending now, whatever it was. A blob
-    /// that is new to the hold is refused ([`HoldBlobError::Full`]) when the hold lists `per_hold`
-    /// blobs already, or the holds together list `blobs_node_max`; a blob it lists costs nothing.
-    fn want(
-        &mut self,
-        at: (&str, u64),
-        tree: &str,
-        hex: &str,
-        per_hold: usize,
-    ) -> Result<(), HoldBlobError> {
+    /// that is new to the hold is refused ([`HoldBlobError::Full`]) when the hold lists
+    /// [`HOLD_LIST_MAX`] blobs already, or the holds together list
+    /// `blobs_node_max`; a blob it lists costs nothing.
+    fn want(&mut self, at: (&str, u64), tree: &str, hex: &str) -> Result<(), HoldBlobError> {
         let id = at.0;
         let hold = self
             .by_id
@@ -258,7 +269,7 @@ impl Holds {
             .into());
         }
         let listed = hold.blobs.contains_key(hex);
-        let full = hold.blobs.len() >= per_hold || self.blobs_total >= self.blobs_node_max;
+        let full = hold.blobs.len() >= self.list_max || self.blobs_total >= self.blobs_node_max;
         if full && !listed {
             return Err(HoldBlobError::Full);
         }
@@ -462,7 +473,7 @@ impl Inner {
         // finds the hold.
         {
             let mut holds = locked(&self.prefetch.holds);
-            let wanted = holds.want(at, tree, blob.sha256, self.config.prefetch.max_blobs);
+            let wanted = holds.want(at, tree, blob.sha256);
             self.counters
                 .hold_blobs
                 .store(holds.blobs_total as u64, Ordering::Relaxed);

@@ -29,13 +29,6 @@ pub(super) fn is_internal(mount: &str) -> bool {
     mount == HOLD_MOUNT || mount == TREE_MOUNT
 }
 
-/// The most edges the set holds: pairs of an owner and a blob it pins. An edge is a digest string
-/// in the owner's set of blobs (the 64 characters, the string header and the tree's node, about
-/// 130 bytes) and a pointer in the blob's set of owners (about 30 bytes), so 2^24 edges, which is
-/// 16,777,216, are about 2.7 GiB. The pinned bytes are bounded by `pin_limit` whatever the owners,
-/// and the farm's pins are a few hundred thousand blobs a tree over a few hundred trees.
-pub(super) const EDGES_MAX: usize = 1 << 24;
-
 /// The holder of a pin: a tree attached on a mount.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Owner {
@@ -50,7 +43,7 @@ pub(super) struct Owner {
 pub(super) enum Pinned {
     /// The blob is pinned by the owner (it was, or is now).
     Yes,
-    /// Pinning it would take the pinned bytes over the limit, or the edges over [`EDGES_MAX`].
+    /// Pinning it would take the pinned bytes over the limit.
     Refused,
     /// The cache does not hold the blob.
     Absent,
@@ -70,8 +63,6 @@ pub(super) struct PinSet {
     by_owner: BTreeMap<Arc<Owner>, BTreeSet<String>>,
     /// The pairs of an owner and a blob it pins: the blobs of `by_owner` summed.
     edges: usize,
-    /// The most `edges` may be: a pin that would add an edge past it is refused.
-    pub(super) edges_max: usize,
     /// The bytes of the blobs that any owner pins.
     bytes: u64,
     /// Whether the set changed since [`PinSet::saved`].
@@ -86,7 +77,6 @@ impl Default for PinSet {
             by_blob: HashMap::new(),
             by_owner: BTreeMap::new(),
             edges: 0,
-            edges_max: EDGES_MAX,
             bytes: 0,
             dirty: false,
             written: None,
@@ -136,9 +126,10 @@ impl PinSet {
     }
 
     /// Pins `hex`, an object of `size` bytes (none if the cache does not hold it), for `owner`,
-    /// unless that takes the pinned bytes over `limit`, or adds an edge when `edges_max` are held.
-    /// A blob that another tree pins already costs no bytes, and a blob the owner pins already
-    /// costs nothing.
+    /// unless that takes the pinned bytes over `limit`. A blob that another tree pins already costs
+    /// no bytes, and a blob the owner pins already costs nothing. The edges are counted, never
+    /// bounded: a pin refused for want of room could leave a blob a running job needs to be
+    /// evicted once the other owner unpins it.
     pub(super) fn pin(
         &mut self,
         owner: &Owner,
@@ -153,13 +144,9 @@ impl PinSet {
             .by_owner
             .get_key_value(owner)
             .map_or_else(|| Arc::new(owner.clone()), |(known, _)| Arc::clone(known));
-        let new_edge = self.edges < self.edges_max;
         if let Some(pin) = self.by_blob.get_mut(hex) {
             if pin.owners.contains(&shared) {
                 return Pinned::Yes;
-            }
-            if !new_edge {
-                return Pinned::Refused;
             }
             let _ = pin.owners.insert(Arc::clone(&shared));
             self.dirty = true;
@@ -169,9 +156,6 @@ impl PinSet {
                 .or_default()
                 .insert(hex.to_owned());
             return Pinned::Yes;
-        }
-        if !new_edge {
-            return Pinned::Refused;
         }
         let Some(total) = self.bytes.checked_add(size).filter(|total| *total <= limit) else {
             return Pinned::Refused;

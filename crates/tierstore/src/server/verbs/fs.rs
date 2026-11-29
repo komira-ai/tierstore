@@ -64,8 +64,15 @@ fn control_answer(socket: &Path) -> std::io::Result<serde_json::Value> {
     Ok(serde_json::from_str(&line)?)
 }
 
-/// Writes the attachments of the answer, one line each: the digest of the tree and the run.
+/// Writes the attachments of the answer, one line each: the digest of the tree and the run; an
+/// answer that is not `ok` is an error with its reason, not an empty list.
 fn list(answer: &serde_json::Value, out: &mut dyn Write) -> std::io::Result<()> {
+    if answer["ok"].as_bool() != Some(true) {
+        let why = answer["error"].as_str().unwrap_or("no reason given");
+        return Err(std::io::Error::other(format!(
+            "the control socket refused: {why}"
+        )));
+    }
     for attachment in answer["attachments"].as_array().into_iter().flatten() {
         let (tree, run) = (&attachment["tree"], &attachment["run"]);
         let line = format!(

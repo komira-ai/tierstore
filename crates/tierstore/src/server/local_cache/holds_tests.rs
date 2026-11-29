@@ -789,22 +789,20 @@ async fn held(rig: &Rig, n: usize) -> Stored {
     blob
 }
 
-/// Asserts that a hold lists at most `hydrate_max_blobs` blobs whether or not the cache holds them:
+/// Asserts that a hold lists at most the per-hold bound of blobs whether or not the cache holds them:
 /// with a bound of 3 and five blobs in the cache, the first three are listed (each `Present`), the
 /// fourth is turned away as `Full` and is not listed, a blob the hold lists already is taken again
 /// at the bound, the gauge of the blobs the holds list reads 3 and not 4, and the release counts the
 /// three. It would catch a bound that counts only the blobs a fill was queued for.
 #[tokio::test]
-async fn a_hold_lists_at_most_max_blobs_though_the_cache_holds_them_all() {
-    let rig = Rig::with("thold-cap", |config| {
-        config.prefetch.concurrency = 1;
-        config.prefetch.max_blobs = 3;
-    });
+async fn a_hold_lists_at_most_its_bound_though_the_cache_holds_them_all() {
+    let rig = Rig::with("thold-cap", |config| config.prefetch.concurrency = 1);
     let mut blobs = Vec::new();
     for n in 1..=5 {
         blobs.push(held(&rig, n).await);
     }
     let inner = &rig.cache.inner;
+    locked(&inner.prefetch.holds).list_max = 3;
     let t = tree(1);
     let generation = inner
         .open_hold("h", "k", None, std::slice::from_ref(&t))
@@ -846,19 +844,24 @@ async fn a_hold_lists_at_most_max_blobs_though_the_cache_holds_them_all() {
 /// given back when a hold ends.
 #[tokio::test]
 async fn the_holds_together_list_at_most_the_node_bound_and_give_it_back_when_one_ends() {
-    let rig = Rig::with("thold-node-cap", |config| {
-        config.prefetch.concurrency = 1;
-        config.prefetch.max_blobs = 3;
-    });
+    let rig = Rig::with("thold-node-cap", |config| config.prefetch.concurrency = 1);
     let mut blobs = Vec::new();
     for n in 1..=6 {
         blobs.push(held(&rig, n).await);
     }
     let inner = &rig.cache.inner;
-    locked(&inner.prefetch.holds).blobs_node_max = 4;
+    {
+        let mut holds = locked(&inner.prefetch.holds);
+        holds.list_max = 3;
+        holds.blobs_node_max = 4;
+    }
     let (t, u) = (tree(1), tree(2));
-    let first = inner.open_hold("a", "k", None, &[t.clone()]).unwrap();
-    let second = inner.open_hold("b", "k", None, &[u.clone()]).unwrap();
+    let first = inner
+        .open_hold("a", "k", None, std::slice::from_ref(&t))
+        .unwrap();
+    let second = inner
+        .open_hold("b", "k", None, std::slice::from_ref(&u))
+        .unwrap();
     let (a, b) = (("a", first.generation), ("b", second.generation));
     for blob in &blobs[..3] {
         assert!(inner.hold_blob(a, &t, &blob.blob()).is_ok());

@@ -10,7 +10,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 
 use crate::server::local_cache::fs_bounds::FsBounds;
 
-use super::super::fills::{Report, Until};
+use super::super::fills::Report;
 use super::{Core, locked};
 
 /// The most directories [`KnownDirs`] holds. A directory is a path of about 100 bytes and its
@@ -34,9 +34,6 @@ pub(super) const MOST_READ_COUNTS: usize = 65_536;
 /// waits for a permit, and above the few trees of manifests a node reads at once (placed trees
 /// are lists, which this permit does not count).
 pub(super) const MOST_TREE_READS: usize = 32;
-
-/// The words of a read that waited for a permit and found none in the time it had.
-pub(super) const TOO_MANY_READS: &str = "too many trees are being read";
 
 /// The directories above the fs locations, by inode number, that lookups found: a path is found
 /// again from the locations there are (`Core::dir_path`), so the map is a cache. At
@@ -165,9 +162,9 @@ impl ReadCounts {
 }
 
 /// The permits for the reads of trees of manifests: at most [`MOST_TREE_READS`] reads run at once.
-/// A read that finds none waits for one to be given back, up to the end of the time its own read
-/// is bounded by (`TREE_READ`); a read that has none by then is refused, counted, and fails with
-/// [`TOO_MANY_READS`].
+/// A read that finds none waits for one to be given back, as long as it takes: the wait is not part
+/// of the time the read's own fetches are bounded by (`TREE_READ`, which begins when the permit is
+/// had), and no read is refused for want of a permit; each permit is held for at most that time.
 pub(super) struct TreeReads {
     /// The reads that run.
     running: Mutex<usize>,
@@ -177,8 +174,6 @@ pub(super) struct TreeReads {
     most: AtomicUsize,
     /// The reads waiting for a permit now.
     waiting: AtomicU64,
-    /// The reads refused for want of a permit.
-    refused: AtomicU64,
 }
 
 impl Default for TreeReads {
@@ -188,7 +183,6 @@ impl Default for TreeReads {
             freed: Condvar::new(),
             most: AtomicUsize::new(MOST_TREE_READS),
             waiting: AtomicU64::new(0),
-            refused: AtomicU64::new(0),
         }
     }
 }
@@ -206,28 +200,19 @@ impl Drop for ReadPermit<'_> {
 }
 
 impl TreeReads {
-    /// A permit for a read, waiting for one while there is time before `until`; none when there is
-    /// none by then (counted).
-    pub(super) fn enter(&self, until: &Until<'_>) -> Option<ReadPermit<'_>> {
+    /// A permit for a read, waiting for one to be given back.
+    pub(super) fn enter(&self) -> ReadPermit<'_> {
         let mut running = locked(&self.running);
-        loop {
-            if *running < self.most.load(Ordering::Acquire) {
-                *running += 1;
-                return Some(ReadPermit { reads: self });
-            }
-            let left = until.left();
-            if left.is_zero() {
-                let _ = self.refused.fetch_add(1, Ordering::AcqRel);
-                return None;
-            }
+        while *running >= self.most.load(Ordering::Acquire) {
             let _ = self.waiting.fetch_add(1, Ordering::AcqRel);
             running = self
                 .freed
-                .wait_timeout(running, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+                .wait(running)
+                .unwrap_or_else(PoisonError::into_inner);
             let _ = self.waiting.fetch_sub(1, Ordering::AcqRel);
         }
+        *running += 1;
+        ReadPermit { reads: self }
     }
 
     /// The reads that run now.
@@ -235,22 +220,9 @@ impl TreeReads {
         *locked(&self.running)
     }
 
-    /// The reads refused for want of a permit.
-    pub(super) fn refused(&self) -> u64 {
-        self.refused.load(Ordering::Acquire)
-    }
-
     /// The reads waiting for a permit now.
-    #[cfg(test)]
     pub(super) fn waiting(&self) -> u64 {
         self.waiting.load(Ordering::Acquire)
-    }
-
-    /// Makes the waiting reads look at the time they have left, which only a test moves.
-    #[cfg(test)]
-    pub(super) fn wake(&self) {
-        drop(locked(&self.running));
-        self.freed.notify_all();
     }
 
     /// Makes `most` the bound.
@@ -271,12 +243,9 @@ impl Core {
                 self.dirs.len() as u64,
                 self.reads.done.len() as u64,
                 self.tree_reads.running() as u64,
+                self.tree_reads.waiting(),
             ],
-            totals: [
-                self.dirs.cleared(),
-                self.reads.done.cleared(),
-                self.tree_reads.refused(),
-            ],
+            totals: [self.dirs.cleared(), self.reads.done.cleared()],
         }));
     }
 }

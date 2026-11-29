@@ -5,7 +5,9 @@
 
 use std::sync::atomic::Ordering;
 
-use super::Core;
+use std::time::Duration;
+
+use super::{Core, RECENT_MS};
 use crate::server::treefs::ino;
 use crate::server::treefs::testing::{Rig, file, sample};
 
@@ -31,6 +33,8 @@ fn attached(name: &str, count: u64) -> Rig {
         stamp(core, number, number * 10);
     }
     assert_eq!(core.trees_in_memory(), usize::try_from(count).unwrap());
+    // The window in which a tree just named is kept has passed for every tree.
+    rig.clock.advance(Duration::from_millis(RECENT_MS + 1_000));
     rig
 }
 
@@ -94,6 +98,7 @@ fn an_attached_tree_and_a_tree_in_use_stay_and_a_read_is_admitted() {
     let again = core.tree(2).unwrap();
     assert!(in_memory(core).contains(&1) && in_memory(core).contains(&3));
     drop((held, again));
+    rig.clock.advance(Duration::from_millis(RECENT_MS + 1_000));
     assert_eq!(core.trim_idle(), 2);
     assert_eq!(in_memory(core), [1]);
 }
@@ -152,4 +157,22 @@ fn the_node_is_told_the_idle_bytes_and_the_trees_taken_out() {
     assert_eq!(line("tierstore_fs_holder_held", "tree_spans"), "0");
     assert_eq!(line("tierstore_fs_holder_limit", "tree_spans"), "65536");
     assert_eq!(line("tierstore_fs_holder_limit", "tree_pins"), "262144");
+}
+
+/// Asserts that an idle tree named within the recent window is not taken out for the bound, even at
+/// a bound of zero, and is taken out once the window has passed with no request naming it again.
+#[test]
+fn a_tree_named_within_the_recent_window_is_not_taken_out_for_the_bound() {
+    let rig = attached("tfs-idle-cap-recent", 2);
+    let core = &rig.core;
+    for number in 1..=2 {
+        assert!(core.detach(&run_of(number)).is_some());
+    }
+    stamp(core, 2, core.now());
+    core.trees.set_idle_cap(0);
+    assert_eq!(core.drop_idle(u64::MAX), 1);
+    assert_eq!(in_memory(core), [2]);
+    rig.clock.advance(Duration::from_millis(RECENT_MS));
+    assert_eq!(core.drop_idle(u64::MAX), 1);
+    assert_eq!(in_memory(core), Vec::<u64>::new());
 }

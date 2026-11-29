@@ -1,6 +1,6 @@
 //! What the file system's core tells the cache of the holders it bounds by a count, for the cache's
 //! `/metricz`: the threads of the control socket's connections, of the prefetches and of the
-//! commits of renames, and the failures an attachment keeps (`server/treefs/holders.rs`).
+//! commits of renames, and the failures an attachment keeps (`server/treefs/core/holders.rs`).
 //!
 //! The core reports one [`HolderReport`] whenever a holder's count or its refusals change:
 //!

@@ -14,7 +14,7 @@ use futures::stream::FuturesUnordered;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, MutexGuard};
 
-use crate::server::local_cache::{IngestGauges, LocalCache};
+use crate::server::local_cache::LocalCache;
 use crate::server::{ACCEPT_PAUSE, pause_after};
 
 use super::mount::{self, Holding, Mount};
@@ -44,14 +44,6 @@ pub(super) const HOLDS_MOUNT: &str = "this instance holds the mount, and a taker
 /// Why a request for the mount is refused while a taker of the other conversation that offers it
 /// (`take-fs 1`) is at it.
 pub(super) const MOUNT_BUSY: &str = "another taker is taking the mount";
-
-/// The most conversations of takers the control socket holds at once. A hand-over is one taker
-/// at a time (a second is refused while the first is at it), a start that finds the instance busy
-/// asks again, and a taker that is gone ends its conversation; so a few are open in all. Each
-/// holds its connection, a frame buffer of a few KiB (`wire::MAX_FRAME`) and its task, a few tens of
-/// KiB, so the bound is some MiB. Past it the accept loop does not take the next connection: the
-/// listening socket's queue holds it, as for an instance that is slow to accept.
-pub(super) const MOST_SESSIONS: usize = 64;
 
 /// A listening socket the instance offers: a copy of the descriptor the front serves from, so
 /// that the offer outlives nothing but itself.
@@ -110,10 +102,6 @@ pub(crate) struct Offer {
     /// The cache whose lock is offered, where it holds one, to a taker that asks for the `ready`
     /// step.
     cache: Option<LocalCache>,
-    /// The most conversations held at once ([`MOST_SESSIONS`]).
-    most_sessions: usize,
-    /// Where the conversations held are counted for `/metricz`, with the cache's.
-    gauges: Option<Arc<IngestGauges>>,
 }
 
 /// What a request asks for.
@@ -158,8 +146,6 @@ impl Offer {
             ready_wait: None,
             mount: None,
             cache: None,
-            most_sessions: MOST_SESSIONS,
-            gauges: None,
         })
     }
 
@@ -198,7 +184,6 @@ impl Offer {
     /// once its writes in flight have ended, and unlocks if the successor is gone before this
     /// process ends (`written.rs`).
     pub(crate) fn with_lock(mut self, cache: LocalCache) -> Self {
-        self.gauges = Some(cache.ingest_gauges());
         self.cache = Some(cache);
         self
     }
@@ -214,13 +199,6 @@ impl Offer {
     /// called).
     pub(crate) fn with_accept_pause(mut self, pause: Duration) -> Self {
         self.accept_pause = pause;
-        self
-    }
-
-    /// The same, holding at most `most` conversations at once: the tests give a small one.
-    #[cfg(test)]
-    pub(crate) fn with_most_sessions(mut self, most: usize) -> Self {
-        self.most_sessions = most;
         self
     }
 
@@ -244,14 +222,8 @@ impl Offer {
         let mut sessions = FuturesUnordered::new();
         loop {
             let control = self.control();
-            if let Some(gauges) = &self.gauges {
-                gauges.set_handoff_sessions(sessions.len());
-            }
-            // At the bound no connection is accepted: the listening socket's queue holds the rest
-            // until a conversation ends.
-            let room = sessions.len() < self.most_sessions;
             tokio::select! {
-                accepted = accept(control.as_deref()), if room => {
+                accepted = accept(control.as_deref()) => {
                     let failed = accepted.is_err();
                     let said = accepted.map_err(|why| {
                         tracing::warn!("tierstore: the hand-off socket cannot accept: {why}");
@@ -619,9 +591,6 @@ impl Drop for Offer {
     }
 }
 
-#[cfg(test)]
-#[path = "offer_bound_tests.rs"]
-mod bound_tests;
 #[cfg(test)]
 #[path = "offer_ready_tests.rs"]
 mod ready_tests;

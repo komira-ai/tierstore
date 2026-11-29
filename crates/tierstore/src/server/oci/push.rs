@@ -527,7 +527,7 @@ impl OciFront {
             Err(answer) => return answer,
         };
         if let Err(refused) = self.room_for_a_chunk(staged.len()) {
-            return refused;
+            return *refused;
         }
         let size: u64 = staged.iter().map(|chunk| chunk.size).sum();
         let len = body.size_hint().exact();
@@ -567,7 +567,7 @@ impl OciFront {
             let stream = counted(source, None, Arc::clone(&tally));
             let slot = match self.detached_slot() {
                 Ok(slot) => slot,
-                Err(refused) => return refused,
+                Err(refused) => return *refused,
             };
             let key = format!("{}c{size:020}", self.upload_dir(id));
             let backend = Arc::clone(&self.backend);
@@ -655,7 +655,7 @@ impl OciFront {
         }
         let slot = match self.detached_slot() {
             Ok(slot) => slot,
-            Err(refused) => return refused,
+            Err(refused) => return *refused,
         };
         let tally = Arc::new(Tally::default());
         let reader = Pieces::new(body, idle);
@@ -784,7 +784,7 @@ impl OciFront {
         }
         let slot = match self.detached_slot() {
             Ok(slot) => slot,
-            Err(refused) => return refused,
+            Err(refused) => return *refused,
         };
         let key = self.prefix.key(&digest);
         let backend = Arc::clone(&self.backend);

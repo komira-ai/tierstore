@@ -95,7 +95,7 @@ impl OciBounds {
 impl OciFront {
     /// A slot for a detached call: 503 `UNAVAILABLE` with `Retry-After`, counted, if every one of
     /// [`MAX_DETACHED`] is taken.
-    pub(super) fn detached_slot(&self) -> Result<OwnedSemaphorePermit, Answer> {
+    pub(super) fn detached_slot(&self) -> Result<OwnedSemaphorePermit, Box<Answer>> {
         self.metrics.bounds.slots.take().ok_or_else(|| {
             let message = "the store is finishing as many calls as it can; retry after a moment";
             let mut response = error(
@@ -107,13 +107,13 @@ impl OciFront {
             response
                 .headers_mut()
                 .insert("retry-after", HeaderValue::from_static("1"));
-            (Outcome::Failed, response)
+            Box::new((Outcome::Failed, response))
         })
     }
 
     /// Refuses a chunk more for an upload that holds `held` chunks, if that is
     /// [`MAX_UPLOAD_CHUNKS`]: 400 `BLOB_UPLOAD_INVALID`, counted.
-    pub(super) fn room_for_a_chunk(&self, held: usize) -> Result<(), Answer> {
+    pub(super) fn room_for_a_chunk(&self, held: usize) -> Result<(), Box<Answer>> {
         let bounds = &self.metrics.bounds;
         if held < MAX_UPLOAD_CHUNKS {
             return Ok(());
@@ -127,6 +127,6 @@ impl OciFront {
             message,
             detail,
         );
-        Err((Outcome::Invalid, response))
+        Err(Box::new((Outcome::Invalid, response)))
     }
 }

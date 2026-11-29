@@ -23,7 +23,7 @@
 //! readers had stopped would answer nothing until then.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use rustix::io::Errno;
@@ -40,8 +40,9 @@ use crate::server::treefs::locked;
 /// The most commits whose thread runs at once, one `fs-commit` thread each (about 64 KB resident,
 /// so 16 MB). A node uploads through 8 to 32 slots of its cache, so about a hundred commits at
 /// once upload or wait for the cache; 256 is more than that with room for the commits that wait for
-/// a release or another commit. A rename past it is answered `EBUSY` at once, its file stays staged
-/// and the job's next rename of it is taken again.
+/// a release or another commit. A rename past it is never refused: it runs on the calling request's
+/// thread, as one whose thread cannot be made does, so the threads stay bounded by the limit and the
+/// requests that serve, and the rename waits for as long as it needs.
 pub(super) const MOST_COMMITS: usize = 256;
 
 /// The count of the commits whose thread runs, and what wakes a wait for none; and the uploads
@@ -53,8 +54,6 @@ pub(super) struct Commits {
     uploaded: Condvar,
     /// The most commits counted at once.
     limit: AtomicUsize,
-    /// The renames refused for want of room, since the start.
-    refused: AtomicU64,
 }
 
 impl Default for Commits {
@@ -65,7 +64,6 @@ impl Default for Commits {
             uploads: Mutex::new(Uploads::default()),
             uploaded: Condvar::new(),
             limit: AtomicUsize::new(MOST_COMMITS),
-            refused: AtomicU64::new(0),
         }
     }
 }
@@ -105,11 +103,10 @@ impl Drop for Uploading<'_> {
 struct Counted(Arc<Commits>);
 
 impl Counted {
-    /// Counts a commit that begins now, or none (counted as refused) when the most are counted.
+    /// Counts a commit that begins now, or none when the most are counted.
     fn begin(commits: &Arc<Commits>) -> Option<Self> {
         let mut count = locked(&commits.count);
         if *count >= commits.limit.load(Ordering::Acquire) {
-            let _ = commits.refused.fetch_add(1, Ordering::AcqRel);
             return None;
         }
         *count += 1;
@@ -253,15 +250,15 @@ impl PutSpace {
         Errno::BUSY
     }
 
-    /// Runs the rename on a thread of its own, or on this one if that cannot be made; or answers
-    /// `EBUSY` at once, with nothing done, when [`MOST_COMMITS`] threads run.
+    /// Runs the rename on a thread of its own, or on this one if that cannot be made or when
+    /// [`MOST_COMMITS`] threads run: a rename is never refused for want of room.
     fn hand_off<F>(self: &Arc<Self>, plan: Plan, done: F)
     where
         F: FnOnce(Result<(), Errno>) + Send + 'static,
     {
         let Some(counted) = Counted::begin(&self.commits) else {
             self.report_commits();
-            return done(Err(Errno::BUSY));
+            return done(self.run(&plan));
         };
         self.report_commits();
         // The job stays here until a thread takes it, so that a thread that is not made leaves it.
@@ -293,14 +290,14 @@ impl PutSpace {
         }
     }
 
-    /// Tells the node the commits that run on a thread of their own, their limit and the renames
+    /// Tells the node the commits that run on a thread of their own and their limit; none is
     /// refused.
     fn report_commits(&self) {
         let held = *locked(&self.commits.count);
         self.uploader.report(
             Holder::PutCommits,
             (held, self.commits.limit.load(Ordering::Acquire)),
-            self.commits.refused.load(Ordering::Acquire),
+            0,
         );
     }
 
@@ -344,12 +341,6 @@ impl PutSpace {
     #[cfg(test)]
     pub(in crate::server) fn limit_commits(&self, limit: usize) {
         self.commits.limit.store(limit, Ordering::Release);
-    }
-
-    /// The renames refused because the most commits ran.
-    #[cfg(test)]
-    pub(in crate::server) fn commits_refused(&self) -> u64 {
-        self.commits.refused.load(Ordering::Acquire)
     }
 
     /// The commits that run on a thread of their own and have not answered yet.

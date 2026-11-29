@@ -776,14 +776,15 @@ async fn a_cached_object_named_as_a_manifest_is_read_to_the_cap_and_one_byte_and
     );
 }
 
-/// Asserts that a hold lists at most `hydrate_max_blobs` blobs of a tree whose blobs the cache holds
+/// Asserts that a hold lists at most its bound of blobs of a tree whose blobs the cache holds
 /// all: with a bound of 2 and four files, the walk ends `cut` at the third, the hold lists two
 /// (the gauge reads 2), the third is counted as `too_many_blobs`, and the release says the two
 /// were present and the tree was cut. It would catch a walk that lists every blob the cache holds
 /// because none of them costs a fill.
 #[tokio::test]
 async fn a_walk_over_blobs_the_cache_holds_is_cut_at_the_holds_bound() {
-    let rig = rig_with("texpand-hold-cap", |config| config.prefetch.max_blobs = 2);
+    let rig = rig("texpand-hold-cap");
+    locked(&rig.cache.inner.prefetch.holds).list_max = 2;
     let mut blobs = Vec::new();
     for n in 1..=4 {
         let blob = stored(&rig, n, 300).await;
@@ -848,15 +849,21 @@ async fn holds_past_the_walk_bound_wait_with_their_trees_unwalked() {
         );
     }
     let counters = rig.cache.counters();
+    // The walk takes its permit before its manifest is asked for, so the gauges alone say nothing of
+    // the request: wait for the one request to reach the upstream (where the gate holds it), and
+    // then the gauges and the count cannot change until the gate opens.
+    let asked = || -> u64 {
+        roots
+            .iter()
+            .map(|root| rig.calls_on(Op::Get, &key_of(root)))
+            .sum()
+    };
+    until("the one walk asks for its manifest", || asked() == 1).await;
     until("one walk runs and two wait", || {
         read(&counters.walks_running) == 1 && read(&counters.walks_waiting) == 2
     })
     .await;
-    let asked: u64 = roots
-        .iter()
-        .map(|root| rig.calls_on(Op::Get, &key_of(root)))
-        .sum();
-    assert_eq!(asked, 1);
+    assert_eq!(asked(), 1);
 
     gate.add_permits(64);
     until("every tree is expanded", || {

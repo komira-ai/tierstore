@@ -11,8 +11,7 @@
 //!   a tree kept and the object `cas/l/<sha256>` are one entry, named by the digest. A blob the
 //!   cache does not hold is not pinned (it is counted as absent: the caller
 //!   pins it again once it has been read). A pin that would take the pinned bytes over
-//!   [`CacheConfig::pin_limit`], or that would add an owner-and-blob edge when `EDGES_MAX` are
-//!   held (`pin_set`), is refused, and the blob is counted as used, so that it is kept
+//!   [`CacheConfig::pin_limit`] is refused, and the blob is counted as used, so that it is kept
 //!   by recency only: pins buy speed, and running out of them must not stop a job.
 //! - [`LocalCache::unpin`] takes away every pin of a tree.
 //! - [`LocalCache::pins_live`] takes away every pin of another mount and of a tree not in the
@@ -75,8 +74,7 @@ pub enum PinError {
 pub struct PinAnswer {
     /// The blobs now pinned by the tree, those it pinned before included.
     pub pinned: usize,
-    /// The blobs refused because the pinned bytes would pass the limit, or the edges of the pins
-    /// would pass their bound; each was counted as used.
+    /// The blobs refused because the pinned bytes would pass the limit; each was counted as used.
     pub refused: usize,
     /// The blobs the cache does not hold.
     pub absent: usize,

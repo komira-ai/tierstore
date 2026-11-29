@@ -271,8 +271,8 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         let want = format!("tierstore_s3_put_failures_total{{reason=\"{reason}\"}} 0");
         assert_eq!(*line, want);
     }
-    let bounds = super::bounds::bound_families(0, 0, 0, 0)
-        + &super::bounds::detached_families(0, 0);
+    let bounds =
+        super::bounds::bound_families(0, 0, 0, 0) + &super::bounds::detached_families(0, 0);
     assert_eq!(lines[12..].join("\n") + "\n", bounds);
 }
 

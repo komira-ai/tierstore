@@ -11,7 +11,8 @@
 //! is made, and an attach that finds none is answered as ever and its tree is not prefetched (its
 //! opens fill on demand), counted in the refusals of the holder `prefetch_threads`
 //! (`local_cache/fs_holders.rs`). A thread remembers the blobs of its last [`BATCH`] only, so
-//! that it holds no set that grows with the tree.
+//! that it holds no set that grows with the tree; a blob repeated farther apart than that is asked
+//! again, which is idempotent.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -161,7 +162,9 @@ impl Core {
             return;
         };
         // The blobs seen since the set was last emptied, at most BATCH: a blob named again within
-        // them is filled once.
+        // them is filled once. A blob repeated farther apart than that is asked again, which is
+        // the cost of holding no set that grows with the tree; the repeat ask is idempotent (a
+        // blob already filled or pinned is answered at once).
         let mut seen = HashSet::new();
         let mut batch = Vec::new();
         let entries = (0..loaded.tree.len() as u32).filter_map(|index| loaded.tree.entry(index));

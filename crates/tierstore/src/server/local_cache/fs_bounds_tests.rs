@@ -5,7 +5,7 @@
 use super::{FsBounds, MOST_MOUNTS};
 use crate::server::local_cache::testing::Rig;
 
-fn report(mount: &str, process: u64, gauges: [u64; 3], totals: [u64; 3]) -> FsBounds {
+fn report(mount: &str, process: u64, gauges: [u64; 4], totals: [u64; 2]) -> FsBounds {
     FsBounds {
         mount: mount.to_owned(),
         process,
@@ -14,7 +14,7 @@ fn report(mount: &str, process: u64, gauges: [u64; 3], totals: [u64; 3]) -> FsBo
     }
 }
 
-/// The lines of the six families in the cache's `/metricz` text.
+/// The lines of the five families in the cache's `/metricz` text.
 fn families(rig: &Rig) -> Vec<String> {
     rig.cache
         .metrics()
@@ -32,7 +32,7 @@ fn families(rig: &Rig) -> Vec<String> {
         .collect()
 }
 
-/// Asserts the six families exactly: each with its `# TYPE` line before any mount reported, then
+/// Asserts the five families exactly: each with its `# TYPE` line before any mount reported, then
 /// the gauges of each mount's last report and its counters, the mounts in the order of their ids,
 /// a label value escaped.
 #[test]
@@ -44,15 +44,15 @@ fn the_families_render_each_mount_in_the_order_of_their_ids() {
             "# TYPE tierstore_fs_known_dirs gauge",
             "# TYPE tierstore_fs_tree_read_counts gauge",
             "# TYPE tierstore_fs_tree_reads_running gauge",
+            "# TYPE tierstore_fs_tree_reads_waiting gauge",
             "# TYPE tierstore_fs_known_dirs_cleared_total counter",
             "# TYPE tierstore_fs_tree_read_counts_cleared_total counter",
-            "# TYPE tierstore_fs_tree_reads_refused_total counter",
         ]
     );
     rig.cache
-        .fs_bounds_reported(report("z\"", 1, [2, 3, 4], [5, 6, 7]));
+        .fs_bounds_reported(report("z\"", 1, [2, 3, 4, 7], [5, 6]));
     rig.cache
-        .fs_bounds_reported(report("a", 2, [1, 0, 2], [0, 1, 0]));
+        .fs_bounds_reported(report("a", 2, [1, 0, 2, 0], [0, 1]));
     assert_eq!(
         families(&rig),
         [
@@ -65,15 +65,15 @@ fn the_families_render_each_mount_in_the_order_of_their_ids() {
             "# TYPE tierstore_fs_tree_reads_running gauge",
             "tierstore_fs_tree_reads_running{mount=\"a\"} 2",
             "tierstore_fs_tree_reads_running{mount=\"z\\\"\"} 4",
+            "# TYPE tierstore_fs_tree_reads_waiting gauge",
+            "tierstore_fs_tree_reads_waiting{mount=\"a\"} 0",
+            "tierstore_fs_tree_reads_waiting{mount=\"z\\\"\"} 7",
             "# TYPE tierstore_fs_known_dirs_cleared_total counter",
             "tierstore_fs_known_dirs_cleared_total{mount=\"a\"} 0",
             "tierstore_fs_known_dirs_cleared_total{mount=\"z\\\"\"} 5",
             "# TYPE tierstore_fs_tree_read_counts_cleared_total counter",
             "tierstore_fs_tree_read_counts_cleared_total{mount=\"a\"} 1",
             "tierstore_fs_tree_read_counts_cleared_total{mount=\"z\\\"\"} 6",
-            "# TYPE tierstore_fs_tree_reads_refused_total counter",
-            "tierstore_fs_tree_reads_refused_total{mount=\"a\"} 0",
-            "tierstore_fs_tree_reads_refused_total{mount=\"z\\\"\"} 7",
         ]
     );
 }
@@ -84,10 +84,10 @@ fn the_families_render_each_mount_in_the_order_of_their_ids() {
 #[test]
 fn each_counter_adds_what_each_processs_total_grew_by() {
     let rig = Rig::new("fs-holds-counters");
-    let refused = |rig: &Rig| -> String {
+    let cleared = |rig: &Rig| -> String {
         families(rig)
             .into_iter()
-            .find(|line| line.starts_with("tierstore_fs_tree_reads_refused_total{"))
+            .find(|line| line.starts_with("tierstore_fs_tree_read_counts_cleared_total{"))
             .and_then(|line| line.rsplit(' ').next().map(str::to_owned))
             .unwrap()
     };
@@ -100,8 +100,8 @@ fn each_counter_adds_what_each_processs_total_grew_by() {
     ];
     for (process, total, want) in steps {
         rig.cache
-            .fs_bounds_reported(report("m", process, [process, 0, 0], [0, 0, total]));
-        assert_eq!(refused(&rig), want, "{process} {total}");
+            .fs_bounds_reported(report("m", process, [process, 0, 0, 0], [0, total]));
+        assert_eq!(cleared(&rig), want, "{process} {total}");
     }
     assert!(
         families(&rig).contains(&"tierstore_fs_known_dirs{mount=\"m\"} 2".to_owned()),
@@ -115,7 +115,7 @@ fn mounts_past_the_bound_are_not_kept() {
     let rig = Rig::new("fs-holds-mounts");
     for at in 0..=MOST_MOUNTS {
         rig.cache
-            .fs_bounds_reported(report(&format!("m{at:03}"), 1, [1, 0, 0], [0, 0, 0]));
+            .fs_bounds_reported(report(&format!("m{at:03}"), 1, [1, 0, 0, 0], [0, 0]));
     }
     let kept = families(&rig)
         .iter()
@@ -123,6 +123,6 @@ fn mounts_past_the_bound_are_not_kept() {
         .count();
     assert_eq!(kept, MOST_MOUNTS);
     rig.cache
-        .fs_bounds_reported(report("m000", 1, [9, 0, 0], [0, 0, 0]));
+        .fs_bounds_reported(report("m000", 1, [9, 0, 0, 0], [0, 0]));
     assert!(families(&rig).contains(&"tierstore_fs_known_dirs{mount=\"m000\"} 9".to_owned()));
 }

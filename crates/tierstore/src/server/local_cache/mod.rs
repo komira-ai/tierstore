@@ -131,6 +131,7 @@
 //! changed on the disk; see [`scrub`].
 
 pub(super) mod attaches;
+mod cache_config;
 mod calls;
 pub(super) mod descriptors;
 mod disk;
@@ -287,10 +288,10 @@ pub use selfcheck::{LocalTierFailure, check_local};
 use fill::Pending;
 use hold::{Hold, Standing};
 use index::Index;
+pub(super) use ingest_gauges::IngestGauges;
 use keep::Sent;
 use layout::{Name, name_of};
 use metrics::{add, bump};
-pub(super) use ingest_gauges::IngestGauges;
 pub(super) use preparations::{Preparations, Preparing};
 pub(super) use queued_reads::QueuedReads;
 use revalidate::Verdict;
@@ -427,49 +428,6 @@ pub struct CacheConfig {
     pub head_before_put: bool,
     /// The queue of blobs filled before a read asks for them (see the module `prefetch`).
     pub prefetch: PrefetchConfig,
-}
-
-impl CacheConfig {
-    /// A cache in `path` of `budget` bytes, with the water marks at 90, 75 and 95 percent, a
-    /// floor of 10 percent free, a pin limit of half the budget, the fill sizes of the binary, and no writes.
-    #[must_use]
-    pub fn new(path: impl Into<PathBuf>, budget: u64, policies: Vec<(String, bool)>) -> Self {
-        Self {
-            path: path.into(),
-            budget,
-            high_water: 90,
-            low_water: 75,
-            critical: 95,
-            pin_limit: budget / 2,
-            free_floor: 10,
-            policies,
-            fill_chunk: FILL_CHUNK,
-            whole_limit: WHOLE_FILL_LIMIT,
-            max_concurrent_fills: MAX_CONCURRENT_FILLS,
-            fill_socket_concurrency: FILL_SOCKET_CONCURRENCY,
-            fill_socket_wait: FILL_SOCKET_WAIT,
-            max_concurrent_keeps: MAX_CONCURRENT_KEEPS,
-            keep_wait: KEEP_WAIT,
-            keep_deadline: KEEP_DEADLINE,
-            keep_queue_bytes: keep::KEEP_QUEUE_BYTES,
-            write_through: false,
-            forget_limit: FORGET_LIMIT,
-            pass_interval: PASS_INTERVAL,
-            lock_interval: LOCK_INTERVAL,
-            scrub_tick: SCRUB_TICK,
-            listing_calls: listing::LISTING_CALLS,
-            revalidate_after: None,
-            head_before_put: true,
-            prefetch: PrefetchConfig::default(),
-        }
-    }
-
-    /// The most the budget may be on a file system of `total` bytes: its size less the
-    /// `free_floor` percent that is kept free.
-    #[must_use]
-    pub fn room(&self, total: u64) -> u64 {
-        total.saturating_sub(percent_of(total, self.free_floor))
-    }
 }
 
 /// Refuses a read of a key that the proxy keeps for itself: the upstream may be a plain bucket

@@ -43,7 +43,6 @@ use crate::tree_manifest::{
 use super::super::fills::{AskError, Place, PlacedTree, Report, Until};
 use super::super::ino;
 use super::super::tree::Tree;
-use super::bounded::TOO_MANY_READS;
 use super::fetched::{Fetched, TreeAsked};
 use super::loaded::Loaded;
 use super::said::Failing;
@@ -233,10 +232,12 @@ impl Core {
     /// above, so a manifest the node did not fill (it failed)
     /// is filled by the read itself, and fails the read in the words it did before.
     ///
-    /// A read of manifests takes one of [`MOST_TREE_READS`](super::bounded::MOST_TREE_READS)
-    /// permits first, waiting for one while there is time before the end of [`TREE_READ`]; it fails
-    /// with [`TOO_MANY_READS`] when it has none by then, and holds the permit until the manifests
-    /// are flattened.
+    /// A read of manifests that flattens takes one of
+    /// [`MOST_TREE_READS`](super::bounded::MOST_TREE_READS) permits, after the root is filled and
+    /// found not to be a tree list, and holds it until the manifests are flattened (the part that
+    /// holds them and the entries in memory). It waits for a permit as long as it takes and is
+    /// never refused for want of one; the time of [`TREE_READ`] for its fetches begins when it has
+    /// the permit.
     ///
     /// A root whose file begins as a version 2 tree list is that list, the whole tree: the read
     /// stops at it, with no manifest read, and the tree is the list, mapped from the cache's file
@@ -272,11 +273,6 @@ impl Core {
                 .now()
                 .saturating_add(u64::try_from(TREE_READ.as_millis()).unwrap_or(u64::MAX)),
         };
-        // The permit is held until the manifests are flattened (the read holds them and the
-        // entries only until then); a read that finds none by `until` is refused.
-        let Some(permit) = self.tree_reads.enter(&until) else {
-            return Err(Unread::Failed(TOO_MANY_READS.to_owned()));
-        };
         let root = manifest_path(&self.settings.cache_path, &digest.to_string());
         if std::fs::metadata(&root).is_err() {
             let start = self.now();
@@ -284,6 +280,23 @@ impl Core {
             let ms = self.now().saturating_sub(start);
             fetched.asked_tree(TreeAsked { answer, ms });
         }
+        // A list holds no manifests in memory: no permit.
+        if is_list(&root).unwrap_or(false) {
+            fetched.listed();
+            self.report_fetched(fetched);
+            return self.list_of(digest, &root, None, |why: ImageFileError| {
+                Unread::Failed(format!("the tree list {digest}: {why}"))
+            });
+        }
+        // The permit is held until the manifests are flattened (the read holds them and the
+        // entries only until then); the wait for it is not part of the time of the fetches.
+        let permit = self.tree_reads.enter();
+        let until = Until {
+            clock: &*self.settings.clock,
+            end_ms: self
+                .now()
+                .saturating_add(u64::try_from(TREE_READ.as_millis()).unwrap_or(u64::MAX)),
+        };
         // Whether the root is a tree list, which the read of the root finds and then stops at.
         let list = AtomicBool::new(false);
         // The root's bytes, or none for a root that is a tree list.
@@ -325,8 +338,7 @@ impl Core {
             hook(self);
         }
         drop(permit);
-        self.fills.report(Report::Fetched(fetched.counts()));
-        self.fills.report(Report::Levels(fetched.levels()));
+        self.report_fetched(fetched);
         if list.load(Ordering::Acquire) {
             let failed =
                 |why: ImageFileError| Unread::Failed(format!("the tree list {digest}: {why}"));
@@ -343,6 +355,12 @@ impl Core {
                 Unread::Failed(why.to_string())
             }
         })
+    }
+
+    /// Tells the node what a read fetched and the levels it went down.
+    fn report_fetched(&self, fetched: &Fetched) {
+        self.fills.report(Report::Fetched(fetched.counts()));
+        self.fills.report(Report::Levels(fetched.levels()));
     }
 
     /// The tree at the fs location `path` that is the image of the tree `tree`: the list in

@@ -733,47 +733,49 @@ fn holder(rig: &Rig, family: &str) -> u64 {
     )
 }
 
-/// Asserts that a socket serving at most two connections serves two, answers a third with the busy
-/// line and closes it, counts the refusal and shows two held of a limit of two on `/metricz`, and
-/// serves a new connection once one of the two has closed.
+/// Asserts that a socket serving at most two connections serves two and shows two held of a limit
+/// of two on `/metricz`; that a third and a fourth connection, which wait in the backlog with their
+/// request sent, are each answered (none is answered busy or closed) once a place has freed; that
+/// the connections served never pass two and none is counted refused; and that dropping the socket
+/// while a connection waits for a place ends it.
 #[test]
-fn connections_past_the_limit_are_answered_busy_and_closed() {
+fn connections_past_the_limit_wait_for_a_place_and_are_then_answered() {
     let rig = Rig::new("tfs-control-limit", sample());
     let path = rig.dir.path().join("control.sock");
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let served = Control::serve_bounded(rig.core.clone(), listener, &path, 2).unwrap();
-    let (mut first, mut second) = (Client::connect(&path), Client::connect(&path));
+    let (first, mut second) = (Client::connect(&path), Client::connect(&path));
+    let mut first = first;
+    let empty = json!({"ok": true, "attachments": []});
     for client in [&mut first, &mut second] {
-        assert_eq!(
-            client.ask("attachments"),
-            json!({"ok": true, "attachments": []})
-        );
+        assert_eq!(client.ask("attachments"), empty);
     }
     assert_eq!(holder(&rig, "held"), 2);
     assert_eq!(holder(&rig, "limit"), 2);
+    let send = |client: &mut Client| {
+        client.read.get_mut().write_all(b"attachments\n").unwrap();
+    };
     let mut third = Client::connect(&path);
+    send(&mut third);
+    drop(first);
     let mut line = String::new();
     assert!(third.read.read_line(&mut line).unwrap() > 0);
-    assert_eq!(
-        serde_json::from_str::<Value>(&line).unwrap(),
-        json!({"ok": false, "error": "busy"})
-    );
-    line.clear();
-    assert_eq!(
-        third.read.read_line(&mut line).unwrap(),
-        0,
-        "closed after the answer"
-    );
-    assert_eq!(holder(&rig, "refused_total"), 1);
-    assert_eq!(holder(&rig, "held"), 2);
-    drop(first);
-    crate::server::treefs::testing::until(|| holder(&rig, "held") == 1);
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), empty);
     let mut fourth = Client::connect(&path);
-    assert_eq!(
-        fourth.ask("attachments"),
-        json!({"ok": true, "attachments": []})
-    );
-    assert_eq!(holder(&rig, "held"), 2);
-    assert_eq!(holder(&rig, "refused_total"), 1);
+    send(&mut fourth);
+    drop(second);
+    line.clear();
+    assert!(fourth.read.read_line(&mut line).unwrap() > 0);
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), empty);
+    assert_eq!(holder(&rig, "refused_total"), 0);
+    let mut fifth = Client::connect(&path);
+    send(&mut fifth);
+    // `third` and `fourth` hold the two places; the fifth waits, and the stop ends the wait.
+    let most = served
+        .sessions
+        .most
+        .load(std::sync::atomic::Ordering::Acquire);
     drop(served);
+    assert_eq!(most, 2);
+    drop((third, fourth, fifth));
 }
