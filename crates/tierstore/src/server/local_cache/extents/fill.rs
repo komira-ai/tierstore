@@ -105,10 +105,12 @@ type FlightKey = (String, u64, u64, String);
 /// The most flights that run at once, over all packs. A flight is a task that waits for a permit of
 /// `fill_socket_concurrency` (16 by default) and then reads, so the flights past those that read
 /// are parked requests: the farm's few thousand store requests a minute, each a fill of a second
-/// or two, are a hundred flights at most. A flight holds about 1.5 KiB and the parts of a fill of
-/// parts, up to a couple of thousand of about 130 bytes, so 2,048 flights are 3 MiB of
-/// single-range flights and 0.5 GiB at the worst of a pack's groups of parts.
-pub(super) const FLIGHTS_MAX: usize = 2048;
+/// or two, are a hundred flights at most, and while the upstream stalls each waits up to
+/// `fill_socket_wait` (60 s), so 80 new ranges a second park about 4,800. A flight holds about
+/// 1.5 KiB and the parts of a fill of parts, up to a couple of thousand of about 130 bytes, so
+/// 8,192 flights are 12 MiB of single-range flights and 2 GiB at the worst of a pack's groups of
+/// parts.
+pub(super) const FLIGHTS_MAX: usize = 8192;
 
 /// The flights, the counters and the lock of the writes of sidecars.
 #[derive(Debug)]

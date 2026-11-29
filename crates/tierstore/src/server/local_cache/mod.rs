@@ -288,7 +288,6 @@ pub use selfcheck::{LocalTierFailure, check_local};
 use fill::Pending;
 use hold::{Hold, Standing};
 use index::Index;
-pub(super) use ingest_gauges::IngestGauges;
 use keep::Sent;
 use layout::{Name, name_of};
 use metrics::{add, bump};
@@ -497,7 +496,7 @@ pub(super) struct Inner {
     queued_reads: Arc<queued_reads::QueuedReads>,
     /// The counts of the mount provider's sources and preparations (`preparations`).
     preparations: Arc<preparations::Preparations>,
-    /// The sizes of the put ingest and of the hand-off's control socket (`ingest_gauges`).
+    /// The size of the put ingest's queue (`ingest_gauges`).
     ingest_gauges: Arc<ingest_gauges::IngestGauges>,
     /// Whether a pass of the eviction is running.
     evicting: AtomicBool,

@@ -19,10 +19,7 @@ fn dir(build: &str, job_name: &str) -> JobDir {
 #[tokio::test]
 async fn the_queue_holds_at_most_its_bound_while_every_put_is_running() {
     let bench = Bench::new("ingest-bound-queue");
-    let bounds = Bounds {
-        queued: 4,
-        ..Bounds::default()
-    };
+    let bounds = Bounds { queued: 4 };
     let ingest = PutIngest::new(bench.cache.clone(), bench.root.clone()).within(bounds);
     let mut run = Run::new(&ingest, Ledger::default());
     for _ in 0..MOST_PUTS {

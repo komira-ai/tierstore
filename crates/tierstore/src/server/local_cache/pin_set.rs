@@ -57,7 +57,7 @@ struct Pin {
 }
 
 /// The pins of the cache.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct PinSet {
     by_blob: HashMap<String, Pin>,
     by_owner: BTreeMap<Arc<Owner>, BTreeSet<String>>,
@@ -69,19 +69,6 @@ pub(super) struct PinSet {
     dirty: bool,
     /// When the file was last written, on the cache's clock in milliseconds.
     written: Option<u64>,
-}
-
-impl Default for PinSet {
-    fn default() -> Self {
-        Self {
-            by_blob: HashMap::new(),
-            by_owner: BTreeMap::new(),
-            edges: 0,
-            bytes: 0,
-            dirty: false,
-            written: None,
-        }
-    }
 }
 
 /// The file `<cache>/pins`: the pins of each tree, as the digests of its blobs. Keys a later
