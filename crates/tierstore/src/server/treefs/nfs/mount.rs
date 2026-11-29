@@ -222,6 +222,10 @@ pub(super) struct Mounter {
     dead_after: u64,
     /// The user id of the mount user, once found: an unmount does not ask again.
     uid: Arc<OnceLock<u32>>,
+    /// The mount point as it resolves, found at the first look ([`Mounter::is_mounted`]): a later
+    /// look, the watch's (`watch.rs`) among them, does not resolve the path again, so it touches
+    /// nothing below a mount whose server may not answer.
+    real: Arc<OnceLock<PathBuf>>,
 }
 
 impl Mounter {
@@ -244,6 +248,7 @@ impl Mounter {
             limit: settings.unmount_wait,
             dead_after: dead.as_secs() + u64::from(dead.subsec_nanos() > 0),
             uid: Arc::new(OnceLock::new()),
+            real: Arc::new(OnceLock::new()),
         }
     }
 
@@ -343,7 +348,8 @@ impl Mounter {
 
     /// Whether something is mounted at the mount point now (a server that restarts finds the mount
     /// of the one before it, which the clients' hard mount waits on, and must not mount again on
-    /// top of it).
+    /// top of it). The listing is matched against the mount point as written and as it resolved at
+    /// the first look of this mounter (`mount` prints the resolved path).
     ///
     /// # Errors
     /// [`NfsError::Run`] for a listing that could not be run, or that did not end within its limit.
@@ -355,8 +361,9 @@ impl Mounter {
                 source: std::io::Error::new(std::io::ErrorKind::TimedOut, self.said(&listing)),
             });
         }
-        let real =
-            std::fs::canonicalize(&self.mountpoint).unwrap_or_else(|_| self.mountpoint.clone());
+        let real = self.real.get_or_init(|| {
+            std::fs::canonicalize(&self.mountpoint).unwrap_or_else(|_| self.mountpoint.clone())
+        });
         let marks = [
             format!(" on {} (", self.mountpoint.display()),
             format!(" on {} (", real.display()),

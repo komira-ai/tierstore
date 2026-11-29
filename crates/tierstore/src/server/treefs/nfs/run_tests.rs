@@ -3,6 +3,7 @@
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,12 +26,15 @@ use nfsserve::tcp::NFSTcpListener;
 type Check = Box<dyn FnOnce() -> bool + Send>;
 
 /// Records the commands (and the process's own `unmount(2)`, as the call `unmount(2) <path>`),
-/// answers every one with success unless told to fail the mount, `umount`, the forced unmount or
-/// the `unmount(2)`, and keeps a listing of the mounts that a mount adds its line to and an
-/// unmount empties.
+/// answers every one with success unless told to fail the mount, `umount`, the forced unmount, the
+/// `unmount(2)` or the listing, and keeps a listing of the mounts that a mount adds its line to and
+/// an unmount empties.
 pub(super) struct Recorder {
     calls: Mutex<Vec<Vec<String>>>,
-    mount_works: bool,
+    /// Whether the mount works; if not it says `refused`.
+    mount_works: AtomicBool,
+    /// Whether the listing of the mounts is killed at its limit.
+    listing_fails: AtomicBool,
     /// Whether `umount` unmounts; if not it says `Resource busy`.
     umount_works: bool,
     /// Whether `diskutil unmount force` unmounts.
@@ -61,7 +65,8 @@ impl Recorder {
     fn made(mount_works: bool, listing: String) -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
-            mount_works,
+            mount_works: AtomicBool::new(mount_works),
+            listing_fails: AtomicBool::new(false),
             umount_works: true,
             force_works: true,
             syscall_works: true,
@@ -144,6 +149,16 @@ impl Recorder {
         *locked(&self.checked)
     }
 
+    /// Makes the mounts from here on work, or say `refused`.
+    pub(super) fn mounts_work(&self, works: bool) {
+        self.mount_works.store(works, Ordering::SeqCst);
+    }
+
+    /// Makes the listings of the mounts from here on be killed at their limit, or answer.
+    pub(super) fn listing_fails(&self, fails: bool) {
+        self.listing_fails.store(fails, Ordering::SeqCst);
+    }
+
     /// Empties the listing of the mounts, as an unmount by hand does.
     pub(super) fn unmounted_by_hand(&self) {
         locked(&self.listing).clear();
@@ -195,8 +210,16 @@ impl Runner for Recorder {
         {
             *locked(&self.checked) = Some(check());
         }
+        if argv[0] == "/sbin/mount" && self.listing_fails.load(Ordering::SeqCst) {
+            return Ok(Ran {
+                success: false,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: true,
+            });
+        }
         let (success, stderr) = match argv[0].as_str() {
-            "/sbin/mount_nfs" if self.mount_works => {
+            "/sbin/mount_nfs" if self.mount_works.load(Ordering::SeqCst) => {
                 *locked(&self.listing) = line_of(std::path::Path::new(&argv[4]));
                 (true, "")
             }

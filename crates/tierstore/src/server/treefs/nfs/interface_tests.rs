@@ -11,6 +11,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -336,6 +337,58 @@ async fn a_restart_with_the_mount_up_makes_no_second_mount() {
         .unwrap()
         .unwrap();
     assert_eq!(programs(&runner)[made..], [LISTING, LISTING, UMOUNT]);
+}
+
+/// Asserts, through the whole node, that `/readyz` follows the mount of the `fs` interface: 200
+/// while the export is listed; 503 with `not mounted: <mount point>` once the watch finds it gone
+/// (a Mac whose mount went while the process served) and while the mount cannot be made again;
+/// 200 again once the watch has mounted it; and that the stop ends the watch and unmounts. Catches a node that answers `/readyz` 200 with no mount, which hostkeeper and the
+/// update hook then call a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readyz_is_503_while_the_mount_is_gone_and_200_once_the_watch_mounts_it() {
+    let node = NfsNode::new("nfs-one-watch");
+    let settings = node.settings("127.0.0.1:0", "127.0.0.1:0");
+    let runner = Recorder::new(true);
+    let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let mut system = node.service(&settings, &runner, handle);
+    system.nfs = system.nfs.map(|nfs| nfs.watching(Duration::from_millis(1)));
+    let mut started = start(
+        settings,
+        upstream,
+        (system, Arc::clone(&runner)),
+        None,
+        None,
+    );
+    let (addresses, _) = within("the node serves", &mut started.bound).await.unwrap();
+    assert_eq!(
+        probe(addresses.s3, "/readyz").await,
+        (200, "ready read-write".to_owned())
+    );
+
+    runner.mounts_work(false);
+    runner.unmounted_by_hand();
+    let gone = (503, format!("not mounted: {}", node.mountpoint().display()));
+    while probe(addresses.s3, "/readyz").await != gone {
+        tokio::task::yield_now().await;
+    }
+    assert!(!runner.has_mount());
+    runner.mounts_work(true);
+    while probe(addresses.s3, "/readyz").await.0 != 200 {
+        tokio::task::yield_now().await;
+    }
+    assert!(runner.has_mount());
+    assert_eq!(
+        probe(addresses.s3, "/readyz").await,
+        (200, "ready read-write".to_owned())
+    );
+
+    started.stop.send(()).unwrap();
+    within("the node ends", started.ended)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(programs(&runner).last().map(String::as_str), Some(UMOUNT));
+    assert!(!runner.has_mount());
 }
 
 /// A store whose reads wait for the test once it is armed: the request of an S3 client that reaches
