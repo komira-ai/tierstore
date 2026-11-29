@@ -7,16 +7,19 @@
 //! interface holds a mount, and a restart would drop it under running jobs: `prepare` refuses
 //! such an update unless the params say `mode = "restart"`.
 //!
-//! The way is decided from the params and the releases' capabilities alone, in `prepare`,
-//! `cutover` and `rollback` alike; the record holds no mode.
+//! For a release the way is decided from the params and the releases' capabilities alone, in
+//! `prepare`, `cutover` and `rollback` alike; the record holds no mode. For a config package
+//! (`Package::Config`) `prepare` decides it the same way, with the binary that serves as both
+//! releases, and records a hand-over (`mode = "handover"`), which `cutover` and `rollback` read.
 
 use std::path::Path;
 
 use super::super::HANDOFF_EXEC_CAPABILITY;
 use super::super::params::Params;
-use super::super::report::{Done, Reason};
+use super::super::record::{Mode, Record};
+use super::super::report::{Class, Done, Reason};
 use super::super::shape::fs_interface;
-use super::Ctx;
+use super::{Ctx, Package};
 
 /// The way of an update.
 #[derive(Debug, PartialEq, Eq)]
@@ -29,11 +32,15 @@ enum Way {
 }
 
 impl Ctx<'_, '_> {
-    /// Whether the update the params describe is a hand-over. A first install, an update whose
-    /// params name the fs job (a Mac of the old layout, whose fs job runs the same binary) or say
-    /// `mode = "restart"`, every update of a package that carries no binary, and an update between releases of which one lacks the word, are
-    /// restarts. The releases are asked only when the params do not decide.
-    pub(super) fn hands_over(&self, params: &Params) -> Result<bool, Done> {
+    /// Whether the update the params describe, whose record is `record`, is a hand-over. A first
+    /// install, an update whose params name the fs job (a Mac of the old layout, whose fs job runs
+    /// the same binary) or say `mode = "restart"`, and an update between releases of which one
+    /// lacks the word, are restarts; the releases are asked only when the params do not decide.
+    /// A config package's update is the hand-over its `prepare` recorded.
+    pub(super) fn hands_over(&self, params: &Params, record: &Record) -> Result<bool, Done> {
+        if let Package::Config { .. } = self.package {
+            return Ok(record.mode == Some(Mode::Handover));
+        }
         Ok(self.way(params)? == Way::HandOver)
     }
 
@@ -41,17 +48,30 @@ impl Ctx<'_, '_> {
         let Some(previous) = &params.previous else {
             return Ok(Way::Restart(Vec::new()));
         };
-        if !self.releases || self.fs.is_some() || params.declared_restart {
+        if self.fs.is_some() || params.declared_restart {
             return Ok(Way::Restart(Vec::new()));
         }
+        // A config package's releases are both the binary that serves, which is asked once.
+        let asked = match self.package {
+            Package::Release => vec![
+                (
+                    format!("the staged release {}", params.staged_release.display()),
+                    &params.staged_release,
+                ),
+                (
+                    format!("the previous release {}", previous.release.display()),
+                    &previous.release,
+                ),
+            ],
+            Package::Config { .. } => {
+                vec![("the binary that serves".to_owned(), &params.staged_release)]
+            }
+        };
         let mut lacking = Vec::new();
-        for (which, release) in [
-            ("staged", &params.staged_release),
-            ("previous", &previous.release),
-        ] {
+        for (which, release) in asked {
             let words = self.ports.host.capabilities(release)?;
             if !words.iter().any(|word| word == HANDOFF_EXEC_CAPABILITY) {
-                lacking.push(format!("the {which} release {}", release.display()));
+                lacking.push(which);
             }
         }
         Ok(if lacking.is_empty() {
@@ -99,14 +119,21 @@ impl Ctx<'_, '_> {
             .check_config(&params.staged_release, config)?
         {
             None => Ok(()),
-            Some(line) => Err(Done::fail(
-                Reason::ConfigRefused,
-                format!(
-                    "the staged release {} refuses {}: {line}",
-                    params.staged_release.display(),
-                    config.display()
-                ),
-            )),
+            Some(line) => {
+                let mut done = Done::fail(
+                    Reason::ConfigRefused,
+                    format!(
+                        "the staged release {} refuses {}: {line}",
+                        params.staged_release.display(),
+                        config.display()
+                    ),
+                );
+                // A config package's file is the package's own: the release is at fault.
+                if !self.releases() {
+                    done.report.class = Class::Release;
+                }
+                Err(done)
+            }
         }
     }
 }

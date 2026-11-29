@@ -1,39 +1,97 @@
 //! The steps of the config hook on a Mac.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use super::super::super::launchd_tests::fake as mac;
 use super::super::super::{
-    Done, FS_CONFIG_FILE, LAUNCHD_PLIST, LaunchdPorts, Marker, Params, Reason, Record, Step,
+    Done, FS_CONFIG_FILE, HANDOFF_EXEC_CAPABILITY, Host, LAUNCHD_PLIST, LaunchdPorts, Marker,
+    Params, Reason, Record, Step,
 };
-use super::super::{Common, Running, launchd_step};
+use super::super::{Common, Running, launchd_step, staged_copy};
 use super::{Files, Mem, PKG_NEW, PKG_OLD, in_flight, lin, staged};
 use Step::{Cleanup, Cutover, Prepare, Rollback, Uninstall, Verify};
 
-/// A Mac: one launchd job running the binary of `mac::OLD`, the config hook's record is the
-/// fake's, the release's record is `service`.
+/// The node's file the config package before `PKG_NEW` installed, and that `PKG_NEW` stages.
+pub(super) const FILE_OLD: &str = "[server]\n";
+pub(super) const FILE_NEW: &str = "[server]\n# the config package 1.1.0\n";
+
+/// A Mac: one launchd job running the binary of `mac::OLD` on the file at `mac::CONFIG` of
+/// `files` (the job reads it there when it starts or executes the next image), the config hook's
+/// record is the fake's, the release's record is `service`. A step is run as hostkeeper runs it:
+/// the staged file is put in place before `cutover` (`activate`), and the file before it put back
+/// before `rollback`.
 pub(super) struct Mac {
     pub(super) fake: mac::Fake,
-    pub(super) files: Files,
+    pub(super) files: Rc<Files>,
     pub(super) service: Mem,
+    /// The node's file before the package's `activate` replaced it.
+    before: RefCell<Option<String>>,
 }
 
 impl Mac {
+    /// A Mac whose binary lists the hand-over to the next image, as every release since
+    /// komira-ai/tierstore#458 does on a Mac.
     pub(super) fn new() -> Mac {
-        let files = Files::new(&[]);
-        files.put(Path::new(mac::CONFIG), "[server]\n");
-        files.put(&staged(mac::CONFIG), "[server]\n");
+        Mac::listing(&[HANDOFF_EXEC_CAPABILITY])
+    }
+
+    /// A Mac whose binary lists `capabilities`.
+    pub(super) fn listing(capabilities: &[&str]) -> Mac {
+        let files = Rc::new(Files::new(capabilities));
+        files.put(Path::new(mac::CONFIG), FILE_OLD);
+        files.put(&staged(mac::CONFIG), FILE_NEW);
+        let fake = mac::Fake::new();
+        let read = Rc::clone(&files);
+        fake.read_through(Box::new(move || {
+            read.texts.borrow().get(Path::new(mac::CONFIG)).cloned()
+        }));
         Mac {
-            fake: mac::Fake::new(),
+            fake,
             files,
             service: Mem::holding(Some(&Record::idle(None))),
+            before: RefCell::new(None),
         }
     }
 
+    /// What hostkeeper does to the node's file before `step` of the package `params` name:
+    /// `activate` (before `cutover`) puts the package's staged file in place, keeping the one it
+    /// replaces, and a `rollback` puts that one back; each `prepare` begins another package.
+    fn hostkeeper_before(&self, step: Step, params: &Params) {
+        let installed = Path::new(mac::CONFIG);
+        match step {
+            Prepare => *self.before.borrow_mut() = None,
+            Cutover => {
+                let staged = staged_copy(&params.staged_release, installed);
+                let Some(text) = self.files.config(&staged).ok().flatten() else {
+                    return;
+                };
+                if self.before.borrow().is_none() {
+                    *self.before.borrow_mut() = self.files.config(installed).ok().flatten();
+                }
+                self.files.put(installed, &text);
+            }
+            Rollback => {
+                if let Some(text) = self.before.borrow_mut().take() {
+                    self.files.put(installed, &text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The digest of the file installed at the node's path.
+    pub(super) fn installed_sha(&self) -> String {
+        let text = self.files.config(Path::new(mac::CONFIG)).ok().flatten();
+        crate::server::build_info::config_sha256(&text.unwrap_or_default())
+    }
+
     pub(super) fn step(&self, step: Step, params: &Params) -> Done {
+        self.hostkeeper_before(step, params);
         let running = Running {
-            host: &self.files,
+            host: &*self.files,
             release: Path::new(mac::OLD),
         };
         let ports = LaunchdPorts {
@@ -79,20 +137,24 @@ fn loaded() -> String {
     format!("launchd.loaded {}", mac::LABEL)
 }
 
-/// Asserts that a config update on a Mac restarts the job (the config hook's bootout, then the
-/// arm's look, bootout of a job no longer loaded, and bootstrap), and that
-/// `cleanup` ends it with the three markers and the version of the serving build.
+/// Asserts that a config update of a Mac whose files are not a build node's (no process to hand
+/// over to: `[local_cache]` is the shape the next image is handed) restarts the job (the arm's
+/// look, which finds the job on the file before, its bootout and bootstrap), that the job then
+/// runs on the new file, and that `cleanup` ends it with the three markers and the version of the
+/// serving build.
 #[test]
 fn a_mac_config_update_restarts_the_job_and_commits() {
     let node = Mac::new();
     let p = mac_update();
     node.go(&p, &[Prepare]);
     assert!(node.fake.launchd_calls().is_empty());
+    assert_eq!(node.fake.record().mode, None);
     node.go(&p, &[Cutover]);
     assert_eq!(
         node.fake.launchd_calls(),
-        [bootout(), loaded(), bootout(), bootstrap()]
+        [loaded(), bootout(), bootstrap()]
     );
+    assert_eq!(node.fake.read_sha(), Some(node.installed_sha()));
     node.go(&p, &[Verify, Cleanup]);
     let record = node.fake.record();
     assert!(!record.updating);
@@ -113,7 +175,7 @@ fn the_first_config_package_of_a_mac_also_boots_the_job_out_and_in() {
     node.go(&p, &[Prepare, Cutover]);
     assert_eq!(
         node.fake.launchd_calls(),
-        [bootout(), loaded(), bootout(), bootstrap()]
+        [loaded(), bootout(), bootstrap()]
     );
 }
 

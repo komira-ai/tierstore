@@ -16,6 +16,7 @@ mod lifecycle;
 mod mount_check;
 mod package;
 mod package_check;
+mod package_config;
 mod package_provider;
 mod refusals;
 mod rollback;
