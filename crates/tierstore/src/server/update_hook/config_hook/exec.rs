@@ -142,7 +142,7 @@ mod tests {
     /// Asserts that each change the next image would refuse in the offer is named, alone and
     /// together: another `local_cache.path`, another NFS address (and one that is no address), an
     /// `fs` interface added or removed, a file of another shape (with `[hot_store]`, without
-    /// `[local_cache]`) on either side, and a text that is not TOML. Catches a hand-over whose new
+    /// `[local_cache]` or without `[cold_store]`) on either side, and a text that is not TOML. Catches a hand-over whose new
     /// image refuses the offer and exits, which launchd answers with a start that unmounts.
     #[test]
     fn each_change_the_next_image_would_refuse_is_named() {
@@ -168,6 +168,8 @@ mod tests {
         assert_eq!(not_carried(&hot, &base), [shape]);
         let no_cache = base.replace("[local_cache]", "[other]");
         assert_eq!(not_carried(&base, &no_cache), [shape, cache]);
+        let no_upstream = base.replace("[cold_store]", "[other]");
+        assert_eq!(not_carried(&base, &no_upstream), [shape]);
         assert_eq!(
             not_carried(&base, &mac(", nfs = { listen = \"127.0.0.1:1\" }", "/d")),
             [cache, nfs]

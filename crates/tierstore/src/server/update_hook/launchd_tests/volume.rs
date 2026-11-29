@@ -496,3 +496,23 @@ fn the_fakes_look_up_answers_only_within_a_listed_mount() {
     let trees = Path::new(FS_MOUNT).join("trees");
     assert_eq!(fake.is_dir(&trees), Ok(true));
 }
+
+/// Asserts that a `verify` whose params name no configuration file verifies with no look at a
+/// mount, though the volume is gone: there is no file to read a mount point from, and the volume
+/// is proved only where the node's file has an `fs` interface. Catches a `verify` that refuses
+/// every update whose params leave the file out.
+#[test]
+fn verify_with_params_that_name_no_file_proves_no_volume() {
+    let fake = switched();
+    fake.advance(&[Prepare, Cutover]);
+    fake.set_volume(Volume::NotMounted);
+    let before = fake.log().len();
+    let mut params = fake.params();
+    params.config_file = None;
+    assert_ok(&fake.run_with(Verify, &params, LABEL));
+    assert!(fake.record().has(Marker::Verified));
+    assert!(!named_any(
+        &fake.log()[before..],
+        &["host.mounted", "host.is_dir"]
+    ));
+}
