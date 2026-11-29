@@ -21,7 +21,12 @@ fn server(gone: &Arc<AtomicBool>) -> Arc<Server> {
     let gone = Arc::clone(gone);
     let check: ReadyCheck = Arc::new(move || gone.load(Ordering::SeqCst).then(|| GONE.to_owned()));
     let config = ServerConfig::new("bucket", "key", "secret", Arc::new(SystemClock));
-    Server::with_ready_check(Arc::new(MemoryBackend::new()), config, Some(check))
+    Server::with_ready_check(
+        Arc::new(MemoryBackend::new()),
+        config,
+        Some(check),
+        super::super::process::Source::None,
+    )
 }
 
 /// The status and body of a GET of `path`.
