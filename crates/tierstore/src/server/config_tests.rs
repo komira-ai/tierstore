@@ -171,7 +171,8 @@ fn a_file_is_read_from_its_path_and_its_refusals_name_it() {
 #[test]
 fn a_file_read_from_its_path_carries_its_digest_in_every_shape() {
     let dir = TestDir::under(std::env::temp_dir(), "tierstore-config-digest");
-    let cache = "\n[local_cache]\npath = \"/var/lib/tierstore-cache\"\nbudget = \"40GiB\"\n";
+    let cache = "\n[local_cache]\npath = \"/var/lib/tierstore-cache\"\nbudget = \"40GiB\"\n\n\
+                 [[policy]]\nprefix = \"cas/\"\ncache = true\n";
     let hot = "[hot_store]\nkind   = \"memory\"\nbudget = 1000\n";
     let cold = MINIMAL.replace(hot, "");
     let shapes = [
