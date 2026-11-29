@@ -162,9 +162,10 @@ impl ReadCounts {
 }
 
 /// The permits for the reads of trees of manifests: at most [`MOST_TREE_READS`] reads run at once.
-/// A read that finds none waits for one to be given back, as long as it takes: the wait is not part
-/// of the time the read's own fetches are bounded by (`TREE_READ`, which begins when the permit is
-/// had), and no read is refused for want of a permit; each permit is held for at most that time.
+/// A read that finds none waits for one to be given back, as long as it takes, and no read is
+/// refused for want of a permit: the wait is part of the read's one bound (`TREE_READ`), so a
+/// fill of a manifest after it has what is left of that time, and a manifest the cache holds is
+/// read whatever the time.
 pub(super) struct TreeReads {
     /// The reads that run.
     running: Mutex<usize>,

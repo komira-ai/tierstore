@@ -113,7 +113,8 @@ fn reading(rig: &Rig) -> std::thread::JoinHandle<Result<(), Unread>> {
 }
 
 /// Asserts that a read that finds no permit is not refused when the time of a read has passed
-/// while it waits (the clock is moved by the test): it is served when the permit is given back,
+/// while it waits (the clock is moved by the test; the tree's manifests are in the cache, which a
+/// read reads whatever the time): it is served when the permit is given back,
 /// the reads that run stay at the permit meanwhile, and a read that comes after is served.
 #[test]
 fn a_read_that_waits_past_the_time_of_a_read_is_served_not_refused() {

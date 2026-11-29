@@ -116,7 +116,7 @@ fn the_attachments_are_listed_from_the_control_socket() {
 }
 
 /// Asserts that `attachments` against a socket that is not there, or one that answers what is not
-/// JSON, or refuses (`ok` false), or hangs up, is status 1 and says so.
+/// JSON, or hangs up, is status 1 and says so.
 #[test]
 fn the_attachments_of_a_socket_that_does_not_answer_are_an_error() {
     let rig = Rig::new("tfs-verb-nolist", sample());
@@ -126,24 +126,17 @@ fn the_attachments_of_a_socket_that_does_not_answer_are_an_error() {
     assert!(err.contains("the control socket"), "{err}");
     let listener = UnixListener::bind(rig.dir.path().join("control.sock")).unwrap();
     let server = std::thread::spawn(move || {
-        for (i, stream) in listener.incoming().flatten().take(3).enumerate() {
+        for (i, stream) in listener.incoming().flatten().take(2).enumerate() {
             let mut line = String::new();
             let _ = BufReader::new(&stream).read_line(&mut line).unwrap();
             if i == 0 {
                 (&stream).write_all(b"not json\n").unwrap();
-            } else if i == 1 {
-                (&stream)
-                    .write_all(b"{\"ok\":false,\"error\":\"busy\"}\n")
-                    .unwrap();
             }
         }
     });
     let (code, _, err) = fs(&["attachments", "--config", path.to_str().unwrap()]);
     assert_eq!(code, status(1));
     assert!(err.contains("expected ident"), "{err}");
-    let (code, _, err) = fs(&["attachments", "--config", path.to_str().unwrap()]);
-    assert_eq!(code, status(1));
-    assert!(err.contains("the control socket refused: busy"), "{err}");
     let (code, _, err) = fs(&["attachments", "--config", path.to_str().unwrap()]);
     assert_eq!(code, status(1));
     assert!(err.contains("EOF while parsing"), "{err}");

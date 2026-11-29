@@ -236,8 +236,9 @@ impl Core {
     /// [`MOST_TREE_READS`](super::bounded::MOST_TREE_READS) permits, after the root is filled and
     /// found not to be a tree list, and holds it until the manifests are flattened (the part that
     /// holds them and the entries in memory). It waits for a permit as long as it takes and is
-    /// never refused for want of one; the time of [`TREE_READ`] for its fetches begins when it has
-    /// the permit.
+    /// never refused for want of one; the wait is part of the read's one bound of [`TREE_READ`],
+    /// which a fill of a manifest after it is given what is left of (a manifest the cache holds
+    /// is read whatever the time).
     ///
     /// A root whose file begins as a version 2 tree list is that list, the whole tree: the read
     /// stops at it, with no manifest read, and the tree is the list, mapped from the cache's file
@@ -289,14 +290,8 @@ impl Core {
             });
         }
         // The permit is held until the manifests are flattened (the read holds them and the
-        // entries only until then); the wait for it is not part of the time of the fetches.
+        // entries only until then); the wait for it is part of the read's one bound, `until`.
         let permit = self.tree_reads.enter();
-        let until = Until {
-            clock: &*self.settings.clock,
-            end_ms: self
-                .now()
-                .saturating_add(u64::try_from(TREE_READ.as_millis()).unwrap_or(u64::MAX)),
-        };
         // Whether the root is a tree list, which the read of the root finds and then stops at.
         let list = AtomicBool::new(false);
         // The root's bytes, or none for a root that is a tree list.
