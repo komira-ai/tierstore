@@ -146,6 +146,15 @@ async fn two_build_nodes_over_one_directory_say_their_slot_and_their_mode() {
     let second = &second;
     let work = |at_first: SocketAddr| async move {
         assert_eq!(read_through(at_first, "cas/hit").await, body);
+        // The copy of the read is kept just after its last byte: the second node's scan, at its
+        // start, must find it.
+        while !probe(at_first, "/metricz")
+            .await
+            .1
+            .contains("tierstore_cache_fills_total 1\n")
+        {
+            tokio::task::yield_now().await;
+        }
         let beside = |at_second: SocketAddr| async move {
             let (status, text) = probe(at_second, "/readyz").await;
             assert_eq!((status, text.as_str()), (200, "ready read-only"));

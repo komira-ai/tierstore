@@ -550,6 +550,14 @@ async fn a_streamed_get_of_a_hit_and_of_a_miss_is_whole_across_the_take() {
             for _ in 0..2 {
                 let answer = plain.call(&ask).await;
                 assert_eq!(digest(&answer.body), digest(hit));
+                // The copy of the miss is kept just after its last byte: the next read waits for it.
+                while !probe(at, "/metricz")
+                    .await
+                    .1
+                    .contains("tierstore_cache_fills_total 1\n")
+                {
+                    tokio::task::yield_now().await;
+                }
             }
             let (status, text) = probe(at, "/metricz").await;
             assert_eq!(status, 200);

@@ -188,6 +188,14 @@ async fn a_build_node_serves_the_upstream_through_its_cache() {
         let key = ObjectKey::new("cas/obj").unwrap();
         let all = ByteRange::new(0, 1000).unwrap();
         assert_eq!(store.get_range(&key, all).await.unwrap(), body);
+        // The copy of the read is kept just after its last byte: the next read waits for it.
+        while !probe(addr, "/metricz")
+            .await
+            .1
+            .contains("tierstore_cache_fills_total 1\n")
+        {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(store.get_range(&key, all).await.unwrap(), body);
         assert_eq!(seen.calls(crate::Op::Get), 1);
         let new = ObjectKey::new("cas/new").unwrap();
