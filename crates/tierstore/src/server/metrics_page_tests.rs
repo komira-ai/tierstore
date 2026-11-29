@@ -54,7 +54,7 @@ fn drift(page: &str, metricz: &str) -> Vec<String> {
 }
 
 /// The `/metricz` of a server with a proxy, the OCI front and a local cache whose mount provider
-/// has said its bounds.
+/// has said its bounds, started from a file (so it shows the file's digest).
 async fn every_block() -> String {
     let cache = CacheRig::new("tscache-metrics-page");
     cache.cache.queued_reads().set_limit(256 << 20);
@@ -65,6 +65,7 @@ async fn every_block() -> String {
     let rig = Rig::with(1 << 20, |config| {
         config.oci_metrics = Some(Arc::new(OciMetrics::default()));
         config.cache = Some(cache.cache.clone());
+        config.config_sha256 = Some(super::build_info::config_sha256("[server]\n"));
     })
     .await;
     let request = Request::builder()

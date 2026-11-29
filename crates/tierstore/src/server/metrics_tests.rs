@@ -202,6 +202,39 @@ async fn metricz_names_the_slot_in_the_build_gauge_only_when_there_is_one() {
     );
 }
 
+/// Asserts that a server started from a file renders the digest of that file as the one sample of
+/// `tierstore_config_info`, after the build gauge, on a storage shape and on one with no proxy,
+/// and that a server not started from a file renders no such text. Where the hook is built it also
+/// asserts that the update hook's reader finds that digest, and none in the plain text. It would
+/// catch a digest that never reaches `/metricz` (the hook of a Mac then never sees a config update
+/// served) and a block on a server that read no file.
+#[tokio::test]
+async fn metricz_names_the_digest_of_the_file_the_server_read_only_when_there_is_one() {
+    let sha = super::build_info::config_sha256("[server]\n");
+    for rig in [
+        Rig::with(BUDGET, |config| config.config_sha256 = Some(sha.clone())).await,
+        Rig::with(BUDGET, |config| {
+            config.proxy = None;
+            config.config_sha256 = Some(sha.clone());
+        })
+        .await,
+    ] {
+        let body = metricz(&rig).await.body;
+        let block = super::build_info::config_gauge(&sha);
+        assert_eq!(body.matches(block.as_str()).count(), 1, "{body}");
+        assert!(body.ends_with(&block), "{body}");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(
+            super::update_hook::config_of(&body).as_deref(),
+            Some(sha.as_str())
+        );
+    }
+    let plain = metricz(&Rig::new(BUDGET).await).await.body;
+    assert!(!plain.contains("tierstore_config_info"), "{plain}");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(super::update_hook::config_of(&plain), None);
+}
+
 /// Asserts that a server with no proxy and no OCI front answers `/metricz` 200 with one comment
 /// line that names the sources, and then the server's own series, the late requests of the drain,
 /// the failed puts of each reason and the gauges and counter of its bounds (`bounds`), at zero,

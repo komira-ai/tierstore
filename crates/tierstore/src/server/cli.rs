@@ -220,6 +220,11 @@ pub struct Cli {
     /// port knows which instance answered. It binds nothing (an `s3` interface does); without it the
     /// gauge has no such label.
     pub slot: Option<u16>,
+    /// The SHA-256 of the file the settings were read from ([`build_info::config_sha256`]), which
+    /// `/metricz` shows as `tierstore_config_info`; none for settings not read from a file.
+    ///
+    /// [`build_info::config_sha256`]: super::build_info::config_sha256
+    pub config_sha256: Option<String>,
     /// The hot tier: `memory` (its objects are lost when the process stops), `dir:<path>` (a
     /// directory, made if it does not exist) or `s3:<bucket>` (a bucket of an S3-compatible
     /// store, which needs `hot_store.endpoint`, and `hot_store.credentials_file` or a

@@ -8,9 +8,10 @@ impl Server {
     /// newline, or one line that names them all when there is none; then the late requests of a
     /// drain (`tierstore_drain_late_requests_total`), the families of the front (`bounds.rs`),
     /// the figures of the process (`process.rs`, none unless the server was given a source of
-    /// them), and, always last, `tierstore_build_info` ([`build_info::gauge`]). Every block that
-    /// exists renders, never one of them; a storage node has the proxy's, a cache node the
-    /// cache's, and either may have the OCI front's.
+    /// them), then, always, `tierstore_build_info` ([`build_info::gauge`]), and last
+    /// `tierstore_config_info` for a process started from a file. Every block that exists
+    /// renders, never one of them; a storage node has the proxy's, a cache node the cache's, and
+    /// either may have the OCI front's.
     pub(super) fn metrics_probe(&self) -> String {
         let blocks = [
             self.config.proxy.as_ref().map(|proxy| proxy.metrics()),
@@ -34,6 +35,8 @@ impl Server {
         text.push_str(&self.process.read().render());
         let (version, commit) = (build_info::VERSION, build_info::COMMIT);
         text.push_str(&build_info::gauge(version, commit, self.config.slot));
+        let file = self.config.config_sha256.as_deref();
+        text.push_str(&file.map_or_else(String::new, build_info::config_gauge));
         text
     }
 }
