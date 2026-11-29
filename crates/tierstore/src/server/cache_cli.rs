@@ -48,8 +48,8 @@
 //! running instance, or serves the descriptor the service manager kept, or mounts afresh, and only
 //! then takes or binds the S3 and OCI sockets; a start that fails after that leaves the mount as a stop does. A running
 //! instance of the one process is asked for its mount, its S3 and OCI sockets and its cache lock in
-//! one conversation (`take 1`, `ready`, `mount`); one that holds no mount (the S3 process of the
-//! two-process layout) for its sockets and lock alone, and the mount is then taken on `take-fs 1`.
+//! one conversation (`take 1`, `ready`, `mount`); one that holds no mount for its sockets and lock
+//! alone, and the mount is then adopted or made.
 //! The running instance serves until this start says `ready`, then starts no cache write and says
 //! `written` once its writes in flight have ended, and this start's cache takes the write role with
 //! the lock it handed over then, rather than after that instance's drain, so that the mount's fills
@@ -99,6 +99,7 @@ use super::listen::{LoopbackBind, bind_set, bind_with, joined};
 use super::local_cache::trees::{TreeStore, TreesConfig};
 use super::local_cache::{CacheConfig, Disk, Every, LocalCache, Mode, SystemDisk, check_local};
 use super::oci::OciListener;
+use super::process::Source;
 use super::provider::check::CheckUpstream;
 use super::provider::{self, Provider, ProviderFlags};
 use super::put_ingest::PutIngest;
@@ -594,7 +595,7 @@ pub(super) async fn serve_front(
     let ready_check = nfs_served.as_ref().and_then(NfsServed::ready_check);
     #[cfg(not(any(target_os = "macos", test)))]
     let ready_check = None;
-    let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check);
+    let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check, Source::own());
     let got = handed.map(|taken| Got::Taken(Box::new(taken))).or(sockets);
     let fronts_bound = async {
         bind_fronts(
