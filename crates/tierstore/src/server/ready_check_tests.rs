@@ -25,7 +25,7 @@ fn server(gone: &Arc<AtomicBool>) -> Arc<Server> {
         Arc::new(MemoryBackend::new()),
         config,
         Some(check),
-        super::process::Source::None,
+        super::super::process::Source::None,
     )
 }
 
