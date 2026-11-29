@@ -53,6 +53,8 @@ tonic = { workspace = true, features = ["codegen"] }
 tierstore-trees-api = { workspace = true, features = ["server"] }
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+# A build node's cache, whose own `/metricz` page the gauges of `metrics` are read from.
+tierstore = { workspace = true, features = ["server"] }
 tierstore-testkit.workspace = true
 
 [lints]

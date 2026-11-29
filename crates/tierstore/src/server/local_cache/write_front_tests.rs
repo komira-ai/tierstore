@@ -128,8 +128,11 @@ impl Front {
     }
 
     /// The object read through the cache with the full key, which fills it.
+    /// A GET, and the wait for the copy it makes to be kept.
     async fn read(&self, key: &str) -> Reply {
-        self.full("GET", key, &[], b"").await
+        let reply = self.full("GET", key, &[], b"").await;
+        super::testing::settled(&self.rig.cache).await;
+        reply
     }
 }
 

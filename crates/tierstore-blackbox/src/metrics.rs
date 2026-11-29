@@ -4,9 +4,6 @@
 /// The heap bytes held by the reads of preparations not yet sent upstream.
 pub(crate) const QUEUED_BYTES: &str = "tierstore_provider_prefetch_queued_bytes";
 
-/// The reads of the cache's prefetch queue.
-pub(crate) const QUEUE_DEPTH: &str = "tierstore_cache_prefetch_queue_depth";
-
 /// The preparations under way.
 pub(crate) const PREPARING: &str = "tierstore_provider_preparing";
 
@@ -15,8 +12,6 @@ pub(crate) const PREPARING: &str = "tierstore_provider_preparing";
 pub struct Gauges {
     /// [`QUEUED_BYTES`].
     pub queued_bytes: Option<u64>,
-    /// [`QUEUE_DEPTH`].
-    pub queue_depth: Option<u64>,
     /// [`PREPARING`].
     pub preparing: Option<u64>,
 }
@@ -27,7 +22,6 @@ impl Gauges {
     pub fn of(text: &str) -> Self {
         Self {
             queued_bytes: value(text, QUEUED_BYTES),
-            queue_depth: value(text, QUEUE_DEPTH),
             preparing: value(text, PREPARING),
         }
     }
@@ -39,7 +33,6 @@ impl Gauges {
     pub fn idle(&self) -> Result<(), String> {
         let busy: Vec<String> = [
             (QUEUED_BYTES, self.queued_bytes),
-            (QUEUE_DEPTH, self.queue_depth),
             (PREPARING, self.preparing),
         ]
         .into_iter()

@@ -249,6 +249,8 @@ async fn small_object_through_the_front_is_served_from_obj_without_a_fill() {
     assert_eq!(front.rig.gets().len(), 0);
     assert_eq!(front.rig.engine.stats().fills, 0);
     assert_eq!(front.rig.large.counters().counts().small, 1);
+    // The copy of the read is kept after its last byte.
+    crate::server::local_cache::testing::settled(&front.rig.rig.cache).await;
 
     let again = front.get(KEY, &[]).await;
     assert_eq!(again.body, bytes.to_vec());

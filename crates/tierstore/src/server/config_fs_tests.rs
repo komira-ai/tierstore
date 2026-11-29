@@ -265,7 +265,7 @@ fn a_file_of_today_without_an_fs_interface_loads_as_today() {
 }
 
 /// Asserts that an `fs` interface is refused on every shape but a build node, with the words the
-/// `trees` interface is refused with, naming what the node is.
+/// `mount-provider` interface is refused with, naming what the node is.
 #[test]
 fn an_fs_interface_outside_a_build_node_is_refused() {
     let tail = "has no tree store: an fs interface needs a build node ([local_cache] and [cold_store] without [hot_store]), whose [trees] keep the trees";
@@ -411,6 +411,10 @@ fn the_fs_refusals_name_the_param() {
         (
             fs("fetch_timeout = \"60s\"\n[interface.params.nfs]\ndead_timeout = \"60s\""),
             "interface[1].params.nfs.dead_timeout: 60000ms is not more than interface[1].params.fetch_timeout (60000ms): a fill that the server still waits for would end the mount".to_owned(),
+        ),
+        (
+            fs("fetch_timeout = \"60s\"\n[interface.params.nfs]\ndrain_wait = \"30s\"\ndead_timeout = \"90s\""),
+            "interface[1].params.nfs.dead_timeout: 90000ms is not more than interface[1].params.nfs.drain_wait and interface[1].params.fetch_timeout together (90000ms): a hand-over to the next image may leave the mount unanswered that long, and the kernel would end the mount".to_owned(),
         ),
         (
             fs("[interface.params.nfs]\nlisten = \"192.0.2.1:2049\""),
@@ -644,7 +648,6 @@ fn the_fs_params_and_the_other_types_params_are_apart() {
     ];
     for (kind, listen) in [
         ("s3", "port = 9301, "),
-        ("trees", "port = 9600, "),
         ("oci", "addresses = [\"127.0.0.1:5000\"], "),
         ("mount-provider", "socket = \"/p.sock\", "),
     ] {

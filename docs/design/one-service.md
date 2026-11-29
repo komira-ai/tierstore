@@ -71,8 +71,8 @@ they talk to:
 - **Stopped** as part of the server's stop (section 3.5).
 
 The `fs` interface is allowed only on a build node: a file with `[local_cache]` and `[cold_store]` and no `[hot_store]`
-(`Settings::Cache`, `server/config.rs`), the one shape that has a tree store, as the `trees` and `mount-provider` interfaces
-already are (`no_trees`, `server/config_interface.rs`). One `fs` interface per file.
+(`Settings::Cache`, `server/config.rs`), the one shape that has a tree store, as the `mount-provider` interface
+is (`no_tree_store`, `server/config_interface.rs`). One `fs` interface per file.
 
 ### 1.2 The configuration
 
@@ -97,7 +97,7 @@ refusing a key it does not have").
 
 Rules the one file adds, each a refusal by name at load (and so by `--check-config`):
 
-- An `fs` interface on any shape but a build node is refused, with the words the `trees` interface uses today.
+- An `fs` interface on any shape but a build node is refused, with the words the `mount-provider` interface uses.
 - A second `fs` interface is refused.
 - The `mount-provider` interface's `mountpoint` param may be left out; it is then the `fs` interface's `mountpoint`. When both
   are given they must be equal. (Today they are two files that agree by hand: `provider/config.rs`, "the mount of `tierstore
@@ -394,8 +394,7 @@ start runs it, and that the take is the one hand-over of 3.1:
       `discard_dead_mount` does a `stat` and acts only on `ENOTCONN`). Such a mount has no server: nothing answered the
       hand-over and the store had nothing. Abort its connection and detach it, make the mount point, open `/dev/fuse`,
       `mount(2)`, and put the descriptor in the store (`FDSTORE=1`, `FDNAME=fuse`, and wait for the barrier, as today).
-3. Open the cache (read-only until it holds the lock), bind the trees sockets beside a running instance (`SO_REUSEPORT`),
-   take or bind the S3 and OCI sockets (in the same conversation, for a take), make the file system's state ready (the tree
+3. Open the cache (read-only until it holds the lock), take or bind the S3 and OCI sockets (in the same conversation, for a take), make the file system's state ready (the tree
    table, the attachments made again from their manifests, the control socket or, for a take, the one received, the put
    directory's stage and journal), start the session (the `INIT` handshake of a fresh mount, or the recorded `INIT` reply
    after a take or an adoption, with `FUSE_NOTIFY_RESEND` where the kernel offers it) and the readers, and bind the
@@ -602,15 +601,21 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
 4. The new image reads the offer from that descriptor with the taker's code and checks it as a taker does (addresses cover
    its settings, paths equal, the lock is the file), reads its runtime state (the table of tree numbers is reopened for the
    same boot epoch, `nfs/boot.rs`; the mount is found and not made again, `nfs/run.rs`), and serves on the inherited
-   sockets. It holds the cache lock from the first instruction, and takes the write role as a take of the lock does today
-   (stage emptied, objects rescanned, index replaced) before its first cache write; fills wait for it (1.5).
+   sockets. It makes the attachments of the file again behind the serving (`treefs/core/restore.rs`): a request for a
+   tree is answered meanwhile through the reopened table, and only an attach or a detach of a run waits for them. It
+   holds the cache lock from the first instruction, and takes the write role as a take of the lock does today (stage
+   emptied, objects rescanned, index replaced) before its first cache write; fills wait for it (1.5).
 
 - **What jobs see.** NFSv3 has no open state, and handles are derived from the inode and the boot epoch
   (`server/treefs/nfs/handle.rs`), so an open file is read on after the pause with no error (Measured: macos E16 in
-  virtual-build-fs.md 7.5, for a restarted server). The pause is the drain plus the new image's start. The mount's
-  `deadtimeout` (`fetch_timeout` plus 30 s, 90 s by default) must stay above it; a start that must wait for the cache
-  answers NFS reads that need a fill with `NFS3ERR_JUKEBOX` after `params.nfs.jukebox_after` (5 s), so the client retries
-  and does not count the server dead.
+  virtual-build-fs.md 7.5, for a restarted server). The pause is the drain plus the new image's start up to its serving,
+  which comes before it makes the attachments again (a start that made them first could take longer than the mount's
+  dead timeout: each tree the cache does not hold waits for the cache's write role, which the new image takes only once
+  its start is done). The mount's `deadtimeout` (`fetch_timeout` plus `drain_wait` plus 20 s, 90 s by default) must stay above the pause:
+  the load refuses a `params.nfs.dead_timeout` that is not more than `params.nfs.drain_wait` and `params.fetch_timeout`
+  together (the drain, and the hold, which waits for an answer of the cache), and the margin above that sum is for what
+  nothing in the file bounds (the exec, the opening of the cache). Repeated `NFS3ERR_JUKEBOX` answers do not help: the
+  client counts them as unresponsive too (`mutejukebox` in `mount_nfs(8)`).
 - **Compared with today**, where every update boots the fs job out (which unmounts: `launchd/fs.rs`), and every job that
   holds a tree then fails, this is a pause instead of a loss.
 - **Compared with Linux**, it is weaker in two ways. There is a gap: nothing is accepted from step 2 to the end of step 4

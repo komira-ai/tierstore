@@ -138,8 +138,8 @@ fn the_drain_wait_is_taken_in_its_range() {
     }
 }
 
-/// Asserts the dead timeout of the mount: by default `fs.fetch_timeout` (rounded up to whole
-/// seconds) and 30 s, so it follows a file's own fetch timeout; a value given is taken when it is
+/// Asserts the dead timeout of the mount: by default `fs.fetch_timeout` and the default drain of
+/// 10 s (rounded up to whole seconds) and 20 s, so it follows a file's own fetch timeout; a value given is taken when it is
 /// more than `fs.fetch_timeout`; one at or below it, or above two hours, is refused at load with
 /// the key's name and why. Catches a mount that the client gives up on during a fill the server
 /// still waits for, and two settings that can be set against each other.
@@ -160,8 +160,10 @@ fn the_dead_timeout_is_more_than_the_fetch_timeout() {
     );
     assert_eq!(fetch("2m", "").unwrap(), Duration::from_secs(150));
     assert_eq!(fetch("1500ms", "").unwrap(), Duration::from_secs(32));
+    // The drain of the hand-over is set short, so that only the fetch timeout bounds the value
+    // (the hand-over's own bound is the next test's).
     assert_eq!(
-        fetch("60s", "dead_timeout = \"61s\"").unwrap(),
+        fetch("60s", "dead_timeout = \"61s\"\ndrain_wait = \"1ms\"").unwrap(),
         Duration::from_secs(61)
     );
     assert_eq!(
@@ -188,6 +190,68 @@ fn the_dead_timeout_is_more_than_the_fetch_timeout() {
             .unwrap_err()
             .to_string(),
         format!("{}: 10800000ms is more than 7200000ms", key("dead_timeout"))
+    );
+}
+
+/// Asserts that the dead timeout is more than the longest a hand-over to the next image leaves the
+/// mount unanswered by what the file sets, `fs.nfs.drain_wait` and `fs.fetch_timeout` together: the
+/// defaults (10 s and 60 s, and 90 s) load; a file that leaves the dead timeout out gets the two
+/// together, rounded up to seconds, and 20 s, so a long drain raises it and still loads; a dead
+/// timeout given one millisecond above the sum loads, one equal to it is refused at load with the
+/// keys and the sum, whole, and so is one above a long fetch timeout but not above the sum.
+/// Catches a file whose update could leave the mount unanswered for longer than the kernel waits,
+/// which ends the mount and fails every job that reads it.
+#[test]
+fn the_dead_timeout_is_more_than_a_hand_over_leaves_the_mount_unanswered() {
+    let nfs = |fetch: &str, nfs: &str| {
+        let text = format!("{NEEDED}fetch_timeout = \"{fetch}\"\n\n[nfs]\n{nfs}");
+        from_params(&text, &builders).map(|settings| settings.nfs)
+    };
+    let defaults = from_params(NEEDED, &builders).unwrap().nfs;
+    assert_eq!(
+        (defaults.drain_wait, defaults.dead_timeout),
+        (Duration::from_secs(10), Duration::from_secs(90))
+    );
+    assert_eq!(
+        nfs("60s", "drain_wait = \"30s\"").unwrap().dead_timeout,
+        Duration::from_secs(110)
+    );
+    assert_eq!(
+        nfs("60s", "drain_wait = \"2500ms\"").unwrap().dead_timeout,
+        Duration::from_secs(83)
+    );
+    let above = nfs("60s", "drain_wait = \"10s\"\ndead_timeout = \"70001ms\"").unwrap();
+    assert_eq!(above.dead_timeout, Duration::from_millis(70_001));
+    let refusal = |given: u32| {
+        format!(
+            "{}: {given}ms is not more than {} and {TEST_PLACE}.fetch_timeout together \
+             ({given}ms): a hand-over to the next image may leave the mount unanswered that \
+             long, and the kernel would end the mount",
+            key("dead_timeout"),
+            key("drain_wait")
+        )
+    };
+    assert_eq!(
+        nfs("60s", "drain_wait = \"10s\"\ndead_timeout = \"70s\"")
+            .unwrap_err()
+            .to_string(),
+        refusal(70_000)
+    );
+    assert_eq!(
+        nfs("60s", "drain_wait = \"30s\"\ndead_timeout = \"90s\"")
+            .unwrap_err()
+            .to_string(),
+        refusal(90_000)
+    );
+    assert!(
+        nfs("100s", "dead_timeout = \"105s\"")
+            .unwrap_err()
+            .to_string()
+            .starts_with(&format!(
+                "{}: 105000ms is not more than {}",
+                key("dead_timeout"),
+                key("drain_wait")
+            )),
     );
 }
 
