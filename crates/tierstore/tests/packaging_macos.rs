@@ -325,8 +325,9 @@ fn the_mac_names_no_fill_socket_and_no_cache_path() {
 /// Asserts that the Mac's file has exactly one `fs` interface, that it is served on loopback only
 /// (`nfs.listen` is `127.0.0.1:12049`), that its mount point is the one the mount provider answers
 /// under (the provider's `mountpoint`), that its runtime directory is under `run` beside the
-/// sockets and outside the cache, that the account it names is `_tierstore`, the job's, and that
-/// no key of it holds a secret. It would catch a Mac whose provider makes trees where the mount is
+/// sockets and outside the cache, that the account it names is `_tierstore`, the job's, that it
+/// gives the waits of the hand-over to the next image (fetch timeout 60 s, drain 10 s, dead
+/// timeout 120 s), and that no key of it holds a secret. It would catch a Mac whose provider makes trees where the mount is
 /// not, a file with no process to serve the mount, and an NFS socket that leaves the Mac.
 #[test]
 fn the_mac_has_one_fs_interface_on_the_providers_mountpoint() {
@@ -349,9 +350,14 @@ fn the_mac_has_one_fs_interface_on_the_providers_mountpoint() {
     );
     assert_eq!(params["owner"].as_str(), Some("_tierstore:_tierstore"));
     assert_eq!(params["client_group"].as_str(), Some("_tierstore"));
+    // The waits of the hand-over to the next image are given, so that the dead timeout the load
+    // checks them against is the file's own: more than the drain and the fetch timeout together.
+    assert_eq!(params["fetch_timeout"].as_str(), Some("60s"));
     let nfs = table(params, "nfs");
-    assert_eq!(nfs.len(), 1, "{nfs:?}");
+    assert_eq!(nfs.len(), 3, "{nfs:?}");
     assert_eq!(nfs["listen"].as_str(), Some("127.0.0.1:12049"));
+    assert_eq!(nfs["drain_wait"].as_str(), Some("10s"));
+    assert_eq!(nfs["dead_timeout"].as_str(), Some("120s"));
     for key in params.keys() {
         assert!(!SECRET_WORDS.iter().any(|word| key.contains(word)), "{key}");
     }

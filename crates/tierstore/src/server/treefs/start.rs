@@ -7,8 +7,8 @@
 //! mount of this boot left, see [`Identity`]); the backing table an earlier release kept for a mount that is gone is removed; the
 //! core is made, calling the node's cache and tree store it is given (`fills.rs`: `Calls`); the
 //! attachments the file holds are made again (the manifests the cache does not hold are asked of
-//! it); the thread is started that
-//! tells the cache which trees are attached, so that it drops the pins of any other, once the cache
+//! it), before the frontend serves or behind it ([`Restore`]); the thread is started that tells
+//! the cache which trees are attached, so that it drops the pins of any other, once the cache
 //! answers (`core/live.rs`: the start does not wait for it); and the control socket is bound.
 //!
 //! The pieces a process that takes a connection over also needs (the directories, the core over a
@@ -137,6 +137,18 @@ pub(super) enum Identity {
     Boot(u32),
 }
 
+/// When a start makes the attachments of the file again (`core/restore.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Restore {
+    /// Before the frontend serves: the start returns once they are made (FUSE, whose kernel keeps
+    /// the requests of a restart and has no timeout).
+    Before,
+    /// Behind the serving, on a thread of their own: the start returns at once (NFS, whose
+    /// clients' kernel marks the mount dead once the server has not answered for the dead
+    /// timeout).
+    Behind,
+}
+
 /// Makes the runtime directory.
 pub(super) fn create_runtime_dir(settings: &FsSettings) -> Result<(), StartError> {
     std::fs::create_dir_all(&settings.runtime_dir).map_err(io(format!(
@@ -154,10 +166,11 @@ pub(super) fn create_mount_point(settings: &FsSettings) -> Result<(), StartError
     )))
 }
 
-/// A core over `table` for the mount `mount_id`, with the attachments the file holds made again,
-/// the thread that tells the cache which trees are attached started (`core/live.rs`), and the
-/// thread that detaches the trees a lookup attached once they are idle (`fs.tree_idle_secs`)
-/// started. `generation`, which numbers the file handles, exists
+/// A core over `table` for the mount `mount_id`, with the attachments the file holds made again
+/// (before it is given, or behind the serving: `restore`), the thread that tells the cache which
+/// trees are attached started (`core/live.rs`), and the thread that detaches the trees a lookup
+/// attached once they are idle (`fs.tree_idle_secs`) started.
+/// `generation`, which numbers the file handles, exists
 /// only on Linux (and in tests), since only the FUSE frontend has file handles.
 /// `count_lookups` is whether the core counts the lookups of its inodes (a frontend that is told
 /// when they are forgotten, FUSE), or drops a tree when it is detached (one that is not told).
@@ -167,7 +180,7 @@ pub(super) fn core_of(
     table: TreeTable,
     mount_id: String,
     #[cfg(any(target_os = "linux", test))] generation: u32,
-    count_lookups: bool,
+    (count_lookups, restore): (bool, Restore),
 ) -> Result<Arc<Core>, StartError> {
     let fills = reach.core(settings);
     let clock = Arc::new(MonotonicClock::new());
@@ -192,10 +205,17 @@ pub(super) fn core_of(
     let saved =
         Attachments::saved(&settings.runtime_dir).map_err(io("reading the attachments file"))?;
     let restored = saved.len();
-    core.restore(saved, settings.reattach_concurrency);
-    let _ = steps.done(&format!(
-        "making the {restored} attachments of the file again"
-    ));
+    match restore {
+        Restore::Before => {
+            core.restore(saved, settings.reattach_concurrency);
+            let _ = steps.done(&format!(
+                "making the {restored} attachments of the file again"
+            ));
+        }
+        Restore::Behind => core
+            .restore_behind(saved, settings.reattach_concurrency)
+            .map_err(io("starting the thread that makes the attachments again"))?,
+    }
     core.tell_live_later().map_err(io(
         "starting the thread that tells the cache the mount's pins",
     ))?;
@@ -260,13 +280,13 @@ impl Setup {
     /// (a frontend that is told when they are forgotten, FUSE), or drops a tree when it is detached
     /// (one that is not told). `control` is the control socket's listening socket when the image
     /// this process executed from handed it over, bound at `fs.control_socket`; without it the
-    /// socket is bound there.
+    /// socket is bound there. `restore` is when the attachments of the file are made again.
     ///
     /// # Errors
     /// [`StartError`]: why nothing was made.
     pub(super) fn start(
         (settings, reach): (&FsSettings, &Calls),
-        count_lookups: bool,
+        (count_lookups, restore): (bool, Restore),
         identity: Identity,
         control: Option<std::os::unix::net::UnixListener>,
     ) -> Result<Self, StartError> {
@@ -293,7 +313,7 @@ impl Setup {
             mount_id.clone(),
             #[cfg(any(target_os = "linux", test))]
             1,
-            count_lookups,
+            (count_lookups, restore),
         )?;
         let control = match control {
             Some(listener) => {

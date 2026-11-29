@@ -208,7 +208,7 @@ fn mount_line(path: &std::path::Path, port: u16) -> Vec<String> {
 }
 
 /// Asserts the command that mounts: the options are exactly the documented set with the dead
-/// timeout of the defaults (`fs.fetch_timeout` 60 s and 30 s) and the port twice (the server serves
+/// timeout of the defaults (`fs.fetch_timeout` 60 s, `fs.nfs.drain_wait` 10 s and 20 s) and the port twice (the server serves
 /// MOUNT and NFS on one), the export is the loopback address and `/`, and the mount point is last;
 /// and that a mount runs that command and nothing else when no user is named.
 #[test]
