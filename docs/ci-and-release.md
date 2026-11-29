@@ -392,6 +392,8 @@ section 5). Nobody approves a step.
      suite `testing` (a deb822 source with `Signed-By`), and installs `tierstore=<version>`. Before
      it adds the repository it runs `apt-get update` and `apt-get dist-upgrade` on the image, which
      the digest pin leaves older than the archive, and then installs `ca-certificates` and `curl`.
+     Both updates run with `--error-on=any`, so an index apt could not fetch fails the check with
+     the URL apt names (plain `apt-get update` warns and exits 0).
      Just before the install of `tierstore` it removes the image's dpkg drop-in
      `/etc/dpkg/dpkg.cfg.d/excludes`: the image is minimized, and the drop-in leaves out
      `/usr/share/doc` and with it the example, where a standard Ubuntu install has no such file. It

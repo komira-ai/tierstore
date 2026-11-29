@@ -315,11 +315,12 @@ The two together are the requests that came too late in a drain.
 
 ### The build
 
-Every `/metricz`, with or without the front, ends with one more series:
+Every `/metricz`, with or without the front, ends with the build gauge, and, for a process started from a file (`--config`), the gauge of that file after it:
 
 | name | type | labels | what it says |
 |---|---|---|---|
 | `tierstore_build_info` | gauge | `version`: the crate version; `commit`: the commit the binary was built from, twelve hex digits, or `unknown` outside a git checkout; `slot`: the port `server.slot` names, only when `server.slot` is given (otherwise the gauge has no such label) | always 1; says which build answered |
+| `tierstore_config_info` | gauge | `sha256`: the SHA-256 of the bytes of the configuration file the process read at its start (for the next image of a hand-over, at the start of that image), 64 lowercase hex digits | always 1; says which file the process that answered serves. Two processes of one build that read different files differ here; the update hook of a Mac reads it in a config update |
 
 ## Not in a release yet
 

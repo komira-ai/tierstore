@@ -220,8 +220,9 @@ fn a_mac_switch_that_cannot_tell_the_old_mount_point_stops_nothing() {
 }
 
 /// Asserts that a Mac config update whose staged file has an `fs` interface but whose fs job is
-/// not loaded is no switch: no switch on record, and the main job is restarted alone, with no
-/// fs job boot-out, disable or enable.
+/// not loaded is no switch: no switch on record, and the main job is restarted alone (one
+/// boot-out and one bootstrap: an `fs` interface the file that serves lacks is not a change the
+/// next image takes over), with no fs job boot-out, disable or enable.
 #[test]
 fn a_mac_config_update_with_no_fs_job_loaded_is_not_a_switch() {
     let node = Mac::new();
@@ -233,7 +234,6 @@ fn a_mac_config_update_with_no_fs_job_loaded_is_not_a_switch() {
     assert_eq!(
         calls,
         [
-            call("bootout", mac::LABEL),
             call("bootout", mac::LABEL),
             format!("launchd.bootstrap {LAUNCHD_PLIST}")
         ]
@@ -291,21 +291,27 @@ fn a_mac_config_update_that_moves_the_mount_point_is_refused() {
 }
 
 /// Asserts that a config update of a Mac whose serving file has an `fs` interface, with no move of
-/// the mount and no fs job of the old layout, is refused with mode_unsupported before anything is
-/// recorded or stopped (the config hook restarts the job, which would drop the mount its process
-/// serves); and that `mode = "restart"` lets it through as the restart of the job. Catches a
-/// config update that boots out the process that serves the node's mount.
+/// the mount and no fs job of the old layout, but whose files are not a build node's (no
+/// `[local_cache]`: the next image of the process is handed nothing), is refused with
+/// mode_unsupported before anything is recorded or stopped (it could only be a restart of the job,
+/// which would drop the mount its process serves), naming what the next image could not take
+/// over; and that `mode = "restart"` lets it through as the restart of the job. Catches a config
+/// update that boots out the process that serves the node's mount.
 #[test]
-fn a_mac_config_update_of_a_node_that_serves_its_mount_is_refused() {
+fn a_mac_config_update_of_a_node_that_serves_its_mount_and_cannot_hand_over_is_refused() {
     let node = Mac::new();
     node.files.put(Path::new(mac::CONFIG), &fs_file(NEW_MOUNT));
     node.files.put(&staged(mac::CONFIG), &fs_file(NEW_MOUNT));
     let done = node.step(Prepare, &mac_update());
     lin::assert_failed(&done, Reason::ModeUnsupported);
+    let said = lin::detail(&done);
     assert!(
-        lin::detail(&done).contains("a config update of a Mac restarts its job"),
-        "{}",
-        lin::detail(&done)
+        said.contains("could not take this change over (the shape of a build node"),
+        "{said}"
+    );
+    assert!(
+        said.contains("restarts the job, which would drop the mount"),
+        "{said}"
     );
     assert_eq!(node.fake.record(), Record::idle(None));
     assert!(node.fake.launchd_calls().is_empty());

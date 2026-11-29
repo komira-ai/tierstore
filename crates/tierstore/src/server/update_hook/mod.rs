@@ -81,7 +81,7 @@ pub use ports::{
     Markers, MountProvider, PortError, PortKind, Processes, ProviderCode, ProviderFault, ReadFault,
     Reply, StateDir, SystemdPorts, TreeAt, TreeNode, UnitState, Units,
 };
-pub use probe::{Build, CacheMode, build_of, readiness};
+pub use probe::{Build, CacheMode, build_of, config_of, readiness};
 pub use record::{
     Invalid, Kind, ListCap, Marker, Mode, RECORD_MAX, Record, RecordError, Reload, SCHEMA,
 };

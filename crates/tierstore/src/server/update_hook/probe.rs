@@ -1,5 +1,5 @@
-//! What the hook reads off the answers of an instance: `/readyz`, and the build gauge and the cap
-//! of the tree lists of a mount of `/metricz`.
+//! What the hook reads off the answers of an instance: `/readyz`, and the build gauge, the digest
+//! of the configuration file it read and the cap of the tree lists of a mount of `/metricz`.
 
 use super::ports::{PortError, Reply};
 use crate::server::local_cache::tree_lists::CAP;
@@ -71,6 +71,18 @@ pub fn build_of(metrics: &str) -> Option<Build> {
         commit: label(labels, "commit"),
         slot: label(labels, "slot").and_then(|s| s.parse().ok()),
     })
+}
+
+/// The `sha256` label of the `tierstore_config_info` gauge in the text of `/metricz`: the digest
+/// of the configuration file the instance read at its start
+/// ([`config_sha256`](crate::server::build_info::config_sha256)); `None` if there is no such
+/// sample (a release before the gauge, or a server not started from a file).
+#[must_use]
+pub fn config_of(metrics: &str) -> Option<String> {
+    let line = metrics
+        .lines()
+        .find(|line| line.starts_with("tierstore_config_info{"))?;
+    label(line.split_once('{')?.1.split_once('}')?.0, "sha256")
 }
 
 /// The gauge `tierstore_fs_tree_list_ram_bytes` of the mount `mount` in the text of `/metricz`

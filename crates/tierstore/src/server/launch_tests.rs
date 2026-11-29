@@ -7,6 +7,8 @@ use std::time::Duration;
 use tierstore_testkit::dir::TestDir;
 
 use super::{Refused, resolve, state_dir_of};
+use crate::server::build_info::config_sha256;
+use crate::server::cli::Cli;
 use crate::server::config::from_text;
 use crate::server::config_testing::{DEFAULTS, GOLDEN};
 
@@ -32,9 +34,9 @@ fn refused(args: &[&str]) -> (&'static str, bool, String) {
     }
 }
 
-/// Asserts that with `--config` the settings are the file's, with the two parts of the drain from
-/// the flags when they are given and their defaults when not, and that `--check-config` says
-/// the settings are only to be checked.
+/// Asserts that with `--config` the settings are the file's, with the SHA-256 of the file read,
+/// the two parts of the drain from the flags when they are given and their defaults when not,
+/// and that `--check-config` says the settings are only to be checked.
 #[test]
 fn a_file_makes_the_settings_and_the_drain_stays_a_flag() {
     let (_dir, path) = with_file("tierstore-launch-file");
@@ -42,7 +44,10 @@ fn a_file_makes_the_settings_and_the_drain_stays_a_flag() {
     assert!(!launch.check_only);
     assert_eq!(
         launch.settings.into_storage(),
-        Some(from_text(GOLDEN, DEFAULTS).unwrap())
+        Some(Cli {
+            config_sha256: Some(config_sha256(GOLDEN)),
+            ..from_text(GOLDEN, DEFAULTS).unwrap()
+        })
     );
     let given = [
         "tierstore",
@@ -62,6 +67,7 @@ fn a_file_makes_the_settings_and_the_drain_stays_a_flag() {
     let mut expected = from_text(GOLDEN, DEFAULTS).unwrap();
     expected.drain_lb_wait = cli.drain_lb_wait;
     expected.drain_deadline = cli.drain_deadline;
+    expected.config_sha256 = Some(config_sha256(GOLDEN));
     assert_eq!(cli, expected);
 }
 

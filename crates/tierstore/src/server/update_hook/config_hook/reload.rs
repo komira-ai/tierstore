@@ -459,6 +459,7 @@ fn verify(opened: &Opened, act: &Act<'_>) -> Result<Done, Done> {
     let look = Look {
         instances: act.ports.instances,
         clock: act.ports.clock,
+        config: None,
     };
     let mode = look.observed(target).map_err(|done| {
         if done.report.reason == Some(Reason::NotReady) {
@@ -581,6 +582,7 @@ fn cleanup(opened: &Opened, act: &Act<'_>) -> Result<Done, Done> {
     let look = Look {
         instances: act.ports.instances,
         clock: act.ports.clock,
+        config: None,
     };
     let target = &act.params.target_version;
     look.observed(target).map_err(|failed| {
