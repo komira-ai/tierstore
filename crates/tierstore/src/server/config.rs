@@ -708,10 +708,8 @@ pub(super) fn settings(
             Ok(Settings::Storage(Box::new(cli)))
         }
         (None, Some(cold), Some(cache)) => {
-            let mut cache =
-                CacheSettings::new(server, (cache, cold), fronts, &policy, per_run, trees)?;
-            cache.read_path = over_upstream(read_path, &cache.upstream)?;
-            Ok(Settings::Cache(Box::new(cache)))
+            let cache = CacheSettings::new(server, (cache, cold), fronts, &policy, per_run, trees)?;
+            Ok(Settings::Cache(Box::new(over_upstream(read_path, cache)?)))
         }
         (Some(hot), Some(cold), Some(cache)) => {
             no_trees(&fronts, "a storage node with a cache")?;
@@ -770,6 +768,7 @@ pub(super) fn storage(
         listen: front.listen,
         proxy_id: front.proxy_id,
         slot: front.slot,
+        config_sha256: front.config_sha256,
         hot: hot_parts.spec,
         hot_marks: hot_parts.marks,
         cold: cold_parts.spec,
@@ -916,6 +915,7 @@ pub(super) fn front_of(
         listen,
         proxy_id: server.id,
         slot: slot_of(server.slot)?,
+        config_sha256: None,
         bucket: server.bucket,
         region: server.region.unwrap_or_else(|| DEFAULT_REGION.to_owned()),
         access_key_file: server.access_key_file,

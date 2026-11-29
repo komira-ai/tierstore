@@ -2,7 +2,7 @@
 //! the NFS and MOUNT protocols on a loopback socket, mounted at `fs.mountpoint` by `mount_nfs`
 //! (`docs/design/virtual-build-fs.md` section 8; decision C9). FSKit may replace it later.
 //!
-//! - [`config`]: the `[fs.nfs]` table.
+//! - [`config`]: the `nfs` params of the `fs` interface.
 //! - `boot`: the epoch of the boot, which the table of tree numbers and the handles carry, so that
 //!   a restart of the server keeps them and a reboot does not.
 //! - `handle`: the file handle, the core's inode number and the epoch.
@@ -14,6 +14,8 @@
 //!   which the tests drive as the loop of a process of its own).
 //! - `interface`: the front as the `fs` interface of the one process, started and stopped by the
 //!   start of a build node (`cache_cli.rs`), with a core that calls the node's cache.
+//! - `watch`: the look at the mount every few seconds while the front serves, which `/readyz`
+//!   answers by and which mounts the export again when it is gone.
 //!
 //! The frontend is built and tested on every target; the one process whose file has an `fs`
 //! interface serves it on macOS only, where Linux has FUSE (`run.rs` and `interface.rs` of the
@@ -28,9 +30,14 @@ mod handle;
 mod interface;
 mod mount;
 mod run;
+mod watch;
 
 #[cfg(test)]
 mod fixtures;
+#[cfg(test)]
+pub(in crate::server) mod front_testing;
+#[cfg(test)]
+mod hook_read_tests;
 #[cfg(test)]
 mod uid_tests;
 #[cfg(test)]

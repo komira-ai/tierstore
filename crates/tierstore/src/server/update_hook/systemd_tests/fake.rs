@@ -29,13 +29,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::server::build_info::gauge;
-use crate::server::update_hook::systemd::run_step;
 use crate::server::update_hook::{
     CACHE_HANDOFF_CAPABILITY, Clock, Done, HANDOFF_CAPABILITY, HANDOFF_STATE_DIR_CAPABILITY, Host,
     Instance, Instances, LOCAL_CACHE_TABLE, Lock, Markers, Outcome, Params, PortError, PortKind,
     Reason, Record, Reply, SERVICE_BINARY, StateDir, Step, SystemdPorts, UnitState, Units,
     marker_path,
 };
+use crate::server::update_hook::{provider_fake::FakeProvider, systemd::run_step};
 
 /// The release that runs at first.
 pub const OLD: &str = "/var/lib/hostkeeper/packages/tierstore/0.3.0";
@@ -141,7 +141,7 @@ pub struct Snapshot {
     pub units: Vec<(Instance, UnitState, Option<PathBuf>)>,
     pub markers: Vec<Instance>,
     /// The units and markers of `tierstore-fs`.
-    pub fs_units: Vec<(Instance, UnitState, Option<PathBuf>)>,
+    pub fs_units: Vec<(Instance, UnitState)>,
     pub fs_markers: Vec<Instance>,
     /// The release whose binary is at [`SERVICE_BINARY`].
     pub installed: Option<PathBuf>,
@@ -149,7 +149,6 @@ pub struct Snapshot {
 
 #[path = "fake_fs.rs"]
 mod fake_fs;
-pub use fake_fs::{FsTake, file_of, fs_marker_path, fs_pid, fs_unit_condition, fs_unit_program};
 
 #[derive(Clone)]
 struct Unit {
@@ -203,7 +202,7 @@ struct World {
     /// A hand-over under way: the new instance, the old one, and the looks left before the new
     /// one takes the sockets.
     taking: Option<(Instance, Instance, u32)>,
-    /// The second unit, `tierstore-fs`: see [`fake_fs`].
+    /// The second unit of the earlier layout, `tierstore-fs`, only looked at: see [`fake_fs`].
     fs: fake_fs::FsWorld,
 }
 
@@ -402,8 +401,9 @@ impl World {
 /// The world, and every port over it.
 pub struct SystemdFake {
     w: Rc<RefCell<World>>,
-    /// The ports of the second unit, over the same world.
+    /// The ports of the second unit, over the same world, for the looks at it.
     fs: fake_fs::FsPorts,
+    pub provider: FakeProvider,
 }
 
 impl SystemdFake {
@@ -447,6 +447,7 @@ impl SystemdFake {
         SystemdFake {
             fs: fake_fs::FsPorts::new(Rc::clone(&w)),
             w,
+            provider: FakeProvider::default(),
         }
     }
 
@@ -476,9 +477,9 @@ impl SystemdFake {
             markers: self,
             fs_units: &self.fs,
             fs_markers: &self.fs,
-            fs_processes: &self.fs,
             instances: self,
             host: self,
+            provider: &self.provider,
             clock: self,
             state: self,
         }
@@ -657,7 +658,6 @@ impl SystemdFake {
         for instance in Instance::ALL {
             w.start_unit(instance);
         }
-        w.reboot_fs();
     }
 
     /// The state of `instance`, without a look that counts.
@@ -906,6 +906,11 @@ impl Host for SystemdFake {
     // The systemd arm lists no mounts.
     fn mounted(&self, path: &Path) -> Result<bool, PortError> {
         self.count(format!("host.mounted {}", path.display()), PortKind::Host)?;
+        Ok(false)
+    }
+
+    // The systemd arm looks no directory up.
+    fn is_dir(&self, _path: &Path) -> Result<bool, PortError> {
         Ok(false)
     }
 

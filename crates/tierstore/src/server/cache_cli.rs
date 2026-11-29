@@ -48,8 +48,8 @@
 //! running instance, or serves the descriptor the service manager kept, or mounts afresh, and only
 //! then takes or binds the S3 and OCI sockets; a start that fails after that leaves the mount as a stop does. A running
 //! instance of the one process is asked for its mount, its S3 and OCI sockets and its cache lock in
-//! one conversation (`take 1`, `ready`, `mount`); one that holds no mount (the S3 process of the
-//! two-process layout) for its sockets and lock alone, and the mount is then taken on `take-fs 1`.
+//! one conversation (`take 1`, `ready`, `mount`); one that holds no mount for its sockets and lock
+//! alone, and the mount is then adopted or made.
 //! The running instance serves until this start says `ready`, then starts no cache write and says
 //! `written` once its writes in flight have ended, and this start's cache takes the write role with
 //! the lock it handed over then, rather than after that instance's drain, so that the mount's fills
@@ -63,7 +63,9 @@
 //! too (see [`NfsService`]): after the cache and the tree store are open it serves the front (on the
 //! sockets it was handed, or on its own) and mounts the export where the `mount` listing does not
 //! show it mounted (the trees front bound before it), and only then takes or binds the S3 and OCI
-//! sockets; a start that fails after that leaves the mount where it is. A stop drains the fronts, serving the
+//! sockets; a start that fails after that leaves the mount where it is. While it serves, the watch
+//! of the mount looks every few seconds, makes `/readyz` say 503 `not mounted: <mount point>` while
+//! the mount is gone, and mounts the export again. A stop drains the fronts, serving the
 //! mount, and then unmounts while the NFS front still answers; an NFS server that stops by itself
 //! stops the fronts as a signal does, and the start ends in failure.
 //!
@@ -99,6 +101,7 @@ use super::local_cache::large::stack::for_build_node;
 use super::local_cache::trees::{TreeStore, TreesConfig};
 use super::local_cache::{CacheConfig, Disk, Every, LocalCache, Mode, SystemDisk, check_local};
 use super::oci::OciListener;
+use super::provider::check::CheckUpstream;
 use super::provider::{self, Provider, ProviderFlags};
 use super::put_ingest::PutIngest;
 use super::stop_watcher::{
@@ -346,6 +349,13 @@ pub(super) async fn serve_cache_on(
     )?;
     config.oci_metrics = oci.as_ref().map(|setup| Arc::clone(&setup.metrics));
     let run = probe_run_id(&settings.front.proxy_id, clock.now(), std::process::id());
+    // A build node with a mount provider has the objects of the update check in front of its
+    // upstream, so that the update hook's `verify` can have the provider mount a tree that is
+    // neither read from the network nor written to the store (`provider/check.rs`).
+    let upstream = settings.provider.as_ref().map_or_else(
+        || Arc::clone(&upstream),
+        |_| -> Arc<dyn Backend> { Arc::new(CheckUpstream::new(Arc::clone(&upstream))) },
+    );
     let cache = open(&settings.cache, &upstream, &disk, &run).await?;
     // Kept until the fronts have drained: dropping it commits and folds the new cache's entries.
     let _read_path = for_build_node(settings, &cache)?;
@@ -583,7 +593,12 @@ pub(super) async fn serve_front(
     let listen = config.listen;
     // The registry front reads what the S3 front reads: through the cache.
     let backend: Arc<dyn Backend> = Arc::new(cache.clone());
-    let server = Server::new(Arc::clone(&backend), config);
+    // `/readyz` of a Mac whose NFS front watches its mount says 503 while the mount is gone.
+    #[cfg(any(target_os = "macos", test))]
+    let ready_check = nfs_served.as_ref().and_then(NfsServed::ready_check);
+    #[cfg(not(any(target_os = "macos", test)))]
+    let ready_check = None;
+    let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check);
     let got = handed.map(|taken| Got::Taken(Box::new(taken))).or(sockets);
     let fronts_bound = async {
         bind_fronts(
@@ -614,7 +629,7 @@ pub(super) async fn serve_front(
             }
             #[cfg(any(target_os = "macos", test))]
             if let Some(served) = nfs_served {
-                served.abandon();
+                served.abandon().await;
             }
             return Err(why);
         }

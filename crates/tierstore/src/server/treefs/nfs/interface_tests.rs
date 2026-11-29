@@ -11,6 +11,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -170,9 +171,26 @@ fn start_logged(
     (next, handed): (Option<Arc<NextImage>>, Option<OwnedFd>),
     log: Option<&Logged>,
 ) -> Started {
+    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    start_over(
+        settings,
+        (upstream, disk),
+        (system, runner),
+        (next, handed),
+        log,
+    )
+}
+
+/// [`start_logged`] over `disk`, the file system under the node's cache.
+fn start_over(
+    settings: CacheSettings,
+    (upstream, disk): (Arc<dyn Backend>, Arc<dyn Disk>),
+    (system, runner): (OnSystem, Arc<Recorder>),
+    (next, handed): (Option<Arc<NextImage>>, Option<OwnedFd>),
+    log: Option<&Logged>,
+) -> Started {
     let (stop, stopped) = oneshot::channel::<()>();
     let (told, bound) = oneshot::channel();
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
     let node = async move {
         let asking = next.clone();
         let stopped = async move {
@@ -319,6 +337,145 @@ async fn a_restart_with_the_mount_up_makes_no_second_mount() {
         .unwrap()
         .unwrap();
     assert_eq!(programs(&runner)[made..], [LISTING, LISTING, UMOUNT]);
+}
+
+/// Asserts, through the whole node, that `/readyz` follows the mount of the `fs` interface: 200
+/// while the export is listed; 503 with `not mounted: <mount point>` once the watch finds it gone
+/// (a Mac whose mount went while the process served) and while the mount cannot be made again;
+/// 200 again once the watch has mounted it; and that the stop ends the watch and unmounts. Catches a node that answers `/readyz` 200 with no mount, which hostkeeper and the
+/// update hook then call a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readyz_is_503_while_the_mount_is_gone_and_200_once_the_watch_mounts_it() {
+    let node = NfsNode::new("nfs-one-watch");
+    let settings = node.settings("127.0.0.1:0", "127.0.0.1:0");
+    let runner = Recorder::new(true);
+    let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let mut system = node.service(&settings, &runner, handle);
+    system.nfs = system.nfs.map(|nfs| nfs.watching(Duration::from_millis(1)));
+    let mut started = start(
+        settings,
+        upstream,
+        (system, Arc::clone(&runner)),
+        None,
+        None,
+    );
+    let (addresses, _) = within("the node serves", &mut started.bound).await.unwrap();
+    assert_eq!(
+        probe(addresses.s3, "/readyz").await,
+        (200, "ready read-write".to_owned())
+    );
+
+    runner.mounts_work(false);
+    runner.unmounted_by_hand();
+    let gone = (503, format!("not mounted: {}", node.mountpoint().display()));
+    while probe(addresses.s3, "/readyz").await != gone {
+        tokio::task::yield_now().await;
+    }
+    assert!(!runner.has_mount());
+    runner.mounts_work(true);
+    while probe(addresses.s3, "/readyz").await.0 != 200 {
+        tokio::task::yield_now().await;
+    }
+    assert!(runner.has_mount());
+    assert_eq!(
+        probe(addresses.s3, "/readyz").await,
+        (200, "ready read-write".to_owned())
+    );
+
+    started.stop.send(()).unwrap();
+    within("the node ends", started.ended)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(programs(&runner).last().map(String::as_str), Some(UMOUNT));
+    assert!(!runner.has_mount());
+}
+
+/// Asserts the case of a Mac whose config update lost its mount, reproduced: the update hands over
+/// to the next image (SIGUSR2, the exec the config hook sends for a change the next image can take
+/// over), the next image finds the mount in the listing and keeps it, making none, as before; then
+/// the mount goes (the kernel unmounts the hard mount it marked dead while no image answered it,
+/// from the drain of the NFS connections until the next image served). The next image notes it
+/// gone (`/readyz` 503 `not mounted: <mount point>` while the mount cannot be made), mounts it
+/// again on the NFS socket it was handed, and answers `/readyz` 200 with the mount listed; its
+/// stop then unmounts. Before the watch the next image answered `/readyz` 200 with no mount for
+/// good, and this test stopped at its first wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_over_whose_mount_goes_after_the_next_image_found_it_ends_mounted() {
+    let node = NfsNode::new("nfs-one-exec-drop");
+    let settings = node.settings("127.0.0.1:0", "127.0.0.1:0");
+    let old_runner = Recorder::new(true);
+    let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let next = Arc::new(NextImage::default());
+    let system = node.service(&settings, &old_runner, handle);
+    let mut old = start(
+        settings,
+        Arc::clone(&upstream),
+        (system, Arc::clone(&old_runner)),
+        Some(Arc::clone(&next)),
+        None,
+    );
+    within("the old image serves", &mut old.bound)
+        .await
+        .unwrap();
+    let port = old_runner.mounted_port().unwrap();
+    old.stop.send(()).unwrap();
+    within("the old image ends", old.ended)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(programs(&old_runner), [LISTING, MOUNT_NFS]);
+    let program = || Ok(PathBuf::from("tierstore"));
+    let image = next.image(program, ["tierstore".into()]).await.unwrap();
+    let image = image.expect("a hand-over writes the offer");
+
+    let new_runner = Recorder::mounted_at(&node.mountpoint());
+    let settings = node.settings("127.0.0.1:0", "127.0.0.1:0");
+    let mut system = node.service(&settings, &new_runner, handle);
+    system.nfs = system.nfs.map(|nfs| nfs.watching(Duration::from_millis(1)));
+    let mut new = start(
+        settings,
+        upstream,
+        (system, Arc::clone(&new_runner)),
+        None,
+        Some(image.into_handed()),
+    );
+    let (addresses, ran) = within("the next image serves", &mut new.bound)
+        .await
+        .unwrap();
+    assert_eq!(ran, [LISTING]);
+
+    new_runner.mounts_work(false);
+    new_runner.unmounted_by_hand();
+    let gone = (503, format!("not mounted: {}", node.mountpoint().display()));
+    within("the next image says its mount is gone", async {
+        while probe(addresses.s3, "/readyz").await != gone {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    new_runner.mounts_work(true);
+    within("the next image mounts again", async {
+        while probe(addresses.s3, "/readyz").await.0 != 200 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(new_runner.has_mount());
+    assert_eq!(new_runner.mounted_port(), Some(port));
+    assert_eq!(
+        probe(addresses.s3, "/readyz").await,
+        (200, "ready read-write".to_owned())
+    );
+    new.stop.send(()).unwrap();
+    within("the next image ends", new.ended)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        programs(&new_runner).last().map(String::as_str),
+        Some(UMOUNT)
+    );
 }
 
 /// A store whose reads wait for the test once it is armed: the request of an S3 client that reaches
@@ -662,3 +819,6 @@ async fn an_nfs_server_that_stops_by_itself_unmounts_and_ends_the_node_in_failur
     );
     assert_eq!(programs(&runner), [LISTING, MOUNT_NFS, LISTING, UMOUNT]);
 }
+
+#[path = "live_config_tests.rs"]
+mod live_config;

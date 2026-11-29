@@ -83,6 +83,13 @@ impl Host for Files {
         Ok(self.mounts.borrow().contains(path))
     }
 
+    /// A directory just below a listed mount answers; nothing else is there.
+    fn is_dir(&self, path: &Path) -> Result<bool, PortError> {
+        Ok(path
+            .parent()
+            .is_some_and(|mount| self.mounts.borrow().contains(mount)))
+    }
+
     fn capabilities(&self, _release: &Path) -> Result<Vec<String>, PortError> {
         Ok(self.capabilities.clone())
     }
@@ -360,12 +367,12 @@ impl Linux {
         }
     }
 
-    /// A node like [`Linux::alike`] that also has an fs process, instance `A`, and whose running
-    /// release lists `handoff-fs-v1`.
+    /// A node like [`Linux::alike`] that also still runs the fs unit of the earlier layout,
+    /// instance `A`.
     fn with_fs() -> Linux {
         Linux::on(
             lin::SystemdFake::fs_installed(),
-            &[crate::server::update_hook::HANDOFF_FS_CAPABILITY],
+            &[],
             Some(lin::WITH_SOCKET),
             &format!("{}proxy_id = \"p2\"\n", lin::WITH_SOCKET),
         )
@@ -390,12 +397,12 @@ impl Linux {
             markers: &self.fake,
             fs_units: self.fake.fs_ports(),
             fs_markers: self.fake.fs_ports(),
-            fs_processes: self.fake.fs_ports(),
             instances: &Gauged {
                 fake: &self.fake,
                 control: &self.control,
             },
             host: &running,
+            provider: &self.fake.provider,
             clock: &self.fake,
             state: &self.fake,
         };
@@ -459,6 +466,8 @@ fn assert_restarts(serving: Option<&str>, staged_text: &str, params: &Params) {
     assert_eq!(node.fake.record().live, Some(Instance::B));
 }
 
+mod handover_macos;
+mod live_configs;
 mod macos;
 mod reload;
 mod stale;
@@ -498,6 +507,10 @@ fn the_config_hook_host_never_puts_or_removes_a_binary() {
     };
     assert_eq!(running.install_binary(Path::new(PKG_NEW)), Ok(()));
     assert_eq!(running.remove_binary(), Ok(()));
+    // The look-up of a directory is the host's own answer.
+    files.mounts.borrow_mut().insert(PathBuf::from("/m"));
+    assert_eq!(running.is_dir(Path::new("/m/trees")), Ok(true));
+    assert_eq!(running.is_dir(Path::new("/n/trees")), Ok(false));
     assert!(files.install_binary(Path::new(PKG_NEW)).is_err());
     assert!(files.remove_binary().is_err());
 }

@@ -17,6 +17,15 @@
 //! that makes a mount (`FS_MOUNT`) when it is loaded and ends it when it is booted out, unless
 //! `keep_mount` says the mount stays; `mounted` lists it.
 //!
+//! The job's process reads the node's file ([`CONFIG`]) when launchd starts it and when it executes
+//! the next image, and `/metricz` names the digest of what it read (`tierstore_config_info`), as
+//! the server does: a file put in place later is not what it serves until the next start.
+//!
+//! The main job serves the volume of the node's file: while it runs a release and the file at
+//! [`CONFIG`] has an `fs` interface, the mount at that interface's mount point is listed and a
+//! look-up of `trees` in it finds a directory (`is_dir`). `set_volume` makes that mount missing,
+//! another file system's, or one whose server is gone.
+//!
 //! Every call of a port except the clock is counted and logged. `fail_at(n)` makes the n-th call
 //! fail without effect (a failure the step sees and may recover from); `halt_at(n)` makes that
 //! call and every later one fail (a crash: no recovery code of the step gets through);
@@ -29,7 +38,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::server::update_hook::launchd::run_step_with;
+use crate::server::update_hook::launchd::{Package, run_step_with};
+use crate::server::update_hook::provider_fake::FakeProvider;
+use crate::server::update_hook::shape::fs_interface;
 use crate::server::update_hook::{
     Clock, Done, FS_CONFIG_FILE, FS_LAUNCHD_PLIST, Host, Instances, LAUNCHD_PLIST, Launchd,
     LaunchdPorts, Lock, Outcome, Params, PortError, PortKind, Reason, Record, Reply,
@@ -66,6 +77,19 @@ pub fn plist_program() -> &'static str {
         .expect("the plist has a program")
 }
 
+/// What the main job's process makes of the volume of the node's file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Volume {
+    /// It mounts tierstore's file system at the fs interface's mount point and serves it.
+    Served,
+    /// Nothing is mounted there.
+    NotMounted,
+    /// A mount is listed there, and it has no `trees`: another file system's.
+    Foreign,
+    /// The mount is listed, and every look-up in it fails: its server is gone.
+    Dead,
+}
+
 /// A failure picked by what a call's log line starts with.
 struct Fault {
     prefix: String,
@@ -81,6 +105,8 @@ struct World {
     /// The release whose binary the hook put at [`SERVICE_BINARY`].
     installed: Option<PathBuf>,
     job: Option<PathBuf>,
+    /// The node's file as the job's process read it at its start (or its last exec).
+    read: Option<String>,
     /// The job is loaded, and its program cannot be run.
     broken: bool,
     /// The params name the fs job.
@@ -91,6 +117,8 @@ struct World {
     mount: Option<PathBuf>,
     /// The mount stays when the fs job is booted out.
     mount_stays: bool,
+    /// What the main job makes of the volume of the node's file.
+    volume: Volume,
     /// The labels launchd was told to disable, and not enabled since.
     disabled: BTreeSet<String>,
     /// The bounds each `bootout_within` was given: label, call, looks.
@@ -137,11 +165,18 @@ impl Drop for Held {
     }
 }
 
+/// Where the job's process reads the node's file, when not from the world's own files.
+pub type NodeFile = Box<dyn Fn() -> Option<String>>;
+
 /// The world, the params of its update, and every port over the world.
 pub struct Fake {
     w: RefCell<World>,
     locks: Rc<Cell<u32>>,
     first: bool,
+    /// Where the job reads the node's file, when a test's host holds it ([`Fake::read_through`]).
+    node_file: RefCell<Option<NodeFile>>,
+    /// The node's mount provider.
+    pub provider: FakeProvider,
 }
 
 /// The params of an update to `release` (`version`), from `previous` when there is one.
@@ -179,12 +214,14 @@ impl Fake {
             record,
             busy: false,
             installed: installed.map(PathBuf::from),
+            read: Some("[server]\n".to_owned()),
             job: job.map(PathBuf::from),
             broken: false,
             fs_named: false,
             fs_job: false,
             mount: None,
             mount_stays: false,
+            volume: Volume::Served,
             disabled: BTreeSet::new(),
             bounds: Vec::new(),
             versions: BTreeMap::from([
@@ -222,6 +259,8 @@ impl Fake {
             )),
             locks: Rc::new(Cell::new(0)),
             first: false,
+            node_file: RefCell::new(None),
+            provider: FakeProvider::under(FS_MOUNT),
         }
     }
 
@@ -231,6 +270,8 @@ impl Fake {
             w: RefCell::new(Fake::world(None, None, None)),
             locks: Rc::new(Cell::new(0)),
             first: true,
+            node_file: RefCell::new(None),
+            provider: FakeProvider::under(FS_MOUNT),
         }
     }
 
@@ -240,6 +281,7 @@ impl Fake {
             launchd: self,
             instances: self,
             host: self,
+            provider: &self.provider,
             clock: self,
             state: self,
         }
@@ -269,9 +311,19 @@ impl Fake {
         );
     }
 
+    /// Whether the params of this host's update name the fs job.
+    pub fn name_fs_job(&self, named: bool) {
+        self.w.borrow_mut().fs_named = named;
+    }
+
     /// Whether the mount stays listed after the fs job is booted out.
     pub fn keep_mount(&self, stays: bool) {
         self.w.borrow_mut().mount_stays = stays;
+    }
+
+    /// What the main job's process makes of the volume of the node's file.
+    pub fn set_volume(&self, volume: Volume) {
+        self.w.borrow_mut().volume = volume;
     }
 
     /// The bounds of each `bootout_within` call so far: label, call time and looks.
@@ -286,7 +338,16 @@ impl Fake {
 
     /// Runs `step` with `params` and the job `label`.
     pub fn run_with(&self, step: Step, params: &Params, label: &str) -> Done {
-        run_step_with(step, params, label, &self.ports(), true)
+        run_step_with(step, params, label, &self.ports(), Package::Release)
+    }
+
+    /// Runs `step` as the config hook drives the arm: for a package that carries no binary, whose
+    /// file is installed at [`CONFIG`].
+    pub fn run_for_config(&self, step: Step) -> Done {
+        let package = Package::Config {
+            installed: Path::new(CONFIG),
+        };
+        run_step_with(step, &self.params(), LABEL, &self.ports(), package)
     }
 
     /// Runs `step` as hostkeeper does. hostkeeper moves `current` to the staged release before
@@ -428,6 +489,11 @@ impl Fake {
         self.w.borrow_mut().mute.insert(PathBuf::from(release));
     }
 
+    /// The job of `release` answers again.
+    pub fn unmute(&self, release: &str) {
+        self.w.borrow_mut().mute.remove(Path::new(release));
+    }
+
     /// Whether the job answers `/readyz` as a build node that has not taken the cache lock.
     pub fn set_read_only(&self, read_only: bool) {
         self.w.borrow_mut().read_only = read_only;
@@ -475,9 +541,36 @@ impl Fake {
 
     /// The job is loaded, running `release`, or is not loaded.
     pub fn set_job(&self, release: Option<&str>) {
+        let read = self.node_file();
         let mut w = self.w.borrow_mut();
         w.job = release.map(PathBuf::from);
         w.broken = false;
+        w.read = read;
+    }
+
+    /// The job's process reads the node's file through `file` (a test's host that holds it), and
+    /// the process that runs now reads it again.
+    pub fn read_through(&self, file: NodeFile) {
+        *self.node_file.borrow_mut() = Some(file);
+        let read = self.node_file();
+        self.w.borrow_mut().read = read;
+    }
+
+    /// The node's file as a start of the job's process reads it now.
+    fn node_file(&self) -> Option<String> {
+        match self.node_file.borrow().as_ref() {
+            Some(file) => file(),
+            None => self.w.borrow().configs.get(Path::new(CONFIG)).cloned(),
+        }
+    }
+
+    /// The digest of the node's file as the job's process read it, if it runs and read one.
+    pub fn read_sha(&self) -> Option<String> {
+        let w = self.w.borrow();
+        w.job.as_ref()?;
+        w.read
+            .as_deref()
+            .map(crate::server::build_info::config_sha256)
     }
 
     /// The job is loaded and runs nothing: its program exited and launchd has not started it
@@ -607,6 +700,7 @@ impl Launchd for Fake {
         if plist != Path::new(LAUNCHD_PLIST) {
             self.stray(&plist.display().to_string());
         }
+        let read = self.node_file();
         let mut w = self.w.borrow_mut();
         if w.job.is_some() || w.broken {
             return Err(PortError::failed(
@@ -620,6 +714,7 @@ impl Launchd for Fake {
             .flatten();
         w.broken = reached.is_none();
         w.job = reached;
+        w.read = read;
         drop(w);
         Fake::after(late, PortKind::Launchd)
     }
@@ -665,6 +760,7 @@ impl Launchd for Fake {
             self.stray(label);
             return Err(PortError::failed(PortKind::Launchd, "No such process"));
         }
+        let read = self.node_file();
         let mut w = self.w.borrow_mut();
         if w.job.is_none() {
             return Err(PortError::failed(PortKind::Launchd, "No such process"));
@@ -674,6 +770,7 @@ impl Launchd for Fake {
             .flatten();
         w.broken = reached.is_none();
         w.job = reached;
+        w.read = read;
         drop(w);
         Fake::after(late, PortKind::Launchd)
     }
@@ -718,7 +815,12 @@ impl Instances for Fake {
                     .split_once('+')
                     .unwrap_or((version.as_str(), "none"));
                 // The text the server renders, so that the fake and the server cannot drift.
-                crate::server::build_info::gauge(crate_version, commit, None)
+                let build = crate::server::build_info::gauge(crate_version, commit, None);
+                let read = w.read.as_deref().map_or_else(String::new, |text| {
+                    let sha = crate::server::build_info::config_sha256(text);
+                    crate::server::build_info::config_gauge(&sha)
+                });
+                format!("{build}{read}")
             }
             _ => {
                 return Ok(Reply {
@@ -731,10 +833,43 @@ impl Instances for Fake {
     }
 }
 
+impl World {
+    /// Where the main job lists a mount: the mount point of the `fs` interface of the node's file,
+    /// while the job runs a release that mounts it.
+    fn job_mount(&self) -> Option<PathBuf> {
+        if self.job.is_none() || self.volume == Volume::NotMounted {
+            return None;
+        }
+        let text = self.configs.get(Path::new(CONFIG))?;
+        fs_interface(text).map(|shape| shape.mountpoint)
+    }
+
+    fn lists(&self, path: &Path) -> bool {
+        self.mount.as_deref() == Some(path) || self.job_mount().as_deref() == Some(path)
+    }
+}
+
 impl Host for Fake {
     fn mounted(&self, path: &Path) -> Result<bool, PortError> {
         self.tick(format!("host.mounted {}", path.display()), PortKind::Host)?;
-        Ok(self.w.borrow().mount.as_deref() == Some(path))
+        Ok(self.w.borrow().lists(path))
+    }
+
+    /// `trees` just below a mount that is listed is a directory, unless the mount is another file
+    /// system's; a look-up in the main job's mount fails when its server is gone.
+    fn is_dir(&self, path: &Path) -> Result<bool, PortError> {
+        self.tick(format!("host.is_dir {}", path.display()), PortKind::Host)?;
+        let w = self.w.borrow();
+        let Some(mount) = path.parent().filter(|mount| w.lists(mount)) else {
+            return Ok(false);
+        };
+        if w.volume == Volume::Dead && w.job_mount().as_deref() == Some(mount) {
+            return Err(PortError::failed(
+                PortKind::Host,
+                format!("stat {}: Input/output error (os error 5)", path.display()),
+            ));
+        }
+        Ok(w.volume != Volume::Foreign && path.file_name() == Some("trees".as_ref()))
     }
 
     fn config(&self, path: &Path) -> Result<Option<String>, PortError> {

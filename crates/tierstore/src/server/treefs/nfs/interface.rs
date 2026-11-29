@@ -22,6 +22,12 @@
 //! and leaves the mount as it is: the NFS listening socket and the control socket go into the offer
 //! (`nfs` and `control` lines, [`Running::hand_to_image`]), and the next image serves on them.
 //!
+//! While the front serves, the watch of the mount (`watch.rs`) reads the listing of the mounts
+//! every few seconds: a mount that has gone makes `/readyz` answer 503 `not mounted: <mount
+//! point>` ([`NfsServed::ready_check`]) and is made again; another file system at the mount point
+//! makes it answer 503 `not tierstore's mount: ...` and is left alone. A stop and a hand-over end the watch
+//! before they unmount or hand the mount over.
+//!
 //! A start that fails once the front serves (a socket of a front cannot be bound) leaves the mount
 //! where it is and ends the serving: launchd starts the job again, and that start finds the mount
 //! and serves it on the same address. An NFS server that stops by itself stops the fronts as a
@@ -36,6 +42,8 @@ use super::boot::BootSource;
 use super::error::NfsError;
 use super::mount::Runner;
 use super::run::{Leaving, Running, Serve};
+use super::watch::{self, MountState, Watcher};
+use crate::server::ReadyCheck;
 use crate::server::handoff::{Handed, Handing};
 use crate::server::local_cache::LocalCache;
 use crate::server::local_cache::trees::TreeStore;
@@ -43,13 +51,15 @@ use crate::server::treefs::config::FsSettings;
 use crate::server::treefs::fills::Calls;
 
 /// The `fs` interface of a build node's file, and what its NFS front runs on: the commands of the
-/// mount, the user of the process, the boot, and the server of the protocol.
+/// mount, the user of the process, the boot, the server of the protocol, and the period of the
+/// watch of the mount (none: no watch).
 pub(in crate::server) struct NfsService {
     settings: FsSettings,
     runner: Arc<dyn Runner>,
     euid: u32,
     boot: BootSource,
     serve: Serve,
+    watch_every: Option<std::time::Duration>,
 }
 
 impl NfsService {
@@ -62,10 +72,12 @@ impl NfsService {
             euid: rustix::process::geteuid().as_raw(),
             boot: BootSource::system(),
             serve: super::run::handle,
+            watch_every: Some(super::watch::WATCH_EVERY),
         }
     }
 
-    /// The same, over `runner`, as `euid`, in the boot `boot` names, served by `serve`.
+    /// The same, over `runner`, as `euid`, in the boot `boot` names, served by `serve`, with no
+    /// watch of the mount (the runner's commands are then only those of the start and the stop).
     #[cfg(test)]
     pub(super) fn on(
         settings: FsSettings,
@@ -78,6 +90,16 @@ impl NfsService {
             euid,
             boot,
             serve,
+            watch_every: None,
+        }
+    }
+
+    /// The same, with a watch of the mount that looks every `every`.
+    #[cfg(test)]
+    pub(super) fn watching(self, every: std::time::Duration) -> Self {
+        Self {
+            watch_every: Some(every),
+            ..self
         }
     }
 
@@ -109,6 +131,7 @@ impl NfsService {
             euid,
             boot,
             serve,
+            watch_every,
         } = self;
         let runtime = Handle::current();
         let reach = Calls {
@@ -118,7 +141,7 @@ impl NfsService {
         };
         // The start waits for the cache's answers (the attachments are made again through it),
         // which are worked out on the runtime: it runs on a thread of its own.
-        let started = tokio::task::spawn_blocking(move || {
+        let mut running = tokio::task::spawn_blocking(move || {
             let epoch = boot.epoch()?;
             let ways = (runner, euid, None, epoch);
             runtime.block_on(Running::start_from(
@@ -130,24 +153,47 @@ impl NfsService {
         })
         .await
         .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))?;
-        Ok(NfsServed { running: started })
+        // The watch, where the front mounts: `/readyz` reads its state from here on.
+        let (watcher, state) = match (watch_every, running.take_watch()) {
+            (Some(every), Some(watch)) => {
+                let state = Arc::clone(&watch.state);
+                (Some(Watcher::start(watch, every)), Some(state))
+            }
+            _ => (None, None),
+        };
+        Ok(NfsServed {
+            running,
+            watcher,
+            state,
+        })
     }
 }
 
-/// The NFS front a start serves.
+/// The NFS front a start serves, and the watch of its mount where it mounts.
 pub(in crate::server) struct NfsServed {
     running: Running,
+    watcher: Option<Watcher>,
+    state: Option<Arc<MountState>>,
 }
 
 impl NfsServed {
     /// Ends the serving and leaves the mount where it is, for the next start: what a start does
     /// when it cannot go on once the front serves (a socket of a front cannot be bound).
-    pub(in crate::server) fn abandon(self) {
+    pub(in crate::server) async fn abandon(self) {
         tracing::warn!(
             "tierstore fs: the start failed after the NFS front served; the mount is left for the \
              next start"
         );
+        watch::end(self.watcher).await;
         drop(self.running);
+    }
+
+    /// What `/readyz` asks of the mount: why the node is not ready while the watch finds the mount
+    /// gone (`not mounted: <mount point>`). None where nothing is watched (`fs.nfs.mount = false`).
+    pub(in crate::server) fn ready_check(&self) -> Option<ReadyCheck> {
+        self.state
+            .clone()
+            .map(|state| -> ReadyCheck { Arc::new(move || state.problem()) })
     }
 
     /// Serves until `drained` is notified, when the fronts have drained; then hands the front
@@ -164,11 +210,17 @@ impl NfsServed {
         failed: Arc<Notify>,
         handing: impl FnOnce() -> bool,
     ) -> Result<Option<Handing>, NfsError> {
-        let Self { mut running } = self;
+        let Self {
+            mut running,
+            watcher,
+            state: _,
+        } = self;
         let stopped = tokio::select! {
             () = drained.notified() => None,
             leaving = running.ended() => Some(leaving),
         };
+        // No look mounts again once the mount is being unmounted or handed over.
+        watch::end(watcher).await;
         match stopped {
             None if handing() => running.hand_to_image().await.map(Some),
             None => running.leave(Leaving::Signal).await.map(|()| None),

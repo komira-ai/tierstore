@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use tierstore_testkit::dir::TestDir;
 
-use super::launchd::fs::FS_BOOTOUT_TIMEOUT;
 use super::look::POLL_INTERVAL;
 use super::machine::testing::me;
 use super::machine::{Call, Output, RunError, Runner, SystemRunner};
@@ -273,7 +272,35 @@ fn the_staged_binary_is_resolved_under_bin() {
     let done = run(&top_only, &runner, Step::Prepare, &params(""));
     assert_eq!(done.outcome, Outcome::Failure, "{done:?}");
     assert_eq!(done.report.reason, Some(Reason::HostFailed), "{done:?}");
-    assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+    only_the_looks_at_the_old_layout(&runner.calls());
+}
+
+/// Asserts that `calls` are the two looks `prepare` takes at the units of the old layout before it
+/// asks any release (`systemctl show` of `tierstore-fs@a` and `@b`), and nothing else: no release's
+/// binary is run.
+fn only_the_looks_at_the_old_layout(calls: &[Call]) {
+    let looked: Vec<(&str, Vec<&str>)> = calls
+        .iter()
+        .map(|call| {
+            (
+                call.program.as_str(),
+                call.args.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    let show = |unit| {
+        (
+            "/usr/bin/systemctl",
+            vec!["show", "--property=ActiveState", "--value", "--", unit],
+        )
+    };
+    assert_eq!(
+        looked,
+        [
+            show("tierstore-fs@a.service"),
+            show("tierstore-fs@b.service")
+        ]
+    );
 }
 
 /// Asserts that a staged binary of another owner than the configured release owner is refused as
@@ -289,7 +316,7 @@ fn a_staged_binary_of_another_owner_is_refused() {
     };
     let done = run_on(&config, &invocation(Step::Prepare), &params(""));
     assert_eq!(done.report.reason, Some(Reason::HostFailed), "{done:?}");
-    assert!(runner.calls().is_empty());
+    only_the_looks_at_the_old_layout(&runner.calls());
 }
 
 /// Asserts that a state directory owned by a user other than the configured owner is refused
@@ -361,19 +388,29 @@ fn the_machine_of_the_verb_refuses_an_unknown_service_manager() {
     );
 }
 
-/// Asserts that the systemd arm of a hook on this machine reaches the units of `tierstore-fs`
-/// through `systemctl` (`uninstall` looks at both instances, with `show`, and stops neither of
-/// them, as both are inactive) and the markers of `run-fs-<letter>` in the markers' directory.
-/// Catches a hook whose fs ports were left out of its wiring.
+/// Asserts that the systemd arm of a hook on this machine looks at the units of `tierstore-fs`
+/// through `systemctl show` and at the markers of `run-fs-<letter>` in the markers' directory: a
+/// `prepare` on a host with the marker `run-fs-b` and both units inactive is refused with
+/// `mode_unsupported`, naming the marker, with no `systemctl` call that starts or stops anything
+/// and the marker left where it was. Catches a hook whose fs ports were left out of its wiring,
+/// and one that changes what it only looks at.
 #[test]
-fn the_systemd_arm_is_wired_to_the_fs_units_and_markers() {
+fn the_systemd_arm_is_wired_to_the_fs_units_and_markers_for_looking_only() {
     let host = new_host("system-fs-wiring");
     let markers = host.root.join("var/lib/tierstore");
     fs::create_dir_all(&markers).unwrap();
     fs::write(markers.join("run-fs-b"), "").unwrap();
     let runner = ByProgram::default();
-    let done = run(&host, &runner, Step::Uninstall, &params(""));
-    assert_eq!(done.outcome, Outcome::Success, "{done:?}");
+    let done = run(&host, &runner, Step::Prepare, &params(""));
+    assert_eq!(done.outcome, Outcome::Failure, "{done:?}");
+    assert_eq!(done.report.reason, Some(Reason::ModeUnsupported));
+    assert_eq!(
+        done.report.detail.as_deref(),
+        Some(
+            "this node still runs the two-process layout (the marker run-fs-b is present): \
+             switch this node to the fs interface with release M first"
+        )
+    );
     let calls = runner.calls();
     for unit in ["tierstore-fs@a.service", "tierstore-fs@b.service"] {
         assert!(
@@ -387,13 +424,10 @@ fn the_systemd_arm_is_wired_to_the_fs_units_and_markers() {
     assert!(
         calls
             .iter()
-            .all(|call| call.args.first().map(String::as_str) != Some("stop")
-                || call.args.last().is_some_and(|unit| !unit.contains("-fs@")))
+            .all(|call| call.args.first().map(String::as_str) == Some("show")),
+        "{calls:?}"
     );
-    assert!(
-        !markers.join("run-fs-b").exists(),
-        "the fs marker is removed"
-    );
+    assert!(markers.join("run-fs-b").exists(), "the fs marker stays");
 }
 
 /// The `ExitTimeOut` of the launchd job at `path` from the repository's root.
@@ -408,22 +442,20 @@ fn exit_timeout_of(path: &str) -> Duration {
     Duration::from_secs(number.trim().parse().unwrap())
 }
 
-/// Asserts that the hook waits for `launchctl bootout` of each job longer than launchd lets the
-/// job's process take to exit (`ExitTimeOut` of each plist the jobs are loaded from, the archive
-/// package's and the installer package's): the main job's wait is above its plists' 210 s, and the
-/// fs job's above its plists' 150 s. Catches a wait left at the 120 s of the 90 s plist, with which
+/// Asserts that the hook waits for `launchctl bootout` of the job longer than launchd lets the
+/// job's process take to exit (`ExitTimeOut` of each plist the job is loaded from, the archive
+/// package's and the installer package's): the wait is above its plists' 210 s. No package ships
+/// the plist of the fs job any more. Catches a wait left at the 120 s of the 90 s plist, with which
 /// the hook gives up on a bootout while launchd still lets the process drain and unmount, and
 /// fails the step of an update that was going well.
 #[test]
 fn the_hook_waits_for_each_bootout_longer_than_its_plists_let_the_job_exit() {
-    for (wait, plist) in [
-        (BOOTOUT_TIMEOUT, "tierstore.plist"),
-        (FS_BOOTOUT_TIMEOUT, "tierstore-fs.plist"),
-    ] {
-        for dir in ["packaging/hostkeeper/units", "packaging/macos-pkg"] {
-            let exit = exit_timeout_of(&format!("{dir}/{plist}"));
-            assert!(wait > exit, "{dir}/{plist}: {wait:?} is not above {exit:?}");
-        }
+    for dir in ["packaging/hostkeeper/units", "packaging/macos-pkg"] {
+        let exit = exit_timeout_of(&format!("{dir}/tierstore.plist"));
+        assert!(
+            BOOTOUT_TIMEOUT > exit,
+            "{dir}/tierstore.plist: {BOOTOUT_TIMEOUT:?} is not above {exit:?}"
+        );
     }
     assert_eq!(
         exit_timeout_of("packaging/macos-pkg/tierstore.plist"),

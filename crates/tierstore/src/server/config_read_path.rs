@@ -23,8 +23,8 @@ use serde::Deserialize;
 use tierstore_journal::BootId;
 
 use super::super::config::{ConfigError, invalid, require, within};
-use super::super::config_tier::TierParts;
 use super::super::config_units::Size;
+use super::CacheSettings;
 
 /// The name of the table.
 const TABLE: &str = "cache";
@@ -83,21 +83,22 @@ pub(in crate::server) fn read_path_of(
     }))
 }
 
-/// `read`, checked against the upstream of the build node, `upstream`.
+/// The settings of the build node `cache` with the read path `read`, checked against its upstream.
 ///
 /// # Errors
 /// [`ConfigError::Invalid`] naming `cache.root` when there is a read path and the cold store is
 /// not of kind `s3`.
 pub(in crate::server) fn over_upstream(
     read: Option<ReadPath>,
-    upstream: &TierParts,
-) -> Result<Option<ReadPath>, ConfigError> {
-    if read.is_some() && !upstream.spec.starts_with("s3:") {
+    mut cache: CacheSettings,
+) -> Result<CacheSettings, ConfigError> {
+    if read.is_some() && !cache.upstream.spec.starts_with("s3:") {
         let why = "the new cache reads the cold store with ranged GETs that carry If-Match: it \
                    needs [cold_store] kind = \"s3\"";
         return Err(invalid("cache.root", why));
     }
-    Ok(read)
+    cache.read_path = read;
+    Ok(cache)
 }
 
 #[cfg(test)]

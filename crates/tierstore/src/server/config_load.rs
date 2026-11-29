@@ -100,7 +100,8 @@ pub(super) fn removed(flag: &str) -> Option<String> {
 }
 
 /// The settings of the file at `path`, with the knobs of this run. When the file gives
-/// `server.proxy_id_from_facts`, the facts file it names is read here, once.
+/// `server.proxy_id_from_facts`, the facts file it names is read here, once. The settings carry
+/// the SHA-256 of the bytes read, which `/metricz` shows (`tierstore_config_info`).
 ///
 /// # Errors
 /// A [`ConfigError`] that names the file: it cannot be read, or is not a file of this format.
@@ -122,7 +123,7 @@ pub(super) fn load(path: &Path, per_run: PerRun) -> Result<Settings, ConfigError
     };
     let settings = settings_with_host(&text, per_run, host.as_deref()).map_err(in_file)?;
     announce_unknown_keys(&text);
-    Ok(settings)
+    Ok(settings.read_from(super::build_info::config_sha256(&text)))
 }
 
 /// `message` with the name of each flag in it replaced by the key that stands for it in the
@@ -138,4 +139,19 @@ pub(super) fn keys_for_flags(message: &str) -> String {
         text = text.replace(&format!("--{flag}"), key);
     }
     text
+}
+
+impl Settings {
+    /// These settings, read from a file whose SHA-256 is `sha256`: the front of every shape shows
+    /// it in `/metricz` (`tierstore_config_info`).
+    pub(super) fn read_from(mut self, sha256: String) -> Settings {
+        let slot = match &mut self {
+            Settings::Storage(cli) => &mut cli.config_sha256,
+            Settings::Cache(cache) => &mut cache.front.config_sha256,
+            Settings::Combined(combined) => &mut combined.node.config_sha256,
+            Settings::Cold(cold) => &mut cold.front.config_sha256,
+        };
+        *slot = Some(sha256);
+        self
+    }
 }
