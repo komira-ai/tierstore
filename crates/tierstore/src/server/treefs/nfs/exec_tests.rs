@@ -330,3 +330,61 @@ async fn the_next_image_serves_while_it_makes_its_attachments_again() {
     drop(later);
     new.leave(Leaving::Signal).await.unwrap();
 }
+
+/// Asserts the order of the old image's steps: the control socket stops answering before the NFS
+/// connections are drained. With an NFS client that does not close its connection (so the drain
+/// would wait the hour of `fs.nfs.drain_wait`), a request on a control connection opened before
+/// the hand-over is refused as handed over while the drain still waits; the offer comes once the
+/// client has gone. Catches a hand-over that pauses the control socket after the drain, which
+/// adds the wait for the request it is answering (up to a tree's read) to the time the mount goes
+/// unanswered.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_control_socket_is_paused_before_the_nfs_connections_are_drained() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let (rig, _) = attached("nfs-exec-order");
+    let mut settings = handing(&rig, 0);
+    settings.nfs.drain_wait = std::time::Duration::from_secs(3600);
+    let old = Running::start(
+        (&settings, &rig.calls()),
+        Recorder::new(true),
+        euid(),
+        Some(endless()),
+        EPOCH,
+    )
+    .await
+    .unwrap();
+    let mut client = Client::connect(old.address).await;
+    let _root = client.mount("/").await;
+    let control = std::os::unix::net::UnixStream::connect(&settings.control_socket).unwrap();
+    let handing = tokio::spawn(old.hand_to_image());
+    // Asked again and again until it refuses, at most a number of times that the answers take
+    // far longer than the pause does: a socket that is never paused ends the loop with an answer.
+    let refused = tokio::task::spawn_blocking(move || {
+        let mut read = BufReader::new(&control);
+        let mut answer = serde_json::Value::Null;
+        for _ in 0..100_000 {
+            (&control).write_all(b"attachments\n").unwrap();
+            let mut line = String::new();
+            let _ = read.read_line(&mut line).unwrap();
+            answer = serde_json::from_str(&line).unwrap();
+            if answer["ok"] == false {
+                break;
+            }
+        }
+        answer
+    });
+    let refused = within("the control socket's refusal", refused)
+        .await
+        .unwrap();
+    assert_eq!(
+        refused,
+        serde_json::json!({"ok": false, "error": "handed over"})
+    );
+    assert!(
+        !handing.is_finished(),
+        "the drain still waits for the client"
+    );
+    drop(client);
+    let handing = within("the offer", handing).await.unwrap().unwrap();
+    assert_eq!(handing.sockets.len(), 1);
+}

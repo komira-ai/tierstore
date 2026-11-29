@@ -25,12 +25,14 @@
 //! timeout ends the mount). A hand-over ends without unmounting: the mount is the next image's.
 //!
 //! On a Mac the one process hands over to the next image of its own program
-//! (`docs/design/one-service.md` section 3.4, `handoff/exec.rs`): [`Running::hand_to_image`] stops
-//! accepting (the listening socket stays open, so new connections wait in its backlog), answers the
-//! requests it has read, shuts down the write side of each connection and waits for the clients to
-//! close, for at most `fs.nfs.drain_wait`; then it holds the core (no
-//! table or attachment write), pauses the control socket, and gives the listening socket and the
-//! control socket's to the offer. The mount is left as it is: its client waits. The next image
+//! (`docs/design/one-service.md` section 3.4, `handoff/exec.rs`): [`Running::hand_to_image`] pauses
+//! the control socket first, while NFS is still answered (a request that waits for a restore behind
+//! the serving waits outside its gate, `control.rs`, so the pause never waits for the restore);
+//! then it stops accepting NFS (the listening socket stays open, so new connections wait in its
+//! backlog), answers the requests it has read, shuts down the write side of each connection and
+//! waits for the clients to close, for at most `fs.nfs.drain_wait`; then it holds the core (no
+//! table or attachment write), and gives the listening socket and the control socket's to the
+//! offer. The mount is left as it is: its client waits. The next image
 //! starts from them ([`Running::start_handed`]): it serves on the socket it was handed, answers on
 //! the control socket it was handed, reopens the table of this boot, and finds its mount.
 
@@ -357,27 +359,28 @@ impl Running {
     }
 
     /// The step of the hand-over to the next image of the process (one-service.md section 3.4):
-    /// the serving ends (no connection is accepted, the
+    /// the control socket stops accepting (its connections wait in its backlog) and is left to the
+    /// next image, while NFS is still answered; the serving ends (no connection is accepted, the
     /// listening socket stays open with its backlog, every request read is answered, the write side
     /// of each connection is shut down, and the clients are waited for, for at most
-    /// `fs.nfs.drain_wait`), the control socket stops accepting (its connections wait in its
-    /// backlog) and is left to the next image, and the core is held (no table or attachment
-    /// write). What it gives is the offer of the listening socket and of the control socket; the
+    /// `fs.nfs.drain_wait`); and the core is held (no table or attachment write). What it gives is the offer of the listening socket and of the control socket; the
     /// mount is left as it is.
     ///
     /// # Errors
     /// [`NfsError::Start`] when the control socket's descriptor cannot be copied.
     pub(super) async fn hand_to_image(mut self) -> Result<Handing, NfsError> {
-        // Taken once: this consumes the instance.
-        let _ = self.next.take().map(|next| next.send(()));
-        let ended = self.ended().await;
-        tracing::info!("tierstore fs: the NFS front is left to the next image ({ended})");
+        // The control socket stops first, while NFS is still answered: its pause waits for the
+        // request being answered, and that wait is not in the time the mount goes unanswered.
         let control = &mut self._setup._control;
         control.pause();
         control.leave_path();
         let copy = control
             .listener_fd()
             .map_err(io("copying the control socket"))?;
+        // Taken once: this consumes the instance.
+        let _ = self.next.take().map(|next| next.send(()));
+        let ended = self.ended().await;
+        tracing::info!("tierstore fs: the NFS front is left to the next image ({ended})");
         let core = Arc::clone(&self._setup.core);
         // Every request read is answered: the node is told of the opens, the requests and the tree
         // lists of this image.

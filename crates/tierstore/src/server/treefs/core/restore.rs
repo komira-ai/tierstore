@@ -39,6 +39,33 @@ pub(in crate::server::treefs) struct Restoring {
     trees: Mutex<Option<Vec<TreeDigest>>>,
     /// Told when the restore ends.
     ended: Condvar,
+    /// The threads that wait for the restore now, for the tests that wait for a request to wait.
+    #[cfg(test)]
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+/// A thread that waits for the restore, counted while it lives.
+#[cfg(test)]
+struct Waiting<'a>(&'a Restoring);
+
+#[cfg(test)]
+impl<'a> Waiting<'a> {
+    fn of(restoring: &'a Restoring) -> Self {
+        let _ = restoring
+            .waiting
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(restoring)
+    }
+}
+
+#[cfg(test)]
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Restoring {
@@ -56,9 +83,22 @@ impl Restoring {
     /// Returns once no restore runs.
     fn wait(&self) {
         let trees = self.trees.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        let _waiting = Waiting::of(self);
         let _trees = self
             .ended
             .wait_while(trees, |trees| trees.is_some())
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// Returns once no restore runs, or `at_most` has passed.
+    fn wait_for(&self, at_most: std::time::Duration) {
+        let trees = self.trees.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        let _waiting = Waiting::of(self);
+        let _trees = self
+            .ended
+            .wait_timeout_while(trees, at_most, |trees| trees.is_some())
             .unwrap_or_else(PoisonError::into_inner);
     }
 
@@ -72,7 +112,6 @@ impl Restoring {
     }
 
     /// Whether a restore runs.
-    #[cfg(test)]
     fn running(&self) -> bool {
         self.trees
             .lock()
@@ -204,9 +243,23 @@ impl Core {
     }
 
     /// Whether a restore runs behind the serving.
-    #[cfg(test)]
     pub(in crate::server::treefs) fn is_restoring(&self) -> bool {
         self.restoring.running()
+    }
+
+    /// Returns once no restore runs behind the serving, or `at_most` has passed: for a request
+    /// that must look at something else between its waits (the control socket's gate,
+    /// `control.rs`).
+    pub(in crate::server::treefs) fn wait_restored_for(&self, at_most: std::time::Duration) {
+        self.restoring.wait_for(at_most);
+    }
+
+    /// How many threads wait for the restore behind the serving now.
+    #[cfg(test)]
+    pub(in crate::server::treefs) fn restore_waiters(&self) -> usize {
+        self.restoring
+            .waiting
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Writes the attachments file when a successor is to take over (`on`) and an attachment has a
