@@ -446,8 +446,9 @@ fn a_hold_ends_a_commit_that_waits_for_a_release_at_once() {
 }
 
 /// With the most commits at two and both uploads held at the upstream, a third and a fourth
-/// rename are not refused: each runs on the calling thread and uploads, the files of the first two
-/// are still held, no thread is made for them, and the commits counted never pass two.
+/// rename are not refused: each runs on its calling thread (its upload held there too, so the
+/// held count reaches four while two commits are counted), and once the uploads are let go each
+/// is answered on that calling thread; the commits counted never pass two.
 #[test]
 fn commits_past_the_limit_run_on_the_calling_thread_and_none_is_refused() {
     let rig = SpaceRig::new("put-rename-limit");
@@ -465,15 +466,25 @@ fn commits_past_the_limit_run_on_the_calling_thread_and_none_is_refused() {
     ];
     puts.wait_for_held(2);
     assert_eq!(space.commits_running(), 2);
+    // Each caller's rename returns only when its commit, run on that caller's thread, has ended,
+    // so the answer is already there when the call returns.
+    let callers = ["c", "d"].map(|name| {
+        let space = Arc::clone(&space);
+        thread::spawn(move || {
+            let answer = rename(&space, dir, &format!("{name}.part"), name).try_recv();
+            (answer, thread::current().id())
+        })
+    });
+    puts.wait_for_held(4);
+    assert_eq!(space.commits_running(), 2);
     puts.let_go();
-    for name in ["c", "d"] {
-        let (result, on, _) = rename(&space, dir, &format!("{name}.part"), name)
-            .try_recv()
-            .unwrap();
+    for caller in callers {
+        let (answer, caller_id) = caller.join().unwrap();
+        let (result, on, _) = answer.unwrap();
         assert_eq!(result, Ok(()));
-        assert_eq!(on, thread::current().id());
-        assert!(space.commits_running() <= 2);
+        assert_eq!(on, caller_id);
     }
+    assert!(space.commits_running() <= 2);
     for answers in admitted {
         assert_eq!(answers.recv().unwrap().0, Ok(()));
     }
