@@ -220,7 +220,8 @@
 //! is in ([`local_cache::Mode`]); a read-only node serves, so the status does not change with it.
 //! A build node on a Mac whose file has an `fs` interface is not ready while its mount is gone:
 //! until the drain, `/readyz` is 503 with the reason (`not mounted: <mount point>`) while the
-//! watch of the mount finds nothing mounted there (`treefs/nfs/watch.rs`).
+//! watch of the mount finds nothing mounted there, or another file system (`not tierstore's
+//! mount: ...`, `treefs/nfs/watch.rs`).
 //!
 //! `GET /usagez`, for alerting and not for a load balancer, is 200 with the age of the usage
 //! object that the reconciler publishes (`_tiering/usage`), and 503 with the reason once that

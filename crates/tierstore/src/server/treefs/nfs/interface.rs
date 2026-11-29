@@ -24,7 +24,8 @@
 //!
 //! While the front serves, the watch of the mount (`watch.rs`) reads the listing of the mounts
 //! every few seconds: a mount that has gone makes `/readyz` answer 503 `not mounted: <mount
-//! point>` ([`NfsServed::ready_check`]) and is made again. A stop and a hand-over end the watch
+//! point>` ([`NfsServed::ready_check`]) and is made again; another file system at the mount point
+//! makes it answer 503 `not tierstore's mount: ...` and is left alone. A stop and a hand-over end the watch
 //! before they unmount or hand the mount over.
 //!
 //! A start that fails once the front serves (a socket of a front cannot be bound) leaves the mount

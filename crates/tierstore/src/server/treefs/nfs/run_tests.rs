@@ -159,9 +159,19 @@ impl Recorder {
         self.listing_fails.store(fails, Ordering::SeqCst);
     }
 
+    /// Makes the listing of the mounts say `text`, as a mount made by someone else does.
+    pub(super) fn lists(&self, text: &str) {
+        *locked(&self.listing) = text.to_owned();
+    }
+
     /// Empties the listing of the mounts, as an unmount by hand does.
     pub(super) fn unmounted_by_hand(&self) {
         locked(&self.listing).clear();
+    }
+
+    /// What the listing of the mounts says now.
+    pub(super) fn listing_now(&self) -> String {
+        locked(&self.listing).clone()
     }
 
     /// Whether the listing of the mounts has a mount now.

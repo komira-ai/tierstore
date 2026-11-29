@@ -69,6 +69,17 @@ pub(super) const REAP_WAIT: Duration = Duration::from_secs(5);
 /// The pause between two unmounts of a process that ends, while every step of the unmount fails.
 pub(super) const LEAVE_RETRY: Duration = Duration::from_secs(10);
 
+/// What the listing of the mounts has at the mount point ([`Mounter::listed_at_point`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AtPoint {
+    /// Nothing is mounted there.
+    Nothing,
+    /// The export of this process's address.
+    Ours,
+    /// Another file system, or an export of another address: its line of the listing.
+    Other(String),
+}
+
 /// What a command said.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Ran {
@@ -354,6 +365,27 @@ impl Mounter {
     /// # Errors
     /// [`NfsError::Run`] for a listing that could not be run, or that did not end within its limit.
     pub(super) fn is_mounted(&self) -> Result<bool, NfsError> {
+        Ok(self.line_at_point()?.is_some())
+    }
+
+    /// What the listing of the mounts has at the mount point: nothing, the export of `host` (an NFS
+    /// mount of `<host>:/`, as [`Mounter::mount_command`] makes it), or another file system, with
+    /// its line. The listing is read as [`Mounter::is_mounted`] reads it.
+    ///
+    /// # Errors
+    /// As [`Mounter::is_mounted`].
+    pub(super) fn listed_at_point(&self, host: std::net::IpAddr) -> Result<AtPoint, NfsError> {
+        let ours = format!("{host}:/ on ");
+        Ok(match self.line_at_point()? {
+            None => AtPoint::Nothing,
+            Some(line) if line.starts_with(&ours) && line.contains(" (nfs") => AtPoint::Ours,
+            Some(line) => AtPoint::Other(line),
+        })
+    }
+
+    /// The line of the listing of the mounts at the mount point (as written, or as it resolved at
+    /// the first look), if there is one.
+    fn line_at_point(&self) -> Result<Option<String>, NfsError> {
         let listing = self.run(&[MOUNT.to_owned()])?;
         if listing.timed_out {
             return Err(NfsError::Run {
@@ -371,7 +403,8 @@ impl Mounter {
         Ok(listing
             .stdout
             .lines()
-            .any(|line| marks.iter().any(|mark| line.contains(mark.as_str()))))
+            .find(|line| marks.iter().any(|mark| line.contains(mark.as_str())))
+            .map(str::to_owned))
     }
 
     /// Notes where the export that was just mounted is served, for the next start in this boot

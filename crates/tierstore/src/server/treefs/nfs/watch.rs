@@ -1,7 +1,9 @@
 //! The watch of the mount, while the NFS front of the `fs` interface serves on macOS: every
 //! [`WATCH_EVERY`] it reads the listing of the mounts (`/sbin/mount`, which asks the kernel's table
 //! and not the server), and when the export is not listed at the mount point any more it says so to
-//! `/readyz` ([`MountState`]) and mounts it again, from the address this instance serves on.
+//! `/readyz` ([`MountState`]) and mounts it again, from the address this instance serves on. When
+//! another file system is mounted there (not an NFS mount of `<this address>:/`), `/readyz` says
+//! so too, and the look leaves it alone: it is not this process's to unmount or to cover.
 //!
 //! The process otherwise looks at the mount once, at its start ([`Running::start_from`]): a mount
 //! listed then is kept, and was never looked at again. A mount that goes while the process serves
@@ -21,19 +23,19 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use super::mount::Mounter;
+use super::mount::{AtPoint, Mounter};
 
 /// The time between two looks of the watch of a process.
 pub(super) const WATCH_EVERY: Duration = Duration::from_secs(5);
 
-/// Whether the export is listed at the mount point, as the last look of the watch found: what
-/// `/readyz` answers by.
+/// What the last look of the watch found at the mount point, as the reason `/readyz` gives: none
+/// while the export is listed there.
 pub(super) struct MountState {
     mountpoint: PathBuf,
-    listed: AtomicBool,
+    problem: Mutex<Option<String>>,
 }
 
 impl MountState {
@@ -42,20 +44,40 @@ impl MountState {
     pub(super) fn listed(mountpoint: &Path) -> Arc<Self> {
         Arc::new(Self {
             mountpoint: mountpoint.to_owned(),
-            listed: AtomicBool::new(true),
+            problem: Mutex::new(None),
         })
     }
 
-    /// Notes whether the mount is listed.
-    fn set(&self, listed: bool) {
-        self.listed.store(listed, Ordering::SeqCst);
+    /// Notes the reason the node is not ready, or none.
+    fn set(&self, problem: Option<String>) {
+        *self
+            .problem
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = problem;
     }
 
-    /// Why the node is not ready: `not mounted: <mount point>` while the last look found no mount
-    /// there; none while it is listed.
+    /// Why the node is not ready: `not mounted: <mount point>` while the last look found nothing
+    /// mounted there, `not tierstore's mount: <mount point> has <line of the listing>` while it
+    /// found another file system there; none while the export is listed.
     pub(super) fn problem(&self) -> Option<String> {
-        (!self.listed.load(Ordering::SeqCst))
-            .then(|| format!("not mounted: {}", self.mountpoint.display()))
+        self.problem
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The reason of a mount point with nothing mounted.
+    fn not_mounted(&self) -> String {
+        format!("not mounted: {}", self.mountpoint.display())
+    }
+
+    /// The reason of a mount point with another file system, `line`.
+    fn not_ours(&self, line: &str) -> String {
+        format!(
+            "not tierstore's mount: {} has {}",
+            self.mountpoint.display(),
+            line.trim()
+        )
     }
 }
 
@@ -68,6 +90,8 @@ pub(super) enum Looked {
     Mounted,
     /// It was not listed, and the mount failed, for this reason: the next look tries again.
     NotMounted(String),
+    /// Another file system is mounted there, this line of the listing: it is left alone.
+    NotOurs(String),
     /// The listing could not be read, for this reason: nothing is changed.
     Unknown(String),
 }
@@ -78,6 +102,7 @@ impl std::fmt::Display for Looked {
             Self::Listed => write!(f, "the mount is listed"),
             Self::Mounted => write!(f, "the mount was gone and is made again"),
             Self::NotMounted(why) => write!(f, "the mount is gone and was not made again: {why}"),
+            Self::NotOurs(line) => write!(f, "another file system is mounted there: {line}"),
             Self::Unknown(why) => write!(f, "the mounts could not be listed: {why}"),
         }
     }
@@ -96,21 +121,30 @@ pub(super) struct Watch {
 impl Watch {
     /// One look: reads the listing of the mounts; a mount point with nothing listed is noted as
     /// not mounted and mounted again (as the mount user, tried for `fs.nfs.mount_wait`), its
-    /// address recorded, and noted as listed once it is. Each finding that is not
-    /// [`Looked::Listed`] is logged.
+    /// address recorded, and noted as listed once it is; one with another file system is noted as
+    /// such and left alone. Each finding that is not [`Looked::Listed`] is logged.
     pub(super) fn look(&self) -> Looked {
         let point = self.mounter.mountpoint().display().to_string();
-        match self.mounter.is_mounted() {
-            Ok(true) => {
-                self.state.set(true);
+        match self.mounter.listed_at_point(self.address.ip()) {
+            Ok(AtPoint::Ours) => {
+                self.state.set(None);
                 Looked::Listed
+            }
+            Ok(AtPoint::Other(line)) => {
+                self.state.set(Some(self.state.not_ours(&line)));
+                tracing::error!(
+                    "tierstore fs: {point} has another file system mounted ({}): /readyz says \
+                     so, and it is left alone",
+                    line.trim()
+                );
+                Looked::NotOurs(line.trim().to_owned())
             }
             Err(why) => {
                 tracing::warn!("tierstore fs: the watch of {point} cannot list the mounts: {why}");
                 Looked::Unknown(why.to_string())
             }
-            Ok(false) => {
-                self.state.set(false);
+            Ok(AtPoint::Nothing) => {
+                self.state.set(Some(self.state.not_mounted()));
                 tracing::error!(
                     "tierstore fs: {point} is not mounted any more: /readyz says so, and the \
                      export served on {} is mounted again",
@@ -121,7 +155,7 @@ impl Watch {
                         if let Err(why) = Mounter::record(&self.runtime_dir, self.address) {
                             tracing::warn!("tierstore fs: {why}");
                         }
-                        self.state.set(true);
+                        self.state.set(None);
                         tracing::info!("tierstore fs: mounted at {point} again");
                         Looked::Mounted
                     }

@@ -131,6 +131,37 @@ async fn a_mount_that_cannot_be_made_again_keeps_the_node_not_ready() {
     running.leave(Leaving::Signal).await.unwrap();
 }
 
+/// Asserts that a mount point where another file system is mounted (a disk image, or an NFS mount
+/// of another address) makes the node not ready, with the reason `not tierstore's mount: <mount
+/// point> has <line>`, and that the look leaves it alone: no unmount, no mount over it, nothing but
+/// the listing run; and that once the export is listed there again the reason ends. Catches a
+/// readiness that only asks whether something is mounted at the mount root.
+#[tokio::test]
+async fn a_mount_point_with_another_file_system_keeps_the_node_not_ready() {
+    let runner = Recorder::new(true);
+    let (_rig, running, settings, watch) = started("nfs-watch-other", &runner).await;
+    let ours = runner.listing_now();
+    let point = settings.mountpoint.display().to_string();
+    for other in [
+        format!("/dev/disk9s1 on {point} (apfs, local, nodev, nosuid)"),
+        format!("192.0.2.7:/ on {point} (nfs, nodev, nosuid, read-only)"),
+        format!("{}:/ on {point} (smbfs, nodev)", running.address.ip()),
+    ] {
+        runner.lists(&format!("{other}\n"));
+        let before = runner.programs().len();
+        assert_eq!(watch.look(), Looked::NotOurs(other.clone()));
+        assert_eq!(runner.programs()[before..], ["/sbin/mount"]);
+        assert_eq!(
+            watch.state.problem(),
+            Some(format!("not tierstore's mount: {point} has {other}"))
+        );
+    }
+    runner.lists(&ours);
+    assert_eq!(watch.look(), Looked::Listed);
+    assert_eq!(watch.state.problem(), None);
+    running.leave(Leaving::Signal).await.unwrap();
+}
+
 /// Asserts the loop of the watch: started beside a front, it finds the mount gone and mounts it
 /// again by itself; once it is ended no look runs any more, so a mount that goes after that is not
 /// made again, and the leave that follows finds nothing to unmount.
@@ -182,6 +213,7 @@ fn each_finding_of_a_look_is_said() {
         Looked::Listed,
         Looked::Mounted,
         Looked::NotMounted("refused".to_owned()),
+        Looked::NotOurs("/dev/disk9s1 on /mnt (apfs)".to_owned()),
         Looked::Unknown("killed".to_owned()),
     ]
     .map(|looked| looked.to_string());
@@ -191,6 +223,7 @@ fn each_finding_of_a_look_is_said() {
             "the mount is listed",
             "the mount was gone and is made again",
             "the mount is gone and was not made again: refused",
+            "another file system is mounted there: /dev/disk9s1 on /mnt (apfs)",
             "the mounts could not be listed: killed",
         ]
     );
