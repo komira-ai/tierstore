@@ -266,14 +266,16 @@ fn verify_fails_and_the_update_goes_back_when_the_volume_is_not_served() {
     }
 }
 
-/// Asserts what `verify` does not require: a node whose file has no `fs` interface is verified
-/// with no look at a mount; the config hook's drive of the arm, after its own update, does not
-/// look at the volume (its switch checks the mount itself); and a `verify` after the commit only
-/// observes the version. Asserts too that a file gone before `verify` fails it with
-/// `config_missing`. Catches a proof of a volume a node does not have, and a verify that passes
-/// without knowing which volume to look for.
+/// Asserts what `verify` requires and what it does not: a node whose file has no `fs` interface
+/// is verified with no look at a mount; the config hook's drive of the arm, after its own update
+/// of a node whose file has one, requires the volume as an update of the release does (the
+/// config update hands over to the next image, which must serve the mount); and a `verify` after
+/// the commit only observes the version. Asserts too that a file gone before `verify` fails it
+/// with `config_missing`. Catches a proof of a volume a node does not have, a config update that
+/// commits a Mac whose mount went, and a verify that passes without knowing which volume to look
+/// for.
 #[test]
-fn verify_looks_for_a_volume_only_where_the_release_update_has_one() {
+fn verify_looks_for_a_volume_only_where_the_node_has_one() {
     let plain = Fake::new();
     plain.advance(&[Prepare, Cutover, Verify]);
     assert!(!named_any(&plain.log(), &["host.mounted", "host.is_dir"]));
@@ -283,6 +285,8 @@ fn verify_looks_for_a_volume_only_where_the_release_update_has_one() {
         assert_ok(&config.run_for_config(step));
     }
     config.set_volume(Volume::NotMounted);
+    assert_failed(&config.run_for_config(Verify), Reason::NotReady);
+    config.set_volume(Volume::Served);
     assert_ok(&config.run_for_config(Verify));
 
     let committed = switched();

@@ -21,8 +21,12 @@
 //! - Every step of an update of the release on a node whose file has an `fs` interface leaves the
 //!   fs job alone, even when the params name it ([`serves_its_mount`]).
 //!
-//! All three are the update hook's alone (`releases`): the config hook drives the arm for its own
-//! packages, and its switch is the way off the two-process layout.
+//! The refusal and the fs job left alone are the update hook's alone ([`Package::Release`]): the
+//! config hook drives the arm for its own packages, and its switch is the way off the two-process
+//! layout. The proof of the volume is both packages': a config update of a Mac hands over to the
+//! next image, which must serve the mount as the one after an update of the release must.
+//!
+//! [`Package::Release`]: super::Package::Release
 
 use std::path::Path;
 
@@ -56,7 +60,7 @@ impl Ctx<'_, '_> {
     /// Refuses, in `prepare` of the release, a node of the two-process layout: its file (`text`,
     /// at `config`) has a mount provider and no `fs` interface.
     pub(super) fn one_process(&self, config: &Path, text: &str) -> Result<(), Done> {
-        if !self.releases || fs_interface(text).is_some() || !has_provider(text) {
+        if !self.releases() || fs_interface(text).is_some() || !has_provider(text) {
             return Ok(());
         }
         Err(Done::fail(
@@ -75,7 +79,7 @@ impl Ctx<'_, '_> {
     /// `verify`'s proof of the volume, in an update of the release: when the node's file has an
     /// `fs` interface, its mount point is listed as a mount and `trees` in it is a directory.
     pub(super) fn volume_served(&self, params: &Params) -> Result<(), Done> {
-        let Some(config) = params.config_file.as_deref().filter(|_| self.releases) else {
+        let Some(config) = params.config_file.as_deref() else {
             return Ok(());
         };
         let Some(text) = self.ports.host.config(config)? else {

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::look::{Look, READ_WRITE_ATTEMPTS, verified, writable};
+use crate::server::build_info::config_gauge;
 use super::{
     CacheMode, Clock, Instances, Outcome, POLL_INTERVAL, PROBE_ATTEMPTS, PROBE_HITS, PUBLIC_PORT,
     PortError, PortKind, READY_ATTEMPTS, Reason, Reply,
@@ -95,6 +96,7 @@ fn look<'a>(port: &'a Port, clock: &'a CountingClock) -> Look<'a> {
     Look {
         instances: port,
         clock,
+        config: None,
     }
 }
 
@@ -532,4 +534,73 @@ fn a_read_only_node_is_deferred_before_the_commit_and_the_others_pass() {
     for mode in [CacheMode::ReadWrite, CacheMode::Plain] {
         assert_eq!(writable(mode, "tierstore@b", 7).unwrap(), mode);
     }
+}
+
+/// Asserts that a look that asks for the file an instance read counts only the answers whose
+/// config gauge names it, beside the build: `serves` waits through the old image (the same build,
+/// the file before) and an answer with no config gauge, ends at the first answer on the new file,
+/// and probes it; `observed` of an instance on another file is `wrong_build`, and a `serves` that
+/// never sees the file is `probe_failed`, each naming the file it looked for. Catches a cutover of
+/// a Mac's config update that takes the image before the hand-over for the one after it.
+#[test]
+fn a_look_for_a_file_counts_only_the_answers_on_that_file() {
+    let (old, new) = ("a".repeat(64), "b".repeat(64));
+    let on = |sha: &str| format!("{}{}", gauge("0.5.0", "0123456789ab"), config_gauge(sha));
+    let (before, after) = (on(&old), on(&new));
+    let clock = CountingClock::default();
+    let port = Port::new(
+        Box::new(ready),
+        Box::new(move |n| match n {
+            0 => reply(200, &before),
+            1 => reply(200, &gauge("0.5.0", "0123456789ab")),
+            _ => reply(200, &after),
+        }),
+    );
+    let wanting = |sha| Look {
+        instances: &port,
+        clock: &clock,
+        config: Some(sha),
+    };
+    assert_eq!(
+        wanting(new.as_str()).serves("0.5.0").ok(),
+        Some(CacheMode::ReadWrite)
+    );
+    // Two looks waited out, then the probe's pauses between its hits.
+    let hits = usize::try_from(PROBE_HITS).unwrap();
+    assert_eq!(clock.pauses.borrow().len(), 2 + hits - 1);
+    let wrong = wanting(old.as_str()).observed("0.5.0").unwrap_err();
+    assert_eq!(wrong.report.reason, Some(Reason::WrongBuild));
+    let said = wrong.report.detail.unwrap_or_default();
+    assert!(said.contains(&format!("sha256 {old}")), "{said}");
+    let never = wanting(old.as_str()).serves("0.5.0").unwrap_err();
+    assert_eq!(never.report.reason, Some(Reason::ProbeFailed));
+    let said = never.report.detail.unwrap_or_default();
+    assert!(said.contains(&format!("0.5.0 on the configuration file of sha256 {old}")));
+    assert!(look(&port, &clock).observed("0.5.0").is_ok());
+}
+
+/// Asserts that `answers` makes one look at `/readyz` and one request of the build, and pauses
+/// never: true for the version on the file asked for, false for another file, a port that is not
+/// ready (the build is then not asked), and another build. Catches a config cutover of a Mac that
+/// probes the old image for a minute before it hands over, or takes it for the new one.
+#[test]
+fn answers_is_one_look_at_the_build_and_the_file() {
+    let (old, new) = ("a".repeat(64), "b".repeat(64));
+    let body = format!("{}{}", gauge("0.5.0", "0123456789ab"), config_gauge(&new));
+    let clock = CountingClock::default();
+    let port = Port::new(
+        Box::new(|n| if n == 2 { refused() } else { ready(n) }),
+        Box::new(move |_| reply(200, &body)),
+    );
+    let wanting = |sha| Look {
+        instances: &port,
+        clock: &clock,
+        config: Some(sha),
+    };
+    assert!(wanting(new.as_str()).answers("0.5.0"));
+    assert!(!wanting(old.as_str()).answers("0.5.0"));
+    assert!(!wanting(new.as_str()).answers("0.5.0"));
+    assert!(!wanting(new.as_str()).answers("0.6.0"));
+    assert_eq!((port.count("/readyz"), port.count("/metricz")), (4, 3));
+    assert!(clock.pauses.borrow().is_empty());
 }

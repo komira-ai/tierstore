@@ -11,6 +11,8 @@ use super::super::config_units::parse_size;
 use super::{
     ConfigError, KEYS, PerRun, from_text, keys_for_flags, load, removed, settings_from_text,
 };
+use super::Settings;
+use crate::server::build_info::config_sha256;
 use crate::server::cli::{Cli, parse_duration};
 use crate::server::config_testing::{DEFAULT_DRAIN, DEFAULTS, GOLDEN, MINIMAL};
 
@@ -147,7 +149,10 @@ fn a_file_is_read_from_its_path_and_its_refusals_name_it() {
     std::fs::write(&good, GOLDEN).unwrap();
     assert_eq!(
         load(&good, DEFAULTS).unwrap().into_storage(),
-        Some(from_text(GOLDEN, DEFAULTS).unwrap())
+        Some(Cli {
+            config_sha256: Some(config_sha256(GOLDEN)),
+            ..from_text(GOLDEN, DEFAULTS).unwrap()
+        })
     );
     let missing = load(&dir.path().join("none.toml"), DEFAULTS).unwrap_err();
     assert!(matches!(missing, ConfigError::Read { .. }), "{missing}");
@@ -157,6 +162,42 @@ fn a_file_is_read_from_its_path_and_its_refusals_name_it() {
     let why = load(&bad, DEFAULTS).unwrap_err().to_string();
     assert!(why.contains("bad.toml"), "{why}");
     assert!(why.contains("slot"), "{why}");
+}
+
+/// Asserts that a file of each of the four shapes, read from its path, carries the SHA-256 of its
+/// bytes in the settings of its front (which `/metricz` shows as `tierstore_config_info`), and that
+/// the settings made of a text alone carry none. Catches a shape whose front leaves the digest
+/// out, which the update hook of a Mac would then never see change across a config update.
+#[test]
+fn a_file_read_from_its_path_carries_its_digest_in_every_shape() {
+    let dir = TestDir::under(std::env::temp_dir(), "tierstore-config-digest");
+    let cache = "\n[local_cache]\npath = \"/var/lib/tierstore-cache\"\nbudget = \"40GiB\"\n";
+    let hot = "[hot_store]\nkind   = \"memory\"\nbudget = 1000\n";
+    let cold = MINIMAL.replace(hot, "");
+    let shapes = [
+        ("storage", MINIMAL.to_owned()),
+        ("combined", format!("{MINIMAL}{cache}")),
+        ("cold", cold.clone()),
+        ("cache", format!("{cold}{cache}")),
+    ];
+    for (name, text) in shapes {
+        let path = dir.path().join(format!("{name}.toml"));
+        std::fs::write(&path, &text).unwrap();
+        let digest = match load(&path, DEFAULTS).unwrap() {
+            Settings::Storage(cli) => cli.config_sha256,
+            Settings::Combined(combined) => combined.node.config_sha256,
+            Settings::Cold(cold) => cold.front.config_sha256,
+            Settings::Cache(cache) => cache.front.config_sha256,
+        };
+        assert_eq!(digest, Some(config_sha256(&text)), "{name}");
+        let of_text = match settings_from_text(&text, DEFAULTS).unwrap() {
+            Settings::Storage(cli) => cli.config_sha256,
+            Settings::Combined(combined) => combined.node.config_sha256,
+            Settings::Cold(cold) => cold.front.config_sha256,
+            Settings::Cache(cache) => cache.front.config_sha256,
+        };
+        assert_eq!(of_text, None, "{name}");
+    }
 }
 
 /// Asserts that a key or a table this release does not have, in any table of the file, does not

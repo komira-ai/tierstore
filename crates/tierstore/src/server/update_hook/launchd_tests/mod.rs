@@ -13,6 +13,7 @@ mod flow;
 mod fs_job;
 mod lifecycle;
 mod package;
+mod package_config;
 mod refusals;
 mod rollback;
 mod stale;

@@ -142,6 +142,13 @@ pub struct ServerConfig {
     /// `slot` label so that the update hook can tell which instance answered through the public
     /// port. None for a process that is not a slot, and then the gauge has no such label.
     pub slot: Option<u16>,
+    /// The SHA-256 of the configuration file this process read at its start, which `/metricz`
+    /// shows as `tierstore_config_info` ([`build_info::config_gauge`]) so that the update hook of a
+    /// Mac can tell the image that read a new file from the one before it, which shows the same
+    /// build. None for a server not started from a file, and then `/metricz` has no such block.
+    ///
+    /// [`build_info::config_gauge`]: super::build_info::config_gauge
+    pub config_sha256: Option<String>,
     /// The time, for the age of a signature and of the usage object.
     pub clock: Arc<dyn Clock>,
     /// The time, for the rate of a request body (`put_min_bytes_per_sec`). It is a clock that
@@ -201,6 +208,7 @@ impl ServerConfig {
             usage_stale_after: Duration::from_secs(120),
             oci_metrics: None,
             slot: None,
+            config_sha256: None,
             clock,
             rate_clock: Arc::new(MonotonicClock::new()),
             tls: None,

@@ -1,7 +1,7 @@
 //! What is read off an instance's answers.
 
 use super::probe::tree_list_ram_bytes_of;
-use super::{Build, CacheMode, PortError, PortKind, Reply, build_of, readiness};
+use super::{Build, CacheMode, PortError, PortKind, Reply, build_of, config_of, readiness};
 
 fn reply(status: u16, body: &str) -> Result<Reply, PortError> {
     Ok(Reply {
@@ -62,6 +62,27 @@ fn a_metrics_text_without_a_usable_gauge_gives_none() {
     assert_eq!(build_of("tierstore_build_info{commit=\"a\"} 1\n"), None);
     assert_eq!(build_of("tierstore_build_info{version=\"1} 1\n"), None);
     assert_eq!(build_of("tierstore_build_info{version=\"1\" 1\n"), None);
+}
+
+/// Asserts that the digest of the file an instance read is read from its config gauge, as the
+/// server renders it, among other series and after the build gauge; and what the reader refuses:
+/// no gauge (a release before it), no `sha256` label, an unclosed label or brace, and a series
+/// whose name only starts like it. Catches a reader that takes another series' label for the
+/// digest, which would let a Mac's cutover take the old image for the one on the new file.
+#[test]
+fn the_digest_of_the_file_is_read_from_the_config_gauge() {
+    let sha = crate::server::build_info::config_sha256("[server]\n");
+    let text = format!(
+        "tierstore_hits_total 3\n{GAUGE}{}tierstore_other 1\n",
+        crate::server::build_info::config_gauge(&sha)
+    );
+    assert_eq!(config_of(&text), Some(sha));
+    assert_eq!(config_of(GAUGE), None);
+    assert_eq!(config_of(""), None);
+    assert_eq!(config_of("tierstore_config_info{other=\"a\"} 1\n"), None);
+    assert_eq!(config_of("tierstore_config_info{sha256=\"a} 1\n"), None);
+    assert_eq!(config_of("tierstore_config_info{sha256=\"a\" 1\n"), None);
+    assert_eq!(config_of("tierstore_config_info_x{sha256=\"a\"} 1\n"), None);
 }
 
 /// Asserts when a build runs a version: the crate version the gauge names, or that, `+` and the

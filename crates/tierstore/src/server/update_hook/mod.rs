@@ -79,7 +79,7 @@ pub use ports::{
     Clock, Control, Exe, Family, FileId, Host, Instance, Instances, Launchd, LaunchdPorts, Lock,
     Markers, PortError, PortKind, Processes, Reply, StateDir, SystemdPorts, UnitState, Units,
 };
-pub use probe::{Build, CacheMode, build_of, readiness};
+pub use probe::{Build, CacheMode, build_of, config_of, readiness};
 pub use record::{
     Invalid, Kind, ListCap, Marker, Mode, RECORD_MAX, Record, RecordError, Reload, SCHEMA,
 };

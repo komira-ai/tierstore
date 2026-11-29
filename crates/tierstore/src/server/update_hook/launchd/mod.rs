@@ -9,10 +9,13 @@
 //! and `restore`), so booting the plist out and in again starts that release.
 //! Every step takes the lock of the state directory, reads and checks the record, and sets state
 //! rather than does things once, so that a run after a crash converges. A record that names a
-//! systemd instance (`live`, `next` or `mode`) is not this arm's and is refused.
+//! systemd instance (`live`, `next` or `mode`) is not this arm's and is refused; but a config
+//! package's record says `mode = "handover"` while its hand-over is in flight ([`Package`]).
 //!
-//! The update hook of a release ([`run_step_with`] with `releases`) refuses in `prepare` a node of
-//! the two-process layout and proves the node's volume in `verify`, as [`volume`] describes.
+//! The update hook of a release ([`run_step_with`] with [`Package::Release`]) refuses in
+//! `prepare` a node of the two-process layout, and both packages prove the node's volume in
+//! `verify`, as [`volume`] describes. The config hook's package ([`Package::Config`]) is told by
+//! the digest of the file the process read as well as by its build.
 //!
 //! When the params name the job of `tierstore fs` (`fs_launchd_label`), the arm drives it too, as
 //! [`fs`] describes, except in an update of the release on a node whose file has an `fs`
@@ -80,8 +83,29 @@ use super::args::Step;
 use super::look::{Look, verified, writable};
 use super::params::Params;
 use super::ports::LaunchdPorts;
-use super::record::{Marker, Record, Stale, Written};
+use super::record::{Marker, Mode, Record, Stale, Written};
 use super::report::{Done, Reason};
+
+/// What the package of an update carries: what the arm may ask of its releases, and how it tells
+/// the process it waits for from the one before.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Package<'p> {
+    /// A release of the service (the update hook): its binary is a program to ask, the process
+    /// that serves it is told by its build, and the volume checks of [`volume`] apply.
+    Release,
+    /// A config package (the config hook), whose file the binary that serves reads at `installed`
+    /// (the params' `config_file` is the staged copy in `prepare`, and `installed` in the other
+    /// steps). Both releases are the binary that serves, so the process the arm waits for is told
+    /// by its build and the digest of the file installed at `installed` when the step runs
+    /// (`tierstore_config_info`): hostkeeper has put the new file there before `cutover` and the
+    /// file before back before `rollback`. `prepare` records a hand-over as the record's
+    /// `mode = "handover"`, and `cutover` and `rollback` read it there: the files that decided it
+    /// are not both on the disk after the swap. The volume is verified as for a release.
+    Config {
+        /// Where the binary that serves reads its file.
+        installed: &'p Path,
+    },
+}
 
 /// What a step works with.
 struct Ctx<'a, 'b> {
@@ -89,9 +113,11 @@ struct Ctx<'a, 'b> {
     label: &'b str,
     /// The label of the job of `tierstore fs`, when the params name one.
     fs: Option<&'b str>,
-    /// Whether an update may hand over to the next image: the staged and the previous release
-    /// are programs the hook can ask. A package that carries no binary is not.
-    releases: bool,
+    /// What the update's package carries.
+    package: Package<'b>,
+    /// The digest of the file the process must have read, for a config package
+    /// ([`Package::Config`]); `None` for a release, whose process is told by its build alone.
+    config: Option<String>,
     /// Whether this step began to write `stopping`: from then on, a failure leaves the commit
     /// undecided until the record on disk says otherwise.
     commit_written: Cell<bool>,
@@ -102,6 +128,7 @@ impl Ctx<'_, '_> {
         Look {
             instances: self.ports.instances,
             clock: self.ports.clock,
+            config: self.config.as_deref(),
         }
     }
 
@@ -110,6 +137,11 @@ impl Ctx<'_, '_> {
         self.ports.state.save(&next.encode())?;
         *record = next;
         Ok(())
+    }
+
+    /// Whether the update's package is a release of the service.
+    fn releases(&self) -> bool {
+        matches!(self.package, Package::Release)
     }
 
     /// Loads the job's plist into the system domain.
@@ -204,9 +236,14 @@ fn led_by(mut done: Done, first: &str) -> Done {
     done
 }
 
-/// Refuses a record that names a systemd instance or a mode.
-fn launchd_record(record: &Record) -> Result<(), Done> {
-    if record.live.is_some() || record.next.is_some() || record.mode.is_some() {
+/// Refuses a record that names a systemd instance or a mode; a config package's record may say
+/// `mode = "handover"`, the way its `prepare` chose ([`Package::Config`]).
+fn launchd_record(record: &Record, package: Package<'_>) -> Result<(), Done> {
+    let mode = !matches!(
+        (package, record.mode),
+        (_, None) | (Package::Config { .. }, Some(Mode::Handover))
+    );
+    if record.live.is_some() || record.next.is_some() || mode {
         return Err(Done::fail(
             Reason::StateInvalid,
             "the record names a systemd instance or mode: this host runs launchd",
@@ -215,26 +252,29 @@ fn launchd_record(record: &Record) -> Result<(), Done> {
     Ok(())
 }
 
-/// Runs `step` for the job `label`; every update is a restart. `params` is the parsed params file.
-/// This is the arm of a package that carries no binary (a configuration package), whose releases
-/// are not programs to ask.
-#[must_use]
-pub(super) fn run_step(step: Step, params: &Params, label: &str, ports: &LaunchdPorts<'_>) -> Done {
-    run_step_with(step, params, label, ports, false)
+/// The digest of the file installed at `installed`, which the process a config package's step
+/// waits for must have read; `None` when nothing is installed there (a node's first config
+/// package, whose `prepare` runs before any file is), and the process is then told by its build.
+fn installed_sha(ports: &LaunchdPorts<'_>, installed: &Path) -> Result<Option<String>, Done> {
+    Ok(ports
+        .host
+        .config(installed)?
+        .as_deref()
+        .map(crate::server::build_info::config_sha256))
 }
 
-/// [`run_step`], where `releases` says that the staged and the previous release are programs of
-/// the service: an update between releases that both list `handoff-exec-v1` is then a hand-over
-/// (see [`exec`]).
+/// Runs `step` for the job `label`. `params` is the parsed params file and `package` what the
+/// update carries: an update between releases (or, for a config package, a serving binary) that
+/// list `handoff-exec-v1` is a hand-over (see [`exec`]), and every other a restart.
 #[must_use]
 pub(super) fn run_step_with(
     step: Step,
     params: &Params,
     label: &str,
     ports: &LaunchdPorts<'_>,
-    releases: bool,
+    package: Package<'_>,
 ) -> Done {
-    match attempt(step, params, label, ports, releases) {
+    match attempt(step, params, label, ports, package) {
         Ok((mut done, committed)) => {
             done.report.reversible &= !committed;
             done
@@ -250,7 +290,7 @@ fn attempt(
     params: &Params,
     label: &str,
     ports: &LaunchdPorts<'_>,
-    releases: bool,
+    package: Package<'_>,
 ) -> Result<(Done, bool), Done> {
     let _lock = ports.state.lock()?;
     let mut record = match ports.state.load()? {
@@ -258,16 +298,22 @@ fn attempt(
         None => Record::idle(None),
     };
     record.check()?;
-    launchd_record(&record)?;
+    launchd_record(&record, package)?;
+    let releases = matches!(package, Package::Release);
     let fs = match params.fs_launchd_label() {
         Some(fs) if !(releases && volume::serves_its_mount(ports, params)?) => Some(fs),
         _ => None,
+    };
+    let config = match package {
+        Package::Release => None,
+        Package::Config { installed } => installed_sha(ports, installed)?,
     };
     let c = Ctx {
         ports,
         label,
         fs,
-        releases,
+        package,
+        config,
         commit_written: Cell::new(false),
     };
     let done = match step {
@@ -329,6 +375,8 @@ fn prepare(c: &Ctx<'_, '_>, params: &Params, record: &mut Record) -> Result<Done
         from: from.clone(),
         to: Some(params.staged_release.clone()),
         version: Some(params.target_version.clone()),
+        // A config package's way is read back from the record ([`Package::Config`]).
+        mode: (hands_over && !c.releases()).then_some(Mode::Handover),
         ..Record::idle(None)
     };
     c.save(record, next)?;
@@ -363,9 +411,16 @@ fn cutover(c: &Ctx<'_, '_>, params: &Params, record: &mut Record) -> Result<Done
     let target = &params.target_version;
     let loaded = c.ports.launchd.loaded(c.label)?;
     // A run after the job was loaded (a crash, or a second run) looks first: the job may already
-    // serve the target, and an update restarts it only when it does not.
-    let seen = loaded && c.look().observed(target).is_ok();
-    if !seen && loaded && c.hands_over(params)? {
+    // serve the target, and an update restarts it only when it does not. A config package's
+    // target is the build that serves on the installed file, which one answer of the one process
+    // tells (an unchanged file: nothing to start).
+    let seen = loaded
+        && if c.releases() {
+            c.look().observed(target).is_ok()
+        } else {
+            c.look().answers(target)
+        };
+    if !seen && loaded && c.hands_over(params, record)? {
         // The process of the loaded job executes the binary that is now at the plist's program.
         c.ports.host.install_binary(&params.staged_release)?;
         c.ports.launchd.hand_to_next_image(c.label)?;
@@ -473,7 +528,7 @@ fn rollback(c: &Ctx<'_, '_>, params: &Params, record: &mut Record) -> Result<Don
     c.ports.host.install_binary(&previous.release)?;
     // A new image that failed may have left the job with no process to signal (launchd is
     // between two of its starts): the signal that launchctl refuses is then a restart.
-    let handed = c.hands_over(params)?
+    let handed = c.hands_over(params, record)?
         && c.ports.launchd.loaded(c.label)?
         && c.ports.launchd.hand_to_next_image(c.label).is_ok();
     if !handed {
@@ -514,6 +569,7 @@ fn cleanup(c: &Ctx<'_, '_>, params: &Params, record: &mut Record) -> Result<Done
         let mut ended = record.clone();
         ended.updating = false;
         ended.from = None;
+        ended.mode = None;
         c.save(record, ended)?;
     }
     Ok(Done::ok(format!(
