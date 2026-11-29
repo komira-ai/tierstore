@@ -933,7 +933,7 @@ increase(tierstore_fs_holder_refused_total{holder="idle_tree_bytes"}[1h]) > 0
 
 `tierstore fs` bounds four more holders by a count, and reports each to the node's cache whenever
 its count or its refusals change (`attach_failures`, whose count falls at a detach, at a look for idle trees and when a failure is not kept), in the families of
-[the trees in memory](#build-node-the-trees-in-memory): `tierstore_fs_holder_held`,
+[the trees in memory](metrics.md#build-node-the-trees-in-memory): `tierstore_fs_holder_held`,
 `tierstore_fs_holder_limit` and `tierstore_fs_holder_refused_total`, with the labels `mount` and
 `holder`.
 
