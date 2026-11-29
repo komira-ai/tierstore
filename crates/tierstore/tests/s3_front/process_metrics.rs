@@ -2,7 +2,9 @@
 //! and the gauge of a bound of memory with its limit: read from a running binary, so that what
 //! is checked is the figures of a real process and not of a fake procfs.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -28,6 +30,7 @@ const FIGURES: [(&str, &str); 5] = [
 ];
 
 /// The time now, in seconds since the Unix epoch: the clock the binary's start is told in.
+#[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_methods,
     reason = "the start the binary reports is a time of the machine's clock; the test reads the \
@@ -40,19 +43,18 @@ fn wall_seconds() -> f64 {
         .as_secs_f64()
 }
 
-/// The bytes of memory of the machine.
+/// The bytes of memory of the machine: `MemTotal` of `/proc/meminfo`, in KiB. Read by this test
+/// of the binary alone, which holds the binary's resident memory below it.
 #[cfg(target_os = "linux")]
 fn machine_memory() -> u64 {
-    let info = rustix::system::sysinfo();
-    info.totalram * u64::from(info.mem_unit)
-}
-
-/// The bytes of memory of the machine.
-#[cfg(target_os = "macos")]
-fn machine_memory() -> u64 {
-    use sysinfo::{MemoryRefreshKind, RefreshKind, System};
-    let kind = RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram());
-    System::new_with_specifics(kind).total_memory()
+    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|rest| rest.trim().strip_suffix("kB"))
+        .map(|kib| kib.trim().parse().unwrap())
+        .unwrap();
+    kib * 1024
 }
 
 /// The text of the binary's `/metricz`.
@@ -90,7 +92,9 @@ async fn shows(running: &Running, name: &str, wanted: f64) {
 /// as a number: its resident memory above zero and below the machine's, its virtual memory at
 /// least its resident memory, its start within the test's own run (told in whole seconds on
 /// both systems, so up to a second and a clock tick before the true start), its CPU time at least
-/// zero, and some descriptors open (its listener and its standard streams at the least).
+/// zero, and some descriptors open (its listener and its standard streams at the least). Linux:
+/// macOS shows the descriptors alone (the next test).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn metricz_of_the_binary_shows_its_own_memory_start_cpu_and_descriptors() {
     let files = Files::new("bin-process-figures");
@@ -117,6 +121,27 @@ async fn metricz_of_the_binary_shows_its_own_memory_start_cpu_and_descriptors() 
     );
     assert!(started <= after, "{started} after {after}");
     assert!(value(&text, "process_open_fds") >= 3.0, "{text}");
+    running.signal(Signal::TERM);
+    assert_eq!(running.exit_code().await, Some(0));
+}
+
+/// Asserts that the `/metricz` of a running binary on macOS has its open descriptors, a gauge with
+/// its type and at least its listener and standard streams, and none of the four figures macOS
+/// gives only through a call that needs `unsafe`: those are left out, not printed as zero.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn metricz_of_the_binary_on_macos_shows_its_descriptors_and_leaves_the_rest_out() {
+    let files = Files::new("bin-process-figures-mac");
+    let mut running = start(&files.flags(&["--drain-lb-wait", "50ms"]));
+    let text = metricz(&running).await;
+    assert!(
+        text.contains("\n# TYPE process_open_fds gauge\nprocess_open_fds "),
+        "{text}"
+    );
+    assert!(value(&text, "process_open_fds") >= 3.0, "{text}");
+    for (name, _) in &FIGURES[..4] {
+        assert!(!text.contains(name), "{name} in:\n{text}");
+    }
     running.signal(Signal::TERM);
     assert_eq!(running.exit_code().await, Some(0));
 }

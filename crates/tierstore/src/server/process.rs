@@ -13,9 +13,10 @@
 //! kept, since the kernel moves `btime` with every step of the wall clock), the virtual size (field
 //! 23, `vsize`, bytes) and the resident pages (field 24, `rss`, times the size of a page); the
 //! descriptors are the entries of `self/fd`, the one the list is read through included, as the
-//! standard clients count them. On macOS they are what the kernel's calls for the process give,
-//! through `sysinfo` (`proc_pidinfo` of the task: the resident and the virtual size and the CPU
-//! time; the start, a whole second; and the list of descriptors). A figure that cannot be read,
+//! standard clients count them. On macOS only the descriptors are shown, the entries of
+//! `/dev/fd`: the memory, the CPU time and the start come from `proc_pidinfo`, a call that needs
+//! `unsafe` in this workspace or a crate it does not have, so those four lines are left out there.
+//! A figure that cannot be read,
 //! or reads as zero where a running process cannot have zero (its resident and virtual memory and
 //! its start), is left out, never printed as a number it is not. A server that is not given a
 //! source ([`Source::None`], as [`Server::new`](super::Server::new) makes) prints none of them.
@@ -97,7 +98,7 @@ pub(super) enum Source {
         /// which moves `btime`, does not move it.
         start: OnceLock<f64>,
     },
-    /// The calls of macOS for this process.
+    /// What macOS gives of this process with no `unsafe` call: its descriptors.
     #[cfg(target_os = "macos")]
     Darwin,
 }
@@ -109,7 +110,7 @@ impl Source {
         Self::procfs(Path::new("/proc"))
     }
 
-    /// The figures of the process this runs in: the calls of macOS.
+    /// The figures of the process this runs in: what macOS gives (module docs).
     #[cfg(target_os = "macos")]
     pub(super) fn own() -> Self {
         Self::Darwin
@@ -247,29 +248,17 @@ fn procfs(root: &Path, ticks: u64, page: u64) -> Figures {
     figures_of(&stat, boot, fds, ticks, page)
 }
 
-/// The figures the calls of macOS give of this process (module docs).
+/// The figures macOS gives this process without a call that needs `unsafe` (module docs): the
+/// descriptors, the entries of `/dev/fd`, the one the list is read through included.
 #[cfg(target_os = "macos")]
 fn darwin() -> Figures {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
-    let Ok(pid) = get_current_pid() else {
-        return Figures::default();
-    };
-    let mut system = System::new();
-    let kind = ProcessRefreshKind::nothing().with_memory().with_cpu();
-    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), false, kind);
-    let Some(process) = system.process(pid) else {
-        return Figures::default();
-    };
-    let positive = |value: u64| (value > 0).then_some(value);
-    // The task's information gives the memory and the CPU time together: a resident size of zero
-    // is a call that failed, and its CPU time is then left out too.
-    let task = positive(process.memory()).is_some();
+    let fds = std::fs::read_dir("/dev/fd")
+        .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+        .ok()
+        .map(|entries| entries.len() as u64);
     Figures {
-        resident_bytes: positive(process.memory()),
-        virtual_bytes: positive(process.virtual_memory()),
-        start_seconds: positive(process.start_time()).map(|seconds| seconds as f64),
-        cpu_seconds: task.then(|| process.accumulated_cpu_time() as f64 / 1000.0),
-        open_fds: process.open_files().map(|count| count as u64),
+        open_fds: fds,
+        ..Figures::default()
     }
 }
 

@@ -90,8 +90,8 @@ below). A file with `[local_cache]`, `[hot_store]` and `[cold_store]` is one pro
 proxy's block and the cache's. After the blocks come the gauges of the S3 front's bounds, each
 with its limit, and the `tierstore` binary's own figures under the names the standard Prometheus
 clients give them: `process_resident_memory_bytes`, `process_virtual_memory_bytes`,
-`process_start_time_seconds`, `process_cpu_seconds_total` and `process_open_fds` (on Linux and
-macOS; docs/metrics.md says where each comes from).
+`process_start_time_seconds`, `process_cpu_seconds_total` and `process_open_fds` (on Linux; a
+Mac shows `process_open_fds` alone; docs/metrics.md says where each comes from).
 
 The block of the proxy is one labelled family per measure, so one query serves every tier. The
 labels have a few fixed values, never a key or a client: `tier` is `hot` or `cold` here (`local`

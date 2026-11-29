@@ -19,7 +19,7 @@ pub(crate) type ReadyCheck = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 impl Server {
     /// A server over `backend` whose `/readyz` also asks `ready_check`: a 503 with its reason
     /// while it gives one; its `/metricz` shows the figures `process` reads (`process.rs`).
-    pub(crate) fn with_ready_check(
+    pub(super) fn with_ready_check(
         backend: Arc<dyn Backend>,
         config: ServerConfig,
         ready_check: Option<ReadyCheck>,
