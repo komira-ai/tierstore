@@ -38,7 +38,8 @@ use super::put::{StagedStore, Uploader};
 use super::recover;
 use super::serving::Serving;
 use super::start::{
-    Identity, Setup, StartError, control_error, core_of, create_mount_point, create_runtime_dir, io,
+    Identity, Restore, Setup, StartError, control_error, core_of, create_mount_point,
+    create_runtime_dir, io,
 };
 use super::steps::Steps;
 use super::table::TreeTable;
@@ -235,7 +236,12 @@ impl Running {
             mount_id,
             _control: control,
             ..
-        } = Setup::start((settings, reach), true, Identity::Fresh, None)?;
+        } = Setup::start(
+            (settings, reach),
+            (true, Restore::Before),
+            Identity::Fresh,
+            None,
+        )?;
         let _ = steps.done("setting up the core and the control socket");
         // A hand-over left by an earlier mount names nothing of this one.
         carry::remove(&settings.runtime_dir)
@@ -312,7 +318,7 @@ impl Running {
             table,
             record.mount_id.clone(),
             record.generation,
-            true,
+            (true, Restore::Before),
         )?;
         let _ = steps.done("setting up the core");
         let handed = carry::read(&settings.runtime_dir)

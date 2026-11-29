@@ -232,6 +232,11 @@ impl Gate {
         Some(Passed(self))
     }
 
+    /// Whether the gate is closed.
+    fn is_closed(&self) -> bool {
+        super::locked(&self.state).0
+    }
+
     /// Closes the gate and returns when no request is being answered.
     fn close_and_drain(&self) {
         let mut state = super::locked(&self.state);
@@ -282,6 +287,13 @@ fn session(core: &Arc<Core>, gate: &Gate, stream: UnixStream) {
             }
             return;
         };
+        // A request waits for a restore behind the serving (`core/restore.rs`) before the gate,
+        // not after it: a hand-over closes the gate and waits for the requests that passed it,
+        // and one that waited for the restore there would hold the hand-over for the rest of
+        // the restore. A request that finds the gate closed meanwhile is answered as handed over.
+        while core.is_restoring() && !gate.is_closed() {
+            core.wait_restored_for(RESTORE_LOOK);
+        }
         let Some(_passed) = gate.enter() else {
             let _ = write.write_all(answer(&refused(HANDED_OVER)).as_bytes());
             return;
@@ -294,6 +306,10 @@ fn session(core: &Arc<Core>, gate: &Gate, stream: UnixStream) {
         }
     }
 }
+
+/// How long a request that waits for a restore behind the serving waits before it looks at the
+/// gate again.
+const RESTORE_LOOK: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// What a request is answered while the socket is being handed over.
 const HANDED_OVER: &str = "handed over";

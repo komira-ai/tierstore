@@ -779,3 +779,47 @@ fn connections_past_the_limit_wait_for_a_place_and_are_then_answered() {
     assert_eq!(most, 2);
     drop((third, fourth, fifth));
 }
+
+/// Lets every held fill of manifests go when dropped, so that a test that fails while the gate of
+/// the upstream is closed ends instead of waiting for it.
+struct Opens<'a>(&'a Rig);
+
+impl Drop for Opens<'_> {
+    fn drop(&mut self) {
+        self.0.upstream.permit_manifests(1_000_000);
+    }
+}
+
+/// Asserts that a request that comes while the attachments of the file are made again behind the
+/// serving waits for them outside the gate of a hand-over: with the restore held at the upstream
+/// and a listing waiting for it, a pause (the first step of a hand-over to the next image) returns,
+/// the listing is answered as handed over, and the restore still runs. Catches a request that
+/// waits for the restore after passing the gate, which holds the pause, and so the hand-over and
+/// the mount it leaves unanswered, until the restore ends (minutes for cold trees, past the
+/// mount's dead timeout).
+#[test]
+fn a_request_waiting_for_a_restore_does_not_hold_up_a_pause() {
+    let (rig, mut control) = served("tfs-control-restoring");
+    let root = crate::tree_manifest::TreeDigest::from_hex(&root(&rig)).unwrap();
+    rig.upstream.gate_manifests();
+    rig.core
+        .restore_behind(vec![(root, "run-0".to_owned())], 1)
+        .unwrap();
+    let path = rig.dir.path().join("control.sock");
+    let asking = std::thread::scope(|scope| {
+        // Dropped first if an assertion fails, so that the pause, which a failure may leave
+        // waiting for the restore, returns and the scope ends.
+        let _opens = Opens(&rig);
+        rig.upstream.wait_for_manifest_fills(1);
+        let asking = scope.spawn(move || Client::connect(&path).ask("attachments"));
+        crate::server::treefs::testing::until(|| rig.core.restore_waiters() == 1);
+        let pause = scope.spawn(|| control.pause());
+        crate::server::treefs::testing::until(|| pause.is_finished());
+        assert!(
+            rig.core.is_restoring(),
+            "the pause did not wait for the restore"
+        );
+        asking.join().unwrap()
+    });
+    assert_eq!(asking, json!({"ok": false, "error": "handed over"}));
+}

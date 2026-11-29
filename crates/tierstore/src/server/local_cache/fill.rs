@@ -94,6 +94,9 @@ pub(super) struct Pending {
     span: bool,
     /// Whether this is the place a keep of the key holds (see [`Pending::keeping`]).
     pub(super) keeping: bool,
+    /// Whether the fill copies the body of a read of the S3 front as it passes (module `tee`):
+    /// it has no staged file to follow, so another read of the front does not wait for it.
+    pub(super) streamed: bool,
 }
 
 impl Pending {
@@ -108,6 +111,7 @@ impl Pending {
             live,
             span: false,
             keeping: false,
+            streamed: false,
         }
     }
 
@@ -123,6 +127,7 @@ impl Pending {
             live,
             span: false,
             keeping: false,
+            streamed: false,
         }
     }
 
@@ -140,6 +145,7 @@ impl Pending {
             live,
             span: false,
             keeping: true,
+            streamed: false,
         };
         (place, gate)
     }
@@ -162,7 +168,9 @@ pub(super) fn s3_answer(ended: Ended) -> Result<Filled, Error> {
         Ok(filled) => Ok(filled),
         Err(Stop::Upstream(error)) => Err(error),
         // The readers of a fill that could not finish it go to the upstream.
-        Err(Stop::Short | Stop::Local | Stop::Invalidated | Stop::Lost) => Ok(Filled::Skipped),
+        Err(
+            Stop::Short | Stop::Local | Stop::Invalidated | Stop::Lost | Stop::Slow | Stop::Cut,
+        ) => Ok(Filled::Skipped),
         // Readers may have been given bytes of the first version already: each reader decides by
         // what it was given.
         Err(Stop::Changed) => Ok(Filled::Changed),
@@ -280,8 +288,8 @@ pub(super) struct Launch {
     pub(super) key: String,
     pub(super) name: Name,
     pub(super) plan: Plan,
-    live: watch::Sender<Live>,
-    sender: oneshot::Sender<Task>,
+    pub(super) live: watch::Sender<Live>,
+    pub(super) sender: oneshot::Sender<Task>,
 }
 
 /// Why a fill ended without an object.
@@ -307,6 +315,11 @@ pub(super) enum Stop {
     TooLarge,
     /// The task of the fill panicked or was cancelled.
     Aborted,
+    /// The disk fell behind the read whose body a fill copies (module `tee`): the copy was
+    /// dropped and the read went on.
+    Slow,
+    /// The read whose body a fill copies ended before its last byte (the client went away).
+    Cut,
 }
 
 impl From<io::Error> for Stop {
@@ -547,7 +560,9 @@ impl Inner {
                 });
             }
             match flights.entry(name.hex.clone()) {
-                Entry::Occupied(running) if s3 && running.get().span => {
+                Entry::Occupied(running)
+                    if s3 && (running.get().span || running.get().streamed) =>
+                {
                     return Err(Filled::Skipped);
                 }
                 Entry::Occupied(running) => {
@@ -598,6 +613,7 @@ impl Inner {
             live: progress,
             span: plan.origin(key) == Origin::Span,
             keeping: false,
+            streamed: false,
         };
         let (key, name) = (key.to_owned(), name.clone());
         let launch = Launch {
@@ -703,6 +719,14 @@ impl Inner {
             Stop::Mismatch => self.counters.failed(FailedFill::HashMismatch),
             // Not failures of the upstream; an abort is counted where it is noticed.
             Stop::TooLarge | Stop::Aborted => {}
+            Stop::Slow => {
+                bump(&self.counters.fills_skipped);
+                bump(&self.counters.fills_skipped_slow);
+            }
+            Stop::Cut => {
+                bump(&self.counters.fills_skipped);
+                bump(&self.counters.fills_skipped_cut);
+            }
         }
     }
 
@@ -863,36 +887,8 @@ impl Inner {
                 _ => Origin::Object,
             },
         };
-        let fresh = match self.commit(&staged, name, &sidecar, generation).await? {
-            Published::New => true,
-            Published::Existed => false,
-            Published::Lost => return Err(Stop::Lost),
-        };
-        #[cfg(test)]
-        self.trace_after_publish();
-        if !self.owns(generation) {
-            if fresh {
-                self.remove_linked(&name.hex);
-            }
-            return Err(Stop::Lost);
-        }
-        let checked = Some(self.clock.now());
-        let kept = (meta.size, meta.tag, meta.modified);
-        locked(&self.index).insert_from(&name.hex, kept, checked, sidecar.origin);
-        self.retire_partial(&name.hex);
-        // A delete that came while the object was being read marked this fill: what it read is
-        // gone from the upstream, so it is not kept (the mark is looked for after the entry is
-        // in the index; see `forget`).
-        if self.is_invalidated(&name.hex) {
-            self.drop_entry(&name.hex);
-            return Err(Stop::Invalidated);
-        }
-        drop(reservation);
-        if fresh {
-            bump(&self.counters.fills);
-        }
-        self.relieve().await;
-        Ok(Filled::Kept)
+        self.settle(&staged, name, &sidecar, generation, reservation)
+            .await
     }
 
     /// Links the staged file into the cache, on a thread that may block.
@@ -900,7 +896,7 @@ impl Inner {
         clippy::expect_used,
         reason = "a blocking task's panic is a bug, passed on"
     )]
-    async fn commit(
+    pub(super) async fn commit(
         self: &Arc<Self>,
         staged: &Staged,
         name: &Name,

@@ -37,9 +37,16 @@ params = { addresses = ["127.0.0.1:9300"] }
 # `runtime_dir` holds the state that outlives the process (the table of tree numbers, the control
 # socket), in the directory the package makes for it, which launchd does not make. `nfs.mount_user`
 # is left out: the user of the process owns the mount point.
+#
+# The mount is hard, and the kernel marks it dead once nothing has answered it for
+# `nfs.dead_timeout`. An update (SIGUSR2, the hand-over to the next image) leaves it unanswered
+# from the drain of the NFS connections (`nfs.drain_wait`) until the next image serves, which it
+# does before it makes the attachments again; the load refuses a dead timeout that is not more
+# than `nfs.drain_wait` and `fetch_timeout` together (70 s here), and 120 s leaves 50 s for the
+# exec and the opening of the cache, which nothing in the file bounds.
 [[interface]]
 type   = "fs"
-params = { mountpoint = "/private/var/tierstore/fs", client_group = "_tierstore", owner = "_tierstore:_tierstore", runtime_dir = "/usr/local/tierstore/run/fs", nfs = { listen = "127.0.0.1:12049" } }
+params = { mountpoint = "/private/var/tierstore/fs", client_group = "_tierstore", owner = "_tierstore:_tierstore", runtime_dir = "/usr/local/tierstore/run/fs", fetch_timeout = "60s", nfs = { listen = "127.0.0.1:12049", drain_wait = "10s", dead_timeout = "120s" } }
 
 # The mount provider jobscheduler's agent on this Mac asks for a job's input tree
 # (crates/tierstore/docs/operations.md, "The mount provider"): a Unix socket only, mode 0600, in a
