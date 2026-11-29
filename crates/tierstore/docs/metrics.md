@@ -57,12 +57,12 @@ What they do not count:
 - A fill that the file system asks of the cache (see [operations](operations.md#fills-for-the-file-system)), in this process, is counted as any fill is: in `fills_total`, in `fill_failures_total` under its reason, in `fills_skipped_total` when it finds no room, and in `upstream_reads_total` and `upstream_bytes_read_total`. It is a read of no client, so it counts no hit, miss or bytes served.
 - A key the cache is not set to keep (outside every keep policy, or under a reserved prefix) is passed through to the upstream. It counts bytes under `bytes_served_upstream` and is neither a hit nor a miss.
 - A miss counts once for each reader. Readers that share one fill each count a miss, and the fill counts once.
-- A ranged GET of a key that is not held first asks the upstream for the size. If that HEAD fails (the key does not exist, the upstream is down) the GET counts no miss. A ranged GET of an object over the whole-object limit counts a miss and is passed through: it fills nothing and counts bytes under `bytes_served_upstream`. Any other GET of a key that is not held counts its miss before the fill starts, so a failed fill still shows as a miss. A file that could not be read from disk is a miss on the paths that count one.
+- A GET of the S3 front of a key that is not held counts its miss before its one GET of the upstream, whatever the upstream answers. A ranged GET of an object over the whole-object limit is passed through: it fills nothing and counts bytes under `bytes_served_upstream`. Any other GET of a key that is not held counts its miss before the fill starts, so a failed fill still shows as a miss. A file that could not be read from disk is a miss on the paths that count one.
 - A range past the end of an object the cache holds is an error of the client: it is neither a hit nor a miss.
 - A GET of a missing key never reaches the GET: the HEAD before it answers 404. So the hit and miss counters are rates of GETs that went on to read data.
 - Bytes are counted when the cache hands them to the front, so a client that disconnects while they are sent still has them counted.
 - `bytes_served_upstream` means "answered after going upstream", not "fetched". The read that follows a fill is served from the file the fill just wrote, and counts here although it came from disk. The bytes the cache fetched from the upstream are not exported yet.
-- A ranged miss of an object at or under the whole-object limit fills the whole object, then answers the range. Its bytes served are the range; it fetches the object.
+- A ranged miss of the S3 front reads only its range and answers it; then, for an object at or under the whole-object limit, the whole object is filled in the background. Its bytes served are the range; it fetches the range and then the object.
 
 ### Cache fills, failures and eviction
 
@@ -71,6 +71,8 @@ What they do not count:
 | `tierstore_cache_fills_total` | counter | none | a fill wrote a new object into the cache |
 | `tierstore_cache_fills_skipped_total` | counter | none | a fill was not started or not kept and nothing went wrong: every fill slot was running, or there was no room |
 | `tierstore_cache_fills_skipped_busy_total` | counter | none | of the skipped fills, those that found every fill slot taken |
+| `tierstore_cache_fills_skipped_cut_total` | counter | none | of the skipped fills, the copies of an S3 GET that missed whose reader went away before the last byte |
+| `tierstore_cache_fills_skipped_slow_total` | counter | none | of the skipped fills, the copies of an S3 GET that missed that the disk fell behind (the read went on) |
 | `tierstore_cache_fill_failures_total` | counter | `reason`: `hash_mismatch`, `upstream_error`, `short_body`, `local_io`, `changed`, `aborted` | a fill ended without leaving an object in the cache |
 | `tierstore_cache_evictions_total` | counter | `reason`: `budget`, `floor` | an object was evicted |
 | `tierstore_cache_pinned_skips_total` | counter | none | an eviction pass passed over an object because it has more than one hard link |

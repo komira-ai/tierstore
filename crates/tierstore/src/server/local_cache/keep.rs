@@ -159,8 +159,15 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    /// Starts the task that writes what it is sent to `staged`.
+    /// Starts the task that writes what it is sent to `staged`, with a queue of
+    /// `keep_queue_bytes`.
     pub(super) fn start(inner: &Arc<Inner>, staged: Staged) -> Self {
+        Self::bounded(inner, staged, inner.config.keep_queue_bytes)
+    }
+
+    /// Starts the task that writes what it is sent to `staged`, with a queue of at most `limit`
+    /// bytes (and [`KEEP_QUEUE`] chunks).
+    pub(super) fn bounded(inner: &Arc<Inner>, staged: Staged, limit: u64) -> Self {
         let (chunks, queue) = mpsc::channel(KEEP_QUEUE);
         let queued = Arc::new(AtomicU64::new(0));
         let task = tokio::spawn(write_chunks(
@@ -173,7 +180,7 @@ impl Writer {
         Self {
             chunks: Some(chunks),
             queued,
-            limit: inner.config.keep_queue_bytes,
+            limit,
             task: Some(task),
         }
     }

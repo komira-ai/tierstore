@@ -29,13 +29,14 @@
 //! - A hit (HEAD, GET, ranged GET of an object that is in the cache) is answered from the disk
 //!   and makes no call to the upstream, unless [`CacheConfig::revalidate_after`] is set and the
 //!   entry is older than it: then one HEAD checks the entry first (module `revalidate`).
-//! - A miss on a whole GET fills the object. A miss on a ranged GET fills the whole object if it
-//!   is at most 64 MiB, and otherwise passes the range through and keeps nothing. A HEAD of an
-//!   object that is not kept goes to the upstream and fills nothing. With the fetch engine
-//!   attached ([`LocalCache::route_large`], module [`large`]), a GET through the S3 front of an
-//!   object over `whole_fill_limit` that misses is served through the engine instead.
-//! - The misses of one key fill it once: the first starts the fill on a task of its own, the
-//!   others wait for it. A fill that no reader waits for any more still ends.
+//! - A miss of the S3 front's GET ([`Backend::open_read`]) is one GET of the upstream, given to
+//!   the reader as it arrives; a whole read copies the bytes into the cache as they pass, a ranged
+//!   one fills the whole object (at most 64 MiB) once its range has arrived (module `tee`). A miss
+//!   of [`Backend::get_stream`] fills the object, whole (a range: if at most 64 MiB), first. A HEAD
+//!   that misses goes to the upstream and fills nothing. With [`LocalCache::route_large`] (module
+//!   [`large`]), a front GET of an object over `whole_fill_limit` that misses is the engine's.
+//! - The misses of one key fill it once: a `get_stream` waits for a fill that runs, a front GET
+//!   reads from the upstream. A fill that no reader waits for any more still ends.
 //!
 //! # A fill
 //!
@@ -59,7 +60,7 @@
 //! fill running, whichever path started it, joins it and takes no permit. A cache that does not
 //! hold the lock fills nothing for the core.
 //!
-//! # A read
+//! # A read of `get_stream`
 //!
 //! A reader of the fill is given the bytes as the fill writes them (see `stream.rs`): every read
 //! of the cache is a stream of chunks of at most `fill_chunk` bytes, so the memory of a read is a
@@ -155,10 +156,12 @@ mod queued_reads;
 mod revalidate;
 mod scrub;
 mod selfcheck;
+mod settle;
 mod source;
 mod stall;
 mod starts;
 mod stream;
+mod tee;
 pub(super) mod tree_lists;
 pub mod trees;
 mod write;
@@ -922,10 +925,7 @@ impl Backend for LocalCache {
     }
 
     async fn open_read(&self, key: &str, span: Option<crate::Span>) -> Result<Opened, Error> {
-        match self.inner.open_large(key, span).await? {
-            Some(opened) => Ok(opened),
-            None => crate::backend::open_by_head(self, key, span).await,
-        }
+        self.open_through(key, span).await
     }
 
     async fn head(&self, key: &str) -> Result<Meta, Error> {

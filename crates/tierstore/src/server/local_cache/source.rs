@@ -141,7 +141,7 @@ pub(super) fn answer(ended: Ended) -> Result<(), FillError> {
         Ok(Filled::Skipped | Filled::Changed) => Err(FillError::NoSpace),
         Err(Stop::Upstream(error)) => Err(FillError::Upstream(status_of(&error))),
         Err(Stop::Short) => Err(FillError::Short),
-        Err(Stop::Local) => Err(FillError::Io),
+        Err(Stop::Local | Stop::Slow | Stop::Cut) => Err(FillError::Io),
         Err(Stop::Changed | Stop::Invalidated) => Err(FillError::Changed),
         Err(Stop::Lost) => Err(FillError::ReadOnly),
         Err(Stop::Mismatch) => Err(FillError::Mismatch),
@@ -155,6 +155,11 @@ pub(super) fn answer(ended: Ended) -> Result<(), FillError> {
 async fn waited(pending: Pending) -> Option<Result<(), FillError>> {
     if pending.keeping {
         pending.released().await;
+        None
+    } else if pending.streamed {
+        // The copy of a read of the S3 front: once it ends, the object is in the cache or the
+        // request fills it itself.
+        drop(pending.ended().await);
         None
     } else {
         Some(answer(pending.ended().await))

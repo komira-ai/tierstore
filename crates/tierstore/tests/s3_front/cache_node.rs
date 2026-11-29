@@ -59,6 +59,23 @@ fn args(config: &str) -> Vec<String> {
         .to_vec()
 }
 
+/// Waits until the node at `addr` says on `/metricz` that it has kept `fills` objects: the copy of
+/// a read is kept after its last byte, off the reader's way. The event is the page's answer;
+/// nothing here bounds the wait (a node that never keeps it is ended by nextest's slow-timeout,
+/// `.config/nextest.toml`, and fails).
+async fn kept(addr: impl std::fmt::Display, fills: u64) {
+    let line = format!("tierstore_cache_fills_total {fills}\n");
+    let client = tierstore_testkit::http::client();
+    loop {
+        let page = client.get(format!("http://{addr}/metricz")).send().await;
+        let text = page.unwrap().text().await.unwrap();
+        if text.contains(&line) {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 /// Asserts that a build node serves an object it reads from the upstream with the upstream's
 /// key (the upstream refuses any other), reads it once from the upstream however often it is
 /// asked, answers a range of it from the disk, refuses a write with the upstream untouched,
@@ -93,6 +110,7 @@ async fn a_build_node_reads_through_an_upstream_and_refuses_writes() {
     let all = ByteRange::new(0, 3000).unwrap();
     assert_eq!(store.get_range(&key, all).await.unwrap(), body);
     assert_eq!(gets(), 1);
+    kept(running.addr(), 1).await;
     assert_eq!(store.get_range(&key, all).await.unwrap(), body);
     let part = ByteRange::new(5, 10).unwrap();
     assert_eq!(
@@ -513,6 +531,7 @@ async fn a_second_build_node_takes_the_lock_when_the_first_is_killed() {
     let store = second.store();
     let all = ByteRange::new(0, 3000).unwrap();
     assert_eq!(store.get_range(&key, all).await.unwrap(), body);
+    kept(second.addr, 1).await;
     assert_eq!(store.get_range(&key, all).await.unwrap(), body);
     let metrics = client
         .get(format!("http://{}/metricz", second.addr))
