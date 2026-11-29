@@ -1,8 +1,10 @@
-//! The ready check of a [`Server`]: what else `/readyz` asks before it says 200, and its answer
-//! before the drain, 200 with `ready` (and a build node's cache mode, `Server::ready_text` in
-//! `server/mod.rs`) or 503 with the reason the check gives.
+//! What the probes and the tests read of a [`Server`]: whether it is ready, its counts (moved here
+//! unchanged from `server/mod.rs`), and its ready check: what else `/readyz` asks before it says
+//! 200, and its answer before the drain, 200 with `ready` (and a build node's cache mode,
+//! `Server::ready_text` in `server/mod.rs`) or 503 with the reason the check gives.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use hyper::StatusCode;
 
@@ -23,6 +25,39 @@ impl Server {
         ready_check: Option<ReadyCheck>,
     ) -> Arc<Self> {
         Arc::new(Self::made(backend, config, ready_check))
+    }
+
+    /// Whether the server is serving: the drain has not begun. `/readyz` says 200 then, unless
+    /// the server's ready check gives a reason not to (`Server::with_ready_check`).
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.drain.is_ready()
+    }
+
+    /// The requests being answered now.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.inflight.load(Ordering::SeqCst)
+    }
+
+    /// The streamed bodies that may still be taken at once. For tests and probes; not a stable API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn put_permits_free(&self) -> usize {
+        self.puts.available_permits()
+    }
+
+    /// The connections that are open now, those that wait for a request included.
+    #[must_use]
+    pub fn open_connections(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    /// The connections the drain closed that still wait for their peer to close its end: the
+    /// server has shut its end for writing and is reading what the peer still sends.
+    #[must_use]
+    pub fn lingering_connections(&self) -> usize {
+        self.drain.lingering()
     }
 
     /// The answer of `/readyz` before the drain: 503 with the reason the ready check gives, or 200

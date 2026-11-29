@@ -637,39 +637,6 @@ impl Server {
         self.drain.phase()
     }
 
-    /// Whether the server is serving: the drain has not begun. `/readyz` says 200 then, unless
-    /// the server's ready check gives a reason not to (`Server::with_ready_check`).
-    #[must_use]
-    pub fn is_ready(&self) -> bool {
-        self.drain.is_ready()
-    }
-
-    /// The requests being answered now.
-    #[must_use]
-    pub fn in_flight(&self) -> usize {
-        self.inflight.load(Ordering::SeqCst)
-    }
-
-    /// The streamed bodies that may still be taken at once. For tests and probes; not a stable API.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn put_permits_free(&self) -> usize {
-        self.puts.available_permits()
-    }
-
-    /// The connections that are open now, those that wait for a request included.
-    #[must_use]
-    pub fn open_connections(&self) -> usize {
-        self.open.load(Ordering::SeqCst)
-    }
-
-    /// The connections the drain closed that still wait for their peer to close its end: the
-    /// server has shut its end for writing and is reading what the peer still sends.
-    #[must_use]
-    pub fn lingering_connections(&self) -> usize {
-        self.drain.lingering()
-    }
-
     /// Begins the drain: `/readyz` says 503 from now on, and [`Server::serve`] runs the rest of
     /// the sequence. Calling it again does nothing more.
     pub fn begin_drain(&self) {
