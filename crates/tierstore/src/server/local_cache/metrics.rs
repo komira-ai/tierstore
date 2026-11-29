@@ -167,6 +167,8 @@ const BYTES_SERVED_UPSTREAM: &str = "tierstore_cache_bytes_served_upstream_total
 const FILLS: &str = "tierstore_cache_fills_total";
 const FILLS_SKIPPED: &str = "tierstore_cache_fills_skipped_total";
 const FILLS_SKIPPED_BUSY: &str = "tierstore_cache_fills_skipped_busy_total";
+const FILLS_SKIPPED_CUT: &str = "tierstore_cache_fills_skipped_cut_total";
+const FILLS_SKIPPED_SLOW: &str = "tierstore_cache_fills_skipped_slow_total";
 const UPSTREAM_BYTES_READ: &str = "tierstore_cache_upstream_bytes_read_total";
 const HEAD_HITS: &str = "tierstore_cache_head_hits_total";
 const HEAD_MISSES: &str = "tierstore_cache_head_misses_total";
@@ -206,7 +208,7 @@ const PREFETCH_QUEUED_BYTES_LIMIT: &str = "tierstore_provider_prefetch_queued_by
 const PREFETCH_SKIPPED: &str = "tierstore_provider_prefetch_skipped_total";
 
 /// The families of one sample, with their kinds, in the order `/metricz` shows them.
-pub(super) const PLAIN: [(&str, &str); 30] = [
+pub(super) const PLAIN: [(&str, &str); 32] = [
     (HITS, COUNTER),
     (MISSES, COUNTER),
     (BYTES_SERVED_LOCAL, COUNTER),
@@ -214,6 +216,8 @@ pub(super) const PLAIN: [(&str, &str); 30] = [
     (FILLS, COUNTER),
     (FILLS_SKIPPED, COUNTER),
     (FILLS_SKIPPED_BUSY, COUNTER),
+    (FILLS_SKIPPED_CUT, COUNTER),
+    (FILLS_SKIPPED_SLOW, COUNTER),
     (UPSTREAM_BYTES_READ, COUNTER),
     (HEAD_HITS, COUNTER),
     (HEAD_MISSES, COUNTER),
@@ -282,6 +286,10 @@ pub struct Counters {
     pub(super) fills_skipped: AtomicU64,
     /// Of `fills_skipped`, those skipped because every fill the cache may run was running.
     pub(super) fills_skipped_busy: AtomicU64,
+    /// Of `fills_skipped`, the copies of a read of the S3 front that ended before its last byte.
+    pub(super) fills_skipped_cut: AtomicU64,
+    /// Of `fills_skipped`, the copies of a read of the S3 front that the disk fell behind.
+    pub(super) fills_skipped_slow: AtomicU64,
     /// The create-only puts the upstream took.
     pub(super) writes_through: AtomicU64,
     /// The create-only puts answered `AlreadyExists`.
@@ -438,6 +446,8 @@ impl Counters {
             read(&self.fills),
             read(&self.fills_skipped),
             read(&self.fills_skipped_busy),
+            read(&self.fills_skipped_cut),
+            read(&self.fills_skipped_slow),
             read(&self.upstream_bytes_read),
             read(&self.head_hits),
             read(&self.head_misses),

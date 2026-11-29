@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use futures::StreamExt as _;
 
-use crate::{ByteRange, Error, Meta, PartBody};
+use crate::{ByteRange, Error, Meta, Opened, PartBody, Span};
 
 use super::Inner;
 use super::metrics::{Call, add};
@@ -34,6 +34,20 @@ impl Inner {
         let bytes = self.upstream.get(key, Some(range)).await?;
         add(&self.counters.upstream_bytes_read, bytes.len() as u64);
         Ok(bytes)
+    }
+
+    /// One GET of `span` of `key` at the upstream (all of it without one) that gives the object's
+    /// meta and its body as it arrives ([`Backend::open_read`](crate::Backend::open_read)),
+    /// counted as a call until the answer's head is in. The bytes are counted by the reader, as
+    /// they pass (module `tee`).
+    pub(super) async fn upstream_open(
+        &self,
+        key: &str,
+        span: Option<Span>,
+    ) -> Result<Opened, Error> {
+        self.counters.called(Call::Get);
+        let _in_flight = Tally::new(&self.counters.upstream_in_flight);
+        self.upstream.open_read(key, span).await
     }
 
     /// A GET of `range` of `key` at the upstream as a stream, read to its end, of at most `want`

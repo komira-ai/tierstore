@@ -12,7 +12,8 @@
 //!   error of the fill, which the answer turns into a broken response, never a clean end.
 //! - A read that goes to the upstream (a key that is not kept, a range of a large object, a miss
 //!   that finds every fill running) is read a chunk at a time by ranged reads, each made when
-//!   the one before has been taken.
+//!   the one before has been taken. These are the reads of `get_stream`; the S3 front's
+//!   `open_read` reads the upstream with one GET (module `tee`).
 
 use std::fs::File;
 use std::future;
