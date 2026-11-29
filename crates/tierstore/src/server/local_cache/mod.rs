@@ -137,13 +137,11 @@ mod calls;
 pub(super) mod descriptors;
 mod disk;
 mod evict;
-pub(super) mod expand;
 mod extents;
 mod fill;
 pub(super) mod fs_bounds;
 pub(super) mod fs_holders;
 mod hold;
-pub(super) mod holds;
 mod index;
 mod ingest_gauges;
 mod keep;
@@ -154,7 +152,6 @@ mod metrics;
 pub(super) mod opens;
 mod pin_set;
 mod pins;
-mod prefetch;
 mod preparations;
 mod queued_reads;
 mod revalidate;
@@ -185,11 +182,7 @@ mod front_tests;
 #[cfg(test)]
 mod hit_tests;
 #[cfg(test)]
-mod hold_handover_tests;
-#[cfg(test)]
 mod hold_tests;
-#[cfg(test)]
-mod holds_tests;
 #[cfg(test)]
 mod keep_head_tests;
 #[cfg(test)]
@@ -216,8 +209,6 @@ pub(in crate::server) mod pack_testing;
 mod pin_set_tests;
 #[cfg(test)]
 mod pins_tests;
-#[cfg(test)]
-mod prefetch_tests;
 #[cfg(test)]
 mod read_only_tasks_tests;
 #[cfg(test)]
@@ -281,10 +272,6 @@ pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
 pub use metrics::Counters;
 pub use pins::{PinAnswer, PinError};
-pub use prefetch::{
-    HYDRATE_MAX_BLOBS, HYDRATE_MAX_BYTES, HYDRATE_MAX_TREES, PREFETCH_CONCURRENCY, PREFETCH_QUEUE,
-    PREFETCH_QUEUE_TTL, PrefetchConfig,
-};
 pub use scrub::{Every, SCRUB_MIN_ROUND, SCRUB_RATE, SCRUB_TICK, ScrubPass, Scrubber, Ticker};
 pub use selfcheck::{LocalTierFailure, check_local};
 
@@ -428,8 +415,6 @@ pub struct CacheConfig {
     /// requests more of the proxy for every put of a new key (a hot HEAD, a marker GET and a cold
     /// HEAD), and with `false` the put is only the upstream's own (see `put_through`, in `keep`).
     pub head_before_put: bool,
-    /// The queue of blobs filled before a read asks for them (see the module `prefetch`).
-    pub prefetch: PrefetchConfig,
 }
 
 /// Refuses a read of a key that the proxy keeps for itself: the upstream may be a plain bucket
@@ -482,8 +467,6 @@ pub(super) struct Inner {
     permits: Arc<Semaphore>,
     /// One permit for each fill of the core that may run; a request waits for one.
     source_permits: Arc<Semaphore>,
-    /// The blobs that wait to be filled, and the workers that fill them.
-    prefetch: prefetch::Prefetch,
     /// One permit for each put that may be copied to the stage directory; held until it ends.
     keeps: Arc<Semaphore>,
     /// The fills of ranges of packs and their counters (see `extents`).
@@ -612,7 +595,6 @@ impl LocalCache {
             upstream,
             disk,
             clock,
-            prefetch: prefetch::Prefetch::new(&config.prefetch),
             config,
             index: Mutex::new(index),
             counters,

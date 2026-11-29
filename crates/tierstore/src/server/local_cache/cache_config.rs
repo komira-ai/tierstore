@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use super::{
     CacheConfig, FILL_CHUNK, FILL_SOCKET_CONCURRENCY, FILL_SOCKET_WAIT, FORGET_LIMIT,
     KEEP_DEADLINE, KEEP_WAIT, LOCK_INTERVAL, MAX_CONCURRENT_FILLS, MAX_CONCURRENT_KEEPS,
-    PASS_INTERVAL, PrefetchConfig, SCRUB_TICK, WHOLE_FILL_LIMIT, keep, listing, percent_of,
+    PASS_INTERVAL, SCRUB_TICK, WHOLE_FILL_LIMIT, keep, listing, percent_of,
 };
 
 impl CacheConfig {
@@ -39,7 +39,6 @@ impl CacheConfig {
             listing_calls: listing::LISTING_CALLS,
             revalidate_after: None,
             head_before_put: true,
-            prefetch: PrefetchConfig::default(),
         }
     }
 
