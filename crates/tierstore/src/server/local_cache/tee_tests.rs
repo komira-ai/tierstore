@@ -145,7 +145,7 @@ impl Backend for Paced {
     }
 }
 
-/// A cache over a [`Paced`] upstream, with a chunk of [`PIECE`] bytes.
+/// A cache over a [`Paced`] upstream.
 struct Tee {
     rig: Rig,
     paced: Arc<Paced>,
@@ -162,7 +162,9 @@ impl Tee {
         let rig = Rig::new(name);
         let mut config = rig.config.clone();
         config.path = rig.dir.path().join("tee");
-        config.fill_chunk = PIECE as u64;
+        // A chunk larger than the pieces: the copy's queue (`fill_chunk` bytes) holds several, as
+        // it does in the binary, where the writer runs on another thread.
+        config.fill_chunk = 1 << 20;
         change(&mut config);
         let paced = Arc::new(Paced::default());
         let upstream = Arc::new(FaultyBackend::new(paced.clone()));
@@ -394,7 +396,7 @@ async fn a_miss_is_given_in_pieces_no_larger_than_the_chunk() {
     let pieces = drain(opened.body).await.unwrap();
     assert!(pieces.iter().all(|piece| piece.len() <= 30));
     assert_eq!(pieces.concat(), bytes);
-    until("the copy was kept", || read(&tee.counters().fills) == 1).await;
+    tee.settled().await;
 }
 
 // Catches: a key named by its content whose bytes do not hash to the name ending cleanly, or
@@ -494,7 +496,8 @@ async fn a_tag_of_the_form_of_an_md5_is_checked_before_the_copy_is_kept() {
 // Catches: a disk that falls behind holding the reader back, or the copy's memory growing.
 #[tokio::test]
 async fn a_disk_that_falls_behind_drops_the_copy_and_not_the_reader() {
-    let tee = Tee::new("tee-slow");
+    // A queue of one piece, which the second fills while the disk holds the first.
+    let tee = Tee::with("tee-slow", |config| config.fill_chunk = PIECE as u64);
     let bytes = pattern(1000);
     tee.put("cas/b/obj", &bytes).await;
     let writes = tee.rig.disk.hold_writes();
@@ -523,8 +526,8 @@ async fn a_miss_that_finds_a_copy_running_reads_the_upstream_itself() {
     assert_eq!(tee.counters().joins(true), 0);
     assert_eq!(read(&tee.counters().misses), 2);
     gate.add_permits(9);
-    let rest = drain(first).await.unwrap().concat();
-    assert_eq!(rest.len(), 900);
+    // The first piece, taken before the call returned, is the body's first.
+    assert_eq!(drain(first).await.unwrap().concat(), bytes);
     until("the first copy was kept", || {
         read(&tee.counters().fills) == 1
     })
@@ -632,6 +635,29 @@ async fn a_key_not_kept_and_a_read_only_cache_pass_the_upstream_through() {
     drop(holder);
 }
 
+// Catches: a range from the first byte that is not all of the object being kept as if it were, or
+// holding the key's place so that the whole object is never filled.
+#[tokio::test]
+async fn a_range_from_the_start_is_answered_then_its_object_filled() {
+    let tee = Tee::new("tee-range-start");
+    let bytes = pattern(1000);
+    tee.put("cas/b/obj", &bytes).await;
+    let span = Span::From {
+        first: 0,
+        last: Some(99),
+    };
+    let opened = tee.cache.open_read("cas/b/obj", Some(span)).await.unwrap();
+    assert_eq!(drain(opened.body).await.unwrap().concat(), &bytes[..100]);
+    until("the whole object was filled", || {
+        read(&tee.counters().fills) == 1
+    })
+    .await;
+    tee.settled().await;
+    assert_eq!(tee.cache.held(), (1000, 1));
+    assert_eq!(tee.read("cas/b/obj").await.unwrap(), bytes);
+    assert_eq!(read(&tee.counters().hits), 1);
+}
+
 // Catches: a ranged miss of an object larger than a whole fill may be starting one.
 #[tokio::test]
 async fn a_ranged_miss_of_a_large_object_fills_nothing() {
@@ -650,7 +676,8 @@ async fn a_ranged_miss_of_a_large_object_fills_nothing() {
         drain(opened.body).await.unwrap().concat(),
         &pattern(2000)[..100]
     );
-    assert_eq!(tee.flights(), 0);
+    // The read took the key's place in case the range was all of the object, and gives it back.
+    tee.settled().await;
     assert_eq!(tee.upstream.calls(Op::Get), 1);
     assert_eq!(tee.cache.held(), (0, 0));
 }
@@ -665,7 +692,7 @@ async fn a_delete_while_the_copy_is_made_keeps_nothing() {
     let body = tee.cache.open_read("cas/b/obj", None).await.unwrap().body;
     tee.cache.delete("cas/b/obj").await.unwrap();
     gate.add_permits(9);
-    assert_eq!(drain(body).await.unwrap().concat().len(), 900);
+    assert_eq!(drain(body).await.unwrap().concat().len(), 1000);
     tee.settled().await;
     assert_eq!(tee.cache.held(), (0, 0));
     assert_eq!(tee.counters().failures(FailedFill::Changed), 1);
@@ -698,7 +725,7 @@ async fn a_request_of_the_core_waits_for_a_copy_and_finds_the_object() {
     })
     .await;
     gate.add_permits(9);
-    assert_eq!(drain(body).await.unwrap().concat().len(), 900);
+    assert_eq!(drain(body).await.unwrap().concat().len(), 1000);
     until("the request was answered", || asking.is_finished()).await;
     assert!(asking.await.unwrap().is_ok());
     assert_eq!(tee.upstream.calls(Op::Get), 1);

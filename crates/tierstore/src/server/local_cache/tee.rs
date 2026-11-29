@@ -76,6 +76,18 @@ enum Outcome {
     /// The copy is not kept, and nothing went wrong (no room, a tag that cannot tell versions
     /// apart): counted in `fills_skipped` where it was decided.
     Skipped,
+    /// The read was a range of the object, not all of it: no copy, and the place is given back;
+    /// with `true`, for a fill of the whole object (see `fill_whole`).
+    Released(bool),
+}
+
+/// What a ranged read does once its range has arrived.
+enum Then {
+    /// Fills the whole object of the key (see `fill_whole`).
+    Fill(String, Name),
+    /// Gives back the place a read from the start of the object took in case it was all of it,
+    /// and with `true` has the task fill the whole object once the place is free.
+    Release(oneshot::Sender<Outcome>, bool),
 }
 
 /// A whole, checked copy, handed to the task that keeps it.
@@ -238,8 +250,8 @@ struct Read {
     /// The SHA-256 the bytes must have, for a key named by its content.
     wanted: Option<String>,
     copy: Option<Copy>,
-    /// The key and name of the object to fill whole once the range has all arrived.
-    then: Option<(String, Name)>,
+    /// What to do once the range has all arrived.
+    then: Option<Then>,
     done: bool,
 }
 
@@ -356,8 +368,12 @@ impl Read {
     /// whole fill a range asks for. The copy is handed on when the body ends, so that a body that
     /// runs past its length is not kept.
     fn check(&mut self) -> Result<(), (Stop, Error)> {
-        if let Some((key, name)) = self.then.take() {
-            self.inner.fill_whole(&key, &name);
+        match self.then.take() {
+            Some(Then::Fill(key, name)) => self.inner.fill_whole(&key, &name),
+            Some(Then::Release(end, fill)) => {
+                let _ = end.send(Outcome::Released(fill));
+            }
+            None => {}
         }
         let Some(hasher) = self.hasher.take() else {
             return Ok(());
@@ -409,44 +425,68 @@ impl Inner {
         index.get(&name.hex).is_some() || index.partials.get(&name.hex).is_some()
     }
 
-    /// The upstream's GET of `span` of `key`, given on and keeping nothing; with `then`, a range
-    /// whose object is filled whole once the range has arrived, or copied as it passes if the
-    /// range is the whole object (see the module).
+    /// The upstream's GET of `span` of `key`, given on and keeping nothing; with `then`, the name
+    /// of a kept key whose range misses, filled whole once the range has arrived. A range from the
+    /// first byte takes the key's place first, with its stage file made while the GET is on its
+    /// way: if it is all of the object, it is copied as it passes as a whole read is (see the
+    /// module).
     async fn passed(
         self: &Arc<Self>,
         key: &str,
         span: Option<Span>,
         then: Option<Name>,
     ) -> Result<Opened, Error> {
-        let opened = self.upstream_open(key, span).await;
-        let opened = opened.inspect_err(|error| denied(key, error))?;
+        let from_start = matches!(span, Some(Span::From { first: 0, .. }));
+        let claimed = match &then {
+            Some(name) if from_start => self.claim(key, name).map(|end| (name, end)),
+            _ => None,
+        };
+        let Some((name, end)) = claimed else {
+            let opened = self.upstream_open(key, span).await;
+            let opened = opened.inspect_err(|error| denied(key, error))?;
+            // A range from the start that could not take the place (no permit, a fill running)
+            // fills nothing after it.
+            let then = then.filter(|_| !from_start);
+            let then = then.map(|name| Then::Fill(key.to_owned(), name));
+            return self.passed_on(opened, then).await;
+        };
+        let generation = self.generation();
+        let (opened, staged) = tokio::join!(self.upstream_open(key, span), self.stage(generation));
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                denied(key, &error);
+                let _ = end.send(Outcome::Stopped(Stop::Upstream(error.clone())));
+                return Err(error);
+            }
+        };
         let Opened { meta, window, .. } = &opened;
         let all = matches!(window, Window::Part(range) if range.offset() == 0 && range.size() == meta.size);
-        if let Some(name) = then.as_ref().filter(|_| all) {
-            // A range that is the whole object is a whole read: copied as it passes, or (no permit,
-            // a fill running) given on alone.
-            let Some(end) = self.claim(key, name) else {
-                return self.passed_on(opened, None).await;
-            };
-            return self.copied(key, name, opened, end).await;
+        if all {
+            return self
+                .copied(key, name, opened, (end, staged, generation))
+                .await;
         }
-        let then = then.map(|name| (key.to_owned(), name));
-        self.passed_on(opened, then).await
+        drop(staged);
+        self.passed_on(opened, Some(Then::Release(end, false)))
+            .await
     }
 
-    /// `opened`, given on and keeping nothing; with `then`, the object to fill whole once a range
-    /// of at most `whole_limit` bytes has arrived.
+    /// `opened`, given on and keeping nothing; with `then`, what to do once a range has arrived
+    /// (a fill of the whole object only if it is at most `whole_limit` bytes).
     async fn passed_on(
         self: &Arc<Self>,
         opened: Opened,
-        then: Option<(String, Name)>,
+        then: Option<Then>,
     ) -> Result<Opened, Error> {
         let Opened { meta, window, body } = opened;
         let mut read = Read::new(self, body, window.bytes(meta.size));
-        let ranged = matches!(window, Window::Part(_));
-        if ranged && meta.size <= self.config.whole_limit {
-            read.then = then;
-        }
+        let fill = matches!(window, Window::Part(_)) && meta.size <= self.config.whole_limit;
+        read.then = match then {
+            Some(Then::Fill(key, name)) if fill => Some(Then::Fill(key, name)),
+            Some(Then::Release(end, _)) => Some(Then::Release(end, fill)),
+            _ => None,
+        };
         let body = eager(read.into_body()).await?;
         Ok(Opened { meta, window, body })
     }
@@ -457,8 +497,15 @@ impl Inner {
         let Some(end) = self.claim(key, name) else {
             return self.passed(key, None, None).await;
         };
-        match self.upstream_open(key, None).await {
-            Ok(opened) => self.copied(key, name, opened, end).await,
+        // The stage file is made while the GET is on its way, so it costs the reader nothing, and a
+        // copy whose GET has not been answered has its file, as a fill has.
+        let generation = self.generation();
+        let (opened, staged) = tokio::join!(self.upstream_open(key, None), self.stage(generation));
+        match opened {
+            Ok(opened) => {
+                self.copied(key, name, opened, (end, staged, generation))
+                    .await
+            }
             Err(error) => {
                 denied(key, &error);
                 let _ = end.send(Outcome::Stopped(Stop::Upstream(error.clone())));
@@ -467,19 +514,28 @@ impl Inner {
         }
     }
 
+    /// The stage file of a copy, made while the cache owns its directory as of `generation`.
+    async fn stage(self: &Arc<Self>, generation: u64) -> Result<Staged, Stop> {
+        if !self.owns(generation) {
+            return Err(Stop::Lost);
+        }
+        Staged::create(self).await.map_err(|_| Stop::Local)
+    }
+
     /// The upstream's answer `opened`, of the whole object, given on and copied into the cache as
-    /// it passes; `end` is the way to the task that keeps the copy.
+    /// it passes; `copy` is the way to the task that keeps the copy, the stage file and the
+    /// generation of the lock it was made under.
     async fn copied(
         self: &Arc<Self>,
         key: &str,
         name: &Name,
         opened: Opened,
-        end: oneshot::Sender<Outcome>,
+        copy: (oneshot::Sender<Outcome>, Result<Staged, Stop>, u64),
     ) -> Result<Opened, Error> {
         let Opened { meta, window, body } = opened;
         let mut read = Read::new(self, body, window.bytes(meta.size));
         read.wanted.clone_from(&name.content);
-        read.copy = self.begin_copy(key, &meta, end).await;
+        read.copy = self.begin_copy(key, &meta, copy);
         if read.wanted.is_some() {
             read.hasher = Some(Sha256::new());
         }
@@ -543,15 +599,14 @@ impl Inner {
         let _ = sender.send(task);
     }
 
-    /// Starts the copy of a read whose answer said `meta`: the room, the stage file and its
-    /// writer. None, with the reason sent on `end`, if the copy cannot be made.
-    async fn begin_copy(
+    /// Starts the copy of a read whose answer said `meta`: the room, and the writer of the stage
+    /// file. None, with the reason sent on `end`, if the copy cannot be made.
+    fn begin_copy(
         self: &Arc<Self>,
         key: &str,
         meta: &Meta,
-        end: oneshot::Sender<Outcome>,
+        (end, staged, generation): (oneshot::Sender<Outcome>, Result<Staged, Stop>, u64),
     ) -> Option<Copy> {
-        let generation = self.generation();
         let refused = |end: oneshot::Sender<Outcome>, outcome| {
             let _ = end.send(outcome);
             None
@@ -565,11 +620,9 @@ impl Inner {
             bump(&self.counters.fills_skipped);
             return refused(end, Outcome::Skipped);
         };
-        if !self.owns(generation) {
-            return refused(end, Outcome::Stopped(Stop::Lost));
-        }
-        let Ok(staged) = Staged::create(self).await else {
-            return refused(end, Outcome::Stopped(Stop::Local));
+        let staged = match staged {
+            Ok(staged) => staged,
+            Err(stop) => return refused(end, Outcome::Stopped(stop)),
         };
         Some(Copy {
             writer: Writer::start(self, staged, md5_shaped(&meta.tag), generation),
@@ -594,6 +647,7 @@ impl Inner {
             Outcome::Whole(copied) => copied,
             Outcome::Stopped(stop) => return (Err(stop), false),
             Outcome::Skipped => return (Ok(Filled::Skipped), false),
+            Outcome::Released(fill) => return (Ok(Filled::Skipped), fill),
         };
         let Copied {
             mut writer,

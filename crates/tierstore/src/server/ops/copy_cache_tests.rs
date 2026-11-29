@@ -472,14 +472,15 @@ async fn a_refused_create_only_copy_reads_nothing_of_the_source() {
 
 /// Asserts that a copy of an object that is overwritten while it is copied never makes a mix of
 /// two versions: the read of the source has its bytes when the source is replaced by another
-/// object of another length, the cache's read of the source is pinned to the version it began
-/// with and ends with an error, so the copy answers 503 (a client retries) and writes nothing;
-/// the retry copies the new object whole, with the tag of its bytes.
+/// object of another length. The cache's read of the source is one read of the upstream, of one
+/// version, so the copy is of the version the read began with, whole, with the tag of its bytes;
+/// the next copy copies the new object whole, with the tag of its bytes.
 #[tokio::test]
 async fn a_source_overwritten_during_the_copy_is_never_copied_as_a_mix() {
     let rig = Rig::writing("tscache-copy-overwritten");
     let front = Front::over(&rig.cache);
     rig.put("other/src", b"the old bytes").await;
+    rig.put("other/old-reference", b"the old bytes").await;
     rig.put("other/reference", b"the new bytes, which are longer")
         .await;
     let gate = rig.tamper.hold_key_after_read("other/src");
@@ -494,13 +495,10 @@ async fn a_source_overwritten_during_the_copy_is_never_copied_as_a_mix() {
         gate.add_permits(10);
     });
 
-    assert_eq!(
-        copied.status,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "{}",
-        copied.body
-    );
-    assert!(rig.tamper.memory.head("other/dst").await.is_err());
+    assert_eq!(copied.status, StatusCode::OK, "{}", copied.body);
+    assert_eq!(front.read("other/dst").await, "the old bytes");
+    let old = front.tag("other/old-reference").await;
+    assert_eq!(front.tag("other/dst").await, old);
     let again = front.copy("other/dst", "other/src", &[]).await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.body);
     assert_eq!(

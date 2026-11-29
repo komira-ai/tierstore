@@ -99,10 +99,8 @@ async fn a_key_held_whole_in_obj_makes_no_locate() {
     rig.rig.put("cas/held", &bytes).await;
     rig.read("cas/held", None).await.unwrap();
     // The copy of the read is kept after its last byte.
-    crate::server::local_cache::testing::until("the copy was kept", || {
-        rig.rig.has_file("cas/held")
-    })
-    .await;
+    crate::server::local_cache::testing::settled(&rig.rig.cache).await;
+    assert!(rig.rig.has_file("cas/held"));
     assert_eq!(asked(&rig), 1);
     let before = rig.rig.calls(Op::Get);
     let (_, _, got) = rig.read("cas/held", None).await.unwrap();
