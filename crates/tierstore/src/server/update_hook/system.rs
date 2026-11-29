@@ -141,7 +141,13 @@ pub(super) fn run_on(config: &SystemConfig<'_>, invocation: &Invocation, params:
                 clock: &clock,
                 state: &state,
             };
-            super::launchd::run_step_with(invocation.step, params, label, &ports, true)
+            super::launchd::run_step_with(
+                invocation.step,
+                params,
+                label,
+                &ports,
+                super::launchd::Package::Release,
+            )
         }
     }
 }

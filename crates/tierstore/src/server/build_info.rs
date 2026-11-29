@@ -129,6 +129,31 @@ pub fn gauge(version: &str, commit: &str, slot: Option<u16>) -> String {
     )
 }
 
+/// The SHA-256 of the configuration file whose bytes are `text`, as 64 lowercase hex digits: what
+/// [`config_gauge`] carries, and what the update hook of a Mac computes of the file installed at
+/// the path the job reads, to tell the process that read it from one that read another.
+#[must_use]
+pub fn config_sha256(text: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The `tierstore_config_info` block of `/metricz`: the type line and one sample of value 1 whose
+/// `sha256` label is the [`config_sha256`] of the file the process read at its start (for the next
+/// image of a hand-over, at the start of that image). Two processes of one build that read
+/// different files show different labels; the hook's probe reads it back with
+/// `update_hook::config_of`. The label is hex digits, which hold no quote or backslash.
+#[must_use]
+pub fn config_gauge(sha256: &str) -> String {
+    format!(
+        "# TYPE tierstore_config_info gauge\n\
+         tierstore_config_info{{sha256=\"{sha256}\"}} 1\n"
+    )
+}
+
 #[cfg(test)]
 #[path = "build_info_tests.rs"]
 mod tests;

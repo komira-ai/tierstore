@@ -966,12 +966,10 @@ impl Server {
         }
     }
 
-    /// The text of `/metricz`: the block of every source of counters the process has (the
-    /// proxy's, the OCI front's, the local cache's), one after the other, each ending in a
-    /// newline, or one line that names them all when there is none; then, always,
-    /// `tierstore_build_info` ([`build_info::gauge`]). Every block that exists renders, never one
-    /// of them; a storage node has the proxy's, a cache node the cache's, and either may have the
-    /// OCI front's.
+    /// The text of `/metricz`: the block of every source of counters the process has (the proxy's,
+    /// the OCI front's, the local cache's; every one that exists), each ending in a newline, or one
+    /// line that names them all when there is none; then, always, `tierstore_build_info`
+    /// ([`build_info::gauge`]), and `tierstore_config_info` for a process started from a file.
     fn metrics_probe(&self) -> String {
         let blocks = [
             self.config.proxy.as_ref().map(|proxy| proxy.metrics()),
@@ -994,6 +992,8 @@ impl Server {
         text.push_str(&self.front_families());
         let (version, commit) = (build_info::VERSION, build_info::COMMIT);
         text.push_str(&build_info::gauge(version, commit, self.config.slot));
+        let file = self.config.config_sha256.as_deref();
+        text.push_str(&file.map_or_else(String::new, build_info::config_gauge));
         text
     }
 }

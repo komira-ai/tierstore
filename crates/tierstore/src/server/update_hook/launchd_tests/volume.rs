@@ -270,14 +270,16 @@ fn verify_fails_and_the_update_goes_back_when_the_volume_is_not_served() {
     }
 }
 
-/// Asserts what `verify` does not require: a node whose file has no `fs` interface is verified
-/// with no look at a mount; the config hook's drive of the arm, after its own update, does not
-/// look at the volume (its switch checks the mount itself); and a `verify` after the commit only
-/// observes the version. Asserts too that a file gone before `verify` fails it with
-/// `config_missing`. Catches a proof of a volume a node does not have, and a verify that passes
-/// without knowing which volume to look for.
+/// Asserts what `verify` requires and what it does not: a node whose file has no `fs` interface
+/// is verified with no look at a mount; the config hook's drive of the arm, after its own update
+/// of a node whose file has one, requires the volume as an update of the release does (the
+/// config update hands over to the next image, which must serve the mount); and a `verify` after
+/// the commit only observes the version. Asserts too that a file gone before `verify` fails it
+/// with `config_missing`. Catches a proof of a volume a node does not have, a config update that
+/// commits a Mac whose mount went, and a verify that passes without knowing which volume to look
+/// for.
 #[test]
-fn verify_looks_for_a_volume_only_where_the_release_update_has_one() {
+fn verify_looks_for_a_volume_only_where_the_node_has_one() {
     let plain = Fake::new();
     plain.advance(&[Prepare, Cutover, Verify]);
     assert!(!named_any(&plain.log(), &["host.mounted", "host.is_dir"]));
@@ -287,6 +289,8 @@ fn verify_looks_for_a_volume_only_where_the_release_update_has_one() {
         assert_ok(&config.run_for_config(step));
     }
     config.set_volume(Volume::NotMounted);
+    assert_failed(&config.run_for_config(Verify), Reason::NotReady);
+    config.set_volume(Volume::Served);
     assert_ok(&config.run_for_config(Verify));
 
     let committed = switched();
@@ -491,4 +495,24 @@ fn the_fakes_look_up_answers_only_within_a_listed_mount() {
     fake.set_volume(Volume::Dead);
     let trees = Path::new(FS_MOUNT).join("trees");
     assert_eq!(fake.is_dir(&trees), Ok(true));
+}
+
+/// Asserts that a `verify` whose params name no configuration file verifies with no look at a
+/// mount, though the volume is gone: there is no file to read a mount point from, and the volume
+/// is proved only where the node's file has an `fs` interface. Catches a `verify` that refuses
+/// every update whose params leave the file out.
+#[test]
+fn verify_with_params_that_name_no_file_proves_no_volume() {
+    let fake = switched();
+    fake.advance(&[Prepare, Cutover]);
+    fake.set_volume(Volume::NotMounted);
+    let before = fake.log().len();
+    let mut params = fake.params();
+    params.config_file = None;
+    assert_ok(&fake.run_with(Verify, &params, LABEL));
+    assert!(fake.record().has(Marker::Verified));
+    assert!(!named_any(
+        &fake.log()[before..],
+        &["host.mounted", "host.is_dir"]
+    ));
 }

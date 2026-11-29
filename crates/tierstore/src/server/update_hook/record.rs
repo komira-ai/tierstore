@@ -7,7 +7,8 @@
 //! ```
 //!
 //! One record for both service managers: the launchd arm writes the keys of the previous
-//! release's single-instance record and nothing else, and the systemd arm adds optional keys. A
+//! release's single-instance record and nothing else (but `mode` in the config hook's own record,
+//! below), and the systemd arm adds optional keys. A
 //! key this hook does not know is ignored, as the previous release ignored them, so a record of
 //! this hook is read by the previous release's hook and the other way round (the design's rule
 //! that a hook's record is readable one version back).
@@ -29,8 +30,12 @@
 //! - `live` (systemd only): the instance that serves when no update is in flight; while one is,
 //!   the instance that served before it (absent when none did: a first install).
 //! - `next` (systemd only, while an update is in flight): the instance `cutover` starts.
-//! - `mode` (systemd only, while an update is in flight): `handover` (the new instance takes the
-//!   listening sockets of the old) or `restart` (the old one is stopped first: a gap).
+//! - `mode` (while an update is in flight): on systemd, `handover` (the new instance takes the
+//!   listening sockets of the old) or `restart` (the old one is stopped first: a gap); on a Mac,
+//!   only in the config hook's record, `handover` (the job's process hands over to the next image
+//!   on the new file), which `cleanup` and `rollback` clear. A hook before this key on a Mac
+//!   refuses such a record (`state_invalid`): it is read only by the config hook of the binary that
+//!   serves, while its update is in flight.
 //!
 //! - `fs_live`, `fs_next` and `fs_switch` are read and never written by the systemd arm (the
 //!   config hook's switch of a Mac sets `fs_switch`, `config_hook/switch.rs`): they are the

@@ -1,7 +1,8 @@
 //! A build node of a Mac whose file has an `fs` interface, as a process: the one `tierstore`
 //! serves the NFS front of the file system beside its S3 front, keeps it across SIGUSR2 (the
-//! hand-over to the next image of its program, `docs/design/one-service.md` section 3.4), and
-//! ends with status 0 at SIGTERM. Once with the mount left to the operator (`params.nfs.mount =
+//! hand-over to the next image of its program, `docs/design/one-service.md` section 3.4), also
+//! when the file changed before the signal (the config update of a Mac: the next image serves the
+//! new file, and names its digest in `/metricz`), and ends with status 0 at SIGTERM. Once with the mount left to the operator (`params.nfs.mount =
 //! false`), where the NFS front is asked over the protocol; once with the mount made by the
 //! process with `mount_nfs`, as the user of the test, on a scratch directory it owns.
 //!
@@ -370,4 +371,75 @@ fn the_fs_interface_refuses_an_owner_whose_user_the_system_does_not_have() {
         said.contains("params.owner: \"no-such-user-tierstore\" is neither a user id"),
         "{said}"
     );
+}
+
+/// The `sha256` label of `tierstore_config_info` in `/metricz` of the S3 front at `addr`: the
+/// digest of the file the process that answers read.
+fn served_config(addr: SocketAddr) -> Option<String> {
+    let mut stream = TcpStream::connect(addr).ok()?;
+    let ask = b"GET /metricz HTTP/1.1\r\nhost: tier.test\r\nconnection: close\r\n\r\n";
+    stream.write_all(ask).ok()?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).ok()?;
+    let line = answer
+        .lines()
+        .find(|line| line.starts_with("tierstore_config_info{sha256=\""))?;
+    let rest = &line["tierstore_config_info{sha256=\"".len()..];
+    Some(rest[..rest.find('"')?].to_owned())
+}
+
+/// Asserts what the config update of a Mac relies on, on a real Mac with the real mount: the one
+/// process names the digest of the file it read in `/metricz`; the file replaced and the process
+/// sent SIGUSR2, twice in a row, the next image serves on the same S3 address, keeps the mount
+/// (it says so, and makes none), names the digest of the new file, and a directory under the
+/// mount that a client held open from before the first update still answers through it, as does
+/// a look-up of `trees`; a file the binary refuses is refused by `--check-config` (the hook's
+/// check before it signals), so the process that serves is never handed it. SIGTERM then
+/// unmounts and ends the process with status 0. Catches a next image that serves the file the
+/// process started with, and a hand-over that drops the mount under a client.
+#[test]
+fn the_next_image_serves_a_new_file_with_the_mount_and_an_open_handle_kept() {
+    let node = Node::new("fs-interface-config", true);
+    let mut running = Running::start(&node);
+    let addr = listen_of(&running.start_line());
+    let _ = running.said_with("mounted at");
+    let first = std::fs::read_to_string(&node.config).unwrap();
+    let digest = tierstore::server::build_info::config_sha256;
+    assert_eq!(served_config(addr), Some(digest(&first)));
+    let held = std::fs::File::open(node.mountpoint().join("trees")).unwrap();
+    assert!(held.metadata().unwrap().is_dir());
+
+    let refused = node.dir.path().join("refused.toml");
+    std::fs::write(&refused, first.replace("kind = \"memory\"", "kind = 7")).unwrap();
+    let check = Command::new(BIN)
+        .arg("--config")
+        .arg(&refused)
+        .arg("--check-config")
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(2), "{check:?}");
+
+    for budget in ["96MiB", "128MiB"] {
+        let text = first.replace("budget = \"64MiB\"", &format!("budget = \"{budget}\""));
+        assert_ne!(text, first);
+        std::fs::write(&node.config, &text).unwrap();
+        running.signal(Signal::USR2);
+        assert_eq!(listen_of(&running.start_line()), addr);
+        let _ = running.said_with(KEPT);
+        assert!(
+            running.child.try_wait().unwrap().is_none(),
+            "the process did not exit"
+        );
+        assert_eq!(served_config(addr), Some(digest(&text)), "{budget}");
+        assert!(node.mounted(), "{budget}");
+        assert!(
+            held.metadata().unwrap().is_dir(),
+            "{budget}: the held handle"
+        );
+        let trees = std::fs::metadata(node.mountpoint().join("trees")).unwrap();
+        assert!(trees.is_dir(), "{budget}");
+    }
+    drop(held);
+    running.stop();
+    assert!(!node.mounted(), "the stop unmounts");
 }
