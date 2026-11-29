@@ -63,10 +63,10 @@ pub(in crate::server) enum RunOutcome {
 
 impl RunOutcome {
     /// Every outcome, in the order they are rendered.
-    const ALL: [Self; 2] = [Self::Ok, Self::Failed];
+    pub(super) const ALL: [Self; 2] = [Self::Ok, Self::Failed];
 
     /// The word of the outcome, in a report and as the label `outcome`.
-    fn word(self) -> &'static str {
+    pub(super) fn word(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::Failed => "failed",

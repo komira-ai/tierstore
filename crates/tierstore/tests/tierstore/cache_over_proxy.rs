@@ -79,6 +79,10 @@ fn cache_observed(
     let policies = vec![("img/".to_owned(), true)];
     let mut config = CacheConfig::new(dir.path().join("cache"), 1 << 20, policies);
     config.write_through = true;
+    // These tests read what they put from the cache: each put waits for its copy (a cache whose
+    // settings name no wait answers without it).
+    config.keep_wait = std::time::Duration::from_secs(60);
+    config.keep_deadline = std::time::Duration::from_secs(60);
     change(&mut config);
     let clock: Arc<dyn Clock> = Arc::new(tierstore::SystemClock);
     let disk = Arc::new(SystemDisk);

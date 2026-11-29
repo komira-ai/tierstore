@@ -94,7 +94,7 @@ fn request(store: &'static str, op: Op, key: &str) -> Request {
 }
 
 /// Asserts what a put of a new key through a cache costs the stores behind a marks proxy, without
-/// the cache's HEAD before it and with it (`head_before_put`, on by default). Without it the cache
+/// the cache's HEAD before it and with it (`head_before_put`, on by default over a proxy). Without it the cache
 /// sends the proxy's put and nothing else: the hot HEAD, the marker GET and the cold HEAD of its
 /// wave 1, then the object and the marker, and no HEAD after, since the proxy's answer names the
 /// tag of the hot object. With it the same, and before it the cache's HEAD through the proxy, which
@@ -129,7 +129,7 @@ async fn a_put_through_makes_no_head_before_and_none_after_when_the_proxy_answer
         let policies = vec![("img/".to_owned(), true)];
         let mut config = CacheConfig::new(dir.path().join("cache"), 1 << 20, policies);
         config.write_through = true;
-        config.head_before_put = head_before_put;
+        config.head_before_put = Some(head_before_put);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let upstream: Arc<dyn Backend> = proxy;
         let opened = LocalCache::open_observed(
@@ -183,7 +183,7 @@ async fn an_overwrite_through_a_cache_makes_the_proxys_plain_put_and_is_served_l
         let policies = vec![("img/".to_owned(), true)];
         let mut config = CacheConfig::new(dir.path().join("cache"), 1 << 20, policies);
         config.write_through = true;
-        config.head_before_put = head_before_put;
+        config.head_before_put = Some(head_before_put);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let upstream: Arc<dyn Backend> = proxy;
         let opened = LocalCache::open_observed(

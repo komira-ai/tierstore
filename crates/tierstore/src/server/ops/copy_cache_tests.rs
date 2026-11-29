@@ -119,6 +119,11 @@ struct Deploy {
 impl Deploy {
     /// The deployment with a store of the settings `tuning`.
     async fn start(name: &str, tuning: S3Tuning) -> Self {
+        Self::made(name, tuning, None).await
+    }
+
+    /// The deployment with a store of the settings `tuning`, and the cache's `head_before_put`.
+    async fn made(name: &str, tuning: S3Tuning, head_before_put: Option<bool>) -> Self {
         let s3 = FakeS3::start().await;
         let store = s3.config(Capabilities::default());
         let upstream = Arc::new(S3Backend::new_tuned(store, tuning).unwrap());
@@ -126,6 +131,7 @@ impl Deploy {
         let policies = vec![("cas/".to_owned(), true)];
         let mut config = CacheConfig::new(dir.path().join("cache"), 64 << 20, policies);
         config.write_through = true;
+        config.head_before_put = head_before_put;
         never_expires(&mut config);
         let clock = Arc::new(TestClock::new());
         let opened = LocalCache::open(config, upstream.clone(), Arc::new(SystemDisk), clock);
@@ -440,12 +446,14 @@ async fn a_store_that_does_not_copy_is_copied_from_by_a_read_and_a_put() {
     assert_eq!(d.front.read("dst2").await, "the source bytes");
 }
 
-/// Asserts that a create-only copy onto a key that exists is 412 `PreconditionFailed` before the
-/// source is read, for a key the cache keeps and one it does not: the store has no GET of the
-/// source, no put is made, and the destination holds what it held.
+/// Asserts that with `head_before_put` on, a create-only copy onto a key that exists is 412
+/// `PreconditionFailed` before the source is read, for a key the cache keeps and one it does not:
+/// the store has no GET of the source, no put is made, and the destination holds what it held.
+/// (Left unset over an S3 store there is no HEAD: the store's create-only put refuses the copy,
+/// after the source has been read, which the test below asserts.)
 #[tokio::test]
 async fn a_refused_create_only_copy_reads_nothing_of_the_source() {
-    let d = Deploy::new("tscache-copy-refused").await;
+    let d = Deploy::made("tscache-copy-refused", S3Tuning::default(), Some(true)).await;
     d.front.put("plain/src", b"the source bytes").await;
     for key in ["cas/dst", "plain/dst"] {
         d.front.put(key, b"already here").await;
@@ -468,6 +476,40 @@ async fn a_refused_create_only_copy_reads_nothing_of_the_source() {
     let seen = d.since(mark);
     assert_eq!(count(&seen, "GET", "plain/src"), 0, "{seen:?}");
     assert_eq!(d.s3.stats(), stats);
+}
+
+/// Asserts that with `head_before_put` left unset over an S3 store, a create-only copy onto a key
+/// that exists is still 412 `PreconditionFailed` for a key the cache keeps and one it does not, the
+/// store's own create-only put being what refuses it, with no HEAD of the destination sent first;
+/// the destination holds what it held.
+#[tokio::test]
+async fn a_create_only_copy_onto_a_held_key_is_refused_by_the_store() {
+    let d = Deploy::new("tscache-copy-refused-store").await;
+    d.front.put("plain/src", b"the source bytes").await;
+    for key in ["cas/dst", "plain/dst"] {
+        d.front.put(key, b"already here").await;
+    }
+    let mark = d.mark();
+    for key in ["cas/dst", "plain/dst"] {
+        let copied = d
+            .front
+            .copy(key, "plain/src", &[("if-none-match", "*")])
+            .await;
+        assert_eq!(
+            refused(&copied),
+            (412, "PreconditionFailed".to_owned()),
+            "{key}"
+        );
+        assert_eq!(d.front.read(key).await, "already here", "{key}");
+    }
+    let seen = d.since(mark);
+    let first_dst = seen.iter().position(|request| request.contains("/cas/dst"));
+    assert_eq!(
+        seen.get(first_dst.unwrap_or(usize::MAX))
+            .map(|r| r.starts_with("PUT")),
+        Some(true),
+        "{seen:?}"
+    );
 }
 
 /// Asserts that a copy of an object that is overwritten while it is copied never makes a mix of

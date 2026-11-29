@@ -56,7 +56,7 @@ async fn a_plain_put_replaces_the_object_with_no_head_and_the_next_read_is_a_loc
     for on in [true, false] {
         let key = "cas/b/k";
         let rig = holding_old("tscache-replace-local", key, |config| {
-            config.head_before_put = on;
+            config.head_before_put = Some(on);
         })
         .await;
         let (heads, gets, hits) = (
@@ -97,7 +97,7 @@ async fn a_create_only_put_of_a_held_key_is_refused_and_the_cached_copy_stays() 
     for on in [true, false] {
         let key = "cas/b/k";
         let rig = holding_old("tscache-replace-create", key, |config| {
-            config.head_before_put = on;
+            config.head_before_put = Some(on);
         })
         .await;
         let gets = rig.calls(Op::Get);

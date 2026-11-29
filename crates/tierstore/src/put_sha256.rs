@@ -14,7 +14,7 @@ use bytes::Bytes;
 use futures::{StreamExt as _, stream};
 use sha2::{Digest as _, Sha256};
 
-use crate::{Backend, Error, PartBody, TreeDigest};
+use crate::{Backend, Error, PartBody, PutAnswer, TreeDigest};
 
 /// What a create-only put that names the SHA-256 of its body did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +24,37 @@ pub enum PutOutcome {
     /// The key held an object of the same size and SHA-256 already, so nothing was written: the
     /// object is the one the put meant to make (a put sent again after its answer was lost).
     Existed,
+}
+
+/// What [`Backend::put_stream_sha256`](crate::Backend::put_stream_sha256) did, and what the
+/// answer to its write said of the object it made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sha256Put {
+    /// What the put did.
+    pub outcome: PutOutcome,
+    /// The tag (and the time, if it says) the answer to the write gives the object it made, when
+    /// that is the tag [`Backend::head`](crate::Backend::head) gives for it, as
+    /// [`Backend::put_stream_answered`](crate::Backend::put_stream_answered) has it; `None` when
+    /// the backend cannot say without another call, and for [`PutOutcome::Existed`].
+    pub answer: Option<PutAnswer>,
+}
+
+impl Sha256Put {
+    /// A put that found its object there already.
+    pub(crate) fn existed() -> Self {
+        Self {
+            outcome: PutOutcome::Existed,
+            answer: None,
+        }
+    }
+
+    /// A put that made its object, with what the answer said of it.
+    pub(crate) fn created(answer: Option<PutAnswer>) -> Self {
+        Self {
+            outcome: PutOutcome::Created,
+            answer,
+        }
+    }
 }
 
 /// The check of a body as it passes: its length and its SHA-256 against those declared.
@@ -101,18 +132,21 @@ pub(crate) fn checked<'a>(
     .boxed()
 }
 
-/// The provided [`Backend::put_stream_sha256`]: [`Backend::put_stream`] of the checked body, and
-/// for a key that exists, a read of the object there.
+/// The provided [`Backend::put_stream_sha256`]: [`Backend::put_stream_answered`] of the checked
+/// body, whose answer it gives, and for a key that exists, a read of the object there.
 pub(crate) async fn put<B: Backend + ?Sized>(
     backend: &B,
     key: &str,
     len: u64,
     body: PartBody<'_>,
     sha256: TreeDigest,
-) -> Result<PutOutcome, Error> {
+) -> Result<Sha256Put, Error> {
     let body = checked(key, len, sha256, body);
-    match backend.put_stream(key, Some(len), body).await {
-        Ok(()) => Ok(PutOutcome::Created),
+    match backend
+        .put_stream_answered(key, Some(len), body, false)
+        .await
+    {
+        Ok(answer) => Ok(Sha256Put::created(answer)),
         Err(Error::AlreadyExists(_)) => read_and_compare(backend, key, len, sha256).await,
         Err(other) => Err(other),
     }
@@ -130,7 +164,7 @@ async fn read_and_compare<B: Backend + ?Sized>(
     key: &str,
     len: u64,
     sha256: TreeDigest,
-) -> Result<PutOutcome, Error> {
+) -> Result<Sha256Put, Error> {
     let mut body = match backend.get_stream(key, None).await {
         Ok(body) => body,
         Err(Error::NotFound(_)) => return Err(Error::Conflict(key.to_owned())),
@@ -148,7 +182,7 @@ async fn read_and_compare<B: Backend + ?Sized>(
     }
     let got: [u8; 32] = hasher.finalize().into();
     if seen == len && got == *sha256.as_bytes() {
-        Ok(PutOutcome::Existed)
+        Ok(Sha256Put::existed())
     } else {
         Err(Error::AlreadyExists(key.to_owned()))
     }

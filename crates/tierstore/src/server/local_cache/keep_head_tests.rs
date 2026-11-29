@@ -1,5 +1,6 @@
 //! The HEAD a create-only put sends to the upstream before its body (`head_before_put`): the
-//! requests the upstream gets with it and without it, and what the put answers either way.
+//! requests the upstream gets with it and without it, and what the put answers either way; left
+//! unset, only an upstream that refuses a key it holds after the whole body is asked.
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -22,7 +23,7 @@ async fn a_put_asks_the_upstream_for_the_key_first_only_when_head_before_put_is_
     for (on, heads) in [(true, 2), (false, 1)] {
         let rig = Rig::with("tscache-keep-head", |config| {
             config.write_through = true;
-            config.head_before_put = on;
+            config.head_before_put = Some(on);
         });
         let made = rig.cache.put_stream("cas/b/new", Some(3), whole("abc"));
         assert_eq!(made.await, Ok(()), "on {on}");
@@ -40,7 +41,7 @@ async fn a_put_of_a_key_the_upstream_holds_is_refused_with_and_without_the_head(
     for (on, puts) in [(true, 0), (false, 1)] {
         let rig = Rig::with("tscache-keep-head-exists", |config| {
             config.write_through = true;
-            config.head_before_put = on;
+            config.head_before_put = Some(on);
         });
         rig.tamper
             .memory
@@ -56,4 +57,34 @@ async fn a_put_of_a_key_the_upstream_holds_is_refused_with_and_without_the_head(
         let kept = rig.tamper.memory.get("cas/b/held", None).await.unwrap();
         assert_eq!(kept, Bytes::from_static(b"old"), "on {on}");
     }
+}
+
+/// Asserts that with `head_before_put` left unset a create-only put to an upstream that refuses a
+/// key it holds by the put itself (the rig's, as an S3 store does with `If-None-Match: *`) sends no
+/// HEAD before the body: the upstream's only HEAD is the keep's, after the put (the rig's answer
+/// names no tag), and a put of a key it holds is refused by the upstream's answer to the put and
+/// counted. Catches a cache that asks every upstream for the key before every create-only put.
+#[tokio::test]
+async fn a_create_only_put_sends_no_head_first_unless_the_upstream_needs_one() {
+    let rig = Rig::with("tscache-keep-head-unset", |config| {
+        config.write_through = true;
+        config.head_before_put = None;
+    });
+    assert!(!rig.upstream.refuses_held_key_after_body());
+    let made = rig.cache.put_stream("cas/b/new", Some(3), whole("abc"));
+    assert_eq!(made.await, Ok(()));
+    let log = rig.upstream.call_log();
+    assert_eq!(
+        log.first(),
+        Some(&(Op::Put, "cas/b/new".to_owned())),
+        "{log:?}"
+    );
+    assert_eq!(rig.calls(Op::Head), 1);
+    let again = rig.cache.put_stream("cas/b/new", Some(3), whole("abd"));
+    assert_eq!(
+        again.await,
+        Err(Error::AlreadyExists("cas/b/new".to_owned()))
+    );
+    assert_eq!((rig.calls(Op::Put), rig.calls(Op::Head)), (2, 1));
+    assert_eq!(read(&rig.cache.counters().write_exists), 1);
 }

@@ -2,11 +2,12 @@
 //! keeps.
 //!
 //! A put under a `cache = true` policy is copied into `<path>/.stage/` as its body streams to
-//! the upstream, and once the upstream has it the copy is put in the cache before the put is
-//! answered, so the node reads what it wrote without a fill:
+//! the upstream (the stage file is made by the task that writes it, so the upstream's put does
+//! not wait for the disk to begin), and once the upstream has it the copy is put in the cache:
 //!
 //! 1. the upstream's put acknowledges the object (a plain put is sent with no HEAD before it, and
-//!    the cache forgets the key before it and when the upstream has answered, see `put_through`);
+//!    the cache forgets the key before it and when the upstream has answered, see `put_through`),
+//!    and the put is answered;
 //! 2. the tag and the time of the object are the upstream's answer to the put, if it gives a tag
 //!    (S3's answer to a PUT, or to the completion of a multipart upload, has the `ETag`, which is
 //!    what a HEAD gives; it has no `Last-Modified`, so the time is that of the cache's clock when
@@ -14,21 +15,21 @@
 //!    whose answer carries no tag is asked with a HEAD of the key, as before (the tag of an
 //!    object made of parts is not the MD5 of its bytes, so it cannot be worked out here);
 //! 3. the sidecar is renamed into place, the data file is linked, and the object is put in the
-//!    index (the steps of a fill, shared with it: `reserve`, `Staged` and `publish`);
-//! 4. the put is answered.
+//!    index (the steps of a fill, shared with it: `reserve`, `Staged` and `publish`).
 //!
-//! Steps 2 and 3 run on a task of their own that the put waits for, so a request that is
-//! dropped after the acknowledgement (a client that goes away) does not stop the keep half way:
-//! the task ends with the object in the index and its files in place, or with no file.
+//! Steps 2 and 3 run on a task of their own, so a request that is dropped after the
+//! acknowledgement (a client that goes away) does not stop the keep half way: the task ends with
+//! the object in the index and its files in place, or with no file.
 //!
-//! The put waits for the task for `keep_wait` (5 s unless set) and no longer. Past it the put is
-//! answered 200, counted in `keeps_expired_total`, and the task goes on alone: it ends with the
-//! object kept or abandoned, and in either case no file, permit or reservation is left. This is
-//! safe because the upstream holds the object before the wait begins: a read that misses before
-//! the keep ends is a fill or a read through, which costs the trip to the upstream and nothing
-//! else. What past `keep_wait` stops being is the promise that the node reads what it wrote
-//! without the trip, which was best effort already. The eviction pass a kept object may call for
-//! runs on a task of its own, after the keep, and the put never waits for it.
+//! The put does not wait for the task unless `keep_wait` is set (it is zero unless set), and then
+//! for that long and no longer. Past it the put is answered 200, counted in
+//! `keeps_expired_total`, and the task goes on alone: it ends with the object kept or abandoned,
+//! and in either case no file, permit or reservation is left. This is safe because the upstream
+//! holds the object before the answer: a read that misses before the keep ends is a fill or a
+//! read through, which costs the trip to the upstream and nothing else, and a keep that fails is
+//! a copy the cache does not have. What is given up is the promise that the node reads what it
+//! wrote without the trip, which was best effort already. The eviction pass a kept object may
+//! call for runs on a task of its own, after the keep, and the put never waits for it.
 //!
 //! A cache opened with [`open_observed`](super::LocalCache::open_observed) calls its observer
 //! after each keep that has put its object in the index, so a caller that reads what it wrote
@@ -36,9 +37,9 @@
 //!
 //! The copy is best effort. A put that finds every keep running, no room in the budget, a stage
 //! directory that cannot be written, a disk that falls behind the body, a HEAD that fails (when
-//! the answer to the put gave no tag), or a
-//! key that a fill is running for, is answered as if the cache kept nothing: the stage file is
-//! removed, the skip is counted in `write_keep_skipped_total{reason}` and the put succeeds. The
+//! the answer to the put gave no tag), or a key that a fill is running for, is answered as if the
+//! cache kept nothing: the stage file is removed, the skip is counted in
+//! `write_keep_skipped_total{reason}` and the put succeeds. The
 //! keeps have a limit of their own (`max_concurrent_keeps`), apart from the fills.
 //!
 //! - The body is written to the stage file by a task of its own, through a queue of at most
@@ -80,12 +81,20 @@
 //! - A multipart upload is not kept: the first read of the object fills it.
 //! - A put that names the SHA-256 of its body (the `put` of the core) is sent with
 //!   [`put_stream_sha256`](crate::Backend::put_stream_sha256), with no HEAD before it (a key that
-//!   exists is compared, not refused, by that call). One that finds the object there already
-//!   ([`PutOutcome::Existed`]) wrote nothing and keeps nothing: the first read of the object
-//!   fills it.
+//!   exists is compared, not refused, by that call), and its copy hashes nothing: that call checks
+//!   the body against the digest, which the sidecar then records. One that finds the object there
+//!   already ([`PutOutcome::Existed`]) wrote nothing and keeps nothing: the first read of the
+//!   object fills it.
+//! - The put of a staged file of the put directory (`put_staged_sha256`) copies nothing when the
+//!   cache's stage directory is on the file system of the file: once the upstream has the object,
+//!   and before the put is answered (the put directory removes its name of the file once it is),
+//!   the file itself is linked into the stage directory, checked to be the file the put read, and
+//!   kept from there as a copy is. A file elsewhere is copied as the body passes.
 
 use std::future::Future;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -98,12 +107,13 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::{
-    BodyDigests, Error, Meta, PartBody, PutAnswer, PutClaim, PutKind, PutOutcome, TreeDigest,
+    BodyDigests, Error, Meta, PartBody, PutAnswer, PutClaim, PutKind, PutOutcome, Sha256Put,
+    TreeDigest,
 };
 
 use super::calls::counting;
 use super::fill::{Flight, Pending, Published, Reserved, Staged};
-use super::layout::{Name, Origin, Sidecar};
+use super::layout::{Name, Origin, Sidecar, stage_dir};
 use super::metrics::{SkippedKeep, add, bump};
 use super::write::Writing;
 use super::{Inner, locked};
@@ -130,8 +140,76 @@ pub(super) enum Sent<'a> {
     /// [`put_stream_replacing`](crate::Backend::put_stream_replacing)).
     Replaces(&'a PutClaim),
     /// Create-only, of a body of this length that is to hash to this digest (see
-    /// [`put_stream_sha256`](crate::Backend::put_stream_sha256)).
-    Checked(u64, TreeDigest),
+    /// [`put_stream_sha256`](crate::Backend::put_stream_sha256)), and the file it is read from
+    /// when the cache keeps that file by a link and not a copy.
+    Checked(u64, TreeDigest, Option<StagedFile<'a>>),
+}
+
+/// A file the put directory staged, whose bytes a put that names its SHA-256 reads: where it is,
+/// and the device and inode of the file the put opened.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StagedFile<'a> {
+    path: &'a Path,
+    id: (u64, u64),
+}
+
+impl super::LocalCache {
+    /// [`put_stream_sha256`](crate::Backend::put_stream_sha256) of `body`, the bytes of the file
+    /// at `path` whose device and inode are `id` (the file the caller opened). The copy the cache
+    /// keeps is that file itself, linked into its stage directory once the upstream has the
+    /// object, when that directory is on the file system of the file (no byte is written twice);
+    /// else it is a copy of the body, as for any put.
+    pub(in crate::server) async fn put_staged_sha256(
+        &self,
+        (key, len, sha256): (&str, u64, TreeDigest),
+        body: PartBody<'_>,
+        (path, id): (&Path, (u64, u64)),
+    ) -> Result<PutOutcome, Error> {
+        let file = StagedFile { path, id };
+        let stage = std::fs::metadata(stage_dir(&self.inner.config.path));
+        let same = stage.is_ok_and(|dir| dir.dev() == id.0);
+        let sent = Sent::Checked(len, sha256, same.then_some(file));
+        let put = self.inner.put_through(key, Some(len), body, sent);
+        put.await.map(|(outcome, _)| outcome)
+    }
+}
+
+/// A second name in the stage directory for `file`, which must still be the file the put read:
+/// the copy of a staged file of the put directory, made with no byte written (`Disk::link`, so on
+/// the same file system) and opened to be read. A name that is another file now is not kept.
+async fn link_stage(inner: &Arc<Inner>, file: StagedFile<'_>) -> io::Result<Staged> {
+    let (path, sidecar) = Staged::names(inner);
+    let (disk, from, to, id) = (
+        Arc::clone(&inner.disk),
+        file.path.to_owned(),
+        path.clone(),
+        file.id,
+    );
+    let linked = tokio::task::spawn_blocking(move || {
+        disk.link(&from, &to)?;
+        let opened = std::fs::File::open(&to).and_then(|opened| {
+            let meta = opened.metadata()?;
+            if (meta.dev(), meta.ino()) == id {
+                Ok(opened)
+            } else {
+                Err(io::Error::other("the staged file is another file now"))
+            }
+        });
+        if opened.is_err() {
+            let _ = std::fs::remove_file(&to);
+        }
+        opened
+    });
+    let opened = linked.await.map_err(io::Error::other)??;
+    let _ = inner.counters.staging_files.fetch_add(1, Ordering::Relaxed);
+    let file = tokio::fs::File::from_std(opened);
+    let inner = Arc::clone(inner);
+    Ok(Staged {
+        inner,
+        file,
+        path,
+        sidecar,
+    })
 }
 
 impl<'a> Sent<'a> {
@@ -159,22 +237,38 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    /// Starts the task that writes what it is sent to `staged`.
-    pub(super) fn start(inner: &Arc<Inner>, staged: Staged) -> Self {
+    /// Starts the task that makes a stage file and writes what it is sent to it. A stage file that
+    /// cannot be made ends the task with the error, as a write that fails does.
+    pub(super) fn start(inner: &Arc<Inner>) -> Self {
         let (chunks, queue) = mpsc::channel(KEEP_QUEUE);
         let queued = Arc::new(AtomicU64::new(0));
-        let task = tokio::spawn(write_chunks(
-            Arc::clone(inner),
-            staged,
-            queue,
-            Arc::clone(&queued),
-            inner.generation(),
-        ));
+        let (owner, counted, generation) =
+            (Arc::clone(inner), Arc::clone(&queued), inner.generation());
+        let task = tokio::spawn(async move {
+            // Made on a task of its own, which the abort of this one does not stop: a stage file
+            // made after the copy was dropped is dropped, and so removed, with that task's output.
+            let making = tokio::spawn({
+                let owner = Arc::clone(&owner);
+                async move { Staged::create(&owner).await }
+            });
+            let staged = making.await.map_err(io::Error::other)??;
+            write_chunks(owner, staged, queue, counted, generation).await
+        });
         Self {
             chunks: Some(chunks),
             queued,
             limit: inner.config.keep_queue_bytes,
             task: Some(task),
+        }
+    }
+
+    /// A writer with nothing to write: `staged` is whole already (a file the keep linked).
+    fn ready(staged: Staged) -> Self {
+        Self {
+            chunks: None,
+            queued: Arc::new(AtomicU64::new(0)),
+            limit: 0,
+            task: Some(tokio::spawn(async move { Ok(staged) })),
         }
     }
 
@@ -268,7 +362,8 @@ pub(super) struct Keeping {
     len: Option<u64>,
     /// Whether the body has been read to its end and checked.
     finished: bool,
-    /// The hex SHA-256 of the whole body, once it is finished.
+    /// The hex SHA-256 of the whole body, once it is finished (or from the start, when it is
+    /// [`known`](Self::known)).
     digest: String,
     /// What the upstream's answer to the put said of the object, and the time of the cache's
     /// clock when it arrived; none if the answer gave no tag.
@@ -301,6 +396,19 @@ impl Keeping {
             answer: None,
             writing: None,
         }
+    }
+
+    /// The keeping of a put that names the SHA-256 of its body ([`Sent::Checked`]): the upstream's
+    /// call checks the bytes against it and stores nothing of a body that is not it, so the copy
+    /// takes that digest for its sidecar and hashes nothing. A key named by other content is still
+    /// hashed, so that its body is refused as it would be.
+    pub(super) fn known(mut self, sha256: TreeDigest) -> Self {
+        let hex = sha256.to_string();
+        if self.wanted.as_ref().is_none_or(|wanted| *wanted == hex) {
+            self.hasher = None;
+            self.digest = hex;
+        }
+        self
     }
 
     /// Takes a chunk of the body: hashes it and queues it for the stage file, without waiting.
@@ -384,9 +492,11 @@ impl Inner {
         (sent, digests): (Sent<'_>, BodyDigests),
     ) -> Result<(PutOutcome, Option<(PutAnswer, u64)>), Error> {
         let kind = match sent {
-            Sent::Checked(len, sha256) => {
+            Sent::Checked(len, sha256, _) => {
                 let put = self.upstream.put_stream_sha256(key, len, body, sha256);
-                return Ok((put.await?, None));
+                let put = put.await?;
+                let answered = put.answer.map(|answer| (answer, self.clock.now()));
+                return Ok((put.outcome, answered));
             }
             Sent::Creates => PutKind::Creates,
             Sent::CreatesHotOnly => PutKind::CreatesHotOnly,
@@ -425,17 +535,18 @@ impl Inner {
     }
 
     /// [`put_through`](Self::put_through) of a body that names its SHA-256 ([`Sent::Checked`]):
-    /// what the upstream did.
+    /// what the upstream did, and what its answer said of the object it made.
     pub(super) async fn put_through_checked(
         self: &Arc<Self>,
         key: &str,
         len: u64,
         body: PartBody<'_>,
         sha256: TreeDigest,
-    ) -> Result<PutOutcome, Error> {
-        let sent = Sent::Checked(len, sha256);
+    ) -> Result<Sha256Put, Error> {
+        let sent = Sent::Checked(len, sha256, None);
         let put = self.put_through(key, Some(len), body, sent);
-        put.await.map(|(outcome, _)| outcome)
+        put.await
+            .map(|(outcome, answer)| Sha256Put { outcome, answer })
     }
 
     /// [`put_through`](Self::put_through) of a body whose request named `digests` of it, which go
@@ -451,14 +562,21 @@ impl Inner {
         self.writable(key)?;
         let replaces = matches!(sent, Sent::Replaces(_));
         let checked = matches!(sent, Sent::Checked(..));
-        // One HEAD before the body is read (`head_before_put`), for an upstream of two tiers as for
-        // any other: a key that only the first tier holds is refused by the proxy's own put, under
-        // the entry protocol, only after the whole body has been written to that tier, so the HEAD
-        // is what spares the bandwidth and room. A proxy that runs on markers answers a create-only
-        // put of a key it holds before it reads the body, and the HEAD is then a read of its own
-        // that the put repeats (through such a proxy a hot HEAD, a marker GET and a cold HEAD);
-        // with the setting off the put is the upstream's alone.
-        if self.config.head_before_put && !replaces && !checked {
+        let linked = match sent {
+            Sent::Checked(_, _, file) => file,
+            _ => None,
+        };
+        // One HEAD before the body is read (`head_before_put`), by default only for an upstream
+        // that refuses a key it holds after the whole body: a key that only the first tier of a
+        // proxy holds is refused by the proxy's own put, under the entry protocol, only after the
+        // whole body has been written to that tier, so the HEAD is what spares the bandwidth and
+        // room. An S3 store refuses by the put's own `If-None-Match: *`, which decides a race of
+        // two puts whatever a HEAD saw, so the HEAD would be a round trip before every put. A
+        // proxy that runs on markers answers a create-only put of a key it holds before it reads
+        // the body; set `false` for it, the HEAD is then a read the put repeats.
+        let head = (self.config.head_before_put)
+            .unwrap_or_else(|| self.upstream.refuses_held_key_after_body());
+        if head && !replaces && !checked {
             match self.upstream_head(key).await {
                 Ok(_) => {
                     bump(&self.counters.write_exists);
@@ -483,8 +601,16 @@ impl Inner {
         let name = self.cacheable(key);
         let mut keeping = match &name {
             Some(name) => {
-                let stage = self.open_stage(len).await;
-                Some(Keeping::new(name.content.clone(), len, stage))
+                // A staged file is linked once the upstream has it (below): nothing is copied.
+                let stage = match linked {
+                    Some(_) => Err(SkippedKeep::Io),
+                    None => self.open_stage(len),
+                };
+                let keeping = Keeping::new(name.content.clone(), len, stage);
+                Some(match sent {
+                    Sent::Checked(_, sha256, _) => keeping.known(sha256),
+                    _ => keeping,
+                })
             }
             None => None,
         };
@@ -539,28 +665,73 @@ impl Inner {
                 }
                 keeping.stage = None;
                 keeping.lost = Some(SkippedKeep::Head);
+            } else if let Some(file) = linked {
+                // Now, before the put is answered: the put directory removes its name of the file
+                // once it is. On a task of its own, so that a request dropped during the link
+                // leaves the stage, its permit and its room to that task's output, which is
+                // dropped (and the linked name removed) when nobody takes it.
+                let (inner, from, id) = (Arc::clone(self), file.path.to_owned(), file.id);
+                let linking = tokio::spawn(async move {
+                    let file = StagedFile { path: &from, id };
+                    inner.open_linked(len, file).await
+                });
+                match linking.await {
+                    Ok(Ok(stage)) => (keeping.stage, keeping.lost) = (Some(stage), None),
+                    Ok(Err(why)) => keeping.lost = Some(why),
+                    Err(_) => keeping.lost = Some(SkippedKeep::Io),
+                }
             }
             // On a task of its own, so that a request that is dropped from here on does not stop
             // the keep half way (a blocking publish would go on with nobody to index it).
             let (inner, owned) = (Arc::clone(self), key.to_owned());
             let mut kept = tokio::spawn(async move { inner.keep(&owned, &name, keeping).await });
-            // The put waits for its keep, but not for ever: past `keep_wait` it is answered and
-            // the keep goes on alone. The object is at the upstream, so a read that misses
-            // before the keep ends costs the trip and nothing else. A keep that panicked is a
-            // keep that did not happen; the put has succeeded.
-            if tokio::time::timeout(self.config.keep_wait, &mut kept)
-                .await
-                .is_err()
-            {
+            // The object is at the upstream, so the put is answered now and the keep goes on
+            // alone: a read that misses before the keep ends costs the trip and nothing else, and
+            // a keep that fails, or panics, is a keep that did not happen; the put has succeeded.
+            // A cache that sets `keep_wait` waits that long for it, and no longer.
+            let wait = self.config.keep_wait;
+            if !wait.is_zero() && tokio::time::timeout(wait, &mut kept).await.is_err() {
                 bump(&self.counters.keeps_expired);
             }
         }
         Ok((PutOutcome::Created, told))
     }
 
-    /// The copy for a body of `len` bytes: a keep permit, room for the bytes and a stage file
-    /// with its writer.
-    async fn open_stage(self: &Arc<Self>, len: Option<u64>) -> Result<Stage, SkippedKeep> {
+    /// The copy of a put of a staged file of `len` bytes: a keep permit, room for the bytes and
+    /// the file itself, linked into the stage directory (see [`link_stage`]).
+    async fn open_linked(
+        self: &Arc<Self>,
+        len: Option<u64>,
+        file: StagedFile<'_>,
+    ) -> Result<Stage, SkippedKeep> {
+        let (permit, reservation, generation) = self.admit(len)?;
+        let staged = link_stage(self, file).await.map_err(|_| SkippedKeep::Io)?;
+        Ok(Stage {
+            writer: Writer::ready(staged),
+            _reservation: reservation,
+            _permit: permit,
+            generation,
+        })
+    }
+
+    /// The copy for a body of `len` bytes: a keep permit, room for the bytes and the writer, which
+    /// makes the stage file on its own task, so that the put does not wait for the disk to begin.
+    fn open_stage(self: &Arc<Self>, len: Option<u64>) -> Result<Stage, SkippedKeep> {
+        let (permit, reservation, generation) = self.admit(len)?;
+        Ok(Stage {
+            writer: Writer::start(self),
+            _reservation: reservation,
+            _permit: permit,
+            generation,
+        })
+    }
+
+    /// What a copy of `len` bytes needs before it begins: a keep permit and room for the bytes,
+    /// and the number of the cache's ownership of its directory (see `Inner::owns`).
+    fn admit(
+        self: &Arc<Self>,
+        len: Option<u64>,
+    ) -> Result<(OwnedSemaphorePermit, Reserved, u64), SkippedKeep> {
         // A read-only cache keeps nothing: the stage directory is the holder's too. The keep
         // asks again, with the number, before each chunk the writer writes, after the writer
         // ends, inside the publish and after it. Nothing in between waits, so a look between
@@ -574,13 +745,7 @@ impl Inner {
         };
         let size = len.ok_or(SkippedKeep::Budget)?;
         let reservation = self.reserve(size).ok_or(SkippedKeep::Budget)?;
-        let staged = Staged::create(self).await.map_err(|_| SkippedKeep::Io)?;
-        Ok(Stage {
-            writer: Writer::start(self, staged),
-            _reservation: reservation,
-            _permit: permit,
-            generation,
-        })
+        Ok((permit, reservation, generation))
     }
 
     /// Puts the copy of an object the upstream has taken in the cache, or counts why not. Never
@@ -782,3 +947,7 @@ impl Inner {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "keep_answer_tests.rs"]
+mod answer_tests;

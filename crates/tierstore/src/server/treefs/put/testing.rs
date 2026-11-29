@@ -367,6 +367,11 @@ impl Puts {
         got.ok().map(|bytes| bytes.to_vec())
     }
 
+    /// The cache's `/metricz` text.
+    pub(in crate::server::treefs) fn metrics(&self) -> String {
+        self.cache.metrics()
+    }
+
     /// The puts that reached the upstream.
     pub(in crate::server::treefs) fn count(&self) -> usize {
         usize::try_from(self.node.calls(Op::Put)).unwrap()
