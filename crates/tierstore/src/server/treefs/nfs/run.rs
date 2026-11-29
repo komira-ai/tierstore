@@ -59,6 +59,7 @@ use super::boot::BootSource;
 use super::error::NfsError;
 use super::fs::{Patience, TreeNfs};
 use super::mount::{Mounter, Runner};
+use super::watch::{MountState, Watch};
 use crate::server::handoff::{
     Front, Handed, Handing, Hold, Offer, Socket, Want, check_control_path, take_with_ready,
 };
@@ -139,6 +140,9 @@ pub(super) struct Running {
     pub(super) address: std::net::SocketAddr,
     /// Set where the mount was made, so that it is unmounted.
     mounted: Option<Mounter>,
+    /// What the watch of the mount needs (`watch.rs`): set where the process mounts, once its
+    /// start has made the mount or found it.
+    watch: Option<Watch>,
 }
 
 impl Running {
@@ -329,6 +333,7 @@ impl Running {
             #[cfg(test)]
             address,
             mounted: None,
+            watch: None,
         };
         if nfs.mount {
             let task = mounter.clone();
@@ -364,6 +369,12 @@ impl Running {
                     return Err(running.failed_start(why.into()).await);
                 }
             };
+            running.watch = Some(Watch {
+                mounter: mounter.clone(),
+                address,
+                runtime_dir: settings.runtime_dir.clone(),
+                state: MountState::listed(&settings.mountpoint),
+            });
             running.mounted = Some(mounter);
             let point = settings.mountpoint.display().to_string();
             if made {
@@ -378,6 +389,12 @@ impl Running {
             }
         }
         Ok(running)
+    }
+
+    /// What the watch of the mount needs, where this instance mounts (`fs.nfs.mount`): taken once,
+    /// by the front of the `fs` interface.
+    pub(super) fn take_watch(&mut self) -> Option<Watch> {
+        self.watch.take()
     }
 
     /// Leaves after a start that failed once the mount may be there, and gives why it failed
@@ -707,3 +724,7 @@ mod restart_tests;
 #[cfg(test)]
 #[path = "run_tests.rs"]
 mod tests;
+// The watch of the mount (`watch.rs`), over the fake mount command of `tests`.
+#[cfg(test)]
+#[path = "watch_tests.rs"]
+mod watch_tests;
