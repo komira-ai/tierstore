@@ -278,8 +278,9 @@ async fn the_next_image_serves_while_it_makes_its_attachments_again() {
     };
     let handed = read_handed(end, &want, &own).await.unwrap();
     let runner = Recorder::mounted_at(&rig.mountpoint);
+    let calls = rig.calls();
     let started = Running::start_handed(
-        (&settings, &rig.calls()),
+        (&settings, &calls),
         runner,
         euid(),
         Some(endless()),
