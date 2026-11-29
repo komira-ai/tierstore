@@ -215,13 +215,10 @@
 //! longer than that timeout.
 //!
 //! `GET /healthz` is 200 while the process runs. `GET /readyz` is 200 until the drain begins and
-//! 503 `draining` after. Neither is signed, so a bucket cannot have either name. The body of the
-//! 200 is `ready`, and for a build node `ready read-write` or `ready read-only`, the mode its cache
-//! is in ([`local_cache::Mode`]); a read-only node serves, so the status does not change with it.
-//! A build node on a Mac whose file has an `fs` interface is not ready while its mount is gone:
-//! until the drain, `/readyz` is 503 with the reason (`not mounted: <mount point>`) while the
-//! watch of the mount finds nothing mounted there, or another file system (`not tierstore's
-//! mount: ...`, `treefs/nfs/watch.rs`).
+//! 503 after. Neither is signed, so a bucket cannot have either name. The body of the 200 is
+//! `ready`, and for a build node `ready read-write` or `ready read-only`, the mode its cache is
+//! in ([`local_cache::Mode`]); a read-only node serves, so the status does not change with it.
+//! A Mac's node is 503 with the reason while its mount is gone (`treefs/nfs/watch.rs`, `ready.rs`).
 //!
 //! `GET /usagez`, for alerting and not for a load balancer, is 200 with the age of the usage
 //! object that the reconciler publishes (`_tiering/usage`), and 503 with the reason once that
@@ -607,6 +604,34 @@ pub struct Server {
 }
 
 impl Server {
+    /// A server over `backend`.
+    #[must_use]
+    pub fn new(backend: Arc<dyn Backend>, config: ServerConfig) -> Arc<Self> {
+        Arc::new(Self::made(backend, config, None))
+    }
+
+    /// The server over `backend` whose `/readyz` also asks `ready_check` (`ready.rs`).
+    fn made(
+        backend: Arc<dyn Backend>,
+        config: ServerConfig,
+        ready_check: Option<ReadyCheck>,
+    ) -> Self {
+        Self {
+            puts: Arc::new(Semaphore::new(config.max_concurrent_puts)),
+            reads: Arc::new(Semaphore::new(config.max_concurrent_reads)),
+            drain: Arc::new(Drain::new(config.header_timeout, Arc::default())),
+            backend,
+            started: config.clock.now(),
+            config,
+            drain_requested: Notify::new(),
+            inflight: AtomicUsize::new(0),
+            open: AtomicUsize::new(0),
+            next_request: AtomicU64::new(1),
+            counts: front_counts::FrontCounts::default(),
+            ready_check,
+        }
+    }
+
     #[cfg(test)]
     fn phase(&self) -> u8 {
         self.drain.phase()
@@ -945,6 +970,16 @@ impl Server {
         };
         let headers = [("content-type", "text/plain".to_owned())];
         Some(answer(status, &headers, Bytes::from(text)))
+    }
+
+    /// The body of a 200 from `/readyz`: `ready`, and for a build node the mode of its cache,
+    /// `ready read-only` or `ready read-write` (see [`local_cache::Mode`]). The status does not
+    /// depend on the mode: a read-only node serves.
+    fn ready_text(&self) -> String {
+        match &self.config.cache {
+            Some(cache) => format!("ready {}", cache.mode().as_str()),
+            None => "ready".to_owned(),
+        }
     }
 
     /// The text of `/metricz`: the block of every source of counters the process has (the proxy's,
