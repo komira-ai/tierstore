@@ -159,6 +159,15 @@ impl Tee {
     }
 
     fn with(name: &str, change: impl FnOnce(&mut CacheConfig)) -> Self {
+        Self::on(name, change, None)
+    }
+
+    /// The same, on `disk` if given, else the rig's.
+    fn on(
+        name: &str,
+        change: impl FnOnce(&mut CacheConfig),
+        disk: Option<Arc<dyn super::super::Disk>>,
+    ) -> Self {
         let rig = Rig::new(name);
         let mut config = rig.config.clone();
         config.path = rig.dir.path().join("tee");
@@ -171,7 +180,7 @@ impl Tee {
         let cache = LocalCache::open(
             config,
             upstream.clone(),
-            rig.disk.clone(),
+            disk.unwrap_or_else(|| rig.disk.clone()),
             rig.clock.clone(),
         )
         .expect("a cache");
@@ -760,3 +769,6 @@ async fn a_body_that_does_not_hash_is_cut_on_the_wire_before_its_length() {
     tee.settled().await;
     assert_eq!(tee.cache.held(), (0, 0));
 }
+
+#[path = "tee_failure_tests.rs"]
+mod failures;

@@ -461,7 +461,7 @@ impl Inner {
             }
         };
         let Opened { meta, window, .. } = &opened;
-        let all = matches!(window, Window::Part(range) if range.offset() == 0 && range.size() == meta.size);
+        let all = matches!(window, Window::Part(range) if range.size() == meta.size);
         if all {
             return self
                 .copied(key, name, opened, (end, staged, generation))
@@ -549,7 +549,9 @@ impl Inner {
     fn claim(self: &Arc<Self>, key: &str, name: &Name) -> Option<oneshot::Sender<Outcome>> {
         let (launch, permit) = {
             let mut flights = locked(&self.flights);
-            if locked(&self.index).get(&name.hex).is_some() || flights.contains_key(&name.hex) {
+            // An object put in the index since the reader missed is copied again: its link finds
+            // the name taken, which costs a GET and changes nothing.
+            if flights.contains_key(&name.hex) {
                 return None;
             }
             let permit = self.foreground_permit(Class::S3).ok()?;
@@ -673,13 +675,6 @@ impl Inner {
         if staged.finish().await.is_err() {
             return (Err(lost()), false);
         }
-        if name
-            .content
-            .as_ref()
-            .is_some_and(|wanted| *wanted != sha256)
-        {
-            return (Err(Stop::Mismatch), false);
-        }
         if md5.is_some_and(|md5| md5 != meta.tag) {
             bump(&self.counters.fills_skipped);
             return (Ok(Filled::Skipped), true);
@@ -702,13 +697,11 @@ impl Inner {
     /// it, unless the cache holds it or a fill of it runs (a busy pool is counted, see
     /// `join_or_start`).
     fn fill_whole(self: &Arc<Self>, key: &str, name: &Name) {
-        if !self.read_write()
-            || self.holds_entry(name)
-            || locked(&self.flights).contains_key(&name.hex)
-        {
-            return;
+        // A fill that runs is not joined (the join would be counted); one in the index is not
+        // started again (`join_or_start`).
+        if self.read_write() && !locked(&self.flights).contains_key(&name.hex) {
+            drop(self.join_or_start(key, name, Plan::Object, Class::S3));
         }
-        drop(self.join_or_start(key, name, Plan::Object, Class::S3));
     }
 }
 
