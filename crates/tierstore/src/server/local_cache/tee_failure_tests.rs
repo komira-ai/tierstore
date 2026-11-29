@@ -11,7 +11,7 @@ use futures::FutureExt as _;
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
 
-use super::{PIECE, Tee, drain, drain_all, set};
+use super::{Tee, drain, drain_all, set};
 use crate::server::local_cache::metrics::{FailedFill, read};
 use crate::server::local_cache::testing::{FakeDisk, digest, pattern, until};
 use crate::server::local_cache::{Disk, Space};
@@ -125,11 +125,13 @@ async fn a_lock_handed_on_during_the_body_stops_the_copy() {
     let mut body = tee.cache.open_read("cas/b/obj", None).await.unwrap().body;
     tee.cache.hand_writes();
     gate.add_permits(1);
+    // The first piece was taken before the call returned; the second is queued for the copy.
+    let first = body.next().await.unwrap().unwrap();
     let second = body.next().await.unwrap().unwrap();
     until("the writer stopped", || tee.staged() == 0).await;
     gate.add_permits(8);
     let rest = drain(body).await.unwrap().concat();
-    assert_eq!([&bytes[..PIECE], &second[..], &rest[..]].concat(), bytes);
+    assert_eq!([&first[..], &second[..], &rest[..]].concat(), bytes);
     tee.settled().await;
     assert_eq!(read(&tee.counters().fills_skipped), 1);
     assert_eq!(tee.cache.held(), (0, 0));
@@ -185,6 +187,8 @@ async fn a_miss_the_upstream_refuses_is_its_error() {
         tee.upstream.fail_next_with(Op::Get, refused);
         let error = tee.cache.open_read("cas/b/obj", range).await.unwrap_err();
         assert!(matches!(error, Error::Denied(_)), "{error:?}");
+        // The place of the key is given back by the copy's task, before the next read.
+        tee.settled().await;
     }
     tee.settled().await;
     assert_eq!(tee.counters().failures(FailedFill::UpstreamError), 2);
