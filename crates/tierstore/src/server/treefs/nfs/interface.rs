@@ -6,8 +6,9 @@
 //!
 //! The start (`cache_cli.rs`) opens the cache and the tree store and starts the front before it
 //! binds or takes a socket of a front, in the order of 2.3 with the NFS front in place of FUSE:
-//! the table of tree numbers of this boot is reopened (or made), the attachments the file holds are
-//! made again, the NFS listener is bound on `params.nfs.listen` and the control socket at
+//! the table of tree numbers of this boot is reopened (or made), the attachments the file holds
+//! begin to be made again behind the serving (`core/restore.rs`: the clients' kernel ends a mount
+//! nothing answers for its dead timeout), the NFS listener is bound on `params.nfs.listen` and the control socket at
 //! `params.control_socket` (or both are those the image before this one handed over), the
 //! protocols are served, and the export is mounted at the mount point as `params.nfs.mount_user`,
 //! unless the listing of `mount` shows it mounted there already, as a restart, a crash or the image
@@ -139,8 +140,8 @@ impl NfsService {
             trees,
             runtime: runtime.clone(),
         };
-        // The start waits for the cache's answers (the attachments are made again through it),
-        // which are worked out on the runtime: it runs on a thread of its own.
+        // The start may block (the mount's commands, the files of the runtime directory) and the
+        // cache's answers are worked out on the runtime: it runs on a thread of its own.
         let mut running = tokio::task::spawn_blocking(move || {
             let epoch = boot.epoch()?;
             let ways = (runner, euid, None, epoch);

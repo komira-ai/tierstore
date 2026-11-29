@@ -233,7 +233,7 @@ pub(in crate::server) struct Core {
     /// numbers or the attachments (and their file), and by a lookup that attaches a tree: so that
     /// `Core::hold` waits for that work and none starts after it, and two of them never write the
     /// attachments file at once. Not held across a call of the cache, nor while a
-    /// manifest is read, but by the restore at a start, before any request is served.
+    /// manifest is read.
     lifecycle: Mutex<()>,
     /// The locks of the pins and unpins of the trees (`core/pins.rs`): a pin is never made after the
     /// unpin of a tree it saw attached, and a tree attached again is not unpinned.
@@ -249,6 +249,9 @@ pub(in crate::server) struct Core {
     /// Whether a successor is taking over: no attach or detach is done, so that this process
     /// writes neither the table of tree numbers nor the attachments file (`Core::hold`).
     held: AtomicBool,
+    /// Whether the attachments of the file are being made again behind the serving, which an
+    /// attach and a detach of a run wait for (`core/restore.rs`).
+    restoring: restore::Restoring,
     /// Whether the node's cache is still to be told the mount's pins and placements, or is being
     /// told them (`core/live.rs`).
     live: live::Announcement,
@@ -338,6 +341,7 @@ impl Core {
             pins: PinLocks::new(),
             freeing: RwLock::new(()),
             held: AtomicBool::new(false),
+            restoring: restore::Restoring::default(),
             live: live::Announcement::default(),
             prefetching: Mutex::new(HashMap::new()),
             reads: Reads::default(),
@@ -531,6 +535,7 @@ impl Core {
 
     /// Ends the attachments of every run that is not in `keep`; the number of runs.
     pub(super) fn detach_all_except(&self, keep: &[String]) -> usize {
+        self.wait_restored();
         let runs = self.state().attachments.runs();
         runs.iter()
             .filter(|run| !keep.contains(run))
@@ -538,8 +543,10 @@ impl Core {
             .count()
     }
 
-    /// Each attachment, as a tree digest and a run.
+    /// Each attachment, as a tree digest and a run, once a restore behind the serving has ended
+    /// (the control socket's listing, which would show the file half restored otherwise).
     pub(super) fn attachments(&self) -> Vec<(TreeDigest, String)> {
+        self.wait_restored();
         self.state().attachments.listing()
     }
 

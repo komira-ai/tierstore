@@ -29,13 +29,14 @@
 //! - A hit (HEAD, GET, ranged GET of an object that is in the cache) is answered from the disk
 //!   and makes no call to the upstream, unless [`CacheConfig::revalidate_after`] is set and the
 //!   entry is older than it: then one HEAD checks the entry first (module `revalidate`).
-//! - A miss on a whole GET fills the object. A miss on a ranged GET fills the whole object if it
-//!   is at most 64 MiB, and otherwise passes the range through and keeps nothing. A HEAD of an
-//!   object that is not kept goes to the upstream and fills nothing. With the fetch engine
-//!   attached ([`LocalCache::route_large`], module [`large`]), a GET through the S3 front of an
-//!   object over `whole_fill_limit` that misses is served through the engine instead.
-//! - The misses of one key fill it once: the first starts the fill on a task of its own, the
-//!   others wait for it. A fill that no reader waits for any more still ends.
+//! - A miss of the S3 front's GET ([`Backend::open_read`]) is one GET of the upstream, given to
+//!   the reader as it arrives; a whole read copies the bytes into the cache as they pass, a ranged
+//!   one fills the whole object (at most 64 MiB) once its range has arrived (module `tee`). A miss
+//!   of [`Backend::get_stream`] fills the object, whole (a range: if at most 64 MiB), first. A HEAD
+//!   that misses goes to the upstream and fills nothing. With [`LocalCache::route_large`] (module
+//!   [`large`]), a front GET of an object over `whole_fill_limit` that misses is the engine's.
+//! - The misses of one key fill it once: a `get_stream` waits for a fill that runs, a front GET
+//!   reads from the upstream. A fill that no reader waits for any more still ends.
 //!
 //! # A fill
 //!
@@ -59,7 +60,7 @@
 //! fill running, whichever path started it, joins it and takes no permit. A cache that does not
 //! hold the lock fills nothing for the core.
 //!
-//! # A read
+//! # A read of `get_stream`
 //!
 //! A reader of the fill is given the bytes as the fill writes them (see `stream.rs`): every read
 //! of the cache is a stream of chunks of at most `fill_chunk` bytes, so the memory of a read is a
@@ -96,7 +97,7 @@
 //! At most `max_concurrent_fills` fills run at once, each holding one chunk (`fill_chunk`, 8 MiB) in memory at a time,
 //! so the fills hold at most that many chunks. A miss of a key that has no fill running, when every permit is taken,
 //! does not wait for one: it is served from the upstream as a pass-through, keeps nothing and is counted in
-//! `fills_skipped` and `fills_skipped_busy`. The readers of a key that has a fill running share it and need no permit.
+//! `fills_skipped` and `fills_skipped_busy`. The `get_stream` readers of a key that has a fill running share it, no permit.
 //! A fill that panics or is cancelled frees its key and its permit, and the readers that waited for it get an error
 //! (`Unavailable`, counted as a failed fill with the reason `aborted`).
 //!
@@ -135,11 +136,9 @@ mod calls;
 pub(super) mod descriptors;
 mod disk;
 mod evict;
-pub(super) mod expand;
 mod extents;
 mod fill;
 mod hold;
-pub(super) mod holds;
 mod index;
 mod keep;
 pub mod large;
@@ -149,16 +148,17 @@ mod metrics;
 pub(super) mod opens;
 mod pin_set;
 mod pins;
-mod prefetch;
 mod preparations;
 mod queued_reads;
 mod revalidate;
 mod scrub;
 mod selfcheck;
+mod settle;
 mod source;
 mod stall;
 mod starts;
 mod stream;
+mod tee;
 pub(super) mod tree_lists;
 pub mod trees;
 mod write;
@@ -178,11 +178,7 @@ mod front_tests;
 #[cfg(test)]
 mod hit_tests;
 #[cfg(test)]
-mod hold_handover_tests;
-#[cfg(test)]
 mod hold_tests;
-#[cfg(test)]
-mod holds_tests;
 #[cfg(test)]
 mod keep_head_tests;
 #[cfg(test)]
@@ -209,8 +205,6 @@ pub(in crate::server) mod pack_testing;
 mod pin_set_tests;
 #[cfg(test)]
 mod pins_tests;
-#[cfg(test)]
-mod prefetch_tests;
 #[cfg(test)]
 mod read_only_tasks_tests;
 #[cfg(test)]
@@ -274,10 +268,6 @@ pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
 pub use metrics::Counters;
 pub use pins::{PinAnswer, PinError};
-pub use prefetch::{
-    HYDRATE_MAX_BLOBS, HYDRATE_MAX_BYTES, HYDRATE_MAX_TREES, PREFETCH_CONCURRENCY, PREFETCH_QUEUE,
-    PREFETCH_QUEUE_TTL, PrefetchConfig,
-};
 pub use scrub::{Every, SCRUB_MIN_ROUND, SCRUB_RATE, SCRUB_TICK, ScrubPass, Scrubber, Ticker};
 pub use selfcheck::{LocalTierFailure, check_local};
 
@@ -421,8 +411,6 @@ pub struct CacheConfig {
     /// requests more of the proxy for every put of a new key (a hot HEAD, a marker GET and a cold
     /// HEAD), and with `false` the put is only the upstream's own (see `put_through`, in `keep`).
     pub head_before_put: bool,
-    /// The queue of blobs filled before a read asks for them (see the module `prefetch`).
-    pub prefetch: PrefetchConfig,
 }
 
 impl CacheConfig {
@@ -456,7 +444,6 @@ impl CacheConfig {
             listing_calls: listing::LISTING_CALLS,
             revalidate_after: None,
             head_before_put: true,
-            prefetch: PrefetchConfig::default(),
         }
     }
 
@@ -518,8 +505,6 @@ pub(super) struct Inner {
     permits: Arc<Semaphore>,
     /// One permit for each fill of the core that may run; a request waits for one.
     source_permits: Arc<Semaphore>,
-    /// The blobs that wait to be filled, and the workers that fill them.
-    prefetch: prefetch::Prefetch,
     /// One permit for each put that may be copied to the stage directory; held until it ends.
     keeps: Arc<Semaphore>,
     /// The fills of ranges of packs and their counters (see `extents`).
@@ -646,7 +631,6 @@ impl LocalCache {
             upstream,
             disk,
             clock,
-            prefetch: prefetch::Prefetch::new(&config.prefetch),
             config,
             index: Mutex::new(index),
             counters,
@@ -921,10 +905,7 @@ impl Backend for LocalCache {
     }
 
     async fn open_read(&self, key: &str, span: Option<crate::Span>) -> Result<Opened, Error> {
-        match self.inner.open_large(key, span).await? {
-            Some(opened) => Ok(opened),
-            None => crate::backend::open_by_head(self, key, span).await,
-        }
+        self.open_through(key, span).await
     }
 
     async fn head(&self, key: &str) -> Result<Meta, Error> {

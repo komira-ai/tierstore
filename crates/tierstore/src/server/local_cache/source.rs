@@ -19,10 +19,9 @@
 //! These fills have a pool of permits of their own (`fill_socket_concurrency`) and wait for one
 //! up to `fill_socket_wait`: a request that finds none free is answered [`FillError::Busy`]. They
 //! never take a permit of `max_concurrent_fills`, which a miss of the S3 front takes without
-//! waiting. A request for a digest that has a fill running, started by the core, by the S3
-//! front or by a worker of the prefetch queue, joins it and takes no permit; one for a digest that
-//! is only queued starts it, on a permit of this pool. Every fetch is a task of its own, so a
-//! caller that gives up does not stop it. A cache that does not hold the lock of its
+//! waiting. A request for a digest that has a fill running, started by the core or by the S3
+//! front, joins it and takes no permit. Every fetch is a task of its own, so a caller that gives
+//! up does not stop it. A cache that does not hold the lock of its
 //! directory fills nothing ([`FillError::ReadOnly`]).
 //!
 //! The fetch is the one of every fill (`fill::fetch_from`): chunks of `fill_chunk` bytes, a staging
@@ -32,6 +31,7 @@
 //! way (`fill/held.rs`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::watch;
 
@@ -141,7 +141,7 @@ pub(super) fn answer(ended: Ended) -> Result<(), FillError> {
         Ok(Filled::Skipped | Filled::Changed) => Err(FillError::NoSpace),
         Err(Stop::Upstream(error)) => Err(FillError::Upstream(status_of(&error))),
         Err(Stop::Short) => Err(FillError::Short),
-        Err(Stop::Local) => Err(FillError::Io),
+        Err(Stop::Local | Stop::Slow | Stop::Cut) => Err(FillError::Io),
         Err(Stop::Changed | Stop::Invalidated) => Err(FillError::Changed),
         Err(Stop::Lost) => Err(FillError::ReadOnly),
         Err(Stop::Mismatch) => Err(FillError::Mismatch),
@@ -152,10 +152,18 @@ pub(super) fn answer(ended: Ended) -> Result<(), FillError> {
 
 /// The answer to the fill `pending`, once it ends; none if it is the place of a keep
 /// that has left the table, and the request is to look again.
-async fn waited(pending: Pending) -> Option<Result<(), FillError>> {
+async fn waited(pending: Pending, wait: Duration) -> Option<Result<(), FillError>> {
     if pending.keeping {
         pending.released().await;
         None
+    } else if pending.streamed {
+        // The copy of a read of the S3 front, which lasts as long as its client reads: waited for
+        // up to `fill_socket_wait`, as a permit is. Once it ends, the object is in the cache or the
+        // request fills it itself.
+        match tokio::time::timeout(wait, pending.ended()).await {
+            Ok(_) => None,
+            Err(_) => Some(Err(FillError::Busy)),
+        }
     } else {
         Some(answer(pending.ended().await))
     }
@@ -173,9 +181,8 @@ impl Inner {
             if self.present(&wanted.name).await {
                 return Ok(());
             }
-            // A fill that is only queued is not joined: this request starts it (`join_or_start`
-            // takes it out of the queue), on a permit of its own pool.
-            let pending = match self.joinable(&wanted.name.hex) {
+            let running = locked(&self.flights).get(&wanted.name.hex).cloned();
+            let pending = match running {
                 Some(running) => {
                     self.counters.joined(false);
                     running
@@ -197,7 +204,7 @@ impl Inner {
             };
             // The place of a client's put (a keep) ends within the keep's deadline, and leaves
             // the object in the cache or not; either way this request looks again.
-            if let Some(answered) = waited(pending).await {
+            if let Some(answered) = waited(pending, self.config.fill_socket_wait).await {
                 return answered;
             }
         }

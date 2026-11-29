@@ -90,6 +90,8 @@ impl Core {
         if !is_run(run) {
             return Err(AttachError::Run);
         }
+        // A restore behind the serving adds the runs of the file: none is attached before it ends.
+        self.wait_restored();
         if self.is_held() {
             return Err(AttachError::Replaced);
         }
@@ -148,6 +150,8 @@ impl Core {
 
     /// [`Core::detach`] but for its report.
     fn detach_run(&self, run: &str) -> Option<Detached> {
+        // A detach before the restore behind the serving ended would be undone by it.
+        self.wait_restored();
         let (freed, detached, _freeing) = {
             let _lifecycle = locked(&self.lifecycle);
             if self.is_held() {
