@@ -9,7 +9,7 @@ use futures::StreamExt as _;
 use futures::stream;
 
 use super::expand::Bound;
-use super::holds::{HoldError, Released, Spent};
+use super::holds::{HoldBlobError, HoldError, Released, Spent};
 use super::locked;
 use super::metrics::Walked;
 use super::pack_testing::distinct;
@@ -716,7 +716,8 @@ async fn an_expansion_of_an_ended_hold_does_not_write_into_the_hold_that_took_it
     assert!(!inner.hold_live(("h", first)));
     assert!(inner.hold_live(("h", second)));
     let absent = HoldError::NoSuchHold("h".to_owned());
-    assert_eq!(inner.hold_blob(("h", first), &t, &blob.blob()), Err(absent));
+    let gone = Err(HoldBlobError::Hold(absent));
+    assert_eq!(inner.hold_blob(("h", first), &t, &blob.blob()), gone);
     assert!(!inner.queue_walk(("h", first), &[root]));
     assert!(inner.next_tree(("h", first)).is_none());
     assert_eq!((waiting(&rig), in_table(&rig)), (0, 0));
@@ -777,5 +778,110 @@ async fn a_hold_takes_at_most_max_trees_over_all_its_calls() {
     assert_eq!(
         rig.cache.release_hold("g"),
         Err(HoldError::NoSuchHold("g".to_owned()))
+    );
+}
+
+/// The blob `n` of the tests of the bounds: put in the upstream and filled, so that the cache holds
+/// it.
+async fn held(rig: &Rig, n: usize) -> Stored {
+    let blob = stored(rig, n, 200).await;
+    assert_eq!(rig.cache.fill_blob(&blob.blob()).await, Ok(()));
+    blob
+}
+
+/// Asserts that a hold lists at most `hydrate_max_blobs` blobs whether or not the cache holds them:
+/// with a bound of 3 and five blobs in the cache, the first three are listed (each `Present`), the
+/// fourth is turned away as `Full` and is not listed, a blob the hold lists already is taken again
+/// at the bound, the gauge of the blobs the holds list reads 3 and not 4, and the release counts the
+/// three. It would catch a bound that counts only the blobs a fill was queued for.
+#[tokio::test]
+async fn a_hold_lists_at_most_max_blobs_though_the_cache_holds_them_all() {
+    let rig = Rig::with("thold-cap", |config| {
+        config.prefetch.concurrency = 1;
+        config.prefetch.max_blobs = 3;
+    });
+    let mut blobs = Vec::new();
+    for n in 1..=5 {
+        blobs.push(held(&rig, n).await);
+    }
+    let inner = &rig.cache.inner;
+    let t = tree(1);
+    let generation = inner
+        .open_hold("h", "k", None, std::slice::from_ref(&t))
+        .unwrap()
+        .generation;
+    let at = ("h", generation);
+    for blob in &blobs[..3] {
+        assert_eq!(
+            inner.hold_blob(at, &t, &blob.blob()),
+            Ok(Prefetched::Present)
+        );
+    }
+    assert_eq!(
+        inner.hold_blob(at, &t, &blobs[3].blob()),
+        Err(HoldBlobError::Full)
+    );
+    assert_eq!(
+        inner.hold_blob(at, &t, &blobs[0].blob()),
+        Ok(Prefetched::Present)
+    );
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_hold_blobs 3\n")
+    );
+    let released = rig.cache.release_hold("h").unwrap();
+    assert_eq!((released.present, released.pending), (3, 0));
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_hold_blobs 0\n")
+    );
+}
+
+/// Asserts that the holds together list at most the node's bound: with a bound of 4 over holds of
+/// at most 3 blobs each, a first hold lists three and a second one, and the second hold's next blob
+/// is turned away as `Full`; the gauge reads 4; when the first hold ends the gauge reads 1 and the
+/// second hold lists again. It would catch a bound that is per hold only, or a total that is not
+/// given back when a hold ends.
+#[tokio::test]
+async fn the_holds_together_list_at_most_the_node_bound_and_give_it_back_when_one_ends() {
+    let rig = Rig::with("thold-node-cap", |config| {
+        config.prefetch.concurrency = 1;
+        config.prefetch.max_blobs = 3;
+    });
+    let mut blobs = Vec::new();
+    for n in 1..=6 {
+        blobs.push(held(&rig, n).await);
+    }
+    let inner = &rig.cache.inner;
+    locked(&inner.prefetch.holds).blobs_node_max = 4;
+    let (t, u) = (tree(1), tree(2));
+    let first = inner.open_hold("a", "k", None, &[t.clone()]).unwrap();
+    let second = inner.open_hold("b", "k", None, &[u.clone()]).unwrap();
+    let (a, b) = (("a", first.generation), ("b", second.generation));
+    for blob in &blobs[..3] {
+        assert!(inner.hold_blob(a, &t, &blob.blob()).is_ok());
+    }
+    assert!(inner.hold_blob(b, &u, &blobs[3].blob()).is_ok());
+    let turned = inner.hold_blob(b, &u, &blobs[4].blob());
+    assert_eq!(turned, Err(HoldBlobError::Full));
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_hold_blobs 4\n")
+    );
+
+    assert!(rig.cache.release_hold("a").is_ok());
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_hold_blobs 1\n")
+    );
+    assert!(inner.hold_blob(b, &u, &blobs[4].blob()).is_ok());
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_hold_blobs 2\n")
     );
 }

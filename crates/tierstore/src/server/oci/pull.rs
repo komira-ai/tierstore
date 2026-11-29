@@ -63,7 +63,7 @@ use super::push::{Answer, Refusal, Tally, counted};
 use super::upstream::{Upstream, UpstreamError};
 use super::{OciFront, echoed, error, manifest, store_failed, tags};
 use crate::Error;
-use crate::server::ops::detached;
+use crate::server::detached::detached;
 
 /// The media types a manifest is asked of the upstream as.
 const ACCEPT_MANIFESTS: &str = "application/vnd.oci.image.manifest.v1+json, \
@@ -265,6 +265,7 @@ impl OciFront {
         name: &str,
         digest: &Digest,
     ) -> Result<(), Answer> {
+        let slot = self.detached_slot()?;
         let key = self.prefix.key(digest);
         let detail = json!({ "digest": digest.text() });
         let path = format!("/v2/{name}/blobs/{}", digest.text());
@@ -284,7 +285,9 @@ impl OciFront {
         let body = counted(source, Some(digest.clone()), Arc::clone(&tally));
         let backend = Arc::clone(&self.backend);
         let stored_key = key.clone();
-        let stored = detached(async move { backend.put_stream(&stored_key, length, body).await });
+        let stored = detached(slot, async move {
+            backend.put_stream(&stored_key, length, body).await
+        });
         match stored.await {
             Ok(()) | Err(Error::AlreadyExists(_)) => Ok(()),
             Err(failure) => Err(match tally.take() {

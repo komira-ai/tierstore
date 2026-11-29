@@ -65,7 +65,7 @@ use super::{
     CONTENT_DIGEST, OciFront, error, header_value, invalid_digest, invalid_name, manifest,
     store_failed,
 };
-use crate::server::ops::detached;
+use crate::server::detached::detached;
 use crate::server::request::query_pairs;
 use crate::{Backend, ByteRange, Error, Listed, PartBody};
 
@@ -457,6 +457,7 @@ impl OciFront {
             .await
             .map_err(failed)?;
         chunks.sort_by(|a, b| a.key.cmp(&b.key));
+        self.metrics.bounds.note_chunks(chunks.len());
         Ok(chunks)
     }
 
@@ -525,6 +526,9 @@ impl OciFront {
             Ok(staged) => staged,
             Err(answer) => return answer,
         };
+        if let Err(refused) = self.room_for_a_chunk(staged.len()) {
+            return refused;
+        }
         let size: u64 = staged.iter().map(|chunk| chunk.size).sum();
         let len = body.size_hint().exact();
         if !in_order(headers, size, len) {
@@ -561,9 +565,17 @@ impl OciFront {
                 source = measured(source, want, Arc::clone(&tally));
             }
             let stream = counted(source, None, Arc::clone(&tally));
+            let slot = match self.detached_slot() {
+                Ok(slot) => slot,
+                Err(refused) => return refused,
+            };
             let key = format!("{}c{size:020}", self.upload_dir(id));
             let backend = Arc::clone(&self.backend);
-            detached(async move { backend.put_stream(&key, len, stream).await }).await
+            detached(
+                slot,
+                async move { backend.put_stream(&key, len, stream).await },
+            )
+            .await
         };
         match tally.take() {
             Some(Refusal::Body(message)) => return body_refused(&message),
@@ -641,6 +653,10 @@ impl OciFront {
         if len.is_none() && self.backend.needs_length() {
             return length_required();
         }
+        let slot = match self.detached_slot() {
+            Ok(slot) => slot,
+            Err(refused) => return refused,
+        };
         let tally = Arc::new(Tally::default());
         let reader = Pieces::new(body, idle);
         let mut doomed: Vec<String> = chunks.iter().map(|chunk| chunk.key.clone()).collect();
@@ -659,7 +675,7 @@ impl OciFront {
         .boxed();
         let key = self.prefix.key(&digest);
         let backend = Arc::clone(&self.backend);
-        let stored = detached(async move {
+        let stored = detached(slot, async move {
             match backend.put_stream(&key, len, feed).await {
                 Ok(()) => {}
                 Err(Error::AlreadyExists(_)) => {
@@ -766,10 +782,14 @@ impl OciFront {
                 }
             }
         }
+        let slot = match self.detached_slot() {
+            Ok(slot) => slot,
+            Err(refused) => return refused,
+        };
         let key = self.prefix.key(&digest);
         let backend = Arc::clone(&self.backend);
         let pointer = digest.clone();
-        let stored = detached(async move {
+        let stored = detached(slot, async move {
             match backend.put(&key, bytes).await {
                 Ok(()) | Err(Error::AlreadyExists(_)) => {}
                 Err(failure) => return Err(failure),

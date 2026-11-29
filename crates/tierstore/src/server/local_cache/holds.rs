@@ -26,7 +26,8 @@
 //! A hold belongs to the key that opened it (the access key id): a call of another key for the id
 //! finds no hold. The expansion of its trees is one task per hold: the trees the calls added wait
 //! in the hold's list, the task takes them one at a time, and the blobs and bytes it queues count
-//! against `hydrate_max_blobs` and `hydrate_max_bytes` for the hold as a whole. A hold carries a
+//! against `hydrate_max_blobs` and `hydrate_max_bytes` for the hold as a whole, and the hold lists
+//! at most `hydrate_max_blobs` blobs, those the cache held included. A hold carries a
 //! generation, and every step of the task, the next tree, each manifest, each blob, finds the hold
 //! by id and generation, so that a task whose hold has ended stops, and never writes into a hold
 //! that took the name later.
@@ -36,6 +37,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 use super::expand::Bound;
 use super::layout::is_digest;
@@ -69,6 +71,36 @@ pub(in crate::server) enum HoldError {
     /// A tree or a blob is named by something that is not the lower-case hex of a SHA-256.
     #[error("{0:?} is not the lower-case hex of a SHA-256")]
     NotADigest(String),
+}
+
+/// The most blobs the open holds list in all, whatever each hold's own bound: the entries of
+/// `Hold::blobs` and a blob's place among those the holds wait for come to about 550 bytes each,
+/// so 4,000,000 entries are about 2.2 GiB; two holds of the default `hydrate_max_blobs` (500,000
+/// each) and a hundred holds of 40,000 fit, and a hold that would pass it is cut at the blobs.
+pub(super) const HOLD_BLOBS_NODE_MAX: usize = 4_000_000;
+
+/// The most trees that are expanded at once, over all holds. A walk keeps the manifests of one
+/// tree (a stack of them and the set of the directories it has opened), up to some 200 MB for a
+/// tree of millions of entries, so 16 walks are at most about 3 GB, and the walks of the farm's
+/// ~300 job starts a minute, each a few milliseconds over a cache that holds the manifests, are
+/// far below it. A hold whose task finds all of them taken keeps its trees in its list until one
+/// ends.
+pub(super) const WALKS_AT_ONCE: usize = 16;
+
+/// Why a blob could not be handed to a hold.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HoldBlobError {
+    /// The hold is gone, or is not for the tree, or the blob is not a digest.
+    Hold(HoldError),
+    /// The hold lists `hydrate_max_blobs` blobs already, or the holds together list
+    /// [`HOLD_BLOBS_NODE_MAX`]: this blob is not listed, and not queued.
+    Full,
+}
+
+impl From<HoldError> for HoldBlobError {
+    fn from(error: HoldError) -> Self {
+        Self::Hold(error)
+    }
 }
 
 /// What a hold came to when it ended: the blobs it asked for, by what became of each.
@@ -159,9 +191,14 @@ struct Hold {
 }
 
 /// The open holds.
-#[derive(Default)]
 pub(super) struct Holds {
     by_id: HashMap<String, Hold>,
+    /// The entries of `Hold::blobs` of all the holds.
+    blobs_total: usize,
+    /// The most `blobs_total` may be: a blob that is new to its hold is refused at it.
+    pub(super) blobs_node_max: usize,
+    /// One permit for each tree that may be expanded now, over all holds (see [`WALKS_AT_ONCE`]).
+    pub(super) walks: Arc<Semaphore>,
     /// The generation the next hold opened gets.
     generations: u64,
     /// For each blob that a hold still waits for, the holds.
@@ -169,6 +206,20 @@ pub(super) struct Holds {
     /// For each tree that a mount has pinned for (see [`Inner::attach_holds`]), the mounts: the
     /// attachments a blob of a handed tree is pinned for.
     attached: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Default for Holds {
+    fn default() -> Self {
+        Self {
+            by_id: HashMap::new(),
+            blobs_total: 0,
+            blobs_node_max: HOLD_BLOBS_NODE_MAX,
+            walks: Arc::new(Semaphore::new(WALKS_AT_ONCE)),
+            generations: 0,
+            waiting: HashMap::new(),
+            attached: BTreeMap::new(),
+        }
+    }
 }
 
 /// The trees of `listed` that `had` does not have, each once.
@@ -183,8 +234,16 @@ fn owner_tree(id: &str, tree: &str) -> String {
 }
 
 impl Holds {
-    /// Notes that the hold `id` waits for `hex`, in `tree`: pending now, whatever it was.
-    fn want(&mut self, at: (&str, u64), tree: &str, hex: &str) -> Result<(), HoldError> {
+    /// Notes that the hold `id` waits for `hex`, in `tree`: pending now, whatever it was. A blob
+    /// that is new to the hold is refused ([`HoldBlobError::Full`]) when the hold lists `per_hold`
+    /// blobs already, or the holds together list `blobs_node_max`; a blob it lists costs nothing.
+    fn want(
+        &mut self,
+        at: (&str, u64),
+        tree: &str,
+        hex: &str,
+        per_hold: usize,
+    ) -> Result<(), HoldBlobError> {
         let id = at.0;
         let hold = self
             .by_id
@@ -195,8 +254,15 @@ impl Holds {
             return Err(HoldError::NoSuchTree {
                 hold: id.to_owned(),
                 tree: tree.to_owned(),
-            });
+            }
+            .into());
         }
+        let listed = hold.blobs.contains_key(hex);
+        let full = hold.blobs.len() >= per_hold || self.blobs_total >= self.blobs_node_max;
+        if full && !listed {
+            return Err(HoldBlobError::Full);
+        }
+        self.blobs_total += usize::from(!listed);
         let wanted = hold.blobs.entry(hex.to_owned()).or_insert_with(|| Wanted {
             trees: BTreeSet::new(),
             state: State::Pending,
@@ -387,14 +453,21 @@ impl Inner {
         at: (&str, u64),
         tree: &str,
         blob: &Blob<'_>,
-    ) -> Result<Prefetched, HoldError> {
+    ) -> Result<Prefetched, HoldBlobError> {
         let id = at.0;
         if !is_digest(blob.sha256) {
-            return Err(HoldError::NotADigest(blob.sha256.to_owned()));
+            return Err(HoldError::NotADigest(blob.sha256.to_owned()).into());
         }
         // The hold waits for the blob before the queue has it, so that a fill that ends at once
         // finds the hold.
-        locked(&self.prefetch.holds).want(at, tree, blob.sha256)?;
+        {
+            let mut holds = locked(&self.prefetch.holds);
+            let wanted = holds.want(at, tree, blob.sha256, self.config.prefetch.max_blobs);
+            self.counters
+                .hold_blobs
+                .store(holds.blobs_total as u64, Ordering::Relaxed);
+            wanted?;
+        }
         let outcome = self.queue_blob(blob);
         match outcome {
             Prefetched::Queued | Prefetched::Joined => {}
@@ -475,6 +548,10 @@ impl Inner {
             .by_id
             .remove(id)
             .ok_or_else(|| HoldError::NoSuchHold(id.to_owned()))?;
+        holds.blobs_total = holds.blobs_total.saturating_sub(hold.blobs.len());
+        self.counters
+            .hold_blobs
+            .store(holds.blobs_total as u64, Ordering::Relaxed);
         let [expanded, refused, cut] = hold.walked;
         let mut released = Released {
             trees: hold.trees.len(),
@@ -582,7 +659,8 @@ impl LocalCache {
     /// # Errors
     /// [`HoldError::NoSuchHold`] if the hold is not open (it was released or it expired), with
     /// nothing queued; [`HoldError::NoSuchTree`] if it is not for `tree`;
-    /// [`HoldError::NotADigest`] for a blob that is not named by a digest.
+    /// [`HoldError::NotADigest`] for a blob that is not named by a digest. A blob that the hold's
+    /// bound on the blobs it lists turns away is answered [`Prefetched::Busy`], queued for nothing.
     #[cfg(test)]
     pub(in crate::server) fn hold_blob(
         &self,
@@ -594,7 +672,12 @@ impl LocalCache {
             .by_id
             .get(id)
             .map_or(0, |hold| hold.generation);
-        self.inner.hold_blob((id, generation), tree, blob)
+        match self.inner.hold_blob((id, generation), tree, blob) {
+            Ok(outcome) => Ok(outcome),
+            Err(HoldBlobError::Hold(error)) => Err(error),
+            // The hold's bound turned the blob away: nothing was queued, as for a full queue.
+            Err(HoldBlobError::Full) => Ok(Prefetched::Busy),
+        }
     }
 
     /// Ends the hold `id` of any key: see [`release_hold_of`](Self::release_hold_of).

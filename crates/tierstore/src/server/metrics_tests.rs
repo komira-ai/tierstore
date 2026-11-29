@@ -13,7 +13,7 @@ use crate::Backend;
 pub(super) const BUDGET: u64 = 1 << 20;
 
 /// Every series of `/metricz` with its labels, as the text names it.
-const SERIES: [&str; 39] = [
+const SERIES: [&str; 41] = [
     "tierstore_hits_total{tier=\"hot\",op=\"get\"}",
     "tierstore_hits_total{tier=\"hot\",op=\"head\"}",
     "tierstore_hits_total{tier=\"cold\",op=\"get\"}",
@@ -53,6 +53,8 @@ const SERIES: [&str; 39] = [
     "tierstore_s3_reads_in_flight",
     "tierstore_s3_reads_refused_total",
     "tierstore_s3_bodies_in_flight",
+    "tierstore_s3_detached_in_flight",
+    "tierstore_s3_detached_refused_total",
 ];
 
 async fn metricz(rig: &Rig) -> Reply {
@@ -241,7 +243,7 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         .lines()
         .filter(|line| !line.contains("tierstore_build_info"))
         .collect();
-    assert_eq!(lines.len(), 20, "{}", reply.body);
+    assert_eq!(lines.len(), 24, "{}", reply.body);
     for name in ["proxy", "OCI read front", "local cache"] {
         assert!(
             lines[0].starts_with('#') && lines[0].contains(name),
@@ -269,7 +271,8 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         let want = format!("tierstore_s3_put_failures_total{{reason=\"{reason}\"}} 0");
         assert_eq!(*line, want);
     }
-    let bounds = super::bounds::bound_families(0, 0, 0, 0);
+    let bounds = super::bounds::bound_families(0, 0, 0, 0)
+        + &super::bounds::detached_families(0, 0);
     assert_eq!(lines[12..].join("\n") + "\n", bounds);
 }
 

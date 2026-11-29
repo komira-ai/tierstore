@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read as _;
 use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
@@ -102,16 +102,42 @@ type Flight = Shared<BoxFuture<'static, Result<(), RangeError>>>;
 /// The pack, the first byte, the end and the digest of a flight.
 type FlightKey = (String, u64, u64, String);
 
+/// The most flights that run at once, over all packs. A flight is a task that waits for a permit of
+/// `fill_socket_concurrency` (16 by default) and then reads, so the flights past those that read
+/// are parked requests: the farm's few thousand store requests a minute, each a fill of a second
+/// or two, are a hundred flights at most. A flight holds about 1.5 KiB and the parts of a fill of
+/// parts, up to a couple of thousand of about 130 bytes, so 2,048 flights are 3 MiB of
+/// single-range flights and 0.5 GiB at the worst of a pack's groups of parts.
+pub(super) const FLIGHTS_MAX: usize = 2048;
+
 /// The flights, the counters and the lock of the writes of sidecars.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(in crate::server::local_cache) struct ExtentState {
     pub(super) flights: Mutex<HashMap<FlightKey, Flight>>,
+    /// The most flights the table holds: a request that would start another is refused.
+    pub(super) flights_max: AtomicUsize,
     pub counters: ExtentCounters,
     /// Held while a sidecar is written, so that the last to write has the latest ranges.
     writing: Mutex<()>,
 }
 
+impl Default for ExtentState {
+    fn default() -> Self {
+        Self {
+            flights: Mutex::new(HashMap::new()),
+            flights_max: AtomicUsize::new(FLIGHTS_MAX),
+            counters: ExtentCounters::default(),
+            writing: Mutex::new(()),
+        }
+    }
+}
+
 impl ExtentState {
+    /// The flights in the table now.
+    pub(in crate::server::local_cache) fn flights_running(&self) -> u64 {
+        locked(&self.flights).len() as u64
+    }
+
     /// Whether a fill of a range is running.
     pub(in crate::server::local_cache) fn filling(&self) -> bool {
         !locked(&self.flights).is_empty()
@@ -140,6 +166,8 @@ enum Entered {
     Behind(Flight),
     /// This request started the flight.
     Started(Flight),
+    /// The table holds [`FLIGHTS_MAX`] flights: nothing was started.
+    Refused,
 }
 
 /// A flight's place in the table, taken out when it is dropped (the fill ended, panicked or was
@@ -268,6 +296,10 @@ impl Inner {
                 }
                 Entered::Behind(running) => drop(running.await),
                 Entered::Started(started) => return started.await,
+                Entered::Refused => {
+                    bump(&self.extents.counters.flights_refused);
+                    return Err(RangeError::Busy);
+                }
             }
         }
     }
@@ -308,7 +340,8 @@ impl Inner {
         Ok(covered)
     }
 
-    /// The flight of the range: the one that runs, or the one this request starts. The task is
+    /// The flight of the range: the one that runs, or the one this request starts, or none when
+    /// the table is full. The task is
     /// spawned after the table is unlocked, with the flight's place made before, so that a spawn
     /// that drops the task at once drops the place where it does not lock the table.
     fn range_flight(self: &Arc<Self>, name: &Name, wanted: &Wanted) -> Entered {
@@ -343,6 +376,9 @@ impl Inner {
             };
             if let Some((_, running)) = flights.iter().find(|(other, _)| overlaps(other)) {
                 return Entered::Behind(running.clone());
+            }
+            if flights.len() >= self.extents.flights_max.load(Ordering::Relaxed) {
+                return Entered::Refused;
             }
             let _ = flights.insert(key.clone(), done.clone());
         }

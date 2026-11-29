@@ -721,3 +721,59 @@ fn a_hold_that_cannot_write_the_stall_says_so_and_holds() {
         "{said}"
     );
 }
+
+/// The value of the gauge or counter `family` of the control connections of `rig`'s mount.
+fn holder(rig: &Rig, family: &str) -> u64 {
+    metric(
+        rig,
+        &format!(
+            "tierstore_fs_holder_{family}{{mount=\"{}\",holder=\"control_connections\"}}",
+            rig.core.mount_id()
+        ),
+    )
+}
+
+/// Asserts that a socket serving at most two connections serves two, answers a third with the busy
+/// line and closes it, counts the refusal and shows two held of a limit of two on `/metricz`, and
+/// serves a new connection once one of the two has closed.
+#[test]
+fn connections_past_the_limit_are_answered_busy_and_closed() {
+    let rig = Rig::new("tfs-control-limit", sample());
+    let path = rig.dir.path().join("control.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let served = Control::serve_bounded(rig.core.clone(), listener, &path, 2).unwrap();
+    let (mut first, mut second) = (Client::connect(&path), Client::connect(&path));
+    for client in [&mut first, &mut second] {
+        assert_eq!(
+            client.ask("attachments"),
+            json!({"ok": true, "attachments": []})
+        );
+    }
+    assert_eq!(holder(&rig, "held"), 2);
+    assert_eq!(holder(&rig, "limit"), 2);
+    let mut third = Client::connect(&path);
+    let mut line = String::new();
+    assert!(third.read.read_line(&mut line).unwrap() > 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        json!({"ok": false, "error": "busy"})
+    );
+    line.clear();
+    assert_eq!(
+        third.read.read_line(&mut line).unwrap(),
+        0,
+        "closed after the answer"
+    );
+    assert_eq!(holder(&rig, "refused_total"), 1);
+    assert_eq!(holder(&rig, "held"), 2);
+    drop(first);
+    crate::server::treefs::testing::until(|| holder(&rig, "held") == 1);
+    let mut fourth = Client::connect(&path);
+    assert_eq!(
+        fourth.ask("attachments"),
+        json!({"ok": true, "attachments": []})
+    );
+    assert_eq!(holder(&rig, "held"), 2);
+    assert_eq!(holder(&rig, "refused_total"), 1);
+    drop(served);
+}

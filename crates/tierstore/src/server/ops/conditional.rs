@@ -149,10 +149,11 @@ impl Server {
                 text,
             ));
         }
+        let slot = self.detached_slot()?;
         let (backend, name, upload) = (Arc::clone(&self.backend), key.to_owned(), id.to_owned());
         let swaps = matches!(completes, Completes::Swaps(_));
         let call = async move { complete(&*backend, &name, &upload, &wanted, completes).await };
-        let etag = detached(call).await.map_err(|error| {
+        let etag = detached(slot, call).await.map_err(|error| {
             if swaps {
                 completion_error(error, key)
             } else {

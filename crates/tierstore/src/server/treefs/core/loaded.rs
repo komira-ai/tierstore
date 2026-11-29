@@ -15,10 +15,19 @@
 //!
 //! The blobs a tree has asked the cache to pin are a set split by the blob's digest
 //! ([`Pinned`]), so that the opens of one tree do not queue on one lock.
+//!
+//! What the trees in memory may hold is bounded three ways. The trees that nothing holds
+//! (no run or lookup has them attached, no request is in flight on them) keep at most
+//! [`MOST_IDLE_TREE_BYTES`] of heap between them: when a tree is read, or at the sweep for idle
+//! trees, the one named longest ago leaves first until they fit (`core/idle_cap.rs`). A tree that
+//! is attached or in use is never taken out for the cap, so a read is always admitted and the
+//! attached trees are bounded by the attachments themselves. A tree's map of spans
+//! ([`Loaded::keep_span`]) holds at most [`MOST_SPANS`] entries, and its set of pinned blobs
+//! [`MOST_PINNED`]; an entry past the bound is not kept and is counted ([`Counts`]).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use arc_swap::ArcSwap;
@@ -41,6 +50,34 @@ const COUNT: u64 = UNCOUNTED - 1;
 
 /// How many sets the blobs of a tree that are pinned are split in.
 const PIN_SHARDS: usize = 16;
+
+/// The most heap bytes (`Tree::heap_bytes`) the trees that nothing holds keep in memory between
+/// them. A tree of 10,000 entries is about 1.5 MiB, so 4 GiB keeps some 2,700 of them: the farm's
+/// trees of a placement are lists, which hold tens of KiB each on the heap, and a node starts
+/// about 300 jobs a minute, so a flattened tree of every start of the last nine minutes fits
+/// before the first is taken out.
+pub(super) const MOST_IDLE_TREE_BYTES: u64 = 4 << 30;
+
+/// The most entries of the map of spans of one tree. An entry is about 80 bytes (the 32-byte
+/// digest, the base, the weak handle and the table's own overhead), so 65,536 entries are about
+/// 5 MiB; a job opens a few thousand distinct files, 50,000 at the most.
+pub(super) const MOST_SPANS: usize = 65_536;
+
+/// The most blobs in the set of pinned blobs of one tree. An entry is about 48 bytes, so 262,144
+/// entries are about 12 MiB; a tree of manifests holds some 100,000 blobs at the most.
+pub(super) const MOST_PINNED: usize = 262_144;
+
+/// What the bounds of this module counted, since the process started: shared by every tree of a
+/// [`Trees`], so that a tree that leaves memory takes none of it away.
+#[derive(Debug, Default)]
+pub(super) struct Counts {
+    /// The trees taken out of memory for [`MOST_IDLE_TREE_BYTES`].
+    pub(super) evicted: AtomicU64,
+    /// The spans not kept because a tree's map was full.
+    pub(super) spans_skipped: AtomicU64,
+    /// The pins not recorded because a tree's set was full.
+    pub(super) pins_skipped: AtomicU64,
+}
 
 /// The lookups of a tree's inodes that the kernel has not forgotten, as far as this process
 /// counted them, with the marks of the module docs.
@@ -130,14 +167,38 @@ impl Lookups {
 }
 
 /// The blobs of a tree that it has asked the cache to pin, in sets split by the digest of the
-/// blob.
-#[derive(Debug, Default)]
-pub(super) struct Pinned([Mutex<HashSet<TreeDigest>>; PIN_SHARDS]);
+/// blob, at most `most` of them in all: a blob past that is not recorded and is counted, and the
+/// pin is asked again at the next open of it, which the cache answers as before (a pin is
+/// idempotent).
+#[derive(Debug)]
+pub(super) struct Pinned {
+    shards: [Mutex<HashSet<TreeDigest>>; PIN_SHARDS],
+    /// The blobs in all the sets: a slot is taken here before a blob is inserted.
+    size: AtomicUsize,
+    most: usize,
+    counts: Arc<Counts>,
+}
+
+impl Default for Pinned {
+    fn default() -> Self {
+        Self::bounded(MOST_PINNED, Arc::default())
+    }
+}
 
 impl Pinned {
+    /// An empty set of at most `most` blobs that counts what it does not record in `counts`.
+    fn bounded(most: usize, counts: Arc<Counts>) -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashSet::new())),
+            size: AtomicUsize::new(0),
+            most,
+            counts,
+        }
+    }
+
     /// The set that holds `digest`.
     fn shard(&self, digest: &TreeDigest) -> &Mutex<HashSet<TreeDigest>> {
-        &self.0[usize::from(digest.as_bytes()[0]) % PIN_SHARDS]
+        &self.shards[usize::from(digest.as_bytes()[0]) % PIN_SHARDS]
     }
 
     /// Whether the blob `digest` is pinned for the tree.
@@ -145,20 +206,37 @@ impl Pinned {
         locked(self.shard(digest)).contains(digest)
     }
 
-    /// Records that the blob `digest` is pinned.
+    /// Records that the blob `digest` is pinned, unless the set is full: then it is counted as
+    /// not recorded.
     pub(super) fn insert(&self, digest: TreeDigest) {
-        let _ = locked(self.shard(&digest)).insert(digest);
+        let mut shard = locked(self.shard(&digest));
+        if shard.contains(&digest) {
+            return;
+        }
+        let taken = self
+            .size
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |size| {
+                (size < self.most).then_some(size + 1)
+            });
+        if taken.is_ok() {
+            let _ = shard.insert(digest);
+        } else {
+            let _ = self.counts.pins_skipped.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Forgets every pin, one set at a time.
     pub(super) fn clear(&self) {
-        self.0.iter().for_each(|shard| locked(shard).clear());
+        self.shards.iter().for_each(|shard| {
+            let mut shard = locked(shard);
+            let _ = self.size.fetch_sub(shard.len(), Ordering::AcqRel);
+            shard.clear();
+        });
     }
 
     /// The blobs pinned.
-    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.0.iter().map(|shard| locked(shard).len()).sum()
+        self.size.load(Ordering::Acquire)
     }
 }
 
@@ -182,6 +260,10 @@ pub(super) struct Loaded {
     /// where it begins, and the pack's file it was read from while that is open
     /// ([`Loaded::held_span`]).
     spans: Mutex<HashMap<TreeDigest, (u64, Weak<File>)>>,
+    /// The most entries `spans` holds.
+    most_spans: usize,
+    /// What the bounds counted, shared with the other trees of the map.
+    counts: Arc<Counts>,
 }
 
 impl Loaded {
@@ -196,12 +278,45 @@ impl Loaded {
             pinned: Pinned::default(),
             looked_into: AtomicBool::new(false),
             spans: Mutex::new(HashMap::new()),
+            most_spans: MOST_SPANS,
+            counts: Arc::default(),
         }
     }
 
+    /// The tree with its bounds on the spans and the pins at `spans` and `pins` entries.
+    #[cfg(test)]
+    pub(super) fn with_bounds(mut self, spans: usize, pins: usize) -> Self {
+        self.most_spans = spans;
+        self.pinned = Pinned::bounded(pins, Arc::clone(&self.counts));
+        self
+    }
+
+    /// Makes the tree count what its bounds refuse in `counts`.
+    fn share(&mut self, counts: &Arc<Counts>) {
+        self.counts = Arc::clone(counts);
+        self.pinned.counts = Arc::clone(counts);
+    }
+
     /// Keeps the span `bytes` the file of the blob `digest` was given, for [`Loaded::held_span`].
+    /// The map holds [`MOST_SPANS`] entries at the most: when it is full, the entries of files
+    /// that are closed are dropped first, and a span that still does not fit is not kept and is
+    /// counted; the open that gave it is answered, and the next open of the blob asks the node
+    /// again.
     pub(super) fn keep_span(&self, digest: &TreeDigest, bytes: &FileBytes) {
-        let _ = locked(&self.spans).insert(*digest, (bytes.base, Arc::downgrade(&bytes.file)));
+        let mut spans = locked(&self.spans);
+        if spans.len() >= self.most_spans && !spans.contains_key(digest) {
+            spans.retain(|_, (_, file)| file.strong_count() > 0);
+            if spans.len() >= self.most_spans {
+                let _ = self.counts.spans_skipped.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+        }
+        let _ = spans.insert(*digest, (bytes.base, Arc::downgrade(&bytes.file)));
+    }
+
+    /// The entries of the map of spans.
+    pub(super) fn span_count(&self) -> usize {
+        locked(&self.spans).len()
     }
 
     /// The `size` bytes of the file of the blob `digest`, from the span it was given, while the
@@ -224,9 +339,36 @@ pub(super) struct Trees {
     map: ArcSwap<HashMap<u64, Arc<Loaded>>>,
     /// Held by a change of the map, for the copy and the swap: no request that reads takes it.
     changes: Mutex<()>,
+    /// What the bounds counted, shared by every tree kept in the map.
+    pub(super) counts: Arc<Counts>,
+    /// The most heap bytes the trees that nothing holds keep between them
+    /// ([`MOST_IDLE_TREE_BYTES`]).
+    idle_cap: AtomicU64,
+}
+
+impl Default for Trees {
+    fn default() -> Self {
+        Self {
+            map: ArcSwap::default(),
+            changes: Mutex::new(()),
+            counts: Arc::default(),
+            idle_cap: AtomicU64::new(MOST_IDLE_TREE_BYTES),
+        }
+    }
 }
 
 impl Trees {
+    /// The most heap bytes the trees that nothing holds keep in memory between them.
+    pub(super) fn idle_cap(&self) -> u64 {
+        self.idle_cap.load(Ordering::Acquire)
+    }
+
+    /// Makes `bytes` the bound of the trees that nothing holds.
+    #[cfg(test)]
+    pub(super) fn set_idle_cap(&self, bytes: u64) {
+        self.idle_cap.store(bytes, Ordering::Release);
+    }
+
     /// The tree `number`, if it is in memory.
     pub(super) fn get(&self, number: u64) -> Option<Arc<Loaded>> {
         self.map.load().get(&number).map(Arc::clone)
@@ -264,7 +406,8 @@ impl Trees {
 
     /// Keeps `fresh` as the tree `number` under the lock of the changes, unless a tree is there
     /// by then; the tree that is in memory.
-    fn insert(&self, number: u64, fresh: Loaded) -> Arc<Loaded> {
+    fn insert(&self, number: u64, mut fresh: Loaded) -> Arc<Loaded> {
+        fresh.share(&self.counts);
         let (kept, old) = {
             let _changes = locked(&self.changes);
             let current = self.map.load_full();

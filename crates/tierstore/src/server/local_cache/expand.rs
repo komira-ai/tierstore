@@ -28,8 +28,12 @@
 //! stops at the first blob to queue once `hydrate_max_blobs` are queued, and the trees after it
 //! are cut without a request. A file larger than the bytes left under `hydrate_max_bytes` is left
 //! out (counted, its tree ends `Cut`) and the walk goes on to the files that fit, and to the later
-//! trees. A blob the cache holds, or that is queued or running already, costs the call nothing,
-//! and is judged against no bound: only the blobs and bytes newly queued count.
+//! trees. A blob the cache holds, or that is queued or running already, costs the call nothing
+//! against `hydrate_max_blobs` and `hydrate_max_bytes`: only the blobs and bytes newly queued
+//! count. For a hold every blob handed over is listed by the hold, though, and the hold lists at
+//! most `hydrate_max_blobs` of them (and all holds together a fixed number, `holds`): the walk is
+//! cut at the blob that would pass either. At most a fixed number of trees are walked at once over
+//! all holds; a hold's task waits for a turn before it takes its next tree.
 //!
 //! A call of the hydrate endpoint ([`LocalCache::hydrate`]) opens a hold for its trees, answers, and
 //! has the one task of the hold expand them (`drain`): each blob is handed to the queue for the hold
@@ -46,11 +50,12 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::holds::{HoldError, Spent};
+use super::holds::{HoldBlobError, HoldError, Spent};
 use super::metrics::{Turned, Walked};
 use super::prefetch::Prefetched;
-use super::source::{Blob, FillError, manifest_path};
-use super::{Inner, LocalCache};
+use super::source::{Blob, FillError, bounded, manifest_path};
+use super::stall::Tally;
+use super::{Inner, LocalCache, locked};
 use crate::journal::is_reserved;
 use crate::server::scoped::Scopes;
 use crate::tree_manifest::{
@@ -227,12 +232,18 @@ impl Call {
     }
 }
 
-/// The bytes of the file of the manifest `digest`.
+/// The bytes of the file of the manifest `digest`: at most `MAX_MANIFEST_BYTES` and one more, so
+/// that a file past the limit is never read whole and [`parse_manifest`] refuses it by its length.
 async fn read_file(path: &Path, digest: &TreeDigest) -> Result<Vec<u8>, Refusal> {
-    tokio::fs::read(path).await.map_err(|error| Refusal::Read {
-        digest: *digest,
-        kind: error.kind(),
-    })
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || bounded(&path))
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(std::convert::identity)
+        .map_err(|error| Refusal::Read {
+            digest: *digest,
+            kind: error.kind(),
+        })
 }
 
 /// A manifest being listed.
@@ -285,7 +296,11 @@ impl Inner {
         let handed = match &call.hold {
             Some((id, generation)) => match self.hold_blob((id, *generation), &call.tree, &blob) {
                 Ok(handed) => handed,
-                Err(_) => return Some(Bound::Released),
+                Err(HoldBlobError::Full) => {
+                    self.counters.turned(Turned::TooManyBlobs);
+                    return Some(Bound::Blobs);
+                }
+                Err(HoldBlobError::Hold(_)) => return Some(Bound::Released),
             },
             None => self.queue_blob(&blob),
         };
@@ -416,11 +431,24 @@ impl LocalCache {
     /// of its hold, so the bounds are the hold's.
     async fn drain(&self, at: (&str, u64), reads: Option<Arc<Scopes>>) {
         let mut call = Call::new(Limits::LIBRARY, Some(at), reads);
-        while let Some((tree, spent)) = self.inner.next_tree(at) {
+        let walks = Arc::clone(&locked(&self.inner.prefetch.holds).walks);
+        loop {
+            // A permit of the walks of the node, before the tree is taken from the hold's list: a
+            // hold that finds them all taken keeps its trees queued until a walk ends. The semaphore
+            // is never closed, so the permit is there.
+            let permit = {
+                let _waiting = Tally::new(&self.inner.counters.walks_waiting);
+                Arc::clone(&walks).acquire_owned().await.ok()
+            };
+            let Some((tree, spent)) = self.inner.next_tree(at) else {
+                break;
+            };
+            let _walking = Tally::new(&self.inner.counters.walks_running);
             call.resume(spent);
             let (_, how) = self.expand_one(&tree, &mut call).await;
             // A walk the hold's end cut leaves `Released`, which the next tree finds out above.
             self.inner.hold_walked(at, how, call.spent());
+            drop(permit);
         }
     }
 

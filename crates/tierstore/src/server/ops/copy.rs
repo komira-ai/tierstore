@@ -327,6 +327,7 @@ impl Server {
         if !holds(&conditions, &meta) {
             return Err(S3Error::from(Error::PreconditionFailed(from)));
         }
+        let slot = self.detached_slot()?;
         let permit = self.permit().await?;
         let copy = ObjectCopy {
             backend: Arc::clone(&self.backend),
@@ -336,7 +337,7 @@ impl Server {
             key: key.to_owned(),
             replaces,
         };
-        let made = detached(copy.run(permit)).await?;
+        let made = detached(slot, copy.run(permit)).await?;
         Ok(self.copied("CopyObjectResult", &made))
     }
 

@@ -12,7 +12,7 @@ use super::layout;
 use super::metrics::read;
 use super::pin_set::PinsFile;
 use super::testing::{Rig, digest, pattern};
-use super::{CacheConfig, Mode, PinAnswer, PinError, Tick};
+use super::{CacheConfig, Mode, PinAnswer, PinError, Tick, locked};
 use crate::{Backend as _, Error};
 
 const MOUNT: &str = "boot-1";
@@ -444,4 +444,54 @@ async fn a_blob_a_fill_kept_is_pinned_by_the_sha256_of_its_bytes() {
     assert!(super::blob_path(&rig.config.path, &first).exists());
     assert!(!super::blob_path(&rig.config.path, &pack.blobs[1].0).exists());
     assert_eq!(rig.cache.unpin(MOUNT, "tree-a"), Ok(1));
+}
+
+/// Asserts the answer past the bound of the edges: with room for three, a tree pins three blobs of
+/// the cache, and a second tree that asks to pin the same three is answered `refused` for each (each
+/// counted as used, nothing pinned for it), the gauge of the edges reads 3, and once the first tree
+/// unpins the second pins them. It would catch a pin past the bound that is answered as pinned.
+#[tokio::test]
+async fn a_pin_that_adds_an_edge_past_the_bound_is_refused_like_one_past_the_limit() {
+    let rig = small("tpins-edges", 1000);
+    let blobs = filled(&rig, 3, 10).await;
+    locked(&rig.cache.inner.index).pins.edges_max = 3;
+    let first = rig.cache.pin(MOUNT, "t1", &blobs).unwrap();
+    assert_eq!(
+        first,
+        PinAnswer {
+            pinned: 3,
+            refused: 0,
+            absent: 0
+        }
+    );
+    let second = rig.cache.pin(MOUNT, "t2", &blobs).unwrap();
+    assert_eq!(
+        second,
+        PinAnswer {
+            pinned: 0,
+            refused: 3,
+            absent: 0
+        }
+    );
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_pin_edges 3\n")
+    );
+
+    assert_eq!(rig.cache.unpin(MOUNT, "t1"), Ok(3));
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_pin_edges 0\n")
+    );
+    let again = rig.cache.pin(MOUNT, "t2", &blobs).unwrap();
+    assert_eq!(
+        again,
+        PinAnswer {
+            pinned: 3,
+            refused: 0,
+            absent: 0
+        }
+    );
 }

@@ -15,6 +15,9 @@
 //! set tree_list_ram_bytes <bytes>  {"ok":true,"tree_list_ram_bytes":<bytes>,"mount":"<id>"}
 //! ```
 //!
+//! A connection past [`MOST_CONNECTIONS`] open ones is answered `{"ok":false,"error":"busy"}` and
+//! closed; the client connects again.
+//!
 //! A request that is refused is answered `{"ok":false,"error":"<why>"}`. `attach` is answered when
 //! the tree's manifests are read and flattened. `detach` of a run that attached nothing is
 //! answered `not attached`. `stall_ms` is the time, in milliseconds, the opens under the run's
@@ -32,6 +35,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use rustix::event::{PollFd, PollFlags, poll};
@@ -39,9 +43,69 @@ use rustix::event::{PollFd, PollFlags, poll};
 use super::attach::Failure;
 use super::config::LEAST_TREE_LIST_RAM_BYTES;
 use super::core::{AttachError, Core};
+use crate::server::local_cache::fs_holders::Holder;
 
 /// The longest request, in bytes: a `detach-all-except` of about a thousand runs.
 const MAX_LINE: usize = 64 * 1024;
+
+/// The most connections served at once, a thread each. A node has about 150 runs at a time and a
+/// run holds a connection only while it attaches or detaches; 256 is those and the connections of
+/// a hand-over and of `detach-all-except` with room to spare, and 256 threads of about 80 KB
+/// resident each are about 20 MB. A connection past it is answered [`BUSY`] and closed.
+pub(super) const MOST_CONNECTIONS: usize = 256;
+
+/// What a connection past [`MOST_CONNECTIONS`] is answered.
+const BUSY: &str = "busy";
+
+/// The connections served now, and how many were refused.
+#[derive(Debug)]
+struct Sessions {
+    live: AtomicUsize,
+    refused: AtomicU64,
+    limit: usize,
+}
+
+/// A connection's place among the served ones, given back when it is dropped.
+struct Place(Arc<Sessions>);
+
+impl Sessions {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            live: AtomicUsize::new(0),
+            refused: AtomicU64::new(0),
+            limit,
+        })
+    }
+
+    /// A place for one more connection, or none (counted as refused) when `limit` are served.
+    fn take(self: &Arc<Self>) -> Option<Place> {
+        let taken = self
+            .live
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+                (live < self.limit).then_some(live + 1)
+            });
+        if taken.is_err() {
+            let _ = self.refused.fetch_add(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Place(Arc::clone(self)))
+    }
+
+    /// Tells the node the connections served now and the refusals since the start.
+    fn report(&self, core: &Core) {
+        core.report_holder(
+            Holder::ControlConnections,
+            (self.live.load(Ordering::Acquire), self.limit),
+            self.refused.load(Ordering::Acquire),
+        );
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = self.0.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// The answer to a request, as a line.
 fn answer(value: &serde_json::Value) -> String {
@@ -224,6 +288,8 @@ pub(in crate::server) struct Control {
     listener: Arc<UnixListener>,
     core: Arc<Core>,
     gate: Arc<Gate>,
+    /// The connections served.
+    sessions: Arc<Sessions>,
     acceptor: Option<Acceptor>,
     /// Whether the file at `path` is this instance's to remove.
     owns_path: bool,
@@ -258,6 +324,16 @@ impl Control {
         listener: UnixListener,
         path: &Path,
     ) -> std::io::Result<Self> {
+        Self::serve_bounded(core, listener, path, MOST_CONNECTIONS)
+    }
+
+    /// [`Control::serve_on`] serving at most `limit` connections at once.
+    fn serve_bounded(
+        core: Arc<Core>,
+        listener: UnixListener,
+        path: &Path,
+        limit: usize,
+    ) -> std::io::Result<Self> {
         let meta = std::fs::metadata(path)?;
         let mut control = Self {
             path: path.to_owned(),
@@ -265,6 +341,7 @@ impl Control {
             listener: Arc::new(listener),
             core,
             gate: Arc::new(Gate::default()),
+            sessions: Sessions::new(limit),
             acceptor: None,
             owns_path: true,
         };
@@ -278,6 +355,7 @@ impl Control {
         let (stopped, stop) = UnixStream::pair()?;
         let listener = Arc::clone(&self.listener);
         let (core, gate) = (Arc::clone(&self.core), Arc::clone(&self.gate));
+        let sessions = Arc::clone(&self.sessions);
         let thread = std::thread::Builder::new()
             .name("fs-control".to_owned())
             .spawn(move || {
@@ -294,11 +372,28 @@ impl Control {
                     }
                     // A connection that went away between the wait and the accept is not one.
                     listener.accept().into_iter().for_each(|(stream, _)| {
+                        let Some(place) = sessions.take() else {
+                            // The listener's connection does not block on Linux and may on BSD
+                            // and macOS: the answer is a few bytes and is never waited for.
+                            sessions.report(&core);
+                            let _ = stream.set_nonblocking(true);
+                            let _ = (&stream).write_all(answer(&refused(BUSY)).as_bytes());
+                            return;
+                        };
+                        sessions.report(&core);
                         // The listener does not block; on BSD and macOS a connection accepted from
                         // it does not either, and the session reads and waits.
                         let _ = stream.set_nonblocking(false);
                         let (core, gate) = (Arc::clone(&core), Arc::clone(&gate));
-                        let _ = std::thread::spawn(move || session(&core, &gate, stream));
+                        let sessions = Arc::clone(&sessions);
+                        // A thread that cannot be made drops the connection and its place.
+                        let _ = std::thread::Builder::new()
+                            .name("fs-control-session".to_owned())
+                            .spawn(move || {
+                                session(&core, &gate, stream);
+                                drop(place);
+                                sessions.report(&core);
+                            });
                     });
                 }
             })?;

@@ -140,8 +140,9 @@ pub(in crate::server) fn is_list(path: &std::path::Path) -> std::io::Result<bool
     Ok(first == TREE_LIST_V2_MAGIC)
 }
 
-/// The bytes of the file at `path`, at most [`MAX_MANIFEST_BYTES`] and one more.
-fn bounded(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+/// The bytes of the file at `path`, at most [`MAX_MANIFEST_BYTES`] and one more: a file past the
+/// limit is never read whole, and the caller finds it too large by the length.
+pub(in crate::server) fn bounded(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let _ = std::fs::File::open(path)?
         .take(MAX_MANIFEST_BYTES as u64 + 1)

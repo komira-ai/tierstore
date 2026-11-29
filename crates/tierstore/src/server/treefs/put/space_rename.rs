@@ -23,6 +23,7 @@
 //! readers had stopped would answer nothing until then.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use rustix::io::Errno;
@@ -33,16 +34,40 @@ use super::super::error::PutError;
 use super::super::names::{PutDir, is_part};
 use super::super::store::{Rename, StagedStore};
 use super::PutSpace;
+use crate::server::local_cache::fs_holders::Holder;
 use crate::server::treefs::locked;
+
+/// The most commits whose thread runs at once, one `fs-commit` thread each (about 64 KB resident,
+/// so 16 MB). A node uploads through 8 to 32 slots of its cache, so about a hundred commits at
+/// once upload or wait for the cache; 256 is more than that with room for the commits that wait for
+/// a release or another commit. A rename past it is answered `EBUSY` at once, its file stays staged
+/// and the job's next rename of it is taken again.
+pub(super) const MOST_COMMITS: usize = 256;
 
 /// The count of the commits whose thread runs, and what wakes a wait for none; and the uploads
 /// that run, and what wakes a wait for their end.
-#[derive(Default)]
 pub(super) struct Commits {
     count: Mutex<usize>,
     idle: Condvar,
     uploads: Mutex<Uploads>,
     uploaded: Condvar,
+    /// The most commits counted at once.
+    limit: AtomicUsize,
+    /// The renames refused for want of room, since the start.
+    refused: AtomicU64,
+}
+
+impl Default for Commits {
+    fn default() -> Self {
+        Self {
+            count: Mutex::new(0),
+            idle: Condvar::new(),
+            uploads: Mutex::new(Uploads::default()),
+            uploaded: Condvar::new(),
+            limit: AtomicUsize::new(MOST_COMMITS),
+            refused: AtomicU64::new(0),
+        }
+    }
 }
 
 /// The uploads of the commits that run now, each by the number it was given when it began.
@@ -80,9 +105,15 @@ impl Drop for Uploading<'_> {
 struct Counted(Arc<Commits>);
 
 impl Counted {
-    fn begin(commits: &Arc<Commits>) -> Self {
-        *locked(&commits.count) += 1;
-        Self(Arc::clone(commits))
+    /// Counts a commit that begins now, or none (counted as refused) when the most are counted.
+    fn begin(commits: &Arc<Commits>) -> Option<Self> {
+        let mut count = locked(&commits.count);
+        if *count >= commits.limit.load(Ordering::Acquire) {
+            let _ = commits.refused.fetch_add(1, Ordering::AcqRel);
+            return None;
+        }
+        *count += 1;
+        Some(Self(Arc::clone(commits)))
     }
 }
 
@@ -222,15 +253,20 @@ impl PutSpace {
         Errno::BUSY
     }
 
-    /// Runs the rename on a thread of its own, or on this one if that cannot be made.
+    /// Runs the rename on a thread of its own, or on this one if that cannot be made; or answers
+    /// `EBUSY` at once, with nothing done, when [`MOST_COMMITS`] threads run.
     fn hand_off<F>(self: &Arc<Self>, plan: Plan, done: F)
     where
         F: FnOnce(Result<(), Errno>) + Send + 'static,
     {
+        let Some(counted) = Counted::begin(&self.commits) else {
+            self.report_commits();
+            return done(Err(Errno::BUSY));
+        };
+        self.report_commits();
         // The job stays here until a thread takes it, so that a thread that is not made leaves it.
         let job = Arc::new(Mutex::new(Some((plan, done))));
         let (space, slot) = (Arc::clone(self), Arc::clone(&job));
-        let counted = Counted::begin(&self.commits);
         let spawned = if self.no_threads.load(std::sync::atomic::Ordering::Acquire) {
             Err(std::io::Error::other("no thread was made"))
         } else {
@@ -238,10 +274,12 @@ impl PutSpace {
                 .name("fs-commit".to_owned())
                 .spawn(move || {
                     // Counted until the answer is written.
-                    let _counted = counted;
+                    let counted = counted;
                     let _ = locked(&slot)
                         .take()
                         .map(|(plan, done)| done(space.run(&plan)));
+                    drop(counted);
+                    space.report_commits();
                 })
         };
         if let Err(error) = spawned {
@@ -251,7 +289,19 @@ impl PutSpace {
             let _ = locked(&job)
                 .take()
                 .map(|(plan, done)| done(self.run(&plan)));
+            self.report_commits();
         }
+    }
+
+    /// Tells the node the commits that run on a thread of their own, their limit and the renames
+    /// refused.
+    fn report_commits(&self) {
+        let held = *locked(&self.commits.count);
+        self.uploader.report(
+            Holder::PutCommits,
+            (held, self.commits.limit.load(Ordering::Acquire)),
+            self.commits.refused.load(Ordering::Acquire),
+        );
     }
 
     /// Waits until every commit that runs on a thread of its own has answered its request: for a
@@ -288,6 +338,18 @@ impl PutSpace {
                 uploads.running.first().is_some_and(|first| *first < mark)
             })
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+
+    /// Makes the most commits that run on a thread of their own at once `limit`.
+    #[cfg(test)]
+    pub(in crate::server) fn limit_commits(&self, limit: usize) {
+        self.commits.limit.store(limit, Ordering::Release);
+    }
+
+    /// The renames refused because the most commits ran.
+    #[cfg(test)]
+    pub(in crate::server) fn commits_refused(&self) -> u64 {
+        self.commits.refused.load(Ordering::Acquire)
     }
 
     /// The commits that run on a thread of their own and have not answered yet.

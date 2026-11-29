@@ -444,3 +444,46 @@ fn a_hold_ends_a_commit_that_waits_for_a_release_at_once() {
         Err(Errno::BUSY)
     );
 }
+
+/// With the most commits at two and both uploads held at the upstream, a third and a fourth
+/// rename are answered `EBUSY` at once on the calling thread, with their files left staged and no
+/// thread made; the commits counted never pass two and the refusals are counted; the two held
+/// ones finish when the upstream lets go; and the rename of a refused file after that is taken
+/// and uploads.
+#[test]
+fn commits_stop_at_the_limit_and_a_refused_rename_is_taken_again() {
+    let rig = SpaceRig::new("put-rename-limit");
+    let puts = Arc::clone(&rig.puts);
+    let space = Arc::new(rig.space);
+    space.limit_commits(2);
+    let dir = nonce(&space);
+    for name in ["a", "b", "c", "d"] {
+        staged(&space, dir, &format!("{name}.part"), name.as_bytes());
+    }
+    puts.hold();
+    let admitted = [
+        rename(&space, dir, "a.part", "a"),
+        rename(&space, dir, "b.part", "b"),
+    ];
+    puts.wait_for_held(2);
+    assert_eq!(space.commits_running(), 2);
+    for name in ["c", "d"] {
+        let (result, on, _) = rename(&space, dir, &format!("{name}.part"), name)
+            .try_recv()
+            .unwrap();
+        assert_eq!(result, Err(Errno::BUSY));
+        assert_eq!(on, thread::current().id());
+        assert_eq!(space.commits_running(), 2);
+    }
+    assert_eq!(space.commits_refused(), 2);
+    assert_eq!(space.lookup(dir, "c.part").unwrap().unwrap().size, 1);
+    puts.let_go();
+    for answers in admitted {
+        assert_eq!(answers.recv().unwrap().0, Ok(()));
+    }
+    space.drain_commits();
+    assert_eq!(space.commits_running(), 0);
+    assert_eq!(rename(&space, dir, "c.part", "c").recv().unwrap().0, Ok(()));
+    assert_eq!(puts.object(&format!("{DIR}/c")).unwrap(), b"c");
+    assert_eq!(puts.object(&format!("{DIR}/d")), None);
+}

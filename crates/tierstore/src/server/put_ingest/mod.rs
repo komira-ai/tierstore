@@ -40,7 +40,15 @@
 //! the declarations it saw for when it takes the lock again; its successor finds the files with its
 //! first scan, and refuses those whose declaration it did not see. At the halt the puts that are
 //! running are let finish; none is started.
+//!
+//! # What it holds
+//!
+//! The ledger, the queue of files waiting for a put and a whole scan each hold at most a bound of
+//! names, files and directories (`bounds`). A name or a file past a bound is counted, not
+//! recorded or queued, and left on disk for the next whole scan; a scan that stopped at a bound
+//! does not make the ledger forget the directories it did not read.
 
+mod bounds;
 pub(in crate::server) mod chunks;
 pub(in crate::server) mod config;
 mod ledger;
@@ -52,6 +60,8 @@ mod watch_linux;
 #[cfg(target_os = "macos")]
 mod watch_macos;
 
+#[cfg(test)]
+mod bounds_tests;
 #[cfg(test)]
 mod ledger_tests;
 #[cfg(test)]
@@ -83,6 +93,7 @@ use tokio::task::{self, JoinSet};
 
 use super::local_cache::{LocalCache, Mode};
 use crate::{Clock, Error, PutOutcome, SystemClock, TreeDigest};
+use bounds::Bounds;
 use ledger::{FileId, Ledger, Verdict};
 use names::{JobDir, Name, Place, name_of, place};
 pub(in crate::server) use store::Refusal;
@@ -143,6 +154,8 @@ pub(in crate::server) struct PutIngest {
     root: PathBuf,
     clock: Arc<dyn Clock>,
     reports: Option<mpsc::UnboundedSender<Report>>,
+    /// What the ledger, the queue and a scan hold at most (`bounds`).
+    bounds: Bounds,
 }
 
 impl PutIngest {
@@ -153,7 +166,14 @@ impl PutIngest {
             root,
             clock: Arc::new(SystemClock),
             reports: None,
+            bounds: Bounds::default(),
         }
+    }
+
+    /// The same, holding what `bounds` allow.
+    #[cfg(test)]
+    fn within(self, bounds: Bounds) -> Self {
+        Self { bounds, ..self }
     }
 
     /// The same, on `clock`, telling what it does to `reports`.
@@ -173,7 +193,7 @@ impl PutIngest {
     /// Ingests until `halt` is notified, while the cache holds the lock of its directory.
     pub(in crate::server) async fn serve(self, halt: Arc<Notify>) {
         let mut modes = self.cache.watch_mode();
-        let mut ledger = Ledger::default();
+        let mut ledger = Ledger::within(&self.bounds);
         loop {
             let writable = *modes.borrow_and_update() == Mode::ReadWrite;
             if writable {
@@ -328,6 +348,7 @@ impl<'a> Run<'a> {
         if rescan {
             self.scan().await;
         }
+        self.publish();
     }
 
     /// Records a declaration, and puts the file it is for if it was found waiting for it.
@@ -349,7 +370,7 @@ impl<'a> Run<'a> {
             return;
         }
         if self.puts.len() >= MOST_PUTS {
-            let _ = self.queue.insert(id);
+            self.enqueue(id);
             return;
         }
         match self.ledger.verdict(&id, self.ingest.clock.now()) {
@@ -360,6 +381,27 @@ impl<'a> Run<'a> {
             }
             Verdict::Running | Verdict::Wait => {}
         }
+    }
+
+    /// Queues `id` for the next put that comes free, unless the queue holds `bounds.queued` files
+    /// and not this one: the file is counted and left on disk, and the next whole scan offers it
+    /// again.
+    fn enqueue(&mut self, id: FileId) {
+        let gauges = self.ingest.cache.ingest_gauges();
+        if self.queue.len() >= self.ingest.bounds.queued && !self.queue.contains(&id) {
+            gauges.count_queue_full();
+            return;
+        }
+        let _ = self.queue.insert(id);
+        gauges.set_queued(self.queue.len());
+    }
+
+    /// Says what the ledger and the queue hold now.
+    fn publish(&self) {
+        let (declared, undeclared) = self.ledger.sizes();
+        let gauges = self.ingest.cache.ingest_gauges();
+        gauges.set_ledger(declared, undeclared, self.ledger.skipped());
+        gauges.set_queued(self.queue.len());
     }
 
     /// Starts the put of `id`.
@@ -394,6 +436,7 @@ impl<'a> Run<'a> {
             };
             self.consider(next);
         }
+        self.publish();
     }
 
     /// Takes the outcome of a put.
@@ -451,12 +494,25 @@ impl<'a> Run<'a> {
     /// A whole scan of the root (see the module docs).
     async fn scan(&mut self) {
         let root = self.ingest.root.clone();
-        let found = tokio::task::spawn_blocking(move || scan::scan(&root)).await;
+        let bounds = self.ingest.bounds;
+        let found = tokio::task::spawn_blocking(move || scan::scan_within(&root, &bounds)).await;
         let found = found.unwrap_or_default();
+        let gauges = self.ingest.cache.ingest_gauges();
+        gauges.set_scan_dirs(found.jobs.len() + found.builds.len());
+        if found.truncated {
+            gauges.count_scan_truncated();
+            tracing::warn!(
+                "tierstore: a whole scan of the put root stopped at its bound; the next one reads the rest"
+            );
+        }
         let now = self.ingest.clock.now();
         let old = |changed: u64| now.saturating_sub(changed) >= ABANDONED_MS;
         let live = found.jobs.keys().cloned().collect();
-        self.ledger.keep_only(&live);
+        // A scan that stopped at a bound did not see every directory: what concerns the others
+        // is kept.
+        if !found.truncated {
+            self.ledger.keep_only(&live);
+        }
         for (dir, job) in found.jobs {
             for (name, sha256) in job.declared {
                 let _ = self.ledger.declare(&dir, &name, sha256);
@@ -474,6 +530,7 @@ impl<'a> Run<'a> {
                 self.ingest.report(Report::Abandoned { dir: build });
             }
         }
+        self.publish();
         self.ingest.report(Report::Scanned);
     }
 

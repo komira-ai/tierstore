@@ -5,17 +5,20 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use super::super::metrics::{Turned, Walked, read};
 use super::super::pack_testing::{Pack, distinct};
 use super::super::prefetch::Prefetched;
-use super::super::source::blob_path;
+use super::super::source::{Blob, blob_path};
 use super::super::testing::{Rig, digest, until};
 use super::super::{CacheConfig, locked};
 use super::{Bound, Limits, Refusal, TooManyTrees, Tree, read_file};
 use crate::Op;
-use crate::tree_manifest::{MAX_DEPTH, MAX_ENTRIES, TreeDigest, TreeError};
+use crate::tree_manifest::{
+    MAX_DEPTH, MAX_ENTRIES, MAX_MANIFEST_BYTES, TreeDigest, TreeError, parse_manifest,
+};
 
 /// An object of the upstream named by its digest.
 struct Stored {
@@ -738,4 +741,130 @@ async fn the_counters_of_the_expansion_after_a_scripted_run() {
     ] {
         assert!(text.contains(&format!("{line}\n")), "{line}\n{text}");
     }
+}
+
+/// Asserts that the read of a manifest's file stops at the cap of a manifest and one byte: a file
+/// of exactly `MAX_MANIFEST_BYTES` is read whole and parses as too short a manifest to be one, a
+/// file of one byte more is read whole and refused by its size, and a file of ten MiB more than that
+/// gives the same `MAX_MANIFEST_BYTES + 1` bytes, never its length. It would catch a read that
+/// takes the whole file of a cached blob that was named as a tree.
+#[tokio::test]
+async fn a_cached_object_named_as_a_manifest_is_read_to_the_cap_and_one_byte_and_refused() {
+    let rig = rig("texpand-big");
+    let tree = TreeDigest::of(b"a blob named as a tree");
+    let path = rig.dir.path().join("big");
+    let file = std::fs::File::create(&path).unwrap();
+    let cap = MAX_MANIFEST_BYTES as u64;
+
+    file.set_len(cap).unwrap();
+    assert_eq!(
+        read_file(&path, &tree).await.unwrap().len(),
+        MAX_MANIFEST_BYTES
+    );
+    file.set_len(cap + 1).unwrap();
+    assert_eq!(
+        read_file(&path, &tree).await.unwrap().len(),
+        MAX_MANIFEST_BYTES + 1
+    );
+    file.set_len(cap + 10 * 1024 * 1024).unwrap();
+    let bytes = read_file(&path, &tree).await.unwrap();
+    assert_eq!(bytes.len(), MAX_MANIFEST_BYTES + 1);
+    let size = MAX_MANIFEST_BYTES + 1;
+    assert_eq!(
+        parse_manifest(&bytes, &tree).unwrap_err(),
+        TreeError::ManifestTooLarge { size }
+    );
+}
+
+/// Asserts that a hold lists at most `hydrate_max_blobs` blobs of a tree whose blobs the cache holds
+/// all: with a bound of 2 and four files, the walk ends `cut` at the third, the hold lists two
+/// (the gauge reads 2), the third is counted as `too_many_blobs`, and the release says the two
+/// were present and the tree was cut. It would catch a walk that lists every blob the cache holds
+/// because none of them costs a fill.
+#[tokio::test]
+async fn a_walk_over_blobs_the_cache_holds_is_cut_at_the_holds_bound() {
+    let rig = rig_with("texpand-hold-cap", |config| config.prefetch.max_blobs = 2);
+    let mut blobs = Vec::new();
+    for n in 1..=4 {
+        let blob = stored(&rig, n, 300).await;
+        let whole = Blob {
+            sha256: &blob.sha,
+            size: blob.len,
+            from: &blob.key,
+            offset: 0,
+        };
+        assert_eq!(rig.cache.fill_blob(&whole).await, Ok(()));
+        blobs.push(blob);
+    }
+    let files: Vec<String> = blobs
+        .iter()
+        .enumerate()
+        .map(|(n, blob)| blob.file(&format!("f{n}")))
+        .collect();
+    let root = manifest(&rig, &files).await;
+
+    assert_eq!(rig.cache.hydrate(("h", "k"), None, &[root], None), Ok(1));
+    let counters = rig.cache.counters();
+    until("the tree is cut", || counters.trees(Walked::Cut) == 1).await;
+    assert_eq!(counters.turned_count(Turned::TooManyBlobs), 1);
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_hold_blobs 2\n")
+    );
+    let released = rig.cache.release_hold("h").unwrap();
+    assert_eq!(
+        (released.present, released.cut, released.expanded),
+        (2, 1, 0)
+    );
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_hold_blobs 0\n")
+    );
+}
+
+/// Asserts that the holds expand at most the node's number of trees at once and that a hold that
+/// finds them taken waits with its tree unwalked: with one permit and three holds of one tree each,
+/// the manifest fetches held at the upstream, one walk runs and two tasks wait (the gauges read 1
+/// and 2) and only one manifest is asked for; when the upstream answers, all three trees end
+/// expanded and both gauges read 0. It would catch a task per hold that walks whenever it is asked.
+#[tokio::test]
+async fn holds_past_the_walk_bound_wait_with_their_trees_unwalked() {
+    let rig = rig("texpand-walks");
+    locked(&rig.cache.inner.prefetch.holds).walks = Arc::new(tokio::sync::Semaphore::new(1));
+    let mut roots = Vec::new();
+    for n in 1..=3 {
+        let blob = stored(&rig, n, 100).await;
+        roots.push(manifest(&rig, &[blob.file("f")]).await);
+    }
+    let gate = rig.tamper.hold();
+    for (n, root) in roots.iter().enumerate() {
+        let hold = format!("h{n}");
+        assert_eq!(
+            rig.cache
+                .hydrate((hold.as_str(), "k"), None, &[*root], None),
+            Ok(1)
+        );
+    }
+    let counters = rig.cache.counters();
+    until("one walk runs and two wait", || {
+        read(&counters.walks_running) == 1 && read(&counters.walks_waiting) == 2
+    })
+    .await;
+    let asked: u64 = roots
+        .iter()
+        .map(|root| rig.calls_on(Op::Get, &key_of(root)))
+        .sum();
+    assert_eq!(asked, 1);
+
+    gate.add_permits(64);
+    until("every tree is expanded", || {
+        counters.trees(Walked::Expanded) == 3
+    })
+    .await;
+    assert_eq!(
+        (read(&counters.walks_running), read(&counters.walks_waiting)),
+        (0, 0)
+    );
 }

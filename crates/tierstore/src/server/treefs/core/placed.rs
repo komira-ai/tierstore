@@ -43,10 +43,11 @@ use crate::tree_manifest::{
 use super::super::fills::{AskError, Place, PlacedTree, Report, Until};
 use super::super::ino;
 use super::super::tree::Tree;
+use super::bounded::TOO_MANY_READS;
 use super::fetched::{Fetched, TreeAsked};
 use super::loaded::Loaded;
 use super::said::Failing;
-use super::{Core, Errno, Looked, locked};
+use super::{Core, Errno, Looked};
 use crate::server::local_cache::{FILL_SOCKET_CONCURRENCY, is_list, manifest_path};
 use crate::tree_image_list::ImageFileError;
 
@@ -232,6 +233,11 @@ impl Core {
     /// above, so a manifest the node did not fill (it failed)
     /// is filled by the read itself, and fails the read in the words it did before.
     ///
+    /// A read of manifests takes one of [`MOST_TREE_READS`](super::bounded::MOST_TREE_READS)
+    /// permits first, waiting for one while there is time before the end of [`TREE_READ`]; it fails
+    /// with [`TOO_MANY_READS`] when it has none by then, and holds the permit until the manifests
+    /// are flattened.
+    ///
     /// A root whose file begins as a version 2 tree list is that list, the whole tree: the read
     /// stops at it, with no manifest read, and the tree is the list, mapped from the cache's file
     /// of the object and walked for its shape, not hashed again (the fill checked it against the
@@ -265,6 +271,11 @@ impl Core {
             end_ms: self
                 .now()
                 .saturating_add(u64::try_from(TREE_READ.as_millis()).unwrap_or(u64::MAX)),
+        };
+        // The permit is held until the manifests are flattened (the read holds them and the
+        // entries only until then); a read that finds none by `until` is refused.
+        let Some(permit) = self.tree_reads.enter(&until) else {
+            return Err(Unread::Failed(TOO_MANY_READS.to_owned()));
         };
         let root = manifest_path(&self.settings.cache_path, &digest.to_string());
         if std::fs::metadata(&root).is_err() {
@@ -313,6 +324,7 @@ impl Core {
         if let Some(hook) = super::locked(&self.hooks.flattened).as_ref() {
             hook(self);
         }
+        drop(permit);
         self.fills.report(Report::Fetched(fetched.counts()));
         self.fills.report(Report::Levels(fetched.levels()));
         if list.load(Ordering::Acquire) {
@@ -416,7 +428,7 @@ impl Core {
             }
             Place::Dir => {
                 let ino = dir_ino(&path);
-                let _ = locked(&self.dirs).insert(ino, path);
+                self.dirs.note(ino, path);
                 Ok(Looked::Found(self.namespace(ino)))
             }
             Place::Nothing => Err(Errno::NoEnt),
@@ -494,18 +506,22 @@ impl Core {
     /// [`Errno::NoEnt`] for a number that is no such directory now, [`Errno::Io`] for a cache
     /// that does not answer.
     pub(in crate::server::treefs) fn dir_path(&self, dir: u64) -> Result<String, Errno> {
-        if let Some(path) = locked(&self.dirs).get(&dir) {
-            return Ok(path.clone());
+        if let Some(path) = self.dirs.get(dir) {
+            return Ok(path);
         }
         let paths = self.fills.mounted().map_err(|why| self.asked("", &why))?;
-        let mut dirs = locked(&self.dirs);
+        let mut found = None;
         for path in &paths {
             for (at, _) in path.match_indices('/') {
                 let above = &path[..at];
-                let _ = dirs.insert(dir_ino(above), above.to_owned());
+                let ino = dir_ino(above);
+                if ino == dir {
+                    found = Some(above.to_owned());
+                }
+                self.dirs.note(ino, above.to_owned());
             }
         }
-        dirs.get(&dir).cloned().ok_or(Errno::NoEnt)
+        found.ok_or(Errno::NoEnt)
     }
 
     /// The inode of the directory that holds the root of `tree`: `trees/` for a tree of manifests;
@@ -518,9 +534,7 @@ impl Core {
             return ino::ROOT;
         };
         let ino = dir_ino(above);
-        let _ = locked(&self.dirs)
-            .entry(ino)
-            .or_insert_with(|| above.to_owned());
+        self.dirs.note_if_new(ino, above);
         ino
     }
 

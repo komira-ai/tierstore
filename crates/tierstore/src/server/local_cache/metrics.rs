@@ -276,6 +276,10 @@ const PREFETCH_FILLS: &str = "tierstore_cache_prefetch_fills_total";
 const PREFETCH_PROMOTIONS: &str = "tierstore_cache_prefetch_promotions_total";
 const PREFETCH_QUEUE_DEPTH: &str = "tierstore_cache_prefetch_queue_depth";
 const HOLDS_OPEN: &str = "tierstore_cache_holds_open";
+const HOLD_BLOBS: &str = "tierstore_cache_hold_blobs";
+const WALKS_RUNNING: &str = "tierstore_cache_walks_running";
+const WALKS_WAITING: &str = "tierstore_cache_walks_waiting";
+const PIN_EDGES: &str = "tierstore_cache_pin_edges";
 const HYDRATE_REQUESTS: &str = "tierstore_cache_hydrate_requests_total";
 const HOLD_HANDOVERS: &str = "tierstore_cache_hold_handovers_total";
 const HYDRATE_BLOBS: &str = "tierstore_cache_hydrate_blobs_total";
@@ -293,7 +297,7 @@ const PREFETCH_QUEUED_BYTES: &str = "tierstore_provider_prefetch_queued_bytes";
 const PREFETCH_SKIPPED: &str = "tierstore_provider_prefetch_skipped_total";
 
 /// The families of one sample, with their kinds, in the order `/metricz` shows them.
-pub(super) const PLAIN: [(&str, &str); 36] = [
+pub(super) const PLAIN: [(&str, &str); 39] = [
     (HITS, COUNTER),
     (MISSES, COUNTER),
     (BYTES_SERVED_LOCAL, COUNTER),
@@ -324,6 +328,9 @@ pub(super) const PLAIN: [(&str, &str); 36] = [
     (PREFETCH_PROMOTIONS, COUNTER),
     (PREFETCH_QUEUE_DEPTH, GAUGE),
     (HOLDS_OPEN, GAUGE),
+    (HOLD_BLOBS, GAUGE),
+    (WALKS_RUNNING, GAUGE),
+    (WALKS_WAITING, GAUGE),
     (HYDRATE_REQUESTS, COUNTER),
     (HOLD_HANDOVERS, COUNTER),
     (FILL_SOCKET_WAITING, GAUGE),
@@ -407,6 +414,13 @@ pub struct Counters {
     pub(super) prefetch_promotions: AtomicU64,
     /// The holds open now (a gauge, set when a hold opens or ends).
     pub(super) holds_open: AtomicU64,
+    /// The blobs the open holds list now, over all holds (a gauge, set when a hold lists a blob
+    /// or ends).
+    pub(super) hold_blobs: AtomicU64,
+    /// The trees being expanded now, by the tasks of the holds (a gauge).
+    pub(super) walks_running: AtomicU64,
+    /// The tasks of holds that wait for a permit to expand a tree now (a gauge).
+    pub(super) walks_waiting: AtomicU64,
     /// The hydrate calls the cache accepted.
     pub(super) hydrate_requests: AtomicU64,
     /// The trees of a hold whose pins moved to an attachment.
@@ -624,6 +638,9 @@ impl Counters {
             read(&self.prefetch_promotions),
             queue_depth,
             read(&self.holds_open),
+            read(&self.hold_blobs),
+            read(&self.walks_running),
+            read(&self.walks_waiting),
             read(&self.hydrate_requests),
             read(&self.hold_handovers),
             read(&self.socket_waiting),
@@ -689,11 +706,17 @@ impl LocalCache {
             inner.socket_running(),
         );
         text.push_str(&short_objects(inner.upstream.short_objects()));
-        text.push_str(&inner.extents.counters.render(entries, filled));
+        text.push_str(&inner.extents.counters.render(
+            entries,
+            filled,
+            inner.extents.flights_running(),
+        ));
         text.push_str(&inner.starts.render());
         let queued = &inner.queued_reads;
         text.push_str(&queued_reads(queued.bytes(), queued.skipped()));
         text.push_str(&inner.preparations.render());
+        text.push_str(&pin_edges(locked(&inner.index).pins.edges() as u64));
+        text.push_str(&inner.ingest_gauges.render());
         text
     }
 }
@@ -705,6 +728,11 @@ pub(super) fn queued_reads(bytes: u64, skipped: u64) -> String {
         "# TYPE {PREFETCH_QUEUED_BYTES} {GAUGE}\n{PREFETCH_QUEUED_BYTES} {bytes}\n\
          # TYPE {PREFETCH_SKIPPED} {COUNTER}\n{PREFETCH_SKIPPED} {skipped}\n"
     )
+}
+
+/// The family of the pins' edges: the gauge of the (owner, blob) pairs the pins hold now.
+pub(super) fn pin_edges(edges: u64) -> String {
+    format!("# TYPE {PIN_EDGES} {GAUGE}\n{PIN_EDGES} {edges}\n")
 }
 
 /// The families of what the upstream did after its writes that failed

@@ -8,7 +8,7 @@ use tokio::task::JoinHandle;
 use super::super::pack_testing::Pack;
 use super::super::testing::{Rig, digest, until};
 use super::fill::CHUNKS_AT_ONCE;
-use super::fill_tests::{data, fill};
+use super::fill_tests::{data, fill, pack_in};
 use super::{RangeError, RangeWant};
 use crate::Op;
 
@@ -128,4 +128,69 @@ async fn a_range_from_inside_the_pack_ends_with_a_shorter_chunk() {
     let file = std::fs::read(data(&rig, &pack)).unwrap();
     assert_eq!(file[250..4750], pack.bytes()[250..4750]);
     assert_eq!(rig.cache.extents_held(), (1, 4500));
+}
+
+/// A fill of `[from, to)` of `pack`, under the digest of its true bytes, on a task of its own.
+fn spawn_range(rig: &Rig, pack: &Pack, from: u64, to: u64) -> JoinHandle<Result<(), RangeError>> {
+    let cache = rig.cache.clone();
+    let (key, sha) = (
+        pack.key.clone(),
+        digest(&pack.bytes()[from as usize..to as usize]),
+    );
+    tokio::spawn(async move {
+        let want = RangeWant {
+            pack: &key,
+            known: None,
+            offset: from,
+            len: to - from,
+            sha256: &sha,
+        };
+        cache.fill_range(&want).await
+    })
+}
+
+/// Asserts that the table of flights holds at most its bound and that a request past it is answered
+/// `busy` at once: with room for two flights held at the upstream, a third range is refused with no
+/// flight started (the gauge reads 2, the refusals 1), a request for a range that is in flight joins
+/// it and is not refused, and when the upstream answers the table is empty and the refused range
+/// fills. It would catch a request that starts a task whatever the table holds.
+#[tokio::test]
+async fn flights_past_the_bound_are_refused_busy_and_a_joining_request_is_not() {
+    let rig = Rig::new("tsext-flights-bound");
+    let pack = pack_in(&rig).await;
+    rig.cache
+        .inner
+        .extents
+        .flights_max
+        .store(2, Ordering::Relaxed);
+    let gate = rig.tamper.hold();
+    let first = spawn_range(&rig, &pack, 0, 100);
+    let second = spawn_range(&rig, &pack, 1000, 1100);
+    until("two flights run", || {
+        rig.cache.inner.extents.flights_running() == 2
+    })
+    .await;
+
+    assert_eq!(fill(&rig, &pack, 2000, 2100).await, Err(RangeError::Busy));
+    let joined = spawn_range(&rig, &pack, 0, 100);
+    settle().await;
+    let extents = &rig.cache.inner.extents;
+    assert_eq!(extents.flights_running(), 2);
+    assert_eq!(extents.counters.flights_refused.load(Ordering::Relaxed), 1);
+    let text = rig.cache.metrics();
+    assert!(
+        text.contains("tierstore_cache_extent_flights 2\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("tierstore_cache_extent_flights_refused_total 1\n"),
+        "{text}"
+    );
+
+    gate.add_permits(64);
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    joined.await.unwrap().unwrap();
+    assert_eq!(rig.cache.inner.extents.flights_running(), 0);
+    fill(&rig, &pack, 2000, 2100).await.unwrap();
 }

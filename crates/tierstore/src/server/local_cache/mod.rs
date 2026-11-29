@@ -138,9 +138,12 @@ mod evict;
 pub(super) mod expand;
 mod extents;
 mod fill;
+pub(super) mod fs_bounds;
+pub(super) mod fs_holders;
 mod hold;
 pub(super) mod holds;
 mod index;
+mod ingest_gauges;
 mod keep;
 pub mod large;
 pub(super) mod layout;
@@ -287,6 +290,7 @@ use index::Index;
 use keep::Sent;
 use layout::{Name, name_of};
 use metrics::{add, bump};
+pub(super) use ingest_gauges::IngestGauges;
 pub(super) use preparations::{Preparations, Preparing};
 pub(super) use queued_reads::QueuedReads;
 use revalidate::Verdict;
@@ -535,6 +539,8 @@ pub(super) struct Inner {
     queued_reads: Arc<queued_reads::QueuedReads>,
     /// The counts of the mount provider's sources and preparations (`preparations`).
     preparations: Arc<preparations::Preparations>,
+    /// The sizes of the put ingest and of the hand-off's control socket (`ingest_gauges`).
+    ingest_gauges: Arc<ingest_gauges::IngestGauges>,
     /// Whether a pass of the eviction is running.
     evicting: AtomicBool,
     /// Whether this cache may write to its directory, and the lock that says so.
@@ -666,6 +672,7 @@ impl LocalCache {
             starts: starts::Starts::default(),
             queued_reads: Arc::default(),
             preparations: Arc::default(),
+            ingest_gauges: Arc::default(),
             evicting: AtomicBool::new(false),
             hold: Hold::new(standing),
             large: std::sync::OnceLock::new(),
