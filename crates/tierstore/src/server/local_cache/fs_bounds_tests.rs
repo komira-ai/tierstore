@@ -2,7 +2,7 @@
 //! gauges taking the last report, the counters adding what each process's totals grew by, the
 //! families in the order of the mounts, and the bound on the mounts.
 
-use super::{FsBounds, MOST_MOUNTS};
+use super::{FsBounds, MOST_MOUNTS, PROCESSES};
 use crate::server::local_cache::testing::Rig;
 
 fn report(mount: &str, process: u64, gauges: [u64; 4], totals: [u64; 2]) -> FsBounds {
@@ -125,4 +125,28 @@ fn mounts_past_the_bound_are_not_kept() {
     rig.cache
         .fs_bounds_reported(report("m000", 1, [9, 0, 0, 0], [0, 0]));
     assert!(families(&rig).contains(&"tierstore_fs_known_dirs{mount=\"m000\"} 9".to_owned()));
+}
+
+/// Asserts that a mount keeps the last totals of its latest processes only: a process the node
+/// stopped keeping, past the bound on the processes of a mount, counts its whole total again when
+/// it reports.
+#[test]
+fn a_process_past_the_bound_of_a_mount_counts_its_whole_total_again() {
+    let rig = Rig::new("fs-holds-processes");
+    let cleared = |rig: &Rig| -> String {
+        families(rig)
+            .into_iter()
+            .find(|line| line.starts_with("tierstore_fs_tree_read_counts_cleared_total{"))
+            .and_then(|line| line.rsplit(' ').next().map(str::to_owned))
+            .unwrap()
+    };
+    let processes = u64::try_from(PROCESSES).unwrap();
+    for process in 1..=processes + 1 {
+        rig.cache
+            .fs_bounds_reported(report("m", process, [0, 0, 0, 0], [0, 1]));
+    }
+    assert_eq!(cleared(&rig), (processes + 1).to_string());
+    rig.cache
+        .fs_bounds_reported(report("m", 1, [0, 0, 0, 0], [0, 1]));
+    assert_eq!(cleared(&rig), (processes + 2).to_string());
 }

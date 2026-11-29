@@ -57,6 +57,10 @@ fn read_counts_stay_at_the_bound_and_a_cleared_tree_counts_from_one() {
         assert!(counts.len() <= 4, "{} counts after {number}", counts.len());
     }
     assert_eq!(counts.cleared(), 2);
+    // At the bound, a tree the map counts already is counted on, and nothing is cleared.
+    assert_eq!(counts.len(), 4);
+    assert_eq!(counts.add(12), 2);
+    assert_eq!(counts.cleared(), 2);
     assert_eq!(counts.get(1), 0);
     assert_eq!(counts.add(1), 1);
     assert_eq!(counts.add(1), 2);

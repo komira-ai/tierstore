@@ -59,3 +59,7 @@ impl Core {
         self.report_holder(Holder::AttachFailures, (held, MOST_FAILURES), total);
     }
 }
+
+#[cfg(test)]
+#[path = "holders_tests.rs"]
+mod tests;
