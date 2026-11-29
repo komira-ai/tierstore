@@ -370,11 +370,6 @@ impl Staged {
         })
     }
 
-    /// Where the file is.
-    pub(super) fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// Writes the end of the file to the operating system, so that a name linked to it is whole
     /// for every reader. It does not make the bytes durable: the cache is a copy, and a file a
     /// power cut left short is found by the size check of every open (see `open_whole`).

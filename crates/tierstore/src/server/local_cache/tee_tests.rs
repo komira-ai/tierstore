@@ -309,13 +309,13 @@ async fn a_ranged_miss_reads_only_its_range_before_answering() {
     // The upstream gave the range and no more before the reader had all of it.
     assert_eq!(tee.paced.given.load(Ordering::SeqCst), 256);
     assert_eq!(read(&tee.counters().upstream_bytes_read), 256);
-    assert_eq!(tee.upstream.calls(Op::Get), 1);
-    // Then the whole object is filled, off the reader's way.
+    // Then the whole object is filled, off the reader's way: the range's GET and the fill's.
     until("the fill reached its read", || {
         tee.paced.waiting.load(Ordering::SeqCst) == 1
     })
     .await;
     assert_eq!(read(&tee.counters().upstream_bytes_read), 256);
+    assert_eq!(tee.upstream.calls(Op::Get), 2);
     gets.add_permits(1000);
     until("the object was kept", || read(&tee.counters().fills) == 1).await;
     assert_eq!(tee.cache.held(), (8000, 1));
@@ -469,8 +469,8 @@ async fn a_body_the_upstream_breaks_off_is_an_error_and_is_not_kept() {
     assert_eq!(tee.counters().failures(FailedFill::UpstreamError), 1);
 }
 
-// Catches: a copy whose bytes are not the MD5 its tag names being kept; and one whose bytes are,
-// not being kept.
+// Catches: a copy whose bytes are not the MD5 its tag names being kept as it is; one whose bytes
+// are not being kept; and an object whose tag is of that form but no MD5 never being kept.
 #[tokio::test]
 async fn a_tag_of_the_form_of_an_md5_is_checked_before_the_copy_is_kept() {
     let tee = Tee::new("tee-md5");
@@ -480,12 +480,15 @@ async fn a_tag_of_the_form_of_an_md5_is_checked_before_the_copy_is_kept() {
     set(&tee.paced.tag, md5_of(&bytes));
     assert_eq!(tee.read("cas/b/right").await.unwrap(), bytes);
     until("the copy was kept", || read(&tee.counters().fills) == 1).await;
+    assert_eq!(tee.upstream.calls(Op::Head), 0);
     set(&tee.paced.tag, md5_of(b"other bytes"));
-    // The reader has the upstream's answer, whole: only the copy is refused.
+    // The reader has the upstream's answer, whole: only the copy is refused, and the object is
+    // filled again by a fill, which holds its reads to one version by HEAD.
     assert_eq!(tee.read("cas/b/wrong").await.unwrap(), bytes);
-    tee.settled().await;
-    assert_eq!(tee.cache.held(), (1000, 1));
-    assert_eq!(tee.counters().failures(FailedFill::HashMismatch), 1);
+    until("the fill kept it", || read(&tee.counters().fills) == 2).await;
+    assert_eq!(read(&tee.counters().fills_skipped), 1);
+    assert_eq!(tee.upstream.calls(Op::Head), 2);
+    assert_eq!(tee.cache.held(), (2000, 2));
 }
 
 // Catches: a disk that falls behind holding the reader back, or the copy's memory growing.
@@ -495,11 +498,12 @@ async fn a_disk_that_falls_behind_drops_the_copy_and_not_the_reader() {
     let bytes = pattern(1000);
     tee.put("cas/b/obj", &bytes).await;
     let writes = tee.rig.disk.hold_writes();
+    // The reader has all of it while the disk has written nothing.
     assert_eq!(tee.read("cas/b/obj").await.unwrap(), bytes);
-    assert_eq!(read(&tee.counters().fills_skipped_slow), 1);
-    assert_eq!(read(&tee.counters().fills_skipped), 1);
     writes.add_permits(100);
     tee.settled().await;
+    assert_eq!(read(&tee.counters().fills_skipped_slow), 1);
+    assert_eq!(read(&tee.counters().fills_skipped), 1);
     assert_eq!(tee.cache.held(), (0, 0));
     assert_eq!(read(&tee.counters().fills), 0);
 }
@@ -689,6 +693,10 @@ async fn a_request_of_the_core_waits_for_a_copy_and_finds_the_object() {
         };
         cache.fill_blob(&blob).await
     });
+    until("the request joined the copy", || {
+        tee.counters().joins(false) == 1
+    })
+    .await;
     gate.add_permits(9);
     assert_eq!(drain(body).await.unwrap().concat().len(), 900);
     until("the request was answered", || asking.is_finished()).await;

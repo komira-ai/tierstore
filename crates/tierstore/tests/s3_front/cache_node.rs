@@ -531,7 +531,7 @@ async fn a_second_build_node_takes_the_lock_when_the_first_is_killed() {
     let store = second.store();
     let all = ByteRange::new(0, 3000).unwrap();
     assert_eq!(store.get_range(&key, all).await.unwrap(), body);
-    kept(second.addr, 1).await;
+    kept(&second.addr, 1).await;
     assert_eq!(store.get_range(&key, all).await.unwrap(), body);
     let metrics = client
         .get(format!("http://{}/metricz", second.addr))

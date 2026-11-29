@@ -41,7 +41,11 @@ impl Inner {
     /// a keep, or a pass of the eviction.
     fn writing(&self) -> bool {
         let keeps = self.config.max_concurrent_keeps.max(1);
-        !locked(&self.flights).is_empty()
+        // A copy of a read of the S3 front lasts as long as its client reads: it is not waited
+        // for, since it writes nothing once the cache has lost the lock (see `tee`).
+        locked(&self.flights)
+            .values()
+            .any(|pending| !pending.streamed)
             || self.extents.filling()
             || !locked(&self.writers).is_empty()
             || self.keeps.available_permits() < keeps

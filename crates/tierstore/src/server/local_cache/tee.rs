@@ -11,9 +11,11 @@
 //!   none free, the read only passes through, counted in `fills_skipped_busy`) and the key's place
 //!   in the table of the fills, sends the GET, reserves the object's size, and gives the body to
 //!   the reader while each piece is also queued for a task that writes it to a file of `.stage/`.
-//!   The queue holds at most `fill_chunk` bytes: a piece that finds it full drops the copy, never
-//!   the reader (counted in `fills_skipped_slow`), so a slow disk costs the node the copy and the
-//!   reader nothing. The copy is kept only if it is whole and checked, by a task of its own once
+//!   The queue holds at most `fill_chunk` bytes, whatever the size of the pieces (the first piece is
+//!   always taken): a piece that finds it full drops the copy, never the reader (counted in
+//!   `fills_skipped_slow`), so a slow disk costs the node the copy and the reader nothing. The task
+//!   hashes the bytes as it writes them (SHA-256 for the sidecar and the scrub; MD5 when the tag
+//!   has its form), so they are read once. The copy is kept only if it is whole and checked, by a task of its own once
 //!   the last byte has passed:
 //!   - the body gave exactly the bytes its answer said, and then ended (a body that ends short,
 //!     or runs long, is the reader's error and keeps nothing);
@@ -21,10 +23,10 @@
 //!     last byte has arrived and before it is given, so a body that does not hash ends with an
 //!     error, never cleanly, and nothing is kept;
 //!   - a tag that has the form of an MD5 (32 hex digits: S3's `ETag` of an object put in one
-//!     piece) is the MD5 of the bytes, or the copy is not kept (counted as `hash_mismatch`; the
-//!     reader, whose bytes are the upstream's answer, is not failed for it). The file is hashed
-//!     (its SHA-256 for the sidecar and the scrub, and that MD5) by the task, from the disk, so
-//!     only a key named by its content is hashed on the reader's way;
+//!     piece) is the MD5 of the bytes, or the copy is not kept (counted in `fills_skipped`) and the
+//!     object is filled again by a fill of its own, which holds its reads to one version by HEAD
+//!     (an object stored with SSE-KMS has a tag of that form that is no MD5). The reader, whose
+//!     bytes are the upstream's answer, is not failed for it;
 //!   - then the steps of every fill (`settle`): the link, the index, the mark of a delete or
 //!     write that came meanwhile (see `forget`), the lock of the directory.
 //!
@@ -46,22 +48,22 @@
 //! Every body is given in pieces of at most `fill_chunk` bytes, and a body whose first piece is an
 //! error is the error of the call (see `eager`).
 
-use std::io::{self, Read as _};
-use std::path::Path;
+use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use futures::{StreamExt as _, stream};
 use md5::Md5;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::{Error, Meta, Opened, ReadBody, Span, Window};
 
 use super::fill::{Class, Ended, Filled, Flight, Launch, Plan, Reserved, Staged, Stop, tagged};
-use super::keep::Writer;
 use super::layout::{Name, Origin, Sidecar};
-use super::metrics::{SkippedKeep, add, bump};
+use super::metrics::{add, bump};
 use super::stream::eager;
 use super::{Inner, LocalCache, locked, refuse_reserved};
 
@@ -109,6 +111,112 @@ impl Copy {
             generation: self.generation,
         };
         let _ = self.end.send(Outcome::Whole(Box::new(copied)));
+    }
+}
+
+/// What the writer of a copy made: the stage file, and the hex SHA-256 of its bytes and their hex
+/// MD5 (if it was asked for), worked out as they were written.
+struct Written {
+    staged: Staged,
+    sha256: String,
+    md5: Option<String>,
+}
+
+/// The task that writes the pieces of a copy to its stage file and hashes them as it writes them
+/// (the bytes are read once), and the way to it. At most `limit` bytes wait in its queue,
+/// whatever the size of the pieces; the first piece is always taken.
+struct Writer {
+    pieces: Option<mpsc::UnboundedSender<Bytes>>,
+    queued: Arc<AtomicU64>,
+    limit: u64,
+    /// Aborted if the copy is dropped before it is finished, which removes the stage file.
+    task: Option<JoinHandle<io::Result<Written>>>,
+}
+
+/// Why a piece was not queued.
+enum Refused {
+    /// The queue was full: the disk fell behind.
+    Full,
+    /// The task ended: a write failed, or the cache lost its directory.
+    Ended,
+}
+
+impl Writer {
+    fn start(inner: &Arc<Inner>, staged: Staged, md5: bool, generation: u64) -> Self {
+        let (pieces, mut queue) = mpsc::unbounded_channel::<Bytes>();
+        let queued = Arc::new(AtomicU64::new(0));
+        let limit = inner.config.fill_chunk.max(1);
+        let (inner, counted) = (Arc::clone(inner), Arc::clone(&queued));
+        let task = tokio::spawn(async move {
+            let mut staged = staged;
+            let (mut sha256, mut md5) = (Sha256::new(), md5.then(<Md5 as md5::Digest>::new));
+            while let Some(piece) = queue.recv().await {
+                if !inner.owns(generation) {
+                    return Err(io::Error::other("the cache lost the lock of its directory"));
+                }
+                let written = inner.disk.write_stage(&mut staged.file, &piece).await;
+                let _ = counted.fetch_sub(piece.len() as u64, Ordering::SeqCst);
+                written?;
+                sha256.update(&piece);
+                if let Some(md5) = &mut md5 {
+                    md5::Digest::update(md5, &piece);
+                }
+            }
+            let md5 = md5.map(|md5| hex::encode(md5::Digest::finalize(md5)));
+            let sha256 = hex::encode(sha256.finalize());
+            Ok(Written {
+                staged,
+                sha256,
+                md5,
+            })
+        });
+        Self {
+            pieces: Some(pieces),
+            queued,
+            limit,
+            task: Some(task),
+        }
+    }
+
+    /// Queues a piece without waiting.
+    fn send(&self, piece: Bytes) -> Result<(), Refused> {
+        let size = piece.len() as u64;
+        let before = self.queued.fetch_add(size, Ordering::SeqCst);
+        if before != 0 && before + size > self.limit {
+            let _ = self.queued.fetch_sub(size, Ordering::SeqCst);
+            return Err(Refused::Full);
+        }
+        let pieces = self.pieces.as_ref().ok_or(Refused::Ended)?;
+        pieces.send(piece).map_err(|_| {
+            let _ = self.queued.fetch_sub(size, Ordering::SeqCst);
+            Refused::Ended
+        })
+    }
+
+    /// Waits for the task to write and hash what was queued.
+    async fn finish(&mut self) -> io::Result<Written> {
+        drop(self.pieces.take());
+        let task = self
+            .task
+            .take()
+            .ok_or_else(|| io::Error::other("finished already"))?;
+        task.await.map_err(io::Error::other)?
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+/// Says on the log that the upstream refused a read of `key`: the store's own answer (its code
+/// first) is what tells an operator whether the upstream does not know this node's key.
+fn denied(key: &str, error: &Error) {
+    if let Error::Denied(said) = error {
+        tracing::warn!("tierstore: the upstream refused the read of {key}: {said}");
     }
 }
 
@@ -230,9 +338,9 @@ impl Read {
         let refused = self.copy.as_ref().and_then(|copy| {
             let why = copy.writer.send(piece.clone()).err()?;
             Some(match why {
-                SkippedKeep::Slow => Stop::Slow,
-                _ if self.inner.owns(copy.generation) => Stop::Local,
-                _ => Stop::Lost,
+                Refused::Full => Stop::Slow,
+                Refused::Ended if self.inner.owns(copy.generation) => Stop::Local,
+                Refused::Ended => Stop::Lost,
             })
         });
         if let Some(stop) = refused {
@@ -278,7 +386,7 @@ impl LocalCache {
         let Some(name) = inner.served_name(key) else {
             return inner.passed(key, span, None).await;
         };
-        if inner.holds(&name) {
+        if inner.holds_entry(&name) {
             return crate::backend::open_by_head(self, key, span).await;
         }
         // One miss for each read of a kept key that the cache does not hold, counted before any
@@ -296,7 +404,7 @@ impl LocalCache {
 
 impl Inner {
     /// Whether the index holds the object, or ranges of it (an entry by extents).
-    fn holds(&self, name: &Name) -> bool {
+    fn holds_entry(&self, name: &Name) -> bool {
         let index = locked(&self.index);
         index.get(&name.hex).is_some() || index.partials.get(&name.hex).is_some()
     }
@@ -310,7 +418,8 @@ impl Inner {
         span: Option<Span>,
         then: Option<Name>,
     ) -> Result<Opened, Error> {
-        let opened = self.upstream_open(key, span).await?;
+        let opened = self.upstream_open(key, span).await;
+        let opened = opened.inspect_err(|error| denied(key, error))?;
         let Opened { meta, window, .. } = &opened;
         let all = matches!(window, Window::Part(range) if range.offset() == 0 && range.size() == meta.size);
         if let Some(name) = then.as_ref().filter(|_| all) {
@@ -351,6 +460,7 @@ impl Inner {
         match self.upstream_open(key, None).await {
             Ok(opened) => self.copied(key, name, opened, end).await,
             Err(error) => {
+                denied(key, &error);
                 let _ = end.send(Outcome::Stopped(Stop::Upstream(error.clone())));
                 Err(error)
             }
@@ -417,12 +527,15 @@ impl Inner {
             _gate: None,
         };
         let task = tokio::spawn(async move {
-            let _flight = flight;
-            let _permit = permit;
             let outcome = ended.await.unwrap_or(Outcome::Stopped(Stop::Cut));
-            let kept = inner.keep_copy(&key, &name, outcome).await;
+            let (kept, refill) = inner.keep_copy(&key, &name, outcome).await;
             if let Err(stop) = &kept {
                 inner.count(stop);
+            }
+            // The place and the permit are given back first: the fill below takes its own.
+            drop((flight, permit));
+            if refill {
+                inner.fill_whole(&key, &name);
             }
             kept
         });
@@ -459,7 +572,7 @@ impl Inner {
             return refused(end, Outcome::Stopped(Stop::Local));
         };
         Some(Copy {
-            writer: Writer::bounded(self, staged, self.config.fill_chunk.max(1)),
+            writer: Writer::start(self, staged, md5_shaped(&meta.tag), generation),
             reservation,
             meta: meta.clone(),
             generation,
@@ -467,12 +580,20 @@ impl Inner {
         })
     }
 
-    /// Keeps the copy `outcome` hands on, as a fill keeps what it read.
-    async fn keep_copy(self: &Arc<Self>, key: &str, name: &Name, outcome: Outcome) -> Ended {
+    /// Keeps the copy `outcome` hands on, as a fill keeps what it read; and whether the object is
+    /// to be filled again by a fill of its own (`fill_whole`): a copy whose MD5 is not the tag
+    /// that has its form is not kept, and the object, whose tag may be no MD5 at all (S3 with
+    /// SSE-KMS), is read again the way a fill holds a read to one version.
+    async fn keep_copy(
+        self: &Arc<Self>,
+        key: &str,
+        name: &Name,
+        outcome: Outcome,
+    ) -> (Ended, bool) {
         let copied = match outcome {
             Outcome::Whole(copied) => copied,
-            Outcome::Stopped(stop) => return Err(stop),
-            Outcome::Skipped => return Ok(Filled::Skipped),
+            Outcome::Stopped(stop) => return (Err(stop), false),
+            Outcome::Skipped => return (Ok(Filled::Skipped), false),
         };
         let Copied {
             mut writer,
@@ -480,24 +601,34 @@ impl Inner {
             meta,
             generation,
         } = *copied;
-        let written = match writer.finish().await {
-            Ok(mut staged) => staged.finish().await.map(|()| staged),
-            Err(error) => Err(error),
-        };
-        let Ok(staged) = written else {
-            return Err(if self.owns(generation) {
+        let lost = || {
+            if self.owns(generation) {
                 Stop::Local
             } else {
                 Stop::Lost
-            });
+            }
         };
-        // The bytes are hashed here, from the file, off the reader's way: the file is what is kept.
-        let Ok((sha256, md5)) = sums(staged.path(), md5_shaped(&meta.tag)).await else {
-            return Err(Stop::Local);
+        let Ok(Written {
+            mut staged,
+            sha256,
+            md5,
+        }) = writer.finish().await
+        else {
+            return (Err(lost()), false);
         };
-        let named = name.content.as_ref().is_none_or(|wanted| *wanted == sha256);
-        if !named || md5.is_some_and(|md5| md5 != meta.tag) {
-            return Err(Stop::Mismatch);
+        if staged.finish().await.is_err() {
+            return (Err(lost()), false);
+        }
+        if name
+            .content
+            .as_ref()
+            .is_some_and(|wanted| *wanted != sha256)
+        {
+            return (Err(Stop::Mismatch), false);
+        }
+        if md5.is_some_and(|md5| md5 != meta.tag) {
+            bump(&self.counters.fills_skipped);
+            return (Ok(Filled::Skipped), true);
         }
         let sidecar = Sidecar {
             key: key.to_owned(),
@@ -507,47 +638,24 @@ impl Inner {
             modified: meta.modified,
             origin: Origin::Object,
         };
-        self.settle(&staged, name, &sidecar, generation, reservation)
-            .await
+        let kept = self
+            .settle(&staged, name, &sidecar, generation, reservation)
+            .await;
+        (kept, false)
     }
 
     /// Starts the fill of the whole object of `key` on a task of its own, after a ranged read of
     /// it, unless the cache holds it or a fill of it runs (a busy pool is counted, see
     /// `join_or_start`).
     fn fill_whole(self: &Arc<Self>, key: &str, name: &Name) {
-        if !self.read_write() || self.holds(name) || locked(&self.flights).contains_key(&name.hex) {
+        if !self.read_write()
+            || self.holds_entry(name)
+            || locked(&self.flights).contains_key(&name.hex)
+        {
             return;
         }
         drop(self.join_or_start(key, name, Plan::Object, Class::S3));
     }
-}
-
-/// The hex SHA-256 of the file at `path`, and its hex MD5 if `md5`, read on a thread that may
-/// block.
-#[expect(
-    clippy::expect_used,
-    reason = "a blocking task's panic is a bug, passed on"
-)]
-async fn sums(path: &Path, md5: bool) -> io::Result<(String, Option<String>)> {
-    let path = path.to_owned();
-    let hashing = tokio::task::spawn_blocking(move || {
-        let mut file = std::fs::File::open(path)?;
-        let (mut sha256, mut md5) = (Sha256::new(), md5.then(<Md5 as md5::Digest>::new));
-        let mut buffer = vec![0; 1 << 20];
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            sha256.update(&buffer[..read]);
-            if let Some(md5) = &mut md5 {
-                md5::Digest::update(md5, &buffer[..read]);
-            }
-        }
-        let md5 = md5.map(|md5| hex::encode(md5::Digest::finalize(md5)));
-        Ok((hex::encode(sha256.finalize()), md5))
-    });
-    hashing.await.expect("a hash does not panic")
 }
 
 #[cfg(test)]
