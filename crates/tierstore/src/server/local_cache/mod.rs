@@ -770,7 +770,7 @@ impl Backend for LocalCache {
     ) -> Result<Sha256Put, Error> {
         let sent = Sent::Checked(len, sha256, None);
         let put = self.inner.put_through(key, Some(len), body, sent).await;
-        put.map(Sha256Put::unanswered)
+        put.map(Sha256Put::from)
     }
 
     /// A plain `PUT`: sent to the upstream as its plain put, and the cache keeps the new copy

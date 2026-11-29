@@ -39,19 +39,22 @@ pub struct Sha256Put {
     pub answer: Option<PutAnswer>,
 }
 
+/// A put that did `outcome`, whose answer said nothing of the object (a caller with no tag to
+/// pass on, such as a cache, whose tag is its upstream's).
+impl From<PutOutcome> for Sha256Put {
+    fn from(outcome: PutOutcome) -> Self {
+        Self {
+            outcome,
+            answer: None,
+        }
+    }
+}
+
 impl Sha256Put {
     /// A put that found its object there already.
     pub(crate) fn existed() -> Self {
         Self {
             outcome: PutOutcome::Existed,
-            answer: None,
-        }
-    }
-
-    /// A put that did `outcome`, whose answer said nothing of the object.
-    pub(crate) fn unanswered(outcome: PutOutcome) -> Self {
-        Self {
-            outcome,
             answer: None,
         }
     }
