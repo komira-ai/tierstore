@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::super::fixtures::{EPOCH, attached, loopback, settings};
-use super::super::watch::{Looked, MountState, Watch, Watcher};
+use super::super::watch::{Looked, MountState, WATCH_EVERY, Watch, Watcher};
 use super::tests::{Recorder, euid};
 use super::{Leaving, Running};
 use crate::server::treefs::config::FsSettings;
@@ -227,4 +227,10 @@ fn each_finding_of_a_look_is_said() {
             "the mounts could not be listed: killed",
         ]
     );
+}
+
+/// Asserts the period of the watch of a process, which `docs/operations.md` states: 5 seconds.
+#[test]
+fn the_watch_of_a_process_looks_every_five_seconds() {
+    assert_eq!(WATCH_EVERY, Duration::from_secs(5));
 }

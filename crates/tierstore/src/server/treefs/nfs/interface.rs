@@ -42,7 +42,7 @@ use super::boot::BootSource;
 use super::error::NfsError;
 use super::mount::Runner;
 use super::run::{Leaving, Running, Serve};
-use super::watch::{self, MountState, WATCH_EVERY, Watcher};
+use super::watch::{self, MountState, Watcher};
 use crate::server::ReadyCheck;
 use crate::server::handoff::{Handed, Handing};
 use crate::server::local_cache::LocalCache;
@@ -72,7 +72,7 @@ impl NfsService {
             euid: rustix::process::geteuid().as_raw(),
             boot: BootSource::system(),
             serve: super::run::handle,
-            watch_every: Some(WATCH_EVERY),
+            watch_every: Some(super::watch::WATCH_EVERY),
         }
     }
 
