@@ -132,6 +132,7 @@ fn config_step(mac: &Mac, step: Step, params: &Params) -> Done {
         launchd: &launchd,
         instances: mac,
         host: &running,
+        provider: &mac.provider,
         clock: mac,
         state: &state,
     };

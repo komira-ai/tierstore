@@ -39,6 +39,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::server::update_hook::launchd::{Package, run_step_with};
+use crate::server::update_hook::provider_fake::FakeProvider;
 use crate::server::update_hook::shape::fs_interface;
 use crate::server::update_hook::{
     Clock, Done, FS_CONFIG_FILE, FS_LAUNCHD_PLIST, Host, Instances, LAUNCHD_PLIST, Launchd,
@@ -174,6 +175,8 @@ pub struct Fake {
     first: bool,
     /// Where the job reads the node's file, when a test's host holds it ([`Fake::read_through`]).
     node_file: RefCell<Option<NodeFile>>,
+    /// The node's mount provider.
+    pub provider: FakeProvider,
 }
 
 /// The params of an update to `release` (`version`), from `previous` when there is one.
@@ -257,6 +260,7 @@ impl Fake {
             locks: Rc::new(Cell::new(0)),
             first: false,
             node_file: RefCell::new(None),
+            provider: FakeProvider::under(FS_MOUNT),
         }
     }
 
@@ -267,6 +271,7 @@ impl Fake {
             locks: Rc::new(Cell::new(0)),
             first: true,
             node_file: RefCell::new(None),
+            provider: FakeProvider::under(FS_MOUNT),
         }
     }
 
@@ -276,6 +281,7 @@ impl Fake {
             launchd: self,
             instances: self,
             host: self,
+            provider: &self.provider,
             clock: self,
             state: self,
         }
