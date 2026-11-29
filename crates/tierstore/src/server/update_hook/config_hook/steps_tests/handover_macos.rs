@@ -25,7 +25,12 @@ const PKG_NEWER: &str = "/var/lib/hostkeeper/packages/tierstore-config/1.2.0";
 
 /// The farm's file with a cache budget the next image takes over as it is.
 fn bigger_cache() -> String {
-    swap(MAC, "budget           = \"200GiB\"", "budget           = \"300GiB\"", 1)
+    swap(
+        MAC,
+        "budget           = \"200GiB\"",
+        "budget           = \"300GiB\"",
+        1,
+    )
 }
 
 /// The farm's Mac serving the farm's file, its mount listed, with `staged` staged.
@@ -147,7 +152,8 @@ fn a_cutover_run_again_after_the_hand_over_sends_no_second_signal() {
 #[test]
 fn a_staged_file_the_binary_refuses_leaves_the_old_process_serving() {
     let node = farm_mac(&bigger_cache());
-    node.files.refuse(&staged(mac::CONFIG), "server.bucket: unknown");
+    node.files
+        .refuse(&staged(mac::CONFIG), "server.bucket: unknown");
     let p = mac_update();
     let before = node.fake.read_sha();
     let done = node.step(Prepare, &p);
@@ -191,7 +197,11 @@ fn verify_of_a_config_hand_over_requires_the_volume_served() {
     node.files.mounts.borrow_mut().clear();
     let done = node.step(Verify, &p);
     lin::assert_failed(&done, Reason::NotReady);
-    assert!(lin::detail(&done).contains(MAC_MOUNT), "{}", lin::detail(&done));
+    assert!(
+        lin::detail(&done).contains(MAC_MOUNT),
+        "{}",
+        lin::detail(&done)
+    );
     assert!(!node.fake.record().has(Marker::Verified));
 }
 
@@ -213,7 +223,12 @@ fn a_change_the_next_image_could_not_take_over_is_refused_unless_a_restart_is_de
             "local_cache.path",
         ),
         (
-            swap(MAC, "listen = \"127.0.0.1:12049\"", "listen = \"127.0.0.1:12050\"", 1),
+            swap(
+                MAC,
+                "listen = \"127.0.0.1:12049\"",
+                "listen = \"127.0.0.1:12050\"",
+                1,
+            ),
             "nfs.listen",
         ),
     ];

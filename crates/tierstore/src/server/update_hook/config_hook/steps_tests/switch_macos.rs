@@ -309,7 +309,10 @@ fn a_mac_config_update_of_a_node_that_serves_its_mount_and_cannot_hand_over_is_r
         said.contains("could not take this change over (the shape of a build node"),
         "{said}"
     );
-    assert!(said.contains("restarts the job, which would drop the mount"), "{said}");
+    assert!(
+        said.contains("restarts the job, which would drop the mount"),
+        "{said}"
+    );
     assert_eq!(node.fake.record(), Record::idle(None));
     assert!(node.fake.launchd_calls().is_empty());
     let declared = mac::params_with(

@@ -10,11 +10,11 @@
 use std::path::{Path, PathBuf};
 
 use super::super::args::Step;
+use super::super::launchd::{Package, run_step_with};
 use super::super::params::{Params, Previous};
 use super::super::ports::{
     Control, Guard, Host, Instance, LaunchdPorts, PortError, StateDir, SystemdPorts,
 };
-use super::super::launchd::{Package, run_step_with};
 use super::super::record::{Record, Reload};
 use super::super::report::{Class, Done, Reason};
 use super::super::shape::{FS_INTERFACE, fs_interface};

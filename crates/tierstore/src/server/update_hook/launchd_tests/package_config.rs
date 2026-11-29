@@ -179,7 +179,11 @@ fn config_update(mac: &Mac, version: &str, previous: &str, text: &str) {
     assert_eq!(config_record(mac).mode, Some(Mode::Handover));
     activate_config(mac, version);
     assert_ok(&config_step(mac, Step::Cutover, &params));
-    assert_eq!(mac.serving(), Some((pid, CURRENT.to_owned())), "the same process");
+    assert_eq!(
+        mac.serving(),
+        Some((pid, CURRENT.to_owned())),
+        "the same process"
+    );
     assert_eq!(mac.read_by_job().as_deref(), Some(text), "the new file");
     assert_ok(&config_step(mac, Step::Verify, &params));
     assert_ok(&config_step(mac, Step::Cleanup, &params));

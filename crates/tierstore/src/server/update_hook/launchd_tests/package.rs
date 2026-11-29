@@ -75,7 +75,8 @@ pub(super) const NODE_FILE: &str = include_str!("../../../../../../packaging/mac
 /// The mount point of that file's `fs` interface.
 pub(super) const MOUNT: &str = "/private/var/tierstore/fs";
 /// The plist the macOS installer package installs.
-pub(super) const PACKAGE_PLIST: &str = include_str!("../../../../../../packaging/macos-pkg/tierstore.plist");
+pub(super) const PACKAGE_PLIST: &str =
+    include_str!("../../../../../../packaging/macos-pkg/tierstore.plist");
 /// The label of the package's job and the manifest's `launchd_label`.
 pub(super) const LABEL: &str = "tierstore";
 /// The node's file the manifest's `config_file` names on a Mac.
@@ -883,7 +884,7 @@ fn the_account_reaches_the_installed_binary_and_not_the_one_in_a_staged_version(
         config.as_str(),
         "--check-config",
     ];
-    let refused = mac.sudo(&args).expect("sudo ends");
+    let refused = mac.sudo(&args, None).expect("sudo ends");
     let said = format!("sudo: unable to execute {program}: Permission denied\n");
     assert_eq!(
         refused,

@@ -8,10 +8,10 @@ use std::time::Duration;
 use tierstore_testkit::dir::TestDir;
 
 use super::super::config_units::parse_size;
+use super::Settings;
 use super::{
     ConfigError, KEYS, PerRun, from_text, keys_for_flags, load, removed, settings_from_text,
 };
-use super::Settings;
 use crate::server::build_info::config_sha256;
 use crate::server::cli::{Cli, parse_duration};
 use crate::server::config_testing::{DEFAULT_DRAIN, DEFAULTS, GOLDEN, MINIMAL};

@@ -7,7 +7,8 @@ use std::rc::Rc;
 
 use super::super::super::launchd_tests::fake as mac;
 use super::super::super::{
-    Done, FS_CONFIG_FILE, HANDOFF_EXEC_CAPABILITY, Host, LAUNCHD_PLIST, LaunchdPorts, Marker, Params, Reason, Record, Step,
+    Done, FS_CONFIG_FILE, HANDOFF_EXEC_CAPABILITY, Host, LAUNCHD_PLIST, LaunchdPorts, Marker,
+    Params, Reason, Record, Step,
 };
 use super::super::{Common, Running, launchd_step, staged_copy};
 use super::{Files, Mem, PKG_NEW, PKG_OLD, in_flight, lin, staged};
@@ -149,7 +150,10 @@ fn a_mac_config_update_restarts_the_job_and_commits() {
     assert!(node.fake.launchd_calls().is_empty());
     assert_eq!(node.fake.record().mode, None);
     node.go(&p, &[Cutover]);
-    assert_eq!(node.fake.launchd_calls(), [loaded(), bootout(), bootstrap()]);
+    assert_eq!(
+        node.fake.launchd_calls(),
+        [loaded(), bootout(), bootstrap()]
+    );
     assert_eq!(node.fake.read_sha(), Some(node.installed_sha()));
     node.go(&p, &[Verify, Cleanup]);
     let record = node.fake.record();
@@ -169,7 +173,10 @@ fn the_first_config_package_of_a_mac_also_boots_the_job_out_and_in() {
     let node = Mac::new();
     let p = mac_first();
     node.go(&p, &[Prepare, Cutover]);
-    assert_eq!(node.fake.launchd_calls(), [loaded(), bootout(), bootstrap()]);
+    assert_eq!(
+        node.fake.launchd_calls(),
+        [loaded(), bootout(), bootstrap()]
+    );
 }
 
 /// Asserts that every Mac step run again after it succeeded changes neither the job nor the

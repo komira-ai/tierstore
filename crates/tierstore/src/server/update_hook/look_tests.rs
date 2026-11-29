@@ -5,11 +5,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::look::{Look, READ_WRITE_ATTEMPTS, verified, writable};
-use crate::server::build_info::config_gauge;
 use super::{
     CacheMode, Clock, Instances, Outcome, POLL_INTERVAL, PROBE_ATTEMPTS, PROBE_HITS, PUBLIC_PORT,
     PortError, PortKind, READY_ATTEMPTS, Reason, Reply,
 };
+use crate::server::build_info::config_gauge;
 
 type Answer = Box<dyn Fn(u32) -> Result<Reply, PortError>>;
 

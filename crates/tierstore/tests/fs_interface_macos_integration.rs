@@ -347,7 +347,10 @@ fn the_next_image_serves_a_new_file_with_the_mount_and_an_open_handle_kept() {
         );
         assert_eq!(served_config(addr), Some(digest(&text)), "{budget}");
         assert!(node.mounted(), "{budget}");
-        assert!(held.metadata().unwrap().is_dir(), "{budget}: the held handle");
+        assert!(
+            held.metadata().unwrap().is_dir(),
+            "{budget}: the held handle"
+        );
         let trees = std::fs::metadata(node.mountpoint().join("trees")).unwrap();
         assert!(trees.is_dir(), "{budget}");
     }

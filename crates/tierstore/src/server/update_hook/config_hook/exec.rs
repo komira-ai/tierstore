@@ -50,14 +50,17 @@ fn carried(text: &str) -> Option<Carried> {
     let cache_path = table
         .get(LOCAL_CACHE_TABLE)
         .and_then(|cache| cache.get("path"))
-        .map(|path| path.as_str().map_or_else(|| path.to_string(), str::to_owned));
+        .map(|path| {
+            path.as_str()
+                .map_or_else(|| path.to_string(), str::to_owned)
+        });
     let fs = table
         .get("interface")
         .and_then(toml::Value::as_array)
         .and_then(|entries| {
-            entries.iter().find(|entry| {
-                entry.get("type").and_then(toml::Value::as_str) == Some(FS_INTERFACE)
-            })
+            entries
+                .iter()
+                .find(|entry| entry.get("type").and_then(toml::Value::as_str) == Some(FS_INTERFACE))
         });
     let nfs_listen = fs.map(|entry| {
         let given = entry
@@ -66,7 +69,11 @@ fn carried(text: &str) -> Option<Carried> {
             .and_then(|nfs| nfs.get("listen"));
         let text = given.map_or_else(
             || DEFAULT_NFS_LISTEN.to_owned(),
-            |value| value.as_str().map_or_else(|| value.to_string(), str::to_owned),
+            |value| {
+                value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned)
+            },
         );
         text.parse::<SocketAddr>().map_err(|_| text)
     });
@@ -165,7 +172,13 @@ mod tests {
             not_carried(&base, &mac(", nfs = { listen = \"127.0.0.1:1\" }", "/d")),
             [cache, nfs]
         );
-        assert_eq!(not_carried(&base, "not = = toml"), ["a file that is not TOML"]);
-        assert_eq!(not_carried("not = = toml", &base), ["a file that is not TOML"]);
+        assert_eq!(
+            not_carried(&base, "not = = toml"),
+            ["a file that is not TOML"]
+        );
+        assert_eq!(
+            not_carried("not = = toml", &base),
+            ["a file that is not TOML"]
+        );
     }
 }
