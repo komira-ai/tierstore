@@ -992,11 +992,8 @@ pub(in crate::server) async fn until(what: &str, mut done: impl FnMut() -> bool)
     panic!("after {SPINS} turns of the scheduler, this never happened: {what}");
 }
 
-/// Waits until `cache` runs no fill: the copy of a read of the S3 front is kept just after its
-/// last byte.
+/// Waits until `cache` runs no fill (a front GET's copy is kept just after its last byte).
 pub(in crate::server) async fn settled(cache: &LocalCache) {
-    until("the fills ended", || {
-        super::locked(&cache.inner.flights).is_empty()
-    })
-    .await;
+    let idle = || super::locked(&cache.inner.flights).is_empty();
+    until("the fills ended", idle).await;
 }
