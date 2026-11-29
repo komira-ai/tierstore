@@ -17,7 +17,7 @@ Four paths of the S3 listener answer a GET or HEAD without a signature, so a buc
 | Path | Answer | Use it for |
 |---|---|---|
 | `/healthz` | 200 `ok` while the process runs | liveness |
-| `/readyz` | 200 `ready` until the drain begins, then 503 `draining`; on a Mac whose file has an `fs` interface, 503 `not mounted: <mount point>` while its mount is gone, or `not tierstore's mount: <mount point> has <line>` while another file system is mounted there (see [the `fs` interface on a Mac](operations.md#the-fs-interface-on-a-mac)) | a load balancer's health check, and hostkeeper's |
+| `/readyz` | 200 `ready` until the drain begins, then 503 `draining`; on a Mac whose file has an `fs` interface, 503 `not mounted: <mount point>` while its mount is gone, or `not tierstore's mount: <mount point> has <line>` while another file system is mounted there (see [the fs interface on a Mac](operations.md#the-fs-interface-on-a-mac)) | a load balancer's health check, and hostkeeper's |
 | `/usagez` | 200 with the age of the hot tier's published usage, or 503 with the reason | alerting |
 | `/metricz` | 200 with the counters, in the Prometheus text format (see [Metrics](operations.md#metrics)) | scraping |
 
