@@ -167,20 +167,29 @@ fn a_staged_file_the_binary_refuses_leaves_the_old_process_serving() {
 }
 
 /// Asserts that a new image that does not answer on the new file fails `cutover` (not_ready),
-/// and that the `rollback`, with the file before put back, hands the job's process back to it by
-/// `SIGUSR2` again, with no boot-out: the mount stays, and the job serves the file before with
-/// nothing in flight. Catches a rollback of a config hand-over that restarts the job.
+/// and that the `rollback`, with the file before put back, boots the job out and in on it, with
+/// no second `SIGUSR2`: the job serves the file before with nothing in flight. Catches a rollback
+/// of a config hand-over that signals a process that hangs in its hand-over.
 #[test]
-fn a_new_image_that_does_not_serve_is_handed_back_to_the_file_before() {
+fn a_hand_over_that_hangs_is_restarted_on_the_file_before() {
     let node = farm_mac(&bigger_cache());
     let p = mac_update();
     let before = node.fake.read_sha();
     node.go(&p, &[Prepare]);
-    node.fake.mute(mac::OLD);
+    node.fake.hang_at_hand_over(true);
     lin::assert_failed(&node.step(Cutover, &p), Reason::NotReady);
-    node.fake.unmute(mac::OLD);
     lin::assert_ok(&node.step(Rollback, &p));
-    assert_eq!(acts(&node), [kill(), kill()]);
+    assert_eq!(
+        acts(&node),
+        [
+            kill(),
+            format!("launchd.bootout {}", mac::LABEL),
+            format!(
+                "launchd.bootstrap {}",
+                crate::server::update_hook::LAUNCHD_PLIST
+            )
+        ]
+    );
     assert_eq!(node.fake.read_sha(), before);
     assert_eq!(node.fake.record(), Record::idle(None));
     assert!(node.files.mounts.borrow().contains(Path::new(MAC_MOUNT)));

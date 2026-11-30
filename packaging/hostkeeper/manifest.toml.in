@@ -30,7 +30,9 @@
 # and the 60 s drain deadline, the 120 s at most of an unmount after them, and a margin, see
 # packaging/hostkeeper/units/tierstore.plist), its bootstrap and the same wait: 210 s and 1060
 # looks a second apart are 1270 s, below the bound;
-# `rollback` (1500 s) covers the same moves back, with no wait for the cache lock.
+# `rollback` (1500 s) covers the same moves back, with no wait for the cache lock; on macOS the
+# rollback is always the restart (a hand-over is never handed back: the process may hang in it),
+# 1270 s at the longest.
 # `cleanup` (1300 s) is above the stop timeout of a Linux instance (TimeoutStopSec, 960 s: the
 # 10 s settle, the 15 min drain deadline and a margin). `prepare = 0` is unbounded.
 # `verify_deadline_secs` is at least `verify` and `rollback` together, as the loader requires.

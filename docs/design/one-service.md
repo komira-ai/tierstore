@@ -806,8 +806,8 @@ an update booted the `tierstore-fs` job out (which unmounts) and in again after 
   listed at the interface's mount point (which is the mount provider's root, the loader holds the two equal) and a look-up
   of `<mount point>/trees` that finds a directory: every mount of the file system has that namespace at its root, a plain
   directory that is not mounted lacks it, and the look-up needs the server to answer. A failure is `not_ready` and hostkeeper
-  rolls back, which for a hand-over is the hand-over to the previous release by `SIGUSR2`. After the commit `verify` only
-  observes the version.
+  rolls back, which on a Mac is a restart on the previous release (a bootout and a bootstrap, never a `SIGUSR2`: the
+  process a failed hand-over leaves may hang where no signal moves it). After the commit `verify` only observes the version.
 - **`fs_launchd_label` is still read**, because the switch's rollback of a config package names it to go back to the
   two-process layout: a params file that names it is driven as before (the fs job out before the main job, in after),
   except in an update of the release on a node whose file has an `fs` interface. There every step, the boot step and the

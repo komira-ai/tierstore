@@ -11,7 +11,9 @@
 //! A release lists no capabilities at first (`set_capabilities` gives it some) and accepts the
 //! node's file unless `set_refusal` says otherwise, so an update is a restart unless a test makes
 //! it a hand-over. `hand_to_next_image` models `launchctl kill SIGUSR2`: the job's process keeps
-//! its place and runs the release whose binary the hook put at [`SERVICE_BINARY`].
+//! its place and runs the release whose binary the hook put at [`SERVICE_BINARY`], unless
+//! `hang_at_hand_over` made it hang there: it then answers nothing and acts on no later signal
+//! until a bootout ends it.
 //!
 //! The job of `tierstore fs` is a second job of the domain (`FS_LABEL`, plist `FS_LAUNCHD_PLIST`)
 //! that makes a mount (`FS_MOUNT`) when it is loaded and ends it when it is booted out, unless
@@ -126,6 +128,8 @@ struct World {
     versions: BTreeMap<PathBuf, String>,
     lies: BTreeMap<PathBuf, String>,
     mute: BTreeSet<PathBuf>,
+    /// The process hangs: 1 at its next `SIGUSR2`, 2 now.
+    hangs: u8,
     read_only: bool,
     configs: BTreeMap<PathBuf, String>,
     /// The words each release lists; a release not here cannot be run.
@@ -230,6 +234,7 @@ impl Fake {
             ]),
             lies: BTreeMap::new(),
             mute: BTreeSet::new(),
+            hangs: 0,
             read_only: false,
             configs: BTreeMap::from([(PathBuf::from(CONFIG), "[server]\n".to_owned())]),
             capabilities: BTreeMap::from([
@@ -489,9 +494,10 @@ impl Fake {
         self.w.borrow_mut().mute.insert(PathBuf::from(release));
     }
 
-    /// The job of `release` answers again.
-    pub fn unmute(&self, release: &str) {
-        self.w.borrow_mut().mute.remove(Path::new(release));
+    /// The job's process hangs at its next `SIGUSR2` (`at_signal`) or now: it answers nothing
+    /// and acts on no signal until a bootout ends it.
+    pub fn hang_at_hand_over(&self, at_signal: bool) {
+        self.w.borrow_mut().hangs = if at_signal { 1 } else { 2 };
     }
 
     /// Whether the job answers `/readyz` as a build node that has not taken the cache lock.
@@ -725,6 +731,7 @@ impl Launchd for Fake {
             let mut w = self.w.borrow_mut();
             w.job = None;
             w.broken = false;
+            w.hangs = 0;
         } else if label == FS_LABEL {
             let mut w = self.w.borrow_mut();
             w.fs_job = false;
@@ -765,6 +772,10 @@ impl Launchd for Fake {
         if w.job.is_none() {
             return Err(PortError::failed(PortKind::Launchd, "No such process"));
         }
+        if w.hangs > 0 {
+            w.hangs = 2;
+            return Fake::after(late, PortKind::Launchd);
+        }
         let reached = (plist_program() == SERVICE_BINARY)
             .then(|| w.installed.clone())
             .flatten();
@@ -798,7 +809,7 @@ impl Instances for Fake {
             .as_ref()
             .filter(|_| port == 9300)
             .ok_or_else(refused)?;
-        if w.mute.contains(running) {
+        if w.mute.contains(running) || w.hangs == 2 {
             return Err(PortError::failed(PortKind::Instances, "timed out"));
         }
         let body = match path {

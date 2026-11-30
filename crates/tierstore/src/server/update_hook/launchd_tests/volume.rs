@@ -226,8 +226,8 @@ fn a_switched_mac_hands_over_and_verify_proves_the_volume() {
 /// Asserts that `verify` of a Mac whose file has an `fs` interface fails with `not_ready` and
 /// records nothing when the volume is not served: nothing is mounted at the mount point, a mount
 /// of another file system is there (no `trees` in it), or the mount's server is gone (the look-up
-/// fails). Each detail is exact. The report stays reversible, and hostkeeper's `rollback` hands
-/// the job back to the previous release by `SIGUSR2` and leaves the record at rest. Catches an
+/// fails). Each detail is exact. The report stays reversible, and hostkeeper's `rollback` boots
+/// the job out and in on the previous release and leaves the record at rest. Catches an
 /// update reported verified while nothing serves the provider's mount, and a look-up failure
 /// taken for a served mount.
 #[test]
@@ -264,7 +264,16 @@ fn verify_fails_and_the_update_goes_back_when_the_volume_is_not_served() {
         assert!(!fake.record().has(Marker::Verified), "{volume:?}");
         let before = fake.launchd_calls().len();
         assert_ok(&fake.host_run(Rollback));
-        assert_eq!(fake.launchd_calls()[before..], [loaded(), kill()]);
+        assert_eq!(
+            fake.launchd_calls()[before..],
+            [
+                format!("launchd.bootout {LABEL}"),
+                format!(
+                    "launchd.bootstrap {}",
+                    crate::server::update_hook::LAUNCHD_PLIST
+                )
+            ]
+        );
         assert_eq!(fake.snapshot().job, path(OLD));
         assert_eq!(fake.record(), Record::idle(None));
     }
@@ -336,8 +345,8 @@ fn verify_that_cannot_look_at_the_volume_fails_and_succeeds_once_it_can() {
 /// Asserts the update of a Mac in the state the switch to one process leaves (its file has the
 /// `fs` interface, `tierstore-fs` is not loaded and is disabled), with the params of this
 /// release's manifest and with params that name the fs job: `prepare`, `cutover` (the look and
-/// `SIGUSR2` alone), `verify` and `cleanup` succeed; a `rollback` after a failed `verify` hands
-/// back by `SIGUSR2`; and the boot step after a reboot loads the job alone. No call names the fs
+/// `SIGUSR2` alone), `verify` and `cleanup` succeed; a `rollback` after a failed `verify` boots
+/// the job out and in on the previous release; and the boot step after a reboot loads the job alone. No call names the fs
 /// job, its plist or `fs.toml`; the fs job stays disabled and unloaded. Catches the update that
 /// failed on every switched Mac: a hook that bootstraps the disabled `tierstore-fs.plist`
 /// (`Bootstrap failed: 5`) after the job served, in `cutover`, `rollback` or the boot step.

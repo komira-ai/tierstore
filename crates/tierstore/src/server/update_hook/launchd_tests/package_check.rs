@@ -47,7 +47,7 @@ fn a_farm_mac_verifies_its_trees_from_the_nfs_front_and_never_the_volume() {
 /// one run with `mounted_tree_wrong`, not deferred, its detail naming the tree, its directory, the
 /// front of the node's file, the path read, the front it asked and the status it answered; that
 /// nothing is placed after it and nothing verified is recorded; and that the `rollback`
-/// hostkeeper runs next hands the same process back to 0.3.202. Catches a check that defers, and
+/// hostkeeper runs next boots the job out and in on 0.3.202. Catches a check that defers, and
 /// so holds the update for `verify_deadline_secs`, on a front that will not serve the tree.
 #[test]
 fn a_farm_mac_whose_front_finds_no_tree_fails_verify_at_once_and_rolls_back() {
@@ -83,5 +83,7 @@ fn a_farm_mac_whose_front_finds_no_tree_fails_verify_at_once_and_rolls_back() {
     assert_eq!(mac.provider.placements(), 0);
     mac.activate(CURRENT);
     assert_ok(&mac.step(Step::Rollback, &params));
-    assert_eq!(mac.serving(), Some((pid, CURRENT.to_owned())));
+    let (back, version) = mac.serving().expect("the job serves");
+    assert_eq!(version, CURRENT);
+    assert_ne!(back, pid, "the job was booted out and in");
 }

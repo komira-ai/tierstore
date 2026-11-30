@@ -304,11 +304,11 @@ fn a_release_update_of_the_farms_mac_node_hands_over_and_ends_with_the_new_build
 
 /// Asserts that a release update of a Mac on the farm's file whose new image answers as another
 /// build fails `cutover` with probe_failed, still reversible, and is rolled back by handing the
-/// job's process back to the old image (`SIGUSR2`, no boot-out): the old release serves and
-/// nothing is in flight. Catches a rollback that boots out the job that holds the mount, and one
-/// that leaves the new image.
+/// job out and in on the old image (no second `SIGUSR2`): the old release serves and nothing is
+/// in flight. Catches a rollback that signals a process the failed hand-over may have left
+/// hanging, and one that leaves the new image.
 #[test]
-fn a_release_update_of_the_farms_mac_node_whose_new_image_answers_wrong_is_handed_back() {
+fn a_release_update_of_the_farms_mac_node_whose_new_image_answers_wrong_is_rolled_back() {
     let fake = mac_fake();
     fake.advance(&[Prepare]);
     fake.lie(mac::NEW, "9.9.9");
@@ -321,8 +321,8 @@ fn a_release_update_of_the_farms_mac_node_whose_new_image_answers_wrong_is_hande
     assert_eq!(
         fake.launchd_calls()[before..],
         [
-            format!("launchd.loaded {LABEL}"),
-            format!("launchd.kill SIGUSR2 {LABEL}")
+            format!("launchd.bootout {LABEL}"),
+            format!("launchd.bootstrap {LAUNCHD_PLIST}")
         ]
     );
     let end = fake.snapshot();
