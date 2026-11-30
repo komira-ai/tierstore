@@ -97,7 +97,10 @@
 //! At most `max_concurrent_fills` fills run at once, each holding one chunk (`fill_chunk`, 8 MiB) in memory at a time,
 //! so the fills hold at most that many chunks. A miss of a key that has no fill running, when every permit is taken,
 //! does not wait for one: it is served from the upstream as a pass-through, keeps nothing and is counted in
-//! `fills_skipped` and `fills_skipped_busy`. The `get_stream` readers of a key that has a fill running share it, no permit.
+//! `fills_skipped` and `fills_skipped_busy`. The copy of a whole read of the S3 front gives its permit back when the
+//! reader's body ends (before the front gives the reader its last chunk), or once its last queued bytes are written, not when it is
+//! kept (module `tee`): a client that reads its objects one after the other on each of `max_concurrent_fills`
+//! connections finds a permit free for each miss. The `get_stream` readers of a key that has a fill running share it, no permit.
 //! A fill that panics or is cancelled frees its key and its permit, and the readers that waited for it get an error
 //! (`Unavailable`, counted as a failed fill with the reason `aborted`).
 //!
@@ -501,7 +504,8 @@ pub(super) struct Inner {
     stage_prefix: String,
     /// The bytes of the fills that are running and have no object in the index yet.
     reserved: AtomicU64,
-    /// One permit for each fill that may run; a fill holds one until it ends.
+    /// One permit for each fill that may run; a fill holds one until it ends, and the copy of a
+    /// front GET until its body ends and its bytes are written (module `tee`).
     permits: Arc<Semaphore>,
     /// One permit for each fill of the core that may run; a request waits for one.
     source_permits: Arc<Semaphore>,
