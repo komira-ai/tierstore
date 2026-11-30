@@ -39,10 +39,12 @@
 //! - `cutover` of a restart boots the fs job out first when there is one and it is loaded, boots
 //!   the job out and in, waits for `/readyz` and for the build of the target version, boots the
 //!   fs job in when there is one and it is not loaded, and records `swapped`. Of a hand-over, a
-//!   job that is loaded and does not serve the target gets the staged binary and `SIGUSR2`, and
-//!   the step waits for the build of the target version; a job that is not loaded is booted in. A first install boots the
-//!   job out only when it is loaded: a copy installed by hand, whose job serves another version
-//!   or nothing, is taken over as an update would take it over. A run that finds the job loaded
+//!   job that is loaded, does not serve the target and answers `/readyz` gets the staged binary
+//!   and `SIGUSR2`, and the step waits for the build of the target version; a job that is not
+//!   loaded is booted in, and one that is loaded and does not answer `/readyz` is restarted
+//!   ([`Ctx::answers_now`]). A first install boots the job out only when it is loaded: a copy
+//!   installed by hand, whose job serves another version or nothing, is taken over as an update
+//!   would take it over. A run that finds the job loaded
 //!   and serving the target only records `swapped`. A failure is reported; hostkeeper then runs
 //!   `rollback`.
 //! - `verify` observes the target version served by the loaded job and, for a release whose node
@@ -52,9 +54,12 @@
 //!   taken the write role yet) defers with `not_ready` and records nothing, and a volume that is
 //!   not served fails with `not_ready`. After the commit it only observes the version.
 //! - `rollback` boots the fs job out first when there is one, then, for an update, puts the
-//!   previous binary in place and boots the job out and in again (a hand-over of a loaded job
-//!   sends `SIGUSR2` instead), waits for the previous version and boots the fs job in; a first
-//!   install
+//!   previous binary in place and boots the job out and in again, a hand-over as well as a
+//!   restart, waits for the previous version and boots the fs job in. The bootout ends whatever
+//!   process the job has (launchd sends `SIGKILL` at the plist's `ExitTimeOut` to one that does not
+//!   exit on `SIGTERM`), so the previous release starts afresh whatever state the failed update
+//!   left the process in: a process that hangs in its hand-over acts on no second `SIGUSR2`. A
+//!   first install
 //!   has nothing to go back to: the jobs stay out and the step fails with `no_previous_release`,
 //!   again on every re-run.
 //! - `cleanup` confirms afresh what `verify` saw, writes `stopping` (the commit) and ends the
@@ -101,8 +106,8 @@ pub(super) enum Package<'p> {
     /// by its build and the digest of the file installed at `installed` when the step runs
     /// (`tierstore_config_info`): hostkeeper has put the new file there before `cutover` and the
     /// file before back before `rollback`. `prepare` records a hand-over as the record's
-    /// `mode = "handover"`, and `cutover` and `rollback` read it there: the files that decided it
-    /// are not both on the disk after the swap. The volume is verified as for a release.
+    /// `mode = "handover"`, and `cutover` reads it there: the files that decided it are not both
+    /// on the disk after the swap. The volume is verified as for a release.
     Config {
         /// Where the binary that serves reads its file.
         installed: &'p Path,
@@ -149,6 +154,14 @@ impl Ctx<'_, '_> {
     /// Loads the job's plist into the system domain.
     fn bootstrap(&self) -> Result<(), Done> {
         Ok(self.ports.launchd.bootstrap(Path::new(LAUNCHD_PLIST))?)
+    }
+
+    /// Whether the loaded job's process answers `/readyz` now: what a hand-over to its next image
+    /// needs. A process that does not answer is starting, or hangs (in a hand-over of its own that
+    /// never reached the next image, say), and a `SIGUSR2` would leave it as it is while the step
+    /// waited out its looks; it is restarted instead.
+    fn answers_now(&self) -> bool {
+        self.look().ready().is_some()
     }
 }
 
@@ -422,7 +435,7 @@ fn cutover(c: &Ctx<'_, '_>, params: &Params, record: &mut Record) -> Result<Done
         } else {
             c.look().answers(target)
         };
-    if !seen && loaded && c.hands_over(params, record)? {
+    if !seen && loaded && c.hands_over(params, record)? && c.answers_now() {
         // The process of the loaded job executes the binary that is now at the plist's program.
         c.ports.host.install_binary(&params.staged_release)?;
         c.ports.launchd.hand_to_next_image(c.label)?;
@@ -435,8 +448,9 @@ fn cutover(c: &Ctx<'_, '_>, params: &Params, record: &mut Record) -> Result<Done
         // The plist runs the copy at `SERVICE_BINARY`: it becomes the staged release's first.
         c.ports.host.install_binary(&params.staged_release)?;
         // A loaded job that does not serve the target runs another copy (on a first install,
-        // one installed by hand), or none: it is booted out, so that the bootstrap reads the
-        // plist that is in place now.
+        // one installed by hand), or none, or a process that does not answer (one a hand-over
+        // left hanging): it is booted out, so that the bootstrap reads the plist that is in place
+        // now.
         if record.from.is_some() || loaded {
             c.ports.launchd.bootout(c.label)?;
         }
@@ -533,15 +547,10 @@ fn rollback(c: &Ctx<'_, '_>, params: &Params, record: &mut Record) -> Result<Don
     // the job that is loaded now runs it.
     c.stop_fs()?;
     c.ports.host.install_binary(&previous.release)?;
-    // A new image that failed may have left the job with no process to signal (launchd is
-    // between two of its starts): the signal that launchctl refuses is then a restart.
-    let handed = c.hands_over(params, record)?
-        && c.ports.launchd.loaded(c.label)?
-        && c.ports.launchd.hand_to_next_image(c.label).is_ok();
-    if !handed {
-        c.ports.launchd.bootout(c.label)?;
-        c.bootstrap()?;
-    }
+    // Never a hand-over: the process the failed update left may be one that hangs in its own
+    // hand-over, which a second `SIGUSR2` does not move. The bootout ends it, whatever it does.
+    c.ports.launchd.bootout(c.label)?;
+    c.bootstrap()?;
     c.look().serves(&previous.version)?;
     c.start_fs()?;
     c.save(record, Record::idle(None))?;
