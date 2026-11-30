@@ -693,10 +693,10 @@ impl Inner {
     /// entry made after that one was dropped (a fill of the same name) is not taken for it.
     pub(in crate::server::local_cache) fn drop_partial_of(&self, hex: &str, serial: u64) {
         let mut index = locked(&self.index);
-        if !index
+        if index
             .partials
             .get(hex)
-            .is_some_and(|entry| entry.serial == serial)
+            .is_none_or(|entry| entry.serial != serial)
         {
             return;
         }
