@@ -3,8 +3,8 @@
 //! `server/live_configs.rs`): the node serves the mount provider's answers over its NFS front, as a
 //! job agent of the farm meets them. Over the fake mount command of `run_tests.rs` (no mount is
 //! made) and real loopback and Unix sockets, with the file's six upstreams replaced by one
-//! loopback S3 service, which the node's read path (its local cache's: the file has no `[cache]`)
-//! reads packs from; no assertion is about time.
+//! loopback S3 service holding what the upstream holds, which the node's read path (its local
+//! cache's: the file has no `[cache]`) asks and reads packs from; no assertion is about time.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -149,25 +149,30 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
     assert_eq!(settings.fs.as_ref().unwrap().mountpoint, node.mountpoint());
 
     // The upstream holds two trees: one with its list and its L2 sidecar, and one with its list
-    // alone, of a pack of its own; the cold store the read path reads holds their packs.
+    // alone, of a pack of its own; the cold store the read path reads holds the same objects.
     let upstream = MemoryBackend::new();
     let (one, two) = (
         Pack::new("cas/pack/one", &[1000, 2000, 3000]),
         Pack::new("cas/pack/two", &[1500, 2500, 3500]),
     );
     let store = cold.store(Capabilities::default());
-    for pack in [&one, &two] {
-        let bytes = Bytes::copy_from_slice(pack.bytes());
-        upstream.put(&pack.key, bytes.clone()).await.unwrap();
-        let key = ObjectKey::new(pack.key.clone()).unwrap();
-        store.put_new(&key, bytes, None).await.unwrap();
-    }
+    let mut objects: Vec<(String, Bytes)> = [&one, &two]
+        .iter()
+        .map(|pack| (pack.key.clone(), Bytes::copy_from_slice(pack.bytes())))
+        .collect();
     let [(first, list), (sidecar, l2)] = tree_objects(&one);
-    upstream.put(&first, Bytes::from(list)).await.unwrap();
-    upstream.put(&sidecar, Bytes::from(l2)).await.unwrap();
+    objects.push((first.clone(), Bytes::from(list)));
+    objects.push((sidecar, Bytes::from(l2)));
     let alone = list_of(&two).encode();
     let second = tree_list_key(&alone);
-    upstream.put(&second, Bytes::from(alone)).await.unwrap();
+    objects.push((second.clone(), Bytes::from(alone)));
+    // The read path asks the cold store what an object is before the cache reads it from the
+    // upstream, so the cold store holds every object the upstream holds.
+    for (key, bytes) in objects {
+        upstream.put(&key, bytes.clone()).await.unwrap();
+        let object = ObjectKey::new(key).unwrap();
+        store.put_new(&object, bytes, None).await.unwrap();
+    }
 
     // The 200 GiB budget of the file fits the file system the node is told it has.
     let disk = FakeDisk::new();

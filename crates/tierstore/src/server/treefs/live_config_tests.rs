@@ -2,8 +2,9 @@
 //! moved onto a scratch directory by `live_configs.rs`): started as the process starts on it, over
 //! a real FUSE mount where one can be made, and asked for trees on the mount provider's socket as a
 //! job agent asks. The file's own settings are all that is served from: the test changes nothing in
-//! it but the mount's `allow_other` and the address of its cold store, a loopback S3 service the
-//! read path of the node (the local cache's, the file having no `[cache]`) reads packs from.
+//! it but the mount's `allow_other` and the address of its cold store, a loopback S3 service that
+//! holds what the upstream holds, which the read path of the node (the local cache's, the file
+//! having no `[cache]`) asks and reads packs from.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -98,19 +99,26 @@ fn start_node(settings: CacheSettings, upstream: Arc<dyn Backend>, platform: Pla
     Started { bound, stop, ended }
 }
 
-/// Puts `pack` in `upstream` and in the cold store `cold` (the read path reads its packs there),
-/// and the tree of its files as the build service writes it: with its L2 sidecar beside its list
-/// when `sidecar`, and with the list alone otherwise; the list's key.
+/// Puts `bytes` at `key` in `upstream` and in the cold store `cold`: the node's read path asks
+/// the cold store what an object is before the cache reads it from `upstream`, so an object the
+/// cold store lacks is a definitive miss.
+async fn put_both(upstream: &MemoryBackend, cold: &FakeS3, key: &str, bytes: Bytes) {
+    upstream.put(key, bytes.clone()).await.unwrap();
+    let object = ObjectKey::new(key).unwrap();
+    let store = cold.store(Capabilities::default());
+    store.put_new(&object, bytes, None).await.unwrap();
+}
+
+/// Puts `pack`, and the tree of its files as the build service writes it, in `upstream` and in
+/// the cold store `cold` ([`put_both`]): with its L2 sidecar beside its list when `sidecar`, and
+/// with the list alone otherwise; the list's key.
 async fn put_tree(upstream: &MemoryBackend, cold: &FakeS3, pack: &Pack, sidecar: bool) -> String {
     let bytes = Bytes::copy_from_slice(pack.bytes());
-    upstream.put(&pack.key, bytes.clone()).await.unwrap();
-    let key = ObjectKey::new(pack.key.clone()).unwrap();
-    let store = cold.store(Capabilities::default());
-    store.put_new(&key, bytes, None).await.unwrap();
+    put_both(upstream, cold, &pack.key, bytes).await;
     let [(key, list), (sidecar_key, l2)] = tree_objects(pack);
-    upstream.put(&key, Bytes::from(list)).await.unwrap();
+    put_both(upstream, cold, &key, Bytes::from(list)).await;
     if sidecar {
-        upstream.put(&sidecar_key, Bytes::from(l2)).await.unwrap();
+        put_both(upstream, cold, &sidecar_key, Bytes::from(l2)).await;
     }
     key
 }
