@@ -19,7 +19,16 @@
 //! placed with [`TreeStore::create`], its spans queued each alone once the tree is placed; a
 //! version 2 list is placed as the projection of a sidecar is, once its bytes hash to the id. Each
 //! such preparation counts once in `tierstore_l2_sidecar_missing_total`, and each tree so placed
-//! once in `tierstore_l2_sidecar_fallback_total`.
+//! once in `tierstore_l2_sidecar_fallback_total`. A tree so placed is remembered (module
+//! `missing`): a preparation of it again reads its list at once and asks for no sidecar.
+//!
+//! Each step is timed on the cache's clock as it ends (module `timings`), from the `Prepare` that
+//! began the preparation: the wait for a turn, the read of the sidecar, the read of the list, the
+//! parse (the check of what was read, the walk of it, and the wait for the blocking thread that
+//! does them), and the place (the tree store's create, and the check that the source is still
+//! this preparation's). Each is sampled in `tierstore_prepare_step_seconds{step}`, the whole of a
+//! tree placed in `tierstore_prepare_seconds`, and the times of a tree placed are the answer's to
+//! the `Mount`s of its source.
 //!
 //! The reads are made unless `trees.prepare_prefetch` is `none` ([`PreparePrefetch::None`]): the
 //! queue of reads is then closed before the sidecar is read, so no read is queued or made, and the
@@ -74,11 +83,12 @@ use super::groups::{Group, alone, groups};
 use super::names::SourceId;
 use super::queued::{Queued, admit};
 use super::sources::{Owner, Shared, Stage};
+use super::timings::{Kept, Laps, Timings, keep};
 use crate::server::local_cache::trees::{
     CreateError, CreateRequest, Created, FetchError, FileSpan, ImageRequest, PreparePrefetch,
     StagedImage, TreeStore,
 };
-use crate::server::local_cache::{LocalCache, Preparing, QueuedReads};
+use crate::server::local_cache::{LocalCache, PrepareStep as Step, Preparing, QueuedReads};
 use crate::{
     Backend as _, BuiltFile, BuiltTree, Error, TreeDigest, TreeImage, TreeLimits, TreeListError,
     build_tree, is_tree_list_v2, parse_tree_list,
@@ -91,12 +101,18 @@ pub(super) struct Job {
     pub digest: TreeDigest,
     pub stage: Arc<watch::Sender<Stage>>,
     pub released: Arc<AtomicBool>,
+    /// When the preparation began, on the cache's clock: when its `Prepare` began it.
+    pub began_ms: u64,
+    /// Where it leaves its times once it placed its tree, for the answer to `Mount`.
+    pub timings: Kept,
 }
 
-/// The tree a preparation placed, and whether its reads were left unqueued for want of room.
+/// The tree a preparation placed, whether its reads were left unqueued for want of room, and how
+/// long it took.
 struct Made {
     tree: TreeDigest,
     unqueued: bool,
+    timings: Timings,
 }
 
 /// Sets the stage of a preparation to `now`, unless the source was released: a release is the
@@ -123,7 +139,10 @@ pub(super) async fn run(shared: Arc<Shared>, job: Job) {
     let placing = async {
         let placed = place(&shared, &job, spans).await;
         match &placed {
-            Ok(_) => report(&job.stage, Stage::Placed),
+            Ok(made) => {
+                keep(&job.timings, Some(made.timings.clone()));
+                report(&job.stage, Stage::Placed);
+            }
             Err(stage) => {
                 refused.store(true, Ordering::SeqCst);
                 if let Stage::Refused(why) | Stage::Failed(why) | Stage::Unmade(why) = stage {
@@ -186,15 +205,17 @@ pub(super) async fn run(shared: Arc<Shared>, job: Job) {
 /// failure is the stage it leaves the source at. If the source is no longer this preparation's
 /// when the tree is placed, the placement is left to the preparation that holds the source now,
 /// or, if none does, removed here, since the release may have looked for it before it was made.
+/// Each step is timed as it ends (module `timings`), and a tree placed with the times of all.
 async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Result<Made, Stage> {
     let mut stage = job.stage.subscribe();
+    let mut laps = Laps::new(&shared.cache, job.began_ms);
     // Held until the tree is placed or refused: the list and its walk are dropped by then.
-    let _turn = turn(shared, &mut stage).await?;
+    let _turn = turn(shared, &mut stage, &mut laps).await?;
     // A release ends the read of the list at once, and gives the turn back.
     let read = tokio::select! {
         biased;
         () = gone(&mut stage) => return Err(Stage::Released),
-        read = read_tree(shared, job) => read?,
+        read = read_tree(shared, job, &mut laps) => read?,
     };
     let from_list = matches!(read, Read::List(_));
     let (digest, at) = (job.digest, job.id.location());
@@ -208,44 +229,52 @@ async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Re
         room: (Arc::clone(&shared.queued), shared.settings.max_queued_bytes),
     };
     let walked = queue.clone();
-    let made =
-        tokio::task::spawn_blocking(move || -> Result<(Created, Vec<BuiltFile>, bool), Stage> {
-            let limits = store.config().limits();
-            let list = match read {
-                Read::Sidecar(fetched) => projection(&cache, Some(fetched), &digest)?,
-                Read::List(bytes) if is_tree_list_v2(&bytes) => list_v2(bytes, &digest)?,
-                Read::List(bytes) => {
-                    let built = built_v1(&bytes, &digest, &limits)?;
-                    let files = built.files.clone();
-                    let request = CreateRequest {
-                        built,
-                        at: vec![at],
-                        ttl: Some(ttl),
-                        ready: false,
-                    };
-                    let created = store.create(request).map_err(stage_of)?;
-                    return Ok((created, files, false));
-                }
-            };
-            let (image, staged, unqueued) = image_v2(&store, list.into(), &limits, &walked)?;
-            let request = ImageRequest {
-                image: Arc::new(image),
-                digest,
-                at: vec![at],
-                ttl: Some(ttl),
-                ready: false,
-                staged,
-            };
-            let created = store.create_image(request).map_err(stage_of)?;
-            Ok((created, Vec::new(), unqueued))
-        });
-    let (created, files, unqueued) = made
+    // What the blocking thread made, the files of a version 1 list to read, whether a version 2
+    // list's reads were left unqueued, and when the parse ended, on the cache's clock.
+    type Placed = (Created, Vec<BuiltFile>, bool, u64);
+    let made = tokio::task::spawn_blocking(move || -> Result<Placed, Stage> {
+        let limits = store.config().limits();
+        let list = match read {
+            Read::Sidecar(fetched) => projection(&cache, Some(fetched), &digest)?,
+            Read::List(bytes) if is_tree_list_v2(&bytes) => list_v2(bytes, &digest)?,
+            Read::List(bytes) => {
+                let built = built_v1(&bytes, &digest, &limits)?;
+                let parsed = cache.now_ms();
+                let files = built.files.clone();
+                let request = CreateRequest {
+                    built,
+                    at: vec![at],
+                    ttl: Some(ttl),
+                    ready: false,
+                };
+                let created = store.create(request).map_err(stage_of)?;
+                return Ok((created, files, false, parsed));
+            }
+        };
+        let (image, staged, unqueued) = image_v2(&store, list.into(), &limits, &walked)?;
+        let parsed = cache.now_ms();
+        let request = ImageRequest {
+            image: Arc::new(image),
+            digest,
+            at: vec![at],
+            ttl: Some(ttl),
+            ready: false,
+            staged,
+        };
+        let created = store.create_image(request).map_err(stage_of)?;
+        Ok((created, Vec::new(), unqueued, parsed))
+    });
+    let (created, files, unqueued, parsed) = made
         .await
         .map_err(|why| Stage::Unmade(format!("the tree was not made: {why}")))??;
+    laps.lap_at(Step::Parse, parsed);
     match shared.owner(&job.id, &job.released) {
         Owner::Ours => {
+            laps.lap(Step::Place);
             if from_list {
                 shared.cache.sidecar_fallback();
+                // Remembered only once placed: a tree refused or failed is asked for again.
+                shared.missing.remember(&job.digest);
             }
             // A version 1 list's reads, each alone, once its tree is placed: queued only if they
             // fit under the node's bound, as a version 2 list's are.
@@ -254,6 +283,7 @@ async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Re
             Ok(Made {
                 tree: created.tree,
                 unqueued,
+                timings: laps.placed(),
             })
         }
         Owner::Newer => Err(Stage::Released),
@@ -264,12 +294,13 @@ async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Re
     }
 }
 
-/// A turn of the node's to read and make a tree (module docs), counted while it is held. A
-/// release of the source, whose `stage` this is, while it waits ends the wait, as released; a
-/// stop of the process fails it.
+/// A turn of the node's to read and make a tree (module docs), counted while it is held, and the
+/// wait for it timed in `laps` before it is counted. A release of the source, whose `stage` this
+/// is, while it waits ends the wait, as released; a stop of the process fails it.
 async fn turn<'a>(
     shared: &'a Shared,
     stage: &mut watch::Receiver<Stage>,
+    laps: &mut Laps,
 ) -> Result<(SemaphorePermit<'a>, Preparing), Stage> {
     let turn = tokio::select! {
         biased;
@@ -277,6 +308,7 @@ async fn turn<'a>(
         turn = shared.turns.acquire() => turn,
     };
     let turn = turn.map_err(|_| Stage::Failed("the provider is stopping".to_owned()))?;
+    laps.lap(Step::Turn);
     Ok((turn, shared.counts.enter()))
 }
 
@@ -340,13 +372,22 @@ enum Read {
     List(Vec<u8>),
 }
 
-/// The tree's L2 sidecar, or, if the store has none (counted in the cache), its list `job.key`.
-async fn read_tree(shared: &Shared, job: &Job) -> Result<Read, Stage> {
-    if let Some(sidecar) = read_sidecar(shared, &job.digest).await? {
-        return Ok(Read::Sidecar(sidecar));
+/// The tree's L2 sidecar, or, if the store has none (counted in the cache), its list `job.key`,
+/// each read timed in `laps` as it ends, before what it found is counted. A tree whose sidecar
+/// the store did not have when this process last asked (module `missing`) is read from its list at
+/// once, and counted as a missing sidecar as before (it is remembered once placed, by `place`).
+async fn read_tree(shared: &Shared, job: &Job, laps: &mut Laps) -> Result<Read, Stage> {
+    if !shared.missing.knows(&job.digest) {
+        let sidecar = read_sidecar(shared, &job.digest).await;
+        laps.lap(Step::Sidecar);
+        if let Some(sidecar) = sidecar? {
+            return Ok(Read::Sidecar(sidecar));
+        }
     }
     shared.cache.sidecar_missing();
-    read_list(shared, &job.key).await.map(Read::List)
+    let list = read_list(shared, &job.key).await;
+    laps.lap(Step::List);
+    list.map(Read::List)
 }
 
 /// The tree of the version 1 list in `bytes`, which must hash to `digest`.

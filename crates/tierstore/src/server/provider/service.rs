@@ -49,14 +49,14 @@ impl MountProvider for ProviderFront {
         &self,
         request: Request<MountRequest>,
     ) -> Result<Response<MountResponse>, Status> {
-        let path = self
+        let (path, timings) = self
             .provider
-            .mount(request.into_inner().source)
+            .mount_timed(request.into_inner().source)
             .await
             .map_err(status_of)?;
-        Ok(Response::new(MountResponse {
-            path: path.to_string_lossy().into_owned(),
-        }))
+        // A tree this process did not place has no times: the answer gives none.
+        let path = path.to_string_lossy().into_owned();
+        Ok(Response::new(timings.unwrap_or_default().answer(path)))
     }
 
     async fn release(
