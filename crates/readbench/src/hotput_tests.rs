@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tierstore::{Backend, DirBackend, Error as TierError, FaultyBackend, MemoryBackend, Op};
+use tierstore::{DirBackend, Error as TierError, FaultyBackend, MemoryBackend, Op};
 use tierstore_testkit::dir::TestDir;
 
 use super::{HotPutArgs, calls_table, nearest_rank, puts, run, run_over, table};

@@ -293,7 +293,7 @@ impl Inner {
                     return Err(full());
                 }
                 checked.passed().await?;
-                return self.cold_stream(key, len, &offered).await;
+                return self.land_cold(key, len, &offered).await;
             }
             // The body is written to the hot tier where nothing reads it while the tiers are
             // asked, and becomes the object only once they were found not to hold the key. A hot
@@ -315,7 +315,7 @@ impl Inner {
                     if let Some(checked) = checked {
                         checked.passed().await?;
                     }
-                    self.cold_stream(key, len, &offered).await
+                    self.land_cold(key, len, &offered).await
                 }
                 other => other.map_err(|error| self.sort(&offered, error)),
             }
@@ -325,7 +325,7 @@ impl Inner {
 
     /// Lands the rest of a streamed body in the cold tier, once the tiers were found not to hold the
     /// key. The answer says nothing of the object: its tag is the cold tier's.
-    async fn cold_stream(
+    async fn land_cold(
         &self,
         key: &str,
         len: Option<u64>,

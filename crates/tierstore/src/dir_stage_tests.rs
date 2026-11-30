@@ -77,7 +77,7 @@ async fn a_staged_body_is_found_by_no_read_until_it_is_published() {
         backend.get("k", None).await,
         Err(Error::NotFound("k".to_owned()))
     );
-    assert_eq!(backend.list("").await.unwrap(), []);
+    assert!(backend.list("").await.unwrap().is_empty());
     let written = temps(&dir);
     assert_eq!(written.len(), 1);
     let file = std::fs::read(dir.path().join(&written[0])).unwrap();
@@ -170,7 +170,8 @@ async fn a_stage_that_cannot_write_is_refused() {
     let missing = DirBackend::open(&gone).unwrap();
     std::fs::remove_dir_all(&gone).unwrap();
     let failed = missing.stage_stream("k", None, chunks(&["x"]), false).await;
-    assert!(matches!(failed, Err(Error::Other(_))), "{failed:?}");
+    let failed = failed.err();
+    assert!(matches!(failed, Some(Error::Other(_))), "{failed:?}");
 }
 
 /// Asserts that a key with a hashed file name (its encoded name is over 255 bytes) is staged and

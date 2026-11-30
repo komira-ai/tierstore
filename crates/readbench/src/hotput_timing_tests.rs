@@ -164,10 +164,10 @@ async fn every_call_reaches_the_wrapped_backend() {
     assert_eq!(got, body("v"));
     let mut read = hot.get_stream("a", None).await.unwrap();
     assert_eq!(read.next().await.unwrap().unwrap(), body("va"));
-    let opened = hot.open_read("a", Some(Span::Prefix(1))).await;
+    let opened = hot.open_read("a", Some(Span::Suffix(1))).await;
     assert_eq!(
         opened.is_ok(),
-        mem.open_read("a", Some(Span::Prefix(1))).await.is_ok()
+        mem.open_read("a", Some(Span::Suffix(1))).await.is_ok()
     );
     calls += 4;
     assert_eq!(hot.list("").await.unwrap().len(), 9);

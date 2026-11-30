@@ -112,7 +112,7 @@ pub(super) enum Linked {
 /// Links `link.temp` to `link.path` if nothing is there (a hard link fails where the name is
 /// taken), removes the temporary file and syncs the directory. Gives the lock, held, so that
 /// the caller undoes a link whose sync failed before another process can see the key free.
-pub(super) fn link(disk: &Disk, link: Link) -> (Option<EntryLock>, Result<Linked, Error>) {
+pub(super) fn link_name(disk: &Disk, link: Link) -> (Option<EntryLock>, Result<Linked, Error>) {
     let lock = match disk.lock(link.locked) {
         Ok(lock) => lock,
         Err(error) => return (None, Err(error)),
@@ -174,7 +174,7 @@ pub(super) struct Swap {
 /// Moves `swap.temp` over the file of the object if its tag is `swap.etag`, and syncs the
 /// directory: [`Error::NotFound`] if there is no object, [`Error::PreconditionFailed`] if its tag
 /// is another. The temporary file is gone either way.
-pub(super) fn swap(disk: &Disk, swap: Swap) -> Result<(), Error> {
+pub(super) fn swap_in(disk: &Disk, swap: Swap) -> Result<(), Error> {
     let Swap {
         temp,
         key,
@@ -292,7 +292,7 @@ impl DirBackend {
             legacy: entries::legacy(&self.root, key),
         };
         let disk = self.disk();
-        blocking(move || commit::swap(&disk, swap)).await?
+        blocking(move || swap_in(&disk, swap)).await?
     }
 
     /// Links the synced temporary file `temp` to `path` if nothing is there: a hard link fails
@@ -306,7 +306,7 @@ impl DirBackend {
     pub(super) async fn publish(&self, temp: Scratch, path: &Path, key: &str) -> Result<(), Error> {
         let disk = self.disk();
         let link = self.link(temp, path, key);
-        let (_entry, linked) = blocking(move || commit::link(&disk, link)).await?;
+        let (_entry, linked) = blocking(move || link_name(&disk, link)).await?;
         match linked? {
             Linked::Durable => Ok(()),
             Linked::Unsynced(synced) => self.unlink_unsynced(path, synced).await,
@@ -357,12 +357,12 @@ impl DirBackend {
         let temp = Scratch(self.temp(&self.root));
         let (disk, link) = (self.disk(), self.link(temp, &path, key));
         let head = header(key);
-        let made = blocking(
-            move || match commit::write_new(&link.temp.0, &[&tag, &head, &body]) {
-                Ok(()) => commit::link(&disk, link),
+        let made = blocking(move || {
+            match write_new(&link.temp.0, &[tag.as_slice(), head.as_slice(), &body]) {
+                Ok(()) => link_name(&disk, link),
                 Err(error) => (None, Err(error)),
-            },
-        );
+            }
+        });
         let (_entry, linked) = made.await?;
         match linked? {
             Linked::Durable => Ok(tag),
@@ -381,7 +381,7 @@ impl DirBackend {
         let temp = Scratch(self.temp(&self.root));
         let (disk, locked, head) = (self.disk(), self.locks(key), header(key));
         let written = blocking(move || {
-            commit::write_new(&temp.0, &[&tag, &head, &body])?;
+            write_new(&temp.0, &[tag.as_slice(), head.as_slice(), &body])?;
             let lock = disk.lock(locked)?;
             Ok((temp, tag, lock))
         });
