@@ -60,6 +60,7 @@ async fn with_prefetch_every_pack_is_held_until_the_release_and_prepare_ensures_
     let session = served.trees.at(&path).expect("the tree is served");
     let packs: Vec<PackId> = session
         .tree()
+        .unwrap()
         .image()
         .packs()
         .iter()
@@ -108,7 +109,7 @@ async fn with_none_prepare_issues_no_ensure_and_takes_no_hold() {
         .await
         .expect("mounted");
     let session = served.trees.at(&path).expect("the mount opened the tree");
-    let pack = session.tree().image().packs()[0].id.clone();
+    let pack = session.tree().unwrap().image().packs()[0].id.clone();
     assert_eq!(holders(&served, &pack), 1);
     assert!(served.engine.ensures().is_empty());
 }
@@ -123,7 +124,7 @@ async fn a_second_job_on_the_same_tree_shares_the_pack_holds() {
     let (one, two) = (Rig::place_of("js.1", 0), Rig::place_of("js.2", 0));
     let first = served.trees.at(&one).expect("served");
     assert!(Arc::ptr_eq(&first, &served.trees.at(&two).expect("served")));
-    let pack = first.tree().image().packs()[0].id.clone();
+    let pack = first.tree().unwrap().image().packs()[0].id.clone();
     drop(first);
     assert_eq!(holders(&served, &pack), 1);
     assert_eq!(served.trees.reserved(), pack_size(&rig));
@@ -233,7 +234,7 @@ async fn launch_before_ready_counts_a_read_before_prepare_finishes() {
     let (rig, served) = roomy("prov-served-launch").await;
     rig.mounted("js.1", 0).await;
     let session = served.trees.at(&Rig::place_of("js.1", 0)).expect("served");
-    let tree = Arc::clone(session.tree());
+    let tree = Arc::clone(session.tree().unwrap());
     let ReadStep::Park(_, wait) = read(&tree, "bin/tool") else {
         panic!("a read of a cell not present parks");
     };
