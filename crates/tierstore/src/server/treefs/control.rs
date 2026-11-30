@@ -1,26 +1,28 @@
-//! The control socket: how a client attaches a tree for a run, and ends the attachments of a run;
-//! and how the config hook sets the cap of the tree lists mapped while the mount serves.
-//! A Unix socket in the runtime directory, mode 0660, group `fs.client_group`; one line out, one
-//! line of JSON back, in the order of the requests of a connection.
+//! The control socket: how a client asks to attach a tree for a run, which this release refuses,
+//! and ends or lists the attachments of runs, of which there are none; and how the config hook
+//! sets the cap of the tree lists mapped while the mount serves. A Unix socket in the runtime
+//! directory, mode 0660, group `fs.client_group`; one line out, one line of JSON back, in the
+//! order of the requests of a connection.
 //!
 //! ```text
-//! attach <sha256> for <run>        {"ok":true,"path":"<mountpoint>/trees/<sha256>"}
-//! attach <sha256> for <run> prefetch all   the same; every blob of the tree is also filled in the
-//!                                  background, in manifest order, and pinned, without delaying
-//!                                  the answer
-//! detach <run>                     {"ok":true,"failures":[{"path":..,"digest":..,"reason":..}],
-//!                                  "stall_ms":<ms>}
-//! detach-all-except [<run> ...]    {"ok":true,"detached":<number of runs>}
-//! attachments                      {"ok":true,"attachments":[{"tree":..,"run":..}]}
+//! attach <sha256> for <run>        {"ok":false,"error":"trees attached by digest are not served by
+//!                                  this release (jobscheduler retired its tree wire)"}
+//! attach <sha256> for <run> prefetch all   the same
+//! detach <run>                     {"ok":true,"failures":[],"stall_ms":0}
+//! detach-all-except [<run> ...]    {"ok":true,"detached":0}
+//! attachments                      {"ok":true,"attachments":[]}
 //! set tree_list_ram_bytes <bytes>  {"ok":true,"tree_list_ram_bytes":<bytes>,"mount":"<id>"}
 //! ```
 //!
-//! A request that is refused is answered `{"ok":false,"error":"<why>"}`. `attach` is answered when
-//! the tree's manifests are read and flattened. `detach` of a run that attached nothing is
-//! answered `not attached`. `stall_ms` is the time, in milliseconds, the opens under the run's
-//! attachments waited on fills (`attach.rs`): 0 for a run whose opens the cache answered. These
-//! are the attachments of runs: a tree a lookup attached with no run (`core/implicit.rs`) is not
-//! listed, and no request here ends it.
+//! No tree is attached by its digest: a release before this one read the tree's manifests and
+//! attached it for the run, and a client of the job scheduler's tree wire asked for it; that wire
+//! is retired, and a lookup of `trees/<digest>` on the mount is `ENOENT` (`core.rs`). So no run
+//! has an attachment, `detach` and `detach-all-except` end none and say so, and `attachments`
+//! lists none. The attachments file of the runtime directory is left as it is, for a rollback.
+//!
+//! A request that is refused is answered `{"ok":false,"error":"<why>"}`; a `detach` or a
+//! `detach-all-except` is refused while a successor is taking over (`this instance is being
+//! replaced by its successor: ask its control socket`).
 //!
 //! `set tree_list_ram_bytes` makes `<bytes>`, a whole number of at least 4096 as in the file, the
 //! cap `fs.tree_list_ram_bytes` from now on (`core/lists.rs`), once the lists over it that nothing
@@ -36,9 +38,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use rustix::event::{PollFd, PollFlags, poll};
 
-use super::attach::Failure;
 use super::config::LEAST_TREE_LIST_RAM_BYTES;
-use super::core::{AttachError, Core};
+use super::core::Core;
 
 /// The longest request, in bytes: a `detach-all-except` of about a thousand runs.
 const MAX_LINE: usize = 64 * 1024;
@@ -53,39 +54,23 @@ fn refused(why: &str) -> serde_json::Value {
     serde_json::json!({"ok": false, "error": why})
 }
 
+/// Why an attach is refused.
+const BY_DIGEST: &str =
+    "trees attached by digest are not served by this release (jobscheduler retired its tree wire)";
+
+/// What a request that ends attachments is answered while the socket is being handed over.
+const REPLACED: &str = "this instance is being replaced by its successor: ask its control socket";
+
 /// The answer to the request `line`.
 pub(super) fn handle(core: &Arc<Core>, line: &str) -> serde_json::Value {
     let mut words = line.split(' ');
     match (words.next(), words.collect::<Vec<_>>().as_slice()) {
-        (Some("attach"), [digest, "for", run]) => attached(core.attach(digest, run)),
-        (Some("attach"), [digest, "for", run, "prefetch", "all"]) => {
-            attached(core.attach_asking(digest, run, true))
-        }
-        (Some("detach"), [run]) => match core.detach(run) {
-            Some(detached) => serde_json::json!({
-                "ok": true,
-                "failures": failures_of(&detached.failures),
-                "stall_ms": detached.stall_ms,
-            }),
-            None if core.is_held() => refused(&AttachError::Replaced.to_string()),
-            None => refused("not attached"),
-        },
-        (Some("detach-all-except"), runs) => {
-            let keep: Vec<String> = runs.iter().map(|run| (*run).to_owned()).collect();
-            let detached = core.detach_all_except(&keep);
-            if core.is_held() {
-                return refused(&AttachError::Replaced.to_string());
-            }
-            serde_json::json!({"ok": true, "detached": detached})
-        }
-        (Some("attachments"), []) => {
-            let listed: Vec<_> = core
-                .attachments()
-                .iter()
-                .map(|(tree, run)| serde_json::json!({"tree": tree.to_string(), "run": run}))
-                .collect();
-            serde_json::json!({"ok": true, "attachments": listed})
-        }
+        (Some("attach"), [_, "for", _] | [_, "for", _, "prefetch", "all"]) => refused(BY_DIGEST),
+        (Some("detach"), [_]) if core.is_held() => refused(REPLACED),
+        (Some("detach"), [_]) => serde_json::json!({"ok": true, "failures": [], "stall_ms": 0}),
+        (Some("detach-all-except"), _) if core.is_held() => refused(REPLACED),
+        (Some("detach-all-except"), _) => serde_json::json!({"ok": true, "detached": 0}),
+        (Some("attachments"), []) => serde_json::json!({"ok": true, "attachments": []}),
         (Some("set"), ["tree_list_ram_bytes", bytes]) => set_tree_list_ram_bytes(core, bytes),
         _ => refused("unknown request"),
     }
@@ -105,19 +90,6 @@ fn set_tree_list_ram_bytes(core: &Core, bytes: &str) -> serde_json::Value {
             "tree_list_ram_bytes {bytes:?} is not a whole number of bytes"
         )),
     }
-}
-
-/// The answer to an attach that ended in `result`.
-fn attached(result: Result<PathBuf, AttachError>) -> serde_json::Value {
-    match result {
-        Ok(path) => serde_json::json!({"ok": true, "path": path}),
-        Err(why) => refused(&why.to_string()),
-    }
-}
-
-/// The failures as JSON.
-fn failures_of(failures: &[Failure]) -> serde_json::Value {
-    serde_json::json!(failures)
 }
 
 /// Whether requests are being answered, and how many are being answered now: a hand-over closes
@@ -141,11 +113,6 @@ impl Gate {
         }
         state.1 += 1;
         Some(Passed(self))
-    }
-
-    /// Whether the gate is closed.
-    fn is_closed(&self) -> bool {
-        super::locked(&self.state).0
     }
 
     /// Closes the gate and returns when no request is being answered.
@@ -198,13 +165,6 @@ fn session(core: &Arc<Core>, gate: &Gate, stream: UnixStream) {
             }
             return;
         };
-        // A request waits for a restore behind the serving (`core/restore.rs`) before the gate,
-        // not after it: a hand-over closes the gate and waits for the requests that passed it,
-        // and one that waited for the restore there would hold the hand-over for the rest of
-        // the restore. A request that finds the gate closed meanwhile is answered as handed over.
-        while core.is_restoring() && !gate.is_closed() {
-            core.wait_restored_for(RESTORE_LOOK);
-        }
         let Some(_passed) = gate.enter() else {
             let _ = write.write_all(answer(&refused(HANDED_OVER)).as_bytes());
             return;
@@ -217,10 +177,6 @@ fn session(core: &Arc<Core>, gate: &Gate, stream: UnixStream) {
         }
     }
 }
-
-/// How long a request that waits for a restore behind the serving waits before it looks at the
-/// gate again.
-const RESTORE_LOOK: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// What a request is answered while the socket is being handed over.
 const HANDED_OVER: &str = "handed over";

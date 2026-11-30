@@ -27,7 +27,7 @@ use super::layout::{
 };
 use super::metrics::{FailedFill, bump};
 use super::stream::read_piece;
-use super::{Disk, Inner, WHOLE_FILL_LIMIT, locked, percent_of};
+use super::{Disk, Inner, locked, percent_of};
 
 mod held;
 
@@ -182,10 +182,6 @@ pub(super) fn s3_answer(ended: Ended) -> Result<Filled, Error> {
         Err(Stop::Changed) => Ok(Filled::Changed),
         // The bytes are known to be wrong: they go to nobody.
         Err(Stop::Mismatch) => Err(not_its_name()),
-        Err(Stop::TooLarge) => {
-            let text = "the object is larger than a whole-object fill may be";
-            Err(Error::Unavailable(text.to_owned()))
-        }
         Err(Stop::Aborted) => {
             let text = "the fill of the object did not finish";
             Err(Error::Unavailable(text.to_owned()))
@@ -208,8 +204,6 @@ pub(super) type Task = JoinHandle<Ended>;
 pub(super) enum Read<'a> {
     /// The whole object of the key, whose size the fill asks the upstream for.
     Object,
-    /// The whole object of the key, whose HEAD the caller has made.
-    Headed(Meta),
     /// `size` bytes from `offset` of the upstream object `from`, which must hash to `sha256`: a
     /// blob inside a larger object, kept under the key of the fill (see `source`). With `copy`,
     /// the file of `from` that the cache holds whole, the bytes are read from that file and not
@@ -228,9 +222,6 @@ pub(super) enum Read<'a> {
 pub(super) enum Plan {
     /// The object of the key, whole, whose size the fill asks the upstream for.
     Object,
-    /// The object `cas/l/<sha256>`, whole, up to [`WHOLE_FILL_LIMIT`](super::WHOLE_FILL_LIMIT):
-    /// the file a tree's manifest is, which the caller knows by its hash and not its size.
-    Manifest,
     /// A blob inside another object: `size` bytes from `offset` of the upstream object `from`.
     Blob {
         from: String,
@@ -245,7 +236,7 @@ impl Plan {
     fn origin(&self, key: &str) -> Origin {
         match self {
             Plan::Blob { from, offset, .. } if from != key || *offset != 0 => Origin::Span,
-            Plan::Blob { .. } | Plan::Object | Plan::Manifest => Origin::Object,
+            Plan::Blob { .. } | Plan::Object => Origin::Object,
         }
     }
 }
@@ -288,8 +279,6 @@ pub(super) enum Stop {
     Changed,
     /// The cache lost the lock of its directory while the fill ran: nothing more is written.
     Lost,
-    /// A whole object is larger than a manifest may be.
-    TooLarge,
     /// The task of the fill panicked or was cancelled.
     Aborted,
     /// The disk fell behind the read whose body a fill copies (module `tee`): the copy was
@@ -681,7 +670,7 @@ impl Inner {
                 // upstream does not know this node's key or does not let it read the object.
                 let object = match plan {
                     Plan::Blob { from, .. } => from.as_str(),
-                    Plan::Object | Plan::Manifest => key,
+                    Plan::Object => key,
                 };
                 tracing::warn!("tierstore: the upstream refused the read of {object}: {said}");
             }
@@ -704,7 +693,7 @@ impl Inner {
             Stop::Lost => bump(&self.counters.fills_skipped),
             Stop::Mismatch => self.counters.failed(FailedFill::HashMismatch),
             // Not failures of the upstream; an abort is counted where it is noticed.
-            Stop::TooLarge | Stop::Aborted => {}
+            Stop::Aborted => {}
             Stop::Slow => {
                 bump(&self.counters.fills_skipped);
                 bump(&self.counters.fills_skipped_slow);
@@ -726,14 +715,6 @@ impl Inner {
     ) -> Ended {
         match plan {
             Plan::Object => self.fetch_from(key, name, live, &Read::Object).await,
-            Plan::Manifest => {
-                let meta = self.upstream_head(key).await?;
-                tagged(key, &meta)?;
-                if meta.size > WHOLE_FILL_LIMIT {
-                    return Err(Stop::TooLarge);
-                }
-                self.fetch_from(key, name, live, &Read::Headed(meta)).await
-            }
             Plan::Blob { from, offset, size } => {
                 let read = |copy| Read::Range {
                     from,
@@ -786,7 +767,6 @@ impl Inner {
                 tagged(key, &meta)?;
                 (key, 0, meta, name.content.as_deref())
             }
-            Read::Headed(meta) => (key, 0, meta.clone(), name.content.as_deref()),
             Read::Range {
                 from,
                 offset,
@@ -804,7 +784,7 @@ impl Inner {
         };
         let copy = match read {
             Read::Range { copy, .. } => copy.clone(),
-            Read::Object | Read::Headed(_) => None,
+            Read::Object => None,
         };
         let Some(reservation) = self.reserve(meta.size) else {
             bump(&self.counters.fills_skipped);

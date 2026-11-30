@@ -18,7 +18,7 @@ use crate::server::treefs::nfs::config::NfsSettings;
 use crate::server::treefs::nfs::fixtures::{
     UID, attached, auth, blob_of, endless, failed, fs_of, fs_over, names, none,
 };
-use crate::server::treefs::testing::{OWNER, file, until};
+use crate::server::treefs::testing::{OWNER, until};
 
 const BIG: u64 = 1;
 const BIN: u64 = 2;
@@ -49,7 +49,8 @@ fn blob_files(fs: &TreeNfs) -> usize {
 }
 
 /// Asserts that a name is found in a directory of a tree, in the root of a tree, and in the
-/// namespace; and that a name that is not there, and one that is not text, are `NFS3ERR_NOENT`.
+/// namespace; and that a name that is not there, one that is not text, and any name of `trees/`,
+/// the digest of the attached tree included, are `NFS3ERR_NOENT`.
 #[tokio::test]
 async fn lookup_finds_a_name_in_a_tree_and_misses_with_noent() {
     let (rig, root) = attached("nfs-fs-lookup");
@@ -58,8 +59,11 @@ async fn lookup_finds_a_name_in_a_tree_and_misses_with_noent() {
         fs.lookup(ino::ROOT, &name("trees")).await.unwrap(),
         ino::TREES
     );
-    let tree = fs.lookup(ino::TREES, &name(&root)).await.unwrap();
-    assert_eq!(tree, ino::of(1, 0));
+    assert_eq!(
+        failed(fs.lookup(ino::TREES, &name(&root)).await),
+        code(nfsstat3::NFS3ERR_NOENT)
+    );
+    let tree = ino::of(1, 0);
     assert_eq!(fs.lookup(tree, &name("bin")).await.unwrap(), id(BIN));
     assert_eq!(fs.lookup(id(BIN), &name("tool")).await.unwrap(), id(TOOL));
     for (dir, missing) in [
@@ -78,35 +82,6 @@ async fn lookup_finds_a_name_in_a_tree_and_misses_with_noent() {
     assert_eq!(
         failed(fs.lookup(id(BIG), &name("x")).await),
         code(nfsstat3::NFS3ERR_NOTDIR)
-    );
-}
-
-/// Asserts that a lookup in `trees/` of a tree no run has attached resolves it, on a blocking thread
-/// of the runtime, and attaches it with no run, and that a tree that cannot be read is
-/// `NFS3ERR_IO`.
-#[tokio::test]
-async fn lookup_resolves_a_tree_no_run_attached_and_a_broken_one_is_an_io_error() {
-    let (rig, _) = attached("nfs-fs-resolve");
-    let fs = fs_of(&rig, &NfsSettings::default(), endless());
-    let (other, broken) = {
-        let mut built = rig.upstream.built.lock().unwrap();
-        (
-            built.add_tree(vec![("x", file(b"x"))]),
-            built.add_tree(vec![("y", file(b"y"))]),
-        )
-    };
-    let _ = rig
-        .upstream
-        .failing
-        .lock()
-        .unwrap()
-        .insert(broken.clone(), "mismatch".to_owned());
-    let tree = fs.lookup(ino::TREES, &name(&other)).await.unwrap();
-    assert_eq!(tree, ino::of(2, 0));
-    assert_eq!(rig.core.implicit(), vec![2]);
-    assert_eq!(
-        failed(fs.lookup(ino::TREES, &name(&broken)).await),
-        code(nfsstat3::NFS3ERR_IO)
     );
 }
 

@@ -6,11 +6,11 @@
 use std::net::SocketAddr;
 
 use super::super::config::NfsSettings;
-use super::super::fixtures::{EPOCH, attached, loopback, settings};
+use super::super::fixtures::{EPOCH, attached, loopback, settings, tree_handle};
 use super::super::wire_client::{Client, Cred, Dec, Enc, GETATTR, LOOKUP, NFS, READ};
 use super::tests::{Recorder, closed, euid};
 use super::{Leaving, Running};
-use crate::server::treefs::testing::{PACK, Rig, sha};
+use crate::server::treefs::testing::{PACK, Rig, attach_tree, sha};
 
 fn me() -> Cred {
     Cred::Sys(euid(), 0)
@@ -53,16 +53,17 @@ async fn started(
     )
     .await
     .unwrap();
+    rig.reads(&running._setup.core);
     let address = running.address;
     let mut client = Client::connect(address).await;
     let root = client.mount("/").await;
     (running, address, client, root, runner)
 }
 
-/// The handle of `bin/tool` of the tree `digest`, from the root handle.
-async fn tool_of(client: &mut Client, root: &[u8], digest: &str) -> Vec<u8> {
-    let trees = lookup(client, root, "trees").await;
-    let tree = lookup(client, &trees, digest).await;
+/// The handle of `bin/tool` of the sample tree, the first numbered, in the mount of the boot
+/// `epoch`.
+async fn tool_of(client: &mut Client, epoch: u32) -> Vec<u8> {
+    let tree = tree_handle(epoch);
     let bin = lookup(client, &tree, "bin").await;
     lookup(client, &bin, "tool").await
 }
@@ -82,7 +83,8 @@ async fn attrs_and_bytes(client: &mut Client, handle: &[u8]) -> ((u32, Vec<u8>),
 async fn handles_issued_before_a_restart_are_answered_after_it_with_the_same_entries() {
     let (rig, digest) = attached("nfs-restart-handles");
     let (first, address, mut client, root, _) = started(&rig, EPOCH).await;
-    let tool = tool_of(&mut client, &root, &digest).await;
+    let _ = attach_tree(&first._setup.core, &digest);
+    let tool = tool_of(&mut client, EPOCH).await;
     let before = attrs_and_bytes(&mut client, &tool).await;
     assert_eq!(before.0.0, 0);
     drop(client);
@@ -92,7 +94,7 @@ async fn handles_issued_before_a_restart_are_answered_after_it_with_the_same_ent
     let (second, _, mut again, new_root, _) = started(&rig, EPOCH).await;
     assert_eq!(new_root, root, "the root's handle is the same");
     assert_eq!(attrs_and_bytes(&mut again, &tool).await, before);
-    assert_eq!(tool_of(&mut again, &root, &digest).await, tool);
+    assert_eq!(tool_of(&mut again, EPOCH).await, tool);
     drop(again);
     second.leave(Leaving::Signal).await.unwrap();
 }
@@ -103,7 +105,8 @@ async fn handles_issued_before_a_restart_are_answered_after_it_with_the_same_ent
 async fn a_handle_of_another_mount_id_is_stale() {
     let (rig, digest) = attached("nfs-restart-stale");
     let (first, address, mut client, root, _) = started(&rig, EPOCH).await;
-    let tool = tool_of(&mut client, &root, &digest).await;
+    let _ = attach_tree(&first._setup.core, &digest);
+    let tool = tool_of(&mut client, EPOCH).await;
     drop(client);
     first.leave(Leaving::Signal).await.unwrap();
     closed(address).await;
@@ -114,7 +117,8 @@ async fn a_handle_of_another_mount_id_is_stale() {
     assert_eq!(code, 70);
     let (code, _) = call(&mut again, GETATTR, Enc::default().opaque(&root)).await;
     assert_eq!(code, 70);
-    let fresh = tool_of(&mut again, &new_root, &digest).await;
+    let _ = attach_tree(&second._setup.core, &digest);
+    let fresh = tool_of(&mut again, EPOCH + 1).await;
     assert_eq!(
         call(&mut again, GETATTR, Enc::default().opaque(&fresh))
             .await
@@ -126,23 +130,22 @@ async fn a_handle_of_another_mount_id_is_stale() {
 }
 
 /// Asserts that the table of tree numbers is reopened and not made again when the epoch matches,
-/// and not before the first start has none: with the attachments file gone, so that nothing
-/// attaches the tree again, the handle of `bin/tool` is still answered, by a tree that is read
-/// from the table's digest the first time something names it. A start of another epoch has no such
-/// table.
+/// and not before the first start has none: with nothing attaching the tree again, the handle of
+/// `bin/tool` is still answered, by a tree that is read from the table's digest the first time
+/// something names it. A start of another epoch has no such table.
 #[tokio::test]
 async fn the_table_of_tree_numbers_is_reopened_not_recreated_when_it_matches() {
     let (rig, digest) = attached("nfs-restart-table");
-    let (first, address, mut client, root, _) = started(&rig, EPOCH).await;
-    let tool = tool_of(&mut client, &root, &digest).await;
+    let (first, address, mut client, _, _) = started(&rig, EPOCH).await;
+    let _ = attach_tree(&first._setup.core, &digest);
+    let tool = tool_of(&mut client, EPOCH).await;
     drop(client);
     first.leave(Leaving::Signal).await.unwrap();
     closed(address).await;
-    std::fs::remove_file(rig.runtime.join("attachments")).unwrap();
 
     let (second, address, mut again, _, _) = started(&rig, EPOCH).await;
     assert!(second._setup.reopened);
-    assert!(second._setup.core.attachments().is_empty());
+    assert!(second._setup.core.implicit().is_empty());
     assert_eq!(attrs_and_bytes(&mut again, &tool).await.1.0, 0);
     drop(again);
     second.leave(Leaving::Signal).await.unwrap();
@@ -159,9 +162,9 @@ async fn the_table_of_tree_numbers_is_reopened_not_recreated_when_it_matches() {
 #[tokio::test]
 async fn a_resent_lookup_or_read_after_restart_is_answered_identically() {
     let (rig, digest) = attached("nfs-restart-resent");
-    let (first, address, mut client, root, _) = started(&rig, EPOCH).await;
-    let trees = lookup(&mut client, &root, "trees").await;
-    let tree = lookup(&mut client, &trees, &digest).await;
+    let (first, address, mut client, _, _) = started(&rig, EPOCH).await;
+    let _ = attach_tree(&first._setup.core, &digest);
+    let tree = tree_handle(EPOCH);
     let bin = lookup(&mut client, &tree, "bin").await;
     let lookup_args = || Enc::default().opaque(&bin).opaque(b"tool");
     let first_lookup = call(&mut client, LOOKUP, lookup_args()).await;
@@ -203,13 +206,12 @@ fn pin_for(rig: &Rig, (mount, tree): (&str, &str), content: &[u8]) {
     );
 }
 
-/// Asserts that the attachments are restored by a restart from the file, the cache is told the
-/// trees attached under the mount's id (the same for both starts of one boot, another for the
-/// next boot): what the mount pinned for an attached tree stays pinned, and the pins of a tree that
-/// is not attached and of another boot's mount are taken away; and the control socket takes the
-/// attachments of the next start.
+/// Asserts that a restart attaches nothing again, and tells the cache under the mount's id (the
+/// same for both starts of one boot, another for the next boot) that the mount has no tree
+/// attached: what the mount pinned for a tree, and what another boot's mount pinned, is taken away
+/// when the cache is told, and none is left for it to take away after.
 #[tokio::test]
-async fn attachments_and_pins_are_restored_on_restart() {
+async fn a_restart_attaches_nothing_and_has_the_cache_take_the_pins_of_the_mount_away() {
     let (rig, digest) = attached("nfs-restart-pins");
     let (first, address, client, _, _) = started(&rig, EPOCH).await;
     drop(client);
@@ -226,25 +228,12 @@ async fn attachments_and_pins_are_restored_on_restart() {
 
     let (second, _, client, _, _) = started(&rig, EPOCH).await;
     drop(client);
-    let attached: Vec<String> = second
-        ._setup
-        .core
-        .attachments()
-        .into_iter()
-        .map(|(tree, run)| format!("{tree} {run}"))
-        .collect();
-    assert_eq!(attached, [format!("{digest} run-1")]);
+    assert!(second._setup.core.implicit().is_empty());
     second._setup.core.settled().unwrap();
-    // The start told the cache the attached trees: no other pin of the mount, and none of another
-    // mount, was left for the cache to take away.
-    assert_eq!(
-        rig.node
-            .pins_live(&mount, std::slice::from_ref(&digest))
-            .unwrap(),
-        0
-    );
-    // The pin of the attached tree is the one that stayed.
-    assert!(rig.node.unpin(&mount, &digest).unwrap() >= 1);
+    // The start told the cache no tree is attached: the pins of the mount are gone, and none of it
+    // was left for the cache to take away.
+    assert_eq!(rig.node.pins_live(&mount, &[]).unwrap(), 0);
+    assert_eq!(rig.node.unpin(&mount, &digest).unwrap(), 0);
     second.leave(Leaving::Signal).await.unwrap();
 }
 

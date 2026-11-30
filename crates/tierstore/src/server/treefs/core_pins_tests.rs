@@ -15,7 +15,7 @@ use crate::server::treefs::core::Core;
 use crate::server::treefs::in_process::InProcess;
 use crate::server::treefs::ino;
 use crate::server::treefs::table::TreeTable;
-use crate::server::treefs::testing::{Rig, open_cached, sample, until};
+use crate::server::treefs::testing::{Rig, attach_tree, open_cached, sample, until};
 use crate::{Backend, TestClock};
 
 /// A rig over the sample tree whose cache directory holds the blobs of `lens` bytes, filled by the
@@ -49,14 +49,15 @@ fn locked_core(name: &str, lens: &[usize]) -> (Rig, Arc<Core>, PathBuf, LocalCac
         Duration::from_secs(30),
         Arc::new(|_| {}),
     ));
-    let core = Arc::new(Core::new(
+    let core = Core::new(
         rig.core.settings().clone(),
         asks,
         TreeTable::create(&runtime).unwrap(),
-        &runtime,
-    ));
+    );
+    rig.reads(&core);
+    let core = Arc::new(core);
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = core.attach(&root, "run-1").unwrap();
+    let _ = attach_tree(&core, &root);
     (rig, core, runtime, cache)
 }
 
@@ -178,5 +179,4 @@ fn first_opens_and_last_releases_of_different_blobs_run_at_once_and_write_nothin
     }
     assert_eq!(core.open_files(), 0);
     assert_eq!(runtime_state(&runtime), before);
-    assert!(!runtime.join("backing").exists());
 }

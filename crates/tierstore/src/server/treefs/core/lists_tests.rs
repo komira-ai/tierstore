@@ -72,7 +72,7 @@ fn listed_over(name: &str, pages: u64, count: usize, built: Built) -> Listed {
 /// The root of the list `at`, looked up as `trees/<digest>`.
 fn found(rig: &Listed, at: usize) -> Entry {
     let digest = rig.digests[at].to_string();
-    match rig.core.lookup(ino::TREES, &digest).unwrap() {
+    match rig.core.lookup_digest(&digest).unwrap() {
         Looked::Found(entry) => entry,
         other => panic!("{digest}: {other:?}"),
     }
@@ -123,11 +123,11 @@ fn told(rig: &Rig) -> [u64; 6] {
 }
 
 /// Asserts that a list that does not fit under the cap releases the list no request has named for
-/// longest, of those with no run and no request: of `a` and `b`, `a` named again after `b`, `b`
+/// longest, of those no request holds: of `a` and `b`, `a` named again after `b`, `b`
 /// is released and its implicit attachment ended; `a` and the new `c` stay mapped, two pages, and
 /// one release for the cap is counted.
 #[test]
-fn a_list_past_the_cap_releases_the_least_recently_used_list_with_no_run_and_no_request() {
+fn a_list_past_the_cap_releases_the_least_recently_used_list_no_request_holds() {
     let rig = listed("tfs-lists-lru", 2, 3);
     let a = found(&rig, 0);
     later(&rig);
@@ -172,30 +172,9 @@ fn the_line_of_a_lookup_of_a_list_says_its_bytes() {
     assert_eq!(
         lines,
         [format!(
-            "tierstore fs: lookup of {digest}: ok in 0 ms; 0 manifests: 0 from the cache, 0 \
-             filled, 0 not had; 1 levels; fills by level: 0, slowest ms by level: 0; fill-tree \
-             ok in 0 ms, 0 ms at the node, fills by level: 1; a tree list of {bytes} bytes"
+            "tierstore fs: lookup of {digest}: ok in 0 ms; a tree list of {bytes} bytes"
         )]
     );
-}
-
-/// Asserts that a list whose tree a run has attached is never released for the cap, even when no
-/// request has named it for longest: `b` is released in its place.
-#[test]
-fn a_list_a_run_attached_is_never_released_for_the_cap() {
-    let rig = listed("tfs-lists-run", 2, 3);
-    let _ = found(&rig, 0);
-    later(&rig);
-    let _ = found(&rig, 1);
-    later(&rig);
-    let a = number(&rig, 0);
-    let _ = locked(&rig.core.state)
-        .attachments
-        .add("run-1", a, rig.digests[0]);
-    let _ = found(&rig, 2);
-    assert!(in_memory(&rig, a));
-    assert!(!in_memory(&rig, number(&rig, 1)));
-    assert_eq!(counted(&rig), [1, 0, 0]);
 }
 
 /// Asserts that a tree of manifests, which holds no list, is never released for the cap, even
@@ -205,7 +184,7 @@ fn a_list_a_run_attached_is_never_released_for_the_cap() {
 fn a_tree_of_manifests_is_never_released_for_the_cap() {
     let rig = listed_over("tfs-lists-manifests", 1, 2, sample());
     let root = locked(&rig.upstream.built).root.clone();
-    let tree = match rig.core.lookup(ino::TREES, &root).unwrap() {
+    let tree = match rig.core.lookup_digest(&root).unwrap() {
         Looked::Found(entry) => ino::split(entry.attr.ino).0,
         other => panic!("{other:?}"),
     };
@@ -238,7 +217,7 @@ fn a_list_attached_again_while_it_is_released_stays() {
     let releasing = {
         let core = Arc::clone(&rig.core);
         std::thread::spawn(move || {
-            let _ = core.lookup(ino::TREES, &second);
+            let _ = core.lookup_digest(&second);
         })
     };
     // The lookup of `b` ended the implicit attachment of `a` for room, and its unpin of the tree
@@ -247,7 +226,7 @@ fn a_list_attached_again_while_it_is_released_stays() {
     let again = {
         let core = Arc::clone(&rig.core);
         std::thread::spawn(move || {
-            let _ = core.lookup(ino::TREES, &first);
+            let _ = core.lookup_digest(&first);
         })
     };
     until(|| core.implicit().contains(&a));
@@ -459,7 +438,7 @@ fn a_raised_cap_releases_nothing_and_lets_another_list_in() {
     assert_eq!(told(&rig), [1, page(), 2 * page(), 0, 0, 0]);
 }
 
-/// Asserts that a lowered cap leaves a list a run attached mapped, however long no request has
+/// Asserts that a lowered cap leaves a list a request holds mapped, however long no request has
 /// named it, and releases the one nothing holds in its place; and that a cap under the one held
 /// list (a byte: the core takes any cap, its caller holds it to the file's bound) releases
 /// nothing more, and counts nothing mapped past the cap, as no list was mapped.
@@ -470,9 +449,7 @@ fn a_lowered_cap_leaves_the_lists_that_are_held() {
     later(&rig);
     let _ = found(&rig, 1);
     let a = number(&rig, 0);
-    let _ = locked(&rig.core.state)
-        .attachments
-        .add("run-1", a, rig.digests[0]);
+    let held = rig.core.tree(a).unwrap();
     rig.core.set_tree_list_ram_bytes(page());
     assert!(in_memory(&rig, a));
     assert!(!in_memory(&rig, number(&rig, 1)));
@@ -480,6 +457,7 @@ fn a_lowered_cap_leaves_the_lists_that_are_held() {
     rig.core.set_tree_list_ram_bytes(1);
     assert!(in_memory(&rig, a));
     assert_eq!(counted(&rig), [1, 0, 0]);
+    drop(held);
 }
 
 /// A rig over the node's real tree store, which has a placement of an image of its own at each of
@@ -534,7 +512,6 @@ fn placed(name: &str, pages: u64, locations: &[&[&str]]) -> Placed {
         rig.core.settings().clone(),
         asks,
         TreeTable::create(&runtime).unwrap(),
-        &runtime,
     ));
     Placed { rig, store, ids }
 }

@@ -10,8 +10,6 @@ use crate::server::treefs::attach::Failure;
 use crate::server::treefs::ino;
 use crate::server::treefs::testing::{Logged, Rig, logged, open_cached, sample};
 
-const RUN: &str = "run-1";
-
 /// How many handles of one file the sharing test holds at once.
 const HANDLES: usize = 3000;
 
@@ -48,12 +46,12 @@ fn numbers() -> Vec<u64> {
         .collect()
 }
 
-/// A rig over the sample tree with `RUN` attached, and the path of the cache file of its blob of
+/// A rig over the sample tree attached, and the path of the cache file of its blob of
 /// `len` bytes.
 fn rig_with_blob(name: &str, len: usize) -> (Rig, PathBuf) {
     let rig = Rig::new(name, sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, RUN).unwrap();
+    let _ = rig.attach(&root);
     let sha = rig
         .upstream
         .built
@@ -196,7 +194,7 @@ fn running_out_of_descriptors_fails_the_open() {
     assert_eq!(core.descriptor_failures(), 1);
     assert_eq!(core.read(before, 0, 3000).unwrap(), expected);
     assert!(after.is_ok(), "{after:?}");
-    let failures = core.detach(RUN).unwrap().failures;
+    let failures = core.detach_tree(1);
     let digest = failures
         .first()
         .map(|failure| failure.digest.clone())

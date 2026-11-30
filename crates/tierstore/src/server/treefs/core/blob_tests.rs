@@ -6,10 +6,8 @@ use std::time::Duration;
 use super::*;
 use crate::server::treefs::core::Settings;
 use crate::server::treefs::table::TreeTable;
-use crate::server::treefs::testing::{Logged, Rig, file, logged, open_cached, sample};
+use crate::server::treefs::testing::{Logged, Rig, attach_tree, file, logged, open_cached, sample};
 use crate::server::treefs::{ino, testing};
-
-const RUN: &str = "run-1";
 
 /// `EMFILE`: the process has no descriptor left.
 const EMFILE: i32 = 24;
@@ -23,7 +21,7 @@ const EACCES: i32 = 13;
 /// The pauses the core took between its tries, in order.
 type Pauses = Arc<std::sync::Mutex<Vec<Duration>>>;
 
-/// A rig over the sample tree with `RUN` attached, whose core opens the files of the cache with
+/// A rig over the sample tree attached, whose core opens the files of the cache with
 /// `open` (its own table of tree numbers, the same cache and clock).
 fn rig_opening(
     name: &str,
@@ -44,17 +42,12 @@ fn rig_pausing(
     let taken = Arc::clone(&pauses);
     let fills = rig.asks_pausing(Arc::new(move |pause| taken.lock().unwrap().push(pause)));
     let settings: Settings = rig.core.settings().clone();
-    rig.core = Arc::new(
-        Core::new(
-            settings,
-            fills,
-            TreeTable::create(&runtime).unwrap(),
-            &runtime,
-        )
-        .opening(Box::new(open)),
-    );
+    let core =
+        Core::new(settings, fills, TreeTable::create(&runtime).unwrap()).opening(Box::new(open));
+    rig.reads(&core);
+    rig.core = Arc::new(core);
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, RUN).unwrap();
+    let _ = rig.attach(&root);
     (rig, pauses)
 }
 
@@ -252,7 +245,7 @@ fn a_fill_that_passes_is_asked_again_and_the_open_succeeds() {
     });
     assert!(opened.is_ok(), "{opened:?}");
     assert_eq!(blob_fills(&rig, &cc), 2);
-    assert_eq!(core.detach(RUN).unwrap().failures, Vec::<Failure>::new());
+    assert_eq!(core.detach_tree(1), Vec::<Failure>::new());
 }
 
 /// Asserts that a fill that keeps answering a reason that can pass is asked `FILL_TRIES` times,
@@ -286,7 +279,7 @@ fn a_fill_is_asked_at_most_three_times_and_a_permanent_answer_once() {
             reason: "mismatch".into(),
         },
     ];
-    assert_eq!(core.detach(RUN).unwrap().failures, want);
+    assert_eq!(core.detach_tree(1), want);
 }
 
 /// Asserts the line said at warn for a failed open, whole: said once for the first failure of a
@@ -333,7 +326,7 @@ fn a_failed_open_is_said_once_in_ten_seconds_for_each_tree() {
         .lock()
         .unwrap()
         .add_tree(vec![("x", file(b"other bytes"))]);
-    let _ = core.attach(&other, "run-2").unwrap();
+    assert_eq!(attach_tree(core, &other), 2);
     let x = testing::sha(b"other bytes");
     let x_at = rig.upstream.built.lock().unwrap().offsets[&x];
     fail_with(&rig, &x, "upstream 503");
@@ -373,7 +366,7 @@ fn a_cache_file_that_cannot_be_opened_for_lack_of_descriptors_fails_at_once_as_s
         assert_eq!(core.descriptor_failures(), 1, "{name}");
         assert_eq!(core.open_descriptors(), 0);
         let reason = format!("no descriptor: {}", io::Error::from_raw_os_error(errno));
-        let failures = core.detach(RUN).unwrap().failures;
+        let failures = core.detach_tree(1);
         assert_eq!(
             failures,
             [Failure {
@@ -438,7 +431,7 @@ fn a_cache_file_that_cannot_be_opened_otherwise_is_an_io_failure_tried_three_tim
     assert_eq!(blob_fills(&rig, &cc), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 5);
     assert_eq!(core.descriptor_failures(), 0);
-    let failures = core.detach(RUN).unwrap().failures;
+    let failures = core.detach_tree(1);
     assert_eq!(
         failures,
         [Failure {

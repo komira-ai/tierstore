@@ -75,7 +75,6 @@ fn core_over(live: &Live, pause: Arc<dyn Fn(Duration) + Send + Sync>) -> Arc<Cor
         live.core.settings().clone(),
         asks,
         TreeTable::open(&live.runtime).unwrap(),
-        &live.runtime,
     ))
 }
 

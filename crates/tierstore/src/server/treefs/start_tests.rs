@@ -1,10 +1,10 @@
 //! The neutral start: what it makes without a mount. It runs on every target.
 
-use super::{Identity, Restore, Setup, Signals, StartError, new_mount_id};
+use super::{Identity, Setup, Signals, new_mount_id};
 use crate::server::treefs::config::FsSettings;
 use crate::server::treefs::core::Errno;
 use crate::server::treefs::ino;
-use crate::server::treefs::testing::{PACK, Rig, SIGNALS, file, sample, sha};
+use crate::server::treefs::testing::{PACK, Rig, SIGNALS, attach_tree, file, sample, sha};
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
@@ -43,54 +43,45 @@ fn ask(path: &std::path::Path, request: &str) -> serde_json::Value {
     serde_json::from_str(&line).unwrap()
 }
 
-/// Asserts that a start makes attachments again from the file in the runtime directory (leaving out
-/// a tree it cannot read), tells the cache which trees are attached, and serves the control socket:
-/// a client attaches over it and the core has the attachment; and starts the thread that detaches
-/// the idle trees lookups attached. What the mount pinned for the tree the file holds stays pinned
-/// in the cache, and what it pinned for a tree the file does not hold is taken away.
+/// Asserts that a start neither reads nor writes the attachments file of an earlier release in the
+/// runtime directory, so that no tree is attached again, whatever the file holds; tells the cache
+/// which trees are attached, none, so that what the mount pinned for a tree is taken away; serves
+/// the control socket, where an attach by digest is refused and the core has no attachment; and
+/// starts the thread that detaches the idle trees lookups attached.
 #[test]
-fn setup_restores_saved_attachments_and_serves_the_control_socket() {
+fn setup_attaches_nothing_from_the_attachments_file_and_serves_the_control_socket() {
     let rig = Rig::new("tfs-start-restore", sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let gone = "ab".repeat(32);
-    std::fs::write(
-        rig.runtime.join("attachments"),
-        format!("{root} run-1\n{gone} run-2\n"),
-    )
-    .unwrap();
+    let saved = format!("{root} run-1\n{gone} run-2\n");
+    std::fs::write(rig.runtime.join("attachments"), &saved).unwrap();
     let mount = "nfs-00000007";
     let kept = pinned_for(&rig, (mount, &root), b"int a;");
     let cc: Vec<u8> = (0..3000u32).map(|i| (i % 241) as u8).collect();
     assert!(pinned_for(&rig, (mount, "not-attached"), &cc) > kept);
     let settings = settings(&rig);
-    let setup = Setup::start(
-        (&settings, &rig.calls()),
-        (true, Restore::Before),
-        Identity::Boot(7),
-        None,
-    )
-    .unwrap();
-    let attached: Vec<String> = setup
-        .core
-        .attachments()
-        .into_iter()
-        .map(|(_, run)| run)
-        .collect();
-    assert_eq!(attached, ["run-1"]);
+    let setup = Setup::start((&settings, &rig.calls()), true, Identity::Boot(7), None).unwrap();
+    assert!(setup.core.implicit().is_empty());
+    assert_eq!(setup.core.trees_in_memory(), 0);
     setup.core.settled().unwrap();
-    assert_eq!(rig.node.pinned_bytes(), kept);
+    assert_eq!(rig.node.pinned_bytes(), 0);
     let answer = ask(
         &settings.control_socket,
         &format!("attach {root} for run-3"),
     );
-    assert_eq!(answer["ok"], serde_json::json!(true));
-    assert_eq!(setup.core.attachments().len(), 2);
+    assert_eq!(answer["ok"], serde_json::json!(false));
+    assert!(setup.core.implicit().is_empty());
     assert!(setup.core.sweeping());
+    assert_eq!(
+        std::fs::read_to_string(rig.runtime.join("attachments")).unwrap(),
+        saved
+    );
 }
 
 /// Asserts that a start that cannot do what it needs says which key it was doing it for: a runtime
 /// directory or a mount point under a file, a control socket in a directory that is not there; and
-/// that a backing table it cannot remove is said by path. None of them is a stacked-cache status.
+/// that a backing table of an earlier release that cannot be removed (a directory) stops nothing and
+/// is left where it is. None of them is a stacked-cache status.
 #[test]
 fn setup_refuses_an_unwritable_runtime_dir_with_its_key_name() {
     let rig = Rig::new("tfs-start-refused", sample());
@@ -121,28 +112,16 @@ fn setup_refuses_an_unwritable_runtime_dir_with_its_key_name() {
         ),
     ];
     for (settings, what) in cases {
-        let error = Setup::start(
-            (&settings, &rig.calls()),
-            (true, Restore::Before),
-            Identity::Fresh,
-            None,
-        )
-        .err()
-        .unwrap();
+        let error = Setup::start((&settings, &rig.calls()), true, Identity::Fresh, None)
+            .err()
+            .unwrap();
         assert!(error.to_string().contains(what), "{what}: {error}");
         assert_eq!(error.status(), 1);
     }
     std::fs::create_dir_all(rig.runtime.join("backing/inside")).unwrap();
-    let error = Setup::start(
-        (&base, &rig.calls()),
-        (true, Restore::Before),
-        Identity::Fresh,
-        None,
-    )
-    .err()
-    .unwrap();
-    assert!(error.to_string().contains("removing"), "{error}");
-    assert!(matches!(error, StartError::Io { .. }));
+    let setup = Setup::start((&base, &rig.calls()), true, Identity::Fresh, None).unwrap();
+    assert!(rig.runtime.join("backing/inside").is_dir());
+    drop(setup);
 }
 
 /// Asserts that every start makes the table of tree numbers afresh, as a new FUSE mount needs: the
@@ -160,29 +139,19 @@ fn setup_creates_a_fresh_table_of_tree_numbers() {
         .add_tree(vec![("only.txt", file(b"only"))]);
     let settings = settings(&rig);
     {
-        let first = Setup::start(
-            (&settings, &rig.calls()),
-            (true, Restore::Before),
-            Identity::Fresh,
-            None,
-        )
-        .unwrap();
-        let _ = first.core.attach(&first_root, "run-1").unwrap();
-        let _ = first.core.attach(&second_root, "run-2").unwrap();
+        let first = Setup::start((&settings, &rig.calls()), true, Identity::Fresh, None).unwrap();
+        rig.reads(&first.core);
+        assert_eq!(attach_tree(&first.core, &first_root), 1);
+        assert_eq!(attach_tree(&first.core, &second_root), 2);
         assert!(first.core.getattr(ino::of(2, 0)).is_ok());
-        assert!(first.core.detach("run-1").is_some());
-        assert!(first.core.detach("run-2").is_some());
+        assert!(first.core.detach_tree(1).is_empty());
+        assert!(first.core.detach_tree(2).is_empty());
     }
-    let second = Setup::start(
-        (&settings, &rig.calls()),
-        (true, Restore::Before),
-        Identity::Fresh,
-        None,
-    )
-    .unwrap();
-    assert!(second.core.attachments().is_empty());
+    let second = Setup::start((&settings, &rig.calls()), true, Identity::Fresh, None).unwrap();
+    rig.reads(&second.core);
+    assert!(second.core.implicit().is_empty());
     assert_eq!(second.core.getattr(ino::of(1, 0)), Err(Errno::NoEnt));
-    let _ = second.core.attach(&second_root, "run-3").unwrap();
+    assert_eq!(attach_tree(&second.core, &second_root), 1);
     assert!(second.core.getattr(ino::of(1, 0)).is_ok());
     assert_eq!(second.core.getattr(ino::of(2, 0)), Err(Errno::NoEnt));
 }
@@ -194,17 +163,12 @@ fn setup_passes_the_lookup_choice_to_the_core() {
     let rig = Rig::new("tfs-start-lookups", sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let settings = settings(&rig);
-    let setup = Setup::start(
-        (&settings, &rig.calls()),
-        (false, Restore::Before),
-        Identity::Fresh,
-        None,
-    )
-    .unwrap();
-    let _ = setup.core.attach(&root, "run-1").unwrap();
+    let setup = Setup::start((&settings, &rig.calls()), false, Identity::Fresh, None).unwrap();
+    rig.reads(&setup.core);
+    let _ = attach_tree(&setup.core, &root);
     let ino = ino::of(1, 0);
     setup.core.count(ino);
-    assert!(setup.core.detach("run-1").is_some());
+    assert!(setup.core.detach_tree(1).is_empty());
     assert_eq!(setup.core.trees_in_memory(), 0);
 }
 
@@ -239,8 +203,8 @@ fn sigterm_and_sigint_end_the_wait_even_if_they_came_first() {
 
 /// Asserts that the preflight of a start (what it does before a running instance is asked for its
 /// socket) makes the directories and passes when a start can work, and refuses by name, changing
-/// nothing in the runtime directory, a table of tree numbers that cannot be opened, an
-/// attachments file that cannot be read, and a control socket whose directory is not there.
+/// nothing in the runtime directory, a table of tree numbers that cannot be opened and a control
+/// socket whose directory is not there; an attachments file that cannot be read stops nothing.
 #[test]
 fn preflight_passes_what_can_start_and_names_what_cannot() {
     let rig = Rig::new("tfs-start-preflight", sample());
@@ -260,8 +224,7 @@ fn preflight_passes_what_can_start_and_names_what_cannot() {
     std::fs::remove_dir(settings.runtime_dir.join("trees")).unwrap();
 
     std::fs::create_dir(settings.runtime_dir.join("attachments")).unwrap();
-    let why = Setup::preflight(&settings).unwrap_err().to_string();
-    assert!(why.starts_with("reading the attachments file:"), "{why}");
+    Setup::preflight(&settings).unwrap();
     std::fs::remove_dir(settings.runtime_dir.join("attachments")).unwrap();
 
     settings.control_socket = rig.dir.path().join("none/control.sock");

@@ -12,10 +12,9 @@
 //! | `threads` | threads that serve the kernel's requests, and as many that make the opens that wait on a fill (`fetches.rs`), at most 252 | `16` |
 //! | `nfs` | the settings of the NFS frontend (macOS), see `nfs/config.rs` | its defaults |
 //! | `handoff_wait` | how long the hand-over of the mount may last, from the connect to the end | `120s` |
-//! | `reattach_concurrency` | how many trees a start reads the manifests of at once when it makes the attachments again, before it serves on Linux and behind the serving on a Mac (1 reads them one after the other) | `16` |
 //! | `recover_wait` | after a restart on a kernel without resend: how long the connection may show requests no one answers before it is aborted | `30s` |
 //! | `tree_idle_secs` | how long, in seconds, a tree a lookup attached stays attached with no request naming it | `900` |
-//! | `tree_list_ram_bytes` | the most bytes of version 2 tree lists the mount keeps mapped before it releases those no run attaches and no request reads (`core/lists.rs`); at least a page, 4096 | `536870912` (512 MiB) |
+//! | `tree_list_ram_bytes` | the most bytes of version 2 tree lists the mount keeps mapped before it releases those no request reads (`core/lists.rs`); at least a page, 4096 | `536870912` (512 MiB) |
 //! | `put` | the put directory, `<mountpoint>/put/`, see `put/config.rs` | not served |
 //!
 //! The cache directory is `local_cache.path` of the node's file.
@@ -91,12 +90,6 @@ const DEFAULT_HANDOFF_WAIT: Duration = Duration::from_secs(120);
 /// `fs.recover_wait`.
 const DEFAULT_RECOVER_WAIT: Duration = Duration::from_secs(30);
 
-/// The trees a start reads at once when the file leaves out `fs.reattach_concurrency`.
-const DEFAULT_REATTACH_CONCURRENCY: u32 = 16;
-
-/// The most `fs.reattach_concurrency` may be.
-const MOST_REATTACH_CONCURRENCY: u32 = 1024;
-
 /// The seconds a tree attached by a lookup stays attached with no use when the file leaves out
 /// `fs.tree_idle_secs`.
 const DEFAULT_TREE_IDLE_SECS: u64 = 900;
@@ -126,7 +119,6 @@ pub(in crate::server) struct FsTable {
     pub(in crate::server) nfs: Option<NfsTable>,
     pub(in crate::server) handoff_wait: Option<Dur>,
     pub(in crate::server) recover_wait: Option<Dur>,
-    pub(in crate::server) reattach_concurrency: Option<u32>,
     pub(in crate::server) tree_idle_secs: Option<u64>,
     pub(in crate::server) tree_list_ram_bytes: Option<u64>,
     pub(in crate::server) put: Option<PutTable>,
@@ -151,8 +143,6 @@ pub(in crate::server) struct FsSettings {
     /// How long a restarted instance on a kernel without resend watches for requests no one
     /// answers.
     pub recover_wait: Duration,
-    /// How many trees a start reads at once when it makes the attachments again.
-    pub reattach_concurrency: usize,
     /// How long a tree a lookup attached stays attached with no request naming it.
     pub tree_idle: Duration,
     /// The most bytes of tree lists the mount keeps mapped (`fs.tree_list_ram_bytes`).
@@ -293,15 +283,6 @@ impl FsSettings {
             1,
             MOST_THREADS,
         )?;
-        let reattach_concurrency = within(
-            place,
-            "reattach_concurrency",
-            table
-                .reattach_concurrency
-                .unwrap_or(DEFAULT_REATTACH_CONCURRENCY),
-            1,
-            MOST_REATTACH_CONCURRENCY,
-        )?;
         let tree_idle_secs = within(
             place,
             "tree_idle_secs",
@@ -336,7 +317,6 @@ impl FsSettings {
             threads: threads as usize,
             handoff_wait,
             recover_wait,
-            reattach_concurrency: reattach_concurrency as usize,
             tree_idle: Duration::from_secs(tree_idle_secs),
             tree_list_ram_bytes,
             allow_other: true,

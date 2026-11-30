@@ -8,14 +8,11 @@ use std::time::Duration;
 
 use super::{Loaded, Lookups, Pinned, Trees};
 use crate::server::local_cache::Blob;
-use crate::server::treefs::core::fetched::Fetched;
 use crate::server::treefs::core::{Core, Looked};
 use crate::server::treefs::ino;
 use crate::server::treefs::locked;
 use crate::server::treefs::testing::{Rig, TREE_IDLE, file, open_cached, sample, sha};
 use crate::tree_manifest::TreeDigest;
-
-const RUN: &str = "run-1";
 
 /// A digest whose first byte is `first`.
 fn digest(first: u8) -> TreeDigest {
@@ -24,11 +21,11 @@ fn digest(first: u8) -> TreeDigest {
     TreeDigest::from_bytes(bytes)
 }
 
-/// A rig over the sample tree with `RUN` attached (tree number 1).
+/// A rig over the sample tree attached (tree number 1).
 fn attached(name: &str) -> Rig {
     let rig = Rig::new(name, sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, RUN).unwrap();
+    let _ = rig.attach(&root);
     rig
 }
 
@@ -42,7 +39,7 @@ fn found(core: &Core, parent: u64, name: &str) -> u64 {
 /// The tree of the rig's attach, as a `Loaded` with nothing counted.
 fn loaded_of(rig: &Rig) -> Loaded {
     let loaded = rig.core.tree(1).unwrap();
-    let tree = rig.core.read_tree(&loaded.digest, &Fetched::default());
+    let tree = rig.core.read_tree(&loaded.digest);
     let tree = tree.unwrap();
     Loaded::new(loaded.digest, tree, 0)
 }
@@ -215,7 +212,7 @@ fn a_lookup_counted_between_the_mark_and_the_removal_puts_the_tree_back() {
     let rig = attached("tfs-loaded-race");
     let core = &rig.core;
     let bin = found(core, ino::of(1, 0), "bin");
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     let held = core.tree(1).unwrap();
     let counted = Arc::clone(&held);
     *locked(&core.hooks.marked) = Some(Box::new(move |core| {
@@ -242,7 +239,7 @@ fn a_lookup_counted_between_the_sweeps_mark_and_removal_keeps_the_tree() {
     let core = &rig.core;
     let bin = found(core, ino::of(1, 0), "bin");
     core.forget(bin, 5);
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     let held = core.tree(1).unwrap();
     let counted = Arc::clone(&held);
     rig.clock.advance(TREE_IDLE + Duration::from_millis(1));
@@ -263,7 +260,7 @@ fn a_lookup_of_a_tree_that_was_read_again_counts_on_the_new_read() {
     let core = &rig.core;
     let bin = found(core, ino::of(1, 0), "bin");
     let old = core.tree(1).unwrap();
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     core.forget(bin, 1);
     assert_eq!(core.trees_in_memory(), 0);
     let new = core.tree(1).unwrap();
@@ -275,7 +272,7 @@ fn a_lookup_of_a_tree_that_was_read_again_counts_on_the_new_read() {
 }
 
 /// Asserts that a forget of more lookups than a tree has counted leaves it counted at zero and
-/// uncounted, so that the end of its last attachment does not take it out of memory, and that the
+/// uncounted, so that the end of its attachment does not take it out of memory, and that the
 /// lookups counted since are forgotten without taking it out either.
 #[test]
 fn a_forget_of_more_than_counted_marks_the_tree_uncounted_and_it_stays() {
@@ -288,7 +285,7 @@ fn a_forget_of_more_than_counted_marks_the_tree_uncounted_and_it_stays() {
         (loaded.lookups.count(), loaded.lookups.uncounted()),
         (0, true)
     );
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     assert_eq!(core.trees_in_memory(), 1);
     core.count(bin);
     core.forget(bin, 1);
@@ -301,7 +298,7 @@ fn a_forget_of_more_than_counted_marks_the_tree_uncounted_and_it_stays() {
 fn a_core_that_counts_no_lookups_counts_none_and_marks_nothing() {
     let rig = Rig::uncounted("tfs-loaded-nocount", sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, RUN).unwrap();
+    let _ = rig.attach(&root);
     let core = &rig.core;
     let bin = found(core, ino::of(1, 0), "bin");
     let loaded = core.tree(1).unwrap();
@@ -310,10 +307,10 @@ fn a_core_that_counts_no_lookups_counts_none_and_marks_nothing() {
     assert!(!loaded.lookups.uncounted());
 }
 
-/// Asserts that many trees at once are in memory, each leaves it at the detach of its run, and the
-/// map of trees comes out empty.
+/// Asserts that many trees at once are in memory, each leaves it at the end of its attachment, and
+/// the map of trees comes out empty.
 #[test]
-fn many_trees_come_into_memory_and_leave_it_with_their_runs() {
+fn many_trees_come_into_memory_and_leave_it_with_their_attachments() {
     let rig = Rig::new("tfs-loaded-many", sample());
     let core = &rig.core;
     let digests: Vec<String> = (0..70)
@@ -324,14 +321,14 @@ fn many_trees_come_into_memory_and_leave_it_with_their_runs() {
         })
         .collect();
     for (i, digest) in digests.iter().enumerate() {
-        let _ = core.attach(digest, &format!("run-{i}")).unwrap();
+        assert_eq!(rig.attach(digest), i as u64 + 1);
     }
     assert_eq!(core.trees_in_memory(), 70);
     for number in 1..=70 {
         assert!(core.getattr(ino::of(number, 0)).is_ok(), "tree {number}");
     }
-    for i in 0..70 {
-        assert!(core.detach(&format!("run-{i}")).is_some());
+    for number in 1..=70 {
+        assert!(core.detach_tree(number).is_empty());
     }
     assert_eq!(core.trees_in_memory(), 0);
 }

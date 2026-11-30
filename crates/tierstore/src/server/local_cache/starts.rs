@@ -34,7 +34,6 @@ use self::prepare_times::PrepareTimes;
 use self::provider_unavailable::ProviderUnavailable;
 use super::attaches::Attaches;
 use super::attaches::commits::Commits;
-use super::attaches::runs::Runs;
 use super::descriptors::Held;
 use super::opens::Opened;
 use super::opens::requests::Answered;
@@ -92,8 +91,6 @@ pub(super) struct Starts {
     pub(super) tree_lists: Lists,
     /// The requests of the mounts' frontends (`requests`).
     pub(super) requests: Answered,
-    /// The attaches and detaches of runs the mounts report (`runs`).
-    pub(super) runs: Runs,
     /// The commits of the put directory the file system reports (`commits`).
     pub(super) commits: Commits,
     /// The tree lists the mount provider refused (`list_refusals`).
@@ -159,7 +156,7 @@ impl Starts {
 
     /// The family in the Prometheus text format: cumulative buckets, the sum in seconds and the
     /// count, all of one moment; then the families of the mounts' reports (`attaches`,
-    /// `descriptors`, `opens`, `tree_lists`, `requests`, `runs`), of the provider's refused lists
+    /// `descriptors`, `opens`, `tree_lists`, `requests`, `commits`), of the provider's refused lists
     /// (`list_refusals`), of the times of its preparations (`prepare_times`) and of its answers
     /// `UNAVAILABLE` (`provider_unavailable`).
     pub(super) fn render(&self) -> String {
@@ -179,7 +176,6 @@ impl Starts {
         text.push_str(&self.opens.render());
         text.push_str(&self.tree_lists.render());
         text.push_str(&self.requests.render());
-        text.push_str(&self.runs.render());
         text.push_str(&self.commits.render());
         text.push_str(&self.list_refusals.render());
         text.push_str(&self.prepare_times.render());

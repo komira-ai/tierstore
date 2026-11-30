@@ -1,6 +1,6 @@
-//! The fills of the fill socket: a blob inside a larger object of the upstream, a whole object
-//! named by its digest, and the recency `touch` sets. What each keeps and refuses, the pool of
-//! permits they wait on, and that they share a fetch.
+//! The fills the core asks for: a blob inside a larger object of the upstream, or the one blob a
+//! whole object is, and the recency `touch` sets. What each keeps and refuses, the pool of permits
+//! they wait on, and that they share a fetch.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::Ordering;
@@ -13,7 +13,7 @@ use super::metrics::{FailedFill, read};
 use super::pack_testing::Pack;
 use super::source::{Blob, FillError, blob_path, status_of};
 use super::testing::{Quirk, Rig, digest, pattern, until};
-use super::{Mode, Tick, locked};
+use super::{LocalCache, Mode, Tick, locked};
 use crate::server::treefs::testing::{Logged, logged};
 use crate::{Backend, Error, Op};
 
@@ -153,7 +153,7 @@ async fn the_failures_of_the_upstream_are_answered_with_their_status() {
 /// Asserts that a fill the upstream refuses (an answer 403: the store does not accept this node's
 /// key) is `upstream 403`, not a server error, is counted as an upstream error, leaves nothing, and
 /// is logged once with the object read and the store's own answer, its code included: for a blob
-/// the pack it lies in, for a manifest its own key. Catches a refusal answered `upstream 500`.
+/// the pack it lies in. Catches a refusal answered `upstream 500`.
 #[tokio::test]
 async fn a_fill_the_upstream_refuses_is_upstream_403_and_logs_the_store_code() {
     let rig = Rig::new("tsrc-refused");
@@ -166,24 +166,15 @@ async fn a_fill_the_upstream_refuses_is_upstream_403_and_logs_the_store_code() {
     let filled = rig.cache.fill_blob(&pack.blob(0)).await;
     assert_eq!(filled, Err(FillError::Upstream(403)));
     assert_eq!(filled.unwrap_err().to_string(), "upstream 403");
-    // A whole object (a tree's manifest) is read under its own key, which the line names.
-    let manifest = digest(b"a manifest");
-    rig.upstream
-        .fail_next_with(Op::Head, Error::Denied(said.to_owned()));
-    assert_eq!(
-        rig.cache.fill_manifest(&manifest).await,
-        Err(FillError::Upstream(403))
-    );
     drop(guard);
-    assert_eq!(rig.cache.counters().failures(FailedFill::UpstreamError), 2);
+    assert_eq!(rig.cache.counters().failures(FailedFill::UpstreamError), 1);
     assert_eq!((staged(&rig), rig.cache.held()), (0, (0, 0)));
     let lines: Vec<String> = log.text().lines().map(str::to_owned).collect();
     assert_eq!(
         lines,
-        [
-            format!("tierstore: the upstream refused the read of packs/five: {said}"),
-            format!("tierstore: the upstream refused the read of cas/l/{manifest}: {said}"),
-        ]
+        [format!(
+            "tierstore: the upstream refused the read of packs/five: {said}"
+        )]
     );
 }
 
@@ -240,10 +231,6 @@ async fn a_read_only_cache_fills_nothing() {
     assert_eq!(waiting.mode(), Mode::ReadOnly);
     assert_eq!(
         waiting.fill_blob(&pack.blob(0)).await,
-        Err(FillError::ReadOnly)
-    );
-    assert_eq!(
-        waiting.fill_manifest(&digest(b"x")).await,
         Err(FillError::ReadOnly)
     );
     waiting.touch_blobs([pack.blobs[0].0.as_str()]);
@@ -476,7 +463,6 @@ async fn each_stop_of_a_fetch_has_its_answer() {
         (Stop::Invalidated, FillError::Changed),
         (Stop::Lost, FillError::ReadOnly),
         (Stop::Mismatch, FillError::Mismatch),
-        (Stop::TooLarge, FillError::TooLarge),
         (Stop::Aborted, FillError::Aborted),
     ];
     for (stop, answer) in stops {
@@ -491,63 +477,17 @@ async fn each_stop_of_a_fetch_has_its_answer() {
     assert_eq!(read(&counters.fills_skipped), 1);
 }
 
-/// Asserts that the object `cas/l/<sha256>` is filled whole by its digest alone: the file is the
-/// object's bytes at the path the layout gives the key, one HEAD and one GET reached the
-/// upstream, and a read of the key through the S3 path afterwards is a hit.
-#[tokio::test]
-async fn a_manifest_is_filled_whole_by_its_digest() {
-    let rig = Rig::new("tsrc-manifest");
-    let body = pattern(3000);
-    let sha = digest(&body);
-    let key = format!("cas/l/{sha}");
-    rig.put(&key, &body).await;
-    rig.cache.fill_manifest(&sha).await.unwrap();
-    assert_eq!(std::fs::read(rig.file(&key)).unwrap(), body);
-    assert_eq!((rig.calls(Op::Head), rig.calls(Op::Get)), (1, 1));
-    assert_eq!(rig.get(&key).await.unwrap(), body);
-    assert_eq!(read(&rig.cache.counters().hits), 1);
-    assert_eq!(rig.calls(Op::Get), 1);
-}
-
-/// Asserts the refusals of a whole-object fill: an object that is not there is `upstream 404`; one
-/// the upstream gives no content tag for is `upstream 501`; one whose bytes are not the digest it
-/// is named by is `mismatch` and is not kept; one over 64 MiB is `too large` before a byte is read.
-#[tokio::test]
-async fn a_manifest_that_cannot_be_filled_is_refused_by_its_reason() {
-    let rig = Rig::new("tsrc-manifest-refused");
-    assert_eq!(
-        rig.cache.fill_manifest(&digest(b"none")).await,
-        Err(FillError::Upstream(404))
-    );
-
-    let body = pattern(500);
-    let sha = digest(&body);
-    rig.put(&format!("cas/l/{sha}"), &body).await;
-    rig.tamper.blank_tags.store(true, Ordering::SeqCst);
-    assert_eq!(
-        rig.cache.fill_manifest(&sha).await,
-        Err(FillError::Upstream(501))
-    );
-    rig.tamper.blank_tags.store(false, Ordering::SeqCst);
-
-    let named = digest(b"what it is called");
-    rig.put(&format!("cas/l/{named}"), &body).await;
-    assert_eq!(
-        rig.cache.fill_manifest(&named).await,
-        Err(FillError::Mismatch)
-    );
-    assert!(!rig.has_file(&format!("cas/l/{named}")));
-
-    let huge = vec![0_u8; (64 << 20) + 1];
-    let huge_sha = digest(&huge);
-    rig.put(&format!("cas/l/{huge_sha}"), &huge).await;
-    let gets = rig.calls(Op::Get);
-    assert_eq!(
-        rig.cache.fill_manifest(&huge_sha).await,
-        Err(FillError::TooLarge)
-    );
-    assert_eq!(rig.calls(Op::Get), gets);
-    assert_eq!(rig.cache.held(), (0, 0));
+/// Fills the object `cas/l/<sha>` of `size` bytes, whole, as a request of the core for the one blob
+/// it holds is.
+async fn fill_whole(cache: &LocalCache, sha: &str, size: u64) -> Result<(), FillError> {
+    let from = format!("cas/l/{sha}");
+    let blob = Blob {
+        sha256: sha,
+        size,
+        from: &from,
+        offset: 0,
+    };
+    cache.fill_blob(&blob).await
 }
 
 /// Asserts that a whole-object request that waited for a permit while the S3 path filled the same
@@ -577,7 +517,7 @@ async fn a_request_that_waited_finds_the_object_a_reader_filled_meanwhile() {
     until("the holder is at the upstream", || rig.calls(Op::Get) == 1).await;
     let waiting = {
         let (cache, sha) = (rig.cache.clone(), sha.clone());
-        tokio::spawn(async move { cache.fill_manifest(&sha).await })
+        tokio::spawn(async move { fill_whole(&cache, &sha, 1200).await })
     };
     tokio::task::yield_now().await;
     assert_eq!(rig.get(&key).await.unwrap(), body);
@@ -619,7 +559,9 @@ async fn two_requests_that_get_permits_together_share_the_fetch() {
     let mut waiting = Vec::new();
     for _ in 0..2 {
         let (cache, sha) = (rig.cache.clone(), sha.clone());
-        waiting.push(tokio::spawn(async move { cache.fill_manifest(&sha).await }));
+        waiting.push(tokio::spawn(
+            async move { fill_whole(&cache, &sha, 1500).await },
+        ));
     }
     tokio::task::yield_now().await;
     gate.add_permits(8);
@@ -640,7 +582,7 @@ async fn touch_counts_blobs_and_objects_as_used() {
     let sha = digest(&body);
     rig.put(&format!("cas/l/{sha}"), &body).await;
     rig.cache.fill_blob(&pack.blob(0)).await.unwrap();
-    rig.cache.fill_manifest(&sha).await.unwrap();
+    fill_whole(&rig.cache, &sha, 300).await.unwrap();
     rig.cache.fill_blob(&pack.blob(1)).await.unwrap();
     let blob = |i: usize| pack.blobs[i].0.clone();
     let order = || -> Vec<String> {
@@ -816,7 +758,6 @@ fn each_way_a_fill_can_end_has_its_words() {
         (FillError::Mismatch, "mismatch"),
         (FillError::Short, "short"),
         (FillError::NoSpace, "no space"),
-        (FillError::TooLarge, "too large"),
         (FillError::Busy, "busy"),
         (FillError::ReadOnly, "read-only"),
         (FillError::Io, "io"),

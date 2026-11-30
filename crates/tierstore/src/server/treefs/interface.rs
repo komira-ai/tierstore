@@ -128,8 +128,8 @@ impl Service {
             runtime: runtime.clone(),
         };
         let mine = settings.clone();
-        // The start waits for the cache's answers (the attachments are made again through it),
-        // which are worked out on the runtime: it runs on a thread of its own.
+        // The start blocks (the mount, the files of the runtime directory) and calls the cache,
+        // whose answers are worked out on the runtime: it runs on a thread of its own.
         let started = tokio::task::spawn_blocking(move || {
             let mut steps = Steps::new(Arc::clone(&platform.clock));
             let started = runtime.block_on(launch::start((&mine, &reach), &platform, &mut steps));
@@ -205,8 +205,8 @@ impl Mounted {
         };
         let mine = settings.clone();
         let TakenMount { device, control } = mount;
-        // The take-over waits for the cache's answers (the attachments are made again through it),
-        // which are worked out on the runtime: it runs on a thread of its own.
+        // The take-over blocks (the files of the runtime directory) and calls the cache, whose
+        // answers are worked out on the runtime: it runs on a thread of its own.
         let running = tokio::task::spawn_blocking(move || {
             let mut steps = Steps::new(Arc::clone(&platform.clock));
             let prepared = Prepared::load(&mine)?;

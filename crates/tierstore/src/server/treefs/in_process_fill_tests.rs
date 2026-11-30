@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
-use super::{LONG, MOUNT, after, ask, blob_of, fill_blob_of, in_process, shared};
+use super::{LONG, MOUNT, ask, blob_of, fill_blob_of, in_process, shared};
 use crate::Op;
-use crate::server::local_cache::attaches::{Attach, Levels, Outcome};
+use crate::server::local_cache::attaches::{Attach, Outcome};
 use crate::server::local_cache::descriptors::Descriptors;
 use crate::server::local_cache::pack_testing::Pack;
-use crate::server::local_cache::testing::{Rig, digest, pattern};
+use crate::server::local_cache::testing::{Rig, digest};
 use crate::server::local_cache::{PinError, blob_path};
 use crate::server::treefs::fills::Report;
 use crate::server::treefs::in_process::InProcess;
@@ -33,8 +33,8 @@ async fn a_fill_puts_the_blob_in_the_cache() {
 }
 
 /// Asserts that a fill whose upstream refuses this node's key (an answer 403, `Error::Denied`) is
-/// answered with exactly the words `upstream 403`, for a blob and for a manifest, and that the
-/// requests go on being answered. Catches a refusal answered `upstream 500`.
+/// answered with exactly the words `upstream 403`, and that the requests go on being answered.
+/// Catches a refusal answered `upstream 500`.
 #[tokio::test]
 async fn a_fill_the_upstream_refuses_is_answered_upstream_403() {
     let rig = Rig::new("tfs-in-refused");
@@ -46,19 +46,11 @@ async fn a_fill_the_upstream_refuses_is_answered_upstream_403() {
         fill_blob_of(&over, blob_of(&pack, 0)).await,
         Err("upstream 403".to_owned())
     );
-    rig.upstream.fail_next_with(Op::Head, refused());
-    let manifest = digest(b"a manifest");
-    let answered = ask(&over, move |over| {
-        over.fill_manifest(&manifest, after(u64::MAX))
-    })
-    .await;
-    assert_eq!(answered, Err("upstream 403".to_owned()));
     assert_eq!(fill_blob_of(&over, blob_of(&pack, 0)).await, Ok(()));
 }
 
 /// Asserts the words of the fills that fail, one after the other on one core: a mismatch, a
-/// missing source, a blob too large for the budget; and then the fills that work, of a blob and
-/// of a manifest the upstream holds.
+/// missing source, a blob too large for the budget; and then the fill that works.
 #[tokio::test]
 async fn the_words_of_a_failed_fill_are_the_caches_and_the_fills_after_it_work() {
     let rig = Rig::new("tfs-in-words");
@@ -83,14 +75,6 @@ async fn the_words_of_a_failed_fill_are_the_caches_and_the_fills_after_it_work()
         ]
     );
     assert_eq!(fill_blob_of(&over, blob_of(&pack, 0)).await, Ok(()));
-    let body = pattern(800);
-    let named = digest(&body);
-    rig.put(&format!("cas/l/{named}"), &body).await;
-    let manifest = ask(&over, move |over| {
-        over.fill_manifest(&named, after(u64::MAX))
-    })
-    .await;
-    assert_eq!(manifest, Ok(()));
 }
 
 /// Asserts that a `Started` report ends the span of the run the path is a source of, which the
@@ -176,11 +160,11 @@ fn a_pin_request_of_a_read_only_cache_is_answered_read_only() {
     );
 }
 
-/// Asserts that an `Attached`, a `Descriptors` and a `Levels` report made in process show in the
-/// cache's families: the attach in the histogram of its outcome, the descriptors gauge at the last
-/// report and the failures counter at the process's total, and the levels and rounds counters.
+/// Asserts that an `Attached` and a `Descriptors` report made in process show in the cache's
+/// families: the attach in the histogram of its outcome, the descriptors gauge at the last report
+/// and the failures counter at the process's total.
 #[tokio::test]
-async fn the_attached_descriptors_and_levels_reports_are_counted_in_the_cache() {
+async fn the_attached_and_descriptors_reports_are_counted_in_the_cache() {
     let rig = Rig::new("tfs-in-counted");
     let over = in_process(&rig.cache, None, LONG);
     over.report(Report::Attached(Attach {
@@ -195,18 +179,12 @@ async fn the_attached_descriptors_and_levels_reports_are_counted_in_the_cache() 
             short,
         }));
     }
-    over.report(Report::Levels(Levels {
-        levels: 9,
-        rounds: 1,
-    }));
     let metrics = rig.cache.metrics();
     for line in [
         "tierstore_fs_tree_attach_seconds_sum{outcome=\"ok\"} 0.245\n",
         "tierstore_fs_tree_attach_seconds_count{outcome=\"ok\"} 1\n",
         "tierstore_fs_cache_descriptors{mount=\"boot-1\"} 35\n",
         "tierstore_fs_open_descriptor_failures_total{mount=\"boot-1\"} 5\n",
-        "tierstore_fs_tree_levels_total 9\n",
-        "tierstore_fs_tree_fill_rounds_total 1\n",
     ] {
         assert!(metrics.contains(line), "{line}{metrics}");
     }

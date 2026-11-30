@@ -1,39 +1,23 @@
-//! The attachments: which run uses which tree, what each run's opens have failed on, and the file
-//! in the runtime directory that keeps the attachments across a restart of the process.
+//! The attachments: which trees a lookup has attached with no run, and the opens under each that
+//! failed.
 //!
-//! An attachment is a run's statement that it will use a tree. Two attaches of one tree for one
-//! run are one attachment. A lookup of `trees/<digest>` that no run has attached attaches the tree
-//! with no run (an implicit attachment), which ends when the tree has been idle for
-//! `fs.tree_idle_secs`. A tree is attached while any run has it or it is attached implicitly. The
-//! opens that failed are recorded on every attachment of the tree, a run's or the lookup's: a
-//! run's are answered by its `detach`, and the lookup's are said on stderr when the implicit
-//! attachment ends (`core/implicit.rs`). The file holds one line, `<digest> <run>`, for each
-//! attachment of a run; it is rewritten by a rename after every change. The implicit attachments are not in it: a start has none, and a lookup
-//! attaches again.
+//! A lookup that finds the tree of a placement at its fs location attaches the tree with no run (an
+//! implicit attachment), which ends when the tree has been idle for `fs.tree_idle_secs`
+//! (`core/implicit.rs`). A tree is attached while a lookup has it attached. The opens that failed
+//! are recorded on the attachment of the tree, and said on stderr when the implicit attachment
+//! ends. The attachments are in memory only: a start has none, and a lookup attaches again.
 //!
-//! The time the opens under a tree waited on a fill is added to every run's attachment of the
-//! tree (its `stall_ms`, `docs/design/virtual-build-fs.md` section 7.4), and the run's `detach`
-//! answers the sum over its attachments. An attachment whose stall is not zero has a second line
-//! in the file, `stall_ms <digest> <run> <ms>`, after its own: a release before it passes that
-//! line over (its first word is not a digest), and a file with no such line is one with no stall.
-//! The file is written with the stall when it is written for an attach, a detach or a restore,
-//! and when a successor is to take over (`Core::hold`); the implicit attachments have no stall.
+//! No tree is attached for a run: a client's `attach <digest> for <run>` is refused (`control.rs`),
+//! so the attachments file earlier releases kept in the runtime directory is neither read nor
+//! written; it is left where it is, for a release that reads it.
 
 use std::collections::BTreeMap;
-use std::io;
-use std::path::{Path, PathBuf};
 
 use crate::tree_manifest::TreeDigest;
 
-/// The name of the file in the runtime directory.
-pub(super) const FILE: &str = "attachments";
-
-/// The longest name of a run, in bytes.
-pub(super) const MAX_RUN: usize = 128;
-
-/// An open that failed, as the run's `detach` answers it (`docs/design/virtual-build-fs.md`
-/// section 7.4).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+/// An open that failed: the path of the file in the tree, the SHA-256 of the file's contents and
+/// the words of the cache's answer to the fill, or what else failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Failure {
     /// The path of the file in the tree.
     pub path: String,
@@ -43,215 +27,34 @@ pub(super) struct Failure {
     pub reason: String,
 }
 
-/// What a run's `detach` answers: the opens under its attachments that failed, and the
-/// milliseconds its opens waited on fills (`docs/design/virtual-build-fs.md` section 7.4).
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Detached {
-    pub failures: Vec<Failure>,
-    pub stall_ms: u64,
-}
-
-/// One run's attachment of one tree.
+/// One lookup's attachment of one tree.
 #[derive(Debug)]
 struct Attached {
     digest: TreeDigest,
     /// The failures since the attach, by path, so that a file opened again is one failure.
     failures: BTreeMap<String, Failure>,
-    /// The milliseconds the opens under the tree waited on fills since the attach, on the core's
-    /// clock.
-    stall_ms: u64,
 }
 
 impl Attached {
-    fn new(digest: TreeDigest, stall_ms: u64) -> Self {
+    fn new(digest: TreeDigest) -> Self {
         Self {
             digest,
             failures: BTreeMap::new(),
-            stall_ms,
         }
     }
 }
 
-/// The first word of a line of the file that holds the stall of an attachment.
-const STALL: &str = "stall_ms";
-
-/// Whether `run` is a name the control socket takes: one word of visible ASCII, not empty.
-pub(super) fn is_run(run: &str) -> bool {
-    !run.is_empty() && run.len() <= MAX_RUN && run.bytes().all(|byte| byte.is_ascii_graphic())
-}
-
-/// The attachments of every run, and the file they are kept in.
-#[derive(Debug)]
+/// The attachments of the trees a lookup attached.
+#[derive(Debug, Default)]
 pub(super) struct Attachments {
-    file: PathBuf,
-    /// The tree number of each tree of each run.
-    runs: BTreeMap<String, BTreeMap<u64, Attached>>,
-    /// The pairs of tree digest and run a restart could not attach again: not served, but kept in
-    /// the file so that a transient failure does not delete the record; each with its stall.
-    kept: BTreeMap<(String, String), u64>,
     /// The trees a lookup attached with no run, by tree number.
     implicit: BTreeMap<u64, Attached>,
 }
 
 impl Attachments {
-    /// No attachments, kept in `<dir>/attachments`.
-    pub(super) fn new(dir: &Path) -> Self {
-        Self {
-            file: dir.join(FILE),
-            runs: BTreeMap::new(),
-            kept: BTreeMap::new(),
-            implicit: BTreeMap::new(),
-        }
-    }
-
-    /// The pairs of tree digest and run the file of `dir` holds: none if there is no file. A line
-    /// that is not a digest and a run is passed over.
-    ///
-    /// # Errors
-    /// What the system said when the file exists and cannot be read.
-    pub(super) fn saved(dir: &Path) -> io::Result<Vec<(TreeDigest, String)>> {
-        let text = match std::fs::read_to_string(dir.join(FILE)) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
-        Ok(text
-            .lines()
-            .filter_map(|line| {
-                let (digest, run) = line.split_once(' ')?;
-                Some((TreeDigest::from_hex(digest)?, run.to_owned())).filter(|(_, run)| is_run(run))
-            })
-            .collect())
-    }
-
-    /// The stall of each attachment the file of this holds, by tree digest and run: none if the
-    /// file has no such line or cannot be read. A line that is not a digest, a run and a whole
-    /// number is passed over.
-    pub(super) fn saved_stalls(&self) -> BTreeMap<(String, String), u64> {
-        let text = std::fs::read_to_string(&self.file).unwrap_or_default();
-        text.lines()
-            .filter_map(|line| {
-                let words: Vec<&str> = line.split(' ').collect();
-                let &[STALL, digest, run, ms] = words.as_slice() else {
-                    return None;
-                };
-                let digest = TreeDigest::from_hex(digest)?;
-                let ms: u64 = ms.parse().ok().filter(|_| is_run(run))?;
-                Some(((digest.to_string(), run.to_owned()), ms))
-            })
-            .collect()
-    }
-
-    /// Records that `run` uses the tree `number`, `digest`; whether it was new. An attachment the
-    /// run has of the tree already is kept as it is, with its failures and its stall; a record kept
-    /// for it gives the new attachment its stall.
-    pub(super) fn add(&mut self, run: &str, number: u64, digest: TreeDigest) -> bool {
-        let carried = self
-            .kept
-            .remove(&(digest.to_string(), run.to_owned()))
-            .unwrap_or(0);
-        let trees = self.runs.entry(run.to_owned()).or_default();
-        if trees.contains_key(&number) {
-            return false;
-        }
-        let _ = trees.insert(number, Attached::new(digest, carried));
-        true
-    }
-
-    /// Gives the record of `run` of the tree `digest`, attached or kept, the stall `ms`: what the
-    /// file said before a restart.
-    pub(super) fn carry(&mut self, run: &str, digest: TreeDigest, ms: u64) {
-        if let Some(kept) = self.kept.get_mut(&(digest.to_string(), run.to_owned())) {
-            *kept = ms;
-        }
-        let attached = self
-            .runs
-            .get_mut(run)
-            .into_iter()
-            .flat_map(BTreeMap::values_mut);
-        for got in attached.filter(|got| got.digest == digest) {
-            got.stall_ms = ms;
-        }
-    }
-
-    /// Takes away the one attachment of `run` to the tree `number`, and nothing else.
-    pub(super) fn remove_one(&mut self, run: &str, number: u64) {
-        let trees = self.runs.entry(run.to_owned()).or_default();
-        let _ = trees.remove(&number);
-        if trees.is_empty() {
-            let _ = self.runs.remove(run);
-        }
-    }
-
-    /// Keeps the record of `run` using the tree `digest`, which a restart could not attach again.
-    pub(super) fn keep(&mut self, run: &str, digest: TreeDigest) {
-        let _ = self
-            .kept
-            .entry((digest.to_string(), run.to_owned()))
-            .or_insert(0);
-    }
-
-    /// The milliseconds the opens under the attachments of `run` waited on fills, with the stall of
-    /// the records kept for it.
-    pub(super) fn stall_of(&self, run: &str) -> u64 {
-        let attached = self.runs.get(run).into_iter().flat_map(BTreeMap::values);
-        let kept = self.kept.iter().filter(|((_, kept), _)| kept == run);
-        attached
-            .map(|got| got.stall_ms)
-            .chain(kept.map(|(_, ms)| *ms))
-            .fold(0, u64::saturating_add)
-    }
-
-    /// Adds `ms`, the time an open under the tree `number` waited on a fill, to the attachment of
-    /// every run that has the tree.
-    pub(super) fn stalled(&mut self, number: u64, ms: u64) {
-        let runs = self
-            .runs
-            .values_mut()
-            .filter_map(|trees| trees.get_mut(&number));
-        for got in runs {
-            got.stall_ms = got.stall_ms.saturating_add(ms);
-        }
-    }
-
-    /// Whether any attachment of a run, or record kept, has a stall that is not zero.
-    pub(super) fn has_stall(&self) -> bool {
-        let mut attached = self.runs.values().flat_map(BTreeMap::values);
-        attached.any(|got| got.stall_ms > 0) || self.kept.values().any(|ms| *ms > 0)
-    }
-
-    /// Takes away every attachment of `run`, and the records kept for it; the trees it had, with
-    /// their failures, or none if it attached nothing and nothing is kept for it.
-    pub(super) fn remove(&mut self, run: &str) -> Option<Vec<(u64, TreeDigest, Vec<Failure>)>> {
-        let before = self.kept.len();
-        self.kept.retain(|(_, kept), _| kept != run);
-        let dropped = self.kept.len() != before;
-        let trees = self.runs.remove(run).unwrap_or_default();
-        (dropped || !trees.is_empty()).then(|| {
-            trees
-                .into_iter()
-                .map(|(number, got)| (number, got.digest, got.failures.into_values().collect()))
-                .collect()
-        })
-    }
-
-    /// The runs there are.
-    pub(super) fn runs(&self) -> Vec<String> {
-        let mut runs: Vec<String> = self.runs.keys().cloned().collect();
-        runs.extend(self.kept.keys().map(|(_, run)| run.clone()));
-        runs.sort();
-        runs.dedup();
-        runs
-    }
-
-    /// Whether any run has the tree `number`.
-    pub(super) fn has_run(&self, number: u64) -> bool {
-        self.runs.values().any(|trees| trees.contains_key(&number))
-    }
-
-    /// Whether any run has the tree `number`, or a lookup attached it.
+    /// Whether a lookup attached the tree `number`.
     pub(super) fn is_attached(&self, number: u64) -> bool {
-        self.implicit.contains_key(&number) || self.has_run(number)
+        self.implicit.contains_key(&number)
     }
 
     /// Records that a lookup attached the tree `number`, `digest`, with no run; an implicit
@@ -260,7 +63,7 @@ impl Attachments {
         let _ = self
             .implicit
             .entry(number)
-            .or_insert_with(|| Attached::new(digest, 0));
+            .or_insert_with(|| Attached::new(digest));
     }
 
     /// Ends the implicit attachment of the tree `number`; the opens that failed under it, by path.
@@ -279,90 +82,22 @@ impl Attachments {
             .collect()
     }
 
-    /// The trees attached now, by a run or by a lookup, by digest.
+    /// The trees attached now, by digest.
     pub(super) fn trees(&self) -> Vec<TreeDigest> {
-        let mut trees: Vec<TreeDigest> = self
-            .runs
-            .values()
-            .flat_map(|trees| trees.values().map(|got| got.digest))
-            .chain(self.implicit.values().map(|got| got.digest))
-            .collect();
+        let mut trees: Vec<TreeDigest> = self.implicit.values().map(|got| got.digest).collect();
         trees.sort_by_key(ToString::to_string);
         trees.dedup();
         trees
     }
 
-    /// Each run's attachment, as a digest and a run, by run.
-    pub(super) fn listing(&self) -> Vec<(TreeDigest, String)> {
-        self.runs
-            .iter()
-            .flat_map(|(run, trees)| trees.values().map(move |got| (got.digest, run.clone())))
-            .collect()
-    }
-
-    /// Records `failure` in every attachment of the tree `number`: that of every run that has it,
-    /// and that of the lookup that attached it.
+    /// Records `failure` in the attachment of the tree `number`, if a lookup attached it.
     pub(super) fn fail(&mut self, number: u64, failure: &Failure) {
-        let runs = self
-            .runs
-            .values_mut()
-            .filter_map(|trees| trees.get_mut(&number));
-        for got in runs.chain(self.implicit.get_mut(&number)) {
+        if let Some(got) = self.implicit.get_mut(&number) {
             let _ = got.failures.insert(failure.path.clone(), failure.clone());
         }
-    }
-
-    /// The text of the file, and where it goes, as the attachments are now: for a write that does
-    /// not hold the lock of the attachments.
-    pub(super) fn snapshot(&self) -> Snapshot {
-        let mut text = String::new();
-        let attached = self.runs.iter().flat_map(|(run, trees)| {
-            trees
-                .values()
-                .map(move |got| (got.digest.to_string(), run.clone(), got.stall_ms))
-        });
-        let kept = self
-            .kept
-            .iter()
-            .map(|((digest, run), ms)| (digest.clone(), run.clone(), *ms));
-        for (digest, run, ms) in attached.chain(kept) {
-            text.push_str(&format!("{digest} {run}\n"));
-            if ms > 0 {
-                text.push_str(&format!("{STALL} {digest} {run} {ms}\n"));
-            }
-        }
-        Snapshot {
-            file: self.file.clone(),
-            text,
-        }
-    }
-}
-
-/// The attachments file as it is to be written: the attachments, one line each.
-#[derive(Debug)]
-pub(super) struct Snapshot {
-    file: PathBuf,
-    text: String,
-}
-
-impl Snapshot {
-    /// Writes the file, by a rename of a file written beside it. The caller serialises the writes
-    /// of the file.
-    ///
-    /// # Errors
-    /// What the system said.
-    pub(super) fn write(&self) -> io::Result<()> {
-        let mut new = self.file.clone().into_os_string();
-        new.push(".new");
-        std::fs::write(&new, &self.text)?;
-        std::fs::rename(&new, &self.file)
     }
 }
 
 #[cfg(test)]
 #[path = "attach_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "attach_stall_tests.rs"]
-mod stall_tests;

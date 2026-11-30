@@ -241,7 +241,6 @@ fn a_start_says_ready_before_the_cache_takes_the_pins() {
         timed,
         [
             "tierstore fs: making the directories",
-            "tierstore fs: making the 0 attachments of the file again",
             "tierstore fs: setting up the core",
             "tierstore fs: opening the put directory",
             "tierstore fs: serving the connection",

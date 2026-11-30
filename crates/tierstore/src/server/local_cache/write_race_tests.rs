@@ -7,7 +7,8 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 
-use super::source::FillError;
+use super::LocalCache;
+use super::source::{Blob, FillError};
 use super::testing::{Rig, digest, pattern};
 use crate::{Backend, Error};
 
@@ -156,6 +157,20 @@ async fn a_wait_for_an_event_that_never_comes_fails_with_what_it_waited_for() {
     until("the gate parked", || false).await;
 }
 
+/// Fills the object `cas/l/<sha>` of 300 bytes, whole, as a request of the core for the one blob it
+/// holds is.
+async fn fill_whole(cache: &LocalCache, sha: &str) -> Result<(), FillError> {
+    let from = format!("cas/l/{sha}");
+    cache
+        .fill_blob(&Blob {
+            sha256: sha,
+            size: 300,
+            from: &from,
+            offset: 0,
+        })
+        .await
+}
+
 /// Asserts that a delete that comes while a socket fill of `cas/l/<sha256>` holds every byte of
 /// the object leaves nothing in the cache: the fill answers `changed`, no entry, data file or
 /// staged file is left, and the mark and the fill's place are gone, so the key written again is
@@ -169,7 +184,7 @@ async fn a_socket_fill_that_a_delete_overtakes_does_not_keep_the_object() {
     rig.put(&key, &bytes).await;
     let parked = rig.tamper.hold_key_after_read(&key);
     let (cache, wanted) = (rig.cache.clone(), sha.clone());
-    let filling = tokio::spawn(async move { cache.fill_manifest(&wanted).await });
+    let filling = tokio::spawn(async move { fill_whole(&cache, &wanted).await });
     until("the fill read the object and parked", || {
         rig.tamper.parked() >= 1
     })
@@ -185,7 +200,7 @@ async fn a_socket_fill_that_a_delete_overtakes_does_not_keep_the_object() {
     assert!(super::locked(&rig.cache.inner.invalidated).is_empty());
 
     rig.put(&key, &bytes).await;
-    assert_eq!(rig.cache.fill_manifest(&sha).await, Ok(()));
+    assert_eq!(fill_whole(&rig.cache, &sha).await, Ok(()));
     assert_eq!(rig.cache.held(), (300, 1));
 }
 
@@ -207,7 +222,7 @@ async fn a_delete_marks_the_one_fill_of_the_key_whoever_joined_it() {
     let reader = tokio::spawn(async move { cache.get(&name, None).await });
     until("the S3 fill parked", || rig.tamper.parked() >= 1).await;
     let (cache, wanted) = (rig.cache.clone(), sha.clone());
-    let socket = tokio::spawn(async move { cache.fill_manifest(&wanted).await });
+    let socket = tokio::spawn(async move { fill_whole(&cache, &wanted).await });
     until("the socket request joined the fill", || {
         super::locked(&rig.cache.inner.flights).len() == 1 && rig.tamper.parked() >= 1
     })

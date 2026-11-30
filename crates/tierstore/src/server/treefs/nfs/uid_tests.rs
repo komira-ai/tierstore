@@ -2,7 +2,7 @@
 //! it names, and no user changes a tree; a call that names no user is refused.
 
 use super::config::NfsSettings;
-use super::fixtures::{UID, attached, blob_of, endless, fs_of};
+use super::fixtures::{EPOCH, UID, attached, blob_of, endless, fs_of, tree_handle};
 use super::wire_client::{
     ACCESS, Client, Cred, Dec, Enc, GETATTR, LINK, LOOKUP, MKNOD, NFS, READ, REMOVE, RENAME,
     SETATTR, WRITE, serve,
@@ -28,15 +28,14 @@ async fn connected(
 ) -> (
     Client,
     Vec<u8>,
-    String,
     tokio::task::JoinHandle<()>,
     super::super::testing::Rig,
 ) {
-    let (rig, digest) = attached(name);
+    let (rig, _) = attached(name);
     let (address, task) = serve(fs_of(&rig, &NfsSettings::default(), endless())).await;
     let mut client = Client::connect(address).await;
     let root = client.mount("/").await;
-    (client, root, digest, task, rig)
+    (client, root, task, rig)
 }
 
 /// LOOKUP of `name` in `dir` as `cred`: the handle of the entry.
@@ -53,7 +52,7 @@ async fn lookup(client: &mut Client, cred: Cred, dir: &[u8], name: &str) -> Vec<
 /// first READ fills the cold blob, once). Catches a server that serves only some users.
 #[tokio::test]
 async fn rpc_from_any_uid_is_served() {
-    let (mut client, root, digest, task, rig) = connected("nfs-uid-any").await;
+    let (mut client, root, task, rig) = connected("nfs-uid-any").await;
     let fills = rig.upstream.asked("fill").len();
     // Each case is named by its place in USERS.
     for (case, (uid, gid)) in USERS.into_iter().enumerate() {
@@ -66,8 +65,7 @@ async fn rpc_from_any_uid_is_served() {
         assert_eq!(body.attr().fileid, ino::ROOT, "case {case}");
         assert!(body.done(), "case {case}");
 
-        let trees = lookup(&mut client, cred, &root, "trees").await;
-        let tree = lookup(&mut client, cred, &trees, &digest).await;
+        let tree = tree_handle(EPOCH);
         let bin = lookup(&mut client, cred, &tree, "bin").await;
         let tool = lookup(&mut client, cred, &bin, "tool").await;
         let reply = client
@@ -94,10 +92,9 @@ async fn rpc_from_any_uid_is_served() {
 /// for every user, which is what is left to fence the service once it serves every user.
 #[tokio::test]
 async fn no_uid_changes_a_tree() {
-    let (mut client, root, digest, task, rig) = connected("nfs-uid-rofs").await;
+    let (mut client, _root, task, rig) = connected("nfs-uid-rofs").await;
     let me = Cred::Sys(UID, 20);
-    let trees = lookup(&mut client, me, &root, "trees").await;
-    let tree = lookup(&mut client, me, &trees, &digest).await;
+    let tree = tree_handle(EPOCH);
     let file = lookup(&mut client, me, &tree, "big.bin").await;
     let void_attrs = || Enc::default().u32(0).u32(0).u32(0).u32(0).u32(0).u32(0);
     for cred in [Cred::Sys(UID + 1, 20), Cred::Sys(0, 0)] {
@@ -165,7 +162,7 @@ async fn no_uid_changes_a_tree() {
 /// client's checks of the mode bits need a user to be read against.
 #[tokio::test]
 async fn rpc_with_auth_none_is_denied() {
-    let (mut client, root, _digest, task, rig) = connected("nfs-uid-none").await;
+    let (mut client, root, task, rig) = connected("nfs-uid-none").await;
     let words = |count: usize| {
         std::iter::once(ACCES)
             .chain(std::iter::repeat_n(0, count))
@@ -202,10 +199,9 @@ async fn rpc_with_auth_none_is_denied() {
 /// presents, and the namespace's is its own.
 #[tokio::test]
 async fn access_and_getattr_over_the_wire_give_the_presented_modes() {
-    let (mut client, root, digest, task, _rig) = connected("nfs-uid-access").await;
+    let (mut client, root, task, _rig) = connected("nfs-uid-access").await;
     let cred = Cred::Sys(UID + 1, 99);
-    let trees = lookup(&mut client, cred, &root, "trees").await;
-    let tree = lookup(&mut client, cred, &trees, &digest).await;
+    let tree = tree_handle(EPOCH);
     let bin = lookup(&mut client, cred, &tree, "bin").await;
     let cc = lookup(&mut client, cred, &bin, "cc").await;
     let big = lookup(&mut client, cred, &tree, "big.bin").await;

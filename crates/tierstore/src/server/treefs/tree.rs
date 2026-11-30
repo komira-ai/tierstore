@@ -1,9 +1,9 @@
 //! A tree of the mount, for lookups: flattened (its entries in the order of their indices, and for
-//! each directory the indices of its children), or an image read in place (below). A tree a placement shows at an fs location also has the
-//! mode of each entry, as stored, and the path of the location.
+//! each directory the indices of its children), or an image read in place (below). A tree a
+//! placement shows at an fs location also has the mode of each entry, as stored, and the path of
+//! the location.
 //!
-//! A tree that is a version 2 tree list (a placement's, or one of `trees/` named by the list's
-//! digest, which has no location) is held as its image ([`ListImage`]), mapped from
+//! A tree that is a version 2 tree list (a placement's) is held as its image ([`ListImage`]), mapped from
 //! the list's file and shared with every other holder of the list in the process (the tree store
 //! among them, `server/local_cache/trees/mapped.rs`), and read in place: an entry's index is its
 //! place in the image, a directory's children are a range of indices sorted by name, and an entry
@@ -94,7 +94,9 @@ impl Kids<'_> {
 }
 
 impl Tree {
-    /// The tree of `entries`, which `flatten` made: the root first, a parent before its children.
+    /// The tree of `entries`, which `flatten` made: the root first, a parent before its children;
+    /// it has no location, as no tree the mount reads has: the tests' trees of manifests.
+    #[cfg(test)]
     pub(super) fn new(entries: Vec<TreeEntry>) -> Self {
         Self::listed(entries, Vec::new(), None)
     }
@@ -143,8 +145,8 @@ impl Tree {
         Self::listed(entries, modes, Some(location))
     }
 
-    /// The tree that is the image `image`: one a placement shows at the fs location `location`,
-    /// or, with none, the tree of `trees/` the list is.
+    /// The tree that is the image `image`, which a placement shows at the fs location `location`
+    /// (a test's, with none).
     pub(super) fn image(image: Arc<ListImage>, location: Option<String>) -> Self {
         let keys: usize = image
             .keys()
@@ -185,7 +187,7 @@ impl Tree {
         }
     }
 
-    /// The fs location a placed tree is shown at; none for a tree of manifests.
+    /// The fs location a placed tree is shown at; none for a tree of the tests' that has none.
     pub(super) fn location(&self) -> Option<&str> {
         self.location.as_deref()
     }

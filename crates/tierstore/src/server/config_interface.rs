@@ -119,7 +119,8 @@ pub(super) struct Params {
     pub threads: Option<u32>,
     pub handoff_wait: Option<Dur>,
     pub recover_wait: Option<Dur>,
-    pub reattach_concurrency: Option<u32>,
+    // A key an earlier release read; it is ignored, with a warning (`config_fs.rs`).
+    pub reattach_concurrency: Option<IgnoredAny>,
     pub tree_idle_secs: Option<u64>,
     pub tree_list_ram_bytes: Option<u64>,
     pub nfs: Option<Strict<NfsTable>>,

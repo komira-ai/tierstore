@@ -8,10 +8,8 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 
 use crate::server::local_cache::LocalCache;
-use crate::server::local_cache::TreeFilled;
+use crate::server::local_cache::attaches::Attach;
 use crate::server::local_cache::attaches::commits::PutCommit;
-use crate::server::local_cache::attaches::runs::{RunAttach, RunDetach};
-use crate::server::local_cache::attaches::{Attach, Fetches, Levels};
 use crate::server::local_cache::descriptors::Descriptors;
 use crate::server::local_cache::opens::Opens;
 use crate::server::local_cache::opens::requests::Requests;
@@ -55,7 +53,7 @@ pub(super) fn lacks_descriptors(error: &std::io::Error) -> Option<i32> {
         .then(|| errno.raw_os_error())
 }
 
-/// When a request is to be answered by, on a clock: what the fills of one tree's manifests share.
+/// When a request is to be answered by, on a clock: what the tries of one open share.
 #[derive(Clone, Copy)]
 pub(super) struct Until<'a> {
     /// The clock the end is on.
@@ -140,10 +138,6 @@ pub(super) enum Report {
     Started(String),
     /// A lookup attached a tree, or could not (`local_cache/attaches.rs`).
     Attached(Attach),
-    /// Where the manifests of a read of a tree came from (`local_cache/attaches.rs`).
-    Fetched(Fetches),
-    /// The levels of a read of a tree and its rounds of fills (`local_cache/attaches.rs`).
-    Levels(Levels),
     /// The cache files the mount holds open (`local_cache/descriptors.rs`).
     Descriptors(Descriptors),
     /// How long the mount's opens took, and how many wait now (`local_cache/opens.rs`); boxed,
@@ -154,19 +148,6 @@ pub(super) enum Report {
     /// How long the requests of the mount's frontend took (`local_cache/requests.rs`); boxed, as
     /// it is far larger than the others.
     Requests(Box<Requests>),
-    /// An attach of a tree for a run, and its parts (`local_cache/runs.rs`).
-    RunAttached(RunAttach),
-    /// A detach of a run (`local_cache/runs.rs`).
-    RunDetached(RunDetach),
     /// A commit of the put directory, and its parts (`local_cache/commits.rs`).
     PutCommitted(PutCommit),
-}
-
-/// What the cache answered to a fill of a tree's new manifests (`local_cache/tree_fill.rs`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum TreeAnswer {
-    /// It filled them: what it did, on its clock.
-    Filled(TreeFilled),
-    /// It did not fill them all: why, in the cache's words or the request's.
-    Failed(String),
 }

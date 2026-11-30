@@ -5,8 +5,7 @@
 //!
 //! A start, in order: the mount user's number is found; what can fail is checked
 //! (`Setup::preflight`); the neutral start is done (the table of tree numbers of this boot
-//! reopened if there is one, the attachments begun to be made again behind the serving, the
-//! control socket bound or taken from the image before), with a core that counts no lookups, since NFS never forgets; the socket is
+//! reopened if there is one, the control socket bound or taken from the image before), with a core that counts no lookups, since NFS never forgets; the socket is
 //! the one the image before handed over or is bound; the protocols are served; and the export is
 //! mounted at `fs.mountpoint`, as the mount user, unless something is mounted there already (a
 //! mount outlives the server: a restart, or the image this one replaces, left it, and its clients
@@ -26,14 +25,12 @@
 //!
 //! On a Mac the one process hands over to the next image of its own program
 //! (`docs/design/one-service.md` section 3.4, `handoff/exec.rs`): [`Running::hand_to_image`] pauses
-//! the control socket first, while NFS is still answered (a request that waits for a restore behind
-//! the serving waits outside its gate, `control.rs`, so the pause never waits for the restore);
-//! then it stops accepting NFS (the listening socket stays open, so new connections wait in its
-//! backlog), answers the requests it has read, shuts down the write side of each connection and
-//! waits for the clients to close, for at most `fs.nfs.drain_wait`; then it holds the core (no
-//! table or attachment write), and gives the listening socket and the control socket's to the
-//! offer. The mount is left as it is: its client waits. The next image
-//! starts from them ([`Running::start_handed`]): it serves on the socket it was handed, answers on
+//! the control socket first, while NFS is still answered; then it stops accepting NFS (the
+//! listening socket stays open, so new connections wait in its backlog), answers the requests it
+//! has read, shuts down the write side of each connection and waits for the clients to close, for
+//! at most `fs.nfs.drain_wait`; then it holds the core (no table write), and gives the listening
+//! socket and the control socket's to the offer. The mount is left as it is: its client waits.
+//! The next image starts from them ([`Running::start_handed`]): it serves on the socket it was handed, answers on
 //! the control socket it was handed, reopens the table of this boot, and finds its mount.
 
 use std::os::fd::AsFd as _;
@@ -56,7 +53,7 @@ use crate::server::treefs::config::FsSettings;
 use crate::server::treefs::fills::Calls;
 #[cfg(test)]
 use crate::server::treefs::start::Signals;
-use crate::server::treefs::start::{Identity, Restore, Setup, io};
+use crate::server::treefs::start::{Identity, Setup, io};
 
 /// A patience that is a timer of `after`.
 fn timer(after: Duration) -> Patience {
@@ -184,8 +181,7 @@ impl Running {
 
     /// [`Running::start_serving`], with a core that calls the node's cache and tree store of
     /// `reach`, and from what `handed` holds when the image before this one handed it over. It
-    /// runs on a thread that may block (the mount's commands, the files of the runtime directory);
-    /// the attachments are made again behind the serving, on a thread of their own.
+    /// runs on a thread that may block (the mount's commands, the files of the runtime directory).
     ///
     /// # Errors
     /// As [`Running::start`].
@@ -205,14 +201,7 @@ impl Running {
             Some(handed) => (Some(handed.inherited), handed.control),
             None => (None, None),
         };
-        // The attachments are made again behind the serving: the clients' kernel marks the mount
-        // dead once nothing has answered it for the dead timeout (`core/restore.rs`).
-        let setup = Setup::start(
-            (settings, reach),
-            (false, Restore::Behind),
-            Identity::Boot(epoch),
-            control,
-        )?;
+        let setup = Setup::start((settings, reach), false, Identity::Boot(epoch), control)?;
         let reopened = setup.reopened;
         let listen = |source| NfsError::Listen {
             address: nfs.listen,

@@ -1,11 +1,9 @@
 //! A placement whose tree is an image, end to end through the core over the real tree store: the
 //! tree store answers where a path is and what the tree of a placement is, the image is held in
 //! the tree store's directory of the cache directory, and a file's bytes are a span of the pack
-//! the cache fills. And a version 2 tree list named by its digest under `trees/`, which the
-//! cache's fill puts in the cache as the object `cas/l/<digest>`: read as the list, or refused, and
-//! never as a manifest.
+//! the cache fills.
 
-use super::{Errno, Fetched, Unread, key_of};
+use super::{Errno, Unread, key_of};
 use crate::TreeDigest;
 use crate::server::local_cache::trees::testing::fs_at;
 use crate::server::local_cache::trees::{Created, MountTree, image_path};
@@ -14,8 +12,7 @@ use crate::server::treefs::core::blob::descriptor_tests::descriptors_on;
 use crate::server::treefs::core::{Core, Entry, Kind, Looked};
 use crate::server::treefs::ino;
 use crate::server::treefs::live_testing::{Live, walk};
-use crate::server::treefs::testing::{Built, Logged, Rig, image_bytes, logged, open_cached, sha};
-use crate::tree_manifest::{TreeError, flatten_in_waves};
+use crate::server::treefs::testing::{Built, Logged, Rig, image_bytes, logged, open_cached};
 
 /// A live core whose tree store places the image of the bench's small tree (`Bench::image_request`)
 /// at the fs location `jobs`.
@@ -427,8 +424,7 @@ async fn an_image_placement_is_found_at_each_of_its_locations_and_nowhere_else()
         let first = found(core, ino::ROOT, "jobs");
         let second = found(core, ino::ROOT, "jobs2");
         assert_ne!(ino::split(first.attr.ino).0, ino::split(second.attr.ino).0);
-        let read =
-            |id: &str, path: &str| core.read_tree(&key_of(id, path).unwrap(), &Fetched::default());
+        let read = |id: &str, path: &str| core.read_tree(&key_of(id, path).unwrap());
         assert!(read(&id, "jobs").is_ok());
         assert!(read(&id, "jobs2").is_ok());
         assert!(matches!(read(&id, "jobs3"), Err(Unread::Gone(_))));
@@ -496,111 +492,4 @@ async fn the_first_look_into_each_placed_tree_is_reported_and_nothing_else_is() 
     })
     .await;
     assert_eq!(sampled(), 2);
-}
-
-/// Puts `bytes` in the rig's upstream as the object `cas/l/<their digest>`, where a manifest would
-/// be; their digest.
-fn object(rig: &Rig, bytes: &[u8]) -> String {
-    let digest = sha(bytes);
-    let mut built = rig.upstream.built.lock().unwrap();
-    let _ = built.manifests.insert(digest.clone(), bytes.to_vec());
-    digest
-}
-
-/// The fills of whole objects (`fill <sha256>`) the rig's upstream was asked, in order.
-fn whole_fills(rig: &Rig) -> Vec<String> {
-    let fills = rig.upstream.asked("fill");
-    fills
-        .into_iter()
-        .filter(|line| !line.contains(" from "))
-        .collect()
-}
-
-/// Asserts that a tree list is attached from the one whole fill of it: the cache's fill of the tree
-/// stops at the list, the upstream is asked `fill <digest>` once and nothing else, and the tree is
-/// the list, with no location, mapped once.
-#[test]
-fn a_tree_list_is_attached_from_the_one_fill_of_it() {
-    let rig = Rig::new("tfs-list-one-fill", Built::of(Vec::new()));
-    let list = object(&rig, &image_bytes());
-    let Ok(Looked::Found(root)) = rig.core.lookup(ino::TREES, &list) else {
-        panic!("the list's root");
-    };
-    assert_eq!(whole_fills(&rig), [format!("fill {list}")]);
-    let (number, index) = ino::split(root.attr.ino);
-    assert_eq!(index, 0);
-    let loaded = rig.core.tree(number).unwrap();
-    assert_eq!((loaded.tree.len(), loaded.tree.location()), (7, None));
-    assert!(loaded.tree.list().is_some());
-    assert_eq!(rig.core.lists.mapped.mapped().lists, 1);
-}
-
-/// Asserts that a tree list that fails its shape walk is `EIO` and takes no tree number: an object
-/// that begins with the list's magic and hashes to its digest but is cut short, asked twice, is
-/// `EIO` both times, refused as a tree list (not as a manifest) in the words said, with no number
-/// in the table and nothing mapped; and that an object of the same digest form that is not a list
-/// at all is refused as a malformed manifest, `EIO` too, as before.
-#[test]
-fn a_tree_list_that_fails_its_shape_walk_is_eio_and_takes_no_number() {
-    let rig = Rig::new("tfs-list-bad-shape", Built::of(Vec::new()));
-    let bytes = image_bytes();
-    let short = &bytes[..bytes.len() / 2];
-    assert!(crate::is_tree_list_v2(short));
-    let cut = object(&rig, short);
-    let log = Logged::default();
-    {
-        let _logging = logged(&log, tracing::Level::WARN);
-        assert_eq!(rig.core.lookup(ino::TREES, &cut).err(), Some(Errno::Io));
-    }
-    let said = log.text();
-    let walked = format!("tierstore fs: cannot attach {cut} on a lookup: the tree list {cut}: ");
-    assert!(said.contains(&walked), "{said}");
-    assert_eq!(rig.core.lookup(ino::TREES, &cut).err(), Some(Errno::Io));
-    let digest = TreeDigest::from_hex(&cut).unwrap();
-    assert_eq!(rig.core.table.find(&digest), None);
-    assert_eq!(rig.core.lists.mapped.mapped().lists, 0);
-    // Its own rig: the core says a refusal of the same kind at most so often, and this one must
-    // be said.
-    let rig = Rig::new("tfs-list-bad-shape-neither", Built::of(Vec::new()));
-    let neither = object(&rig, b"neither a manifest nor a tree list");
-    let log = Logged::default();
-    {
-        let _logging = logged(&log, tracing::Level::WARN);
-        assert_eq!(rig.core.lookup(ino::TREES, &neither).err(), Some(Errno::Io));
-    }
-    let said = log.text();
-    assert!(said.contains("malformed manifest"), "{said}");
-    assert!(!said.contains("the tree list"), "{said}");
-    let digest = TreeDigest::from_hex(&neither).unwrap();
-    assert_eq!(rig.core.table.find(&digest), None);
-}
-
-/// Asserts that a tree list given to the manifest reader is refused, not misread (B8, the reader of
-/// a release before this one on the new name form): the reader every release before this one runs
-/// for a root, `flatten_in_waves` over `parse_manifest`, refuses the list's bytes as a malformed
-/// manifest, so an older mount answers the lookup `EIO`; and this release, which still runs that
-/// reader below a root, refuses a manifest tree whose directory names a list: `EIO`, with no
-/// tree number and nothing mapped.
-#[test]
-fn a_tree_list_given_to_the_manifest_reader_is_refused_not_misread() {
-    let bytes = image_bytes();
-    let list = TreeDigest::of(&bytes);
-    let fetch = |_: &TreeDigest, _: usize| -> Result<Vec<u8>, String> { Ok(bytes.clone()) };
-    let read = flatten_in_waves(&list, 16, fetch);
-    assert!(matches!(read, Err(TreeError::Malformed(_))), "{read:?}");
-
-    let rig = Rig::new("tfs-list-below", Built::of(Vec::new()));
-    let below = object(&rig, &bytes);
-    let manifest = serde_json::json!({"v": 1, "children": [
-        {"name": "sub", "kind": "dir", "sha256": below, "size": bytes.len()},
-    ]});
-    let root = object(&rig, &serde_json::to_vec(&manifest).unwrap());
-    assert_eq!(rig.core.lookup(ino::TREES, &root).err(), Some(Errno::Io));
-    let digest = TreeDigest::from_hex(&root).unwrap();
-    assert_eq!(rig.core.table.find(&digest), None);
-    assert_eq!(rig.core.lists.mapped.mapped().lists, 0);
-    assert_eq!(
-        whole_fills(&rig),
-        [format!("fill {root}"), format!("fill {below}")]
-    );
 }

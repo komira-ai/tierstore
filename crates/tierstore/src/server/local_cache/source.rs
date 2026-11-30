@@ -1,6 +1,5 @@
 //! Fills asked for by the file system's core, which calls them in this process
-//! (`treefs/in_process.rs`): a blob that lies inside a larger object of the upstream, and a whole
-//! object named by its content.
+//! (`treefs/in_process.rs`): a blob that lies inside a larger object of the upstream.
 //!
 //! - [`LocalCache::fill_blob`] reads `size` bytes from `offset` of the upstream object `from`,
 //!   hashes them as they pass, and keeps them as the entry named by `<sha256>` (the name of the
@@ -8,12 +7,6 @@
 //!   keeps for that object: one entry and one fill for a digest, whichever path asks. A blob cut
 //!   out of a larger object is of origin `span`, which the S3 front does not serve as an object;
 //!   the core opens its file at the path the layout gives the name ([`blob_path`]).
-//! - [`LocalCache::fill_manifest`] fills the object `cas/l/<sha256>`, up to
-//!   [`WHOLE_FILL_LIMIT`], the file a tree's manifest is: the caller knows its hash and not its
-//!   size. Each such fill is timed on the cache's clock, from the request to its answer
-//!   (`tierstore_cache_manifest_fill_seconds`, `attaches.rs`).
-//! - [`LocalCache::fill_tree`] fills the new manifests of a tree, going down from its root
-//!   itself, so that the core calls the cache once for them (`tree_fill.rs`).
 //! - [`LocalCache::touch_blobs`] counts blobs as used now, for the cache's order of eviction.
 //!
 //! These fills have a pool of permits of their own (`fill_socket_concurrency`) and wait for one
@@ -37,16 +30,10 @@ use tokio::sync::watch;
 
 use crate::Error;
 
-use super::attaches::Via;
 use super::fill::{Class, Ended, Filled, Pending, Plan, Stop};
 use super::layout::{Name, Origin, data_path, name_of};
 use super::scrub::identity;
 use super::{Inner, LocalCache, Mode, locked};
-
-#[path = "tree_fill.rs"]
-mod tree_fill;
-
-pub(in crate::server) use tree_fill::{TreeFilled, is_list};
 
 /// A blob that lies inside an object of the upstream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,9 +65,6 @@ pub(in crate::server) enum FillError {
     /// The blob does not fit the budget, or would take the cache past its critical mark.
     #[error("no space")]
     NoSpace,
-    /// A whole object is larger than a manifest may be.
-    #[error("too large")]
-    TooLarge,
     /// No permit of the pool of `fill_socket_concurrency` came free in time.
     #[error("busy")]
     Busy,
@@ -122,12 +106,6 @@ pub(in crate::server) fn blob_path(root: &std::path::Path, sha256: &str) -> std:
     data_path(root, sha256)
 }
 
-/// The path of the file of the object `cas/l/<sha256>` under the cache directory `root`, where the
-/// core reads a tree manifest once its fill has been answered `ok`.
-pub(in crate::server) fn manifest_path(root: &std::path::Path, sha256: &str) -> std::path::PathBuf {
-    data_path(root, sha256)
-}
-
 /// What a request for a fill is about.
 struct Wanted {
     key: String,
@@ -146,7 +124,6 @@ pub(super) fn answer(ended: Ended) -> Result<(), FillError> {
         Err(Stop::Changed | Stop::Invalidated) => Err(FillError::Changed),
         Err(Stop::Lost) => Err(FillError::ReadOnly),
         Err(Stop::Mismatch) => Err(FillError::Mismatch),
-        Err(Stop::TooLarge) => Err(FillError::TooLarge),
         Err(Stop::Aborted) => Err(FillError::Aborted),
     }
 }
@@ -280,31 +257,6 @@ impl LocalCache {
         let name = name_of(&key);
         let wanted = Wanted { key, name, plan };
         inner.source_fill(wanted).await
-    }
-
-    /// Keeps the object `cas/l/<sha256>`, whole, if it is at most [`WHOLE_FILL_LIMIT`] bytes.
-    ///
-    /// # Errors
-    /// Why nothing was kept: see [`FillError`].
-    pub(in crate::server) async fn fill_manifest(&self, sha256: &str) -> Result<(), FillError> {
-        self.fill_manifest_via(sha256, Via::Fill).await
-    }
-
-    /// [`LocalCache::fill_manifest`], asked for by `via`: timed on the cache's clock, from the
-    /// request to its answer, as a fill of that way.
-    async fn fill_manifest_via(&self, sha256: &str, via: Via) -> Result<(), FillError> {
-        let key = object_key(sha256);
-        let name = name_of(&key);
-        let wanted = Wanted {
-            key,
-            name,
-            plan: Plan::Manifest,
-        };
-        let start = self.inner.clock.now();
-        let filled = self.inner.source_fill(wanted).await;
-        let ms = self.inner.clock.now().saturating_sub(start);
-        self.manifest_filled(via, ms);
-        filled
     }
 
     /// Counts the blobs and whole objects of these digests as used now, for the order of

@@ -5,9 +5,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tsfuse::abi::InitFlags;
+use tsfuse::abi::{InitFlags, fopen};
 
-use super::backing;
 use super::config::FsSettings;
 use super::fakedev::{self, Message};
 use super::fills::Calls;
@@ -15,7 +14,7 @@ use super::init_record::{self, Record, RecordError};
 use super::ino;
 use super::run::{Prepared, Running};
 use super::start::StartError;
-use super::testing::{Rig, sample, sha, until};
+use super::testing::{Rig, attach_tree, sample, sha, until};
 use crate::server::local_cache::testing::{FakeDisk, never_expires};
 use crate::server::local_cache::{CacheConfig, LocalCache, Tick};
 use crate::{Backend, TestClock};
@@ -31,7 +30,9 @@ fn left_behind(name: &str, resend: bool) -> (Rig, FsSettings) {
 
 /// A process over the connection of `device`.
 fn adopt(rig: &Rig, settings: &FsSettings, device: std::os::fd::OwnedFd, resend: bool) -> Running {
-    adopt_over(&rig.calls(), settings, device, resend)
+    let running = adopt_over(&rig.calls(), settings, device, resend);
+    rig.reads(running.core());
+    running
 }
 
 /// A process over the connection of `device` that calls `calls`.
@@ -206,7 +207,8 @@ fn the_readers_answer_while_a_hand_over_waits_for_an_unpin() {
     };
     let (device, kernel) = fakedev::pair();
     let running = Arc::new(adopt_over(&calls, &settings, device, false));
-    let _ = running.core().attach(&root, "run-1").unwrap();
+    rig.reads(running.core());
+    let _ = attach_tree(running.core(), &root);
     // The cache loses its lock file: read-only until its next tick takes the lock again.
     std::fs::remove_file(rig.cache.join(".lock")).unwrap();
     assert_eq!(cache.tick().unwrap(), Tick::Lost);
@@ -215,7 +217,7 @@ fn the_readers_answer_while_a_hand_over_waits_for_an_unpin() {
     });
     let watchers = cache.mode_watchers();
     let detaching = Arc::clone(&running);
-    let detach = std::thread::spawn(move || detaching.core().detach("run-1"));
+    let detach = std::thread::spawn(move || detaching.core().detach_tree(1));
     until(|| cache.mode_watchers() > watchers);
     let quiescing = Arc::clone(&running);
     let quiesce = std::thread::spawn(move || quiescing.quiesce());
@@ -231,7 +233,7 @@ fn the_readers_answer_while_a_hand_over_waits_for_an_unpin() {
     assert!(!quiesce.is_finished());
     assert_eq!(cache.tick().unwrap(), Tick::Took);
     quiesce.join().unwrap();
-    assert!(detach.join().unwrap().is_some());
+    assert!(detach.join().unwrap().is_empty());
     assert!(running.core().is_held());
     kernel.getattr(8, ino::ROOT);
     kernel.assert_silent();
@@ -266,7 +268,7 @@ fn a_file_open_across_a_takeover_is_read_and_released_by_the_next_process() {
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let (device, kernel) = fakedev::pair();
     let first = adopt(&rig, &settings, device, false);
-    let _ = first.core().attach(&root, "run-1").unwrap();
+    let _ = attach_tree(first.core(), &root);
     let header = ino::of(1, 7);
     kernel.open(1, header);
     let opened = kernel.reply();
@@ -327,64 +329,61 @@ fn a_takeover_that_cannot_read_the_state_says_what_and_serves_nothing() {
 }
 
 /// Writes the record of a connection whose `INIT` an earlier release answered with passthrough,
-/// and the file of the ids it kept.
+/// and the file of the ids it kept, which no release reads any more.
 fn with_passthrough(rig: &Rig, table: &str) {
     let mut with = Record::first(fakedev::outcome(false), "mount-1".to_owned());
     with.outcome.flags = with.outcome.flags.union(InitFlags::PASSTHROUGH);
     with.outcome.capabilities = with.outcome.capabilities.union(InitFlags::PASSTHROUGH);
     with.outcome.max_stack_depth = 1;
     init_record::write(&rig.runtime, &with).unwrap();
-    std::fs::write(rig.runtime.join(backing::FILE), table).unwrap();
+    std::fs::write(rig.runtime.join("backing"), table).unwrap();
 }
 
-/// Asserts that the backing ids an earlier release kept are adopted where the connection has
-/// passthrough, the file written again with no count marked exact; and that where the connection
-/// has none they are not, and the file is left as it is.
+/// The flags and the backing id of the answer to an open (`OpenOut`: the handle, then the flags,
+/// then the id).
+fn open_terms(answer: &Message) -> (u32, i32) {
+    let flags = u32::from_ne_bytes(answer.body[8..12].try_into().unwrap());
+    let backing = i32::from_ne_bytes(answer.body[12..16].try_into().unwrap());
+    (flags, backing)
+}
+
+/// Asserts that a process that takes over a connection an earlier release answered with
+/// passthrough (the record has the flag, and the file of the ids that release kept is in the
+/// runtime directory) answers every open as a cached open with no backing id, as an open of a
+/// blob that release registered an id for too; and that it neither reads nor writes that file,
+/// which stays as it was at a takeover, a pause, a resume and a leave, and does not stop a
+/// takeover where it is a directory that cannot be read.
 #[test]
-fn the_backing_ids_of_an_earlier_release_are_adopted_where_the_connection_has_passthrough() {
+fn a_takeover_of_a_connection_with_passthrough_answers_cached_opens_and_leaves_the_backing_table() {
     let (rig, settings) = left_behind("tfs-rec-backing", false);
     let table = format!("{} 7 2 exact\n{} 8 1\n", sha(b"tool bytes"), sha(b"int a;"));
-    std::fs::write(rig.runtime.join(backing::FILE), &table).unwrap();
-    let (device, _kernel) = fakedev::pair();
-    let plain = adopt(&rig, &settings, device, false);
-    assert_eq!(plain.core().adopted_ids(), 0);
-    assert_eq!(
-        std::fs::read_to_string(rig.runtime.join(backing::FILE)).unwrap(),
-        table
-    );
-    drop(plain);
-
     with_passthrough(&rig, &table);
-    let (device, _kernel) = fakedev::pair();
-    let backed = adopt(&rig, &settings, device, false);
-    assert_eq!(backed.core().adopted_ids(), 2);
-    let kept = std::fs::read_to_string(rig.runtime.join(backing::FILE)).unwrap();
-    let mut want = [
-        format!("{} 7 2\n", sha(b"tool bytes")),
-        format!("{} 8 1\n", sha(b"int a;")),
-    ];
-    want.sort();
-    assert_eq!(kept, want.concat());
-}
-
-/// Asserts that a process that serves adopted ids writes the file of them at no pause, resume or
-/// leave, and keeps the ids through a hand-over that does not complete: the ids are the
-/// connection's, and the file is the one the next process reads.
-#[test]
-fn a_pause_a_resume_and_a_leave_write_no_backing_table_and_keep_the_ids() {
-    let (rig, settings) = left_behind("tfs-rec-leave", false);
-    let table = format!("{} 7 2\n", sha(b"tool bytes"));
-    with_passthrough(&rig, &table);
-    let (device, _kernel) = fakedev::pair();
+    let file = || std::fs::read_to_string(rig.runtime.join("backing")).unwrap();
+    let root = rig.upstream.built.lock().unwrap().root.clone();
+    let (device, kernel) = fakedev::pair();
     let running = adopt(&rig, &settings, device, false);
-    let file = || std::fs::read_to_string(rig.runtime.join(backing::FILE)).unwrap();
+    let _ = attach_tree(running.core(), &root);
+    for (unique, node) in [(1, ino::of(1, 4)), (2, ino::of(1, 7))] {
+        kernel.open(unique, node);
+        let opened = kernel.reply();
+        answered(&opened, unique);
+        assert_eq!(open_terms(&opened), (fopen::KEEP_CACHE, 0), "{node:#x}");
+    }
     running.quiesce();
     assert_eq!(file(), table);
     running.resume().unwrap();
     assert_eq!(file(), table);
-    assert_eq!(running.core().adopted_ids(), 1);
     running.leave();
     assert_eq!(file(), table);
+
+    std::fs::remove_file(rig.runtime.join("backing")).unwrap();
+    std::fs::create_dir(rig.runtime.join("backing")).unwrap();
+    let (device, kernel) = fakedev::pair();
+    kernel.getattr(3, ino::ROOT);
+    let again = adopt(&rig, &settings, device, false);
+    answered(&kernel.reply(), 3);
+    assert!(rig.runtime.join("backing").is_dir());
+    drop(again);
 }
 
 /// Asserts that a takeover asks nothing of the mount point: it is the live mount, whose root the

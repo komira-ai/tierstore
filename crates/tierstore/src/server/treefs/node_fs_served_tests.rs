@@ -18,7 +18,7 @@ use crate::server::local_cache::served::Session;
 use crate::server::local_cache::served::testing::Served;
 use crate::server::local_cache::trees::testing::fs_at;
 use crate::server::provider::testing::sidecar_of;
-use crate::server::treefs::core::{Core, Opened};
+use crate::server::treefs::core::Core;
 use crate::server::treefs::live_testing::{Live, walk};
 use crate::server::treefs::testing::until;
 
@@ -167,7 +167,7 @@ async fn a_served_file_is_opened_with_no_cache_request_and_read_through_its_sess
             let fh = front.open(tool);
             assert!(core.served_open(fh).is_some());
             assert!(core.read(fh, 0, 16).is_err());
-            let Ok(Opened::Cached(other)) = core.open(tool, false) else {
+            let Ok(other) = core.open(tool, false) else {
                 panic!("an open of a served file");
             };
             assert!(core.served_open(other).is_some());

@@ -11,6 +11,7 @@ use super::*;
 use crate::server::local_cache::attaches::BUCKETS;
 use crate::server::local_cache::opens::{Opens, Spans};
 use crate::server::treefs::locked;
+use crate::server::treefs::testing::sha;
 
 /// The place of the kind `ok` and `cached` in a report (`local_cache/opens.rs`).
 const OK_CACHED: usize = 0;

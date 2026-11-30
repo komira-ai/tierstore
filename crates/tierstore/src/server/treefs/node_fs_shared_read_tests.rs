@@ -16,7 +16,7 @@ use crate::server::local_cache::trees::{ImageRequest, TreeStore, TreesConfig};
 use crate::server::treefs::core::Core;
 use crate::server::treefs::in_process::InProcess;
 use crate::server::treefs::table::TreeTable;
-use crate::{Backend as _, BlobSource, ListEntry, ListKind, Mode, TreeList};
+use crate::{Backend as _, BlobSource, ListEntry, ListKind, Mode, TreeDigest, TreeList};
 
 /// How many handles read at once: the reader threads of the mount.
 const READERS: usize = 16;
@@ -211,7 +211,9 @@ pub(super) fn placed_pack(name: &str) -> Wire {
     ));
     let table = TreeTable::open(&rig.runtime).unwrap();
     let settings = rig.core.settings().clone();
-    rig.core = Arc::new(Core::new(settings, asks, table, &rig.runtime));
+    let core = Core::new(settings, asks, table);
+    rig.reads(&core);
+    rig.core = Arc::new(core);
     Wire::on(rig, name, false)
 }
 

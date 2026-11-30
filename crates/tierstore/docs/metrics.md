@@ -709,76 +709,31 @@ sum by (instance) (increase(tierstore_provider_unavailable_total{reason="no_fs"}
 
 ### Build node: tree attach on a lookup
 
-A lookup of `trees/<digest>` that no run has attached reads the tree's manifests (or the one tree
-list it is) and attaches it
-(see [the virtual build file system](operations.md#the-virtual-build-file-system)). the file system of the node's `fs` interface
-reports to the node's cache how long each such attach took, where the manifests of
-each read of a tree came from and how many levels and rounds of fills each read took, and the node's
-cache counts the reports in its block; the node also times each fill of a manifest it makes itself.
-The families are on every process with a cache, with a `# TYPE` line, and stay at zero on a node
-whose mount reports nothing. The buckets of the histograms are `0.001`, `0.002`, `0.005`, `0.01`, `0.025`,
-`0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10`, `30`, `60`, `300` and `+Inf` seconds.
+A lookup that finds the tree of a placement at its fs location reads the tree and attaches it
+(see [the virtual build file system](operations.md#the-virtual-build-file-system)). The file
+system of the node's `fs` interface reports to the node's cache how long each such attach took,
+and the node's cache counts the reports in its block. The family is on every process with a cache,
+with a `# TYPE` line, and stays at zero on a node whose mount reports nothing. The buckets of the
+histogram are `0.001`, `0.002`, `0.005`, `0.01`, `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`,
+`5`, `10`, `30`, `60`, `300` and `+Inf` seconds.
 
 | name | type | labels | what it says |
 |---|---|---|---|
-| `tierstore_fs_tree_attach_seconds` | histogram | `outcome`: `ok`, `absent`, `failed`; `le` on `_bucket` | one sample per lookup that attached a tree, or tried to: the seconds from the lookup's start to its answer on the mount's clock, to the millisecond. `absent` is a tree whose root manifest the upstream does not have (`ENOENT`); `failed` is any other that could not be read or numbered (`EIO`) |
+| `tierstore_fs_tree_attach_seconds` | histogram | `outcome`: `ok`, `absent`, `failed`; `le` on `_bucket` | one sample per lookup that attached a tree, or tried to: the seconds from the lookup's start to its answer on the mount's clock, to the millisecond. `absent` is a placement that has ended (`ENOENT`); `failed` is any other that could not be read or numbered (`EIO`) |
 | `tierstore_fs_tree_attach_seconds_bucket` | counter | `outcome`, `le` | the attaches of that outcome at or under `le` seconds |
 | `tierstore_fs_tree_attach_seconds_sum` | counter | `outcome` | their seconds |
 | `tierstore_fs_tree_attach_seconds_count` | counter | `outcome` | the attaches of that outcome |
-| `tierstore_fs_manifest_fetch_total` | counter | `result`: `cache`, `fill`, `error` | a manifest a read of a tree fetched: read from the cache directory, filled through the cache and then read, or not had (the fill failed, or the file was not there after it). A read of a tree attached for a run, or read again into memory, counts too |
-| `tierstore_fs_manifest_fill_seconds` | histogram | `le` on `_bucket` | one sample per manifest a read asked the cache for, whatever the answer: the seconds of the call on the mount's clock, to the millisecond |
-| `tierstore_fs_manifest_fill_seconds_bucket` | counter | `le` | the fills at or under `le` seconds |
-| `tierstore_fs_manifest_fill_seconds_sum` | counter | none | their seconds |
-| `tierstore_fs_manifest_fill_seconds_count` | counter | none | the fills |
-| `tierstore_fs_tree_levels_total` | counter | none | the levels of the trees read from their manifests (a tree that is a root alone has 1), summed over the reads; one `levels` report per read |
-| `tierstore_fs_tree_fill_rounds_total` | counter | none | the rounds of fills those reads waited for one after another: one for each level in which a read filled a manifest, and one for each fill of a tree it asked, summed |
-| `tierstore_cache_manifest_fill_seconds` | histogram | `via`: `fill`, `tree`; `le` on `_bucket` | one sample per fill of a manifest this node made: the seconds from the request to its answer on the node's own clock (a permit of the file system's fill pool, the upstream's answers, the write into the cache), to the millisecond. `fill` is a fill of a manifest asked by the file system or by a read of the S3 front; `tree` is a manifest filled for a fill of a tree |
-| `tierstore_cache_manifest_fill_seconds_bucket` | counter | `via`, `le` | those fills at or under `le` seconds |
-| `tierstore_cache_manifest_fill_seconds_sum` | counter | `via` | their seconds |
-| `tierstore_cache_manifest_fill_seconds_count` | counter | `via` | those fills |
-
-A read of a tree whose root manifest the cache does not hold first asks the node to fill the tree's
-new manifests itself (a fill of a tree, see [fills for the file system](operations.md#fills-for-the-file-system)): the node
-goes down the tree in its cache, a level at a time, and answers once, so the call is made once
-for the tree. The read then fetches the manifests of a level of the tree at once, up to 16, before
-the level below, filling through the cache what it does not find there, so the attach of a tree whose manifests
-the cache does not hold takes about one fill for each level, not one for each directory. The fills of a level
-overlap, so their seconds add up to more than the attach took.
 
 What they do not count: a report that was lost, as a `started` is lost (above); a lookup of a tree
-that was attached already; a placement's tree, which is read whole with no manifest. Each attach is
-also said on stderr, with the levels of the read, the fills of each and the slowest of them, and
-the `fill-tree` if the read asked one: `tierstore fs: lookup of <digest>: ok in 12 ms; 40
-manifests: 40 from the cache, 0 filled, 0 not had; 4 levels; fills by level: 0 0 0 0, slowest ms
-by level: 0 0 0 0; fill-tree ok in 9 ms, 8 ms at the node, fills by level: 1 1 1 0`. Any other answer
-is said as `fill-tree failed in <ms> ms: <words>`.
-
-The share of the manifests read that needed a fill of the read's own, over an hour (a manifest the
-node filled for a fill of a tree is read from the cache, and counts as `cache`):
-
-```promql
-sum(increase(tierstore_fs_manifest_fetch_total{result="fill"}[1h])) / sum(increase(tierstore_fs_manifest_fetch_total[1h]))
-```
+that was attached already. Each attach is also said on stderr, with its time: `tierstore fs:
+lookup of <key>: ok in 12 ms`. The families of an earlier release that counted the manifests such
+an attach read, the levels and rounds of its fills and the node's own fills of manifests are gone:
+no tree is attached by its digest, so no tree is read from manifests.
 
 The median attach, over an hour:
 
 ```promql
 histogram_quantile(0.5, sum by (le) (rate(tierstore_fs_tree_attach_seconds_bucket{outcome="ok"}[1h])))
-```
-
-The rounds of fills an attach waited for, on average, over an hour: one for each
-level with a new manifest where the node fills them one at a time, about one where it fills the
-tree's new manifests itself:
-
-```promql
-sum(increase(tierstore_fs_tree_fill_rounds_total[1h])) / sum(increase(tierstore_fs_tree_attach_seconds_count[1h]))
-```
-
-What the file system's call adds to a fill of a manifest, over an hour: the mount's mean time for its
-fills, less the node's for the same fills.
-
-```promql
-sum(increase(tierstore_fs_manifest_fill_seconds_sum[1h])) / sum(increase(tierstore_fs_manifest_fill_seconds_count[1h])) - sum(increase(tierstore_cache_manifest_fill_seconds_sum{via="fill"}[1h])) / sum(increase(tierstore_cache_manifest_fill_seconds_count{via="fill"}[1h]))
 ```
 
 ### Build node: the mount's descriptors
@@ -930,48 +885,6 @@ The 99th percentile of a request over five minutes, by kind:
 
 ```promql
 histogram_quantile(0.99, sum by (kind, le) (rate(tierstore_fs_request_seconds_bucket[5m])))
-```
-
-### Build node: the attaches and detaches of runs
-
-The file system of the `fs` interface times each `attach <digest> for <run>` and each `detach <run>` of its control
-socket, from the request to its answer on the mount's clock, to the millisecond, and splits each
-attach into three parts that add up to it, the `attach_ms` and `detach_ms` of the Q-B measurement
-(`docs/design/virtual-build-fs.md`, section 11): the **fetch**, to the end of the last manifest
-the attach's read of the tree fetched from the cache directory or filled through the cache
-(its `fill-tree` included); the **flatten**, from there to the end of the read (the entries made
-of the manifests, or the tree list mapped); and the **append**, from there to the answer (the
-tree's number in the table of tree numbers, the tree kept in memory, the attachments file
-written). A tree in memory already, or one another request is reading, or one read again into
-memory under the number it has, has its whole read under the fetch; an attach refused before its
-read (a digest or a run that is not one, a process being replaced) has no fetch and no flatten.
-The mount reports each to the node's cache, by a call in the process, when it ends; the families are on
-every process with a cache, with a `# TYPE` line, and stay at zero on a node whose mount reports
-nothing. The buckets are those of the attach histogram above.
-
-| name | type | labels | what it says |
-|---|---|---|---|
-| `tierstore_fs_run_attach_seconds` | histogram | `outcome`: `ok`, `failed`; `le` on `_bucket` | one sample per attach of a tree for a run: the seconds from the request to its answer. `ok` is an attach that answered the run's path, `failed` one refused, whatever the reason |
-| `tierstore_fs_run_attach_seconds_bucket` | counter | `outcome`, `le` | the attaches of that outcome at or under `le` seconds |
-| `tierstore_fs_run_attach_seconds_sum` | counter | `outcome` | their seconds |
-| `tierstore_fs_run_attach_seconds_count` | counter | `outcome` | the attaches of that outcome |
-| `tierstore_fs_run_attach_part_seconds` | histogram | `part`: `fetch`, `flatten`, `append`; `outcome`: `ok`, `failed`; `le` on `_bucket` | one sample of each part per attach of a tree for a run, under the attach's outcome: the seconds of that part. A failed attach has the parts it ran, and 0 for those it did not |
-| `tierstore_fs_run_attach_part_seconds_bucket` | counter | `part`, `outcome`, `le` | those parts at or under `le` seconds |
-| `tierstore_fs_run_attach_part_seconds_sum` | counter | `part`, `outcome` | their seconds |
-| `tierstore_fs_run_attach_part_seconds_count` | counter | `part`, `outcome` | those parts: the attaches of that outcome |
-| `tierstore_fs_run_detach_seconds` | histogram | `outcome`: `ok`, `failed`; `le` on `_bucket` | one sample per detach of a run (and per run that `detach-all-except` detaches): the seconds from the request to its answer, the unpins of the trees it freed included. `ok` is a detach that ended the run's attachments, `failed` one of a run that attached nothing, or refused while the process is being replaced |
-| `tierstore_fs_run_detach_seconds_bucket` | counter | `outcome`, `le` | the detaches of that outcome at or under `le` seconds |
-| `tierstore_fs_run_detach_seconds_sum` | counter | `outcome` | their seconds |
-| `tierstore_fs_run_detach_seconds_count` | counter | `outcome` | the detaches of that outcome |
-
-What they do not count: a report that was lost, as a `started` is lost (above); an attach of a tree
-on a lookup, which is `tierstore_fs_tree_attach_seconds`. A node of an earlier release answers
-the reports `refused unknown request`, which the mount ignores.
-
-The share of an attach's time that is its fetch, over an hour:
-
-```promql
-sum(increase(tierstore_fs_run_attach_part_seconds_sum{part="fetch",outcome="ok"}[1h])) / sum(increase(tierstore_fs_run_attach_seconds_sum{outcome="ok"}[1h]))
 ```
 
 ### Commits of the put directory

@@ -1,5 +1,6 @@
-//! Trees that resolve on lookup: a lookup of a digest no run has attached reads and attaches the
-//! tree with no run; the answers for a tree that cannot be read; the end of an implicit attachment
+//! Trees that resolve on lookup: a lookup of a digest (the tests' stand-in for the lookup that
+//! finds a placement's tree, `Core::lookup_digest`) reads and attaches the tree with no run; the
+//! answers for a tree that cannot be read; the end of an implicit attachment
 //! after `fs.tree_idle_secs` of no use, on the rig's clock, which only the test moves; the pins of
 //! such a tree; a lookup and an idle detach while a successor takes over; and the thread that
 //! detaches.
@@ -9,8 +10,6 @@ use std::time::Duration;
 
 use super::super::{Core, Errno, Looked};
 use super::{look_every, sweep};
-use crate::server::local_cache::manifest_path;
-use crate::server::treefs::ino;
 use crate::server::treefs::testing::{
     Built, Logged, Rig, TREE_IDLE, file, logged, open_cached, sample, sha, until,
 };
@@ -48,7 +47,7 @@ fn root_of(rig: &Rig) -> String {
 
 /// The inode number `trees/<digest>` resolves to.
 fn resolved(core: &Core, digest: &str) -> u64 {
-    match core.lookup(ino::TREES, digest).unwrap() {
+    match core.lookup_digest(digest).unwrap() {
         Looked::Found(entry) => entry.attr.ino,
         other => panic!("{digest}: {other:?}"),
     }
@@ -83,25 +82,20 @@ fn manifest_fills(rig: &Rig) -> Vec<String> {
         .collect()
 }
 
-/// Asserts that a lookup of a digest no run has attached has the cache fill the tree's manifests,
-/// the root as `fill <digest>`, once each; answers the tree's root, numbered 1, with no timeout;
-/// and attaches it with no run: listed as implicit, absent from the runs' listing and the
-/// attachments file, and told to the cache as an attached tree by `tell_live`: the pins of the
-/// tree stay, those of a tree that is not attached go. A second lookup reads nothing more.
+/// Asserts that a lookup of a digest has the tree's root fetched, as `fill <digest>`, once;
+/// answers the tree's root, numbered 1, with no timeout; and attaches it with no run: listed as
+/// implicit, and told to the cache as an attached tree by `tell_live`: the pins of the tree stay,
+/// those of a tree that is not attached go. A second lookup reads nothing more.
 #[test]
 fn a_lookup_reads_the_tree_and_attaches_it_with_no_run() {
     let rig = Rig::new("tfs-imp-lookup", sample());
     let root = root_of(&rig);
-    let Looked::Found(entry) = rig.core.lookup(ino::TREES, &root).unwrap() else {
+    let Looked::Found(entry) = rig.core.lookup_digest(&root).unwrap() else {
         panic!("not found");
     };
     assert_eq!((entry.attr.ino, entry.ttl), (ROOT, Duration::ZERO));
-    let fills = manifest_fills(&rig);
-    assert_eq!(fills.len(), 3);
-    assert_eq!(fills[0], format!("fill {root}"));
+    assert_eq!(manifest_fills(&rig), [format!("fill {root}")]);
     assert_eq!(rig.core.implicit(), vec![1]);
-    assert!(rig.core.attachments().is_empty());
-    assert!(!rig.runtime.join("attachments").exists());
     let big = child(&rig.core, ROOT, "big.bin");
     opened(&rig, big);
     assert_eq!(rig.node.pinned_bytes(), BIG);
@@ -112,21 +106,20 @@ fn a_lookup_reads_the_tree_and_attaches_it_with_no_run() {
     assert_eq!(rig.node.unpin(MOUNT, "a-tree-no-run-has").unwrap(), 0);
     assert_eq!(rig.node.unpin(MOUNT, &root).unwrap(), 1);
     assert_eq!(resolved(&rig.core, &root), ROOT);
-    assert_eq!(manifest_fills(&rig).len(), 3);
+    assert_eq!(manifest_fills(&rig).len(), 1);
     assert_eq!(child(&rig.core, ROOT, "big.bin"), ROOT + 1);
 }
 
 /// Asserts that a digest whose root manifest the upstream does not have is `ENOENT`, asked of the
-/// upstream again at each lookup (a tree written later is found; the root is asked for by the
-/// cache's fill of the tree and by the read's own fill), and takes no tree number: the tree that
-/// resolves next is numbered 1.
+/// upstream again at each lookup (a tree written later is found), and takes no tree number: the
+/// tree that resolves next is numbered 1.
 #[test]
 fn a_digest_the_upstream_has_no_tree_of_is_not_there_and_takes_no_number() {
     let rig = Rig::new("tfs-imp-absent", sample());
     let other = sha(b"a tree nobody wrote");
     let mut seen = 0;
     for _ in 0..2 {
-        assert_eq!(rig.core.lookup(ino::TREES, &other), Err(Errno::NoEnt));
+        assert_eq!(rig.core.lookup_digest(&other), Err(Errno::NoEnt));
         let fills = manifest_fills(&rig);
         assert!(fills.len() > seen, "{fills:?}");
         assert!(fills.iter().all(|line| *line == format!("fill {other}")));
@@ -169,7 +162,7 @@ fn a_tree_that_cannot_be_read_or_numbered_is_an_io_error() {
             .map(|digest| (digest.clone(), built.manifests.remove(digest).unwrap()))
             .collect::<Vec<_>>()
     };
-    assert_eq!(rig.core.lookup(ino::TREES, &root), Err(Errno::Io));
+    assert_eq!(rig.core.lookup_digest(&root), Err(Errno::Io));
     assert!(rig.core.implicit().is_empty());
     rig.upstream.built.lock().unwrap().manifests.extend(kept);
 
@@ -181,11 +174,11 @@ fn a_tree_that_cannot_be_read_or_numbered_is_an_io_error() {
         .lock()
         .unwrap()
         .insert(digest.clone(), "mismatch".to_owned());
-    assert_eq!(refused.core.lookup(ino::TREES, &digest), Err(Errno::Io));
+    assert_eq!(refused.core.lookup_digest(&digest), Err(Errno::Io));
     assert!(refused.core.implicit().is_empty());
 
     rig.core.table.exhaust();
-    assert_eq!(rig.core.lookup(ino::TREES, &root), Err(Errno::Io));
+    assert_eq!(rig.core.lookup_digest(&root), Err(Errno::Io));
     assert!(rig.core.implicit().is_empty());
 }
 
@@ -244,20 +237,19 @@ fn an_implicit_attachment_ends_after_the_idle_time_with_no_use() {
     assert_eq!(rig.core.implicit(), vec![1]);
 }
 
-/// Asserts that a tree a lookup attaches while it is still in memory (its run detached, the kernel
-/// holds an inode of it, and it is not idle yet) is not read again: its manifests are gone from
-/// the cache and the upstream answers 404 for each, and the lookup still answers it.
+/// Asserts that a tree a lookup attaches while it is still in memory (its attachment ended, the
+/// kernel holds an inode of it, and it is not idle yet) is not read again: the upstream answers 404
+/// for each manifest, and the lookup still answers it.
 #[test]
 fn a_tree_in_memory_is_attached_again_without_a_read() {
     let rig = Rig::new("tfs-imp-again", sample());
     let root = root_of(&rig);
-    let _ = rig.core.attach(&root, "run-1").unwrap();
+    let _ = rig.attach(&root);
     let _ = child(&rig.core, ROOT, "bin");
-    assert!(rig.core.detach("run-1").is_some());
+    assert!(rig.core.detach_tree(1).is_empty());
     assert_eq!(rig.core.trees_in_memory(), 1);
     let manifests: Vec<String> = root_manifests(&rig);
     for sha in manifests {
-        std::fs::remove_file(manifest_path(&rig.cache, &sha)).unwrap();
         let _ = rig
             .upstream
             .failing
@@ -309,54 +301,6 @@ fn a_tree_is_pinned_only_while_attached() {
     assert_eq!(rig.node.pinned_bytes(), 0);
 }
 
-/// Asserts that a run's attachment and an implicit one of the same tree end apart: the idle end
-/// of the implicit one leaves the tree attached and pinned for the run, a lookup while a run has
-/// the tree makes no implicit attachment, and the detach of the run then unpins it.
-#[test]
-fn a_tree_a_run_also_has_stays_attached_when_its_implicit_attachment_ends() {
-    let rig = Rig::new("tfs-imp-run", sample());
-    let root = root_of(&rig);
-    assert_eq!(resolved(&rig.core, &root), ROOT);
-    let _ = rig.core.attach(&root, "run-1").unwrap();
-    opened(&rig, child(&rig.core, ROOT, "big.bin"));
-    assert_eq!(rig.node.pinned_bytes(), BIG);
-    rig.clock.advance(TREE_IDLE);
-    assert_eq!(rig.core.detach_idle(), 0);
-    assert!(rig.core.implicit().is_empty());
-    assert_eq!(rig.node.pinned_bytes(), BIG);
-    assert_eq!(resolved(&rig.core, &root), ROOT);
-    assert!(rig.core.implicit().is_empty());
-    assert!(rig.core.detach("run-1").is_some());
-    assert_eq!(rig.node.pinned_bytes(), 0);
-}
-
-/// Asserts that a run's detach leaves a tree a lookup attached: it stays attached, and is not
-/// unpinned, until its own idle end.
-#[test]
-fn a_runs_detach_leaves_an_implicit_attachment() {
-    let rig = Rig::new("tfs-imp-detach", sample());
-    let root = root_of(&rig);
-    let _ = rig.core.attach(&root, "run-1").unwrap();
-    let other = rig
-        .upstream
-        .built
-        .lock()
-        .unwrap()
-        .add_tree(vec![("x", file(b"x"))]);
-    assert_eq!(resolved(&rig.core, &other), 2 << 24);
-    let _ = rig.core.attach(&other, "run-1").unwrap();
-    opened(&rig, child(&rig.core, ROOT, "big.bin"));
-    opened(&rig, child(&rig.core, 2 << 24, "x"));
-    assert_eq!(rig.node.pinned_bytes(), BIG + 1);
-    assert!(rig.core.detach("run-1").is_some());
-    // The tree only the run had is unpinned; the one a lookup attached too keeps its pin.
-    assert_eq!(rig.node.pinned_bytes(), 1);
-    assert_eq!(rig.node.unpin(MOUNT, &root).unwrap(), 0);
-    assert_eq!(rig.node.unpin(MOUNT, &other).unwrap(), 1);
-    assert_eq!(rig.core.implicit(), vec![2]);
-    assert_eq!(resolved(&rig.core, &other), 2 << 24);
-}
-
 /// Asserts what a lookup does while a successor takes over (`hold`): a tree that has a tree number
 /// is answered and not attached, one that has none is `EIO` and gets none, and no idle tree is
 /// detached; when the hold ends, the idle tree is.
@@ -371,8 +315,8 @@ fn while_held_a_lookup_numbers_and_attaches_nothing_and_nothing_is_detached() {
         .lock()
         .unwrap()
         .add_tree(vec![("x", file(b"x"))]);
-    let _ = rig.core.attach(&other, "run-1").unwrap();
-    assert!(rig.core.detach("run-1").is_some());
+    assert_eq!(rig.attach(&other), 2);
+    assert!(rig.core.detach_tree(2).is_empty());
     rig.clock.advance(TREE_IDLE);
     rig.core.hold(true);
     assert_eq!(rig.core.detach_idle(), 0);
@@ -385,7 +329,7 @@ fn while_held_a_lookup_numbers_and_attaches_nothing_and_nothing_is_detached() {
         .lock()
         .unwrap()
         .add_tree(vec![("y", file(b"y"))]);
-    assert_eq!(rig.core.lookup(ino::TREES, &third), Err(Errno::Io));
+    assert_eq!(rig.core.lookup_digest(&third), Err(Errno::Io));
     assert_eq!(
         rig.core
             .table
@@ -630,54 +574,6 @@ fn a_line_with_eight_failed_opens_names_them_all() {
              tierstore fs: 7 more failed opens of the tree {root} (number 1) since the last \
              line, not said\n",
             named.join("; ")
-        )
-    );
-}
-
-/// Asserts that when a run and a lookup both have a tree, a failed open is answered by the run's
-/// detach, which leaves the failure of the lookup's attachment in place: it is said when the
-/// implicit attachment ends, and the run's detach said nothing.
-#[test]
-fn a_runs_detach_answers_a_failure_that_the_implicit_attachment_also_says() {
-    let rig = Rig::new("tfs-imp-both", sample());
-    let root = root_of(&rig);
-    assert_eq!(resolved(&rig.core, &root), ROOT);
-    let _ = rig.core.attach(&root, "run-1").unwrap();
-    let bin = child(&rig.core, ROOT, "bin");
-    let cc = child(&rig.core, bin, "cc");
-    let blob = {
-        let built = rig.upstream.built.lock().unwrap();
-        built
-            .blobs
-            .iter()
-            .find(|(_, bytes)| bytes.len() == 3000)
-            .map(|(sha, _)| sha.clone())
-            .unwrap()
-    };
-    let _ = rig
-        .upstream
-        .failing
-        .lock()
-        .unwrap()
-        .insert(blob.clone(), "mismatch".to_owned());
-    assert_eq!(open_cached(&rig.core, cc, false), Err(Errno::Io));
-    let log = Logged::default();
-    let guard = logged(&log, tracing::Level::WARN);
-    let failures = rig.core.detach("run-1").unwrap().failures;
-    drop(guard);
-    assert_eq!(failures.len(), 1);
-    assert_eq!(
-        (failures[0].path.as_str(), failures[0].digest.as_str()),
-        ("/bin/cc", blob.as_str())
-    );
-    assert_eq!(failures[0].reason, "mismatch");
-    assert_eq!(log.text(), "");
-    assert_eq!(rig.core.implicit(), vec![1]);
-    assert_eq!(
-        said_at_idle_end(&rig),
-        format!(
-            "tierstore fs: the attachment of the tree {root} (number 1) by a lookup ended with 1 \
-             failed open: /bin/cc ({blob}: mismatch)\n"
         )
     );
 }

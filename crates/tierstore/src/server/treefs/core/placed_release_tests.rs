@@ -4,7 +4,7 @@
 //! in memory keeps serving its open files, its mapped list and its inodes. A new lookup of the
 //! source's path is `ENOENT`, and so is a tree the mount has to read again once it has left memory.
 
-use super::{Errno, Fetched, Unread, key_of};
+use super::{Errno, Unread, key_of};
 use crate::server::local_cache::trees::testing::fs_at;
 use crate::server::local_cache::trees::{Created, image_path};
 use crate::server::treefs::core::{Core, Entry, Kind, Looked};
@@ -115,7 +115,7 @@ async fn a_tree_that_leaves_memory_after_release_now_is_enoent_when_named_again(
         assert!(matches!(core.getattr(root), Err(Errno::NoEnt)));
         assert!(matches!(core.getattr(bin), Err(Errno::NoEnt)));
         let key = key_of(&id, "jobs").expect("a key");
-        let read = core.read_tree(&key, &Fetched::default());
+        let read = core.read_tree(&key);
         assert!(matches!(read, Err(Unread::Gone(_))));
     })
     .await;

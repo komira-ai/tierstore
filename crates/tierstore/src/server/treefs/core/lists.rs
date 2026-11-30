@@ -9,12 +9,11 @@
 //! pressure and read it again from the file at the next touch.
 //!
 //! Before a list that is not mapped yet is mapped, the mount releases lists until the new one
-//! fits under the cap ([`Core::make_room`]). A list is held while a run attaches its tree, or a
-//! request is in flight on it (anything but the map of the trees and the look itself holds the
-//! tree in memory); every other list tree in memory may be released, the one no request has
-//! named for longest first, by the `used` stamp the sweep for idle trees reads. A release takes
-//! the steps of that sweep, under its locks: it ends the tree's implicit attachment, gives back
-//! the node's hold on its placement (`Core::free_tree`), and takes the tree out of memory, which
+//! fits under the cap ([`Core::make_room`]). A list is held while a request is in flight on it
+//! (anything but the map of the trees and the look itself holds the tree in memory); every other
+//! list tree in memory may be released, the one no request has named for longest first, by the
+//! `used` stamp the sweep for idle trees reads. A release takes the steps of that sweep, under
+//! its locks: it ends the tree's implicit attachment, gives back the node's hold on its placement (`Core::free_tree`), and takes the tree out of memory, which
 //! drops its share of the mapping. It is the sweep with a shorter idle bound, the shortest that
 //! frees enough. A mapping the tree store also holds (its placement still has a lease or another
 //! holder) stays mapped until the store lets it go too, so a release can free less than the list.
@@ -130,7 +129,7 @@ impl Core {
         false
     }
 
-    /// Releases the list tree that no run attaches, no request is in flight on, and no request
+    /// Releases the list tree that no request is in flight on, and no request
     /// has named for longest: the steps of the sweep for idle trees for that one tree
     /// (`Core::detach_idle`, `Core::drop_idle`); whether one was taken out of memory. None is
     /// released while a successor takes over.
@@ -146,10 +145,8 @@ impl Core {
             // The map of the trees and `all` hold each tree: one more holder is a request.
             let victim = all
                 .iter()
-                .filter(|(number, loaded)| {
-                    loaded.tree.list().is_some()
-                        && !state.attachments.has_run(*number)
-                        && Arc::strong_count(loaded) <= 2
+                .filter(|(_, loaded)| {
+                    loaded.tree.list().is_some() && Arc::strong_count(loaded) <= 2
                 })
                 .min_by_key(|(number, loaded)| (loaded.used.load(Ordering::Acquire), *number));
             let Some((number, loaded)) = victim else {

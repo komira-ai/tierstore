@@ -84,7 +84,6 @@ impl Live {
             Settings {
                 owner: OWNER,
                 cache_path: bench.rig.config.path.clone(),
-                mountpoint,
                 mount_id: MOUNT.to_owned(),
                 generation: 1,
                 count_lookups: true,
@@ -94,7 +93,6 @@ impl Live {
             },
             asks,
             TreeTable::create(&runtime).unwrap(),
-            &runtime,
         ));
         Self {
             bench,
@@ -160,26 +158,24 @@ impl Live {
             settings,
             Self::asks_of((cache, trees), self.fetch_timeout),
             TreeTable::open(&self.runtime).unwrap(),
-            &self.runtime,
         ))
     }
 }
 
-/// A core of the mount `mountpoint` that calls `cache` and `trees` in the process, its table of
+/// A core that calls `cache` and `trees` in the process, its table of
 /// tree numbers in `runtime` and the cache's directory at `cache_path`: the core of a node's `fs`
 /// interface over the node's own cache and tree store. Call it on a runtime of more than one
 /// thread.
 pub(in crate::server) fn core_over(
     (cache, trees): (&LocalCache, &TreeStore),
     cache_path: PathBuf,
-    (runtime, mountpoint): (&Path, PathBuf),
+    runtime: &Path,
 ) -> Arc<Core> {
     let clock: Arc<dyn Clock> = Arc::new(Mono::new());
     Arc::new(Core::new(
         Settings {
             owner: OWNER,
             cache_path,
-            mountpoint,
             mount_id: MOUNT.to_owned(),
             generation: 1,
             count_lookups: true,
@@ -189,7 +185,6 @@ pub(in crate::server) fn core_over(
         },
         Live::asks_of((cache, trees), FETCH_TIMEOUT),
         TreeTable::create(runtime).unwrap(),
-        runtime,
     ))
 }
 

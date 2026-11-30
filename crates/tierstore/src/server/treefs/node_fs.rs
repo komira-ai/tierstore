@@ -18,11 +18,11 @@
 //!   the kernel keeps as a negative entry; a name that is not UTF-8 is not there (`ENOENT`).
 //!   READDIRPLUS counts a lookup of every entry it sends but `.` and `..`, as the kernel takes one.
 //! - OPEN: every open is a cached open (`FOPEN_KEEP_CACHE`): every read the page cache misses is
-//!   answered here, from the cache file of the blob or the span of the pack. On a connection an
-//!   earlier release answered with passthrough, the open of a blob that release registered a
-//!   backing id for is answered `FOPEN_PASSTHROUGH` with the id (`backing.rs`); this release never
-//!   asks for passthrough. OPEN and OPENDIR are never answered `ENOSYS`, so the `NO_OPEN` flags the
-//!   handshake grants change nothing. OPENDIR is answered `FOPEN_CACHE_DIR`.
+//!   answered here, from the cache file of the blob or the span of the pack. There is no
+//!   passthrough: this release never asks for it, and answers no open with a backing id, even on a
+//!   connection an earlier release negotiated it on. OPEN and OPENDIR are never answered
+//!   `ENOSYS`, so the `NO_OPEN` flags the handshake grants change nothing. OPENDIR is answered
+//!   `FOPEN_CACHE_DIR`.
 //! - READ, RELEASE, RELEASEDIR, STATFS (no blocks, blocks of 512, names of 255): as the core
 //!   says. A read or a release that names a handle an earlier process gave out is the core's to
 //!   make sense of (`core/adopt.rs`).
@@ -64,8 +64,7 @@ use tsfuse::abi::{
 };
 use tsfuse::{Completion, Errno, Fs, Handled, Replier, ReplyConfig, ReplyPath, Request};
 
-use super::backing::BackingId;
-use super::core::{self, Core, FIXED_MTIME, Failing, Kind, Looked, Opened};
+use super::core::{self, Core, FIXED_MTIME, Failing, Kind, Looked};
 use super::fetches::Fetches;
 use super::ino;
 use super::put_fs::PutFs;
@@ -221,53 +220,20 @@ fn lookup(core: &Core, parent: u64, name: &[u8], replier: Replier) {
     }
 }
 
-/// Answers the OPEN of `node` with what `core` opened; whether that is a handle, whether or not the
-/// kernel takes it (an open whose answer is not taken was made all the same).
-fn answer_open(
-    core: &Core,
-    node: u64,
-    opened: Result<Opened, core::Errno>,
-    replier: Replier,
-) -> bool {
-    let (fh, out) = match opened {
+/// Answers an OPEN with what `core` opened; whether that is a handle, whether or not the kernel
+/// takes it (an open whose answer is not taken was made all the same).
+fn answer_open(core: &Core, opened: Result<u64, core::Errno>, replier: Replier) -> bool {
+    let fh = match opened {
+        Ok(fh) => fh,
         Err(error) => {
             send(replier, Err(errno(error)));
             return false;
         }
-        Ok(Opened::Cached(fh)) => (
-            fh,
-            OpenOut {
-                fh,
-                open_flags: fopen::KEEP_CACHE,
-                backing_id: 0,
-            },
-        ),
-        Ok(Opened::Adopted { fh, id }) => {
-            let backing = id
-                .downcast_ref::<BackingId>()
-                .and_then(|id| i32::try_from(id.0).ok());
-            let Some(backing_id) = backing else {
-                // Only `serving.rs` makes the handles of ids, of this type: not seen.
-                core.release(fh);
-                let number = ino::split(node).0;
-                core.say_failed((number, Failing::Other), None, &|| {
-                    format!(
-                        "tierstore fs: cannot open the inode {node}: its backing id of an \
-                         earlier release is not one this process can answer with"
-                    )
-                });
-                send(replier, Err(Errno::EIO));
-                return false;
-            };
-            (
-                fh,
-                OpenOut {
-                    fh,
-                    open_flags: fopen::PASSTHROUGH,
-                    backing_id,
-                },
-            )
-        }
+    };
+    let out = OpenOut {
+        fh,
+        open_flags: fopen::KEEP_CACHE,
+        backing_id: 0,
     };
     if !send(replier, Ok(out.as_bytes())) {
         core.release(fh);
@@ -466,12 +432,12 @@ impl Fs for NodeFs {
                     return self.park(move |core| {
                         let mut timing = timing;
                         let opened = core.open_from(node, writing, &mut timing);
-                        let ok = answer_open(core, node, opened, replier);
+                        let ok = answer_open(core, opened, replier);
                         core.open_ends(timing, ok);
                         core.request_ends(arrival, kind);
                     });
                 };
-                let ok = answer_open(&self.core, node, opened, replier);
+                let ok = answer_open(&self.core, opened, replier);
                 self.core.open_ends(timing, ok);
             }
             Operation::Read(arg) => {

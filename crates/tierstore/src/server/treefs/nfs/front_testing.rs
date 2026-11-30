@@ -38,7 +38,7 @@ impl NfsFront {
         for path in [&runtime, &mountpoint] {
             std::fs::create_dir_all(path).unwrap();
         }
-        let core = core_over((cache, trees), cache_path, (&runtime, mountpoint));
+        let core = core_over((cache, trees), cache_path, &runtime);
         let fs = TreeNfs::new(core, &NfsSettings::default(), endless(), EPOCH);
         let (address, task) = serve(fs).await;
         NfsFront {

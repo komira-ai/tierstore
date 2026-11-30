@@ -8,13 +8,10 @@ use std::path::Path;
 
 use tsfuse::abi::InitFlags;
 
-use super::RUN;
-use crate::server::treefs::backing::{FILE, Saved};
 use crate::server::treefs::core::FIXED_MTIME;
 use crate::server::treefs::ino;
 use crate::server::treefs::serving::Serving;
-use crate::server::treefs::testing::{Built, FakeKernel, Rig, file, sample, sha, with_fuse};
-use crate::tree_manifest::TreeDigest;
+use crate::server::treefs::testing::{Built, Rig, file, sample, sha, with_fuse};
 
 /// A rig, and its core served on a mount of its mountpoint.
 struct Mounted {
@@ -32,7 +29,7 @@ fn mounted(name: &str, built: Built) -> Mounted {
     );
     let rig = Rig::owned(name, built, me);
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, RUN).unwrap();
+    let _ = rig.attach(&root);
     let serving = Serving::mount(&rig.core, &rig.settings()).unwrap();
     Mounted {
         serving: Some(serving),
@@ -329,7 +326,7 @@ fn a_file_whose_fill_fails_is_an_io_error_until_the_blob_can_be_had() {
             errno_of(&directory),
             rustix::io::Errno::ISDIR.raw_os_error()
         );
-        let failures = m.rig.core.detach(RUN).unwrap().failures;
+        let failures = m.rig.core.detach_tree(1);
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].path, "/include/a.h");
         assert_eq!(failures[0].reason, "upstream 503");
@@ -383,32 +380,5 @@ fn a_mount_does_not_ask_for_passthrough_and_its_reads_reach_the_core() {
         let bytes = std::fs::read(m.at("bin/cc")).unwrap();
         assert_eq!(bytes, blobs[&sha(&bytes)]);
         assert!(m.served("read") > 0);
-        assert!(!m.rig.runtime.join(FILE).exists());
-    });
-}
-
-/// Asserts that an open of a blob the core holds an adopted id for, whose handle is not one the
-/// frontend can answer with (here the test kernel's, not a [`BackingId`]), fails with `EIO` and
-/// ends the open the core made, rather than answering a cached open on an inode the kernel serves
-/// by passthrough; and that the opens of other files are cached opens as before.
-#[test]
-fn an_adopted_id_the_frontend_cannot_answer_with_fails_the_open() {
-    with_fuse(|| {
-        let m = mounted("tfs-fuse-adopted", sample());
-        let cc: Vec<u8> = (0..3000u32).map(|i| (i % 241) as u8).collect();
-        let saved = Saved {
-            blob: TreeDigest::from_hex(&sha(&cc)).unwrap(),
-            id: 9,
-            opens: 1,
-            exact: false,
-        };
-        let kernel = FakeKernel::new();
-        m.rig
-            .core
-            .adopt_backing(&m.rig.runtime.join(FILE), &[saved], &|id| kernel.wrap(id));
-        let refused = std::fs::File::open(m.at("bin/cc")).unwrap_err();
-        assert_eq!(errno_of(&refused), rustix::io::Errno::IO.raw_os_error());
-        assert_eq!(m.rig.core.open_files(), 0);
-        assert_eq!(std::fs::read(m.at("bin/tool")).unwrap(), b"tool bytes");
     });
 }

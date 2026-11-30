@@ -1,6 +1,7 @@
-//! The core over the node's cache, in process, and the sample tree: attach and detach, the
-//! namespace, the lookups, listings and opens below a tree's root, the failures an open records,
-//! and the tree leaving memory when nothing holds it.
+//! The core over the node's cache, in process, and the sample tree attached with no run
+//! (`testing::attach_tree`): the namespace, the lookups, listings and opens below a tree's root,
+//! the failures an open records, the tree leaving memory when nothing holds it, and that no name
+//! of `trees/` is found.
 
 use std::fs::File;
 use std::io;
@@ -8,26 +9,24 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{AttachError, Attr, Core, DirItem, Entry, Errno, Kind, Looked, TREE_TTL};
-use crate::Backend as _;
+use super::{Attr, Core, DirItem, Entry, Errno, Kind, Looked, TREE_TTL};
+use crate::TreeDigest;
 use crate::server::local_cache::Blob;
-use crate::server::treefs::attach::{Detached, Failure};
+use crate::server::treefs::attach::Failure;
 use crate::server::treefs::ino;
 use crate::server::treefs::table::TreeTable;
 use crate::server::treefs::testing::{
-    Built, Logged, OWNER, Rig, file, logged, open_cached, sample, sha,
+    Logged, OWNER, Rig, attach_tree, file, logged, open_cached, sample, sha,
 };
 
 #[path = "core_pins_tests.rs"]
 mod pins;
 
-const RUN: &str = "run-1";
-
-/// A rig over the sample tree with `RUN` attached; the tree is number 1.
+/// A rig over the sample tree, attached; the tree is number 1.
 fn attached(name: &str) -> Rig {
     let rig = Rig::new(name, sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, RUN).unwrap();
+    assert_eq!(rig.attach(&root), 1);
     rig
 }
 
@@ -100,20 +99,6 @@ fn fill_blob(rig: &Rig, sha: &str) {
         .unwrap();
 }
 
-/// Takes the manifests out of the upstream, as an object store that has lost them.
-fn forget_manifests(rig: &Rig) {
-    let digests: Vec<String> = {
-        let mut built = rig.upstream.built.lock().unwrap();
-        built.manifests.drain().map(|(digest, _)| digest).collect()
-    };
-    for digest in digests {
-        let _ = rig
-            .work
-            .handle()
-            .block_on(rig.upstream.delete(&format!("cas/l/{digest}")));
-    }
-}
-
 /// A core of the rig's mount with its own table of tree numbers, whose cache files open with
 /// `open`.
 fn core_opening(
@@ -122,95 +107,14 @@ fn core_opening(
 ) -> Arc<Core> {
     let runtime = rig.dir.path().join("run-opening");
     std::fs::create_dir_all(&runtime).unwrap();
-    Arc::new(
-        Core::new(
-            rig.core.settings().clone(),
-            rig.asks(),
-            TreeTable::create(&runtime).unwrap(),
-            &runtime,
-        )
-        .opening(Box::new(open)),
+    let core = Core::new(
+        rig.core.settings().clone(),
+        rig.asks(),
+        TreeTable::create(&runtime).unwrap(),
     )
-}
-
-/// Asserts that an attach reads the manifests of the tree through the node's cache, once each, and
-/// answers the path of the tree below the mount; that a second run attaching it reads nothing
-/// more; and that the tree is numbered 1 and its root's inode number is derived from it.
-#[test]
-fn an_attach_reads_the_manifests_once_and_answers_the_path() {
-    let rig = Rig::new("tfs-core-attach", sample());
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let path = rig.core.attach(&root, "run-1").unwrap();
-    assert_eq!(path, rig.mountpoint.join("trees").join(&root));
-    assert_eq!(rig.upstream.asked("fill").len(), 3);
-    assert_eq!(rig.upstream.asked("fill")[0], format!("fill {root}"));
-    let _ = rig.core.attach(&root, "run-2").unwrap();
-    assert_eq!(rig.upstream.asked("fill").len(), 3);
-    assert_eq!(found(&rig.core, ino::TREES, &root).attr.ino, root_ino());
-    let text = std::fs::read_to_string(rig.runtime.join("attachments")).unwrap();
-    assert_eq!(text, format!("{root} run-1\n{root} run-2\n"));
-}
-
-/// Asserts each refusal of an attach: a digest that is not one, a run that is not a name, a tree
-/// the upstream does not have, a manifest that does not parse, and an attachments file that cannot
-/// be written, after which the run has nothing attached.
-#[test]
-fn an_attach_is_refused_by_name() {
-    let rig = Rig::new("tfs-core-refused", sample());
-    let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    assert_eq!(
-        core.attach("nope", RUN).unwrap_err().to_string(),
-        "not a sha256 digest"
-    );
-    assert_eq!(
-        core.attach(&root.to_uppercase(), RUN)
-            .unwrap_err()
-            .to_string(),
-        "not a sha256 digest"
-    );
-    assert_eq!(
-        core.attach(&root, "").unwrap_err().to_string(),
-        "not a usable run name"
-    );
-    assert_eq!(
-        core.attach(&root, "a b").unwrap_err().to_string(),
-        "not a usable run name"
-    );
-    let unknown = sha(b"no such manifest");
-    let why = core.attach(&unknown, RUN).unwrap_err().to_string();
-    assert!(why.contains("upstream 404"), "{why}");
-    // Bytes that are not a manifest, under their own digest.
-    let junk = b"this is not json".to_vec();
-    let digest = sha(&junk);
-    let _ = rig
-        .upstream
-        .built
-        .lock()
-        .unwrap()
-        .manifests
-        .insert(digest.clone(), junk);
-    let why = core.attach(&digest, RUN).unwrap_err();
-    assert!(matches!(why, AttachError::Tree(_)), "{why}");
-    assert!(why.to_string().contains("malformed manifest"), "{why}");
-    // A runtime directory that is gone: the attachment is not kept.
-    std::fs::remove_dir_all(&rig.runtime).unwrap();
-    let why = core.attach(&root, RUN).unwrap_err();
-    assert!(matches!(why, AttachError::File(_)), "{why}");
-    assert!(why.to_string().starts_with("the attachments file: "));
-    assert!(core.attachments().is_empty());
-    assert!(core.detach(RUN).is_none());
-}
-
-/// Asserts that a table with every number taken refuses the attach with the table's words.
-#[test]
-fn a_table_with_every_number_taken_refuses_the_attach() {
-    let rig = Rig::new("tfs-core-table", sample());
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    rig.core.table.exhaust();
-    let why = rig.core.attach(&root, RUN).unwrap_err();
-    assert!(matches!(why, AttachError::Table(_)), "{why}");
-    assert_eq!(why.to_string(), "the table of tree numbers is full");
+    .opening(Box::new(open));
+    rig.reads(&core);
+    Arc::new(core)
 }
 
 /// Asserts the namespace: the root and `trees/` are directories of mode 0711 with no timeout, owned
@@ -248,33 +152,33 @@ fn the_namespace_is_two_directories_nobody_lists() {
     }
 }
 
-/// Asserts that `trees/<digest>` is found for an attached tree with no timeout, owned by the
-/// owner of the mount; is not found for a digest the upstream has no tree of, or a name that is
-/// not a digest (upper-case hex included); and is found again, under the same number, by a lookup
-/// after its last run detached, which attaches it with no run.
+/// Asserts that no name of `trees/` is found, whatever it is: the digest of a tree that is attached
+/// with no run, one of a tree the upstream has (which a lookup used to read and attach), one it has
+/// none of, upper-case hex, a name that is not a digest, and an empty name; and that such a lookup
+/// asks the upstream for nothing, gives no tree a number and attaches nothing.
 #[test]
-fn a_tree_is_found_by_digest_while_attached_and_a_lookup_attaches_it_again() {
-    let rig = attached("tfs-core-trees");
+fn no_name_of_trees_is_found_whatever_the_digest() {
+    let mut built = sample();
+    let second = built.add_tree(vec![("only", file(b"x"))]);
+    let rig = Rig::new("tfs-core-trees", built);
+    let first = rig.upstream.built.lock().unwrap().root.clone();
+    assert_eq!(rig.attach(&first), 1);
     let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let entry = found(core, ino::TREES, &root);
-    assert_eq!(entry.ttl, Duration::ZERO);
-    let attr = entry.attr;
-    assert_eq!((attr.kind, attr.perm, attr.nlink), (Kind::Dir, 0o755, 4));
-    assert_eq!((attr.uid, attr.gid), OWNER);
-    assert_eq!(core.lookup(ino::TREES, &sha(b"other")), Err(Errno::NoEnt));
-    assert_eq!(core.lookup(ino::TREES, "not-a-digest"), Err(Errno::NoEnt));
-    assert_eq!(
-        core.lookup(ino::TREES, &root.to_uppercase()),
-        Err(Errno::NoEnt)
-    );
-    assert!(core.detach(RUN).is_some());
-    assert!(core.attachments().is_empty());
-    assert_eq!(found(core, ino::TREES, &root).attr.ino, root_ino());
+    let names = [
+        first.clone(),
+        first.to_uppercase(),
+        second.clone(),
+        sha(b"other"),
+        "not-a-digest".to_owned(),
+        String::new(),
+    ];
+    for name in names {
+        assert_eq!(core.lookup(ino::TREES, &name), Err(Errno::NoEnt), "{name}");
+    }
+    assert!(rig.upstream.asked("fill").is_empty());
     assert_eq!(core.implicit(), vec![1]);
-    // Attached by a run again: the same number.
-    let _ = core.attach(&root, "run-2").unwrap();
-    assert_eq!(found(core, ino::TREES, &root).attr.ino, root_ino());
+    let numbered = |digest: &str| core.table.find(&TreeDigest::from_hex(digest).unwrap());
+    assert_eq!((numbered(&first), numbered(&second)), (Some(1), None));
 }
 
 /// Asserts the attributes below a tree's root: mode 0644, or 0755 for an executable or a
@@ -492,21 +396,19 @@ fn an_open_is_refused_for_writing_and_for_what_is_not_a_file() {
     assert_eq!(open_cached(core, ino::of(1, 8), false), Err(Errno::Inval));
     assert_eq!(open_cached(core, ino::of(1, 99), false), Err(Errno::NoEnt));
     assert_eq!(core.open_files(), 0);
-    assert!(rig.upstream.asked("fill").len() == 3);
+    assert!(rig.upstream.asked("fill").is_empty());
     assert_eq!(rig.node.pinned_bytes(), 0);
 }
 
 /// Asserts that a fill that fails fails the open with `EIO`, records the path, the digest and the
-/// words of the failure on every run that has the tree, once for a path however often it is opened,
-/// and gives them at `detach`, with nothing pinned; that the cache's words are the record (`mismatch`
-/// for bytes that are not the digest's, `upstream 404` for a blob the upstream does not have); and
-/// that the file opens once the upstream has it again.
+/// words of the failure on the attachment of the tree, once for a path however often it is opened,
+/// and gives them when the attachment ends, with nothing pinned; that the cache's words are the
+/// record (`mismatch` for bytes that are not the digest's, `upstream 404` for a blob the upstream
+/// does not have); and that the file opens once the upstream has it again.
 #[test]
-fn a_failed_fill_fails_the_open_and_is_recorded_for_every_run_of_the_tree() {
+fn a_failed_fill_fails_the_open_and_is_recorded_on_the_attachment_of_the_tree() {
     let rig = attached("tfs-core-fail");
     let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = core.attach(&root, "run-2").unwrap();
     let cc = blob_of(&rig, 3000);
     let a = blob_of(&rig, 6);
     let _ = rig
@@ -538,11 +440,10 @@ fn a_failed_fill_fails_the_open_and_is_recorded_for_every_run_of_the_tree() {
             reason: "upstream 404".into(),
         },
     ];
-    assert_eq!(core.detach("run-1").unwrap().failures, want);
     rig.upstream.failing.lock().unwrap().clear();
     assert!(open_cached(core, ino::of(1, 3), false).is_ok());
-    assert_eq!(core.detach("run-2").unwrap().failures, want);
-    assert!(core.detach("run-2").is_none());
+    assert_eq!(core.detach_tree(1), want);
+    assert!(core.detach_tree(1).is_empty());
 }
 
 /// Asserts that a fill the cache answered `ok` that left no file the core can open is a failure of
@@ -553,11 +454,11 @@ fn a_fill_that_leaves_no_file_to_open_is_an_io_failure() {
     let rig = Rig::new("tfs-core-nofile", sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let core = core_opening(&rig, |_| Err(io::Error::from_raw_os_error(2)));
-    let _ = core.attach(&root, RUN).unwrap();
+    assert_eq!(attach_tree(&core, &root), 1);
     let tool = blob_of(&rig, 10);
     assert_eq!(open_cached(&core, ino::of(1, 4), false), Err(Errno::Io));
     assert_eq!(core.open_files(), 0);
-    let failures = core.detach(RUN).unwrap().failures;
+    let failures = core.detach_tree(1);
     assert_eq!(
         failures,
         [Failure {
@@ -605,52 +506,6 @@ fn a_read_that_the_system_fails_is_an_io_error() {
     assert_eq!(core.read(handle, 0, 10), Err(Errno::Io));
 }
 
-/// Asserts the detach: a run's failures come back, a tree that another run has stays attached and
-/// pinned in the cache, the last run's detach unpins the tree there, a run that attached nothing is
-/// `None`, and the attachments file follows.
-#[test]
-fn a_detach_unpins_a_tree_only_when_its_last_run_goes() {
-    let rig = attached("tfs-core-detach");
-    let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = core.attach(&root, "run-2").unwrap();
-    let open = open_cached(core, ino::of(1, 3), false).unwrap();
-    assert_eq!(rig.node.pinned_bytes(), 3000);
-    assert_eq!(core.detach("run-1"), Some(Detached::default()));
-    assert_eq!(core.pins.unpins_asked(), 0);
-    assert_eq!(rig.node.pinned_bytes(), 3000);
-    assert_eq!(core.attachments().len(), 1);
-    assert_eq!(core.detach("run-1"), None);
-    assert_eq!(core.detach("run-2"), Some(Detached::default()));
-    assert_eq!(core.pins.unpins_asked(), 1);
-    assert_eq!(rig.node.pinned_bytes(), 0);
-    core.release(open);
-    assert_eq!(
-        std::fs::read_to_string(rig.runtime.join("attachments")).unwrap(),
-        ""
-    );
-}
-
-/// Asserts that `detach-all-except` ends the runs that are not named and counts them, and keeps the
-/// ones that are.
-#[test]
-fn detach_all_except_ends_the_runs_not_named() {
-    let rig = attached("tfs-core-except");
-    let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    for run in ["run-2", "run-3"] {
-        let _ = core.attach(&root, run).unwrap();
-    }
-    assert_eq!(
-        core.detach_all_except(&["run-2".to_owned(), "never-attached".to_owned()]),
-        2
-    );
-    let left: Vec<String> = core.attachments().into_iter().map(|(_, run)| run).collect();
-    assert_eq!(left, ["run-2"]);
-    assert_eq!(core.detach_all_except(&["run-2".to_owned()]), 0);
-    assert_eq!(core.detach_all_except(&[]), 1);
-}
-
 /// Asserts that `tell_live` names the trees attached now, once each, and none when there are none:
 /// what the cache pins for the mount under any other tree is taken away (a blob the cache holds,
 /// pinned under a tree nothing attaches, is let go), and what the attached tree pins stays; with
@@ -659,8 +514,6 @@ fn detach_all_except_ends_the_runs_not_named() {
 fn tell_live_names_the_trees_attached_now() {
     let rig = attached("tfs-core-live");
     let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = core.attach(&root, "run-2").unwrap();
     let a = blob_of(&rig, 6);
     fill_blob(&rig, &a);
     let stale = "cd".repeat(32);
@@ -676,8 +529,7 @@ fn tell_live_names_the_trees_attached_now() {
     core.tell_live().unwrap();
     assert_eq!(rig.node.pinned_bytes(), 3000);
     core.release(open);
-    let _ = core.detach("run-1");
-    let _ = core.detach("run-2");
+    let _ = core.detach_tree(1);
     assert_eq!(rig.node.pinned_bytes(), 0);
     assert_eq!(rig.node.pin("mount-1", &stale, &[a]).unwrap().pinned, 1);
     assert_eq!(rig.node.pinned_bytes(), 6);
@@ -686,19 +538,17 @@ fn tell_live_names_the_trees_attached_now() {
 }
 
 /// Asserts that a tree that is not idle stays in memory while the kernel holds an inode of it,
-/// however the runs went, leaves memory at the last forget, and is read again, with the same inode numbers, when a
-/// request names one of its inodes; that the forget of a lookup this process did not count (the
+/// however its attachment went, leaves memory at the last forget, and is read again, with the same
+/// inode numbers, when a request names one of its inodes; that the forget of a lookup this process did not count (the
 /// one that request stands for) keeps the tree, uncounted (`core/memory.rs`); and that a forget
 /// of a tree not in memory, or of the namespace, changes nothing.
 #[test]
 fn a_tree_leaves_memory_when_unattached_and_forgotten_and_comes_back_on_a_request() {
     let rig = attached("tfs-core-memory");
     let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = found(core, ino::TREES, &root);
     let bin = found(core, root_ino(), "bin");
     assert_eq!(core.trees_in_memory(), 1);
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     assert_eq!(core.trees_in_memory(), 1);
     core.forget(bin.attr.ino, 1);
     assert_eq!(core.trees_in_memory(), 1);
@@ -727,7 +577,7 @@ fn an_attached_tree_is_kept_and_a_counted_listing_entry_is_a_lookup() {
     assert_eq!(core.trees_in_memory(), 1);
     core.count(ino::of(1, 2));
     core.count(ino::of(1, 3));
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     assert_eq!(core.trees_in_memory(), 1);
     core.forget(ino::of(1, 2), 1);
     assert_eq!(core.trees_in_memory(), 1);
@@ -736,24 +586,18 @@ fn an_attached_tree_is_kept_and_a_counted_listing_entry_is_a_lookup() {
     core.count(ino::of(9, 0));
 }
 
-/// Asserts that a tree whose manifests are gone from the cache and from the upstream is `ENOENT`,
-/// a tree number the table does not know is `ENOENT`, and a table that cannot be read is `EIO`,
-/// said once at warn with the tree number and what the table says.
+/// Asserts that a tree that is gone when it is read again is `ENOENT`, a tree number the table
+/// does not know is `ENOENT`, and a table that cannot be read is `EIO`, said once at warn with the
+/// tree number and what the table says.
 #[test]
 fn a_tree_that_is_gone_is_no_entry_and_a_table_that_cannot_be_read_is_an_io_error() {
     let rig = attached("tfs-core-reread");
     let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = found(core, ino::TREES, &root);
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     core.forget(root_ino(), 1);
     assert_eq!(core.trees_in_memory(), 0);
-    // The manifests are gone from the cache and from the upstream.
-    std::fs::remove_dir_all(rig.cache.join("obj")).ok();
-    for entry in std::fs::read_dir(&rig.cache).unwrap() {
-        let _ = std::fs::remove_dir_all(entry.unwrap().path());
-    }
-    forget_manifests(&rig);
+    // The tree is gone from where it is read.
+    rig.upstream.built.lock().unwrap().manifests.clear();
     assert_eq!(core.getattr(root_ino()), Err(Errno::NoEnt));
     assert_eq!(core.getattr(ino::of(5, 0)), Err(Errno::NoEnt));
     // A table that cannot be read.
@@ -777,20 +621,6 @@ fn a_tree_that_is_gone_is_no_entry_and_a_table_that_cannot_be_read_is_an_io_erro
     );
 }
 
-/// Asserts that a manifest in the cache that is larger than a manifest may be is refused by size
-/// and not read whole into memory past the limit by one byte.
-#[test]
-fn a_manifest_file_is_read_up_to_one_byte_past_the_limit() {
-    let rig = Rig::new("tfs-core-big", Built::default());
-    let path = rig.cache.join("big");
-    let file = std::fs::File::create(&path).unwrap();
-    file.set_len(crate::tree_manifest::MAX_MANIFEST_BYTES as u64 + 10)
-        .unwrap();
-    let bytes = super::placed::read_manifest(&path).unwrap();
-    assert_eq!(bytes.len(), crate::tree_manifest::MAX_MANIFEST_BYTES + 1);
-    assert!(super::placed::read_manifest(&rig.cache.join("none")).is_err());
-}
-
 /// Asserts the path of an entry in its tree: the root is `/`, a deep entry is its names from the
 /// root.
 #[test]
@@ -810,13 +640,12 @@ fn a_tree_attached_again_pins_the_blobs_it_opens_again() {
     let rig = attached("tfs-core-repin");
     let core = &rig.core;
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = found(core, ino::TREES, &root);
     let first = open_cached(core, ino::of(1, 3), false).unwrap();
     assert_eq!(rig.node.pinned_bytes(), 3000);
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     assert_eq!(core.trees_in_memory(), 1);
     assert_eq!(rig.node.pinned_bytes(), 0);
-    let _ = core.attach(&root, "run-2").unwrap();
+    assert_eq!(rig.attach(&root), 1);
     let second = open_cached(core, ino::of(1, 3), false).unwrap();
     assert_eq!(rig.node.pinned_bytes(), 3000);
     assert_eq!(core.pins.pins_asked(), 2);
@@ -836,13 +665,10 @@ fn a_refused_pin_is_asked_again_by_the_next_open() {
     std::fs::create_dir_all(&runtime).unwrap();
     let mut settings = rig.core.settings().clone();
     settings.mount_id = "hold".to_owned();
-    let core = Arc::new(Core::new(
-        settings,
-        rig.asks(),
-        TreeTable::create(&runtime).unwrap(),
-        &runtime,
-    ));
-    let _ = core.attach(&root, RUN).unwrap();
+    let core = Core::new(settings, rig.asks(), TreeTable::create(&runtime).unwrap());
+    rig.reads(&core);
+    let core = Arc::new(core);
+    assert_eq!(attach_tree(&core, &root), 1);
     let first = open_cached(&core, ino::of(1, 3), false).unwrap();
     let second = open_cached(&core, ino::of(1, 3), false).unwrap();
     let third = open_cached(&core, ino::of(1, 3), false).unwrap();
@@ -851,118 +677,4 @@ fn a_refused_pin_is_asked_again_by_the_next_open() {
     for fh in [first, second, third] {
         core.release(fh);
     }
-}
-
-/// Asserts that an attach whose attachments file cannot be written takes back only the attachment
-/// it added: the run's earlier trees stay attached and a repeat of an existing attach leaves it.
-#[test]
-fn a_failed_save_takes_back_only_the_attach_that_failed() {
-    let mut built = sample();
-    let second = built.add_tree(vec![("only", file(b"x"))]);
-    let rig = Rig::new("tfs-core-save-failed", built);
-    let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = core.attach(&root, RUN).unwrap();
-    std::fs::remove_dir_all(&rig.runtime).unwrap();
-    assert!(core.attach(&second, RUN).is_err());
-    assert!(core.attach(&root, RUN).is_err());
-    let left: Vec<_> = core
-        .attachments()
-        .iter()
-        .map(|(tree, _)| tree.to_string())
-        .collect();
-    assert_eq!(left, [root]);
-}
-
-/// Asserts that a detach and an attach of one tree do not interleave: the unpin of the detach is
-/// sent before the attach takes the tree, so that it cannot remove the pins of the new run.
-#[test]
-fn an_attach_waits_for_the_detach_of_the_same_tree() {
-    let rig = attached("tfs-core-serial");
-    let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let guard = core.lifecycle.lock().unwrap();
-    std::thread::scope(|scope| {
-        let attach = scope.spawn(|| core.attach(&root, "run-2").unwrap());
-        std::thread::yield_now();
-        assert_eq!(core.attachments().len(), 1);
-        drop(guard);
-        let _ = attach.join().unwrap();
-    });
-    assert_eq!(core.attachments().len(), 2);
-}
-
-/// Asserts that a restore attaches what it can read, writes the file once, and keeps in the file
-/// the pair whose tree cannot be read now: it is not served, a detach of its run drops it, and an
-/// attach of it later serves it.
-#[test]
-fn a_restore_keeps_the_record_of_a_tree_it_cannot_read() {
-    let rig = Rig::new("tfs-core-restore", sample());
-    let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let gone = "ab".repeat(32);
-    let digest = |hex: &str| crate::tree_manifest::TreeDigest::from_hex(hex).unwrap();
-    core.restore(
-        vec![
-            (digest(&gone), "run-1".to_owned()),
-            (digest(&root), "run-2".to_owned()),
-            (digest(&root), "run-3".to_owned()),
-        ],
-        4,
-    );
-    assert_eq!(core.attachments().len(), 2);
-    let file = || std::fs::read_to_string(rig.runtime.join("attachments")).unwrap();
-    assert!(file().contains(&format!("{gone} run-1\n")));
-    assert!(file().contains(&format!("{root} run-2\n")));
-    assert_eq!(core.detach_all_except(&["run-2".to_owned()]), 2);
-    assert_eq!(file(), format!("{root} run-2\n"));
-    assert_eq!(core.detach("run-1"), None);
-}
-
-/// Asserts that a restore with every tree number taken keeps the pair in the file, and that a
-/// restore whose file cannot be written still attaches what it read.
-#[test]
-fn a_restore_with_no_number_left_or_no_file_still_keeps_what_it_can() {
-    let rig = Rig::new("tfs-core-restore-full", sample());
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let digest = crate::tree_manifest::TreeDigest::from_hex(&root).unwrap();
-    rig.core.table.exhaust();
-    rig.core.restore(vec![(digest, RUN.to_owned())], 4);
-    assert!(rig.core.attachments().is_empty());
-    assert_eq!(
-        std::fs::read_to_string(rig.runtime.join("attachments")).unwrap(),
-        format!("{root} {RUN}\n")
-    );
-    let rig = Rig::new("tfs-core-restore-nofile", sample());
-    std::fs::remove_dir_all(&rig.runtime).unwrap();
-    rig.core.restore(vec![(digest, RUN.to_owned())], 4);
-    assert_eq!(rig.core.attachments().len(), 1);
-}
-
-/// Asserts that a core held for its successor writes neither the table of tree numbers nor the
-/// attachments file: an attach of a tree that has no number is refused and gives it none, a detach
-/// ends nothing, and the attachments file is as it was; and that releasing the hold makes both
-/// work again.
-#[test]
-fn a_held_core_changes_neither_the_table_nor_the_attachments() {
-    let rig = attached("tfs-core-held");
-    let core = &rig.core;
-    let first = rig.upstream.built.lock().unwrap().root.clone();
-    let before = std::fs::read(rig.runtime.join("attachments")).unwrap();
-    let table = std::fs::read(rig.runtime.join("trees")).unwrap();
-    core.hold(true);
-    let second = "ab".repeat(32);
-    let why = core.attach(&second, "run-2").unwrap_err();
-    assert!(matches!(why, AttachError::Replaced), "{why}");
-    assert_eq!(core.detach("run-1"), None);
-    assert!(core.is_held());
-    assert_eq!(core.attachments().len(), 1);
-    assert_eq!(
-        std::fs::read(rig.runtime.join("attachments")).unwrap(),
-        before
-    );
-    assert_eq!(std::fs::read(rig.runtime.join("trees")).unwrap(), table);
-    core.hold(false);
-    let _ = core.attach(&first, "run-2").unwrap();
-    assert_eq!(core.detach("run-1"), Some(Detached::default()));
 }

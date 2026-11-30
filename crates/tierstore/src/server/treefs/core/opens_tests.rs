@@ -4,7 +4,6 @@
 
 use std::time::Duration;
 
-use super::super::Opened;
 use crate::server::local_cache::attaches::BUCKETS;
 use crate::server::local_cache::opens::{Opens, Spans};
 use crate::server::treefs::ino;
@@ -20,7 +19,7 @@ const A_H: u32 = 7;
 fn attached(name: &str) -> Rig {
     let rig = Rig::new(name, sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, "run-1").unwrap();
+    let _ = rig.attach(&root);
     rig
 }
 
@@ -33,7 +32,7 @@ fn timed(rig: &Rig, index: u32, ms: u64) -> bool {
     rig.clock.advance(Duration::from_millis(ms));
     let opened = core.open_from(ino::of(1, index), false, &mut timing);
     let ok = opened.is_ok();
-    if let Ok(Opened::Cached(fh) | Opened::Adopted { fh, .. }) = opened {
+    if let Ok(fh) = opened {
         core.release(fh);
     }
     core.open_ends(timing, ok);

@@ -5,21 +5,19 @@ use super::{Core, Errno, FileBytes};
 use crate::server::treefs::ino;
 use crate::server::treefs::testing::{Rig, sample};
 
-const RUN: &str = "run-1";
-
-/// A rig over the sample tree with `RUN` attached, whose core counts lookups as FUSE's does.
+/// A rig over the sample tree attached, whose core counts lookups as FUSE's does.
 fn attached(name: &str) -> Rig {
     attach(Rig::new(name, sample()))
 }
 
-/// A rig over the sample tree with `RUN` attached, whose core does not count lookups.
+/// A rig over the sample tree attached, whose core does not count lookups.
 fn attached_uncounted(name: &str) -> Rig {
     attach(Rig::uncounted(name, sample()))
 }
 
 fn attach(rig: Rig) -> Rig {
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, RUN).unwrap();
+    let _ = rig.attach(&root);
     rig
 }
 
@@ -139,7 +137,7 @@ fn read_ino_of_a_fill_failure_is_eio() {
         .unwrap()
         .insert(cc.clone(), "mismatch".to_owned());
     assert_eq!(core.read_ino(ino::of(1, 3), 0, 10), Err(Errno::Io));
-    let failures = core.detach(RUN).unwrap().failures;
+    let failures = core.detach_tree(1);
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].path, "/bin/cc");
     assert_eq!(failures[0].digest, cc);
@@ -190,10 +188,7 @@ fn read_ino_of_a_cache_file_that_cannot_be_read_is_eio() {
     assert_eq!(rig.core.read_ino(ino::of(1, 4), 0, 10), Err(Errno::Io));
 }
 
-fn bin_of(core: &Core, root: &str) -> u64 {
-    let Looked::Found(_) = core.lookup(ino::TREES, root).unwrap() else {
-        panic!("the tree is not found");
-    };
+fn bin_of(core: &Core) -> u64 {
     match core.lookup(ino::of(1, 0), "bin").unwrap() {
         Looked::Found(entry) => entry.attr.ino,
         other => panic!("{other:?}"),
@@ -206,11 +201,10 @@ fn bin_of(core: &Core, root: &str) -> u64 {
 fn no_forget_core_drops_a_tree_at_its_detach_with_lookups_outstanding() {
     let rig = attached_uncounted("tfs-read-nofgt-drop");
     let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let bin = bin_of(core, &root);
+    let bin = bin_of(core);
     core.count(bin);
     assert_eq!(core.trees_in_memory(), 1);
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     assert_eq!(core.trees_in_memory(), 0);
     assert_eq!(core.getattr(bin).unwrap().attr.ino, bin);
     assert_eq!(core.trees_in_memory(), 1);
@@ -222,12 +216,11 @@ fn no_forget_core_drops_a_tree_at_its_detach_with_lookups_outstanding() {
 fn no_forget_core_does_not_count_lookups() {
     let rig = attached_uncounted("tfs-read-nofgt-count");
     let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let bin = bin_of(core, &root);
+    let bin = bin_of(core);
     core.count(bin);
     core.forget(bin, 1);
     assert_eq!(core.trees_in_memory(), 1);
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     // A forget after the detach finds nothing counted and nothing in memory.
     core.forget(bin, 1);
     assert_eq!(core.trees_in_memory(), 0);
@@ -239,9 +232,8 @@ fn no_forget_core_does_not_count_lookups() {
 fn forget_core_keeps_a_tree_until_forgotten_after_detach_unchanged() {
     let rig = attached("tfs-read-forget");
     let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let bin = bin_of(core, &root);
-    assert!(core.detach(RUN).is_some());
+    let bin = bin_of(core);
+    assert!(core.detach_tree(1).is_empty());
     assert_eq!(core.trees_in_memory(), 1);
     core.forget(bin, 1);
     assert_eq!(core.trees_in_memory(), 1);

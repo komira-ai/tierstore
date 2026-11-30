@@ -27,7 +27,7 @@ use tracing::instrument::WithSubscriber as _;
 use super::super::boot::BootSource;
 use super::super::fs::TreeNfs;
 use super::super::interface::NfsService;
-use super::super::wire_client::{Client, Dec, Enc, NFS, READ};
+use super::super::wire_client::{Client, Dec, Enc, LOOKUP, NFS};
 use super::handoff_tests::{getattr, lookup, me};
 use super::tests::{Recorder, ask, closed, euid};
 use super::{Serve, handle};
@@ -221,24 +221,6 @@ async fn attach(control: &Path, root: &str) -> bool {
     within("the attach", answer).await.unwrap()["ok"] == serde_json::json!(true)
 }
 
-/// The handle of `tool` in the tree `root`, from the root of the export.
-async fn tool_of(client: &mut Client, root: &str) -> Vec<u8> {
-    let top = client.mount("/").await;
-    let trees = lookup(client, &top, "trees").await;
-    let tree = lookup(client, &trees, root).await;
-    lookup(client, &tree, "tool").await
-}
-
-/// The status of a READ of the first bytes of `handle`, and whether the reply holds the bytes of
-/// the tree's file.
-async fn read(client: &mut Client, handle: &[u8]) -> (u32, bool) {
-    let args = Enc::default().opaque(handle).u64(0).u32(100);
-    let reply = client.call(NFS, READ, me(), args).await;
-    let status = Dec::new(&reply.body).u32();
-    let holds = reply.body.windows(TOOL.len()).any(|window| window == TOOL);
-    (status, holds)
-}
-
 /// The loopback address of `port`.
 fn loopback(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
@@ -246,9 +228,8 @@ fn loopback(port: u16) -> SocketAddr {
 
 /// Asserts the start of a build node whose file has an `fs` interface, as macOS serves it: the
 /// export is mounted, as the user of the process, before the fronts serve (the runner had run the
-/// listing and the mount when the node said it served), the core calls the node's cache (a tree
-/// attached on the control socket is filled from the node's upstream, with no fill socket, and a
-/// file of it reads through NFS), S3 serves beside it, and a stop unmounts.
+/// listing and the mount when the node said it served), the control socket refuses an attach by
+/// digest and `trees/<digest>` is not on the mount, S3 serves beside it, and a stop unmounts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_start_on_macos_serves_the_fs_interface_over_nfs_from_the_nodes_cache() {
     let node = NfsNode::new("nfs-one-start");
@@ -269,11 +250,14 @@ async fn the_start_on_macos_serves_the_fs_interface_over_nfs_from_the_nodes_cach
         probe(addresses.s3, "/readyz").await,
         (200, "ready read-write".to_owned())
     );
-    assert!(attach(&node.control, &root).await);
+    assert!(!attach(&node.control, &root).await);
     let address = loopback(runner.mounted_port().unwrap());
     let mut client = Client::connect(address).await;
-    let tool = tool_of(&mut client, &root).await;
-    assert_eq!(read(&mut client, &tool).await, (0, true));
+    let top = client.mount("/").await;
+    let trees = lookup(&mut client, &top, "trees").await;
+    let args = Enc::default().opaque(&trees).opaque(root.as_bytes());
+    let reply = client.call(NFS, LOOKUP, me(), args).await;
+    assert_eq!(Dec::new(&reply.body).u32(), 2, "NFS3ERR_NOENT");
     drop(client);
 
     started.stop.send(()).unwrap();
@@ -598,9 +582,9 @@ async fn a_stop_unmounts_after_the_fronts_drain() {
 /// unmount), and the offer it writes carries the NFS listener and the control socket with the S3
 /// sockets and the lock. A client that connects to the NFS address once the old image is done
 /// waits in the backlog of the handed listener; the next image, started from the offer, serves on
-/// the same S3 address, finds the mount and makes none, and answers that client: a READ of the
-/// handle of a file the old image served gives its bytes, from the attachment the next image made
-/// again. Catches an offer that leaves the NFS listener out (the client's connection would be
+/// the same S3 address, finds the mount and makes none, and answers that client: a GETATTR of the
+/// handle of the mount's root the old image served is answered. Catches an offer that leaves the
+/// NFS listener out (the client's connection would be
 /// refused, and the next image would bind a socket of its own) or the control socket, and a
 /// hand-over that unmounts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -608,7 +592,7 @@ async fn the_exec_offer_carries_the_nfs_listener_and_the_next_image_serves_on_it
     let node = NfsNode::new("nfs-one-exec");
     let settings = node.settings("127.0.0.1:0", "127.0.0.1:0");
     let old_runner = Recorder::new(true);
-    let (upstream, root) = with_tree().await;
+    let (upstream, _) = with_tree().await;
     let upstream: Arc<dyn Backend> = Arc::new(upstream);
     let next = Arc::new(NextImage::default());
     let system = node.service(&settings, &old_runner, handle);
@@ -622,11 +606,10 @@ async fn the_exec_offer_carries_the_nfs_listener_and_the_next_image_serves_on_it
     let (old_addresses, _) = within("the old image serves", &mut old.bound)
         .await
         .unwrap();
-    assert!(attach(&node.control, &root).await);
     let address = loopback(old_runner.mounted_port().unwrap());
     let mut client = Client::connect(address).await;
-    let tool = tool_of(&mut client, &root).await;
-    assert_eq!(read(&mut client, &tool).await, (0, true));
+    let top = client.mount("/").await;
+    assert_eq!(getattr(&mut client, &top).await, 0);
     drop(client);
     old.stop.send(()).unwrap();
     within("the old image ends", old.ended)
@@ -656,8 +639,8 @@ async fn the_exec_offer_carries_the_nfs_listener_and_the_next_image_serves_on_it
     assert_eq!(new_addresses.s3, old_addresses.s3);
     assert_eq!(ran, [LISTING]);
     assert_eq!(
-        within("the queued read", read(&mut queued, &tool)).await,
-        (0, true)
+        within("the queued getattr", getattr(&mut queued, &top)).await,
+        0
     );
     drop(queued);
     new.stop.send(()).unwrap();

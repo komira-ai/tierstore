@@ -16,10 +16,9 @@ use tsfuse::{DevFd, Fs, Session};
 
 use super::NodeFs;
 use super::{
-    BIN, CC, Delivery, RUN, Reply, TOOL, Wire, assert_not_taken, attr_out, cstr, entry_out, node,
-    op, open_in, parse_reply, read_in, reads, request,
+    BIN, CC, Delivery, Reply, TOOL, Wire, assert_not_taken, attr_out, cstr, entry_out, node, op,
+    open_in, parse_reply, read_in, reads, request,
 };
-use crate::server::treefs::backing::{BackingId, Guard};
 use crate::server::treefs::init_record::Outcome;
 use crate::server::treefs::serving::init_config;
 use crate::server::treefs::{fakedev, ino};
@@ -114,7 +113,7 @@ fn the_kernel_forgetting_an_inode_reaches_the_core() {
     assert_eq!(entry_out(&cc).nodeid, node(CC));
     assert_eq!(kernel.ask(op::LOOKUP, node(BIN), &cstr(b"cc")).error, 0);
     assert_eq!(kernel.ask(op::LOOKUP, node(BIN), &cstr(b"tool")).error, 0);
-    let _ = wire.rig.core.detach(RUN);
+    let _ = wire.rig.core.detach_tree(1);
     assert_eq!(wire.rig.core.trees_in_memory(), 1);
     assert_eq!(wire.served("forget"), 0);
 
@@ -251,8 +250,7 @@ fn a_lookup_the_kernel_did_not_take_is_forgotten_again() {
 }
 
 /// Asserts that an OPEN whose reply the kernel does not take (an INTERRUPT answered the request
-/// `EINTR` first, or the device is gone) is released again, so that no handle stays open; and that
-/// the same holds for the open answered with an adopted id.
+/// `EINTR` first, or the device is gone) is released again, so that no handle stays open.
 #[test]
 fn an_open_the_kernel_did_not_take_is_released_again() {
     let taken = Wire::new("nodefs-open-taken");
@@ -263,11 +261,6 @@ fn an_open_the_kernel_did_not_take_is_released_again() {
         let replies = wire.deliver(how, op::OPEN, node(CC), &open_in(0));
         assert_not_taken(how, &replies);
         assert_eq!(wire.rig.core.open_files(), 0, "{how:?}");
-        let adopting = Wire::new(&format!("nodefs-open-adopted-lost-{how:?}"));
-        adopting.adopt(9, &|id| -> Guard { Arc::new(BackingId(id)) });
-        let replies = adopting.deliver(how, op::OPEN, node(CC), &open_in(0));
-        assert_not_taken(how, &replies);
-        assert_eq!(adopting.rig.core.open_files(), 0, "{how:?}");
     }
 }
 

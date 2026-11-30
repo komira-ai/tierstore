@@ -9,15 +9,13 @@ use crate::server::treefs::core::{Handle, Settings};
 use crate::server::treefs::table::TreeTable;
 use crate::server::treefs::testing::{Logged, Rig, logged, open_cached, sample, until};
 
-const RUN: &str = "run-1";
-
 /// The time an answer is waited for in the rigs of these tests: the length of an open's end.
 const WAIT: Duration = Duration::from_secs(30);
 
 /// The pauses the core took between its tries, in order.
 type Pauses = Arc<Mutex<Vec<Duration>>>;
 
-/// A rig over the sample tree with `RUN` attached, whose core opens the files of the cache with
+/// A rig over the sample tree attached, whose core opens the files of the cache with
 /// `open`, and whose pauses between its tries move the rig's clock by what they pause, as a real
 /// pause takes its time; and those pauses.
 fn rig_ticking(
@@ -34,17 +32,12 @@ fn rig_ticking(
         clock.advance(pause);
     }));
     let settings: Settings = rig.core.settings().clone();
-    rig.core = Arc::new(
-        Core::new(
-            settings,
-            fills,
-            TreeTable::create(&runtime).unwrap(),
-            &runtime,
-        )
-        .opening(Box::new(open)),
-    );
+    let core =
+        Core::new(settings, fills, TreeTable::create(&runtime).unwrap()).opening(Box::new(open));
+    rig.reads(&core);
+    rig.core = Arc::new(core);
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, RUN).unwrap();
+    let _ = rig.attach(&root);
     (rig, pauses)
 }
 
@@ -102,7 +95,7 @@ fn a_fill_that_took_the_whole_fetch_timeout_is_not_asked_again() {
     assert_eq!(open_taking(&rig, WAIT), Err(Errno::Io));
     assert_eq!(blob_fills(&rig, &cc), 1);
     assert_eq!(pauses.lock().unwrap().len(), 0);
-    let failures = rig.core.detach(RUN).unwrap().failures;
+    let failures = rig.core.detach_tree(1);
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].reason, "upstream 503");
 }
@@ -127,7 +120,7 @@ fn a_pause_is_taken_only_while_more_than_a_second_is_left_before_the_end() {
         assert_eq!(open_taking(&rig, taken), Err(Errno::Io), "{name}");
         assert_eq!(blob_fills(&rig, &cc), 1, "{name}");
         assert_eq!(pauses.lock().unwrap().len(), 0, "{name}");
-        let failures = rig.core.detach(RUN).unwrap().failures;
+        let failures = rig.core.detach_tree(1);
         assert_eq!(failures[0].reason, "upstream 503", "{name}");
     }
     let (rig, pauses) = rig_ticking("tfs-deadline-over", |path| File::open(path));
@@ -238,39 +231,27 @@ fn one_failed_read_not_said_is_counted_in_the_singular() {
     assert_eq!(said, [line(10, ""), line(30, more)]);
 }
 
-/// Asserts that a read of an open file of a tree that has left memory names the inode, and that
-/// a read of a handle the kernel should read itself (an adopted backing id) is `EIO` and says why.
+/// Asserts that a read of an open file of a tree that has left memory names the inode.
 #[test]
-fn a_failed_read_of_a_tree_not_in_memory_names_the_inode_and_an_adopted_read_says_why() {
+fn a_failed_read_of_a_tree_not_in_memory_names_the_inode() {
     let (rig, _) = rig_ticking("tfs-read-inode", |path| File::open(path));
     let core = &rig.core;
     let cc = ino::of(1, 3);
     let fh = open_cached(core, cc, false).unwrap();
     break_handle(&rig, fh, cc);
-    let _ = core.lookup(ino::TREES, &rig.upstream.built.lock().unwrap().root.clone());
-    assert!(core.detach(RUN).is_some());
+    let _ = core.detach_tree(1);
     core.forget(ino::of(1, 0), 1);
     assert_eq!(core.trees_in_memory(), 0);
-    let adopted = ino::of(1, 7);
-    let other = 1 << 40;
-    core.handles
-        .insert(other, Arc::new(Handle::Adopted { ino: adopted }));
     let log = Logged::default();
     let guard = logged(&log, tracing::Level::WARN);
     assert_eq!(core.read(fh, 5, 4), Err(Errno::Io));
-    rig.clock.advance(Duration::from_millis(SAY_EVERY_MS));
-    assert_eq!(core.read(other, 0, 4), Err(Errno::Io));
     drop(guard);
     let said: Vec<String> = log.text().lines().map(str::to_owned).collect();
     assert_eq!(
         said,
-        [
-            format!("tierstore fs: cannot read the inode {cc} at 5: Is a directory (os error 21)"),
-            format!(
-                "tierstore fs: cannot read the inode {adopted} at 0: the kernel reads this file \
-                 itself (a backing id of an earlier release)"
-            ),
-        ]
+        [format!(
+            "tierstore fs: cannot read the inode {cc} at 5: Is a directory (os error 21)"
+        )]
     );
 }
 
@@ -365,13 +346,12 @@ fn a_tree_that_leaves_memory_says_its_counts_not_said() {
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let cc = blob_for(&rig, 3000);
     fail_with(&rig, &cc, "mismatch");
-    let _ = core.lookup(ino::TREES, &root);
     let log = Logged::default();
     let guard = logged(&log, tracing::Level::WARN);
     for _ in 0..3 {
         assert_eq!(open_cached(core, ino::of(1, 3), false), Err(Errno::Io));
     }
-    assert!(core.detach(RUN).is_some());
+    let _ = core.detach_tree(1);
     assert_eq!(log.text().lines().count(), 1, "{}", log.text());
     core.forget(ino::of(1, 0), 1);
     drop(guard);

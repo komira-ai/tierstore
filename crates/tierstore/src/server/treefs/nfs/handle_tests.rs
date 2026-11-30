@@ -10,7 +10,8 @@ use nfsserve::vfs::NFSFileSystem as _;
 use super::{LENGTH, NAMED, SPREAD, ino_of, of};
 use crate::server::treefs::ino;
 use crate::server::treefs::nfs::config::NfsSettings;
-use crate::server::treefs::nfs::fixtures::{EPOCH, RUN, attached, endless, failed, fs_of, fs_over};
+use crate::server::treefs::nfs::fixtures::{EPOCH, attached, endless, failed, fs_of, fs_over};
+use crate::server::treefs::testing::attach_tree;
 
 /// The sum of the bytes of `data`: what the macOS NFS client hashes a handle by.
 fn byte_sum(data: &[u8]) -> u64 {
@@ -147,8 +148,8 @@ async fn handle_of_an_attached_tree_entry_round_trips_to_the_same_entry_after_a_
  {
     let (rig, root) = attached("nfs-handle-round");
     let first = fs_of(&rig, &NfsSettings::default(), endless());
-    let path = format!("/trees/{root}/bin/tool");
-    let tool = first.path_to_id(path.as_bytes()).await.unwrap();
+    // `bin/tool` of the sample tree, the first numbered: the entry 4.
+    let tool = ino::of(1, 4);
     let handle = first.id_to_fh(tool);
     let before = first
         .getattr(first.fh_to_id(&handle).unwrap())
@@ -156,7 +157,7 @@ async fn handle_of_an_attached_tree_entry_round_trips_to_the_same_entry_after_a_
         .unwrap();
 
     let core = rig.second_core();
-    let _ = core.attach(&root, RUN).unwrap();
+    let _ = attach_tree(&core, &root);
     let second = fs_over(core, endless());
     let after = second
         .getattr(second.fh_to_id(&handle).unwrap())

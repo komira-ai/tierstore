@@ -1,6 +1,5 @@
 //! The core in a process that took a connection over (`docs/design/virtual-build-fs.md` section
-//! 7.1): the backing ids an earlier release registered on the connection, and the requests that
-//! name file handles the process before gave out.
+//! 7.1): the requests that name file handles the process before gave out.
 //!
 //! The kernel keeps a file handle for as long as an open file lives, whichever process gave it. A
 //! read or a release then arrives for a handle this core never made. Its number says so
@@ -8,35 +7,13 @@
 //! made again on the first read that names it, and a release of one that no read made again has
 //! nothing to end.
 
-use super::super::backing::{Adopted, Guard, Saved};
 use super::super::handle;
 use super::super::ino;
 use super::{Core, Errno, Handle};
 use crate::server::local_cache::opens::Source;
 use crate::tree_manifest::EntryKind;
-use std::path::Path;
 
 impl Core {
-    /// Answers the opens of the blobs of `saved` (the lines of the file at `path`, which the
-    /// process before kept) with the backing ids an earlier release registered for them, from now
-    /// on; `wrap` makes the frontend's handle on an id. For a connection whose `INIT` an earlier
-    /// release answered with passthrough; called once, before the first request is read.
-    pub(in crate::server::treefs) fn adopt_backing(
-        &self,
-        path: &Path,
-        saved: &[Saved],
-        wrap: &dyn Fn(u32) -> Guard,
-    ) {
-        // Once only: a second call (a hand-over that did not complete) finds the ids it has.
-        let _ = self.adopted.get_or_init(|| Adopted::new(path, saved, wrap));
-    }
-
-    /// The blobs answered with an id of an earlier release.
-    #[cfg(test)]
-    pub(in crate::server::treefs) fn adopted_ids(&self) -> usize {
-        self.adopted.get().map_or(0, Adopted::len)
-    }
-
     /// Whether `fh` was given out by a process before this one.
     pub(super) fn foreign(&self, fh: u64) -> bool {
         handle::generation_of(fh) != self.settings.generation

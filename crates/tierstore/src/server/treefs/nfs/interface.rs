@@ -6,9 +6,8 @@
 //!
 //! The start (`cache_cli.rs`) opens the cache and the tree store and starts the front before it
 //! binds or takes a socket of a front, in the order of 2.3 with the NFS front in place of FUSE:
-//! the table of tree numbers of this boot is reopened (or made), the attachments the file holds
-//! begin to be made again behind the serving (`core/restore.rs`: the clients' kernel ends a mount
-//! nothing answers for its dead timeout), the NFS listener is bound on `params.nfs.listen` and the control socket at
+//! the table of tree numbers of this boot is reopened (or made), the NFS listener is bound on
+//! `params.nfs.listen` and the control socket at
 //! `params.control_socket` (or both are those the image before this one handed over), the
 //! protocols are served, and the export is mounted at the mount point as `params.nfs.mount_user`,
 //! unless the listing of `mount` shows it mounted there already, as a restart, a crash or the image

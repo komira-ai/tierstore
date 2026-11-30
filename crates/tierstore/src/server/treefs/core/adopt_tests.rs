@@ -1,20 +1,14 @@
-//! The core in a process that took a connection over: file handles of the process before it, and
-//! the backing ids an earlier release registered on the connection.
+//! The core in a process that took a connection over: file handles of the process before it.
 
-use std::sync::Arc;
-
-use super::super::{Core, Errno, Opened};
+use super::super::Errno;
 use crate::server::local_cache::Tick;
 use crate::server::local_cache::trees::testing::{Bench, fs_at};
 use crate::server::lock::Received;
-use crate::server::treefs::backing::{self, Saved};
 use crate::server::treefs::handle;
 use crate::server::treefs::ino;
 use crate::server::treefs::live_testing::{Live, walk};
-use crate::server::treefs::locked;
 use crate::server::treefs::testing::open_cached;
-use crate::server::treefs::testing::{FakeKernel, Rig, sample, sha};
-use crate::tree_manifest::TreeDigest;
+use crate::server::treefs::testing::{Rig, sample};
 
 /// The inode numbers of the sample tree, which is tree number 1.
 fn tool() -> u64 {
@@ -30,43 +24,12 @@ fn header() -> u64 {
     ino::of(1, 7)
 }
 
-fn tool_blob() -> TreeDigest {
-    TreeDigest::from_hex(&sha(b"tool bytes")).unwrap()
-}
-
 /// A rig over the sample tree with the tree attached.
 fn rig(name: &str) -> Rig {
     let rig = Rig::new(name, sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, "run-1").unwrap();
+    let _ = rig.attach(&root);
     rig
-}
-
-/// The line an earlier release kept for the blob of `tool`, with the id 100, counted exactly.
-fn tool_line() -> Saved {
-    Saved {
-        blob: tool_blob(),
-        id: 100,
-        opens: 2,
-        exact: true,
-    }
-}
-
-/// The core of the process after `rig`'s, over a connection an earlier release answered with
-/// passthrough and whose file holds `lines`; the ids are made by `kernel`.
-fn successor(rig: &Rig, kernel: &FakeKernel, lines: &[Saved]) -> Arc<Core> {
-    let path = rig.runtime.join(backing::FILE);
-    let core = rig.successor();
-    core.adopt_backing(&path, lines, &|id| kernel.wrap(id));
-    core
-}
-
-/// The handle and the id of an open that must be answered with an adopted id.
-fn adopted(opened: Opened) -> (u64, u32) {
-    match opened {
-        Opened::Adopted { fh, id } => (fh, FakeKernel::id_of(&id).unwrap()),
-        Opened::Cached(fh) => panic!("a cached open, handle {fh}, where an adopted id was due"),
-    }
 }
 
 /// Asserts that a read of a handle the process before gave out makes the cached open again and
@@ -122,100 +85,6 @@ fn a_handle_an_earlier_release_marked_passthrough_is_an_earlier_process_handle()
     assert_eq!(next.open_files(), 1);
     next.release(marked);
     assert_eq!(next.open_files(), 0);
-}
-
-/// Asserts that the opens of a blob an earlier release registered an id for are answered with that
-/// id, every time, with no fill and no registration, and that a read of one is a fault (the kernel
-/// reads those itself); that the opens of every other file are cached opens; and that no release,
-/// nor the end of the core, closes the id: the connection keeps it.
-#[test]
-fn the_opens_of_a_blob_with_an_adopted_id_are_answered_with_it_and_it_is_never_closed() {
-    let rig = rig("tfs-adopt-answer");
-    let kernel = FakeKernel::new();
-    let next = successor(&rig, &kernel, &[tool_line()]);
-    assert_eq!(next.adopted_ids(), 1);
-    let fills = rig.upstream.asked("fill").len();
-    let (one, id) = adopted(next.open(tool(), false).unwrap());
-    let (two, again) = adopted(next.open(tool(), false).unwrap());
-    assert_eq!((id, again), (100, 100));
-    assert_ne!(one, two);
-    assert_eq!(rig.upstream.asked("fill").len(), fills);
-    assert_eq!(next.read(one, 0, 4), Err(Errno::Io));
-    let header = match next.open(header(), false).unwrap() {
-        Opened::Cached(fh) => fh,
-        Opened::Adopted { .. } => panic!("an adopted id for a blob that has none"),
-    };
-    assert_eq!(next.read(header, 0, 6).unwrap(), b"int a;");
-    assert!(matches!(next.open(empty(), false), Ok(Opened::Cached(_))));
-    for fh in [one, two, header] {
-        next.release(fh);
-    }
-    assert!(locked(&kernel.closed).is_empty());
-    drop(next);
-    assert!(locked(&kernel.closed).is_empty());
-}
-
-/// Asserts that the file an earlier release kept is written again with no line marked `exact`, so
-/// that an earlier release that takes the connection over from this one keeps every id; that a
-/// process after this one reads the same ids from it; and that a file with no line marked is left
-/// as it is.
-#[test]
-fn the_backing_table_is_unmarked_once_and_the_next_process_adopts_the_same_ids() {
-    let rig = rig("tfs-adopt-unmark");
-    let path = rig.runtime.join(backing::FILE);
-    let header_blob = TreeDigest::from_hex(&sha(b"int a;")).unwrap();
-    let lines = [
-        tool_line(),
-        Saved {
-            blob: header_blob,
-            id: 101,
-            opens: 1,
-            exact: false,
-        },
-    ];
-    let kernel = FakeKernel::new();
-    let _ = successor(&rig, &kernel, &lines);
-    let mut expected = [
-        format!("{} 100 2\n", tool_blob()),
-        format!("{header_blob} 101 1\n"),
-    ];
-    expected.sort();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected.concat());
-    let read = backing::saved(&path).unwrap();
-    assert!(read.iter().all(|line| !line.exact));
-    let after = successor(&rig, &kernel, &read);
-    assert_eq!(after.adopted_ids(), 2);
-    assert_eq!(adopted(after.open(header(), false).unwrap()).1, 101);
-    // A file with no line marked exact is not written.
-    let kept = format!("{} 100 2 a-word-a-later-release-adds\n", tool_blob());
-    std::fs::write(&path, &kept).unwrap();
-    let unmarked = backing::saved(&path).unwrap();
-    let _ = successor(&rig, &kernel, &unmarked);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), kept);
-    assert!(locked(&kernel.closed).is_empty());
-}
-
-/// Asserts that the ids are taken once: a second adoption (a hand-over that did not complete, then
-/// served again) keeps the first.
-#[test]
-fn the_ids_are_adopted_once() {
-    let rig = rig("tfs-adopt-once");
-    let kernel = FakeKernel::new();
-    let next = successor(&rig, &kernel, &[tool_line()]);
-    next.adopt_backing(&rig.runtime.join(backing::FILE), &[], &|id| kernel.wrap(id));
-    assert_eq!(next.adopted_ids(), 1);
-    assert_eq!(adopted(next.open(tool(), false).unwrap()).1, 100);
-}
-
-/// Asserts that a core that adopted nothing has no adopted id and opens every file cached.
-#[test]
-fn a_core_with_no_adopted_ids_opens_every_file_cached() {
-    let rig = rig("tfs-adopt-none");
-    assert_eq!(rig.core.adopted_ids(), 0);
-    let kernel = FakeKernel::new();
-    let next = successor(&rig, &kernel, &[]);
-    assert_eq!(next.adopted_ids(), 0);
-    assert!(matches!(next.open(tool(), false), Ok(Opened::Cached(_))));
 }
 
 /// Asserts that a read of a handle of a placed file that the process before gave out makes the
@@ -338,7 +207,7 @@ fn a_read_of_an_earlier_processs_handle_whose_tree_is_gone_is_an_io_error_said()
     use crate::server::treefs::testing::{Logged, logged};
     let rig = rig("tfs-adopt-gone");
     let fh = open_cached(&rig.core, header(), false).unwrap();
-    assert!(rig.core.detach("run-1").is_some());
+    assert!(rig.core.detach_tree(1).is_empty());
     for entry in std::fs::read_dir(&rig.cache).unwrap() {
         let _ = std::fs::remove_dir_all(entry.unwrap().path());
     }

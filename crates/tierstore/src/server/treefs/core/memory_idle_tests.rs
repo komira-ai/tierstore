@@ -8,47 +8,38 @@ use std::time::Duration;
 
 use super::super::{Core, Entry, Errno, Looked};
 use super::{Footprint, lists, memory_line};
-use crate::Backend as _;
 use crate::server::local_cache::trees::Mapped;
 use crate::server::treefs::ino;
 use crate::server::treefs::locked;
 use crate::server::treefs::testing::{Logged, Rig, TREE_IDLE, logged, sample};
-
-const RUN: &str = "run-1";
 
 /// The inode of the root of the tree numbered 1.
 fn root_ino() -> u64 {
     ino::of(1, 0)
 }
 
-/// A rig over the sample tree with `RUN` attached (tree number 1), and the inode of `bin` below
+/// A rig over the sample tree attached (tree number 1), and the inode of `bin` below
 /// its root, looked up once (one lookup counted).
 fn attached(name: &str) -> (Rig, u64) {
     let rig = Rig::new(name, sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, RUN).unwrap();
+    let _ = rig.attach(&root);
     let bin = found(&rig.core, root_ino(), "bin");
     (rig, bin)
-}
-
-/// Takes the manifests out of the upstream, as an object store that has lost them.
-fn forget_manifests(rig: &Rig) {
-    let digests: Vec<String> = {
-        let mut built = rig.upstream.built.lock().unwrap();
-        built.manifests.drain().map(|(digest, _)| digest).collect()
-    };
-    for digest in digests {
-        let _ = rig
-            .work
-            .handle()
-            .block_on(rig.upstream.delete(&format!("cas/l/{digest}")));
-    }
 }
 
 fn found(core: &Core, parent: u64, name: &str) -> u64 {
     match core.lookup(parent, name).unwrap() {
         Looked::Found(entry) => entry.attr.ino,
         other => panic!("{name}: {other:?}"),
+    }
+}
+
+/// The inode of the root of the tree `digest` names, attached by a lookup of it.
+fn found_digest(core: &Core, digest: &str) -> u64 {
+    match core.lookup_digest(digest).unwrap() {
+        Looked::Found(entry) => entry.attr.ino,
+        other => panic!("{digest}: {other:?}"),
     }
 }
 
@@ -67,7 +58,7 @@ fn answers(core: &Core, bin: u64) -> (Entry, Looked, Vec<(u64, String, Entry)>) 
     )
 }
 
-/// Asserts that a tree whose run has detached, and whose inodes the kernel still holds (a lookup
+/// Asserts that a tree whose attachment has ended, and whose inodes the kernel still holds (a lookup
 /// counted and never forgotten), stays in memory until no request has named it for
 /// `fs.tree_idle_secs` and leaves at the sweep that then finds it idle; that a forget of it while
 /// it is out of memory changes nothing; and that the next request reads it again and is answered
@@ -79,7 +70,7 @@ fn a_counted_tree_detached_and_idle_leaves_at_the_sweep_and_is_read_again_the_sa
     let (rig, bin) = attached("tfs-idle-counted");
     let core = &rig.core;
     let before = answers(core, bin);
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     assert_eq!(core.trees_in_memory(), 1, "a lookup is counted");
     rig.clock.advance(TREE_IDLE - Duration::from_millis(1));
     let _ = core.detach_idle();
@@ -97,19 +88,17 @@ fn a_counted_tree_detached_and_idle_leaves_at_the_sweep_and_is_read_again_the_sa
 }
 
 /// Asserts that a request that names an inode of a tree the sweep took out, when the tree is gone
-/// by then (its manifests are in neither the cache nor the upstream), is `ENOENT`, as after a
-/// restart, and leaves nothing in memory.
+/// by then (it is not where it is read), is `ENOENT`, as after a restart, and leaves nothing in
+/// memory.
 #[test]
 fn a_tree_gone_after_the_sweep_took_it_out_is_no_entry() {
     let (rig, bin) = attached("tfs-idle-gone");
     let core = &rig.core;
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     rig.clock.advance(TREE_IDLE);
     let _ = core.detach_idle();
     assert_eq!(core.trees_in_memory(), 0);
-    forget_manifests(&rig);
-    std::fs::remove_dir_all(&rig.cache).unwrap();
-    std::fs::create_dir_all(&rig.cache).unwrap();
+    rig.upstream.built.lock().unwrap().manifests.clear();
     assert_eq!(core.getattr(bin), Err(Errno::NoEnt));
     assert_eq!(core.trees_in_memory(), 0);
 }
@@ -121,7 +110,7 @@ fn a_tree_gone_after_the_sweep_took_it_out_is_no_entry() {
 fn a_forget_of_a_tree_read_again_keeps_it_until_the_next_idle_sweep() {
     let (rig, bin) = attached("tfs-idle-reread-forget");
     let core = &rig.core;
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     rig.clock.advance(TREE_IDLE);
     let _ = core.detach_idle();
     assert_eq!(core.trees_in_memory(), 0);
@@ -142,7 +131,7 @@ fn a_forget_of_a_tree_read_again_keeps_it_until_the_next_idle_sweep() {
 fn a_sweep_leaves_a_tree_a_forget_is_taking_out_to_it() {
     let (rig, bin) = attached("tfs-idle-forget-race");
     let core = &rig.core;
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     rig.clock.advance(TREE_IDLE);
     let swept = Arc::new(Mutex::new(None));
     let seen = Arc::clone(&swept);
@@ -157,32 +146,7 @@ fn a_sweep_leaves_a_tree_a_forget_is_taking_out_to_it() {
     assert_eq!(core.trees_in_memory(), 0);
 }
 
-/// Asserts that a tree a run has attached stays in memory at every sweep however long no request
-/// names it, with its lookups counted or all forgotten, and leaves at the first sweep after the
-/// run detaches once it is idle.
-#[test]
-fn a_tree_a_run_has_attached_never_leaves_at_the_sweep() {
-    let (rig, bin) = attached("tfs-idle-run");
-    let core = &rig.core;
-    rig.clock.advance(TREE_IDLE * 10);
-    let _ = core.detach_idle();
-    assert_eq!(core.drop_idle(0), 0);
-    assert_eq!(core.trees_in_memory(), 1);
-    core.forget(bin, 1);
-    assert_eq!(core.trees_in_memory(), 1, "a run has it");
-    let _ = core.detach_idle();
-    assert_eq!(core.drop_idle(0), 0);
-    assert_eq!(core.trees_in_memory(), 1);
-    assert_eq!(core.times_read(1), 1);
-    assert_eq!(core.detach(RUN).map(|got| got.failures.len()), Some(0));
-    assert_eq!(
-        core.trees_in_memory(),
-        0,
-        "a forgotten tree leaves at the detach"
-    );
-}
-
-/// Asserts that a tree a lookup of `trees/<digest>` attached, whose inodes the kernel still holds,
+/// Asserts that a tree a lookup attached, whose inodes the kernel still holds,
 /// leaves memory at the sweep that ends its attachment, and not before; and that the next lookup
 /// reads it again and attaches it again.
 #[test]
@@ -190,7 +154,7 @@ fn a_tree_a_lookup_attached_leaves_memory_with_its_attachment() {
     let rig = Rig::new("tfs-idle-implicit", sample());
     let core = &rig.core;
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let tree = found(core, ino::TREES, &root);
+    let tree = found_digest(core, &root);
     let _ = found(core, tree, "bin");
     let number = ino::split(tree).0;
     rig.clock.advance(TREE_IDLE - Duration::from_millis(1));
@@ -199,7 +163,7 @@ fn a_tree_a_lookup_attached_leaves_memory_with_its_attachment() {
     rig.clock.advance(Duration::from_millis(1));
     assert_eq!(core.detach_idle(), 1);
     assert_eq!((core.trees_in_memory(), core.implicit()), (0, vec![]));
-    assert_eq!(found(core, ino::TREES, &root), tree);
+    assert_eq!(found_digest(core, &root), tree);
     assert_eq!((core.trees_in_memory(), core.implicit()), (1, vec![number]));
     // The first read, which numbered the tree, is not one of those counted.
     assert_eq!(core.times_read(number), 1);
@@ -232,7 +196,7 @@ fn a_look_says_the_trees_in_memory_when_they_change() {
     let lines = memory_lines(|| {
         core.look_around();
         core.look_around();
-        assert!(core.detach(RUN).is_some());
+        assert!(core.detach_tree(1).is_empty());
         core.look_around();
         rig.clock.advance(TREE_IDLE);
         let _ = core.detach_idle();

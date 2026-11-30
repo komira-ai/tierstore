@@ -5,13 +5,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::super::{Errno, Opened};
+use super::super::Errno;
 use super::SAY_EVERY_MS;
 use crate::server::local_cache::opens::requests::RequestKind;
 use crate::server::local_cache::trees::testing::Bench;
 use crate::server::treefs::ino;
 use crate::server::treefs::live_testing::Live;
-use crate::server::treefs::testing::{Logged, Rig, logged, sample, sha, until};
+use crate::server::treefs::testing::{Logged, Rig, logged, sample, until};
 
 /// How long the core of the first test waits for the write role the cache does not take: short, as
 /// the cache never takes it.
@@ -59,41 +59,6 @@ async fn a_placement_lookup_that_fails_is_said_once_in_ten_seconds_with_the_coun
     );
 }
 
-/// Asserts that a lookup of a tree whose root manifest cannot be had now is `EIO` said once in
-/// ten seconds, with the count of those not said on the next line.
-#[test]
-fn a_tree_lookup_that_fails_is_said_once_in_ten_seconds_with_the_count() {
-    let rig = Rig::new("tfs-said-refusal", sample());
-    let digest = sha(b"a tree that is not built");
-    let _ = rig
-        .upstream
-        .failing
-        .lock()
-        .unwrap()
-        .insert(digest.clone(), "upstream 503".to_owned());
-    let lines = said(|| {
-        for _ in 0..3 {
-            assert_eq!(rig.core.lookup(ino::TREES, &digest), Err(Errno::Io));
-        }
-        rig.clock.advance(Duration::from_millis(SAY_EVERY_MS));
-        assert_eq!(rig.core.lookup(ino::TREES, &digest), Err(Errno::Io));
-    });
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    assert!(
-        lines[0].starts_with(&format!(
-            "tierstore fs: cannot attach {digest} on a lookup: "
-        )),
-        "{lines:?}"
-    );
-    assert_eq!(
-        lines[1],
-        format!(
-            "{}; 2 more other failed requests since the last line",
-            lines[0]
-        )
-    );
-}
-
 /// The entry of `bin/tool` in the sample tree (`testing::sample`), numbered 1.
 const TOOL: u32 = 4;
 
@@ -105,7 +70,7 @@ const TOOL: u32 = 4;
 fn a_lookup_and_an_open_each_land_in_their_kind_of_the_request_seconds_histogram() {
     let rig = Rig::new("tfs-said-requests", sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, "run-1").unwrap();
+    let _ = rig.attach(&root);
     let core = &rig.core;
     let arrival = core.request_begins();
     rig.clock.advance(Duration::from_millis(3));
@@ -116,7 +81,7 @@ fn a_lookup_and_an_open_each_land_in_their_kind_of_the_request_seconds_histogram
     rig.clock.advance(Duration::from_millis(40));
     let opened = core.open_from(ino::of(1, TOOL), false, &mut timing);
     let ok = opened.is_ok();
-    if let Ok(Opened::Cached(fh) | Opened::Adopted { fh, .. }) = opened {
+    if let Ok(fh) = opened {
         core.release(fh);
     }
     assert!(ok, "bin/tool opens");

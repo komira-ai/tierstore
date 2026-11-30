@@ -12,9 +12,7 @@
 //!   span now and says so without waiting (`InProcess::span_held`, which answers
 //!   only where the cache holds it: the whole pack of a job's output on the node that wrote it, or the ranges
 //!   a node filled before) and the pack's file opens; the span is then kept with the tree;
-//! - for an empty file, always;
-//! - for a blob an earlier release registered a backing id for, when no pin is asked, as for a
-//!   blob of the cache: the open is answered with that id.
+//! - for an empty file, always.
 //!
 //! The open is then the one [`Core::open`] makes: the same handle, the same descriptor shared.
 
@@ -22,7 +20,7 @@ use crate::server::local_cache::blob_path;
 use crate::tree_manifest::{BlobSource, EntryKind, TreeDigest};
 
 use super::read::FileBytes;
-use super::{Core, Errno, Handle, Loaded, Opened, ino};
+use super::{Core, Errno, Handle, Loaded, ino};
 
 impl Core {
     /// The open of `ino`, for writing if `writing`, where it is answered with no request of the
@@ -31,7 +29,7 @@ impl Core {
         &self,
         ino: u64,
         writing: bool,
-    ) -> Option<Result<Opened, Errno>> {
+    ) -> Option<Result<u64, Errno>> {
         if writing {
             return Some(Err(Errno::RoFs));
         }
@@ -50,7 +48,7 @@ impl Core {
             EntryKind::File { size: 0, .. } => {
                 #[cfg(test)]
                 self.note("open");
-                return Some(Ok(Opened::Cached(self.new_handle(Handle::Empty))));
+                return Some(Ok(self.new_handle(Handle::Empty)));
             }
             EntryKind::File {
                 digest,
@@ -65,22 +63,10 @@ impl Core {
         if let Some(served) = self.served(&loaded, index, ino) {
             #[cfg(test)]
             self.note("open");
-            return Some(Ok(Opened::Cached(self.new_handle(Handle::Served(served)))));
+            return Some(Ok(self.new_handle(Handle::Served(served))));
         }
         // A pin to ask first: the first open of a blob of an attached tree.
         let pins = !placed && !loaded.pinned.contains(digest) && self.attached(number);
-        // An open answered with an earlier release's backing id, as `Core::open_from` answers it.
-        let adopted = self.adopted.get().filter(|_| !placed);
-        if let Some(id) = adopted.and_then(|adopted| adopted.get(digest)) {
-            if pins {
-                return None;
-            }
-            #[cfg(test)]
-            self.note("open");
-            let fh = self.new_handle(Handle::Adopted { ino });
-            let id = std::sync::Arc::clone(id);
-            return Some(Ok(Opened::Adopted { fh, id }));
-        }
         let bytes = if placed {
             match loaded.held_span(digest, size) {
                 Some(bytes) => bytes,
@@ -98,9 +84,7 @@ impl Core {
         };
         #[cfg(test)]
         self.note("open");
-        Some(Ok(Opened::Cached(
-            self.new_handle(Handle::Cached { bytes, ino }),
-        )))
+        Some(Ok(self.new_handle(Handle::Cached { bytes, ino })))
     }
 
     /// The bytes of a file of a placed tree, the blob `digest` of `size` bytes at `source`, if the

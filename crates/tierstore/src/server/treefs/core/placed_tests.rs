@@ -10,11 +10,10 @@ use crate::server::local_cache::trees::testing::Bench;
 use crate::server::local_cache::trees::testing::{built, fs_at};
 use crate::server::local_cache::trees::{CreateRequest, Created};
 use crate::server::local_cache::{Mode, Tick, blob_path};
-use crate::server::treefs::backing::{FILE, Saved};
-use crate::server::treefs::core::{AttachError, Core, Entry, Errno, Kind, Looked, Opened};
+use crate::server::treefs::core::{Core, Entry, Errno, Kind, Looked};
 use crate::server::treefs::ino;
 use crate::server::treefs::live_testing::{Live, MOUNT};
-use crate::server::treefs::testing::{FakeKernel, TREE_IDLE, open_cached};
+use crate::server::treefs::testing::{TREE_IDLE, open_cached};
 use crate::{NewKind, Op, TreeDigest};
 
 /// The wait for the write role of the cores that call a read-only cache in process: what a test
@@ -125,29 +124,16 @@ async fn fs_core_reads_created_tree_without_manifest() {
     }
 }
 
-/// Asserts that the open of a file of a placed tree is a cached open even where an earlier release
-/// registered a backing id for its blob, since the kernel would map the whole pack onto the file;
-/// the file reads as its member of the pack.
+/// Asserts that the open of a file of a placed tree is a cached open, since the kernel would map the
+/// whole pack onto a file opened by passthrough; the file reads as its member of the pack.
 #[tokio::test(flavor = "multi_thread")]
-async fn mount_reads_pack_member_without_passthrough() {
+async fn mount_reads_pack_member() {
     let live = Live::new("tfs-placed-pass").await;
     let _ = live.place(vec![fs_at("jobs/1f3a/root")]);
-    let saved = Saved {
-        blob: TreeDigest::from_hex(&live.bench.pack.blobs[1].0).unwrap(),
-        id: 7,
-        opens: 1,
-        exact: false,
-    };
-    let kernel = FakeKernel::new();
-    live.core
-        .adopt_backing(&live.runtime.join(FILE), &[saved], &|id| kernel.wrap(id));
     let want = live.bench.pack.content(1).to_vec();
     live.on_core(move |core| {
         let file = walk(core, &["jobs", "1f3a", "root", "bin", "other"]);
-        let opened = core.open(file.attr.ino, false).unwrap();
-        let Opened::Cached(fh) = opened else {
-            panic!("an adopted id for a placed file: {opened:?}");
-        };
+        let fh = core.open(file.attr.ino, false).unwrap();
         assert_eq!(core.read(fh, 0, 5000).unwrap(), want);
     })
     .await;
@@ -312,20 +298,16 @@ async fn a_successor_core_finds_placed_inodes_it_never_looked_up() {
     .unwrap();
 }
 
-/// Asserts that the key of a placement's tree is no name of `trees/` and no digest to attach: a
-/// lookup of it there is `ENOENT` and an attach of it is refused as not a digest.
+/// Asserts that the key of a placement's tree is no name of `trees/`: a lookup of it there is
+/// `ENOENT`.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_placement_key_is_refused_by_trees_and_by_attach() {
+async fn a_placement_key_is_no_name_of_trees() {
     let live = Live::new("tfs-placed-key").await;
     let created = live.place(vec![fs_at("jobs/1f3a/root")]);
     let key = key_of(created.placement.as_str(), "jobs/1f3a/root")
         .expect("a key")
         .to_string();
     assert_eq!(live.core.lookup(ino::TREES, &key), Err(Errno::NoEnt));
-    assert!(matches!(
-        live.core.attach(&key, "run-1"),
-        Err(AttachError::Digest)
-    ));
 }
 
 /// Asserts the failures of a lookup: a name that is no location, below the root and below a
@@ -439,7 +421,7 @@ async fn an_open_of_a_span_the_node_holds_is_answered_at_once_in_process() {
     assert!(parked.is_none(), "{parked:?}");
     live.bench.fill(0).await;
     let read_now = move |core: &Core| {
-        let Some(Ok(Opened::Cached(fh))) = core.open_now(tool, false) else {
+        let Some(Ok(fh)) = core.open_now(tool, false) else {
             return None;
         };
         let bytes = core.read(fh, 0, 10_000).unwrap();
@@ -503,7 +485,7 @@ async fn a_read_only_cache_answers_no_open_at_once() {
     assert!(parked.is_none(), "{parked:?}");
     assert_eq!(live.cache.tick().unwrap(), Tick::Took);
     let opened = live.on_core(move |core| core.open_now(tool, false)).await;
-    assert!(matches!(opened, Some(Ok(Opened::Cached(_)))), "{opened:?}");
+    assert!(matches!(opened, Some(Ok(_))), "{opened:?}");
 }
 
 /// Asserts that a lookup of a location whose tree is attached holds the placement again when its

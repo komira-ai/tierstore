@@ -1,17 +1,17 @@
 //! The trees in memory: when a tree comes into memory, how many requests read it, and when it
 //! leaves.
 //!
-//! A tree that is not in memory is read from the table of tree numbers and its manifests, and
-//! flattened, when a request names one of its inodes ([`Core::tree`]). The read is made once
+//! A tree that is not in memory is read from the table of tree numbers and the node's tree store,
+//! when a request names one of its inodes ([`Core::tree`]). The read is made once
 //! however many requests ask for the tree at the same time. The first request reads it, and
 //! every other request waits for that read and takes its result, a tree or the reason it could
 //! not be read. A tree of a whole build is many thousands of entries. If every request read it
-//! for itself, each FUSE thread would spend seconds of CPU flattening the same tree, and the
-//! kernel's queue would wait behind them.
+//! for itself, each FUSE thread would spend seconds of CPU on the same tree, and the kernel's
+//! queue would wait behind them.
 //!
 //! The lookups of a tree's inodes are counted, and a forget takes away what it names, with no
 //! lock (`core/loaded.rs`). A tree leaves memory at the forget that takes its count to zero while
-//! no run or lookup has it attached ([`Core::forget`]): the forget marks the tree as removed, in
+//! no lookup has it attached ([`Core::forget`]): the forget marks the tree as removed, in
 //! the word that holds the count, only if the count is zero at that moment, and then takes it out
 //! of the map. A lookup that finds the mark does not count on that tree. It puts the tree back,
 //! or counts on the tree that is in memory, under the lock of the changes of the map
@@ -22,12 +22,12 @@
 //! The count is a hint of when a tree may leave, not a hold on it: the kernel forgets inodes only
 //! under memory pressure, so a tree whose inodes it keeps would stay in memory as long as the
 //! process lives, and the process would grow with every tree any job ever named. So a tree that
-//! no run and no lookup has attached, and that no request has named for `fs.tree_idle_secs`,
+//! no lookup has attached, and that no request has named for `fs.tree_idle_secs`,
 //! leaves memory at the sweep for idle trees whatever its count ([`Core::drop_idle`]). Every
 //! inode number of a tree is derivable (`ino.rs`): a request that names one of its inodes after
 //! that reads the tree again and is answered as before, while the tree can be read (a tree that
-//! is gone by then, its root manifest no longer upstream or its placement ended, is `ENOENT`, as
-//! after a restart), and a forget of a tree that is not in memory changes nothing. The trees in memory are therefore those attached, by a run or by a
+//! is gone by then, its placement ended, is `ENOENT`, as after a restart), and a forget of a tree
+//! that is not in memory changes nothing. The trees in memory are therefore those attached by a
 //! lookup, and those detached that a request named within `fs.tree_idle_secs` and the time
 //! between two sweeps (a quarter of it, at most a minute).
 //!
@@ -49,9 +49,9 @@
 //! [`SLOW_READ_MS`] or more is said at warn, and so is a read that failed, the first too, once in
 //! `SAY_EVERY_MS` for a tree with the count of the failed reads not said (`core/said.rs`), as is
 //! a table of tree numbers that cannot be read. A tree that leaves memory says the counts of its
-//! failures not said yet. A
-//! request for a tree that is gone (its root manifest is not upstream, or its placement has
-//! ended) is answered `ENOENT`; one for a tree that cannot be read now, `EIO`.
+//! failures not said yet. A request for a tree that is gone (its placement has ended) is answered
+//! `ENOENT`; one for a tree that cannot be read now, `EIO`, as is one for a tree a release before
+//! this one attached by its digest, which the table of tree numbers still names.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,7 +59,6 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::tree_manifest::TreeDigest;
 
-use super::fetched::Fetched;
 #[cfg(any(target_os = "linux", test))]
 use super::ino;
 use super::placed::Unread;
@@ -80,7 +79,7 @@ type Read = Result<Arc<Loaded>, Unread>;
 pub(super) struct Footprint {
     /// The trees in memory.
     trees: usize,
-    /// Those of them a run or a lookup has attached.
+    /// Those of them a lookup has attached.
     attached: usize,
     /// Their entries.
     entries: u64,
@@ -144,8 +143,8 @@ impl Core {
     /// for it while it is read.
     ///
     /// # Errors
-    /// [`Errno::NoEnt`] for a number the table does not know or a tree that is gone (its root
-    /// manifest is not upstream, or its placement has ended), [`Errno::Io`] for a table that
+    /// [`Errno::NoEnt`] for a number the table does not know or a tree that is gone (its
+    /// placement has ended), [`Errno::Io`] for a table that
     /// cannot be read, said on stderr, or a tree that cannot be read now, which the read says
     /// ([`said`]).
     pub(super) fn tree(&self, number: u64) -> Result<Arc<Loaded>, Errno> {
@@ -221,7 +220,7 @@ impl Core {
         };
         let start = self.now();
         let read = self
-            .read_tree(&digest, &Fetched::default())
+            .read_tree(&digest)
             .map(|tree| self.keep(number, digest, tree));
         #[cfg(test)]
         if self.reads.stop_next.swap(false, Ordering::AcqRel) {
@@ -303,7 +302,7 @@ impl Core {
     }
 
     /// Takes the tree `number` out of memory if the kernel holds no inode of it, as far as this
-    /// process counted, and no run or lookup has it attached.
+    /// process counted, and no lookup has it attached.
     pub(super) fn drop_if_forgotten(&self, number: u64) {
         let Some(loaded) = self.trees.get(number) else {
             return;
@@ -428,7 +427,7 @@ impl Core {
         }
     }
 
-    /// Takes out of memory every tree that no run and no lookup has attached and that no request
+    /// Takes out of memory every tree that no lookup has attached and that no request
     /// has named for `idle` milliseconds of the core's clock, whatever lookups of it the kernel
     /// holds (module docs); how many. The trees are chosen and taken out of the map under the
     /// lifecycle lock, under which every attach attaches, so that no tree attached since it was

@@ -7,26 +7,23 @@ use std::time::Duration;
 
 use super::super::{Core, Errno, Looked};
 use super::{SLOW_READ_MS, STOPPED, said};
-use crate::server::local_cache::manifest_path;
 use crate::server::treefs::core::blob::SAY_EVERY_MS;
 use crate::server::treefs::core::placed::Unread;
 use crate::server::treefs::ino;
 use crate::server::treefs::testing::{Logged, Rig, TREE_IDLE, logged, sample, until};
 use std::sync::atomic::Ordering;
 
-const RUN: &str = "run-1";
-
 /// The inode of the root of the tree numbered 1.
 fn root_ino() -> u64 {
     ino::of(1, 0)
 }
 
-/// A rig over the sample tree with `RUN` attached (tree number 1), and the inode of `bin` below
+/// A rig over the sample tree attached (tree number 1), and the inode of `bin` below
 /// its root, looked up once.
 fn attached(name: &str) -> (Rig, u64) {
     let rig = Rig::new(name, sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, RUN).unwrap();
+    let _ = rig.attach(&root);
     let bin = found(&rig.core, root_ino(), "bin");
     (rig, bin)
 }
@@ -38,25 +35,12 @@ fn found(core: &Core, parent: u64, name: &str) -> u64 {
     }
 }
 
-/// Takes the tree of `attached` out of memory, counted exactly: the run detached and the one
-/// lookup of `bin` forgotten. The manifests are taken out of the cache too, so that the next read
-/// has the cache fill each, and the test can hold it there.
+/// Takes the tree of `attached` out of memory, counted exactly: the attachment ended and the one
+/// lookup of `bin` forgotten.
 fn out_of_memory(rig: &Rig, bin: u64) {
-    assert!(rig.core.detach(RUN).is_some());
+    assert!(rig.core.detach_tree(1).is_empty());
     rig.core.forget(bin, 1);
     assert_eq!(rig.core.trees_in_memory(), 0);
-    let manifests: Vec<String> = rig
-        .upstream
-        .built
-        .lock()
-        .unwrap()
-        .manifests
-        .keys()
-        .cloned()
-        .collect();
-    for sha in manifests {
-        std::fs::remove_file(manifest_path(&rig.cache, &sha)).unwrap();
-    }
 }
 
 /// Asks for the attributes of `ino` from `threads` threads at once.
@@ -87,7 +71,7 @@ fn root_fills(rig: &Rig) -> usize {
 /// Asserts that requests that name inodes of a tree that left memory, all at once, make one read
 /// of the tree between them: the first reads it, the others wait for that read and are answered
 /// from it, and the upstream is asked for the root manifest once. Catches a core that reads a
-/// tree once for each request, which kept every FUSE thread flattening the same tree.
+/// tree once for each request, which kept every FUSE thread reading the same tree.
 #[test]
 fn requests_at_once_for_a_tree_out_of_memory_read_it_once() {
     let (rig, bin) = attached("tfs-memory-once");
@@ -97,7 +81,7 @@ fn requests_at_once_for_a_tree_out_of_memory_read_it_once() {
     rig.upstream.gate_manifests();
     let asking = ask_from(&rig, 4, bin);
     // The first read is at the upstream, held there (the gate counts every fill of a
-    // manifest, those of the attach too); the three other requests wait for it.
+    // manifest, that of the attach too); the three other requests wait for it.
     rig.upstream.wait_for_manifest_fills(fills + 1);
     until(|| rig.core.waiting_for_reads() == 3);
     rig.upstream.permit_manifests(1_000);
@@ -105,9 +89,8 @@ fn requests_at_once_for_a_tree_out_of_memory_read_it_once() {
         assert_eq!(asked.join().unwrap(), Ok(bin));
     }
     assert_eq!(root_fills(&rig), before + 1);
-    // The one read has the cache fill the two directories below the root, `bin` and `include`,
-    // at once (a level of the tree at a time); four reads would have had four roots in flight.
-    assert!(rig.upstream.most_manifest_fills() <= 2);
+    // Four reads would have had four roots in flight.
+    assert_eq!(rig.upstream.most_manifest_fills(), 1);
     assert_eq!(rig.core.waiting_for_reads(), 0);
     // Read at the attach and once again now.
     assert_eq!(rig.core.times_read(1), 2);
@@ -136,14 +119,12 @@ fn requests_that_waited_for_a_failed_read_fail_with_it_and_the_next_reads_again(
     for asked in asking {
         assert_eq!(asked.join().unwrap(), Err(Errno::Io));
     }
-    // One read, which asked for the root twice: the cache's fill of the tree, which failed, and
-    // the read's own fill of the root, which failed in the same words. Three reads would have
-    // asked six times.
-    assert_eq!(root_fills(&rig), before + 2);
+    // One read, which asked for the root once. Three reads would have asked three times.
+    assert_eq!(root_fills(&rig), before + 1);
     assert_eq!(rig.core.trees_in_memory(), 0);
     rig.upstream.failing.lock().unwrap().clear();
     assert_eq!(rig.core.getattr(bin).unwrap().attr.ino, bin);
-    assert_eq!(root_fills(&rig), before + 3);
+    assert_eq!(root_fills(&rig), before + 2);
 }
 
 /// Asserts that a lookup counted on a tree that left memory after the caller took it puts the
@@ -155,7 +136,7 @@ fn a_lookup_counted_on_a_tree_that_just_left_memory_puts_it_back() {
     let (rig, bin) = attached("tfs-memory-count");
     let core = &rig.core;
     let taken = core.tree(1).unwrap();
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     core.forget(bin, 1);
     assert_eq!(core.trees_in_memory(), 0);
     core.count_lookup(1, &taken);
@@ -179,7 +160,7 @@ fn an_uncounted_tree_stays_until_it_is_idle_and_unattached() {
     let (rig, bin) = attached("tfs-memory-uncounted");
     let core = &rig.core;
     core.forget(bin, 5);
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     core.forget(bin, 1);
     core.forget(root_ino(), 1);
     assert_eq!(core.trees_in_memory(), 1);
@@ -197,8 +178,8 @@ fn an_uncounted_tree_stays_until_it_is_idle_and_unattached() {
     assert_eq!(core.times_read(1), 1);
 }
 
-/// Asserts that an uncounted tree that a run has attached is not taken out by the sweep, however
-/// idle it is.
+/// Asserts that an uncounted tree that a lookup has attached is not taken out by the sweep,
+/// however idle it is.
 #[test]
 fn an_uncounted_tree_that_is_attached_stays() {
     let (rig, bin) = attached("tfs-memory-uncounted-run");
@@ -207,7 +188,7 @@ fn an_uncounted_tree_that_is_attached_stays() {
     rig.clock.advance(TREE_IDLE * 2);
     assert_eq!(core.drop_idle(1), 0);
     assert_eq!(core.trees_in_memory(), 1);
-    assert!(core.detach(RUN).is_some());
+    assert!(core.detach_tree(1).is_empty());
     assert_eq!(core.drop_idle(1), 1);
     assert_eq!(core.trees_in_memory(), 0);
 }
@@ -276,9 +257,10 @@ fn a_slow_read_again_answers_its_request() {
     assert_eq!(rig.core.times_read(1), 2);
 }
 
-/// Asserts that a lookup of `trees/<digest>` for a tree that has a number and is out of memory
-/// reads it through the one read of the tree: a read that fails is `EIO` and leaves nothing
-/// attached, and once the manifests can be had the lookup reads the tree and attaches it.
+/// Asserts that the attach of a digest for a tree that has a number and is out of memory (a
+/// lookup of `trees/<digest>` of a release before this one) reads it through the one read of the
+/// tree: a read that fails is `EIO` and leaves nothing attached, and once the manifests can be had
+/// the lookup reads the tree and attaches it.
 #[test]
 fn a_lookup_of_a_numbered_tree_out_of_memory_reads_it_once_or_fails() {
     let (rig, bin) = attached("tfs-memory-implicit");
@@ -289,10 +271,13 @@ fn a_lookup_of_a_numbered_tree_out_of_memory_reads_it_once_or_fails() {
         .lock()
         .unwrap()
         .insert(root.clone(), "upstream 503".to_owned());
-    assert_eq!(rig.core.lookup(ino::TREES, &root).unwrap_err(), Errno::Io);
+    assert_eq!(rig.core.lookup_digest(&root).unwrap_err(), Errno::Io);
     assert_eq!(rig.core.trees_in_memory(), 0);
     rig.upstream.failing.lock().unwrap().clear();
-    assert_eq!(found(&rig.core, ino::TREES, &root), root_ino());
+    let Ok(Looked::Found(entry)) = rig.core.lookup_digest(&root) else {
+        panic!("the tree is not found");
+    };
+    assert_eq!(entry.attr.ino, root_ino());
     assert_eq!(rig.core.times_read(1), 3);
 }
 
@@ -331,8 +316,7 @@ fn requests_that_waited_for_a_read_that_stopped_fail_and_the_next_reads_again() 
     rig.core.forget(bin, 1);
     assert_eq!(rig.core.trees_in_memory(), 0);
     assert_eq!(rig.core.getattr(bin).unwrap().attr.ino, bin);
-    // The read of the attach and this one; the stopped read never ended, so is not counted. (Its
-    // fills left the manifests in the cache, so this read has none filled.)
+    // The read of the attach and this one; the stopped read never ended, so is not counted.
     assert_eq!(rig.core.times_read(1), 2);
 }
 

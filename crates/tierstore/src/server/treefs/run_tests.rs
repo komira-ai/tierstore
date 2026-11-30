@@ -53,12 +53,14 @@ fn ask(path: &std::path::Path, request: &str) -> Value {
     serde_json::from_str(&line).unwrap()
 }
 
-/// Asserts a whole start: the mount is made, a client attaches over the control socket and a
-/// process reads the tree through the mount; a stop unmounts and the attachments file is kept; and a
-/// second start over the same runtime directory attaches again what the file holds, tells the cache
-/// which trees are attached, and leaves out what it cannot read.
+/// Asserts a whole start: the mount is made, the attachments file and the backing table an earlier
+/// release left in the runtime directory are left as they are, a client's attach by digest over
+/// the control socket is refused and `trees/<digest>` is not there on the mount; a stop unmounts
+/// and leaves both files; and a second start over the same runtime directory attaches nothing
+/// again, and tells the cache the mount has no tree attached, so that what the mount pinned for a
+/// tree is taken away.
 #[test]
-fn a_start_mounts_attaches_and_serves_and_a_stop_unmounts() {
+fn a_start_mounts_refuses_an_attach_by_digest_and_serves_and_a_stop_unmounts() {
     with_fuse(start_and_stop);
 }
 
@@ -66,54 +68,48 @@ fn start_and_stop() {
     let rig = Rig::new("tfs-run-start", sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let settings = settings(&rig);
-    // The backing table an earlier release kept for a mount that is gone belongs to a connection
-    // that is gone; a fresh mount has no backing id and writes no table.
+    let attachments = format!("{root} run-1\n");
+    std::fs::write(rig.runtime.join("attachments"), &attachments).unwrap();
     std::fs::write(rig.runtime.join("backing"), "stale\n").unwrap();
     let running = Running::start((&settings, &rig.calls()), &Kernel::real()).unwrap();
     assert!(mounted(&rig.mountpoint));
-    assert!(!rig.runtime.join("backing").exists());
     let answer = ask(
         &settings.control_socket,
         &format!("attach {root} for run-1"),
     );
-    assert_eq!(answer["ok"], json!(true));
-    let path = answer["path"].as_str().unwrap().to_owned();
     assert_eq!(
-        std::fs::read(format!("{path}/include/a.h")).unwrap(),
-        b"int a;"
+        answer,
+        json!({
+            "ok": false,
+            "error": "trees attached by digest are not served by this release (jobscheduler \
+                      retired its tree wire)"
+        })
     );
-    assert_eq!(running.core().attachments().len(), 1);
+    let named = rig.mountpoint.join("trees").join(&root);
+    assert_eq!(
+        std::fs::metadata(named).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(running.core().implicit().is_empty());
     running.stop().unwrap();
     assert!(!mounted(&rig.mountpoint));
-    let kept = std::fs::read_to_string(rig.runtime.join("attachments")).unwrap();
-    assert_eq!(kept, format!("{root} run-1\n"));
-    // A line of the file whose tree cannot be had is not attached again.
-    let gone = "ab".repeat(32);
-    std::fs::write(
-        rig.runtime.join("attachments"),
-        format!("{kept}{gone} run-2\n"),
-    )
-    .unwrap();
+    let kept = |name: &str| std::fs::read_to_string(rig.runtime.join(name)).unwrap();
+    assert_eq!(
+        (kept("attachments"), kept("backing")),
+        (attachments.clone(), "stale\n".to_owned())
+    );
     let again = Running::start((&settings, &rig.calls()), &Kernel::real()).unwrap();
-    let left: Vec<String> = again
-        .core()
-        .attachments()
-        .into_iter()
-        .map(|(_, run)| run)
-        .collect();
-    assert_eq!(left, ["run-1"]);
+    assert!(again.core().implicit().is_empty());
     again.core().settled().unwrap();
-    // The cache is told the mount's attached trees: what the mount pinned for the tree it holds
-    // stays pinned, and what it pinned for one it does not hold is taken away.
+    // The cache is told the mount has no tree attached: what the mount pinned is taken away.
     let mount = crate::server::treefs::init_record::read(&rig.runtime)
         .unwrap()
         .mount_id;
-    let kept = pinned_for(&rig, (&mount, &root), b"int a;");
-    let cc: Vec<u8> = (0..3000u32).map(|i| (i % 241) as u8).collect();
-    assert!(pinned_for(&rig, (&mount, "not-attached"), &cc) > kept);
+    assert!(pinned_for(&rig, (&mount, &root), b"int a;") > 0);
     again.core().tell_live().unwrap();
-    assert_eq!(rig.node.pinned_bytes(), kept);
+    assert_eq!(rig.node.pinned_bytes(), 0);
     again.stop().unwrap();
+    assert_eq!(kept("attachments"), attachments);
 }
 
 /// Asserts that a fresh start detaches a dead mount before it makes the directories: a dead mount
@@ -189,20 +185,6 @@ fn a_start_that_cannot_do_what_it_needs_says_what() {
         assert!(error.to_string().contains(what), "{what}: {error}");
         assert_eq!(error.status(), 1);
     }
-    assert!(!mounted(&rig.mountpoint));
-}
-
-/// Asserts that a start that cannot remove the backing table of an earlier mount says so and
-/// mounts nothing.
-#[test]
-fn a_backing_table_that_cannot_be_removed_stops_the_start() {
-    let rig = Rig::new("tfs-run-stale", sample());
-    let stuck = rig.runtime.join("backing");
-    std::fs::create_dir_all(stuck.join("inside")).unwrap();
-    let error = Running::start((&settings(&rig), &rig.calls()), &Kernel::real())
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("removing"), "{error}");
     assert!(!mounted(&rig.mountpoint));
 }
 

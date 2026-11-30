@@ -13,10 +13,10 @@ use tierstore_trees_api::provider::v1::{
     MountRequest, MountResponse, PrepareRequest, PrepareResponse, ReleaseRequest, ReleaseResponse,
 };
 
-use super::super::super::wire_client::READDIRPLUS;
+use super::super::super::wire_client::{READ, READDIRPLUS};
 use super::{
-    Client, Dec, Enc, LISTING, MOUNT_NFS, NFS, NfsNode, READ, Recorder, UMOUNT, handle, lookup,
-    loopback, me, programs, start_over,
+    Client, Dec, Enc, LISTING, MOUNT_NFS, NFS, NfsNode, Recorder, UMOUNT, handle, lookup, loopback,
+    me, programs, start_over,
 };
 use crate::server::cache_cli_tests::{Node, QUICK};
 use crate::server::config::{PerRun, settings_from_text};

@@ -9,8 +9,7 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 
 use super::{InProcess, Missed};
-use crate::server::local_cache::attaches::runs::{RunAttach, RunDetach, RunOutcome};
-use crate::server::local_cache::attaches::{Attach, Fetches, Levels, Outcome};
+use crate::server::local_cache::attaches::{Attach, Outcome};
 use crate::server::local_cache::descriptors::Descriptors;
 use crate::server::local_cache::opens::requests::{RequestKind, Requests};
 use crate::server::local_cache::opens::{Opens, Spans};
@@ -20,7 +19,7 @@ use crate::server::local_cache::tree_lists::{Totals, TreeLists};
 use crate::server::local_cache::trees::testing::{Bench, flat_of, fs_at};
 use crate::server::local_cache::trees::{FlatTree, TreeStore};
 use crate::server::local_cache::{FillError, LocalCache, Mode, Tick};
-use crate::server::treefs::fills::{AskError, PAUSE, Place, PlacedTree, Report, TreeAnswer, Until};
+use crate::server::treefs::fills::{AskError, PAUSE, Place, PlacedTree, Report, Until};
 use crate::{Backend as _, Clock, Op, TreeDigest};
 
 #[path = "in_process_fill_tests.rs"]
@@ -143,7 +142,6 @@ fn ask_everything(
             over.fill_blob((other.as_str(), 5), ("cas/none", 0), None)
         ),
         format!("{:?}", over.fill_blob(("xyz", size), (pack, offset), None)),
-        format!("{:?}", over.fill_manifest("nothex", after(u64::MAX))),
         format!("{:?}", over.pin(MOUNT, tree, &[sha256])),
         format!("{:?}", over.pin("hold", tree, &[sha256])),
         format!("{:?}", over.unpin(MOUNT, tree)),
@@ -170,8 +168,8 @@ fn ask_everything(
 /// store, including the words of what it refuses: the three answers of a `place`, the paths of the
 /// placements, the tree of a placement and of one that is gone, a placement id that is not one, a
 /// span and the spans of no bytes, of a reserved key and of a digest that is not one, a fill, one
-/// past 2^64, one the upstream does not have and one of a digest that is not one, a manifest of a
-/// digest that is not one, a pin, a pin of the reserved mount id `hold`, an unpin, the pins and holds
+/// past 2^64, one the upstream does not have and one of a digest that is not one, a pin, a pin of
+/// the reserved mount id `hold`, an unpin, the pins and holds
 /// kept, a placement id that is not one, and the puts of a reserved key, of a path that is not
 /// absolute, of a digest that is not one and of a staged file that is not there.
 #[tokio::test(flavor = "multi_thread")]
@@ -209,7 +207,6 @@ async fn every_request_is_answered_in_the_words_of_the_cache() {
         "Ok(())".to_owned(),
         r#"Err("refused offset and size pass 2^64")"#.to_owned(),
         r#"Err("upstream 404")"#.to_owned(),
-        r#"Err("refused not a sha256 digest")"#.to_owned(),
         r#"Err("refused not a sha256 digest")"#.to_owned(),
         r#"Ok("ok 1 0 0")"#.to_owned(),
         r#"Ok("the mount id \"hold\" is reserved for holds")"#.to_owned(),
@@ -351,7 +348,6 @@ async fn a_request_still_read_only_after_fetch_timeout_fails_and_starts_nothing(
                 "{:?}",
                 over.fill_blob((sha256.as_str(), size), (pack.as_str(), offset), None)
             ),
-            format!("{:?}", over.fill_manifest(&sha256, after(u64::MAX))),
             format!(
                 "{:?}",
                 over.span((sha256.as_str(), size), (pack.as_str(), offset), None)
@@ -367,10 +363,6 @@ async fn a_request_still_read_only_after_fetch_timeout_fails_and_starts_nothing(
                 "{:?}",
                 over.put(("cas/b/k", sha256.as_str(), 1), &staged, LONG)
             ),
-            format!(
-                "{:?}",
-                over.fill_tree(&TreeDigest::of(b"a tree"), after(u64::MAX))
-            ),
         ]
     })
     .await;
@@ -381,7 +373,6 @@ async fn a_request_still_read_only_after_fetch_timeout_fails_and_starts_nothing(
         words,
         [
             unfilled.clone(),
-            unfilled.clone(),
             unfilled,
             failed.clone(),
             failed.clone(),
@@ -391,7 +382,6 @@ async fn a_request_still_read_only_after_fetch_timeout_fails_and_starts_nothing(
             said.clone(),
             said,
             failed,
-            format!("{:?}", TreeAnswer::Failed("read-only".to_owned())),
         ]
     );
     let info = bench
@@ -483,9 +473,9 @@ fn reported(cache: &LocalCache) -> Vec<String> {
 }
 
 /// Asserts that each report made in process is in the cache's metrics when the call returns,
-/// with no thread or queue between: the metrics after `started`, `attached`, `fetched`, `levels`,
-/// `descriptors`, `opens`, `treelists`, `requests`, `run-attached` and `run-detached` are those of
-/// a cache told the same by its own calls, and differ from a cache told nothing.
+/// with no thread or queue between: the metrics after `started`, `attached`, `descriptors`,
+/// `opens`, `treelists` and `requests` are those of a cache told the same by its own calls, and
+/// differ from a cache told nothing.
 #[tokio::test]
 async fn the_reports_reach_the_cache_without_a_queue() {
     const RUN: &str = "mount-provider/6167656e74/6a732e31";
@@ -499,12 +489,6 @@ async fn the_reports_reach_the_cache_without_a_queue() {
     let attach = Attach {
         outcome: Outcome::Ok,
         ms: 3,
-    };
-    let fetches = Fetches {
-        cache: 1,
-        filled: 2,
-        fill_ms: 9,
-        ..Fetches::default()
     };
     let descriptors = Descriptors {
         mount: MOUNT.to_owned(),
@@ -520,10 +504,6 @@ async fn the_reports_reach_the_cache_without_a_queue() {
         process: 4242,
         waiting: 2,
         spans,
-    };
-    let levels = Levels {
-        levels: 4,
-        rounds: 1,
     };
     let lists = TreeLists {
         mount: MOUNT.to_owned(),
@@ -545,38 +525,21 @@ async fn the_reports_reach_the_cache_without_a_queue() {
         process: 4242,
         spans: asked,
     };
-    let run_attach = RunAttach {
-        outcome: RunOutcome::Ok,
-        ms: 35,
-        parts: [25, 7, 3],
-    };
-    let run_detach = RunDetach {
-        outcome: RunOutcome::Failed,
-        ms: 4,
-    };
     let over = in_process(&told.cache, None, LONG);
     let started = format!("{RUN}/0");
     over.report(Report::Started(started.clone()));
     over.report(Report::Attached(attach));
-    over.report(Report::Fetched(fetches));
-    over.report(Report::Levels(levels));
     over.report(Report::Descriptors(descriptors.clone()));
     over.report(Report::Opens(Box::new(opens.clone())));
     over.report(Report::TreeLists(lists.clone()));
     over.report(Report::Requests(Box::new(requests.clone())));
-    over.report(Report::RunAttached(run_attach));
-    over.report(Report::RunDetached(run_detach));
     let after = reported(&told.cache);
     let _ = direct.cache.run_started(&started);
     direct.cache.tree_attached(attach);
-    direct.cache.manifests_fetched(&fetches);
-    direct.cache.tree_levels(levels);
     direct.cache.descriptors_reported(descriptors);
     direct.cache.opens_reported(opens);
     direct.cache.tree_lists_reported(lists);
     direct.cache.requests_reported(requests);
-    direct.cache.run_attached(run_attach);
-    direct.cache.run_detached(run_detach);
     assert_eq!(after, reported(&direct.cache));
     assert_ne!(after, before);
     assert_eq!(told.cache.run_started(&started), None);
@@ -614,7 +577,7 @@ fn a_request_on_a_runtime_that_is_gone_gets_no_answer() {
     let over = InProcess::new((rig.cache.clone(), None), handle, LONG, Arc::new(|_| {}));
     let sha256 = "1".repeat(64);
     assert_eq!(
-        over.fill_manifest(&sha256, after(u64::MAX)),
+        over.fill_blob((&sha256, 10), ("packs/one", 0), None),
         Err(AskError::TimedOut.to_string())
     );
     assert_eq!(
@@ -677,48 +640,6 @@ async fn a_place_holds_the_placement_and_an_unplace_gives_it_back() {
     assert_eq!(held(), 0);
 }
 
-/// Asserts that a fill of a tree made in process fills its new manifests in the cache: a root over
-/// one directory is filled at both levels, in no time of the cache's clock; a root the upstream
-/// does not have fails with the words of its fill and its digest; and a fill whose end has passed
-/// is not asked, and fails with the words of a request out of time.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_fill_of_a_tree_fills_its_new_manifests_in_the_cache() {
-    use crate::server::local_cache::TreeFilled;
-    use crate::tree_manifest_tests::{dir, file, manifest};
-
-    let rig = Rig::new("tfs-in-tree");
-    let below = manifest(&[file("f", 1)]);
-    let below_digest = TreeDigest::of(below.as_bytes());
-    let root = manifest(&[dir("d", &below_digest)]);
-    let root_digest = TreeDigest::of(root.as_bytes());
-    for text in [&below, &root] {
-        let key = format!("cas/l/{}", TreeDigest::of(text.as_bytes()));
-        rig.put(&key, text.as_bytes()).await;
-    }
-    let absent = TreeDigest::of(b"no tree");
-    let over = in_process(&rig.cache, None, LONG);
-    let answers = off_runtime(move || {
-        [
-            over.fill_tree(&root_digest, after(60_000)),
-            over.fill_tree(&absent, after(60_000)),
-            over.fill_tree(&root_digest, after(0)),
-        ]
-    })
-    .await;
-    assert_eq!(
-        answers,
-        [
-            TreeAnswer::Filled(TreeFilled {
-                ms: 0,
-                levels: vec![1, 1],
-            }),
-            TreeAnswer::Failed(format!("upstream 404 at {absent}")),
-            TreeAnswer::Failed(AskError::Spent.to_string()),
-        ]
-    );
-    assert!(rig.has_file(&format!("cas/l/{below_digest}")));
-}
-
 /// The value of the sample `name` (one without labels) in the text of the metrics of `cache` now.
 fn sample(cache: &LocalCache, name: &str) -> u64 {
     let text = cache.metrics();
@@ -753,7 +674,7 @@ fn sockets_under(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Asserts that a core over the node's cache reaches it with no socket anywhere in the process: an
-/// attach fills the tree's manifests in the cache; the first open of a file fills its blob, which
+/// attach asks the upstream for the tree's root; the first open of a file fills its blob, which
 /// holds a permit of the pool of the cache's source fills while it runs (the gauge of the fills
 /// running counts it, and no request is answered busy), is pinned for the tree, and reads as its
 /// bytes; a put of a staged file answers `created` and the object is at the upstream; a report
@@ -761,31 +682,18 @@ fn sockets_under(dir: &Path) -> Vec<PathBuf> {
 /// rig's directories, the runtime directory of the core included.
 #[test]
 fn the_core_fills_through_the_cache_with_no_socket_in_the_process() {
-    use crate::server::local_cache::manifest_path;
     use crate::server::treefs::ino;
     use crate::server::treefs::testing::until as spin;
     use crate::server::treefs::testing::{Rig as CoreRig, open_cached, sample as sample_tree, sha};
 
     const RUN: &str = "mount-provider/61/6a73";
     let rig = CoreRig::new("tfs-in-nosock", sample_tree());
-    let (root, manifests) = {
-        let built = rig.upstream.built.lock().unwrap();
-        (
-            built.root.clone(),
-            built.manifests.keys().cloned().collect::<Vec<_>>(),
-        )
-    };
+    let root = rig.upstream.built.lock().unwrap().root.clone();
 
-    // A fill of the manifests, by an attach.
-    let _ = rig.core.attach(&root, "run-1").unwrap();
+    // A fill of the root manifest, by an attach.
+    let _ = rig.attach(&root);
     let asked = rig.upstream.asked("fill");
-    for digest in &manifests {
-        assert!(
-            asked.contains(&format!("fill {digest}")),
-            "{digest}: {asked:?}"
-        );
-        assert!(manifest_path(&rig.cache, digest).exists(), "{digest}");
-    }
+    assert!(asked.contains(&format!("fill {root}")), "{asked:?}");
 
     // A fill of a blob, by the first open of `bin/tool`, which holds a permit while it runs.
     let tool = ino::of(1, 4);
@@ -810,7 +718,7 @@ fn the_core_fills_through_the_cache_with_no_socket_in_the_process() {
     spin(|| sample(&rig.node, RUNNING) == 0);
     assert_eq!(sample(&rig.node, BUSY), 0);
 
-    // The pin of the blob, for the tree the run attached.
+    // The pin of the blob, for the tree that was attached.
     assert_eq!(rig.node.pinned_bytes(), 10);
 
     // A put of a staged file.

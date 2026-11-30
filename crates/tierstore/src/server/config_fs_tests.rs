@@ -195,6 +195,33 @@ reattach_concurrency = 4
 tree_idle_secs = 60
 tree_list_ram_bytes = 8192"#;
 
+/// Asserts that `reattach_concurrency`, a param of an `fs` interface that a release before this
+/// one read when it made the attachments of its file again at a start, loads, whatever its value
+/// (0 and a number over its old bound too): it is ignored, with one warning that names it, and the
+/// settings are those of the file without it.
+#[test]
+fn a_retired_reattach_concurrency_loads_with_one_warning_and_changes_nothing() {
+    use crate::server::treefs::testing::{Logged, logged};
+    let node = build_node("", "");
+    let without = fs_of(&[s3(), fs("")], &node);
+    for value in [0, 4, 5000] {
+        let log = Logged::default();
+        let guard = logged(&log, tracing::Level::WARN);
+        let with = fs_of(
+            &[s3(), fs(&format!("reattach_concurrency = {value}"))],
+            &node,
+        );
+        drop(guard);
+        assert_eq!(with, without, "{value}");
+        assert_eq!(
+            log.text(),
+            "tierstore: config key interface[1].params.reattach_concurrency is not known to \
+             this release and is ignored\n",
+            "{value}"
+        );
+    }
+}
+
 /// The `nfs` sub-table both say, none at its default.
 const SAME_NFS: &str = r#"listen = "127.0.0.1:12050"
 mount = false

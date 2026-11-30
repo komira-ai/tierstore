@@ -45,13 +45,12 @@ use tokio::runtime::Handle;
 use tokio::time::{Instant, timeout_at};
 
 use crate::TreeDigest;
-use crate::server::local_cache::layout::is_digest;
 use crate::server::local_cache::trees::{
     FileSpan, FlatError, MappedLists, MountPlace, MountTree, ReadError, TreeStore, placement_id,
 };
 use crate::server::local_cache::{Blob, FillError, LocalCache, Mode, PinError};
 
-use super::fills::{AskError, FillFailure, PAUSE, Place, PlacedTree, Report, TreeAnswer, Until};
+use super::fills::{AskError, FillFailure, PAUSE, Place, PlacedTree, Report, Until};
 use checks::{Refusal, check_blob};
 
 pub(super) mod checks;
@@ -225,43 +224,11 @@ impl InProcess {
         self.fetch_timeout
     }
 
-    /// Puts the whole object `cas/l/<sha256>` in the cache, answered by `until`.
-    ///
-    /// # Errors
-    /// The words of the fill's failure, or that it was not answered in time.
-    pub(super) fn fill_manifest(&self, sha256: &str, until: Until<'_>) -> Result<(), FillFailure> {
-        if !is_digest(sha256) {
-            return Err(refused(&Refusal::Digest));
-        }
-        let (cache, sha256) = (self.cache.clone(), sha256.to_owned());
-        self.fill(
-            async move { cache.fill_manifest(&sha256).await },
-            Some(until),
-        )
-    }
-
-    /// Puts the new manifests of the tree whose root manifest is `root` in the cache, the cache
-    /// going down the tree itself, within the time this request waits. The answer is never an
-    /// error: a cache that did not fill them all leaves the rest to the reader, which fills them
-    /// one at a time.
-    pub(super) fn fill_tree(&self, root: &TreeDigest, until: Until<'_>) -> TreeAnswer {
-        let (wait, late) = match self.wait(Some(until)) {
-            Ok(wait) => wait,
-            Err(spent) => return TreeAnswer::Failed(spent.to_string()),
-        };
-        let (cache, root) = (self.cache.clone(), *root);
-        match self.call(wait, async move { cache.fill_tree(&root, wait).await }) {
-            Ok(Ok(filled)) => TreeAnswer::Filled(filled),
-            Ok(Err(why)) => TreeAnswer::Failed(why.to_string()),
-            Err(missed) => TreeAnswer::Failed(unfilled(&missed, late)),
-        }
-    }
-
     /// Puts the blob `sha256` of `size` bytes at `offset` of the upstream object `key` in the
     /// cache, answered by `until` where given.
     ///
     /// # Errors
-    /// As [`InProcess::fill_manifest`].
+    /// The words of the fill's failure, or that it was not answered in time.
     pub(super) fn fill_blob(
         &self,
         (sha256, size): (&str, u64),
@@ -482,14 +449,10 @@ impl InProcess {
                 let _ = self.cache.run_started(&path);
             }
             Report::Attached(attach) => self.cache.tree_attached(attach),
-            Report::Fetched(fetches) => self.cache.manifests_fetched(&fetches),
-            Report::Levels(levels) => self.cache.tree_levels(levels),
             Report::Descriptors(descriptors) => self.cache.descriptors_reported(descriptors),
             Report::Opens(opens) => self.cache.opens_reported(*opens),
             Report::TreeLists(lists) => self.cache.tree_lists_reported(lists),
             Report::Requests(requests) => self.cache.requests_reported(*requests),
-            Report::RunAttached(attach) => self.cache.run_attached(attach),
-            Report::RunDetached(detach) => self.cache.run_detached(detach),
             Report::PutCommitted(commit) => self.cache.put_committed(commit),
         }
     }

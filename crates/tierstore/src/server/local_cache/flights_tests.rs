@@ -127,6 +127,24 @@ async fn s3_get_during_span_fill_does_not_wait_for_it() {
     assert_eq!(rig.get(&key).await, Err(Error::NotFound(key.clone())));
 }
 
+/// Fills the object `cas/l/<sha>` of `size` bytes, whole, as a request of the core for the one blob
+/// it holds is.
+async fn fill_whole(
+    cache: &crate::server::local_cache::LocalCache,
+    sha: &str,
+    size: u64,
+) -> Result<(), super::source::FillError> {
+    let from = format!("cas/l/{sha}");
+    cache
+        .fill_blob(&Blob {
+            sha256: sha,
+            size,
+            from: &from,
+            offset: 0,
+        })
+        .await
+}
+
 /// Asserts that a request of the fill socket for a digest whose place in the table is a keep (a
 /// put through the cache) is not answered `no space`: it waits for the keep to leave the table
 /// and then fills, and an S3 reader that finds the place is answered from the upstream at once.
@@ -143,7 +161,7 @@ async fn a_request_that_finds_a_keep_waits_for_it_and_is_then_filled() {
     assert_eq!(place.clone().await, Ok(Filled::Skipped));
 
     let cache = rig.cache.clone();
-    let asked = tokio::spawn(async move { cache.fill_manifest(&sha).await });
+    let asked = tokio::spawn(async move { fill_whole(&cache, &sha, 300).await });
     for _ in 0..1000 {
         tokio::task::yield_now().await;
     }
@@ -173,10 +191,6 @@ fn the_s3_front_reads_each_end_of_a_fill_its_own_way() {
     assert_eq!(
         answer(Err(Stop::Mismatch)),
         text("the upstream's bytes do not hash to the name of the object")
-    );
-    assert_eq!(
-        answer(Err(Stop::TooLarge)),
-        text("the object is larger than a whole-object fill may be")
     );
     assert_eq!(
         answer(Err(Stop::Aborted)),

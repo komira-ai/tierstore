@@ -180,6 +180,13 @@ pub(in crate::server) fn fs_of(at: &str, params: &Params) -> Result<FsInterface,
     for (key, given, why) in gone {
         refuse(&place, why, &[(key, given)])?;
     }
+    // Read by the releases that made the attachments of the file again at a start, which none does.
+    if params.reattach_concurrency.is_some() {
+        tracing::warn!(
+            "tierstore: config key {place}.reattach_concurrency is not known to this release and \
+             is ignored"
+        );
+    }
     let nfs = params.nfs.clone().map(|strict| strict.0);
     let (owner, subids) = match params.owner.clone() {
         Some(Owner::Pair(text)) => (Some(text), None),
@@ -197,7 +204,6 @@ pub(in crate::server) fn fs_of(at: &str, params: &Params) -> Result<FsInterface,
         nfs,
         handoff_wait: params.handoff_wait,
         recover_wait: params.recover_wait,
-        reattach_concurrency: params.reattach_concurrency,
         tree_idle_secs: params.tree_idle_secs,
         tree_list_ram_bytes: params.tree_list_ram_bytes,
         put: params.put.clone().map(|strict| strict.0),
