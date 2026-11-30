@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, CacheDevice, EvictConfig};
 use tierstore_fetch_api::clock::ManualClock;
-use tierstore_fetch_api::entry::{Entry as _, EntryStore as _};
+use tierstore_fetch_api::entry::Entry as _;
 use tierstore_fetch_api::fake::FakeEngine;
 use tierstore_fetch_api::ids::CellRun;
 use tierstore_fetch_api::list::NodeIndex;
