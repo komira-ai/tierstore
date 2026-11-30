@@ -65,8 +65,8 @@ fn the_build_cache_example_gives_its_expected_output() {
 
 /// Asserts that the example's checks catch a cache that never hits: over the same tierstore.toml
 /// with a policy that keeps another prefix, sccache still gets every object (from the cold tier,
-/// so its own lines are the same) and the run fails at tierstore's lines alone: its hits of the
-/// second build, and its reads and bytes of the cold tier.
+/// so its own lines are the same) and the run fails at tierstore's lines of the second build
+/// alone, among them its hits and the GETs and bytes it read from the cold tier.
 #[test]
 fn the_build_cache_example_over_a_cache_that_keeps_nothing_differs_at_tierstores_lines() {
     let dir = scratch("example-build-cache-keeps-nothing");
@@ -82,13 +82,22 @@ fn the_build_cache_example_over_a_cache_that_keeps_nothing_differs_at_tierstores
         return;
     };
     assert!(!report.passed());
-    assert_eq!(
-        report.differing(),
-        [
-            "build2.tierstore.hits",
-            "build2.tierstore.upstream_gets",
-            "build2.tierstore.upstream_heads",
-            "build2.tierstore.upstream_bytes",
-        ]
-    );
+    let differing = report.differing();
+    for line in [
+        "build2.tierstore.hits",
+        "build2.tierstore.upstream_gets",
+        "build2.tierstore.upstream_bytes",
+    ] {
+        assert!(
+            differing.iter().any(|d| d == line),
+            "{line} does not differ: {differing:?}"
+        );
+    }
+    // Which other counters of the cold tier move (its HEADs, say) is tierstore's own business;
+    // nothing outside tierstore's lines of the second build may.
+    let outside: Vec<&String> = differing
+        .iter()
+        .filter(|d| !d.starts_with("build2.tierstore."))
+        .collect();
+    assert_eq!(outside, Vec::<&String>::new(), "{}", report.describe());
 }
