@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 
 use crate::{BodyDigests, Error, PutClaim, PutKind, Sha256Put, ShortObjects};
@@ -238,6 +239,33 @@ pub struct PutAnswer {
     pub modified: Option<u64>,
 }
 
+/// A create-only streamed put that [`Backend::stage_stream`] has begun and not yet made visible:
+/// [`Staged::publish`] makes the object, and dropping it instead makes nothing.
+#[must_use = "a staged put makes nothing until it is published"]
+pub struct Staged<'a> {
+    publish: BoxFuture<'a, Result<Option<PutAnswer>, Error>>,
+}
+
+impl<'a> Staged<'a> {
+    /// A staged put that `publish` makes visible when it is awaited.
+    pub fn new(
+        publish: impl std::future::Future<Output = Result<Option<PutAnswer>, Error>> + Send + 'a,
+    ) -> Self {
+        Self {
+            publish: Box::pin(publish),
+        }
+    }
+
+    /// Makes the object, create-only, and gives the answer [`Backend::put_stream_answered`]
+    /// would have given.
+    ///
+    /// # Errors
+    /// As [`Backend::put_stream_answered`].
+    pub async fn publish(self) -> Result<Option<PutAnswer>, Error> {
+        self.publish.await
+    }
+}
+
 impl Meta {
     /// Whether both describe the same bytes: the same size and the same content tag.
     #[must_use]
@@ -459,6 +487,33 @@ pub trait Backend: Send + Sync {
             self.put_stream(key, len, body).await?;
         }
         Ok(None)
+    }
+
+    /// [`Backend::put_stream_answered`] in two steps, for a caller that has something else to
+    /// learn before the object may exist: this call takes the body and writes it where no read,
+    /// head or listing of the backend finds it, and [`Staged::publish`] then makes the object, as
+    /// [`Backend::put_stream_answered`] does, or dropping the [`Staged`] leaves nothing. The
+    /// caller learns what it must meanwhile, while the body is written.
+    ///
+    /// The provided implementation takes nothing: the body is read and written when the staged put
+    /// is published. A backend overrides it where it can write the body ahead and make it the
+    /// object with a step of its own that cannot fail for the body (a directory: a temporary file,
+    /// synced, then linked to the name).
+    ///
+    /// # Errors
+    /// As [`Backend::put_stream_answered`], for the part of the work done here: the body's error,
+    /// a refused key, or a store that is full; [`Error::AlreadyExists`] comes only from
+    /// [`Staged::publish`].
+    async fn stage_stream<'a>(
+        &'a self,
+        key: &'a str,
+        len: Option<u64>,
+        body: PartBody<'a>,
+        hot_only: bool,
+    ) -> Result<Staged<'a>, Error> {
+        Ok(Staged::new(
+            self.put_stream_answered(key, len, body, hot_only),
+        ))
     }
 
     /// [`Backend::put_stream`] for a writer that cannot be trusted to race: a backend with more

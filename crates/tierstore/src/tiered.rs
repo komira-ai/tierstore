@@ -29,6 +29,8 @@ mod entry_put;
 #[cfg(test)]
 mod entry_put_race_tests;
 #[cfg(test)]
+mod entry_put_stage_tests;
+#[cfg(test)]
 mod entry_put_tests;
 mod entry_retry;
 #[cfg(test)]

@@ -23,7 +23,11 @@
 //! 5. The object lands, create-only: in the hot tier, or in the cold tier when the hot tier is
 //!    full (a presigned put answers [`Error::Full`] instead). The completion of a multipart upload
 //!    lands in the tier that holds the upload (`uploads.rs`): the hot tier unless the upload was
-//!    begun while it was full.
+//!    begun while it was full. A streamed put does not wait for step 4 to write its body: while
+//!    the tiers are asked, the hot tier takes the body where no read finds it
+//!    ([`Backend::stage_stream`](crate::Backend::stage_stream): a directory writes and syncs a
+//!    temporary file), and the object is made only once both tiers said they do not hold the
+//!    key; a refusal of step 4 drops what was written. The cold tier is written only after step 4.
 //! 6. The entry becomes `(PUT, PENDING)`, which is the acknowledgement of the put. If the entry
 //!    changed, the put is not acknowledged and touches nothing again. If the proxy is no longer
 //!    live when the replace has answered, the put is not acknowledged either ([`Error::Unavailable`]),
@@ -42,8 +46,11 @@
 //! it has stood unchanged for `held_ttl`, and removes it.
 
 use std::future::Future;
+use std::pin::pin;
 
 use bytes::Bytes;
+use futures::future::{Either, select};
+use tokio::sync::oneshot;
 
 use super::put::Offered;
 use super::{Inner, Level};
@@ -63,6 +70,22 @@ pub(super) fn landing(error: Error) -> Failed {
     match error {
         Error::Unavailable(_) | Error::Other(_) => Failed::Maybe(error),
         definite => Failed::Definite(definite),
+    }
+}
+
+/// The word of the check of the tiers (step 4) to the landing of step 5, which runs beside it: a
+/// landing writes ahead what nothing reads (the body of a staged put) and makes nothing visible
+/// before [`Checked::passed`] has answered.
+pub(super) struct Checked(pub(super) oneshot::Receiver<()>);
+
+impl Checked {
+    /// Waits until neither tier was found to hold the key. A check that refused ends the landing
+    /// before this answers; a check that ended with no word is a refusal all the same.
+    pub(super) async fn passed(self) -> Result<(), Failed> {
+        self.0.await.map_err(|_| {
+            let why = "the check of the tiers ended without an answer";
+            Failed::Definite(Error::Other(why.to_owned()))
+        })
     }
 }
 
@@ -163,11 +186,12 @@ impl Inner {
         }
     }
 
-    /// A put of `key` on its entry whose object `land` writes. `land` runs under the entry, after
-    /// the tiers were found not to hold the key, and says what it wrote.
+    /// A put of `key` on its entry whose object `land` writes. `land` runs under the entry, beside
+    /// the check of the tiers, and makes the object only once its [`Checked`] says the tiers do not
+    /// hold the key; it says what it wrote.
     pub(super) async fn put_on_entry<T, F, Fut>(&self, key: &str, land: F) -> Result<T, Error>
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(Checked) -> Fut,
         Fut: Future<Output = Result<T, Failed>>,
     {
         self.require_live(key)?;
@@ -175,11 +199,7 @@ impl Inner {
             return Err(Error::AlreadyExists(key.to_owned()));
         }
         let seen = self.take_put(key).await?;
-        let held = self.check_tiers(key).await;
-        let landed = match held {
-            Ok(()) => land().await,
-            Err(failed) => Err(failed),
-        };
+        let landed = self.land_checked(key, land).await;
         match landed {
             Ok(value) => self.land_put(key, &seen).await.map(|()| value),
             Err(Failed::Definite(error)) => {
@@ -192,6 +212,32 @@ impl Inner {
                     key,
                     &format!("the object may not have landed: {error}"),
                 ))
+            }
+        }
+    }
+
+    /// Runs `land` beside the check of the tiers under the entry, and gives what it landed. A check
+    /// that refuses ends the landing where it stands, so nothing it wrote ahead is made the object,
+    /// and is the answer. A landing that ends before the check has answered failed before it needed
+    /// the word (its body failed, or the tier was full); the check's refusal still comes first, as
+    /// when the body was read only after the check.
+    async fn land_checked<T, F, Fut>(&self, key: &str, land: F) -> Result<T, Failed>
+    where
+        F: FnOnce(Checked) -> Fut,
+        Fut: Future<Output = Result<T, Failed>>,
+    {
+        let (pass, word) = oneshot::channel();
+        let landing = pin!(land(Checked(word)));
+        let checking = pin!(self.check_tiers(key));
+        match select(checking, landing).await {
+            Either::Left((checked, landing)) => {
+                checked?;
+                let _ = pass.send(());
+                landing.await
+            }
+            Either::Right((landed, checking)) => {
+                checking.await?;
+                landed
             }
         }
     }
@@ -212,7 +258,8 @@ impl Inner {
 
     /// The put of a held body on its entry.
     pub(super) async fn put_held_on_entry(&self, key: &str, body: Bytes) -> Result<(), Error> {
-        self.put_on_entry(key, || async move {
+        self.put_on_entry(key, |checked| async move {
+            checked.passed().await?;
             match self.level().await {
                 Level::Full => self.cold.put(key, body).await.map_err(landing),
                 Level::Critical | Level::Open => match self.hot.put(key, body.clone()).await {
@@ -239,35 +286,54 @@ impl Inner {
         hot_only: bool,
     ) -> Result<Option<PutAnswer>, Error> {
         let offered = Offered::new(body);
-        self.put_on_entry(key, || async move {
+        self.put_on_entry(key, |checked| async move {
             let full = || Failed::Definite(Error::Full(key.to_owned()));
             if matches!(self.level().await, Level::Full) {
                 if hot_only {
                     return Err(full());
                 }
-                let cold = self.cold.put_stream(key, len, offered.view()).await;
-                return cold
-                    .map(|()| None)
-                    .map_err(|error| self.sort(&offered, error));
+                checked.passed().await?;
+                return self.cold_stream(key, len, &offered).await;
             }
-            let hot = self
-                .hot
-                .put_stream_answered(key, len, offered.view(), false)
-                .await;
+            // The body is written to the hot tier where nothing reads it while the tiers are
+            // asked, and becomes the object only once they were found not to hold the key. A hot
+            // tier that writes nothing ahead takes the body when the put is published.
+            let staged = self.hot.stage_stream(key, len, offered.view(), false).await;
+            let (hot, checked) = match staged {
+                Ok(staged) => {
+                    checked.passed().await?;
+                    (staged.publish().await, None)
+                }
+                Err(error) => (Err(error), Some(checked)),
+            };
             match hot {
                 Err(Error::Full(_)) => {
                     self.latch_full();
                     if hot_only || offered.taken() > 0 {
                         return Err(full());
                     }
-                    let cold = self.cold.put_stream(key, len, offered.view()).await;
-                    cold.map(|()| None)
-                        .map_err(|error| self.sort(&offered, error))
+                    if let Some(checked) = checked {
+                        checked.passed().await?;
+                    }
+                    self.cold_stream(key, len, &offered).await
                 }
                 other => other.map_err(|error| self.sort(&offered, error)),
             }
         })
         .await
+    }
+
+    /// Lands the rest of a streamed body in the cold tier, once the tiers were found not to hold the
+    /// key. The answer says nothing of the object: its tag is the cold tier's.
+    async fn cold_stream(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        offered: &Offered<'_>,
+    ) -> Result<Option<PutAnswer>, Failed> {
+        let cold = self.cold.put_stream(key, len, offered.view()).await;
+        cold.map(|()| None)
+            .map_err(|error| self.sort(offered, error))
     }
 
     /// The error of a streamed landing: one that the body gave left nothing, and any other may

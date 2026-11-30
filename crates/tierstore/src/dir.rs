@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream;
 use tokio::fs::{self, File};
@@ -27,10 +27,12 @@ use tokio::sync::Mutex;
 
 use crate::backend::{part_page, upload_page};
 use crate::{
-    Backend, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, ReadBody, Span,
-    UploadedPart, UploadsAfter, Window,
+    Backend, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer, ReadBody,
+    Span, Staged, UploadedPart, UploadsAfter, Window,
 };
 
+#[path = "dir_commit.rs"]
+mod commit;
 #[path = "dir_entries.rs"]
 mod entries;
 #[path = "dir_list.rs"]
@@ -44,11 +46,12 @@ mod tags;
 #[path = "dir_write.rs"]
 mod write;
 
+use commit::blocking;
 use names::unique_nanos;
 use names::{NAME_LIMIT, encode, file_name, header, is_id_byte, parse_part, part_name};
 use sync::{FsyncDir, SyncDir};
 use tags::{finish, modified_of, sha256};
-use write::{create_file, join_files, named_part_files, write_object_stream, write_stream};
+use write::{create_file, join_files, named_part_files, write_stream};
 
 /// The length of the content tag that starts the file of an object: the SHA-256 of its body.
 const TAG_LEN: usize = 32;
@@ -171,7 +174,7 @@ pub struct DirBackend {
     syncer: Arc<dyn SyncDir>,
     /// Set once a sync of the root has succeeded after the subdirectory of `_entries/` was known
     /// to exist, so that the later entry writes do not sync the root again.
-    root_synced: AtomicBool,
+    root_synced: Arc<AtomicBool>,
     /// The size of the pieces in which the parts of an upload are joined.
     copy_chunk: usize,
     /// The size of the chunks of a streamed read.
@@ -400,7 +403,7 @@ impl DirBackend {
             replacing: Mutex::new(()),
             placing: Mutex::new(()),
             syncer,
-            root_synced: AtomicBool::new(false),
+            root_synced: Arc::new(AtomicBool::new(false)),
             copy_chunk: COPY_CHUNK,
             read_chunk: READ_CHUNK,
             locked_keys: false,
@@ -441,7 +444,8 @@ impl DirBackend {
     /// Syncs `dir`, whose entries a call has just changed, so that the call does not return
     /// before the change survives a power loss.
     async fn sync(&self, dir: &Path) -> Result<(), Error> {
-        self.syncer.sync_dir(dir).await.map_err(io_error(dir))
+        let (disk, dir) = (self.disk(), dir.to_owned());
+        blocking(move || disk.sync(&dir)).await?
     }
 
     /// The path of the file of the object `key`.
@@ -494,17 +498,8 @@ impl DirBackend {
     /// subdirectory, and whether an earlier sync failed, no entry write returns before the
     /// subdirectory is durable.
     async fn entry_lock(&self, key: &str) -> Result<Option<entries::EntryLock>, Error> {
-        if entries::rest(key).is_none() && !self.locked_keys {
-            return Ok(None);
-        }
-        let syncer = Arc::clone(&self.syncer);
-        let reached = move || syncer.lock_reached();
-        let lock = entries::take(self.root.join(entries::DIR), reached).await?;
-        if !self.root_synced.load(Ordering::SeqCst) {
-            self.sync(&self.root).await?;
-            self.root_synced.store(true, Ordering::SeqCst);
-        }
-        Ok(Some(lock))
+        let (disk, locked) = (self.disk(), self.locks(key));
+        blocking(move || disk.lock(locked)).await?
     }
 
     /// A name for a temporary file in `dir`, which is not listed.
@@ -534,16 +529,6 @@ impl DirBackend {
         }
     }
 
-    /// Moves the temporary file `temp` over `path`, the file of the object (the name holds the
-    /// new body whole or the old one), and syncs the directory. The temporary file is gone either
-    /// way. The caller holds the `replacing` lock.
-    async fn install(&self, temp: &Path, path: &Path) -> Result<(), Error> {
-        let renamed = fs::rename(temp, path).await;
-        let _ = fs::remove_file(temp).await;
-        renamed.map_err(io_error(path))?;
-        self.sync(path.parent().unwrap_or(&self.root)).await
-    }
-
     /// Removes the files of the object `key` if its content tag is `etag`, with the lock that
     /// replacements and deletes take held from the check to the removal, so that no other call
     /// of this backend replaces or deletes the object in between. Gives the files removed; the
@@ -567,80 +552,6 @@ impl DirBackend {
         removed.map_err(|why| classify(key, &path, &why, absent, Error::NotFound))?;
         gone.push(path);
         Ok(gone)
-    }
-
-    /// Writes the file of an object with this body to a new temporary file.
-    async fn write_temp(&self, key: &str, body: Bytes) -> Result<(PathBuf, [u8; TAG_LEN]), Error> {
-        let tag = sha256(&body);
-        let head = Bytes::copy_from_slice(&tag).chain(Bytes::from(header(key)));
-        let data = head.chain(body);
-        let temp = self.temp(&self.root);
-        match create_file(&temp, data).await {
-            Ok(()) => Ok((temp, tag)),
-            Err(why) => {
-                let _ = fs::remove_file(&temp).await;
-                Err(failed(&temp, &why))
-            }
-        }
-    }
-
-    /// Moves the temporary file `temp` to `path` if nothing is there: a hard link fails where
-    /// the name is taken. The temporary file is gone either way. Where the link was made, the
-    /// directory is synced before this returns. If that sync fails the name is removed again
-    /// (and the directory synced, best effort), so that an object that was not acknowledged is
-    /// not left visible and a retry of the create-only put can succeed; if the name cannot be
-    /// removed the error says that it may exist without being durable.
-    async fn publish(&self, temp: &Path, path: &Path, key: &str) -> Result<(), Error> {
-        // Gone on every way out, the failure to take the lock and a call dropped while it waits
-        // included.
-        let _scratch = Scratch(temp.to_owned());
-        let _entry = self.entry_lock(key).await?;
-        // The key is taken where the previous release made it, though not under the name a write
-        // makes now.
-        if let Some(old) = entries::legacy(&self.root, key)
-            && fs::try_exists(&old).await.unwrap_or(false)
-        {
-            return Err(Error::AlreadyExists(key.to_owned()));
-        }
-        let dir = path.parent().unwrap_or(&self.root);
-        let linked = fs::hard_link(temp, path).await;
-        let _ = fs::remove_file(temp).await;
-        let taken = ErrorKind::AlreadyExists;
-        linked.map_err(|e| classify(key, path, &e, taken, Error::AlreadyExists))?;
-        let Err(synced) = self.sync(dir).await else {
-            return Ok(());
-        };
-        // Under the lock of the replacements, so that the rollback is no exception to a check
-        // and a removal that no delete or replacement of this backend can split.
-        let rolled_back = {
-            let _replacing = self.replacing.lock().await;
-            fs::remove_file(path).await
-        };
-        match rolled_back {
-            Ok(()) => {
-                let _ = self.sync(dir).await;
-                Err(synced)
-            }
-            Err(why) => {
-                let text = format!(
-                    "{}: the name may exist without being durable: the directory sync failed ({synced}) and the name could not be removed ({why})",
-                    path.display()
-                );
-                Err(Error::Other(text))
-            }
-        }
-    }
-
-    /// Replaces the object `key` if it has the content tag `etag`, and gives the new tag.
-    async fn replace(&self, key: &str, body: Bytes, etag: &str) -> Result<String, Error> {
-        let located = self.locate(key).await;
-        located.map_err(|_| Error::NotFound(key.to_owned()))?;
-        let _entry = self.entry_lock(key).await?;
-        let _replacing = self.replacing.lock().await;
-        let path = self.matching(key, etag).await?.path;
-        let (temp, tag) = self.write_temp(key, body).await?;
-        self.install(&temp, &path).await?;
-        Ok(hex::encode(tag))
     }
 
     /// The directory of the upload `id` of `key`.
@@ -668,10 +579,7 @@ impl Backend for DirBackend {
 
     /// The tag is that of the file this call published: the SHA-256 of the bytes it wrote.
     async fn put_tagged(&self, key: &str, body: Bytes) -> Result<String, Error> {
-        let path = self.path(key)?;
-        let (temp, tag) = self.write_temp(key, body).await?;
-        self.publish(&temp, &path, key).await?;
-        Ok(hex::encode(tag))
+        self.create(key, body).await.map(hex::encode)
     }
 
     /// Writes the chunks to a temporary file as they arrive, and links it to the name only
@@ -696,11 +604,47 @@ impl Backend for DirBackend {
         mut body: PartBody<'_>,
     ) -> Result<String, Error> {
         let path = self.path(key)?;
-        let temp = self.temp(&self.root);
-        let _scratch = Scratch(temp.clone());
-        let tag = write_object_stream(&temp, &header(key), &mut body).await?;
-        self.publish(&temp, &path, key).await?;
+        let temp = Scratch(self.temp(&self.root));
+        let (temp, tag) = commit::stage(temp, header(key), &mut body).await?;
+        self.publish(temp, &path, key).await?;
         Ok(hex::encode(tag))
+    }
+
+    /// The answer has the tag, the SHA-256 of the body, which is what a head reads from the file.
+    async fn put_stream_answered(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        _hot_only: bool,
+    ) -> Result<Option<PutAnswer>, Error> {
+        let tag = self.put_stream_tagged(key, len, body).await?;
+        Ok(Some(PutAnswer {
+            tag,
+            modified: None,
+        }))
+    }
+
+    /// Writes the body to a temporary file and syncs it; the publication links the file to the
+    /// name and syncs the directory, as [`Backend::put_stream`] does after the last chunk.
+    async fn stage_stream<'a>(
+        &'a self,
+        key: &'a str,
+        _len: Option<u64>,
+        mut body: PartBody<'a>,
+        _hot_only: bool,
+    ) -> Result<Staged<'a>, Error> {
+        let path = self.path(key)?;
+        let temp = Scratch(self.temp(&self.root));
+        let (temp, tag) = commit::stage(temp, header(key), &mut body).await?;
+        Ok(Staged::new(async move {
+            self.publish(temp, &path, key).await?;
+            let tag = hex::encode(tag);
+            Ok(Some(PutAnswer {
+                tag,
+                modified: None,
+            }))
+        }))
     }
 
     async fn put_if_match(&self, key: &str, body: Bytes, etag: &str) -> Result<String, Error> {
@@ -720,13 +664,11 @@ impl Backend for DirBackend {
         etag: &str,
     ) -> Result<String, Error> {
         self.locate(key).await?;
-        let temp = self.temp(&self.root);
-        let _scratch = Scratch(temp.clone());
-        let tag = write_object_stream(&temp, &header(key), &mut body).await?;
+        let temp = Scratch(self.temp(&self.root));
+        let (temp, tag) = commit::stage(temp, header(key), &mut body).await?;
         let _entry = self.entry_lock(key).await?;
         let _replacing = self.replacing.lock().await;
-        let path = self.matching(key, etag).await?.path;
-        self.install(&temp, &path).await?;
+        self.install(temp, key, etag).await?;
         Ok(hex::encode(tag))
     }
 
@@ -857,15 +799,9 @@ impl Backend for DirBackend {
         if fs::try_exists(&path).await.unwrap_or(false) {
             return Err(Error::AlreadyExists(key.to_owned()));
         }
-        let temp = self.temp(&self.root);
-        let tag = match join_files(&temp, &header(key), &files, self.copy_chunk).await {
-            Ok(tag) => tag,
-            Err(error) => {
-                let _ = fs::remove_file(&temp).await;
-                return Err(error);
-            }
-        };
-        self.publish(&temp, &path, key).await?;
+        let temp = Scratch(self.temp(&self.root));
+        let tag = join_files(&temp.0, &header(key), &files, self.copy_chunk).await?;
+        self.publish(temp, &path, key).await?;
         let _ = fs::remove_dir_all(&dir).await;
         Ok(hex::encode(tag))
     }
@@ -884,13 +820,11 @@ impl Backend for DirBackend {
     ) -> Result<String, Error> {
         let dir = self.upload_dir(key, id).await?;
         let files = named_part_files(&dir, parts).await?;
-        let temp = self.temp(&self.root);
-        let _scratch = Scratch(temp.clone());
-        let tag = join_files(&temp, &header(key), &files, self.copy_chunk).await?;
+        let temp = Scratch(self.temp(&self.root));
+        let tag = join_files(&temp.0, &header(key), &files, self.copy_chunk).await?;
         let _entry = self.entry_lock(key).await?;
         let _replacing = self.replacing.lock().await;
-        let path = self.matching(key, etag).await?.path;
-        self.install(&temp, &path).await?;
+        self.install(temp, key, etag).await?;
         let _ = fs::remove_dir_all(&dir).await;
         Ok(hex::encode(tag))
     }
@@ -956,6 +890,10 @@ impl Backend for DirBackend {
 #[cfg(test)]
 #[path = "dir_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dir_stage_tests.rs"]
+mod stage_tests;
 
 #[cfg(test)]
 #[path = "dir_sync_tests.rs"]
