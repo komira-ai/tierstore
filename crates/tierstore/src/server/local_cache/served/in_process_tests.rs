@@ -244,6 +244,41 @@ async fn a_read_is_counted_as_parked_only_when_its_cells_are_not_present() {
     assert_eq!(served.launched_before_ready(), 1);
 }
 
+/// Asserts that Prepare asks the engine once per session: nothing for a tree no source holds any
+/// more, nothing again once it has asked, and nothing once every cell it asked is present; and that
+/// a source placed again with another tree forgets the tree it held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepare_asks_once_per_session_and_a_source_placed_again_forgets_its_old_tree() {
+    let served = Served::in_process("served-inproc-prepare", 1 << 30, 1 << 40);
+    let pack = pack();
+    let (digest, tree) = list(&pack, &[]);
+    served.trees.known(digest, "jobs", tree.clone());
+    let forgotten = served.trees.open(&digest).await.unwrap();
+    assert!(served.trees.release("jobs"));
+    assert_eq!(served.trees.prepare(&digest, &forgotten), 0);
+    assert!(served.engine.ensures().is_empty());
+    served.trees.known(digest, "jobs", tree.clone());
+    let session = served.trees.open(&digest).await.unwrap();
+    assert!(served.trees.prepare(&digest, &session) > 0);
+    let asked = served.engine.ensures().len();
+    assert_eq!(served.trees.prepare(&digest, &session), 0);
+    let entry = served.store.entry(&packs(&tree)[0]).unwrap();
+    for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+        entry.publish(cell, pack.bytes()).unwrap();
+    }
+    session.parked();
+    assert_eq!(served.launched_before_ready(), 0);
+    assert_eq!(served.trees.prepare(&digest, &session), 0);
+    assert_eq!(served.engine.ensures().len(), asked);
+    let (other, other_list) = list(&pack, &[("two/file", "cas/pack/two")]);
+    served.trees.known(other, "jobs", other_list);
+    assert!(matches!(
+        served.trees.open(&digest).await,
+        Err(ServeError::Unknown(_))
+    ));
+    assert!(served.trees.holds("jobs"));
+}
+
 /// Asserts that a session served through the mount protocol (the FUSE front) is not read in
 /// this process, and one read in this process has no tree of the mount protocol.
 #[cfg(target_os = "linux")]

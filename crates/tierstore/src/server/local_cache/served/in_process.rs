@@ -185,9 +185,11 @@ impl InProcTree {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let Some(held) = self.packs.get(pack as usize) else {
-            return Err(ReadFailure::Unreadable(node));
-        };
+        // Every pack of the list was opened with the tree.
+        let held = self
+            .packs
+            .get(pack as usize)
+            .ok_or(ReadFailure::Unreadable(node))?;
         // The list was checked whole at open: a file's span lies inside its pack, so `at + offset`
         // (`offset` below the file's size) fits; `len` is at most the size asked, a READ's count.
         let (start, count) = (at + offset, len as usize);
