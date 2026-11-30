@@ -117,14 +117,14 @@ use super::front::{InvalidFlags, S3Tls, server_config};
 use super::handoff::Handoff;
 use super::launch::{Launch, Refused, resolve};
 use super::listen::joined;
-use super::local_cache::LocalTierFailure;
+use super::local_cache::large::stack as read_path;
+use super::local_cache::{LocalTierFailure, SystemDisk};
 use super::lock::check_lock_path;
 use super::oci::{self, OciAuth, OciLimits, OciMetrics, OciPrefix, Upstream};
 
 #[path = "cli_s3.rs"]
 mod s3_tier;
 pub(super) use s3_tier::S3Flags;
-#[cfg(test)]
 pub(super) use s3_tier::s3_backend;
 use s3_tier::s3_tier;
 
@@ -905,7 +905,9 @@ pub(super) fn checked(settings: &Settings) -> Result<(), Error> {
         Settings::Cache(cache) => {
             let server = server_config(&cache.front, clock, false)?;
             // The `[oci]` table, with the checks a start makes of it.
-            oci_setup_of(&cache.oci, &server, false).map(drop)
+            oci_setup_of(&cache.oci, &server, false)?;
+            // `[cache]`: its root and its budgets on their file system, as a start checks them.
+            Ok(read_path::check(cache, &SystemDisk)?)
         }
         Settings::Combined(combined) => {
             relations(&combined.node)?;
