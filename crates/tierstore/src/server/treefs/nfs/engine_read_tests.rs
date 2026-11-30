@@ -16,7 +16,7 @@ use nfsserve::nfs::{ftype3, nfsstat3};
 use nfsserve::vfs::NFSFileSystem as _;
 use tierstore_fetch_api::TREE_LOST_CAUSE;
 use tierstore_fetch_api::engine::WaitOutcome;
-use tierstore_fetch_api::entry::{Entry as _, EvictStep};
+use tierstore_fetch_api::entry::{Entry as _, EntryStore as _, EvictStep};
 use tierstore_fetch_api::ids::{ByteRange, CellRun, PackId};
 use tierstore_fetch_api::list::{ListL2 as _, NodeIndex};
 use tierstore_list::{NodeKind, TreeListL2};
@@ -411,7 +411,8 @@ async fn a_served_read_that_outwaits_the_patience_is_jukebox_and_the_next_answer
 
 /// Asserts that a file of a tree whose L2 list is known but whose session was never opened (a
 /// tree prepared with `prepare_prefetch = "none"`, not yet mounted) is read through the cache, as
-/// a tree with no L2 sidecar is: the cache fills it, and the engine is not asked.
+/// a tree with no L2 sidecar is: its bytes come from the cache, with no entry of the read path's
+/// store opened and no wait on the engine.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_of_a_tree_with_no_open_session_is_read_through_the_cache() {
     let live = Live::new("nfs-engine-no-session").await;
@@ -431,6 +432,6 @@ async fn a_file_of_a_tree_with_no_open_session_is_read_through_the_cache() {
     let (data, eof) = fs.read(here, 0, 4096).await.unwrap();
     assert_eq!(data, live.bench.pack.content(0));
     assert!(eof);
-    assert!(fills(&live.cache) > 0);
+    assert!(served.store.packs().is_empty());
     assert!(served.engine.waits().is_empty());
 }

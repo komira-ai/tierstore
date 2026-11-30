@@ -41,7 +41,7 @@ fn list(pack: &Pack, extra: &[(&str, &str)]) -> (TreeDigest, Arc<TreeListL2<Vec<
                     key: Arc::from(*key),
                     offset: 0,
                 }),
-                sha256: None,
+                sha256: Some(TreeDigest::of(&[0u8; 10])),
             },
         });
     }

@@ -36,7 +36,7 @@ MANIFEST_SHA256 = {
     "crates/tierstore-testkit/Cargo.toml": "2c053e92698f7d164e9e8d4b79b0cc410a0c1f57d4755f2b9a32245d249d2301",
     "crates/tierstore-tree/Cargo.toml": "39fc0c1be597d7a56e98dcc08bc554283553e33365f8fcab2e1b56be4050cf37",
     "crates/tierstore-trees-api/Cargo.toml": "4b8990bf0ca4b6ed4733ef744206d7a87dcec968d66706b09c4f14c26b4c6a76",
-    "crates/tierstore/Cargo.toml": "5086ba6e2ede97bbcab1aac7ce55cc68901691eb3ddc29a5fb5794736a0cb9d4",
+    "crates/tierstore/Cargo.toml": "d8dcd9ca064d3e0d36cf25e292622f4510e563f06e51e383583a282533956c54",
     "crates/tsfuse/Cargo.toml": "14e6506fc7c08fe6821f97d381f45b78987ba43c73452bf4992226097c73ebf3",
     "crates/xtask/Cargo.toml": "c41955a9c927ade049d51e3ae8f6a6e4ed2329fefded0c73ec4c541e35499685",
     "rust-toolchain.toml": "e3a213e0d222e94d213cafbc20932eb3f76c643b4dd63756acf95192df2aa310",
