@@ -15,8 +15,9 @@
 //! The sidecar, and the list when it is read, is opened through the cache as the S3 front opens
 //! an object ([`Backend::open_read`]): held by the cache, it is read from the cache's file; else
 //! it is one GET of the store, its bytes given as they arrive and copied into the cache beside the
-//! read, with no HEAD before or after it and no wait for the copy to be kept. A fresh tree's
-//! sidecar is in no node's cache, so this GET is most of the read.
+//! read, with no HEAD before or after it and no wait for the copy to be kept. A read that finds a
+//! copy of the object already being made, no fill permit free, or a cache that holds no lock, is
+//! the same one GET with no copy kept.
 //!
 //! A tree whose sidecar is not there (the store answers it has no such object) is placed from the
 //! list `cas/l/<id>` the ref names, as the release before the sidecar placed every tree: the list
@@ -53,9 +54,10 @@
 //! not answer).
 //!
 //! A preparation holds its tree's list whole (at most 256 MiB) while it reads it, and the list and
-//! the walk of it while it makes the tree. So the reading and the making take a turn of the
-//! node's (`trees.prepare_concurrency` at once, `local_cache/preparations.rs`) and give it back
-//! once the tree is placed or refused, before the files are read. A preparation waits for its turn
+//! the walk of it while it makes the tree, and the spans of the walk until they are grouped and
+//! queued. So the reading, the making and the grouping take a turn of the node's
+//! (`trees.prepare_concurrency` at once, `local_cache/preparations.rs`) and give it back once the
+//! tree is refused, or placed and its reads queued, before the files are read. A preparation waits for its turn
 //! holding nothing of its list; a release of its source ends the wait, or the read of the list,
 //! at once, and a stop of the process fails a preparation still waiting.
 //!
@@ -115,11 +117,14 @@ pub(super) struct Job {
     pub timings: Kept,
 }
 
-/// The tree a preparation placed, what to read of it, and how long it took.
-struct Made {
+/// The tree a preparation placed, what to read of it, how long it took, and the node's turn it
+/// still holds: given back once the reads are queued, so that the spans of no more than
+/// `trees.prepare_concurrency` trees are held at once.
+struct Made<'a> {
     tree: TreeDigest,
     reads: Reads,
     timings: Timings,
+    turn: (SemaphorePermit<'a>, Preparing),
 }
 
 /// What a preparation reads of the tree it placed: the files of a version 1 list, each alone, or
@@ -191,6 +196,7 @@ pub(super) async fn run(shared: Arc<Shared>, job: Job) {
             .ok()
             .and_then(|groups| admit(&shared.queued, groups, room))
     };
+    drop(made.turn);
     let Some(queued) = queued else {
         let why = if lazy {
             ""
@@ -236,11 +242,12 @@ pub(super) async fn run(shared: Arc<Shared>, job: Job) {
 /// when the tree is placed, the placement is left to the preparation that holds the source now,
 /// or, if none does, removed here, since the release may have looked for it before it was made.
 /// Each step is timed as it ends (module `timings`), and a tree placed with the times of all.
-async fn place(shared: &Shared, job: &Job) -> Result<Made, Stage> {
+async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
     let mut stage = job.stage.subscribe();
     let mut laps = Laps::new(&shared.cache, job.began_ms);
-    // Held until the tree is placed or refused: the list and its walk are dropped by then.
-    let _turn = turn(shared, &mut stage, &mut laps).await?;
+    // Held until the tree is refused, or placed and its reads queued (`run`): the list is dropped
+    // by then, and the spans of its walk grouped.
+    let turn = turn(shared, &mut stage, &mut laps).await?;
     // A release ends the read of the list at once, and gives the turn back.
     let read = tokio::select! {
         biased;
@@ -311,6 +318,7 @@ async fn place(shared: &Shared, job: &Job) -> Result<Made, Stage> {
                 tree: created.tree,
                 reads,
                 timings: laps.placed(),
+                turn,
             })
         }
         Owner::Newer => Err(Stage::Released),

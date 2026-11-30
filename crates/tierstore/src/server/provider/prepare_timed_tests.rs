@@ -183,6 +183,8 @@ async fn a_tree_with_no_sidecar_is_timed_and_its_sidecar_not_asked_for_again() {
         "the store was asked for the sidecar"
     );
 
+    // The list's copy is kept once the first read has passed: the second finds it kept.
+    settled(&rig.bench.rig.cache).await;
     assert_eq!(prepared(&rig, "js.2", &key).await, Stage::Placed);
     assert_eq!((asked(Op::Head), asked(Op::Get)), before);
     assert_eq!(rig.bench.rig.calls_on(Op::Get, &key), 1);
