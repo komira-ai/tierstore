@@ -291,18 +291,13 @@ impl NodeFs {
     }
 
     /// The frontend, reading the files of the trees served from the read path through a reply
-    /// path for the connection of `negotiated`, with `pool` idle pipes and buffers, and parked on
-    /// the runtime of the core's calls, each at most `fs.fetch_timeout`.
+    /// path of `config` (`ReplyConfig::for_session` of the connection), and parked on the runtime
+    /// of the core's calls, each at most `fs.fetch_timeout`.
     ///
     /// # Errors
     /// What the system said when the reply path's first pipe could not be made.
-    pub(super) fn reading_trees(
-        mut self,
-        negotiated: &Negotiated,
-        pool: usize,
-    ) -> io::Result<Self> {
-        let path =
-            ReplyPath::new(ReplyConfig::for_session(negotiated, pool)).map_err(io::Error::other)?;
+    pub(super) fn reading_trees(mut self, config: ReplyConfig) -> io::Result<Self> {
+        let path = ReplyPath::new(config).map_err(io::Error::other)?;
         let (parker, bound) = self.core.parker();
         self.reads = Some(TreeReads::new(Arc::new(path), parker, Some(bound)));
         Ok(self)
@@ -561,3 +556,7 @@ mod tests;
 #[cfg(test)]
 #[path = "node_fs_put_tests.rs"]
 mod put_tests;
+
+#[cfg(test)]
+#[path = "node_fs_served_tests.rs"]
+mod served_tests;

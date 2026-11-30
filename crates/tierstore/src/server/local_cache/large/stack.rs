@@ -456,7 +456,7 @@ impl Stack {
     /// The trees the mount provider serves over this read path.
     #[cfg(target_os = "linux")]
     #[must_use]
-    pub(crate) fn served(&self) -> Arc<ServedTrees> {
+    pub(in crate::server) fn served(&self) -> Arc<ServedTrees> {
         self.served.clone()
     }
 

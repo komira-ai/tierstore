@@ -259,6 +259,9 @@ async fn launch_before_ready_counts_a_read_before_prepare_finishes() {
     }
     session.parked();
     assert_eq!(served.launched_before_ready(), 1);
+    // Prepare is done for good: a later park asks nothing of the entries.
+    session.parked();
+    assert_eq!(served.launched_before_ready(), 1);
     let ReadStep::Served(bytes) = read(&tree, "bin/tool") else {
         panic!("a read of present cells is served");
     };
@@ -266,4 +269,82 @@ async fn launch_before_ready_counts_a_read_before_prepare_finishes() {
     let at = usize::try_from(*offset).expect("an offset");
     let len = usize::try_from(*size).expect("a size");
     assert_eq!(bytes, rig.bench.pack.bytes()[at..at + len]);
+}
+
+/// Asserts that with `trees.prepare_prefetch = "none"` a tree the admission refuses is refused at
+/// the first `Mount`, which opens its session, with the admission's reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_none_the_first_mount_answers_the_refusal_of_the_admission() {
+    let config = TreesConfig {
+        prepare_prefetch: PreparePrefetch::None,
+        ..TreesConfig::default()
+    };
+    let (rig, served) = served_rig("prov-served-none-refused", config, 1 << 30, 0).await;
+    rig.prepared("js.1", 0);
+    let path = Rig::place_of("js.1", 0);
+    until("the tree is placed", || served.trees.holds(&path)).await;
+    let why = ReserveError::Enospc {
+        estimate: pack_size(&rig),
+        held: 0,
+        available: 0,
+    };
+    assert_eq!(rig.provider.mount(source("js.1", 0)).await, refused(&why));
+    assert!(served.trees.at(&path).is_none());
+}
+
+/// Asserts that a tree with no L2 sidecar, on a node that serves trees from its read path, is
+/// placed and mounted as before, and is not served from the read path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tree_with_no_sidecar_is_not_served_from_the_read_path() {
+    let (rig, served) = roomy("prov-served-no-sidecar").await;
+    let key = rig
+        .put_list(&super::testing::list_of(&rig.bench.pack))
+        .await;
+    rig.provider
+        .prepare(source("js.1", 0), &key, super::testing::READ_ONLY)
+        .expect("prepared");
+    rig.provider
+        .mount(source("js.1", 0))
+        .await
+        .expect("mounted");
+    let path = Rig::place_of("js.1", 0);
+    assert!(!served.trees.holds(&path));
+    assert!(served.trees.at(&path).is_none());
+    assert!(served.engine.ensures().is_empty());
+}
+
+/// Asserts the bookkeeping of the served trees at its edges: Prepare asks nothing a second time
+/// of a session, nor of a tree no source holds; a source registered again with another tree
+/// gives up the first, which goes once nobody holds it; a release of a source not known is
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_served_trees_ask_once_follow_a_source_to_its_new_tree_and_ignore_the_unknown() {
+    let (rig, served) = roomy("prov-served-edges").await;
+    rig.mounted("js.1", 0).await;
+    let path = Rig::place_of("js.1", 0);
+    let session = served.trees.at(&path).expect("served");
+    let digest = crate::tree_list_digest(&rig.key).expect("a digest");
+    let asked = served.engine.ensures().len();
+    assert_eq!(served.trees.prepare(&digest, &session), 0);
+    assert_eq!(served.engine.ensures().len(), asked);
+    let other = crate::TreeDigest::from_bytes([7; 32]);
+    assert_eq!(served.trees.prepare(&other, &session), 0);
+    let mut list = super::testing::list_of(&rig.bench.pack);
+    list.entries.truncate(1);
+    let v2 = list.encode_v2().expect("a list");
+    let l2 = tierstore_list::TreeListL2::open(super::testing::sidecar_of(&rig.bench.pack, &v2))
+        .expect("a sidecar");
+    let newer = crate::TreeDigest::of(&v2);
+    served.trees.known(newer, &path, Arc::new(l2));
+    assert!(matches!(
+        served.trees.open(&digest).await,
+        Err(crate::server::local_cache::served::ServeError::Unknown(_))
+    ));
+    assert!(
+        served.trees.at(&path).is_none(),
+        "the new tree has no session yet"
+    );
+    assert!(!served.trees.release("mount-provider/nobody/0"));
+    assert!(served.trees.release(&path));
+    assert!(!served.trees.holds(&path));
 }
