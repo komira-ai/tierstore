@@ -122,9 +122,10 @@ impl LocalCache {
     /// The successor's step of `written` (or of the end of the connection): a cache that waits for
     /// the lock takes the write role with `received`, the descriptor its predecessor handed over.
     /// It does what a take of the lock does ([`tick`](Self::tick)'s [`Tick::Took`]: `.stage/`
-    /// emptied, `obj/` scanned again, the index replaced) and is then read-write; until
-    /// [`predecessor_gone`](Self::predecessor_gone) it offers the lock to no successor of its own.
-    /// It blocks for as long as the scan takes: call it from a thread that may block.
+    /// emptied, `obj/` read again where it changed since the open, the index replaced) and is then
+    /// read-write; until [`predecessor_gone`](Self::predecessor_gone) it offers the lock to no
+    /// successor of its own.
+    /// It blocks for as long as the take reads the directory: call it from a thread that may block.
     ///
     /// A cache that does not wait for the lock (it took it at a tick, once its predecessor unlocked,
     /// or takes none) only closes `received`: [`Tick::Held`].

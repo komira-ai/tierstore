@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::Meta;
 
 use super::extents::ExtentTable;
-use super::layout::Origin;
+use super::layout::{Origin, Whole};
 use super::pin_set::PinSet;
 
 /// One object.
@@ -26,6 +26,10 @@ pub(super) struct Entry {
     used: u64,
     /// Where the bytes came from: an entry of origin `span` is not an object of the upstream.
     pub(super) origin: Origin,
+    /// The time of last change of the data file when a scan found it, in milliseconds: the seed
+    /// of the order, kept so that the index can be made again from this one (see
+    /// [`Index::listed`]). Zero for an object the cache put in itself.
+    seed: u64,
 }
 
 impl Entry {
@@ -80,9 +84,21 @@ impl Index {
     pub(super) fn insert_from(
         &mut self,
         hex: &str,
+        meta: (u64, String, u64),
+        checked: Option<u64>,
+        origin: Origin,
+    ) {
+        self.insert_seeded(hex, meta, checked, origin, 0);
+    }
+
+    /// [`insert_from`](Self::insert_from), with `seed` as the seed of the order.
+    fn insert_seeded(
+        &mut self,
+        hex: &str,
         (size, tag, modified): (u64, String, u64),
         checked: Option<u64>,
         origin: Origin,
+        seed: u64,
     ) {
         let _ = self.detach(hex);
         let used = self.next;
@@ -94,12 +110,44 @@ impl Index {
             checked,
             used,
             origin,
+            seed,
         };
         self.order.insert(used, hex.to_owned());
         self.entries.insert(hex.to_owned(), entry);
         self.bytes += size;
         // An object written over is still the one the trees pin.
         self.pins.resize(hex, size);
+    }
+
+    /// Adds an object a scan found on the disk, as [`insert_from`](Self::insert_from) does with no
+    /// time of check (how long ago the upstream last held this version is not known), keeping
+    /// the time of its data file as the seed of the order.
+    pub(super) fn insert_found(&mut self, listed: Whole) {
+        let Whole {
+            hex,
+            size,
+            tag,
+            modified,
+            origin,
+            used,
+        } = listed;
+        self.insert_seeded(&hex, (size, tag, modified), None, origin, used);
+    }
+
+    /// The objects whose names `wanted` says yes to, as a scan of their files would list them:
+    /// what each entry says of its object, and the seed of its order.
+    pub(super) fn listed(&self, wanted: impl Fn(&str) -> bool) -> Vec<Whole> {
+        let entries = self.entries.iter().filter(|(hex, _)| wanted(hex));
+        entries
+            .map(|(hex, entry)| Whole {
+                hex: hex.clone(),
+                size: entry.size,
+                tag: entry.tag.clone(),
+                modified: entry.modified,
+                origin: entry.origin,
+                used: entry.seed,
+            })
+            .collect()
     }
 
     /// Takes the right to check the object `hex` against the upstream, if a check is due at

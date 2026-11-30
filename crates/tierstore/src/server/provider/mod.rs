@@ -86,6 +86,8 @@ mod check_upstream_tests;
 #[cfg(test)]
 mod groups_tests;
 #[cfg(test)]
+mod handed_tests;
+#[cfg(test)]
 mod names_tests;
 #[cfg(test)]
 mod prepare_bound_tests;

@@ -25,6 +25,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::rescan::{Snapshot, Stamp};
+
 /// The directory of the objects.
 const OBJECTS: &str = "obj";
 
@@ -51,7 +53,7 @@ pub(super) struct Name {
 
 /// Whether `text` is the lower-case hex of a SHA-256.
 pub(in crate::server) fn is_digest(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    text.len() == 64 && is_digest_text(text)
 }
 
 /// The on-disk name of `key`.
@@ -163,6 +165,40 @@ pub(super) struct Found {
     pub used: u64,
 }
 
+/// What the index holds of one whole object: what its sidecar says, and the seed of its recency.
+/// A scan gives it of the files ([`Found`]); the take of the write role also takes it from the
+/// index of a read-only open, for the objects of a directory that did not change (`rescan`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Whole {
+    pub hex: String,
+    pub size: u64,
+    pub tag: String,
+    pub modified: u64,
+    pub origin: Origin,
+    /// The time of last change of the data file when it was read, in milliseconds.
+    pub used: u64,
+}
+
+impl From<Found> for Whole {
+    fn from(found: Found) -> Self {
+        let Sidecar {
+            size,
+            tag,
+            modified,
+            origin,
+            ..
+        } = found.sidecar;
+        Self {
+            hex: found.hex,
+            size,
+            tag,
+            modified,
+            origin,
+            used: found.used,
+        }
+    }
+}
+
 /// What the scan found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Scanned {
@@ -173,6 +209,54 @@ pub(super) struct Scanned {
     /// The entries of the previous release's fill keys that were given the name of their digest:
     /// the old name, and the new one (a pins file of that release names the old).
     pub renamed: HashMap<String, String>,
+    /// The directories of objects (`obj/<aa>/<bb>`) that were read.
+    pub dirs: usize,
+}
+
+/// A directory of objects, `obj/<aa>/<bb>`, as it was when it was listed.
+pub(super) struct Leaf {
+    pub path: PathBuf,
+    /// The four digits its two names make, if each is two of the digits a name of an object
+    /// starts with: the first four digits of the names of the objects it may hold.
+    pub digits: Option<[u8; 4]>,
+    /// Its stamp when it was listed, before its files were.
+    pub stamp: Stamp,
+}
+
+/// The directories of objects under `root`, in no order; none if `obj/` cannot be read, and one
+/// whose kind cannot be read is left out, as a file is.
+pub(super) fn leaves(root: &Path) -> Vec<Leaf> {
+    let pair = |path: &Path| {
+        let name = path.file_name()?.to_str()?;
+        (name.len() == 2 && is_digest_text(name)).then(|| name.as_bytes().to_owned())
+    };
+    let leaf = |first: &Option<Vec<u8>>, path: PathBuf| {
+        let stamp = Stamp::of(&std::fs::metadata(&path).ok()?)?;
+        let digits = first.clone().zip(pair(&path));
+        let digits = digits.and_then(|(a, b)| [a, b].concat().try_into().ok());
+        Some(Leaf {
+            path,
+            digits,
+            stamp,
+        })
+    };
+    let mut leaves = Vec::new();
+    for first in children(&objects_dir(root), Path::is_dir) {
+        let head = pair(&first);
+        let below = children(&first, |_| true).into_iter();
+        leaves.extend(below.filter_map(|path| leaf(&head, path)));
+    }
+    leaves
+}
+
+/// The four digits of the directory the files of the object `hex` are in.
+pub(super) fn digits_of(hex: &str) -> Option<[u8; 4]> {
+    hex.as_bytes().get(..4)?.try_into().ok()
+}
+
+/// Whether `text` is made of lower-case hex digits alone.
+fn is_digest_text(text: &str) -> bool {
+    text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Empties the stage directory (making it if it is not there): a fill that was running when the
@@ -247,9 +331,55 @@ fn is_sidecar(path: &Path) -> bool {
 /// What the system said about making the directory.
 pub(super) fn scan(root: &Path) -> io::Result<Scanned> {
     make_dirs(root, &objects_dir(root))?;
-    let mut scanned = walk(root, true);
-    rename_fill_entries(root, &mut scanned);
-    Ok(scanned)
+    let leaves: Vec<PathBuf> = leaves(root).into_iter().map(|leaf| leaf.path).collect();
+    Ok(scan_leaves(root, &leaves, &|_| false))
+}
+
+/// What [`scan`] does, of the directories `leaves` alone: the take of the write role reads again
+/// only the directories that changed since the read-only open (`rescan`). `taken` says which names
+/// the objects of the other directories have, which an entry of an old fill key is not renamed to.
+pub(super) fn scan_leaves(
+    root: &Path,
+    leaves: &[PathBuf],
+    taken: &dyn Fn(&str) -> bool,
+) -> Scanned {
+    let mut scanned = Scanned::default();
+    for leaf in leaves {
+        let _ = walk_leaf(root, leaf, true, &mut scanned);
+    }
+    rename_fill_entries(root, &mut scanned, taken);
+    scanned
+}
+
+/// Removes the data file and the sidecar of every name of an object in the directories of objects
+/// under `root`: what a take does when it was told of more deleted names than it notes, so that no
+/// object is trusted. A name is one a file or a directory in them has (a data file's, or a
+/// sidecar's without its ending).
+///
+/// # Errors
+/// What the system said about a path that is there and could not be removed (a directory at the
+/// path of a data file).
+pub(super) fn clear_objects(root: &Path) -> io::Result<()> {
+    for leaf in leaves(root) {
+        let names: HashSet<String> = children(&leaf.path, |_| true)
+            .iter()
+            .filter_map(|path| {
+                let name = path.file_name()?.to_str()?;
+                let hex = name.strip_suffix(SIDECAR).unwrap_or(name);
+                is_digest(hex).then(|| hex.to_owned())
+            })
+            .collect();
+        for hex in names {
+            for path in [data_path(root, &hex), meta_path(root, &hex)] {
+                if let Err(why) = std::fs::remove_file(&path)
+                    && why.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(why);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The digest of an entry that the previous release kept under the key `_tiering/fill/<sha256>`
@@ -264,7 +394,7 @@ fn old_fill_digest(key: &str) -> Option<String> {
 /// of change stays). If the digest name is taken the old entry is removed: it holds the same
 /// bytes. An entry that cannot be renamed is removed too, which costs a refill. Each step leaves
 /// a state the scan reads back whole or deletes, so a crash in the middle loses at most the entry.
-fn rename_fill_entries(root: &Path, scanned: &mut Scanned) {
+fn rename_fill_entries(root: &Path, scanned: &mut Scanned, elsewhere: &dyn Fn(&str) -> bool) {
     let found = std::mem::take(&mut scanned.found);
     let mut taken: HashSet<String> = found.iter().map(|entry| entry.hex.clone()).collect();
     for entry in found {
@@ -272,7 +402,7 @@ fn rename_fill_entries(root: &Path, scanned: &mut Scanned) {
             scanned.found.push(entry);
             continue;
         };
-        let moved = if taken.contains(&digest) {
+        let moved = if taken.contains(&digest) || elsewhere(&digest) {
             // The digest entry holds the same bytes: the pins of the old name go to it.
             scanned.renamed.insert(entry.hex.clone(), digest.clone());
             None
@@ -329,7 +459,31 @@ fn rename_entry(root: &Path, entry: &Found, digest: &str) -> Option<Found> {
 /// is what a cache that does not hold the lock of its directory may do: the file may be the
 /// middle of a publish by the one that does. A directory that is not there has no objects.
 pub(super) fn read_only_scan(root: &Path) -> Scanned {
-    walk(root, false)
+    read_only_noting(root, &|| 0).0
+}
+
+/// [`read_only_scan`], and what it saw of each directory it read, for the take of the write role
+/// (`rescan`): the stamp each directory had when it was listed, and `now`, the cache's clock read
+/// once before the first was. Every stamp is taken after that reading, so a change made after a
+/// directory's stamp was taken has a time later than the reading, less a system's granularity.
+pub(super) fn read_only_noting(root: &Path, now: &dyn Fn() -> u64) -> (Scanned, Snapshot) {
+    let mut scanned = Scanned::default();
+    let mut snapshot = Snapshot::default();
+    let read_at = now();
+    for leaf in leaves(root) {
+        let before = scanned.found.len();
+        let whole = walk_leaf(root, &leaf.path, false, &mut scanned);
+        let renamed = scanned.found[before..]
+            .iter()
+            .any(|found| old_fill_digest(&found.sidecar.key).is_some());
+        if let Some(digits) = leaf.digits
+            && whole
+            && !renamed
+        {
+            snapshot.note(digits, leaf.stamp, read_at);
+        }
+    }
+    (scanned, snapshot)
 }
 
 /// Removes `path` if `delete`, and says whether it did.
@@ -341,30 +495,32 @@ fn discard(path: &Path, delete: bool) -> u64 {
     }
 }
 
-/// The walk of [`scan`] and [`read_only_scan`]: `delete` says whether what is not whole goes.
-fn walk(root: &Path, delete: bool) -> Scanned {
-    let mut scanned = Scanned::default();
-    let objects = objects_dir(root);
-    for first in children(&objects, Path::is_dir) {
-        for second in children(&first, Path::is_dir) {
-            let (sidecars, data): (Vec<PathBuf>, Vec<PathBuf>) = children(&second, Path::is_file)
-                .into_iter()
-                .partition(|p| is_sidecar(p));
-            for path in data {
-                match whole(root, &path) {
-                    Some(found) => scanned.found.push(found),
-                    None => scanned.discarded += discard(&path, delete),
-                }
-            }
-            // After the data files: a sidecar is kept only by a data file that is still there.
-            for path in sidecars {
-                if !path.with_extension("").is_file() {
-                    scanned.discarded += discard(&path, delete);
-                }
+/// Reads the directory of objects `leaf` into `scanned`, as [`scan`] and [`read_only_scan`] do:
+/// `delete` says whether what is not whole goes. Says whether every file in it was part of a whole
+/// object.
+fn walk_leaf(root: &Path, leaf: &Path, delete: bool, scanned: &mut Scanned) -> bool {
+    scanned.dirs += 1;
+    let mut whole_only = true;
+    let (sidecars, data): (Vec<PathBuf>, Vec<PathBuf>) = children(leaf, Path::is_file)
+        .into_iter()
+        .partition(|p| is_sidecar(p));
+    for path in data {
+        match whole(root, &path) {
+            Some(found) => scanned.found.push(found),
+            None => {
+                whole_only = false;
+                scanned.discarded += discard(&path, delete);
             }
         }
     }
-    scanned
+    // After the data files: a sidecar is kept only by a data file that is still there.
+    for path in sidecars {
+        if !path.with_extension("").is_file() {
+            whole_only = false;
+            scanned.discarded += discard(&path, delete);
+        }
+    }
+    whole_only
 }
 
 /// A prefix for the staging files of one cache that no other cache has: the process id, the time

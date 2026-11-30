@@ -1,0 +1,98 @@
+//! The provider of a successor that took the write role with the lock its predecessor handed over,
+//! over a cache of many objects: what it answers once the take is done, and that the take did not
+//! read the cache again.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
+use super::Provider;
+use super::testing::{READ_ONLY, Rig, settings, source};
+use crate::Op;
+use crate::server::local_cache::Tick;
+use crate::server::local_cache::testing::{age, pattern};
+use crate::server::local_cache::trees::testing::Bench;
+use crate::server::lock::Received;
+
+/// The objects the predecessor's cache holds beside the tree.
+const MANY: usize = 200;
+
+/// A time of the cache's clock long after the time `testing::age` stamps the tree with.
+const LATER_MS: u64 = 4_000_000_000_000;
+
+/// The directories of objects (`obj/<aa>/<bb>`) of the cache at `root`.
+fn object_dirs(root: &Path) -> Vec<PathBuf> {
+    let listed = |dir: &Path| -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        entries.filter(|path| path.is_dir()).collect()
+    };
+    listed(&root.join("obj"))
+        .iter()
+        .flat_map(|first| listed(first))
+        .collect()
+}
+
+/// Sets `mode` on every directory of objects of the cache at `root`.
+fn set_modes(root: &Path, dirs: &[PathBuf], mode: u32) {
+    assert!(dirs.iter().all(|dir| dir.starts_with(root)));
+    for dir in dirs {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+/// Asserts that a successor whose cache opened read-only beside a predecessor holding many
+/// objects, and was handed the lock when the predecessor's writes ended, takes the write role
+/// without reading again a directory of objects its open read (none can be listed after the open,
+/// and every object is still held), and then answers a `Prepare` and a `Mount` of a source whose
+/// tree's files are already in the cache, reading none of them from the upstream again. It would
+/// catch a take that reads every sidecar of the cache before the successor serves the mount
+/// provider, the window of a hand-over as long as the cache is large.
+#[tokio::test]
+async fn a_successor_over_a_cache_of_many_objects_mounts_without_reading_them_again() {
+    let rig = Rig::new("prov-handed-many").await;
+    let _ = rig.mounted("js.0", 0).await;
+    rig.filled().await;
+    let cache = &rig.bench.rig;
+    for n in 0..MANY {
+        let key = format!("cas/b/object-{n}");
+        cache.put(&key, &pattern(16)).await;
+        let _ = cache.cache.get(&key, None).await.unwrap();
+    }
+    let holder = cache.locked();
+    let root = cache.config.path.clone();
+    age(&root);
+    cache.clock.set(LATER_MS);
+    let successor = cache.locked();
+    let provider = Provider::with(
+        Bench::reopen(successor.clone()),
+        successor.clone(),
+        settings(),
+    );
+    let objects = successor.held();
+    assert!(objects.1 > MANY);
+    let dirs = object_dirs(&root);
+    set_modes(&root, &dirs, 0o311);
+
+    let (path, fd) = holder.lock_to_hand().unwrap().unwrap();
+    let received = Received::of(fd, &path).unwrap();
+    holder.hand_writes();
+    assert_eq!(successor.take_handed(received).unwrap(), Tick::Took);
+    let taken = successor.last_take().unwrap();
+    assert_eq!((taken.read_dirs, taken.read_objects), (0, 0));
+    assert_eq!(successor.held(), objects);
+
+    let pack = rig.bench.pack.key.clone();
+    let gets = cache.calls_on(Op::Get, &pack);
+    provider
+        .prepare(source("js.1", 0), &rig.key, READ_ONLY)
+        .unwrap();
+    let mounted = provider.mount(source("js.1", 0)).await.unwrap();
+    assert_eq!(mounted, Rig::path_of("js.1", 0));
+    assert_eq!(
+        cache.calls_on(Op::Get, &pack),
+        gets,
+        "a file read from the upstream"
+    );
+    set_modes(&root, &dirs, 0o755);
+}
