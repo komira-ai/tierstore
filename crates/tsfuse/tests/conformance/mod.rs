@@ -34,7 +34,7 @@ use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -624,6 +624,23 @@ pub fn tree_options(fsname: &str) -> MountOptions {
         allow_other: false,
         ..MountOptions::tree(fsname)
     }
+}
+
+/// Held by a check of a binary whose checks stop their readers while a caller holds a file open
+/// in the mount, for as long as the check has its mount, so that the checks of the binary run one
+/// after another.
+///
+/// A fork (a child of a check, `fusermount3`) copies every descriptor of the process, and its exec
+/// closes the copies in the order of their numbers; the close of a file of a FUSE mount sends a
+/// FLUSH and waits for its answer. A child that meets the file of a mount whose readers are
+/// stopped waits for the connection to end, and the connection ends only when every descriptor of
+/// it is closed, the copies the child holds among them: the child, and the caller that waits for
+/// its own FLUSH, wait for each other, with the lock of [`one_at_a_time`] held by the check that
+/// forked, which every other check then waits for. A check alone in its process meets no such
+/// file.
+pub fn one_check_at_a_time() -> MutexGuard<'static, ()> {
+    static CHECKS: Mutex<()> = Mutex::new(());
+    CHECKS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Mounted {
