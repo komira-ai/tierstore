@@ -45,6 +45,7 @@ pub(super) fn settings() -> Settings {
         ttl: long,
         max_list_bytes: crate::MAX_TREE_LIST_BYTES,
         max_queued_bytes: super::sources::PREFETCH_QUEUE_BYTES,
+        most_missing: super::missing::MOST_MISSING,
     }
 }
 
