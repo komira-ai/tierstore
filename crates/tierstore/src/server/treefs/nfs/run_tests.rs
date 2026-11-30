@@ -687,6 +687,56 @@ async fn the_patience_of_a_start_is_a_timer_of_fs_nfs_jukebox_after() {
     assert!(futures::poll!(&mut waiting).is_ready());
 }
 
+/// Asserts that, with the default `fs.nfs.jukebox_after` and the timer a start makes of it, a read
+/// whose fill takes 19.9 s (well past the 5 s of the releases before) is still waiting, not
+/// answered `NFS3ERR_JUKEBOX`, and is answered with the file's bytes once the fill ends. macOS
+/// sleeps 4 s or more after a JUKEBOX before it asks again, so such a fill was answered seconds
+/// after it ended.
+/// The clock is the runtime's, paused and moved by hand; the fill waits at the upstream's hold, and
+/// a blocking fill keeps the clock from moving by itself.
+#[tokio::test(start_paused = true)]
+async fn a_fill_of_almost_twenty_seconds_is_waited_for_and_answered_with_the_bytes() {
+    use nfsserve::vfs::NFSFileSystem as _;
+    let (rig, _) = attached("nfs-run-patience-long-fill");
+    let nfs = super::super::config::NfsSettings::default();
+    let fs = super::super::fixtures::fs_of(&rig, &nfs, timer(nfs.jukebox_after));
+    let tool = super::super::fixtures::blob_of(&rig, 10);
+    rig.upstream.hold_fills();
+    let mut read = Box::pin(fs.read(ino::of(1, 4), 0, 100));
+    assert!(futures::poll!(&mut read).is_pending());
+    tokio::time::advance(Duration::from_millis(19_900)).await;
+    assert!(futures::poll!(&mut read).is_pending());
+    rig.upstream.release_fills();
+    assert_eq!(read.await.unwrap(), (tool, true));
+}
+
+/// Asserts the boundary of the wait: with the default `fs.nfs.jukebox_after`, a read whose fill is
+/// still going after 20 s is answered `NFS3ERR_JUKEBOX`, so that one slow upstream does not hold an
+/// RPC for the whole fill, and the fill goes on: once it ends, the
+/// next read of the file is answered with its bytes.
+#[tokio::test(start_paused = true)]
+async fn a_fill_still_going_after_twenty_seconds_is_answered_jukebox_and_goes_on() {
+    use nfsserve::vfs::NFSFileSystem as _;
+    let (rig, _) = attached("nfs-run-patience-out");
+    let nfs = super::super::config::NfsSettings::default();
+    let fs = super::super::fixtures::fs_of(&rig, &nfs, timer(nfs.jukebox_after));
+    let tool = super::super::fixtures::blob_of(&rig, 10);
+    rig.upstream.hold_fills();
+    let mut read = Box::pin(fs.read(ino::of(1, 4), 0, 100));
+    assert!(futures::poll!(&mut read).is_pending());
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let answered = futures::poll!(&mut read);
+    rig.upstream.release_fills();
+    let std::task::Poll::Ready(answer) = answered else {
+        panic!("the read still waits after 20 s");
+    };
+    assert_eq!(
+        answer.unwrap_err() as u32,
+        nfsserve::nfs::nfsstat3::NFS3ERR_JUKEBOX as u32
+    );
+    assert_eq!(fs.read(ino::of(1, 4), 0, 100).await.unwrap(), (tool, true));
+}
+
 /// Asserts that a mount command that dies is a failed start with the reason, and an unmount
 /// command that dies is a failed stop with the reason, and not a panic of the process.
 #[tokio::test]

@@ -1121,8 +1121,12 @@ So the server must come back on the same endpoint, quickly, and answer the handl
   (default 120 s) the runtime kills the run's processes and fails the run as an
   infrastructure failure; the node-wide mount is not unmounted, since other runs use it, unless the server does not return (`umount -f`, above).
   The measured client ignored `SIGTERM` and needed `SIGKILL` plus a forced unmount to release a process blocked mid-read (Measured: macos E16), so `intr` is not relied on.
-- **A slow fill** is answered `NFS3ERR_JUKEBOX` or `NFS4ERR_DELAY` after a second, and the client retries, so one slow
-  upstream does not hold an RPC for the whole fetch and trip the client's not-responding handling (MP3).
+- **A slow fill** is answered `NFS3ERR_JUKEBOX` or `NFS4ERR_DELAY` after `fs.nfs.jukebox_after` (20 s), and the client retries,
+  so one slow upstream does not hold an RPC for the whole fetch. The wait is not shorter because macOS's client sleeps 4, 8, 16
+  and then 30 s after each JUKEBOX before it asks again, and a fill that ends while it sleeps waits for the next ask: with a wait
+  of 5 s a fill of 15 s is answered at about 22 s (komira-ai/tierstore#474). Either way the client counts the mount
+  unresponsive while it waits (during a hold of more than about 5 s, or from the second JUKEBOX) until the answer comes, and the
+  mount's dead timeout, more than `fs.fetch_timeout`, bounds that (MP3).
 
 ## 8. macOS
 
