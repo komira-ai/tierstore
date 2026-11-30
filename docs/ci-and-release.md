@@ -153,6 +153,9 @@ never plans it again. The next push builds under the new number and is released,
 carries the changes of the commits passed over; a re-run of `artifacts.yml` for the newest passed
 over commit records the new number and has it released without waiting for a push. A build run
 from before the record existed has no `version-` artifact and is passed over the same way.
+Since `beta.yml` finishes last, a commit pushed while the beta of the commit before it runs is
+built under the same number as that one; when that one is released, the newer commit is passed
+over in this way, and its changes go out with the release of the next push (or of the re-run).
 
 The `plan` job (read-only, `cargo xtask release plan`) decides, in this order:
 

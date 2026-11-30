@@ -51,8 +51,8 @@ impl TestDir {
     /// A new, empty directory `<root>/<name>-<pid>-<n>` for a Unix socket called `file`, and the
     /// socket's path in it, under the first of `roots` where that path is short enough to bind
     /// (the platform's own rule, as [`SocketAddr::from_pathname`] applies it). Tests pass
-    /// [`std::env::temp_dir`] and then `env!("CARGO_TARGET_TMPDIR")`, so that a long value of
-    /// either is passed over for the other.
+    /// [`std::env::temp_dir`] and then `env!("CARGO_TARGET_TMPDIR")` (a unit test, which has no
+    /// such variable, [`SHORT_ROOT`]), so that a long value of either is passed over for the other.
     ///
     /// # Panics
     /// If under none of `roots` the path fits, naming each path it tried; or as [`Self::under`].
