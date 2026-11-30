@@ -4,7 +4,9 @@
 //! job agent of the farm meets them. Over the fake mount command of `run_tests.rs` (no mount is
 //! made) and real loopback and Unix sockets, with the file's six upstreams replaced by one
 //! loopback S3 service holding what the upstream holds, which the node's read path (its local
-//! cache's: the file has no `[cache]`) asks and reads packs from; no assertion is about time.
+//! cache's: the file has no `[cache]`) asks and reads packs from. On Linux, whose read path serves
+//! its trees through the mount protocol to FUSE alone, the node runs without its read path; no
+//! assertion is about time.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -24,6 +26,8 @@ use super::{
 };
 use crate::server::cache_cli_tests::{Node, QUICK};
 use crate::server::config::{PerRun, settings_from_text};
+#[cfg(target_os = "linux")]
+use crate::server::config_cache::CacheSettings;
 use crate::server::config_testing::live_configs::{self, HOST, MAC_KEYS};
 use crate::server::handoff::testing::within;
 use crate::server::local_cache::Disk;
@@ -140,6 +144,17 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
         .unwrap()
         .into_cache()
         .unwrap();
+    assert!(settings.read_path.as_ref().is_some_and(|read| read.shared));
+    // A Linux build makes the read path's trees for its FUSE front, read through the mount
+    // protocol, which no NFS front reads (`Session::read` answers them unreadable); the Mac's
+    // build makes them in this process for its NFS front. On Linux the test serves the Mac's file
+    // without the read path, so a tree with its sidecar is read as one without; on macOS the tree
+    // with its sidecar is served from the read path.
+    #[cfg(target_os = "linux")]
+    let settings = CacheSettings {
+        read_path: None,
+        ..settings
+    };
     assert_eq!(settings.fs.as_ref().unwrap().control_socket, control);
     let node = NfsNode {
         node: Node::new("nfs-live-mac"),
