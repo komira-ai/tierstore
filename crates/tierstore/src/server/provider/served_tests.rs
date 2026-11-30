@@ -276,6 +276,10 @@ async fn launch_before_ready_counts_a_read_before_prepare_finishes() {
 
 /// The pack of the rig's tree, with an entry of it opened in the read path's store at another
 /// size than the tree's list says: an open of the tree's session fails on it until it is removed.
+#[expect(
+    clippy::expect_used,
+    reason = "a test helper: the module is cfg(all(test, linux)), which allow-expect-in-tests does not see"
+)]
 fn unopenable(rig: &Rig, served: &Served) -> PackId {
     let v2 = super::testing::list_of(&rig.bench.pack)
         .encode_v2()
@@ -297,6 +301,10 @@ fn unopenable(rig: &Rig, served: &Served) -> PackId {
 
 /// The count of `Mount`s and `Prepare`s answered `UNAVAILABLE` for `reason`, on the rig's
 /// `/metricz`.
+#[expect(
+    clippy::expect_used,
+    reason = "a test helper: the module is cfg(all(test, linux)), which allow-expect-in-tests does not see"
+)]
 fn unavailable(rig: &Rig, reason: &str) -> String {
     let line = format!("tierstore_provider_unavailable_total{{reason=\"{reason}\"}} ");
     rig.bench
