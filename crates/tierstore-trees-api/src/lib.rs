@@ -17,7 +17,8 @@ pub use prost;
 /// package `jobscheduler.provider.v1`, service `MountProvider` with `Prepare`, `Mount`, `Release`
 /// and `Sweep`. It is jobscheduler's contract, copied here; tierstore serves it. The copy here is
 /// ahead of jobscheduler's by the attempt of a source (`Source.attempt`,
-/// `SweepRequest.keep_attempts`), which jobscheduler takes from it.
+/// `SweepRequest.keep_attempts`) and by the times of a preparation in the answer to `Mount`
+/// (`MountResponse.prepare_ms`, `MountResponse.prepare_steps`), which jobscheduler takes from it.
 pub mod provider {
     /// The gRPC package of the protocol.
     pub const PACKAGE: &str = "jobscheduler.provider.v1";

@@ -34,6 +34,8 @@ fn job(run: &str, key: &str, released: bool) -> (Job, watch::Receiver<Stage>) {
         digest: tree_list_digest(key).expect("a list key"),
         stage: Arc::new(stage),
         released: Arc::new(AtomicBool::new(released)),
+        began_ms: 0,
+        timings: Default::default(),
     };
     (job, seen)
 }

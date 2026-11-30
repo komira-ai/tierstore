@@ -211,3 +211,20 @@ fn a_program_given_no_time_is_killed_and_named() {
     let ended = process.terminate(Duration::ZERO).unwrap();
     assert!([Some(9), Some(15)].contains(&ended.signal()), "{ended:?}");
 }
+
+/// Asserts that a program that does not end after SIGTERM within its grace is killed (SIGKILL)
+/// and ended by it. The fake is started with SIGTERM ignored (a shell sets it so and `exec`s the
+/// fake, which keeps an ignored signal ignored), so only the SIGKILL can end it.
+#[test]
+fn a_program_that_ignores_sigterm_is_killed() {
+    let (dir, control) = scratch("os-deaf");
+    let mut deaf = Command::new("sh");
+    deaf.arg("-c")
+        .arg("trap '' TERM; exec \"$0\" \"$@\"")
+        .arg(support::FAKE_S3)
+        .arg("--control")
+        .arg(&control);
+    let process = Process::start(deaf, "fake-s3", dir.path(), WAIT).unwrap();
+    let ended = process.terminate(Duration::ZERO).unwrap();
+    assert_eq!(ended.signal(), Some(9), "{ended:?}");
+}

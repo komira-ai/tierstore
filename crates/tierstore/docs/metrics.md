@@ -598,6 +598,40 @@ The 99th percentile, over an hour:
 histogram_quantile(0.99, sum by (le) (rate(tierstore_request_to_start_seconds_bucket[1h])))
 ```
 
+### Build node: the steps of a preparation
+
+The mount provider times each preparation of a source on the node's clock, to the millisecond,
+from the `Prepare` that began it: the wait for one of the node's `trees.prepare_concurrency` turns,
+the read of the tree's L2 sidecar, the read of its list when the sidecar is not there, the parse
+(the check of what was read and the walk of it, with the wait for the thread that does them) and
+the place (the tree store's create). The two families are in the cache's block, with a `# TYPE`
+line, on every process with a cache, and stay at zero on one that serves no provider. The same
+times are in the answer to `Mount` (`MountResponse.prepare_ms` and `prepare_steps`, named as the
+`step` label), for a tree this process placed.
+
+| name | type | labels | what it says |
+|---|---|---|---|
+| `tierstore_prepare_seconds` | histogram | `le` (on `_bucket`): `0.001`, `0.002`, `0.005`, `0.01`, `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10`, `30`, `60`, `+Inf` | one sample per tree placed: the seconds from the `Prepare` that began its preparation to the tree placed |
+| `tierstore_prepare_seconds_bucket` | counter | `le` | the trees placed at or under `le` seconds |
+| `tierstore_prepare_seconds_sum` | counter | none | the seconds of every sample, to the millisecond |
+| `tierstore_prepare_seconds_count` | counter | none | the trees placed |
+| `tierstore_prepare_step_seconds` | histogram | `step`: `turn`, `sidecar`, `list`, `parse`, `place`; `le` (on `_bucket`) as above | one sample per step a preparation ended: the seconds the step took |
+| `tierstore_prepare_step_seconds_bucket` | counter | `step`, `le` | the steps at or under `le` seconds |
+| `tierstore_prepare_step_seconds_sum` | counter | `step` | the seconds of every sample of the step, to the millisecond |
+| `tierstore_prepare_step_seconds_count` | counter | `step` | the steps ended |
+
+A step is sampled when it ends: a read whatever it found (the object, none, a failure), the parse
+once the list is checked and walked, the place once the tree is placed. What it does not count:
+
+- A step a release of the source cut short, and a parse or place that refused the tree.
+- The read of a sidecar of a tree this process placed from its list for want of one: the provider remembers up to 4096 such trees, the oldest forgotten first, and reads their list at once. Such a preparation still counts in `tierstore_l2_sidecar_missing_total` (below).
+
+The median of each step, over an hour:
+
+```promql
+histogram_quantile(0.5, sum by (step, le) (rate(tierstore_prepare_step_seconds_bucket[1h])))
+```
+
 ### Build node: tree lists the mount provider refused
 
 The mount provider reads a tree's L2 sidecar, `cas/l2/<id>`, and refuses a tree whose sidecar is
