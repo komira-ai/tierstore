@@ -59,8 +59,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use tsfuse::abi::{
-    Attr, AttrOut, DirPushError, DirentBuf, DirentPlusBuf, EntryKind, EntryOut, Kstatfs,
-    Negotiated, OpenOut, Operation, ReadIn, StatfsOut, fopen,
+    Attr, AttrOut, DirPushError, DirentBuf, DirentPlusBuf, EntryKind, EntryOut, Kstatfs, OpenOut,
+    Operation, ReadIn, StatfsOut, fopen,
 };
 use tsfuse::{Completion, Errno, Fs, Handled, Replier, ReplyConfig, ReplyPath, Request};
 

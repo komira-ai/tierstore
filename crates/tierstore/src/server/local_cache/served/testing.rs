@@ -34,7 +34,6 @@ pub(in crate::server) struct Served {
     pub store: Arc<InProcStore>,
     pub fetch: Arc<Fetch>,
     pub cache: Arc<Cache>,
-    pub free: Arc<Free>,
     _dir: TestDir,
 }
 
@@ -54,12 +53,7 @@ impl Served {
         let trees = ServedTrees::new(ServedParts {
             entries: store.clone(),
             engine: engine.clone(),
-            admission: Admission::new(
-                store.clone(),
-                free.clone(),
-                EvictConfig::new(budget),
-                cache.clone(),
-            ),
+            admission: Admission::new(store.clone(), free, EvictConfig::new(budget), cache.clone()),
             fetch: fetch.clone(),
             runtime: tokio::runtime::Handle::current(),
         })
@@ -70,7 +64,6 @@ impl Served {
             store,
             fetch,
             cache,
-            free,
             _dir: dir,
         }
     }
