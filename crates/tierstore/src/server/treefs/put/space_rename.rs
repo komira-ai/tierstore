@@ -296,7 +296,7 @@ impl PutSpace {
     /// refused.
     fn report_commits(&self) {
         let held = *locked(&self.commits.count);
-        self.uploader.report(
+        self.uploader.report_holder(
             Holder::PutCommits,
             (held, self.commits.limit.load(Ordering::Acquire)),
             0,

@@ -134,7 +134,7 @@ impl Uploader {
 
     /// Tells the cache that `holder` holds `held` of at most `limit` and has not taken `refused`
     /// since the process started; nothing if this reports as no mount.
-    pub(in crate::server) fn report(
+    pub(in crate::server) fn report_holder(
         &self,
         holder: Holder,
         (held, limit): (usize, usize),
