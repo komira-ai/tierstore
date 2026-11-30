@@ -183,8 +183,8 @@ async fn a_release_ends_the_fill_and_gives_back_the_room_of_every_queued_read() 
         sender.unbounded_send(read).expect("queued");
     }
     let (stage, seen) = watch::channel(Stage::Placed);
-    let (released, refused) = (AtomicBool::new(false), AtomicBool::new(false));
-    let filling = fill(shared, reads, (&released, seen), &refused);
+    let released = AtomicBool::new(false);
+    let filling = fill(shared, reads, (&released, seen));
     let mut filling = std::pin::pin!(filling);
     assert!(futures::poll!(filling.as_mut()).is_pending());
     assert!(shared.queued.bytes() > 0);

@@ -108,6 +108,8 @@ mod prepare_lazy_tests;
 #[cfg(test)]
 mod prepare_list_tests;
 #[cfg(test)]
+mod prepare_reads_tests;
+#[cfg(test)]
 mod prepare_tests;
 #[cfg(test)]
 mod prepare_timed_tests;
