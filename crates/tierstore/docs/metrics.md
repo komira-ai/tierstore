@@ -624,9 +624,7 @@ A step is sampled when it ends: a read whatever it found (the object, none, a fa
 once the list is checked and walked, the place once the tree is placed. What it does not count:
 
 - A step a release of the source cut short, and a parse or place that refused the tree.
-- The read of a sidecar of a tree this process placed from its list for want of one: the provider
-  remembers up to 4096 such trees, the oldest forgotten first, and reads their list at once. Such a
-  preparation still counts in `tierstore_l2_sidecar_missing_total` (below).
+- The read of a sidecar of a tree this process placed from its list for want of one: the provider remembers up to 4096 such trees, the oldest forgotten first, and reads their list at once. Such a preparation still counts in `tierstore_l2_sidecar_missing_total` (below).
 
 The median of each step, over an hour:
 
