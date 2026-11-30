@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tierstore_evict::ReserveError;
 use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::ids::{CellRun, Class, PackId};
+use tierstore_fetch_api::list::ListL2 as _;
 use tierstore_metrics::labels::AdmissionReason;
 use tierstore_tree::ReadStep;
 
