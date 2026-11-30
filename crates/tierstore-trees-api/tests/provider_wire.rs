@@ -3,7 +3,8 @@
 
 use prost::Message as _;
 use tierstore_trees_api::provider::v1::{
-    KeptAttempt, MountMode, PrepareRequest, ReleaseRequest, Source, SweepRequest,
+    KeptAttempt, MountMode, MountResponse, PrepareRequest, PrepareStep, ReleaseRequest, Source,
+    SweepRequest,
 };
 use tierstore_trees_api::provider::{METHODS, PACKAGE, SERVICE, path};
 
@@ -169,4 +170,61 @@ fn a_sweep_with_kept_attempts_is_the_golden_bytes() {
     };
     assert_eq!(old.encode_to_vec(), &bytes[..9]);
     assert_eq!(SweepRequest::decode(&bytes[..9]).expect("decodes"), old);
+}
+
+/// A `Mount`'s answer with the times of its preparation, as protobuf writes it: the path (field 1),
+/// the whole as a varint of field 2, then each step a message of field 3, its name (field 1) and
+/// its milliseconds (field 2).
+const MOUNT_TIMED: &[u8] = &[
+    0x0a, 0x02, b'/', b'p', // path
+    0x10, 0x12, // prepare_ms 18
+    0x1a, 0x08, // a step, 8 bytes
+    0x0a, 0x04, b't', b'u', b'r', b'n', // name
+    0x10, 0x07, // ms 7
+    0x1a, 0x0b, // a step, 11 bytes
+    0x0a, 0x07, b's', b'i', b'd', b'e', b'c', b'a', b'r', // name
+    0x10, 0x0b, // ms 11
+];
+
+/// The answer to `Mount` of a provider before the times: its path alone.
+#[derive(Clone, PartialEq, prost::Message)]
+struct MountResponseBefore {
+    #[prost(string, tag = "1")]
+    path: String,
+}
+
+/// Asserts the times of a `Mount`'s answer on the wire both ways and across the two releases: the
+/// answer with times is the golden bytes and decodes from them; one with no times writes the path
+/// alone, the bytes a provider before the times writes, and the bytes of such a provider decode
+/// with no times; and an agent before the times (whose answer has the path alone) reads the new
+/// bytes as their path, skipping the times.
+#[test]
+fn a_mounts_times_are_fields_2_and_3_and_absent_when_not_timed() {
+    let step = |name: &str, ms| PrepareStep {
+        name: name.into(),
+        ms,
+    };
+    let timed = MountResponse {
+        path: "/p".into(),
+        prepare_ms: 18,
+        prepare_steps: vec![step("turn", 7), step("sidecar", 11)],
+    };
+    assert_eq!(timed.encode_to_vec(), MOUNT_TIMED);
+    assert_eq!(MountResponse::decode(MOUNT_TIMED).expect("decodes"), timed);
+
+    let untimed = MountResponse {
+        path: "/p".into(),
+        ..MountResponse::default()
+    };
+    let before = MountResponseBefore { path: "/p".into() };
+    assert_eq!(untimed.encode_to_vec(), before.encode_to_vec());
+    assert_eq!(untimed.encode_to_vec(), &MOUNT_TIMED[..4]);
+    assert_eq!(
+        MountResponse::decode(&before.encode_to_vec()[..]).expect("decodes"),
+        untimed
+    );
+    assert_eq!(
+        MountResponseBefore::decode(MOUNT_TIMED).expect("decodes"),
+        before
+    );
 }

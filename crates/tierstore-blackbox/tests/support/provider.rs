@@ -83,6 +83,7 @@ impl MountProvider for Front {
         std::fs::create_dir_all(&path).unwrap();
         Ok(Response::new(MountResponse {
             path: path.display().to_string(),
+            ..MountResponse::default()
         }))
     }
 

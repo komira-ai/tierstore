@@ -285,6 +285,7 @@ fn every_status_has_its_name() {
 fn an_answer_is_one_frame_of_its_message() {
     let message = MountResponse {
         path: "/run/tierstore/fs/x".to_owned(),
+        ..MountResponse::default()
     };
     let frame = framed(&message).unwrap();
     assert_eq!(frame[..5], [0, 0, 0, 0, 21]);
