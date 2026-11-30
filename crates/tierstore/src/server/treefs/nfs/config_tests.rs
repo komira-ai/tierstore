@@ -46,7 +46,7 @@ fn nfs_table_defaults() {
     assert_eq!(nfs.mount_wait, Duration::from_secs(30));
     assert_eq!(nfs.mount_retry, Duration::from_millis(500));
     assert_eq!((nfs.fd_cache_shards, nfs.fd_cache_per_shard), (64, 64));
-    assert_eq!(nfs.jukebox_after, Duration::from_secs(5));
+    assert_eq!(nfs.jukebox_after, Duration::from_secs(20));
 }
 
 /// Asserts that every key set in the table is taken.
