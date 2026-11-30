@@ -12,7 +12,7 @@ fn sha(n: u64) -> String {
 }
 
 /// One commit of a history: its first parent, the version its build run recorded (none: no
-/// record), and whether both its push runs succeeded.
+/// record), and whether its push runs of the build, ci and beta all succeeded.
 struct Pushed {
     sha: String,
     parent: String,
@@ -84,6 +84,7 @@ fn history(history: &[Pushed], extra: &[&str], files: &[&str]) -> FakeGh {
                 green_of(run_id(index), &c.sha),
             ));
             api.push((runs_of("ci.yml", &c.sha), green_of(9, &c.sha)));
+            api.push((runs_of("beta.yml", &c.sha), green_of(8, &c.sha)));
         }
         if let Some(version) = c.record {
             api.push((artifacts_path(run_id(index)), recorded(&[version])));
@@ -102,6 +103,18 @@ fn plan_tip(gh: &FakeGh, name: &str) -> (Vec<String>, String) {
     let printed = plan(gh, &request(None, "", Some(&out))).expect("plan");
     let written = std::fs::read_to_string(&out).expect("out");
     (printed, written)
+}
+
+/// `gh` with the push run of beta.yml of `commit` not a successful one: GitHub's query for
+/// `status=success` lists no run for one that failed, was cancelled or has not finished.
+fn beta_not_green(mut gh: FakeGh, commit: &str) -> FakeGh {
+    let path = runs_of("beta.yml", commit);
+    for (p, v) in &mut gh.api {
+        if *p == path {
+            *v = json!({ "workflow_runs": [] });
+        }
+    }
+    gh
 }
 
 fn asked(gh: &FakeGh, commit: &str) -> bool {
@@ -180,6 +193,87 @@ fn an_older_commit_built_as_the_next_tag_is_released_while_the_tip_is_not_ready(
             )
         );
     }
+}
+
+#[test]
+fn a_commit_whose_beta_failed_is_not_released_and_the_older_green_one_is() {
+    // The tip passed ci.yml and artifacts.yml (built as the next tag) but its beta tests failed
+    // on macOS; its parent passed all three.
+    // Catches: a release of a commit whose slow tests failed, because only ci and artifacts were
+    // read, and a walk that stops at the red tip instead of releasing the green commit below it
+    // (the note is the green commit's alone: the red one is not in it).
+    let gh = history(
+        &[
+            pushed(COMMIT, &sha(2), Some("0.3.56"), true),
+            pushed(&sha(2), &sha(1), Some("0.3.56"), true),
+        ],
+        &[],
+        &["crates/tierstore/src/lib.rs"],
+    );
+    let gh = beta_not_green(gh, COMMIT);
+    let (printed, written) = plan_tip(&gh, "walk-beta-older");
+    assert_eq!(printed[0], format!("release v0.3.56 of {}", sha(2)));
+    assert_eq!(
+        written,
+        format!(
+            "release=true\ntag=v0.3.56\ncommit={}\nnote=Changes since v0.3.55: change {}.\n",
+            sha(2),
+            sha(2)
+        )
+    );
+}
+
+#[test]
+fn the_next_commit_with_a_green_beta_carries_the_changes_of_the_one_whose_beta_failed() {
+    // The parent's beta failed; the tip's passed, and the tip contains the parent's change.
+    // Asserts: the tip is released with the title of the parent in its note, which is how the
+    // changes of a commit passed over reach a release, and the parent is not judged at all once
+    // the tip is ready.
+    let gh = history(
+        &[
+            pushed(COMMIT, &sha(2), Some("0.3.56"), true),
+            pushed(&sha(2), &sha(1), Some("0.3.56"), true),
+        ],
+        &[],
+        &["crates/tierstore/src/lib.rs"],
+    );
+    let gh = beta_not_green(gh, &sha(2));
+    let (printed, written) = plan_tip(&gh, "walk-beta-carry");
+    assert_eq!(printed[0], format!("release v0.3.56 of {COMMIT}"));
+    assert_eq!(
+        written,
+        format!(
+            "release=true\ntag=v0.3.56\ncommit={COMMIT}\nnote=Changes since v0.3.55: change {}; change {COMMIT}.\n",
+            sha(2)
+        )
+    );
+    assert!(!asked(&gh, &sha(2)), "{:?}", gh.asked.borrow());
+}
+
+#[test]
+fn no_commit_is_released_when_every_beta_run_is_red_or_unfinished_and_the_reason_says_beta() {
+    // Catches: a reason that does not name beta.yml (the issue RELEASE-RED: tierstore beta is
+    // where the failure is, and the plan's line is where a person looks first), and a plan that
+    // fails instead of ending green with nothing to do.
+    let gh = history(
+        &[
+            pushed(COMMIT, &sha(2), Some("0.3.56"), true),
+            pushed(&sha(2), &sha(1), Some("0.3.56"), true),
+        ],
+        &[],
+        &["crates/tierstore/src/lib.rs"],
+    );
+    let gh = beta_not_green(beta_not_green(gh, COMMIT), &sha(2));
+    let (_, written) = plan_tip(&gh, "walk-beta-none");
+    assert_eq!(
+        written,
+        format!(
+            "release=false\nreason=no commit of main is ready to be v0.3.56: \
+             {COMMIT}: no successful push run of beta.yml on main yet; \
+             {}: no successful push run of beta.yml on main yet\n",
+            sha(2)
+        )
+    );
 }
 
 #[test]

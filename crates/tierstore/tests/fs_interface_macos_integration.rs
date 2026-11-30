@@ -24,7 +24,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -214,6 +214,57 @@ impl Drop for Running {
             let _ = kill_process(self.pid(), Signal::TERM);
             let _ = self.child.wait();
         }
+    }
+}
+
+/// A client that holds a directory of the mount: a process whose working directory it is, which
+/// says on request whether the directory still answers as one. The directories of the namespace
+/// (`trees/` among them) are owned by root with mode 0711, so that anyone may pass through and
+/// nobody lists: a client cannot open one for reading (`open` is `EACCES`), and holds one as the
+/// working directory of a process, which the kernel keeps by the file handle the server gave it.
+struct Holder {
+    child: Child,
+    ask: ChildStdin,
+    answers: BufReader<ChildStdout>,
+}
+
+impl Holder {
+    /// Starts a shell whose working directory is `dir`, which answers `dir` or `gone` to each
+    /// line it is sent, by testing `.`, the directory the process holds.
+    fn start(dir: &Path) -> Self {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("while read -r line; do if [ -d . ]; then echo dir; else echo gone; fi; done")
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ask = child.stdin.take().unwrap();
+        let answers = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            ask,
+            answers,
+        }
+    }
+
+    /// Whether the directory the process holds still answers as a directory.
+    fn is_dir(&mut self) -> bool {
+        self.ask.write_all(b"?\n").unwrap();
+        let mut line = String::new();
+        let read = self.answers.read_line(&mut line).unwrap();
+        assert!(read > 0, "the process that holds the directory ended");
+        line == "dir\n"
+    }
+}
+
+impl Drop for Holder {
+    /// Ends the process, so that no client holds the mount when the node unmounts it.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -407,7 +458,8 @@ fn served_config(addr: SocketAddr) -> Option<String> {
 /// process names the digest of the file it read in `/metricz`; the file replaced and the process
 /// sent SIGUSR2, twice in a row, the next image serves on the same S3 address, keeps the mount
 /// (it says so, and makes none), names the digest of the new file, and a directory under the
-/// mount that a client held open from before the first update still answers through it, as does
+/// mount that a client held from before the first update (a process whose working directory it
+/// is: the namespace's directories cannot be opened for reading) still answers through it, as does
 /// a look-up of `trees`; a file the binary refuses is refused by `--check-config` (the hook's
 /// check before it signals), so the process that serves is never handed it. SIGTERM then
 /// unmounts and ends the process with status 0. Catches a next image that serves the file the
@@ -421,8 +473,8 @@ fn the_next_image_serves_a_new_file_with_the_mount_and_an_open_handle_kept() {
     let first = std::fs::read_to_string(&node.config).unwrap();
     let digest = tierstore::server::build_info::config_sha256;
     assert_eq!(served_config(addr), Some(digest(&first)));
-    let held = std::fs::File::open(node.mountpoint().join("trees")).unwrap();
-    assert!(held.metadata().unwrap().is_dir());
+    let mut held = Holder::start(&node.mountpoint().join("trees"));
+    assert!(held.is_dir());
 
     let refused = node.dir.path().join("refused.toml");
     std::fs::write(&refused, first.replace("kind = \"memory\"", "kind = 7")).unwrap();
@@ -447,10 +499,7 @@ fn the_next_image_serves_a_new_file_with_the_mount_and_an_open_handle_kept() {
         );
         assert_eq!(served_config(addr), Some(digest(&text)), "{budget}");
         assert!(node.mounted(), "{budget}");
-        assert!(
-            held.metadata().unwrap().is_dir(),
-            "{budget}: the held handle"
-        );
+        assert!(held.is_dir(), "{budget}: the held handle");
         let trees = std::fs::metadata(node.mountpoint().join("trees")).unwrap();
         assert!(trees.is_dir(), "{budget}");
     }

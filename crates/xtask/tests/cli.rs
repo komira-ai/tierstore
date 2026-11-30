@@ -394,7 +394,7 @@ fn release_plan_reads_the_version_file_and_the_freeze_and_appends_its_outputs() 
     let run_json = format!(
         "{{\"workflow_runs\":[{{\"id\":11,\"head_sha\":\"{COMMIT}\",\"head_branch\":\"main\",\"event\":\"push\",\"conclusion\":\"success\"}}]}}"
     );
-    for workflow in ["artifacts.yml", "ci.yml"] {
+    for workflow in ["artifacts.yml", "ci.yml", "beta.yml"] {
         put(
             &d,
             &format!(

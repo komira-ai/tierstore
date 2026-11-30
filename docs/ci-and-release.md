@@ -9,8 +9,8 @@
 | `advisories.yml` | daily, push to `main` | `cargo deny check advisories`; the result is kept in one issue, and the run is green whatever it finds. |
 | `artifacts.yml` | pull request (linux-x86_64 only), push to `main`; by hand | builds `tierstore` (`--features server`) for linux-x86_64, linux-arm64 and macos-arm64, each on a GitHub-hosted runner of its platform, packages it with its SBOM and as a hostkeeper package (and, for the Homebrew tap and apt, as a tap-named tarball and, on Linux, a Debian package and an RPM package), writes the release index of the hostkeeper packages, makes `SHA256SUMS`. A pull request runs on Linux x86_64 alone: for it only the linux-x86_64 job runs, and the sums cover its files. The other platforms are built on a push to `main` and by hand: the linux-arm64 and macos-arm64 jobs build, package, run the binary, unpack the hostkeeper package and, on macOS, check the code signature; they run no test of the workspace (`beta.yml` does, below). `sums` waits for them, so their files are summed, signed and released only when they pass. A push to `main` builds every platform, and a run by hand (`gh workflow run artifacts.yml --ref <branch>`) builds and sums every platform of a branch and signs nothing. On a push to `main` it also builds the macOS installer unsigned and signs it with the Developer ID Installer identity (`sign-pkg`, then `check-pkg`; see "The macOS installer"), and signs (build provenance and SBOM attestations); the checks of what it signed are made by `release.yml`'s `verify`, before anything is tagged. The Linux binaries are linked against glibc 2.28 by `cargo zigbuild`, not against the runner's glibc, and each Linux job fails when the binary asks for a newer `GLIBC_` symbol version (see "The glibc floor of the Linux binaries"). On a push to `main` once the variable `MACOS_PACKAGE_ON_FARM` is `true`, the macOS files are made on a Mac of the build farm instead (`macos-arm64-farm`, which calls `macos-farm.yml`), and the hosted macOS job is skipped. |
 | `macos-farm.yml` | called by `artifacts.yml` alone (`workflow_call`) | the macOS job of `artifacts.yml` on a farm Mac: from a hosted Linux runner joined to the farm's network, `cargo xtask mac-farm` runs `cargo xtask release macos-assets` (the hosted job's steps, in order) as one remote action and brings back `dist/` and `pkg/`, which it uploads as the hosted job does. See [docs/mac-farm.md](mac-farm.md). |
-| `release.yml` | when `ci` or `artifacts` finishes on a push to `main` (automatic, see Releases); by hand | `plan` decides which commit of `main` is released and as which tag (the newest whose build recorded that version); `verify` and `publish` attach the files that commit's push built and signed to a GitHub release, after checking them again; the release then goes through four stages (see The order of a release): `testing-upload`, `formula` and the `testing-apt-*` jobs publish it to testing, `check-apt`, `check-brew` and `check-install-sh` install it from there, `farm-check`, `farm` and `soak` put it on the lab through hostkeeper when the lab is switched on (`TIERSTORE_LAB_INSTALL`) and configured, and `promote-check` then lets `promote-latest`, `tap` and the `stable-apt-*` jobs make it public. The deploy is not among these stages: `deploy-check`, then `deploy` (host group `all-in-one`) and `deploy-mac` (host group `mac-build`), set the release on the hostkeeper coordinator as soon as the suite `testing` lists it, beside the install checks and the lab, and none of them holds it (see The order of a release). Its last job, `red`, keeps the issue `RELEASE-RED: tierstore release` (see RELEASE-RED issues). Builds nothing of tierstore. |
-| `beta.yml` | push to `main`; by hand (no pull request) | runs every test of the workspace (`cargo test --locked --workspace --features tierstore/s3 --no-fail-fast`) on linux-arm64 (`ubuntu-24.04-arm`) and macos-arm64 (`macos-15`; the update hook's launchd steps and the macOS packaging are among the tests). It never holds a release: the release plan reads `ci.yml` and `artifacts.yml` only. Its last job, `red` (on `main` only), keeps the issue `RELEASE-RED: tierstore beta` (see RELEASE-RED issues). One concurrency group per commit, never cancelled. |
+| `release.yml` | when `ci`, `artifacts` or `beta` finishes on a push to `main` (automatic, see Releases); by hand | `plan` decides which commit of `main` is released and as which tag (the newest whose build recorded that version); `verify` and `publish` attach the files that commit's push built and signed to a GitHub release, after checking them again; the release then goes through four stages (see The order of a release): `testing-upload`, `formula` and the `testing-apt-*` jobs publish it to testing, `check-apt`, `check-brew` and `check-install-sh` install it from there, `farm-check`, `farm` and `soak` put it on the lab through hostkeeper when the lab is switched on (`TIERSTORE_LAB_INSTALL`) and configured, and `promote-check` then lets `promote-latest`, `tap` and the `stable-apt-*` jobs make it public. The deploy is not among these stages: `deploy-check`, then `deploy` (host group `all-in-one`) and `deploy-mac` (host group `mac-build`), set the release on the hostkeeper coordinator as soon as the suite `testing` lists it, beside the install checks and the lab, and none of them holds it (see The order of a release). Its last job, `red`, keeps the issue `RELEASE-RED: tierstore release` (see RELEASE-RED issues). Builds nothing of tierstore. |
+| `beta.yml` | push to `main`; by hand (no pull request) | runs every test of the workspace (`cargo test --locked --workspace --features tierstore/s3 --no-fail-fast`) on linux-arm64 (`ubuntu-24.04-arm`) and macos-arm64 (`macos-15`; the update hook's launchd steps and the macOS packaging are among the tests). A release waits for it: the release plan reads `ci.yml`, `artifacts.yml` and the push run of this workflow, so a commit whose run failed is passed over (see Releases); a run by hand is not a push run and counts for nothing. Its last job, `red` (on `main` only), keeps the issue `RELEASE-RED: tierstore beta` (see RELEASE-RED issues). One concurrency group per commit, never cancelled. |
 | `tierstore-site.yml` | pull request, push to `main`, when the site changes | typecheck, tests and build of tierstore.dev. |
 | `tierstore-site-publish.yml` | push to `main` / by hand | builds the site again; uploads it only when the repository variable `TIERSTORE_SITE_PUBLISH` is `true`. |
 | `hostkeeper-desired.yml` | by hand from `main` only (input `version`) | sets the desired version of tierstore on the hostkeeper coordinator to the published release given, a rollback or a set again, by its apt targets (the testing `.deb` of each Linux platform) for the Linux build nodes and by its apt targets plus the signed macOS installer for the Macs (host group `mac-build`), and waits for each fleet to converge on it. No run of `release.yml` starts it: `release.yml` sets each new release itself (the deploy). Skipped while the repository variable `TIERSTORE_SETS_DESIRED` is not `true`. See [Setting the desired version on the hostkeeper coordinator](#setting-the-desired-version-on-the-hostkeeper-coordinator). |
@@ -109,14 +109,17 @@ gh attestation verify <file> --repo komira-ai/tierstore \
 
 ## Releases
 
-Every push to `main` that changes code and passes `ci.yml` and `artifacts.yml` is released, by
-itself or in the release of a newer push; nobody runs anything. `release.yml` starts when a run of
-`ci` or of `artifacts` on `main` finishes, and it acts only on a run that succeeded for a push to
-`main` of this repository. Both workflows finish on every push, so it starts twice for a commit.
-The plan job does not plan the commit that run built: it walks the first-parent history of the
-tip of `main` down to the highest release tag, newest first, and releases the newest commit that
-is ready (both its push runs succeeded and its build recorded the version of the next tag; see
-below). A run that finds nothing ready ends green with nothing to do.
+Every push to `main` that changes code and passes `ci.yml`, `artifacts.yml` and `beta.yml` is
+released, by itself or in the release of a newer push; nobody runs anything. `release.yml` starts
+when a run of `ci`, of `artifacts` or of `beta` on `main` finishes, and it acts only on a run that
+succeeded for a push to `main` of this repository (a run of `beta.yml` by hand, on a branch or on
+`main`, is not a push and starts nothing). The three workflows finish on every push, so it starts
+three times for a commit, and the plan that follows the last of them to finish is the one that
+finds the commit ready. The plan job does not plan the commit that run built: it walks the
+first-parent history of the tip of `main` down to the highest release tag, newest first, and
+releases the newest commit that is ready (its three push runs succeeded and its build recorded
+the version of the next tag; see below). A run that finds nothing ready ends green with nothing
+to do.
 
 Release actions are made one at a time and none is ever cancelled. Every workflow that tags
 or publishes is in one concurrency group, `release-main` for a run that succeeded for a
@@ -138,7 +141,7 @@ actions, does not make a workflow release path). It has a group of its own, one 
 is never cancelled, so a commit that is signed is never left half checked, and the build of one
 push does not wait for the release of another.
 
-What holds a release is `ci.yml` and `artifacts.yml` (the plan reads those two), and the checks of `release.yml` before the tag. `beta.yml`, the tests on linux-arm64 and macos-arm64, runs on the same push and never holds one: a failure there opens the issue `RELEASE-RED: tierstore beta` (see RELEASE-RED issues).
+What holds a release is `ci.yml`, `artifacts.yml` and `beta.yml` (the plan reads the push runs of those three), and the checks of `release.yml` before the tag. `beta.yml`, the tests on linux-arm64 and macos-arm64 (the update hook's launchd steps among them, which are the path the farm Macs take on every update), runs on the same push; a commit whose run failed, was cancelled or timed out is passed over like one built under another version, and the release of the next commit whose beta passed carries its changes. A failure there also opens the issue `RELEASE-RED: tierstore beta` (see RELEASE-RED issues), which tells a person that releases are held until `main` has a commit whose beta passes; re-running the failed jobs of a run that then passes releases it. The release by hand is not held by `beta.yml`: it is the way to release a fix while the slow tests are red (`release plan` reads `beta.yml`; `release manual` and `release locate` do not).
 
 Pushes made before an earlier push has been released all build with the same computed version (the
 next number after the tag that exists when they build). Whichever is released first takes it; the
@@ -150,6 +153,9 @@ never plans it again. The next push builds under the new number and is released,
 carries the changes of the commits passed over; a re-run of `artifacts.yml` for the newest passed
 over commit records the new number and has it released without waiting for a push. A build run
 from before the record existed has no `version-` artifact and is passed over the same way.
+Since `beta.yml` finishes last, a commit pushed while the beta of the commit before it runs is
+built under the same number as that one; when that one is released, the newer commit is passed
+over in this way, and its changes go out with the release of the next push (or of the re-run).
 
 The `plan` job (read-only, `cargo xtask release plan`) decides, in this order:
 
@@ -162,10 +168,10 @@ The `plan` job (read-only, `cargo xtask release plan`) decides, in this order:
    for one commit stops): no release.
 3. The tag is the patch after the highest `vX.Y.Z` tag (or the `VERSION` file, item 6). The plan
    walks the first-parent history of the tip, newest first, down to the highest tag and at most
-   twenty commits, and picks the first commit that is ready: `ci.yml` and `artifacts.yml` each
-   have a successful push run for it, and the `artifacts.yml` run recorded the version of the tag
-   (`version-<X.Y.Z>`). A commit that a merge brought in was never the tip of `main` and is not
-   judged. When no commit is ready: no release, and the reason names each commit judged and why
+   twenty commits, and picks the first commit that is ready: `ci.yml`, `artifacts.yml` and
+   `beta.yml` each have a successful push run for it, and the `artifacts.yml` run recorded the
+   version of the tag (`version-<X.Y.Z>`). A commit that a merge brought in was never the tip of
+   `main` and is not judged. When no commit is ready: no release, and the reason names each commit judged and why
    (a run not finished or failed, no version record, or built under another version).
 4. Everything changed from the highest release tag up to the commit picked is documentation: no
    release. The paths are
@@ -597,8 +603,9 @@ time.
   timed-out test job (linux-arm64, macos-arm64) opens the issue or comments on the open one,
   naming the jobs. A run in which both test jobs passed comments on it and closes it.
 
-Neither issue holds anything: the beta tests never hold a release, and the release's deploy has
-already happened when a later job fails. Both are fixed forward: a change to `main` that makes the
+The release issue holds nothing: the release's deploy has already happened when a later job
+fails. The beta issue means the commit it names is held: the plan passes over a commit whose
+beta failed. Both are fixed forward: a change to `main` that makes the
 tests or the stage pass, released as the next version. Nothing is rolled back by the issue; to put
 an earlier version on the fleet, run `hostkeeper-desired.yml` by hand.
 
@@ -608,7 +615,8 @@ Run the `release` workflow from `main` ("Run workflow"), giving the tag (`vX.Y.Z
 of a commit on `main`, and optionally a paragraph for the notes. The plan does not apply (it is
 neither held by `RELEASE_FREEZE` nor limited to code changes); the rest is the same. The `verify`
 job refuses a commit that is not on `main`, that lacks a successful push run of `artifacts.yml`
-and of `ci.yml`, or whose files or attestations do not check. The `publish` job creates the
+and of `ci.yml`, or whose files or attestations do not check. It does not ask for `beta.yml`, which
+holds the automatic release only: a person can release a fix while the slow tests are red. The `publish` job creates the
 release as a draft at the commit, reads its assets back and publishes it, which creates the tag.
 A create that GitHub answers with a server error (HTTP 5xx) is tried again, up to three times in
 all, after removing any draft it left; a client error (HTTP 4xx) fails the job at once. A tag

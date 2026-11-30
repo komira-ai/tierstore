@@ -18,6 +18,7 @@
 //! of the host is.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -278,9 +279,7 @@ fn walk(root: &Path) -> Result<BTreeMap<String, TreeNode>, ReadFault> {
         for entry in listed {
             let entry = entry.map_err(|error| shown(&label, "listed", &error))?;
             let file_name = entry.file_name();
-            let leaf = file_name
-                .to_str()
-                .ok_or_else(|| not_the_tree(format!("{name:?} holds a name that is not UTF-8")))?;
+            let leaf = utf8_name(&name, &file_name)?;
             let path = if name.is_empty() {
                 leaf.to_owned()
             } else {
@@ -298,10 +297,7 @@ fn walk(root: &Path) -> Result<BTreeMap<String, TreeNode>, ReadFault> {
             } else if kind.is_symlink() {
                 let target =
                     fs::read_link(entry.path()).map_err(|error| shown(&path, "read", &error))?;
-                let target = target.into_os_string().into_string().map_err(|_| {
-                    not_the_tree(format!("{path} links to a target that is not UTF-8"))
-                })?;
-                TreeNode::Link(target)
+                TreeNode::Link(utf8_target(&path, target)?)
             } else if kind.is_file() {
                 TreeNode::File(read_file(&path, &entry.path())?)
             } else {
@@ -313,6 +309,23 @@ fn walk(root: &Path) -> Result<BTreeMap<String, TreeNode>, ReadFault> {
         }
     }
     Ok(nodes)
+}
+
+/// The name `file_name` of an entry of the directory `parent` (its path from the root of the
+/// read), as text: a name that is not UTF-8 is no name of a tree of the check.
+pub(super) fn utf8_name<'a>(parent: &str, file_name: &'a OsStr) -> Result<&'a str, ReadFault> {
+    file_name
+        .to_str()
+        .ok_or_else(|| not_the_tree(format!("{parent:?} holds a name that is not UTF-8")))
+}
+
+/// The `target` of the link at `path`, as text: a target that is not UTF-8 is no target of a tree
+/// of the check.
+pub(super) fn utf8_target(path: &str, target: PathBuf) -> Result<String, ReadFault> {
+    target
+        .into_os_string()
+        .into_string()
+        .map_err(|_| not_the_tree(format!("{path} links to a target that is not UTF-8")))
 }
 
 /// The bytes of the file `at`, named `path`, up to [`MAX_FILE_BYTES`].

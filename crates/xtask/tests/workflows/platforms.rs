@@ -35,7 +35,7 @@
 //!   `bundles` with them; `attest` does not take the sums into `dist`;
 //! - a job is named `verify` (the checks of a deployment are `release.yml`'s `verify` job, before
 //!   anything is tagged), or any job has a step that runs `cargo test` (the tests of the workspace
-//!   are `beta.yml`'s and never hold a release);
+//!   are `beta.yml`'s);
 //! - `attest` lacks, for any platform, the SBOM attestation of its tarball, the provenance
 //!   attestation of its tarball alone, or the copy of that attestation's bundle under the
 //!   tarball's name, or the same two for its hostkeeper package (named by the sums job's
@@ -603,7 +603,7 @@ fn release_path_problems(jobs: &[(Node, Node)]) -> Vec<String> {
         }
         if runs(Some(body)).iter().any(|r| r.contains("cargo test")) {
             problems.push(format!(
-                "artifacts.yml: job {name} runs `cargo test`: the workspace tests are beta.yml's and never hold a release"
+                "artifacts.yml: job {name} runs `cargo test`: the workspace tests are beta.yml's, not a step of a build job"
             ));
         }
     }

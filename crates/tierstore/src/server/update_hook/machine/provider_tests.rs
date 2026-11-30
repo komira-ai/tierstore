@@ -21,10 +21,10 @@ use super::super::ports::{
 use super::super::report::{Class, Done, Outcome, Reason};
 use super::super::shape::ProviderShape;
 use super::provider::{MAX_FILE_BYTES, MAX_PATHS, ProviderSocket, ProviderTimes};
-use super::provider::{code_of, framed, unframed};
+use super::provider::{code_of, framed, unframed, utf8_name, utf8_target};
 use crate::server::local_cache::trees::{TreeStore, TreesConfig};
 use crate::server::provider::check::{TREES, WITH_SIDECAR, WITHOUT_SIDECAR, pack, pack_key};
-use crate::server::provider::testing::Rig;
+use crate::server::provider::testing::{Rig, listening};
 use crate::server::provider::{NOT_PREPARED_HERE, serve};
 
 /// The mount the test provider answers directories under.
@@ -62,8 +62,7 @@ impl Served {
         let (provider, cache) = (rig.provider.clone(), rig.bench.rig.cache.clone());
         let (path, notify) = (socket.clone(), Arc::clone(&halt));
         tokio::spawn(async move { serve(provider, &cache, &path, notify).await });
-        let bound = socket.clone();
-        crate::server::local_cache::testing::until("the socket is bound", || bound.exists()).await;
+        listening(&socket).await;
         Self {
             rig,
             _dir: dir,
@@ -346,10 +345,9 @@ fn a_tree_is_read_whole_without_following_a_link() {
 }
 
 /// Asserts that the read refuses, by name: a directory that is not there (what the system said,
-/// as a failure: no slow fill), a file over
-/// [`MAX_FILE_BYTES`], more than [`MAX_PATHS`] paths, a name or a link target that is not UTF-8,
-/// and a path that is no file, directory or link (a socket). Catches a read that loads a large
-/// file whole, walks a huge directory, or takes a socket for a file.
+/// as a failure: no slow fill), a file over [`MAX_FILE_BYTES`], more than [`MAX_PATHS`] paths, and
+/// a path that is no file, directory or link (a socket). Catches a read that loads a large file
+/// whole, walks a huge directory, or takes a socket for a file.
 #[test]
 fn a_tree_that_is_no_tree_of_the_check_is_refused_by_name() {
     let dir = TestDir::under(std::env::temp_dir(), "hook-prov-refuse-read");
@@ -383,9 +381,65 @@ fn a_tree_that_is_no_tree_of_the_check_is_refused_by_name() {
         )))
     );
 
+    let special = dir.path().join("special");
+    std::fs::create_dir_all(&special).unwrap();
+    let _listener = UnixListener::bind(special.join("s")).unwrap();
+    assert_eq!(
+        read(&special),
+        Err(ReadFault::NotTheTree(
+            "s is neither a file, a directory nor a link".to_owned()
+        ))
+    );
+}
+
+/// Asserts that a name of an entry, and the target of a link, that are not UTF-8 are refused by
+/// name, the name with the directory it is in (the root of the read is the empty path) and the
+/// target with the path of its link, and that text is taken as it is. The refusal is asked of the
+/// functions the walk of a directory calls for every entry and every link, with the bytes a
+/// directory would give, because a file system that holds only UTF-8 names (a Mac's APFS) cannot
+/// be made to hold such a name. Catches a read that passes a name or a link target that is not
+/// text as a name of the tree.
+#[test]
+fn a_name_or_a_link_target_that_is_not_utf8_is_refused() {
+    let odd = std::ffi::OsStr::from_bytes(b"bad\xff");
+    assert_eq!(
+        utf8_name("", odd),
+        Err(ReadFault::NotTheTree(
+            "\"\" holds a name that is not UTF-8".to_owned()
+        ))
+    );
+    assert_eq!(
+        utf8_name("data/dir", odd),
+        Err(ReadFault::NotTheTree(
+            "\"data/dir\" holds a name that is not UTF-8".to_owned()
+        ))
+    );
+    assert_eq!(utf8_name("data", std::ffi::OsStr::new("tool")), Ok("tool"));
+    assert_eq!(
+        utf8_target("l", PathBuf::from(odd)),
+        Err(ReadFault::NotTheTree(
+            "l links to a target that is not UTF-8".to_owned()
+        ))
+    );
+    assert_eq!(
+        utf8_target("l", PathBuf::from("/etc")),
+        Ok("/etc".to_owned())
+    );
+}
+
+/// Asserts that the read of a directory that holds a name that is not UTF-8, or a link whose
+/// target is not, is refused by name, as [`a_name_or_a_link_target_that_is_not_utf8_is_refused`]
+/// says of the functions it calls. It is a test of Linux alone: a Mac's APFS refuses to make such
+/// a name (`EILSEQ`), so there the read can never meet one. Catches a walk that does not ask
+/// those functions of every entry and every link.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_read_of_a_directory_with_a_name_or_a_link_target_that_is_not_utf8_is_refused() {
+    let dir = TestDir::under(std::env::temp_dir(), "hook-prov-refuse-utf8");
+    let name = std::ffi::OsStr::from_bytes(b"bad\xff");
+
     let odd = dir.path().join("odd");
     std::fs::create_dir_all(&odd).unwrap();
-    let name = std::ffi::OsStr::from_bytes(b"bad\xff");
     std::fs::write(odd.join(name), b"").unwrap();
     assert_eq!(
         read(&odd),
@@ -401,16 +455,6 @@ fn a_tree_that_is_no_tree_of_the_check_is_refused_by_name() {
         read(&link),
         Err(ReadFault::NotTheTree(
             "l links to a target that is not UTF-8".to_owned()
-        ))
-    );
-
-    let special = dir.path().join("special");
-    std::fs::create_dir_all(&special).unwrap();
-    let _listener = UnixListener::bind(special.join("s")).unwrap();
-    assert_eq!(
-        read(&special),
-        Err(ReadFault::NotTheTree(
-            "s is neither a file, a directory nor a link".to_owned()
         ))
     );
 }
@@ -544,7 +588,8 @@ async fn a_node_at_its_placement_limit_defers_the_check() {
             Outcome::Deferred,
             Some(Reason::ProviderBusy),
             Class::Environment
-        )
+        ),
+        "{detail}"
     );
     assert!(
         detail

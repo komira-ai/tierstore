@@ -527,8 +527,8 @@ pub fn names(node: Option<&Node>) -> Vec<String> {
 }
 
 /// One line per way the text of `release.yml` is not the automatic release chain: started by
-/// the completion of `ci` and `artifacts` on `main` and by hand and by nothing else, one run at
-/// a time and none cancelled, a read-only `plan` job that answers whether and as which tag,
+/// the completion of `ci`, `artifacts` and `beta` on `main` and by hand and by nothing else, one
+/// run at a time and none cancelled, a read-only `plan` job that answers whether and as which tag,
 /// `verify` and `publish` after it (the write scope in `publish` alone), the deploy as soon as
 /// the suite `testing` lists the release (`desired::deploy_problems`), a last job `red` that
 /// reports the run (`red::release_red_problems`), and no step that builds or signs.
@@ -547,7 +547,7 @@ pub fn release_problems(text: &str) -> Vec<String> {
     }
     let run = on.and_then(|o| entry(o, "workflow_run"));
     for (key, want) in [
-        ("workflows", vec!["artifacts", "ci"]),
+        ("workflows", vec!["artifacts", "beta", "ci"]),
         ("types", vec!["completed"]),
         ("branches", vec!["main"]),
     ] {

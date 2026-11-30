@@ -889,7 +889,7 @@ fn a_verify_job_or_a_cargo_test_step_in_artifacts_yml_is_named() {
         let broken = in_job(&text, job, anchor, &format!("{anchor}{step}"));
         assert!(
             artifacts_problems_of(&broken).contains(&format!(
-                "artifacts.yml: job {job} runs `cargo test`: the workspace tests are beta.yml's and never hold a release"
+                "artifacts.yml: job {job} runs `cargo test`: the workspace tests are beta.yml's, not a step of a build job"
             )),
             "{job}"
         );

@@ -4,7 +4,10 @@
 //! its probes and its storm threads and is recorded. Every wait is on an event (a storm thread's
 //! first answered read, a probe's count of `stat`s); no figure of time is asserted. A mount
 //! needs `/dev/fuse`, and `mount(2)` as root or `fusermount3`: a test that cannot mount fails,
-//! and says why. Integration target: it mounts FUSE and runs the system's `fusermount3`.
+//! and says why. Integration target: it mounts FUSE and runs the system's `fusermount3`. Every run
+//! goes through `one_at_a_time`: a fork of one test (its `fusermount3`, a child) copies the files
+//! another test's storm has open in its mount until it execs, and that test's unmount then finds
+//! the mount busy (`fusermount3 -u` exits 1).
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -23,6 +26,7 @@ use fsbench::stormfs::ColdRead;
 use fsbench::stormrec::StormRecord;
 use fsbench::tsnull::Transport;
 use tierstore_testkit::dir::TestDir;
+use tierstore_testkit::forks::one_at_a_time;
 
 /// The probes' `stat`s in each phase.
 const PROBES: u64 = 25;
@@ -67,7 +71,7 @@ fn scratch(name: &str) -> (TestDir, PathBuf) {
 /// Runs `plan` once: the record, which is also the one line written.
 fn run_once(plan: &Plan) -> StormRecord {
     let (mut out, mut log) = (Vec::new(), Vec::new());
-    let records = run(plan, &mut out, &mut log).unwrap_or_else(|e| {
+    let records = one_at_a_time(|| run(plan, &mut out, &mut log)).unwrap_or_else(|e| {
         panic!("run the storm (needs /dev/fuse, and root or fusermount3): {e}")
     });
     assert_eq!(records.len(), 1);
@@ -206,7 +210,7 @@ fn a_storm_that_cannot_mount_fails_and_writes_nothing() {
         ColdRead::Buffered,
     );
     let mut out = Vec::new();
-    let error = run(&plan, &mut out, &mut Vec::new()).unwrap_err();
+    let error = one_at_a_time(|| run(&plan, &mut out, &mut Vec::new())).unwrap_err();
     assert!(error.to_string().starts_with("storm: mount: "), "{error}");
     assert!(out.is_empty());
 }
@@ -217,7 +221,7 @@ fn a_storm_that_cannot_mount_fails_and_writes_nothing() {
 fn a_storm_whose_record_cannot_be_written_fails_after_its_run() {
     let (_dir, mnt) = scratch("fsbench-storm-broken");
     let plan = plan(&mnt, Transport::Dev, ColdRead::Buffered);
-    let error = run(&plan, &mut Broken, &mut Vec::new()).unwrap_err();
+    let error = one_at_a_time(|| run(&plan, &mut Broken, &mut Vec::new())).unwrap_err();
     assert_eq!(error.to_string(), "storm: write the record: refused");
     assert!(
         std::fs::read_dir(&mnt).unwrap().next().is_none(),
@@ -246,13 +250,15 @@ fn the_storm_commands_record_and_report() {
     let out = dir.path().join("storm.jsonl");
     let fsbench = |args: Vec<String>| {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let code = fsbench::cli::run(
-            std::iter::once("fsbench".into()).chain(args.into_iter().map(Into::into)),
-            Path::new(env!("CARGO_BIN_EXE_fsbench")),
-            Box::new(std::io::empty()),
-            &mut stdout,
-            &mut stderr,
-        );
+        let code = one_at_a_time(|| {
+            fsbench::cli::run(
+                std::iter::once("fsbench".into()).chain(args.into_iter().map(Into::into)),
+                Path::new(env!("CARGO_BIN_EXE_fsbench")),
+                Box::new(std::io::empty()),
+                &mut stdout,
+                &mut stderr,
+            )
+        });
         (
             code,
             String::from_utf8(stdout).unwrap(),
