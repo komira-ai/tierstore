@@ -126,8 +126,8 @@
 //! read-only until the first exits: it serves the hits its scan found, sends every miss and every
 //! write to the upstream, and creates, changes and removes nothing in the directory (no clean-up
 //! at open, no probe, no fill, no eviction, no file time, no deletion on a read error). When the
-//! lock is free, [`LocalCache::tick`] takes it, cleans up, scans again and makes the cache
-//! read-write. The module `hold` has the rules.
+//! lock is free, [`LocalCache::tick`] takes it, cleans up, reads again what changed since the
+//! open and makes the cache read-write. The module `hold` has the rules.
 //!
 //! # Scrub
 //!
@@ -153,6 +153,7 @@ mod pin_set;
 mod pins;
 mod preparations;
 mod queued_reads;
+mod rescan;
 mod revalidate;
 mod scrub;
 mod selfcheck;
@@ -279,7 +280,7 @@ use hold::{Hold, Standing};
 use index::Index;
 use keep::Sent;
 use layout::{Name, name_of};
-use metrics::{add, bump};
+use metrics::bump;
 pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
 pub(super) use queued_reads::QueuedReads;
 use revalidate::Verdict;
@@ -614,17 +615,11 @@ impl LocalCache {
         observer: Option<KeepObserver>,
     ) -> io::Result<Self> {
         let counters = Counters::default();
-        let scanned = if matches!(standing, Standing::Waiting) {
-            layout::read_only_scan(&config.path)
-        } else {
-            let removed = layout::clear_stage(&config.path)?;
-            let scanned = layout::scan(&config.path)?;
-            add(&counters.discarded_at_start, scanned.discarded + removed);
-            scanned
-        };
         let writable = !matches!(standing, Standing::Waiting);
-        let partials = extents::scan(&config, &counters, &scanned.found, writable);
-        let mut index = extents::build_index(&config.path, scanned.found, partials, &|_| false);
+        let (scanned, snapshot) = rescan::open_scan(&config, &counters, &*clock, writable)?;
+        let found: Vec<layout::Whole> = scanned.found.into_iter().map(Into::into).collect();
+        let partials = extents::scan(&config, &counters, &found, writable);
+        let mut index = extents::build_index(&config.path, found, partials, &|_| false);
         if writable {
             pins::restore(&config, &mut index, &scanned.renamed);
         }
@@ -655,7 +650,7 @@ impl LocalCache {
             queued_reads: Arc::default(),
             preparations: Arc::default(),
             evicting: AtomicBool::new(false),
-            hold: Hold::new(standing),
+            hold: Hold::new(standing, snapshot),
             large: std::sync::OnceLock::new(),
         };
         Ok(Self {

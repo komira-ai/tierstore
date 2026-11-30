@@ -7,8 +7,9 @@ wire format (komira-ai/tierstore#452), the macOS hand-over to the next image (ko
 the switch (komira-ai/tierstore#458). The Linux start now also takes the cache lock with the sockets, and its verify waits for read-write
 (komira-ai/tierstore#571). The Linux start takes the mount, the control socket, the sockets and the lock in one
 conversation (`take 1`, `ready`, `mount`: `cache_cli_mount.rs`) or adopts the descriptor of its unit's store or mounts
-afresh; it never asks `take-fs 1`. Not built: the successor still scans the cache at `written` before it binds the
-mount-provider socket (komira-ai/tierstore#479, komira-ai/tierstore#522). Phase 2 (P9, release M+1, section 5) is built
+afresh; it never asks `take-fs 1`. The successor binds the mount-provider socket at `written` once
+its cache has taken the write role, which reads again only the directories of objects the old process changed since
+the successor's open (komira-ai/tierstore#479; `tierstore-handover.md` section 5). Phase 2 (P9, release M+1, section 5) is built
 on Linux (komira-ai/tierstore#523 and komira-ai/tierstore#524): the fill socket and the `Fills` trait are gone (the core
 calls the node's cache in the process alone), `local_cache.fill_socket` is read and ignored with a line on stderr,
 `tierstore fs` exits 2, `tierstore attachments --config <file>` lists the attachments, the `[fs]` loader, the `take-fs 1` offer and taker, `handoff-fs-v1`, `fs.nfs.handoff_*`, the unit
@@ -437,7 +438,7 @@ new (tierstore@b)                                              old (tierstore@a,
  | (its cache is read-only: fills wait, 1.5)                      | ... in-flight cache writes end
  | ◀── "written"   (or the connection ends: it exited)           |
  | takes the write role: what a take of the lock does today       | drains S3 (in-flight requests), exits at once,
- | (stage emptied, objects rescanned, index replaced); fills go; |  without unlocking and without freeing its state
+ | (stage emptied, changed dirs reread, index replaced); fills go;|  without unlocking and without freeing its state
  | binds the mount-provider socket                                |
 ```
 
@@ -536,8 +537,9 @@ long. So the lock passes in the hand-over:
   `server/local_cache/handing.rs`).
 - **The read-only window** is now from `ready` to `written`: the longest cache write in flight on the old process (a fill,
   bounded by its own deadline, or a put, bounded by the S3 request's), not its drain. Fills of the file system wait across
-  it (1.5), up to `params.fetch_timeout`. The take of the write role does what a take does today (empty the stage, rescan,
-  replace the index), at `written` instead of at the old process's exit; its cost is unchanged.
+  it (1.5), up to `params.fetch_timeout`. The take of the write role does what a take does (empty the stage, rescan,
+  replace the index), at `written` instead of at the old process's exit; its rescan reads again only the directories
+  of objects the old process changed since the successor's open (`local_cache/rescan.rs`).
 - **Built** (read in code, `server/cache_cli_mount.rs`, `server/cli_serve.rs`): the Linux start of a node whose file has an
   `fs` interface takes the lock with the mount and the sockets in the one conversation of 3.1 on `server.handoff_socket`
   (`handoff::offered_with`), holding the received descriptor in a type whose drop only closes it (`Received`); against an
@@ -547,9 +549,9 @@ long. So the lock passes in the hand-over:
   binds the mount provider then. A lock the running instance offers of another file (a configuration that moves
   `local_cache.path`) is closed and left with it, not refused with `nak`: the two caches are two directories. One
   that does not answer `bye` serves on, with its lock: the start then fails before it serves anything, leaving the
-  mount it took to its descriptor store, and the restart adopts it and takes the sockets again. Left as it is: the
-  successor's scan of the cache at `written` (`promote`) is as long as before, and the mount provider is bound only
-  after it.
+  mount it took to its descriptor store, and the restart adopts it and takes the sockets again. The mount provider
+  is bound after the successor's take at `written` (`promote`), which reads again only the directories of objects that
+  changed since the successor's open, so it is as long as the old process's changes in that time, not as the cache.
 
 ### 3.3 What jobs see
 
@@ -603,8 +605,9 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
    same boot epoch, `nfs/boot.rs`; the mount is found and not made again, `nfs/run.rs`), and serves on the inherited
    sockets. It makes the attachments of the file again behind the serving (`treefs/core/restore.rs`): a request for a
    tree is answered meanwhile through the reopened table, and only an attach or a detach of a run waits for them. It
-   holds the cache lock from the first instruction, and takes the write role as a take of the lock does today (stage
-   emptied, objects rescanned, index replaced) before its first cache write; fills wait for it (1.5).
+   holds the cache lock from the first instruction, and takes the write role as a take of the lock does (stage
+   emptied, the directories of objects that changed since its open read again, index replaced) before its first cache
+   write; fills wait for it (1.5).
 
 - **What jobs see.** NFSv3 has no open state, and handles are derived from the inode and the boot epoch
   (`server/treefs/nfs/handle.rs`), so an open file is read on after the pause with no error (Measured: macos E16 in

@@ -13,7 +13,7 @@ entries and lease, the drain, the metrics) are about the server, which both desi
 redirect, read the two instances `tierstore@a` and `tierstore@b` and the hand-over.
 Built on Linux since komira-ai/tierstore#571: the new instance of a node with a cache takes the cache lock with the sockets (`take 1`
 and `ready` on `server.handoff_socket`) and its cache is the writer at the old instance's `written`, and `verify` defers until the new
-instance is read-write. Built since komira-ai/tierstore#604 (komira-ai/tierstore#522): the start of a node with an `fs` interface takes the sockets, the mount, the control socket and the lock in one conversation (`take 1`, `ready`, `mount`), and the `take-fs 1` of the two-process layout is deleted by komira-ai/tierstore#524, which is built on Linux. The new cache's scan at `written` and the mount-provider socket that follows it are as long as before.
+instance is read-write. Built since komira-ai/tierstore#604 (komira-ai/tierstore#522): the start of a node with an `fs` interface takes the sockets, the mount, the control socket and the lock in one conversation (`take 1`, `ready`, `mount`), and the `take-fs 1` of the two-process layout is deleted by komira-ai/tierstore#524, which is built on Linux. The new cache's take of the write role at `written`, which the mount-provider socket follows, reads again only the directories of objects the old instance changed since the new one opened its cache, not the whole cache (section 5).
 Nothing on this page is decided against.
 
 tierstore ships its update as a subcommand of its own binary, `tierstore update-hook <step>`, run by hostkeeper: steps `prepare`,
@@ -360,7 +360,23 @@ reboot, or a restarted v-current, is read-write at once; a second instance can n
   waits on the lock inside a request, and a test counts retries and never sleeps.
 - **Taking it**: `layout::clear_stage`, `layout::scan` with deletes, replace the index, enable fills, keeps and eviction
   (a storage node: the reconciler), then publish `read-write`. v-current's last act is `flush_touches` at the end of
-  `maintain`, so the rescan sees its recency. Only the holder mutates the directory.
+  `maintain`, so a rescan of a directory sees its recency (the first take after a read-only open rescans only the
+  directories that changed, below). Only the holder mutates the directory.
+- **The first take after a read-only open reads only what changed** (`local_cache/rescan.rs`). The read-only open has
+  read every directory `obj/<aa>/<bb>` already, and notes the device, inode and time of last change of each one it found
+  whole, with no entry of an old fill key, and unchanged for 5 s before the cache's clock when it read it (more than the
+  granularity of any file system's times). The take lists the directories, reads again with deletes those whose stamp
+  is not the one noted (new, changed, or not noted), takes the objects of the others from the open's index (with the
+  times of their data files as the open read them, the seed of the order), removes the files of the names a delete
+  through the read-only cache noted, and reads `extents-v1/` whole as before. It holds because the holder changes a
+  name in a directory for each change of an object in it (a publish renames the sidecar in and links the data file; a
+  delete, an eviction or a scrub unlinks), and a directory's time of last change moves with each. The one change in
+  place is a data file's time, its recency: the uses v-current recorded after v-next's open are not seen, which leaves
+  the eviction's order less exact and nothing else. So the take of a large cache costs a listing of its directories and
+  the reading of what v-current changed between v-next's open and `written`, not a reading of every sidecar. A cache
+  that held the lock and lost it, or whose take failed, reads every directory at its next take. The open and the take
+  each say on stderr what they read and how long it took (`read read-only: N objects in D directories in T ms`, `took
+  the write role in T ms: N objects, R of them read from C of D directories`), so a rollout's log measures both.
 - **v-current crashes or hangs**: the kernel frees the lock; a hung one is killed by the unit's stop timeout, so v-next
   takes it after at most the drain deadline plus margin and serves read-only until then.
 - **A v-current that predates the lock** holds nothing, so v-next would get the lock at once while it still writes:
