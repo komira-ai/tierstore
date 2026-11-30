@@ -152,6 +152,9 @@ tierstore-format = { workspace = true, optional = true }
 # `server/provider/prepare.rs`; section 3.5 of docs/design/fetch-cache-serve.md). The list crate
 # has this crate as its dev-dependency, for its tests' version 2 writer, which Cargo allows.
 tierstore-list = { workspace = true, optional = true }
+# The planner of Prepare, which asks the packs of a tree served from the read path
+# (`server`, `local_cache::served`; section 6 of docs/design/fetch-cache-serve.md).
+tierstore-plan = { workspace = true, optional = true }
 # The wire contract of the mount provider and its server stub (`server`).
 tierstore-trees-api = { workspace = true, features = ["server"], optional = true }
 # `Status` and the body of a gRPC call, which the mount provider answers with; tonic's own transport
@@ -188,12 +191,11 @@ tracing = { workspace = true, optional = true }
 # row T-F8).
 tierstore-tree = { workspace = true, optional = true }
 # The trees the mount provider prepares from an L2 sidecar, served from the read path of `[cache]`
-# (`server`, Linux; `local_cache::served`, sections 4.6, 5.4, 6 and 7 of
+# to the FUSE front (`server`, Linux; `local_cache::served`, sections 4.6, 5.4, 6 and 7 of
 # docs/design/fetch-cache-serve.md): the mount protocol's server over the read path's entry store
-# and engine, the client a tree's packs are opened and held through, and the planner of Prepare.
+# and engine, and the client a tree's packs are opened and held through.
 tierstore-mount-client = { workspace = true, optional = true }
 tierstore-mount-server = { workspace = true, optional = true }
-tierstore-plan = { workspace = true, optional = true }
 # The FUSE protocol of `tierstore fs` (`server`, Linux): the FUSE library of this repository, with
 # the mount, the requests of the kernel and their replies, and the takeover of a connection. It
 # serves the node's mount and the put directory on it, and the mount of one tree (section 18 of

@@ -311,7 +311,11 @@ impl NodeFs {
         else {
             return Err(replier);
         };
-        let handled = reads.read(session.tree(), node, *arg, replier);
+        // A session read in this process is the NFS front's; the core answers its READ `EIO`.
+        let Some(tree) = session.tree() else {
+            return Err(replier);
+        };
+        let handled = reads.read(tree, node, *arg, replier);
         if handled == Handled::Parked {
             session.parked();
         }

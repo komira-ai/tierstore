@@ -55,12 +55,13 @@
 //! `tierstore_prepare_seconds` and `tierstore_prepare_step_seconds{step}`
 //! (`local_cache/prepare_times.rs`).
 //!
-//! On a Linux build node whose cache has the read path of `[cache]`, a tree placed from its L2
-//! sidecar is served from it instead of the reads above (module `serving`,
-//! `local_cache::served`): its packs are held through the mount protocol, `Prepare` asks the
-//! planner's runs of the fetch engine at class `prepare` (none with `trees.prepare_prefetch =
-//! "none"`, where the first `Mount` opens the tree), its files are read in the node's mount through
-//! the tree's post-read recheck, and when its fill is lost every source that holds it is failed with
+//! On a build node whose cache has the read path of `[cache]`, a tree placed from its L2 sidecar
+//! is served from it instead of the reads above (module `serving`, `local_cache::served`): its
+//! packs are held (through the mount protocol on Linux, in this process for the NFS front on
+//! macOS), `Prepare` asks the planner's runs of the fetch engine at class `prepare` (none with
+//! `trees.prepare_prefetch = "none"`, where the first `Mount` opens the tree), its files are read
+//! in the node's mount through the tree's post-read recheck, and when its fill is lost every source
+//! that holds it is failed with
 //! the cause `tree-lost`, which the next `Mount` of each answers `UNAVAILABLE` with, and the source
 //! is prepared again. A tree the evictor's admission refuses is not placed: its `Mount` answers
 //! `UNAVAILABLE` with the reason.

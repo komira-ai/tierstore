@@ -908,7 +908,6 @@ mod requests;
 mod restore;
 mod runs;
 mod said;
-#[cfg(target_os = "linux")]
 mod served;
 
 pub(super) use implicit::look_every;

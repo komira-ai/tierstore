@@ -41,7 +41,7 @@ async fn a_lost_tree_fails_each_holding_job_with_the_retriable_cause_tree_lost()
     let session = served.trees.at(&one).expect("the tree is served");
     let other = served.trees.at(&two).expect("the tree is served");
     assert!(Arc::ptr_eq(&session, &other), "one session for the tree");
-    let tree = Arc::clone(session.tree());
+    let tree = Arc::clone(session.tree().unwrap());
     let pack = tree.image().packs()[0].id.clone();
     served.engine.set_outcome(pack, WaitOutcome::Lost);
     let ReadStep::Park(_, wait) = read(&tree, "bin/tool") else {
@@ -89,7 +89,7 @@ async fn a_lost_tree_fails_its_holders_with_tree_lost() {
     let lost = served.trees.at(&one).expect("the tree is served");
     let kept = served.trees.at(&three).expect("the tree is served");
     assert!(!Arc::ptr_eq(&lost, &kept), "two trees, two sessions");
-    let tree = Arc::clone(lost.tree());
+    let tree = Arc::clone(lost.tree().unwrap());
     served
         .engine
         .set_outcome(tree.image().packs()[0].id.clone(), WaitOutcome::Lost);
@@ -102,7 +102,7 @@ async fn a_lost_tree_fails_its_holders_with_tree_lost() {
     })
     .await;
     assert_eq!(served.trees.failed(&three), None);
-    assert!(!kept.tree().is_lost());
+    assert!(!kept.is_lost());
     served.clock.advance(2_000);
     assert_eq!(
         rig.provider.mount(source("js.1", 0)).await,
@@ -118,12 +118,10 @@ async fn a_lost_tree_fails_its_holders_with_tree_lost() {
     assert_eq!(served.trees.failed(&one), None);
     let again = served.trees.at(&one).expect("the tree is served again");
     assert!(!Arc::ptr_eq(&again, &lost), "a new session");
-    assert!(!again.tree().is_lost());
-    served.publish_first(again.tree(), rig.bench.pack.bytes());
+    assert!(!again.is_lost());
+    let tree = again.tree().expect("read through the mount protocol");
+    served.publish_first(tree, rig.bench.pack.bytes());
     served.clock.advance(700);
-    assert!(matches!(
-        read(again.tree(), "bin/other"),
-        ReadStep::Served(_)
-    ));
+    assert!(matches!(read(tree, "bin/other"), ReadStep::Served(_)));
     assert_eq!(served.touched().1, (1, 0.7));
 }

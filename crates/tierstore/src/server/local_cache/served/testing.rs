@@ -1,9 +1,10 @@
-//! The trees served from a read path for the tests: the real mount protocol server over the
-//! in-process entry store, with the fake engine of `tierstore-fetch-api` for fills, an admission
-//! over a device of a given free space, the fetch and first-touch families of a registry of their
-//! own, and a clock the test moves.
+//! The trees served from a read path for the tests: the real mount protocol server (Linux), or
+//! the reads in this process (the NFS front), over the in-process entry store, with the fake
+//! engine of `tierstore-fetch-api` for fills, an admission over a device of a given free space,
+//! the fetch and first-touch families of a registry of their own, and a clock the test moves.
 
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,13 +12,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, CacheDevice, EvictConfig};
 use tierstore_fetch_api::clock::ManualClock;
+#[cfg(target_os = "linux")]
 use tierstore_fetch_api::entry::Entry as _;
 use tierstore_fetch_api::fake::FakeEngine;
+#[cfg(target_os = "linux")]
 use tierstore_fetch_api::ids::CellRun;
+#[cfg(target_os = "linux")]
 use tierstore_fetch_api::list::NodeIndex;
+#[cfg(target_os = "linux")]
+use tierstore_metrics::FirstTouch;
+#[cfg(target_os = "linux")]
 use tierstore_metrics::labels::Ready;
-use tierstore_metrics::{Cache, Fetch, FetchEngineConfig, FirstTouch, Metrics};
+use tierstore_metrics::{Cache, Fetch, FetchEngineConfig, Metrics};
 use tierstore_testkit::dir::TestDir;
+#[cfg(target_os = "linux")]
 use tierstore_tree::{ReadStep, Stage, Staged, Tree};
 
 use super::{ServedParts, ServedTrees};
@@ -38,16 +46,40 @@ pub(in crate::server) struct Served {
     pub engine: Arc<FakeEngine>,
     pub store: Arc<InProcStore>,
     pub fetch: Arc<Fetch>,
+    /// The node cache families (read by the Linux tests of the mount provider).
+    #[cfg(target_os = "linux")]
     pub cache: Arc<Cache>,
+    /// The first-touch families the trees of the FUSE front count into.
+    #[cfg(target_os = "linux")]
     pub touches: Arc<FirstTouch>,
+    /// The clock of the trees: their Prepares are stamped on it.
     pub clock: ManualClock,
     _dir: TestDir,
 }
 
 impl Served {
-    /// Trees served from a read path in a scratch directory named `name`, whose budget is
-    /// `budget` bytes, on a device with `free` bytes free, on the runtime of the caller.
+    /// Trees served through the mount protocol from a read path in a scratch directory named
+    /// `name`, whose budget is `budget` bytes, on a device with `free` bytes free, on the runtime
+    /// of the caller.
+    #[cfg(target_os = "linux")]
     pub(in crate::server) fn new(name: &str, budget: u64, free: u64) -> Self {
+        Self::with(name, budget, free, |parts| {
+            ServedTrees::new(parts).expect("served trees")
+        })
+    }
+
+    /// Trees served in this process (the NFS front, 5.6), as [`Served::new`] makes them.
+    pub(in crate::server) fn in_process(name: &str, budget: u64, free: u64) -> Self {
+        Self::with(name, budget, free, ServedTrees::in_process)
+    }
+
+    /// Trees made by `make` over a read path as [`Served::new`] says.
+    fn with(
+        name: &str,
+        budget: u64,
+        free: u64,
+        make: impl FnOnce(ServedParts) -> ServedTrees,
+    ) -> Self {
         let dir = TestDir::under(std::env::temp_dir(), name);
         let store = Arc::new(InProcStore::new(dir.path(), None).expect("an entry store"));
         let engine = Arc::new(FakeEngine::new());
@@ -56,25 +88,29 @@ impl Served {
             .fetch_engine(&FetchEngineConfig { drives: Vec::new() })
             .fetch;
         let cache = registry.node_cache().cache;
+        #[cfg(target_os = "linux")]
         let touches = registry.first_touch();
         let clock = ManualClock::new();
         let free = Arc::new(Free(AtomicU64::new(free)));
-        let trees = ServedTrees::new(ServedParts {
+        let trees = make(ServedParts {
             entries: store.clone(),
+            store: store.clone(),
             engine: engine.clone(),
             admission: Admission::new(store.clone(), free, EvictConfig::new(budget), cache.clone()),
             fetch: fetch.clone(),
+            #[cfg(target_os = "linux")]
             touches: touches.clone(),
-            clock: Arc::new(clock.clone()),
             runtime: tokio::runtime::Handle::current(),
-        })
-        .expect("served trees");
+            clock: Arc::new(clock.clone()),
+        });
         Self {
             trees: Arc::new(trees),
             engine,
             store,
             fetch,
+            #[cfg(target_os = "linux")]
             cache,
+            #[cfg(target_os = "linux")]
             touches,
             clock,
             _dir: dir,
@@ -82,6 +118,7 @@ impl Served {
     }
 
     /// Publishes the one cell of the first pack of `tree`, whose bytes are `bytes`.
+    #[cfg(target_os = "linux")]
     pub(in crate::server) fn publish_first(&self, tree: &Tree, bytes: &[u8]) {
         let pack = tree.image().packs()[0].id.clone();
         let entry = self.store.entry(&pack).expect("the pack's entry");
@@ -91,6 +128,7 @@ impl Served {
     }
 
     /// `first_touch_total` by `ready` (yes, no), and the count and sum of `first_read_seconds`.
+    #[cfg(target_os = "linux")]
     pub(in crate::server) fn touched(&self) -> ((u64, u64), (u64, f64)) {
         let ready = |r| self.touches.first_touch_total.with(r).get();
         let first_read = self.touches.first_read_seconds.with(());
@@ -104,14 +142,25 @@ impl Served {
     pub(in crate::server) fn launched_before_ready(&self) -> u64 {
         self.fetch.launch_before_ready_total.with(()).get()
     }
+
+    /// `store_pack_lost_total{phase="mid_job"}`.
+    pub(in crate::server) fn lost_mid_job(&self) -> u64 {
+        self.fetch
+            .store_pack_lost_total
+            .with(tierstore_metrics::labels::PackLostPhase::MidJob)
+            .get()
+    }
 }
 
+#[cfg(target_os = "linux")]
 /// A stage that reads into a buffer.
 pub(in crate::server) struct Buffer;
 
+#[cfg(target_os = "linux")]
 /// The bytes a [`Buffer`] read.
 pub(in crate::server) struct Filled(Vec<u8>);
 
+#[cfg(target_os = "linux")]
 impl Stage for Buffer {
     type Staged = Filled;
     type Error = io::Error;
@@ -124,6 +173,7 @@ impl Stage for Buffer {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Staged for Filled {
     type Back = Buffer;
     type Committed = Vec<u8>;
@@ -137,6 +187,7 @@ impl Staged for Filled {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// The index of the entry at `path` (names joined by `/`) of `tree`.
 pub(in crate::server) fn index_of(tree: &Tree, path: &str) -> NodeIndex {
     let image = tree.image();
@@ -147,6 +198,7 @@ pub(in crate::server) fn index_of(tree: &Tree, path: &str) -> NodeIndex {
     })
 }
 
+#[cfg(target_os = "linux")]
 /// A read of the whole file at `path` of `tree` (at most 1 MiB), into a buffer.
 pub(in crate::server) fn read(tree: &Tree, path: &str) -> ReadStep<Buffer> {
     tree.read(index_of(tree, path), 0, 1 << 20, Buffer)

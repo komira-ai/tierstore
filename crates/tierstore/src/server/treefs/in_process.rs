@@ -122,7 +122,6 @@ impl InProcess {
 
     /// The session of the tree placed at `location` that the cache serves from its read path, if
     /// it does (`local_cache::served`).
-    #[cfg(target_os = "linux")]
     pub(super) fn served(
         &self,
         location: &str,
