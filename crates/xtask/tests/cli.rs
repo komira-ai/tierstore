@@ -231,8 +231,7 @@ fn verify_assets_attestations_checks_its_flags_in_a_scratch_under_the_root() {
 
 #[test]
 fn release_locate_prints_the_run_and_appends_it_to_the_output_file() {
-    // Catches: `release locate` asking the wrong paths (the runs of the build, of ci and of beta
-    // for a run that is not by hand), not taking `--event`, or not handing the run id on. The
+    // Catches: `release locate` asking the wrong paths, or not handing the run id on. The
     // stand-in `gh` answers from files named after the paths it is asked.
     let d = dir("locate");
     put(
@@ -243,7 +242,7 @@ fn release_locate_prints_the_run_and_appends_it_to_the_output_file() {
     let run_json = format!(
         "{{\"workflow_runs\":[{{\"id\":11,\"head_sha\":\"{COMMIT}\",\"head_branch\":\"main\",\"event\":\"push\",\"conclusion\":\"success\"}}]}}"
     );
-    for workflow in ["artifacts.yml", "ci.yml", "beta.yml"] {
+    for workflow in ["artifacts.yml", "ci.yml"] {
         put(
             &d,
             &format!(
@@ -278,8 +277,6 @@ fn release_locate_prints_the_run_and_appends_it_to_the_output_file() {
             REPO,
             "--commit",
             COMMIT,
-            "--event",
-            "workflow_run",
             "--output",
             "github-output",
             "--gh",
