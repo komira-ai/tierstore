@@ -8,8 +8,8 @@
 //! class `prepare`, before the `Mount` is answered; with `none`, the first `Mount` of the tree
 //! opens the session, and nothing is ensured. A refusal of the admission is the preparation's
 //! (`Unmade`: the next `Mount` begins it again); a session that could not be opened otherwise
-//! leaves the tree to the path that serves it with no session (each file filled when first
-//! opened), said in the log.
+//! leaves the tree to the path that serves it with no session (Prepare's reads of its files, or
+//! each file filled when first opened with `none`), said in the log.
 //!
 //! A `Mount` of a source whose tree was lost is answered `UNAVAILABLE` with a reason that begins
 //! with the cause `tree-lost`, counted as `tree_gone`, and the source is prepared again.
@@ -41,18 +41,6 @@ pub(super) enum Mounted {
     Failed(&'static str),
     /// The tree's session could not be opened now: why.
     Unmade(String),
-}
-
-/// Whether the node's cache serves trees from its read path.
-#[cfg(target_os = "linux")]
-pub(super) fn serves(shared: &Shared) -> bool {
-    shared.cache.served().is_some()
-}
-
-/// Whether the node's cache serves trees from its read path: never off Linux.
-#[cfg(not(target_os = "linux"))]
-pub(super) fn serves(_shared: &Shared) -> bool {
-    false
 }
 
 /// Serves the tree of `job`, placed from its sidecar whose L2 list is `list`, from the read path:
@@ -96,7 +84,7 @@ pub(super) async fn serve(
             served.release(&path);
             tracing::warn!(
                 "tierstore: mount provider: {path} of {}: not served from the read path, its \
-                 files are read when first opened: {why}",
+                 files are read as a tree's with no L2 sidecar: {why}",
                 job.key
             );
             Ok(None)
@@ -139,7 +127,7 @@ pub(super) async fn mounted(shared: &Shared, id: &SourceId, digest: &crate::Tree
             served.release(&path);
             tracing::warn!(
                 "tierstore: mount provider: {path}: not served from the read path, its files \
-                 are read when first opened: {why}"
+                 are read as a tree's with no L2 sidecar: {why}"
             );
             Mounted::Ready
         }

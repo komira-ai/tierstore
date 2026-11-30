@@ -12,11 +12,18 @@
 //! answers with) and counted (`tierstore_list_refused_total{reason}`); a sidecar that is there and
 //! malformed is refused as such and never placed.
 //!
+//! The sidecar, and the list when it is read, is opened through the cache as the S3 front opens
+//! an object ([`Backend::open_read`]): held by the cache, it is read from the cache's file; else
+//! it is one GET of the store, its bytes given as they arrive and copied into the cache beside the
+//! read, with no HEAD before or after it and no wait for the copy to be kept. A read that finds a
+//! copy of the object already being made, no fill permit free, or a cache that holds no lock, is
+//! the same one GET with no copy kept.
+//!
 //! A tree whose sidecar is not there (the store answers it has no such object) is placed from the
 //! list `cas/l/<id>` the ref names, as the release before the sidecar placed every tree: the list
 //! is read through the cache within the same bounds, and a version 1 list
 //! ([`parse_tree_list`], which checks that its bytes hash to the id) is built into records and
-//! placed with [`TreeStore::create`], its spans queued each alone once the tree is placed; a
+//! placed with [`TreeStore::create`], its spans read each alone; a
 //! version 2 list is placed as the projection of a sidecar is, once its bytes hash to the id. Each
 //! such preparation counts once in `tierstore_l2_sidecar_missing_total`, and each tree so placed
 //! once in `tierstore_l2_sidecar_fallback_total`. A tree so placed is remembered (module
@@ -30,24 +37,27 @@
 //! tree placed in `tierstore_prepare_seconds`, and the times of a tree placed are the answer's to
 //! the `Mount`s of its source.
 //!
-//! The reads are made unless `trees.prepare_prefetch` is `none` ([`PreparePrefetch::None`]): the
-//! queue of reads is then closed before the sidecar is read, so no read is queued or made, and the
-//! tree, once placed, is neither pinned nor marked ready; each file is filled by its first open.
+//! The reads are made unless `trees.prepare_prefetch` is `none` ([`PreparePrefetch::None`]): no
+//! read is then queued or made, and the tree, once placed, is neither pinned nor marked ready;
+//! each file is filled by its first open.
 //!
-//! The placement and the reads run together, joined by a queue of reads ([`Group`]). The sidecar's
-//! projection, the version 2 list of the tree ([`TreeImage`]), is walked once on a blocking thread
-//! while another writes it ahead in the tree store; as soon as the walk has checked it, its spans
-//! are grouped by the list's pack ranges and queued, and the reads begin while the tree is placed.
-//! The list is then the tree: it is placed as it is ([`TreeStore::create_image`]), named by its own
-//! digest, the tree id, with no directory record made or hashed. If the sidecar is refused, or the
-//! source is no longer this preparation's, the reads still queued are not made; a release of the
-//! source drops them at once, even while every read of the node is taken (as when the upstream does
+//! The sidecar's projection, the version 2 list of the tree ([`TreeImage`]), is walked once on a
+//! blocking thread while another writes it ahead in the tree store, and the walk keeps the spans of
+//! its files. The list is then the tree: it is placed as it is ([`TreeStore::create_image`]), named
+//! by its own digest, the tree id, with no directory record made or hashed. The reads of the files
+//! begin only once the source is reported placed: the spans are then grouped by the list's pack
+//! ranges on a blocking thread and queued ([`Group`]). So nothing the reads do (a read hashes each
+//! chunk of the pack as it arrives) runs on the task while the tree is made and placed, and the
+//! answer to the `Mount`s of the source waits for none of it. A tree refused, not made, or whose
+//! source is no longer this preparation's, queues no read; a release of the source drops the reads
+//! still queued at once, even while every read of the node is taken (as when the upstream does
 //! not answer).
 //!
 //! A preparation holds its tree's list whole (at most 256 MiB) while it reads it, and the list and
-//! the walk of it while it makes the tree. So the reading and the making take a turn of the
-//! node's (`trees.prepare_concurrency` at once, `local_cache/preparations.rs`) and give it back
-//! once the tree is placed or refused, before the files are read. A preparation waits for its turn
+//! the walk of it while it makes the tree, and the spans of the walk until they are grouped and
+//! queued. So the reading, the making and the grouping take a turn of the node's
+//! (`trees.prepare_concurrency` at once, `local_cache/preparations.rs`) and give it back once the
+//! tree is refused, or placed and its reads queued, before the files are read. A preparation waits for its turn
 //! holding nothing of its list; a release of its source ends the wait, or the read of the list,
 //! at once, and a stop of the process fails a preparation still waiting.
 //!
@@ -66,6 +76,7 @@
 //! each distinct span of the digest.
 //!
 //! [`TreeListL2::open_sidecar`]: tierstore_list::TreeListL2::open_sidecar
+//! [`Backend::open_read`]: crate::Backend::open_read
 //! [`TreeStore::create`]: crate::server::local_cache::trees::TreeStore::create
 //! [`TreeStore::fetch_span`]: crate::server::local_cache::trees::TreeStore::fetch_span
 //! [`TreeStore::fetch_parts`]: crate::server::local_cache::trees::TreeStore::fetch_parts
@@ -74,7 +85,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::{Stream, StreamExt as _, stream};
 use tierstore_list::{OpenError, TreeListL2, sidecar_key};
 use tokio::sync::{SemaphorePermit, watch};
@@ -82,17 +92,17 @@ use tokio::sync::{SemaphorePermit, watch};
 use super::groups::{Group, alone, groups};
 use super::names::SourceId;
 use super::queued::{Queued, admit};
-use super::serving::{released as forget_served, serve, serves};
+use super::serving::{released as forget_served, serve};
 use super::sources::{Owner, Shared, Stage};
 use super::timings::{Kept, Laps, Timings, keep};
 use crate::server::local_cache::trees::{
     CreateError, CreateRequest, Created, FetchError, FileSpan, ImageRequest, PreparePrefetch,
     StagedImage, TreeStore,
 };
-use crate::server::local_cache::{LocalCache, PrepareStep as Step, Preparing, QueuedReads};
+use crate::server::local_cache::{LocalCache, PrepareStep as Step, Preparing};
 use crate::{
-    Backend as _, BuiltFile, BuiltTree, Error, TreeDigest, TreeImage, TreeLimits, TreeListError,
-    build_tree, is_tree_list_v2, parse_tree_list,
+    Backend as _, BuiltFile, BuiltTree, Error, ListRange, ListSpan, TreeDigest, TreeImage,
+    TreeLimits, TreeListError, build_tree, is_tree_list_v2, parse_tree_list,
 };
 
 /// A preparation: the source, the tree list it names, and what it reports to.
@@ -108,14 +118,41 @@ pub(super) struct Job {
     pub timings: Kept,
 }
 
-/// The tree a preparation placed, whether its reads were left unqueued for want of room, and how
-/// long it took.
-struct Made {
+/// The tree a preparation placed, what to read of it, how long it took, and the node's turn it
+/// still holds: given back once the reads are queued, so that the spans of no more than
+/// `trees.prepare_concurrency` trees are held at once.
+struct Made<'a> {
     tree: TreeDigest,
-    unqueued: bool,
+    reads: Reads,
     timings: Timings,
-    /// The L2 list of a tree placed from its sidecar, which the read path serves the tree from.
+    turn: (SemaphorePermit<'a>, Preparing),
+    /// The L2 list of a tree the read path serves (`serving.rs`): nothing of it is read here.
     list: Option<Arc<TreeListL2<Vec<u8>>>>,
+}
+
+/// What a preparation reads of the tree it placed: the files of a version 1 list, each alone, or
+/// the spans the walk of a version 2 list found, with the list's pack keys and ranges.
+enum Reads {
+    Files(Vec<BuiltFile>),
+    Spans {
+        keys: Vec<Arc<str>>,
+        spans: Vec<ListSpan>,
+        ranges: Vec<ListRange>,
+    },
+}
+
+impl Reads {
+    /// The reads to make (module `groups`).
+    fn groups(self) -> Vec<Group> {
+        match self {
+            Self::Files(files) => alone(&files),
+            Self::Spans {
+                keys,
+                spans,
+                ranges,
+            } => groups(&keys, spans, ranges.into_iter()),
+        }
+    }
 }
 
 /// Sets the stage of a preparation to `now`, unless the source was released: a release is the
@@ -130,52 +167,45 @@ pub(super) fn report(stage: &watch::Sender<Stage>, now: Stage) {
     });
 }
 
-/// Prepares the source of `job`, reporting each stage it reaches.
+/// Prepares the source of `job`, reporting each stage it reaches: the tree placed, then the reads
+/// of its files, queued and made only once it is (module docs).
 pub(super) async fn run(shared: Arc<Shared>, job: Job) {
     let lazy = shared.store.config().prepare_prefetch == PreparePrefetch::None;
-    let (spans, mut queued) = unbounded();
-    if lazy {
-        // Nothing is read: every send of a read fails, and the fill below ends at once.
-        queued.close();
-    }
-    let refused = AtomicBool::new(false);
-    let placing = async {
-        let placed = place(&shared, &job, spans).await;
-        match &placed {
-            Ok(made) => {
-                keep(&job.timings, Some(made.timings.clone()));
-                report(&job.stage, Stage::Placed);
+    let made = match place(&shared, &job).await {
+        Ok(made) => made,
+        Err(stage) => {
+            if let Stage::Refused(why) | Stage::Failed(why) | Stage::Unmade(why) = &stage {
+                tracing::warn!(
+                    "tierstore: mount provider: {} of {} not prepared: {why}",
+                    job.id.path(),
+                    job.key
+                );
             }
-            Err(stage) => {
-                refused.store(true, Ordering::SeqCst);
-                if let Stage::Refused(why) | Stage::Failed(why) | Stage::Unmade(why) = stage {
-                    tracing::warn!(
-                        "tierstore: mount provider: {} of {} not prepared: {why}",
-                        job.id.path(),
-                        job.key
-                    );
-                }
-                report(&job.stage, stage.clone());
-            }
+            report(&job.stage, stage);
+            return;
         }
-        placed
     };
-    let ends = (&*job.released, job.stage.subscribe());
-    let filling = fill(&shared, queued, ends, &refused);
-    let (placed, (fetched, failed)) = tokio::join!(placing, filling);
-    let Ok(made) = placed else {
-        return;
-    };
-    // A released source's reads were dropped, not counted: its tree is neither marked nor pinned.
-    if job.released.load(Ordering::SeqCst) {
-        return;
-    }
+    keep(&job.timings, Some(made.timings));
+    report(&job.stage, Stage::Placed);
     // A tree the read path serves is held by its session, not pinned, and Prepare's ensures are
     // the engine's.
     if made.list.is_some() {
         return;
     }
-    if lazy || made.unqueued {
+    let queued = if lazy {
+        None
+    } else {
+        // Grouping sorts every span of the tree: on a blocking thread, as the walk was. A grouping
+        // that panicked queues nothing, as a tree whose reads do not fit.
+        let reads = made.reads;
+        let grouped = tokio::task::spawn_blocking(move || reads.groups()).await;
+        let room = shared.settings.max_queued_bytes;
+        grouped
+            .ok()
+            .and_then(|groups| admit(&shared.queued, groups, room))
+    };
+    drop(made.turn);
+    let Some(queued) = queued else {
         let why = if lazy {
             ""
         } else {
@@ -187,6 +217,12 @@ pub(super) async fn run(shared: Arc<Shared>, job: Job) {
             job.id.path(),
             job.key
         );
+        return;
+    };
+    let ends = (&*job.released, job.stage.subscribe());
+    let (fetched, failed) = fill(&shared, stream::iter(queued), ends).await;
+    // A released source's reads were dropped, not counted: its tree is neither marked nor pinned.
+    if job.released.load(Ordering::SeqCst) {
         return;
     }
     tracing::info!(
@@ -208,17 +244,18 @@ pub(super) async fn run(shared: Arc<Shared>, job: Job) {
 }
 
 /// Reads the tree's L2 sidecar, or its list if it has none, and checks it, builds its tree and
-/// places it at the source's path on a blocking thread, queueing on `reads` what to read: a
-/// version 2 list's once it is walked, a version 1 list's once its tree is placed. A refusal or a
+/// places it at the source's path on a blocking thread; what to read of it once it is placed (a
+/// version 1 list's files, a version 2 list's spans as its walk found them). A refusal or a
 /// failure is the stage it leaves the source at. If the source is no longer this preparation's
 /// when the tree is placed, the placement is left to the preparation that holds the source now,
 /// or, if none does, removed here, since the release may have looked for it before it was made.
 /// Each step is timed as it ends (module `timings`), and a tree placed with the times of all.
-async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Result<Made, Stage> {
+async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
     let mut stage = job.stage.subscribe();
     let mut laps = Laps::new(&shared.cache, job.began_ms);
-    // Held until the tree is placed or refused: the list and its walk are dropped by then.
-    let _turn = turn(shared, &mut stage, &mut laps).await?;
+    // Held until the tree is refused, or placed and its reads queued (`run`): the list is dropped
+    // by then, and the spans of its walk grouped.
+    let turn = turn(shared, &mut stage, &mut laps).await?;
     // A release ends the read of the list at once, and gives the turn back.
     let read = tokio::select! {
         biased;
@@ -226,31 +263,16 @@ async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Re
         read = read_tree(shared, job, &mut laps) => read?,
     };
     let from_list = matches!(read, Read::List(_));
-    // The read path serves a tree read from its sidecar: no read of the old path is queued.
-    if !from_list && serves(shared) {
-        reads.close_channel();
-    }
     let (digest, at) = (job.digest, job.id.location());
     let (ttl, store, cache) = (
         shared.settings.ttl,
         shared.store.clone(),
         shared.cache.clone(),
     );
-    let queue = Queue {
-        reads,
-        room: (Arc::clone(&shared.queued), shared.settings.max_queued_bytes),
-    };
-    let walked = queue.clone();
-    // What the blocking thread made, the files of a version 1 list to read, whether a version 2
-    // list's reads were left unqueued, when the parse ended, on the cache's clock, and the L2 list
-    // of a tree read from its sidecar.
-    type Placed = (
-        Created,
-        Vec<BuiltFile>,
-        bool,
-        u64,
-        Option<Arc<TreeListL2<Vec<u8>>>>,
-    );
+    // What the blocking thread made, what to read of it, and when the parse ended, on the cache's
+    // clock.
+    // The L2 list of a tree read from its sidecar comes last.
+    type Placed = (Created, Reads, u64, Option<Arc<TreeListL2<Vec<u8>>>>);
     let made = tokio::task::spawn_blocking(move || -> Result<Placed, Stage> {
         let limits = store.config().limits();
         let (list, l2) = match read {
@@ -270,11 +292,17 @@ async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Re
                     ready: false,
                 };
                 let created = store.create(request).map_err(stage_of)?;
-                return Ok((created, files, false, parsed, None));
+                return Ok((created, Reads::Files(files), parsed, None));
             }
         };
-        let (image, staged, unqueued) = image_v2(&store, list.into(), &limits, &walked)?;
+        let (image, staged, spans) = image_v2(&store, list.into(), &limits)?;
         let parsed = cache.now_ms();
+        // The keys and ranges the grouping needs, not the list: its bytes go with the create.
+        let reads = Reads::Spans {
+            keys: image.keys().to_vec(),
+            spans,
+            ranges: image.ranges().collect(),
+        };
         let request = ImageRequest {
             image: Arc::new(image),
             digest,
@@ -284,9 +312,9 @@ async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Re
             staged,
         };
         let created = store.create_image(request).map_err(stage_of)?;
-        Ok((created, Vec::new(), unqueued, parsed, l2))
+        Ok((created, reads, parsed, l2))
     });
-    let (created, files, unqueued, parsed, list) = made
+    let (created, reads, parsed, list) = made
         .await
         .map_err(|why| Stage::Unmade(format!("the tree was not made: {why}")))??;
     laps.lap_at(Step::Parse, parsed);
@@ -298,10 +326,6 @@ async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Re
                 // Remembered only once placed: a tree refused or failed is asked for again.
                 shared.missing.remember(&job.digest);
             }
-            // A version 1 list's reads, each alone, once its tree is placed: queued only if they
-            // fit under the node's bound, as a version 2 list's are.
-            let unqueued =
-                unqueued || (!files.is_empty() && !queue.is_closed() && !queue.send(alone(&files)));
             // A tree the read path serves is opened (and Prepare's ensures asked) before the
             // `Mount` is answered (`serving.rs`); one the read path refuses is not left placed.
             let lazy = shared.store.config().prepare_prefetch == PreparePrefetch::None;
@@ -325,8 +349,9 @@ async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Re
             }
             Ok(Made {
                 tree: created.tree,
-                unqueued,
+                reads,
                 timings: laps.placed(),
+                turn,
                 list,
             })
         }
@@ -354,36 +379,6 @@ async fn turn<'a>(
     let turn = turn.map_err(|_| Stage::Failed("the provider is stopping".to_owned()))?;
     laps.lap(Step::Turn);
     Ok((turn, shared.counts.enter()))
-}
-
-/// Where a preparation queues its reads, and the node's room for them.
-#[derive(Clone)]
-struct Queue {
-    reads: UnboundedSender<Queued>,
-    room: (Arc<QueuedReads>, u64),
-}
-
-impl Queue {
-    /// Whether nothing is to be read: the reads are not made (`trees.prepare_prefetch = "none"`,
-    /// or the reading ended).
-    fn is_closed(&self) -> bool {
-        self.reads.is_closed()
-    }
-
-    /// Queues `groups` if they fit under the node's bound: false if they do not, and none is
-    /// queued.
-    fn send(&self, groups: Vec<Group>) -> bool {
-        let (reads, most) = &self.room;
-        let Some(queued) = admit(reads, groups, *most) else {
-            return false;
-        };
-        for read in queued {
-            // A read the queue no longer takes (the reading ended meanwhile) is dropped, and its
-            // room given back.
-            let _ = self.reads.unbounded_send(read);
-        }
-        true
-    }
 }
 
 /// The version 2 list of tree `digest` that its L2 sidecar `fetched` (none if the store has
@@ -462,35 +457,26 @@ pub(super) fn list_v2(bytes: Vec<u8>, digest: &TreeDigest) -> Result<Vec<u8>, St
 }
 
 /// The version 2 list in `bytes`, the projection of a sidecar checked against its tree id (or a
-/// list read for want of one, checked the same way), opened as the tree it is, and its file
-/// written ahead in `store` if it could be. The bytes are written on a thread of their own beside
-/// the walk; as soon as the walk has checked the list, its spans are grouped and queued on
-/// `reads` if they fit under the node's bound (the flag it gives says they did not). A list the
-/// walk refuses (a tree over the store's limits) is
-/// the refusal, and the reads still queued are not made. A file that could not be written ahead
-/// is written by the create, which says why if it cannot either.
+/// list read for want of one, checked the same way), opened as the tree it is, the spans of its
+/// files as the walk found them, and its file written ahead in `store` if it could be. The bytes
+/// are written on a thread of their own beside the walk. A list the walk refuses (a tree over the
+/// store's limits) is the refusal. A file that could not be written ahead is written by the
+/// create, which says why if it cannot either.
 fn image_v2(
     store: &TreeStore,
     bytes: bytes::Bytes,
     limits: &TreeLimits,
-    reads: &Queue,
-) -> Result<(TreeImage, Option<StagedImage>, bool), Stage> {
-    let (walked, staged, unqueued) = std::thread::scope(|scope| {
+) -> Result<(TreeImage, Option<StagedImage>, Vec<ListSpan>), Stage> {
+    let (walked, staged, spans) = std::thread::scope(|scope| {
         let staging = scope.spawn(|| store.stage_image(bytes.clone()).ok());
         let mut spans = Vec::new();
         let walked = TreeImage::open(bytes.clone(), limits, |span| spans.push(span));
-        let mut unqueued = false;
-        if let Ok(image) = &walked
-            && !reads.is_closed()
-        {
-            unqueued = !reads.send(groups(image.keys(), spans, image.ranges()));
-        }
         // A write that panicked is a write not made ahead: the create writes the image.
         let staged = staging.join().ok().flatten();
-        (walked, staged, unqueued)
+        (walked, staged, spans)
     });
     let image = walked.map_err(|why| Stage::Refused(why.to_string()))?;
-    Ok((image, staged, unqueued))
+    Ok((image, staged, spans))
 }
 
 /// The stage a refusal of the tree store leaves a source at: a tree this node cannot make now is
@@ -537,39 +523,41 @@ async fn read_bounded(shared: &Shared, key: &str, what: &str) -> Result<Option<V
     }
 }
 
-/// The object `key`, or none if it is over the largest tree list: no more than that is kept.
+/// The object `key`, or none if it is over the largest tree list: none of it is read then. It is
+/// opened as the S3 front opens an object ([`Backend::open_read`](crate::Backend::open_read)):
+/// one GET of the store when the cache does not hold it, whose bytes are given as they arrive and
+/// copied into the cache beside the read, with no HEAD before or after it and no wait for the copy.
 async fn read_whole(shared: &Shared, key: &str) -> Result<Option<Vec<u8>>, Error> {
     let most = shared.settings.max_list_bytes;
-    let mut body = shared.cache.get_stream(key, None).await?;
-    let mut bytes = Vec::new();
+    let opened = shared.cache.open_read(key, None).await?;
+    let size = usize::try_from(opened.served()).ok();
+    let Some(size) = size.filter(|size| *size <= most) else {
+        return Ok(None);
+    };
+    let mut body = opened.body;
+    let mut bytes = Vec::with_capacity(size);
     while let Some(chunk) = body.next().await {
-        let chunk = chunk?;
-        if bytes.len() + chunk.len() > most {
-            return Ok(None);
-        }
-        bytes.extend_from_slice(&chunk);
+        bytes.extend_from_slice(&chunk?);
     }
     Ok(Some(bytes))
 }
 
-/// Makes the `reads` as they come; how many spans are in the cache and how many were not read (a
-/// failure, a bound passed, a release, a refused list or a stop before their turn). `ends` is the
+/// Makes the `reads` of a tree placed as they come; how many spans are in the cache and how many
+/// were not read (a failure, a bound passed, a release or a stop before their turn). `ends` is the
 /// release flag of the source and its stage: once the stage is released, no read is taken from
 /// `reads`, the reads still in it are dropped at once with the room they hold and are not counted,
 /// and a read waiting for its turn gives it up and is counted as not read. A read already running
-/// goes on to its end or its bound. A refused list is not so quick: its queued reads each wait for
-/// a turn before they see the refusal, as before.
+/// goes on to its end or its bound.
 pub(super) async fn fill(
     shared: &Shared,
     reads: impl Stream<Item = Queued> + Send,
     (released, stage): (&AtomicBool, watch::Receiver<Stage>),
-    refused: &AtomicBool,
 ) -> (usize, usize) {
     let at_once = shared.store.config().fill_concurrency;
     until_released(reads, stage.clone())
         .map(|read| {
             let stage = stage.clone();
-            async move { fetch(shared, read.group(), (released, stage), refused).await }
+            async move { fetch(shared, read.group(), (released, stage)).await }
         })
         .buffer_unordered(at_once)
         .fold((0, 0), |(fetched, failed), (more, less)| async move {
@@ -618,7 +606,6 @@ async fn fetch(
     shared: &Shared,
     group: &Group,
     (released, mut stage): (&AtomicBool, watch::Receiver<Stage>),
-    refused: &AtomicBool,
 ) -> (usize, usize) {
     let spans = group.parts.len();
     let turn = tokio::select! {
@@ -629,7 +616,7 @@ async fn fetch(
     let Ok(_turn) = turn else {
         return (0, spans);
     };
-    if released.load(Ordering::SeqCst) || refused.load(Ordering::SeqCst) {
+    if released.load(Ordering::SeqCst) {
         return (0, spans);
     }
     let bound = shared.settings.fill_timeout;

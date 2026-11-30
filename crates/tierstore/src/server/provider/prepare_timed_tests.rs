@@ -13,7 +13,7 @@ use super::sources::Stage;
 use super::testing::{AGENT, Rig, list_of, member, sidecar_key_of, source};
 use super::timings::Timings;
 use crate::server::local_cache::PrepareStep as Step;
-use crate::server::local_cache::testing::until;
+use crate::server::local_cache::testing::{settled, until};
 use crate::server::local_cache::trees::TreesConfig;
 use crate::{Op, TreeList};
 
@@ -183,6 +183,8 @@ async fn a_tree_with_no_sidecar_is_timed_and_its_sidecar_not_asked_for_again() {
         "the store was asked for the sidecar"
     );
 
+    // The list's copy is kept once the first read has passed: the second finds it kept.
+    settled(&rig.bench.rig.cache).await;
     assert_eq!(prepared(&rig, "js.2", &key).await, Stage::Placed);
     assert_eq!((asked(Op::Head), asked(Op::Get)), before);
     assert_eq!(rig.bench.rig.calls_on(Op::Get, &key), 1);
@@ -208,12 +210,14 @@ async fn a_tree_with_no_sidecar_is_timed_and_its_sidecar_not_asked_for_again() {
     }
 }
 
-/// Asserts that a tree with a sidecar is read from the cache when prepared again: the store is
-/// asked for its sidecar once for two sources, and the tree is not remembered as missing one.
+/// Asserts that a tree with a sidecar is read from the cache when prepared again, once the cache
+/// has kept the copy the first read made: the store is asked for its sidecar once for two
+/// sources, and the tree is not remembered as missing one.
 #[tokio::test]
 async fn a_sidecar_is_read_from_the_cache_when_its_tree_is_prepared_again() {
     let rig = Rig::new("prov-timed-kept").await;
     assert_eq!(prepared(&rig, "js.1", &rig.key).await, Stage::Placed);
+    settled(&rig.bench.rig.cache).await;
     assert_eq!(prepared(&rig, "js.2", &rig.key).await, Stage::Placed);
     let sidecar = sidecar_key_of(&rig.key);
     assert_eq!(rig.bench.rig.calls_on(Op::Get, &sidecar), 1);
