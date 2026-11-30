@@ -19,6 +19,13 @@ cargo_package(
 
 # Read by other members (their extra_srcs); exported by reference, so it stays at its path.
 export_file(
+    name = "tests/live_configs/mac-build-node.toml",
+    src = "tests/live_configs/mac-build-node.toml",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
     name = "tests/stored_formats/fixtures",
     src = "tests/stored_formats/fixtures",
     mode = "reference",

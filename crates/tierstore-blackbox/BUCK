@@ -2,7 +2,14 @@ load("@buildrules//rules/blackbox:defs.bzl", "blackbox_test")
 load("//:buildrules.bzl", "cargo_package")
 load(":blackbox.bzl", "blackbox_driver")
 
-cargo_package(path = ".")
+# What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
+# declared: the farm's Mac node file, which the tests of `tierstore-mac-check` (src/mac) install.
+cargo_package(
+    path = ".",
+    extra_srcs = [
+        "//crates/tierstore:tests/live_configs/mac-build-node.toml",
+    ],
+)
 
 # The driver and fake-s3 in one directory, the driver the program (blackbox.bzl).
 blackbox_driver(
