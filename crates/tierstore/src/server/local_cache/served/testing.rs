@@ -1,7 +1,7 @@
 //! The trees served from a read path for the tests: the real mount protocol server (Linux), or
 //! the reads in this process (the NFS front), over the in-process entry store, with the fake
 //! engine of `tierstore-fetch-api` for fills, an admission over a device of a given free space,
-//! and the fetch families of a registry of their own.
+//! the fetch and first-touch families of a registry of their own, and a clock the test moves.
 
 use std::io;
 #[cfg(target_os = "linux")]
@@ -11,10 +11,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, CacheDevice, EvictConfig};
-use tierstore_fetch_api::clock::MonotonicClock;
+use tierstore_fetch_api::clock::ManualClock;
+#[cfg(target_os = "linux")]
+use tierstore_fetch_api::entry::Entry as _;
 use tierstore_fetch_api::fake::FakeEngine;
 #[cfg(target_os = "linux")]
+use tierstore_fetch_api::ids::CellRun;
+#[cfg(target_os = "linux")]
 use tierstore_fetch_api::list::NodeIndex;
+#[cfg(target_os = "linux")]
+use tierstore_metrics::FirstTouch;
+#[cfg(target_os = "linux")]
+use tierstore_metrics::labels::Ready;
 use tierstore_metrics::{Cache, Fetch, FetchEngineConfig, Metrics};
 use tierstore_testkit::dir::TestDir;
 #[cfg(target_os = "linux")]
@@ -41,6 +49,11 @@ pub(in crate::server) struct Served {
     /// The node cache families (read by the Linux tests of the mount provider).
     #[cfg(target_os = "linux")]
     pub cache: Arc<Cache>,
+    /// The first-touch families the trees of the FUSE front count into.
+    #[cfg(target_os = "linux")]
+    pub touches: Arc<FirstTouch>,
+    /// The clock of the trees: their Prepares are stamped on it.
+    pub clock: ManualClock,
     _dir: TestDir,
 }
 
@@ -75,6 +88,9 @@ impl Served {
             .fetch_engine(&FetchEngineConfig { drives: Vec::new() })
             .fetch;
         let cache = registry.node_cache().cache;
+        #[cfg(target_os = "linux")]
+        let touches = registry.first_touch();
+        let clock = ManualClock::new();
         let free = Arc::new(Free(AtomicU64::new(free)));
         let trees = make(ServedParts {
             entries: store.clone(),
@@ -82,8 +98,10 @@ impl Served {
             engine: engine.clone(),
             admission: Admission::new(store.clone(), free, EvictConfig::new(budget), cache.clone()),
             fetch: fetch.clone(),
+            #[cfg(target_os = "linux")]
+            touches: touches.clone(),
             runtime: tokio::runtime::Handle::current(),
-            clock: Arc::new(MonotonicClock::new()),
+            clock: Arc::new(clock.clone()),
         });
         Self {
             trees: Arc::new(trees),
@@ -92,8 +110,32 @@ impl Served {
             fetch,
             #[cfg(target_os = "linux")]
             cache,
+            #[cfg(target_os = "linux")]
+            touches,
+            clock,
             _dir: dir,
         }
+    }
+
+    /// Publishes the one cell of the first pack of `tree`, whose bytes are `bytes`.
+    #[cfg(target_os = "linux")]
+    pub(in crate::server) fn publish_first(&self, tree: &Tree, bytes: &[u8]) {
+        let pack = tree.image().packs()[0].id.clone();
+        let entry = self.store.entry(&pack).expect("the pack's entry");
+        for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+            entry.publish(cell, bytes).expect("published");
+        }
+    }
+
+    /// `first_touch_total` by `ready` (yes, no), and the count and sum of `first_read_seconds`.
+    #[cfg(target_os = "linux")]
+    pub(in crate::server) fn touched(&self) -> ((u64, u64), (u64, f64)) {
+        let ready = |r| self.touches.first_touch_total.with(r).get();
+        let first_read = self.touches.first_read_seconds.with(());
+        (
+            (ready(Ready::Yes), ready(Ready::No)),
+            (first_read.count(), first_read.sum()),
+        )
     }
 
     /// `launch_before_ready_total`.

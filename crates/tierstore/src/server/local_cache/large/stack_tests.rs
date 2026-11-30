@@ -460,8 +460,8 @@ async fn entries_left_by_an_earlier_process_are_removed_oldest_first_past_the_bu
 
 /// Asserts that `/metricz` shows, after the cache's own counters, the families of the read path
 /// with the engine's counts: the bytes the engine fetched for one read of 3 MiB, the same when the
-/// page is shown again (the counts are copied once), the budget's ceiling, and no second
-/// `tierstore_build_info`.
+/// page is shown again (the counts are copied once), the budget's ceiling, on Linux the
+/// first-touch families of the served trees, and no second `tierstore_build_info`.
 #[tokio::test]
 async fn the_families_of_the_read_path_are_on_the_metrics_page() {
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-metrics");
@@ -488,5 +488,14 @@ async fn the_families_of_the_read_path_are_on_the_metrics_page() {
             "{page}"
         );
         assert!(!page.contains("tierstore_build_info"), "{page}");
+        if cfg!(target_os = "linux") {
+            for line in [
+                "# TYPE tierstore_first_touch_total counter\n",
+                "tierstore_first_touch_total{ready=\"yes\"} 0\n",
+                "# TYPE tierstore_first_read_seconds histogram\n",
+            ] {
+                assert!(page.contains(line), "{line} in {page}");
+            }
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! The components of the read path: the fetch engine and its budget (section 4), the node cache
 //! and its journal (sections 7, 8, 11), the FUSE front and the read replies of the fronts
-//! (section 5), and the Prepare provider (sections 3, 6).
+//! (section 5), the Prepare provider (sections 3, 6), and the first touches of the trees it
+//! serves (6.1, 17.3).
 
 use tierstore_fetch_api::ids::Class;
 use tierstore_fetch_api::verify::VerifyPriority;
@@ -9,7 +10,7 @@ use tierstore_format::ids::DriveId;
 use crate::groups::group;
 use crate::labels::{
     AdmissionReason, BudgetReason, FuseOp, GetKind, ListRefusal, PackLostPhase, ReadWaitCause,
-    SizeClass, TransportMode,
+    Ready, SizeClass, TransportMode,
 };
 use crate::{CounterVec, GaugeVec, HistogramVec, StateSetVec};
 
@@ -192,6 +193,19 @@ group! {
             "Tree lists refused, by reason.";
         l2_sidecar_missing_total: CounterVec<()> = "l2_sidecar_missing_total",
             "Trees refused because they have no L2 sidecar.";
+    }
+}
+
+group! {
+    /// The first touches of the trees the Prepare provider serves (6.1, 17.3): whether a job's
+    /// first read of each cell found it `present`, and how long after the tree's Prepare the job's
+    /// first read was served. They decide whether Prepare's order matters.
+    FirstTouch {
+        first_touch_total: CounterVec<Ready> = "first_touch_total",
+            "First reads of a cell in a job's session, by whether the cell was present.";
+        first_read_seconds: HistogramVec<()> = "first_read_seconds",
+            "Time from the provider's Prepare of a tree to the first read of it served to the job.",
+            SECONDS;
     }
 }
 

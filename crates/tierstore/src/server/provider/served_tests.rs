@@ -1,7 +1,8 @@
 //! The trees the provider serves from the read path (`serving.rs`, `local_cache::served`): Prepare
 //! through the planner, one hold on every pack of a tree until its last source is released,
 //! nothing ensured or held by Prepare with `trees.prepare_prefetch = "none"`, the admission's
-//! refusals, and `launch_before_ready_total`.
+//! refusals, `launch_before_ready_total`, and the first touches of a served tree
+//! (`first_touch_total{ready}`, `first_read_seconds`).
 
 use std::sync::Arc;
 
@@ -270,6 +271,58 @@ async fn launch_before_ready_counts_a_read_before_prepare_finishes() {
     let at = usize::try_from(*offset).expect("an offset");
     let len = usize::try_from(*size).expect("a size");
     assert_eq!(bytes, rig.bench.pack.bytes()[at..at + len]);
+}
+
+/// Asserts that a served tree counts a first read of a cell not present in
+/// `first_touch_total{ready="no"}` and samples nothing for it; that its first served read samples
+/// `first_read_seconds` once with the clock's time since the provider's Prepare; and that a second
+/// job on the tree, which shares its session, moves neither the Prepare's stamp nor adds a sample.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_served_read_of_a_tree_is_timed_from_its_prepare() {
+    let (rig, served) = roomy("prov-served-first-read").await;
+    served.clock.advance(1_000);
+    rig.mounted("js.1", 0).await;
+    let session = served.trees.at(&Rig::place_of("js.1", 0)).expect("served");
+    let tree = Arc::clone(session.tree().unwrap());
+    served.clock.advance(300);
+    assert!(matches!(read(&tree, "bin/tool"), ReadStep::Park(..)));
+    assert_eq!(served.touched(), ((0, 1), (0, 0.0)));
+    served.publish_first(&tree, rig.bench.pack.bytes());
+    served.clock.advance(200);
+    assert!(matches!(read(&tree, "bin/tool"), ReadStep::Served(_)));
+    assert_eq!(served.touched(), ((0, 1), (1, 0.5)));
+    served.clock.advance(4_000);
+    rig.mounted("js.2", 0).await;
+    let shared = served.trees.at(&Rig::place_of("js.2", 0)).expect("served");
+    assert!(Arc::ptr_eq(&session, &shared));
+    assert!(matches!(read(&tree, "bin/tool"), ReadStep::Served(_)));
+    assert_eq!(served.touched(), ((0, 1), (1, 0.5)));
+}
+
+/// Asserts that with `trees.prepare_prefetch = "none"`, where the first `Mount` opens the session,
+/// the first served read is still timed from the Prepare, not the `Mount`, and a first read of a
+/// present cell counts in `first_touch_total{ready="yes"}`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_none_the_first_read_is_timed_from_the_prepare_not_the_mount() {
+    let config = TreesConfig {
+        prepare_prefetch: PreparePrefetch::None,
+        ..TreesConfig::default()
+    };
+    let (rig, served) = served_rig("prov-served-none-first", config, 1 << 30, 1 << 40).await;
+    rig.prepared("js.1", 0);
+    let path = Rig::place_of("js.1", 0);
+    until("the tree is placed", || served.trees.holds(&path)).await;
+    served.clock.advance(400);
+    rig.provider
+        .mount(source("js.1", 0))
+        .await
+        .expect("mounted");
+    let session = served.trees.at(&path).expect("served");
+    let tree = Arc::clone(session.tree().unwrap());
+    served.publish_first(&tree, rig.bench.pack.bytes());
+    served.clock.advance(100);
+    assert!(matches!(read(&tree, "bin/tool"), ReadStep::Served(_)));
+    assert_eq!(served.touched(), ((1, 0), (1, 0.5)));
 }
 
 /// Asserts that with `trees.prepare_prefetch = "none"` a tree the admission refuses is refused at

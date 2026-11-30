@@ -156,6 +156,7 @@ fn combined() -> Metrics {
     let _ = metrics.fuse_front();
     let _ = metrics.nfs_front();
     let _ = metrics.prepare_provider();
+    let _ = metrics.first_touch();
     metrics
 }
 
@@ -189,6 +190,58 @@ fn the_table_of_section_12_is_read_with_its_braces_and_by_phrases() {
     assert_eq!(labels("cold_stripes"), ["code", "state"]);
     assert!(table.contains_key("store_audit_keys_total"));
     assert!(table.contains_key("r_await"));
+}
+
+/// Asserts that the first-touch families (6.1, 17.3) are registered: `first_touch_total` a counter
+/// labelled `ready` with a series for `yes` and one for `no`, and `first_read_seconds` a histogram
+/// with no label; and that the table of section 12 names both with those labels and kinds.
+#[test]
+fn first_touch_metrics_are_registered_with_their_labels() {
+    let metrics = Metrics::new("0.0.0-test");
+    let _ = metrics.first_touch();
+    let families = metrics.families();
+    let family = |design: &str| {
+        families
+            .iter()
+            .find(|f| f.design == design)
+            .unwrap_or_else(|| panic!("{design} is not registered"))
+    };
+    let touches = family("first_touch_total");
+    assert_eq!(
+        (touches.name, touches.kind, touches.labels.clone()),
+        ("tierstore_first_touch_total", Kind::Counter, vec!["ready"])
+    );
+    let first_read = family("first_read_seconds");
+    assert_eq!(
+        (first_read.name, first_read.kind, first_read.labels.clone()),
+        ("tierstore_first_read_seconds", Kind::Histogram, vec![])
+    );
+    let text = metrics.render();
+    let ready: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("tierstore_first_touch_total{"))
+        .collect();
+    assert_eq!(
+        ready,
+        [
+            "tierstore_first_touch_total{ready=\"yes\"} 0",
+            "tierstore_first_touch_total{ready=\"no\"} 0",
+        ]
+    );
+    assert!(
+        text.contains("\ntierstore_first_read_seconds_count 0\n"),
+        "{text}"
+    );
+    let table = parse_table(DESIGN);
+    let row = |name: &str| {
+        let row = &table[name];
+        (
+            row.labels.iter().map(String::as_str).collect::<Vec<_>>(),
+            row.kinds.contains(family(name).kind.as_str()),
+        )
+    };
+    assert_eq!(row("first_touch_total"), (vec!["ready"], true));
+    assert_eq!(row("first_read_seconds"), (vec![], true));
 }
 
 /// Asserts that a table with a name the registry lacks, a label its family lacks and a kind its
@@ -247,6 +300,7 @@ const ALLOWED_LABELS: &[&str] = &[
     "outcome",
     "phase",
     "priority",
+    "ready",
     "reason",
     "result",
     "size_class",
