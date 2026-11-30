@@ -39,7 +39,7 @@ classed cold or warm.
 From the code of the three parts, not measured.
 
 - **The farm's task** times the read of the Action and Command and the copy of the input root
-  (`kbf-task/src/materialize.rs`, `read` and `copy_tree`). The copy reads every file of the tree through the NFS mount, one at a time.
+  (the functions `read` and `copy_tree` of its materializing step). The copy reads every file of the tree through the NFS mount, one at a time.
   The mount of the tree is made before the timer starts.
 - **tierstore's NFS front** answers a READ from the open cache file of its blob. When the blob is not in the cache, it waits for the
   fill for `fs.nfs.jukebox_after`, then answers `NFS3ERR_JUKEBOX` while the fill goes on (`TreeNfs::file`, `nfs/fs.rs`).
