@@ -1,5 +1,6 @@
 //! The provider's side of the trees served from the read path of `[cache]`
-//! (`local_cache::served`; `docs/design/fetch-cache-serve.md`, 4.6, 5.3, 6 and 7).
+//! (`local_cache::served`; `docs/design/fetch-cache-serve.md`, 4.6, 5.3, 5.6, 6 and 7), on Linux
+//! and macOS alike.
 //!
 //! A tree placed from its L2 sidecar on a node whose cache has the read path is served from it:
 //! the provider tells the read path which source holds the tree, at the source's path. Unless
@@ -27,13 +28,6 @@ use super::sources::{Shared, Stage};
 
 /// What a `Mount` of a served source finds.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(
-        dead_code,
-        reason = "only the read path of Linux fails a source or leaves its tree unmade"
-    )
-)]
 pub(super) enum Mounted {
     /// The source is served from its session, or not served from the read path.
     Ready,
@@ -49,7 +43,6 @@ pub(super) enum Mounted {
 ///
 /// # Errors
 /// `Unmade` when the admission refuses the tree's bytes.
-#[cfg(target_os = "linux")]
 pub(super) async fn serve(
     shared: &Shared,
     job: &Job,
@@ -92,20 +85,8 @@ pub(super) async fn serve(
     }
 }
 
-/// Off Linux no tree is served from the read path.
-#[cfg(not(target_os = "linux"))]
-pub(super) async fn serve(
-    _shared: &Shared,
-    _job: &Job,
-    _list: Option<Arc<TreeListL2<Vec<u8>>>>,
-    _lazy: bool,
-) -> Result<Option<Arc<TreeListL2<Vec<u8>>>>, Stage> {
-    Ok(None)
-}
-
 /// What a `Mount` of the source `id` of the tree `digest` finds of the read path: its failure, or
 /// its session opened (the first `Mount` of a tree prepared with `none` opens it).
-#[cfg(target_os = "linux")]
 pub(super) async fn mounted(shared: &Shared, id: &SourceId, digest: &crate::TreeDigest) -> Mounted {
     let Some(served) = shared.cache.served() else {
         return Mounted::Ready;
@@ -134,25 +115,10 @@ pub(super) async fn mounted(shared: &Shared, id: &SourceId, digest: &crate::Tree
     }
 }
 
-/// Off Linux no tree is served from the read path.
-#[cfg(not(target_os = "linux"))]
-pub(super) async fn mounted(
-    _shared: &Shared,
-    _id: &SourceId,
-    _digest: &crate::TreeDigest,
-) -> Mounted {
-    Mounted::Ready
-}
-
 /// Forgets the source `id` in the read path: its failure, and its tree once no other source
 /// holds it.
-#[cfg(target_os = "linux")]
 pub(super) fn released(shared: &Shared, id: &SourceId) {
     if let Some(served) = shared.cache.served() {
         served.release(&id.path());
     }
 }
-
-/// Off Linux no tree is served from the read path.
-#[cfg(not(target_os = "linux"))]
-pub(super) fn released(_shared: &Shared, _id: &SourceId) {}

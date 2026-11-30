@@ -387,13 +387,11 @@ impl LocalCache {
 
     /// Serves the trees the mount provider prepares from an L2 sidecar from `served` (see the
     /// module `served`). Once only: whether this call attached it.
-    #[cfg(target_os = "linux")]
     pub(in crate::server) fn serve_trees(&self, served: Arc<super::served::ServedTrees>) -> bool {
         self.inner.served.set(served).is_ok()
     }
 
     /// The trees served from the read path, if they are attached.
-    #[cfg(target_os = "linux")]
     pub(in crate::server) fn served(&self) -> Option<&Arc<super::served::ServedTrees>> {
         self.inner.served.get()
     }
