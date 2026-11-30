@@ -9,15 +9,22 @@
 //! nearer.
 
 use std::collections::HashSet;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
+use tracing::Level;
+use tracing::subscriber::with_default;
 
-use super::super::hold::Taken;
+use super::super::hold::{Taken, Trace};
 use super::super::layout::{Origin, Sidecar, data_path, digits_of, leaves, meta_path, name_of};
 use super::super::testing::{Rig, age, digest, pattern};
 use super::super::{LocalCache, Tick};
 use super::SETTLED_MS;
-use crate::{Backend as _, Op};
+use crate::server::build_info::stderr_log::LineLog;
+use crate::{Backend, Clock, Op};
 
 /// A time of the cache's clock long after the time `testing::age` stamps the tree with.
 const LATER_MS: u64 = 4_000_000_000_000;
@@ -401,4 +408,108 @@ async fn a_directory_with_an_old_fill_entry_is_read_again_and_the_entry_renamed(
     assert!(!meta_path(&root, &old).exists());
     assert_eq!(reader.held(), (3 * 30 + 40, 4));
     assert_eq!(reader.counters().discarded_at_start(), 1);
+}
+
+/// A clock the test moves: each reading moves it on by `step` milliseconds after it is read, and
+/// `advance` moves it by hand.
+struct Ticking {
+    now: AtomicU64,
+    step: AtomicU64,
+}
+
+impl Ticking {
+    fn advance(&self, millis: u64) {
+        let _ = self.now.fetch_add(millis, Ordering::SeqCst);
+    }
+}
+
+impl Clock for Ticking {
+    fn now(&self) -> u64 {
+        let step = self.step.load(Ordering::SeqCst);
+        self.now.fetch_add(step, Ordering::SeqCst)
+    }
+}
+
+/// The lines the cache says on stderr, as the binary's subscriber writes them.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl Lines {
+    /// The lines that speak of the cache at `path`.
+    fn of(&self, path: &Path) -> Vec<String> {
+        let bytes = self.0.lock().unwrap().clone();
+        let text = String::from_utf8(bytes).unwrap();
+        let about = format!("local cache at {}:", path.display());
+        text.lines()
+            .filter(|line| line.contains(&about))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Asserts the lines the read-only open and the take say on stderr, word for word, on a clock the
+/// test moves: the open's count of objects, directories and directories noted, and the time its
+/// reading took (the clock moves a second at each of its readings: before, at the listing, after);
+/// the take's count of objects, of objects and directories read again, of directories and of
+/// entries by extents, the whole time of the take (30 ms in its round, 7 ms in the store's call
+/// before it said read-write) and the time of the store's call alone. It would catch a line that
+/// says another count than the take read, a time measured from another point, and a line that is
+/// not said.
+#[tokio::test]
+async fn the_open_and_the_take_say_what_they_read_and_how_long_it_took() {
+    let keys = keys(3);
+    let rig = filled("tscache-rescan-lines", &keys).await;
+    let holder = rig.locked();
+    age(&rig.config.path);
+    let clock = Arc::new(Ticking {
+        now: AtomicU64::new(LATER_MS),
+        step: AtomicU64::new(1000),
+    });
+    let lines = Lines::default();
+    let upstream: Arc<dyn Backend> = rig.upstream.clone();
+    let (config, disk, ticking) = (rig.config.clone(), rig.disk.clone(), clock.clone());
+    let reader = with_default(LineLog::new(lines.clone(), Level::INFO), || {
+        LocalCache::open_locked(config, upstream, disk, ticking).unwrap()
+    });
+    let dirs = dirs(&rig);
+    clock.step.store(0, Ordering::SeqCst);
+    let (round, store) = (clock.clone(), clock.clone());
+    reader.inner.set_trace(Trace {
+        promote_round: Some(Arc::new(move || round.advance(30))),
+        ..Trace::default()
+    });
+    reader.before_read_write(Box::new(move || {
+        store.advance(7);
+        true
+    }));
+    drop(holder);
+    let took = with_default(LineLog::new(lines.clone(), Level::INFO), || reader.tick());
+    assert_eq!(took.unwrap(), Tick::Took);
+    let path = rig.config.path.display();
+    assert_eq!(
+        lines.of(&rig.config.path),
+        [
+            format!(
+                "tierstore: local cache at {path}: read read-only: 3 objects in {dirs} \
+                 directories in 2000 ms, {dirs} of them noted for the take of the write role"
+            ),
+            format!(
+                "tierstore: local cache at {path}: took the write role in 37 ms: 3 objects, 0 of \
+                 them read from 0 of {dirs} directories of objects (the rest as the open read \
+                 them), 0 entries by extents; the stores beside it read the directory in 7 ms of \
+                 that"
+            ),
+        ]
+    );
 }
