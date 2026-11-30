@@ -80,19 +80,19 @@
 //!   if the upstream still has the version the byte came from (a HEAD, and another before the
 //!   last chunk): it gets the error of the upstream (`NotFound` after a delete) or `Unavailable`
 //!   after a write, never a clean end. A reader given no byte is answered as if there had been no
-//!   fill. The bytes read this way are not hashed, as a pass-through never was.
+//!   fill. A whole read of a key named by its content is checked against its name (module `stream`).
 //! - A read of more than one chunk from the upstream (a key not kept, a range over 64 MiB, the
 //!   rest of a read) is held to the version it began with in the same way.
 //! - A client that stops reading keeps the unlinked file of an evicted object, and its blocks, on
 //!   the disk until the connection's idle time ends it: those blocks are outside the budget.
 //!
 //! A fill is skipped, and counted, when the object is larger than the budget or the cache, with the
-//! bytes of the fills that are running, would pass its critical mark; the reader is served from
-//! the upstream. A key that is not named by its content is read twice by HEAD, before the first
+//! bytes of the fills that are running, would pass its critical mark or leave the file system less
+//! free than `free_floor`; the reader is served from the upstream. A key that is not named by its content is read twice by HEAD, before the first
 //! chunk and after the last: if the upstream says the version changed (see [`Backend::same_version`]), the object was
 //! written over during the fill and is not kept, and the readers get an error. A key named by its content whose bytes
-//! do not hash to the name is the reader's error, not passed through. A hit is not hashed again:
-//! the scrub does that.
+//! do not hash to the name is the reader's error, not passed through, whether a fill runs or the read only passes the
+//! upstream's bytes on (a range that is not all of the object excepted). A hit is not hashed again: the scrub does that.
 //!
 //! At most `max_concurrent_fills` fills run at once, each holding one chunk (`fill_chunk`, 8 MiB) in memory at a time,
 //! so the fills hold at most that many chunks. A miss of a key that has no fill running, when every permit is taken,
@@ -194,6 +194,8 @@ mod limits_tests;
 #[cfg(test)]
 mod listing_tests;
 #[cfg(test)]
+mod lost_drop_tests;
+#[cfg(test)]
 mod lost_tests;
 #[cfg(test)]
 mod metrics_text_tests;
@@ -229,6 +231,8 @@ mod stall_tests;
 mod start_tests;
 #[cfg(test)]
 mod stream_tests;
+#[cfg(test)]
+mod stream_verify_tests;
 #[cfg(test)]
 mod swap_tests;
 #[cfg(test)]
@@ -869,7 +873,7 @@ impl Backend for LocalCache {
         let inner = &self.inner;
         let passed = |range: Option<ByteRange>| {
             let offset = range.map_or(0, ByteRange::offset);
-            eager(inner.chunked(key, offset, range.map(ByteRange::size), None))
+            eager(inner.chunked(key, (offset, range.map(ByteRange::size)), None, None))
         };
         let Some(name) = inner.served_name(key) else {
             return passed(range).await;

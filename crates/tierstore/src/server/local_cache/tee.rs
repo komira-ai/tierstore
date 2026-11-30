@@ -44,6 +44,12 @@
 //!   and keeps nothing.
 //! - A key the cache does not keep, and every read of a read-only cache, is the upstream's GET
 //!   given on as it is.
+//! - Every read that is all of a key named by its content is checked against its name, whether it
+//!   is copied or only given on (no permit, a fill running, a read-only cache, a key the cache does
+//!   not keep): its last piece is given only once the whole has hashed to the name, and a body that
+//!   does not ends with an error in its place, counted as a fill whose bytes do not hash
+//!   (`hash_mismatch`). A range that is not all of the object cannot be checked so, and is given on
+//!   as it comes.
 //!
 //! Every body is given in pieces of at most `fill_chunk` bytes, and a body whose first piece is an
 //! error is the error of the call (see `eager`).
@@ -61,10 +67,12 @@ use tokio::task::JoinHandle;
 
 use crate::{Error, Meta, Opened, ReadBody, Span, Window};
 
-use super::fill::{Class, Ended, Filled, Flight, Launch, Plan, Reserved, Staged, Stop, tagged};
+use super::fill::{
+    Class, Ended, Filled, Flight, Launch, Plan, Reserved, Staged, Stop, not_its_name, tagged,
+};
 use super::layout::{Name, Origin, Sidecar};
 use super::metrics::{add, bump};
-use super::stream::eager;
+use super::stream::{Verify, eager};
 use super::{Inner, LocalCache, locked, refuse_reserved};
 
 /// How the copy of a read ended, as the task that keeps it is told.
@@ -245,10 +253,8 @@ struct Read {
     left: u64,
     /// What is left of the last piece, given in pieces of at most `fill_chunk` bytes.
     rest: Bytes,
-    /// The SHA-256 of the bytes so far, for a key named by its content.
-    hasher: Option<Sha256>,
-    /// The SHA-256 the bytes must have, for a key named by its content.
-    wanted: Option<String>,
+    /// The check of the bytes against the name, for a read of all of a key named by its content.
+    verify: Option<Verify>,
     copy: Option<Copy>,
     /// What to do once the range has all arrived.
     then: Option<Then>,
@@ -262,8 +268,7 @@ impl Read {
             body,
             left,
             rest: Bytes::new(),
-            hasher: None,
-            wanted: None,
+            verify: None,
             copy: None,
             then: None,
             done: false,
@@ -285,8 +290,12 @@ impl Read {
         }
     }
 
-    /// Ends the body with `error`, dropping the copy for `stop`.
+    /// Ends the body with `error`, dropping the copy for `stop`. A body with no copy that does not
+    /// hash to its name is counted here: with one, the copy's end counts it.
     fn fail(&mut self, stop: Stop, error: Error) -> Option<Result<Bytes, Error>> {
+        if self.copy.is_none() && matches!(stop, Stop::Mismatch) {
+            self.inner.count(&stop);
+        }
         self.stop(stop);
         self.done = true;
         self.rest = Bytes::new();
@@ -344,8 +353,8 @@ impl Read {
             return Err((Stop::Short, Error::Unavailable(text.to_owned())));
         }
         self.left -= len;
-        if let Some(hasher) = &mut self.hasher {
-            hasher.update(piece);
+        if let Some(verify) = &mut self.verify {
+            verify.update(piece);
         }
         let refused = self.copy.as_ref().and_then(|copy| {
             let why = copy.writer.send(piece.clone()).err()?;
@@ -375,13 +384,8 @@ impl Read {
             }
             None => {}
         }
-        let Some(hasher) = self.hasher.take() else {
-            return Ok(());
-        };
-        let sha256 = hex::encode(hasher.finalize());
-        if self.wanted.as_ref().is_some_and(|wanted| *wanted != sha256) {
-            let text = "the upstream's bytes do not hash to the name of the object";
-            return Err((Stop::Mismatch, Error::Unavailable(text.to_owned())));
+        if self.verify.take().is_some_and(|verify| !verify.matches()) {
+            return Err((Stop::Mismatch, not_its_name()));
         }
         Ok(())
     }
@@ -438,17 +442,17 @@ impl Inner {
     ) -> Result<Opened, Error> {
         let from_start = matches!(span, Some(Span::From { first: 0, .. }));
         let claimed = match &then {
-            Some(name) if from_start => self.claim(key, name).map(|end| (name, end)),
+            Some(name) if from_start => self.claim(key, name),
             _ => None,
         };
-        let Some((name, end)) = claimed else {
+        let Some(end) = claimed else {
             let opened = self.upstream_open(key, span).await;
             let opened = opened.inspect_err(|error| denied(key, error))?;
             // A range from the start that could not take the place (no permit, a fill running)
             // fills nothing after it.
             let then = then.filter(|_| !from_start);
             let then = then.map(|name| Then::Fill(key.to_owned(), name));
-            return self.passed_on(opened, then).await;
+            return self.passed_on(key, opened, then).await;
         };
         let generation = self.generation();
         let (opened, staged) = tokio::join!(self.upstream_open(key, span), self.stage(generation));
@@ -463,24 +467,32 @@ impl Inner {
         let Opened { meta, window, .. } = &opened;
         let all = matches!(window, Window::Part(range) if range.size() == meta.size);
         if all {
-            return self
-                .copied(key, name, opened, (end, staged, generation))
-                .await;
+            return self.copied(key, opened, (end, staged, generation)).await;
         }
         drop(staged);
-        self.passed_on(opened, Some(Then::Release(end, false)))
+        self.passed_on(key, opened, Some(Then::Release(end, false)))
             .await
     }
 
-    /// `opened`, given on and keeping nothing; with `then`, what to do once a range has arrived
-    /// (a fill of the whole object only if it is at most `whole_limit` bytes).
+    /// `opened`, the answer of `key`, given on and keeping nothing; with `then`, what to do once a
+    /// range has arrived (a fill of the whole object only if it is at most `whole_limit` bytes).
+    /// All of a key named by its content is checked against its name.
     async fn passed_on(
         self: &Arc<Self>,
+        key: &str,
         opened: Opened,
         then: Option<Then>,
     ) -> Result<Opened, Error> {
         let Opened { meta, window, body } = opened;
         let mut read = Read::new(self, body, window.bytes(meta.size));
+        let all = match &window {
+            Window::Whole => true,
+            Window::Part(range) => range.offset() == 0 && range.size() == meta.size,
+            Window::Unsatisfiable => false,
+        };
+        if all {
+            read.verify = Verify::of(key);
+        }
         let fill = matches!(window, Window::Part(_)) && meta.size <= self.config.whole_limit;
         read.then = match then {
             Some(Then::Fill(key, name)) if fill => Some(Then::Fill(key, name)),
@@ -502,10 +514,7 @@ impl Inner {
         let generation = self.generation();
         let (opened, staged) = tokio::join!(self.upstream_open(key, None), self.stage(generation));
         match opened {
-            Ok(opened) => {
-                self.copied(key, name, opened, (end, staged, generation))
-                    .await
-            }
+            Ok(opened) => self.copied(key, opened, (end, staged, generation)).await,
             Err(error) => {
                 denied(key, &error);
                 let _ = end.send(Outcome::Stopped(Stop::Upstream(error.clone())));
@@ -528,17 +537,13 @@ impl Inner {
     async fn copied(
         self: &Arc<Self>,
         key: &str,
-        name: &Name,
         opened: Opened,
         copy: (oneshot::Sender<Outcome>, Result<Staged, Stop>, u64),
     ) -> Result<Opened, Error> {
         let Opened { meta, window, body } = opened;
         let mut read = Read::new(self, body, window.bytes(meta.size));
-        read.wanted.clone_from(&name.content);
+        read.verify = Verify::of(key);
         read.copy = self.begin_copy(key, &meta, copy);
-        if read.wanted.is_some() {
-            read.hasher = Some(Sha256::new());
-        }
         let body = eager(read.into_body()).await?;
         Ok(Opened { meta, window, body })
     }

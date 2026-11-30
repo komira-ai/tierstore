@@ -149,28 +149,28 @@ impl LocalCache {
 }
 
 impl Inner {
-    /// The size of the object and the window `range` asks of it, if an entry by extents holds the
-    /// whole window and an ordinary read may be served from it, counted as used: a read of a
-    /// range only, and only where no check of old hits against the upstream is set (an entry has
-    /// no age to check).
+    /// The size of the object, the window `range` asks of it and the serial of the entry, if an
+    /// entry by extents holds the whole window and an ordinary read may be served from it, counted
+    /// as used: a read of a range only, and only where no check of old hits against the upstream
+    /// is set (an entry has no age to check).
     pub(in crate::server::local_cache) fn extent_window(
         &self,
         name: &Name,
         range: Option<ByteRange>,
-    ) -> Option<(u64, (u64, u64))> {
+    ) -> Option<(u64, (u64, u64), u64)> {
         let range = range?;
         if self.config.revalidate_after.is_some() {
             return None;
         }
         let mut index = locked(&self.index);
         let entry = index.partials.get(&name.hex)?;
-        let size = entry.object.size;
+        let (size, serial) = (entry.object.size, entry.serial);
         let (offset, len) = window(Some(range), size).ok()?;
         if !entry.map.covers(offset, offset + len) {
             return None;
         }
         let _ = index.extent_used(&name.hex, self.clock.now());
-        Some((size, (offset, len)))
+        Some((size, (offset, len), serial))
     }
 
     /// The path of the data file of the entry `hex`.

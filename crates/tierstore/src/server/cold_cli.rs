@@ -100,7 +100,7 @@ pub(in crate::server) async fn run_cold(
     ready: impl FnOnce(Addresses),
 ) -> Result<Drained, Error> {
     if settings.s3_request_timeout.is_zero() {
-        return Err("--s3-request-timeout must be longer than zero".into());
+        return Err(super::cli::zero_timeout());
     }
     let tier = &settings.cold;
     let s3 = S3Flags {

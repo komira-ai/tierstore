@@ -40,6 +40,28 @@ async fn a_file_system_that_answers_a_question_wrongly_is_refused_naming_it() {
     }
 }
 
+/// Asserts that the second name of a probe that an earlier start left in `obj/` (it ended between
+/// the link and the removal) is removed by the next check, and that the directories of the objects
+/// beside it are left as they are. It fails on a check that leaves the old probe for good, since no
+/// scan reads `obj/` itself.
+#[tokio::test]
+async fn a_probe_an_earlier_start_left_in_the_object_directory_is_removed() {
+    let rig = Rig::new("tscache-selfcheck-left");
+    let objects = rig.config.path.join("obj");
+    std::fs::create_dir_all(objects.join("ab")).unwrap();
+    std::fs::write(
+        objects.join("selfcheck-crashed"),
+        b"tierstore local cache probe\n",
+    )
+    .unwrap();
+    assert_eq!(answer(&rig, Quirk::None), "passed");
+    let left: Vec<String> = std::fs::read_dir(&objects)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, ["ab"]);
+}
+
 /// Asserts that the second name of the probe is made in `obj/` and the first in `.stage/`: the
 /// link the check makes is the link a fill makes, so a cache whose two directories are on
 /// different file systems fails the check and not every fill.

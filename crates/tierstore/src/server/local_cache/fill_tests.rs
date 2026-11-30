@@ -4,10 +4,11 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use futures::{StreamExt as _, stream};
 
 use super::fill::{Class, Plan};
 use super::layout::{Origin, Sidecar, data_path, meta_path, name_of};
-use super::metrics::{FailedFill, read};
+use super::metrics::{FailedFill, SkippedKeep, read};
 use super::testing::{Quirk, Rig, digest, pattern};
 use crate::{Backend, Error, Op};
 
@@ -528,4 +529,90 @@ async fn only_a_missing_file_drops_the_entry() {
     assert_eq!(rig.get("cas/b/obj").await.unwrap(), body);
     assert_eq!(read(&rig.cache.counters().fills), 2);
     assert_eq!(rig.cache.held(), (100, 1));
+}
+
+/// Asserts that a fill is skipped, counted, and served from the upstream when the file system
+/// would have less free space than its floor once the object is in (10 percent of 1000 bytes
+/// here), whatever the budget says: with 149 bytes free an object of 50 is not kept; with 150,
+/// the floor exactly once it is in, it is. A file system that does not say its space does not stop
+/// a fill, as before the check. It fails on a fill that asks only the budget.
+#[tokio::test]
+async fn a_fill_that_would_take_the_file_system_under_its_floor_is_skipped() {
+    let rig = Rig::with("tscache-disk-room", |config| config.free_floor = 10);
+    for key in ["a", "b", "c"] {
+        rig.put(&format!("cas/b/{key}"), &pattern(50)).await;
+    }
+    let counters = rig.cache.counters();
+    rig.disk.set_space(1000, 149);
+    assert_eq!(rig.get("cas/b/a").await.unwrap(), pattern(50));
+    assert_eq!(rig.cache.held(), (0, 0));
+    assert!(!rig.has_file("cas/b/a"));
+    assert_eq!(read(&counters.fills_skipped), 1);
+    rig.disk.set_space(1000, 150);
+    assert_eq!(rig.get("cas/b/b").await.unwrap(), pattern(50));
+    assert_eq!(rig.cache.held(), (50, 1));
+    rig.disk.set(Quirk::SpaceFails);
+    assert_eq!(rig.get("cas/b/c").await.unwrap(), pattern(50));
+    assert_eq!(rig.cache.held(), (100, 2));
+    assert_eq!(read(&counters.fills_skipped), 1);
+    assert_eq!(read(&counters.fills), 2);
+    assert_eq!(rig.cache.inner.reserved.load(Ordering::SeqCst), 0);
+}
+
+/// Asserts that the bytes of the fills that are running count against the free space of the
+/// file system: with 250 bytes free and a floor of 100, two objects of 100 filled at once keep
+/// one, skip the other (counted) and serve both readers. A check that counted only the object
+/// asked for would keep both, and take the file system under its floor.
+#[tokio::test]
+async fn fills_that_run_together_are_held_to_the_free_floor() {
+    let rig = Rig::with("tscache-disk-reserved", |config| config.free_floor = 10);
+    rig.disk.set_space(1000, 250);
+    rig.put("cas/b/one", &pattern(100)).await;
+    rig.put("cas/b/two", &pattern(100)).await;
+    let gate = rig.tamper.hold();
+    let mut readers = Vec::new();
+    for key in ["cas/b/one", "cas/b/two"] {
+        let cache = rig.cache.clone();
+        readers.push(tokio::spawn(async move { cache.get(key, None).await }));
+    }
+    while read(&rig.cache.counters().fills_skipped) < 1 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(rig.cache.inner.reserved.load(Ordering::SeqCst), 100);
+    gate.add_permits(64);
+    for reader in readers {
+        assert_eq!(reader.await.unwrap().unwrap().len(), 100);
+    }
+    assert_eq!(rig.cache.held(), (100, 1));
+    assert_eq!(read(&rig.cache.counters().fills), 1);
+}
+
+/// Asserts that the copy of a client's put (a cache that writes through) is not kept, and counted
+/// as skipped for room, when the file system would be under its floor with it, while the put
+/// itself is made; with room, the next is kept.
+#[tokio::test]
+async fn a_put_whose_copy_would_take_the_file_system_under_its_floor_is_not_kept() {
+    let rig = Rig::with("tscache-disk-keep", |config| {
+        config.write_through = true;
+        config.free_floor = 10;
+    });
+    let body = Bytes::from(pattern(50));
+    let one = |bytes: &Bytes| {
+        let chunk = bytes.clone();
+        stream::once(async move { Ok::<Bytes, Error>(chunk) }).boxed()
+    };
+    rig.disk.set_space(1000, 149);
+    let made = rig.cache.put_stream("cas/b/put", Some(50), one(&body));
+    assert_eq!(made.await, Ok(()));
+    assert_eq!(
+        rig.tamper.memory.get("cas/b/put", None).await.unwrap(),
+        body
+    );
+    let counters = rig.cache.counters();
+    assert_eq!(counters.keeps_skipped(SkippedKeep::Budget), 1);
+    assert_eq!(rig.cache.held(), (0, 0));
+    rig.disk.set_space(1000, 150);
+    let made = rig.cache.put_stream("cas/b/kept", Some(50), one(&body));
+    assert_eq!(made.await, Ok(()));
+    assert_eq!(rig.cache.held(), (50, 1));
 }
