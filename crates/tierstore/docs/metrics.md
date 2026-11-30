@@ -496,8 +496,8 @@ tierstore_provider_preparing >= tierstore_provider_preparing_limit
 The S3 front holds at most `server.max_connections` connections open (past it, it accepts no more
 until one closes), streams at most `server.max_concurrent_reads` GETs of objects at once (past it,
 a GET is answered 503 `SlowDown`), and takes at most `server.max_concurrent_puts` request bodies
-at once, streamed or read whole (past it, a body waits `server.put_permit_wait` and is then
-answered 503 `SlowDown`). Every process with an S3 front has these series.
+at once, streamed or read whole (past it, a body waits for a slot, and is answered 503
+`SlowDown` once `server.put_permit_wait` passes with no slot freed). Every process with an S3 front has these series.
 
 | name | type | labels | value |
 |---|---|---|---|
@@ -507,6 +507,7 @@ answered 503 `SlowDown`). Every process with an S3 front has these series.
 | `tierstore_s3_reads_limit` | gauge | none | the most that may hold one, `server.max_concurrent_reads` as the process started with it |
 | `tierstore_s3_reads_refused_total` | counter | none | the GETs answered 503 `SlowDown` because every permit of the reads was taken |
 | `tierstore_s3_bodies_in_flight` | gauge | none | the request bodies, streamed or read whole, that hold a permit now |
+| `tierstore_s3_bodies_waiting` | gauge | none | the request bodies that wait for a permit now, with no byte of them read (a refused put is counted in `tierstore_s3_put_failures_total{reason="busy"}`) |
 | `tierstore_s3_bodies_limit` | gauge | none | the most that may hold one, `server.max_concurrent_puts` as the process started with it |
 
 ```promql
@@ -516,8 +517,10 @@ increase(tierstore_s3_reads_refused_total[5m]) > 0
 tierstore_s3_reads_in_flight > 0.9 * tierstore_s3_reads_limit
 # Connections near their bound: new clients wait in the listen queue.
 tierstore_s3_connections_open > 0.9 * tierstore_s3_connections_limit
-# Bodies near their bound: the next puts wait for a permit, then are refused.
+# Bodies near their bound: the next puts wait for a permit.
 tierstore_s3_bodies_in_flight > 0.9 * tierstore_s3_bodies_limit
+# Bodies queued for a permit: puts take longer; they are refused only if none ends for the wait.
+tierstore_s3_bodies_waiting > 0
 ```
 
 ### The process

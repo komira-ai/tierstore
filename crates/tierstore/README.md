@@ -35,11 +35,17 @@ The format and the rules are in `docs/configuration.md`.
 At most `server.max_concurrent_puts` request bodies are taken at once: put bodies and upload parts,
 and the bodies read whole (a completion of an upload, a DeleteObjects, a CreateBucket; at most
 8 MiB each), which take their slot when their first bytes arrive. A put or a part that
-arrives when all are taken waits up to `server.put_permit_wait` (15s by
-default) for one to end, without reading its body, and is taken if one ends in that time. If none
-does, it is answered 503 `SlowDown` with `Retry-After: 1` and its body is never read. With a tier
-that is slow to take a body, clients queue here for up to that long instead of retrying at once.
-`0s` answers 503 at once. The requests that are refused for their head (411, 413) do not wait.
+arrives when all are taken waits for a slot, without reading its body. The waiting bodies queue
+by client, the address their connection comes from, first come first served within a client, and
+a slot that is freed goes to the waiting client that holds the fewest (of clients that hold as
+many, to the one whose first waiting body came earliest): a burst of one client's bodies takes
+every slot only while no other client waits. A body waits as long as the server keeps finishing
+bodies; it is answered 503 `SlowDown` with `Retry-After: 1`, its body never read, only once
+`server.put_permit_wait` (15s by default) has passed with no slot freed, counted from when it began
+to wait or from the last slot freed, whichever is later. With a tier that is slow to take a body,
+clients queue here instead of retrying at once. `0s` answers 503 at once. The requests that are
+refused for their head (411, 413) do not wait. `tierstore_s3_bodies_waiting` on `/metricz` is the
+bodies waiting now.
 
 What waiting costs, as the code does it:
 
@@ -47,7 +53,7 @@ What waiting costs, as the code does it:
   been authenticated (a valid signature) before it waits. The number of waiters is bounded only by
   the number of connections the server accepts.
 - A waiter counts as a request in flight. During a drain the server waits for it, so a drain can
-  take up to `server.put_permit_wait` longer than without waiting, and never longer than
+  take longer than without waiting, while the server still finishes bodies, and never longer than
   `server.drain_deadline`.
 - A waiter does not notice that its client went away: the connection is looked at again when the
   body is first read, after a permit is given.

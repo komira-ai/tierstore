@@ -139,7 +139,7 @@ pub(super) const DEFAULT_MAX_CONCURRENT_PUTS: u32 = 32;
 /// The keys of one DeleteObjects call deleted at once (`server.delete_concurrency`'s default).
 pub(super) const DEFAULT_DELETE_CONCURRENCY: u32 = 16;
 
-/// How long a put that finds all the slots taken waits for one before it is answered 503
+/// How long a put that finds all the slots taken waits with none freed before it is answered 503
 /// (`server.put_permit_wait`'s default, `15s`).
 pub(super) const DEFAULT_PUT_PERMIT_WAIT: Duration = Duration::from_secs(15);
 
@@ -391,8 +391,9 @@ pub struct Cli {
     pub max_request_bytes: u64,
     /// The most request bodies taken at once: put bodies and upload parts, and the bodies read
     /// whole (at most 8 MiB each, which take their slot at their first byte). One more waits for a
-    /// slot, at most `server.put_permit_wait`, and is then answered 503 `SlowDown` with
-    /// `Retry-After: 1`; a put body is not read, while it waits or after. A body in flight holds a
+    /// slot, shared fairly between the clients that wait, and is answered 503 `SlowDown` with
+    /// `Retry-After: 1` once `server.put_permit_wait` passes with no slot freed; a put body is not
+    /// read, while it waits or after. A body in flight holds a
     /// few pieces of at most the size the connection delivers (tens of KiB), and an S3 tier up to
     /// 16 MiB more, so 32 bodies hold about half a GiB at most, with S3 tiers, and a few MiB with
     /// directory tiers.
@@ -412,10 +413,11 @@ pub struct Cli {
     /// one that throttles. At least 1.
     pub delete_concurrency: u32,
     /// How long a request body that arrives when `server.max_concurrent_puts` bodies are already
-    /// being taken waits for one of them to end: a number and `ms`, `s`, `m` or `h`. If a
-    /// slot is free in that time the body is taken; if not, it is answered 503 `SlowDown` with
-    /// `Retry-After: 1`. The request's body is not read while it waits, so a slow tier makes
-    /// clients queue here, up to this long, instead of retrying at once. 0 answers 503 at once.
+    /// being taken waits with no slot freed: a number and `ms`, `s`, `m` or `h`. While slots are
+    /// freed the body waits for its turn; once this long passes with none freed (counted from
+    /// when it began to wait or from the last slot freed, whichever is later), it is answered 503
+    /// `SlowDown` with `Retry-After: 1`. The request's body is not read while it waits, so a slow
+    /// tier makes clients queue here instead of retrying at once. 0 answers 503 at once.
     pub put_permit_wait: Duration,
     /// The least average rate, in bytes a second, at which a request body may come in, counted
     /// over the time the server spends waiting for the client to send the next piece, once that

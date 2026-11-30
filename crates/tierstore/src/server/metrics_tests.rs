@@ -13,7 +13,7 @@ use crate::Backend;
 pub(super) const BUDGET: u64 = 1 << 20;
 
 /// Every series of `/metricz` with its labels, as the text names it.
-const SERIES: [&str; 42] = [
+const SERIES: &[&str] = &[
     "tierstore_hits_total{tier=\"hot\",op=\"get\"}",
     "tierstore_hits_total{tier=\"hot\",op=\"head\"}",
     "tierstore_hits_total{tier=\"cold\",op=\"get\"}",
@@ -53,6 +53,7 @@ const SERIES: [&str; 42] = [
     "tierstore_s3_reads_in_flight",
     "tierstore_s3_reads_refused_total",
     "tierstore_s3_bodies_in_flight",
+    "tierstore_s3_bodies_waiting",
     "tierstore_s3_connections_limit",
     "tierstore_s3_reads_limit",
     "tierstore_s3_bodies_limit",
@@ -127,7 +128,7 @@ async fn metricz_lists_every_series_with_its_labels() {
     let reply = metricz(&rig).await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.header("content-type"), "text/plain");
-    for series in SERIES {
+    for &series in SERIES {
         let want = match series {
             "tierstore_s3_connections_limit" => 8192,
             "tierstore_s3_reads_limit" => 512,
@@ -280,7 +281,7 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         let want = format!("tierstore_s3_put_failures_total{{reason=\"{reason}\"}} 0");
         assert_eq!(*line, want);
     }
-    let bounds = super::bounds::bound_families(0, 0, 0, 0);
+    let bounds = super::bounds::bound_families(0, 0, 0, (0, 0));
     let limits = super::bounds::limit_families(8192, 512, 32);
     assert_eq!(lines[12..].join("\n") + "\n", bounds + &limits);
 }
