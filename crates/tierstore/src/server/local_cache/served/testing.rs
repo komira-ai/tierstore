@@ -1,6 +1,7 @@
 //! The trees served from a read path for the tests: the real mount protocol server over the
 //! in-process entry store, with the fake engine of `tierstore-fetch-api` for fills, an admission
-//! over a device of a given free space, and the fetch families of a registry of their own.
+//! over a device of a given free space, the fetch and first-touch families of a registry of their
+//! own, and a clock the test moves.
 
 use std::io;
 use std::os::fd::BorrowedFd;
@@ -9,9 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, CacheDevice, EvictConfig};
+use tierstore_fetch_api::clock::ManualClock;
+use tierstore_fetch_api::entry::{Entry as _, EntryStore as _};
 use tierstore_fetch_api::fake::FakeEngine;
+use tierstore_fetch_api::ids::CellRun;
 use tierstore_fetch_api::list::NodeIndex;
-use tierstore_metrics::{Cache, Fetch, FetchEngineConfig, Metrics};
+use tierstore_metrics::labels::Ready;
+use tierstore_metrics::{Cache, Fetch, FetchEngineConfig, FirstTouch, Metrics};
 use tierstore_testkit::dir::TestDir;
 use tierstore_tree::{ReadStep, Stage, Staged, Tree};
 
@@ -34,6 +39,8 @@ pub(in crate::server) struct Served {
     pub store: Arc<InProcStore>,
     pub fetch: Arc<Fetch>,
     pub cache: Arc<Cache>,
+    pub touches: Arc<FirstTouch>,
+    pub clock: ManualClock,
     _dir: TestDir,
 }
 
@@ -49,12 +56,16 @@ impl Served {
             .fetch_engine(&FetchEngineConfig { drives: Vec::new() })
             .fetch;
         let cache = registry.node_cache().cache;
+        let touches = registry.first_touch();
+        let clock = ManualClock::new();
         let free = Arc::new(Free(AtomicU64::new(free)));
         let trees = ServedTrees::new(ServedParts {
             entries: store.clone(),
             engine: engine.clone(),
             admission: Admission::new(store.clone(), free, EvictConfig::new(budget), cache.clone()),
             fetch: fetch.clone(),
+            touches: touches.clone(),
+            clock: Arc::new(clock.clone()),
             runtime: tokio::runtime::Handle::current(),
         })
         .expect("served trees");
@@ -64,8 +75,29 @@ impl Served {
             store,
             fetch,
             cache,
+            touches,
+            clock,
             _dir: dir,
         }
+    }
+
+    /// Publishes the one cell of the first pack of `tree`, whose bytes are `bytes`.
+    pub(in crate::server) fn publish_first(&self, tree: &Tree, bytes: &[u8]) {
+        let pack = tree.image().packs()[0].id.clone();
+        let entry = self.store.entry(&pack).expect("the pack's entry");
+        for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+            entry.publish(cell, bytes).expect("published");
+        }
+    }
+
+    /// `first_touch_total` by `ready` (yes, no), and the count and sum of `first_read_seconds`.
+    pub(in crate::server) fn touched(&self) -> ((u64, u64), (u64, f64)) {
+        let ready = |r| self.touches.first_touch_total.with(r).get();
+        let first_read = self.touches.first_read_seconds.with(());
+        (
+            (ready(Ready::Yes), ready(Ready::No)),
+            (first_read.count(), first_read.sum()),
+        )
     }
 
     /// `launch_before_ready_total`.

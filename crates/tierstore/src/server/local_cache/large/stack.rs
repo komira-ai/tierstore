@@ -345,6 +345,8 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
                 cache.clone(),
             ),
             fetch: fetch.fetch.clone(),
+            touches: registry.first_touch(),
+            clock: Arc::new(MonotonicClock::new()),
             runtime: tokio::runtime::Handle::current(),
         })
         .map_err(|error| format!("the trees of the new cache: {error}"))?,

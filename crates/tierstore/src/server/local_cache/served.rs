@@ -30,6 +30,14 @@
 //!
 //! A read of a tree's file that waits for its cells while the tree's Prepare has not made them all
 //! present is counted in `launch_before_ready_total` ([`Session::parked`]).
+//!
+//! **First touches** (6.1, 17.3): a session's tree counts the first read of each of its cells in
+//! `first_touch_total{ready}`, and samples `first_read_seconds` once, at its first served read,
+//! from the provider's Prepare of the tree: the first Prepare of a source of it that this module
+//! was told of ([`ServedTrees::known`]), or, for a session opened again after its tree was lost,
+//! the Prepare that followed the loss. One sample per session: the jobs that share a tree share
+//! its session, and with `trees.prepare_prefetch = "none"` the session opened at the first
+//! `Mount` is still timed from the Prepare.
 
 mod connect;
 mod lists;
@@ -43,18 +51,19 @@ use rustix::fs::{MemfdFlags, SealFlags};
 use tierstore_evict::{Admission, Reservation, ReserveError};
 use tierstore_fetch_api::TREE_LOST_CAUSE;
 use tierstore_fetch_api::cell::CellState;
+use tierstore_fetch_api::clock::Clock;
 use tierstore_fetch_api::engine::{Engine, PackDigests, PackSpec};
 use tierstore_fetch_api::entry::EntryStore;
 use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, HolderId, JobId, PackId, TreeRef};
 use tierstore_fetch_api::list::ListL2;
 use tierstore_list::TreeListL2;
-use tierstore_metrics::Fetch;
 use tierstore_metrics::labels::PackLostPhase;
+use tierstore_metrics::{Fetch, FirstTouch};
 use tierstore_mount_client::{Config as ClientConfig, PackClient, TokioTimer};
 use tierstore_mount_server::{Config as ServerConfig, MountServer, Parts, random_epoch};
 use tierstore_plan::config::PlanConfig;
 use tierstore_plan::plan::{Backlog, Needed, PlanInput, plan};
-use tierstore_tree::{Image, ImageOptions, Tree, TreeConfig};
+use tierstore_tree::{Image, ImageOptions, TouchMetrics, Tree, TreeConfig};
 
 use crate::TreeDigest;
 
@@ -66,7 +75,7 @@ const FIRST_HOLDER: u64 = 1 << 32;
 const TREE_JOB: u64 = 1 << 62;
 
 /// What the trees are served from: the read path's entry store and engine, the evictor's
-/// admission and the fetch metrics.
+/// admission, the fetch and first-touch metrics, and the clock a Prepare is stamped on.
 pub(in crate::server) struct ServedParts {
     /// The entry store of the read path.
     pub entries: Arc<dyn EntryStore>,
@@ -76,6 +85,10 @@ pub(in crate::server) struct ServedParts {
     pub admission: Admission,
     /// The fetch families of `/metricz`.
     pub fetch: Arc<Fetch>,
+    /// The first-touch families of `/metricz`.
+    pub touches: Arc<FirstTouch>,
+    /// The clock a tree's Prepare and its first served read are stamped on.
+    pub clock: Arc<dyn Clock>,
     /// The runtime the server and the sessions' watches run on.
     pub runtime: tokio::runtime::Handle,
 }
@@ -108,6 +121,8 @@ pub(in crate::server) struct ServedTrees {
     engine: Arc<dyn Engine>,
     admission: Admission,
     fetch: Arc<Fetch>,
+    touches: Arc<FirstTouch>,
+    clock: Arc<dyn Clock>,
     runtime: tokio::runtime::Handle,
     lists: Arc<lists::Lists>,
     plan: PlanConfig,
@@ -130,6 +145,9 @@ struct Known {
     list: Arc<TreeListL2<Vec<u8>>>,
     paths: BTreeSet<String>,
     session: Option<Arc<Session>>,
+    /// When the provider's Prepare of the tree was taken, on the clock: what a session's first
+    /// served read is timed from.
+    prepared_ms: u64,
     /// Held while a session of the tree is being opened, so two sources of the tree opening it
     /// at once open one session (one hold of each pack, one reservation).
     opening: Arc<tokio::sync::Mutex<()>>,
@@ -276,6 +294,8 @@ impl ServedTrees {
             engine: parts.engine,
             admission: parts.admission,
             fetch: parts.fetch,
+            touches: parts.touches,
+            clock: parts.clock,
             runtime: parts.runtime,
             lists,
             plan: PlanConfig::default(),
@@ -285,7 +305,8 @@ impl ServedTrees {
     }
 
     /// Records that the source at `path` holds the tree `digest`, whose L2 list is `list`, as the
-    /// provider placed it: a failure of the source from before is forgotten.
+    /// provider placed it: a failure of the source from before is forgotten. The Prepare is stamped
+    /// on the clock for a tree not known yet, or one whose session was lost.
     pub(in crate::server) fn known(
         &self,
         digest: TreeDigest,
@@ -299,12 +320,17 @@ impl ServedTrees {
         {
             Self::forget(&mut state, &self.lists, &old, path);
         }
+        let now = self.clock.now_ms();
         let known = state.trees.entry(digest).or_insert_with(|| Known {
             list: list.clone(),
             paths: BTreeSet::new(),
             session: None,
+            prepared_ms: now,
             opening: Arc::default(),
         });
+        if known.session.as_ref().is_some_and(|s| s.tree.is_lost()) {
+            known.prepared_ms = now;
+        }
         known.paths.insert(path.to_owned());
         self.lists.add(tree_ref(&digest), known.list.clone());
     }
@@ -349,7 +375,7 @@ impl ServedTrees {
         };
         // One opening of the tree at a time: one that waited finds the session made.
         let _opening = opening.lock().await;
-        let list = {
+        let (list, prepared_ms) = {
             let state = lock(&self.state);
             let known = state
                 .trees
@@ -358,9 +384,9 @@ impl ServedTrees {
             if let Some(session) = known.session.as_ref().filter(|s| !s.tree.is_lost()) {
                 return Ok(session.clone());
             }
-            known.list.clone()
+            (known.list.clone(), known.prepared_ms)
         };
-        let session = Arc::new(self.session(digest, &list).await?);
+        let session = Arc::new(self.session(digest, &list, prepared_ms).await?);
         let mut state = lock(&self.state);
         let known = state
             .trees
@@ -376,11 +402,13 @@ impl ServedTrees {
         }
     }
 
-    /// A new session of `digest`, whose list is `list`.
+    /// A new session of `digest`, whose list is `list` and whose Prepare was taken at
+    /// `prepared_ms`.
     async fn session(
         &self,
         digest: &TreeDigest,
         list: &Arc<TreeListL2<Vec<u8>>>,
+        prepared_ms: u64,
     ) -> Result<Session, ServeError> {
         let file = image_file(list).map_err(|error| ServeError::Image(error.to_string()))?;
         let image = Image::open(file, list.tree_id(), ImageOptions::default())
@@ -405,7 +433,12 @@ impl ServedTrees {
         };
         let tree = Tree::open(image, &client, config)
             .await
-            .map_err(|error| ServeError::Open(error.to_string()))?;
+            .map_err(|error| ServeError::Open(error.to_string()))?
+            .with_touch_metrics(TouchMetrics {
+                families: self.touches.clone(),
+                clock: self.clock.clone(),
+                prepared_ms,
+            });
         let tree = Arc::new(tree);
         let watch = {
             let (tree, state, fetch, digest) = (
