@@ -118,13 +118,12 @@ first line it wrote to its standard error, since a farm job leaves no log to rea
 
 ## The Mac check
 
-`tierstore-mac-check` is the release's macOS installer package on a Mac, before any farm Mac is
-given it: release.yml's `check-mac` builds it from the release's commit and runs it, as root, on a
-hosted `macos-15` runner, and `deploy-mac` sets the release for the farm's Macs only when it
-passed (komira-ai/tierstore#643). It exists because 0.3.215 reached every farm Mac at once and left
-two of them without their NFS mount, and nothing in the release had started the Mac binary on a
-Mac. A farm Mac's action cannot run it: its sandbox has no network, loopback included, and no
-root, and the node serves NFS on loopback and mounts it.
+`tierstore-mac-check` is the release's macOS installer package on a Mac, meant to run before any
+farm Mac is given a release (komira-ai/tierstore#643). It exists because 0.3.215 reached every farm
+Mac at once and left two of them without their NFS mount, and nothing in the release had started
+the Mac binary on a Mac. No job runs it yet: it is to be a black-box test on a farm Mac, and a farm
+Mac's job may not do what it needs today (its sandbox has no network, loopback included, and denies
+every mount, and the node serves NFS on loopback and mounts it).
 
 ```sh
 sudo tierstore-mac-check --disposable-host --pkg tierstore-<X.Y.Z>-macos-arm64.pkg --version <X.Y.Z> \

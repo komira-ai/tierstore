@@ -295,7 +295,7 @@ pub const WRITE_ALLOWED: &[Allowed] = &[
         file: "release.yml",
         job: "deploy-mac",
         scope: "id-token",
-        condition: super::desired::DEPLOY_MAC_IF,
+        condition: super::desired::DEPLOY_IF,
     },
     Allowed {
         file: "release.yml",
@@ -517,6 +517,9 @@ const PLAN_REF: &str = "${{ github.event_name == 'workflow_run' && github.sha ||
 /// since passed by.
 const PLAN_COMMIT: &str = "${{ github.sha }}";
 
+/// The `cargo xtask` verbs release.yml may run; the others build or fetch.
+const XTASK_VERBS: [&str; 5] = ["--help", "channels", "release", "sums", "verify-assets"];
+
 pub fn names(node: Option<&Node>) -> Vec<String> {
     let mut found = node.map(triggers).unwrap_or_default();
     found.sort();
@@ -528,8 +531,7 @@ pub fn names(node: Option<&Node>) -> Vec<String> {
 /// run at a time and none cancelled, a read-only `plan` job that answers whether and as which tag,
 /// `verify` and `publish` after it (the write scope in `publish` alone), the deploy as soon as
 /// the suite `testing` lists the release (`desired::deploy_problems`), a last job `red` that
-/// reports the run (`red::release_red_problems`), and no step that builds or signs
-/// (`release_build::build_problems`).
+/// reports the run (`red::release_red_problems`), and no step that builds or signs.
 pub fn release_problems(text: &str) -> Vec<String> {
     let doc = match yaml::load(text) {
         Ok(doc) => doc,
@@ -567,7 +569,6 @@ pub fn release_problems(text: &str) -> Vec<String> {
         "check-apt",
         "check-brew",
         "check-install-sh",
-        "check-mac",
         "check-rpm",
         "deploy",
         "deploy-check",
@@ -592,7 +593,7 @@ pub fn release_problems(text: &str) -> Vec<String> {
     expected.sort_unstable();
     if listed != expected {
         problems.push(format!(
-            "jobs are {listed:?}, not plan, verify, publish, the deploy (deploy-check, deploy, deploy-mac), formula, testing-upload, testing-pkg-upload, the install checks, the Mac check (check-mac), the lab (farm-check, farm, soak), promote-check, promote-latest, promote-pkg, tap, the apt and rpm jobs and red {expected:?}"
+            "jobs are {listed:?}, not plan, verify, publish, the deploy (deploy-check, deploy, deploy-mac), formula, testing-upload, testing-pkg-upload, the install checks, the lab (farm-check, farm, soak), promote-check, promote-latest, promote-pkg, tap, the apt and rpm jobs and red {expected:?}"
         ));
     }
     for (name, job) in jobs {
@@ -739,7 +740,7 @@ pub fn release_problems(text: &str) -> Vec<String> {
     if !text.contains("vars.RELEASE_FREEZE") {
         problems.push("plan does not read vars.RELEASE_FREEZE".to_owned());
     }
-    problems.extend(super::release_build::build_problems(text));
+    problems.extend(build_problems(text));
     problems.extend(super::farm::farm_problems(&doc, text));
     problems.extend(super::channels::channel_problems(&doc));
     problems.extend(super::apt::apt_problems(&doc));
@@ -748,6 +749,38 @@ pub fn release_problems(text: &str) -> Vec<String> {
     problems.extend(super::graph::graph_problems(&doc));
     problems.extend(super::desired::deploy_problems(&doc, text));
     problems.extend(super::red::release_red_problems(&doc));
+    problems
+}
+
+/// A line of `text` that builds, fetches or signs: a `cargo` that is not `cargo xtask <verb>`
+/// of [`XTASK_VERBS`], or the attest actions.
+///
+/// The rule is about the release FILES: nothing in release.yml builds or signs what is
+/// published. Each job compiles xtask (`cargo xtask --help`), which produces no release file;
+/// do not tighten this rule to forbid it.
+fn build_problems(text: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let mut words = line.split_whitespace().peekable();
+        while let Some(word) = words.next() {
+            let next = words.peek().copied().unwrap_or_default();
+            let after = line
+                .split_once("cargo xtask ")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .unwrap_or_default();
+            let bad = match word {
+                "cargo" => next != "xtask" || !XTASK_VERBS.contains(&after),
+                _ => word.contains("attest-") || word == "--release",
+            };
+            if bad {
+                problems.push(format!("line {}: release.yml builds or signs", n + 1));
+                break;
+            }
+        }
+    }
     problems
 }
 

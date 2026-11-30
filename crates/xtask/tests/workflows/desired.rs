@@ -36,11 +36,8 @@
 //! `--skip-superseded`, so a release a newer one superseded is not set), after the suite `testing`
 //! lists it ([`DEPLOY_CHECK_IF`], needing the plan and the three attempts of `testing-apt-write`),
 //! and `deploy` and `deploy-mac` are `set-desired` and `set-desired-mac` with the targets
-//! `deploy-check` hands on, `deploy` under [`DEPLOY_IF`] and `deploy-mac` under
-//! [`DEPLOY_MAC_IF`]: the Macs are also held by [`MAC_CHECK`], the release's macOS package started
-//! and checked on a Mac, which `deploy-mac` alone needs and whose success it requires. Nothing
-//! else of the release (the install checks, the lab, the promotion) is in their `needs`: none of
-//! them holds the deploy.
+//! `deploy-check` hands on, under [`DEPLOY_IF`]. Nothing else of the release (the install checks,
+//! the lab, the promotion) is in their `needs`: none of them holds the deploy.
 //!
 //! [`coordinator_problems`] refuses a workflow that reads a coordinator setting other than
 //! hostkeeper's two variables ([`COORDINATOR_VARS`]) and the tailnet's name, or that names
@@ -78,14 +75,6 @@ pub const DEPLOY_CHECK_NEEDS: [&str; 4] = [
 /// The `if:` of release.yml's `deploy` and `deploy-mac`: the variable, and `deploy-check` said
 /// `set=true` (which it says only when it ran, so the run is a release on main).
 pub const DEPLOY_IF: &str = "${{ !cancelled() && github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.deploy-check.outputs.set == 'true' }}";
-
-/// The job of release.yml that starts the release's macOS package on a Mac and checks its mount
-/// before any farm Mac is given it (`checks::mac_problems`).
-pub const MAC_CHECK: &str = "check-mac";
-
-/// The `if:` of release.yml's `deploy-mac`: [`DEPLOY_IF`], and [`MAC_CHECK`] succeeded, so a
-/// check that failed, was skipped or was cancelled sends no Mac the release.
-pub const DEPLOY_MAC_IF: &str = "${{ !cancelled() && github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.deploy-check.outputs.set == 'true' && needs.check-mac.result == 'success' }}";
 
 /// The command of the step `desired` of `deploy-check`: the release the run published, unless a
 /// newer one superseded it, with the lab's hostkeeper floor.
@@ -244,7 +233,6 @@ pub fn desired_problems(text: &str) -> Vec<String> {
             text,
             name,
             "check",
-            &["check"],
             group,
             job(jobs, name),
         ));
@@ -261,7 +249,7 @@ pub fn deploy_problems(doc: &Node, text: &str) -> Vec<String> {
     for (name, want) in [
         ("deploy-check", DEPLOY_CHECK_IF),
         ("deploy", DEPLOY_IF),
-        ("deploy-mac", DEPLOY_MAC_IF),
+        ("deploy-mac", DEPLOY_IF),
     ] {
         let condition = job(jobs, name).and_then(|j| at(j, &["if"]));
         if condition != Some(want) {
@@ -279,19 +267,11 @@ pub fn deploy_problems(doc: &Node, text: &str) -> Vec<String> {
     if check.and_then(|j| at(j, &["env", "TAG"])) != Some("${{ needs.plan.outputs.tag }}") {
         problems.push("deploy-check: env TAG is not ${{ needs.plan.outputs.tag }}".to_owned());
     }
-    for (name, needs, group) in [
-        ("deploy", &["deploy-check"][..], HOST_GROUP),
-        (
-            "deploy-mac",
-            &[MAC_CHECK, "deploy-check"][..],
-            MAC_HOST_GROUP,
-        ),
-    ] {
+    for (name, group) in [("deploy", HOST_GROUP), ("deploy-mac", MAC_HOST_GROUP)] {
         problems.extend(set_desired_problems(
             text,
             name,
             "deploy-check",
-            needs,
             group,
             job(jobs, name),
         ));
@@ -409,20 +389,18 @@ pub fn with_wanted() -> Vec<(&'static str, String)> {
 
 /// One line per way the job `name` (`set-desired` or `deploy` for [`HOST_GROUP`],
 /// `set-desired-mac` or `deploy-mac` for [`MAC_HOST_GROUP`]) is not hostkeeper's workflow, called
-/// with the release the job `check` handed on, and needing exactly the jobs `want` (sorted):
-/// `check` alone, and for `deploy-mac` [`MAC_CHECK`] beside it.
+/// with the release the job `check` handed on, and needing that job alone.
 fn set_desired_problems(
     text: &str,
     name: &str,
     check: &str,
-    want: &[&str],
     group: &'static str,
     job: Option<&Node>,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let needs = names(job.and_then(|j| entry(j, "needs")));
-    if needs != want {
-        problems.push(format!("{name}: needs are {needs:?}, not {want:?}"));
+    if needs != [check] {
+        problems.push(format!("{name}: needs are {needs:?}, not [{check:?}]"));
     }
     let held = held(job);
     if held != ["contents: read", "id-token: write"] {

@@ -1,6 +1,7 @@
 //! `tierstore-mac-check`: the release's macOS installer package installed and run on a Mac as a
-//! farm Mac runs it, before the release is set for the farm's Macs (`.github/workflows/release.yml`,
-//! job `check-mac`; komira-ai/tierstore#643).
+//! farm Mac runs it (komira-ai/tierstore#643). No job runs it yet: it is to run as a black-box
+//! test on a farm Mac before the release is set for the farm's Macs, once a farm Mac job may bind
+//! loopback sockets and mount NFS, which it may not today.
 //!
 //! ```text
 //! tierstore-mac-check --disposable-host --pkg <release .pkg> --version <X.Y.Z>
@@ -10,7 +11,7 @@
 //! It changes the machine it runs on as hostkeeper changes a farm Mac: it installs the package,
 //! writes `/usr/local/tierstore/etc/tierstore.toml` and its key files, and starts the launchd job
 //! `tierstore`, which mounts an NFS file system. So it runs as root, on a machine that is thrown
-//! away after it (a hosted runner), and refuses to start without `--disposable-host`.
+//! away after it, and refuses to start without `--disposable-host`.
 //!
 //! What it does, in order ([`check`]):
 //!

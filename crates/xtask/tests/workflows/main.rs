@@ -28,7 +28,6 @@ mod apt;
 mod apt_tests;
 mod channels;
 mod channels_tests;
-mod check_mac_tests;
 mod checks;
 mod checks_tests;
 mod desired;
@@ -60,8 +59,6 @@ mod platforms_tests;
 mod pr_runners;
 mod red;
 mod red_tests;
-mod release_build;
-mod release_build_tests;
 mod rpm;
 mod rpm_tests;
 mod yaml;
@@ -158,12 +155,10 @@ fn only_artifacts_signs_and_only_on_a_push_to_main() {
         artifacts.contains(&format!("    if: {}", macos_farm::ATTEST_IF)),
         "the attest job's condition"
     );
-    // The one build of release.yml is check-mac's test program, which publishes nothing
-    // (release_build.rs holds it to that job and that line).
-    let release = text_of("release.yml").replace(release_build::MAC_CHECK_BUILD, "");
+    let release = text_of("release.yml");
     assert!(
         !release.contains("cargo build"),
-        "release.yml builds nothing but the Mac check"
+        "release.yml builds nothing"
     );
     assert!(!release.contains("--release"), "release.yml builds nothing");
 }

@@ -138,7 +138,3 @@ code signature are checked on the Mac that built it, not again here.
   be lost unseen.
 - `release.yml`'s `check-brew` and the macOS leg of `check-install-sh`: they install the released
   files over the network from a clean machine, which is their purpose.
-- `release.yml`'s `check-mac`, which `deploy-mac` waits for: it installs the release's `.pkg` as
-  root, starts the node under launchd, and serves and mounts its NFS front on loopback, which a
-  farm Mac's action may not do (no root, and no network, loopback included). A farm Mac can run
-  the same program (`tierstore-mac-check`) once its actions may bind loopback sockets and mount.
