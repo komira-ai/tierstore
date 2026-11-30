@@ -24,7 +24,7 @@ use super::config::{PerRun, Settings, settings_from_text};
 use super::config_cache::CacheSettings;
 use super::config_testing::oci_interface;
 use super::listen::LoopbackBind;
-use super::local_cache::testing::{FakeDisk, Quirk, digest, pattern};
+use super::local_cache::testing::{FakeDisk, Quirk, TURNS, digest, pattern};
 use super::local_cache::{CacheConfig, Disk, SystemDisk};
 use super::testing::{beside_loopback, established_unaccepted};
 use crate::{
@@ -132,6 +132,23 @@ pub(super) async fn probe(addr: SocketAddr, path: &str) -> (u16, String) {
     (reply.status().as_u16(), reply.text().await.unwrap())
 }
 
+/// Waits until the node at `addr` says on `/metricz` that it has kept `fills` objects: the copy of
+/// a read of the S3 front is kept after its last byte, off the reader's way, so a read that comes
+/// before it is a miss of its own. The event is the page's answer; the wait is a count of turns of
+/// the scheduler, not a time.
+pub(super) async fn kept(addr: SocketAddr, fills: u64) {
+    let line = format!("tierstore_cache_fills_total {fills}\n");
+    for _ in 0..TURNS {
+        let (status, text) = probe(addr, "/metricz").await;
+        assert_eq!(status, 200, "{text}");
+        if text.contains(&line) {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("after {TURNS} turns of the scheduler, the node never kept {fills} objects");
+}
+
 /// Runs `serve_cache` over this upstream and disk, calls `work` with the address, then stops it.
 pub(super) async fn serving<F, Fut>(
     settings: &CacheSettings,
@@ -188,6 +205,8 @@ async fn a_build_node_serves_the_upstream_through_its_cache() {
         let key = ObjectKey::new("cas/obj").unwrap();
         let all = ByteRange::new(0, 1000).unwrap();
         assert_eq!(store.get_range(&key, all).await.unwrap(), body);
+        assert_eq!(seen.calls(crate::Op::Get), 1);
+        kept(addr, 1).await;
         assert_eq!(store.get_range(&key, all).await.unwrap(), body);
         assert_eq!(seen.calls(crate::Op::Get), 1);
         let new = ObjectKey::new("cas/new").unwrap();
