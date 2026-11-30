@@ -83,23 +83,10 @@ fn ends(released: &AtomicBool) -> (&AtomicBool, watch::Receiver<Stage>) {
     (released, watch::channel(Stage::Placed).1)
 }
 
-/// Reads `groups`, with no refusal.
+/// Reads `groups`.
 async fn fill_groups(shared: &Shared, groups: Vec<Group>, released: &AtomicBool) -> (usize, usize) {
     let reads = queued(shared, groups);
-    fill(shared, reads, ends(released), &AtomicBool::new(false)).await
-}
-
-/// Asserts that the spans of a refused list still queued are not read: each is counted as not
-/// read.
-#[tokio::test]
-async fn a_refused_list_reads_no_more_files() {
-    let rig = Rig::new("prov-fill-refused").await;
-    let shared = &rig.provider.shared;
-    let spans = queued(shared, singles(&rig, &rig.bench.pack.key));
-    let unreleased = AtomicBool::new(false);
-    let read = fill(shared, spans, ends(&unreleased), &AtomicBool::new(true)).await;
-    assert_eq!(read, (0, 3));
-    assert_eq!(pack_reads(&rig), 0);
+    fill(shared, reads, ends(released)).await
 }
 
 /// Asserts that a preparation run to its end leaves the source placed, every file in the cache,
@@ -319,11 +306,11 @@ fn group_of(rig: &Rig, blobs: &[usize], wrong: Option<usize>) -> Group {
     }
 }
 
-/// Reads `group` alone, with no release and no refusal.
-async fn fill_group(shared: &Shared, group: Group, refused: bool) -> (usize, usize) {
+/// Reads `group` alone, with no release.
+async fn fill_group(shared: &Shared, group: Group) -> (usize, usize) {
     let reads = queued(shared, vec![group]);
     let unreleased = AtomicBool::new(false);
-    fill(shared, reads, ends(&unreleased), &AtomicBool::new(refused)).await
+    fill(shared, reads, ends(&unreleased)).await
 }
 
 /// Asserts that a group of three spans read in one GET of the pack is counted as three spans in
@@ -332,7 +319,7 @@ async fn fill_group(shared: &Shared, group: Group, refused: bool) -> (usize, usi
 async fn a_group_of_several_spans_is_one_read_and_all_its_spans_are_counted() {
     let rig = Rig::new("prov-group-ok").await;
     let group = group_of(&rig, &[0, 1, 2], None);
-    assert_eq!(fill_group(&rig.provider.shared, group, false).await, (3, 0));
+    assert_eq!(fill_group(&rig.provider.shared, group).await, (3, 0));
     assert_eq!(pack_reads(&rig), 1);
     assert!((0..3).all(|blob| rig.holds(blob)));
 }
@@ -343,7 +330,7 @@ async fn a_group_of_several_spans_is_one_read_and_all_its_spans_are_counted() {
 async fn a_group_with_a_span_of_a_wrong_digest_counts_the_good_spans_and_the_bad_one() {
     let rig = Rig::new("prov-group-wrong").await;
     let group = group_of(&rig, &[0, 1, 2], Some(1));
-    assert_eq!(fill_group(&rig.provider.shared, group, false).await, (2, 1));
+    assert_eq!(fill_group(&rig.provider.shared, group).await, (2, 1));
     assert_eq!(pack_reads(&rig), 1);
     assert!(rig.holds(0));
     assert!(!rig.holds(1));
@@ -359,7 +346,7 @@ async fn a_group_not_read_within_its_bound_fails_every_span() {
     .await;
     let _gate = rig.bench.rig.tamper.hold_key(&rig.bench.pack.key);
     let group = group_of(&rig, &[0, 1, 2], None);
-    assert_eq!(fill_group(&rig.provider.shared, group, false).await, (0, 3));
+    assert_eq!(fill_group(&rig.provider.shared, group).await, (0, 3));
     assert!(!(0..3).any(|blob| rig.holds(blob)));
 }
 
@@ -370,17 +357,7 @@ async fn a_group_of_a_missing_pack_fails_every_span() {
     let rig = Rig::new("prov-group-missing").await;
     let mut group = group_of(&rig, &[0, 1, 2], None);
     group.pack = "cas/pack/missing".into();
-    assert_eq!(fill_group(&rig.provider.shared, group, false).await, (0, 3));
-}
-
-/// Asserts that a group queued from a refused list is not read: its spans are counted as not read
-/// and the upstream is not asked.
-#[tokio::test]
-async fn a_refused_list_reads_no_group_of_several_spans() {
-    let rig = Rig::new("prov-group-refused").await;
-    let group = group_of(&rig, &[0, 1, 2], None);
-    assert_eq!(fill_group(&rig.provider.shared, group, true).await, (0, 3));
-    assert_eq!(pack_reads(&rig), 0);
+    assert_eq!(fill_group(&rig.provider.shared, group).await, (0, 3));
 }
 
 /// Asserts that a halted provider counts every span of a group as not read and reads nothing.
@@ -389,6 +366,6 @@ async fn a_halted_provider_reads_no_group() {
     let rig = Rig::new("prov-group-halted").await;
     rig.provider.halt();
     let group = group_of(&rig, &[0, 1, 2], None);
-    assert_eq!(fill_group(&rig.provider.shared, group, false).await, (0, 3));
+    assert_eq!(fill_group(&rig.provider.shared, group).await, (0, 3));
     assert_eq!(pack_reads(&rig), 0);
 }

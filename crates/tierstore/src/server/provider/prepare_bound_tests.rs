@@ -82,7 +82,10 @@ async fn a_released_source_drops_its_queued_reads_while_every_read_of_the_node_i
     seen.wait_for(|stage| *stage == Stage::Placed)
         .await
         .expect("placed");
-    assert_eq!(queued_bytes(&rig), one_list(&rig));
+    // The reads are queued once the tree is placed.
+    let one = one_list(&rig);
+    until("the reads are queued", || queued_bytes(&rig) == one).await;
+    assert_eq!(queued_bytes(&rig), one);
 
     rig.provider.release(source("js.1", 0)).expect("released");
     until("the released preparation ends", || running.is_finished()).await;
@@ -108,8 +111,14 @@ async fn the_queued_reads_of_every_source_stay_under_the_bound_of_the_node() {
     .await;
     let _taken = every_read(&rig);
     let reads = Arc::clone(&rig.provider.shared.queued);
-    for run in ["js.1", "js.2", "js.3", "js.4"] {
+    // The sources whose reads were queued or skipped: each is, once its tree is placed.
+    let admitted = || reads.bytes() / room + reads.skipped();
+    for (done, run) in (1..).zip(["js.1", "js.2", "js.3", "js.4"]) {
         placed(&rig, run, &rig.key).await;
+        until("the source's reads are queued or skipped", || {
+            admitted() == done
+        })
+        .await;
         assert!(reads.bytes() <= room, "{run}");
     }
     assert_eq!((reads.bytes(), reads.skipped()), (room, 3));
@@ -120,6 +129,10 @@ async fn the_queued_reads_of_every_source_stay_under_the_bound_of_the_node() {
     })
     .await;
     placed(&rig, "js.5", &rig.key).await;
+    until("the fifth source's reads are queued", || {
+        reads.bytes() == room
+    })
+    .await;
     assert_eq!((reads.bytes(), reads.skipped()), (room, 3));
     assert_eq!(pack_reads(&rig), 0);
     let text = rig.bench.rig.cache.metrics();
@@ -183,8 +196,8 @@ async fn a_release_ends_the_fill_and_gives_back_the_room_of_every_queued_read() 
         sender.unbounded_send(read).expect("queued");
     }
     let (stage, seen) = watch::channel(Stage::Placed);
-    let (released, refused) = (AtomicBool::new(false), AtomicBool::new(false));
-    let filling = fill(shared, reads, (&released, seen), &refused);
+    let released = AtomicBool::new(false);
+    let filling = fill(shared, reads, (&released, seen));
     let mut filling = std::pin::pin!(filling);
     assert!(futures::poll!(filling.as_mut()).is_pending());
     assert!(shared.queued.bytes() > 0);
@@ -249,6 +262,12 @@ async fn metricz_shows_the_queued_reads_held_under_their_limit_until_a_release()
     seen.wait_for(|stage| *stage == Stage::Placed)
         .await
         .expect("placed");
+    // The reads are queued once the tree is placed.
+    let one = one_list(&rig);
+    until("the reads are queued", || {
+        sample(&rig, "tierstore_provider_prefetch_queued_bytes") == one
+    })
+    .await;
     let held = sample(&rig, "tierstore_provider_prefetch_queued_bytes");
     assert_eq!(held, one_list(&rig));
     assert!(held > 0 && held <= 256 << 20, "{held}");
