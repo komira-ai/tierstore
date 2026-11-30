@@ -342,8 +342,9 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
             cache.clone(),
         ),
         fetch: fetch.fetch.clone(),
+        #[cfg(target_os = "linux")]
+        touches: registry.first_touch(),
         runtime: tokio::runtime::Handle::current(),
-        #[cfg(any(target_os = "macos", test))]
         clock: parts.clock.clone(),
     };
     // Linux serves the trees through the mount protocol to its FUSE front; macOS reads them in

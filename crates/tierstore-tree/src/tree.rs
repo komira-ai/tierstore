@@ -1,12 +1,16 @@
 //! [`Tree`]: an image and its packs; the reader protocol of 5.1, parked waits and the lost path.
 
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use tierstore_fetch_api::clock::Clock;
 use tierstore_fetch_api::engine::WaitOutcome;
 use tierstore_fetch_api::ids::{ByteRange, JobId, TreeRef};
 use tierstore_fetch_api::list::NodeIndex;
 use tierstore_fetch_api::page::CELL_SHIFT;
+use tierstore_metrics::FirstTouch;
+use tierstore_metrics::labels::Ready;
 use tierstore_mount_client::{Attempt, OpenSpec, Pack, PackClient};
 use tokio::sync::watch;
 
@@ -21,6 +25,27 @@ pub struct TreeConfig {
     pub tree: TreeRef,
     /// The job the mount serves: the waits it sends are this job's demand.
     pub job: JobId,
+}
+
+/// Where a tree counts its first touches into the registry (6.1, 17.3), beside its own
+/// [`TreeStats`]: each first read of a cell in `first_touch_total{ready}`, and the time from the
+/// provider's Prepare of the tree to its first served read in `first_read_seconds`, once.
+#[derive(Clone)]
+pub struct TouchMetrics {
+    /// The families counted into.
+    pub families: Arc<FirstTouch>,
+    /// The injected clock the first served read is stamped on.
+    pub clock: Arc<dyn Clock>,
+    /// When the provider took the Prepare of the tree, on `clock`, in milliseconds.
+    pub prepared_ms: u64,
+}
+
+impl fmt::Debug for TouchMetrics {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TouchMetrics")
+            .field("prepared_ms", &self.prepared_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The counts of a tree since it was opened.
@@ -86,6 +111,9 @@ pub struct Tree {
     lost: AtomicBool,
     lost_tx: watch::Sender<bool>,
     counts: Counts,
+    touches: Option<TouchMetrics>,
+    /// Set by the first served read, which `first_read_seconds` samples.
+    first_read: AtomicBool,
 }
 
 impl Tree {
@@ -128,7 +156,16 @@ impl Tree {
             lost: AtomicBool::new(false),
             lost_tx: watch::Sender::new(false),
             counts: Counts::default(),
+            touches: None,
+            first_read: AtomicBool::new(false),
         })
+    }
+
+    /// The tree, counting its first touches into `touches` too from now on.
+    #[must_use]
+    pub fn with_touch_metrics(mut self, touches: TouchMetrics) -> Self {
+        self.touches = Some(touches);
+        self
     }
 
     /// The tree's image: its entries, names and link targets.
@@ -181,14 +218,33 @@ impl Tree {
         } else {
             &self.counts.first_touch_unready
         };
+        let mut firsts = 0;
         for cell in cells.cells() {
             let bit = 1u64 << (cell % 64);
             let first = slot
                 .touched
                 .get((cell / 64) as usize)
                 .is_some_and(|word| word.fetch_or(bit, Ordering::Relaxed) & bit == 0);
-            count.fetch_add(u64::from(first), Ordering::Relaxed);
+            firsts += u64::from(first);
         }
+        count.fetch_add(firsts, Ordering::Relaxed);
+        if let Some(touches) = &self.touches {
+            let label = if ready { Ready::Yes } else { Ready::No };
+            touches.families.first_touch_total.add(label, firsts);
+        }
+    }
+
+    /// Samples `first_read_seconds` at the tree's first served read: the clock's time since the
+    /// provider's Prepare (0 if the clock reads earlier).
+    fn served(&self) {
+        let Some(touches) = &self.touches else {
+            return;
+        };
+        if self.first_read.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let ms = touches.clock.now_ms().saturating_sub(touches.prepared_ms);
+        touches.families.first_read_seconds.observe_ms((), ms);
     }
 
     /// Reads `size` bytes at `offset` of file `file` into `stage`, by the reader protocol of 5.1:
@@ -267,6 +323,7 @@ impl Tree {
             let committed = staged.commit();
             drop(guard);
             self.counts.served.fetch_add(1, Ordering::Relaxed);
+            self.served();
             ReadStep::Served(committed)
         } else {
             let stage = staged.discard();

@@ -178,6 +178,16 @@ closed! {
 }
 
 closed! {
+    /// Whether the first read of a cell in a job's session found it `present` (6.1, 17.3).
+    Ready = "ready" {
+        /// The cell was `present`: Prepare had fetched it.
+        Yes = "yes",
+        /// The cell was not `present`: the read waited for it, or failed.
+        No = "no",
+    }
+}
+
+closed! {
     /// The FUSE transport a mount runs (5.2, 5.3).
     TransportMode = "mode" {
         /// Reader threads on cloned `/dev/fuse` descriptors.
