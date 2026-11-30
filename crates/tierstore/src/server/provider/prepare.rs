@@ -82,6 +82,7 @@ use tokio::sync::{SemaphorePermit, watch};
 use super::groups::{Group, alone, groups};
 use super::names::SourceId;
 use super::queued::{Queued, admit};
+use super::serving::{released as forget_served, serve, serves};
 use super::sources::{Owner, Shared, Stage};
 use super::timings::{Kept, Laps, Timings, keep};
 use crate::server::local_cache::trees::{
@@ -113,6 +114,8 @@ struct Made {
     tree: TreeDigest,
     unqueued: bool,
     timings: Timings,
+    /// The L2 list of a tree placed from its sidecar, which the read path serves the tree from.
+    list: Option<Arc<TreeListL2<Vec<u8>>>>,
 }
 
 /// Sets the stage of a preparation to `now`, unless the source was released: a release is the
@@ -167,6 +170,11 @@ pub(super) async fn run(shared: Arc<Shared>, job: Job) {
     if job.released.load(Ordering::SeqCst) {
         return;
     }
+    // A tree the read path serves is held by its session, not pinned, and Prepare's ensures are
+    // the engine's.
+    if made.list.is_some() {
+        return;
+    }
     if lazy || made.unqueued {
         let why = if lazy {
             ""
@@ -218,6 +226,10 @@ async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Re
         read = read_tree(shared, job, &mut laps) => read?,
     };
     let from_list = matches!(read, Read::List(_));
+    // The read path serves a tree read from its sidecar: no read of the old path is queued.
+    if !from_list && serves(shared) {
+        reads.close_channel();
+    }
     let (digest, at) = (job.digest, job.id.location());
     let (ttl, store, cache) = (
         shared.settings.ttl,
@@ -230,13 +242,23 @@ async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Re
     };
     let walked = queue.clone();
     // What the blocking thread made, the files of a version 1 list to read, whether a version 2
-    // list's reads were left unqueued, and when the parse ended, on the cache's clock.
-    type Placed = (Created, Vec<BuiltFile>, bool, u64);
+    // list's reads were left unqueued, when the parse ended, on the cache's clock, and the L2 list
+    // of a tree read from its sidecar.
+    type Placed = (
+        Created,
+        Vec<BuiltFile>,
+        bool,
+        u64,
+        Option<Arc<TreeListL2<Vec<u8>>>>,
+    );
     let made = tokio::task::spawn_blocking(move || -> Result<Placed, Stage> {
         let limits = store.config().limits();
-        let list = match read {
-            Read::Sidecar(fetched) => projection(&cache, Some(fetched), &digest)?,
-            Read::List(bytes) if is_tree_list_v2(&bytes) => list_v2(bytes, &digest)?,
+        let (list, l2) = match read {
+            Read::Sidecar(fetched) => {
+                let (list, l2) = projection(&cache, Some(fetched), &digest)?;
+                (list, Some(Arc::new(l2)))
+            }
+            Read::List(bytes) if is_tree_list_v2(&bytes) => (list_v2(bytes, &digest)?, None),
             Read::List(bytes) => {
                 let built = built_v1(&bytes, &digest, &limits)?;
                 let parsed = cache.now_ms();
@@ -248,7 +270,7 @@ async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Re
                     ready: false,
                 };
                 let created = store.create(request).map_err(stage_of)?;
-                return Ok((created, files, false, parsed));
+                return Ok((created, files, false, parsed, None));
             }
         };
         let (image, staged, unqueued) = image_v2(&store, list.into(), &limits, &walked)?;
@@ -262,9 +284,9 @@ async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Re
             staged,
         };
         let created = store.create_image(request).map_err(stage_of)?;
-        Ok((created, Vec::new(), unqueued, parsed))
+        Ok((created, Vec::new(), unqueued, parsed, l2))
     });
-    let (created, files, unqueued, parsed) = made
+    let (created, files, unqueued, parsed, list) = made
         .await
         .map_err(|why| Stage::Unmade(format!("the tree was not made: {why}")))??;
     laps.lap_at(Step::Parse, parsed);
@@ -280,10 +302,32 @@ async fn place(shared: &Shared, job: &Job, reads: UnboundedSender<Queued>) -> Re
             // fit under the node's bound, as a version 2 list's are.
             let unqueued =
                 unqueued || (!files.is_empty() && !queue.is_closed() && !queue.send(alone(&files)));
+            // A tree the read path serves is opened (and Prepare's ensures asked) before the
+            // `Mount` is answered (`serving.rs`); one the read path refuses is not left placed.
+            let lazy = shared.store.config().prepare_prefetch == PreparePrefetch::None;
+            let list = match serve(shared, job, list, lazy).await {
+                Ok(list) => list,
+                Err(stage) => {
+                    let _ = shared.store.release_now(&created.placement);
+                    return Err(stage);
+                }
+            };
+            // A release while the tree was being opened found nothing of it to forget yet; a
+            // preparation begun again meanwhile has the source, and its placement, now.
+            match shared.owner(&job.id, &job.released) {
+                Owner::Ours => {}
+                Owner::Newer => return Err(Stage::Released),
+                Owner::Gone => {
+                    forget_served(shared, &job.id);
+                    let _ = shared.store.release_now(&created.placement);
+                    return Err(Stage::Released);
+                }
+            }
             Ok(Made {
                 tree: created.tree,
                 unqueued,
                 timings: laps.placed(),
+                list,
             })
         }
         Owner::Newer => Err(Stage::Released),
@@ -343,7 +387,8 @@ impl Queue {
 }
 
 /// The version 2 list of tree `digest` that its L2 sidecar `fetched` (none if the store has
-/// none) holds, once the sidecar is checked whole and its projection hashes to the tree id. A
+/// none) holds, and the L2 list itself, once the sidecar is checked whole and its projection
+/// hashes to the tree id. A
 /// sidecar refused as a list this release does not read is counted in `cache` under its reason,
 /// and is the refusal `ListVersionUnsupported` says, word for word; any other is refused as the
 /// sidecar of the tree.
@@ -351,9 +396,9 @@ fn projection(
     cache: &LocalCache,
     fetched: Option<Vec<u8>>,
     digest: &TreeDigest,
-) -> Result<Vec<u8>, Stage> {
+) -> Result<(Vec<u8>, TreeListL2<Vec<u8>>), Stage> {
     match TreeListL2::open_sidecar(fetched, digest.as_bytes()) {
-        Ok(list) => Ok(list.projection()),
+        Ok(list) => Ok((list.projection(), list)),
         Err(OpenError::Unsupported(unsupported)) => {
             cache.list_refused(unsupported.reason);
             Err(Stage::Refused(unsupported.to_string()))

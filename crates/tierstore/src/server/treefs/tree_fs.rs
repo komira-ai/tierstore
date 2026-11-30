@@ -76,11 +76,122 @@ pub(in crate::server) struct TreeFsStats {
 #[derive(Debug)]
 pub(in crate::server) struct TreeFs {
     tree: Arc<Tree>,
-    reply: Arc<ReplyPath>,
-    parker: tokio::runtime::Handle,
+    reads: TreeReads,
     owner: (u32, u32),
     opens_refused: AtomicU64,
-    parked_answered: Arc<AtomicU64>,
+}
+
+/// The READs of a session's trees: their replies go through the session's reply path, and a READ
+/// that waits for its cells is parked on the parker runtime until its wait ends, or, with a
+/// bound, at most that long, and then answered `EIO`. The node's mount reads the files of the
+/// trees served from the read path through it (`node_fs.rs`), with `fs.fetch_timeout` as the
+/// bound, as its other parked requests have; a tree mount has none.
+#[derive(Clone, Debug)]
+pub(in crate::server) struct TreeReads {
+    reply: Arc<ReplyPath>,
+    parker: tokio::runtime::Handle,
+    bound: Option<std::time::Duration>,
+    answered: Arc<AtomicU64>,
+    parked: Arc<Parked>,
+}
+
+/// The READs parked now, which a drain waits for.
+#[derive(Debug, Default)]
+struct Parked {
+    count: std::sync::Mutex<u64>,
+    none: std::sync::Condvar,
+}
+
+/// One READ parked: counted while it lives.
+struct ParkedGuard(Arc<Parked>);
+
+impl Parked {
+    fn enter(self: &Arc<Self>) -> ParkedGuard {
+        *self
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        ParkedGuard(Arc::clone(self))
+    }
+}
+
+impl Drop for ParkedGuard {
+    fn drop(&mut self) {
+        let mut count = self
+            .0
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count -= 1;
+        self.0.none.notify_all();
+    }
+}
+
+impl TreeReads {
+    /// The READs of a session whose replies go through `reply`, parked on `parker`, each waiting
+    /// at most `bound` if one is given.
+    pub(in crate::server) fn new(
+        reply: Arc<ReplyPath>,
+        parker: tokio::runtime::Handle,
+        bound: Option<std::time::Duration>,
+    ) -> Self {
+        Self {
+            reply,
+            parker,
+            bound,
+            answered: Arc::new(AtomicU64::new(0)),
+            parked: Arc::new(Parked::default()),
+        }
+    }
+
+    /// READ of `arg` of the file `node` of `tree`, answered now or parked.
+    pub(in crate::server) fn read(
+        &self,
+        tree: &Arc<Tree>,
+        node: NodeIndex,
+        arg: ReadIn,
+        replier: Replier,
+    ) -> Handled {
+        let cancel = replier.cancel_token();
+        match read_once(tree, &self.reply, node, &arg, replier) {
+            Next::Done => Handled::Done,
+            Next::Park(replier, wait) => {
+                let read = ParkedRead {
+                    tree: Arc::clone(tree),
+                    path: Arc::clone(&self.reply),
+                    node,
+                    arg,
+                    cancel,
+                    answered: Arc::clone(&self.answered),
+                    bound: self.bound,
+                    _parked: self.parked.enter(),
+                };
+                self.parker.spawn(parked(read, replier, wait));
+                Handled::Parked
+            }
+        }
+    }
+
+    /// The parked READs answered.
+    pub(in crate::server) fn answered(&self) -> u64 {
+        self.answered.load(Ordering::Relaxed)
+    }
+
+    /// Returns once no READ is parked: each is answered by its bound, if there is one.
+    pub(in crate::server) fn drain(&self) {
+        let mut count = self
+            .parked
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *count > 0 {
+            count = self
+                .parked
+                .none
+                .wait(count)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
 }
 
 /// A READ's reply being built: the session's reply path and the request's replier.
@@ -192,9 +303,13 @@ struct ParkedRead {
     arg: ReadIn,
     cancel: CancelToken,
     answered: Arc<AtomicU64>,
+    /// The longest it waits, if it has a bound.
+    bound: Option<std::time::Duration>,
+    _parked: ParkedGuard,
 }
 
-/// A parked READ: waits, reads again, until it is answered, interrupted or the tree is lost.
+/// A parked READ: waits, reads again, until it is answered, interrupted, the tree is lost or its
+/// bound (if it has one) passes, when it is answered `EIO`.
 async fn parked(read: ParkedRead, mut replier: Replier, mut wait: Wait) {
     let ParkedRead {
         tree,
@@ -203,12 +318,27 @@ async fn parked(read: ParkedRead, mut replier: Replier, mut wait: Wait) {
         arg,
         cancel,
         answered,
+        bound,
+        _parked,
     } = read;
+    let deadline = async move {
+        match bound {
+            Some(bound) => tokio::time::sleep(bound).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(deadline);
     loop {
         let waited = tokio::select! {
             waited = tree.wait(&wait) => waited,
             // The session answered the INTERRUPT with `EINTR`; the replier writes nothing more.
             () = cancel.cancelled() => return,
+            // The bound passed: the READ is answered as a fill that failed.
+            () = &mut deadline => {
+                answer(replier, Err(Errno::EIO));
+                answered.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
         };
         if waited != Waited::Retry {
             answer(replier, Err(Errno::EIO));
@@ -240,11 +370,9 @@ impl TreeFs {
     ) -> Self {
         Self {
             tree,
-            reply,
-            parker,
+            reads: TreeReads::new(reply, parker, None),
             owner,
             opens_refused: AtomicU64::new(0),
-            parked_answered: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -252,7 +380,7 @@ impl TreeFs {
     pub(in crate::server) fn stats(&self) -> TreeFsStats {
         TreeFsStats {
             opens_refused: self.opens_refused.load(Ordering::Relaxed),
-            parked_answered: self.parked_answered.load(Ordering::Relaxed),
+            parked_answered: self.reads.answered(),
         }
     }
 
@@ -407,22 +535,7 @@ impl TreeFs {
             answer(replier, Err(ENOENT));
             return Handled::Done;
         };
-        let cancel = replier.cancel_token();
-        match read_once(&self.tree, &self.reply, node, &arg, replier) {
-            Next::Done => Handled::Done,
-            Next::Park(replier, wait) => {
-                let read = ParkedRead {
-                    tree: Arc::clone(&self.tree),
-                    path: Arc::clone(&self.reply),
-                    node,
-                    arg,
-                    cancel,
-                    answered: Arc::clone(&self.parked_answered),
-                };
-                self.parker.spawn(parked(read, replier, wait));
-                Handled::Parked
-            }
-        }
+        self.reads.read(&self.tree, node, arg, replier)
     }
 }
 

@@ -59,6 +59,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use tierstore_budget::{BudgetConfig, ClientBudget, Topology};
 use tierstore_entry::PACKS_DIR;
 use tierstore_entry::inproc::InProcStore;
+#[cfg(target_os = "linux")]
+use tierstore_evict::{Admission, Statvfs};
 use tierstore_evict::{EvictConfig, EvictReport, Evictor, EvictorLock, SleepPause};
 use tierstore_fetch::timer::TokioTimer;
 use tierstore_fetch::{EngineConfig, EngineParts, FetchEngine, GetKind, Stats};
@@ -80,6 +82,8 @@ use crate::server::cli::{Error, s3_backend};
 use crate::server::config_cache::CacheSettings;
 use crate::server::config_cache::read_path::ReadPath;
 use crate::server::front::InvalidFlags;
+#[cfg(target_os = "linux")]
+use crate::server::local_cache::served::{ServedParts, ServedTrees};
 use crate::server::local_cache::{CacheConfig, Disk, LocalCache, percent_of};
 
 /// The holder whose hold keeps an entry while the S3 front reads it.
@@ -130,6 +134,9 @@ pub(crate) struct Stack {
     /// The evictor's loop: the stop.
     passes: Arc<Wake>,
     loops: Vec<JoinHandle<()>>,
+    /// The trees the mount provider serves over this read path (`local_cache::served`).
+    #[cfg(target_os = "linux")]
+    served: Arc<ServedTrees>,
 }
 
 /// The lock of a mutex whose data stays usable after a panic of its holder.
@@ -176,6 +183,8 @@ pub(in crate::server) fn for_build_node(
         free_floor: settings.cache.free_floor,
     })?;
     cache.route_large(stack.large());
+    #[cfg(target_os = "linux")]
+    cache.serve_trees(stack.served());
     Ok(Some(stack))
 }
 
@@ -324,6 +333,22 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         &tokio::runtime::Handle::current(),
     ));
     let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });
+    #[cfg(target_os = "linux")]
+    let served = Arc::new(
+        ServedTrees::new(ServedParts {
+            entries: entries.clone(),
+            engine: engine.clone(),
+            admission: Admission::new(
+                entries.clone(),
+                Arc::new(Statvfs::new(parts.root.clone())),
+                EvictConfig::new(budget),
+                cache.clone(),
+            ),
+            fetch: fetch.fetch.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        })
+        .map_err(|error| format!("the trees of the new cache: {error}"))?,
+    );
     let exported = Exported {
         registry,
         fetch: fetch.fetch,
@@ -373,6 +398,8 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         commits,
         passes,
         loops: Vec::new(),
+        #[cfg(target_os = "linux")]
+        served,
     };
     for (name, body) in [
         (
@@ -424,6 +451,13 @@ impl Stack {
     #[must_use]
     pub(crate) fn large(&self) -> Arc<LargeObjects> {
         self.large.clone()
+    }
+
+    /// The trees the mount provider serves over this read path.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn served(&self) -> Arc<ServedTrees> {
+        self.served.clone()
     }
 
     /// The target of a pass of the evictor now ([`Evicting::target`]).

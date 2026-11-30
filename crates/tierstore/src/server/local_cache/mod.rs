@@ -159,6 +159,8 @@ mod rescan;
 mod revalidate;
 mod scrub;
 mod selfcheck;
+#[cfg(target_os = "linux")]
+pub(in crate::server) mod served;
 mod settle;
 mod source;
 mod stall;
@@ -537,6 +539,9 @@ pub(super) struct Inner {
     hold: Hold,
     /// Where the S3 front's GETs of large objects that miss go, once attached (see `large`).
     large: std::sync::OnceLock<Arc<large::LargeObjects>>,
+    /// The trees the mount provider serves from the read path, once attached (see `served`).
+    #[cfg(target_os = "linux")]
+    served: std::sync::OnceLock<Arc<served::ServedTrees>>,
 }
 
 /// A read-through cache of an upstream, on a directory of the local file system.
@@ -658,6 +663,8 @@ impl LocalCache {
             evicting: AtomicBool::new(false),
             hold: Hold::new(standing, snapshot),
             large: std::sync::OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            served: std::sync::OnceLock::new(),
         };
         Ok(Self {
             inner: Arc::new(inner),

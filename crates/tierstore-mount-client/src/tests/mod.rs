@@ -14,6 +14,7 @@
 
 mod coalescing;
 mod common;
+mod inproc;
 mod lifecycle;
 mod protocol;
 mod reads;

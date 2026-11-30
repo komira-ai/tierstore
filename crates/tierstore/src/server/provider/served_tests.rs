@@ -1,0 +1,266 @@
+//! The trees the provider serves from the read path (`serving.rs`, `local_cache::served`): Prepare
+//! through the planner, one hold on every pack of a tree until its last source is released,
+//! nothing ensured or held by Prepare with `trees.prepare_prefetch = "none"`, the admission's
+//! refusals, and `launch_before_ready_total`.
+
+use std::sync::Arc;
+
+use tierstore_evict::ReserveError;
+use tierstore_fetch_api::entry::{Entry as _, EntryStore as _};
+use tierstore_fetch_api::ids::{CellRun, Class, PackId};
+use tierstore_metrics::labels::AdmissionReason;
+use tierstore_tree::ReadStep;
+
+use super::ProviderError;
+use super::testing::{Rig, source};
+use crate::server::local_cache::served::testing::{Served, read};
+use crate::server::local_cache::testing::until;
+use crate::server::local_cache::trees::{PreparePrefetch, TreesConfig};
+
+/// A provider over a cache that serves its trees from a read path with a fake engine, whose
+/// budget is `budget` bytes on a device with `free` bytes free, over a tree store of `config`.
+async fn served_rig(name: &str, config: TreesConfig, budget: u64, free: u64) -> (Rig, Served) {
+    let rig = Rig::with(name, config, |_| {}).await;
+    let served = Served::new(&format!("{name}-served"), budget, free);
+    assert!(rig.bench.rig.cache.serve_trees(served.trees.clone()));
+    (rig, served)
+}
+
+/// The same, with room for every tree.
+async fn roomy(name: &str) -> (Rig, Served) {
+    served_rig(name, TreesConfig::default(), 1 << 30, 1 << 40).await
+}
+
+/// The holders of the entry of `pack`, none if no entry is open.
+fn holders(served: &Served, pack: &PackId) -> u32 {
+    served.store.entry(pack).map_or(0, |entry| entry.holders())
+}
+
+/// The size of the rig's pack, the only pack of its tree.
+fn pack_size(rig: &Rig) -> u64 {
+    rig.bench.pack.bytes().len() as u64
+}
+
+/// The refusal a `Mount` of a tree the admission refused is answered with.
+fn refused(why: &ReserveError) -> Result<std::path::PathBuf, ProviderError> {
+    Err(ProviderError::Unavailable(format!(
+        "the cache cannot hold the tree: {why}"
+    )))
+}
+
+/// Asserts that with the default `trees.prepare_prefetch`, Prepare opens the tree, holding every
+/// pack of it once, and asks the planner's runs at class `prepare` for the tree's job, before the
+/// `Mount` is answered; and that the release of the source ends the holds (the session's client
+/// hangs up its lifeline).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_prefetch_every_pack_is_held_until_the_release_and_prepare_ensures_its_runs() {
+    let (rig, served) = roomy("prov-served-held").await;
+    rig.mounted("js.1", 0).await;
+    let path = Rig::place_of("js.1", 0);
+    let session = served.trees.at(&path).expect("the tree is served");
+    let packs: Vec<PackId> = session
+        .tree()
+        .image()
+        .packs()
+        .iter()
+        .map(|pack| pack.id.clone())
+        .collect();
+    assert_eq!(packs.len(), 1);
+    assert_eq!(holders(&served, &packs[0]), 1);
+    let ensures = served.engine.ensures();
+    assert!(!ensures.is_empty());
+    assert!(
+        ensures
+            .iter()
+            .all(|e| e.class == Class::Prepare && e.pack == packs[0])
+    );
+    let job = ensures[0].job;
+    assert!(ensures.iter().all(|e| e.job == job));
+    assert_eq!(served.trees.reserved(), pack_size(&rig));
+    drop(session);
+    rig.provider.release(source("js.1", 0)).expect("released");
+    assert!(served.trees.at(&path).is_none());
+    until("the holds end with the lifeline", || {
+        holders(&served, &packs[0]) == 0
+    })
+    .await;
+    assert_eq!(served.trees.reserved(), 0);
+}
+
+/// Asserts that with `trees.prepare_prefetch = "none"` Prepare places the tree with no ensure and
+/// no hold, and that the first `Mount` opens the tree (holding its packs) and still ensures
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_none_prepare_issues_no_ensure_and_takes_no_hold() {
+    let config = TreesConfig {
+        prepare_prefetch: PreparePrefetch::None,
+        ..TreesConfig::default()
+    };
+    let (rig, served) = served_rig("prov-served-none", config, 1 << 30, 1 << 40).await;
+    rig.prepared("js.1", 0);
+    let path = Rig::place_of("js.1", 0);
+    until("the tree is placed", || served.trees.holds(&path)).await;
+    assert!(served.trees.at(&path).is_none(), "no session");
+    assert!(served.store.packs().is_empty(), "no pack opened");
+    assert_eq!(served.trees.reserved(), 0);
+    rig.provider
+        .mount(source("js.1", 0))
+        .await
+        .expect("mounted");
+    let session = served.trees.at(&path).expect("the mount opened the tree");
+    let pack = session.tree().image().packs()[0].id.clone();
+    assert_eq!(holders(&served, &pack), 1);
+    assert!(served.engine.ensures().is_empty());
+}
+
+/// Asserts that a second job on the same tree shares the first one's session, its one hold on
+/// every pack and its reservation, and that the holds last until the last job is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_job_on_the_same_tree_shares_the_pack_holds() {
+    let (rig, served) = roomy("prov-served-shared").await;
+    rig.mounted("js.1", 0).await;
+    rig.mounted("js.2", 0).await;
+    let (one, two) = (Rig::place_of("js.1", 0), Rig::place_of("js.2", 0));
+    let first = served.trees.at(&one).expect("served");
+    assert!(Arc::ptr_eq(&first, &served.trees.at(&two).expect("served")));
+    let pack = first.tree().image().packs()[0].id.clone();
+    drop(first);
+    assert_eq!(holders(&served, &pack), 1);
+    assert_eq!(served.trees.reserved(), pack_size(&rig));
+    rig.provider.release(source("js.1", 0)).expect("released");
+    assert!(served.trees.at(&two).is_some(), "the other job keeps it");
+    assert_eq!(holders(&served, &pack), 1);
+    rig.provider.release(source("js.2", 0)).expect("released");
+    until("the holds end with the last job", || {
+        holders(&served, &pack) == 0
+    })
+    .await;
+    assert_eq!(served.trees.reserved(), 0);
+}
+
+/// Asserts that a tree larger than the whole budget is refused `oversize`: the `Mount` answers
+/// `UNAVAILABLE` with the admission's reason, and nothing is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reserve_refuses_a_tree_over_the_budget_as_oversize() {
+    let rig = Rig::new("prov-served-oversize").await;
+    let size = pack_size(&rig);
+    drop(rig);
+    let (rig, served) = served_rig(
+        "prov-served-oversize-2",
+        TreesConfig::default(),
+        size - 1,
+        1 << 40,
+    )
+    .await;
+    rig.prepared("js.1", 0);
+    let why = ReserveError::Oversize {
+        estimate: size,
+        budget: size - 1,
+    };
+    assert_eq!(rig.provider.mount(source("js.1", 0)).await, refused(&why));
+    assert_eq!(
+        served
+            .cache
+            .admission_refusals_total
+            .with(AdmissionReason::Oversize)
+            .get(),
+        1
+    );
+    assert!(served.trees.at(&Rig::place_of("js.1", 0)).is_none());
+    assert_eq!(served.trees.reserved(), 0);
+}
+
+/// Asserts that a tree that fits the budget but not 0.9 of it is refused `budget`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reserve_refuses_a_tree_over_nine_tenths_of_the_budget_as_budget() {
+    let rig = Rig::new("prov-served-budget").await;
+    let size = pack_size(&rig);
+    drop(rig);
+    let (rig, served) = served_rig(
+        "prov-served-budget-2",
+        TreesConfig::default(),
+        size,
+        1 << 40,
+    )
+    .await;
+    rig.prepared("js.1", 0);
+    let why = ReserveError::Budget {
+        estimate: size,
+        held: 0,
+        limit: size * 900 / 1000,
+    };
+    assert_eq!(rig.provider.mount(source("js.1", 0)).await, refused(&why));
+    assert_eq!(
+        served
+            .cache
+            .admission_refusals_total
+            .with(AdmissionReason::Budget)
+            .get(),
+        1
+    );
+}
+
+/// Asserts that a tree the cache device cannot give the room for is refused `enospc`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reserve_refuses_a_tree_the_device_cannot_hold_as_enospc() {
+    let (rig, served) = served_rig("prov-served-enospc", TreesConfig::default(), 1 << 30, 0).await;
+    rig.prepared("js.1", 0);
+    let why = ReserveError::Enospc {
+        estimate: pack_size(&rig),
+        held: 0,
+        available: 0,
+    };
+    assert_eq!(rig.provider.mount(source("js.1", 0)).await, refused(&why));
+    assert_eq!(
+        served
+            .cache
+            .admission_refusals_total
+            .with(AdmissionReason::Enospc)
+            .get(),
+        1
+    );
+}
+
+/// Asserts that a read of the tree that parks while the cells Prepare ensured are not all present
+/// counts in `launch_before_ready_total`, that it goes to the engine as a wait of the tree's job
+/// (a demand: the engine ranks it above Prepare's ensures), and that once Prepare's cells are
+/// present a read is served with the file's bytes and a park no longer counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_before_ready_counts_a_read_before_prepare_finishes() {
+    let (rig, served) = roomy("prov-served-launch").await;
+    rig.mounted("js.1", 0).await;
+    let session = served.trees.at(&Rig::place_of("js.1", 0)).expect("served");
+    let tree = Arc::clone(session.tree());
+    let ReadStep::Park(_, wait) = read(&tree, "bin/tool") else {
+        panic!("a read of a cell not present parks");
+    };
+    session.parked();
+    assert_eq!(served.launched_before_ready(), 1);
+    let pack = tree.image().packs()[0].id.clone();
+    // The fake engine answers a wait it was not told to park as ready.
+    tree.wait(&wait).await;
+    let job = served.engine.ensures()[0].job;
+    assert!(
+        served
+            .engine
+            .waits()
+            .iter()
+            .any(|(p, _, j)| *p == pack && *j == job)
+    );
+    let entry = served.store.entry(&pack).expect("the pack's entry");
+    let cells = entry.claim(CellRun { first: 0, count: 1 });
+    for cell in cells {
+        entry
+            .publish(cell, rig.bench.pack.bytes())
+            .expect("published");
+    }
+    session.parked();
+    assert_eq!(served.launched_before_ready(), 1);
+    let ReadStep::Served(bytes) = read(&tree, "bin/tool") else {
+        panic!("a read of present cells is served");
+    };
+    let (_, offset, size) = &rig.bench.pack.blobs[0];
+    let at = usize::try_from(*offset).expect("an offset");
+    let len = usize::try_from(*size).expect("a size");
+    assert_eq!(bytes, rig.bench.pack.bytes()[at..at + len]);
+}

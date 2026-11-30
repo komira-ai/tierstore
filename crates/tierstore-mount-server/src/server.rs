@@ -525,8 +525,8 @@ impl Shared {
         );
         let attached = blocking(move || {
             let entry = store.open(&entry_spec)?;
-            // An entry with no descriptors (the in-process store) cannot be served to a mount;
-            // it is refused before the holder takes a hold.
+            // An entry with no descriptors (the in-process store of macOS, a fake) cannot be
+            // served to a mount; it is refused before the holder takes a hold.
             let Some(fds) = entry_fds(entry.as_ref()) else {
                 return Ok(None);
             };

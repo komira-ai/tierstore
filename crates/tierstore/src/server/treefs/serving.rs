@@ -218,7 +218,10 @@ impl Serving {
         adopt_backing(core, settings, &outcome, Some(saved));
         Ok(Self {
             readers: None,
-            fs: Arc::new(NodeFs::new(Arc::clone(core), readers(settings))?),
+            fs: Arc::new(
+                NodeFs::new(Arc::clone(core), readers(settings))?
+                    .reading_trees(&outcome.negotiated(), readers(settings).get())?,
+            ),
             device,
             negotiated: outcome.negotiated(),
             mount: None,
@@ -233,7 +236,9 @@ impl Serving {
         (device, negotiated): (OwnedFd, Negotiated),
         (mount, resend_failed): (Option<Mount>, bool),
     ) -> io::Result<Self> {
-        let fs = Arc::new(NodeFs::new(Arc::clone(core), fetchers)?);
+        let fs =
+            NodeFs::new(Arc::clone(core), fetchers)?.reading_trees(&negotiated, fetchers.get())?;
+        let fs = Arc::new(fs);
         let readers = session
             .serve(Arc::clone(&fs) as Arc<dyn Fs>)
             .map_err(system)?;
