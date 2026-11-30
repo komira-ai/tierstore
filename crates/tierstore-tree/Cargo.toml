@@ -40,6 +40,8 @@ tierstore-entry = { workspace = true, optional = true }
 tierstore-fetch-api.workspace = true
 # The reader of the L2 list: the checks at open, and the decoding of one record.
 tierstore-list.workspace = true
+# The first-touch families (`first_touch_total{ready}`, `first_read_seconds`) a tree counts into.
+tierstore-metrics.workspace = true
 # The packs: `open-pack`, the reader protocol's counters and state loads, and `wait`.
 tierstore-mount-client.workspace = true
 tierstore-mount-server = { workspace = true, optional = true }
