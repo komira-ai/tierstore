@@ -19,6 +19,14 @@ use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// A root whose directories leave room for a Unix socket's path on every system the tests run on.
+/// `TMPDIR` of a Mac is 48 bytes long before the name of a test, which leaves too little of the 103
+/// bytes of a socket's path there for a socket whose path has a fixed tail (the tests that stand
+/// for a host root). Such a test passes [`std::env::temp_dir`] and then this root to
+/// [`TestDir::for_socket`], which takes the first where the path binds, so that this one is used
+/// only where the first is too long.
+pub const SHORT_ROOT: &str = "/tmp";
+
 /// The variable that keeps the directory of a test that panicked.
 pub const KEEP_ENV: &str = "TIERSTORE_KEEP_TMP";
 
@@ -219,6 +227,16 @@ mod tests {
         assert_eq!(dir.path().parent(), Some(first.path()));
         assert_eq!(socket.parent(), Some(dir.path()));
         assert_eq!(std::fs::read_dir(second.path()).unwrap().count(), 0);
+    }
+
+    /// Catches a short root that is not a directory, or that leaves no room for a socket: it
+    /// exists, and the socket path of a test directory named with sixty bytes binds under it.
+    #[test]
+    fn the_short_root_is_a_directory_with_room_for_a_socket_path() {
+        let root = Path::new(SHORT_ROOT);
+        assert!(root.is_dir());
+        let socket = root.join("x".repeat(60)).join("c.sock");
+        assert!(SocketAddr::from_pathname(&socket).is_ok());
     }
 
     /// The message `for_socket` panics with under these roots.

@@ -195,14 +195,22 @@ impl One {
     /// Waits for the hand-over socket, which the instance makes again after a taker that went away
     /// after `ack` (it removed the file then).
     async fn socket_again(&self) {
-        let socket = &self.socket;
-        within("the hand-over socket again", async {
-            while !socket.exists() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
+        listening(&self.socket).await;
     }
+}
+
+/// Waits until the socket at `path` takes a connection. The file is there from the instance's
+/// `bind` on, a moment before its `listen`, and a taker that connects between the two is refused
+/// and finds no instance: only a connection made says that the socket is there to be asked. The
+/// connection is dropped at once, before any request: the instance takes it for a taker that went
+/// away, and holds nothing for it.
+async fn listening(path: &std::path::Path) {
+    within("the hand-over socket again", async {
+        while tokio::net::UnixStream::connect(path).await.is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
 }
 
 /// Asserts that a taker gone after `ack` and before `ready` leaves the old instance reading the
@@ -272,6 +280,7 @@ async fn a_successor_killed_before_ready_leaves_the_old_serving() {
                 }
             })
             .await;
+            listening(&socket).await;
         }
     }
     assert!(!old.serving.is_finished());

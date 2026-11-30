@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use tierstore_testkit::dir::TestDir;
+use tierstore_testkit::dir::{SHORT_ROOT, TestDir};
 
 use super::fake::{assert_failed, assert_ok};
 use super::package_provider::{Arranged, FILE_FRONT, PackageProvider, SOCKET};
@@ -222,7 +222,11 @@ impl Mac {
 
     /// [`Mac::new`], whose provider's objects and placements stand as `arranged` says.
     pub(super) fn with_provider(name: &str, arranged: Arranged) -> Mac {
-        let dir = TestDir::under(std::env::temp_dir(), name);
+        // The provider's socket under the root is the longest path the Mac binds: where `$TMPDIR`
+        // leaves no room for it (a Mac's is 48 bytes), the Mac stands under the short root.
+        let tail = format!("host/{}", SOCKET.trim_start_matches('/'));
+        let roots: [&Path; 2] = [&std::env::temp_dir(), Path::new(SHORT_ROOT)];
+        let (dir, _) = TestDir::for_socket(&roots, name, &tail);
         let root = dir.path().join("host");
         let work = dir.path().join("work");
         fs::create_dir_all(&work).expect("work");
