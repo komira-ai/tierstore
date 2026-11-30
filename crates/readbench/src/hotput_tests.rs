@@ -327,9 +327,16 @@ async fn the_flags_are_refused() {
 /// stream, so that the output of the farm's test run shows real numbers. It asserts only the
 /// names of the rows and their counts, never a time.
 #[tokio::test]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "the table is the output of the farm's run of this test, not an operator message"
+)]
 async fn the_real_run_prints_its_table() {
     let dir = scratch("readbench-hotput-real");
-    let a = args(dir.path(), 20);
+    let a = HotPutArgs {
+        size: 4096,
+        ..args(dir.path(), 200)
+    };
     let mut out = Vec::new();
     run(&a, MachineClock::shared(), &mut out).await.unwrap();
     let text = String::from_utf8(out).unwrap();
@@ -343,14 +350,14 @@ async fn the_real_run_prints_its_table() {
     for floor in ["hard_link+fsync", "rename", "fsync"] {
         assert_eq!(counts(floor).len(), 1, "{floor}");
     }
-    assert_eq!(counts("put"), ["20"]);
+    assert_eq!(counts("put"), ["200"]);
     // The class names are in the two tables of the proxy: the timings and the calls.
     for class in Class::ALL {
         assert_eq!(counts(class.name()).len(), 2, "{}", class.name());
     }
-    assert_eq!(counts("hot-head")[0], "40");
-    assert_eq!(counts("entry-create")[0], "20");
-    assert_eq!(counts("entry-advance")[0], "20");
-    assert_eq!(counts("cold-head")[0], "20");
+    assert_eq!(counts("hot-head")[0], "400");
+    assert_eq!(counts("entry-create")[0], "200");
+    assert_eq!(counts("entry-advance")[0], "200");
+    assert_eq!(counts("cold-head")[0], "200");
     assert!(dir.path().join("hot").is_dir() && dir.path().join("floor").is_dir());
 }
