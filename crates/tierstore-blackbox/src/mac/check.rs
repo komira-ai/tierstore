@@ -485,7 +485,7 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         let began = self.mac.now();
         let noticed = loop {
             let (status, body) = self.mac.get(&layout.front, "/readyz")?;
-            if status == 503 && body.starts_with(NOT_OURS) {
+            if let (503, Some(_)) = (status, body.strip_prefix(NOT_OURS)) {
                 break body.trim_end().to_owned();
             }
             if self.mac.now() >= began + NOTICED_WITHIN {

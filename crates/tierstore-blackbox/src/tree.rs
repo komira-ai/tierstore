@@ -207,11 +207,13 @@ impl Tree {
     /// listing does not.
     pub fn check_listing(&self, root: &Path) -> Result<(), TreeFault> {
         let mut want: BTreeSet<String> = self.files.iter().map(|file| file.path.clone()).collect();
-        for file in &self.files {
-            if let Some((dir, _)) = file.path.rsplit_once('/') {
-                want.insert(dir.to_owned());
-            }
-        }
+        // Every file of a tree is in a directory of its own (`d<n>/f<m>`).
+        want.extend(
+            self.files
+                .iter()
+                .filter_map(|file| file.path.rsplit_once('/'))
+                .map(|(dir, _)| dir.to_owned()),
+        );
         want.extend([LINK.to_owned(), EMPTY.to_owned()]);
         let mut found = BTreeSet::new();
         let mut dirs = vec![String::new()];

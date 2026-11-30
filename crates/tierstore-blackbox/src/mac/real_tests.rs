@@ -43,7 +43,7 @@ fn a_program_says_its_status_output_and_errors() {
 }
 
 /// Asserts that a file is written with its parents and its mode, that a file written again gets
-/// the new bytes and the new mode, and that a file below a file, and a directory, are refused naming the path.
+/// the new bytes and the new mode, and that a file below a file, a directory and the empty path are refused naming the path.
 #[test]
 fn a_file_is_written_with_its_mode() {
     let dir = TestDir::under(std::env::temp_dir(), "mac-check-write");
@@ -62,6 +62,9 @@ fn a_file_is_written_with_its_mode() {
         said.starts_with(&format!("{}: ", below.display())),
         "{said}"
     );
+    // A path with no parent (the empty path) makes no directory and cannot be opened.
+    let said = mac.write(Path::new(""), b"", 0o600).unwrap_err();
+    assert!(said.starts_with(": "), "{said}");
     let said = mac.write(dir.path(), b"", 0o600).unwrap_err();
     assert!(
         said.starts_with(&format!("{}: ", dir.path().display())),

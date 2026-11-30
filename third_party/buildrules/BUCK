@@ -31980,38 +31980,6 @@ cargo_unit(
 )
 
 cargo_unit(
-    name = "serde-1.0.229_330bde9c16",
-    pkg = "serde",
-    version = "1.0.229",
-    crate_name = "serde",
-    mode = "build",
-    crate_type = "rlib",
-    side = "target",
-    edition = "2021",
-    root = "src/lib.rs",
-    crate_hash = "330bde9c16",
-    opt_level = "3",
-    debuginfo = "0",
-    debug_assertions = False,
-    overflow_checks = False,
-    strip = "debuginfo",
-    cfgs = [
-        "feature=\"default\"",
-        "feature=\"derive\"",
-        "feature=\"serde_derive\"",
-        "feature=\"std\"",
-    ],
-    cap_lints = True,
-    src = ":src-serde-1.0.229",
-    deps = {
-        "build_script_build": ":serde-1.0.229_9e307d2466",
-        "serde_core": ":serde_core-1.0.229_028de31bfd",
-        "serde_derive": ":serde_derive-1.0.229_5e16dbadaf",
-    },
-    visibility = ["PUBLIC"],
-)
-
-cargo_unit(
     name = "serde-1.0.229_5243553cc6",
     pkg = "serde",
     version = "1.0.229",
@@ -32442,6 +32410,38 @@ cargo_unit(
         "build_script_build": ":serde-1.0.229_1f5ad24c58",
         "serde_core": ":serde_core-1.0.229_65e1fc1fb6",
         "serde_derive": ":serde_derive-1.0.229_c77a7915d5",
+    },
+    visibility = ["PUBLIC"],
+)
+
+cargo_unit(
+    name = "serde-1.0.229_da8ad12c07",
+    pkg = "serde",
+    version = "1.0.229",
+    crate_name = "serde",
+    mode = "build",
+    crate_type = "rlib",
+    side = "target",
+    edition = "2021",
+    root = "src/lib.rs",
+    crate_hash = "da8ad12c07",
+    opt_level = "3",
+    debuginfo = "0",
+    debug_assertions = False,
+    overflow_checks = False,
+    strip = "debuginfo",
+    cfgs = [
+        "feature=\"default\"",
+        "feature=\"derive\"",
+        "feature=\"serde_derive\"",
+        "feature=\"std\"",
+    ],
+    cap_lints = True,
+    src = ":src-serde-1.0.229",
+    deps = {
+        "build_script_build": ":serde-1.0.229_9e307d2466",
+        "serde_core": ":serde_core-1.0.229_e16bf70cec",
+        "serde_derive": ":serde_derive-1.0.229_5e16dbadaf",
     },
     visibility = ["PUBLIC"],
 )

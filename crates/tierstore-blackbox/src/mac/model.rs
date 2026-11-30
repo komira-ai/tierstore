@@ -72,6 +72,10 @@ pub(crate) struct Model {
     pub front_down: bool,
     /// Whether `/metricz` names the file the node serves.
     pub digest_shown: bool,
+    /// Whether `/metricz` answers 503.
+    pub metricz_down: bool,
+    /// Whether `/readyz` stays 503 once the mount is made again at once after its unmount.
+    pub stuck_not_ready: bool,
     serving: String,
     /// Whether the hand-over of a config update loses the mount.
     pub handover_drops_mount: bool,
@@ -114,6 +118,8 @@ impl Model {
             readyz: None,
             front_down: false,
             digest_shown: true,
+            metricz_down: false,
+            stuck_not_ready: false,
             serving: String::new(),
             handover_drops_mount: false,
             again: 0,
@@ -193,6 +199,7 @@ impl Model {
                     Self::image_line()
                 ));
             }
+            _ if self.stuck_not_ready => {}
             _ => self.not_ready = None,
         }
     }
@@ -258,11 +265,6 @@ impl Mac for Model {
             stdout,
             stderr: String::new(),
         };
-        let refused = |stderr: &str| Ran {
-            code: Some(1),
-            stdout: String::new(),
-            stderr: stderr.to_owned(),
-        };
         Ok(match (program, args.first().copied().unwrap_or("")) {
             ("/sbin/mount", _) => {
                 let mut listing =
@@ -277,17 +279,14 @@ impl Mac for Model {
                 }
                 ok(listing)
             }
+            // The check unmounts only tierstore's mount, alone at the point.
             ("/sbin/umount", _) => {
-                if self.other {
-                    self.other = false;
-                } else if self.nfs {
-                    self.nfs = false;
-                    if self.watch && self.eager_remounts > 0 {
-                        self.eager_remounts -= 1;
-                        self.nfs = true;
+                self.nfs = self.eager_remounts > 0;
+                if self.nfs {
+                    self.eager_remounts -= 1;
+                    if self.stuck_not_ready {
+                        self.not_ready = Some(format!("not mounted: {POINT}"));
                     }
-                } else {
-                    return Ok(refused("umount: not currently mounted"));
                 }
                 ok(String::new())
             }
@@ -295,19 +294,15 @@ impl Mac for Model {
                 self.other = true;
                 ok(String::new())
             }
+            // The check detaches only the image it attached.
             ("/usr/bin/hdiutil", "detach") => {
-                if !self.other {
-                    return Ok(refused(
-                        "hdiutil: detach failed - No such file or directory",
-                    ));
-                }
                 self.other = false;
                 if self.detach_takes_all {
                     self.nfs = false;
                 }
                 ok(String::new())
             }
-            (hook, verb) if hook.ends_with("/tierstore") && verb.ends_with("-hook") => {
+            (_, verb) if verb.ends_with("-hook") => {
                 let key = format!("{verb} {}", args.get(1).copied().unwrap_or(""));
                 let (code, stdout, stderr) = self.hook(&key);
                 Ran {
@@ -334,8 +329,9 @@ impl Mac for Model {
             .ok_or_else(|| format!("{}: No such file or directory", dir.display()))
     }
 
-    fn is_dir(&mut self, path: &Path) -> bool {
-        self.trees_dir && self.nfs && !self.other && path == Path::new(POINT).join("trees")
+    /// The check looks at `trees` only with tierstore's mount alone at the point.
+    fn is_dir(&mut self, _path: &Path) -> bool {
+        self.trees_dir
     }
 
     fn resolve(&mut self, path: &Path) -> PathBuf {
@@ -355,7 +351,7 @@ impl Mac for Model {
     }
 
     fn get(&mut self, address: &str, path: &str) -> Result<(u16, String), String> {
-        if self.front_down || !self.started {
+        if self.front_down {
             return Err(format!("GET http://{address}{path}: Connection refused"));
         }
         if path == "/metricz" {
@@ -364,14 +360,19 @@ impl Mac for Model {
             } else {
                 String::new()
             };
-            return Ok((200, format!("# TYPE tierstore_config_info gauge\n{named}")));
+            let status = if self.metricz_down { 503 } else { 200 };
+            return Ok((
+                status,
+                format!("# TYPE tierstore_config_info gauge\n{named}"),
+            ));
         }
         if let Some(answer) = &self.readyz {
             return Ok(answer.clone());
         }
-        Ok(match (&self.not_ready, self.watch) {
-            (Some(why), true) => (503, format!("{why}\n")),
-            _ => (200, "ready\n".to_owned()),
+        // Only the watch sets a reason, so a node without it is always ready.
+        Ok(match &self.not_ready {
+            Some(why) => (503, format!("{why}\n")),
+            None => (200, "ready\n".to_owned()),
         })
     }
 
@@ -405,7 +406,7 @@ impl Mac for Model {
     }
 
     fn read_tree(&mut self, _tree: &Tree, dir: &Path) -> Result<(), String> {
-        if self.read_fails || !self.nfs || self.other {
+        if self.read_fails {
             return Err(format!(
                 "the tree at {}: d0000/f0000000: Operation not permitted",
                 dir.display()

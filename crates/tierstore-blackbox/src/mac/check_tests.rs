@@ -297,10 +297,13 @@ fn a_config_update_that_loses_the_mount_fails_where_it_serves() {
     );
 }
 
+/// A change to a healthy model, and the last line of the check on it.
+type Spoiled = (fn(&mut Model), String);
+
 /// Asserts each way the node may not serve after its install, each with its line.
 #[test]
 fn a_node_that_does_not_serve_fails_naming_what() {
-    let cases: [(fn(&mut Model), String); 6] = [
+    let cases: [Spoiled; 6] = [
         (
             |mac| mac.mounts = false,
             format!(
@@ -538,6 +541,31 @@ fn a_config_update_that_cannot_be_applied_fails_naming_what() {
         failed(&mut mac),
         format!(
             "FAIL config update: /metricz (200) does not name the installed file: no line tierstore_config_info{{sha256=\"{digest}\"}} 1"
+        )
+    );
+
+    let mut mac = Model::healthy();
+    mac.metricz_down = true;
+    assert_eq!(
+        failed(&mut mac),
+        format!(
+            "FAIL config update: /metricz (503) does not name the installed file: no line tierstore_config_info{{sha256=\"{digest}\"}} 1"
+        )
+    );
+}
+
+/// Asserts that a node whose mount is made again at once but whose `/readyz` stays 503 fails the
+/// step: the mount back is not enough, the node must say it is ready, and the line does not say
+/// it answered 200 without its mount, since it never did.
+#[test]
+fn a_node_that_mounts_again_but_stays_not_ready_fails() {
+    let mut mac = Model::healthy();
+    mac.eager_remounts = 1;
+    mac.stuck_not_ready = true;
+    assert_eq!(
+        failed(&mut mac),
+        format!(
+            "FAIL mount taken away: tierstore's mount was not at {POINT} with /readyz 200 within 180s: tierstore's mount, /readyz 503 not mounted: {POINT}"
         )
     );
 }
