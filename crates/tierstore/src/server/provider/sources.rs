@@ -426,13 +426,14 @@ impl Provider {
             }
             Stage::Preparing | Stage::Placed => match mounted(&self.shared, &id, &digest).await {
                 Mounted::Ready => Ok((path, kept(&timings))),
-                // The tree is lost (4.6): the source is prepared again, and the agent asks again.
-                Mounted::Failed(cause) => {
+                // The tree is lost (4.6), or its list is not its image: the source is prepared
+                // again, and the agent asks again.
+                Mounted::Again(reason, why) => {
                     forget_served(&self.shared, &id);
                     if let Some(held) = self.lock().get(&id) {
                         self.start(&id, held);
                     }
-                    Err(self.unavailable(Unavailable::TreeGone, format!("{cause}: {LOST}")))
+                    Err(self.unavailable(reason, why))
                 }
                 Mounted::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),
             },
