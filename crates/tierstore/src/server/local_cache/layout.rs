@@ -336,32 +336,32 @@ pub(super) fn scan(root: &Path) -> io::Result<Scanned> {
 }
 
 /// What [`scan`] does, of the directories `leaves` alone: the take of the write role reads again
-/// only the directories that changed since the read-only open (`rescan`). `taken` says which names
+/// only the directories that changed since the read-only open (`rescan`). `elsewhere` says which names
 /// the objects of the other directories have, which an entry of an old fill key is not renamed to.
 pub(super) fn scan_leaves(
     root: &Path,
     leaves: &[PathBuf],
-    taken: &dyn Fn(&str) -> bool,
+    elsewhere: &dyn Fn(&str) -> bool,
 ) -> Scanned {
     let mut scanned = Scanned::default();
     for leaf in leaves {
         let _ = walk_leaf(root, leaf, true, &mut scanned);
     }
-    rename_fill_entries(root, &mut scanned, taken);
+    rename_fill_entries(root, &mut scanned, elsewhere);
     scanned
 }
 
 /// Removes the data file and the sidecar of every name of an object in the directories of objects
 /// under `root`: what a take does when it was told of more deleted names than it notes, so that no
-/// object is trusted. A name is one a file or a directory in them has (a data file's, or a
-/// sidecar's without its ending).
+/// object is trusted. A name is one a file in them has (a data file's, or a sidecar's without its
+/// ending); a file of another name is left, as a directory is.
 ///
 /// # Errors
 /// What the system said about a path that is there and could not be removed (a directory at the
-/// path of a data file).
+/// path of the data file of a name whose sidecar is there).
 pub(super) fn clear_objects(root: &Path) -> io::Result<()> {
     for leaf in leaves(root) {
-        let names: HashSet<String> = children(&leaf.path, |_| true)
+        let names: HashSet<String> = children(&leaf.path, Path::is_file)
             .iter()
             .filter_map(|path| {
                 let name = path.file_name()?.to_str()?;
@@ -457,7 +457,10 @@ fn rename_entry(root: &Path, entry: &Found, digest: &str) -> Option<Found> {
 /// Reads the object directory as [`scan`] does and changes nothing in it: the directory is not
 /// made, and a file that is not part of a whole object is left where it is and not counted. It
 /// is what a cache that does not hold the lock of its directory may do: the file may be the
-/// middle of a publish by the one that does. A directory that is not there has no objects.
+/// middle of a publish by the one that does. A directory that is not there has no objects. The
+/// open of such a cache calls [`read_only_noting`], which also notes what it saw; this is the
+/// reading alone, for a test.
+#[cfg(test)]
 pub(super) fn read_only_scan(root: &Path) -> Scanned {
     read_only_noting(root, &|| 0).0
 }

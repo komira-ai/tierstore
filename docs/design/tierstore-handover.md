@@ -360,7 +360,8 @@ reboot, or a restarted v-current, is read-write at once; a second instance can n
   waits on the lock inside a request, and a test counts retries and never sleeps.
 - **Taking it**: `layout::clear_stage`, `layout::scan` with deletes, replace the index, enable fills, keeps and eviction
   (a storage node: the reconciler), then publish `read-write`. v-current's last act is `flush_touches` at the end of
-  `maintain`, so the rescan sees its recency. Only the holder mutates the directory.
+  `maintain`, so a rescan of a directory sees its recency (the first take after a read-only open rescans only the
+  directories that changed, below). Only the holder mutates the directory.
 - **The first take after a read-only open reads only what changed** (`local_cache/rescan.rs`). The read-only open has
   read every directory `obj/<aa>/<bb>` already, and notes the device, inode and time of last change of each one it found
   whole, with no entry of an old fill key, and unchanged for 5 s before the cache's clock when it read it (more than the

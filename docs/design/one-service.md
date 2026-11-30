@@ -438,7 +438,7 @@ new (tierstore@b)                                              old (tierstore@a,
  | (its cache is read-only: fills wait, 1.5)                      | ... in-flight cache writes end
  | ◀── "written"   (or the connection ends: it exited)           |
  | takes the write role: what a take of the lock does today       | drains S3 (in-flight requests), exits at once,
- | (stage emptied, objects rescanned, index replaced); fills go; |  without unlocking and without freeing its state
+ | (stage emptied, changed dirs reread, index replaced); fills go;|  without unlocking and without freeing its state
  | binds the mount-provider socket                                |
 ```
 

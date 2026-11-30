@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 
 use super::Provider;
 use super::testing::{READ_ONLY, Rig, settings, source};
-use crate::Op;
 use crate::server::local_cache::Tick;
-use crate::server::local_cache::testing::{age, pattern};
+use crate::server::local_cache::testing::{age, pattern, until};
 use crate::server::local_cache::trees::testing::Bench;
 use crate::server::lock::Received;
+use crate::{Backend as _, Op};
 
 /// The objects the predecessor's cache holds beside the tree.
 const MANY: usize = 200;
@@ -33,11 +33,25 @@ fn object_dirs(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Sets `mode` on every directory of objects of the cache at `root`.
-fn set_modes(root: &Path, dirs: &[PathBuf], mode: u32) {
-    assert!(dirs.iter().all(|dir| dir.starts_with(root)));
-    for dir in dirs {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+/// The directories of objects made unlistable (mode 0311) while it lives: they can be passed
+/// through and their files opened, not listed. Dropped, also when the test fails first, it gives
+/// them back mode 0755, so that the scratch directory can be removed.
+struct Unlisted(Vec<PathBuf>);
+
+impl Unlisted {
+    fn new(dirs: Vec<PathBuf>) -> Self {
+        for dir in &dirs {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o311)).unwrap();
+        }
+        Self(dirs)
+    }
+}
+
+impl Drop for Unlisted {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+        }
     }
 }
 
@@ -54,6 +68,10 @@ async fn a_successor_over_a_cache_of_many_objects_mounts_without_reading_them_ag
     let _ = rig.mounted("js.0", 0).await;
     rig.filled().await;
     let cache = &rig.bench.rig;
+    // The pack's three files are the whole pack: once they are read it is an object of `obj/`,
+    // moved there by the fill, which changes no directory after the open below.
+    let pack = rig.bench.pack.key.clone();
+    until("the pack was moved into obj/", || cache.has_file(&pack)).await;
     for n in 0..MANY {
         let key = format!("cas/b/object-{n}");
         cache.put(&key, &pattern(16)).await;
@@ -71,8 +89,7 @@ async fn a_successor_over_a_cache_of_many_objects_mounts_without_reading_them_ag
     );
     let objects = successor.held();
     assert!(objects.1 > MANY);
-    let dirs = object_dirs(&root);
-    set_modes(&root, &dirs, 0o311);
+    let unlisted = Unlisted::new(object_dirs(&root));
 
     let (path, fd) = holder.lock_to_hand().unwrap().unwrap();
     let received = Received::of(fd, &path).unwrap();
@@ -82,7 +99,6 @@ async fn a_successor_over_a_cache_of_many_objects_mounts_without_reading_them_ag
     assert_eq!((taken.read_dirs, taken.read_objects), (0, 0));
     assert_eq!(successor.held(), objects);
 
-    let pack = rig.bench.pack.key.clone();
     let gets = cache.calls_on(Op::Get, &pack);
     provider
         .prepare(source("js.1", 0), &rig.key, READ_ONLY)
@@ -94,5 +110,5 @@ async fn a_successor_over_a_cache_of_many_objects_mounts_without_reading_them_ag
         gets,
         "a file read from the upstream"
     );
-    set_modes(&root, &dirs, 0o755);
+    drop(unlisted);
 }

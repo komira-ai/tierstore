@@ -71,6 +71,32 @@ async fn hit(rig: &Rig, cache: &LocalCache, key: &str) {
     );
 }
 
+/// The directories of objects of a rig made unlistable (mode 0311) while it lives: they can be
+/// passed through and their files opened, not listed. Dropped, also when the test fails first, it
+/// gives them back mode 0755, so that the scratch directory can be removed.
+struct Unlisted(Vec<std::path::PathBuf>);
+
+impl Unlisted {
+    fn new(rig: &Rig) -> Self {
+        let dirs: Vec<_> = leaves(&rig.config.path)
+            .into_iter()
+            .map(|leaf| leaf.path)
+            .collect();
+        for dir in &dirs {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o311)).unwrap();
+        }
+        Self(dirs)
+    }
+}
+
+impl Drop for Unlisted {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
 /// Asserts that the first take after a read-only open reads again only the directories the holder
 /// changed since the open (one it published an object into, one it removed an object from), and
 /// the objects in them; that the index it makes holds the object published after the open and not
@@ -140,10 +166,7 @@ async fn a_take_lists_no_directory_that_did_not_change_since_the_open() {
     let holder = rig.locked();
     settle(&rig);
     let reader = rig.locked();
-    let unlisted = std::fs::Permissions::from_mode(0o311);
-    for leaf in leaves(&rig.config.path) {
-        std::fs::set_permissions(&leaf.path, unlisted.clone()).unwrap();
-    }
+    let unlisted = Unlisted::new(&rig);
     drop(holder);
     assert_eq!(reader.tick().unwrap(), Tick::Took);
     assert_eq!(reader.last_take().unwrap().read_dirs, 0);
@@ -151,10 +174,7 @@ async fn a_take_lists_no_directory_that_did_not_change_since_the_open() {
     for key in &keys {
         hit(&rig, &reader, key).await;
     }
-    let listed = std::fs::Permissions::from_mode(0o755);
-    for leaf in leaves(&rig.config.path) {
-        std::fs::set_permissions(&leaf.path, listed.clone()).unwrap();
-    }
+    drop(unlisted);
 }
 
 /// Asserts the margin by which a directory must be older than the open's clock to be noted: a

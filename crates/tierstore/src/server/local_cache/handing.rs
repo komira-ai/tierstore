@@ -132,7 +132,7 @@ impl LocalCache {
     ///
     /// # Errors
     /// `InvalidData` when the lock file was replaced since the descriptor was checked; what the
-    /// system said about the scan. Either way `received` is closed, not unlocked, and the cache
+    /// system said about the take's reading of the directory. Either way `received` is closed, not unlocked, and the cache
     /// stays read-only: the next tick tries the lock at its path.
     pub(in crate::server) fn take_handed(&self, received: Received) -> io::Result<Tick> {
         let inner = &self.inner;

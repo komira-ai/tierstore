@@ -16,7 +16,7 @@
 //! forgets the object in its index, so a read of it goes to the upstream too. The holder's files
 //! for it stay: the cache notes the name (at most `CacheConfig::forget_limit` names, 65536 by
 //! default; past that it notes only that there were too many). When it takes the lock it removes
-//! those files after the scan, before it is read-write, or, if there were too many, removes
+//! those files after it has listed the objects, before it is read-write, or, if there were too many, removes
 //! every object file and starts with an empty index. What remains: the holder itself still
 //! serves its cached copy of such an object, on the connections it is draining, until it exits.
 //! That window ends with its drain, and a read-only cache cannot shorten it.
@@ -90,8 +90,8 @@ impl Mode {
 pub enum Tick {
     /// The cache holds the lock and the lock file is the one at the path, or it takes no lock.
     Held,
-    /// The cache found the lock free and took it: it scanned the directory again and is now
-    /// read-write.
+    /// The cache found the lock free and took it: it read the directory again (what changed since
+    /// its open, at its first take) and is now read-write.
     Took,
     /// Another process holds the lock; the cache is read-only.
     Waiting,
@@ -568,7 +568,7 @@ impl LocalCache {
     /// with [`open`](Self::open) takes no lock and is always [`Tick::Held`].
     ///
     /// # Errors
-    /// What the system said about the lock file, or about emptying `.stage/` and scanning
+    /// What the system said about the lock file, or about emptying `.stage/` and reading
     /// `obj/` after the lock was taken; the lock is let go and the next tick tries again.
     pub fn tick(&self) -> io::Result<Tick> {
         self.inner.tick()

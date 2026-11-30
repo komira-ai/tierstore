@@ -123,8 +123,8 @@
 //! read-only until the first exits: it serves the hits its scan found, sends every miss and every
 //! write to the upstream, and creates, changes and removes nothing in the directory (no clean-up
 //! at open, no probe, no fill, no eviction, no file time, no deletion on a read error). When the
-//! lock is free, [`LocalCache::tick`] takes it, cleans up, scans again and makes the cache
-//! read-write. The module `hold` has the rules.
+//! lock is free, [`LocalCache::tick`] takes it, cleans up, reads again what changed since the
+//! open and makes the cache read-write. The module `hold` has the rules.
 //!
 //! # Scrub
 //!
