@@ -2,12 +2,16 @@
 //! (`tests/live_configs/mac-build-node.toml`, moved onto a scratch directory by
 //! `server/live_configs.rs`): the node serves the mount provider's answers over its NFS front, as a
 //! job agent of the farm meets them. Over the fake mount command of `run_tests.rs` (no mount is
-//! made) and real loopback and Unix sockets; no assertion is about time.
+//! made) and real loopback and Unix sockets, with the file's six upstreams replaced by one
+//! loopback S3 service, which the node's read path (its local cache's: the file has no `[cache]`)
+//! reads packs from; no assertion is about time.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use objstore_s3::s3::fake::FakeS3;
+use objstore_s3::{Capabilities, ObjectKey, ObjectStore as _};
 use tierstore_testkit::dir::TestDir;
 use tierstore_trees_api::provider::v1::{
     MountRequest, MountResponse, PrepareRequest, PrepareResponse, ReleaseRequest, ReleaseResponse,
@@ -126,7 +130,8 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
     std::fs::write(dir.path().join("boot_id"), "boot-1\n").unwrap();
     live_configs::write_keys(dir.path(), &MAC_KEYS);
     let provider = dir.path().join("run/provider.sock");
-    let text = live_configs::mac_on(dir.path());
+    let cold = FakeS3::start().await;
+    let text = live_configs::mac_cold_at(&live_configs::mac_on(dir.path()), cold.endpoint());
     let host = PerRun {
         host: HOST,
         ..QUICK
@@ -144,15 +149,18 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
     assert_eq!(settings.fs.as_ref().unwrap().mountpoint, node.mountpoint());
 
     // The upstream holds two trees: one with its list and its L2 sidecar, and one with its list
-    // alone, of a pack of its own.
+    // alone, of a pack of its own; the cold store the read path reads holds their packs.
     let upstream = MemoryBackend::new();
     let (one, two) = (
         Pack::new("cas/pack/one", &[1000, 2000, 3000]),
         Pack::new("cas/pack/two", &[1500, 2500, 3500]),
     );
+    let store = cold.store(Capabilities::default());
     for pack in [&one, &two] {
         let bytes = Bytes::copy_from_slice(pack.bytes());
-        upstream.put(&pack.key, bytes).await.unwrap();
+        upstream.put(&pack.key, bytes.clone()).await.unwrap();
+        let key = ObjectKey::new(pack.key.clone()).unwrap();
+        store.put_new(&key, bytes, None).await.unwrap();
     }
     let [(first, list), (sidecar, l2)] = tree_objects(&one);
     upstream.put(&first, Bytes::from(list)).await.unwrap();

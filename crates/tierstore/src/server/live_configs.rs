@@ -35,14 +35,51 @@ pub(in crate::server) const LINUX_MOUNT: &str = "/run/tierstore/fs";
 /// The Mac node's mount point, as the farm's file names it.
 pub(in crate::server) const MAC_MOUNT: &str = "/private/var/tierstore/fs";
 
-/// The key files each file names, below its scratch directory once rebased.
-pub(in crate::server) const LINUX_KEYS: [&str; 3] =
-    ["etc/access.key", "etc/mac-build-upstream-1.key", SCOPED_KEY];
+/// The key files each file names, below its scratch directory once rebased: the Linux file's
+/// cold store credentials (`etc/swfs.credentials`) among them, which its read path's S3 client
+/// reads at the start.
+pub(in crate::server) const LINUX_KEYS: [&str; 4] = [
+    "etc/access.key",
+    "etc/mac-build-upstream-1.key",
+    SCOPED_KEY,
+    "etc/swfs.credentials",
+];
 /// The Linux file's scoped key (`server.scoped_key_files`): JSON with its prefixes, where the
 /// others are a key id and a secret on two lines.
 const SCOPED_KEY: &str = "etc/build-cold.key";
-/// The key files of the Mac's file.
-pub(in crate::server) const MAC_KEYS: [&str; 2] = ["etc/access.key", "etc/daemons.key"];
+/// The key files of the Mac's file, its upstream's key (`etc/upstream.key`) among them.
+pub(in crate::server) const MAC_KEYS: [&str; 3] =
+    ["etc/access.key", "etc/daemons.key", "etc/upstream.key"];
+
+/// The Linux file's cold store, which [`linux_cold_at`] replaces.
+const LINUX_COLD: &str = "endpoint = \"http://127.0.0.1:8333\"";
+
+/// The Mac file's six upstreams, which [`mac_cold_at`] replaces with one.
+const MAC_COLD: &str = "endpoints        = [
+  \"http://192.0.2.1:9300\",
+  \"http://192.0.2.2:9300\",
+  \"http://192.0.2.3:9300\",
+  \"http://192.0.2.4:9300\",
+  \"http://192.0.2.5:9300\",
+  \"http://192.0.2.6:9300\",
+]";
+
+/// The rebased Linux file `text` with its cold store at `endpoint` (a test's loopback S3 service,
+/// which the read path of the node reads).
+///
+/// # Panics
+/// When the file does not name its cold store once.
+pub(in crate::server) fn linux_cold_at(text: &str, endpoint: &str) -> String {
+    swap(text, LINUX_COLD, &format!("endpoint = \"{endpoint}\""), 1)
+}
+
+/// The rebased Mac file `text` with its one upstream at `endpoint` in place of the six.
+///
+/// # Panics
+/// When the file does not list its six upstreams once.
+pub(in crate::server) fn mac_cold_at(text: &str, endpoint: &str) -> String {
+    swap(text, MAC_COLD, &format!("endpoints = [\"{endpoint}\"]"), 1)
+}
 
 /// The id of the job user's first subordinate uid and gid in [`host`]'s `/etc/subuid` and
 /// `/etc/subgid`: the owner the Linux file's `{ subids_of = "jsjob", id = 1000 }` resolves to is

@@ -39,12 +39,13 @@ use std::sync::Arc;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
-use super::boot::BootSource;
+use super::boot::epoch;
 use super::error::NfsError;
 use super::mount::Runner;
 use super::run::{Leaving, Running, Serve};
 use super::watch::{self, MountState, Watcher};
 use crate::server::ReadyCheck;
+use crate::server::boot_source::BootSource;
 use crate::server::handoff::{Handed, Handing};
 use crate::server::local_cache::LocalCache;
 use crate::server::local_cache::trees::TreeStore;
@@ -143,7 +144,7 @@ impl NfsService {
         // The start may block (the mount's commands, the files of the runtime directory) and the
         // cache's answers are worked out on the runtime: it runs on a thread of its own.
         let mut running = tokio::task::spawn_blocking(move || {
-            let epoch = boot.epoch()?;
+            let epoch = epoch(&boot)?;
             let ways = (runner, euid, None, epoch);
             runtime.block_on(Running::start_from(
                 (&settings, &reach),

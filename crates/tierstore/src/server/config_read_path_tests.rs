@@ -1,12 +1,13 @@
-//! `[cache]` in a build node's file: the root and the budget it gives, and each refusal, which
-//! names its key.
+//! The read path of a build node's file: the root and the budget `[cache]` gives, the local
+//! cache's without it, none over a cold store not of kind `s3`, and each refusal, which names its
+//! key.
 
 use std::path::PathBuf;
 
-use tierstore_journal::BootId;
 use tierstore_testkit::dir::TestDir;
 
 use super::{CacheTable, ReadPath};
+use crate::server::boot_source::BootSource;
 use crate::server::cache_cli_tests::QUICK;
 use crate::server::config::settings_from_text;
 use crate::server::config_unknown::{fields_of, unknown_key_warnings};
@@ -25,7 +26,19 @@ fn file(dir: &TestDir, cache: &str) -> String {
     build_node_file(dir.path(), "http://192.0.2.1:9000", cache)
 }
 
-/// Asserts that `[cache]` gives its root and its budget, and the boot id file of Linux.
+/// The file `text` with its `[cold_store]` of kind `memory` in place of S3.
+fn over_memory(text: &str) -> String {
+    let start = text.find("[cold_store]").unwrap();
+    let end = start + text[start..].find("\n\n").unwrap();
+    format!(
+        "{}[cold_store]\nkind = \"memory\"{}",
+        &text[..start],
+        &text[end..]
+    )
+}
+
+/// Asserts that `[cache]` gives its root and its budget, as a budget of its own (not shared with
+/// the local cache), and the boot source of the machine.
 #[test]
 fn a_cache_table_gives_the_root_and_the_budget() {
     let dir = TestDir::under(std::env::temp_dir(), "tsreadpath-keys");
@@ -35,18 +48,38 @@ fn a_cache_table_gives_the_root_and_the_budget() {
         Some(ReadPath {
             root: PathBuf::from("/srv/cache"),
             budget: 185 << 30,
-            boot_id_file: PathBuf::from(BootId::LINUX_PATH),
+            shared: false,
+            boot: BootSource::system(),
         })
     );
     let one = cache_settings(&file(&dir, "root = \"/srv/cache\"\nbudget = \"1B\""));
     assert_eq!(one.read_path.unwrap().budget, 1);
 }
 
-/// Asserts that a file without `[cache]` builds no read path.
+/// Asserts that a build node's file without `[cache]`, over an S3 cold store, has the read path of
+/// its local cache: `packs-v2/` in `local_cache.path`, and `local_cache.budget` as the one budget
+/// the two share; and that a build node over a cold store of another kind (`memory`) without the
+/// table has none.
 #[test]
-fn a_file_without_the_table_has_no_read_path() {
+fn a_file_without_the_table_has_the_read_path_of_its_local_cache() {
     let dir = TestDir::under(std::env::temp_dir(), "tsreadpath-none");
-    assert_eq!(cache_settings(&file(&dir, "")).read_path, None);
+    let settings = cache_settings(&file(&dir, ""));
+    assert_eq!(
+        settings.read_path,
+        Some(ReadPath {
+            root: dir.path().join("cache"),
+            budget: 64 << 20,
+            shared: true,
+            boot: BootSource::system(),
+        })
+    );
+    assert_eq!(settings.read_path.unwrap().root, settings.cache.path);
+    let memory = over_memory(&file(&dir, ""));
+    let settings = settings_from_text(&memory, QUICK)
+        .unwrap()
+        .into_cache()
+        .unwrap();
+    assert_eq!(settings.read_path, None);
 }
 
 /// Asserts that a missing root, a relative root, a missing budget and a zero budget are each
@@ -77,14 +110,7 @@ fn a_missing_root_or_zero_budget_is_refused_naming_the_key() {
 fn the_table_is_refused_over_a_cold_store_not_s3_and_outside_a_build_node() {
     let dir = TestDir::under(std::env::temp_dir(), "tsreadpath-shape");
     let table = "root = \"/srv/cache\"\nbudget = \"1GiB\"";
-    let text = file(&dir, table);
-    let start = text.find("[cold_store]").unwrap();
-    let end = start + text[start..].find("\n\n").unwrap();
-    let memory = format!(
-        "{}[cold_store]\nkind = \"memory\"{}",
-        &text[..start],
-        &text[end..]
-    );
+    let memory = over_memory(&file(&dir, table));
     let why = refusal(&memory);
     assert!(
         why.starts_with("cache.root: the new cache reads the cold store"),

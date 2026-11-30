@@ -331,7 +331,8 @@ ships. Do not build alerts on these series until they are in a release.
 
 ### The read path of `[cache]`
 
-A build node whose file has `[cache]` (see [configuration](configuration.md#cache)) shows, after
+A build node with a read path (one over an `s3` cold store, with `[cache]` or without it: see
+[configuration](configuration.md#cache)) shows, after
 the cache's own series, the families of section 12 of `docs/design/fetch-cache-serve.md` for the
 fetch engine and its budget (`gets_total`, `bytes_fetched_total`, `budget_ceiling_parts`,
 `parts_in_flight`, `budget_reason` and the rest of the group, with

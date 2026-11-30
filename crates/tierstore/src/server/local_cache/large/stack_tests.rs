@@ -6,6 +6,7 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -23,7 +24,7 @@ use tierstore_journal::{BootId, FileKind};
 use tierstore_testkit::dir::TestDir;
 
 use super::super::testing::{FakeDisk, Quirk, Rig, wait_until};
-use super::stack::{self, Stack, StackParts, overlap_budget};
+use super::stack::{self, Held, Stack, StackParts, overlap_budget};
 use super::testing::{
     LIMIT, MIB, build_node_file, cache_settings, generation, hot, object, pack_id,
 };
@@ -106,6 +107,7 @@ fn parts(root: &Path, budget: u64, legacy: &Path, upstream: &Arc<FakeUpstream>) 
     StackParts {
         root: root.to_owned(),
         budget,
+        beside: None,
         legacy: legacy.to_owned(),
         upstream: upstream.clone(),
         boot: Some(BOOT),
@@ -239,6 +241,53 @@ async fn the_first_pass_evicts_down_to_the_halved_budget() {
         assert_eq!(report.used_before, 6 * MIB);
         assert_eq!((report.entries_removed, report.used_after), (removed, left));
     }
+}
+
+/// Asserts that a read path that shares the local cache's budget (a file without `[cache]`) keeps
+/// `packs-v2/` and the local cache together within it: the budget is not halved although `obj/`
+/// holds a file (it is the local cache's own layout, not a release before's); the target of a
+/// pass is the budget less what the local cache holds at that pass, so with 3 MiB held of 8 MiB a
+/// pass over two entries of 3 MiB removes one and leaves 3 MiB; with the floor of the file system
+/// short too, the target is the lower of the two; and with the local cache holding the whole
+/// budget or more, the target is 0.
+#[tokio::test]
+async fn a_shared_budget_leaves_packs_v2_what_the_local_cache_does_not_hold() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-shared");
+    let root = dir.path().join("cache");
+    std::fs::create_dir_all(root.join("obj/aa/bb")).unwrap();
+    std::fs::write(root.join("obj/aa/bb/small"), b"small").unwrap();
+    let (a, b) = (object(3 * MIB, 7), object(3 * MIB, 8));
+    let upstream = holding(&[("cas/a", &a, generation(7)), ("cas/b", &b, generation(8))]);
+    let held = Arc::new(AtomicU64::new(0));
+    let beside: Held = {
+        let held = held.clone();
+        Arc::new(move || held.load(Ordering::SeqCst))
+    };
+    let space = disk(1 << 40, 1 << 39);
+    let mut stack_parts = parts(&root, 8 * MIB, &root, &upstream);
+    stack_parts.beside = Some(beside);
+    stack_parts.disk = space.clone();
+    let stack = stack::start(stack_parts).unwrap();
+    assert_eq!(stack.budget(), 8 * MIB);
+    assert_eq!(stack.target(), 8 * MIB);
+    let front = Front::over("tsstack-shared-front", &stack);
+    assert_eq!(front.get("cas/a").await, (StatusCode::OK, a.to_vec()));
+    assert_eq!(front.get("cas/b").await, (StatusCode::OK, b.to_vec()));
+    settled(&stack).await;
+    held.store(3 * MIB, Ordering::SeqCst);
+    assert_eq!(stack.target(), 5 * MIB);
+    let report = stack.pass().unwrap();
+    assert_eq!(report.used_before, 6 * MIB);
+    assert_eq!((report.entries_removed, report.used_after), (1, 3 * MIB));
+    held.store(MIB, Ordering::SeqCst);
+    space.set_space(100 * MIB, 8 * MIB);
+    assert_eq!(stack.target(), MIB);
+    space.set_space(100 * MIB, 50 * MIB);
+    assert_eq!(stack.target(), 7 * MIB);
+    held.store(8 * MIB, Ordering::SeqCst);
+    assert_eq!(stack.target(), 0);
+    held.store(9 * MIB, Ordering::SeqCst);
+    assert_eq!(stack.target(), 0);
 }
 
 /// Asserts that the stack ignores the layout of the release before: with `cache.root` the
