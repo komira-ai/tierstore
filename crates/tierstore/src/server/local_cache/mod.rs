@@ -88,11 +88,13 @@
 //!
 //! A fill is skipped, and counted, when the object is larger than the budget or the cache, with the
 //! bytes of the fills that are running, would pass its critical mark or leave the file system less
-//! free than `free_floor`; the reader is served from the upstream. A key that is not named by its content is read twice by HEAD, before the first
-//! chunk and after the last: if the upstream says the version changed (see [`Backend::same_version`]), the object was
-//! written over during the fill and is not kept, and the readers get an error. A key named by its content whose bytes
-//! do not hash to the name is the reader's error, not passed through, whether a fill runs or the read only passes the
-//! upstream's bytes on (a range that is not all of the object excepted). A hit is not hashed again: the scrub does that.
+//! free than `free_floor`; the reader is served from the upstream. A key that is not named by its
+//! content is read twice by HEAD, before the first chunk and after the last: if the upstream says
+//! the version changed (see [`Backend::same_version`]), the object was written over during the
+//! fill and is not kept, and the readers get an error. A key named by its content whose bytes do
+//! not hash to the name is the reader's error, not passed through, whether a fill runs or the read
+//! only passes the upstream's bytes on (a range excepted: see the module `stream`). A hit is not
+//! hashed again: the scrub does that.
 //!
 //! At most `max_concurrent_fills` fills run at once, each holding one chunk (`fill_chunk`, 8 MiB) in memory at a time,
 //! so the fills hold at most that many chunks. A miss of a key that has no fill running, when every permit is taken,

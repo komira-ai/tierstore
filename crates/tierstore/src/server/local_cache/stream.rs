@@ -20,8 +20,9 @@
 //!   bytes are given only once the whole has hashed to the name; a body that does not ends with
 //!   the error of a fill whose bytes do not hash, counted as one (`hash_mismatch`), never cleanly.
 //!   A range that is not all of the object cannot be checked against the hash of the whole, and
-//!   is given as the upstream sends it; its fill, when there is one, is checked before the cache
-//!   keeps the object.
+//!   is given as the upstream sends it; nor can a range of at most one chunk that `get_stream`
+//!   reads with no HEAD, whose object's size it does not learn. The fill of a range, when there is
+//!   one, is checked before the cache keeps the object.
 
 use std::fs::File;
 use std::future;
@@ -643,13 +644,11 @@ impl Chunks {
     /// The check of all of the object against its name, once its bytes have all arrived: a body
     /// that does not hash is an error in place of its last chunk, counted.
     fn check(&mut self) -> Result<(), Error> {
-        match self.verify.take() {
-            Some(verify) if !verify.matches() => {
-                self.inner.count(&Stop::Mismatch);
-                Err(not_its_name())
-            }
-            _ => Ok(()),
+        if self.verify.take().is_some_and(|verify| !verify.matches()) {
+            self.inner.count(&Stop::Mismatch);
+            return Err(not_its_name());
         }
+        Ok(())
     }
 
     /// Whether the object is still the version the read began with: asked before the last chunk

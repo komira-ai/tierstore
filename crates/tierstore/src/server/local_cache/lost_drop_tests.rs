@@ -9,7 +9,7 @@ use super::hold::Trace;
 use super::layout::name_of;
 use super::locked;
 use super::testing::{Rig, pattern};
-use crate::{Backend as _, Op};
+use crate::Op;
 
 /// The size of the object a fill put on the name again.
 const FRESH: usize = 500;

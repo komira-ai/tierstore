@@ -9,7 +9,7 @@ use futures::{StreamExt as _, stream};
 use super::fill::{Class, Plan};
 use super::layout::{Origin, Sidecar, data_path, meta_path, name_of};
 use super::metrics::{FailedFill, SkippedKeep, read};
-use super::testing::{Quirk, Rig, digest, pattern};
+use super::testing::{Quirk, Rig, digest, pattern, until};
 use crate::{Backend, Error, Op};
 
 /// The number of entries in the stage directory of the rig.
@@ -575,9 +575,10 @@ async fn fills_that_run_together_are_held_to_the_free_floor() {
         let cache = rig.cache.clone();
         readers.push(tokio::spawn(async move { cache.get(key, None).await }));
     }
-    while read(&rig.cache.counters().fills_skipped) < 1 {
-        tokio::task::yield_now().await;
-    }
+    until("the second fill was skipped", || {
+        read(&rig.cache.counters().fills_skipped) >= 1
+    })
+    .await;
     assert_eq!(rig.cache.inner.reserved.load(Ordering::SeqCst), 100);
     gate.add_permits(64);
     for reader in readers {
