@@ -30,6 +30,12 @@ pub mod clock;
 #[cfg(target_os = "linux")]
 pub mod error;
 #[cfg(target_os = "linux")]
+pub mod hotput;
+#[cfg(target_os = "linux")]
+pub mod hotput_floor;
+#[cfg(target_os = "linux")]
+pub mod hotput_timing;
+#[cfg(target_os = "linux")]
 pub mod http;
 #[cfg(target_os = "linux")]
 pub mod load;
