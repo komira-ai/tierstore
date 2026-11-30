@@ -547,7 +547,7 @@ pub fn release_problems(text: &str) -> Vec<String> {
     }
     let run = on.and_then(|o| entry(o, "workflow_run"));
     for (key, want) in [
-        ("workflows", vec!["artifacts", "ci"]),
+        ("workflows", vec!["artifacts", "beta", "ci"]),
         ("types", vec!["completed"]),
         ("branches", vec!["main"]),
     ] {

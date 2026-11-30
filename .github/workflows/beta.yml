@@ -4,15 +4,21 @@
 # packaging (tests/packaging_macos.rs) and the xtask verbs. ci.yml runs the same tests on Linux
 # x86_64, with coverage, for every pull request and push.
 #
-# It never holds a release. release.yml releases a commit once ci.yml and artifacts.yml have
-# green push runs for it (`cargo xtask release plan`), and nothing reads this workflow's result
-# but its own last job, `red`, which keeps one issue, `RELEASE-RED: tierstore beta`
-# (`cargo xtask release red`): opened, or commented on, with the jobs that failed, were cancelled
-# or timed out; commented on and closed by a run in which both test jobs passed. A failure here is
-# fixed forward: the release that carries the fix is tested here again.
+# It holds the release of its commit, as ci.yml and artifacts.yml do. release.yml starts when this
+# workflow finishes, and releases a commit once ci.yml, artifacts.yml and this workflow have green
+# push runs for it (`cargo xtask release plan`); a commit whose run here failed, was cancelled or
+# timed out is passed over, and the release of the next commit whose run passed carries its
+# changes. The run's conclusion is that of all three jobs, `red` included: a `red` that failed to
+# reach GitHub holds the release until its job is run again. The last job, `red`, also keeps one
+# issue, `RELEASE-RED: tierstore beta` (`cargo xtask release red`): opened, or commented on, with
+# the jobs that failed, were cancelled or timed out; commented on and closed by a run in which
+# both test jobs passed. A failure here is fixed forward: the commit that carries the fix is tested
+# here again, and is released when it passes. A release by hand (release.yml, `workflow_dispatch`)
+# is not held by this workflow.
 #
 # A run by hand (`gh workflow run beta.yml --ref <branch>`) tests a branch on both platforms; its
-# `red` job runs on main alone, so a branch never opens or closes the issue.
+# `red` job runs on main alone, so a branch never opens or closes the issue, and it is not a push
+# run, so no release counts it.
 #
 # One run per commit, never cancelled: two runs of one commit queue, and different commits do not
 # wait for each other. The `red` job has no group across runs: a group keeps one waiting job and

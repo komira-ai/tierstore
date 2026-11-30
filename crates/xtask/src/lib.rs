@@ -245,6 +245,10 @@ enum ReleaseVerb {
         repo: String,
         #[arg(long)]
         commit: String,
+        /// The event of the run (`GITHUB_EVENT_NAME`): every event but `workflow_dispatch` also
+        /// needs a successful push run of `beta.yml` for the commit.
+        #[arg(long)]
+        event: String,
         /// Append `run-id=<id>` to this file (`GITHUB_OUTPUT`).
         #[arg(long)]
         output: Option<PathBuf>,
@@ -688,9 +692,16 @@ fn run(cli: Cli) -> Result<Vec<String>, Error> {
         Verb::Release(ReleaseVerb::Locate {
             repo,
             commit,
+            event,
             output,
             gh,
-        }) => release::locate(&release::RealGh(gh), &repo, &commit, output.as_deref()),
+        }) => release::locate(
+            &release::RealGh(gh),
+            &repo,
+            &commit,
+            &event,
+            output.as_deref(),
+        ),
         Verb::Release(ReleaseVerb::Plan {
             repo,
             commit,

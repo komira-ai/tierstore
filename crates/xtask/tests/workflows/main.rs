@@ -377,13 +377,23 @@ const RELEASE_DEFECTS: &[(&str, &str, &str)] = &[
     ),
     ("  workflow_dispatch:", "  workflow_call:", "triggers"),
     (
+        "workflows: [ci, artifacts, beta]",
         "workflows: [ci, artifacts]",
-        "workflows: [ci]",
         "workflow_run.workflows",
     ),
     (
-        "workflows: [ci, artifacts]",
-        "workflows: [artifacts]",
+        "workflows: [ci, artifacts, beta]",
+        "workflows: [ci, beta]",
+        "workflow_run.workflows",
+    ),
+    (
+        "workflows: [ci, artifacts, beta]",
+        "workflows: [artifacts, beta]",
+        "workflow_run.workflows",
+    ),
+    (
+        "workflows: [ci, artifacts, beta]",
+        "workflows: [ci, artifacts, beta, farm]",
         "workflow_run.workflows",
     ),
     (
@@ -788,6 +798,38 @@ fn the_plan_job_if_is_pinned_whole_and_its_inputs_are_pinned() {
             problems.iter().any(|p| p.contains(names)),
             "{replace:?} must name {names:?}: {problems:?}"
         );
+    }
+}
+
+/// The command of the step of release.yml's `verify` job that locates the build run: it is given
+/// the event of the run, so that `release locate` asks for beta's push run of every release but
+/// the one made by hand.
+const LOCATE_COMMAND: &str = "cargo xtask release locate --repo \"$GITHUB_REPOSITORY\" --commit \"$COMMIT\" --event \"$GITHUB_EVENT_NAME\" --output \"$GITHUB_OUTPUT\"";
+
+/// Whether a line of `text` is the step command that gives `release locate` the event of the run.
+fn locate_is_given_the_event(text: &str) -> bool {
+    let want = format!("run: {LOCATE_COMMAND}");
+    text.lines().filter(|l| l.trim() == want).count() == 1
+}
+
+#[test]
+fn verify_gives_locate_the_event_of_the_run_so_that_only_a_release_by_hand_goes_without_beta() {
+    // Catches: a `release locate` that is not given `GITHUB_EVENT_NAME` (every release would be
+    // held to beta, or none would be), or is given a fixed event (every release would go
+    // without it, or the release by hand would be held while the slow tests are red).
+    let text = text_of("release.yml");
+    assert!(locate_is_given_the_event(&text));
+    for with in [
+        "--event workflow_dispatch",
+        "--event workflow_run",
+        "--event \"$GITHUB_EVENT_NAME\" --event workflow_dispatch",
+        "",
+    ] {
+        let spoiled = text.replace(
+            "--event \"$GITHUB_EVENT_NAME\" --output",
+            &format!("{with} --output"),
+        );
+        assert!(!locate_is_given_the_event(&spoiled), "{with:?}");
     }
 }
 

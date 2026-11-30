@@ -1,20 +1,22 @@
 //! `cargo xtask release`: a GitHub release of the exact files a push to `main` built and
 //! attested for one commit. Nothing is rebuilt; `.github/workflows/release.yml` runs these
-//! verbs, in this order. It starts when `ci.yml` and `artifacts.yml` have finished on a push to
-//! `main`, or by hand.
+//! verbs, in this order. It starts when `ci.yml`, `artifacts.yml` and `beta.yml` have finished on
+//! a push to `main`, or by hand.
 //!
 //! - `release plan` and `release manual` ([`plan()`]): which commit of `main` is released and as
 //!   which tag (the first job); see that module.
 //! - `release set-version --version <X.Y.Z>` ([`set_version`]): writes the version into the manifest
 //!   of `tierstore` and `Cargo.lock`, which the build jobs of `artifacts.yml` run before they build.
-//! - `release locate --repo <owner/repo> --commit <sha> [--output <file>] [--gh <program>]`
-//!   ([`locate`]): refuses a commit that is not on `main` (GitHub's compare of
+//! - `release locate --repo <owner/repo> --commit <sha> --event <event> [--output <file>]
+//!   [--gh <program>]` ([`locate`]): refuses a commit that is not on `main` (GitHub's compare of
 //!   `main...<sha>` is neither `identical` nor `behind`), then a commit for which there is no
-//!   successful `push` run on `main` of each of [`BUILD_WORKFLOW`] (the build and the signing)
-//!   and [`CI_WORKFLOW`] (the lint and the tests), then a build run that no longer holds every
-//!   artifact a release needs ([`ARTIFACTS`]). Prints `run-id=<id>` of the build run and
-//!   appends it to `--output` (on Actions, `GITHUB_OUTPUT`). So a commit that failed its tests
-//!   is never released, though the signing does not wait for them.
+//!   successful `push` run on `main` of each of [`BUILD_WORKFLOW`] (the build and the signing),
+//!   [`CI_WORKFLOW`] (the lint and the tests) and, unless `--event` is [`MANUAL_EVENT`] (a
+//!   release started by hand, which beta does not hold), [`BETA_WORKFLOW`] (the tests of the
+//!   workspace on linux-arm64 and macOS), then a build run that no longer holds every artifact a
+//!   release needs ([`ARTIFACTS`]). Prints `run-id=<id>` of the build run and appends it to
+//!   `--output` (on Actions, `GITHUB_OUTPUT`). So a commit that failed its tests is never
+//!   released, though the signing does not wait for them.
 //! - `release check <dir> --commit <sha>` ([`check`]): `<dir>` passes `verify-assets sums`,
 //!   `SHA256SUMS` lists exactly the assets of that commit ([`expected_assets`],
 //!   [`hostkeeper_assets`] of the one version of its hostkeeper packages, and
@@ -119,6 +121,15 @@ pub const BUILD_WORKFLOW: &str = "artifacts.yml";
 
 /// The workflow that lints and tests: a release needs a green run of it for the commit.
 pub const CI_WORKFLOW: &str = "ci.yml";
+
+/// The workflow that tests the workspace on linux-arm64 and macOS: an automatic release needs a
+/// green push run of it for the commit, as it does of [`CI_WORKFLOW`].
+pub const BETA_WORKFLOW: &str = "beta.yml";
+
+/// The event of a release started by hand (`GITHUB_EVENT_NAME` of `release.yml`'s
+/// `workflow_dispatch`): the one release that does not wait for [`BETA_WORKFLOW`], so that a
+/// person can release a fix while the slow tests are red.
+pub const MANUAL_EVENT: &str = "workflow_dispatch";
 
 /// The artifacts a push run of [`BUILD_WORKFLOW`] leaves, all of which a release needs: the
 /// files of each platform (`assets-<platform>`, one per [`Platform::ALL`]), the sums, and the
@@ -282,6 +293,7 @@ pub fn locate(
     gh: &dyn Gh,
     repo: &str,
     commit: &str,
+    event: &str,
     output: Option<&Path>,
 ) -> Result<Vec<String>, Error> {
     full_commit("--commit", commit)?;
@@ -297,10 +309,19 @@ pub fn locate(
             "no successful push run of {BUILD_WORKFLOW} on {MAIN} for {commit}"
         ));
     }
-    if push_run(gh, repo, CI_WORKFLOW, commit)?.is_none() {
-        problems.push(format!(
-            "no successful push run of {CI_WORKFLOW} on {MAIN} for {commit}"
-        ));
+    // Any event but the manual one waits for beta, so an event this verb does not know is held
+    // to it too.
+    let slow = if event == MANUAL_EVENT {
+        None
+    } else {
+        Some(BETA_WORKFLOW)
+    };
+    for workflow in std::iter::once(CI_WORKFLOW).chain(slow) {
+        if push_run(gh, repo, workflow, commit)?.is_none() {
+            problems.push(format!(
+                "no successful push run of {workflow} on {MAIN} for {commit}"
+            ));
+        }
     }
     let Some(id) = build.filter(|_| problems.is_empty()) else {
         return Err(Error::Refused(problems));

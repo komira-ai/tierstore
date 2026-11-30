@@ -13,6 +13,8 @@ mod publish_retry;
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const REPO: &str = "example/tierstore";
+/// The event of an automatic release (`GITHUB_EVENT_NAME` of a run `workflow_run` started).
+const AUTO: &str = "workflow_run";
 /// The version of the hostkeeper packages of `COMMIT`.
 const HK_VERSION: &str = "0.4.0+0123456789ab";
 
@@ -491,8 +493,9 @@ fn a_directory_that_differs_from_the_set_of_the_commit_is_refused() {
     assert!(matches!(check(&dir, "0123456789ab"), Err(Error::Usage(_))));
 }
 
-/// The answers of a repository whose `COMMIT` is on main with both runs green and every
-/// artifact kept, under the run ids 11 (the build) and 22 (the tests).
+/// The answers of a repository whose `COMMIT` is on main with the runs of the build, ci and beta
+/// green and every artifact kept, under the run ids 11 (the build), 22 (the tests) and 33 (the
+/// slow tests). The beta run is the last answer, so the positions of the others do not move.
 fn good_repo() -> FakeGh {
     let run = |id: u64| {
         json!({ "workflow_runs": [{
@@ -521,6 +524,7 @@ fn good_repo() -> FakeGh {
                 format!("repos/{REPO}/actions/runs/11/artifacts?per_page=100"),
                 json!({ "artifacts": artifacts }),
             ),
+            (runs("beta.yml"), run(33)),
         ],
         ..FakeGh::default()
     }
@@ -531,7 +535,7 @@ fn locate_names_the_build_run_of_a_commit_on_main_whose_tests_passed() {
     // Catches: a locate that refuses the good case, or does not hand the run id on.
     let dir = scratch("locate-ok");
     let output = dir.join("out");
-    let printed = locate(&good_repo(), REPO, COMMIT, Some(&output)).expect("locate");
+    let printed = locate(&good_repo(), REPO, COMMIT, AUTO, Some(&output)).expect("locate");
     assert_eq!(printed.last().map(String::as_str), Some("run-id=11"));
     assert_eq!(
         std::fs::read_to_string(&output).expect("out"),
@@ -547,16 +551,19 @@ fn locate_refuses_what_a_release_must_not_be_cut_from() {
     for status in ["ahead", "diverged"] {
         let mut gh = good_repo();
         gh.api[0].1 = json!({ "status": status });
-        let e = locate(&gh, REPO, COMMIT, None).expect_err(status);
+        let e = locate(&gh, REPO, COMMIT, AUTO, None).expect_err(status);
         assert!(e.to_string().contains("is not on main"), "{e}");
     }
     let mut gh = good_repo();
     gh.api.remove(0);
-    assert!(locate(&gh, REPO, COMMIT, None).is_err(), "unknown commit");
+    assert!(
+        locate(&gh, REPO, COMMIT, AUTO, None).is_err(),
+        "unknown commit"
+    );
 
     let mut gh = good_repo();
     gh.api.retain(|(p, _)| !p.contains("ci.yml"));
-    let problems = refused(locate(&gh, REPO, COMMIT, None));
+    let problems = refused(locate(&gh, REPO, COMMIT, AUTO, None));
     assert_eq!(
         problems,
         [format!(
@@ -567,26 +574,29 @@ fn locate_refuses_what_a_release_must_not_be_cut_from() {
     let mut gh = good_repo();
     gh.api.retain(|(p, _)| !p.contains("artifacts.yml"));
     gh.api.retain(|(p, _)| !p.contains("ci.yml"));
-    let problems = refused(locate(&gh, REPO, COMMIT, None));
+    let problems = refused(locate(&gh, REPO, COMMIT, AUTO, None));
     assert_eq!(problems.len(), 2, "{problems:?}");
 
     let mut gh = good_repo();
     gh.api[1].1["workflow_runs"][0]["head_sha"] = json!("ffffffffffffffffffffffffffffffffffffffff");
-    let problems = refused(locate(&gh, REPO, COMMIT, None));
+    let problems = refused(locate(&gh, REPO, COMMIT, AUTO, None));
     assert!(problems[0].contains("artifacts.yml"), "{problems:?}");
 
     let mut gh = good_repo();
     gh.api[1].1["workflow_runs"][0]["event"] = json!("pull_request");
-    assert!(locate(&gh, REPO, COMMIT, None).is_err(), "not a push run");
+    assert!(
+        locate(&gh, REPO, COMMIT, AUTO, None).is_err(),
+        "not a push run"
+    );
 
     let mut gh = good_repo();
     gh.api[3].1["artifacts"][5]["expired"] = json!(true);
-    let problems = refused(locate(&gh, REPO, COMMIT, None));
+    let problems = refused(locate(&gh, REPO, COMMIT, AUTO, None));
     assert_eq!(problems, ["run 11 holds no unexpired artifact bundles"]);
 
     let mut gh = good_repo();
     gh.api[3].1["artifacts"][2]["expired"] = json!(true);
-    let problems = refused(locate(&gh, REPO, COMMIT, None));
+    let problems = refused(locate(&gh, REPO, COMMIT, AUTO, None));
     assert_eq!(
         problems,
         ["run 11 holds no unexpired artifact assets-macos-arm64"]
@@ -595,12 +605,12 @@ fn locate_refuses_what_a_release_must_not_be_cut_from() {
     let mut gh = good_repo();
     gh.api[3].1["artifacts"] = json!([]);
     assert_eq!(
-        refused(locate(&gh, REPO, COMMIT, None)).len(),
+        refused(locate(&gh, REPO, COMMIT, AUTO, None)).len(),
         ARTIFACTS.len()
     );
 
     assert!(matches!(
-        locate(&good_repo(), REPO, "main", None),
+        locate(&good_repo(), REPO, "main", AUTO, None),
         Err(Error::Usage(_))
     ));
 }
@@ -793,12 +803,12 @@ fn locate_refuses_a_run_of_another_branch_or_one_that_did_not_succeed() {
     for (key, value) in [("head_branch", "feature"), ("conclusion", "failure")] {
         let mut gh = good_repo();
         gh.api[1].1["workflow_runs"][0][key] = json!(value);
-        let problems = refused(locate(&gh, REPO, COMMIT, None));
+        let problems = refused(locate(&gh, REPO, COMMIT, AUTO, None));
         assert!(problems[0].contains("artifacts.yml"), "{key}: {problems:?}");
     }
     let mut gh = good_repo();
     gh.api[1].1 = json!({ "workflow_runs": "none" });
-    assert!(locate(&gh, REPO, COMMIT, None).is_err());
+    assert!(locate(&gh, REPO, COMMIT, AUTO, None).is_err());
 }
 
 #[test]
@@ -833,9 +843,68 @@ fn publish_leaves_the_releases_of_other_tags_alone() {
 }
 
 #[test]
+fn locate_refuses_a_commit_without_a_green_push_run_of_beta_unless_the_release_is_by_hand() {
+    // Catches: a release of a commit whose slow tests failed or have not finished, started by
+    // `workflow_run` (the plan checks it a moment before; this is the check of the files about to
+    // be published); a beta run of a branch, of a pull request or started by hand standing in
+    // for the push run; a manual release held by beta, which is the way to release a fix while
+    // the slow tests are red; and an event this verb does not know being let through.
+    let beta = |gh: &FakeGh| {
+        gh.api
+            .iter()
+            .position(|(p, _)| p.contains("beta.yml"))
+            .expect("beta")
+    };
+    let mut gh = good_repo();
+    let at = beta(&gh);
+    gh.api.remove(at);
+    assert_eq!(
+        refused(locate(&gh, REPO, COMMIT, AUTO, None)),
+        [format!(
+            "no successful push run of beta.yml on main for {COMMIT}"
+        )]
+    );
+    assert_eq!(
+        refused(locate(&gh, REPO, COMMIT, "something_else", None)),
+        [format!(
+            "no successful push run of beta.yml on main for {COMMIT}"
+        )]
+    );
+    let printed = locate(&gh, REPO, COMMIT, MANUAL_EVENT, None).expect("manual");
+    assert_eq!(printed.last().map(String::as_str), Some("run-id=11"));
+    for (key, value) in [
+        ("head_branch", "feature"),
+        ("event", "workflow_dispatch"),
+        ("event", "pull_request"),
+        ("conclusion", "failure"),
+    ] {
+        let mut gh = good_repo();
+        let at = beta(&gh);
+        gh.api[at].1["workflow_runs"][0][key] = json!(value);
+        let problems = refused(locate(&gh, REPO, COMMIT, AUTO, None));
+        assert!(problems[0].contains("beta.yml"), "{key}: {problems:?}");
+        assert!(
+            locate(&gh, REPO, COMMIT, MANUAL_EVENT, None).is_ok(),
+            "{key}"
+        );
+    }
+    let mut gh = good_repo();
+    gh.api.retain(|(p, _)| !p.contains("ci.yml"));
+    let at = beta(&gh);
+    gh.api.remove(at);
+    assert_eq!(refused(locate(&gh, REPO, COMMIT, AUTO, None)).len(), 2);
+    assert_eq!(
+        refused(locate(&gh, REPO, COMMIT, MANUAL_EVENT, None)),
+        [format!(
+            "no successful push run of ci.yml on main for {COMMIT}"
+        )]
+    );
+}
+
+#[test]
 fn locate_without_an_output_file_only_prints() {
     // Catches: a locate that needs `--output`, and one that prints the run id wrongly without.
-    let printed = locate(&good_repo(), REPO, COMMIT, None).expect("locate");
+    let printed = locate(&good_repo(), REPO, COMMIT, AUTO, None).expect("locate");
     assert_eq!(printed.last().map(String::as_str), Some("run-id=11"));
 }
 
