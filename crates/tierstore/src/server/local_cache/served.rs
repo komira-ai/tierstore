@@ -2,7 +2,7 @@
 //! `[cache]` (`docs/design/fetch-cache-serve.md`, 4.6, 5.3, 5.4, 6 and 7): the tree's packs are
 //! opened and held through the mount protocol, Prepare asks for them through the planner, and the
 //! node's mount reads a file of such a tree through the tree's post-read recheck
-//! (`treefs/served_read.rs`). Linux only: the mount protocol passes descriptors.
+//! (`TreeReads` of `treefs/tree_fs.rs`, from `treefs/node_fs.rs`). Linux only: the mount protocol passes descriptors.
 //!
 //! - **The server.** One mount protocol server ([`MountServer`]) in this process, over the read
 //!   path's entry store and engine, with the trees this module knows as its lists
@@ -130,6 +130,9 @@ struct Known {
     list: Arc<TreeListL2<Vec<u8>>>,
     paths: BTreeSet<String>,
     session: Option<Arc<Session>>,
+    /// Held while a session of the tree is being opened, so two sources of the tree opening it
+    /// at once open one session (one hold of each pack, one reservation).
+    opening: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// The lock of a mutex whose data stays consistent across a panic of its holder.
@@ -300,6 +303,7 @@ impl ServedTrees {
             list: list.clone(),
             paths: BTreeSet::new(),
             session: None,
+            opening: Arc::default(),
         });
         known.paths.insert(path.to_owned());
         self.lists.add(tree_ref(&digest), known.list.clone());
@@ -332,6 +336,19 @@ impl ServedTrees {
         &self,
         digest: &TreeDigest,
     ) -> Result<Arc<Session>, ServeError> {
+        let opening = {
+            let state = lock(&self.state);
+            let known = state
+                .trees
+                .get(digest)
+                .ok_or(ServeError::Unknown(*digest))?;
+            if let Some(session) = known.session.as_ref().filter(|s| !s.tree.is_lost()) {
+                return Ok(session.clone());
+            }
+            known.opening.clone()
+        };
+        // One opening of the tree at a time: one that waited finds the session made.
+        let _opening = opening.lock().await;
         let list = {
             let state = lock(&self.state);
             let known = state
@@ -417,8 +434,12 @@ impl ServedTrees {
 
     /// Prepare of the tree `digest` through `session` (6): the planner over the list's ranges,
     /// then one ensure at class `prepare` per run it gives, in its order (shared packs first);
-    /// how many ensures. It does not wait for the cells.
+    /// how many ensures. It does not wait for the cells. A session Prepare already asked of (a
+    /// second source of the tree) asks nothing again.
     pub(in crate::server) fn prepare(&self, digest: &TreeDigest, session: &Session) -> usize {
+        if session.prepared.load(Ordering::SeqCst) || !lock(&session.planned).is_empty() {
+            return 0;
+        }
         let Some(list) = lock(&self.state).trees.get(digest).map(|k| k.list.clone()) else {
             return 0;
         };
@@ -446,20 +467,14 @@ impl ServedTrees {
                 return 0;
             }
         };
+        let specs: Vec<(PackSpec, &tierstore_plan::plan::Ensure)> = planned
+            .ensures
+            .iter()
+            .filter_map(|ensure| Some((spec_of(&list, ensure.pack)?, ensure)))
+            .collect();
+        // What is asked is known before it is asked: a read that parks meanwhile counts.
         let mut asked: BTreeMap<u32, (PackId, Vec<CellRun>)> = BTreeMap::new();
-        let mut ensures = 0;
-        for ensure in &planned.ensures {
-            let Some(spec) = spec_of(&list, ensure.pack) else {
-                continue;
-            };
-            self.engine.ensure(
-                &spec,
-                &ensure.runs,
-                Class::Prepare,
-                session.job,
-                ensure.rank,
-            );
-            ensures += 1;
+        for (spec, ensure) in &specs {
             asked
                 .entry(ensure.pack)
                 .or_insert_with(|| (spec.id.clone(), Vec::new()))
@@ -467,7 +482,11 @@ impl ServedTrees {
                 .extend_from_slice(&ensure.runs);
         }
         *lock(&session.planned) = asked.into_values().collect();
-        ensures
+        for (spec, ensure) in &specs {
+            self.engine
+                .ensure(spec, &ensure.runs, Class::Prepare, session.job, ensure.rank);
+        }
+        specs.len()
     }
 
     /// The session that serves the source at `path`, if its tree's is open.

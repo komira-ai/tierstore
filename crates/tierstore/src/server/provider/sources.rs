@@ -30,6 +30,9 @@ use crate::server::local_cache::{
 };
 use crate::{MAX_TREE_LIST_BYTES, TreeDigest, tree_list_digest};
 
+/// What a `Mount` of a source whose tree is lost says after the cause.
+pub(super) const LOST: &str = "the tree's packs could not be read: it is being prepared again";
+
 /// Where the preparation of a source is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Stage {
@@ -429,10 +432,7 @@ impl Provider {
                     if let Some(held) = self.lock().get(&id) {
                         self.start(&id, held);
                     }
-                    Err(self.unavailable(
-                        Unavailable::TreeGone,
-                        format!("{cause}: the tree's packs could not be read: it is being prepared again"),
-                    ))
+                    Err(self.unavailable(Unavailable::TreeGone, format!("{cause}: {LOST}")))
                 }
                 Mounted::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),
             },

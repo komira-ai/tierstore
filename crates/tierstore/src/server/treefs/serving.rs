@@ -291,7 +291,8 @@ impl Serving {
         // A reader that failed has stopped too; the error is said.
         let ended = readers.hand_over();
         let _ = ended.inspect_err(|why| tracing::warn!("tierstore fs: a reader failed: {why}"));
-        // The requests the readers parked are answered too (`fetches.rs`), each by its time.
+        // The requests the readers parked are answered too (`fetches.rs`), each by its time, and
+        // the READs of the trees served from the read path, each by `fs.fetch_timeout`.
         self.fs.drain();
     }
 

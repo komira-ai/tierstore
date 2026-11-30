@@ -131,7 +131,18 @@ pub(super) async fn mounted(shared: &Shared, id: &SourceId, digest: &crate::Tree
     }
     match served.open(digest).await {
         Ok(_) => Mounted::Ready,
-        Err(why) => Mounted::Unmade(why.to_string()),
+        Err(why @ crate::server::local_cache::served::ServeError::Refused(_)) => {
+            Mounted::Unmade(why.to_string())
+        }
+        // As a preparation does: the tree is left to the path with no session.
+        Err(why) => {
+            served.release(&path);
+            tracing::warn!(
+                "tierstore: mount provider: {path}: not served from the read path, its files \
+                 are read when first opened: {why}"
+            );
+            Mounted::Ready
+        }
     }
 }
 

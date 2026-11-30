@@ -23,6 +23,12 @@ pub(super) async fn served_rig(name: &str) -> (Rig, Served) {
 /// The answer of a `Mount` of a source whose tree was lost.
 const LOST: &str = "tree-lost: the tree's packs could not be read: it is being prepared again";
 
+/// Asserts that the answer of a lost source is its cause, then the provider's words.
+#[test]
+fn the_answer_of_a_lost_source_is_its_cause_then_the_words_of_the_provider() {
+    assert_eq!(LOST, format!("{TREE_LOST_CAUSE}: {}", super::sources::LOST));
+}
+
 /// Asserts that once a wait of a tree mounted for two jobs is answered `lost`, both jobs are
 /// failed with the cause `tree-lost`, a `Mount` of each answers `UNAVAILABLE` with that cause,
 /// and a read of the tree fails as lost (`EIO` on the node's mount).

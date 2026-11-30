@@ -477,8 +477,11 @@ impl Fs for NodeFs {
             }
             Operation::Read(arg) => {
                 let replier = match self.read_served(&arg, replier) {
+                    // A READ parked on the session is answered by a task, and not timed.
                     Ok(handled) => {
-                        self.core.request_ends(arrival, kind);
+                        if handled == Handled::Done {
+                            self.core.request_ends(arrival, kind);
+                        }
                         return handled;
                     }
                     Err(replier) => replier,

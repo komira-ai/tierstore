@@ -158,13 +158,14 @@ async fn reserve_refuses_a_tree_over_the_budget_as_oversize() {
         budget: size - 1,
     };
     assert_eq!(rig.provider.mount(source("js.1", 0)).await, refused(&why));
-    assert_eq!(
+    // A `Mount` that found the preparation refused begins it again: one refusal or two.
+    assert!(
         served
             .cache
             .admission_refusals_total
             .with(AdmissionReason::Oversize)
-            .get(),
-        1
+            .get()
+            >= 1
     );
     assert!(served.trees.at(&Rig::place_of("js.1", 0)).is_none());
     assert_eq!(served.trees.reserved(), 0);
@@ -190,13 +191,14 @@ async fn reserve_refuses_a_tree_over_nine_tenths_of_the_budget_as_budget() {
         limit: size * 900 / 1000,
     };
     assert_eq!(rig.provider.mount(source("js.1", 0)).await, refused(&why));
-    assert_eq!(
+    // A `Mount` that found the preparation refused begins it again: one refusal or two.
+    assert!(
         served
             .cache
             .admission_refusals_total
             .with(AdmissionReason::Budget)
-            .get(),
-        1
+            .get()
+            >= 1
     );
 }
 
@@ -211,13 +213,14 @@ async fn reserve_refuses_a_tree_the_device_cannot_hold_as_enospc() {
         available: 0,
     };
     assert_eq!(rig.provider.mount(source("js.1", 0)).await, refused(&why));
-    assert_eq!(
+    // A `Mount` that found the preparation refused begins it again: one refusal or two.
+    assert!(
         served
             .cache
             .admission_refusals_total
             .with(AdmissionReason::Enospc)
-            .get(),
-        1
+            .get()
+            >= 1
     );
 }
 

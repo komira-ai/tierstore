@@ -4,7 +4,7 @@
 //! in-process store of task T-M1 ([`inproc`]).
 //!
 //! **The in-process store** ([`inproc`], Linux and macOS): the store of macOS, where the NFS
-//! server runs in the tierstore process (5.6): cells as atomics on the heap, the entry's own
+//! server runs in the tierstore process (5.6): cells as atomics on the heap (on macOS), the entry's own
 //! reader counters, the journal, restart and `recheck` of `tierstore-journal`, `F_FULLFSYNC` on
 //! macOS, and whole-entry eviction where the volume cannot punch. On Linux the same entry keeps
 //! its cells and touch epochs in a sealed state memfd and passes it with a read-only descriptor
