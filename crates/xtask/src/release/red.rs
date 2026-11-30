@@ -1,8 +1,9 @@
 //! `release red`: one open GitHub issue per stage whose run had a job fail.
 //!
-//! The slow suites of `beta.yml`, and the install checks, the lab and the promotion of
-//! `release.yml`, never hold a deploy back. The last job of each of those workflows, named by
-//! `--job`, runs this verb whatever the jobs before it did, and it keeps one open issue titled
+//! The tests of `beta.yml` hold the release of their commit (`release plan` reads them); the
+//! install checks, the lab and the promotion of `release.yml` never hold a deploy back. The last
+//! job of each of those workflows, named by `--job`, runs this verb whatever the jobs before it
+//! did, and it keeps one open issue titled
 //! `RELEASE-RED: tierstore <stage>` (a failure of the deploy path of `release.yml` is reported
 //! there too):
 //!

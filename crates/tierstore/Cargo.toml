@@ -51,9 +51,16 @@ server = [
     "dep:tokio-rustls",
     "dep:x509-parser",
     "dep:toml",
+    "dep:tierstore-budget",
+    "dep:tierstore-entry",
+    "dep:tierstore-evict",
+    "dep:tierstore-fetch",
     "dep:tierstore-fetch-api",
     "dep:tierstore-format",
+    "dep:tierstore-hashpool",
+    "dep:tierstore-journal",
     "dep:tierstore-list",
+    "dep:tierstore-metrics",
     "dep:tierstore-trees-api",
     "dep:tonic",
     "dep:tracing",
@@ -124,6 +131,17 @@ rustls-native-certs = { workspace = true, optional = true }
 # The interfaces the S3 front's large objects are served through: the fetch engine, its upstream
 # and its entry store (`server`, section 9 of docs/design/fetch-cache-serve.md).
 tierstore-fetch-api = { workspace = true, optional = true }
+# The read path the daemon builds under `[cache]` (`server`, `local_cache::large::stack`): the
+# fetch engine and its budget, the hash pool, the in-process entry store with its journal and
+# committer, the evictor behind `packs-v2/.lock`, and the registry of the section 12 families
+# that `/metricz` shows.
+tierstore-budget = { workspace = true, optional = true }
+tierstore-entry = { workspace = true, optional = true }
+tierstore-evict = { workspace = true, optional = true }
+tierstore-fetch = { workspace = true, optional = true }
+tierstore-hashpool = { workspace = true, optional = true }
+tierstore-journal = { workspace = true, optional = true }
+tierstore-metrics = { workspace = true, optional = true }
 # The generation of a large object, its ETag (`server`).
 tierstore-format = { workspace = true, optional = true }
 # The L2 sidecar of a tree list (`cas/l2/<id>`), the one object of a tree the mount provider reads:
@@ -131,9 +149,9 @@ tierstore-format = { workspace = true, optional = true }
 # `server/provider/prepare.rs`; section 3.5 of docs/design/fetch-cache-serve.md). The list crate
 # has this crate as its dev-dependency, for its tests' version 2 writer, which Cargo allows.
 tierstore-list = { workspace = true, optional = true }
-# The wire contract of the trees interface and its server stub (`server`).
+# The wire contract of the mount provider and its server stub (`server`).
 tierstore-trees-api = { workspace = true, features = ["server"], optional = true }
-# `Status` and the body of a gRPC call, which the trees front answers with; tonic's own transport
+# `Status` and the body of a gRPC call, which the mount provider answers with; tonic's own transport
 # and TLS are not used (`server`).
 tonic = { workspace = true, features = ["codegen"], optional = true }
 # The read-only, private mapping of a version 2 tree list's image (`server`, `tree_image_list.rs`):
@@ -197,14 +215,14 @@ hmac.workspace = true
 # S3 service of the tests of `S3Backend`. A dev-dependency is built for every test build, with
 # the `s3` feature or without it, though only the `s3` tests use the service.
 objstore-s3 = { workspace = true, features = ["testkit"] }
+# The S3 client of the `object_store` crate, which tests/s3_front/object_store_client.rs drives
+# the front with, as the clients built on it do.
+object_store.workspace = true
 # The `ObjectStore` conformance suite, which tests/s3_front/conformance.rs runs against the S3
 # front: the tierstore target of the suite.
 objstore-conformance.workspace = true
-# Encodes the messages the tests of the trees front send.
+# Encodes the messages the tests of the mount provider send.
 prost.workspace = true
-# The fetch engine the tests of the S3 front's large objects attach to a cache, and its verifier.
-tierstore-fetch.workspace = true
-tierstore-hashpool.workspace = true
 # Scratch directories and key files of the tests of the binary.
 tierstore-testkit.workspace = true
 # The runner of examples/, which tests/examples runs against this crate's binary: the examples

@@ -55,6 +55,12 @@ impl Probe {
 
 #[async_trait]
 impl Backend for Probe {
+    /// A probe that stands for two tiers refuses a key it holds only after the body, as the proxy
+    /// does under the entry protocol.
+    fn refuses_held_key_after_body(&self) -> bool {
+        self.by_size
+    }
+
     fn same_version(&self, a: &Meta, b: &Meta) -> bool {
         if self.by_size {
             a.size == b.size
@@ -289,13 +295,16 @@ async fn a_hot_only_put_is_refused_by_a_read_cache_and_for_a_reserved_key() {
     assert_eq!(rig.calls(Op::Head), 0);
 }
 
-/// Asserts that a create-only put is checked with a HEAD of the key first: a key that is there is
-/// refused by the HEAD, no byte of the body is read and no put is sent, and the refusal is counted
-/// by the cache as one for an object that exists.
+/// Asserts that a create-only put to an upstream of two tiers (which refuses a key it holds only
+/// after the whole body) is checked with a HEAD of the key first when `head_before_put` is left
+/// unset: a key that is there is refused by the HEAD, no byte of the body is read and no put is
+/// sent, and the refusal is counted by the cache as one for an object that exists.
 #[tokio::test]
 async fn a_create_only_put_is_checked_with_a_head_first() {
     let rig = Rig::with("tscache-head", |config| config.write_through = true);
-    rig.cache
+    let upstream: Arc<dyn Backend> = rig.upstream.clone();
+    let cache = cache_over(&rig, &Probe::two_tiers(upstream), |_| {});
+    cache
         .put_stream("other/a", Some(1), body(b"a"))
         .await
         .unwrap();
@@ -307,7 +316,7 @@ async fn a_create_only_put_is_checked_with_a_head_first() {
         Ok(Bytes::from_static(b"b"))
     })
     .boxed();
-    let again = rig.cache.put_stream("other/a", Some(1), unread).await;
+    let again = cache.put_stream("other/a", Some(1), unread).await;
     assert_eq!(again, Err(Error::AlreadyExists("other/a".to_owned())));
     assert_eq!(rig.calls(Op::Head), 2);
     assert_eq!(rig.calls(Op::Put), 1);

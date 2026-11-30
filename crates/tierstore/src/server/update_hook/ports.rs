@@ -1,7 +1,8 @@
-//! What the steps do to the machine, as ports: the two systemd instances of each of the two
-//! templates and their start markers, the process of an fs instance and the binary it runs, the
-//! launchd job, the instances' HTTP answers and the control socket of the one that serves, what the
-//! host says of itself, the clock and the state directory.
+//! What the steps do to the machine, as ports: the two systemd instances of the service's
+//! template and their start markers (and, only looked at, those of the earlier second template),
+//! the launchd job, the instances' HTTP answers and the control socket of the one that serves, the
+//! node's mount provider and its mount, what the host says of itself, the clock and the state
+//! directory.
 //!
 //! Each port is a small trait; the steps take a [`SystemdPorts`] or a [`LaunchdPorts`] and never
 //! reach for the machine themselves. Tests keep the machine's world in a fake. Nothing here reads
@@ -11,7 +12,9 @@
 //! one, removing an absent marker and booting out a job that is not loaded are not errors.
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -74,12 +77,14 @@ impl PortError {
     }
 }
 
-/// One of the two systemd templates the hook drives. Each has the instances `a` and `b`.
+/// One of the two systemd templates the hook knows. Each has the instances `a` and `b`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
-    /// `tierstore@.service`, the S3 process.
+    /// `tierstore@.service`, the service.
     Store,
-    /// `tierstore-fs@.service`, `tierstore fs`.
+    /// `tierstore-fs@.service`, the second unit of the earlier two-process layout. The hook only
+    /// looks at it, for the refusal of a node that still runs it: it never starts or stops it,
+    /// and sets or clears none of its markers.
     Fs,
 }
 
@@ -214,59 +219,6 @@ pub trait Markers {
     /// # Errors
     /// It could not be removed.
     fn clear(&self, instance: Instance) -> Result<(), PortError>;
-}
-
-/// A file as the kernel tells it from every other: its device and inode. Two paths name the same
-/// file when these are equal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileId {
-    /// The device.
-    pub dev: u64,
-    /// The inode on it.
-    pub ino: u64,
-}
-
-/// The binary a process runs, as `/proc/<pid>/exe` shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Exe {
-    /// The path the link names: the path the file had when the process executed it, with
-    /// ` (deleted)` after it once that name was removed or replaced (as the hook's copy is
-    /// replaced by a rename).
-    pub path: PathBuf,
-    /// The file the process runs, which a replaced name no longer names.
-    pub file: FileId,
-}
-
-/// The processes of the instances of `tierstore-fs@.service` (Linux): which process systemd
-/// has for an instance, and the binary that process runs.
-pub trait Processes {
-    /// The main process of the instance's unit (`MainPID`); `None` when systemd names none.
-    ///
-    /// # Errors
-    /// The program failed, or said something that is not a pid.
-    fn main_pid(&self, instance: Instance) -> Result<Option<u32>, PortError>;
-
-    /// The binary the process `pid` runs (`/proc/<pid>/exe`).
-    ///
-    /// # Errors
-    /// The link cannot be read or followed: the process is gone, or the hook may not look at it.
-    fn exe(&self, pid: u32) -> Result<Exe, PortError>;
-
-    /// The file at [`SERVICE_BINARY`](super::SERVICE_BINARY): the copy the hook installed, which
-    /// the fs unit runs.
-    ///
-    /// # Errors
-    /// There is no file there, or it cannot be looked at.
-    fn installed(&self) -> Result<FileId, PortError>;
-
-    /// The version of the binary the process `pid` runs: what `--version` of its
-    /// `/proc/<pid>/exe` prints after the program's name, such as `0.5.0+0123456789ab`. The fs
-    /// process serves no port, so this is the one way to ask it; it works for a binary whose
-    /// name was replaced too.
-    ///
-    /// # Errors
-    /// The binary cannot be run, ends any way but 0, or prints no version.
-    fn version(&self, pid: u32) -> Result<String, PortError>;
 }
 
 /// The launchd system domain, for the one job of the service.
@@ -477,22 +429,127 @@ pub trait Control {
     fn ask(&self, socket: &Path, line: &str) -> Result<String, PortError>;
 }
 
+/// What one path of a tree is, as a read of the mount finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeNode {
+    /// A regular file, with its bytes.
+    File(Vec<u8>),
+    /// A directory.
+    Dir,
+    /// A symbolic link, with its target.
+    Link(String),
+}
+
+/// The status of an answer of the mount provider that is not success, as gRPC numbers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderCode {
+    /// `INVALID_ARGUMENT`: the request is wrong in itself.
+    InvalidArgument,
+    /// `FAILED_PRECONDITION`: what the request names cannot be used.
+    FailedPrecondition,
+    /// `UNAVAILABLE`: not now; ask again.
+    Unavailable,
+    /// Any other status, by its number.
+    Other(i32),
+}
+
+/// Why a call of the mount provider did not succeed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProviderFault {
+    /// No answer: the socket is not there or nobody listens on it, the call timed out, or what
+    /// came back is not an answer of the protocol.
+    Silent(String),
+    /// An answer, with a status other than OK: the provider is there and said no.
+    Answered {
+        /// The status.
+        code: ProviderCode,
+        /// The provider's reason.
+        reason: String,
+    },
+}
+
+/// The node's mount provider (jobscheduler's `MountProvider` protocol on a Unix socket), asked as
+/// jobscheduler's agent asks it, for the sources of the update check
+/// (`provider/check.rs`: its agent and run, and the source's index), and the mount it answers.
+pub trait MountProvider {
+    /// `Prepare` of the check's source `index` with the tree list `reference`, read-only.
+    ///
+    /// # Errors
+    /// No answer, or an answer that is not success.
+    fn prepare(&self, socket: &Path, index: u32, reference: &str) -> Result<(), ProviderFault>;
+
+    /// `Mount` of the check's source `index`: the directory of its tree.
+    ///
+    /// # Errors
+    /// No answer, or an answer that is not success.
+    fn mount(&self, socket: &Path, index: u32) -> Result<PathBuf, ProviderFault>;
+
+    /// `Release` of the check's source `index`.
+    ///
+    /// # Errors
+    /// No answer, or an answer that is not success.
+    fn release(&self, socket: &Path, index: u32) -> Result<(), ProviderFault>;
+
+    /// Every path below the directory `at` names with what it is: files with their bytes,
+    /// directories, and links with their targets, never followed.
+    ///
+    /// # Errors
+    /// [`ReadFault::Unread`] when the read did not end within its bound; [`ReadFault::Failed`]
+    /// when the system, or the NFS front, answered a read of the directory or of a path below it
+    /// with an error (or the front answered no call of its protocol); [`ReadFault::NotTheTree`]
+    /// when what is there is no tree of the check (a path of no kind of a tree, a name that is
+    /// not UTF-8, more paths or a larger file than a tree of the check has). None has the bytes
+    /// of any file.
+    fn read_tree(&self, at: TreeAt<'_>) -> Result<BTreeMap<String, TreeNode>, ReadFault>;
+}
+
+/// Where the check reads a tree the provider placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeAt<'a> {
+    /// Through the mount, at the directory the provider answered.
+    Mount(&'a Path),
+    /// From the NFS front of the node's `fs` interface at `front`, at the directory's path under
+    /// the mount, `below` (names alone): how a Mac's check reads, since macOS refuses the hook's
+    /// process every read of the volume.
+    Front {
+        /// The front's address.
+        front: SocketAddr,
+        /// The directory's path under the mount.
+        below: &'a Path,
+    },
+}
+
+/// Why a read of a tree, through the mount or from the NFS front, gave no tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadFault {
+    /// The read did not end within its bound: the mount may be slow to fill a file, as it is
+    /// under load. What was waited for.
+    Unread(String),
+    /// The system answered a read of a path with an error (a handle the mount no longer knows, a
+    /// permission, a path that is not there): the mount does not serve the tree the provider
+    /// placed. The path and what the system said.
+    Failed(String),
+    /// What the read found is no tree of the check. What is wrong.
+    NotTheTree(String),
+}
+
 /// Everything a step of the systemd arm may touch.
 pub struct SystemdPorts<'a> {
     /// The two instances' units of `tierstore@.service`.
     pub units: &'a dyn Units,
     /// Their start markers.
     pub markers: &'a dyn Markers,
-    /// The two instances' units of `tierstore-fs@.service`.
+    /// The two instances' units of `tierstore-fs@.service`, only looked at (`state`): the hook
+    /// starts and stops none.
     pub fs_units: &'a dyn Units,
-    /// Their start markers.
+    /// Their start markers, only looked at (`present`): the hook sets and clears none.
     pub fs_markers: &'a dyn Markers,
-    /// Their processes.
-    pub fs_processes: &'a dyn Processes,
     /// The instances' answers.
     pub instances: &'a dyn Instances,
     /// The host.
     pub host: &'a dyn Host,
+    /// The node's mount provider and its mount.
+    pub provider: &'a dyn MountProvider,
     /// Time.
     pub clock: &'a dyn Clock,
     /// The state directory.
@@ -507,6 +564,8 @@ pub struct LaunchdPorts<'a> {
     pub instances: &'a dyn Instances,
     /// The host.
     pub host: &'a dyn Host,
+    /// The node's mount provider and its mount.
+    pub provider: &'a dyn MountProvider,
     /// Time.
     pub clock: &'a dyn Clock,
     /// The state directory.

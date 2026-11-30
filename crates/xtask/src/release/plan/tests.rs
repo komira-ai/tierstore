@@ -89,7 +89,7 @@ fn record_as(mut gh: FakeGh, version: &str) -> FakeGh {
     gh
 }
 
-/// A repository whose `COMMIT` has green runs of both workflows, whose build run recorded the
+/// A repository whose `COMMIT` has green runs of the three workflows, whose build run recorded the
 /// version after the highest of the release tags `tags` (as it does when no release is published
 /// between the build and the plan), and which holds `files` and the commit messages `messages`
 /// after the highest of them.
@@ -102,6 +102,7 @@ fn repo(tags: &[&str], status: &str, files: &[&str], messages: &[&str]) -> FakeG
     let mut api = vec![
         (runs_path("artifacts.yml"), green(11)),
         (runs_path("ci.yml"), green(22)),
+        (runs_path("beta.yml"), green(33)),
         (artifacts_path(11), recorded(&[&next[1..]])),
         (tags_path(), refs(tags)),
     ];
@@ -464,12 +465,19 @@ fn a_rename_into_docs_is_a_change_of_the_file_it_was() {
 }
 
 #[test]
-fn a_commit_without_both_green_runs_waits_for_the_run_that_finishes_last() {
-    // Catches: a release started by the first of the two workflows to finish, and a missing
-    // run being an error (the run that finished first would be red for being early).
-    for missing in ["artifacts.yml", "ci.yml"] {
+fn a_commit_without_all_three_green_runs_waits_for_the_run_that_finishes_last() {
+    // Catches: a release started by the first of the three workflows to finish, a missing run
+    // being an error (the run that finished first would be red for being early), and a commit
+    // that is not released once the last of the three has succeeded.
+    for missing in ["artifacts.yml", "ci.yml", "beta.yml"] {
         let mut gh = repo(&["v0.3.1"], "ahead", &["Cargo.lock"], &["fix"]);
         let path = runs_path(missing);
+        let green_run = gh
+            .api
+            .iter()
+            .find(|(p, _)| *p == path)
+            .cloned()
+            .expect("run");
         gh.api.retain(|(p, _)| *p != path);
         let printed = plan_of(&gh, None);
         assert!(printed.contains(&"release=false".to_owned()), "{missing}");
@@ -479,6 +487,49 @@ fn a_commit_without_both_green_runs_waits_for_the_run_that_finishes_last() {
                 "no release: no commit of main is ready to be v0.3.2: {COMMIT}: no successful push run of {missing} on main yet"
             )
         );
+        gh.api.push(green_run);
+        let printed = plan_of(&gh, None);
+        assert!(printed.contains(&"release=true".to_owned()), "{missing}");
+        assert!(printed.contains(&format!("commit={COMMIT}")), "{missing}");
+    }
+}
+
+#[test]
+fn a_beta_run_that_is_not_a_push_run_of_main_does_not_make_a_commit_ready() {
+    // Catches: a run of beta.yml started by hand (`gh workflow run beta.yml --ref <branch>`, or on
+    // main), one of a pull request or of another branch, standing in for the push run the commit
+    // needs, and a query that does not ask for push runs of main alone. GitHub's own filter is
+    // not relied on: each row is read.
+    let rows = [
+        ("workflow_dispatch", "feature"),
+        ("workflow_dispatch", "main"),
+        ("pull_request", "main"),
+        ("push", "feature"),
+    ];
+    for (event, branch) in rows {
+        let mut gh = repo(&["v0.3.1"], "ahead", &["Cargo.lock"], &["fix"]);
+        let path = runs_path("beta.yml");
+        for (p, v) in &mut gh.api {
+            if *p == path {
+                *v = json!({ "workflow_runs": [{
+                    "id": 33, "head_sha": COMMIT, "head_branch": branch,
+                    "event": event, "conclusion": "success",
+                }]});
+            }
+        }
+        let printed = plan_of(&gh, None);
+        assert!(
+            printed.contains(&"release=false".to_owned()),
+            "{event} {branch}"
+        );
+        assert!(
+            printed[0].ends_with(&format!(
+                "{COMMIT}: no successful push run of beta.yml on main yet"
+            )),
+            "{event} {branch}: {printed:?}"
+        );
+        // The rows were read: the plan asked the path that lists the push runs of main.
+        assert!(gh.asked.borrow().contains(&path), "{:?}", gh.asked.borrow());
     }
 }
 

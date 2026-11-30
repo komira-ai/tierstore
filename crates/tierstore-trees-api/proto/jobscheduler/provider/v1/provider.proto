@@ -104,6 +104,24 @@ message MountResponse {
   // the agent as a mount root; the agent opens it as it opens any host path and never
   // trusts its text.
   string path = 1;
+  // How long the provider took to prepare the source, in milliseconds of its clock: from the
+  // Prepare that began the preparation to the tree it could open. It is given, possibly as 0
+  // for a preparation under a millisecond, exactly when prepare_steps is not empty. The agent
+  // may log it; nothing it does depends on it.
+  uint64 prepare_ms = 2;
+  // The steps of that preparation, in the order they were taken, each named by the provider.
+  // Empty when the provider does not time its preparations, or did not prepare the tree in
+  // this process (one prepared before the provider restarted). A step the preparation did not
+  // take is not listed.
+  repeated PrepareStep prepare_steps = 3;
+}
+
+// One step of a provider's preparation of a source, in MountResponse.prepare_steps.
+message PrepareStep {
+  // The provider's name of the step: 1 to 32 bytes of lowercase ASCII letters and "_".
+  string name = 1;
+  // How long it took, in milliseconds of the provider's clock.
+  uint64 ms = 2;
 }
 
 // Release: give up a source.

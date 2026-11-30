@@ -19,10 +19,9 @@
 //! These fills have a pool of permits of their own (`fill_socket_concurrency`) and wait for one
 //! up to `fill_socket_wait`: a request that finds none free is answered [`FillError::Busy`]. They
 //! never take a permit of `max_concurrent_fills`, which a miss of the S3 front takes without
-//! waiting. A request for a digest that has a fill running, started by the core, by the S3
-//! front or by a worker of the prefetch queue, joins it and takes no permit; one for a digest that
-//! is only queued starts it, on a permit of this pool. Every fetch is a task of its own, so a
-//! caller that gives up does not stop it. A cache that does not hold the lock of its
+//! waiting. A request for a digest that has a fill running, started by the core or by the S3
+//! front, joins it and takes no permit. Every fetch is a task of its own, so a caller that gives
+//! up does not stop it. A cache that does not hold the lock of its
 //! directory fills nothing ([`FillError::ReadOnly`]).
 //!
 //! The fetch is the one of every fill (`fill::fetch_from`): chunks of `fill_chunk` bytes, a staging
@@ -32,6 +31,7 @@
 //! way (`fill/held.rs`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::watch;
 
@@ -40,6 +40,7 @@ use crate::Error;
 use super::attaches::Via;
 use super::fill::{Class, Ended, Filled, Pending, Plan, Stop};
 use super::layout::{Name, Origin, data_path, name_of};
+use super::scrub::identity;
 use super::{Inner, LocalCache, Mode, locked};
 
 #[path = "tree_fill.rs"]
@@ -141,7 +142,7 @@ pub(super) fn answer(ended: Ended) -> Result<(), FillError> {
         Ok(Filled::Skipped | Filled::Changed) => Err(FillError::NoSpace),
         Err(Stop::Upstream(error)) => Err(FillError::Upstream(status_of(&error))),
         Err(Stop::Short) => Err(FillError::Short),
-        Err(Stop::Local) => Err(FillError::Io),
+        Err(Stop::Local | Stop::Slow | Stop::Cut) => Err(FillError::Io),
         Err(Stop::Changed | Stop::Invalidated) => Err(FillError::Changed),
         Err(Stop::Lost) => Err(FillError::ReadOnly),
         Err(Stop::Mismatch) => Err(FillError::Mismatch),
@@ -152,10 +153,18 @@ pub(super) fn answer(ended: Ended) -> Result<(), FillError> {
 
 /// The answer to the fill `pending`, once it ends; none if it is the place of a keep
 /// that has left the table, and the request is to look again.
-async fn waited(pending: Pending) -> Option<Result<(), FillError>> {
+async fn waited(pending: Pending, wait: Duration) -> Option<Result<(), FillError>> {
     if pending.keeping {
         pending.released().await;
         None
+    } else if pending.streamed {
+        // The copy of a read of the S3 front, which lasts as long as its client reads: waited for
+        // up to `fill_socket_wait`, as a permit is. Once it ends, the object is in the cache or the
+        // request fills it itself.
+        match tokio::time::timeout(wait, pending.ended()).await {
+            Ok(_) => None,
+            Err(_) => Some(Err(FillError::Busy)),
+        }
     } else {
         Some(answer(pending.ended().await))
     }
@@ -173,9 +182,8 @@ impl Inner {
             if self.present(&wanted.name).await {
                 return Ok(());
             }
-            // A fill that is only queued is not joined: this request starts it (`join_or_start`
-            // takes it out of the queue), on a permit of its own pool.
-            let pending = match self.joinable(&wanted.name.hex) {
+            let running = locked(&self.flights).get(&wanted.name.hex).cloned();
+            let pending = match running {
                 Some(running) => {
                     self.counters.joined(false);
                     running
@@ -197,7 +205,7 @@ impl Inner {
             };
             // The place of a client's put (a keep) ends within the keep's deadline, and leaves
             // the object in the cache or not; either way this request looks again.
-            if let Some(answered) = waited(pending).await {
+            if let Some(answered) = waited(pending, self.config.fill_socket_wait).await {
                 return answered;
             }
         }
@@ -219,19 +227,32 @@ impl Inner {
 
     /// Whether the object is in the cache, counted as used. An entry whose file is not there (an
     /// eviction removed it while a fill linked it) or is not the size recorded for it (a power cut
-    /// left it short) is dropped, so that the fill makes it again.
+    /// left it short) is dropped, so that the fill makes it again: only while no fill of the name
+    /// runs and the name is still the file that was found (or still none), so that an object a
+    /// fill put again since the size was read is kept (see `drop_if_unchanged`).
     pub(super) async fn present(&self, name: &Name) -> bool {
         let Some(size) = locked(&self.index).get(&name.hex).map(|entry| entry.size) else {
             return false;
         };
         // The size of the file is the size recorded when it was kept: the filesystem process
         // opens the file as it is, so a file a power cut left short must not be answered `ok`.
-        let file = data_path(&self.config.path, &name.hex);
-        let whole = tokio::fs::metadata(&file)
-            .await
-            .is_ok_and(|meta| meta.len() == size);
-        if !whole {
-            self.drop_entry(&name.hex);
+        // The file is held open until the drop has looked at the name again, so that its inode
+        // number cannot have been given to a file put on the name meanwhile.
+        let path = data_path(&self.config.path, &name.hex);
+        let found = match tokio::fs::File::open(&path).await {
+            Ok(file) => file.metadata().await.map(|meta| (file, meta)),
+            Err(error) => Err(error),
+        };
+        let lost = match &found {
+            Ok((_, meta)) if meta.len() == size => None,
+            Ok((_, meta)) => Some(Some(identity(meta))),
+            Err(_) => Some(None),
+        };
+        if let Some(found_identity) = lost {
+            #[cfg(test)]
+            self.trace_before_lost_drop();
+            let _ = self.drop_if_unchanged(&name.hex, found_identity);
+            drop(found);
             return false;
         }
         let _ = locked(&self.index).used(&name.hex, self.clock.now());

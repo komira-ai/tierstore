@@ -16,15 +16,18 @@
 //! forgets the object in its index, so a read of it goes to the upstream too. The holder's files
 //! for it stay: the cache notes the name (at most `CacheConfig::forget_limit` names, 65536 by
 //! default; past that it notes only that there were too many). When it takes the lock it removes
-//! those files after the scan, before it is read-write, or, if there were too many, removes
+//! those files after it has listed the objects, before it is read-write, or, if there were too many, removes
 //! every object file and starts with an empty index. What remains: the holder itself still
 //! serves its cached copy of such an object, on the connections it is draining, until it exits.
 //! That window ends with its drain, and a read-only cache cannot shorten it.
 //!
 //! Taking the lock runs what a start of a lone cache runs: it empties `.stage/` (the fills of
-//! the one that held the lock are not kept), scans `obj/` again with deletes (a sidecar whose
+//! the one that held the lock are not kept), reads `obj/` again with deletes (a sidecar whose
 //! data file was never linked is the middle of a publish that did not finish), and replaces the
-//! index; only then does the cache say it is read-write. The holder checks, at every tick, that
+//! index; only then does the cache say it is read-write. The first take after a read-only open
+//! reads again only the directories of `obj/` that changed since the open read them, and keeps
+//! the open's reading of the others (`rescan.rs`), so that the take of a large cache is as long
+//! as the holder's changes since the open, not as the cache. The holder checks, at every tick, that
 //! `.lock` still leads to the file it holds: a file that was replaced is a lock that nothing
 //! else looks at, so the cache lets it go, is read-only again, and takes the new file when it
 //! can. A fill that is running then writes nothing more: it remembers the number of times the
@@ -50,8 +53,10 @@ use tokio::sync::{Notify, watch};
 use crate::server::lock::{self, LockFile};
 
 use super::evict::joined;
+use super::extents;
+use super::metrics::add;
+use super::rescan::{Listing, Snapshot};
 use super::{Inner, LocalCache, layout, locked, pins};
-use super::{add, extents};
 
 /// The rounds a take makes at most to remove the files of the names noted while it ran.
 const MAX_ROUNDS: u32 = 8;
@@ -85,8 +90,8 @@ impl Mode {
 pub enum Tick {
     /// The cache holds the lock and the lock file is the one at the path, or it takes no lock.
     Held,
-    /// The cache found the lock free and took it: it scanned the directory again and is now
-    /// read-write.
+    /// The cache found the lock free and took it: it read the directory again (what changed since
+    /// its open, at its first take) and is now read-write.
     Took,
     /// Another process holds the lock; the cache is read-only.
     Waiting,
@@ -170,6 +175,9 @@ pub(super) struct Hold {
     /// Whether the process this cache's lock was handed over from still holds a descriptor of
     /// it: until it is gone the lock is offered to no successor (`handing.rs`).
     inherited: AtomicBool,
+    /// What the read-only open saw of each directory of objects, for the first take of the write
+    /// role, which reads again only the directories that changed since (`rescan`); taken by it.
+    snapshot: Mutex<Option<Snapshot>>,
     /// What [`Inner::promote`] calls once the cache holds the directory and before it says
     /// read-write on `mode` ([`LocalCache::before_read_write`]): one for each tree store opened
     /// over the cache; a call that answers false (its store is gone) is let go.
@@ -177,6 +185,20 @@ pub(super) struct Hold {
     /// Calls a test makes at fixed points of the take and of a delete, to order them.
     #[cfg(test)]
     pub(super) trace: Mutex<Trace>,
+    /// What the last take read, for a test: the directories of objects, those read again, and
+    /// the objects read again.
+    #[cfg(test)]
+    pub(super) taken: Mutex<Option<Taken>>,
+}
+
+/// What a take read: the directories of objects there were, the directories it read again, and
+/// the objects whose sidecars it read again.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::server) struct Taken {
+    pub dirs: usize,
+    pub read_dirs: usize,
+    pub read_objects: usize,
 }
 
 /// A call [`Inner::promote`] makes before the cache says read-write: whether it is to be made
@@ -202,6 +224,8 @@ pub(super) struct Trace {
     pub(super) promote_round: Option<Hook>,
     /// In `hold`, after each tick of the loop.
     pub(super) after_tick: Option<Hook>,
+    /// In a read that found the file of an entry gone or short, before it drops the entry.
+    pub(super) before_lost_drop: Option<Hook>,
 }
 
 impl Hold {
@@ -216,10 +240,11 @@ impl Hold {
         self.mode.receiver_count()
     }
 
-    pub(super) fn new(standing: Standing) -> Self {
+    pub(super) fn new(standing: Standing, snapshot: Option<Snapshot>) -> Self {
         let read_write = !matches!(standing, Standing::Waiting);
         Self {
             standing: Mutex::new(standing),
+            snapshot: Mutex::new(snapshot),
             read_write: AtomicBool::new(read_write),
             generation: AtomicU64::new(0),
             forgotten: Mutex::new(Forgotten::default()),
@@ -233,12 +258,14 @@ impl Hold {
             readying: Mutex::new(Vec::new()),
             #[cfg(test)]
             trace: Mutex::new(Trace::default()),
+            #[cfg(test)]
+            taken: Mutex::new(None),
         }
     }
 }
 
 /// Removes the file at `path`; one that is not there is removed already.
-fn remove_if_there(path: &Path) -> io::Result<()> {
+pub(super) fn remove_if_there(path: &Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Err(why) if why.kind() != io::ErrorKind::NotFound => Err(why),
         _ => Ok(()),
@@ -270,10 +297,9 @@ impl Inner {
         self.config.path.join(LOCK)
     }
 
-    /// The end of the holds whose time has passed, one try of the lock, and the write of the pins
-    /// file if the cache holds the lock and the file is due; see [`LocalCache::tick`].
+    /// One try of the lock, and the write of the pins file if the cache holds the lock and the
+    /// file is due; see [`LocalCache::tick`].
     pub(super) fn tick(&self) -> io::Result<Tick> {
-        self.expire_holds();
         let outcome = self.try_lock();
         if matches!(outcome, Ok(Tick::Held | Tick::Took)) {
             self.save_pins(false);
@@ -328,31 +354,42 @@ impl Inner {
     /// What taking the lock does to the directory and the index, and then makes the cache
     /// read-write: the flag first, then the calls of [`LocalCache::before_read_write`] (the tree
     /// store reads the directory again), then the mode, which the requests that wait for the
-    /// write role watch. [`LocalCache::mode`] says read-write from the flag on. After the scan it removes the files of the objects a delete or put through
-    /// this cache, while it was read-only, said are gone or replaced at the upstream, and leaves
-    /// them out of the index; if more were noted than the limit holds, it removes every object
-    /// and the index starts empty. Nothing is trusted that the holder left for a name that was
-    /// deleted.
+    /// write role watch. [`LocalCache::mode`] says read-write from the flag on.
+    ///
+    /// It empties `.stage/` and lists the whole objects of `obj/`, deleting what is not whole: the
+    /// first take after a read-only open reads again only the directories that changed since the
+    /// open and takes the objects of the others from the index (`rescan`); any other take reads
+    /// every directory. It reads `extents-v1/` with deletes. Then it removes the files of the
+    /// objects a delete or put through this cache, while it was read-only, said are gone or
+    /// replaced at the upstream, and leaves them out of the index; if more were noted than the
+    /// limit holds, it removes every object and the index starts empty. Nothing is trusted that
+    /// the holder left for a name that was deleted. It says on stderr what it read and how long
+    /// it took.
     ///
     /// The notes are taken out of the cache first and the files are removed without holding the
     /// lock on them, since a delete on a request waits for that lock. What was noted meanwhile
     /// is taken and removed in the next round, and the round that finds nothing noted flips the
     /// mode while it holds the lock.
     fn promote(&self) -> io::Result<()> {
-        let removed = layout::clear_stage(&self.config.path)?;
-        let scanned = layout::scan(&self.config.path)?;
-        let mut found = scanned.found;
+        let root = &self.config.path;
+        let started = self.clock.now();
+        let removed = layout::clear_stage(root)?;
+        let snapshot = locked(&self.hold.snapshot).take();
+        let mut listing = match &snapshot {
+            Some(snapshot) => self.list_changed(snapshot)?,
+            None => Listing::of(layout::scan(root)?),
+        };
+        drop(snapshot);
+        let mut found = std::mem::take(&mut listing.listed);
         let partials = extents::scan(&self.config, &self.counters, &found, true);
         let mut pending = std::mem::take(&mut *locked(&self.hold.forgotten));
         let mut rounds = 0;
         loop {
             rounds += 1;
-            let distrust = |f: &layout::Found| pending.overflowed || pending.names.contains(&f.hex);
-            let (gone, kept): (Vec<_>, Vec<_>) = found.into_iter().partition(distrust);
-            found = kept;
+            found.retain(|f| !(pending.overflowed || pending.names.contains(&f.hex)));
             #[cfg(test)]
             self.trace_promote_round();
-            if let Err(why) = self.remove_files(&gone) {
+            if let Err(why) = self.remove_noted(&pending) {
                 // The names are noted again, so that the next try removes what is left.
                 locked(&self.hold.forgotten).merge(pending);
                 return Err(why);
@@ -362,17 +399,18 @@ impl Inner {
             if forgotten.is_empty() || found.is_empty() {
                 add(
                     &self.counters.discarded_at_start,
-                    scanned.discarded + removed,
+                    listing.discarded + removed,
                 );
                 let distrust = |hex: &str| pending.overflowed || pending.names.contains(hex);
-                let root = &self.config.path;
                 let mut index = extents::build_index(root, found, partials, &distrust);
-                pins::restore(&self.config, &mut index, &scanned.renamed);
+                pins::restore(&self.config, &mut index, &listing.renamed);
+                let held = (index.len(), index.partials.len());
                 *locked(&self.index) = index;
                 *forgotten = Forgotten::default();
                 let _ = self.hold.read_write.swap(true, Ordering::SeqCst);
                 // A delete from here on finds the cache read-write and removes the files itself.
                 drop(forgotten);
+                let listed = self.clock.now();
                 // What reads the directory beside the cache (the tree store) reads it now, so
                 // that whoever waits for the mode finds it as the holder left it. A call that
                 // panics is kept and the take goes on, so the flag set above never stays true
@@ -388,6 +426,7 @@ impl Inner {
                     )
                 });
                 let _ = self.hold.mode.send_replace(Mode::ReadWrite);
+                self.say_taken(&listing, held, (started, listed));
                 return Ok(());
             }
             pending = std::mem::take(&mut *forgotten);
@@ -401,13 +440,48 @@ impl Inner {
         }
     }
 
-    /// Removes the data files and the sidecars of `gone`.
-    fn remove_files(&self, gone: &[layout::Found]) -> io::Result<()> {
-        for found in gone {
-            remove_if_there(&layout::data_path(&self.config.path, &found.hex))?;
-            remove_if_there(&layout::meta_path(&self.config.path, &found.hex))?;
+    /// Removes the files of the names `noted`, or of every object if more were noted than the
+    /// limit holds. A name's files are removed whether the take listed the object or not: the
+    /// index a read-only open made, which the take keeps the objects of a directory that did not
+    /// change from, no longer has the names it forgot.
+    fn remove_noted(&self, noted: &Forgotten) -> io::Result<()> {
+        let root = &self.config.path;
+        if noted.overflowed {
+            return layout::clear_objects(root);
+        }
+        for hex in &noted.names {
+            remove_if_there(&layout::data_path(root, hex))?;
+            remove_if_there(&layout::meta_path(root, hex))?;
         }
         Ok(())
+    }
+
+    /// Says on stderr what the take read and how long it took: `held` objects and entries by
+    /// extents in the index it made, and the clock when it began and when it had listed them
+    /// (the rest is the calls before the cache said read-write).
+    fn say_taken(&self, listing: &Listing, held: (usize, usize), (started, listed): (u64, u64)) {
+        #[cfg(test)]
+        {
+            *locked(&self.hold.taken) = Some(Taken {
+                dirs: listing.dirs,
+                read_dirs: listing.read_dirs,
+                read_objects: listing.read_objects,
+            });
+        }
+        let now = self.clock.now();
+        tracing::info!(
+            "tierstore: local cache at {}: took the write role in {} ms: {} objects, {} of them read \
+             from {} of {} directories of objects (the rest as the open read them), {} entries by \
+             extents; the stores beside it read the directory in {} ms of that",
+            self.config.path.display(),
+            now.saturating_sub(started),
+            held.0,
+            listing.read_objects,
+            listing.read_dirs,
+            listing.dirs,
+            held.1,
+            now.saturating_sub(listed),
+        );
     }
 
     /// Sets the calls a test makes at the points of [`Trace`].
@@ -438,6 +512,16 @@ impl Inner {
     #[cfg(test)]
     fn trace_after_tick(&self) {
         let hook = locked(&self.hold.trace).after_tick.clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Makes the call a test set before the drop of an entry whose file a read found gone or short,
+    /// if there is one.
+    #[cfg(test)]
+    pub(super) fn trace_before_lost_drop(&self) {
+        let hook = locked(&self.hold.trace).before_lost_drop.clone();
         if let Some(hook) = hook {
             hook();
         }
@@ -491,11 +575,12 @@ impl LocalCache {
     /// call it from a thread that may block. A cache that holds the lock checks that the lock
     /// file is still the one at the path ([`Tick::Held`], or [`Tick::Lost`] if it is not); a
     /// read-only one tries to take the lock without waiting ([`Tick::Waiting`], or [`Tick::Took`]
-    /// after it emptied `.stage/`, scanned `obj/` again and replaced its index). A cache opened
+    /// after it emptied `.stage/`, read `obj/` again (the directories that changed since its
+    /// open, at its first take) and replaced its index). A cache opened
     /// with [`open`](Self::open) takes no lock and is always [`Tick::Held`].
     ///
     /// # Errors
-    /// What the system said about the lock file, or about emptying `.stage/` and scanning
+    /// What the system said about the lock file, or about emptying `.stage/` and reading
     /// `obj/` after the lock was taken; the lock is let go and the next tick tries again.
     pub fn tick(&self) -> io::Result<Tick> {
         self.inner.tick()

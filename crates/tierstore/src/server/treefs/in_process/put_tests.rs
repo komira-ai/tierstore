@@ -16,7 +16,7 @@ use super::{answer, send};
 use crate::server::build_info::stderr_log::LineLog;
 use crate::server::local_cache::blob_path;
 use crate::server::local_cache::pack_testing::Pack;
-use crate::server::local_cache::testing::{Rig, until};
+use crate::server::local_cache::testing::{Quirk, Rig, until};
 use crate::server::put_ingest::chunks::chunks;
 use crate::{Backend as _, Error, Op, TreeDigest};
 
@@ -185,6 +185,112 @@ async fn the_put_is_sent_without_a_head_first_and_the_cache_keeps_its_copy() {
     until("the stage file was removed", || rig.staged_files() == 0).await;
 }
 
+/// The device and inode of the file at `path`.
+fn id_of(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).unwrap();
+    (meta.dev(), meta.ino())
+}
+
+/// Asserts that the copy the cache keeps of a staged file is that file itself, linked into the
+/// cache (its data file has the staged file's inode, so no byte was written twice), and that it
+/// stays the node's copy once the put directory has removed its own name: the next read is the
+/// bytes, from the cache. Catches a keep that copies the body into a stage file of its own.
+#[tokio::test]
+async fn the_cache_keeps_the_staged_file_itself_by_a_link() {
+    let rig = Rig::writing("tfs-put-link");
+    let file = staged(&rig, "a.part", b"linked bytes");
+    let staged_id = id_of(&file);
+    assert_eq!(put(&rig, "cas/b/k", &file, b"linked bytes").await, CREATED);
+    assert_eq!(id_of(&rig.file("cas/b/k")), staged_id);
+    std::fs::remove_file(&file).unwrap();
+    let gets = rig.calls(Op::Get);
+    assert_eq!(rig.get("cas/b/k").await.unwrap(), "linked bytes");
+    assert_eq!(rig.calls(Op::Get), gets, "read from the cache");
+    until("the stage file was removed", || rig.staged_files() == 0).await;
+}
+
+/// Asserts the two staged files the cache does not link: one on another file system than the
+/// cache's stage directory (here, a device that is not the directory's) is kept as a copy, a file
+/// of its own; and one whose name is another file by the time of the link (an inode that is not
+/// the one opened) is not kept at all, with no stage file left. Both puts succeed.
+#[tokio::test]
+async fn a_staged_file_elsewhere_is_copied_and_one_replaced_is_not_kept() {
+    let rig = Rig::writing("tfs-put-link-not");
+    let bytes = b"copied bytes";
+    let open = |file: &Path| tokio::fs::File::from_std(std::fs::File::open(file).unwrap());
+    let (len, broken) = (bytes.len() as u64, AtomicBool::new(false));
+
+    let file = staged(&rig, "far.part", bytes);
+    let (dev, ino) = id_of(&file);
+    let far = (file.as_path(), (dev.wrapping_add(1), ino));
+    let body = chunks(open(&file), &broken);
+    let put = rig
+        .cache
+        .put_staged_sha256(("cas/b/far", len, sha(bytes)), body, far);
+    assert_eq!(put.await, Ok(crate::PutOutcome::Created));
+    assert_ne!(id_of(&rig.file("cas/b/far")), (dev, ino));
+    assert_eq!(std::fs::read(rig.file("cas/b/far")).unwrap(), bytes);
+
+    let file = staged(&rig, "moved.part", bytes);
+    let (dev, ino) = id_of(&file);
+    let moved = (file.as_path(), (dev, ino.wrapping_add(1)));
+    let body = chunks(open(&file), &broken);
+    let put = rig
+        .cache
+        .put_staged_sha256(("cas/b/moved", len, sha(bytes)), body, moved);
+    assert_eq!(put.await, Ok(crate::PutOutcome::Created));
+    assert!(!rig.has_file("cas/b/moved"));
+    until("the stage file was removed", || rig.staged_files() == 0).await;
+    let got = rig.tamper.get("cas/b/moved", None).await.unwrap();
+    assert_eq!(got, &bytes[..]);
+}
+
+/// Asserts what a link of a staged file that does not happen leaves: a link the file system
+/// refuses, and a put whose request is dropped while its link is held, each keep nothing (counted
+/// as `io` for the refusal), and leave no stage file, and the put after them is kept. Catches a link
+/// whose name is left in the stage directory with nothing that owns it.
+#[tokio::test]
+async fn a_link_that_fails_or_is_dropped_leaves_no_stage_file() {
+    let rig = Rig::writing("tfs-put-link-fails");
+    let _log = quiet();
+    rig.disk
+        .set(Quirk::LinkFails(io::ErrorKind::PermissionDenied));
+    let file = staged(&rig, "refused.part", b"refused");
+    assert_eq!(put(&rig, "cas/b/refused", &file, b"refused").await, CREATED);
+    assert!(!rig.has_file("cas/b/refused"));
+    let skipped = "tierstore_cache_write_keep_skipped_total{reason=\"io\"} 1\n";
+    until("the refused link is counted", || {
+        rig.cache.metrics().contains(skipped)
+    })
+    .await;
+    rig.disk.set(Quirk::None);
+
+    let gate = rig.disk.hold_links();
+    let links = rig.disk.linked.lock().unwrap().len();
+    let file = staged(&rig, "dropped.part", b"dropped");
+    let cache = rig.cache.clone();
+    let path = file.clone();
+    let request =
+        tokio::spawn(
+            async move { answer(&cache, "cas/b/dropped", sha(b"dropped"), 7, &path).await },
+        );
+    until("the link is under way", || {
+        rig.disk.linked.lock().unwrap().len() > links
+    })
+    .await;
+    request.abort();
+    let _ = request.await;
+    gate.open();
+    until("nothing is staged", || rig.staged_files() == 0).await;
+    assert!(!rig.has_file("cas/b/dropped"));
+    // The permit and the room went with it: the same put again is kept.
+    assert_eq!(put(&rig, "cas/b/dropped", &file, b"dropped").await, EXISTED);
+    let again = staged(&rig, "again.part", b"again");
+    assert_eq!(put(&rig, "cas/b/again", &again, b"again").await, CREATED);
+    until("the next put is kept", || rig.has_file("cas/b/again")).await;
+}
+
 /// Asserts that a tree read on the node that wrote it is served from the pack its job put: the
 /// pack goes through the put of a staged file (a job's commit), and each file of the tree, a span
 /// of that pack, is then filled by the cache's fill of a blob, with exactly its bytes and no GET
@@ -242,7 +348,7 @@ async fn a_read_of_the_staged_file_that_fails_is_stage() {
     let rig = Rig::writing("tfs-put-broken");
     let _log = quiet();
     let reader = Failing { first: Some(b"ab") };
-    let got = send(&rig.cache, "cas/b/k", sha(b"abcd"), 4, reader).await;
+    let got = send(&rig.cache, ("cas/b/k", sha(b"abcd"), 4), reader, None).await;
     assert_eq!(got, failed("stage"));
     let missing = rig.tamper.get("cas/b/k", None).await.unwrap_err();
     assert_eq!(missing, Error::NotFound("cas/b/k".to_owned()));

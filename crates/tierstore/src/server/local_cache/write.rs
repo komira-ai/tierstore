@@ -12,17 +12,19 @@
 //!   not known here, and the next read fills the object (see [`Writing`]). Where the upstream
 //!   creates only (a proxy whose format is not `active-marks`) the plain put is the upstream's
 //!   create-only one and its `AlreadyExists` is passed on.
-//! - **Create-only put** ([`put_through`](Inner::put_through), in `keep`): one HEAD of the key
-//!   goes to the upstream before the body is read (also when the upstream is a proxy of two
-//!   tiers, whose own put refuses a key that only its first tier holds only after the body has
-//!   been written there). An object that is there is
+//! - **Create-only put** ([`put_through`](Inner::put_through), in `keep`): with `head_before_put`
+//!   on, or left unset over an upstream that refuses a key it holds only after the whole body (a
+//!   proxy of two tiers, whose own put refuses a key that only its first tier holds after the body
+//!   has been written there: [`refuses_held_key_after_body`](crate::Backend::refuses_held_key_after_body)),
+//!   one HEAD of the key goes to the upstream before the body is read. An object that is there is
 //!   [`AlreadyExists`](Error::AlreadyExists) at once, with no byte of the body read and no put
 //!   sent (the S3 backend would otherwise upload all the parts of a large body and learn it at the
 //!   completion). The HEAD only saves work: the upstream's create-only put is the one arbiter of
 //!   two writers of one key, and its `AlreadyExists` is passed on as it is. An upstream that
-//!   cannot answer the HEAD is the error of the put. With `head_before_put` off there is no HEAD:
-//!   the put goes to the upstream as it is, for an upstream (a proxy whose format is
-//!   `active-marks`) that refuses a key it holds before it reads the body, and the tag its answer
+//!   cannot answer the HEAD is the error of the put. With `head_before_put` off, or left unset
+//!   over an S3 store, there is no HEAD: the put goes to the upstream as it is, for an upstream
+//!   that refuses a key it holds by the put itself (S3's `If-None-Match: *`, or a proxy whose
+//!   format is `active-marks`, before it reads the body), and the tag its answer
 //!   gives (see `put_stream_answered`) is the cache's version of the copy, so the put costs the
 //!   upstream its own requests and no more. Under a `cache = true` policy the object is
 //!   also kept on the node (see `keep`).

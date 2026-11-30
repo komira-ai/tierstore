@@ -1,7 +1,7 @@
 //! `cargo xtask release`: a GitHub release of the exact files a push to `main` built and
 //! attested for one commit. Nothing is rebuilt; `.github/workflows/release.yml` runs these
-//! verbs, in this order. It starts when `ci.yml` and `artifacts.yml` have finished on a push to
-//! `main`, or by hand.
+//! verbs, in this order. It starts when `ci.yml`, `artifacts.yml` or `beta.yml` has finished on a
+//! push to `main`, or by hand.
 //!
 //! - `release plan` and `release manual` ([`plan()`]): which commit of `main` is released and as
 //!   which tag (the first job); see that module.
@@ -119,6 +119,11 @@ pub const BUILD_WORKFLOW: &str = "artifacts.yml";
 
 /// The workflow that lints and tests: a release needs a green run of it for the commit.
 pub const CI_WORKFLOW: &str = "ci.yml";
+
+/// The workflow that tests the workspace on linux-arm64 and macOS: `release plan` releases a
+/// commit only with a green push run of it, as of [`CI_WORKFLOW`]; a release by hand is not held
+/// by it.
+pub const BETA_WORKFLOW: &str = "beta.yml";
 
 /// The artifacts a push run of [`BUILD_WORKFLOW`] leaves, all of which a release needs: the
 /// files of each platform (`assets-<platform>`, one per [`Platform::ALL`]), the sums, and the

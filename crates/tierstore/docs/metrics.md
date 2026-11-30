@@ -41,7 +41,7 @@ absent has not been counted at zero: a query over it returns nothing, not 0.
 
 ## The build-node cache (v1)
 
-Every name in this section starts with `tierstore_cache_`; the text below shortens a name to what follows the prefix (`hits_total` for `tierstore_cache_hits_total`) and the tables give it whole. The text of the cache's series has no `# TYPE` line, so Prometheus stores them as untyped; `rate()` works on them anyway. An S3 GET reaches the cache as a HEAD (for the size and the conditions) and then a GET. These series count the GET, so a GET of a missing key, which the HEAD before it answers 404, is not in them.
+Every name in this section starts with `tierstore_cache_`; the text below shortens a name to what follows the prefix (`hits_total` for `tierstore_cache_hits_total`) and the tables give it whole. The text of the cache's series has no `# TYPE` line, so Prometheus stores them as untyped; `rate()` works on them anyway. An S3 GET reaches the cache as one call (`open_read`): of a held key, it is answered from the index and the file; of a key that is not held, it is one GET of the upstream, so a GET of a missing key counts its miss and is answered 404 by that GET.
 
 ### Cache reads and bytes
 
@@ -57,20 +57,22 @@ What they do not count:
 - A fill that the file system asks of the cache (see [operations](operations.md#fills-for-the-file-system)), in this process, is counted as any fill is: in `fills_total`, in `fill_failures_total` under its reason, in `fills_skipped_total` when it finds no room, and in `upstream_reads_total` and `upstream_bytes_read_total`. It is a read of no client, so it counts no hit, miss or bytes served.
 - A key the cache is not set to keep (outside every keep policy, or under a reserved prefix) is passed through to the upstream. It counts bytes under `bytes_served_upstream` and is neither a hit nor a miss.
 - A miss counts once for each reader. Readers that share one fill each count a miss, and the fill counts once.
-- A ranged GET of a key that is not held first asks the upstream for the size. If that HEAD fails (the key does not exist, the upstream is down) the GET counts no miss. A ranged GET of an object over the whole-object limit counts a miss and is passed through: it fills nothing and counts bytes under `bytes_served_upstream`. Any other GET of a key that is not held counts its miss before the fill starts, so a failed fill still shows as a miss. A file that could not be read from disk is a miss on the paths that count one.
+- A GET of the S3 front of a key that is not held counts its miss before its one GET of the upstream, whatever the upstream answers. A ranged GET of an object over the whole-object limit is passed through: it fills nothing and counts bytes under `bytes_served_upstream`. Any other GET of a key that is not held counts its miss before the fill starts, so a failed fill still shows as a miss. A file that could not be read from disk is a miss on the paths that count one.
 - A range past the end of an object the cache holds is an error of the client: it is neither a hit nor a miss.
-- A GET of a missing key never reaches the GET: the HEAD before it answers 404. So the hit and miss counters are rates of GETs that went on to read data.
+- A GET of the S3 front of a key the upstream does not have counts a miss: the miss is counted before the GET that answers 404. (Of `get_stream`, the OCI front's read, a ranged GET whose size HEAD fails counts none.)
 - Bytes are counted when the cache hands them to the front, so a client that disconnects while they are sent still has them counted.
-- `bytes_served_upstream` means "answered after going upstream", not "fetched". The read that follows a fill is served from the file the fill just wrote, and counts here although it came from disk. The bytes the cache fetched from the upstream are not exported yet.
-- A ranged miss of an object at or under the whole-object limit fills the whole object, then answers the range. Its bytes served are the range; it fetches the object.
+- `bytes_served_upstream` means "answered after going upstream", not "fetched". A read of `get_stream` that follows a fill is served from the file the fill just wrote, and counts here although it came from disk; a miss of the S3 front is the upstream's answer, given on as it arrives. The bytes the cache fetched from the upstream are not exported yet.
+- A ranged miss of the S3 front reads only its range and answers it; then, for an object at or under the whole-object limit, the whole object is filled in the background. Its bytes served are the range; it fetches the range and then the object.
 
 ### Cache fills, failures and eviction
 
 | name | type | labels | increments when |
 |---|---|---|---|
 | `tierstore_cache_fills_total` | counter | none | a fill wrote a new object into the cache |
-| `tierstore_cache_fills_skipped_total` | counter | none | a fill was not started or not kept and nothing went wrong: every fill slot was running, or there was no room |
+| `tierstore_cache_fills_skipped_total` | counter | none | a fill was not started or not kept and nothing went wrong: every fill slot was running, there was no room, or the copy of an S3 GET that missed was dropped (see the two rows below) |
 | `tierstore_cache_fills_skipped_busy_total` | counter | none | of the skipped fills, those that found every fill slot taken |
+| `tierstore_cache_fills_skipped_cut_total` | counter | none | of the skipped fills, the copies of an S3 GET that missed whose reader went away before the last byte |
+| `tierstore_cache_fills_skipped_slow_total` | counter | none | of the skipped fills, the copies of an S3 GET that missed that the disk fell behind (the read went on) |
 | `tierstore_cache_fill_failures_total` | counter | `reason`: `hash_mismatch`, `upstream_error`, `short_body`, `local_io`, `changed`, `aborted` | a fill ended without leaving an object in the cache |
 | `tierstore_cache_evictions_total` | counter | `reason`: `budget`, `floor` | an object was evicted |
 | `tierstore_cache_pinned_skips_total` | counter | none | an eviction pass passed over an object because it has more than one hard link |
@@ -112,24 +114,17 @@ These four are gauges, measured when `/metricz` is read.
 | `tierstore_cache_fs_free_bytes` | gauge | free bytes of the file system of the cache directory |
 | `tierstore_cache_staging_files` | gauge | files in the stage directory now: fills that are running |
 
-### The prefetch queue
+### Fills and extents
 
-Blobs queued to be filled before a read asks for them (see [operations](operations.md#the-prefetch-queue)). A fill of the queue is also counted as any fill is, in `fills_total` and `upstream_reads_total`.
+The fills that the file system and the S3 front share, and the entries by extents (see [fills for the file system](operations.md#fills-for-the-file-system)). The hydrate and release calls, the holds and the prefetch queue were removed with their series (see [operations](operations.md#the-hydrate-and-release-calls-were-removed)).
 
 | name | type | labels | increments when |
 |---|---|---|---|
-| `tierstore_cache_hydrate_blobs_total` | counter | `outcome`: `present`, `joined`, `queued`, `too_large`, `busy`, `off`, `read_only`, `too_many_blobs`, `too_many_bytes`, `reserved_key`, `access_denied` | a blob was handed to the queue: the cache held it, a fill of it was queued or running, it was queued, it is larger than the whole budget, the queue was full, `prefetch_concurrency` is 0, or the cache is read-only; or a blob of a tree was not handed over: the call had queued `hydrate_max_blobs` (this ends the walk), the blob would take it past `hydrate_max_bytes` (it is left out and the walk goes on), its `source.key` is under `_journal/`, `_tiering/` or `_entries/` (the walk goes on), or its `source.key` is outside the read prefixes of the scoped key of the call (`access_denied`; the walk goes on) |
-| `tierstore_cache_prefetch_fills_total` | counter | none | a worker's fill left its blob in the cache |
-| `tierstore_cache_hydrate_trees_total` | counter | `outcome`: `expanded`, `refused`, `cut`, `access_denied` | a tree of a call was walked to its end, was refused (a manifest could not be fetched or read, or the library refused it or the tree it makes), was cut (the walk stopped at a bound of the call, or because its hold ended, or never began because the call had reached one), or was not expanded because the scoped key of the call may not read its manifest (`access_denied`) |
-| `tierstore_cache_prefetch_fill_failures_total` | counter | `reason`: `upstream`, `not_found`, `bad_digest`, `no_space`, `changed`, `expired`, `other` | a queued blob was dropped or its fill left nothing: `no_space` is a blob that would take the cache past its high water mark when its turn came (or past `critical` when it started), `expired` one that waited longer than `prefetch_queue_ttl`; a blob the cache held by its turn is dropped and counted nowhere |
-| `tierstore_cache_prefetch_promotions_total` | counter | none | a read of a queued blob started it before a worker did |
-| `tierstore_cache_fill_joins_total` | counter | `path`: `mount`, `s3` | a fill the file system asked of the cache (`mount`) or a read of the S3 front joined a fill that was running instead of starting one; a read that started a queued blob counts a promotion, not a join |
+| `tierstore_cache_fill_joins_total` | counter | `path`: `mount`, `s3` | a fill the file system asked of the cache (`mount`) or a read of the S3 front joined a fill that was running instead of starting one |
 | `tierstore_cache_fill_socket_waiting` | gauge | none | fills the file system asks of the cache (blob, manifest and range fills) waiting now for a permit of `fill_socket_concurrency`; counts down when the request gets a permit, is answered `busy` or is dropped |
 | `tierstore_cache_fill_socket_running` | gauge | none | fills that hold a permit of `fill_socket_concurrency` now (the size of the pool less its free permits) |
 | `tierstore_cache_upstream_reads_in_flight` | gauge | none | HEADs and GETs the cache has sent the upstream and not had answered: a GET counts until its body has been read; a call that is dropped counts down. Requests waiting in `tierstore_cache_fill_socket_waiting` while this is 0 for a long time are a stall of the cache itself (see [fills for the file system](operations.md#fills-for-the-file-system)) |
 | `tierstore_cache_fill_socket_busy_total` | counter | none | fills the file system asked of the cache answered `busy` because no permit of `fill_socket_concurrency` came free within `fill_socket_wait` |
-| `tierstore_cache_prefetch_queue_depth` | gauge | none | blobs waiting for a worker now |
-| `tierstore_cache_holds_open` | gauge | none | holds open now (see [holds](operations.md#holds)): opened and not yet released or expired |
 | `tierstore_cache_extent_entries` | gauge | none | the packs the cache holds only some ranges of (entries by extents, in `extents-v1/` beside `obj/`); `tierstore_cache_objects` does not count them |
 | `tierstore_cache_extent_bytes` | gauge | none | the bytes those entries have filled, each counted once; they are in `tierstore_cache_bytes`, in the budget and in the marks |
 | `tierstore_cache_extent_fills_total` | counter | none | ranges filled from the upstream and hashed against the digest the caller gave |
@@ -139,8 +134,6 @@ Blobs queued to be filled before a read asks for them (see [operations](operatio
 | `tierstore_cache_extent_held_total` | counter | none | a request for a range found it in the cache (an entry by extents or the whole pack) and asked the upstream nothing |
 | `tierstore_cache_extent_promotions_total` | counter | none | an entry filled to the whole pack and was moved into `obj/` as an ordinary object |
 | `tierstore_cache_extent_evictions_total` | counter | none | an entry was removed by the eviction pass (`tierstore_cache_evictions_total` counts objects only) |
-| `tierstore_cache_hydrate_requests_total` | counter | none | a hydrate call was accepted (see [the hydrate call](operations.md#the-hydrate-call)): the hold was opened and the expansion of its trees started |
-| `tierstore_cache_hold_handovers_total` | counter | none | trees of a hold whose pins moved to an attachment, at the first pin of a mount for the tree (see [holds](operations.md#holds)); a tree attached before the hold asked for its blobs moves nothing and is not counted |
 
 ### The cache mode
 
@@ -168,7 +161,7 @@ These series count the writes of a cache node that sends them to the upstream (`
 |---|---|---|---|
 | `tierstore_cache_writes_through_total` | counter | none | the upstream took a whole-body create-only or plain put (not a completion) |
 | `tierstore_cache_write_exists_total` | counter | none | a put was answered "already exists" |
-| `tierstore_cache_keeps_expired_total` | counter | none | a put was answered before the copy kept on the node finished, because the copy took longer than the wait |
+| `tierstore_cache_keeps_expired_total` | counter | none | a put was answered before the copy kept on the node finished, because the copy took longer than `local_cache.keep_wait`; with the wait at its default, `0s`, the put never waits and nothing is counted |
 | `tierstore_cache_write_keep_skipped_total` | counter | `reason`: `budget`, `io`, `busy`, `head`, `deleted`, `slow`, `deadline`, `read_only` | the upstream took a put and the node did not keep a copy (`head`: the upstream's answer to the put gave no tag and the HEAD after it failed or gave another size; `deleted`: the object was deleted or replaced meanwhile, or another put of the key ran at the same time as a plain put); `read_only` is a node whose cache does not hold the lock of its directory, or lost it while the copy was made (see [operations](operations.md#the-cache-lock-and-read-only-mode)) |
 
 A key that the HEAD before a create-only put finds is answered "already exists" without a put reaching the upstream, and counts in `write_exists_total` as the upstream's own "already exists" does.
@@ -324,23 +317,37 @@ The two together are the requests that came too late in a drain.
 
 ### The build
 
-Every `/metricz`, with or without the front, ends with one more series:
+Every `/metricz`, with or without the front, ends with the build gauge, and, for a process started from a file (`--config`), the gauge of that file after it:
 
 | name | type | labels | what it says |
 |---|---|---|---|
 | `tierstore_build_info` | gauge | `version`: the crate version; `commit`: the commit the binary was built from, twelve hex digits, or `unknown` outside a git checkout; `slot`: the port `server.slot` names, only when `server.slot` is given (otherwise the gauge has no such label) | always 1; says which build answered |
+| `tierstore_config_info` | gauge | `sha256`: the SHA-256 of the bytes of the configuration file the process read at its start (for the next image of a hand-over, at the start of that image), 64 lowercase hex digits | always 1; says which file the process that answered serves. Two processes of one build that read different files differ here; the update hook of a Mac reads it in a config update |
 
 ## Not in a release yet
 
 Everything below is on main and not in a released tierstore yet; this page is updated when it
 ships. Do not build alerts on these series until they are in a release.
 
+### The read path of `[cache]`
+
+A build node whose file has `[cache]` (see [configuration](configuration.md#cache)) shows, after
+the cache's own series, the families of section 12 of `docs/design/fetch-cache-serve.md` for the
+fetch engine and its budget (`gets_total`, `bytes_fetched_total`, `budget_ceiling_parts`,
+`parts_in_flight`, `budget_reason` and the rest of the group, with
+`store_copy_generation_mismatch_total`) and for the node cache (`holds`, `evictions_total`,
+`punched_bytes_total` and the rest), each named with the prefix `tierstore_` and with a `# TYPE`
+line. The engine's GET counts, the bytes it fetched, the copies it found at
+another generation, and the budget's ceiling, parts in flight and reason are copied in each time
+the page is read; the evictor counts into its families as it runs. A family no part of this
+release counts into yet stays at 0.
+
 ### v1: changes in the next release
 
 The series of "The build-node cache (v1)" above change as follows, and the cache gains the series
 of the sections after this one. They all start with `tierstore_cache_`.
 
-- Each family gets one `# TYPE` line, before its samples: a counter, or a gauge for `tierstore_cache_bytes`, `tierstore_cache_objects`, `tierstore_cache_fs_free_bytes`, `tierstore_cache_staging_files`, `tierstore_cache_prefetch_queue_depth`, `tierstore_cache_holds_open`, `tierstore_cache_fill_socket_waiting`, `tierstore_cache_fill_socket_running`, `tierstore_cache_upstream_reads_in_flight` and `tierstore_cache_mode`. `tierstore_cache_discarded_at_start_total` is declared a counter that is set once, when the cache is opened.
+- Each family gets one `# TYPE` line, before its samples: a counter, or a gauge for `tierstore_cache_bytes`, `tierstore_cache_objects`, `tierstore_cache_fs_free_bytes`, `tierstore_cache_staging_files`, `tierstore_cache_fill_socket_waiting`, `tierstore_cache_fill_socket_running`, `tierstore_cache_upstream_reads_in_flight` and `tierstore_cache_mode`. `tierstore_cache_discarded_at_start_total` is declared a counter that is set once, when the cache is opened.
 - A read of a kept key that the cache does not serve is one miss on every path, counted right after the lookup and before any call the read itself makes to the upstream (only the HEAD that checks an old hit, with `local_cache.revalidate_after`, comes before the lookup): a ranged GET whose size HEAD to the upstream then fails, a ranged GET of an object over the whole-object limit, a fill that then fails, and every miss of a read-only cache. So a ranged GET whose HEAD fails now counts a miss. A range past the end of a held object is still neither a hit nor a miss.
 - The bytes the cache fetched from the upstream are `tierstore_cache_upstream_bytes_read_total`, in the next section.
 
@@ -355,8 +362,8 @@ of the sections after this one. They all start with `tierstore_cache_`.
 
 What they do not count:
 
-- A fill reads the upstream in ranged chunks, so `op="get"` counts calls, not objects: an object of 350 bytes filled in chunks of 100 is four GET calls. A pass-through read (a key the cache does not keep, a range over the whole-object limit, the rest of a read after a fill that was given up) is read in chunks of the same size, one GET each.
-- `op="head"` counts the cache's own HEADs as well as the clients': the size before a ranged fill, the HEAD of a fill before its GETs and, for a key not named by its content, a second one after them, the HEAD that checks an old hit (`local_cache.revalidate_after`), the two HEADs that hold a pass-through read to one version (before the first chunk and after the last: every pass-through read without a range makes them, and a ranged one whose range is over one chunk), the HEAD before a create-only put, and the HEAD after a put is acknowledged only when the upstream's answer to the put gave no tag (an S3 upstream's answer has the `ETag`, so a put to one makes no HEAD after it). `head_hits_total` and `head_misses_total` count only the HEADs the cache is asked for, which include the HEAD that the S3 front sends before each GET. So `head_hits_total + head_misses_total` is a lookup rate, not a rate of HEAD requests from clients.
+- A miss of the S3 front, whole or ranged, and its pass-through reads (a key the cache does not keep, a range over the whole-object limit, a key whose copy or fill is running) are one GET each, and no HEAD. A fill (of `get_stream`, of a range's whole object, of the core) reads the upstream in ranged chunks, so `op="get"` counts calls, not objects: an object of 350 bytes filled in chunks of 100 is four GET calls. A pass-through read of `get_stream` is read in chunks of the same size, one GET each.
+- `op="head"` counts the cache's own HEADs as well as the clients': the size before a ranged fill, the HEAD of a fill before its GETs and, for a key not named by its content, a second one after them, the HEAD that checks an old hit (`local_cache.revalidate_after`), the two HEADs that hold a pass-through read to one version (before the first chunk and after the last: every pass-through read without a range makes them, and a ranged one whose range is over one chunk), the HEAD before a create-only put, and the HEAD after a put is acknowledged only when the upstream's answer to the put gave no tag (an S3 upstream's answer has the `ETag`, so a put to one makes no HEAD after it). These HEADs of a fill and of a pass-through are made by `get_stream` and by fills, never by a miss of the S3 front. `head_hits_total` and `head_misses_total` count only the HEADs the cache is asked for, which include the HEAD that the S3 front makes before a GET of a held key (a GET that misses makes none). So `head_hits_total + head_misses_total` is a lookup rate, not a rate of HEAD requests from clients.
 - A HEAD of an old hit that the check finds the same, or cannot make, is a head hit; one the check finds changed or gone is a head miss, answered by the check's HEAD. A HEAD of a held key that a read-only cache finds changed on disk (the holder of the directory put the object again) is a head miss, answered by an upstream HEAD. A HEAD of a key the cache does not keep is a miss, and one of a reserved key is refused and is neither.
 - A listing without pages counts one `list` call, and a paged listing counts one for each page it asks the upstream for, the pages that make up for reserved keys left out included. Each page of `list_uploads` counts one. A listing under a reserved prefix asks the upstream nothing and counts nothing.
 - Not counted at all: deletes, creating and aborting uploads, sending a part, listing the parts of an upload, the start-up probe, and retries made inside a backend wrapper.
@@ -385,7 +392,7 @@ A body that fails part way, such as that of a client that goes away, fails the p
 
 What they do not count:
 
-- Before sending a create-only put, the cache sends the upstream a HEAD, unless `local_cache.head_before_put` is `false`; a plain put sends none. A key the HEAD finds is answered "already exists" without a put reaching the upstream: it counts in `write_exists_total` only, not as `put_failures` with reason `exists`. That reason counts the races the HEAD did not see.
+- Before sending a create-only put, the cache sends the upstream a HEAD when `local_cache.head_before_put` is `true`, or is left out and the upstream is a proxy of two tiers in the process (not an `s3` upstream); a plain put sends none. A key the HEAD finds is answered "already exists" without a put reaching the upstream: it counts in `write_exists_total` only, not as `put_failures` with reason `exists`. That reason counts the races the HEAD did not see.
 - A HEAD before a put that fails with anything but "not found" fails the put although no put was sent. It counts under `put_failures` with the reason its error maps to (`unavailable`, `full`, `other`), and in `upstream_reads_total{op="head"}`.
 - A part that fails, a delete, an abort and a part's retry are not failures here. A part that is accepted counts its bytes even if the upload is never completed, and a client's retry of an accepted part counts them twice.
 - A completion counts one put and no bytes of its own: the bytes are those of its parts.
@@ -448,11 +455,12 @@ are first opened, as with `"none"`. A release of a source drops its queued reads
 | name | type | labels | value |
 |---|---|---|---|
 | `tierstore_provider_prefetch_queued_bytes` | gauge | none | the bytes of heap the reads queued by every source's `Prepare` hold now (the reads and their spans; not the pack names they share) |
+| `tierstore_provider_prefetch_queued_bytes_limit` | gauge | none | the bound those bytes are held under, 268435456 (256 MiB); shown once the node's mount provider has started (a node with no `[trees]` table has none) |
 | `tierstore_provider_prefetch_skipped_total` | counter | none | the sources whose reads were not queued because they did not fit under the bound |
 
 ```promql
 # The queued reads near their bound: the upstream is slow to answer the node's reads.
-tierstore_provider_prefetch_queued_bytes > 200 * 1024 * 1024
+tierstore_provider_prefetch_queued_bytes > 0.8 * tierstore_provider_prefetch_queued_bytes_limit
 # Sources prepared with no read queued: their files are read when first opened.
 increase(tierstore_provider_prefetch_skipped_total[10m]) > 0
 ```
@@ -468,14 +476,19 @@ turn, and a `Mount` of their source waits for them as for any preparation.
 | name | type | labels | value |
 |---|---|---|---|
 | `tierstore_provider_sources` | gauge | none | the sources the provider holds now |
+| `tierstore_provider_sources_limit` | gauge | none | the most it holds, `trees.max_sources` as the node started with it |
 | `tierstore_provider_preparing` | gauge | none | the preparations that read their list or make their tree now |
+| `tierstore_provider_preparing_limit` | gauge | none | the most that do at once, `trees.prepare_concurrency` as the node started with it |
 | `tierstore_provider_prepare_refused_total` | counter | none | the `Prepare` calls of a new source refused because the provider held `trees.max_sources` |
+
+The two limits are shown once the node's mount provider has started, as is the limit of the queued
+reads above; a node with no `[trees]` table has none of the three.
 
 ```promql
 # Sources that jobs prepare and never release or sweep: the table fills toward its bound.
-tierstore_provider_sources > 0.8 * 16384
+tierstore_provider_sources > 0.8 * tierstore_provider_sources_limit
 # Preparations at their bound: Mounts wait for a turn.
-tierstore_provider_preparing >= 8
+tierstore_provider_preparing >= tierstore_provider_preparing_limit
 ```
 
 ### The bounds of the S3 front
@@ -489,15 +502,72 @@ answered 503 `SlowDown`). Every process with an S3 front has these series.
 | name | type | labels | value |
 |---|---|---|---|
 | `tierstore_s3_connections_open` | gauge | none | the connections of the S3 front open now, those waiting for a request included |
+| `tierstore_s3_connections_limit` | gauge | none | the most that may be open, `server.max_connections` as the process started with it |
 | `tierstore_s3_reads_in_flight` | gauge | none | the GETs of objects whose answers hold a permit now, from before the object is opened until the answer is over |
+| `tierstore_s3_reads_limit` | gauge | none | the most that may hold one, `server.max_concurrent_reads` as the process started with it |
 | `tierstore_s3_reads_refused_total` | counter | none | the GETs answered 503 `SlowDown` because every permit of the reads was taken |
 | `tierstore_s3_bodies_in_flight` | gauge | none | the request bodies, streamed or read whole, that hold a permit now |
+| `tierstore_s3_bodies_limit` | gauge | none | the most that may hold one, `server.max_concurrent_puts` as the process started with it |
 
 ```promql
 # Reads refused for want of a permit: raise server.max_concurrent_reads, or add nodes.
 increase(tierstore_s3_reads_refused_total[5m]) > 0
+# Reads near their bound: the next GETs will be refused.
+tierstore_s3_reads_in_flight > 0.9 * tierstore_s3_reads_limit
 # Connections near their bound: new clients wait in the listen queue.
-tierstore_s3_connections_open > 0.9 * 8192
+tierstore_s3_connections_open > 0.9 * tierstore_s3_connections_limit
+# Bodies near their bound: the next puts wait for a permit, then are refused.
+tierstore_s3_bodies_in_flight > 0.9 * tierstore_s3_bodies_limit
+```
+
+### The process
+
+The `/metricz` of the `tierstore` binary has the process's own figures, after the families of
+the S3 front and before `tierstore_build_info`, under the names the standard Prometheus clients
+give them, so that any dashboard or alert written for those (the "process" panels of most
+Prometheus and Grafana setups, `process-exporter`-style queries) reads tierstore's. They are not
+`tierstore_` series: a scrape sees them beside the series of every other program that exports them,
+and they need no tierstore-specific rule.
+
+| name | type | labels | value |
+|---|---|---|---|
+| `process_resident_memory_bytes` | gauge | none | the bytes of memory resident now: what the kernel holds for the process in RAM, which a watch on a node's memory reads |
+| `process_virtual_memory_bytes` | gauge | none | the bytes of its virtual address space now |
+| `process_start_time_seconds` | gauge | none | when it started, in seconds since the Unix epoch, told in whole seconds of the boot or start time and so up to a second early; read at the first scrape and kept for the life of the process, so a change is a restart |
+| `process_cpu_seconds_total` | counter | none | the CPU time it has used, user and system together, in seconds |
+| `process_open_fds` | gauge | none | the file descriptors it has open now |
+
+Where each comes from, and what each system cannot give:
+
+| figure | Linux | macOS |
+|---|---|---|
+| resident memory | `rss` of `/proc/self/stat` (field 24), in pages, times the page size | not shown |
+| virtual memory | `vsize` of `/proc/self/stat` (field 23) | not shown |
+| start | `starttime` of `/proc/self/stat` (field 22), in clock ticks after the boot, plus `btime` of `/proc/stat`, as read at the first scrape (the kernel moves `btime` when the wall clock is stepped) | not shown |
+| CPU time | `utime` and `stime` of `/proc/self/stat` (fields 14 and 15), in clock ticks | not shown |
+| open descriptors | the entries of `/proc/self/fd`, the one the list is read through included, as the standard clients count them | the entries of `/dev/fd`, counted the same way |
+
+On macOS the memory, the start and the CPU time of a process come only from `proc_pidinfo` and the
+task's information, calls that need `unsafe` code, which tierstore does not add, or a crate this
+release does not build with; so a Mac shows `process_open_fds` alone, and a watch of a Mac's memory
+reads the host's own exporter until those lines are added.
+
+A figure that cannot be read (a file of procfs missing or not in the form above, a call that
+fails, a count that does not fit) has no line, neither its `# TYPE` line nor a sample: it is never
+printed as a number it is not. So is a resident or virtual memory or a start of zero, which a
+running process cannot have. On another system there is none of them. A server that a program
+builds with `Server::new` (the library; the tests of this crate) shows none either: the binary's
+servers read their own process.
+
+```promql
+# A tierstore over 20 GiB resident: the watch of a node's memory.
+process_resident_memory_bytes{job="tierstore"} > 20 * 1024 * 1024 * 1024
+# Its growth over an hour, which a leak shows as a slope that does not level off.
+deriv(process_resident_memory_bytes{job="tierstore"}[1h])
+# The cores it keeps busy.
+rate(process_cpu_seconds_total{job="tierstore"}[5m])
+# A restart in the last hour.
+changes(process_start_time_seconds{job="tierstore"}[1h]) > 0
 ```
 
 ### Build node: request to start
@@ -524,7 +594,6 @@ What it does not count:
 
 - A run whose command never looks inside its trees, and a run released or swept first.
 - A run whose `Prepare` this process did not take. This happens when the process started after it, when the run's request was forgotten because 4096 runs were kept at once (the oldest is forgotten first), or when an `fs` report was lost. A report is lost when 1024 reports wait at once, or when the cache is not answering the mount.
-- A tree placed through the trees API rather than the provider.
 
 A report that waits while the cache is not answering the mount (an update of the node's tierstore) ends its
 span when the node takes it, so such a span is longer than the job's real start.
@@ -540,6 +609,40 @@ The 99th percentile, over an hour:
 
 ```promql
 histogram_quantile(0.99, sum by (le) (rate(tierstore_request_to_start_seconds_bucket[1h])))
+```
+
+### Build node: the steps of a preparation
+
+The mount provider times each preparation of a source on the node's clock, to the millisecond,
+from the `Prepare` that began it: the wait for one of the node's `trees.prepare_concurrency` turns,
+the read of the tree's L2 sidecar, the read of its list when the sidecar is not there, the parse
+(the check of what was read and the walk of it, with the wait for the thread that does them) and
+the place (the tree store's create). The two families are in the cache's block, with a `# TYPE`
+line, on every process with a cache, and stay at zero on one that serves no provider. The same
+times are in the answer to `Mount` (`MountResponse.prepare_ms` and `prepare_steps`, named as the
+`step` label), for a tree this process placed.
+
+| name | type | labels | what it says |
+|---|---|---|---|
+| `tierstore_prepare_seconds` | histogram | `le` (on `_bucket`): `0.001`, `0.002`, `0.005`, `0.01`, `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10`, `30`, `60`, `+Inf` | one sample per tree placed: the seconds from the `Prepare` that began its preparation to the tree placed |
+| `tierstore_prepare_seconds_bucket` | counter | `le` | the trees placed at or under `le` seconds |
+| `tierstore_prepare_seconds_sum` | counter | none | the seconds of every sample, to the millisecond |
+| `tierstore_prepare_seconds_count` | counter | none | the trees placed |
+| `tierstore_prepare_step_seconds` | histogram | `step`: `turn`, `sidecar`, `list`, `parse`, `place`; `le` (on `_bucket`) as above | one sample per step a preparation ended: the seconds the step took |
+| `tierstore_prepare_step_seconds_bucket` | counter | `step`, `le` | the steps at or under `le` seconds |
+| `tierstore_prepare_step_seconds_sum` | counter | `step` | the seconds of every sample of the step, to the millisecond |
+| `tierstore_prepare_step_seconds_count` | counter | `step` | the steps ended |
+
+A step is sampled when it ends: a read whatever it found (the object, none, a failure), the parse
+once the list is checked and walked, the place once the tree is placed. What it does not count:
+
+- A step a release of the source cut short, and a parse or place that refused the tree.
+- The read of a sidecar of a tree this process placed from its list for want of one: the provider remembers up to 4096 such trees, the oldest forgotten first, and reads their list at once. Such a preparation still counts in `tierstore_l2_sidecar_missing_total` (below).
+
+The median of each step, over an hour:
+
+```promql
+histogram_quantile(0.5, sum by (step, le) (rate(tierstore_prepare_step_seconds_bucket[1h])))
 ```
 
 ### Build node: tree lists the mount provider refused
@@ -608,7 +711,7 @@ sum by (instance) (increase(tierstore_provider_unavailable_total{reason="no_fs"}
 
 A lookup of `trees/<digest>` that no run has attached reads the tree's manifests (or the one tree
 list it is) and attaches it
-(see [the virtual build file system](operations.md#the-virtual-build-file-system)). `tierstore fs`
+(see [the virtual build file system](operations.md#the-virtual-build-file-system)). the file system of the node's `fs` interface
 reports to the node's cache how long each such attach took, where the manifests of
 each read of a tree came from and how many levels and rounds of fills each read took, and the node's
 cache counts the reports in its block; the node also times each fill of a manifest it makes itself.
@@ -680,7 +783,7 @@ sum(increase(tierstore_fs_manifest_fill_seconds_sum[1h])) / sum(increase(tiersto
 
 ### Build node: the mount's descriptors
 
-`tierstore fs` shares one descriptor per cache file (a blob or a pack) across all its open handles,
+The file system of the `fs` interface shares one descriptor per cache file (a blob or a pack) across all its open handles,
 and at each look for idle trees (every quarter of `fs.tree_idle_secs`, at most a minute apart: a
 minute by default) reports to the node's cache how many cache files it holds open and
 how many opens failed for lack of descriptors since its previous report (the cache file could not
@@ -713,7 +816,7 @@ increase(tierstore_fs_open_descriptor_failures_total[1h]) > 0
 
 ### Build node: the opens of files
 
-`tierstore fs` times every open of a file of a tree, from the arrival of its request to its answer
+The file system of the `fs` interface times every open of a file of a tree, from the arrival of its request to its answer
 on the mount's clock, to the millisecond, and counts the opens waiting for an answer. Over FUSE that
 is an `OPEN`, answered at once by the reader that read it or parked until the node answers a fill;
 over NFS, which has no open, it is the fill of the file's descriptor that the first read of the file
@@ -721,7 +824,7 @@ starts, from that read's arrival. The mount reports the counts to the node's cac
 each look for idle trees (every quarter of `fs.tree_idle_secs`, at most a minute apart: a minute by
 default) and when its readers stop for a hand-over or a restart, as running totals of the process;
 the node adds what each process's totals grew by since its previous report, so a report that was
-lost loses nothing the next one carries, and the two processes of a hand-over, reporting in turns,
+lost loses nothing the next one carries, and the two instances of a hand-over, reporting in turns,
 are each counted once. The families are on every process with a cache, with a `# TYPE` line, and
 stay at zero on a node whose mount reports nothing. The buckets are those of the attach histogram
 above. The node keeps at most 64 mounts, as for the descriptors.
@@ -753,9 +856,9 @@ histogram_quantile(0.99, sum by (source, le) (rate(tierstore_fs_open_seconds_buc
 
 ### Build node: the mapped tree lists
 
-`tierstore fs` reads the tree of a placement that is a version 2 tree list from a read-only mapping
+The file system of the `fs` interface reads the tree of a placement that is a version 2 tree list from a read-only mapping
 of its image file, one mapping per list however many of its trees show it, shared with the node's
-tree store where the mount runs in the node's process. It keeps the bytes of those mappings, in
+tree store, as the mount runs in the node's process. It keeps the bytes of those mappings, in
 whole pages and each list once, under `fs.tree_list_ram_bytes` (512 MiB by default): before a list
 is attached it releases, the least recently used first, the lists that no run attaches and no
 request is reading, and a list that still does not fit is mapped past the cap and counted (see
@@ -779,8 +882,8 @@ The node keeps at most 64 mounts, as for the descriptors.
 What they do not count: a report that was lost, so a gauge may be a minute old; the trees of
 manifests, whose memory is in the line of the trees in memory
 ([operations](operations.md#the-virtual-build-file-system)); the lists the tree store of the node
-maps where the mount runs in a process of its own (`tierstore fs`), which are mapped, and counted
-nowhere, in the node's process. A release of a list the tree store also holds (its placement still
+maps, which are mapped in the node's process, are counted
+nowhere. A release of a list the tree store also holds (its placement still
 has a lease or another holder) frees no bytes until the store lets it go too. A node of an earlier
 release answers the report `refused unknown request`, which the mount ignores.
 
@@ -792,7 +895,7 @@ increase(tierstore_fs_tree_list_over_cap_total[1h]) > 0
 
 ### Build node: the requests of the mount
 
-`tierstore fs` times every request its frontend answers, from the request's arrival to its answer
+The file system of the `fs` interface times every request its frontend answers, from the request's arrival to its answer
 on the mount's clock, to the millisecond, by its kind, for the requests by kind and their latency
 of the Q-B measurement (`docs/design/virtual-build-fs.md`, section 11). Over FUSE a request is
 one the session hands the frontend, by its opcode, answered at once by the reader that read it or
@@ -831,7 +934,7 @@ histogram_quantile(0.99, sum by (kind, le) (rate(tierstore_fs_request_seconds_bu
 
 ### Build node: the attaches and detaches of runs
 
-`tierstore fs` times each `attach <digest> for <run>` and each `detach <run>` of its control
+The file system of the `fs` interface times each `attach <digest> for <run>` and each `detach <run>` of its control
 socket, from the request to its answer on the mount's clock, to the millisecond, and splits each
 attach into three parts that add up to it, the `attach_ms` and `detach_ms` of the Q-B measurement
 (`docs/design/virtual-build-fs.md`, section 11): the **fetch**, to the end of the last manifest
@@ -869,6 +972,36 @@ The share of an attach's time that is its fetch, over an hour:
 
 ```promql
 sum(increase(tierstore_fs_run_attach_part_seconds_sum{part="fetch",outcome="ok"}[1h])) / sum(increase(tierstore_fs_run_attach_seconds_sum{outcome="ok"}[1h]))
+```
+
+### Commits of the put directory
+
+A commit is a rename of a `.part` name of the put directory to a final one, which uploads the
+staged file through the node's cache (`local_cache/commits.rs`). It is timed on the put directory's
+clock from the rename to its answer, and split into four parts that add up to it: the **wait** for
+another commit of the file or of the key to end; the **hash**, the check of the staged file and
+its SHA-256 (nothing to read when every write to the file was the next one, the whole file read
+again when one was not); the **upload**, the put through the cache, asked again while the answer
+allows (the PUT, and the link of the file into the cache; the copy the cache keeps is finished on a
+task of its own, which the commit does not wait for); and the **record**, the answer written to the
+put directory's journal and the staged name removed. A commit is reported once its upload has begun;
+a rename refused before it is not. The buckets are those of the attach histogram above.
+
+| name | type | labels | what it says |
+|---|---|---|---|
+| `tierstore_fs_put_commit_seconds` | histogram | `outcome`: `ok`, `failed`; `le` on `_bucket` | one sample per commit: the seconds from the rename to its answer. `ok` is a commit that answered success, `failed` one that did not (the upstream refused the bytes, or did not take them by the commit deadline) |
+| `tierstore_fs_put_commit_seconds_bucket` | counter | `outcome`, `le` | the commits of that outcome at or under `le` seconds |
+| `tierstore_fs_put_commit_seconds_sum` | counter | `outcome` | their seconds |
+| `tierstore_fs_put_commit_seconds_count` | counter | `outcome` | the commits of that outcome |
+| `tierstore_fs_put_commit_part_seconds` | histogram | `part`: `wait`, `hash`, `upload`, `record`; `outcome`: `ok`, `failed`; `le` on `_bucket` | one sample of each part per commit, under the commit's outcome: the seconds of that part |
+| `tierstore_fs_put_commit_part_seconds_bucket` | counter | `part`, `outcome`, `le` | those parts at or under `le` seconds |
+| `tierstore_fs_put_commit_part_seconds_sum` | counter | `part`, `outcome` | their seconds |
+| `tierstore_fs_put_commit_part_seconds_count` | counter | `part`, `outcome` | those parts: the commits of that outcome |
+
+The share of the commits' time that is their upload, over an hour:
+
+```promql
+sum(increase(tierstore_fs_put_commit_part_seconds_sum{part="upload",outcome="ok"}[1h])) / sum(increase(tierstore_fs_put_commit_seconds_sum{outcome="ok"}[1h]))
 ```
 
 ## Cache queries (v1)

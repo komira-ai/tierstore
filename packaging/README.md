@@ -480,8 +480,9 @@ by a task of its own through a queue of at most 16 chunks and 4 MiB (the bytes b
 whatever the size of the chunks; at most `max_concurrent_keeps` times 4 MiB in all), so a slow or
 hung disk never makes the upload wait: the copy is dropped instead. Once the upstream has
 acknowledged the object, the rest of the keep runs on its own task, so a client that goes away at
-that point does not leave a half-made copy. The put waits for that task for `keep_wait` and is then
-answered; the task ends within `keep_deadline` with the object kept or abandoned. A read of a key
+that point does not leave a half-made copy. The put is answered when the upstream has answered
+(or, with `keep_wait` set, after waiting that long for the task at most); the task ends within
+`keep_deadline` with the object kept or abandoned. A read of a key
 whose copy is still being made never waits for it: it is answered from the upstream. The eviction
 pass that a kept object may call for runs on its own task, and the put does not wait for it. A link
 that is under way when a copy is abandoned cannot be called back and is undone when it ends; if its
@@ -630,7 +631,7 @@ put 403.
 | `local_cache.free_floor` | percent of the file system that is kept free (0 to 99, default 10): below it a pass evicts, even under the budget; it does not stop a fill, and `budget` may not be above the file system's size less the floor (exit status 2), unless its size cannot be read or is 0, which the start warns of and does not judge |
 | `local_cache.max_concurrent_fills` | the most fills that run at once (1 to 64, default 4); a miss that finds them all running is served from the upstream and kept nowhere |
 | `local_cache.max_concurrent_keeps` | the most puts (create-only or plain) that are copied into the cache at once (1 to 64, default 8), apart from the fills; a put that finds them all running succeeds and is not kept |
-| `local_cache.keep_wait` | the longest a put waits, once the upstream has the object, for its copy to be put in the cache (default `5s`, above 0). Past it the put is answered 200 and the copy is finished in the background; counted in `tierstore_cache_keeps_expired_total`. Safe because the upstream already holds the object: a read of it that misses costs only the trip, so read-your-write on the node is best effort past this wait |
+| `local_cache.keep_wait` | the longest a put waits, once the upstream has the object, for its copy to be put in the cache (default `0s`: the put is answered when the upstream has answered). Past it the put is answered 200 and the copy is finished in the background; counted in `tierstore_cache_keeps_expired_total`. Safe because the upstream already holds the object: a read of it that misses costs only the trip, so read-your-write on the node is best effort past this wait |
 | `local_cache.keep_deadline` | the longest a copy takes in all, from the upstream's acknowledgement (default `60s`, above 0 and not below `keep_wait`); a copy that is not done by then (a hung disk or upstream) is abandoned: its stage file is removed, its slot and room are given back, and it is counted as `deadline` |
 | `local_cache.write_through` | `false` by default: a read cache that refuses every write with 403 before the role of the key is looked at. `true`: the node takes the writes its keys may do and sends each to the upstream, which must be written with a key that may write; the upstream is not tested at start |
 | `local_cache.whole_fill_limit` | the most an object may be for a ranged read of it to fill the whole of it: a number or a size such as `"512MiB"`, from 1 byte to the `budget` (default 64 MiB); a larger object is passed through and kept nowhere. A fill reads 8 MiB at a time whatever the limit, so raising it does not raise the memory of the fills |
@@ -649,16 +650,8 @@ put 403.
 | `local_cache.fill_socket_concurrency` | the most fills of the file system the cache runs at once (1 to 1024, default 16), a pool apart from `max_concurrent_fills` |
 | `local_cache.fill_socket_wait` | the longest a fill of the file system waits for a permit of that pool (1ms to 1h, default `60s`) |
 | `local_cache.put_ingest` | a Mac's: the root of the jobs' put directories (`cas/b/<build>/<nonce>`), whose committed objects the node stores and removes; an absolute path apart from the cache, and it needs `write_through = true` (default none: nothing is ingested; see `crates/tierstore/docs/operations.md`, "The put ingest") |
-| `local_cache.prefetch_concurrency` | the blobs the prefetch queue fills at once (0 to 64, default 2; 0 turns the queue off), a pool apart from the pools of the reads; a build node's key (not in a release yet) |
-| `local_cache.prefetch_queue` | the most blobs that may wait in the prefetch queue (1 to 1000000, default 16384); past it a blob is turned away |
-| `local_cache.prefetch_queue_ttl` | the longest a blob waits in the prefetch queue (1s to 1h, default `120s`); older, it is dropped when its turn comes |
-| `local_cache.hydrate_max_trees` | the most trees one call may expand into the queue (1 to 4096, default 64); a call with more is refused whole |
-| `local_cache.hydrate_max_blobs` | the most blobs one call may queue, all its trees together (1 to 10000000, default 500000); a file that does not fit in what is left is left out and the walk goes on |
-| `local_cache.hydrate_max_bytes` | the most bytes of the blobs one call may queue (1MiB to 1TiB, default `32GiB`); a file that does not fit in what is left is left out and the walk goes on |
-| `local_cache.hold_max` | the longest a hold of the prefetch queue lives (1m to 24h, default `4h`); the time a caller asks for is cut to it |
-| `local_cache.hold_max_count` | the most holds open at once (1 to 100000, default 256); one more is turned away |
 | `local_cache.revalidate_after` | how old a hit may be (since its entry was filled or last checked) before one HEAD to the upstream checks it, comparing the version and never reading the body; unset, the default, never checks, and `0s` checks every hit. A changed or missing object drops the entry and the read goes upstream; a HEAD that fails serves the cached copy and is logged and counted |
-| `local_cache.head_before_put` | `true` by default: a create-only put first asks the upstream for the key with one HEAD and refuses a key it holds before the body is read. `false`: the put goes to the upstream as it is; for an upstream that refuses a key it holds before it reads the body (a proxy whose format is `active-marks`), where the HEAD is three requests more for every put of a new key |
+| `local_cache.head_before_put` | `true`: a create-only put first asks the upstream for the key with one HEAD and refuses a key it holds before the body is read. `false`: the put goes to the upstream as it is; for an upstream that refuses a key it holds before it reads the body (a proxy whose format is `active-marks`), where the HEAD is three requests more for every put of a new key. Left out (the default), only a proxy of two tiers in the process is asked; an `s3` upstream is not, as S3 refuses a key it holds by the put's own `If-None-Match: *`. Set `true` for an `s3` upstream that is the front of a tierstore proxy under the entry protocol |
 | `cold_store.endpoints` | a list of exactly one endpoint, in place of `endpoint`: several are refused as not supported yet, since the cache reads from one upstream |
 
 `[cold_store]` is the upstream: any `kind` (an `s3` bucket, with `endpoint` and a `credentials_file`
@@ -710,8 +703,9 @@ params = { socket = "/var/lib/tierstore/provider.sock", mountpoint = "/run/tiers
 
 `mountpoint` is the node's file system mount, under which the provider places each job's tree:
 the `fs` interface's `params.mountpoint` in the same file. Since 0.3.196 `tierstore fs` is no longer
-a process of its own, so a file with a `mount-provider` entry and no `fs` interface has no process
-serving the mount, and the load refuses it. jobscheduler's agent on the node takes the socket and the provider's directory as a
+a process of its own (it exits 2 and names the interface; the unit that ran it is gone), so a file
+with a `mount-provider` entry and no `fs` interface has no process serving the mount, and the load
+refuses it. jobscheduler's agent on the node takes the socket and the provider's directory as a
 read-only mount root, in flags of its own:
 
 ```text
@@ -727,28 +721,28 @@ its answers means to a job, is in `crates/tierstore/docs/operations.md`, "The mo
 
 ### A unit that needs the mount
 
-The mount at `/run/tierstore/fs` is held by one of two instances, `tierstore-fs@a` or
-`tierstore-fs@b`, and every update that hands the fs process over moves it to the other letter. A
-unit that needs the mount (jobscheduler's agent on a build node, say) names both letters, in a
-drop-in of its own:
+The mount at `/run/tierstore/fs` is made by the one process, which is `tierstore@a` or
+`tierstore@b`, and every update moves it to the other letter. A unit that needs the mount
+(jobscheduler's agent on a build node, say) names both letters, in a drop-in of its own:
 
 ```ini
 [Unit]
-Wants=tierstore-fs@a.service tierstore-fs@b.service
-After=tierstore-fs@a.service tierstore-fs@b.service
+Wants=tierstore@a.service tierstore@b.service
+After=tierstore@a.service tierstore@b.service
 ```
 
 This is right for either letter, at boot and after any number of updates, with nothing to edit:
-each instance starts only when its marker (`/var/lib/tierstore/run-fs-<letter>`) is there, and
-only the letter that holds the mount has one, so the `Wants=` starts that one and the other is
-skipped (a start whose condition fails is not a failure, and it fails nothing that wants it). The
-unit is `Type=notify` and says `READY=1` only once it has made or taken the mount, so `After=`
-orders the unit after the mount is there. A unit that names one letter is right only until the
-next hand-over: after it, its `Wants=` starts nothing and its `After=` orders it after nothing.
+each instance starts only when its marker (`/var/lib/tierstore/run-<letter>`) is there, and only
+the letter the update hook's record names has one, so the `Wants=` starts that one and the other
+is skipped (a start whose condition fails is not a failure, and it fails nothing that wants it).
+The unit is `Type=simple`, so `After=` orders the unit after the process has started, not after
+it has made the mount; a unit that must see the mount waits for it. A unit that names one letter
+is right only until the next update: after it, its `Wants=` starts nothing and its `After=` orders
+it after nothing.
 
 Use `Wants=`, not `Requires=` or `BindsTo=`: after a hand-over the old instance ends by itself, and
 a unit bound to it would be stopped with it. Do not name the mount point instead
-(`RequiresMountsFor=/run/tierstore/fs`): the fs process makes the mount itself, through
+(`RequiresMountsFor=/run/tierstore/fs`): the process makes the mount itself, through
 `/dev/fuse`, so systemd knows `run-tierstore-fs.mount` only while the mount exists, and at boot
 there is no such unit to order after. The package ships no target of its own for the same reason
 the two letters are enough: a target would only collect the same two `Wants=`.

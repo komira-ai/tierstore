@@ -377,13 +377,23 @@ const RELEASE_DEFECTS: &[(&str, &str, &str)] = &[
     ),
     ("  workflow_dispatch:", "  workflow_call:", "triggers"),
     (
+        "workflows: [ci, artifacts, beta]",
         "workflows: [ci, artifacts]",
-        "workflows: [ci]",
         "workflow_run.workflows",
     ),
     (
-        "workflows: [ci, artifacts]",
-        "workflows: [artifacts]",
+        "workflows: [ci, artifacts, beta]",
+        "workflows: [ci, beta]",
+        "workflow_run.workflows",
+    ),
+    (
+        "workflows: [ci, artifacts, beta]",
+        "workflows: [artifacts, beta]",
+        "workflow_run.workflows",
+    ),
+    (
+        "workflows: [ci, artifacts, beta]",
+        "workflows: [ci, artifacts, beta, farm]",
         "workflow_run.workflows",
     ),
     (

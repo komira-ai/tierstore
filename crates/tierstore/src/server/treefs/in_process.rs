@@ -274,7 +274,7 @@ impl InProcess {
     /// Pins `blobs` for `tree` of `mount`, once the cache is read-write: `ok <pinned> <refused>
     /// <absent>` (the blobs now pinned by the tree, the blobs refused for the cache's
     /// `pin_limit`, the blobs the cache does not hold), or the words of the refusal (`read-only`,
-    /// or that the mount id `hold`, which the cache's holds pin under, is reserved).
+    /// or that the mount id `hold`, which the cache reserves, may not be named).
     ///
     /// # Errors
     /// The cache did not become read-write in `fetch_timeout`.
@@ -474,6 +474,7 @@ impl InProcess {
             Report::Requests(requests) => self.cache.requests_reported(*requests),
             Report::RunAttached(attach) => self.cache.run_attached(attach),
             Report::RunDetached(detach) => self.cache.run_detached(detach),
+            Report::PutCommitted(commit) => self.cache.put_committed(commit),
         }
     }
 
@@ -505,7 +506,7 @@ impl InProcess {
 }
 
 /// The answer to a pin request: `ok` and the numbers, or the words of the failure: a read-only
-/// cache, or the mount id of the holds.
+/// cache, or the reserved mount id `hold`.
 fn pinned(done: Result<String, PinError>) -> String {
     match done {
         Ok(numbers) => format!("ok {numbers}"),

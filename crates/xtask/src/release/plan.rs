@@ -15,14 +15,15 @@
 //!   tag is a floor, not a pin: it does not stop the bump, so a file nobody updated never makes a
 //!   push fail on a tag that exists. The plan then walks the first-parent history of the tip,
 //!   newest first, down to the highest tag (at most [`WALK_LIMIT`] commits), and releases the
-//!   first commit that is ready: it has a successful push run of both [`BUILD_WORKFLOW`] and
-//!   [`CI_WORKFLOW`], and its build run recorded the version of that tag, so its binary says
-//!   the tag. A commit built under another version (a release was published between its build
-//!   and now, see [`stamped`]) is passed over: the release of a newer commit carries its
-//!   changes. No release when no commit is ready, or when everything since the highest release
-//!   tag up to the ready commit is under [`DOCS_PATHS`]. The change is measured from the highest
-//!   tag, not from the push, so the code of a push whose run was replaced, failed or passed over
-//!   goes out with the next release.
+//!   first commit that is ready: it has a successful push run of each of [`BUILD_WORKFLOW`],
+//!   [`CI_WORKFLOW`] and [`BETA_WORKFLOW`] (the slow tests on linux-arm64 and macOS), and its
+//!   build run recorded the version of that tag, so its binary says the tag. A commit whose
+//!   beta failed, or has not finished, is passed over, and so is a commit built under another
+//!   version (a release was published between its build and now, see [`stamped`]): the release
+//!   of a newer commit carries its changes. No release when no commit is ready, or when
+//!   everything since the highest release tag up to the ready commit is under [`DOCS_PATHS`].
+//!   The change is measured from the highest tag, not from the push, so the code of a push whose
+//!   run was replaced, failed or passed over goes out with the next release.
 //! - `release manual --repo <owner/repo> --tag <tag> --commit <sha> [--note <text>]
 //!   [--output <file>] [--gh <program>]` ([`manual`]): the same outputs for a run started by
 //!   hand, which names its own tag and commit and is not held by the freeze. It refuses a
@@ -34,7 +35,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::publish::{Gh, is_release_tag};
-use super::{BUILD_WORKFLOW, CI_WORKFLOW, MAIN, append_output, push_run};
+use super::{BETA_WORKFLOW, BUILD_WORKFLOW, CI_WORKFLOW, MAIN, append_output, push_run};
 use crate::Error;
 use crate::build_commit::full_commit;
 
@@ -283,15 +284,17 @@ fn stamped(gh: &dyn Gh, repo: &str, run: u64) -> Result<Option<String>, Error> {
         .map(|v| show(v)[1..].to_owned()))
 }
 
-/// Why `commit` is not released as `tag`; none when it is ready: both workflows have a
+/// Why `commit` is not released as `tag`; none when it is ready: the three workflows have a
 /// successful push run for it, and its build run recorded the version of `tag`.
 fn not_ready(gh: &dyn Gh, repo: &str, commit: &str, tag: &str) -> Result<Option<String>, Error> {
     let waiting = |workflow: &str| format!("no successful push run of {workflow} on {MAIN} yet");
     let Some(run) = push_run(gh, repo, BUILD_WORKFLOW, commit)? else {
         return Ok(Some(waiting(BUILD_WORKFLOW)));
     };
-    if push_run(gh, repo, CI_WORKFLOW, commit)?.is_none() {
-        return Ok(Some(waiting(CI_WORKFLOW)));
+    for workflow in [CI_WORKFLOW, BETA_WORKFLOW] {
+        if push_run(gh, repo, workflow, commit)?.is_none() {
+            return Ok(Some(waiting(workflow)));
+        }
     }
     Ok(match stamped(gh, repo, run)? {
         Some(version) if version == tag[1..] => None,

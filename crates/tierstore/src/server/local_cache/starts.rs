@@ -30,8 +30,10 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 
 use self::list_refusals::ListRefusals;
+use self::prepare_times::PrepareTimes;
 use self::provider_unavailable::ProviderUnavailable;
 use super::attaches::Attaches;
+use super::attaches::commits::Commits;
 use super::attaches::runs::Runs;
 use super::descriptors::Held;
 use super::opens::Opened;
@@ -92,8 +94,12 @@ pub(super) struct Starts {
     pub(super) requests: Answered,
     /// The attaches and detaches of runs the mounts report (`runs`).
     pub(super) runs: Runs,
+    /// The commits of the put directory the file system reports (`commits`).
+    pub(super) commits: Commits,
     /// The tree lists the mount provider refused (`list_refusals`).
     list_refusals: ListRefusals,
+    /// How long the mount provider's preparations take (`prepare_times`).
+    prepare_times: PrepareTimes,
     /// The mount provider's answers `UNAVAILABLE`, by reason (`provider_unavailable`).
     provider_unavailable: ProviderUnavailable,
 }
@@ -154,7 +160,8 @@ impl Starts {
     /// The family in the Prometheus text format: cumulative buckets, the sum in seconds and the
     /// count, all of one moment; then the families of the mounts' reports (`attaches`,
     /// `descriptors`, `opens`, `tree_lists`, `requests`, `runs`), of the provider's refused lists
-    /// (`list_refusals`) and of its answers `UNAVAILABLE` (`provider_unavailable`).
+    /// (`list_refusals`), of the times of its preparations (`prepare_times`) and of its answers
+    /// `UNAVAILABLE` (`provider_unavailable`).
     pub(super) fn render(&self) -> String {
         let state = locked(&self.state);
         let mut text = format!("# TYPE {REQUEST_TO_START} histogram\n");
@@ -173,7 +180,9 @@ impl Starts {
         text.push_str(&self.tree_lists.render());
         text.push_str(&self.requests.render());
         text.push_str(&self.runs.render());
+        text.push_str(&self.commits.render());
         text.push_str(&self.list_refusals.render());
+        text.push_str(&self.prepare_times.render());
         text.push_str(&self.provider_unavailable.render());
         text
     }
@@ -219,6 +228,8 @@ impl LocalCache {
 // Declared here, not in the cache's root module, since the counters are a field of `Starts`.
 #[path = "list_refusals.rs"]
 mod list_refusals;
+#[path = "prepare_times.rs"]
+pub(super) mod prepare_times;
 #[path = "provider_unavailable.rs"]
 pub(super) mod provider_unavailable;
 

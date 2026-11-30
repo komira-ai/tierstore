@@ -17,21 +17,13 @@
 //! free_floor = 10
 //! max_concurrent_fills = 4
 //! max_concurrent_keeps = 8
-//! keep_wait            = "5s"
+//! keep_wait            = "0s"   # how long a put waits for its copy; 0s answers at once
 //! keep_deadline        = "60s"
 //! write_through        = false  # true: take writes and send them to the upstream
 //! # fill_socket        = "/var/lib/tierstore/fill.sock"   # read and ignored: no fill socket is served
 //! # fill_socket_concurrency = 16
 //! # fill_socket_wait        = "60s"
 //! # put_ingest              = "/usr/local/tierstore/put"   # a Mac's: needs write_through = true
-//! # prefetch_concurrency    = 2
-//! # prefetch_queue          = 16384
-//! # prefetch_queue_ttl      = "120s"
-//! # hydrate_max_trees       = 64
-//! # hydrate_max_blobs       = 500000
-//! # hydrate_max_bytes       = "32GiB"
-//! # hold_max                = "4h"
-//! # hold_max_count          = 256
 //!
 //! [cold_store]                  # the upstream: an S3 endpoint
 //! kind             = "s3"
@@ -94,7 +86,6 @@ use super::provider::ProviderFlags;
 use super::provider::config::check_provider_socket;
 use super::put_ingest::config::put_ingest_of;
 use super::treefs::FsSettings;
-use super::trees::TreesFlags;
 
 /// The only layout of the cache directory.
 const LAYOUT: &str = "digest-v1";
@@ -162,8 +153,8 @@ pub(super) struct LocalCacheTable {
     #[serde(default)]
     pub max_concurrent_keeps: Option<u8>,
     /// The longest a put waits for its copy to be put in the cache once the upstream has the
-    /// object, such as `5s` (default `5s`, above 0). Past it the put is answered and the copy is
-    /// finished in the background.
+    /// object, such as `5s` (default `0s`: the put is answered when the upstream has answered).
+    /// Past it the put is answered and the copy is finished in the background.
     #[serde(default)]
     pub keep_wait: Option<Dur>,
     /// The longest a keep runs in all before it is abandoned, such as `60s` (default `60s`,
@@ -211,8 +202,9 @@ pub(super) struct LocalCacheTable {
     /// until the entry is evicted; `0s` checks every hit).
     #[serde(default)]
     pub revalidate_after: Option<Dur>,
-    /// Whether a create-only put asks the upstream for the key before it reads the body
-    /// (default `true`; `false` for an upstream that refuses a key it holds before the body).
+    /// Whether a create-only put asks the upstream for the key before it reads the body (left
+    /// out: only an upstream that refuses a key it holds after the whole body, a proxy of two
+    /// tiers; an S3 store refuses by `If-None-Match`).
     #[serde(default)]
     pub head_before_put: Option<bool>,
     /// The bytes a fill reads from the upstream at a time (4KiB to 1GiB, default 8MiB).
@@ -237,30 +229,6 @@ pub(super) struct LocalCacheTable {
     /// plain directories `cas/b/<build>/<nonce>` (a Mac's). Left out, nothing is ingested.
     #[serde(default)]
     pub put_ingest: Option<std::path::PathBuf>,
-    /// The blobs the prefetch queue fills at once (0 to 64, default 2; 0 turns the queue off).
-    #[serde(default)]
-    pub prefetch_concurrency: Option<u32>,
-    /// The blobs that may wait in the prefetch queue (1 to 1000000, default 16384).
-    #[serde(default)]
-    pub prefetch_queue: Option<u32>,
-    /// The longest a blob waits in the prefetch queue (1s to 1h, default `120s`).
-    #[serde(default)]
-    pub prefetch_queue_ttl: Option<Dur>,
-    /// The trees one call may expand into the queue (1 to 4096, default 64).
-    #[serde(default)]
-    pub hydrate_max_trees: Option<u32>,
-    /// The blobs one call may queue, all its trees together (1 to 10000000, default 500000).
-    #[serde(default)]
-    pub hydrate_max_blobs: Option<u32>,
-    /// The bytes of the blobs one call may queue (1MiB to 1TiB, default 32GiB).
-    #[serde(default)]
-    pub hydrate_max_bytes: Option<Size>,
-    /// The longest a hold of the prefetch queue lives (1m to 24h, default `4h`).
-    #[serde(default)]
-    pub hold_max: Option<Dur>,
-    /// The most holds open at once (1 to 100000, default 256).
-    #[serde(default)]
-    pub hold_max_count: Option<u32>,
 }
 
 /// What a build-node file stands for.
@@ -279,8 +247,6 @@ pub(super) struct CacheSettings {
     pub cache: CacheConfig,
     /// The OCI front, as the `oci` interfaces make it: `listen` is empty for none.
     pub oci: OciFlags,
-    /// The trees front, as the `trees` interfaces make it: `listen` is empty for none.
-    pub trees_front: TreesFlags,
     /// The rate of the scrub in bytes a second: the default if the file gave none; none if the
     /// file turned it off.
     pub scrub_rate: Option<u64>,
@@ -298,6 +264,9 @@ pub(super) struct CacheSettings {
     pub fs: Option<FsSettings>,
     /// The root of the put ingest (`local_cache.put_ingest`), or none.
     pub put_ingest: Option<std::path::PathBuf>,
+    /// The new cache (`[cache]`), whose read path serves the S3 front's large objects; none
+    /// without the table.
+    pub read_path: Option<read_path::ReadPath>,
 }
 
 /// The percent in `value`, or `default`, from `low` to `high`.
@@ -405,11 +374,6 @@ impl CachePart {
             cache.max_concurrent_keeps = usize::from(keeps);
         }
         if let Some(wait) = table.keep_wait {
-            if wait.0.is_zero() {
-                let why =
-                    "must be above 0; a short wait, such as 100ms, keeps the put from waiting";
-                return Err(invalid("local_cache.keep_wait", why));
-            }
             cache.keep_wait = wait.0;
         }
         if let Some(deadline) = table.keep_deadline {
@@ -424,7 +388,7 @@ impl CachePart {
         }
         cache.write_through = table.write_through.unwrap_or(false);
         cache.revalidate_after = table.revalidate_after.map(|after| after.0);
-        cache.head_before_put = table.head_before_put.unwrap_or(true);
+        cache.head_before_put = table.head_before_put;
         config_cache_tuning::apply(&table, &mut cache)?;
         let scrub_min_round = duration(table.scrub_min_round, SCRUB_MIN_ROUND);
         if !scrub_min_round.is_zero() && scrub_min_round < cache.scrub_tick {
@@ -477,7 +441,7 @@ impl CacheSettings {
         let put_ingest = put_ingest_of(&table)?;
         let part = CachePart::new(table, policy)?;
         check_outside_cache(handoff.as_ref(), &part.config.path)?;
-        let (oci, trees_front, provider) = (fronts.oci, fronts.trees, fronts.provider);
+        let (oci, provider) = (fronts.oci, fronts.provider);
         let sockets = [(
             "server.handoff_socket",
             handoff.as_ref().map(|handoff| handoff.socket.as_path()),
@@ -506,13 +470,16 @@ impl CacheSettings {
             cache: part.config,
             scrub_min_round: part.scrub_min_round,
             oci,
-            trees_front,
             scrub_rate: part.scrub_rate,
             handoff,
             trees,
             provider,
             fs,
             put_ingest,
+            read_path: None,
         })
     }
 }
+
+#[path = "config_read_path.rs"]
+pub(super) mod read_path;

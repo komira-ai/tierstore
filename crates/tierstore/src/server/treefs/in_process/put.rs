@@ -19,6 +19,7 @@
 //! object was deleted while the answer was decided; a retry may succeed).
 
 use std::fs::File;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -59,8 +60,8 @@ enum Unfit {
 }
 
 /// The file at `path`, opened without following a link and checked to be a regular file of
-/// `size` bytes.
-fn open(path: &Path, size: u64) -> Result<File, Unfit> {
+/// `size` bytes, and its device and inode.
+fn open(path: &Path, size: u64) -> Result<(File, (u64, u64)), Unfit> {
     // `NONBLOCK` so that a FIFO put in its place does not hold the request; a regular file reads
     // as it would without it.
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
@@ -76,7 +77,7 @@ fn open(path: &Path, size: u64) -> Result<File, Unfit> {
     if meta.len() != size {
         return Err(Unfit::Size(meta.len()));
     }
-    Ok(file)
+    Ok((file, (meta.dev(), meta.ino())))
 }
 
 /// Puts the file at `path` as the object `key` (module docs) and gives the answer.
@@ -87,8 +88,8 @@ pub(super) async fn answer(
     size: u64,
     path: &Path,
 ) -> String {
-    let file = match open(path, size) {
-        Ok(file) => file,
+    let (file, id) = match open(path, size) {
+        Ok(opened) => opened,
         Err(Unfit::Stage(why)) => {
             let shown = path.display();
             tracing::warn!("tierstore: the put of {key} cannot open {shown}: {why}");
@@ -101,18 +102,34 @@ pub(super) async fn answer(
         }
     };
     let file = tokio::fs::File::from_std(file);
-    send(cache, key, sha256, size, file).await
+    send(cache, (key, sha256, size), file, Some((path, id))).await
 }
 
 /// Puts the `size` bytes `file` gives as the object `key` and gives the answer: `stage` if a read
-/// of the file failed, whatever the put then said.
-async fn send<R>(cache: &LocalCache, key: &str, sha256: TreeDigest, size: u64, file: R) -> String
+/// of the file failed, whatever the put then said. `staged` is the path, device and inode of the
+/// staged file `file` reads, which the cache then keeps by a link (see
+/// [`LocalCache::put_staged_sha256`]); with none it keeps a copy.
+async fn send<R>(
+    cache: &LocalCache,
+    (key, sha256, size): (&str, TreeDigest, u64),
+    file: R,
+    staged: Option<(&Path, (u64, u64))>,
+) -> String
 where
     R: AsyncRead + Unpin + Send,
 {
     let broken = AtomicBool::new(false);
     let body = chunks(file, &broken);
-    let put = cache.put_stream_sha256(key, size, body, sha256).await;
+    let put = match staged {
+        Some(staged) => {
+            let put = cache.put_staged_sha256((key, size, sha256), body, staged);
+            put.await
+        }
+        None => {
+            let put = cache.put_stream_sha256(key, size, body, sha256);
+            put.await.map(|put| put.outcome)
+        }
+    };
     match put {
         Ok(PutOutcome::Created) => CREATED.to_owned(),
         Ok(PutOutcome::Existed) => EXISTED.to_owned(),

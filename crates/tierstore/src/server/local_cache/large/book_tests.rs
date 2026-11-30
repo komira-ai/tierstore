@@ -7,6 +7,7 @@ fn known(g: u8, size: u64) -> Known {
     Known {
         generation: generation(g),
         size,
+        tag: generation(g).to_string(),
         modified: 7,
     }
 }

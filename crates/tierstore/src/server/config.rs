@@ -18,7 +18,7 @@
 //!
 //! The tables:
 //!
-//! - `[[interface]]`: the fronts, one entry each: a `type` (`s3`, `oci`, `trees`,
+//! - `[[interface]]`: the fronts, one entry each: a `type` (`s3`, `oci`,
 //!   `mount-provider` or `fs`) and `params` (see [`config_interface`](super::config_interface)). At least one `s3` entry is needed. A
 //!   build node serves the registry from its cache.
 //!   The keys of the release before, `server.listen` and the `[oci]` table, are still read and
@@ -56,6 +56,7 @@ use super::cli::{
     DEFAULT_PUT_PERMIT_WAIT, DEFAULT_REGION,
 };
 use super::cli_heartbeat::HeartbeatFlags;
+use super::config_cache::read_path::{CacheTable, over_upstream, read_path_of};
 use super::config_cache::{CacheSettings, LocalCacheTable};
 use super::config_combined::{CombinedSettings, combined};
 #[path = "config_cold.rs"]
@@ -68,7 +69,7 @@ use super::config_handoff::handoff_of;
 use super::config_hot_only::{refuse_hot_keys, warn_retired_keys};
 pub(super) use super::config_interface::OciFlags;
 use super::config_interface::{
-    InterfaceTable, Interfaces, OciTable, interfaces, no_trees, with_legacy,
+    InterfaceTable, Interfaces, OciTable, interfaces, no_tree_store, with_legacy,
 };
 use super::config_io::io_tuning;
 use super::config_load::facts::FactsId;
@@ -311,6 +312,9 @@ pub(super) struct File {
     /// The node-local trees of a build node.
     #[serde(default)]
     pub trees: Option<TreesTable>,
+    /// The new cache of a build node (see `config_read_path`).
+    #[serde(default)]
+    pub cache: Option<CacheTable>,
 }
 
 /// `[server]`: what the process is, its limits, and two retired no-op `grant_*` keys. A key that
@@ -679,6 +683,7 @@ pub(super) fn settings(
         local_cache,
         policy,
         trees,
+        cache: read_table,
     } = file;
     server.id = proxy_id_of(
         server.proxy_id.as_deref(),
@@ -694,19 +699,20 @@ pub(super) fn settings(
     }
     let listed = with_legacy(interface, server.listen.take(), oci)?;
     let fronts = interfaces(&listed)?;
+    let read_path = read_path_of(read_table, hot_store.is_none() && local_cache.is_some())?;
     match (hot_store, cold_store, local_cache) {
         (Some(hot), Some(cold), None) => {
             check_policies(&policy, false)?;
-            no_trees(&fronts, "a storage node")?;
+            no_tree_store(&fronts, "a storage node")?;
             let cli = storage(server, (hot, cold), fronts, per_run)?;
             Ok(Settings::Storage(Box::new(cli)))
         }
         (None, Some(cold), Some(cache)) => {
             let cache = CacheSettings::new(server, (cache, cold), fronts, &policy, per_run, trees)?;
-            Ok(Settings::Cache(Box::new(cache)))
+            Ok(Settings::Cache(Box::new(over_upstream(read_path, cache)?)))
         }
         (Some(hot), Some(cold), Some(cache)) => {
-            no_trees(&fronts, "a storage node with a cache")?;
+            no_tree_store(&fronts, "a storage node with a cache")?;
             let tiers = (hot, cold);
             let node = combined(server, tiers, cache, fronts, &policy, per_run)?;
             Ok(Settings::Combined(Box::new(node)))
@@ -762,6 +768,7 @@ pub(super) fn storage(
         listen: front.listen,
         proxy_id: front.proxy_id,
         slot: front.slot,
+        config_sha256: front.config_sha256,
         hot: hot_parts.spec,
         hot_marks: hot_parts.marks,
         cold: cold_parts.spec,
@@ -908,6 +915,7 @@ pub(super) fn front_of(
         listen,
         proxy_id: server.id,
         slot: slot_of(server.slot)?,
+        config_sha256: None,
         bucket: server.bucket,
         region: server.region.unwrap_or_else(|| DEFAULT_REGION.to_owned()),
         access_key_file: server.access_key_file,

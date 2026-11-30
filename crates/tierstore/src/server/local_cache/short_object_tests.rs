@@ -53,7 +53,7 @@ impl Node {
         let policies = vec![("cas/".to_owned(), true)];
         let mut cache = CacheConfig::new(dir.path().join("cache"), 64 << 20, policies);
         cache.write_through = true;
-        cache.head_before_put = head_before_put;
+        cache.head_before_put = Some(head_before_put);
         never_expires(&mut cache);
         let clock = Arc::new(TestClock::new());
         clock.set(NOW);

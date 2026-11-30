@@ -25,9 +25,11 @@
 //!   `trees.prepare_prefetch = "none"` it reads no file and pins nothing: each file is read on its
 //!   first open.
 //! - **`Mount(source)`** answers the tree's directory once it is placed (its files may still be
-//!   filling), or `UNAVAILABLE` "not ready" after [`MOUNT_WAIT`], and the agent asks again; a ref
-//!   the provider cannot use (a sidecar refused, no sidecar and no list or a list refused, a tree
-//!   the store refuses) is `FAILED_PRECONDITION` with the reason.
+//!   filling), with how long the preparation took from the `Prepare` that began it and each step
+//!   of it (`MountResponse.prepare_ms` and `prepare_steps`, module `timings`; none for a tree this
+//!   process did not place), or `UNAVAILABLE` "not ready" after [`MOUNT_WAIT`], and the agent asks
+//!   again; a ref the provider cannot use (a sidecar refused, no sidecar and no list or a list
+//!   refused, a tree the store refuses) is `FAILED_PRECONDITION` with the reason.
 //! - **`Release(source)`** stops the source's reads and removes its placement at once, ending
 //!   the hold `tierstore fs`'s mount took on it at a lookup, so that it no longer counts toward
 //!   `trees.max_placements`. A tree in the mount's memory keeps serving its open files and
@@ -48,7 +50,13 @@
 //!
 //! The first `Prepare` of a run stamps it in the cache, and a `Release` or a `Sweep` of a source of
 //! it forgets it: the request end of `tierstore_request_to_start_seconds`, whose other end is the
-//! first look of `tierstore fs` inside one of the run's trees (`local_cache/starts.rs`).
+//! first look of `tierstore fs` inside one of the run's trees (`local_cache/starts.rs`). Each
+//! preparation is timed on the cache's clock, the whole and each step, in
+//! `tierstore_prepare_seconds` and `tierstore_prepare_step_seconds{step}`
+//! (`local_cache/prepare_times.rs`).
+//!
+//! A tree placed from its list for want of a sidecar is remembered (module `missing`, at most 4096
+//! trees): a preparation of it again reads its list at once and asks for no sidecar.
 //!
 //! The trees are served by the `fs` interface of the node's file, in this process, and the load
 //! refuses a file with a `mount-provider` entry and no `fs` entry (`tierstore fs` is no longer a
@@ -66,20 +74,31 @@
 //! `trees.ttl_max` from its preparation unless it is released, so a source an agent never released
 //! goes in its turn.
 
+pub(in crate::server) mod check;
 pub(super) mod config;
 mod groups;
 mod listener;
+mod missing;
 mod names;
 mod prepare;
 mod queued;
 mod service;
 mod socket;
 mod sources;
+mod timings;
 
 #[cfg(test)]
 mod attempts_tests;
 #[cfg(test)]
+mod check_tests;
+#[cfg(test)]
+mod check_upstream_tests;
+#[cfg(test)]
 mod groups_tests;
+#[cfg(test)]
+mod handed_tests;
+#[cfg(test)]
+mod missing_tests;
 #[cfg(test)]
 mod names_tests;
 #[cfg(test)]
@@ -92,6 +111,8 @@ mod prepare_lazy_tests;
 mod prepare_list_tests;
 #[cfg(test)]
 mod prepare_tests;
+#[cfg(test)]
+mod prepare_timed_tests;
 #[cfg(test)]
 mod prepare_turns_tests;
 #[cfg(test)]
@@ -108,6 +129,8 @@ mod sources_tests;
 mod start_tests;
 #[cfg(test)]
 pub(in crate::server) mod testing;
+#[cfg(test)]
+mod timings_tests;
 #[cfg(test)]
 mod unavailable_tests;
 
@@ -126,6 +149,10 @@ pub(super) const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a `Mount` waits for its tree before it answers "not ready": below the 30 s the contract
 /// gives the call.
 pub(super) const MOUNT_WAIT: Duration = Duration::from_secs(25);
+
+/// What a `Mount` of a source this process holds nothing of, and finds no placement of, is
+/// answered (`UNAVAILABLE`): after a `Release`, the proof that the source's placement is gone.
+pub(in crate::server) const NOT_PREPARED_HERE: &str = "the source is not prepared here";
 
 /// The longest reason a refusal carries, in bytes, as the contract bounds it.
 pub(super) const MAX_REASON_BYTES: usize = 256;

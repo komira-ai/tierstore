@@ -9,7 +9,7 @@ use objstore_s3::{ByteRange, ObjectKey, ObjectStore};
 
 use super::Drained;
 use super::build_info::{COMMIT, VERSION, gauge};
-use super::cache_cli_tests::{Node, client, probe, serving};
+use super::cache_cli_tests::{Node, client, kept, probe, serving};
 use super::local_cache::testing::{age, pattern, tree};
 use super::local_cache::{Disk, LocalCache, Mode, SystemDisk};
 use super::lock::try_take;
@@ -123,11 +123,12 @@ fn samples<'a>(text: &'a str, family: &str) -> Vec<&'a str> {
 
 /// Asserts what `/metricz` says of two build nodes over one cache directory, slots 9301 and 9302,
 /// as a hand-over runs them: each one's build gauge carries its own slot, so a scrape says which
-/// instance answered; the first, which holds the lock, says `read_write` and counts the fill of
-/// its miss; the second says `read_only` (and `/readyz` says it), serves a hit and a miss, and its
-/// fill and eviction families, the staging files and the files discarded at start are 0. It would
-/// catch two instances that a scrape cannot tell apart, and a read-only node that fills, evicts
-/// or cleans up.
+/// instance answered; the first, which holds the lock, reads an object, says `read_write` and
+/// counts the copy it kept of it, which it has done before the second one starts (the second
+/// opens the directory as it finds it); the second says `read_only` (and `/readyz` says it),
+/// serves a hit (the object of the first) and a miss, and its fill and eviction families, the
+/// staging files and the files discarded at start are 0. It would catch two instances that a
+/// scrape cannot tell apart, and a read-only node that fills, evicts or cleans up.
 #[tokio::test]
 async fn two_build_nodes_over_one_directory_say_their_slot_and_their_mode() {
     let node = Node::new("tscache-lock-two");
@@ -146,6 +147,9 @@ async fn two_build_nodes_over_one_directory_say_their_slot_and_their_mode() {
     let second = &second;
     let work = |at_first: SocketAddr| async move {
         assert_eq!(read_through(at_first, "cas/hit").await, body);
+        // The copy of that read is made after its answer; the second node reads the directory as
+        // it opens it, so it opens it once the first has kept the object.
+        kept(at_first, 1).await;
         let beside = |at_second: SocketAddr| async move {
             let (status, text) = probe(at_second, "/readyz").await;
             assert_eq!((status, text.as_str()), (200, "ready read-only"));

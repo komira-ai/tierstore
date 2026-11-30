@@ -2,24 +2,26 @@
 //! config package's own (the check of the staged and the installed file, the guard, the
 //! instance written back into the release's record) and hands the rest to the update hook's arm
 //! with params that name this binary's build as the version on both sides of the update, so that
-//! the arm starts, observes, retires and hands back instances exactly as for a release. The fs
-//! process of the old layout is left alone but for the switch of a node to one process, which the
-//! arm's `prepare` records (systemd) or `switch.rs` does (a Mac). On systemd a change that the
-//! instance that serves applies in place is not handed to the arm at all (`reload.rs`).
+//! the arm starts, observes, retires and hands back instances exactly as for a release. On
+//! systemd the fs process of the old layout is not touched: a change that would be the switch of
+//! a node to one process is refused ([`Reason::ModeUnsupported`], `old_layout.rs`), and a Mac's
+//! switch is `switch.rs`'s. On systemd a change that the instance that serves applies in place is
+//! not handed to the arm at all (`reload.rs`).
 
 use std::path::{Path, PathBuf};
 
 use super::super::args::Step;
+use super::super::launchd::{Package, run_step_with};
+use super::super::old_layout;
 use super::super::params::{Params, Previous};
 use super::super::ports::{
     Control, Guard, Host, Instance, LaunchdPorts, PortError, StateDir, SystemdPorts,
 };
-use super::super::record::{Marker, Record, Reload};
-use super::super::report::{Done, Reason};
+use super::super::record::{Record, Reload};
+use super::super::report::{Class, Done, Reason};
 use super::super::shape::{FS_INTERFACE, fs_interface};
-use super::super::systemd::FsPolicy;
 use super::super::{DIR_TIER_KIND, FS_LAUNCHD_LABEL, HANDOFF_SOCKET_KEY, HOT_STORE_TABLE};
-use super::{reload, staged_copy, switch};
+use super::{exec, reload, staged_copy, switch};
 
 /// The network guard's unit on a Linux node.
 pub const GUARD_UNIT: &str = "tierstore-guard.service";
@@ -109,17 +111,23 @@ fn release_at_rest(service: &dyn StateDir) -> Result<(), Done> {
     Ok(())
 }
 
-/// Has the binary that serves check `path`; a refusal fails the step with the line it said.
+/// Has the binary that serves check `path`; a refusal fails the step with the line it said, and
+/// blames the release hostkeeper rolls out: the file is the config package's, and the binary that
+/// refuses it is the one every node of the package runs.
 fn checked(host: &dyn Host, release: &Path, which: &str, path: &Path) -> Result<(), Done> {
     match host.check_config(release, path)? {
         None => Ok(()),
-        Some(line) => Err(Done::fail(
-            Reason::ConfigRefused,
-            format!(
-                "the {which} configuration {} is refused: {line}",
-                path.display()
-            ),
-        )),
+        Some(line) => {
+            let mut done = Done::fail(
+                Reason::ConfigRefused,
+                format!(
+                    "the {which} configuration {} is refused: {line}",
+                    path.display()
+                ),
+            );
+            done.report.class = Class::Release;
+            Err(done)
+        }
     }
 }
 
@@ -233,15 +241,17 @@ fn mount_refused(why: String) -> Done {
 
 /// `prepare`'s own part: the release at rest, the staged file accepted, whether the change is a
 /// restart, and whether it is the switch (`holds_fs` says whether the file service of the old
-/// layout runs; `mac` is true on a Mac, where every config update is a restart of the one job, and
-/// so is the switch, by design). Unless the params declare a restart, these are refused, as each
-/// would drop or lose the mount of a node whose process serves it: a staged file that drops the
-/// `fs` interface or moves its mount; a change that must be a restart; and on a Mac any config
-/// update of a node whose file has an `fs` interface (the hand-over to the next image is the
-/// update hook's; a config update cannot tell the new image from the one it replaces, as both
-/// report the same build). Returns the arm's params. With `in_place` (given on systemd alone, and
-/// taken when the params declare no restart), a change the instance that serves applies itself is returned as that, before any
-/// of the refusals, which are of a new process: nothing moves.
+/// layout runs; `mac` is true on a Mac, whose switch is a restart by design). On a Mac a config
+/// update is the hand-over to the next image of the job's process, as an update of the release
+/// is (the arm tells the new image by the digest of the file it read), unless the change must be
+/// a restart: the files do not listen alike, or the next image could not take over what the one
+/// before it hands ([`exec::not_carried`]). Unless the params declare a restart, these are
+/// refused, as each would drop or lose the mount of a node whose process serves it: a staged file
+/// that drops the `fs` interface or moves its mount, and a change that must be a restart. Returns
+/// the arm's params, which declare the restart the change must be. With `in_place` (given on
+/// systemd alone, and taken when the params declare no restart), a change the instance that
+/// serves applies itself is returned as that, before any of the refusals, which are of a new
+/// process: nothing moves.
 fn prepare_params(
     params: &Params,
     ports_host: &dyn Host,
@@ -271,6 +281,12 @@ fn prepare_params(
     let new_fs = fs_interface(&text);
     let switch = new_fs.is_some() && old_fs.is_none() && holds_fs()?;
     let switch_restarts = mac;
+    // What the next image of a Mac's process could not take over: then the change is a restart.
+    let lost = match serving.as_deref() {
+        Some(serving) if mac => exec::not_carried(serving, &text),
+        _ => Vec::new(),
+    };
+    let mac_restart = mac && (restart || !lost.is_empty());
     if old_fs.is_some() && !params.declared_restart {
         if new_fs.is_none() {
             return Err(mount_refused(
@@ -279,12 +295,20 @@ fn prepare_params(
                     .to_owned(),
             ));
         }
-        if mac {
-            return Err(mount_refused(
-                "the file that serves has an fs interface, and a config update of a Mac restarts \
-                 its job, which would drop the mount"
-                    .to_owned(),
-            ));
+        if mac_restart {
+            let mut why = lost;
+            if restart {
+                why.insert(
+                    0,
+                    "the listening addresses, the hand-over socket or a hot tier of kind dir",
+                );
+            }
+            return Err(mount_refused(format!(
+                "the file that serves has an fs interface, and the next image of the job's \
+                 process could not take this change over ({}): a config update of a Mac that is \
+                 not that hand-over restarts the job, which would drop the mount",
+                why.join(", ")
+            )));
         }
     }
     if let Some(new) = &new_fs
@@ -313,21 +337,11 @@ fn prepare_params(
             params,
             common.build,
             &staged,
-            restart || (switch && switch_restarts),
+            restart || mac_restart || (switch && switch_restarts),
         ),
         switch,
         reload: None,
     })
-}
-
-/// Whether a `tierstore-fs` instance runs.
-fn fs_runs(ports: &SystemdPorts<'_>) -> Result<bool, Done> {
-    for instance in Instance::ALL {
-        if ports.fs_units.state(instance)?.running() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// A config package that is the node's first has no files to go back to: hostkeeper takes the
@@ -370,12 +384,7 @@ fn systemd_attempt(
     common: &Common<'_>,
 ) -> Result<Done, Done> {
     let config = config_file(params)?.to_path_buf();
-    // A configuration update leaves the fs process alone, as its own file is not in that package,
-    // except the switch to one process, which `prepare` notes in the record.
-    let arm = |step: Step, params: &Params, policy: FsPolicy| {
-        super::super::systemd::run_step_with(step, params, ports, policy)
-    };
-    let left = FsPolicy::LeftAlone;
+    let arm = |step: Step, params: &Params| super::super::systemd::run_step(step, params, ports);
     let plain = arm_params(params, common.build, &config, false);
     // A step after `prepare` of an update applied in place is the reload's own, not the arm's.
     let act = reload::Act {
@@ -411,22 +420,22 @@ fn systemd_attempt(
                 return Ok(done);
             }
             guard.reload()?;
-            Ok(arm(step, &plain, left))
+            Ok(arm(step, &plain))
         }
         Step::Verify => {
             checked(ports.host, common.release, "installed", &config)?;
-            Ok(in_place()?.unwrap_or_else(|| arm(step, &plain, left)))
+            Ok(in_place()?.unwrap_or_else(|| arm(step, &plain)))
         }
         Step::Rollback => match in_place()? {
             Some(done) => Ok(done),
             None if params.previous.is_none() => systemd_first_back(ports, &plain),
             None => {
                 guard.reload()?;
-                Ok(arm(step, &plain, left))
+                Ok(arm(step, &plain))
             }
         },
         Step::Cleanup => {
-            let done = in_place()?.unwrap_or_else(|| arm(step, &plain, left));
+            let done = in_place()?.unwrap_or_else(|| arm(step, &plain));
             if done.outcome == super::super::report::Outcome::Success {
                 write_back(ports.state, common.service)?;
             }
@@ -441,9 +450,9 @@ fn systemd_prepare(
     params: &Params,
     ports: &SystemdPorts<'_>,
     common: &Common<'_>,
-    arm: &dyn Fn(Step, &Params, FsPolicy) -> Done,
+    arm: &dyn Fn(Step, &Params) -> Done,
 ) -> Result<Done, Done> {
-    let holds_fs = || fs_runs(ports);
+    let holds_fs = || old_layout::running_units(ports).map(|running| !running.is_empty());
     let mut prepared = prepare_params(params, ports.host, common, &holds_fs, (false, true))?;
     if let Some(reload) = prepared.reload.take() {
         if let Some(done) = reload::prepare(params, ports, common.build, reload)? {
@@ -452,12 +461,12 @@ fn systemd_prepare(
         // The node is not one instance serving: the change is the arm's, refusals and all.
         prepared = prepare_params(params, ports.host, common, &holds_fs, (false, false))?;
     }
-    let policy = if prepared.switch {
-        FsPolicy::Switch
-    } else {
-        FsPolicy::LeftAlone
-    };
-    Ok(arm(Step::Prepare, &prepared.params, policy))
+    // The switch of a node to one process moved the mount from the fs unit; this release has no
+    // step for that unit, so a node that still runs it is refused.
+    if prepared.switch {
+        return Err(old_layout::refusal(&old_layout::running_units(ports)?));
+    }
+    Ok(arm(Step::Prepare, &prepared.params))
 }
 
 /// The rollback of a node's first config package on systemd: the instance that runs serves,
@@ -513,22 +522,18 @@ fn systemd_first_back(ports: &SystemdPorts<'_>, plain: &Params) -> Result<Done, 
     Err(no_previous(serving))
 }
 
-/// Writes the instances the config hook's record says serve (the S3 process, and the fs process
-/// when the record names one) into the release's record, which the boot step reads; a release's
+/// Writes the instance the config hook's record says serves (the S3 process) into the release's
+/// record, which the boot step reads; a release's
 /// record that is absent, or in an update, is left as it is. The config hook's own record was
 /// written by the arm's `cleanup` just before; one that cannot be decoded names no instance, and
 /// nothing is written back (the boot step then starts the instance the release's record names,
 /// which serves the same files).
 pub(super) fn write_back(config: &dyn StateDir, service: &dyn StateDir) -> Result<(), Done> {
     let _lock = config.lock()?;
-    let Some((live, fs_live, switched)) = config
+    let Some(live) = config
         .load()?
         .and_then(|bytes| Record::decode(&bytes).ok())
-        .and_then(|record| {
-            record
-                .live
-                .map(|live| (live, record.fs_live, record.fs_switch))
-        })
+        .and_then(|record| record.live)
     else {
         return Ok(());
     };
@@ -536,18 +541,10 @@ pub(super) fn write_back(config: &dyn StateDir, service: &dyn StateDir) -> Resul
         return Ok(());
     };
     let mut release = Record::decode(&bytes)?;
-    // A node with no fs process leaves the release's `fs_live` as it is; the switch to one
-    // process leaves none.
-    let fs_live = if switched {
-        None
-    } else {
-        fs_live.or(release.fs_live)
-    };
-    if release.updating || (release.live == Some(live) && release.fs_live == fs_live) {
+    if release.updating || release.live == Some(live) {
         return Ok(());
     }
     release.live = Some(live);
-    release.fs_live = fs_live;
     release.check()?;
     service.save(&release.encode())?;
     Ok(())
@@ -573,8 +570,8 @@ fn launchd_attempt(
     common: &Common<'_>,
 ) -> Result<Done, Done> {
     let config = config_file(params)?.to_path_buf();
-    let arm =
-        |step: Step, params: &Params| super::super::launchd::run_step(step, params, label, ports);
+    let package = Package::Config { installed: &config };
+    let arm = |step: Step, params: &Params| run_step_with(step, params, label, ports, package);
     let plain = arm_params(params, common.build, &config, false);
     match step {
         Step::Restore => Err(not_a_step()),
@@ -598,36 +595,14 @@ fn launchd_attempt(
         Step::Rollback if params.previous.is_none() => launchd_first_back(ports, &plain),
         Step::Cutover if switch::noted(ports.state)? => {
             switch::fs_job_out(ports)?;
-            stop_for_new_file(label, ports)?;
             Ok(arm(step, &switch::cutover_params(&plain, label)))
-        }
-        Step::Cutover => {
-            stop_for_new_file(label, ports)?;
-            Ok(arm(step, &plain))
         }
         Step::Rollback if switch::noted(ports.state)? => {
             ports.launchd.enable(FS_LAUNCHD_LABEL)?;
             Ok(arm(step, &switch::rollback_params(&plain, label)))
         }
-        Step::Rollback | Step::Cleanup => Ok(arm(step, &plain)),
+        Step::Cutover | Step::Rollback | Step::Cleanup => Ok(arm(step, &plain)),
     }
-}
-
-/// Boots the job out before the arm's `cutover` of an update that has not swapped yet: the job
-/// serves the build the arm looks for, so the arm alone would see it serving and leave it on the
-/// old file. The arm then bootstraps it, and the job reads the new file. A run again after the
-/// swap boots nothing out.
-fn stop_for_new_file(label: &str, ports: &LaunchdPorts<'_>) -> Result<(), Done> {
-    let _lock = ports.state.lock()?;
-    let Some(bytes) = ports.state.load()? else {
-        return Ok(());
-    };
-    let record = Record::decode(&bytes)?;
-    // A committed record has `swapped` (the record's rules), so this is an update before the swap.
-    if record.updating && !record.has(Marker::Swapped) {
-        ports.launchd.bootout(label)?;
-    }
-    Ok(())
 }
 
 /// The rollback of a Mac's first config package: the job runs on what it read, and the record

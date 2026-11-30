@@ -117,15 +117,14 @@ use super::front::{InvalidFlags, S3Tls, server_config};
 use super::handoff::Handoff;
 use super::launch::{Launch, Refused, resolve};
 use super::listen::joined;
-use super::local_cache::LocalTierFailure;
+use super::local_cache::large::stack as read_path;
+use super::local_cache::{LocalTierFailure, SystemDisk};
 use super::lock::check_lock_path;
 use super::oci::{self, OciAuth, OciLimits, OciMetrics, OciPrefix, Upstream};
-use super::trees::trees_setup_of;
 
 #[path = "cli_s3.rs"]
 mod s3_tier;
 pub(super) use s3_tier::S3Flags;
-#[cfg(test)]
 pub(super) use s3_tier::s3_backend;
 use s3_tier::s3_tier;
 
@@ -220,6 +219,11 @@ pub struct Cli {
     /// port knows which instance answered. It binds nothing (an `s3` interface does); without it the
     /// gauge has no such label.
     pub slot: Option<u16>,
+    /// The SHA-256 of the file the settings were read from ([`build_info::config_sha256`]), which
+    /// `/metricz` shows as `tierstore_config_info`; none for settings not read from a file.
+    ///
+    /// [`build_info::config_sha256`]: super::build_info::config_sha256
+    pub config_sha256: Option<String>,
     /// The hot tier: `memory` (its objects are lost when the process stops), `dir:<path>` (a
     /// directory, made if it does not exist) or `s3:<bucket>` (a bucket of an S3-compatible
     /// store, which needs `hot_store.endpoint`, and `hot_store.credentials_file` or a
@@ -686,20 +690,32 @@ pub(super) fn reconciler_name(proxy_id: &str) -> String {
     format!("{proxy_id}/reconciler")
 }
 
-pub(super) fn build(cli: &Cli) -> Result<Built, Error> {
+/// Refuses settings of a storage node that do not fit together whatever the disk and the stores
+/// say: the water marks out of order, a usage staleness not longer than the lease, a zero
+/// request timeout, and heartbeat values out of their relations. A start and `--check-config`
+/// both run it, so both refuse such a file with exit status 2.
+///
+/// # Errors
+/// [`InvalidFlags`] naming the flag.
+pub(super) fn relations(cli: &Cli) -> Result<(), InvalidFlags> {
+    let refused = |why: &str| Err(InvalidFlags(why.to_owned()));
     if cli.low_water >= cli.high_water {
-        return Err("--low-water must be below --high-water".into());
+        return refused("--low-water must be below --high-water");
     }
     if cli.high_water > cli.critical {
-        return Err("--high-water must not be above --critical".into());
+        return refused("--high-water must not be above --critical");
     }
     if cli.usage_stale_after <= cli.lease_ttl {
-        return Err("--usage-stale-after must be longer than --lease-ttl".into());
+        return refused("--usage-stale-after must be longer than --lease-ttl");
     }
     if cli.s3_request_timeout.is_zero() {
-        return Err("--s3-request-timeout must be longer than zero".into());
+        return refused("--s3-request-timeout must be longer than zero");
     }
-    cli.heartbeat.check()?;
+    cli.heartbeat.check().map_err(InvalidFlags)
+}
+
+pub(super) fn build(cli: &Cli) -> Result<Built, Error> {
+    relations(cli)?;
     if let Some(path) = &cli.lock_file {
         check_lock_path(path).map_err(|why| format!("--lock-file {path:?} {why}"))?;
     }
@@ -869,32 +885,36 @@ fn check_config(settings: &Settings) -> ExitCode {
     }
 }
 
+/// The refusal of a zero `s3_request_timeout` in the file of a build node or of a node over the
+/// cold tier: flags that cannot go together (exit status 2), at a start as at `--check-config`.
+pub(super) fn zero_timeout() -> Error {
+    InvalidFlags("--s3-request-timeout must be longer than zero".to_owned()).into()
+}
+
 /// What `--check-config` finds wrong with the settings, if anything.
 pub(super) fn checked(settings: &Settings) -> Result<(), Error> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     match settings {
         Settings::Storage(cli) => {
+            relations(cli)?;
             let server = server_config(&cli.front(), clock, false)?;
             // The `oci_*` fields: the prefix, the lifetime and the TLS files, as a start checks them.
             oci_setup(cli, &server, false).map(drop)
         }
-        Settings::Cache(cache) if cache.s3_request_timeout.is_zero() => {
-            Err("--s3-request-timeout must be longer than zero".into())
-        }
+        Settings::Cache(cache) if cache.s3_request_timeout.is_zero() => Err(zero_timeout()),
         Settings::Cache(cache) => {
             let server = server_config(&cache.front, clock, false)?;
             // The `[oci]` table, with the checks a start makes of it.
             oci_setup_of(&cache.oci, &server, false)?;
-            let max = cache.trees.max_request_bytes;
-            trees_setup_of(&cache.trees_front, &server, max, false).map(drop)
+            // `[cache]`: its root and its budgets on their file system, as a start checks them.
+            Ok(read_path::check(cache, &SystemDisk)?)
         }
         Settings::Combined(combined) => {
+            relations(&combined.node)?;
             let server = server_config(&combined.node.front(), clock, false)?;
             oci_setup(&combined.node, &server, false).map(drop)
         }
-        Settings::Cold(cold) if cold.s3_request_timeout.is_zero() => {
-            Err("--s3-request-timeout must be longer than zero".into())
-        }
+        Settings::Cold(cold) if cold.s3_request_timeout.is_zero() => Err(zero_timeout()),
         Settings::Cold(cold) => {
             let server = server_config(&cold.front, clock, false)?;
             oci_setup_of(&cold.oci, &server, false).map(drop)

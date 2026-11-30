@@ -95,8 +95,8 @@ impl LocalCache {
     }
 
     /// Returns once no write this cache started is running (see [`hand_writes`](Self::hand_writes),
-    /// after which none starts): a fill of an object or a range (the fills of the prefetch queue
-    /// and of the mounts are fills of the table too), a put, a keep, or an eviction pass. It looks
+    /// after which none starts): a fill of an object or a range (the fills of the mounts are
+    /// fills of the table too), a put, a keep, or an eviction pass. It looks
     /// every 20 ms. The short writes that are not counted (a stamp of file times, the pins file, a
     /// scrub's removal of a damaged object) look at the mode before each file they write, as on a
     /// lost lock, so what is left of them is the step under way.
@@ -122,16 +122,17 @@ impl LocalCache {
     /// The successor's step of `written` (or of the end of the connection): a cache that waits for
     /// the lock takes the write role with `received`, the descriptor its predecessor handed over.
     /// It does what a take of the lock does ([`tick`](Self::tick)'s [`Tick::Took`]: `.stage/`
-    /// emptied, `obj/` scanned again, the index replaced) and is then read-write; until
-    /// [`predecessor_gone`](Self::predecessor_gone) it offers the lock to no successor of its own.
-    /// It blocks for as long as the scan takes: call it from a thread that may block.
+    /// emptied, `obj/` read again where it changed since the open, the index replaced) and is then
+    /// read-write; until [`predecessor_gone`](Self::predecessor_gone) it offers the lock to no
+    /// successor of its own.
+    /// It blocks for as long as the take reads the directory: call it from a thread that may block.
     ///
     /// A cache that does not wait for the lock (it took it at a tick, once its predecessor unlocked,
     /// or takes none) only closes `received`: [`Tick::Held`].
     ///
     /// # Errors
     /// `InvalidData` when the lock file was replaced since the descriptor was checked; what the
-    /// system said about the scan. Either way `received` is closed, not unlocked, and the cache
+    /// system said about the take's reading of the directory. Either way `received` is closed, not unlocked, and the cache
     /// stays read-only: the next tick tries the lock at its path.
     pub(in crate::server) fn take_handed(&self, received: Received) -> io::Result<Tick> {
         let inner = &self.inner;

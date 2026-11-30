@@ -23,6 +23,16 @@ fn counted(chunks: &[&'static [u8]], polled: &Arc<AtomicUsize>) -> PartBody<'sta
 }
 
 /// A body of one chunk.
+/// A rig that writes through with the HEAD before a create-only put on (`head_before_put`), which
+/// the tests of the HEAD need: the rig's upstream refuses a held key by its put, so with the
+/// setting left unset there is none.
+fn heading(name: &str) -> Rig {
+    Rig::with(name, |config| {
+        config.write_through = true;
+        config.head_before_put = Some(true);
+    })
+}
+
 fn body(bytes: &'static [u8]) -> PartBody<'static> {
     stream::once(async move { Ok(Bytes::from_static(bytes)) }).boxed()
 }
@@ -113,14 +123,14 @@ async fn with_write_through_every_write_but_a_replace_reaches_the_upstream() {
     assert_eq!(rig.calls(Op::Delete), 1);
 }
 
-/// Asserts a create-only put: it makes the object at the upstream with one put and a HEAD before
-/// the body, and under a prefix the cache keeps one more HEAD after it (for the tag of the kept
+/// Asserts a create-only put with `head_before_put` on: it makes the object at the upstream with
+/// one put and a HEAD before the body, and under a prefix the cache keeps one more HEAD after it (for the tag of the kept
 /// copy), under one it does not keep none; the same key again is `AlreadyExists` after one HEAD
 /// and the upstream gets no second put; the stage directory is empty throughout, and only the
 /// kept key has an entry.
 #[tokio::test]
 async fn a_create_only_put_heads_before_the_body_and_puts_once() {
-    let rig = Rig::writing("tscache-write-create");
+    let rig = heading("tscache-write-create");
     for (key, heading) in [("cas/b/new", 2), ("other/new", 1)] {
         let chunks: [&'static [u8]; 3] = [b"one ", b"two ", b"three"];
         let polled = Arc::new(AtomicUsize::new(0));
@@ -145,13 +155,14 @@ async fn a_create_only_put_heads_before_the_body_and_puts_once() {
     assert!(rig.has_file("cas/b/new"));
 }
 
-/// Asserts that a create-only put of a key that exists is refused before the body is read: no
+/// Asserts that with `head_before_put` on a create-only put of a key that exists is refused before
+/// the body is read: no
 /// chunk is taken from the body, the upstream gets no put, and the object is as it was. This is
 /// what spares a large upload that the upstream would only refuse at the end. It catches a put
 /// that streams first and learns of the duplicate from the upstream's conditional put.
 #[tokio::test]
 async fn a_duplicate_create_reads_no_byte_of_the_body() {
-    let rig = Rig::writing("tscache-write-duplicate");
+    let rig = heading("tscache-write-duplicate");
     rig.put("cas/b/there", b"first").await;
     let chunks: [&'static [u8]; 2] = [b"second", b"third"];
     let polled = Arc::new(AtomicUsize::new(0));
@@ -173,7 +184,7 @@ async fn a_duplicate_create_reads_no_byte_of_the_body() {
 /// error and no body is read.
 #[tokio::test]
 async fn the_upstream_conditional_put_decides_a_race_and_a_failed_head_fails_the_put() {
-    let rig = Rig::writing("tscache-write-race");
+    let rig = heading("tscache-write-race");
     rig.upstream
         .fail_next_with(Op::Put, Error::AlreadyExists("cas/b/raced".to_owned()));
     let lost = rig

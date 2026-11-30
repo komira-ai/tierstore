@@ -24,7 +24,7 @@ use super::config::{PerRun, Settings, settings_from_text};
 use super::config_cache::CacheSettings;
 use super::config_testing::oci_interface;
 use super::listen::LoopbackBind;
-use super::local_cache::testing::{FakeDisk, Quirk, digest, pattern};
+use super::local_cache::testing::{FakeDisk, Quirk, TURNS, digest, pattern};
 use super::local_cache::{CacheConfig, Disk, SystemDisk};
 use super::testing::{beside_loopback, established_unaccepted};
 use crate::{
@@ -132,6 +132,23 @@ pub(super) async fn probe(addr: SocketAddr, path: &str) -> (u16, String) {
     (reply.status().as_u16(), reply.text().await.unwrap())
 }
 
+/// Waits until the node at `addr` says on `/metricz` that it has kept `fills` objects: the copy of
+/// a read of the S3 front is kept after its last byte, off the reader's way, so a read that comes
+/// before it is a miss of its own. The event is the page's answer; the wait is a count of turns of
+/// the scheduler, not a time.
+pub(super) async fn kept(addr: SocketAddr, fills: u64) {
+    let line = format!("tierstore_cache_fills_total {fills}\n");
+    for _ in 0..TURNS {
+        let (status, text) = probe(addr, "/metricz").await;
+        assert_eq!(status, 200, "{text}");
+        if text.contains(&line) {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("after {TURNS} turns of the scheduler, the node never kept {fills} objects");
+}
+
 /// Runs `serve_cache` over this upstream and disk, calls `work` with the address, then stops it.
 pub(super) async fn serving<F, Fut>(
     settings: &CacheSettings,
@@ -188,6 +205,8 @@ async fn a_build_node_serves_the_upstream_through_its_cache() {
         let key = ObjectKey::new("cas/obj").unwrap();
         let all = ByteRange::new(0, 1000).unwrap();
         assert_eq!(store.get_range(&key, all).await.unwrap(), body);
+        assert_eq!(seen.calls(crate::Op::Get), 1);
+        kept(addr, 1).await;
         assert_eq!(store.get_range(&key, all).await.unwrap(), body);
         assert_eq!(seen.calls(crate::Op::Get), 1);
         let new = ObjectKey::new("cas/new").unwrap();
@@ -250,8 +269,8 @@ async fn run_cache_opens_the_upstream_the_file_names() {
 }
 
 /// Asserts the refusals of a start, each with the exit status of its reason: a request timeout of
-/// zero, a bucket that is a probe path, an address that is taken and a key file for the upstream
-/// that is not there (1 each), a cache directory that cannot be opened (1), and a file system
+/// zero (2, as `--check-config` gives: no restart mends it), a bucket that is a probe path, an
+/// address that is taken and a key file for the upstream that is not there (1 each), a cache directory that cannot be opened (1), and a file system
 /// that fails the check of the layout (3). An upstream that does not answer is no refusal of the
 /// start: it is the error of the first request that meets it.
 #[tokio::test]
@@ -266,7 +285,7 @@ async fn a_build_node_that_cannot_start_exits_with_the_status_of_the_reason() {
         .await
         .unwrap_err();
     assert!(why.to_string().contains("--s3-request-timeout"), "{why}");
-    assert_eq!(exit_status(&why), 1);
+    assert_eq!(exit_status(&why), 2);
 
     for name in ["healthz", "readyz", "usagez", "metricz"] {
         let text = node.text("", "").replace("tier-bucket", name);

@@ -29,13 +29,14 @@
 //! - A hit (HEAD, GET, ranged GET of an object that is in the cache) is answered from the disk
 //!   and makes no call to the upstream, unless [`CacheConfig::revalidate_after`] is set and the
 //!   entry is older than it: then one HEAD checks the entry first (module `revalidate`).
-//! - A miss on a whole GET fills the object. A miss on a ranged GET fills the whole object if it
-//!   is at most 64 MiB, and otherwise passes the range through and keeps nothing. A HEAD of an
-//!   object that is not kept goes to the upstream and fills nothing. With the fetch engine
-//!   attached ([`LocalCache::route_large`], module [`large`]), a GET through the S3 front of an
-//!   object over `whole_fill_limit` that misses is served through the engine instead.
-//! - The misses of one key fill it once: the first starts the fill on a task of its own, the
-//!   others wait for it. A fill that no reader waits for any more still ends.
+//! - A miss of the S3 front's GET ([`Backend::open_read`]) is one GET of the upstream, given to
+//!   the reader as it arrives; a whole read copies the bytes into the cache as they pass, a ranged
+//!   one fills the whole object (at most 64 MiB) once its range has arrived (module `tee`). A miss
+//!   of [`Backend::get_stream`] fills the object, whole (a range: if at most 64 MiB), first. A HEAD
+//!   that misses goes to the upstream and fills nothing. With [`LocalCache::route_large`] (module
+//!   [`large`]), a front GET of an object over `whole_fill_limit` that misses is the engine's.
+//! - The misses of one key fill it once: a `get_stream` waits for a fill that runs, a front GET
+//!   reads from the upstream. A fill that no reader waits for any more still ends.
 //!
 //! # A fill
 //!
@@ -59,7 +60,7 @@
 //! fill running, whichever path started it, joins it and takes no permit. A cache that does not
 //! hold the lock fills nothing for the core.
 //!
-//! # A read
+//! # A read of `get_stream`
 //!
 //! A reader of the fill is given the bytes as the fill writes them (see `stream.rs`): every read
 //! of the cache is a stream of chunks of at most `fill_chunk` bytes, so the memory of a read is a
@@ -79,24 +80,29 @@
 //!   if the upstream still has the version the byte came from (a HEAD, and another before the
 //!   last chunk): it gets the error of the upstream (`NotFound` after a delete) or `Unavailable`
 //!   after a write, never a clean end. A reader given no byte is answered as if there had been no
-//!   fill. The bytes read this way are not hashed, as a pass-through never was.
+//!   fill. A whole read of a key named by its content is checked against its name (module `stream`).
 //! - A read of more than one chunk from the upstream (a key not kept, a range over 64 MiB, the
 //!   rest of a read) is held to the version it began with in the same way.
 //! - A client that stops reading keeps the unlinked file of an evicted object, and its blocks, on
 //!   the disk until the connection's idle time ends it: those blocks are outside the budget.
 //!
 //! A fill is skipped, and counted, when the object is larger than the budget or the cache, with the
-//! bytes of the fills that are running, would pass its critical mark; the reader is served from
-//! the upstream. A key that is not named by its content is read twice by HEAD, before the first
-//! chunk and after the last: if the upstream says the version changed (see [`Backend::same_version`]), the object was
-//! written over during the fill and is not kept, and the readers get an error. A key named by its content whose bytes
-//! do not hash to the name is the reader's error, not passed through. A hit is not hashed again:
-//! the scrub does that.
+//! bytes of the fills that are running, would pass its critical mark or leave the file system less
+//! free than `free_floor`; the reader is served from the upstream. A key that is not named by its
+//! content is read twice by HEAD, before the first chunk and after the last: if the upstream says
+//! the version changed (see [`Backend::same_version`]), the object was written over during the
+//! fill and is not kept, and the readers get an error. A key named by its content whose bytes do
+//! not hash to the name is the reader's error, not passed through, whether a fill runs or the read
+//! only passes the upstream's bytes on (a range excepted: see the module `stream`). A hit is not
+//! hashed again: the scrub does that.
 //!
 //! At most `max_concurrent_fills` fills run at once, each holding one chunk (`fill_chunk`, 8 MiB) in memory at a time,
 //! so the fills hold at most that many chunks. A miss of a key that has no fill running, when every permit is taken,
 //! does not wait for one: it is served from the upstream as a pass-through, keeps nothing and is counted in
-//! `fills_skipped` and `fills_skipped_busy`. The readers of a key that has a fill running share it and need no permit.
+//! `fills_skipped` and `fills_skipped_busy`. The copy of a whole read of the S3 front gives its permit back when the
+//! reader's body ends (before the front gives the reader its last chunk), or once its last queued bytes are written, not when it is
+//! kept (module `tee`): a client that reads its objects one after the other on each of `max_concurrent_fills`
+//! connections finds a permit free for each miss. The `get_stream` readers of a key that has a fill running share it, no permit.
 //! A fill that panics or is cancelled frees its key and its permit, and the readers that waited for it get an error
 //! (`Unavailable`, counted as a failed fill with the reason `aborted`).
 //!
@@ -122,8 +128,8 @@
 //! read-only until the first exits: it serves the hits its scan found, sends every miss and every
 //! write to the upstream, and creates, changes and removes nothing in the directory (no clean-up
 //! at open, no probe, no fill, no eviction, no file time, no deletion on a read error). When the
-//! lock is free, [`LocalCache::tick`] takes it, cleans up, scans again and makes the cache
-//! read-write. The module `hold` has the rules.
+//! lock is free, [`LocalCache::tick`] takes it, cleans up, reads again what changed since the
+//! open and makes the cache read-write. The module `hold` has the rules.
 //!
 //! # Scrub
 //!
@@ -135,11 +141,9 @@ mod calls;
 pub(super) mod descriptors;
 mod disk;
 mod evict;
-pub(super) mod expand;
 mod extents;
 mod fill;
 mod hold;
-pub(super) mod holds;
 mod index;
 mod keep;
 pub mod large;
@@ -149,16 +153,18 @@ mod metrics;
 pub(super) mod opens;
 mod pin_set;
 mod pins;
-mod prefetch;
 mod preparations;
 mod queued_reads;
+mod rescan;
 mod revalidate;
 mod scrub;
 mod selfcheck;
+mod settle;
 mod source;
 mod stall;
 mod starts;
 mod stream;
+mod tee;
 pub(super) mod tree_lists;
 pub mod trees;
 mod write;
@@ -178,11 +184,7 @@ mod front_tests;
 #[cfg(test)]
 mod hit_tests;
 #[cfg(test)]
-mod hold_handover_tests;
-#[cfg(test)]
 mod hold_tests;
-#[cfg(test)]
-mod holds_tests;
 #[cfg(test)]
 mod keep_head_tests;
 #[cfg(test)]
@@ -198,6 +200,8 @@ mod limits_tests;
 #[cfg(test)]
 mod listing_tests;
 #[cfg(test)]
+mod lost_drop_tests;
+#[cfg(test)]
 mod lost_tests;
 #[cfg(test)]
 mod metrics_text_tests;
@@ -209,8 +213,6 @@ pub(in crate::server) mod pack_testing;
 mod pin_set_tests;
 #[cfg(test)]
 mod pins_tests;
-#[cfg(test)]
-mod prefetch_tests;
 #[cfg(test)]
 mod read_only_tasks_tests;
 #[cfg(test)]
@@ -235,6 +237,8 @@ mod stall_tests;
 mod start_tests;
 #[cfg(test)]
 mod stream_tests;
+#[cfg(test)]
+mod stream_verify_tests;
 #[cfg(test)]
 mod swap_tests;
 #[cfg(test)]
@@ -265,7 +269,7 @@ use crate::journal::is_reserved;
 use crate::server::lock;
 use crate::{
     Backend, BodyDigests, ByteRange, Clock, Error, Listed, Meta, OpenUpload, Opened, PartBody,
-    PutAnswer, PutClaim, PutKind, PutOutcome, ReadBody, StoreCopy, TreeDigest, UploadedPart,
+    PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, StoreCopy, TreeDigest, UploadedPart,
     UploadsAfter,
 };
 
@@ -274,10 +278,6 @@ pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
 pub use metrics::Counters;
 pub use pins::{PinAnswer, PinError};
-pub use prefetch::{
-    HYDRATE_MAX_BLOBS, HYDRATE_MAX_BYTES, HYDRATE_MAX_TREES, PREFETCH_CONCURRENCY, PREFETCH_QUEUE,
-    PREFETCH_QUEUE_TTL, PrefetchConfig,
-};
 pub use scrub::{Every, SCRUB_MIN_ROUND, SCRUB_RATE, SCRUB_TICK, ScrubPass, Scrubber, Ticker};
 pub use selfcheck::{LocalTierFailure, check_local};
 
@@ -286,12 +286,13 @@ use hold::{Hold, Standing};
 use index::Index;
 use keep::Sent;
 use layout::{Name, name_of};
-use metrics::{add, bump};
-pub(super) use preparations::{Preparations, Preparing};
+use metrics::bump;
+pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
 pub(super) use queued_reads::QueuedReads;
 use revalidate::Verdict;
 pub(super) use source::{Blob, FillError};
 pub(super) use source::{TreeFilled, blob_path, is_list, manifest_path};
+pub(super) use starts::prepare_times::Step as PrepareStep;
 pub(super) use starts::provider_unavailable::Unavailable;
 use stream::eager;
 
@@ -327,8 +328,8 @@ pub const FILL_SOCKET_WAIT: Duration = Duration::from_secs(60);
 pub const MAX_CONCURRENT_KEEPS: usize = 8;
 
 /// How long a put waits for its keep after the upstream has the object, unless the settings say
-/// otherwise.
-pub const KEEP_WAIT: Duration = Duration::from_secs(5);
+/// otherwise: not at all, the put is answered when the upstream has answered.
+pub const KEEP_WAIT: Duration = Duration::ZERO;
 
 /// How long a keep may run in all, from the upstream's acknowledgement, before it is abandoned,
 /// unless the settings say otherwise.
@@ -381,8 +382,9 @@ pub struct CacheConfig {
     /// fills. A put that finds them all running is not kept. At least one (0 is read as 1).
     pub max_concurrent_keeps: usize,
     /// The longest a put waits, after the upstream has the object, for its copy to be put in the
-    /// cache. Past it the put is answered and the keep goes on in the background; the object is
-    /// at the upstream either way, so a read that misses costs only the trip.
+    /// cache; zero (the default) does not wait. Past it the put is answered and the keep goes on
+    /// in the background; the object is at the upstream either way, so a read that misses costs
+    /// only the trip.
     pub keep_wait: Duration,
     /// The longest a keep runs, from the upstream's acknowledgement, before it is abandoned (its
     /// stage file removed, its permit and room given back, its place in the table of the fills
@@ -414,15 +416,11 @@ pub struct CacheConfig {
     /// against the upstream with one HEAD (see the module `revalidate`). `None`, the default,
     /// never checks: a hit is served from the disk until the entry is evicted.
     pub revalidate_after: Option<Duration>,
-    /// Whether a create-only put asks the upstream for the key (one HEAD) before it reads the
-    /// body (default `true`; a plain put never does). The HEAD spares an upstream that refuses a key it holds only after
-    /// the whole body has arrived the transfer of a large blob it has already; an upstream that
-    /// answers before it reads the body (a proxy whose format is `active-marks`) makes it three
-    /// requests more of the proxy for every put of a new key (a hot HEAD, a marker GET and a cold
-    /// HEAD), and with `false` the put is only the upstream's own (see `put_through`, in `keep`).
-    pub head_before_put: bool,
-    /// The queue of blobs filled before a read asks for them (see the module `prefetch`).
-    pub prefetch: PrefetchConfig,
+    /// Whether a create-only put asks the upstream for the key (one HEAD) before it reads the body
+    /// (a plain put never does). `None`, the default, asks only an upstream that refuses a key it
+    /// holds after the whole body ([`Backend::refuses_held_key_after_body`]), which the HEAD spares
+    /// the transfer of a blob it has; an S3 store refuses by `If-None-Match` and is not asked.
+    pub head_before_put: Option<bool>,
 }
 
 impl CacheConfig {
@@ -455,8 +453,7 @@ impl CacheConfig {
             scrub_tick: SCRUB_TICK,
             listing_calls: listing::LISTING_CALLS,
             revalidate_after: None,
-            head_before_put: true,
-            prefetch: PrefetchConfig::default(),
+            head_before_put: None,
         }
     }
 
@@ -514,12 +511,11 @@ pub(super) struct Inner {
     stage_prefix: String,
     /// The bytes of the fills that are running and have no object in the index yet.
     reserved: AtomicU64,
-    /// One permit for each fill that may run; a fill holds one until it ends.
+    /// One permit for each fill that may run; a fill holds one until it ends, and the copy of a
+    /// front GET until its body ends and its bytes are written (module `tee`).
     permits: Arc<Semaphore>,
     /// One permit for each fill of the core that may run; a request waits for one.
     source_permits: Arc<Semaphore>,
-    /// The blobs that wait to be filled, and the workers that fill them.
-    prefetch: prefetch::Prefetch,
     /// One permit for each put that may be copied to the stage directory; held until it ends.
     keeps: Arc<Semaphore>,
     /// The fills of ranges of packs and their counters (see `extents`).
@@ -625,17 +621,11 @@ impl LocalCache {
         observer: Option<KeepObserver>,
     ) -> io::Result<Self> {
         let counters = Counters::default();
-        let scanned = if matches!(standing, Standing::Waiting) {
-            layout::read_only_scan(&config.path)
-        } else {
-            let removed = layout::clear_stage(&config.path)?;
-            let scanned = layout::scan(&config.path)?;
-            add(&counters.discarded_at_start, scanned.discarded + removed);
-            scanned
-        };
         let writable = !matches!(standing, Standing::Waiting);
-        let partials = extents::scan(&config, &counters, &scanned.found, writable);
-        let mut index = extents::build_index(&config.path, scanned.found, partials, &|_| false);
+        let (scanned, snapshot) = rescan::open_scan(&config, &counters, &*clock, writable)?;
+        let found: Vec<layout::Whole> = scanned.found.into_iter().map(Into::into).collect();
+        let partials = extents::scan(&config, &counters, &found, writable);
+        let mut index = extents::build_index(&config.path, found, partials, &|_| false);
         if writable {
             pins::restore(&config, &mut index, &scanned.renamed);
         }
@@ -646,7 +636,6 @@ impl LocalCache {
             upstream,
             disk,
             clock,
-            prefetch: prefetch::Prefetch::new(&config.prefetch),
             config,
             index: Mutex::new(index),
             counters,
@@ -667,7 +656,7 @@ impl LocalCache {
             queued_reads: Arc::default(),
             preparations: Arc::default(),
             evicting: AtomicBool::new(false),
-            hold: Hold::new(standing),
+            hold: Hold::new(standing, snapshot),
             large: std::sync::OnceLock::new(),
         };
         Ok(Self {
@@ -768,13 +757,12 @@ impl Backend for LocalCache {
         len: u64,
         body: PartBody<'_>,
         sha256: TreeDigest,
-    ) -> Result<PutOutcome, Error> {
-        let sent = Sent::Checked(len, sha256);
-        self.inner.put_through(key, Some(len), body, sent).await
+    ) -> Result<Sha256Put, Error> {
+        self.inner.put_through_checked(key, len, body, sha256).await
     }
 
     /// A plain `PUT`: sent to the upstream as its plain put, and the cache keeps the new copy
-    /// and forgets the old one (see `put_through`, in `keep`).
+    /// and forgets the old one (see `put_through`, in `keep`). The answer is the upstream's.
     async fn put_stream_replacing(
         &self,
         key: &str,
@@ -783,8 +771,8 @@ impl Backend for LocalCache {
         claim: &PutClaim,
     ) -> Result<Option<PutAnswer>, Error> {
         let sent = Sent::Replaces(claim);
-        self.inner.put_through(key, len, body, sent).await?;
-        Ok(None)
+        let put = self.inner.put_through(key, len, body, sent);
+        put.await.map(|(_, answer)| answer)
     }
 
     /// Sent to the upstream's own copy; the key the copy writes is forgotten (`write`).
@@ -806,7 +794,7 @@ impl Backend for LocalCache {
         let put = self
             .inner
             .put_through_digested(key, len, body, (sent, digests));
-        put.await.map(|_| None)
+        put.await.map(|(_, answer)| answer)
     }
 
     async fn put_if_match(&self, _key: &str, _body: Bytes, _etag: &str) -> Result<String, Error> {
@@ -887,7 +875,7 @@ impl Backend for LocalCache {
         let inner = &self.inner;
         let passed = |range: Option<ByteRange>| {
             let offset = range.map_or(0, ByteRange::offset);
-            eager(inner.chunked(key, offset, range.map(ByteRange::size), None))
+            eager(inner.chunked(key, (offset, range.map(ByteRange::size)), None, None))
         };
         let Some(name) = inner.served_name(key) else {
             return passed(range).await;
@@ -922,10 +910,7 @@ impl Backend for LocalCache {
     }
 
     async fn open_read(&self, key: &str, span: Option<crate::Span>) -> Result<Opened, Error> {
-        match self.inner.open_large(key, span).await? {
-            Some(opened) => Ok(opened),
-            None => crate::backend::open_by_head(self, key, span).await,
-        }
+        self.open_through(key, span).await
     }
 
     async fn head(&self, key: &str) -> Result<Meta, Error> {

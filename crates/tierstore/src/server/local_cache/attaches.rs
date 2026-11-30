@@ -314,6 +314,10 @@ impl LocalCache {
     }
 }
 
+// The commits of the put directory, which the file system reports as the runs below.
+#[path = "commits.rs"]
+pub(in crate::server) mod commits;
+
 // The attaches and detaches of runs, which the mount reports as it reports the attaches above.
 #[path = "runs.rs"]
 pub(in crate::server) mod runs;

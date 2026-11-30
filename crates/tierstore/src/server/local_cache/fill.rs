@@ -22,7 +22,6 @@ use tokio::task::JoinHandle;
 
 use crate::{ByteRange, Error, Meta};
 
-use super::holds::State;
 use super::layout::{
     Name, Origin, Sidecar, data_path, make_dirs, meta_path, object_dir, stage_dir,
 };
@@ -94,6 +93,9 @@ pub(super) struct Pending {
     span: bool,
     /// Whether this is the place a keep of the key holds (see [`Pending::keeping`]).
     pub(super) keeping: bool,
+    /// Whether the fill copies the body of a read of the S3 front as it passes (module `tee`):
+    /// it has no staged file to follow, so another read of the front does not wait for it.
+    pub(super) streamed: bool,
 }
 
 impl Pending {
@@ -108,6 +110,7 @@ impl Pending {
             live,
             span: false,
             keeping: false,
+            streamed: false,
         }
     }
 
@@ -123,6 +126,7 @@ impl Pending {
             live,
             span: false,
             keeping: false,
+            streamed: false,
         }
     }
 
@@ -140,6 +144,7 @@ impl Pending {
             live,
             span: false,
             keeping: true,
+            streamed: false,
         };
         (place, gate)
     }
@@ -156,21 +161,27 @@ impl Pending {
     }
 }
 
+/// The error that ends a body of a key named by its content whose bytes do not hash to its name:
+/// a fill's, a copy's or a pass-through's.
+pub(super) fn not_its_name() -> Error {
+    let text = "the upstream's bytes do not hash to the name of the object";
+    Error::Unavailable(text.to_owned())
+}
+
 /// What a fill that ended as `ended` says to a reader of the S3 front.
 pub(super) fn s3_answer(ended: Ended) -> Result<Filled, Error> {
     match ended {
         Ok(filled) => Ok(filled),
         Err(Stop::Upstream(error)) => Err(error),
         // The readers of a fill that could not finish it go to the upstream.
-        Err(Stop::Short | Stop::Local | Stop::Invalidated | Stop::Lost) => Ok(Filled::Skipped),
+        Err(
+            Stop::Short | Stop::Local | Stop::Invalidated | Stop::Lost | Stop::Slow | Stop::Cut,
+        ) => Ok(Filled::Skipped),
         // Readers may have been given bytes of the first version already: each reader decides by
         // what it was given.
         Err(Stop::Changed) => Ok(Filled::Changed),
-        Err(Stop::Mismatch) => {
-            // The bytes are known to be wrong: they go to nobody.
-            let text = "the upstream's bytes do not hash to the name of the object";
-            Err(Error::Unavailable(text.to_owned()))
-        }
+        // The bytes are known to be wrong: they go to nobody.
+        Err(Stop::Mismatch) => Err(not_its_name()),
         Err(Stop::TooLarge) => {
             let text = "the object is larger than a whole-object fill may be";
             Err(Error::Unavailable(text.to_owned()))
@@ -248,40 +259,14 @@ pub(super) enum Class {
     Mount(OwnedSemaphorePermit),
 }
 
-/// The permit a fill that is running holds, which says which pool it came from.
-pub(super) struct Held {
-    permit: OwnedSemaphorePermit,
-    /// Whether the permit is one of `prefetch_concurrency`: when the fill ends, the next queued
-    /// blob starts on it.
-    prefetch: bool,
-}
-
-impl Held {
-    /// A permit of a pool of the reads: `max_concurrent_fills` or `fill_socket_concurrency`.
-    pub(super) fn foreground(permit: OwnedSemaphorePermit) -> Self {
-        Self {
-            permit,
-            prefetch: false,
-        }
-    }
-
-    /// A permit of the prefetch workers.
-    pub(super) fn worker(permit: OwnedSemaphorePermit) -> Self {
-        Self {
-            permit,
-            prefetch: true,
-        }
-    }
-}
-
 /// What starts a fill that has its place in the table: the object it reads, the sender that
 /// gives its task to the readers that wait for it, and the sender of its progress.
 pub(super) struct Launch {
     pub(super) key: String,
     pub(super) name: Name,
     pub(super) plan: Plan,
-    live: watch::Sender<Live>,
-    sender: oneshot::Sender<Task>,
+    pub(super) live: watch::Sender<Live>,
+    pub(super) sender: oneshot::Sender<Task>,
 }
 
 /// Why a fill ended without an object.
@@ -307,6 +292,11 @@ pub(super) enum Stop {
     TooLarge,
     /// The task of the fill panicked or was cancelled.
     Aborted,
+    /// The disk fell behind the read whose body a fill copies (module `tee`): the copy was
+    /// dropped and the read went on.
+    Slow,
+    /// The read whose body a fill copies ended before its last byte (the client went away).
+    Cut,
 }
 
 impl From<io::Error> for Stop {
@@ -323,21 +313,26 @@ impl From<Error> for Stop {
 
 /// A file of the stage directory, removed when it is dropped, and counted while it exists.
 pub(super) struct Staged {
-    inner: Arc<Inner>,
+    pub(super) inner: Arc<Inner>,
     pub(super) file: tokio::fs::File,
-    path: PathBuf,
+    pub(super) path: PathBuf,
     /// Where the sidecar is written before it is renamed into place.
-    sidecar: PathBuf,
+    pub(super) sidecar: PathBuf,
 }
 
 impl Staged {
+    /// The names of a new stage file and of its sidecar.
+    pub(super) fn names(inner: &Inner) -> (PathBuf, PathBuf) {
+        let number = inner.staged.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{}-{number:016x}", inner.stage_prefix);
+        let dir = stage_dir(&inner.config.path);
+        (dir.join(&name), dir.join(format!("{name}.meta")))
+    }
+
     /// A new file, read-only for everyone once it is made (mode 0444: the descriptor that made
     /// it can still write).
     pub(super) async fn create(inner: &Arc<Inner>) -> io::Result<Self> {
-        let number = inner.staged.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{}-{number:016x}", inner.stage_prefix);
-        let path = stage_dir(&inner.config.path).join(&name);
-        let sidecar = stage_dir(&inner.config.path).join(format!("{name}.meta"));
+        let (path, sidecar) = Self::names(inner);
         let mut options = OpenOptions::new();
         let file = options
             .write(true)
@@ -415,6 +410,11 @@ pub(super) fn publish(
     if !owns() {
         return Ok(Published::Lost);
     }
+    // Neither the sidecar nor the directories and names made here are synced, as the data file
+    // is not: a power cut can lose any of them, and what it leaves is a miss or a discard, never
+    // a wrong answer. A data file with no sidecar, or a sidecar with no data file, is deleted by
+    // the scan at start; a data file cut short is found by the size check of every open
+    // (`open_whole`) and dropped.
     std::fs::rename(temporary, &meta)?;
     match disk.link(from, &data) {
         Ok(()) => Ok(Published::New),
@@ -463,23 +463,30 @@ impl Drop for Flight {
             gone
         };
         drop(gone);
-        // Whatever ended the flight (a fill, a keep, a task cancelled or panicked), the holds that
-        // wait for the blob are told, after the place is out of the table: a hold that asks later
-        // finds no flight. The index says whether the blob is in the cache.
-        let state = if locked(&self.inner.index).get(&self.hex).is_some() {
-            State::Filled
-        } else {
-            State::Failed
-        };
-        self.inner.hold_settle(&self.hex, state);
     }
 }
 
 impl Inner {
-    /// Reserves room for an object of `size` bytes if it fits in the budget and the cache, with
-    /// the fills that are running, would not pass its critical mark.
+    /// Reserves room for an object of `size` bytes if it fits in the budget, the cache, with the
+    /// fills that are running, would not pass its critical mark, and the file system has room for
+    /// it (see [`on_disk`](Self::on_disk)).
     pub(super) fn reserve(self: &Arc<Self>, size: u64) -> Option<Reserved> {
         self.reserve_between(size, || {})
+    }
+
+    /// Whether the file system of the cache has room for `size` more bytes, with `running` bytes
+    /// reserved by the fills that run, and keeps its free-space floor: the free space it says
+    /// now (one `statvfs`), less those bytes, is at least `free_floor` percent of its size. What
+    /// other writers of the file system took is seen; the bytes a running fill has written
+    /// already are counted twice, which costs a skipped fill, never room. A file system that does
+    /// not answer is taken to have room, as before the check was made: a write of the fill that
+    /// finds it full then fails, and its readers go on from the upstream.
+    fn on_disk(&self, running: u64, size: u64) -> bool {
+        let Ok(space) = self.disk.space(&self.config.path) else {
+            return true;
+        };
+        let floor = percent_of(space.total, self.config.free_floor);
+        space.free >= running.saturating_add(size).saturating_add(floor)
     }
 
     /// [`reserve`](Self::reserve), running `between` after the bytes are reserved and before the
@@ -487,7 +494,8 @@ impl Inner {
     /// it drops its reservation, so an object is in the reserved bytes or in the index (possibly
     /// both, which only makes the count high), never in neither. A refused reservation
     /// is counted while it is held, so a reservation made at the same time can be refused for it:
-    /// that costs a skipped fill, never room.
+    /// that costs a skipped fill, never room. The file system is asked last, and only for a
+    /// reservation the budget allows.
     pub(super) fn reserve_between(
         self: &Arc<Self>,
         size: u64,
@@ -503,7 +511,8 @@ impl Inner {
         let held = locked(&self.index).bytes();
         let critical = percent_of(self.config.budget, self.config.critical);
         let total = held.saturating_add(before).saturating_add(size);
-        (size <= self.config.budget && total <= critical).then_some(reservation)
+        let budgeted = size <= self.config.budget && total <= critical;
+        (budgeted && self.on_disk(before, size)).then_some(reservation)
     }
 
     /// The fill of `key` to wait for (`Ok`), started if none is running; or (`Err`) the answer
@@ -514,11 +523,6 @@ impl Inner {
     ///
     /// The S3 front does not take an entry of origin `span` for an object of the upstream: it
     /// is answered [`Filled::Skipped`], so its read goes to the upstream.
-    ///
-    /// A fill that is queued (see the module `prefetch`) has its place in the table and has not
-    /// started: the read that finds it starts it, on the permit of `class`, and the queue forgets
-    /// it. The S3 front, which waits for no permit, is answered [`Filled::Skipped`] if all are
-    /// taken, and the blob stays queued.
     ///
     /// The fill is started after the table of the fills that run is unlocked. The task is
     /// spawned with its [`Flight`], and a spawn that drops the task at once (the runtime is
@@ -547,28 +551,28 @@ impl Inner {
                 });
             }
             match flights.entry(name.hex.clone()) {
-                Entry::Occupied(running) if s3 && running.get().span => {
+                Entry::Occupied(running)
+                    if s3 && (running.get().span || running.get().streamed) =>
+                {
                     return Err(Filled::Skipped);
                 }
                 Entry::Occupied(running) => {
                     let pending = running.get().clone();
-                    // A fill that is still queued is started now, on the permit of this read.
-                    let launch = self.take_queued(&name.hex, class)?;
-                    if launch.is_none() && !pending.keeping {
+                    if !pending.keeping {
                         self.counters.joined(s3);
                     }
-                    (pending, launch)
+                    (pending, None)
                 }
                 Entry::Vacant(slot) => {
                     let permit = self.foreground_permit(class)?;
                     let (pending, launch) = self.place(key, name, plan);
                     slot.insert(pending.clone());
-                    (pending, Some((launch, Held::foreground(permit))))
+                    (pending, Some((launch, permit)))
                 }
             }
         };
-        if let Some((launch, held)) = launch {
-            self.start(launch, held);
+        if let Some((launch, permit)) = launch {
+            self.start(launch, permit);
         }
         Ok(pending)
     }
@@ -598,6 +602,7 @@ impl Inner {
             live: progress,
             span: plan.origin(key) == Origin::Span,
             keeping: false,
+            streamed: false,
         };
         let (key, name) = (key.to_owned(), name.clone());
         let launch = Launch {
@@ -634,7 +639,7 @@ impl Inner {
     /// takes it out of the table of the fills that run when it ends, panics or is cancelled. The
     /// permit is held until then. The task is sent to the fill that waits for it. The table must
     /// not be locked by the caller (see [`join_or_start`](Self::join_or_start)).
-    pub(super) fn start(self: &Arc<Self>, launch: Launch, held: Held) {
+    pub(super) fn start(self: &Arc<Self>, launch: Launch, permit: OwnedSemaphorePermit) {
         let Launch {
             key,
             name,
@@ -652,10 +657,7 @@ impl Inner {
         let task = tokio::spawn(async move {
             let _flight = flight;
             let ended = inner.fill(&key, &name, &plan, &live).await;
-            let Held { permit, prefetch } = held;
-            if prefetch {
-                inner.prefetch_ended(&ended, permit);
-            }
+            drop(permit);
             ended
         });
         // The receiver is in the fill that is in the table, and in the caller: it is there.
@@ -703,6 +705,14 @@ impl Inner {
             Stop::Mismatch => self.counters.failed(FailedFill::HashMismatch),
             // Not failures of the upstream; an abort is counted where it is noticed.
             Stop::TooLarge | Stop::Aborted => {}
+            Stop::Slow => {
+                bump(&self.counters.fills_skipped);
+                bump(&self.counters.fills_skipped_slow);
+            }
+            Stop::Cut => {
+                bump(&self.counters.fills_skipped);
+                bump(&self.counters.fills_skipped_cut);
+            }
         }
     }
 
@@ -863,36 +873,8 @@ impl Inner {
                 _ => Origin::Object,
             },
         };
-        let fresh = match self.commit(&staged, name, &sidecar, generation).await? {
-            Published::New => true,
-            Published::Existed => false,
-            Published::Lost => return Err(Stop::Lost),
-        };
-        #[cfg(test)]
-        self.trace_after_publish();
-        if !self.owns(generation) {
-            if fresh {
-                self.remove_linked(&name.hex);
-            }
-            return Err(Stop::Lost);
-        }
-        let checked = Some(self.clock.now());
-        let kept = (meta.size, meta.tag, meta.modified);
-        locked(&self.index).insert_from(&name.hex, kept, checked, sidecar.origin);
-        self.retire_partial(&name.hex);
-        // A delete that came while the object was being read marked this fill: what it read is
-        // gone from the upstream, so it is not kept (the mark is looked for after the entry is
-        // in the index; see `forget`).
-        if self.is_invalidated(&name.hex) {
-            self.drop_entry(&name.hex);
-            return Err(Stop::Invalidated);
-        }
-        drop(reservation);
-        if fresh {
-            bump(&self.counters.fills);
-        }
-        self.relieve().await;
-        Ok(Filled::Kept)
+        self.settle(&staged, name, &sidecar, generation, reservation)
+            .await
     }
 
     /// Links the staged file into the cache, on a thread that may block.
@@ -900,7 +882,7 @@ impl Inner {
         clippy::expect_used,
         reason = "a blocking task's panic is a bug, passed on"
     )]
-    async fn commit(
+    pub(super) async fn commit(
         self: &Arc<Self>,
         staged: &Staged,
         name: &Name,

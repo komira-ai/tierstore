@@ -2,13 +2,15 @@
 //! start-up read and the layout beside `digest-v1`.
 
 use std::os::unix::fs::MetadataExt as _;
+use std::sync::Arc;
 use std::time::Duration;
 
+use super::super::hold::Trace;
 use super::super::layout::{self, name_of};
 use super::super::metrics::read;
 use super::super::pack_testing::Pack;
 use super::super::testing::{Rig, digest, pattern};
-use super::super::{Disk, SystemDisk};
+use super::super::{Disk, SystemDisk, locked};
 use super::files::{data_of, meta_of};
 use super::fill_tests::{data, fill, pack_in};
 use super::{RangeWant, Span};
@@ -217,6 +219,32 @@ async fn a_read_that_finds_the_file_gone_drops_the_entry() {
     assert_eq!(got, pack.bytes()[1200..1500]);
     assert_eq!(rig.cache.extents_held(), (0, 0));
     assert!(rig.has_file(&pack.key));
+}
+
+/// Asserts that a read that finds the file of an entry gone does not drop an entry of the same
+/// name made since (a new serial), as a fill that made it again between the read of the window
+/// and the open does: the read is a miss, and the new entry stays. It fails on a drop by name.
+#[tokio::test]
+async fn a_read_that_finds_the_file_gone_keeps_an_entry_made_again_meanwhile() {
+    let rig = Rig::new("tsext-read-remade");
+    let pack = pack_in(&rig).await;
+    fill(&rig, &pack, 1000, 3000).await.unwrap();
+    std::fs::remove_file(data(&rig, &pack)).unwrap();
+    let name = name_of(&pack.key);
+    let (inner, hex) = (Arc::clone(&rig.cache.inner), name.hex.clone());
+    rig.cache.inner.set_trace(Trace {
+        before_lost_drop: Some(Arc::new(move || {
+            let mut index = locked(&inner.index);
+            let old = index.extent_drop(&hex).expect("the entry");
+            index.extent_found(&hex, old.object, old.map);
+        })),
+        ..Trace::default()
+    });
+    let range = Some(ByteRange::new(1200, 300));
+    let opened = rig.cache.inner.open_kept(&name, range, true).await;
+    assert!(opened.unwrap().is_none());
+    rig.cache.inner.set_trace(Trace::default());
+    assert_eq!(rig.cache.extents_held(), (1, 2000));
 }
 
 /// Asserts that a file of the entry that is no regular file (a directory in its place) is not

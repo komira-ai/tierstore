@@ -18,11 +18,15 @@ use std::time::Duration;
 use tierstore_trees_api::provider::v1::{KeptAttempt, MountMode, Source};
 use tokio::sync::{Semaphore, watch};
 
+use super::missing::Missing;
 use super::names::{SourceId, check_name, source_of};
 use super::prepare::{Job, run};
-use super::{MOUNT_WAIT, ProviderError, ProviderFlags};
+use super::timings::{Kept, Timings, keep, kept};
+use super::{MOUNT_WAIT, NOT_PREPARED_HERE, ProviderError, ProviderFlags};
 use crate::server::local_cache::trees::{LifeError, PlacementId, PreparePrefetch, TreeStore};
-use crate::server::local_cache::{LocalCache, Preparations, QueuedReads, Unavailable};
+use crate::server::local_cache::{
+    LocalCache, Preparations, ProviderLimits, QueuedReads, Unavailable,
+};
 use crate::{MAX_TREE_LIST_BYTES, TreeDigest, tree_list_digest};
 
 /// Where the preparation of a source is.
@@ -63,6 +67,8 @@ struct Held {
     stage: Arc<watch::Sender<Stage>>,
     /// Set by a release: the preparation stops and gives up what it made.
     released: Arc<AtomicBool>,
+    /// The times of the preparation that placed the tree, for the answer to `Mount`.
+    timings: Kept,
 }
 
 /// The settings of the provider.
@@ -87,6 +93,8 @@ pub(super) struct Settings {
     /// The most bytes of heap the reads queued by every preparation together hold
     /// ([`PREFETCH_QUEUE_BYTES`]).
     pub max_queued_bytes: u64,
+    /// The most trees remembered with no L2 sidecar ([`MOST_MISSING`](super::missing::MOST_MISSING)).
+    pub most_missing: usize,
 }
 
 /// The most bytes of heap the reads queued by the preparations of the node hold together: about a
@@ -123,6 +131,8 @@ pub(super) struct Shared {
     pub turns: Semaphore,
     /// The counts of the sources and the preparations (`local_cache/preparations.rs`).
     pub counts: Arc<Preparations>,
+    /// The trees whose L2 sidecar the store did not have (module `missing`).
+    pub missing: Missing,
     sources: Mutex<BTreeMap<SourceId, Held>>,
 }
 
@@ -175,16 +185,24 @@ impl Provider {
             ttl: store.config().ttl_max,
             max_list_bytes: MAX_TREE_LIST_BYTES,
             max_queued_bytes: PREFETCH_QUEUE_BYTES,
+            most_missing: super::missing::MOST_MISSING,
         };
         Self::with(store, cache, settings)
     }
 
-    /// The same, with `settings`.
+    /// The same, with `settings`. It tells the cache's counts its bounds, which `/metricz` shows
+    /// beside what is held.
     pub(super) fn with(store: TreeStore, cache: LocalCache, settings: Settings) -> Self {
         let fills = Semaphore::new(store.config().fill_concurrency);
         let turns = Semaphore::new(store.config().prepare_concurrency);
         let (queued, counts) = (cache.queued_reads(), cache.preparations());
         counts.set_sources(0);
+        counts.set_limits(ProviderLimits {
+            sources: store.config().max_sources as u64,
+            preparing: store.config().prepare_concurrency as u64,
+        });
+        queued.set_limit(settings.max_queued_bytes);
+        let missing = Missing::new(settings.most_missing);
         Self {
             shared: Arc::new(Shared {
                 store,
@@ -194,6 +212,7 @@ impl Provider {
                 queued,
                 turns,
                 counts,
+                missing,
                 sources: Mutex::new(BTreeMap::new()),
             }),
         }
@@ -285,6 +304,7 @@ impl Provider {
             digest,
             stage: Arc::new(watch::channel(Stage::Preparing).0),
             released: Arc::new(AtomicBool::new(false)),
+            timings: Kept::default(),
         };
         self.start(&id, &held);
         sources.insert(id, held);
@@ -292,7 +312,8 @@ impl Provider {
         Ok(())
     }
 
-    /// Holds the source `id` as prepared with `key`, and gives the preparation to the test to run.
+    /// Holds the source `id` as prepared with `key`, and gives the preparation to the test to run,
+    /// begun now on the cache's clock.
     #[cfg(test)]
     pub(super) fn hold(&self, id: SourceId, key: &str) -> (Job, watch::Receiver<Stage>) {
         let held = Held {
@@ -300,15 +321,10 @@ impl Provider {
             digest: tree_list_digest(key).expect("a list key"),
             stage: Arc::new(watch::channel(Stage::Preparing).0),
             released: Arc::new(AtomicBool::new(false)),
+            timings: Kept::default(),
         };
         let seen = held.stage.subscribe();
-        let job = Job {
-            id: id.clone(),
-            key: held.key.clone(),
-            digest: held.digest,
-            stage: Arc::clone(&held.stage),
-            released: Arc::clone(&held.released),
-        };
+        let job = self.job(&id, &held);
         let mut sources = self.lock();
         sources.insert(id, held);
         self.shared.counts.set_sources(sources.len());
@@ -325,39 +341,60 @@ impl Provider {
     /// Begins the preparation of the source `id`, held as `held`, on a task of its own.
     fn start(&self, id: &SourceId, held: &Held) {
         held.stage.send_replace(Stage::Preparing);
-        let job = Job {
+        let job = self.job(id, held);
+        tokio::spawn(run(Arc::clone(&self.shared), job));
+    }
+
+    /// The preparation of the source `id`, held as `held`, begun now on the cache's clock: the
+    /// times of an earlier one are dropped.
+    fn job(&self, id: &SourceId, held: &Held) -> Job {
+        keep(&held.timings, None);
+        Job {
             id: id.clone(),
             key: held.key.clone(),
             digest: held.digest,
             stage: Arc::clone(&held.stage),
             released: Arc::clone(&held.released),
-        };
-        tokio::spawn(run(Arc::clone(&self.shared), job));
+            began_ms: self.shared.cache.now_ms(),
+            timings: Arc::clone(&held.timings),
+        }
     }
 
     /// `Mount`: the directory of the source's tree, once it is placed.
+    ///
+    /// # Errors
+    /// As [`Provider::mount_timed`].
+    #[cfg(test)]
+    pub(super) async fn mount(&self, source: Option<Source>) -> Result<PathBuf, ProviderError> {
+        self.mount_timed(source).await.map(|(path, _)| path)
+    }
+
+    /// `Mount`: the directory of the source's tree, once it is placed, and the times of the
+    /// preparation that placed it: none for a tree this process did not place, or placed by a
+    /// preparation that was then begun again.
     ///
     /// # Errors
     /// [`ProviderError::Unavailable`] if no process serves the mount ([`no_fs`]), the tree is not
     /// placed within the wait, or its preparation failed (and is begun again), or the source was
     /// never prepared here, each counted under its reason;
     /// [`ProviderError::Refused`] if the ref cannot be used, or the source was released.
-    pub(super) async fn mount(&self, source: Option<Source>) -> Result<PathBuf, ProviderError> {
+    pub(super) async fn mount_timed(
+        &self,
+        source: Option<Source>,
+    ) -> Result<(PathBuf, Option<Timings>), ProviderError> {
         let id = SourceId::of(source)?;
         self.served()?;
         let path = self.shared.settings.mountpoint.join(id.path());
-        let mut stage = {
+        let (mut stage, timings) = {
             let sources = self.lock();
             let Some(held) = sources.get(&id) else {
-                return self.placed_path(&id).ok_or_else(|| {
-                    self.unavailable(
-                        Unavailable::NotPreparedHere,
-                        "the source is not prepared here".to_owned(),
-                    )
+                let placed = self.placed_path(&id).ok_or_else(|| {
+                    self.unavailable(Unavailable::NotPreparedHere, NOT_PREPARED_HERE.to_owned())
                 });
+                return placed.map(|path| (path, None));
             };
             self.again_if_failed(&id, held);
-            held.stage.subscribe()
+            (held.stage.subscribe(), Arc::clone(&held.timings))
         };
         let waited = tokio::time::timeout(
             self.shared.settings.mount_wait,
@@ -379,7 +416,7 @@ impl Provider {
                     "the tree is gone: it is being prepared again".to_owned(),
                 ))
             }
-            Stage::Preparing | Stage::Placed => Ok(path),
+            Stage::Preparing | Stage::Placed => Ok((path, kept(&timings))),
             Stage::Refused(why) => Err(ProviderError::Refused(why)),
             Stage::Failed(why) => Err(self.unavailable(Unavailable::ReadFailed, why)),
             Stage::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),

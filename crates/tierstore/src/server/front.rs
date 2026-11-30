@@ -91,6 +91,8 @@ pub(super) struct FrontSettings {
     pub listen: Vec<SocketAddr>,
     pub proxy_id: String,
     pub slot: Option<u16>,
+    /// The SHA-256 of the file the settings were read from, for `tierstore_config_info`.
+    pub config_sha256: Option<String>,
     pub bucket: String,
     pub region: String,
     pub access_key_file: PathBuf,
@@ -125,6 +127,7 @@ impl Cli {
             listen: self.listen.clone(),
             proxy_id: self.proxy_id.clone(),
             slot: self.slot,
+            config_sha256: self.config_sha256.clone(),
             bucket: self.bucket.clone(),
             region: self.region.clone(),
             access_key_file: self.access_key_file.clone(),
@@ -237,6 +240,7 @@ pub(super) fn server_config(
     server.scoped_keys = scoped;
     server.presign_max_expires = front.presign_max_expires;
     server.slot = front.slot;
+    server.config_sha256.clone_from(&front.config_sha256);
     server.region = front.region.clone();
     server.max_request_bytes = usize::try_from(front.max_request_bytes).unwrap_or(usize::MAX);
     server.body_idle_timeout = front.body_idle_timeout;

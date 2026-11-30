@@ -127,6 +127,73 @@ fn an_upstream_that_does_not_take_the_put_is_asked_again() {
     assert_eq!(rig.puts.object(&format!("{DIR}/pack")).unwrap(), b"again");
 }
 
+/// The value of the series `series` in the `/metricz` text of the cache of `rig`.
+fn series(rig: &SpaceRig, series: &str) -> String {
+    let prefix = format!("{series} ");
+    let text = rig.puts.metrics();
+    let line = text.lines().find_map(|line| line.strip_prefix(&prefix));
+    line.unwrap_or_else(|| panic!("no {series}")).to_owned()
+}
+
+/// Asserts that a commit is reported to the cache with its parts, on the put directory's clock
+/// (which the test moves only by the pauses between tries): a commit whose put is asked again
+/// twice has the two pauses as its upload part and as its whole span, and no wait, hash or record
+/// time, under the outcome `ok`; a rename of a `.part` name to another `.part` name, which is no
+/// commit, reports nothing more. Catches a commit that is not reported, or a part reported under
+/// another's name.
+#[test]
+fn a_commit_is_reported_with_its_parts() {
+    let rig = SpaceRig::new("put-commit-report");
+    let space = &rig.space;
+    let dir = nonce(space);
+    let _ = staged(space, dir, "pack.part", b"timed");
+    rig.puts.fail_next_times(2);
+    space
+        .rename((dir, "pack.part"), (dir, "pack"), false)
+        .unwrap();
+    let digest = sha(b"timed");
+    let paused: u64 = (0..2)
+        .map(|tries| super::super::upload::pause_before(tries, &digest).as_millis())
+        .map(|ms| u64::try_from(ms).unwrap())
+        .sum();
+    let seconds = |ms: u64| match ms % 1000 {
+        0 => format!("{}", ms / 1000),
+        part => format!(
+            "{}.{}",
+            ms / 1000,
+            format!("{part:03}").trim_end_matches('0')
+        ),
+    };
+    let commit = "tierstore_fs_put_commit_seconds";
+    assert_eq!(
+        series(&rig, &format!("{commit}_count{{outcome=\"ok\"}}")),
+        "1"
+    );
+    assert_eq!(
+        series(&rig, &format!("{commit}_sum{{outcome=\"ok\"}}")),
+        seconds(paused)
+    );
+    let part = |name: &str| {
+        format!("tierstore_fs_put_commit_part_seconds_sum{{part=\"{name}\",outcome=\"ok\"}}")
+    };
+    assert_eq!(series(&rig, &part("upload")), seconds(paused));
+    for name in ["wait", "hash", "record"] {
+        assert_eq!(series(&rig, &part(name)), "0", "{name}");
+    }
+    let _ = staged(space, dir, "other.part", b"moved");
+    space
+        .rename((dir, "other.part"), (dir, "again.part"), false)
+        .unwrap();
+    assert_eq!(
+        series(&rig, &format!("{commit}_count{{outcome=\"ok\"}}")),
+        "1"
+    );
+    assert_eq!(
+        series(&rig, &format!("{commit}_count{{outcome=\"failed\"}}")),
+        "0"
+    );
+}
+
 /// Asserts that a put the upstream never takes ends at the commit deadline with `EIO`, after the
 /// pauses that fit before it, and leaves the file staged for the same rename.
 #[test]

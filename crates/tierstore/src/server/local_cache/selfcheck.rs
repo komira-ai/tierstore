@@ -11,6 +11,10 @@
 //!   at once;
 //! - `raw-bytes`: the bytes read back are the bytes written, with nothing added to them;
 //! - `st_nlink`: the link count reports the second name.
+//!
+//! The second name of a probe that an earlier start left (it ended between the link and the
+//! removal) is removed before the questions are asked: `obj/selfcheck-<run>` is outside the stage
+//! directory that a start empties and outside the `obj/<xx>/<yy>/` directories that a scan reads.
 
 use std::io;
 use std::path::Path;
@@ -65,6 +69,22 @@ fn probe(disk: &dyn Disk, dir: &Path, second: &Path) -> io::Result<[(&'static st
     ])
 }
 
+/// Removes every `obj/selfcheck-*` under `root`: the second names of the probes of earlier starts.
+/// The check runs only in a cache that holds the lock of its directory, so no other process's
+/// probe is among them.
+fn remove_old_probes(root: &Path) {
+    let names = std::fs::read_dir(objects_dir(root)).into_iter().flatten();
+    for entry in names.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("selfcheck-")
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Asks the file system under `root` the four questions. `run` is new for each start and names
 /// the probe's directory.
 ///
@@ -76,7 +96,10 @@ pub fn check_local(disk: &dyn Disk, root: &Path, run: &str) -> Result<(), LocalT
     let dir = stage_dir(root).join(format!("selfcheck-{run}"));
     let second = objects_dir(root).join(format!("selfcheck-{run}"));
     let answers = make_dirs(root, &objects_dir(root))
-        .and_then(|()| probe(disk, &dir, &second))
+        .and_then(|()| {
+            remove_old_probes(root);
+            probe(disk, &dir, &second)
+        })
         .map_err(|source| LocalTierFailure::Unusable {
             path: path.clone(),
             source,

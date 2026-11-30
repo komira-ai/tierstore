@@ -3,17 +3,24 @@
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use tierstore_testkit::dir::TestDir;
+use tierstore_testkit::dir::{SHORT_ROOT, TestDir};
 
 use super::super::ports::{Control, PortError, PortKind};
 use super::ControlSocket;
 
 /// The path of the socket as the node's file names it, under the test's root.
 const SOCKET: &str = "/run/tierstore-fs/control.sock";
+
+/// A scratch directory that stands for the host's root, and the path of [`SOCKET`] under it, in a
+/// root where that path is short enough to bind: `$TMPDIR` of a Mac leaves no room for it.
+fn host_root(name: &str) -> (TestDir, PathBuf) {
+    let roots: [&Path; 2] = [&std::env::temp_dir(), Path::new(SHORT_ROOT)];
+    TestDir::for_socket(&roots, name, SOCKET.trim_start_matches('/'))
+}
 
 /// A listener at [`SOCKET`] under `root` for one connection: it reads the request line, answers
 /// `answer` as it is (no newline added), closes, and gives the request back.
@@ -48,7 +55,7 @@ fn message(error: PortError) -> String {
 /// it is answered with comes back without its newline; what follows the line is not read.
 #[test]
 fn a_request_is_one_line_out_and_its_answer_one_line_back() {
-    let dir = TestDir::under(std::env::temp_dir(), "uh-control-ok");
+    let (dir, _) = host_root("uh-control-ok");
     let server = serve(dir.path(), b"{\"ok\":true}\nmore\n".to_vec());
     let answer = client(dir.path()).ask(Path::new(SOCKET), "set tree_list_ram_bytes 4096");
     assert_eq!(answer, Ok("{\"ok\":true}".to_owned()));
@@ -64,10 +71,9 @@ fn an_answer_that_is_not_a_whole_line_is_an_error() {
         ("uh-control-empty", Vec::new(), 0),
         ("uh-control-long", vec![b'x'; 64 * 1024 + 1], 64 * 1024),
     ] {
-        let dir = TestDir::under(std::env::temp_dir(), name);
+        let (dir, at) = host_root(name);
         let server = serve(dir.path(), answer);
         let error = client(dir.path()).ask(Path::new(SOCKET), "set tree_list_ram_bytes 4096");
-        let at = dir.path().join(SOCKET.trim_start_matches('/'));
         assert_eq!(
             message(error.unwrap_err()),
             format!(

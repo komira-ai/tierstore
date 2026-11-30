@@ -1,14 +1,14 @@
 //! The looks at the public port: readiness, the build probe, and what they make of a start.
 
 use std::cell::{Cell, RefCell};
-use std::path::Path;
 use std::time::Duration;
 
-use super::look::{Look, READ_WRITE_ATTEMPTS, verified, writable};
+use super::look::{Look, verified, writable};
 use super::{
     CacheMode, Clock, Instances, Outcome, POLL_INTERVAL, PROBE_ATTEMPTS, PROBE_HITS, PUBLIC_PORT,
     PortError, PortKind, READY_ATTEMPTS, Reason, Reply,
 };
+use crate::server::build_info::config_gauge;
 
 type Answer = Box<dyn Fn(u32) -> Result<Reply, PortError>>;
 
@@ -95,6 +95,7 @@ fn look<'a>(port: &'a Port, clock: &'a CountingClock) -> Look<'a> {
     Look {
         instances: port,
         clock,
+        config: None,
     }
 }
 
@@ -418,103 +419,6 @@ fn a_read_only_node_is_a_verified_with_a_promotion_pending() {
     }
 }
 
-/// The answer of `/readyz` for a look by its number: read-write at look `at` and after it, before
-/// it read-only, a 503 of the old instance draining on the same sockets, or no answer, in turn.
-fn read_write_from(at: u32) -> Answer {
-    Box::new(move |n| match (n >= at, n % 3) {
-        (true, _) => reply(200, "ready read-write"),
-        (false, 0) => reply(200, "ready read-only"),
-        (false, 1) => reply(503, "draining"),
-        (false, _) => refused(),
-    })
-}
-
-/// Asserts that the wait for the cache lock looks once and waits for nothing when the store is
-/// already read-write, or has no cache lock (`ready`), and gives that mode. Catches a wait that
-/// pauses before its first look, or one that does not end on a store with no lock.
-#[test]
-fn the_wait_for_the_cache_lock_ends_at_once_on_a_store_that_is_not_read_only() {
-    for (body, mode) in [
-        ("ready read-write", CacheMode::ReadWrite),
-        ("ready", CacheMode::Plain),
-    ] {
-        let port = Port::new(Box::new(move |_| reply(200, body)), Box::new(|_| refused()));
-        let clock = CountingClock::default();
-        assert_eq!(look(&port, &clock).read_write(), Some(mode));
-        assert_eq!(port.count("/readyz"), 1);
-        assert_eq!(port.count("/metricz"), 0);
-        assert!(clock.pauses.borrow().is_empty());
-    }
-}
-
-/// Asserts that the wait for the cache lock waits out every answer that is not read-write (read-only,
-/// a 503 of the old instance draining, no answer) a second apart, and ends at a store that turns
-/// read-write on its last look, after `READ_WRITE_ATTEMPTS` looks and one pause fewer. Catches a
-/// wait that ends early on an answer of the old instance, or one a look short of its bound.
-#[test]
-fn the_wait_for_the_cache_lock_takes_a_read_write_answer_on_its_last_look() {
-    let port = Port::new(
-        read_write_from(READ_WRITE_ATTEMPTS - 1),
-        Box::new(|_| refused()),
-    );
-    let clock = CountingClock::default();
-    assert_eq!(look(&port, &clock).read_write(), Some(CacheMode::ReadWrite));
-    assert_eq!(port.count("/readyz"), READ_WRITE_ATTEMPTS);
-    let pauses = clock.pauses.borrow();
-    assert_eq!(
-        pauses.len(),
-        usize::try_from(READ_WRITE_ATTEMPTS - 1).unwrap()
-    );
-    assert!(pauses.iter().all(|pause| *pause == POLL_INTERVAL));
-}
-
-/// Asserts that a store still read-only on every look gives `None` after exactly
-/// `READ_WRITE_ATTEMPTS` looks, and that one read-write a look after the bound is not waited for.
-/// Catches a wait with no bound, which hostkeeper would kill at the step's bound instead of the
-/// hook deferring.
-#[test]
-fn the_wait_for_the_cache_lock_gives_none_once_its_looks_run_out() {
-    let port = Port::new(
-        read_write_from(READ_WRITE_ATTEMPTS),
-        Box::new(|_| refused()),
-    );
-    let clock = CountingClock::default();
-    assert_eq!(look(&port, &clock).read_write(), None);
-    assert_eq!(port.count("/readyz"), READ_WRITE_ATTEMPTS);
-    assert_eq!(
-        clock.pauses.borrow().len(),
-        usize::try_from(READ_WRITE_ATTEMPTS - 1).unwrap()
-    );
-}
-
-/// The `cutover` bound of hostkeeper's manifest, in seconds.
-fn cutover_bound() -> u64 {
-    let file =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/hostkeeper/manifest.toml.in");
-    let text = std::fs::read_to_string(file).unwrap();
-    let (_, rest) = text.split_once("[hook.timeout_secs]\n").unwrap();
-    let table: toml::Table = rest.split("\n[").next().unwrap().parse().unwrap();
-    u64::try_from(table["cutover"].as_integer().unwrap()).unwrap()
-}
-
-/// Whether a `cutover` bound of `secs` is above every look the step may make a second apart: the
-/// wait for the release to serve, its probe, and the wait for the cache lock.
-fn above_the_cutover_looks(secs: u64) -> bool {
-    let looks = POLL_INTERVAL * (READY_ATTEMPTS + PROBE_ATTEMPTS + READ_WRITE_ATTEMPTS);
-    Duration::from_secs(secs) > looks
-}
-
-/// Asserts that the manifest's `cutover` bound is above every look of the step, the wait for the
-/// cache lock included, and that the 1500 s it had before that wait is not. Catches a wait raised
-/// without its bound, after which hostkeeper would kill a `cutover` that was still waiting for the
-/// new store to take the lock.
-#[test]
-fn the_manifests_cutover_bound_covers_the_wait_for_the_cache_lock() {
-    let secs = cutover_bound();
-    assert!(above_the_cutover_looks(secs), "cutover = {secs} s");
-    assert!(!above_the_cutover_looks(1500));
-}
-
 /// Asserts that before the commit a node whose cache is read-only is no verdict: `writable` defers
 /// it, `not_ready` with the retry it is given and a detail that names what serves, while a node that
 /// is read-write, or has no cache lock (a storage node), passes with its mode. It would catch a
@@ -532,4 +436,73 @@ fn a_read_only_node_is_deferred_before_the_commit_and_the_others_pass() {
     for mode in [CacheMode::ReadWrite, CacheMode::Plain] {
         assert_eq!(writable(mode, "tierstore@b", 7).unwrap(), mode);
     }
+}
+
+/// Asserts that a look that asks for the file an instance read counts only the answers whose
+/// config gauge names it, beside the build: `serves` waits through the old image (the same build,
+/// the file before) and an answer with no config gauge, ends at the first answer on the new file,
+/// and probes it; `observed` of an instance on another file is `wrong_build`, and a `serves` that
+/// never sees the file is `probe_failed`, each naming the file it looked for. Catches a cutover of
+/// a Mac's config update that takes the image before the hand-over for the one after it.
+#[test]
+fn a_look_for_a_file_counts_only_the_answers_on_that_file() {
+    let (old, new) = ("a".repeat(64), "b".repeat(64));
+    let on = |sha: &str| format!("{}{}", gauge("0.5.0", "0123456789ab"), config_gauge(sha));
+    let (before, after) = (on(&old), on(&new));
+    let clock = CountingClock::default();
+    let port = Port::new(
+        Box::new(ready),
+        Box::new(move |n| match n {
+            0 => reply(200, &before),
+            1 => reply(200, &gauge("0.5.0", "0123456789ab")),
+            _ => reply(200, &after),
+        }),
+    );
+    let wanting = |sha| Look {
+        instances: &port,
+        clock: &clock,
+        config: Some(sha),
+    };
+    assert_eq!(
+        wanting(new.as_str()).serves("0.5.0").ok(),
+        Some(CacheMode::ReadWrite)
+    );
+    // Two looks waited out, then the probe's pauses between its hits.
+    let hits = usize::try_from(PROBE_HITS).unwrap();
+    assert_eq!(clock.pauses.borrow().len(), 2 + hits - 1);
+    let wrong = wanting(old.as_str()).observed("0.5.0").unwrap_err();
+    assert_eq!(wrong.report.reason, Some(Reason::WrongBuild));
+    let said = wrong.report.detail.unwrap_or_default();
+    assert!(said.contains(&format!("sha256 {old}")), "{said}");
+    let never = wanting(old.as_str()).serves("0.5.0").unwrap_err();
+    assert_eq!(never.report.reason, Some(Reason::ProbeFailed));
+    let said = never.report.detail.unwrap_or_default();
+    assert!(said.contains(&format!("0.5.0 on the configuration file of sha256 {old}")));
+    assert!(look(&port, &clock).observed("0.5.0").is_ok());
+}
+
+/// Asserts that `answers` makes one look at `/readyz` and one request of the build, and pauses
+/// never: true for the version on the file asked for, false for another file, a port that is not
+/// ready (the build is then not asked), and another build. Catches a config cutover of a Mac that
+/// probes the old image for a minute before it hands over, or takes it for the new one.
+#[test]
+fn answers_is_one_look_at_the_build_and_the_file() {
+    let (old, new) = ("a".repeat(64), "b".repeat(64));
+    let body = format!("{}{}", gauge("0.5.0", "0123456789ab"), config_gauge(&new));
+    let clock = CountingClock::default();
+    let port = Port::new(
+        Box::new(|n| if n == 2 { refused() } else { ready(n) }),
+        Box::new(move |_| reply(200, &body)),
+    );
+    let wanting = |sha| Look {
+        instances: &port,
+        clock: &clock,
+        config: Some(sha),
+    };
+    assert!(wanting(new.as_str()).answers("0.5.0"));
+    assert!(!wanting(old.as_str()).answers("0.5.0"));
+    assert!(!wanting(new.as_str()).answers("0.5.0"));
+    assert!(!wanting(new.as_str()).answers("0.6.0"));
+    assert_eq!((port.count("/readyz"), port.count("/metricz")), (4, 3));
+    assert!(clock.pauses.borrow().is_empty());
 }

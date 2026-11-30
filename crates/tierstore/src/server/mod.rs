@@ -115,8 +115,8 @@
 //!
 //! The body of a put that only creates is not held. It is read a piece at a time, checked
 //! against its hashes as the pieces pass, and handed through a queue of a few pieces to the
-//! backend's streamed put ([`Backend::put_stream`](crate::Backend::put_stream)), so that the
-//! memory of a put does not grow with the length of the object, and a slow backend slows the
+//! backend's streamed put (whose answer gives the `ETag` of the 200, see `ops/landed.rs`), so that
+//! the memory of a put does not grow with the length of the object, and a slow backend slows the
 //! client down instead of filling memory. The object becomes visible, and its entry
 //! is made pending, only after the last piece was read and every hash came out right: a hash that
 //! does not match at the last byte, a body over the limit, a stalled body and a connection cut
@@ -218,6 +218,7 @@
 //! 503 after. Neither is signed, so a bucket cannot have either name. The body of the 200 is
 //! `ready`, and for a build node `ready read-write` or `ready read-only`, the mode its cache is
 //! in ([`local_cache::Mode`]); a read-only node serves, so the status does not change with it.
+//! A Mac's node is 503 with the reason while its mount is gone (`treefs/nfs/watch.rs`, `ready.rs`).
 //!
 //! `GET /usagez`, for alerting and not for a load balancer, is 200 with the age of the usage
 //! object that the reconciler publishes (`_tiering/usage`), and 503 with the reason once that
@@ -233,7 +234,9 @@
 //! other, in the Prometheus text format: the proxy's reads ([`Proxy::metrics`]: hits, misses,
 //! errors and bytes of each tier, the copies cold reads made into the hot tier), the OCI read
 //! front ([`oci`]) and the local cache ([`local_cache`]). A line says so when the process has
-//! none of them. It is not signed either, and a bucket cannot be called `metricz`. A cache node
+//! none of them. Then come the gauges of the front's bounds and their limits (`bounds`), and, for
+//! the servers the binary makes, the figures of its process (`process`; [`Server::new`] shows
+//! none). It is not signed either, and a bucket cannot be called `metricz`. A cache node
 //! and a storage node are different processes; the README of the crate lists every name and
 //! label. A server that is the front of a local cache is a read cache: it answers GET and HEAD
 //! and refuses every other method, copies and multipart calls included, with 403
@@ -377,9 +380,6 @@ mod header_timeout_tests;
 mod hosted;
 #[cfg(test)]
 mod hosted_tests;
-mod hydrate;
-#[cfg(test)]
-mod hydrate_pin_down_tests;
 mod idle;
 #[cfg(test)]
 mod idle_tests;
@@ -414,6 +414,7 @@ mod memory_format;
 mod metrics_page_tests;
 #[cfg(test)]
 mod metrics_tests;
+mod metricz;
 pub mod oci;
 mod oci_upstream_setup;
 #[cfg(test)]
@@ -430,8 +431,10 @@ pub mod presign;
 mod presign_get_tests;
 #[cfg(test)]
 mod presign_server_tests;
+mod process;
 mod provider;
 mod put_ingest;
+mod ready;
 #[cfg(test)]
 mod ready_tests;
 #[cfg(test)]
@@ -446,6 +449,8 @@ mod request_tests;
 mod reserved_tests;
 #[cfg(test)]
 mod response_override_tests;
+#[cfg(test)]
+mod retired_paths_tests;
 #[cfg(test)]
 mod role_tests;
 mod rounds;
@@ -473,7 +478,6 @@ mod time;
 #[cfg(test)]
 mod time_tests;
 mod treefs;
-mod trees;
 #[cfg(test)]
 mod unlistable_key_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -513,6 +517,7 @@ pub use keys::AccessKey;
 use keys::Role;
 pub use local_cache::LocalCache;
 pub use presign::{Grant, PresignKey, PresignRequest, presign_get, presign_put};
+pub(crate) use ready::ReadyCheck;
 pub use scoped::{Prefixes, ScopedKey};
 pub use server_config::ServerConfig;
 
@@ -596,13 +601,38 @@ pub struct Server {
     reads: Arc<Semaphore>,
     /// The front's own counts (`front_counts.rs`).
     counts: front_counts::FrontCounts,
+    /// Where `/metricz` reads the figures of the process from (`process.rs`).
+    process: process::Source,
+    /// What else `/readyz` asks before it says 200: why the node is not ready, or none.
+    ready_check: Option<ReadyCheck>,
 }
 
 impl Server {
-    /// A server over `backend`.
+    /// A server over `backend`, whose `/metricz` shows no figure of the process (`process.rs`).
     #[must_use]
     pub fn new(backend: Arc<dyn Backend>, config: ServerConfig) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::made(backend, config, None, process::Source::None))
+    }
+
+    /// The same, whose `/metricz` shows the figures `process` reads: the binary's servers read
+    /// their own (`process::Source::own`).
+    fn with_process(
+        backend: Arc<dyn Backend>,
+        config: ServerConfig,
+        process: process::Source,
+    ) -> Arc<Self> {
+        Arc::new(Self::made(backend, config, None, process))
+    }
+
+    /// The server over `backend` whose `/readyz` also asks `ready_check` (`ready.rs`) and whose
+    /// `/metricz` shows the figures `process` reads (`process.rs`).
+    fn made(
+        backend: Arc<dyn Backend>,
+        config: ServerConfig,
+        ready_check: Option<ReadyCheck>,
+        process: process::Source,
+    ) -> Self {
+        Self {
             puts: Arc::new(Semaphore::new(config.max_concurrent_puts)),
             reads: Arc::new(Semaphore::new(config.max_concurrent_reads)),
             drain: Arc::new(Drain::new(config.header_timeout, Arc::default())),
@@ -614,44 +644,14 @@ impl Server {
             open: AtomicUsize::new(0),
             next_request: AtomicU64::new(1),
             counts: front_counts::FrontCounts::default(),
-        })
+            process,
+            ready_check,
+        }
     }
 
     #[cfg(test)]
     fn phase(&self) -> u8 {
         self.drain.phase()
-    }
-
-    /// Whether the server is serving and `/readyz` says 200: the drain has not begun.
-    #[must_use]
-    pub fn is_ready(&self) -> bool {
-        self.drain.is_ready()
-    }
-
-    /// The requests being answered now.
-    #[must_use]
-    pub fn in_flight(&self) -> usize {
-        self.inflight.load(Ordering::SeqCst)
-    }
-
-    /// The streamed bodies that may still be taken at once. For tests and probes; not a stable API.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn put_permits_free(&self) -> usize {
-        self.puts.available_permits()
-    }
-
-    /// The connections that are open now, those that wait for a request included.
-    #[must_use]
-    pub fn open_connections(&self) -> usize {
-        self.open.load(Ordering::SeqCst)
-    }
-
-    /// The connections the drain closed that still wait for their peer to close its end: the
-    /// server has shut its end for writing and is reading what the peer still sends.
-    #[must_use]
-    pub fn lingering_connections(&self) -> usize {
-        self.drain.lingering()
     }
 
     /// Begins the drain: `/readyz` says 503 from now on, and [`Server::serve`] runs the rest of
@@ -882,10 +882,6 @@ impl Server {
             ops::refuse_unsigned_overrides(parts)?;
         }
         let signed = auth::verify(&self.config, parts)?;
-        let call = hydrate::asked(&parts.method, parts.uri.path());
-        if let Some(call) = call.filter(|_| hosted.is_none()) {
-            return self.hydrate(parts, call, &signed, body).await;
-        }
         let reads = matches!(parts.method, Method::GET | Method::HEAD);
         if self.config.cache.is_some() && !self.config.cache_writes && !reads {
             return Err(S3Error::read_cache());
@@ -946,7 +942,7 @@ impl Server {
         let read = matches!(parts.method, Method::GET | Method::HEAD);
         let (status, text) = match (read, parts.uri.path(), self.is_ready()) {
             (true, "/healthz", _) => (StatusCode::OK, "ok".to_owned()),
-            (true, "/readyz", true) => (StatusCode::OK, self.ready_text()),
+            (true, "/readyz", true) => self.ready_answer(),
             (true, "/readyz", false) => (StatusCode::SERVICE_UNAVAILABLE, "draining".to_owned()),
             (true, "/usagez", _) => self.usage_probe().await,
             (true, "/metricz", _) => (StatusCode::OK, self.metrics_probe()),
@@ -964,36 +960,5 @@ impl Server {
             Some(cache) => format!("ready {}", cache.mode().as_str()),
             None => "ready".to_owned(),
         }
-    }
-
-    /// The text of `/metricz`: the block of every source of counters the process has (the
-    /// proxy's, the OCI front's, the local cache's), one after the other, each ending in a
-    /// newline, or one line that names them all when there is none; then, always,
-    /// `tierstore_build_info` ([`build_info::gauge`]). Every block that exists renders, never one
-    /// of them; a storage node has the proxy's, a cache node the cache's, and either may have the
-    /// OCI front's.
-    fn metrics_probe(&self) -> String {
-        let blocks = [
-            self.config.proxy.as_ref().map(|proxy| proxy.metrics()),
-            self.config.oci_metrics.as_ref().map(|oci| oci.render()),
-            self.config.cache.as_ref().map(|cache| cache.metrics()),
-        ];
-        let mut text = String::new();
-        for block in blocks.into_iter().flatten() {
-            text.push_str(&block);
-            if !block.ends_with('\n') {
-                text.push('\n');
-            }
-        }
-        if text.is_empty() {
-            text = "# this server has no proxy, no OCI read front and no local cache\n".to_owned();
-        }
-        let late = self.late_requests();
-        text.push_str("# TYPE tierstore_drain_late_requests_total counter\n");
-        text.push_str(&format!("tierstore_drain_late_requests_total {late}\n"));
-        text.push_str(&self.front_families());
-        let (version, commit) = (build_info::VERSION, build_info::COMMIT);
-        text.push_str(&build_info::gauge(version, commit, self.config.slot));
-        text
     }
 }

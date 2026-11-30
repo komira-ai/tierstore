@@ -10,7 +10,9 @@
 //! those of the manifest the release sends for a Mac (xtask's `macos_pkg::manifest_json`) and the node's
 //! file is the Mac's own (`packaging/macos/tierstore.toml`, one process with an `fs` interface).
 //!
-//! What is real: the hook's steps, its host (`SystemHost` as `host_for` builds it for launchd,
+//! What is real: the node's mount provider and the hook's client of it, on the socket of the
+//! Mac's file, with the volume the provider's trees appear in stood in for
+//! (`package_provider.rs`); the hook's steps, its host (`SystemHost` as `host_for` builds it for launchd,
 //! with the ownership, mode and not-a-link checks of every file it runs), its launchd port
 //! (`LaunchctlJobs`) and its record (`StateFiles`), all under a scratch root. What stands in: the
 //! programs the hook runs, answered by [`Mac`] (`launchctl`, `dscl`, `sudo`, `mount` and a
@@ -32,11 +34,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use tierstore_testkit::dir::TestDir;
+use tierstore_testkit::dir::{SHORT_ROOT, TestDir};
 
 use super::fake::{assert_failed, assert_ok};
-use crate::server::build_info::gauge;
-use crate::server::update_hook::launchd::run_step_with;
+use super::package_provider::{Arranged, FILE_FRONT, PackageProvider, SOCKET};
+use crate::server::build_info::{config_gauge, gauge};
+use crate::server::provider::check::WITHOUT_SIDECAR;
+use crate::server::update_hook::launchd::{Package, run_step_with};
 use crate::server::update_hook::machine::testing::{exit, me};
 use crate::server::update_hook::machine::{
     Call, DSCL_PROGRAM, LAUNCHCTL_PROGRAM, LaunchctlJobs, LaunchdTimes, Output, RunError, Runner,
@@ -47,38 +51,39 @@ use crate::server::update_hook::system::{
 };
 use crate::server::update_hook::{
     Clock, Done, HANDOFF_EXEC_CAPABILITY, Instances, Invocation, LAUNCHD_PLIST, LaunchdPorts,
-    Machine, Params, PortError, PortKind, Reason, Record, Reply, STATE_DIR, StateDir, Step,
+    Machine, Marker, Params, PortError, PortKind, Reason, Record, Reply, STATE_DIR, StateDir, Step,
 };
 
 /// Where hostkeeper keeps the versions of the service.
-const PACKAGES: &str = "/var/lib/hostkeeper/packages/tierstore";
+pub(super) const PACKAGES: &str = "/var/lib/hostkeeper/packages/tierstore";
 /// The release hostkeeper's `current` names on the farm Macs.
-const CURRENT: &str = "0.3.202";
+pub(super) const CURRENT: &str = "0.3.202";
 /// The release of the update the hook's record holds in flight on them.
 const STALE: &str = "0.3.203";
 /// The release whose `prepare` failed on one of them.
 const FAILED: &str = "0.3.208";
 /// The release this repository ships next.
-const NEXT: &str = "0.3.209";
+pub(super) const NEXT: &str = "0.3.209";
 /// The commit every stand-in build names in its build gauge.
-const COMMIT: &str = "0000000000d1";
+pub(super) const COMMIT: &str = "0000000000d1";
 /// The user id `dscl` gives `_tierstore`.
-const ACCOUNT_UID: u32 = 299;
+pub(super) const ACCOUNT_UID: u32 = 299;
 /// Where macOS has `mount` (`SystemHost::mounted` runs it).
 const MOUNT_PROGRAM: &str = "/sbin/mount";
 /// The node's file of a Mac: one process, with an `fs` interface.
-const NODE_FILE: &str = include_str!("../../../../../../packaging/macos/tierstore.toml");
+pub(super) const NODE_FILE: &str = include_str!("../../../../../../packaging/macos/tierstore.toml");
 /// The mount point of that file's `fs` interface.
-const MOUNT: &str = "/private/var/tierstore/fs";
+pub(super) const MOUNT: &str = "/private/var/tierstore/fs";
 /// The plist the macOS installer package installs.
-const PACKAGE_PLIST: &str = include_str!("../../../../../../packaging/macos-pkg/tierstore.plist");
+pub(super) const PACKAGE_PLIST: &str =
+    include_str!("../../../../../../packaging/macos-pkg/tierstore.plist");
 /// The label of the package's job and the manifest's `launchd_label`.
-const LABEL: &str = "tierstore";
+pub(super) const LABEL: &str = "tierstore";
 /// The node's file the manifest's `config_file` names on a Mac.
-const CONFIG_FILE: &str = "/usr/local/tierstore/etc/tierstore.toml";
+pub(super) const CONFIG_FILE: &str = "/usr/local/tierstore/etc/tierstore.toml";
 
 /// Where the package installs its binary: the program of its plist.
-fn package_binary() -> String {
+pub(super) fn package_binary() -> String {
     plist_program(PACKAGE_PLIST).expect("the package's plist names its program")
 }
 
@@ -87,7 +92,7 @@ fn package_binary() -> String {
 const ARCHIVE_COPY_DIR: &str = "/usr/local/libexec/tierstore";
 
 /// The version directory hostkeeper stages `version` in, as the params name it.
-fn release(version: &str) -> String {
+pub(super) fn release(version: &str) -> String {
     format!("{PACKAGES}/{version}")
 }
 
@@ -131,20 +136,20 @@ fn plist_program(text: &str) -> Option<String> {
     Some(rest.split("</string>").next()?.to_owned())
 }
 
-fn mode_of(path: &Path) -> u32 {
+pub(super) fn mode_of(path: &Path) -> u32 {
     fs::symlink_metadata(path)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
         .permissions()
         .mode()
 }
 
-fn set_mode(path: &Path, mode: u32) {
+pub(super) fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
 }
 
 /// Copies the tree `from` to `to` as hostkeeper's stage copies an expanded payload: each entry
 /// with its setuid, setgid and sticky bits and its group and others' write bits taken away.
-fn stage_copy(from: &Path, to: &Path) {
+pub(super) fn stage_copy(from: &Path, to: &Path) {
     let mode = mode_of(from) & 0o755;
     if fs::symlink_metadata(from).expect("stat").is_dir() {
         fs::create_dir(to).expect("mkdir");
@@ -160,7 +165,7 @@ fn stage_copy(from: &Path, to: &Path) {
 
 /// Puts every file of the tree `tree` at its path under `root`, as `installer` does: the
 /// directories made when absent, each file a new one renamed over the old.
-fn install_copy(tree: &Path, root: &Path) {
+pub(super) fn install_copy(tree: &Path, root: &Path) {
     for entry in fs::read_dir(tree).expect("read_dir") {
         let entry = entry.expect("entry");
         let from = entry.path();
@@ -190,10 +195,12 @@ struct Job {
     pid: u32,
     program: String,
     image: Option<Image>,
+    /// The node's file as the process read it at its start, or at its last exec.
+    read: Option<String>,
 }
 
 /// A Mac under a scratch root, and the stand-ins of its programs.
-struct Mac {
+pub(super) struct Mac {
     _dir: TestDir,
     root: PathBuf,
     /// Where the packages are built, outside the root.
@@ -202,18 +209,30 @@ struct Mac {
     next_pid: Cell<u32>,
     calls: RefCell<Vec<Call>>,
     now: Cell<u64>,
+    /// The node's mount provider, on the socket its file names.
+    pub(super) provider: PackageProvider,
 }
 
 impl Mac {
     /// A Mac with hostkeeper's packages directory (0711) and service directory (0711), the node's
     /// file, and the namespace `trees` that tierstore's file system has at the mount point.
-    fn new(name: &str) -> Mac {
-        let dir = TestDir::under(std::env::temp_dir(), name);
+    pub(super) fn new(name: &str) -> Mac {
+        Mac::with_provider(name, Arranged::Built)
+    }
+
+    /// [`Mac::new`], whose provider's objects and placements stand as `arranged` says.
+    pub(super) fn with_provider(name: &str, arranged: Arranged) -> Mac {
+        // The provider's socket under the root is the longest path the Mac binds: where `$TMPDIR`
+        // leaves no room for it (a Mac's is 48 bytes), the Mac stands under the short root.
+        let tail = format!("host/{}", SOCKET.trim_start_matches('/'));
+        let roots: [&Path; 2] = [&std::env::temp_dir(), Path::new(SHORT_ROOT)];
+        let (dir, _) = TestDir::for_socket(&roots, name, &tail);
         let root = dir.path().join("host");
         let work = dir.path().join("work");
         fs::create_dir_all(&work).expect("work");
         fs::create_dir_all(&root).expect("root");
         set_mode(&root, 0o755);
+        let provider = PackageProvider::new(name, &root, MOUNT, arranged);
         let mac = Mac {
             _dir: dir,
             root,
@@ -222,6 +241,7 @@ impl Mac {
             next_pid: Cell::new(400),
             calls: RefCell::new(Vec::new()),
             now: Cell::new(0),
+            provider,
         };
         let service = mac.at(PACKAGES);
         fs::create_dir_all(&service).expect("packages");
@@ -239,13 +259,13 @@ impl Mac {
     }
 
     /// `path` (absolute on the Mac) under the root.
-    fn at(&self, path: &str) -> PathBuf {
+    pub(super) fn at(&self, path: &str) -> PathBuf {
         self.root.join(path.trim_start_matches('/'))
     }
 
     /// The payload of the package of `version`, laid out as `release macos-pkg` lays it out, and
     /// staged as hostkeeper's `macos-pkg` installer stages it.
-    fn stage(&self, version: &str) {
+    pub(super) fn stage(&self, version: &str) {
         let payload = self.work.join(format!("{version}.payload"));
         let files = [
             (package_binary(), 0o755, program_text(version)),
@@ -276,7 +296,7 @@ impl Mac {
 
     /// hostkeeper's `activate` of the staged `version` (and its rollback, the `activate` of the
     /// kept previous version): its payload installed at `/`.
-    fn activate(&self, version: &str) {
+    pub(super) fn activate(&self, version: &str) {
         install_copy(&self.at(&release(version)).join("tree"), &self.root);
     }
 
@@ -287,25 +307,25 @@ impl Mac {
         state.save(&record.encode()).expect("save");
     }
 
-    fn record(&self) -> Record {
+    pub(super) fn record(&self) -> Record {
         let state = self.state();
         let bytes = state.load().expect("load").expect("a record");
         Record::decode(&bytes).expect("decode")
     }
 
-    fn state(&self) -> StateFiles {
+    pub(super) fn state(&self) -> StateFiles {
         StateFiles::new(self.at(STATE_DIR), me())
     }
 
     /// The job's process and the version it serves, if it serves.
-    fn serving(&self) -> Option<(u32, String)> {
+    pub(super) fn serving(&self) -> Option<(u32, String)> {
         let job = self.job.borrow();
         let job = job.as_ref()?;
         Some((job.pid, job.image.as_ref()?.version.clone()))
     }
 
     /// The `launchctl` subcommands the hook ran, in order.
-    fn launchctl_verbs(&self) -> Vec<String> {
+    pub(super) fn launchctl_verbs(&self) -> Vec<String> {
         self.calls
             .borrow()
             .iter()
@@ -327,7 +347,7 @@ impl Mac {
     }
 
     /// Runs `step` of the hook of a release, as hostkeeper runs it on a Mac (root).
-    fn step(&self, step: Step, params: &Params) -> Done {
+    pub(super) fn step(&self, step: Step, params: &Params) -> Done {
         let config = SystemConfig {
             root: self.root.clone(),
             owner: me(),
@@ -351,11 +371,12 @@ impl Mac {
             launchd: &launchd,
             instances: self,
             host: &host,
+            provider: &self.provider,
             clock: self,
             state: &state,
         };
         let label = LABEL;
-        run_step_with(step, params, label, &ports, true)
+        run_step_with(step, params, label, &ports, Package::Release)
     }
 
     /// Whether `_tierstore`, neither the owner of anything under the root nor in its group, can
@@ -384,7 +405,7 @@ impl Mac {
         image_of(&text)
     }
 
-    fn launchctl(&self, args: &[&str]) -> Answer {
+    pub(super) fn launchctl(&self, args: &[&str]) -> Answer {
         let target = format!("system/{}", LABEL);
         let loaded = self.job.borrow().is_some();
         match args {
@@ -408,6 +429,7 @@ impl Mac {
                     pid,
                     program,
                     image,
+                    read: self.node_file(),
                 });
                 exit(0, "", "")
             }
@@ -428,16 +450,33 @@ impl Mac {
                     .program
                     .clone();
                 let image = self.image_for(&program);
-                self.job.borrow_mut().as_mut().expect("a loaded job").image = image;
+                let read = self.node_file();
+                let mut job = self.job.borrow_mut();
+                let job = job.as_mut().expect("a loaded job");
+                job.image = image;
+                job.read = read;
                 exit(0, "", "")
             }
             other => panic!("launchctl {other:?} is not a call of this hook"),
         }
     }
 
+    /// The node's file as a start of the job's process reads it now.
+    pub(super) fn node_file(&self) -> Option<String> {
+        fs::read_to_string(self.at(CONFIG_FILE)).ok()
+    }
+
+    /// The node's file as the job's process read it, if it runs.
+    pub(super) fn read_by_job(&self) -> Option<String> {
+        self.job.borrow().as_ref()?.read.clone()
+    }
+
     /// `sudo -n -u #<uid> -- <program> --config <file> --check-config`: the program as
-    /// `_tierstore`, which `sudo` refuses to execute when the account cannot reach it.
-    fn sudo(&self, args: &[&str]) -> Answer {
+    /// `_tierstore`, which `sudo` refuses to execute when the account cannot reach it. The file is
+    /// one on the disk, or `/dev/stdin` with the text on standard input (a config package's staged
+    /// copy, which the account cannot reach); a text that is not TOML is refused as the binary
+    /// refuses it (status 2, its line on standard error).
+    fn sudo(&self, args: &[&str], stdin: Option<&[u8]>) -> Answer {
         let uid = format!("#{ACCOUNT_UID}");
         assert_eq!(args.len(), 8, "sudo {args:?}");
         assert_eq!(args[..4], ["-n", "-u", uid.as_str(), "--"]);
@@ -459,7 +498,15 @@ impl Mac {
             "{} is a binary",
             program.display()
         );
-        assert!(Path::new(args[6]).is_file(), "the node's file is there");
+        let text = if args[6] == "/dev/stdin" {
+            String::from_utf8(stdin.expect("the file on standard input").to_vec()).expect("UTF-8")
+        } else {
+            assert!(Path::new(args[6]).is_file(), "the node's file is there");
+            fs::read_to_string(args[6]).expect("the node's file")
+        };
+        if text.parse::<toml::Table>().is_err() {
+            return exit(2, "", &format!("tierstore: {}: not a TOML file\n", args[6]));
+        }
         exit(0, "", "")
     }
 
@@ -499,7 +546,7 @@ impl Runner for Mac {
                 &format!("UniqueID: {ACCOUNT_UID}\nPrimaryGroupID: {ACCOUNT_UID}\n"),
                 "",
             ),
-            SUDO_PROGRAM => self.sudo(&args),
+            SUDO_PROGRAM => self.sudo(&args, call.stdin.as_deref()),
             MOUNT_PROGRAM => exit(0, &self.mounts(), ""),
             program => self.as_hook(program, &args),
         }
@@ -516,7 +563,11 @@ impl Instances for Mac {
             "ready read-write".to_owned()
         } else {
             assert_eq!(path, "/metricz");
-            gauge(&version, COMMIT, None)
+            // As the server renders it: the build, then the digest of the file the process read.
+            let read = self.read_by_job().map_or_else(String::new, |text| {
+                config_gauge(&crate::server::build_info::config_sha256(&text))
+            });
+            format!("{}{read}", gauge(&version, COMMIT, None))
         };
         Ok(Reply { status: 200, body })
     }
@@ -553,7 +604,7 @@ fn params_text(version: &str, previous: Option<&str>) -> String {
 }
 
 /// [`params_text`], parsed.
-fn params(version: &str, previous: Option<&str>) -> Params {
+pub(super) fn params(version: &str, previous: Option<&str>) -> Params {
     Params::parse(&params_text(version, previous)).expect("params")
 }
 
@@ -571,7 +622,11 @@ fn stale_record() -> Record {
 /// A Mac as the farm Macs stand: 0.3.202 staged, installed and served by the job, and the
 /// hook's record of the update to 0.3.203 in flight.
 fn farm_mac(name: &str) -> Mac {
-    let mac = Mac::new(name);
+    farm_mac_with(Mac::new(name))
+}
+
+/// [`farm_mac`] of `mac`.
+pub(super) fn farm_mac_with(mac: Mac) -> Mac {
     mac.stage(CURRENT);
     mac.activate(CURRENT);
     let booted = mac.launchctl(&["bootstrap", "system", LAUNCHD_PLIST]);
@@ -617,7 +672,20 @@ fn updates_by_hand_over(mac: &Mac) {
         Some((pid, NEXT.to_owned())),
         "the same process serves"
     );
-    assert_ok(&mac.step(Step::Verify, &params));
+    let verified = mac.step(Step::Verify, &params);
+    assert_ok(&verified);
+    // The node's provider, on the socket of the Mac's file, placed both trees of the check under
+    // the file's mount point, they read back from the NFS front of the file (never the volume,
+    // which macOS does not let the hook's process read), and it released them.
+    let said = verified.report.detail.clone().unwrap_or_default();
+    assert!(
+        said.starts_with(&format!(
+            "the mount provider at {SOCKET} placed, served and released a tree with its L2 \
+             sidecar and one without an L2 sidecar, read from the NFS front at {FILE_FRONT}; "
+        )),
+        "{said}"
+    );
+    assert_eq!(mac.provider.placements(), 0);
     assert_ok(&mac.step(Step::Cleanup, &params));
     let record = mac.record();
     assert!(!record.updating, "{record:?}");
@@ -668,6 +736,44 @@ fn a_farm_mac_with_a_failed_attempt_staged_updates_the_same_way() {
         words.iter().all(|word| !word.starts_with(&failed)),
         "{words:?}"
     );
+}
+
+/// Asserts that a farm Mac whose next release's mount provider refuses the tree without an L2
+/// sidecar (its list is not in the store, as a release that refuses every such tree answers) fails
+/// `verify` with `provider_refused` after the volume was proved, records nothing verified and
+/// leaves no placement, and that the `rollback` hostkeeper runs next hands the same process back
+/// to 0.3.202. Catches a Mac update reported healthy while its provider refuses every job's tree
+/// of that form, on the package the release ships and the node file a Mac has.
+#[test]
+fn a_farm_mac_whose_provider_refuses_a_tree_fails_verify_and_rolls_back() {
+    let mac = farm_mac_with(Mac::with_provider(
+        "mac-package-refused",
+        Arranged::NoPlainList,
+    ));
+    let (pid, _) = mac.serving().expect("the job serves");
+    mac.stage(NEXT);
+    let params = params(NEXT, Some(CURRENT));
+    assert_ok(&mac.step(Step::Prepare, &params));
+    mac.activate(NEXT);
+    assert_ok(&mac.step(Step::Cutover, &params));
+    let done = mac.step(Step::Verify, &params);
+    assert_failed(&done, Reason::ProviderRefused);
+    let said = done.report.detail.clone().unwrap_or_default();
+    assert!(
+        said.starts_with(&format!(
+            "the mount provider at {SOCKET} refused Mount of the tree without an L2 sidecar"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.ends_with(&format!("no tree list at {}", WITHOUT_SIDECAR.key())),
+        "{said}"
+    );
+    assert!(!mac.record().has(Marker::Verified));
+    assert_eq!(mac.provider.placements(), 0);
+    mac.activate(CURRENT);
+    assert_ok(&mac.step(Step::Rollback, &params));
+    assert_eq!(mac.serving(), Some((pid, CURRENT.to_owned())));
 }
 
 /// Asserts that a rollback after `cutover` (hostkeeper's `activate` of the kept 0.3.202 package
@@ -782,7 +888,7 @@ fn the_account_reaches_the_installed_binary_and_not_the_one_in_a_staged_version(
         config.as_str(),
         "--check-config",
     ];
-    let refused = mac.sudo(&args).expect("sudo ends");
+    let refused = mac.sudo(&args, None).expect("sudo ends");
     let said = format!("sudo: unable to execute {program}: Permission denied\n");
     assert_eq!(
         refused,
