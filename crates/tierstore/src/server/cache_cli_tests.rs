@@ -269,8 +269,8 @@ async fn run_cache_opens_the_upstream_the_file_names() {
 }
 
 /// Asserts the refusals of a start, each with the exit status of its reason: a request timeout of
-/// zero, a bucket that is a probe path, an address that is taken and a key file for the upstream
-/// that is not there (1 each), a cache directory that cannot be opened (1), and a file system
+/// zero (2, as `--check-config` gives: no restart mends it), a bucket that is a probe path, an
+/// address that is taken and a key file for the upstream that is not there (1 each), a cache directory that cannot be opened (1), and a file system
 /// that fails the check of the layout (3). An upstream that does not answer is no refusal of the
 /// start: it is the error of the first request that meets it.
 #[tokio::test]
@@ -285,7 +285,7 @@ async fn a_build_node_that_cannot_start_exits_with_the_status_of_the_reason() {
         .await
         .unwrap_err();
     assert!(why.to_string().contains("--s3-request-timeout"), "{why}");
-    assert_eq!(exit_status(&why), 1);
+    assert_eq!(exit_status(&why), 2);
 
     for name in ["healthz", "readyz", "usagez", "metricz"] {
         let text = node.text("", "").replace("tier-bucket", name);

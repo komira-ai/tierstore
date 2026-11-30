@@ -810,7 +810,7 @@ async fn run_cache_imaging(
     imaging: Imaging<'_>,
 ) -> Result<Drained, Error> {
     if settings.s3_request_timeout.is_zero() {
-        return Err("--s3-request-timeout must be longer than zero".into());
+        return Err(super::cli::zero_timeout());
     }
     let tier = &settings.upstream;
     let s3 = S3Flags {

@@ -224,6 +224,8 @@ pub(super) struct Trace {
     pub(super) promote_round: Option<Hook>,
     /// In `hold`, after each tick of the loop.
     pub(super) after_tick: Option<Hook>,
+    /// In a read that found the file of an entry gone or short, before it drops the entry.
+    pub(super) before_lost_drop: Option<Hook>,
 }
 
 impl Hold {
@@ -510,6 +512,16 @@ impl Inner {
     #[cfg(test)]
     fn trace_after_tick(&self) {
         let hook = locked(&self.hold.trace).after_tick.clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Makes the call a test set before the drop of an entry whose file a read found gone or short,
+    /// if there is one.
+    #[cfg(test)]
+    pub(super) fn trace_before_lost_drop(&self) {
+        let hook = locked(&self.hold.trace).before_lost_drop.clone();
         if let Some(hook) = hook {
             hook();
         }

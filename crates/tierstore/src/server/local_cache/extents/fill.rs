@@ -689,6 +689,21 @@ impl Inner {
         }
     }
 
+    /// [`drop_partial`](Self::drop_partial), if the entry `hex` is still the one of `serial`: an
+    /// entry made after that one was dropped (a fill of the same name) is not taken for it.
+    pub(in crate::server::local_cache) fn drop_partial_of(&self, hex: &str, serial: u64) {
+        let mut index = locked(&self.index);
+        if index
+            .partials
+            .get(hex)
+            .is_none_or(|entry| entry.serial != serial)
+        {
+            return;
+        }
+        let _ = index.extent_drop(hex);
+        files::remove(&self.config.path, hex);
+    }
+
     /// Takes the entry out and removes its files, leaving its pins to the whole object that
     /// replaced it.
     pub(in crate::server::local_cache) fn retire_partial(&self, hex: &str) {

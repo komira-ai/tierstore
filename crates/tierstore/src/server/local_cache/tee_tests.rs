@@ -872,3 +872,6 @@ async fn a_body_that_does_not_hash_is_cut_on_the_wire_before_its_length() {
 
 #[path = "tee_failure_tests.rs"]
 mod failures;
+
+#[path = "tee_verify_tests.rs"]
+mod verify;

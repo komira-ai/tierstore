@@ -569,9 +569,10 @@ async fn the_start_line_and_the_gauge_name_the_commit() {
     assert_eq!(running.exit_code().await, Some(0));
 }
 
-/// Asserts that a start that cannot go on exits with status 1 and a reason that names the key:
-/// a tier that is a directory that cannot be made, water marks out of order, an id that is not an
-/// id, an address that is in use, and a key file that others can read.
+/// Asserts that a start that cannot go on exits with status 1 and a reason that names the key: a
+/// tier that is a directory that cannot be made, an id that is not an id, an address that is in
+/// use, and a key file that others can read; and that water marks out of order, which no restart
+/// mends, exit with status 2.
 #[test]
 fn a_start_that_cannot_go_on_says_why() {
     let files = Files::new("bin-refused");
@@ -599,7 +600,7 @@ fn a_start_that_cannot_go_on_says_why() {
         ..Tables::default()
     };
     let (code, _, err) = run(&files.flags_of(&marks, &[]));
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert!(err.contains("hot_store.low_water"), "{err}");
     let id = Tables {
         proxy_id: "a/b".to_owned(),
