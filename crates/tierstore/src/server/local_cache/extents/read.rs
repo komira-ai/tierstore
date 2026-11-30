@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::ByteRange;
 
 use super::super::index::Index;
-use super::super::layout::{Found, Name, data_path};
+use super::super::layout::{Name, Whole, data_path};
 use super::super::metrics::{Counters, add};
 use super::super::stream::window;
 use super::super::{CacheConfig, Inner, LocalCache, locked};
@@ -14,14 +14,11 @@ use super::files;
 use super::table::Object;
 
 /// The index of the objects a scan found, the least recently used first.
-fn index_of(mut found: Vec<Found>) -> Index {
+fn index_of(mut found: Vec<Whole>) -> Index {
     found.sort_by(|a, b| (a.used, &a.hex).cmp(&(b.used, &b.hex)));
     let mut index = Index::default();
     for found in found {
-        let sidecar = found.sidecar;
-        // Found on the disk: how long ago the upstream last held this version is not known.
-        let (size, tag, modified) = (sidecar.size, sidecar.tag, sidecar.modified);
-        index.insert_from(&found.hex, (size, tag, modified), None, sidecar.origin);
+        index.insert_found(found);
     }
     index
 }
@@ -33,7 +30,7 @@ fn index_of(mut found: Vec<Found>) -> Index {
 pub(in crate::server::local_cache) fn scan(
     config: &CacheConfig,
     counters: &Counters,
-    found: &[Found],
+    found: &[Whole],
     writable: bool,
 ) -> Vec<files::Found> {
     if !writable {
@@ -50,7 +47,7 @@ pub(in crate::server::local_cache) fn scan(
 /// delete or put through this cache, while it was read-only, said is gone (see `Inner::promote`).
 pub(in crate::server::local_cache) fn build_index(
     root: &Path,
-    found: Vec<Found>,
+    found: Vec<Whole>,
     partials: Vec<files::Found>,
     distrusted: &dyn Fn(&str) -> bool,
 ) -> Index {
@@ -61,7 +58,7 @@ pub(in crate::server::local_cache) fn build_index(
     if partials.is_empty() {
         return index_of(found);
     }
-    let mut order: Vec<(u64, String, Option<Found>, Option<files::Found>)> = Vec::new();
+    let mut order: Vec<(u64, String, Option<Whole>, Option<files::Found>)> = Vec::new();
     order.extend(
         found
             .into_iter()
@@ -76,9 +73,7 @@ pub(in crate::server::local_cache) fn build_index(
     let mut index = Index::default();
     for (_, hex, whole, partial) in order {
         if let Some(found) = whole {
-            let sidecar = found.sidecar;
-            let meta = (sidecar.size, sidecar.tag, sidecar.modified);
-            index.insert_from(&hex, meta, None, sidecar.origin);
+            index.insert_found(found);
         }
         if let Some(found) = partial {
             let sidecar = found.sidecar;

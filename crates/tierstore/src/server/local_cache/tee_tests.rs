@@ -19,7 +19,7 @@ use crate::server::local_cache::layout::{data_path, name_of};
 use crate::server::local_cache::metrics::{FailedFill, read};
 use crate::server::local_cache::source::Blob;
 use crate::server::local_cache::stream::whole;
-use crate::server::local_cache::testing::{Rig, digest, pattern, until};
+use crate::server::local_cache::testing::{BlockingGate, Rig, digest, pattern, until};
 use crate::server::local_cache::{CacheConfig, Counters, LocalCache, locked};
 use crate::{
     Backend, ByteRange, Error, FaultyBackend, Listed, MemoryBackend, Meta, Op, Opened, ReadBody,
@@ -574,6 +574,106 @@ async fn a_miss_with_every_permit_taken_passes_through_and_is_counted() {
     })
     .await;
     assert_eq!(tee.cache.held(), (1000, 1));
+}
+
+/// Opens the gate of the links it holds when dropped: a thread held at the gate is waited for when
+/// the runtime is dropped, so a failed assertion before the gate is opened would not end the test.
+struct OpenOnDrop(Arc<BlockingGate>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+// Catches: a copy that holds its fill permit until it is linked and indexed, after its reader has
+// had the last byte, so that a client reading one object after another finds no permit for its
+// next miss (a pass-through that keeps nothing, counted busy).
+#[tokio::test]
+async fn a_copy_gives_its_permit_back_with_the_last_byte_not_once_it_is_kept() {
+    let tee = Tee::with("tee-permit-back", |config| config.max_concurrent_fills = 1);
+    tee.put("cas/b/one", &pattern(1000)).await;
+    tee.put("cas/b/two", &pattern(500)).await;
+    let links = OpenOnDrop(tee.rig.disk.hold_links());
+    assert_eq!(tee.read("cas/b/one").await.unwrap(), pattern(1000));
+    until("the first copy reached its link", || {
+        !locked(&tee.rig.disk.linked).is_empty()
+    })
+    .await;
+    // The first copy is not kept yet, and the next miss on the same lane takes the one permit.
+    assert_eq!(tee.cache.held(), (0, 0));
+    assert_eq!(tee.flights(), 1);
+    assert_eq!(tee.read("cas/b/two").await.unwrap(), pattern(500));
+    assert_eq!(read(&tee.counters().fills_skipped_busy), 0);
+    assert_eq!(read(&tee.counters().fills_skipped), 0);
+    links.0.open();
+    until("both copies were kept", || read(&tee.counters().fills) == 2).await;
+    assert_eq!(tee.cache.held(), (1500, 2));
+    tee.settled().await;
+}
+
+// Catches: a copy that gives its permit back only once its keeping task runs, so that the next
+// request of a client, sent as soon as it has the last byte, can still find it taken.
+#[tokio::test]
+async fn a_copy_whose_bytes_are_written_gives_its_permit_back_as_its_body_ends() {
+    let tee = Tee::with("tee-permit-at-end", |config| {
+        config.max_concurrent_fills = 1
+    });
+    let bytes = pattern(1000);
+    tee.put("cas/b/one", &bytes).await;
+    let permits = Arc::clone(&tee.cache.inner.permits);
+    let mut body = tee.cache.open_read("cas/b/one", None).await.unwrap().body;
+    let mut given = Vec::new();
+    while given.len() < bytes.len() {
+        given.extend_from_slice(&body.next().await.unwrap().unwrap());
+    }
+    assert_eq!(given, bytes);
+    let stage = tee.cache.path().join(".stage");
+    let written = || {
+        std::fs::read_dir(&stage)
+            .unwrap()
+            .any(|file| file.unwrap().metadata().unwrap().len() == 1000)
+    };
+    // A write of a tokio file returns once its bytes are buffered, and the writer takes them off its
+    // queue then; the file reaches its length only after: so a whole file is a queue that is empty.
+    until("the copy's bytes were written", written).await;
+    assert_eq!(permits.available_permits(), 0);
+    // The end of the body, with no turn of the scheduler after it: the permit is free.
+    assert!(body.next().await.is_none());
+    assert_eq!(permits.available_permits(), 1);
+    until("the copy was kept", || read(&tee.counters().fills) == 1).await;
+    tee.settled().await;
+}
+
+// Catches: a copy whose reader has had the last byte giving its permit back while its writer still
+// holds bytes not written, so that the permits no longer bound the chunks the copies hold.
+#[tokio::test]
+async fn a_copy_whose_disk_is_behind_keeps_its_permit_until_its_bytes_are_written() {
+    let tee = Tee::with("tee-permit-behind", |config| {
+        config.max_concurrent_fills = 1
+    });
+    tee.put("cas/b/one", &pattern(1000)).await;
+    tee.put("cas/b/two", &pattern(500)).await;
+    tee.put("cas/b/three", &pattern(300)).await;
+    let writes = tee.rig.disk.hold_writes();
+    // The reader has all of it while the disk has written nothing: the bytes are in the queue.
+    assert_eq!(tee.read("cas/b/one").await.unwrap(), pattern(1000));
+    assert_eq!(tee.read("cas/b/two").await.unwrap(), pattern(500));
+    assert_eq!(read(&tee.counters().fills_skipped_busy), 1);
+    // Once the bytes are written the permit is free again, before or while the copy is kept.
+    writes.add_permits(1000);
+    until("the first copy was kept", || {
+        read(&tee.counters().fills) == 1
+    })
+    .await;
+    assert_eq!(tee.read("cas/b/three").await.unwrap(), pattern(300));
+    until("the third copy was kept", || {
+        read(&tee.counters().fills) == 2
+    })
+    .await;
+    assert_eq!(read(&tee.counters().fills_skipped_busy), 1);
+    assert_eq!(tee.cache.held(), (1300, 2));
+    tee.settled().await;
 }
 
 // Catches: an object kept when it does not fit the budget, or when its tag cannot tell versions

@@ -97,7 +97,10 @@
 //! At most `max_concurrent_fills` fills run at once, each holding one chunk (`fill_chunk`, 8 MiB) in memory at a time,
 //! so the fills hold at most that many chunks. A miss of a key that has no fill running, when every permit is taken,
 //! does not wait for one: it is served from the upstream as a pass-through, keeps nothing and is counted in
-//! `fills_skipped` and `fills_skipped_busy`. The `get_stream` readers of a key that has a fill running share it, no permit.
+//! `fills_skipped` and `fills_skipped_busy`. The copy of a whole read of the S3 front gives its permit back when the
+//! reader's body ends (before the front gives the reader its last chunk), or once its last queued bytes are written, not when it is
+//! kept (module `tee`): a client that reads its objects one after the other on each of `max_concurrent_fills`
+//! connections finds a permit free for each miss. The `get_stream` readers of a key that has a fill running share it, no permit.
 //! A fill that panics or is cancelled frees its key and its permit, and the readers that waited for it get an error
 //! (`Unavailable`, counted as a failed fill with the reason `aborted`).
 //!
@@ -123,8 +126,8 @@
 //! read-only until the first exits: it serves the hits its scan found, sends every miss and every
 //! write to the upstream, and creates, changes and removes nothing in the directory (no clean-up
 //! at open, no probe, no fill, no eviction, no file time, no deletion on a read error). When the
-//! lock is free, [`LocalCache::tick`] takes it, cleans up, scans again and makes the cache
-//! read-write. The module `hold` has the rules.
+//! lock is free, [`LocalCache::tick`] takes it, cleans up, reads again what changed since the
+//! open and makes the cache read-write. The module `hold` has the rules.
 //!
 //! # Scrub
 //!
@@ -150,6 +153,7 @@ mod pin_set;
 mod pins;
 mod preparations;
 mod queued_reads;
+mod rescan;
 mod revalidate;
 mod scrub;
 mod selfcheck;
@@ -276,7 +280,7 @@ use hold::{Hold, Standing};
 use index::Index;
 use keep::Sent;
 use layout::{Name, name_of};
-use metrics::{add, bump};
+use metrics::bump;
 pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
 pub(super) use queued_reads::QueuedReads;
 use revalidate::Verdict;
@@ -501,7 +505,8 @@ pub(super) struct Inner {
     stage_prefix: String,
     /// The bytes of the fills that are running and have no object in the index yet.
     reserved: AtomicU64,
-    /// One permit for each fill that may run; a fill holds one until it ends.
+    /// One permit for each fill that may run; a fill holds one until it ends, and the copy of a
+    /// front GET until its body ends and its bytes are written (module `tee`).
     permits: Arc<Semaphore>,
     /// One permit for each fill of the core that may run; a request waits for one.
     source_permits: Arc<Semaphore>,
@@ -610,17 +615,11 @@ impl LocalCache {
         observer: Option<KeepObserver>,
     ) -> io::Result<Self> {
         let counters = Counters::default();
-        let scanned = if matches!(standing, Standing::Waiting) {
-            layout::read_only_scan(&config.path)
-        } else {
-            let removed = layout::clear_stage(&config.path)?;
-            let scanned = layout::scan(&config.path)?;
-            add(&counters.discarded_at_start, scanned.discarded + removed);
-            scanned
-        };
         let writable = !matches!(standing, Standing::Waiting);
-        let partials = extents::scan(&config, &counters, &scanned.found, writable);
-        let mut index = extents::build_index(&config.path, scanned.found, partials, &|_| false);
+        let (scanned, snapshot) = rescan::open_scan(&config, &counters, &*clock, writable)?;
+        let found: Vec<layout::Whole> = scanned.found.into_iter().map(Into::into).collect();
+        let partials = extents::scan(&config, &counters, &found, writable);
+        let mut index = extents::build_index(&config.path, found, partials, &|_| false);
         if writable {
             pins::restore(&config, &mut index, &scanned.renamed);
         }
@@ -651,7 +650,7 @@ impl LocalCache {
             queued_reads: Arc::default(),
             preparations: Arc::default(),
             evicting: AtomicBool::new(false),
-            hold: Hold::new(standing),
+            hold: Hold::new(standing, snapshot),
             large: std::sync::OnceLock::new(),
         };
         Ok(Self {
