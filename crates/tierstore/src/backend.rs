@@ -3,11 +3,18 @@
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
-use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 
 use crate::{BodyDigests, Error, PutClaim, PutKind, Sha256Put, ShortObjects};
 use crate::{StoreCopy, TreeDigest};
+
+#[path = "backend_pages.rs"]
+mod pages;
+#[path = "backend_staged.rs"]
+mod staged;
+
+pub(crate) use pages::{part_page, upload_page};
+pub use staged::Staged;
 
 /// The body of a part of a multipart upload, as the chunks it arrives in, so that a part of any
 /// size is stored without being held in memory whole.
@@ -239,33 +246,6 @@ pub struct PutAnswer {
     pub modified: Option<u64>,
 }
 
-/// A create-only streamed put that [`Backend::stage_stream`] has begun and not yet made visible:
-/// [`Staged::publish`] makes the object, and dropping it instead makes nothing.
-#[must_use = "a staged put makes nothing until it is published"]
-pub struct Staged<'a> {
-    publish: BoxFuture<'a, Result<Option<PutAnswer>, Error>>,
-}
-
-impl<'a> Staged<'a> {
-    /// A staged put that `publish` makes visible when it is awaited.
-    pub fn new(
-        publish: impl std::future::Future<Output = Result<Option<PutAnswer>, Error>> + Send + 'a,
-    ) -> Self {
-        Self {
-            publish: Box::pin(publish),
-        }
-    }
-
-    /// Makes the object, create-only, and gives the answer [`Backend::put_stream_answered`]
-    /// would have given.
-    ///
-    /// # Errors
-    /// As [`Backend::put_stream_answered`].
-    pub async fn publish(self) -> Result<Option<PutAnswer>, Error> {
-        self.publish.await
-    }
-}
-
 impl Meta {
     /// Whether both describe the same bytes: the same size and the same content tag.
     #[must_use]
@@ -317,48 +297,9 @@ pub struct UploadedPart {
     pub modified: u64,
 }
 
-/// The parts of `parts` that a page of [`Backend::list_parts`] holds: those numbered above
-/// `after`, in ascending order of number, at most `max_parts`.
-pub(crate) fn part_page(
-    parts: impl IntoIterator<Item = UploadedPart>,
-    after: Option<u32>,
-    max_parts: usize,
-) -> Vec<UploadedPart> {
-    let mut page: Vec<UploadedPart> = parts
-        .into_iter()
-        .filter(|part| after.is_none_or(|number| part.number > number))
-        .collect();
-    page.sort_by_key(|part| part.number);
-    page.truncate(max_parts);
-    page
-}
-
 /// Where a page of [`Backend::list_uploads`] starts: after this key and, if there is one, this
 /// upload id, which is the last upload of the page before.
 pub type UploadsAfter<'a> = (&'a str, Option<&'a str>);
-
-/// The uploads of `uploads` that a page of [`Backend::list_uploads`] holds, for a backend that
-/// orders the uploads of a key by id: those of a key under `prefix` that come after `after`, in
-/// ascending order of key and id, at most `max_uploads`.
-pub(crate) fn upload_page(
-    uploads: impl IntoIterator<Item = OpenUpload>,
-    prefix: &str,
-    after: Option<UploadsAfter<'_>>,
-    max_uploads: usize,
-) -> Vec<OpenUpload> {
-    let is_after = |upload: &OpenUpload| match after {
-        None => true,
-        Some((key, None)) => upload.key.as_str() > key,
-        Some((key, Some(id))) => (upload.key.as_str(), upload.id.as_str()) > (key, id),
-    };
-    let mut page: Vec<OpenUpload> = uploads
-        .into_iter()
-        .filter(|upload| upload.key.starts_with(prefix) && is_after(upload))
-        .collect();
-    page.sort_by(|a, b| (&a.key, &a.id).cmp(&(&b.key, &b.id)));
-    page.truncate(max_uploads);
-    page
-}
 
 /// Whether `key` sorts after the key a listing is to start after, if there is one.
 fn is_after(key: &str, start_after: Option<&str>) -> bool {

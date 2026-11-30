@@ -323,8 +323,8 @@ impl Inner {
         .await
     }
 
-    /// Lands the rest of a streamed body in the cold tier, once the tiers were found not to hold the
-    /// key. The answer says nothing of the object: its tag is the cold tier's.
+    /// Lands the rest of a streamed body in the cold tier, once the tiers were found not to hold
+    /// the key. The answer says nothing of the object: its tag is the cold tier's.
     async fn land_cold(
         &self,
         key: &str,
