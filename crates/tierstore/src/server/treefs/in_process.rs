@@ -139,8 +139,8 @@ impl InProcess {
             .is_some_and(|served| served.unopened(location))
     }
 
-    /// The session of the tree placed at `location` that the cache serves from its read path,
-    /// opened if it is not ([`ServedTrees::open`]): opened on the runtime of the cache, waited for
+    /// The session of the tree placed at `location` that the cache serves from its read path, the
+    /// one open or a new one ([`ServedTrees::open`]): opened on the runtime of the cache, waited for
     /// at most `fs.fetch_timeout`. None if the tree is not served from the read path, or its
     /// session could not be opened now, which is said on stderr: the file is then read as one of
     /// a tree with no L2 sidecar. A tree whose session could not be opened for another reason
@@ -154,9 +154,6 @@ impl InProcess {
         use crate::server::local_cache::served::ServeError;
 
         let served = Arc::clone(self.cache.served()?);
-        if let Some(session) = served.at(location) {
-            return Some(session);
-        }
         let digest = served.tree_at(location)?;
         let (answer, answered) = sync_channel(1);
         let at = location.to_owned();
@@ -164,8 +161,10 @@ impl InProcess {
             let opened = match served.open(&digest).await {
                 Err(why @ ServeError::Refused(_)) => Err(why.to_string()),
                 Err(why) => {
-                    served.release(&at);
-                    Err(format!("{why}; its files are read as a tree's with no L2 sidecar"))
+                    served.release_tree(&at, &digest);
+                    Err(format!(
+                        "{why}; its files are read as a tree's with no L2 sidecar"
+                    ))
                 }
                 Ok(session) => Ok(session),
             };

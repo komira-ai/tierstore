@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
 use tierstore_fetch_api::ids::PackId;
+use tierstore_fetch_api::list::ListL2 as _;
 use tierstore_list::TreeListL2;
 
 use super::Found;
@@ -38,7 +39,7 @@ async fn known(
     live.bench.store.create_image(request).expect("placed");
     let v2 = live.bench.image_bytes();
     let list = Arc::new(TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).expect("a list"));
-    assert!(served.trees.inherited(digest, AT, list.clone()));
+    assert!(served.trees.inherited((digest, AT), list.clone(), || true));
     assert!(served.trees.at(AT).is_none());
     (live, served, list)
 }
@@ -129,6 +130,25 @@ async fn a_tree_whose_session_cannot_be_opened_is_left_to_the_path_with_no_sessi
         })
         .await;
     assert!(!served_handle);
+    assert!(!served.trees.holds(AT));
+}
+
+/// Asserts the edges of opening a session by a source's path: a path the read path does not know
+/// opens nothing, and a failed open forgets the source only while it still holds the same tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_is_opened_only_for_a_known_source_and_forgotten_only_for_its_own_tree() {
+    let (live, served, list) = known("core-served-edges", Served::in_process, 1 << 40).await;
+    let core = Arc::clone(&live.core);
+    let unknown = live
+        .on_core(move |_| core.fills.open_served("nowhere").is_none())
+        .await;
+    assert!(unknown);
+    let other = crate::TreeDigest::from_bytes([7; 32]);
+    assert!(!served.trees.release_tree(AT, &other));
+    assert!(served.trees.holds(AT));
+    let digest = served.trees.tree_at(AT).expect("known");
+    assert!(!served.trees.inherited((other, AT), list, || true));
+    assert!(served.trees.release_tree(AT, &digest));
     assert!(!served.trees.holds(AT));
 }
 

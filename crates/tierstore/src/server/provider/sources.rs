@@ -554,6 +554,9 @@ impl Provider {
                 let why = format!("the placement was not released: {why}");
                 return Err(self.unavailable(Unavailable::NotReleased, why));
             }
+            // Again once the placement is gone: a pass of `resume` that recorded the source
+            // between the first and the removal is undone, and a later one finds no placement.
+            forget_served(&self.shared, id);
             was = true;
         }
         Ok(was)

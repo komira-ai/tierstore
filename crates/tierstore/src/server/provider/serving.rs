@@ -36,8 +36,8 @@ use tierstore_list::TreeListL2;
 
 use super::names::SourceId;
 use super::prepare::{Job, read_sidecar};
-use crate::server::local_cache::served::ServedTrees;
 use super::sources::{Shared, Stage};
+use crate::server::local_cache::served::ServedTrees;
 
 /// What a `Mount` of a served source finds.
 #[derive(Debug, PartialEq, Eq)]
@@ -210,7 +210,9 @@ pub(super) fn record(
     path: &str,
     (digest, list): (crate::TreeDigest, Arc<TreeListL2<Vec<u8>>>),
 ) -> bool {
-    placed_tree(shared, path) == Some(digest) && served.inherited(digest, path, list)
+    served.inherited((digest, path), list, || {
+        placed_tree(shared, path) == Some(digest)
+    })
 }
 
 /// The tree of the placement at exactly `path` in the tree store, if one is alive there.

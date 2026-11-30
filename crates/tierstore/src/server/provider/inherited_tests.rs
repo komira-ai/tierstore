@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use tierstore_fetch_api::TREE_LOST_CAUSE;
 use tierstore_fetch_api::engine::WaitOutcome;
+use tierstore_fetch_api::entry::EntryStore as _;
 use tierstore_list::{TreeListL2, sidecar_key};
 use tierstore_tree::{ReadStep, Waited};
 
@@ -16,13 +17,13 @@ use super::serving::{record, resume, resume_path};
 use super::sources::LOST_INHERITED;
 use super::testing::{READ_ONLY, Rig, settings, sidecar_of, source};
 use super::{Provider, ProviderError};
-use crate::TreeDigest;
 use crate::server::local_cache::Tick;
 use crate::server::local_cache::served::testing::{Served, read};
 use crate::server::local_cache::testing::until;
 use crate::server::local_cache::trees::testing::{Bench, fs_at, open_image};
 use crate::server::local_cache::trees::{ImageRequest, TreesConfig};
 use crate::server::lock::Received;
+use crate::{Op, TreeDigest};
 
 /// A read path with a fake engine and room for every tree, or none on the device with `free` 0.
 fn read_path(name: &str, free: u64) -> Served {
@@ -65,7 +66,10 @@ async fn a_provider_that_starts_tells_the_read_path_of_the_trees_placed_before_i
     rig.provider
         .prepare(source("js.2", 0), &key, READ_ONLY)
         .expect("prepared");
-    rig.provider.mount(source("js.2", 0)).await.expect("mounted");
+    rig.provider
+        .mount(source("js.2", 0))
+        .await
+        .expect("mounted");
     let served = read_path("prov-inherit-start", 1 << 40);
     assert!(rig.bench.rig.cache.serve_trees(served.trees.clone()));
     let (one, two) = (Rig::place_of("js.1", 0), Rig::place_of("js.2", 0));
@@ -80,7 +84,21 @@ async fn a_provider_that_starts_tells_the_read_path_of_the_trees_placed_before_i
         next.shared.missing.knows(&listed)
     })
     .await;
+    // The pass of the start is done once a pass waited for it.
     resume(&next.shared).await;
+    let sidecars = [
+        super::testing::sidecar_key_of(&rig.key),
+        sidecar_key(listed.as_bytes()),
+    ];
+    let gets = sidecars
+        .clone()
+        .map(|key| rig.bench.rig.calls_on(Op::Get, &key));
+    resume(&next.shared).await;
+    assert_eq!(
+        sidecars.map(|key| rig.bench.rig.calls_on(Op::Get, &key)),
+        gets,
+        "a sidecar read again"
+    );
     assert!(served.trees.holds(&one));
     assert!(!served.trees.holds(&two));
     assert!(served.trees.at(&one).is_none(), "no session");
@@ -95,10 +113,7 @@ async fn a_provider_that_starts_tells_the_read_path_of_the_trees_placed_before_i
 async fn the_first_mount_of_a_source_placed_before_opens_its_session() {
     let (_rig, served, next) = taken_over("prov-inherit-mount", 1 << 40).await;
     let path = Rig::place_of("js.1", 0);
-    let (dir, timings) = next
-        .mount_timed(source("js.1", 0))
-        .await
-        .expect("mounted");
+    let (dir, timings) = next.mount_timed(source("js.1", 0)).await.expect("mounted");
     assert_eq!(dir, Rig::path_of("js.1", 0));
     assert!(timings.is_none());
     let session = served.trees.at(&path).expect("the mount opened the tree");
@@ -135,7 +150,10 @@ async fn a_lost_tree_placed_before_is_answered_tree_lost_and_opened_again() {
         panic!("a read of a cell not present parks");
     };
     assert_eq!(tree.wait(&wait).await, Waited::Lost);
-    until("the source is failed", || served.trees.failed(&path).is_some()).await;
+    until("the source is failed", || {
+        served.trees.failed(&path).is_some()
+    })
+    .await;
     assert_eq!(
         next.mount(source("js.1", 0)).await,
         Err(ProviderError::Unavailable(format!(
@@ -227,7 +245,10 @@ async fn the_read_path_is_not_told_of_a_tree_it_cannot_serve() {
     rig.bench.store.create_image(request).expect("placed");
     assert!(!resume_path(shared, trees, &over).await);
     assert!(!trees.holds(&over));
-    assert!(!shared.missing.knows(&digest), "a sidecar not read is not missing");
+    assert!(
+        !shared.missing.knows(&digest),
+        "a sidecar not read is not missing"
+    );
 
     // A tree that is not the one placed, and a source the read path knows.
     let list = Arc::new(TreeListL2::open(sidecar).expect("a list"));

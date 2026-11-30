@@ -82,7 +82,8 @@ impl Core {
         }
         let handle = self.reopen(ino).map_err(|error| match error {
             Errno::NoEnt => {
-                let why = "the file was opened by the process before this one, and its tree is gone";
+                let why =
+                    "the file was opened by the process before this one, and its tree is gone";
                 self.unreadable(ino, offset, why)
             }
             error => error,

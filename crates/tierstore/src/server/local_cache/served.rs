@@ -458,17 +458,19 @@ impl ServedTrees {
     }
 
     /// Records, as [`ServedTrees::known`] does, that the source at `path` holds the tree `digest`
-    /// whose L2 list is `list`, unless the source is known already: a tree the process before this
+    /// whose L2 list is `list`, unless the source is known already or `placed`, asked under the
+    /// lock of the record, says the tree is no longer placed there: a tree the process before this
     /// one placed, found after a hand-over (`provider/serving.rs`), never replaces what a
-    /// preparation of this process recorded meanwhile. Whether it was recorded.
+    /// preparation of this process recorded meanwhile, and a release that forgets the source once
+    /// its placement is gone leaves nothing of it. Whether it was recorded.
     pub(in crate::server) fn inherited(
         &self,
-        digest: TreeDigest,
-        path: &str,
+        (digest, path): (TreeDigest, &str),
         list: Arc<TreeListL2<Vec<u8>>>,
+        placed: impl FnOnce() -> bool,
     ) -> bool {
         let mut state = lock(&self.state);
-        if state.at.contains_key(path) {
+        if state.at.contains_key(path) || !placed() {
             return false;
         }
         state.at.insert(path.to_owned(), digest);
@@ -760,6 +762,20 @@ impl ServedTrees {
             return false;
         };
         self.forget(&mut state, &digest, path);
+        true
+    }
+
+    /// [`ServedTrees::release`] of the source at `path` if it still holds the tree `digest`: an
+    /// open of that tree that failed late never forgets a newer record of the source. Whether it
+    /// released it.
+    pub(in crate::server) fn release_tree(&self, path: &str, digest: &TreeDigest) -> bool {
+        let mut state = lock(&self.state);
+        if state.at.get(path) != Some(digest) {
+            return false;
+        }
+        state.failed.remove(path);
+        state.at.remove(path);
+        self.forget(&mut state, digest, path);
         true
     }
 
