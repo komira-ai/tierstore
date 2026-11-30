@@ -41,9 +41,10 @@ fn an_entry_lives_at_packs_v2_aa_bb_hash_with_its_journal_and_snapshot_beside_it
     let data = std::fs::metadata(e.path(FileKind::Data)).unwrap();
     assert_eq!(data.len(), 2 * MIB + 7, "the data file has the pack's size");
     assert_eq!(e.counts().absent, 3);
-    assert!(
-        e.fds().is_none(),
-        "an in-process entry passes no descriptor"
+    assert_eq!(
+        e.fds().is_some(),
+        cfg!(target_os = "linux"),
+        "an in-process entry passes descriptors on Linux and none on macOS"
     );
     assert!(
         !s.dir().join(format!("{PROBE_STEM}.pack")).exists(),

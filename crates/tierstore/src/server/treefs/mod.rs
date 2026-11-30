@@ -73,14 +73,15 @@ mod ino;
 mod put;
 mod table;
 mod tree;
-// The mount of one tree on `tsfuse`: built and tested here; a mount process serves it once it
-// attaches to the node's shared cache (section 23 of docs/design/fetch-cache-serve.md).
+// The mount of one tree on `tsfuse`, built and tested here, and its READs, which the node's mount
+// reads the files of the trees served from the read path through (`local_cache::served`).
 #[cfg(target_os = "linux")]
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "served once a mount process attaches to the node's shared cache (section 23 of the design)"
+        reason = "the node's mount serves the trees of the read path through `TreeReads`; no \
+                  process mounts one tree alone (one-service.md)"
     )
 )]
 mod tree_fs;

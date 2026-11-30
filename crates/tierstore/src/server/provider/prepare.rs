@@ -92,6 +92,7 @@ use tokio::sync::{SemaphorePermit, watch};
 use super::groups::{Group, alone, groups};
 use super::names::SourceId;
 use super::queued::{Queued, admit};
+use super::serving::{released as forget_served, serve};
 use super::sources::{Owner, Shared, Stage};
 use super::timings::{Kept, Laps, Timings, keep};
 use crate::server::local_cache::trees::{
@@ -125,6 +126,8 @@ struct Made<'a> {
     reads: Reads,
     timings: Timings,
     turn: (SemaphorePermit<'a>, Preparing),
+    /// The L2 list of a tree the read path serves (`serving.rs`): nothing of it is read here.
+    list: Option<Arc<TreeListL2<Vec<u8>>>>,
 }
 
 /// What a preparation reads of the tree it placed: the files of a version 1 list, each alone, or
@@ -184,6 +187,11 @@ pub(super) async fn run(shared: Arc<Shared>, job: Job) {
     };
     keep(&job.timings, Some(made.timings));
     report(&job.stage, Stage::Placed);
+    // A tree the read path serves is held by its session, not pinned, and Prepare's ensures are
+    // the engine's.
+    if made.list.is_some() {
+        return;
+    }
     let queued = if lazy {
         None
     } else {
@@ -263,12 +271,16 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
     );
     // What the blocking thread made, what to read of it, and when the parse ended, on the cache's
     // clock.
-    type Placed = (Created, Reads, u64);
+    // The L2 list of a tree read from its sidecar comes last.
+    type Placed = (Created, Reads, u64, Option<Arc<TreeListL2<Vec<u8>>>>);
     let made = tokio::task::spawn_blocking(move || -> Result<Placed, Stage> {
         let limits = store.config().limits();
-        let list = match read {
-            Read::Sidecar(fetched) => projection(&cache, Some(fetched), &digest)?,
-            Read::List(bytes) if is_tree_list_v2(&bytes) => list_v2(bytes, &digest)?,
+        let (list, l2) = match read {
+            Read::Sidecar(fetched) => {
+                let (list, l2) = projection(&cache, Some(fetched), &digest)?;
+                (list, Some(Arc::new(l2)))
+            }
+            Read::List(bytes) if is_tree_list_v2(&bytes) => (list_v2(bytes, &digest)?, None),
             Read::List(bytes) => {
                 let built = built_v1(&bytes, &digest, &limits)?;
                 let parsed = cache.now_ms();
@@ -280,7 +292,7 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
                     ready: false,
                 };
                 let created = store.create(request).map_err(stage_of)?;
-                return Ok((created, Reads::Files(files), parsed));
+                return Ok((created, Reads::Files(files), parsed, None));
             }
         };
         let (image, staged, spans) = image_v2(&store, list.into(), &limits)?;
@@ -300,9 +312,9 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
             staged,
         };
         let created = store.create_image(request).map_err(stage_of)?;
-        Ok((created, reads, parsed))
+        Ok((created, reads, parsed, l2))
     });
-    let (created, reads, parsed) = made
+    let (created, reads, parsed, list) = made
         .await
         .map_err(|why| Stage::Unmade(format!("the tree was not made: {why}")))??;
     laps.lap_at(Step::Parse, parsed);
@@ -314,11 +326,33 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
                 // Remembered only once placed: a tree refused or failed is asked for again.
                 shared.missing.remember(&job.digest);
             }
+            // A tree the read path serves is opened (and Prepare's ensures asked) before the
+            // `Mount` is answered (`serving.rs`); one the read path refuses is not left placed.
+            let lazy = shared.store.config().prepare_prefetch == PreparePrefetch::None;
+            let list = match serve(shared, job, list, lazy).await {
+                Ok(list) => list,
+                Err(stage) => {
+                    let _ = shared.store.release_now(&created.placement);
+                    return Err(stage);
+                }
+            };
+            // A release while the tree was being opened found nothing of it to forget yet; a
+            // preparation begun again meanwhile has the source, and its placement, now.
+            match shared.owner(&job.id, &job.released) {
+                Owner::Ours => {}
+                Owner::Newer => return Err(Stage::Released),
+                Owner::Gone => {
+                    forget_served(shared, &job.id);
+                    let _ = shared.store.release_now(&created.placement);
+                    return Err(Stage::Released);
+                }
+            }
             Ok(Made {
                 tree: created.tree,
                 reads,
                 timings: laps.placed(),
                 turn,
+                list,
             })
         }
         Owner::Newer => Err(Stage::Released),
@@ -348,7 +382,8 @@ async fn turn<'a>(
 }
 
 /// The version 2 list of tree `digest` that its L2 sidecar `fetched` (none if the store has
-/// none) holds, once the sidecar is checked whole and its projection hashes to the tree id. A
+/// none) holds, and the L2 list itself, once the sidecar is checked whole and its projection
+/// hashes to the tree id. A
 /// sidecar refused as a list this release does not read is counted in `cache` under its reason,
 /// and is the refusal `ListVersionUnsupported` says, word for word; any other is refused as the
 /// sidecar of the tree.
@@ -356,9 +391,9 @@ fn projection(
     cache: &LocalCache,
     fetched: Option<Vec<u8>>,
     digest: &TreeDigest,
-) -> Result<Vec<u8>, Stage> {
+) -> Result<(Vec<u8>, TreeListL2<Vec<u8>>), Stage> {
     match TreeListL2::open_sidecar(fetched, digest.as_bytes()) {
-        Ok(list) => Ok(list.projection()),
+        Ok(list) => Ok((list.projection(), list)),
         Err(OpenError::Unsupported(unsupported)) => {
             cache.list_refused(unsupported.reason);
             Err(Stage::Refused(unsupported.to_string()))

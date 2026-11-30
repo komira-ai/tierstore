@@ -55,6 +55,16 @@
 //! `tierstore_prepare_seconds` and `tierstore_prepare_step_seconds{step}`
 //! (`local_cache/prepare_times.rs`).
 //!
+//! On a Linux build node whose cache has the read path of `[cache]`, a tree placed from its L2
+//! sidecar is served from it instead of the reads above (module `serving`,
+//! `local_cache::served`): its packs are held through the mount protocol, `Prepare` asks the
+//! planner's runs of the fetch engine at class `prepare` (none with `trees.prepare_prefetch =
+//! "none"`, where the first `Mount` opens the tree), its files are read in the node's mount through
+//! the tree's post-read recheck, and when its fill is lost every source that holds it is failed with
+//! the cause `tree-lost`, which the next `Mount` of each answers `UNAVAILABLE` with, and the source
+//! is prepared again. A tree the evictor's admission refuses is not placed: its `Mount` answers
+//! `UNAVAILABLE` with the reason.
+//!
 //! A tree placed from its list for want of a sidecar is remembered (module `missing`, at most 4096
 //! trees): a preparation of it again reads its list at once and asks for no sidecar.
 //!
@@ -83,6 +93,7 @@ mod names;
 mod prepare;
 mod queued;
 mod service;
+mod serving;
 mod socket;
 mod sources;
 mod timings;
@@ -97,6 +108,8 @@ mod check_upstream_tests;
 mod groups_tests;
 #[cfg(test)]
 mod handed_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod lost_tests;
 #[cfg(test)]
 mod missing_tests;
 #[cfg(test)]
@@ -123,6 +136,8 @@ mod prepare_v2_tests;
 mod release_tests;
 #[cfg(test)]
 mod serve_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod served_tests;
 #[cfg(test)]
 mod service_tests;
 #[cfg(test)]
