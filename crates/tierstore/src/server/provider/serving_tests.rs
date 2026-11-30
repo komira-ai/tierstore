@@ -16,6 +16,10 @@ fn passing() -> Vec<(ServeError, String)> {
         held: 0,
         available: 1,
     };
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(unused_mut, reason = "the causes of Linux alone are added below")
+    )]
     let mut causes = vec![
         (
             ServeError::Unknown(TreeDigest::from_bytes([0; 32])),
