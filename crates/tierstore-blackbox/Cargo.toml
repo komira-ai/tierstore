@@ -41,10 +41,10 @@ hyper-util = { workspace = true, features = ["tokio"] }
 # `s3::fake`, the service `fake-s3` serves.
 objstore-s3 = { workspace = true, features = ["testkit"] }
 prost.workspace = true
-# The last line of a hook step's report (`tierstore-mac-check`: its `retry_after_secs`).
-serde_json.workspace = true
 # SIGTERM to a process the rig started, and the size of a file system (`statvfs`).
 rustix = { workspace = true, features = ["fs", "process"] }
+# The last line of a hook step's report (`tierstore-mac-check`: its `retry_after_secs`).
+serde_json.workspace = true
 thiserror.workspace = true
 # The tree lists the trees are written as: the version 2 list and its key (no feature: the
 # format alone, no server).

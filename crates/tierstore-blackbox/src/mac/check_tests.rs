@@ -146,7 +146,7 @@ fn a_release_that_keeps_its_mount_passes_every_step() {
     )));
 }
 
-/// Asserts what the check installs: the farm's file with the check's upstream and the first
+/// Asserts what the check installs: its scratch directory root's alone, the farm's file with the check's upstream and the first
 /// budget, root's and the account's to read (0640, chowned `root:_tierstore`), each key file the
 /// file names the account's alone (0600), the cache and put directories made and the account's,
 /// the params of both hooks, and the config package's copy of the updated file at the path
@@ -188,6 +188,7 @@ fn the_check_installs_the_farms_file_with_its_upstream_and_keys() {
     assert_eq!(
         mac.ran_of("/bin/mkdir"),
         [
+            "/bin/mkdir -p -m 0700 /scratch",
             "/bin/mkdir -p /usr/local/tierstore/cache/build-cas",
             "/bin/mkdir -p /usr/local/tierstore/put",
         ]
@@ -324,7 +325,7 @@ fn a_node_that_does_not_serve_fails_naming_what() {
         ),
         (
             |mac| mac.refuses = true,
-            "FAIL serves after the install: the provider refused js.tierstore-mac-check-1: refused (FailedPrecondition: no such tree)"
+            "FAIL serves after the install: the provider refused js.tierstore-mac-check-1: FailedPrecondition: no such tree"
                 .to_owned(),
         ),
         (
@@ -451,7 +452,7 @@ fn an_install_that_cannot_be_done_fails_naming_what() {
     );
 
     let mut mac = Model::healthy();
-    mac.fail("/bin/mkdir", "mkdir: Read-only file system");
+    mac.fail("/bin/mkdir -p /usr", "mkdir: Read-only file system");
     assert_eq!(
         failed(&mut mac),
         "FAIL install: /bin/mkdir -p /usr/local/tierstore/cache/build-cas exited Some(1): mkdir: Read-only file system"

@@ -164,6 +164,11 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         let staged = plan.scratch.join("release");
         let expanded = plan.scratch.join("expanded");
         let pkg = plan.pkg.display().to_string();
+        // root's alone, as hostkeeper's version directories are; pkgutil makes only its last part.
+        self.must(
+            "/bin/mkdir",
+            &["-p", "-m", "0700", &plan.scratch.display().to_string()],
+        )?;
         self.must(
             "/usr/sbin/pkgutil",
             &["--expand-full", &pkg, &expanded.display().to_string()],

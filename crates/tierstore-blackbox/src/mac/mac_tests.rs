@@ -99,7 +99,8 @@ fn the_check_refuses_what_it_must_not_run_on() {
     );
 }
 
-/// Asserts that the line of a step that ran no program is the run's; the words of `Ran::ok`.
+/// Asserts that a program counts as having succeeded only when it exited 0: not another status, and
+/// not a signal.
 #[test]
 fn a_program_is_ok_only_when_it_exits_0() {
     let ran = |code| Ran {

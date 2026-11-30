@@ -158,10 +158,12 @@ fn only_artifacts_signs_and_only_on_a_push_to_main() {
         artifacts.contains(&format!("    if: {}", macos_farm::ATTEST_IF)),
         "the attest job's condition"
     );
-    let release = text_of("release.yml");
+    // The one build of release.yml is check-mac's test program, which publishes nothing
+    // (release_build.rs holds it to that job and that line).
+    let release = text_of("release.yml").replace(release_build::MAC_CHECK_BUILD, "");
     assert!(
         !release.contains("cargo build"),
-        "release.yml builds nothing"
+        "release.yml builds nothing but the Mac check"
     );
     assert!(!release.contains("--release"), "release.yml builds nothing");
 }
