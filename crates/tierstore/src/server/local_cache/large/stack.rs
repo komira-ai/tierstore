@@ -43,7 +43,9 @@
 //! (which keeps itself under its own water marks of the same budget) and `packs-v2/` together stay
 //! within it. The S3 front's large objects go to `packs-v2/` and its small ones to `obj/`, so
 //! neither side takes the other's objects; what the local cache holds is the first claim on the
-//! budget, and `packs-v2/` has the rest.
+//! budget, and `packs-v2/` has the rest. The admission of the trees the mount provider serves is
+//! judged against the whole budget: it is an estimate made at a tree's Prepare, and the passes
+//! keep the share.
 //!
 //! **Before the start** ([`check`], also run by `--check-config`, so that the update hook's
 //! `prepare` refuses the file before any cutover): `packs-v2/` under `cache.root` exists or can be
