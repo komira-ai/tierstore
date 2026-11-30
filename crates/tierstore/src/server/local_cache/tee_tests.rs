@@ -616,7 +616,9 @@ async fn a_copy_gives_its_permit_back_with_the_last_byte_not_once_it_is_kept() {
 // request of a client, sent as soon as it has the last byte, can still find it taken.
 #[tokio::test]
 async fn a_copy_whose_bytes_are_written_gives_its_permit_back_as_its_body_ends() {
-    let tee = Tee::with("tee-permit-at-end", |config| config.max_concurrent_fills = 1);
+    let tee = Tee::with("tee-permit-at-end", |config| {
+        config.max_concurrent_fills = 1
+    });
     let bytes = pattern(1000);
     tee.put("cas/b/one", &bytes).await;
     let permits = Arc::clone(&tee.cache.inner.permits);
@@ -647,7 +649,9 @@ async fn a_copy_whose_bytes_are_written_gives_its_permit_back_as_its_body_ends()
 // holds bytes not written, so that the permits no longer bound the chunks the copies hold.
 #[tokio::test]
 async fn a_copy_whose_disk_is_behind_keeps_its_permit_until_its_bytes_are_written() {
-    let tee = Tee::with("tee-permit-behind", |config| config.max_concurrent_fills = 1);
+    let tee = Tee::with("tee-permit-behind", |config| {
+        config.max_concurrent_fills = 1
+    });
     tee.put("cas/b/one", &pattern(1000)).await;
     tee.put("cas/b/two", &pattern(500)).await;
     tee.put("cas/b/three", &pattern(300)).await;
@@ -658,9 +662,15 @@ async fn a_copy_whose_disk_is_behind_keeps_its_permit_until_its_bytes_are_writte
     assert_eq!(read(&tee.counters().fills_skipped_busy), 1);
     // Once the bytes are written the permit is free again, before or while the copy is kept.
     writes.add_permits(1000);
-    until("the first copy was kept", || read(&tee.counters().fills) == 1).await;
+    until("the first copy was kept", || {
+        read(&tee.counters().fills) == 1
+    })
+    .await;
     assert_eq!(tee.read("cas/b/three").await.unwrap(), pattern(300));
-    until("the third copy was kept", || read(&tee.counters().fills) == 2).await;
+    until("the third copy was kept", || {
+        read(&tee.counters().fills) == 2
+    })
+    .await;
     assert_eq!(read(&tee.counters().fills_skipped_busy), 1);
     assert_eq!(tee.cache.held(), (1300, 2));
     tee.settled().await;
