@@ -63,9 +63,9 @@ async fn one_put_makes_the_object_and_a_put_again_is_answered_by_the_checksum() 
     let s3 = FakeS3::start().await;
     let backend = backend(&s3, 1 << 20);
     let made = backend.put_stream_sha256("cas/b/1/pack", 3, body(b"abc"), sha(b"abc"));
-    assert_eq!(made.await.unwrap(), PutOutcome::Created);
+    assert_eq!(made.await.unwrap().outcome, PutOutcome::Created);
     let again = backend.put_stream_sha256("cas/b/1/pack", 3, body(b"abc"), sha(b"abc"));
-    assert_eq!(again.await.unwrap(), PutOutcome::Existed);
+    assert_eq!(again.await.unwrap().outcome, PutOutcome::Existed);
     let other = backend.put_stream_sha256("cas/b/1/pack", 3, body(b"abd"), sha(b"abd"));
     let refused = other.await.unwrap_err();
     assert_eq!(refused, Error::AlreadyExists("cas/b/1/pack".to_owned()));
@@ -82,10 +82,10 @@ async fn a_put_of_parts_again_is_answered_by_the_recorded_digest() {
     let bytes = pattern(6 << 20);
     let len = bytes.len() as u64;
     let made = backend.put_stream_sha256("big", len, body(&bytes), sha(&bytes));
-    assert_eq!(made.await.unwrap(), PutOutcome::Created);
+    assert_eq!(made.await.unwrap().outcome, PutOutcome::Created);
     assert_eq!(s3.stats().completed, 1);
     let again = backend.put_stream_sha256("big", len, body(&bytes), sha(&bytes));
-    assert_eq!(again.await.unwrap(), PutOutcome::Existed);
+    assert_eq!(again.await.unwrap().outcome, PutOutcome::Existed);
     let mut other = bytes.clone();
     other[0] ^= 1;
     let differs = backend.put_stream_sha256("big", len, body(&other), sha(&other));
@@ -107,9 +107,9 @@ async fn over_a_store_that_checks_nothing_the_body_is_checked_here() {
     assert_eq!(wrong.await.unwrap_err(), Error::BadDigest("k".to_owned()));
     assert_eq!(s3.object_len(&key("k")), None);
     let made = backend.put_stream_sha256("k", 3, body(b"abc"), sha(b"abc"));
-    assert_eq!(made.await.unwrap(), PutOutcome::Created);
+    assert_eq!(made.await.unwrap().outcome, PutOutcome::Created);
     let again = backend.put_stream_sha256("k", 3, body(b"abc"), sha(b"abc"));
-    assert_eq!(again.await.unwrap(), PutOutcome::Existed);
+    assert_eq!(again.await.unwrap().outcome, PutOutcome::Existed);
 }
 
 /// Asserts that an object written without a digest is never taken for the one a put meant to
@@ -208,4 +208,31 @@ async fn the_object_carries_its_digest_twice() {
     );
     let len = backend.store.len(&key("k")).await.unwrap();
     assert_eq!(len, Some(3));
+}
+
+/// Asserts that a put that made its object gives the tag of the store's answer, which is the tag a
+/// HEAD of the object gives, for one PUT and for an object made of parts (whose tag has a dash, so
+/// no hash of the bytes could stand for it), and no time (S3's answer has none); and that a put
+/// that found its object there gives no answer. Catches a put whose answer is dropped, which
+/// leaves a caller that keeps a copy to ask with a HEAD.
+#[tokio::test]
+async fn a_put_that_made_its_object_gives_the_tag_of_the_answer() {
+    let s3 = FakeS3::start().await;
+    let backend = backend(&s3, 1 << 20);
+    let parts = pattern(3 << 20);
+    for (name, bytes) in [("one", &b"abc"[..]), ("parts", &parts[..])] {
+        let len = bytes.len() as u64;
+        let made = backend.put_stream_sha256(name, len, body(bytes), sha(bytes));
+        let made = made.await.unwrap();
+        let tag = backend.head(name).await.unwrap().tag;
+        let answer = crate::PutAnswer {
+            tag,
+            modified: None,
+        };
+        assert_eq!(made.answer, Some(answer), "{name}");
+        let again = backend.put_stream_sha256(name, len, body(bytes), sha(bytes));
+        assert_eq!(again.await.unwrap(), crate::Sha256Put::existed(), "{name}");
+    }
+    assert_eq!(s3.stats().completed, 1);
+    assert!(backend.head("parts").await.unwrap().tag.contains('-'));
 }

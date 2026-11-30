@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use super::check::{CheckUpstream, TREES, WITH_SIDECAR, WITHOUT_SIDECAR, pack, pack_key};
 use crate::{
     Backend, BodyDigests, ByteRange, CopyTarget, Error, Listed, MemoryBackend, Meta, OpenUpload,
-    Opened, PartBody, PutAnswer, PutClaim, PutKind, PutOutcome, ReadBody, ShortObjects,
+    Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects,
     SourceConditions, Span, StoreCopy, TreeDigest, UploadedPart, UploadsAfter, Window,
 };
 
@@ -123,6 +123,10 @@ impl Backend for Recorder {
         true
     }
 
+    fn refuses_held_key_after_body(&self) -> bool {
+        true
+    }
+
     fn single_put_max(&self) -> Option<u64> {
         Some(7)
     }
@@ -205,7 +209,7 @@ impl Backend for Recorder {
         _: u64,
         _: PartBody<'_>,
         _: TreeDigest,
-    ) -> Result<PutOutcome, Error> {
+    ) -> Result<Sha256Put, Error> {
         self.saw("put_stream_sha256", key)
     }
 
@@ -367,7 +371,8 @@ fn said<T>(answer: Result<T, Error>) -> String {
 /// under the wrapper as that same call, with its key: each put, the conditional ones, the reads of
 /// other keys (one of them under `cas/check/`), the deletes, the listings and the calls of a
 /// multipart upload, and that the store's own answers of what it is (`needs_length`,
-/// `single_put_max`, `short_objects`, `same_version`) are the wrapper's. Catches a call the
+/// `refuses_held_key_after_body`, `single_put_max`, `short_objects`, `same_version`) are the
+/// wrapper's. Catches a call the
 /// wrapper answers by a default of the trait instead of the store's own call (a streamed put made
 /// whole, a page cut from a whole listing, a streamed read made of a whole one).
 #[tokio::test]
@@ -375,6 +380,7 @@ async fn every_other_call_reaches_the_upstream_as_itself() {
     let inner = Arc::new(Recorder::default());
     let up = CheckUpstream::new(inner.clone());
     assert!(up.needs_length());
+    assert!(up.refuses_held_key_after_body());
     assert_eq!(up.single_put_max(), Some(7));
     assert_eq!(up.short_objects(), inner.short_objects());
     let meta = |tag: &str| Meta {

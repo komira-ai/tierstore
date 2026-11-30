@@ -158,7 +158,7 @@ use tokio::sync::mpsc;
 use crate::backend::open_by_head;
 use crate::{
     Backend, BodyDigests, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer,
-    PutClaim, PutKind, PutOutcome, ReadBody, ShortObjects, Span, StoreCopy, TreeDigest,
+    PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects, Span, StoreCopy, TreeDigest,
     UploadedPart, UploadsAfter, Window,
 };
 
@@ -690,7 +690,7 @@ impl Backend for S3Backend {
         len: u64,
         body: PartBody<'_>,
         sha256: TreeDigest,
-    ) -> Result<PutOutcome, Error> {
+    ) -> Result<Sha256Put, Error> {
         sha256::put(self, key, len, body, sha256).await
     }
 

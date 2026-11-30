@@ -259,7 +259,7 @@ use crate::journal::is_reserved;
 use crate::server::lock;
 use crate::{
     Backend, BodyDigests, ByteRange, Clock, Error, Listed, Meta, OpenUpload, Opened, PartBody,
-    PutAnswer, PutClaim, PutKind, PutOutcome, ReadBody, StoreCopy, TreeDigest, UploadedPart,
+    PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, StoreCopy, TreeDigest, UploadedPart,
     UploadsAfter,
 };
 
@@ -317,8 +317,8 @@ pub const FILL_SOCKET_WAIT: Duration = Duration::from_secs(60);
 pub const MAX_CONCURRENT_KEEPS: usize = 8;
 
 /// How long a put waits for its keep after the upstream has the object, unless the settings say
-/// otherwise.
-pub const KEEP_WAIT: Duration = Duration::from_secs(5);
+/// otherwise: not at all, the put is answered when the upstream has answered.
+pub const KEEP_WAIT: Duration = Duration::ZERO;
 
 /// How long a keep may run in all, from the upstream's acknowledgement, before it is abandoned,
 /// unless the settings say otherwise.
@@ -371,8 +371,9 @@ pub struct CacheConfig {
     /// fills. A put that finds them all running is not kept. At least one (0 is read as 1).
     pub max_concurrent_keeps: usize,
     /// The longest a put waits, after the upstream has the object, for its copy to be put in the
-    /// cache. Past it the put is answered and the keep goes on in the background; the object is
-    /// at the upstream either way, so a read that misses costs only the trip.
+    /// cache; zero (the default) does not wait. Past it the put is answered and the keep goes on
+    /// in the background; the object is at the upstream either way, so a read that misses costs
+    /// only the trip.
     pub keep_wait: Duration,
     /// The longest a keep runs, from the upstream's acknowledgement, before it is abandoned (its
     /// stage file removed, its permit and room given back, its place in the table of the fills
@@ -404,13 +405,11 @@ pub struct CacheConfig {
     /// against the upstream with one HEAD (see the module `revalidate`). `None`, the default,
     /// never checks: a hit is served from the disk until the entry is evicted.
     pub revalidate_after: Option<Duration>,
-    /// Whether a create-only put asks the upstream for the key (one HEAD) before it reads the
-    /// body (default `true`; a plain put never does). The HEAD spares an upstream that refuses a key it holds only after
-    /// the whole body has arrived the transfer of a large blob it has already; an upstream that
-    /// answers before it reads the body (a proxy whose format is `active-marks`) makes it three
-    /// requests more of the proxy for every put of a new key (a hot HEAD, a marker GET and a cold
-    /// HEAD), and with `false` the put is only the upstream's own (see `put_through`, in `keep`).
-    pub head_before_put: bool,
+    /// Whether a create-only put asks the upstream for the key (one HEAD) before it reads the body
+    /// (a plain put never does). `None`, the default, asks only an upstream that refuses a key it
+    /// holds after the whole body ([`Backend::refuses_held_key_after_body`]), which the HEAD spares
+    /// the transfer of a blob it has; an S3 store refuses by `If-None-Match` and is not asked.
+    pub head_before_put: Option<bool>,
 }
 
 impl CacheConfig {
@@ -443,7 +442,7 @@ impl CacheConfig {
             scrub_tick: SCRUB_TICK,
             listing_calls: listing::LISTING_CALLS,
             revalidate_after: None,
-            head_before_put: true,
+            head_before_put: None,
         }
     }
 
@@ -752,13 +751,12 @@ impl Backend for LocalCache {
         len: u64,
         body: PartBody<'_>,
         sha256: TreeDigest,
-    ) -> Result<PutOutcome, Error> {
-        let sent = Sent::Checked(len, sha256);
-        self.inner.put_through(key, Some(len), body, sent).await
+    ) -> Result<Sha256Put, Error> {
+        self.inner.put_through_checked(key, len, body, sha256).await
     }
 
     /// A plain `PUT`: sent to the upstream as its plain put, and the cache keeps the new copy
-    /// and forgets the old one (see `put_through`, in `keep`).
+    /// and forgets the old one (see `put_through`, in `keep`). The answer is the upstream's.
     async fn put_stream_replacing(
         &self,
         key: &str,
@@ -767,8 +765,8 @@ impl Backend for LocalCache {
         claim: &PutClaim,
     ) -> Result<Option<PutAnswer>, Error> {
         let sent = Sent::Replaces(claim);
-        self.inner.put_through(key, len, body, sent).await?;
-        Ok(None)
+        let put = self.inner.put_through(key, len, body, sent);
+        put.await.map(|(_, answer)| answer)
     }
 
     /// Sent to the upstream's own copy; the key the copy writes is forgotten (`write`).
@@ -790,7 +788,7 @@ impl Backend for LocalCache {
         let put = self
             .inner
             .put_through_digested(key, len, body, (sent, digests));
-        put.await.map(|_| None)
+        put.await.map(|(_, answer)| answer)
     }
 
     async fn put_if_match(&self, _key: &str, _body: Bytes, _etag: &str) -> Result<String, Error> {

@@ -309,21 +309,26 @@ impl From<Error> for Stop {
 
 /// A file of the stage directory, removed when it is dropped, and counted while it exists.
 pub(super) struct Staged {
-    inner: Arc<Inner>,
+    pub(super) inner: Arc<Inner>,
     pub(super) file: tokio::fs::File,
-    path: PathBuf,
+    pub(super) path: PathBuf,
     /// Where the sidecar is written before it is renamed into place.
-    sidecar: PathBuf,
+    pub(super) sidecar: PathBuf,
 }
 
 impl Staged {
+    /// The names of a new stage file and of its sidecar.
+    pub(super) fn names(inner: &Inner) -> (PathBuf, PathBuf) {
+        let number = inner.staged.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{}-{number:016x}", inner.stage_prefix);
+        let dir = stage_dir(&inner.config.path);
+        (dir.join(&name), dir.join(format!("{name}.meta")))
+    }
+
     /// A new file, read-only for everyone once it is made (mode 0444: the descriptor that made
     /// it can still write).
     pub(super) async fn create(inner: &Arc<Inner>) -> io::Result<Self> {
-        let number = inner.staged.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{}-{number:016x}", inner.stage_prefix);
-        let path = stage_dir(&inner.config.path).join(&name);
-        let sidecar = stage_dir(&inner.config.path).join(format!("{name}.meta"));
+        let (path, sidecar) = Self::names(inner);
         let mut options = OpenOptions::new();
         let file = options
             .write(true)

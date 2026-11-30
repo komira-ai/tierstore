@@ -206,8 +206,9 @@ async fn with_the_setting_off_every_write_is_refused_for_every_key_and_reaches_n
 
 /// Asserts a create-only put through the front: 200 and the object is at the upstream, with and
 /// without `If-None-Match: *` and under a prefix the cache keeps and one it does not; the same
-/// key again is 412 `PreconditionFailed` and the upstream got one put of it, whose bytes stay;
-/// the put makes one HEAD before the body; nothing is left in the stage directory. On the code
+/// key again is 412 `PreconditionFailed`, refused by the upstream's own create-only put (no HEAD
+/// before the body: the rig's upstream refuses a key it holds by the put), and the first bytes
+/// stay; nothing is left in the stage directory. On the code
 /// this change is stacked on, every one of these is a 403.
 #[tokio::test]
 async fn a_create_only_put_is_200_and_a_repeat_is_412() {
@@ -226,12 +227,12 @@ async fn a_create_only_put_is_200_and_a_repeat_is_412() {
             (412, "PreconditionFailed".to_owned()),
             "{key}"
         );
-        assert_eq!(front.rig.calls(Op::Put), puts, "{key}");
+        assert_eq!(front.rig.calls(Op::Put), puts + 1, "{key}");
         assert_eq!(front.read(key).await.body, "first", "{key}");
     }
     let fresh = front.full("PUT", "other/plain", &[], b"plain").await;
     assert_eq!(fresh.status, StatusCode::OK);
-    assert_eq!(front.rig.calls(Op::Put), 3);
+    assert_eq!(front.rig.calls(Op::Put), 5);
     assert_eq!(front.rig.calls(Op::PutIfMatch), 0);
     assert_eq!(front.rig.staged_files(), 0);
 }
@@ -440,7 +441,8 @@ async fn a_presigned_put_goes_through_the_cache_front() {
     let header = front.by(PRESIGN, "PUT", "cas/b/hdr", &[], b"x").await;
     assert_eq!(header.status, StatusCode::FORBIDDEN);
     assert!(!front.upstream_holds("cas/b/hdr").await);
-    assert_eq!(front.rig.calls(Op::Put), 1);
+    // The first put and the repeat that the upstream refused; the refusals made none.
+    assert_eq!(front.rig.calls(Op::Put), 2);
     assert_eq!(front.rig.staged_files(), 0);
 }
 

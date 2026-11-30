@@ -285,7 +285,9 @@ async fn the_proxy_tells_versions_apart_by_size_and_a_plain_backend_by_size_and_
 }
 
 /// Asserts that the wrappers of a backend (the fault injector and the in-memory cache) give the
-/// answer of the backend they wrap, the proxy's by size here, and not the default.
+/// answers of the backend they wrap, and not the defaults: the proxy's reading of a version (by
+/// size), and whether it refuses a key it holds only after the whole body (`true` for the proxy,
+/// `false` over a memory backend, so a wrapper that answers either one always is caught).
 #[tokio::test(start_paused = true)]
 async fn the_wrappers_of_a_backend_forward_its_reading_of_a_version() {
     let rig = Rig::new();
@@ -295,6 +297,13 @@ async fn the_wrappers_of_a_backend_forward_its_reading_of_a_version() {
     for wrapper in [&faulty as &dyn Backend, &cached] {
         assert!(wrapper.same_version(&meta(3, "hot"), &meta(3, "cold")));
         assert!(!wrapper.same_version(&meta(3, "hot"), &meta(4, "hot")));
+        assert!(wrapper.refuses_held_key_after_body());
+    }
+    let memory: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let faulty = FaultyBackend::new(Arc::clone(&memory));
+    let cached = CachedStore::new(memory, 100);
+    for wrapper in [&faulty as &dyn Backend, &cached] {
+        assert!(!wrapper.refuses_held_key_after_body());
     }
 }
 

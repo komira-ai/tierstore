@@ -17,7 +17,7 @@
 //! free_floor = 10
 //! max_concurrent_fills = 4
 //! max_concurrent_keeps = 8
-//! keep_wait            = "5s"
+//! keep_wait            = "0s"   # how long a put waits for its copy; 0s answers at once
 //! keep_deadline        = "60s"
 //! write_through        = false  # true: take writes and send them to the upstream
 //! # fill_socket        = "/var/lib/tierstore/fill.sock"   # read and ignored: no fill socket is served
@@ -153,8 +153,8 @@ pub(super) struct LocalCacheTable {
     #[serde(default)]
     pub max_concurrent_keeps: Option<u8>,
     /// The longest a put waits for its copy to be put in the cache once the upstream has the
-    /// object, such as `5s` (default `5s`, above 0). Past it the put is answered and the copy is
-    /// finished in the background.
+    /// object, such as `5s` (default `0s`: the put is answered when the upstream has answered).
+    /// Past it the put is answered and the copy is finished in the background.
     #[serde(default)]
     pub keep_wait: Option<Dur>,
     /// The longest a keep runs in all before it is abandoned, such as `60s` (default `60s`,
@@ -202,8 +202,9 @@ pub(super) struct LocalCacheTable {
     /// until the entry is evicted; `0s` checks every hit).
     #[serde(default)]
     pub revalidate_after: Option<Dur>,
-    /// Whether a create-only put asks the upstream for the key before it reads the body
-    /// (default `true`; `false` for an upstream that refuses a key it holds before the body).
+    /// Whether a create-only put asks the upstream for the key before it reads the body (left
+    /// out: only an upstream that refuses a key it holds after the whole body, a proxy of two
+    /// tiers; an S3 store refuses by `If-None-Match`).
     #[serde(default)]
     pub head_before_put: Option<bool>,
     /// The bytes a fill reads from the upstream at a time (4KiB to 1GiB, default 8MiB).
@@ -373,11 +374,6 @@ impl CachePart {
             cache.max_concurrent_keeps = usize::from(keeps);
         }
         if let Some(wait) = table.keep_wait {
-            if wait.0.is_zero() {
-                let why =
-                    "must be above 0; a short wait, such as 100ms, keeps the put from waiting";
-                return Err(invalid("local_cache.keep_wait", why));
-            }
             cache.keep_wait = wait.0;
         }
         if let Some(deadline) = table.keep_deadline {
@@ -392,7 +388,7 @@ impl CachePart {
         }
         cache.write_through = table.write_through.unwrap_or(false);
         cache.revalidate_after = table.revalidate_after.map(|after| after.0);
-        cache.head_before_put = table.head_before_put.unwrap_or(true);
+        cache.head_before_put = table.head_before_put;
         config_cache_tuning::apply(&table, &mut cache)?;
         let scrub_min_round = duration(table.scrub_min_round, SCRUB_MIN_ROUND);
         if !scrub_min_round.is_zero() && scrub_min_round < cache.scrub_tick {
