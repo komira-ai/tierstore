@@ -119,7 +119,14 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 ///   arrive, so that the body is never held in memory; the content tag, which starts the file,
 ///   is written over reserved room after the last chunk, the file is synced, and only then is it
 ///   linked to the name, with the directory synced after the link as for any put. A body that
-///   fails leaves no object and removes the temporary file.
+///   fails leaves no object and removes the temporary file. Its answer
+///   ([`Backend::put_stream_answered`]) has the content tag, which is what a head gives. A
+///   staged put ([`Backend::stage_stream`]) is the same in two steps: the stage writes and syncs
+///   the temporary file, the publication links it and syncs the directory, and a staged put that
+///   is dropped removes the file.
+/// - A replacement of a held body ([`Backend::put_if_match`]) writes and syncs its temporary file
+///   before it takes the locks, and holds them only for the tag check, the rename and the sync of
+///   the directory.
 /// - A streamed read ([`Backend::get_stream`]) opens the file once and reads the range in chunks of
 ///   at most 64 KiB as they are asked for, so that a reader holds one chunk and not the object;
 ///   a replacement or a delete of the name meanwhile leaves it on the file it opened. A read with
@@ -165,7 +172,8 @@ pub struct DirBackend {
     /// Held while an object is replaced, or removed, so that two replacements of one backend do
     /// not interleave their check and their write, and a conditional delete's check and removal
     /// are not split by another delete or replacement. A plain delete therefore waits for a
-    /// replacement in progress, through its temporary write and its sync.
+    /// replacement in progress, through its tag check, its rename and its sync (the replacement
+    /// writes its new body before it takes the lock).
     replacing: Mutex<()>,
     /// Held while a part is moved to its name and the other files of its number are removed, so
     /// that two overlapping uploads of one part number do not remove each other's file.

@@ -4,8 +4,8 @@
 //! link, sync the directory), a replacement is two (write and sync the temporary file and take
 //! that lock; then, under the backend's own lock, check the tag, rename and sync the directory),
 //! and a streamed body is one task per chunk and one to seal and sync the file. The order of the
-//! calls on the disk is that of the module doc of `dir`: a file is synced before its name is made,
-//! and the directory is synced after.
+//! calls on the disk is the one the doc of [`DirBackend`] gives: a file is synced before its name
+//! is made, and the directory is synced after.
 //!
 //! Each temporary file is held by a [`Scratch`] that a task takes and gives back, so that when the
 //! caller is dropped half way the file goes with the task's answer, whatever the task had done.

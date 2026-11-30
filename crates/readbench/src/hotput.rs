@@ -289,17 +289,11 @@ async fn puts(
         .await
         .map_err(tier_error("open the proxy"))?;
     proxy.start_heartbeat(Arc::new(TokioSleeper));
-    let live = async {
-        while !proxy.is_live() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), live)
-        .await
-        .map_err(|_| Error::ReadPath {
-            what: "the proxy",
-            why: "no heartbeat was acknowledged in 10 s".to_owned(),
-        })?;
+    // The proxy has no event for its first acknowledged beat, so it is looked at between yields:
+    // the first beat is the registration's one write, which the heartbeat makes at once.
+    while !proxy.is_live() {
+        tokio::task::yield_now().await;
+    }
     let bytes = body(usize::try_from(args.size).unwrap_or(usize::MAX));
     for i in 0..WARM_UP {
         put_one(&proxy, &format!("warm-{i}"), &bytes).await?;

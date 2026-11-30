@@ -186,3 +186,54 @@ async fn a_long_key_is_staged_and_published() {
     staged.unwrap().publish().await.unwrap();
     assert_eq!(backend.get(&key, None).await.unwrap(), "v");
 }
+
+/// Asserts that a staged put dropped halfway, while it waits for the next chunk of its body after
+/// it made the temporary file and wrote the first, leaves no temporary file and no object: what a
+/// put whose client went away, or whose check refused it, does with what it wrote.
+#[tokio::test]
+async fn a_staged_put_dropped_halfway_leaves_no_file() {
+    let (dir, backend) = backend();
+    let backend = std::sync::Arc::new(backend);
+    let (asked, waiting) = tokio::sync::oneshot::channel::<()>();
+    let mut asked = Some(asked);
+    let first = stream::iter(vec![Ok(Bytes::from_static(b"abc"))]);
+    // After the first chunk, the body says it was asked for more and never gives it.
+    let rest = stream::poll_fn(move |_| {
+        if let Some(asked) = asked.take() {
+            let _ = asked.send(());
+        }
+        std::task::Poll::<Option<Result<Bytes, Error>>>::Pending
+    });
+    let body: PartBody<'static> = first.chain(rest).boxed();
+    let staging = std::sync::Arc::clone(&backend);
+    let task =
+        tokio::spawn(async move { staging.stage_stream("k", None, body, false).await.map(drop) });
+    waiting.await.unwrap();
+    assert_eq!(temps(&dir).len(), 1);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(temps(&dir), Vec::<String>::new());
+    assert_eq!(
+        backend.head("k").await,
+        Err(Error::NotFound("k".to_owned()))
+    );
+}
+
+/// Asserts that a replacement of a held body, which now writes its temporary file before it takes
+/// the locks, removes that file when the tag does not match or the key has no object, and leaves
+/// the object as it was.
+#[tokio::test]
+async fn a_replacement_that_is_refused_leaves_no_file() {
+    let (dir, backend) = backend();
+    backend.put("k", Bytes::from_static(b"old")).await.unwrap();
+    let stale = backend
+        .put_if_match("k", Bytes::from_static(b"new"), "00")
+        .await;
+    assert_eq!(stale, Err(Error::PreconditionFailed("k".to_owned())));
+    let missing = backend
+        .put_if_match("m", Bytes::from_static(b"new"), "00")
+        .await;
+    assert_eq!(missing, Err(Error::NotFound("m".to_owned())));
+    assert_eq!(backend.get("k", None).await.unwrap(), "old");
+    assert_eq!(temps(&dir), Vec::<String>::new());
+}
