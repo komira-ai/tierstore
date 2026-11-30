@@ -909,6 +909,8 @@ mod restore;
 mod runs;
 mod said;
 mod served;
+#[cfg(any(target_os = "macos", test))]
+pub(in crate::server::treefs) use served::Found;
 
 pub(super) use implicit::look_every;
 pub(super) use read::FileBytes;

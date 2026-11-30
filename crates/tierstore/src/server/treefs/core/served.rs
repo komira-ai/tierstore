@@ -13,6 +13,14 @@
 //!
 //! The file's index in the session's tree is its index in the placed tree: the placed tree is the
 //! version 2 projection of the same L2 list, whose entries are the L2 list's, byte for byte.
+//!
+//! A tree the read path knows may have no session open: one a process before this one placed,
+//! which this process took over (a hand-over; the provider tells the read path of it,
+//! `provider/serving.rs`), or one prepared with `trees.prepare_prefetch = "none"` that no `Mount`
+//! has opened yet. The first open of one of its files opens the session ([`Core::served`]); an
+//! open that is answered with no request of the cache (`core/now.rs`) is parked for it instead,
+//! and so is a READ of the NFS front. A handle the process before this one gave out for a file of
+//! such a tree is made again as a handle of its session (`core/adopt.rs`).
 
 use std::sync::Arc;
 
@@ -46,25 +54,80 @@ impl std::fmt::Debug for Served {
     }
 }
 
+/// What the read path has of a file, with no request of the cache.
+pub(in crate::server::treefs) enum Found<T> {
+    /// The file's tree is served from the read path, and its session is open.
+    Open(T),
+    /// The file's tree is served from the read path, and its session is not open: opening it may
+    /// wait.
+    Unopened,
+    /// The file is not read from the read path: an empty file, not a file, or its tree is not
+    /// served from it.
+    Not,
+}
+
 impl Core {
     /// The open of the file `index` of `loaded` (inode `ino`) through the read path, if its tree
-    /// is placed, served from the read path, and the entry a file with bytes.
-    pub(super) fn served(&self, loaded: &Loaded, index: u32, ino: u64) -> Option<Served> {
-        let location = loaded.tree.location()?;
-        match loaded.tree.entry(index)?.kind {
-            EntryKind::File { size, .. } if size > 0 => {}
-            _ => return None,
+    /// is placed, served from the read path, and the entry a file with bytes, with no request of
+    /// the cache.
+    pub(super) fn served_now(&self, loaded: &Loaded, index: u32, ino: u64) -> Found<Served> {
+        let Some(location) = loaded.tree.location() else {
+            return Found::Not;
+        };
+        let Some(entry) = loaded.tree.entry(index) else {
+            return Found::Not;
+        };
+        if !matches!(entry.kind, EntryKind::File { size, .. } if size > 0) {
+            return Found::Not;
         }
-        let session = self.fills.served(location)?;
-        Some(Served {
-            session,
-            node: NodeIndex(u64::from(index)),
-            ino,
-        })
+        let node = NodeIndex(u64::from(index));
+        match self.fills.served(location) {
+            Some(session) => Found::Open(Served { session, node, ino }),
+            None if self.fills.unopened(location) => Found::Unopened,
+            None => Found::Not,
+        }
+    }
+
+    /// [`Core::served_now`], with the session of a tree whose session is not open opened
+    /// (`InProcess::open_served`, which may wait for it): none if it could not be opened now, and
+    /// the file is read as one of a tree with no L2 sidecar.
+    pub(super) fn served(&self, loaded: &Loaded, index: u32, ino: u64) -> Option<Served> {
+        match self.served_now(loaded, index, ino) {
+            Found::Open(served) => Some(served),
+            Found::Unopened => loaded
+                .tree
+                .location()
+                .and_then(|location| self.fills.open_served(location))
+                .map(|session| Served {
+                    session,
+                    node: NodeIndex(u64::from(index)),
+                    ino,
+                }),
+            Found::Not => None,
+        }
     }
 
     /// The session and the file's index of the inode `ino` of a file, if it has bytes and its tree
-    /// is served from the read path: what the NFS front reads it through, as it opens no handle.
+    /// is served from the read path, with no request of the cache: what the NFS front reads it
+    /// through, as it opens no handle. [`Found::Unopened`] when the session is to be opened first
+    /// ([`Core::served_file`], on a thread that may wait).
+    #[cfg(any(target_os = "macos", test))]
+    pub(in crate::server::treefs) fn served_file_now(
+        &self,
+        ino: u64,
+    ) -> Found<(Arc<Session>, NodeIndex)> {
+        let (number, index) = ino::split(ino);
+        let Ok(loaded) = self.tree(number) else {
+            return Found::Not;
+        };
+        match self.served_now(&loaded, index, ino) {
+            Found::Open(served) => Found::Open((served.session, served.node)),
+            Found::Unopened => Found::Unopened,
+            Found::Not => Found::Not,
+        }
+    }
+
+    /// The same, with the session opened if it is not ([`Core::served`]): it may wait.
     #[cfg(any(target_os = "macos", test))]
     pub(in crate::server::treefs) fn served_file(
         &self,
@@ -98,3 +161,7 @@ impl Core {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "served_tests.rs"]
+mod tests;

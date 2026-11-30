@@ -1,8 +1,8 @@
 //! `NodeFs` over a placed tree the cache serves from its read path (`local_cache::served`,
 //! `core/served.rs`): an open of a file of the tree is answered with no request of the cache, a
 //! READ goes through the tree's session with the post-read recheck, a READ that waits counts in
-//! `launch_before_ready_total` and is answered `EIO` when the tree is lost, and a drain waits for
-//! it.
+//! `launch_before_ready_total` and is answered `EIO` when the tree is lost, a drain waits for
+//! it, and a READ of a handle the process before this one gave out goes through the session too.
 
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +18,9 @@ use crate::server::local_cache::served::Session;
 use crate::server::local_cache::served::testing::Served;
 use crate::server::local_cache::trees::testing::fs_at;
 use crate::server::provider::testing::sidecar_of;
+use crate::Op;
 use crate::server::treefs::core::{Core, Opened};
+use crate::server::treefs::handle;
 use crate::server::treefs::live_testing::{Live, walk};
 use crate::server::treefs::testing::until;
 
@@ -28,6 +30,9 @@ const READ: u32 = 15;
 
 /// `EIO`, as a reply carries it: negated.
 const EIO: i32 = -5;
+
+/// `EINVAL`, as a reply carries it: negated.
+const EINVAL: i32 = -22;
 
 /// The replies a device was given, each whole.
 #[derive(Default)]
@@ -236,4 +241,38 @@ async fn a_file_of_a_tree_read_in_this_process_is_eio_on_the_fuse_front() {
         .await;
     assert_eq!(read.len(), 1);
     assert_eq!(read[0].0, EIO);
+}
+
+/// Asserts that a READ of a handle the process before this one gave out for a file of a served
+/// tree is answered through the tree's session with the file's bytes, reading nothing of the pack
+/// from the upstream, and that one of a directory is `EINVAL`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_of_a_handle_of_the_process_before_goes_through_the_session() {
+    let (live, served, session) = served("nodefs-served-foreign").await;
+    let pack = session.tree().unwrap().image().packs()[0].id.clone();
+    let entry = served.store.entry(&pack).expect("the pack's entry");
+    for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+        entry
+            .publish(cell, live.bench.pack.bytes())
+            .expect("published");
+    }
+    let (_, offset, size) = live.bench.pack.blobs[0].clone();
+    let blob = live.bench.pack.bytes()[offset as usize..(offset + size) as usize].to_vec();
+    let gets = live.bench.rig.calls_on(Op::Get, &live.bench.pack.key);
+    let next = live.successor();
+    let replies = live
+        .on_core(move |_| {
+            let front = Front::over(&next);
+            let tool = walk(&next, &["jobs", "bin", "tool"]);
+            let bin = walk(&next, &["jobs", "bin"]);
+            let (earlier, other) = (handle::make(1, 5), handle::make(1, 6));
+            assert_eq!(front.read(2, tool, earlier, 1 << 16), Handled::Parked);
+            assert_eq!(front.read(3, bin, other, 16), Handled::Parked);
+            front.fs.drain();
+            assert!(next.served_open(earlier).is_some());
+            front.device.take()
+        })
+        .await;
+    assert_eq!(replies, vec![(0, blob), (EINVAL, Vec::new())]);
+    assert_eq!(live.bench.rig.calls_on(Op::Get, &live.bench.pack.key), gets);
 }

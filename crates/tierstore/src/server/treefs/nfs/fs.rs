@@ -15,7 +15,9 @@
 //!   answered `eio`, and a lost fill answer `NFS3ERR_IO`; a lost fill also marks the whole tree
 //!   lost, so that every later read of it answers `NFS3ERR_IO` and the sources that hold it are
 //!   failed (`tree-lost`). LOOKUP, GETATTR, ACCESS, READLINK and READDIR of such a tree answer
-//!   from the placed tree, the version 2 projection of the same L2 list, lost or not.
+//!   from the placed tree, the version 2 projection of the same L2 list, lost or not. The READ
+//!   of a file of such a tree whose session is not open yet (a tree placed before a hand-over)
+//!   opens it first, on a blocking thread.
 //! - **Any other file**: from the cache file of its blob, which the core fills on the first read;
 //!   the open cache files are kept in a sharded cache.
 //!
@@ -52,6 +54,8 @@ use super::handle;
 use crate::server::local_cache::opens::requests::RequestKind;
 #[cfg(any(target_os = "macos", test))]
 use crate::server::local_cache::served::Session;
+#[cfg(any(target_os = "macos", test))]
+use crate::server::treefs::core::Found;
 use crate::server::treefs::core::{Attr, Core, Errno, FIXED_MTIME, FileBytes, Kind, Looked};
 use crate::server::treefs::{ino, locked};
 
@@ -289,7 +293,7 @@ impl TreeNfs {
             return Ok((Vec::new(), offset >= attr.size));
         }
         #[cfg(any(target_os = "macos", test))]
-        if let Some((session, node)) = self.core.served_file(id) {
+        if let Some((session, node)) = self.served(id).await {
             return self
                 .read_served(id, (&session, node), offset, wanted, attr.size)
                 .await;
@@ -301,6 +305,23 @@ impl TreeNfs {
             .map_err(|error| status(self.core.unreadable(id, offset, &error.to_string())))?;
         let end = offset + data.len() as u64 >= attr.size;
         Ok((data, end))
+    }
+
+    /// The session and the index of the file `id` if its tree is served from the read path: a
+    /// session not open yet is opened on a blocking thread (`Core::served_file`), as a fill is.
+    #[cfg(any(target_os = "macos", test))]
+    async fn served(&self, id: fileid3) -> Option<(Arc<Session>, NodeIndex)> {
+        match self.core.served_file_now(id) {
+            Found::Open(served) => Some(served),
+            Found::Unopened => {
+                let core = Arc::clone(&self.core);
+                tokio::task::spawn_blocking(move || core.served_file(id))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            Found::Not => None,
+        }
     }
 
     /// The answer to READ of `wanted` bytes at `offset` of the file `id` of `size` bytes, the file

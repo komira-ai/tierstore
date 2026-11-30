@@ -457,6 +457,33 @@ impl ServedTrees {
         self.lists.add(tree_ref(&digest), known.list.clone());
     }
 
+    /// Records, as [`ServedTrees::known`] does, that the source at `path` holds the tree `digest`
+    /// whose L2 list is `list`, unless the source is known already: a tree the process before this
+    /// one placed, found after a hand-over (`provider/serving.rs`), never replaces what a
+    /// preparation of this process recorded meanwhile. Whether it was recorded.
+    pub(in crate::server) fn inherited(
+        &self,
+        digest: TreeDigest,
+        path: &str,
+        list: Arc<TreeListL2<Vec<u8>>>,
+    ) -> bool {
+        let mut state = lock(&self.state);
+        if state.at.contains_key(path) {
+            return false;
+        }
+        state.at.insert(path.to_owned(), digest);
+        let known = state.trees.entry(digest).or_insert_with(|| Known {
+            list,
+            paths: BTreeSet::new(),
+            session: None,
+            opening: Arc::default(),
+        });
+        known.paths.insert(path.to_owned());
+        #[cfg(target_os = "linux")]
+        self.lists.add(tree_ref(&digest), known.list.clone());
+        true
+    }
+
     /// Drops `path` from the holders of `digest`, and the tree once nobody holds it.
     fn forget(&self, state: &mut State, digest: &TreeDigest, path: &str) {
         let gone = state.trees.get_mut(digest).is_some_and(|known| {
@@ -473,6 +500,26 @@ impl ServedTrees {
     /// Whether the provider read the L2 list of the tree of the source at `path`.
     pub(in crate::server) fn holds(&self, path: &str) -> bool {
         lock(&self.state).at.contains_key(path)
+    }
+
+    /// The tree of the source at `path`, if the provider read its L2 list.
+    pub(in crate::server) fn tree_at(&self, path: &str) -> Option<TreeDigest> {
+        lock(&self.state).at.get(path).copied()
+    }
+
+    /// Whether the source at `path` holds a tree the provider read the L2 list of whose session is
+    /// not open, and the source is not failed: the first open of one of its files opens the
+    /// session ([`ServedTrees::open`]).
+    pub(in crate::server) fn unopened(&self, path: &str) -> bool {
+        let state = lock(&self.state);
+        if state.failed.contains_key(path) {
+            return false;
+        }
+        state
+            .at
+            .get(path)
+            .and_then(|digest| state.trees.get(digest))
+            .is_some_and(|known| known.session.is_none())
     }
 
     /// The session of the tree `digest`: the one open, unless its tree is lost, or a new one,
