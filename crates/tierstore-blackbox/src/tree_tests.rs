@@ -1,24 +1,9 @@
 //! A tree as the rig writes it, and the check of a mount of it.
 
-use std::path::Path;
-
 use tierstore::{TreeListV2, tree_list_digest};
 use tierstore_testkit::dir::TestDir;
 
 use super::*;
-
-/// Writes `tree` at `root` as a mount would show it.
-fn lay_out(tree: &Tree, root: &Path) {
-    let pack = &tree.objects()[0].1;
-    for file in &tree.files {
-        let path = root.join(&file.path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let at = usize::try_from(file.offset).unwrap();
-        std::fs::write(&path, &pack[at..at + tree.file_bytes]).unwrap();
-    }
-    std::os::unix::fs::symlink(&tree.files[0].path, root.join(LINK)).unwrap();
-    std::fs::write(root.join(EMPTY), b"").unwrap();
-}
 
 /// Asserts that a tree is held by its pack under [`PACK_PREFIX`], its version 2 list under the
 /// key the list's bytes name, and the L2 sidecar of that id, in that order; that the list reads
@@ -72,7 +57,7 @@ fn a_shape_out_of_bounds_is_refused() {
 fn a_mount_of_the_tree_passes_the_check() {
     let dir = TestDir::under(std::env::temp_dir(), "blackbox-tree-good");
     let tree = Tree::new("good", 5, 32).unwrap();
-    lay_out(&tree, dir.path());
+    tree.lay_out(dir.path());
     assert_eq!(tree.check(dir.path()), Ok(()));
 }
 
@@ -85,7 +70,7 @@ fn the_check_names_what_is_not_the_trees() {
     let tree = Tree::new("bad", 3, 16).unwrap();
     let fresh = |name: &str| {
         let root = dir.path().join(name);
-        lay_out(&tree, &root);
+        tree.lay_out(&root);
         root
     };
     let first = "d0000/f0000000";
@@ -151,6 +136,51 @@ fn the_check_names_what_is_not_the_trees() {
     let said = tree.check(&no_empty).unwrap_err();
     assert!(
         matches!(&said, TreeFault::Unreadable { path, .. } if path == EMPTY),
+        "{said}"
+    );
+}
+
+/// Asserts that a listing of a mount of the tree finds exactly its paths, and names a path the
+/// listing lacks (a missing file, a missing directory, a root that is not there) and one it has
+/// that the tree does not.
+#[test]
+fn the_listing_finds_exactly_the_trees_paths() {
+    let dir = TestDir::under(std::env::temp_dir(), "blackbox-tree-listing");
+    let tree = Tree::new("listing", 300, 8).unwrap();
+    let fresh = |name: &str| {
+        let root = dir.path().join(name);
+        tree.lay_out(&root);
+        root
+    };
+    assert_eq!(tree.check_listing(&fresh("good")), Ok(()));
+
+    let missing = fresh("missing");
+    std::fs::remove_file(missing.join("d0001/f0000299")).unwrap();
+    assert_eq!(
+        tree.check_listing(&missing).unwrap_err().to_string(),
+        "d0001/f0000299: not in the listing of its directory"
+    );
+
+    let no_dir = fresh("no-dir");
+    std::fs::remove_dir_all(no_dir.join("d0001")).unwrap();
+    assert_eq!(
+        tree.check_listing(&no_dir).unwrap_err().to_string(),
+        "d0001: not in the listing of its directory"
+    );
+
+    let extra = fresh("extra");
+    std::fs::write(extra.join("d0000/stray"), b"x").unwrap();
+    assert_eq!(
+        tree.check_listing(&extra).unwrap_err(),
+        TreeFault::Differs {
+            path: "d0000/stray".to_owned(),
+            what: "listed, and not in the tree".to_owned(),
+        }
+    );
+
+    let said = tree.check_listing(&dir.path().join("none")).unwrap_err();
+    assert!(
+        matches!(&said, TreeFault::Unreadable { path, .. } if path == "/"),
         "{said}"
     );
 }

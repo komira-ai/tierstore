@@ -384,13 +384,13 @@ const DEFECTS: &[(&str, &str, &str, &str)] = &[
         "testing-upload",
         "    runs-on: ubuntu-24.04\n",
         "    runs-on: macos-15\n",
-        "testing-upload: runs on macOS; only check-brew and check-install-sh may",
+        "testing-upload: runs on macOS; only check-brew, check-install-sh and check-mac may",
     ),
     (
         "tap",
         "    runs-on: ubuntu-24.04\n",
         "    runs-on: macos-14\n",
-        "tap: runs on macOS; only check-brew and check-install-sh may",
+        "tap: runs on macOS; only check-brew, check-install-sh and check-mac may",
     ),
     (
         "formula",

@@ -6,7 +6,7 @@ provider. None of the node's runtime is linked in (the driver links the tree-lis
 trees, and the provider's messages): it sees the node's provider socket, its mount, the `/metricz`
 of its S3 front, its process (`/proc/<pid>/status`, signals) and the files of its cache directory.
 
-Two programs:
+Three programs:
 
 - `tierstore-blackbox`, the driver. It runs the cases below, each against a node of its own in
   `<scratch>/<case>`, prints `PASS <case>: ...` or `FAIL <case>: ...` for each, and exits 0 when
@@ -14,6 +14,8 @@ Two programs:
 - `fake-s3`, the node's upstream: the loopback S3 service of `objstore_s3::s3::fake` as a program
   of its own, with a control socket that stalls or fails every request under a key prefix
   (`src/fake.rs` has its commands). It serves on `--listen <address>`, or a free loopback port. The node is pointed at it by its file (`[cold_store] endpoint`).
+- `tierstore-mac-check`, the release's macOS installer package installed and run on a Mac as a farm
+  Mac runs it ([The Mac check](#the-mac-check)).
 
 ## The node
 
@@ -113,3 +115,40 @@ tierstore-blackbox --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> [--s
 Each case's directory keeps the node file and the logs of both programs (`logs/tierstore.out`,
 `.err`, `logs/fake-s3.out`, `.err`); a program that ends before its start line is reported with the
 first line it wrote to its standard error, since a farm job leaves no log to read.
+
+## The Mac check
+
+`tierstore-mac-check` is the release's macOS installer package on a Mac, before any farm Mac is
+given it: release.yml's `check-mac` builds it from the release's commit and runs it, as root, on a
+hosted `macos-15` runner, and `deploy-mac` sets the release for the farm's Macs only when it
+passed (komira-ai/tierstore#643). It exists because 0.3.215 reached every farm Mac at once and left
+two of them without their NFS mount, and nothing in the release had started the Mac binary on a
+Mac. A farm Mac's action cannot run it: its sandbox has no network, loopback included, and no
+root, and the node serves NFS on loopback and mounts it.
+
+```sh
+sudo tierstore-mac-check --disposable-host --pkg tierstore-<X.Y.Z>-macos-arm64.pkg --version <X.Y.Z> \
+    --node-file crates/tierstore/tests/live_configs/mac-build-node.toml --scratch <dir>
+```
+
+It changes the machine as hostkeeper changes a farm Mac (it installs the package, writes the node
+file and its keys under `/usr/local/tierstore`, starts the launchd job `tierstore`, mounts), so it
+refuses to start without `--disposable-host`, and as a user other than root. Its steps, each
+printed `PASS <step>: ...` or `FAIL <step>: ...`, the first failure the last line (`src/mac.rs`):
+
+| step | what it does | fails when |
+|---|---|---|
+| `upstream` | a loopback S3 service of its own (`objstore_s3::s3::fake`) and a tree of 16 files to put in it | - |
+| `install` | the tree put into the upstream; the package expanded into a staging directory's `tree/` and installed (`installer -allowUntrusted`, its `postinstall`), its job enabled, as hostkeeper's `macos-pkg` installer does; the farm's Mac node file with its upstream, proxy id, key files and cache budget made the check's (`src/mac/node.rs`); the release's `update-hook` `prepare`, `cutover`, `verify`, `cleanup` of a first install, with the manifest's params | a command, a hook step (a deferral past 2,500 s too), a file of the farm's shape the check cannot read |
+| `serves after the install` | the mount listing at the mount point, `<mount point>/trees`, `/readyz`, and a tree prepared and mounted on the provider's socket, listed and read through the mount, then released | the mount is not listed, is not tierstore's (`127.0.0.1:/ on <point> (nfs`) or is not alone; `trees` is not a directory; `/readyz` is not 200; the provider refuses, answers "not now" for 120 s, or answers a directory outside the mount; the listing or a file is not the tree's |
+| `config update` | the farm's file with another cache budget staged as a config package, `config-hook prepare`, the file installed, `cutover` (the hand-over to the next image on the new file), `verify`, `cleanup` | a step; `/metricz` does not name the digest of the new file |
+| `serves after the config update` | as after the install | as after the install: a hand-over that lost the mount |
+| `mount taken away` | `umount -f` of the mount, as 0.3.215 lost it | tierstore's mount is not back with `/readyz` 200 within 180 s |
+| `serves after the mount came back` | as after the install | as after the install |
+| `another file system at the mount point` | a disk image attached at the mount point (tried again when tierstore's watch mounted first) | `/readyz` is not 503 `not tierstore's mount: ...` within 60 s; the mount is not back with 200 within 180 s of the image's detach |
+| `serves after the other file system left` | as after the install | as after the install |
+
+A release before komira-ai/tierstore#656 fails `mount taken away`: it looked at its mount once, at
+its start, and answered `/readyz` 200 with no mount. The steps are tested against a model of a Mac
+and a node (`src/mac/model.rs`), which is such a release when its watch is off; the real Mac's
+parts are tested on any system (`src/mac/real_tests.rs`).

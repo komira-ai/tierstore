@@ -1,7 +1,9 @@
 //! The rules for the jobs of `release.yml` that sit between the publication to testing and the
 //! promotion (docs/design/distribution.md, section 5): `formula`, the three install checks
 //! (`check-apt`, `check-rpm`, `check-brew`, `check-install-sh`) and `promote-check`. [`check_problems`] is
-//! called from `release_problems`, so the one lint holds the whole file.
+//! called from `release_problems`, so the one lint holds the whole file. It also holds `check-mac`,
+//! the release's macOS package started and checked on a Mac, which `deploy-mac` waits for
+//! (`desired::DEPLOY_MAC_IF`).
 //!
 //! - The jobs hold `contents: read` alone, name no environment, no secret, no variable and no
 //!   token: an install check installs what is public and needs nothing private.
@@ -13,9 +15,15 @@
 //!   Amazon Linux 2023), every image pinned by digest, on a hosted runner of each architecture, with
 //!   nothing of the runner mounted, and runs `channels check-rpm` on the runner against it; it waits
 //!   for every attempt of the rpm write of testing, and runs only when one of them wrote.
-//! - `check-brew` runs on the hosted `macos-15` runner, from the artifact `formula`; it and
-//!   `check-install-sh` are the only jobs of `release.yml` on macOS. `check-install-sh` runs on
-//!   Linux and on macOS and waits for `testing-upload`.
+//! - `check-brew` runs on the hosted `macos-15` runner, from the artifact `formula`; it,
+//!   `check-install-sh` and `check-mac` are the only jobs of `release.yml` on macOS.
+//!   `check-install-sh` runs on Linux and on macOS and waits for `testing-upload`.
+//! - `check-mac` runs on the hosted `macos-15` runner after `verify`, from the artifact
+//!   `release-assets` downloaded to `dist`: it builds the check program
+//!   ([`super::release_build::MAC_CHECK_BUILD`], the one build release.yml makes) and then runs
+//!   it as root, [`MAC_CHECK_RUN`], on the release's `.pkg`. A farm Mac's action cannot run it:
+//!   its sandbox has no network, loopback included, and no root, and the check serves NFS on
+//!   loopback and mounts it.
 //! - Every job after a job that may be skipped has the `if:` that lets a skipped predecessor pass
 //!   and stops at a failed one.
 //! - `promote-check` waits for every job whose result it reads, is given each result as
@@ -38,6 +46,10 @@ pub const RPM_IF: &str = "${{ !cancelled() && !failure() && needs.plan.outputs.r
 /// The `if:` of `check-install-sh`: the files are at tierstore.dev/releases/<version>/.
 pub const INSTALL_SH_IF: &str = "${{ !cancelled() && !failure() && needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' && needs.testing-upload.outputs.enabled == 'true' }}";
 
+/// The step of `check-mac` that runs the check, as root: the release's `.pkg`, the farm's Mac
+/// node file, and a scratch directory of the runner.
+pub const MAC_CHECK_RUN: &str = "sudo \"$GITHUB_WORKSPACE/target/debug/tierstore-mac-check\" --disposable-host --pkg \"dist/tierstore-${TAG#v}-macos-arm64.pkg\" --version \"${TAG#v}\" --node-file crates/tierstore/tests/live_configs/mac-build-node.toml --scratch \"$RUNNER_TEMP/mac-check\"";
+
 /// The results `promote-check` reads: the stage and the job whose result it is.
 const STAGES: [(&str, &str); 14] = [
     ("testing-upload", "TESTING_UPLOAD"),
@@ -57,12 +69,13 @@ const STAGES: [(&str, &str); 14] = [
 ];
 
 /// The jobs and the verbs only they run.
-const VERBS: [(&str, &str); 6] = [
+const VERBS: [(&str, &str); 7] = [
     ("formula", "cargo xtask channels formula "),
     ("check-apt", "cargo xtask channels check-apt "),
     ("check-rpm", "cargo xtask channels check-rpm "),
     ("check-brew", "cargo xtask channels check-brew "),
     ("check-install-sh", "cargo xtask channels check-install-sh "),
+    ("check-mac", "tierstore-mac-check"),
     ("promote-check", "cargo xtask channels decide "),
 ];
 
@@ -73,7 +86,7 @@ struct Want {
     condition: &'static str,
 }
 
-const JOBS: [Want; 6] = [
+const JOBS: [Want; 7] = [
     Want {
         name: "formula",
         needs: &["plan", "publish"],
@@ -108,6 +121,11 @@ const JOBS: [Want; 6] = [
         name: "check-install-sh",
         needs: &["plan", "testing-upload"],
         condition: INSTALL_SH_IF,
+    },
+    Want {
+        name: "check-mac",
+        needs: &["plan", "verify"],
+        condition: AFTER_IF,
     },
     Want {
         name: "promote-check",
@@ -175,10 +193,10 @@ pub fn check_problems(doc: &Node) -> Vec<String> {
             }
         }
         if entry(found, "runs-on").is_some_and(|r| mentions(r, "macos"))
-            && !["check-brew", "check-install-sh"].contains(&name)
+            && !["check-brew", "check-install-sh", "check-mac"].contains(&name)
         {
             problems.push(format!(
-                "{name}: runs on macOS; only check-brew and check-install-sh may"
+                "{name}: runs on macOS; only check-brew, check-install-sh and check-mac may"
             ));
         }
         if !["check-apt", "check-rpm"].contains(&name)
@@ -234,6 +252,7 @@ fn job_problems(want: &Want, job: &Node) -> Vec<String> {
         "check-rpm" => problems.extend(rpm_problems(job, all)),
         "check-brew" => problems.extend(brew_problems(job, all)),
         "check-install-sh" => problems.extend(install_sh_problems(job, all)),
+        "check-mac" => problems.extend(mac_problems(job, all)),
         _ => problems.extend(promote_problems(job, all)),
     }
     problems
@@ -404,6 +423,44 @@ fn brew_problems(job: &Node, all: &[Node]) -> Vec<String> {
             "check-brew: no step runs `channels check-brew` with the version and the commit"
                 .to_owned(),
         );
+    }
+    problems
+}
+
+fn mac_problems(job: &Node, all: &[Node]) -> Vec<String> {
+    let mut problems = Vec::new();
+    if at(job, &["runs-on"]) != Some("macos-15") {
+        problems.push("check-mac: runs-on is not macos-15, the hosted macOS runner".to_owned());
+    }
+    let downloads = all.iter().position(|s| {
+        super::channels::uses(s, "actions/download-artifact")
+            && at(s, &["with", "name"]) == Some("release-assets")
+            && at(s, &["with", "path"]) == Some("dist")
+    });
+    let runs = |command: &str| all.iter().position(|s| text(s, "run") == command);
+    let build = runs(super::release_build::MAC_CHECK_BUILD);
+    let check = runs(MAC_CHECK_RUN);
+    if downloads.is_none() {
+        problems
+            .push("check-mac: no step downloads the artifact `release-assets` to dist".to_owned());
+    }
+    if build.is_none() {
+        problems.push(format!(
+            "check-mac: no step runs `{}`",
+            super::release_build::MAC_CHECK_BUILD
+        ));
+    }
+    match check {
+        None => problems.push(format!("check-mac: no step runs `{MAC_CHECK_RUN}`")),
+        Some(at_check)
+            if downloads.is_some_and(|d| d > at_check) || build.is_some_and(|b| b > at_check) =>
+        {
+            problems.push(
+                "check-mac: the check runs before the release's files are downloaded or the check is built"
+                    .to_owned(),
+            );
+        }
+        Some(_) => {}
     }
     problems
 }

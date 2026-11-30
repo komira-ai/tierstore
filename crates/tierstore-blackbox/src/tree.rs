@@ -10,6 +10,7 @@
 //! Every pack is under [`PACK_PREFIX`], the lists and sidecars are not: a stall of that prefix
 //! holds the reads of the files' bytes and lets a node read the tree's list and place it.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -195,6 +196,74 @@ impl Tree {
             });
         }
         Ok(())
+    }
+
+    /// Lists every directory of the tree at `root`, a mount of it, as `ls -R` does, without
+    /// following the link: the paths found must be exactly the tree's (its directories, files,
+    /// link and empty file).
+    ///
+    /// # Errors
+    /// [`TreeFault`]: a directory that cannot be listed, or a path the tree lacks or has and the
+    /// listing does not.
+    pub fn check_listing(&self, root: &Path) -> Result<(), TreeFault> {
+        let mut want: BTreeSet<String> = self.files.iter().map(|file| file.path.clone()).collect();
+        for file in &self.files {
+            if let Some((dir, _)) = file.path.rsplit_once('/') {
+                want.insert(dir.to_owned());
+            }
+        }
+        want.extend([LINK.to_owned(), EMPTY.to_owned()]);
+        let mut found = BTreeSet::new();
+        let mut dirs = vec![String::new()];
+        while let Some(dir) = dirs.pop() {
+            let entries =
+                std::fs::read_dir(root.join(&dir)).map_err(|why| TreeFault::Unreadable {
+                    path: format!("{dir}/"),
+                    why: why.to_string(),
+                })?;
+            // An entry the listing could not read is not found, and so named below.
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = if dir.is_empty() {
+                    name
+                } else {
+                    format!("{dir}/{name}")
+                };
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    dirs.push(path.clone());
+                }
+                found.insert(path);
+            }
+        }
+        if let Some(path) = want.difference(&found).next() {
+            return Err(TreeFault::Unreadable {
+                path: path.clone(),
+                why: "not in the listing of its directory".to_owned(),
+            });
+        }
+        if let Some(path) = found.difference(&want).next() {
+            return Err(TreeFault::Differs {
+                path: path.clone(),
+                what: "listed, and not in the tree".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Tree {
+    /// Writes the tree at `root` as a mount of it shows it, for the tests of its reads.
+    pub(crate) fn lay_out(&self, root: &Path) {
+        let pack = &self.objects[0].1;
+        for file in &self.files {
+            let path = root.join(&file.path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let at = usize::try_from(file.offset).unwrap();
+            std::fs::write(&path, &pack[at..at + self.file_bytes]).unwrap();
+        }
+        std::os::unix::fs::symlink(&self.files[0].path, root.join(LINK)).unwrap();
+        std::fs::write(root.join(EMPTY), b"").unwrap();
     }
 }
 
