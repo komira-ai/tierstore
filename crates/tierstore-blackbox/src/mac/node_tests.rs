@@ -264,8 +264,8 @@ fn a_file_that_lacks_a_key_is_refused_naming_it() {
 }
 
 /// Asserts that a file whose table the check changes is not a table (or is not there) is
-/// refused naming the table, and that an interface without params, or of a type the check does
-/// not change, is left as it is.
+/// refused naming the table; that an interface without params, or of a type the check does not
+/// change, is left as it is; and that an `fs` interface with no NFS front is given none.
 #[test]
 fn a_file_whose_changed_table_is_not_a_table_is_refused() {
     let mut farm: Table = FARM.parse().unwrap();
@@ -297,4 +297,10 @@ fn a_file_whose_changed_table_is_not_a_table_is_refused() {
         strings(&["127.0.0.1:5000"])
     );
     assert!(started["interface"][4].get("params").is_none());
+    let nfs = "[interface.params.nfs]\nlisten = \"127.0.0.1:12049\"\n";
+    let without = FARM.replace(nfs, "");
+    assert_ne!(without, FARM);
+    let (text, _) = derived(&without).unwrap();
+    let started: Table = text.parse().unwrap();
+    assert!(started["interface"][2]["params"].get("nfs").is_none());
 }

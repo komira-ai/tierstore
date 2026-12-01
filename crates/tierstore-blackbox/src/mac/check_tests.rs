@@ -672,7 +672,6 @@ fn a_step_without_what_an_earlier_one_makes_says_so() {
         tree: None,
         layout: None,
         front: None,
-        started: false,
         image: None,
         asked: 0,
     };
@@ -691,7 +690,9 @@ fn a_step_without_what_an_earlier_one_makes_says_so() {
     assert_eq!(run.covered().unwrap_err(), not_started);
     assert_eq!(run.back(Path::new(POINT)).unwrap_err(), not_started);
     assert_eq!(run.read(&layout).unwrap_err(), "no tree");
-    // A run that failed before the node started prints no log and signals nothing.
+    // A run that failed before the node started (which has no layout: the start sets it as the
+    // node's program is started) prints no log and signals nothing.
+    run.layout = None;
     run.after_failure();
     drop(run);
     assert!(out.is_empty());

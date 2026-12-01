@@ -67,6 +67,8 @@ pub(crate) struct Model {
     pub start_fails: Option<String>,
     // The node.
     started: Option<(PathBuf, Vec<String>)>,
+    /// Whether the node runs: from its start to its end.
+    running: bool,
     exit: Option<Exit>,
     /// Whether the node's binary can mount its NFS export at all.
     pub can_mount: bool,
@@ -94,8 +96,6 @@ pub(crate) struct Model {
     pub digest_shown: bool,
     /// Whether `/metricz` answers 503.
     pub metricz_down: bool,
-    /// Whether `/readyz` stays 503 once the mount is made again at once after its unmount.
-    pub stuck_not_ready: bool,
     serving: String,
     /// Whether the hand-over of a config update loses the mount.
     pub handover_drops_mount: bool,
@@ -143,6 +143,7 @@ impl Model {
             signals: Vec::new(),
             start_fails: None,
             started: None,
+            running: false,
             exit: None,
             can_mount: true,
             nfs: false,
@@ -159,7 +160,6 @@ impl Model {
             front_down: false,
             digest_shown: true,
             metricz_down: false,
-            stuck_not_ready: false,
             serving: String::new(),
             handover_drops_mount: false,
             handover_ends: None,
@@ -259,7 +259,6 @@ impl Model {
                     Self::image_line()
                 ));
             }
-            _ if self.stuck_not_ready => {}
             _ => self.not_ready = None,
         }
     }
@@ -271,11 +270,12 @@ impl Model {
 
     /// Whether the node runs.
     fn running(&self) -> bool {
-        self.started.is_some() && self.exit.is_none()
+        self.running
     }
 
     /// The node ends with `exit`.
     fn end(&mut self, exit: Exit) {
+        self.running = false;
         self.exit = Some(exit);
         if !self.leaves_mount {
             self.nfs = false;
@@ -332,9 +332,6 @@ impl Mac for Model {
                 self.nfs = self.eager_remounts > 0;
                 if self.nfs {
                     self.eager_remounts -= 1;
-                    if self.stuck_not_ready {
-                        self.not_ready = Some(format!("not mounted: {POINT}"));
-                    }
                 }
                 ok(String::new())
             }
@@ -392,7 +389,8 @@ impl Mac for Model {
     }
 
     fn get(&mut self, address: &str, path: &str) -> Result<(u16, String), String> {
-        if self.front_down || !self.running() {
+        // The check asks the node's fronts only while it runs.
+        if self.front_down {
             return Err(format!("GET http://{address}{path}: Connection refused"));
         }
         if path == "/metricz" {
@@ -434,6 +432,7 @@ impl Mac for Model {
             program.to_owned(),
             args.iter().map(|arg| (*arg).to_owned()).collect(),
         ));
+        self.running = true;
         self.serving = self.config_digest();
         self.mount_nfs();
         Ok(Started {
@@ -446,10 +445,8 @@ impl Mac for Model {
         if self.signal_fails {
             return Err(format!("{signal:?} to the node: No such process"));
         }
+        // The check signals the node only while it runs.
         self.signals.push(signal);
-        if !self.running() {
-            return Ok(());
-        }
         match signal {
             Signal::Usr2 if self.ignores_usr2 => {}
             Signal::Usr2 => match self.handover_ends {
@@ -468,7 +465,10 @@ impl Mac for Model {
                 }
             }
             // A killed node cannot take its mount away.
-            Signal::Kill => self.exit = Some(Exit::Signal(9)),
+            Signal::Kill => {
+                self.running = false;
+                self.exit = Some(Exit::Signal(9));
+            }
         }
         Ok(())
     }
@@ -486,10 +486,7 @@ impl Mac for Model {
         self.exit
     }
 
-    fn tail(&mut self, path: &Path, lines: usize) -> Vec<String> {
-        if !path.ends_with("tierstore.err") {
-            return Vec::new();
-        }
+    fn tail(&mut self, _path: &Path, lines: usize) -> Vec<String> {
         let from = self.log.len().saturating_sub(lines);
         self.log[from..].to_vec()
     }

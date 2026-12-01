@@ -81,7 +81,6 @@ pub(crate) fn check(
         tree: None,
         layout: None,
         front: None,
-        started: false,
         image: None,
         asked: 0,
     };
@@ -102,8 +101,6 @@ struct Run<'a, M: Mac, W: Write> {
     layout: Option<Layout>,
     /// The S3 front's address, from the start line.
     front: Option<String>,
-    /// Whether the node's program was started (its logs are there to read).
-    started: bool,
     /// The mount point of the disk image while it is attached.
     image: Option<String>,
     /// The sources asked for so far: each read is of a source of its own.
@@ -214,8 +211,8 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         let config = layout.config.display().to_string();
         let logs = layout.logs.clone();
         let point = layout.mountpoint.clone();
+        // From here the node's program is started: its logs are there to read after a failure.
         self.layout = Some(layout);
-        self.started = true;
         let started = self
             .mac
             .start(&program, &["--config", &config], &logs, START_LINE_WITHIN)?;
@@ -533,18 +530,17 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
     /// After a step failed: the node's last lines of standard error, the image detached, and the
     /// node stopped (`SIGTERM`, then `SIGKILL` past [`STOP_WITHIN`]), so the job ends clean.
     fn after_failure(&mut self) {
-        if !self.started {
+        // The layout is set as the node's program is started: with none, nothing was started.
+        let Some(layout) = self.layout.clone() else {
             return;
+        };
+        let err = layout.logs.join("tierstore.err");
+        let lines = self.mac.tail(&err, LOG_LINES);
+        if lines.is_empty() {
+            let _ = writeln!(self.out, "LOG {}: nothing", err.display());
         }
-        if let Some(layout) = &self.layout {
-            let err = layout.logs.join("tierstore.err");
-            let lines = self.mac.tail(&err, LOG_LINES);
-            if lines.is_empty() {
-                let _ = writeln!(self.out, "LOG {}: nothing", err.display());
-            }
-            for line in lines {
-                let _ = writeln!(self.out, "LOG {line}");
-            }
+        for line in lines {
+            let _ = writeln!(self.out, "LOG {line}");
         }
         let _ = self.detach();
         // A node with no start line was not left running (the start ended it or found it ended).
@@ -556,9 +552,8 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         }
         // A mount the ended node left behind (killed, or as the stop found it) is taken away, so
         // the job's directory can be removed.
-        if let Some(point) = self.layout.as_ref().map(|layout| layout.mountpoint.clone())
-            && self.at(&point) == Ok(At::Ours)
-        {
+        let point = &layout.mountpoint;
+        if self.at(point) == Ok(At::Ours) {
             let _ = self.must("/sbin/umount", &["-f", &point.display().to_string()]);
         }
     }
