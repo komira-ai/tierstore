@@ -182,13 +182,12 @@ fn a_node_of_a_switch_has_its_port_and_its_handover_socket() {
     assert_eq!(paths.handoff, Path::new("/s/switch/handoff.sock"));
 }
 
-/// Asserts that a free port is a port a listener can bind at once, and that another call finds
-/// one as well.
+/// Asserts that a free port is one the system chose for a loopback listener, never 0 (which a
+/// node file would read as "any port", so that two instances could not share it). The port is
+/// not bound again here: another test running beside this one may take it once it is freed.
 #[test]
-fn a_free_port_is_one_a_listener_can_bind() {
+fn a_free_port_is_one_the_system_chose() {
     for _ in 0..2 {
-        let port = free_port().unwrap();
-        assert_ne!(port, 0);
-        std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        assert_ne!(free_port().unwrap(), 0);
     }
 }

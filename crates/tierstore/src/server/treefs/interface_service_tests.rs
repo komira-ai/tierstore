@@ -270,7 +270,7 @@ impl Old {
 /// `control` and whose lock is `lock`, offers to a taker that asks for the mount.
 fn offer_lines(
     bound: &Addresses,
-    (mountpoint, control): (&Path, &Path),
+    (mountpoint, control, mount_lock): (&Path, &Path, &Path),
     lock: &Path,
 ) -> Vec<String> {
     let mut lines = vec!["offer".to_owned()];
@@ -278,15 +278,16 @@ fn offer_lines(
     lines.extend(bound.oci_all.iter().map(|addr| format!("oci {addr}")));
     lines.push(format!("fuse {}", mountpoint.display()));
     lines.push(format!("control {}", control.display()));
+    lines.push(format!("mount-lock {}", mount_lock.display()));
     lines.push(format!("lock {}", lock.display()));
     lines
 }
 
 /// Asserts the offer of a running instance of the one process to a taker that asks `take 1`,
 /// `ready`, `mount` on `server.handoff_socket`: an `s3` line for each socket of its S3 front, an
-/// `oci` line for each of its OCI front, `fuse <mountpoint>`, `control <path>` and `lock <path>`,
-/// each with its descriptor (the sockets on those addresses, the device it serves, the control
-/// socket's listening socket, the lock file). At `ack` it reads the device no more and removes its
+/// `oci` line for each of its OCI front, `fuse <mountpoint>`, `control <path>`, `mount-lock <path>`
+/// and `lock <path>`, each with its descriptor (the sockets on those addresses, the device it
+/// serves, the control socket's listening socket, the lock of the mount, the lock file). At `ack` it reads the device no more and removes its
 /// socket's file; at `ready` it answers `bye`, has removed its descriptor store's entry, its cache
 /// starts no write (its mount provider, bound while it is the writer, closes) while it still
 /// drains, it says `written`, and it ends without unlocking the lock the taker holds. Catches an
@@ -300,7 +301,12 @@ async fn a_running_one_process_instance_offers_sockets_mount_control_and_lock_on
     let lock = old.lock();
     let taker = UnixStream::connect(&old.control).await.unwrap();
     let offer = ask(&taker, &["take 1", "ready", "mount"]).await;
-    let paths = (fs.mountpoint.as_path(), fs.control_socket.as_path());
+    let mount_lock = crate::server::treefs::mount_lock::path_in(&fs.runtime_dir);
+    let paths = (
+        fs.mountpoint.as_path(),
+        fs.control_socket.as_path(),
+        mount_lock.as_path(),
+    );
     assert_eq!(offer.lines, offer_lines(&old.bound, paths, &lock));
     assert_eq!(offer.fds.len(), offer.lines.len() - 1);
     let mut fds = offer.fds.into_iter();

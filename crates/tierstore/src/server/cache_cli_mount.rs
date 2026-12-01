@@ -105,7 +105,17 @@ pub(super) async fn take_mount_and_sockets(
             }
             Err(why) => return Err(why.into_boxed()),
         };
-        if let Some(lock) = mounted.try_lock()? {
+        let lock = match mounted.try_lock() {
+            Ok(lock) => lock,
+            Err(why) => {
+                // The mount cannot be got: what was offered is refused, and its instance serves on.
+                if let Some(asked) = asked {
+                    asked.refuse().await;
+                }
+                return Err(why.into());
+            }
+        };
+        if let Some(lock) = lock {
             return switch(mounted.service(), stores, asked, Some(lock))
                 .await
                 .map(Some);
