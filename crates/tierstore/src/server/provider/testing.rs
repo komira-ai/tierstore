@@ -372,10 +372,10 @@ impl Client {
         Self { sender }
     }
 
-    /// Connects to the socket at `path` as soon as one listens on it and the HTTP/2 handshake
-    /// completes. A socket file is there from `bind(2)`, before `listen(2)` and before the
-    /// server accepts, so the file alone does not say the server answers; the connect that
-    /// succeeds does. Bound it with `within`.
+    /// Connects to the socket at `path` as soon as one listens on it. A socket file is there
+    /// from `bind(2)`, before `listen(2)`, so the file alone does not say a connect is taken; a
+    /// connect that succeeds is queued until the server accepts it, and the first call waits for
+    /// that. Bound it with `within`.
     pub(in crate::server) async fn connected(path: &Path) -> Self {
         loop {
             if let Some(client) = Self::try_connect(path).await {

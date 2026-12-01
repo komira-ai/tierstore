@@ -117,10 +117,10 @@ async fn mounted(client: &mut ProviderClient, run: &str, key: &str) -> String {
 /// mount provider answers: the node says it serves once it has listed the mounts and made the
 /// export's (the `fs` interface the file declares is served over NFS, and a file's 200 GiB budget
 /// is the file system's to judge); a job agent, which waits until the provider's socket takes a
-/// connection and its handshake completes (the socket file is there from bind, before it
-/// listens), makes its Prepare and Mount of two trees on the provider's
-/// socket, one whose list has its L2 sidecar upstream and one whose list is alone, are each
-/// answered with the directory its run has under the file's mount point; and through the NFS front
+/// connection (the socket file is there from bind, before it listens), makes its Prepare and
+/// Mount of two trees on the provider's socket, one whose list has its L2 sidecar upstream and
+/// one whose list is alone, are each answered with the directory its run has under the file's
+/// mount point; and through the NFS front
 /// that mount reaches, the directory of each answer lists exactly the entries of its tree, an
 /// empty directory of it lists nothing, and a file of it reads as the bytes its pack holds, to the
 /// end; a Release of each is answered and the stop unmounts. Catches a release that loads the
