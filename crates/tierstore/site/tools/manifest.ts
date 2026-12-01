@@ -7,11 +7,11 @@ import { join, resolve } from 'path';
 import { buildSite } from './build';
 import { listFiles } from './check-dist';
 
-/** The stems of the guide: one per crates/tierstore/docs/<stem>.md and docs/examples/<name>.md (as 'examples/<name>'); 'index' is the landing page. */
+/** The stems of the guide: one per crates/tierstore/docs/<stem>.md, docs/examples/<name>.md (as 'examples/<name>') and docs/reference/<name>.md (as 'reference/<name>'); 'index' is the landing page. */
 export function guideStems(docsDir: string): string[] {
   const top = readdirSync(docsDir).filter((f) => f.endsWith('.md')).map((f) => f.replace(/\.md$/, ''));
-  const examples = existsSync(join(docsDir, 'examples')) ? readdirSync(join(docsDir, 'examples')).filter((f) => f.endsWith('.md')).map((f) => `examples/${f.replace(/\.md$/, '')}`) : [];
-  return [...top, ...examples].sort();
+  const under = (sub: string): string[] => (existsSync(join(docsDir, sub)) ? readdirSync(join(docsDir, sub)).filter((f) => f.endsWith('.md')).map((f) => `${sub}/${f.replace(/\.md$/, '')}`) : []);
+  return [...top, ...under('examples'), ...under('reference')].sort();
 }
 
 /** The files made from the guide, which are not in the manifest (docs.test.ts and examples.test.ts hold them): the page of each stem

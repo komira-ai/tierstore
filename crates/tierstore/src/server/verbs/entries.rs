@@ -28,7 +28,7 @@ use crate::{Backend, Clock, Error, Meta};
     name = "tierstore entries",
     about = "List and show the journal entries of keys"
 )]
-struct Cli {
+pub(super) struct Cli {
     #[command(subcommand)]
     what: What,
 }

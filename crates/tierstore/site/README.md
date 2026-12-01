@@ -27,6 +27,7 @@ differ, so a change is made in both in the same pull request.
 | Path | What |
 |---|---|
 | `../docs/*.md`, `../docs/examples/*.md` | the operator guide, rendered by `tools/docs.ts` into `/docs/<name>/` and `/docs/examples/<name>/` (a page for each file, so a new file is a new page; `Not in a release yet` sections are marked). `../docs/index.md` is the landing page, `/docs/`: the tables of the configuration reference are copied into it from `configuration.md` when the pages are loaded (`TABLE_SECTIONS`), and its Examples list is drawn as cards. A ```` ```diagram ```` fence is a small description of boxes and arrows that `tools/diagram.ts` draws as an inline SVG (see Diagrams). Each page is also served as the Markdown it is made from, at `/docs/<name>.md` and `/docs/examples/<name>.md` (see For programs); `check-dist.ts` and `publish.ts` let exactly `.md` and `.txt` through besides the pages, scripts and styles, and `publish.ts` uploads them as `text/markdown; charset=utf-8` and `text/plain; charset=utf-8` with the pages' short cache. The crate's test `src/server/docs_examples_tests.rs` loads every TOML file of the landing page and the examples through the configuration loader. The crate's test `src/server/docs_tests.rs` holds the guide to the code, so the pages cannot say what the code does not. A minimal renderer for the subset the guide uses, no dependency; it refuses what it does not read |
+| `../docs/reference/*.md` | the pages made from the code by `crates/tierstore-docgen` (`docs/design/generated-reference.md`): the command line, the S3 front, the mount provider service, the interface crates, and the diagrams of the crates, the path of a request and the hand-over. Never edited by hand: the crate's test fails while a page differs from what the code gives. They are pages under `/docs/reference/<name>/`, in a group of their own in the docs menu (`From the code`), served as Markdown at `/docs/reference/<name>.md`, listed under `## Reference` in `llms.txt` and in `llms-full.txt`. Their diagrams are ```` ```mermaid ```` fences, which the pages show as text (no script draws them) and GitHub draws |
 | `content/*.html` | the page copy: the inside of each page's `<main>`. Each claim comes from the crate's documentation, `packaging/README.md` or the code; a page says where |
 | `served-policy.ts` | the Content-Security-Policy the site is served under, a copy of the policy `infra/site` sets as the header (`infra/site/test/site-stack.test.ts` holds the two equal) |
 | `static/theme.css` | the theme (the komira.ai look); `test/theme.test.ts` pins its sha256 |
@@ -44,8 +45,8 @@ One build makes the site for people and for programs, from the same sources, in 
 |---|---|---|
 | `/<page>/` and `/docs/<name>/` (HTML) | `content/<page>.html`; `../docs/<name>.md` | `build.ts`, `docs.ts` |
 | `/index.md`, `/install.md`, `/demo.md` | the same `content/<page>.html`, read as HTML and written as Markdown | `markdown.ts` |
-| `/docs/<name>.md`, `/docs/examples/<name>.md` (`/docs/index.md` for `/docs/`) | the same `../docs/<name>.md`, its diagrams as text and its links made relative to where it is served | `docs.ts` `rawMarkdown` |
-| `/llms.txt` | the title, a summary, then a link to every page's Markdown in sections (Pages, Docs, Examples) and an Optional section (llmstxt.org) | `llms.ts` |
+| `/docs/<name>.md`, `/docs/examples/<name>.md`, `/docs/reference/<name>.md` (`/docs/index.md` for `/docs/`) | the same `../docs/<name>.md`, its diagrams as text and its links made relative to where it is served | `docs.ts` `rawMarkdown` |
+| `/llms.txt` | the title, a summary, then a link to every page's Markdown in sections (Pages, Docs, Examples, Reference) and an Optional section (llmstxt.org) | `llms.ts` |
 | `/llms-full.txt` | every page's Markdown, whole, in the order of `llms.txt`, each after a line naming its address | `llms.ts` |
 
 A page's Markdown is at its address with `.md` (`/install/` at `/install.md`, `/docs/keys/` at `/docs/keys.md`; `/` at `/index.md` and `/docs/` at `/docs/index.md`), and the page names it in its head with `<link rel="alternate" type="text/markdown">`, which the browser does not load. A page that is not indexed (a moved page, the 404) has none. `markdown.ts` reads the subset of HTML the copy uses and throws on anything else, so new markup in the copy is a build error until the converter reads it.
@@ -92,7 +93,7 @@ distribution does the upload. A pull request never reaches it.
 
 The publish program asks the runner for the job's token, exchanges it with `aws sts assume-role-with-web-identity` for credentials
 that last an hour, uploads the assets (immutable) then the pages (short cache) then `version.txt`, sweeps what the build no
-longer has, and invalidates the distribution. It refuses a `dist/` with fewer than 12 pages or 27 files (`MIN_HTML_PAGES` and `MIN_FILES`; a test keeps them under the real site and above half of it), so
+longer has, and invalidates the distribution. It refuses a `dist/` with fewer pages or files than `MIN_HTML_PAGES` and `MIN_FILES` (a test keeps them under the real site and above half of it), so
 an empty build can never make the sweep empty the bucket, and a file type other than `.html`, `.js`, `.css`, `.md` and `.txt` (the sync
 gives only those a content type and a cache rule; `check-dist` already refuses others). `releases/` is never touched. Because the repository and its Actions logs are
 public, the role, the bucket (its name ends in the account id) and the distribution are masked before the first command.

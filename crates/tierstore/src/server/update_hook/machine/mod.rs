@@ -17,7 +17,8 @@ mod instances;
 mod launchd;
 mod markers;
 mod nfs_read;
-mod provider;
+// Its framing and call of the provider are also how `tierstore mcp stdio` calls it.
+pub(in crate::server) mod provider;
 mod runner;
 mod service_binary;
 mod state;

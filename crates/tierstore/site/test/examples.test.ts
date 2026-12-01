@@ -263,12 +263,16 @@ test('llms.txt follows llmstxt.org: a title, a one-paragraph summary in a quote,
   const lines = llms.split('\n');
   assert.equal(lines[0], '# tierstore');
   assert.match(lines[2], /^> tierstore is an open source S3 server in front of a small, fast store and a large, cheap one\./);
-  assert.deepEqual(lines.filter((l) => l.startsWith('## ')), ['## Pages', '## Docs', '## Examples', '## Optional']);
+  assert.deepEqual(lines.filter((l) => l.startsWith('## ')), ['## Pages', '## Docs', '## Examples', '## Reference', '## Optional']);
   const links = [...llms.matchAll(/^- \[([^\]]+)\]\((https:\/\/[^)]+)\): .+$/gm)].map((m) => m[2]);
   for (const d of docs) assert.ok(links.includes(`https://tierstore.dev/docs/${d.stem}.md`), `llms.txt does not link ${d.stem}`);
   const section = (from: string, to: string): string[] => [...llms.slice(llms.indexOf(from), llms.indexOf(to)).matchAll(/^- \[([^\]]+)\]\(([^)]+)\)/gm)].map((m) => `${m[1]} ${m[2]}`);
   assert.deepEqual(section('## Pages', '## Docs'), ['Home https://tierstore.dev/index.md', 'Install https://tierstore.dev/install.md', 'Demo https://tierstore.dev/demo.md']);
-  assert.equal(section('## Examples', '## Optional').length, 3);
+  assert.equal(section('## Examples', '## Reference').length, 3);
+  // The pages generated from the code, each a link of its own section.
+  const generated = section('## Reference', '## Optional');
+  assert.equal(generated.length, docs.filter((d) => d.stem.startsWith('reference/')).length);
+  assert.ok(generated.some((l) => l.endsWith(' https://tierstore.dev/docs/reference/cli.md')));
   assert.ok(llms.includes('(https://komira.ai/research/tierstore)'));
   assert.ok(llms.endsWith('\n') && !llms.includes('\n\n\n'));
 });

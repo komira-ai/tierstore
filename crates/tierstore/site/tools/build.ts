@@ -2,8 +2,9 @@
 //
 //   dist/index.html, 404.html, <route>/index.html   the pages (pages.ts), around the copy in content/ (layout.ts)
 //   dist/<page>.md, docs/<name>.md, ...             each indexed page as Markdown, at its address with .md, for programs:
-//                                                   a hand-made page's from its copy (markdown.ts), a docs page's from
-//                                                   the Markdown it is made from (docs.ts rawMarkdown)
+//                                                   a hand-made page's from its copy (markdown.ts), a docs page's
+//                                                   (docs/<name>.md, docs/<dir>/<name>.md, <dir> is examples or
+//                                                   reference) from the Markdown it is made from (docs.ts rawMarkdown)
 //   dist/llms.txt, llms-full.txt                    those pages as a list of links and as one file (llms.ts)
 //   dist/install.sh                                 the install script, static/install.sh byte for byte (INSTALL_SCRIPT)
 //   dist/assets/<id>/                               the browser modules (build/browser, from tsc), the recorded data

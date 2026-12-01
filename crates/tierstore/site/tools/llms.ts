@@ -2,9 +2,10 @@
 // pages as Markdown), /llms-full.txt (every page in one file, in the order llms.txt lists them), and the Markdown of
 // each page, at the page's address with .md (build.ts writes those from markdown.ts markdownPages).
 //
-// Both files list the same pages in the same order: the hand-made pages (Pages), the guide (Docs), then the examples
-// (Examples). check-dist.ts holds the built files to that: every Markdown file of dist is linked from llms.txt, every
-// link of llms.txt to this site names a file of dist, and llms-full.txt has every linked page whole, in that order.
+// Both files list the same pages in the same order: the hand-made pages (Pages), the guide (Docs), the examples
+// (Examples), then the pages generated from the code (Reference). check-dist.ts holds the built files to that: every
+// Markdown file of dist is linked from llms.txt, every link of llms.txt to this site names a file of dist, and
+// llms-full.txt has every linked page whole, in that order.
 
 import type { MdPage } from './markdown';
 import { DOMAIN, PACKAGING_URL, RELEASES_URL, REPO_URL, SITE_NAME, REPORT_URL } from './pages';
@@ -14,14 +15,17 @@ const BASE = `https://${DOMAIN}`;
 const SUMMARY = 'tierstore is an open source S3 server in front of a small, fast store and a large, cheap one. Clients see one bucket and use any S3 client; new objects are written to the hot tier and copied to the cold tier in the background, and the hot tier removes the oldest objects the cold tier already holds when it fills. A tier is a directory or a self-hosted S3-compatible store (MinIO, RustFS) reached over http. It is configured by one TOML file.';
 
 const isExample = (p: MdPage): boolean => p.route.startsWith('/docs/examples/');
-const isGuide = (p: MdPage): boolean => p.route.startsWith('/docs/') && !isExample(p);
+/** A page of docs/reference/, generated from the code (docs.ts isGenerated). */
+const isReference = (p: MdPage): boolean => p.route.startsWith('/docs/reference/');
+const isGuide = (p: MdPage): boolean => p.route.startsWith('/docs/') && !isExample(p) && !isReference(p);
 
-/** The pages in the order both files list them, in three sections: the hand-made pages, the guide, the examples. */
+/** The pages in the order both files list them, in four sections: the hand-made pages, the guide, the examples, and the pages generated from the code. */
 export function sections(pages: readonly MdPage[]): { title: string; pages: MdPage[] }[] {
   return [
-    { title: 'Pages', pages: pages.filter((p) => !isGuide(p) && !isExample(p)) },
+    { title: 'Pages', pages: pages.filter((p) => !p.route.startsWith('/docs/')) },
     { title: 'Docs', pages: pages.filter(isGuide) },
     { title: 'Examples', pages: pages.filter(isExample) },
+    { title: 'Reference', pages: pages.filter(isReference) },
   ];
 }
 

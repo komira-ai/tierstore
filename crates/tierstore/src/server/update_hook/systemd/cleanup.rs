@@ -6,6 +6,9 @@ use super::super::record::{Marker, Record};
 use super::super::report::{Done, Reason};
 use super::{Ctx, next_of, unit_name};
 
+/// The `cleanup` step, the commit: after a `verify` that succeeded, confirms that `next` serves,
+/// records `stopping` and finishes the update, without waiting for the old instance, which drains
+/// and exits by itself.
 pub(super) fn cleanup(c: &Ctx<'_, '_>, params: &Params, record: &Record) -> Result<Done, Done> {
     if !record.updating {
         return if record.committed() {
