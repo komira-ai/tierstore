@@ -1,8 +1,8 @@
-# Throwaway: runs one hand-off test many times under CPU load, before and after its fix. Never merged.
-name: stress-handoff-get
+# Throwaway: runs one parked-read test many times under CPU load, before and after its fix. Never merged.
+name: stress-parked-splice
 on:
   push:
-    branches: [stress/handoff-get-race]
+    branches: [stress/parked-splice-race]
 permissions: {}
 env:
   CARGO_TERM_COLOR: never
@@ -14,9 +14,9 @@ jobs:
       matrix:
         include:
           - label: before
-            ref: 70440541b0ea511fb21b2b82330249761325e69f
-          - label: after
             ref: a264b7a240eb1cb8810ad70de25464bb9e3a0044
+          - label: after
+            ref: 57cb021e37be52a50b59061c61bc478bc0042b9e
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -43,7 +43,7 @@ jobs:
         run: |
           set +e +o pipefail
           bin=$(head -1 bin.txt)
-          name=server::cache_handoff_traffic_tests::a_streamed_get_of_a_hit_and_of_a_miss_is_whole_across_the_take
+          name=server::treefs::tree_fs::tree_fs_read_tests::a_parked_read_over_the_splice_threshold_is_answered_by_splice
           for _ in 1 2 3 4 5 6 7 8; do (while :; do :; done) & done
           mkdir -p logs
           for round in $(seq 1 200); do
@@ -54,8 +54,8 @@ jobs:
           done
           passed=$(grep -l 'test result: ok. 1 passed' logs/*.log | wc -l)
           failed=$(grep -L 'test result: ok. 1 passed' logs/*.log | wc -l)
-          misses=$(grep -l 'tierstore_cache_hits_total 0' logs/*.log | wc -l)
-          echo "${{ matrix.label }} (${{ matrix.ref }}): runs $(ls logs | wc -l), passed $passed, failed $failed (hits 0: $misses)" | tee -a "$GITHUB_STEP_SUMMARY"
-          for f in $(grep -L 'test result: ok. 1 passed' logs/*.log | head -3); do echo "== $f"; grep -m2 'panicked\|hits_total' "$f"; done
+          misses=$(grep -l "right: 100000" logs/*.log | wc -l)
+          echo "${{ matrix.label }} (${{ matrix.ref }}): runs $(ls logs | wc -l), passed $passed, failed $failed (splice count short: $misses)" | tee -a "$GITHUB_STEP_SUMMARY"
+          for f in $(grep -L 'test result: ok. 1 passed' logs/*.log | head -3); do echo "== $f"; grep -m2 'panicked\|left:' "$f"; done
           kill $(jobs -p)
           test "$failed" -eq 0
