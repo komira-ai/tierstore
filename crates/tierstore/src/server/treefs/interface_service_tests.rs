@@ -319,6 +319,10 @@ async fn a_running_one_process_instance_offers_sockets_mount_control_and_lock_on
     let control = std::os::unix::net::UnixListener::from(fds.next().unwrap());
     let at = control.local_addr().unwrap();
     assert_eq!(at.as_pathname(), Some(fs.control_socket.as_path()));
+    let mount_held = fds.next().unwrap();
+    let mount_file = std::fs::File::open(&mount_lock).unwrap();
+    assert_eq!(identity(mount_held.as_fd()), identity(mount_file.as_fd()));
+    drop((mount_held, mount_file));
     let held = fds.next().unwrap();
     let file = std::fs::File::open(&lock).unwrap();
     assert_eq!(identity(held.as_fd()), identity(file.as_fd()));
