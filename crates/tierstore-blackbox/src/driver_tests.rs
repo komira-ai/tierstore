@@ -74,7 +74,7 @@ fn flags_the_cases_cannot_run_with_are_refused() {
     let refused = args(&["--case", "t9"]).unwrap_err().to_string();
     assert!(
         refused.contains(
-            "no case \"t9\"; the cases: start-without-fs, t1-cycles, t2-placements, t3-stall, restart, upstream-errors, disk-full"
+            "no case \"t9\"; the cases: start-without-fs, t1-cycles, t2-placements, t3-stall, restart, upstream-errors, disk-full, switch"
         ),
         "{refused}"
     );
@@ -271,4 +271,113 @@ fn a_budget_is_half_its_file_system_and_at_most_1024_mib_on_the_scratch() {
     assert_eq!(budget_mib(100 * GIB, true), 51_200);
     assert_eq!(budget_mib(256 << 20, true), 128);
     assert_eq!(budget_mib(1 << 20, true), 1);
+}
+
+/// Asserts when a run goes into namespaces of its own: only when it selects a case that mounts, is
+/// not inside them already, and is not root.
+#[test]
+fn a_run_that_mounts_and_is_not_root_goes_into_namespaces_of_its_own() {
+    let mounting = [Case::NoFs, Case::Switch];
+    assert!(needs_namespace(&mounting, false, false));
+    assert!(!needs_namespace(&mounting, true, false));
+    assert!(!needs_namespace(&mounting, false, true));
+    assert!(!needs_namespace(&[Case::NoFs], false, false));
+    assert!(!needs_namespace(&[], false, false));
+}
+
+/// Asserts the command that runs the program again: `unshare` with a user namespace whose user is
+/// mapped to root and a mount namespace, then the program, its own arguments in order, and last the
+/// flag that says it is inside, which the driver's flags take.
+#[test]
+fn the_program_runs_again_under_unshare_with_its_arguments_and_the_inside_flag() {
+    let command = in_namespace(
+        Path::new("/b/tierstore-blackbox"),
+        ["--case", "switch", "/root"].map(OsString::from),
+    );
+    assert_eq!(command.get_program(), "unshare");
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        [
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "/b/tierstore-blackbox",
+            "--case",
+            "switch",
+            "/root",
+            "--in-namespace"
+        ]
+    );
+    assert!(args(&["--in-namespace"]).unwrap().in_namespace);
+    assert!(!args(&[]).unwrap().in_namespace);
+}
+
+/// Asserts that a program run again gives its exit status as the run's, 1 for one that a signal
+/// ended, and 1 with the reason on standard error for one that cannot be started.
+#[test]
+fn a_run_again_exits_as_the_program_does() {
+    let mut err = Vec::new();
+    let sh = |script: &str| {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(script);
+        command
+    };
+    assert_eq!(rerun(&mut sh("exit 0"), &mut err), ExitCode::SUCCESS);
+    assert_eq!(rerun(&mut sh("exit 3"), &mut err), ExitCode::from(3));
+    assert_eq!(rerun(&mut sh("kill -9 $$"), &mut err), ExitCode::from(1));
+    assert!(err.is_empty());
+    let mut missing = Command::new("/no/such/unshare");
+    assert_eq!(rerun(&mut missing, &mut err), ExitCode::from(1));
+    let said = String::from_utf8(err).unwrap();
+    assert!(said.starts_with("tierstore-blackbox: unshare: "), "{said}");
+}
+
+/// Asserts that the program runs itself again by `unshare` with its arguments, and exits as that
+/// run does, and that a path of the program that cannot be had is said and is status 1. Catches a
+/// driver that runs the mounting cases outside the namespaces it needs, or ends without a reason.
+#[test]
+fn the_program_runs_itself_again_in_namespaces_or_says_why_it_cannot() {
+    let mut err = Vec::new();
+    let mut ran = Vec::new();
+    let code = into_namespaces_saying(
+        Ok(PathBuf::from("/root/tierstore-blackbox")),
+        ["--case", "switch", "/root"].map(OsString::from),
+        |command| {
+            ran.push(command.get_program().to_owned());
+            ExitCode::from(4)
+        },
+        &mut err,
+    );
+    assert_eq!(code, ExitCode::from(4));
+    assert_eq!(ran, [OsString::from("unshare")]);
+    assert!(err.is_empty());
+    let code = into_namespaces_saying(
+        Err(std::io::Error::other("gone")),
+        Vec::<OsString>::new(),
+        |_| panic!("nothing runs without the program's path"),
+        &mut err,
+    );
+    assert_eq!(code, ExitCode::from(1));
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "tierstore-blackbox: the path of this program: gone\n"
+    );
+}
+
+/// Asserts that the namespaces' entry with this program's own standard error runs the command it
+/// is given. Catches a wrapper that drops the program's arguments.
+#[test]
+fn the_entry_with_the_programs_own_error_runs_the_command() {
+    let mut args = Vec::new();
+    let code = into_namespaces(
+        Ok(PathBuf::from("/x")),
+        [OsString::from("/root")],
+        |command| {
+            args = command.get_args().map(OsString::from).collect();
+            ExitCode::SUCCESS
+        },
+    );
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(args.contains(&OsString::from("/root")), "{args:?}");
+    assert_eq!(args.last(), Some(&OsString::from("--in-namespace")));
 }

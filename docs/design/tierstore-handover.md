@@ -104,7 +104,10 @@ have a third line, `mount`: an instance that holds the mount offers it after the
 taker goes before `ready`, and gives it up at `ready` (its store entry removed) before it says `bye`; an instance that holds
 none refuses the line (`this instance holds no mount`) and the taker asks again without it, and an instance that holds one
 refuses a taker that does not ask for it: at the request of one that asks `take 1` alone, and at the `ready` of one that
-asked for that step (`refused` in place of `bye`). The claim of the mount (`handoff/mount.rs`) keeps two sessions from taking it together. A cache instance offers its lock (`lock <path>`, a descriptor of `<cache>/.lock`) to a
+asked for that step (`refused` in place of `bye`). An instance that holds the lock of the mount (`<fs.runtime_dir>/mount.lock`,
+`treefs/mount_lock.rs`) offers a descriptor of it after the mount's two lines (`mount-lock <path>`), which the taker holds from
+before `ack` and the instance drops when it gives the mount up, so that the lock is held throughout; a taker of a release before
+it skips the line as one it does not know, and closes the descriptor. The claim of the mount (`handoff/mount.rs`) keeps two sessions from taking it together. A cache instance offers its lock (`lock <path>`, a descriptor of `<cache>/.lock`) to a
 taker that asked for `ready`, starts no cache write from `ready` on, and says `written` after `bye` once its writes in flight
 have ended; the taker takes the write role then, or when the connection ends (`handoff/written.rs`). Its cache tells
 the requests that wait for the write role that it is read-write only after its tree store has read the cache directory again

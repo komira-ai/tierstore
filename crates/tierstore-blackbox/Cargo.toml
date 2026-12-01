@@ -42,8 +42,8 @@ hyper-util = { workspace = true, features = ["tokio"] }
 # `s3::fake`, the service `fake-s3` serves.
 objstore-s3 = { workspace = true, features = ["testkit"] }
 prost.workspace = true
-# SIGTERM to a process the rig started, and the size of a file system (`statvfs`).
-rustix = { workspace = true, features = ["fs", "process"] }
+# SIGTERM to a process the rig started, the size of a file system (`statvfs`), and the datagrams with descriptors (`SCM_RIGHTS`) of the notify socket the rig serves a unit.
+rustix = { workspace = true, features = ["fs", "net", "process"] }
 thiserror.workspace = true
 # The tree lists the trees are written as: the version 2 list and its key (no feature: the
 # format alone, no server).

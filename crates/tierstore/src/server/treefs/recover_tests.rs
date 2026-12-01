@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tierstore_testkit::dir::TestDir;
 
-use super::{Connection, SAMPLE, Verdict, connection_of, guard, looks_in, watch};
+use super::{Connection, SAMPLE, Shown, Verdict, connection_of, guard, looks_in, shown_at, watch};
 
 /// The lines of `/proc/self/mountinfo` of a node with two FUSE mounts and a mount of another kind
 /// at the path of ours.
@@ -138,4 +138,45 @@ fn a_guard_aborts_a_hung_connection_and_leaves_an_idle_one() {
         .unwrap();
     assert_eq!(verdict, Verdict::Hung);
     heard.try_recv().unwrap();
+}
+
+/// Asserts what the table shows at a path: the last mount there of any type, with its type, its
+/// source and the minor number of its device; a line that is not one of the table's, or of another
+/// path, is passed over, a line with no source has an empty one, and a device with no minor number
+/// has none. Catches a look that takes a covered mount, or another file system, for the one a
+/// lookup of the path reaches.
+#[test]
+fn the_mount_a_path_shows_is_the_last_one_there() {
+    let at = Path::new("/run/tierstore/fs");
+    let info = "\
+        no separator here\n\
+        1 2 3 - fuse.short\n\
+        36 24 0:45 / /run/tierstore/fs rw - fuse.tierstore-fs src rw\n\
+        37 24 0:46 / /elsewhere rw - ext4 /dev/x rw\n\
+        38 36 0:47 / /run/tierstore/fs rw - ext4 /dev/y rw\n";
+    assert_eq!(
+        shown_at(info, at),
+        Some(Shown {
+            fstype: "ext4".to_owned(),
+            source: "/dev/y".to_owned(),
+            minor: Some(47),
+        })
+    );
+    assert_eq!(shown_at("36 24 0:45 / /x rw - fuse\n", at), None);
+    assert_eq!(
+        shown_at(
+            "36 24 none / /run/tierstore/fs rw - fuse.tierstore-fs\n",
+            at
+        ),
+        Some(Shown {
+            fstype: "fuse.tierstore-fs".to_owned(),
+            source: String::new(),
+            minor: None,
+        })
+    );
+    assert_eq!(
+        shown_at("36 24 0:45 / /run/tierstore/fs rw - \n", at).map(|s| s.fstype),
+        Some(String::new())
+    );
+    assert_eq!(shown_at("", at), None);
 }

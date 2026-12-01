@@ -16,6 +16,9 @@
 //!   (unavailable, never a refusal), the memory stays bounded, and the trees come after.
 //! - [`Case::Disk`]: the disk of the cache full: each answer is a success or a refusal with its
 //!   reason, nothing reads wrong, the node lives on, and a tree comes once the disk has room.
+//! - [`Case::Switch`]: tierstore switched to another process by each way an update, a restart, a
+//!   crash or hostkeeper's force switches it: a job that reads through the mount afterwards gets
+//!   its tree, or `/readyz` says the node is not ready; never an error of the mount behind a 200.
 //!
 //! A case asks as the job agent does: a Mount answered "unavailable" is followed, after a pause,
 //! by a Prepare and a Mount again, until the agent's budget for a tree is spent. Every wait of a
@@ -37,6 +40,7 @@ mod nofs;
 mod placements;
 mod restart;
 mod stall;
+mod switch;
 
 /// The agent every case's sources are of.
 pub(crate) const AGENT: &str = "blackbox-agent";
@@ -51,11 +55,12 @@ pub(crate) enum Case {
     Restart,
     Errors,
     Disk,
+    Switch,
 }
 
 impl Case {
     /// Every case, in the order the driver runs them.
-    pub(crate) const ALL: [Case; 7] = [
+    pub(crate) const ALL: [Case; 8] = [
         Case::NoFs,
         Case::Cycles,
         Case::Placements,
@@ -63,6 +68,7 @@ impl Case {
         Case::Restart,
         Case::Errors,
         Case::Disk,
+        Case::Switch,
     ];
 
     /// The case's name, as `--case` takes it and the report prints it.
@@ -75,6 +81,7 @@ impl Case {
             Case::Restart => "restart",
             Case::Errors => "upstream-errors",
             Case::Disk => "disk-full",
+            Case::Switch => "switch",
         }
     }
 
@@ -200,6 +207,7 @@ pub(crate) async fn run<R: Rig>(case: Case, rig: &mut R, params: &Params) -> Out
         Case::Restart => restart::run(rig, params, &mut out).await,
         Case::Errors => errors::run(rig, params, &mut out).await,
         Case::Disk => disk::run(rig, params, &mut out).await,
+        Case::Switch => switch::run(rig, params, &mut out).await,
     };
     if let Err(why) = ran {
         out.fail(format!("the rig: {why}"));
@@ -398,5 +406,7 @@ fn waits(refusal: &Refusal) -> bool {
 
 #[cfg(test)]
 pub(crate) mod model;
+#[cfg(test)]
+mod switch_tests;
 #[cfg(test)]
 mod tests;

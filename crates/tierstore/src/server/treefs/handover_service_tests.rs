@@ -13,6 +13,7 @@ use super::fakedev::{FakeDevice, outcome, pair};
 use super::handover::{self, check_device, offered};
 use super::init_record::{self, Record};
 use super::ino;
+use super::mount_lock::Held;
 use super::run::{Prepared, Running};
 use super::sd::{FUSE_NAME, Manager};
 use super::testing::{FakeManager, Rig, sample};
@@ -59,7 +60,7 @@ fn one(name: &str) -> One {
     let mount = offered(
         &running,
         &settings,
-        store,
+        (store, Held::default()),
         (Arc::new(|_| {}), Arc::default()),
     );
     let socket = rig.dir.path().join("handoff.sock");
@@ -97,6 +98,8 @@ async fn take_one(old: &One, prepare: Prepare<'_>) -> crate::server::handoff::In
             wait: WAIT,
             // The stand-in is a socket, not the FUSE device.
             device: |_| Ok(()),
+            // No lock of the mount is offered here.
+            lock: std::path::Path::new("mount.lock"),
             prepare,
         }),
         lock: None,
@@ -414,7 +417,7 @@ async fn a_failed_resume_is_told_and_an_unreachable_store_does_not_stop_the_give
     let mount = offered(
         &running,
         &settings,
-        nobody,
+        (nobody, Held::default()),
         (Arc::new(note), Arc::default()),
     );
     (mount.quiesce)();
@@ -448,7 +451,7 @@ async fn a_mount_offered_after_its_service_ended_shares_nothing() {
     let mount = offered(
         &running,
         &settings,
-        nobody,
+        (nobody, Held::default()),
         (Arc::new(note), Arc::default()),
     );
     let alone = Arc::try_unwrap(running)
