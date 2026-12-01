@@ -720,12 +720,14 @@ lowercase hex digits: an empty property fails the job, and Buck2 never skips the
 incompatible. buck2-farm then runs the test and fails the step unless every summary line says
 `local: 0`; `buck2 kill` stops the daemon under `always()`.
 
-The three property sets are repository variables the farm's owner sets: `FARM_DARWIN_ARM64_PROPERTIES`
-(the Mac workers, as `macos-farm.yml` also reads it), `FARM_MACOS_LOOPBACK_PROPERTIES` (a Mac whose
-sandbox lets an action bind loopback sockets) and `FARM_MACOS_MOUNT_PROPERTIES` (a Mac that lets an
-action mount a file system), each `key=value` pairs, comma separated. Until the two new ones are set
-`check-mac` fails and holds `deploy-mac`, by design; `deploy`, the build nodes' call, never waits for it,
-and `red` reports the failure in the issue `RELEASE-RED: tierstore release`. A failed or skipped
+The three property sets are organisation variables the farm's owner sets, beside the farm's other
+`FARM_*` variables: `FARM_DARWIN_ARM64_PROPERTIES` (the Mac workers, as `macos-farm.yml` also reads
+it), `FARM_MACOS_LOOPBACK_PROPERTIES` (the properties that let a Mac job bind and connect Unix
+sockets below its directory) and `FARM_MACOS_MOUNT_PROPERTIES` (the properties that let it mount a
+file system below its directory), each `key=value` pairs, comma separated (docs/mac-farm.md, "The
+check before the Macs are sent a release", says where their words come from). Until
+`FARM_MACOS_LOOPBACK_PROPERTIES` and `FARM_MACOS_MOUNT_PROPERTIES` are set `check-mac` fails and
+holds `deploy-mac`, by design; `deploy`, the build nodes' call, never waits for it, and `red` reports the failure in the issue `RELEASE-RED: tierstore release`. A failed or skipped
 `check-mac` sends no Mac the release (`deploy-mac` runs only when `needs.check-mac.result` is
 `success`).
 

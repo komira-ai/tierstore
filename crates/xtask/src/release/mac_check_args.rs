@@ -54,10 +54,12 @@ pub struct Args {
     /// The worker properties of the farm's Macs: `key=value` pairs, comma separated.
     #[arg(long)]
     pub macos_properties: String,
-    /// The worker properties of a farm Mac that lets an action bind loopback sockets.
+    /// The platform properties that ask the farm to let a Mac job bind and connect Unix sockets
+    /// below its own directory: `key=value` pairs, comma separated.
     #[arg(long)]
     pub loopback_properties: String,
-    /// The worker properties of a farm Mac that lets an action mount a file system.
+    /// The platform properties that ask the farm to let a Mac job mount a file system below its
+    /// own directory: `key=value` pairs, comma separated.
     #[arg(long)]
     pub mount_properties: String,
     /// Append `args=<the arguments>` to this file (`GITHUB_OUTPUT`).
