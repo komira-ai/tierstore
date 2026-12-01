@@ -96,9 +96,9 @@ export function parseHtml(html: string, name: string): El {
   return root;
 }
 
-/** Text as Markdown reads it literally: the characters that would start markup are escaped (a '_' inside a word, as in x86_64, starts none). */
-const escapeMd = (s: string): string =>
-  s.replace(/[\\`*[\]<]/g, (c) => `\\${c}`).replace(/_/g, (c, at: number, all: string) => (/[A-Za-z0-9]/.test(all[at - 1] ?? '') && /[A-Za-z0-9]/.test(all[at + 1] ?? '') ? c : `\\${c}`));
+/** Text as Markdown reads it literally: the characters that would start markup are escaped (a '_' inside a word, as in x86_64, starts none), and in a table cell the '|' that would end it. */
+const escapeMd = (s: string, cell = false): string =>
+  s.replace(cell ? /[\\`*[\]<|]/g : /[\\`*[\]<]/g, (c) => `\\${c}`).replace(/_/g, (c, at: number, all: string) => (/[A-Za-z0-9]/.test(all[at - 1] ?? '') && /[A-Za-z0-9]/.test(all[at + 1] ?? '') ? c : `\\${c}`));
 
 /** A code span that holds `s`, with a fence of backticks longer than any run in it. */
 function codeSpan(s: string): string {
@@ -142,16 +142,23 @@ export function htmlToMarkdown(html: string, name: string, links: ReadonlyMap<st
 
   const inline = (nodes: readonly HNode[]): string => nodes.map(inlineNode).join('').replace(/\s+/g, ' ').trim();
 
+  /** Whether the running text being written is inside a table cell, where a '|' ends the cell. */
+  let inCell = false;
+
   const inlineNode = (n: HNode): string => {
-    if (typeof n === 'string') return escapeMd(n);
+    if (typeof n === 'string') return escapeMd(n, inCell);
     switch (n.tag) {
       case 'a': {
         const href = n.attrs.get('href');
         if (href === undefined || href === '') return fail('an <a> without an href');
         return `[${inline(n.kids)}](${target(href as string)})`;
       }
-      case 'code':
-        return codeSpan(textOf(n).replace(/\s+/g, ' '));
+      case 'code': {
+        const code = textOf(n).replace(/\s+/g, ' ');
+        // A code span cannot hold a '|' in a table cell: GitHub's tables end the cell there, and its escape would show.
+        if (inCell && code.includes('|')) fail('a | inside <code> in a table cell');
+        return codeSpan(code);
+      }
       case 'strong':
         return `**${inline(n.kids)}**`;
       case 'em':
@@ -181,7 +188,14 @@ export function htmlToMarkdown(html: string, name: string, links: ReadonlyMap<st
     return parts.join(' ');
   };
 
-  const cell = (el: El): string => inline(el.kids).replace(/\|/g, '\\|');
+  const cell = (el: El): string => {
+    inCell = true;
+    try {
+      return inline(el.kids);
+    } finally {
+      inCell = false;
+    }
+  };
 
   const table = (el: El): string => {
     const rows: El[][] = [];

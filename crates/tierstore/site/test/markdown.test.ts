@@ -95,6 +95,7 @@ test('copy the converter does not read is an error that names the file, not Mark
   bad('<h1>T</h1><table><tr><th>a</th><th>b</th></tr><tr><td>c</td></tr></table>', /a table row of 1 cells under a header of 2/);
   bad('<h1>T</h1><table><tr><th>a</th></tr></table>', /a <table> needs a header row and a row/);
   bad('<h1>T</h1><table><caption>x</caption></table>', /<caption> inside a <table> is not read/);
+  bad('<h1>T</h1><table><tr><th>a</th></tr><tr><td><code>a|b</code></td></tr></table>', /a \| inside <code> in a table cell/);
   bad('<h1>T</h1><ul></ul>', /an empty <ul>/);
   bad('<h1>T</h1><ul><p>x</p></ul>', /<p> inside a <ul> is not read/);
   bad('<h1>T</h1><ul><li><h3>a</h3><div>b</div></li></ul>', /<div> inside an <li> is not read/);
@@ -216,7 +217,7 @@ test('a page that does not name its Markdown, or names one that is not in dist, 
   for (const href of ['/install.html', '/install.md?x', 'install.md']) {
     const bad = copyTree(dist, 'md-alternate-shape');
     plant(bad, 'install/index.html', 'href="/install.md"', `href="${href}"`);
-    assert.throws(() => checkDist(bad), new RegExp(`install/index\\.html: its Markdown ${href.replace(/[.?]/g, '\\$&')} is not a \\.md file of dist`), href);
+    assert.throws(() => checkDist(bad), new RegExp(`install/index\\.html: its Markdown ${href.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')} is not a \\.md file of dist`), href);
   }
   // A page that is not indexed needs no Markdown, and one that names a built one is let through.
   const stub = copyTree(dist, 'md-alternate-noindex');
