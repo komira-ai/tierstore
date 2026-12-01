@@ -4,9 +4,9 @@
 //! ([`LocalCache::route_large`](crate::server::local_cache::LocalCache::route_large)).
 //!
 //! What [`start`] builds, over the upstream it is given (the daemon's is the S3 cold store of
-//! its file, [`S3Upstream`](super::upstream::S3Upstream), with the update check's pack in front of
-//! it on a node with a mount provider,
-//! [`CheckPacks`](crate::server::provider::check::CheckPacks)):
+//! its file, [`S3Upstream`](super::upstream::S3Upstream), with the update check's objects in front
+//! of it on a node with a mount provider,
+//! [`CheckObjects`](crate::server::provider::check::CheckObjects)):
 //! - the in-process entry store of `tierstore-entry` at `<cache.root>/packs-v2/`, each pack a
 //!   sparse `<aa>/<bb>/<hash>.pack` with its journal and snapshot beside it. An entry opened again
 //!   after a restart comes back from its journal: the cells committed before are `present` in
@@ -98,7 +98,7 @@ use crate::server::config_cache::read_path::ReadPath;
 use crate::server::front::InvalidFlags;
 use crate::server::local_cache::served::{ServedParts, ServedTrees};
 use crate::server::local_cache::{CacheConfig, Disk, LocalCache, percent_of};
-use crate::server::provider::check::CheckPacks;
+use crate::server::provider::check::CheckObjects;
 
 /// The holder whose hold keeps an entry while the S3 front reads it.
 pub(crate) const FRONT: HolderId = HolderId(1);
@@ -215,14 +215,14 @@ pub(in crate::server) fn for_build_node(
     Ok(Some(stack))
 }
 
-/// The upstream of the read path over the cold store's client `s3`: with the update check's pack
-/// in front of it on a node with a mount provider (`provider`), as the node has the check's
-/// objects in front of its own upstream (`provider/check.rs`). The tree of the check placed from
-/// its manifest is served from the read path, which then reads its pack from memory and from no
-/// store; every other key is the cold store's.
+/// The upstream of the read path over the cold store's client `s3`: with the update check's
+/// objects in front of it on a node with a mount provider (`provider`), as the node has them in
+/// front of its own upstream (`provider/check.rs`). The cache locates a key it does not hold here
+/// first, and the tree of the check placed from its manifest is served from the read path, so
+/// both find the check's objects in memory and in no store; every other key is the cold store's.
 pub(super) fn read_upstream(s3: Arc<S3Upstream>, provider: bool) -> Arc<dyn Upstream> {
     if provider {
-        Arc::new(CheckPacks::new(s3))
+        Arc::new(CheckObjects::new(s3))
     } else {
         s3
     }

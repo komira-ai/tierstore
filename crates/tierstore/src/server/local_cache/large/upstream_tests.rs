@@ -469,22 +469,29 @@ async fn a_report_sends_nothing_to_the_store() {
     assert!(s3.requests().is_empty());
 }
 
-/// Asserts that the read path of a node with a mount provider finds the update check's pack in no
-/// store: over a cold store that holds nothing of the check, its `LOCATE` of the pack is found
-/// with the pack's size and its parts are the pack's bytes, with no request to the store; that a
-/// job's pack is still the cold store's (located and read from it); and that the read path of a
-/// node without a provider asks the cold store for the check's pack too, and finds it nowhere.
-/// Catches a node whose read path, which serves the tree of the check placed from its manifest,
-/// asks the cold store for the check's pack: no store holds it, and every file of that tree is
-/// then an I/O error through the mount, so `verify` fails every release on that node.
+/// Asserts that the read path of a node with a mount provider finds the update check's objects in
+/// no store: over a cold store that holds nothing of the check, its `LOCATE` of each tree's list
+/// and of the pack is found with the object's size, the manifest of the tree without one is a
+/// definitive miss, and the pack's parts are its bytes, with no request to the store; that a job's
+/// pack is still the cold store's (located and read from it); and that the read path of a node
+/// without a provider asks the cold store for the check's objects too, and finds them nowhere.
+/// Catches a node whose read path asks the cold store for the check's objects: no store holds
+/// them, so the cache finds no list of the check's trees and the tree placed from its manifest
+/// reads as an I/O error through the mount, and `verify` fails every release on that node.
 #[tokio::test]
-async fn the_read_path_of_a_node_with_a_mount_provider_finds_the_check_pack_in_no_store() {
+async fn the_read_path_of_a_node_with_a_mount_provider_finds_the_check_objects_in_no_store() {
     use super::stack::read_upstream;
-    use crate::server::provider::check::{pack as check_pack, pack_key};
+    use crate::server::provider::check::{TREES, WITHOUT_SIDECAR, pack as check_pack, pack_key};
 
     let (s3, _store, _) = holding("cas/job", b"abcdefgh").await;
     let (before, heads_before) = (s3.requests(), heads(&s3));
     let with = read_upstream(Arc::new(upstream(&s3)), true);
+    for tree in TREES {
+        let list = found(with.locate(&pack(&tree.key())).await.unwrap());
+        assert_eq!(list.size, Some(tree.list.len() as u64));
+    }
+    let absent = with.locate(&pack(&WITHOUT_SIDECAR.sidecar_key())).await;
+    assert_eq!(absent.unwrap(), Located::DefinitiveMiss);
     let bytes = check_pack();
     let size = bytes.len() as u64;
     let location = found(with.locate(&pack(&pack_key())).await.unwrap());
@@ -499,7 +506,9 @@ async fn the_read_path_of_a_node_with_a_mount_provider_finds_the_check_pack_in_n
     assert_eq!(heads(&s3), heads_before + 1);
 
     let without = read_upstream(Arc::new(upstream(&s3)), false);
-    let located = without.locate(&pack(&pack_key())).await.unwrap();
-    assert_eq!(located, Located::DefinitiveMiss);
-    assert_eq!(heads(&s3), heads_before + 2);
+    for key in [pack_key(), TREES[0].key()] {
+        let located = without.locate(&pack(&key)).await.unwrap();
+        assert_eq!(located, Located::DefinitiveMiss, "{key}");
+    }
+    assert_eq!(heads(&s3), heads_before + 3);
 }
