@@ -228,3 +228,28 @@ fn a_program_that_ignores_sigterm_is_killed() {
     let ended = process.terminate(Duration::ZERO).unwrap();
     assert_eq!(ended.signal(), Some(9), "{ended:?}");
 }
+
+/// Asserts that a wait for a program to end by itself gives none while it runs, with no signal
+/// sent; gives its status once it has ended of its own accord (a fake-s3 told to `stop` ends
+/// with 0); and that a program started with a standard input of the caller's reads it.
+#[test]
+fn a_program_is_waited_for_without_being_signalled_and_reads_the_input_it_is_given() {
+    let (dir, control) = scratch("os-ended");
+    let mut process = Process::start(fake(&control), "fake-s3", dir.path(), WAIT).unwrap();
+    assert!(process.ended_within(Duration::ZERO).unwrap().is_none());
+    assert!(process.alive());
+    let mut stream = UnixStream::connect(&control).unwrap();
+    stream.write_all(b"stop\n").unwrap();
+    let status = process.ended_within(WAIT).unwrap().unwrap();
+    assert!(status.success(), "{status}");
+
+    let mut cat = Command::new("/bin/sh");
+    cat.arg("-c")
+        .arg("read word; echo \"listen=127.0.0.1:1 read=$word\"");
+    let input = dir.path().join("input");
+    std::fs::write(&input, b"given\n").unwrap();
+    let stdin = std::process::Stdio::from(std::fs::File::open(&input).unwrap());
+    let mut reader = Process::start_with_stdin(cat, "reader", dir.path(), WAIT, stdin).unwrap();
+    assert_eq!(reader.line(), "listen=127.0.0.1:1 read=given");
+    assert!(reader.ended_within(WAIT).unwrap().unwrap().success());
+}

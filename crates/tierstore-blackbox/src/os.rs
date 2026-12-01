@@ -103,10 +103,25 @@ impl Process {
     /// [`OsError`]: a log file that cannot be opened, a program that cannot be started, one that
     /// ends before its start line, or one that has not printed it within `wait` (it is killed).
     pub fn start(
+        command: Command,
+        name: &str,
+        logs: &Path,
+        wait: Duration,
+    ) -> Result<Self, OsError> {
+        Self::start_with_stdin(command, name, logs, wait, Stdio::null())
+    }
+
+    /// As [`Process::start`], with `stdin` as the program's standard input (the null device for
+    /// [`Process::start`]).
+    ///
+    /// # Errors
+    /// As [`Process::start`].
+    pub fn start_with_stdin(
         mut command: Command,
         name: &str,
         logs: &Path,
         wait: Duration,
+        stdin: Stdio,
     ) -> Result<Self, OsError> {
         let log = |end: &str| {
             let path = logs.join(format!("{name}.{end}"));
@@ -122,7 +137,7 @@ impl Process {
         let (out, err) = (log("out")?, log("err")?);
         let err_from = err.metadata().map_or(0, |meta| meta.len());
         let spawned = command
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(err)
             .spawn();
@@ -183,6 +198,25 @@ impl Process {
     /// Whether it is still running.
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Waits for it to end by itself, at most `grace`: how it ended, or none when it still runs
+    /// then. It is not signalled.
+    ///
+    /// # Errors
+    /// [`OsError`]: the wait failed.
+    pub fn ended_within(&mut self, grace: Duration) -> Result<Option<ExitStatus>, OsError> {
+        let since = Stopwatch::start();
+        loop {
+            let ended = self.child.try_wait().map_err(|source| OsError::Io {
+                what: format!("waiting for {}", self.name),
+                source,
+            })?;
+            if ended.is_some() || since.elapsed() >= grace {
+                return Ok(ended);
+            }
+            std::thread::sleep(STOP_LOOK);
+        }
     }
 
     /// Its resident memory, in bytes.

@@ -362,7 +362,12 @@ async fn a_successor_of_one_process_is_writer_at_written_not_at_the_old_exit() {
     assert_answers(&old.kernel, 2);
     told(
         &manager,
-        &["FDSTORE=1\nFDNAME=fuse", "BARRIER=1", "READY=1"],
+        &[
+            "FDSTOREREMOVE=1\nFDNAME=fuse",
+            "FDSTORE=1\nFDNAME=fuse",
+            "BARRIER=1",
+            "READY=1",
+        ],
     );
     old.still_draining();
     // Still read-only while the old process's fill is in flight.
@@ -555,7 +560,14 @@ async fn a_start_whose_predecessor_says_no_bye_fails_and_leaves_the_mount_to_its
         Some(vec!["ready".to_owned()])
     );
     assert_unanswered(&kernel, 1);
-    told(&manager, &["FDSTORE=1\nFDNAME=fuse", "BARRIER=1"]);
+    told(
+        &manager,
+        &[
+            "FDSTOREREMOVE=1\nFDNAME=fuse",
+            "FDSTORE=1\nFDNAME=fuse",
+            "BARRIER=1",
+        ],
+    );
 }
 
 /// Asserts that a start whose take-over of the mount fails after its predecessor's `done` (the
@@ -584,7 +596,14 @@ async fn a_take_over_that_fails_after_done_ends_the_connection_before_ready() {
         None
     );
     assert_unanswered(&kernel, 1);
-    told(&manager, &["FDSTORE=1\nFDNAME=fuse", "BARRIER=1"]);
+    told(
+        &manager,
+        &[
+            "FDSTOREREMOVE=1\nFDNAME=fuse",
+            "FDSTORE=1\nFDNAME=fuse",
+            "BARRIER=1",
+        ],
+    );
 }
 
 /// Asserts that an instance whose resume after a taker gone before `ready` cannot serve the mount
@@ -650,7 +669,14 @@ async fn a_start_whose_predecessor_dies_after_ack_fails_with_the_mount_in_its_st
     assert!(error.starts_with("hand-off: "), "{error}");
     assert_eq!(within("the old goes", old).await.unwrap(), None);
     assert_unanswered(&kernel, 1);
-    told(&manager, &["FDSTORE=1\nFDNAME=fuse", "BARRIER=1"]);
+    told(
+        &manager,
+        &[
+            "FDSTOREREMOVE=1\nFDNAME=fuse",
+            "FDSTORE=1\nFDNAME=fuse",
+            "BARRIER=1",
+        ],
+    );
 }
 
 /// A running instance of the node without a mount, played by the test at `control`: it refuses the

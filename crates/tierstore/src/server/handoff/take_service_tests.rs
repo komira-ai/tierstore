@@ -53,6 +53,7 @@ fn want_mount<'a>(mountpoint: &'a Path, control: &'a Path) -> (MountWant<'a>, No
         control,
         wait: WAIT,
         device: |_| Ok(()),
+        lock: std::path::Path::new("mount.lock"),
         prepare,
     };
     (want, prepared)
@@ -753,5 +754,106 @@ async fn an_offer_without_the_mount_is_not_accepted_as_one_with_it() {
     assert!(!serving.is_finished());
     let again = ask(&connect(&path).await, &["take 1", "ready"]).await;
     assert_eq!(texts(&again.lines), ["offer", &format!("s3 {addr}")]);
+    serving.abort();
+}
+
+/// Asserts that an instance whose mount holds the lock of the mount offers a descriptor of it on
+/// the `mount-lock` line after the mount's two lines, that a taker whose lock path it names takes
+/// that very descriptor with the mount, and that one whose lock path is another refuses the offer
+/// before `ack`, naming both. Catches a hand-over that leaves the lock of the mount behind with
+/// the instance that gives the mount up, so that it is free while the taker starts to serve.
+#[tokio::test]
+async fn the_lock_of_the_mount_is_offered_and_taken_with_the_mount() {
+    let (dir, path) = scratch();
+    let lock_path = dir.path().join("mount.lock");
+    std::fs::write(&lock_path, b"").unwrap();
+    let lock_file = std::fs::File::open(&lock_path).unwrap();
+    let held = identity(lock_file.as_fd());
+    let mountpoint = dir.path().join("mnt");
+    let control_of = |name: &str| dir.path().join(format!("{name}-control.sock"));
+    let offer_at = |path: &Path, name: &str| {
+        let (mut mount, _steps, kernel) =
+            crate::server::handoff::testing::fake_mount_at(dir.path(), name);
+        let (shared, named) = (lock_file.try_clone().unwrap(), lock_path.clone());
+        mount.lock =
+            Arc::new(move || Ok(Some((named.clone(), OwnedFd::from(shared.try_clone()?)))));
+        let (listener, addr) = listening();
+        let offer = Offer::bind(path, vec![socket(Front::S3, &listener)])
+            .unwrap()
+            .with_ready_wait(WAIT)
+            .with_mount(mount);
+        (tokio::spawn(offer.serve()), addr, listener, kernel)
+    };
+
+    // The frame, as a taker of this release reads it.
+    let control = control_of("first");
+    let (serving, addr, _listener, _kernel) = offer_at(&path, "first");
+    let raw = connect(&path).await;
+    let offered = ask(&raw, &["take 1", "ready", "mount"]).await;
+    assert_eq!(
+        texts(&offered.lines),
+        [
+            "offer".to_owned(),
+            format!("s3 {addr}"),
+            format!("fuse {}", mountpoint.display()),
+            format!("control {}", control.display()),
+            format!("mount-lock {}", lock_path.display()),
+        ]
+    );
+    assert_eq!(identity(offered.fds[3].as_fd()), held);
+    crate::server::handoff::testing::send(&raw, &["nak"]).await;
+    drop(raw);
+
+    // A taker whose lock path it names takes the descriptor with the mount.
+    let addrs = [addr];
+    let (mut want, _prepared) = want_mount(&mountpoint, &control);
+    want.lock = &lock_path;
+    let ask_mount = Ask {
+        mount: Some(want),
+        lock: None,
+        leaves_another_lock: false,
+    };
+    let taken = within(
+        "the take",
+        take_service(&handoff(path.clone()), &s3(&addrs), ask_mount),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mount = taken.mount.expect("the mount");
+    assert_eq!(identity(mount.lock.expect("the lock").as_fd()), held);
+    drop(taken.ready);
+    serving.abort();
+
+    // A taker whose lock path is another refuses the offer, naming both.
+    let elsewhere = dir.path().join("elsewhere.sock");
+    let (serving, addr, _listener, _kernel) = offer_at(&elsewhere, "second");
+    let other = dir.path().join("other.lock");
+    let addrs = [addr];
+    let control = control_of("second");
+    let (mut want, prepared) = want_mount(&mountpoint, &control);
+    want.lock = &other;
+    let ask_other = Ask {
+        mount: Some(want),
+        lock: None,
+        leaves_another_lock: false,
+    };
+    let refused = within(
+        "the take",
+        take_service(&handoff(elsewhere), &s3(&addrs), ask_other),
+    )
+    .await
+    .err()
+    .expect("refused");
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "hand-off: the running instance listens on [\"mount-lock {}\"], these settings name \
+             [\"mount-lock {}\"]",
+            lock_path.display(),
+            other.display()
+        )
+    );
+    assert!(prepared.lock().unwrap().is_empty(), "nothing prepared");
     serving.abort();
 }

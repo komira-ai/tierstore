@@ -43,6 +43,8 @@ fn driver(scratch: &Path, flags: &[&str]) -> Output {
         .arg(support::FAKE_S3)
         .arg("--scratch")
         .arg(scratch)
+        // The cases run where the test runs: a host that cannot make a namespace runs them too.
+        .arg("--in-namespace")
         .args(flags);
     run(&mut command)
 }

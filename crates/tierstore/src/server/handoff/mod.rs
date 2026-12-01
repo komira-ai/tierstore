@@ -94,7 +94,6 @@ pub(crate) use offer::{Offer, Socket, check_control_path};
 pub(crate) const MAX_SOCKETS: usize = wire::MAX_FDS;
 pub(crate) use exec::read as read_handed;
 pub(crate) use exec::{Handed, Handing, Image, Own, handed_input};
-#[cfg(test)]
 pub(crate) use mount::Holding;
 #[cfg(test)]
 pub(crate) use mount::Prepare;

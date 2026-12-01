@@ -6,10 +6,16 @@
 //!
 //! A node counts as started once it has printed its start line and, when it has its mount
 //! provider, once the provider's socket takes a connection.
+//!
+//! The rig of the case `switch` runs the node as the two units `tierstore@a` and `tierstore@b`
+//! (`Setup::switching`): the one node file, with a fixed port for the S3 front and a hand-over
+//! socket, and for each unit a notify socket with a descriptor store, as systemd gives it
+//! ([`crate::manager`]). A unit is started with the descriptor its store holds, and [`Rig::switch`]
+//! does what an update, a restart, a crash or hostkeeper's force does to the two units.
 
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use hyper::Method;
@@ -21,11 +27,12 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 
 use crate::clock::Stopwatch;
-use crate::config::{FRONT_KEY, Node, Paths};
+use crate::config::{FRONT_KEY, Node, Paths, free_port};
+use crate::manager::{self, Manager};
 use crate::metrics::Gauges;
-use crate::os::{self, Process};
+use crate::os::{self, OsError, Process};
 use crate::provider::{Bounds, Provider, Refusal};
-use crate::rig::Rig;
+use crate::rig::{Rig, Switch};
 use crate::tree::{Tree, TreeFault};
 
 /// How often a start looks at the provider's socket.
@@ -60,14 +67,63 @@ pub struct Setup {
     pub fs: bool,
     /// How long a started node may take to take a connection on its provider's socket.
     pub socket_wait: Duration,
+    /// Whether the node runs as the two units of a switch (module docs): a fixed port, a hand-over
+    /// socket, and a notify socket and descriptor store for each unit.
+    pub switching: bool,
 }
+
+/// One of the two units a node runs as: its process, when it runs, and its manager, when the rig
+/// emulates one. A rig that does not switch uses the first unit alone, with no manager.
+struct Unit {
+    name: String,
+    letter: char,
+    process: Option<Process>,
+    manager: Option<Manager>,
+}
+
+impl Unit {
+    /// The unit `letter` of a node whose case's directory is `dir`.
+    fn of(dir: &Path, letter: char, switching: bool) -> Result<Self, String> {
+        if !switching {
+            let name = if letter == 'a' {
+                "tierstore".to_owned()
+            } else {
+                format!("tierstore-{letter}")
+            };
+            return Ok(Self {
+                name,
+                letter,
+                process: None,
+                manager: None,
+            });
+        }
+        let socket = dir.join(format!("notify-{letter}.sock"));
+        let manager = Manager::start(&socket)
+            .map_err(|why| format!("the notify socket {}: {why}", socket.display()))?;
+        Ok(Self {
+            name: format!("tierstore-{letter}"),
+            letter,
+            process: None,
+            manager: Some(manager),
+        })
+    }
+
+    /// Whether its process runs.
+    fn runs(&mut self) -> bool {
+        self.process.as_mut().is_some_and(Process::alive)
+    }
+}
+
+/// A unit's index and what came of its start.
+type Launched = (usize, Result<Process, OsError>);
 
 /// The rig of a running node (module docs).
 pub struct Live {
     paths: Paths,
     file: PathBuf,
     command: NodeCommand,
-    node: Option<Process>,
+    units: [Unit; 2],
+    current: usize,
     metrics: String,
     upstream: Process,
     upstream_address: String,
@@ -100,22 +156,30 @@ impl Live {
             .small_disk
             .as_ref()
             .map_or_else(|| setup.dir.join("cache"), |disk| disk.join("cache"));
+        let s3_port = if setup.switching { free_port()? } else { 0 };
         let node = Node {
             cache: cache.clone(),
             budget_mib: setup.budget_mib,
             upstream: upstream_address.clone(),
             max_placements: setup.max_placements,
             fs: setup.fs,
+            s3_port,
+            handoff: setup.switching,
             uid: rustix::process::getuid().as_raw(),
             gid: rustix::process::getgid().as_raw(),
         };
         let file = node.write(&paths)?;
+        let units = [
+            Unit::of(&paths.dir, 'a', setup.switching)?,
+            Unit::of(&paths.dir, 'b', setup.switching)?,
+        ];
         let mut live = Self {
             provider: Provider::new(&paths.socket, Bounds::default()),
             paths,
             file,
             command,
-            node: None,
+            units,
+            current: 0,
             metrics: String::new(),
             upstream,
             upstream_address,
@@ -130,14 +194,82 @@ impl Live {
         Ok(live)
     }
 
-    /// Starts the node and, when it has its mount provider, waits until the provider's socket takes
-    /// a connection.
+    /// Starts the live unit and, when it has its mount provider, waits until the provider's socket
+    /// takes a connection.
     async fn start_node(&mut self) -> Result<(), String> {
+        let started = self.start_units(&[self.current])?;
+        self.adopt(started)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        self.provider_up().await
+    }
+
+    /// The command and the standard input that start the unit `which`: with the descriptor its
+    /// store holds, when it has a manager.
+    fn launch(&self, which: usize) -> Result<(Command, Stdio), String> {
         let command = (self.command)(&self.file);
-        let started = Process::start(command, "tierstore", &self.paths.logs, START_WAIT)
-            .map_err(|e| e.to_string())?;
-        self.metrics = started.listen().to_owned();
-        self.node = Some(started);
+        let unit = &self.units[which];
+        let Some(manager) = &unit.manager else {
+            return Ok((command, Stdio::null()));
+        };
+        let stored = manager
+            .stored()
+            .map_err(|why| format!("the descriptor stored for {}: {why}", unit.name))?;
+        Ok(manager::for_unit(&command, manager.socket(), stored))
+    }
+
+    /// Starts the units `which` at once, each in a thread of its own, and waits for each one's
+    /// start line: each with what came of its start.
+    fn start_units(&self, which: &[usize]) -> Result<Vec<Launched>, String> {
+        let mut launches = Vec::new();
+        for &unit in which {
+            let (command, stdin) = self.launch(unit)?;
+            launches.push((unit, self.units[unit].name.clone(), command, stdin));
+        }
+        let logs = self.paths.logs.as_path();
+        Ok(std::thread::scope(|scope| {
+            let threads: Vec<_> = launches
+                .into_iter()
+                .map(|(unit, name, command, stdin)| {
+                    scope.spawn(move || {
+                        let started =
+                            Process::start_with_stdin(command, &name, logs, START_WAIT, stdin);
+                        (unit, started)
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| {
+                    thread
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        }))
+    }
+
+    /// Takes the processes that came up as the units' own, the last one's address as the node's:
+    /// for each start, a sentence that says it came up, or why it did not.
+    fn adopt(
+        &mut self,
+        started: Vec<(usize, Result<Process, OsError>)>,
+    ) -> Vec<Result<String, String>> {
+        started
+            .into_iter()
+            .map(|(unit, result)| match result {
+                Ok(process) => {
+                    self.metrics = process.listen().to_owned();
+                    self.units[unit].process = Some(process);
+                    Ok(format!("{} started", self.units[unit].name))
+                }
+                Err(why) => Err(why.to_string()),
+            })
+            .collect()
+    }
+
+    /// Waits until the provider's socket takes a connection, when the node has its provider.
+    async fn provider_up(&mut self) -> Result<(), String> {
         let since = self.clock.elapsed();
         while self.provides && std::os::unix::net::UnixStream::connect(&self.paths.socket).is_err()
         {
@@ -154,8 +286,128 @@ impl Live {
         Ok(())
     }
 
+    /// Makes the live unit the first of the two that runs, the one it was first.
+    fn settle(&mut self) {
+        let live = self.current;
+        if let Some(unit) = [live, 1 - live]
+            .into_iter()
+            .find(|unit| self.units[*unit].runs())
+        {
+            self.current = unit;
+        }
+    }
+
+    /// The unit `which` stopped, if it runs: its process asked to end (SIGTERM) and waited for.
+    fn stop_unit(&mut self, which: usize) -> Result<(), String> {
+        let unit = &mut self.units[which];
+        let running = unit.runs();
+        let Some(process) = unit.process.take().filter(|_| running) else {
+            return Ok(());
+        };
+        let status = process.terminate(STOP_GRACE).map_err(|e| e.to_string())?;
+        ended_as_asked(Some(status))
+    }
+
+    /// The hand-over of the update hook: the other unit started while the live one runs, and the
+    /// live one exits by itself with status 0.
+    async fn hand_over(&mut self) -> Result<String, String> {
+        let (live, other) = (self.current, 1 - self.current);
+        if self.units[other].runs() {
+            return Err(format!("{} runs already", self.units[other].name));
+        }
+        let started = self.start_units(&[other])?;
+        let said = (self.adopt(started).into_iter()).collect::<Result<Vec<_>, _>>()?;
+        let name = self.units[live].name.clone();
+        let process = (self.units[live].process.as_mut()).ok_or("the live unit has no process")?;
+        // Looked at between pauses of the runtime, so that the rest of the case runs meanwhile.
+        let since = self.clock.elapsed();
+        let ended = loop {
+            let ended = process
+                .ended_within(Duration::ZERO)
+                .map_err(|e| e.to_string())?;
+            if ended.is_some() || self.clock.elapsed().saturating_sub(since) >= STOP_GRACE {
+                break ended;
+            }
+            tokio::time::sleep(SOCKET_LOOK).await;
+        };
+        match ended {
+            None => {
+                return Err(format!(
+                    "{name} did not exit by itself within {STOP_GRACE:?}"
+                ));
+            }
+            Some(status) if !status.success() => {
+                return Err(format!("{name} ended {status} after the hand-over"));
+            }
+            Some(_) => {}
+        }
+        self.units[live].process = None;
+        self.clear_store(live);
+        self.current = other;
+        self.provider_up().await?;
+        Ok(format!("{}; {name} exited 0 by itself", said.join("; ")))
+    }
+
+    /// `systemctl restart` or a crash and its restart: the live unit ended (by SIGTERM and a wait,
+    /// or by SIGKILL), its store kept, and the same unit started with the descriptor in it.
+    async fn cycle(&mut self, crash: bool) -> Result<String, String> {
+        let live = self.current;
+        let process = (self.units[live].process.take()).ok_or("the live unit has no process")?;
+        if crash {
+            process.kill().map_err(|e| e.to_string())?;
+        } else {
+            let status = process.terminate(STOP_GRACE).map_err(|e| e.to_string())?;
+            ended_as_asked(Some(status))?;
+        }
+        let kept = self.stored_names(live).len();
+        self.start_node().await?;
+        Ok(format!(
+            "{} started with {kept} stored descriptor(s)",
+            self.units[live].name
+        ))
+    }
+
+    /// hostkeeper's force: each running unit stopped, the stores dropped as the stops drop them,
+    /// and then both units started at once, or the live one alone. Every start that came up is
+    /// kept; the others are named.
+    async fn force(&mut self, both: bool) -> Result<String, String> {
+        for unit in 0..2 {
+            self.stop_unit(unit)?;
+            self.clear_store(unit);
+        }
+        let which: Vec<usize> = if both { vec![0, 1] } else { vec![self.current] };
+        let started = self.start_units(&which)?;
+        let said = self.adopt(started);
+        if said.iter().all(Result::is_err) {
+            let whys: Vec<String> = said.into_iter().filter_map(Result::err).collect();
+            return Err(whys.join("; "));
+        }
+        self.provider_up().await?;
+        let said: Vec<String> = said
+            .into_iter()
+            .map(|each| each.unwrap_or_else(|why| why))
+            .collect();
+        Ok(said.join("; "))
+    }
+
+    /// The names of the descriptors the store of the unit `which` holds.
+    fn stored_names(&self, which: usize) -> Vec<String> {
+        self.units[which]
+            .manager
+            .as_ref()
+            .map_or_else(Vec::new, Manager::names)
+    }
+
+    /// Drops the store of the unit `which`: the manager does when a unit stops.
+    fn clear_store(&self, which: usize) {
+        if let Some(manager) = &self.units[which].manager {
+            manager.clear();
+        }
+    }
+
     fn node(&mut self) -> Result<&mut Process, String> {
-        self.node
+        self.units[self.current]
+            .process
             .as_mut()
             .ok_or_else(|| "the node is not running".to_owned())
     }
@@ -325,13 +577,38 @@ impl Rig for Live {
     }
 
     async fn restart(&mut self) -> Result<(), String> {
-        let node = self.node.take().ok_or("the node is not running")?;
+        let node = self.units[self.current]
+            .process
+            .take()
+            .ok_or("the node is not running")?;
         node.kill().map_err(|e| e.to_string())?;
         self.start_node().await
     }
 
+    async fn switch(&mut self, how: Switch) -> Result<String, String> {
+        if !self.units[self.current].runs() {
+            return Err("the live instance is not running".to_owned());
+        }
+        let said = match how {
+            Switch::HandOver => self.hand_over().await,
+            Switch::Restart => self.cycle(false).await,
+            Switch::Crash => self.cycle(true).await,
+            Switch::Force => self.force(true).await,
+            Switch::ForceOne => self.force(false).await,
+        };
+        self.settle();
+        said
+    }
+
+    fn running(&mut self) -> Vec<char> {
+        self.units
+            .iter_mut()
+            .filter_map(|unit| unit.runs().then_some(unit.letter))
+            .collect()
+    }
+
     fn alive(&mut self) -> bool {
-        self.node.as_mut().is_some_and(Process::alive)
+        self.units[self.current].runs()
     }
 
     fn fill_disk(&mut self) -> Result<u64, String> {
@@ -358,12 +635,19 @@ impl Rig for Live {
         tokio::time::sleep(time).await;
     }
 
-    /// Stops the node (SIGTERM, so that it takes its mount down) and the upstream. A process that
-    /// could not be stopped fails, and so does a node that did not end as asked.
+    /// Stops every instance that runs (SIGTERM, so that it takes its mount down) and the upstream.
+    /// A process that could not be stopped fails, and so does a node that did not end as asked.
     async fn stop(mut self) -> Result<(), String> {
-        let node = self.node.take().map(|node| node.terminate(STOP_GRACE));
+        let nodes: Vec<_> = self
+            .units
+            .iter_mut()
+            .filter_map(|unit| unit.runs().then(|| unit.process.take()).flatten())
+            .map(|node| node.terminate(STOP_GRACE))
+            .collect();
         let upstream = self.upstream.terminate(STOP_GRACE);
-        ended_as_asked(node.transpose().map_err(|e| e.to_string())?)?;
+        for node in nodes {
+            ended_as_asked(Some(node.map_err(|e| e.to_string())?))?;
+        }
         upstream.map(drop).map_err(|e| e.to_string())
     }
 }

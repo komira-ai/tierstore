@@ -23,6 +23,7 @@ use crate::server::treefs::fakedev;
 use crate::server::treefs::handover::offered as mount_offered;
 use crate::server::treefs::interface::Taking;
 use crate::server::treefs::launch::Started;
+use crate::server::treefs::mount_lock::Held;
 use crate::server::treefs::run::{Prepared, Running};
 use crate::server::treefs::sd::Manager;
 use crate::server::treefs::start::StartError;
@@ -204,7 +205,7 @@ async fn a_start_whose_mount_instance_gives_up_first_leaves_its_control_socket()
     let mount = mount_offered(
         &running,
         &fs,
-        Manager::new(None),
+        (Manager::new(None), Held::default()),
         (Arc::new(|_| {}), Arc::default()),
     );
     let socket = node.dir.path().join("old-handoff.sock");
@@ -226,6 +227,8 @@ async fn a_start_whose_mount_instance_gives_up_first_leaves_its_control_socket()
             wait: WAIT,
             // The stand-in for the device is a socket.
             device: |_| Ok(()),
+            // No lock of the mount is offered here.
+            lock: std::path::Path::new("mount.lock"),
             prepare: Box::new(|_| Ok(())),
         }),
         lock: None,
@@ -243,11 +246,14 @@ async fn a_start_whose_mount_instance_gives_up_first_leaves_its_control_socket()
         Running::take_over((&fs, &rig.calls()), prepared, mount.device, mount.control).unwrap();
     let taking = Taking {
         manager: Manager::new(None),
+        kernel: node.kernel(false),
+        lock: Held::default(),
         mount: Some((
             fs.clone(),
             Started {
                 running: Arc::new(successor),
                 hung: None,
+                connection: None,
             },
         )),
         ready,
@@ -268,6 +274,8 @@ async fn a_start_whose_mount_instance_gives_up_first_leaves_its_control_socket()
 async fn abandoning_a_start_with_no_mount_does_nothing() {
     let taking = Taking {
         manager: Manager::new(None),
+        kernel: crate::server::treefs::run::Kernel::real(),
+        lock: Held::default(),
         mount: None,
         ready: None,
     };

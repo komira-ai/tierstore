@@ -56,6 +56,43 @@ pub(super) fn connection_of(mountinfo: &str, mountpoint: &Path) -> Option<u64> {
         .next_back()
 }
 
+/// The mount a lookup of a path reaches, as `/proc/self/mountinfo` shows it: the last mount at
+/// the path, of any type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Shown {
+    /// Its type (`fuse.tierstore-fs` for this file system's).
+    pub fstype: String,
+    /// Its source.
+    pub source: String,
+    /// The minor number of its device: the number of the connection, for a FUSE mount.
+    pub minor: Option<u64>,
+}
+
+/// The last mount at `mountpoint` in the text of `/proc/self/mountinfo`, of any type: the one a
+/// lookup of the path reaches, since a mount made later at the path covers those before it.
+pub(super) fn shown_at(mountinfo: &str, mountpoint: &Path) -> Option<Shown> {
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (before, after) = line.split_once(" - ")?;
+            let fields: Vec<&str> = before.split(' ').collect();
+            let (at, device) = (fields.get(4)?, fields.get(2)?);
+            if Path::new(at) != mountpoint {
+                return None;
+            }
+            let mut rest = after.split(' ');
+            let fstype = rest.next()?.to_owned();
+            let source = rest.next().unwrap_or_default().to_owned();
+            let minor = device.split_once(':').and_then(|(_, n)| n.parse().ok());
+            Some(Shown {
+                fstype,
+                source,
+                minor,
+            })
+        })
+        .next_back()
+}
+
 /// The kernel's view of one connection.
 #[derive(Clone, Debug)]
 pub(super) struct Connection {

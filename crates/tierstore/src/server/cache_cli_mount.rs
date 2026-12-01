@@ -15,16 +15,38 @@
 //! ([`switch`]): the mount first, then the sockets are accepted, and a start that cannot accept
 //! them leaves the mount to the manager's store. Where nothing answers on `server.handoff_socket`,
 //! or the file names none, the mount is adopted or made, and the sockets are bound.
+//!
+//! A start adopts or makes the mount only while it holds the lock of the mount
+//! (`treefs/mount_lock.rs`), which the process that serves the mount holds: a fresh start aborts
+//! and detaches the mount it finds at the mount point, and must not do so to a mount another
+//! process serves. A start that finds the lock held (another instance, started at the same time,
+//! got the mount first and has not yet bound its hand-over socket, or answers that it is busy)
+//! refuses what it was offered, waits [`LOCK_RETRY`] and asks again, until that instance hands the
+//! mount over or ends; a stop meanwhile ends the start, with nothing served.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
+use std::time::Duration;
 
 use crate::server::cli::{Error, HandingError};
 use crate::server::cli_serve::{Got, ask_sockets};
-use crate::server::handoff::{Handoff, Offer, Offered};
+use crate::server::handoff::{Handoff, HandoffError, Offer, Offered};
 use crate::server::local_cache::LocalCache;
 use crate::server::local_cache::trees::TreeStore;
+use crate::server::treefs::mount_lock::MountLock;
 use crate::server::treefs::{Mounted, Served, Service};
+
+/// How long a start that finds the lock of the mount held waits before it asks again.
+pub(super) const LOCK_RETRY: Duration = Duration::from_secs(1);
+
+/// How many waits for the lock of the mount go by between two lines that say the start still
+/// waits.
+const SAID_EVERY: u32 = 30;
+
+/// The stop of the process, which a start that waits for the lock of the mount ends on.
+pub(super) type Stop<'a> = Pin<&'a mut (dyn Future<Output = ()> + Send)>;
 
 /// The addresses of a start's own S3 and OCI fronts, and its cache's lock file: what it asks a
 /// running instance for.
@@ -36,37 +58,85 @@ pub(super) struct Own<'a> {
 
 /// The mount of the `fs` interface of `service`, and the sockets of the running instance on
 /// `handoff` (none when the file has no `fs` interface, or no hand-off), as the module says: in
-/// one conversation from an instance that holds the mount, else adopted or made. The
-/// sockets come back taken, or taken with `ready` said ([`Got::Said`]), for [`bind_fronts`]
-/// (`cli_serve.rs`); none where no instance answers on `handoff`.
+/// one conversation from an instance that holds the mount, else adopted or made, with the lock of
+/// the mount held. The sockets come back taken, or taken with `ready` said ([`Got::Said`]), for
+/// [`bind_fronts`] (`cli_serve.rs`); none where no instance answers on `handoff`. `None` when
+/// `stop` ended a start that waited for the lock of the mount.
 ///
 /// [`bind_fronts`]: crate::server::cli_serve::bind_fronts
 ///
 /// # Errors
 /// What the mount's start said ([`StartError`](crate::server::treefs::StartError)), or the hand-off of the
 /// sockets ([`HandingError`], boxed). A running instance that refused, did not keep to the
-/// protocol or did not answer in time serves on as it was.
+/// protocol or did not answer in time serves on as it was; one that refused or did not answer in
+/// time while another process holds the lock of the mount is asked again.
 pub(super) async fn take_mount_and_sockets(
     service: Service,
     stores: (LocalCache, Option<TreeStore>),
     handoff: Option<&Handoff>,
     own: &Own<'_>,
-) -> Result<(Served, Option<Got>), Error> {
-    let (handoff, mounted) = match (handoff, service.mounted()) {
-        (Some(handoff), Ok(mounted)) => (handoff, mounted),
-        // No hand-off: the mount is adopted or made, and the sockets bound.
-        (None, Ok(mounted)) => return switch(mounted.service(), stores, None).await,
+    mut stop: Stop<'_>,
+) -> Result<Option<(Served, Option<Got>)>, Error> {
+    let mounted = match service.mounted() {
+        Ok(mounted) => mounted,
         // No `fs` interface: no mount, and the sockets are got as any node's.
-        (_, Err(service)) => return switch(*service, stores, None).await,
+        Err(service) => return switch(*service, stores, None, None).await.map(Some),
     };
-    let want = Some(mounted.want());
-    let asked = ask_sockets(handoff, (own.s3, own.oci), own.lock, want)
-        .await
-        .map_err(HandingError::into_boxed)?;
-    match asked {
-        Some(offered) if offered.has_mount() => take_handed(mounted, stores, offered).await,
-        asked => switch(mounted.service(), stores, asked).await,
+    let mut waits = 0u32;
+    loop {
+        let asked = match handoff {
+            Some(handoff) => {
+                let want = Some(mounted.want());
+                ask_sockets(handoff, (own.s3, own.oci), own.lock, want).await
+            }
+            // No hand-off: the mount is adopted or made, and the sockets bound.
+            None => Ok(None),
+        };
+        let asked = match asked {
+            Ok(Some(offered)) if offered.has_mount() => {
+                return take_handed(mounted, stores, offered).await.map(Some);
+            }
+            Ok(asked) => asked,
+            // An instance that is busy or slow to answer while another process holds the lock of
+            // the mount is the one that serves it, or is about to: it is asked again.
+            Err(why) if again(&why) && mounted.try_lock()?.is_none() => {
+                tracing::info!("tierstore fs: the instance that holds the mount: {why}");
+                None
+            }
+            Err(why) => return Err(why.into_boxed()),
+        };
+        if let Some(lock) = mounted.try_lock()? {
+            return switch(mounted.service(), stores, asked, Some(lock))
+                .await
+                .map(Some);
+        }
+        // Another process serves the mount, or is about to: what it offered without the mount is
+        // not taken, so that it serves on, and it is asked again.
+        if let Some(asked) = asked {
+            asked.refuse().await;
+        }
+        if waits.is_multiple_of(SAID_EVERY) {
+            tracing::warn!(
+                "tierstore fs: another process holds the lock of the mount; asking it for the \
+                 mount again"
+            );
+        }
+        waits = waits.saturating_add(1);
+        tokio::select! {
+            () = stop.as_mut() => return Ok(None),
+            () = tokio::time::sleep(LOCK_RETRY) => {}
+        }
     }
+}
+
+/// Whether a start that got `why` from the running instance asks it again, where another process
+/// holds the lock of the mount: a refusal (it is handing over to another taker, or is busy) or an
+/// answer that did not come in time.
+fn again(why: &HandingError) -> bool {
+    matches!(
+        why,
+        HandingError::Handoff(HandoffError::Refused(_) | HandoffError::Timeout(_))
+    )
 }
 
 /// The one hand-over: the offer of an instance that holds the mount, accepted. A take-over of the
@@ -92,7 +162,8 @@ async fn take_handed(
 }
 
 /// The mount of the `fs` interface of `service`, adopted from the service manager's store or made
-/// afresh, and the sockets `asked` offers, from an instance that holds no mount: the mount is got
+/// afresh while `lock`, the lock of the mount, is held (none for a file with no `fs` interface),
+/// and the sockets `asked` offers, from an instance that holds no mount: the mount is got
 /// first, and `asked` is accepted once it is, so that a mount that cannot be got refuses `asked`
 /// too and the running instance serves on as it was. Sockets that cannot be accepted leave the
 /// mount to the manager's store (`Taking::abandon`).
@@ -103,8 +174,9 @@ async fn switch(
     service: Service,
     stores: (LocalCache, Option<TreeStore>),
     asked: Option<Offered>,
+    lock: Option<MountLock>,
 ) -> Result<(Served, Option<Got>), Error> {
-    let taking = match service.take(stores).await {
+    let taking = match service.take(stores, lock).await {
         Ok(taking) => taking,
         Err(why) => {
             if let Some(asked) = asked {
@@ -134,3 +206,7 @@ pub(super) fn with_mount(offer: Offer, served: Option<&Served>) -> Offer {
         None => offer,
     }
 }
+
+#[cfg(test)]
+#[path = "cache_cli_mount_tests.rs"]
+mod tests;

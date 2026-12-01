@@ -4,8 +4,10 @@
 //!
 //! The offer of the mount is two lines and two descriptors after the listening sockets:
 //! `fuse <mountpoint>` with the `/dev/fuse` descriptor, and `control <path>` with the control
-//! socket's listening socket. A taker of a release before them skips both, as lines of a front it
-//! does not know; an instance that holds the mount never offers to a taker that did not ask for it
+//! socket's listening socket; and, where the instance holds the lock of the mount
+//! (`treefs/mount_lock.rs`), a third, `mount-lock <path>` with a descriptor of it, which the taker
+//! holds from before `ack`, so that the lock is held throughout the hand-over. A taker of a
+//! release before them skips each, as lines of a front it does not know; an instance that holds the mount never offers to a taker that did not ask for it
 //! (`mount`, the third line of the request), so the mount is never left with an instance that is
 //! about to end.
 //!
@@ -34,6 +36,9 @@ pub(crate) struct Mount {
     pub(crate) control: PathBuf,
     /// Copies of the `/dev/fuse` descriptor and of the control socket's listening socket.
     pub(crate) share: Arc<dyn Fn() -> io::Result<(OwnedFd, OwnedFd)> + Send + Sync>,
+    /// The path of the lock of the mount and a copy of its descriptor, the `mount-lock` line,
+    /// while the instance holds it; none for one that holds none.
+    pub(crate) lock: LockShare,
     /// At `ack`: each reader answers the request it holds and stops, the control socket is
     /// paused, no table or attachment is written, the put directory's commits end. From here the
     /// instance reads nothing of the device until [`resume`](Self::resume).
@@ -129,6 +134,12 @@ pub(super) fn lines(mountpoint: &Path, control: &Path) -> [String; 2] {
 pub(super) const FUSE: &str = "fuse";
 /// The name of the line of the control socket.
 pub(super) const CONTROL: &str = "control";
+/// The name of the line of the lock of the mount.
+pub(super) const MOUNT_LOCK: &str = "mount-lock";
+
+/// What gives the lock of the mount for an offer: its path and a copy of its descriptor, or none
+/// while it is not held.
+pub(crate) type LockShare = Arc<dyn Fn() -> io::Result<Option<(PathBuf, OwnedFd)>> + Send + Sync>;
 
 /// What a taker does before `ack` with the device of an offer it is about to take: it checks
 /// that its runtime state loads and puts the device in its descriptor store. What it says when
@@ -150,6 +161,9 @@ pub(crate) struct MountWant<'a> {
     pub(crate) wait: Duration,
     /// The check of the device's kind (the FUSE device, `treefs/handover.rs`).
     pub(crate) device: DeviceCheck,
+    /// The path of the lock of the mount of its settings: a `mount-lock` line that names it is
+    /// taken, and one that names another path refused.
+    pub(crate) lock: &'a Path,
     /// Run with the device once the offer is checked, before `ack`.
     pub(crate) prepare: Prepare<'a>,
 }
@@ -160,6 +174,8 @@ pub(crate) struct TakenMount {
     pub(crate) device: OwnedFd,
     /// The control socket's listening socket.
     pub(crate) control: std::os::unix::net::UnixListener,
+    /// The descriptor of the lock of the mount, where the running instance offered it.
+    pub(crate) lock: Option<OwnedFd>,
 }
 
 /// Whether `fd` is a listening stream socket: what a listening socket of an offer, or a control

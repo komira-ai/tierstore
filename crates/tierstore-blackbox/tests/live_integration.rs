@@ -80,6 +80,7 @@ fn setup(dir: &Path, small_disk: Option<PathBuf>) -> Setup {
         max_placements: Some(8),
         fs: true,
         socket_wait: Duration::from_secs(30),
+        switching: false,
     }
 }
 
