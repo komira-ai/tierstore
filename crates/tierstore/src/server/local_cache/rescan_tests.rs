@@ -440,9 +440,9 @@ impl Write for Lines {
 /// Asserts the lines the read-only open and the take say on stderr, word for word, on a clock the
 /// test moves: the open's count of objects, directories and directories noted, and the time its
 /// reading took (the clock moves a second at each of its readings: before, at the listing, after);
-/// the take's count of objects, of objects and directories read again, of directories and of
-/// entries by extents, the whole time of the take (30 ms in its round, 7 ms in the store's call
-/// before it said read-write) and the time of the store's call alone. It would catch a line that
+/// the take's count of objects, of objects and directories read again, and of directories, the
+/// whole time of the take (30 ms in its round, 7 ms in the store's call before it said
+/// read-write) and the time of the store's call alone. It would catch a line that
 /// says another count than the take read, a time measured from another point, and a line that is
 /// not said.
 #[tokio::test]
@@ -486,8 +486,7 @@ async fn the_open_and_the_take_say_what_they_read_and_how_long_it_took() {
             format!(
                 "tierstore: local cache at {path}: took the write role in 37 ms: 3 objects, 0 of \
                  them read from 0 of {dirs} directories of objects (the rest as the open read \
-                 them), 0 entries by extents; the stores beside it read the directory in 7 ms of \
-                 that"
+                 them); the stores beside it read the directory in 7 ms of that"
             ),
         ]
     );

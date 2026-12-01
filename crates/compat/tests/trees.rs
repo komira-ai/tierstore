@@ -7,19 +7,22 @@
 //! Each release writes the two kinds of tree: a tree of records (`records` and `sources`, what a
 //! version 1 tree list becomes) placed at a bucket prefix and a mount path, and an image (`image`,
 //! a version 2 tree list as it is) placed at a mount path the way the mount provider places one:
-//! staged ahead, created, its ranges filled and then marked ready. The previous release reads the
-//! directory with an upstream that holds nothing, so every byte it serves is one the writer left
-//! in the cache directory, and a ready tree it keeps is one whose ranges it found there. This
-//! release reads the bytes of a file through its read of the pack's key (`OpenFile::body`), which
-//! checks them against the file's SHA-256 as they stream, so its upstream holds the pack; the
-//! ranges the previous release left in the directory are kept or ignored as the cache finds them.
+//! staged ahead and created. The previous release also fills the ranges of the tree into the cache
+//! and marks the tree ready; this release keeps the pack the files are spans of in the cache as an
+//! object (a whole read of its key), and marks nothing, since it keeps no ready marker. The
+//! previous release reads the directory with an upstream that holds nothing, so every byte it
+//! serves is one the writer left in the cache directory. This release reads the bytes of a file
+//! through its read of the pack's key (`OpenFile::body`), which checks them against the file's
+//! SHA-256 as they stream, so its upstream holds the pack; what the previous release left in
+//! `extents-v1/` is not read.
 //!
 //! What a release does over the directory is one macro (`release!`), expanded once with each
 //! release's crate, and the tests are another (`direction!`), expanded once for each direction, so
-//! that both directions run the same steps and check the same answers. The two things that differ
-//! between the releases, how the ranges of a placed tree are filled and how the bytes of a file are
-//! read, are a macro each (`fill_now!`, `fill_before!`, `bytes_now!`, `bytes_before!`), named in
-//! the release's expansion.
+//! that both directions run the same steps and check the same answers. The things that differ
+//! between the releases, how the pack of a placed tree is held and marked, how the bytes of a file
+//! are read, and how a request to place a tree is written, are a macro each (`hold_now!`,
+//! `hold_before!`, `bytes_now!`, `bytes_before!`, `image_request_now!`, `image_request_before!`,
+//! `create_request_now!`, `create_request_before!`), named in the release's expansion.
 
 #![allow(
     clippy::unwrap_used,
@@ -88,7 +91,6 @@ struct Placed {
     locations: Vec<String>,
     created_ms: u64,
     expires_ms: u64,
-    ready: bool,
 }
 
 /// What the writer placed: the placements, by what they hold.
@@ -208,40 +210,84 @@ macro_rules! ample_disk {
 ample_disk!(tierstore);
 ample_disk!(tierstore_trees_prev);
 
-/// Fills every blob of the pack into the cache directory, in the previous release: its tree store
-/// does it (`fetch_parts`).
-macro_rules! fill_before {
-    ($store:expr, $cache:expr, $blobs:expr) => {{
+/// Holds every blob of the pack in the cache directory, in the previous release: its tree store
+/// fills the ranges of the pack (`fetch_parts`), and the tree `$tree` is marked ready.
+macro_rules! hold_before {
+    ($store:expr, $cache:expr, $blobs:expr, $tree:expr) => {{
         let _ = &$cache;
         let parts: Vec<(u64, u64, TreeDigest)> = $blobs
             .iter()
             .map(|(hex, offset, size)| (*offset, *size, sha(hex)))
             .collect();
         $store.fetch_parts(PACK, &parts).await.unwrap();
+        let pins = $store.mark_ready(&$tree).unwrap();
+        assert_eq!((pins.refused, pins.absent), (0, 0), "every pack held");
     }};
 }
 
-/// The same in this release, whose tree store makes no fill of its own: the cache fills the ranges
-/// of the pack (`fill_parts`), as the cache's own reads of a pack do.
-macro_rules! fill_now {
-    ($store:expr, $cache:expr, $blobs:expr) => {{
-        use tierstore::server::local_cache::{PartsWant, RangePart};
-        let _ = &$store;
-        let parts: Vec<RangePart<'_>> = $blobs
-            .iter()
-            .map(|(sha256, offset, size)| RangePart {
-                offset: *offset,
-                len: *size,
-                sha256,
-            })
-            .collect();
-        let want = PartsWant {
-            pack: PACK,
-            known: None,
-            parts: &parts,
-        };
-        $cache.fill_parts(&want).await.unwrap();
+/// The same in this release, whose tree store fills and marks nothing: the cache keeps the whole
+/// pack as an object, as a read of its key through the cache does.
+macro_rules! hold_now {
+    ($store:expr, $cache:expr, $blobs:expr, $tree:expr) => {{
+        let _ = (&$store, &$blobs, &$tree);
+        let held = $cache.get(PACK, None).await.unwrap();
+        assert_eq!(
+            held.len(),
+            $crate::BLOBS.iter().sum::<usize>(),
+            "the whole pack"
+        );
     }};
+}
+
+/// A request to place the image `$image` of the digest `$digest` at `$at`, with the staged image
+/// `$staged`, in the previous release, whose request says whether the tree is ready.
+macro_rules! image_request_before {
+    ($image:expr, $digest:expr, $at:expr, $staged:expr) => {
+        ImageRequest {
+            image: $image,
+            digest: $digest,
+            at: $at,
+            ttl: Some(TTL),
+            ready: false,
+            staged: $staged,
+        }
+    };
+}
+
+/// The same in this release, whose request has no such field.
+macro_rules! image_request_now {
+    ($image:expr, $digest:expr, $at:expr, $staged:expr) => {
+        ImageRequest {
+            image: $image,
+            digest: $digest,
+            at: $at,
+            ttl: Some(TTL),
+            staged: $staged,
+        }
+    };
+}
+
+/// A request to place the records `$built` at `$at`, in the previous release.
+macro_rules! create_request_before {
+    ($built:expr, $at:expr) => {
+        CreateRequest {
+            built: $built,
+            at: $at,
+            ttl: Some(TTL),
+            ready: false,
+        }
+    };
+}
+
+/// The same in this release.
+macro_rules! create_request_now {
+    ($built:expr, $at:expr) => {
+        CreateRequest {
+            built: $built,
+            at: $at,
+            ttl: Some(TTL),
+        }
+    };
 }
 
 /// The `size` bytes of the file `path` of the placement `id`, read as the previous release does:
@@ -273,11 +319,15 @@ macro_rules! bytes_now {
 
 /// The functions of one release over a cache directory, in the module `$name`, written with the
 /// crate `$krate`: open a cache and its tree store, place the two trees, and answer what a
-/// placement and its paths are. `$fill` and `$bytes` are the macros that fill the ranges of a
-/// placed tree and read the bytes of a file, and `$from` the field of `Dirs` that is the upstream
-/// the release reads with.
+/// placement and its paths are. `$hold` and `$bytes` are the macros that hold the pack of a placed
+/// tree in the cache and read the bytes of a file, `$from` the field of `Dirs` that is the upstream
+/// the release reads with, and `$image_request` and `$create_request` the macros that write the
+/// requests to place a tree.
 macro_rules! release {
-    ($name:ident, $krate:ident, $fill:ident, $bytes:ident, $from:ident) => {
+    (
+        $name:ident, $krate:ident, $hold:ident, $bytes:ident, $from:ident,
+        $image_request:ident, $create_request:ident
+    ) => {
         mod $name {
             use std::path::Path;
             use std::sync::Arc;
@@ -437,8 +487,8 @@ macro_rules! release {
             }
 
             /// Places an image of `bytes` at the mount path `at` as the mount provider does: the
-            /// image staged ahead, the tree created with it, and marked ready once its ranges are
-            /// held (filled into `cache`, the cache of `store`, first).
+            /// image staged ahead and the tree created with it, with the pack held in `cache`, the
+            /// cache of `store`.
             pub async fn place_image(
                 store: &TreeStore,
                 cache: &LocalCache,
@@ -450,23 +500,19 @@ macro_rules! release {
                 let staged = store.stage_image(bytes.clone()).unwrap();
                 let image = TreeImage::open(bytes.clone(), &TreeLimits::default(), |_| {}).unwrap();
                 let made = store
-                    .create_image(ImageRequest {
-                        image: Arc::new(image),
-                        digest: TreeDigest::of(&bytes),
-                        at: vec![Location::fs(at).unwrap()],
-                        ttl: Some(TTL),
-                        ready: false,
-                        staged: Some(staged),
-                    })
+                    .create_image($image_request!(
+                        Arc::new(image),
+                        TreeDigest::of(&bytes),
+                        vec![Location::fs(at).unwrap()],
+                        Some(staged)
+                    ))
                     .unwrap();
-                $fill!(store, cache, blobs);
-                let pins = store.mark_ready(&made.tree).unwrap();
-                assert_eq!((pins.refused, pins.absent), (0, 0), "every pack held");
+                $hold!(store, cache, blobs, made.tree);
                 made.placement
             }
 
             /// Places the records tree at the bucket prefix `rec/` and the mount path `rec`, as a
-            /// version 1 list is placed: created, then marked ready once its ranges are held.
+            /// version 1 list is placed: created, with the pack held in `cache`.
             pub async fn place_records(
                 store: &TreeStore,
                 cache: &LocalCache,
@@ -474,18 +520,15 @@ macro_rules! release {
             ) -> PlacementId {
                 let built = build_tree(None, records_entries(blobs), &TreeLimits::default());
                 let made = store
-                    .create(CreateRequest {
-                        built: built.unwrap(),
-                        at: vec![
+                    .create($create_request!(
+                        built.unwrap(),
+                        vec![
                             Location::s3(BUCKET, "rec/").unwrap(),
                             Location::fs("rec").unwrap(),
-                        ],
-                        ttl: Some(TTL),
-                        ready: false,
-                    })
+                        ]
+                    ))
                     .unwrap();
-                $fill!(store, cache, blobs);
-                store.mark_ready(&made.tree).unwrap();
+                $hold!(store, cache, blobs, made.tree);
                 made.placement
             }
 
@@ -545,7 +588,6 @@ macro_rules! release {
                     locations,
                     created_ms: info.created_ms,
                     expires_ms: info.expires_ms,
-                    ready: info.ready,
                 }
             }
 
@@ -620,14 +662,12 @@ macro_rules! release {
                 let bytes = Bytes::copy_from_slice(bytes);
                 let image = TreeImage::open(bytes.clone(), &TreeLimits::default(), |_| {}).unwrap();
                 let made = store
-                    .create_image(ImageRequest {
-                        image: Arc::new(image),
-                        digest: TreeDigest::of(&bytes),
-                        at: vec![Location::fs(at).unwrap()],
-                        ttl: Some(TTL),
-                        ready: false,
-                        staged: None,
-                    })
+                    .create_image($image_request!(
+                        Arc::new(image),
+                        TreeDigest::of(&bytes),
+                        vec![Location::fs(at).unwrap()],
+                        None
+                    ))
                     .unwrap();
                 (
                     made.created,
@@ -639,13 +679,23 @@ macro_rules! release {
     };
 }
 
-release!(now, tierstore, fill_now, bytes_now, upstream);
+release!(
+    now,
+    tierstore,
+    hold_now,
+    bytes_now,
+    upstream,
+    image_request_now,
+    create_request_now
+);
 release!(
     before,
     tierstore_trees_prev,
-    fill_before,
+    hold_before,
     bytes_before,
-    empty
+    empty,
+    image_request_before,
+    create_request_before
 );
 
 /// When the writer's trees are placed; the reader starts later.
@@ -718,8 +768,8 @@ macro_rules! direction {
         /// Asserts that a start of the reader over the directory the writer left keeps both trees
         /// and both placements (nothing in `trees/` or `placements/` is removed), finds each
         /// location the writer placed (the bucket prefix and both mount paths) at the same
-        /// placement id, says of each placement what the writer said (tree, locations, lease,
-        /// ready) and of every path what the writer said, with the bytes of every file as the
+        /// placement id, says of each placement what the writer said (tree, locations, lease) and
+        /// of every path what the writer said, with the bytes of every file as the
         /// reader reads them (the previous release from the cache the writer filled, with an
         /// upstream that holds nothing; this one through its read of the pack), and that the image
         /// file is the version 2 list's bytes as they are. Then the reader places the same image
@@ -767,7 +817,6 @@ macro_rules! direction {
             let records_id = $reader::at(&reader, "rec");
             assert_eq!($reader::placed(&reader, &image_id), written.image);
             assert_eq!($reader::placed(&reader, &records_id), written.records);
-            assert!(written.image.ready && written.records.ready);
             assert_eq!($reader::seen(&reader, &image_id).await, written.image_seen);
             assert_eq!(
                 $reader::seen(&reader, &records_id).await,

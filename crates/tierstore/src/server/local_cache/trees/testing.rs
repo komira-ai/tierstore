@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use super::super::LocalCache;
 use super::super::pack_testing::Pack;
 use super::super::testing::Rig;
-use super::super::{LocalCache, RangeWant};
 use super::{
     CreateRequest, FlatError, FlatTree, ImageRequest, Location, MountTree, PlacementId, TreeStore,
     TreesConfig,
@@ -104,7 +104,6 @@ impl Bench {
             built: self.built(),
             at,
             ttl: None,
-            ready: false,
         }
     }
 
@@ -168,28 +167,16 @@ impl Bench {
             image: open_image(bytes),
             at,
             ttl: None,
-            ready: false,
             staged: None,
         }
     }
 
-    /// Fills the range of the blob `blob` of the pack.
-    pub(in crate::server) async fn fill(&self, blob: usize) {
-        let (sha256, offset, size) = &self.pack.blobs[blob];
-        let want = RangeWant {
-            pack: &self.pack.key,
-            known: None,
-            offset: *offset,
-            len: *size,
-            sha256,
-        };
-        self.rig.cache.fill_range(&want).await.expect("a fill");
-    }
-
+    /// Reads the whole pack through the cache, which keeps it as an object.
     pub(in crate::server) async fn fill_all(&self) {
-        for blob in 0..self.pack.blobs.len() {
-            self.fill(blob).await;
-        }
+        self.rig
+            .get(&self.pack.key)
+            .await
+            .expect("a whole read of the pack");
     }
 }
 

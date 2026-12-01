@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Error, ShortObjects};
 
-use super::{LocalCache, locked};
+use super::LocalCache;
 
 /// Why a fill did not leave an object in the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,9 +479,8 @@ impl Counters {
 }
 
 impl LocalCache {
-    /// The text of `/metricz`: the counters, the bytes in the cache (the entries by extents
-    /// counted by the bytes they have filled) and the free space of the file system now, then
-    /// the counters of the entries by extents, then `tierstore_request_to_start_seconds` and the
+    /// The text of `/metricz`: the counters, the bytes in the cache and the free space of the
+    /// file system now, then `tierstore_request_to_start_seconds` and the
     /// families of what the mounts report of their attaches (`attaches`) and their opens
     /// (`opens`), and, with a read path of `[cache]` attached, the
     /// section 12 families of its engine, its budget and its evictor (see `large::stack`).
@@ -494,15 +493,10 @@ impl LocalCache {
             .space(&inner.config.path)
             .map_or(0, |space| space.free);
         let read_write = inner.read_write();
-        let (entries, filled) = {
-            let index = locked(&inner.index);
-            (index.partials.len() as u64, index.partials.bytes())
-        };
         let mut text = inner
             .counters
             .render(bytes, objects as u64, free, read_write);
         text.push_str(&short_objects(inner.upstream.short_objects()));
-        text.push_str(&inner.extents.counters.render(entries, filled));
         text.push_str(&inner.starts.render());
         text.push_str(&inner.preparations.render());
         if let Some(large) = inner.large.get() {

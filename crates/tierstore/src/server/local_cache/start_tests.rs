@@ -5,7 +5,7 @@ use std::path::Path;
 use super::index::Index;
 use super::layout::{self, Origin, Sidecar, data_path, is_digest, meta_path, name_of, stage_dir};
 use super::metrics::read;
-use super::testing::{Quirk, Rig, digest, pattern};
+use super::testing::{Quirk, Rig, digest, pattern, tree};
 use super::{CacheConfig, Disk, LocalCache, SystemDisk};
 use crate::{Backend, Op};
 use std::sync::atomic::Ordering;
@@ -102,6 +102,47 @@ async fn the_scan_keeps_whole_objects_and_deletes_the_rest() {
     for n in 0..3 {
         assert!(rig.has_file(&format!("cas/b/k{n}")));
     }
+}
+
+/// Asserts that the directory `extents-v1/` that a release before this one made (an entry's
+/// sparse data file and its `.ext` sidecar, for a key the cache is also asked for) is ignored at
+/// start by a cache that takes no lock and by one that holds it: neither indexes the entry, counts
+/// it as discarded, removes or rewrites a file under it, and a read of its key is a miss that
+/// fills the whole object into `obj/`.
+#[tokio::test]
+async fn an_extents_directory_is_ignored_at_start_and_left_on_disk() {
+    let rig = Rig::new("tscache-start-extents");
+    let (kept, key) = ("cas/b/kept", "cas/b/ranged");
+    rig.put(kept, &pattern(30)).await;
+    let _ = rig.get(kept).await.unwrap();
+    let hex = name_of(key).hex;
+    let dir = rig
+        .config
+        .path
+        .join("extents-v1")
+        .join(&hex[..2])
+        .join(&hex[2..4]);
+    write(&dir.join(&hex), b"\0\0\0\0abcde\0\0\0\0\0\0\0");
+    let sidecar = format!(
+        "{{\"key\":\"{key}\",\"size\":16,\"tag\":\"t\",\"modified\":1,\"extents\":[[4,5]]}}"
+    );
+    write(&dir.join(format!("{hex}.ext")), sidecar.as_bytes());
+    let extents = rig.config.path.join("extents-v1");
+    let before = tree(&extents);
+
+    let again = rig.reopen();
+    assert_eq!(again.held(), (30, 1));
+    assert_eq!(again.counters().discarded_at_start(), 0);
+    assert_eq!(tree(&extents), before);
+    let holder = rig.locked();
+    assert_eq!(holder.held(), (30, 1));
+    assert_eq!(holder.counters().discarded_at_start(), 0);
+    assert_eq!(tree(&extents), before);
+
+    rig.put(key, &pattern(16)).await;
+    assert_eq!(holder.get(key, None).await.unwrap(), pattern(16));
+    assert_eq!(holder.held(), (46, 2));
+    assert_eq!(tree(&extents), before);
 }
 
 /// Asserts that a cache that was filled is the same cache after a restart: what it holds is

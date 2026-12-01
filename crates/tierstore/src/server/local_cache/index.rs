@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::Meta;
 
-use super::extents::ExtentTable;
 use super::layout::Whole;
 use super::pin_set::PinSet;
 
@@ -52,14 +51,12 @@ pub(super) struct Index {
     pub(super) touched: HashMap<String, u64>,
     /// The trees that pin objects (see `pins`).
     pub(super) pins: PinSet,
-    /// The entries by extents (see `extents`): they are not objects, and `get` never gives one.
-    pub(super) partials: ExtentTable,
 }
 
 impl Index {
-    /// The bytes of all the objects, and the filled bytes of the entries by extents.
+    /// The bytes of all the objects.
     pub(super) fn bytes(&self) -> u64 {
-        self.bytes + self.partials.bytes()
+        self.bytes
     }
 
     /// The number of objects.
@@ -116,6 +113,17 @@ impl Index {
             used,
         } = listed;
         self.insert_seeded(&hex, (size, tag, modified), None, used);
+    }
+
+    /// The index of the objects a scan found, the least recently used first (by the time of each
+    /// file, then by name).
+    pub(super) fn of_found(mut found: Vec<Whole>) -> Self {
+        found.sort_by(|a, b| (a.used, &a.hex).cmp(&(b.used, &b.hex)));
+        let mut index = Self::default();
+        for found in found {
+            index.insert_found(found);
+        }
+        index
     }
 
     /// The objects whose names `wanted` says yes to, as a scan of their files would list them:
@@ -196,22 +204,12 @@ impl Index {
     }
 
     /// The names and sizes of the objects, the least recently used first.
-    #[cfg(test)]
     pub(super) fn oldest_first(&self) -> Vec<(String, u64)> {
         let size = |hex: &String| self.entries.get(hex).map_or(0, |entry| entry.size);
         self.order
             .values()
             .map(|hex| (hex.clone(), size(hex)))
             .collect()
-    }
-
-    /// The place in the order of use and the name, size and kind of each object.
-    pub(super) fn order_with_used(&self) -> impl Iterator<Item = (u64, (String, u64, bool))> + '_ {
-        let entries = &self.entries;
-        self.order.iter().map(move |(used, hex)| {
-            let size = entries.get(hex).map_or(0, |entry| entry.size);
-            (*used, (hex.clone(), size, false))
-        })
     }
 
     /// The objects used since the last call, with the time of the last use of each.

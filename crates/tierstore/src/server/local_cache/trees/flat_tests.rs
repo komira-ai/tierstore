@@ -118,7 +118,6 @@ async fn a_child_tree_held_twice_is_listed_at_both_places() {
             built: built(vec![child("a"), child("b")]),
             at: vec![fs_at("twice")],
             ttl: None,
-            ready: false,
         })
         .unwrap();
     let flat = flat_of(&bench.store, &made.placement).unwrap();

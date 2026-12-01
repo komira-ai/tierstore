@@ -199,7 +199,6 @@ fn image_placed(bench: &Bench, at: Vec<Location>) -> (PlacementId, TreeDigest) {
             digest,
             at,
             ttl: None,
-            ready: false,
             staged: None,
         })
         .unwrap();

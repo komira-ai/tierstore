@@ -249,8 +249,6 @@ impl Inner {
         let Some(name) = self.cacheable(key) else {
             return;
         };
-        // What was kept by extents of the object is of a version that is gone.
-        self.drop_partial(&name.hex);
         {
             let flights = locked(&self.flights);
             if flights.contains_key(&name.hex) {

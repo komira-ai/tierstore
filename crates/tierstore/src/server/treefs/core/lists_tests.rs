@@ -464,7 +464,6 @@ fn placed(name: &str, pages: u64, locations: &[&[&str]]) -> Placed {
             image: open_image(bytes),
             at: group.iter().map(|path| fs_at(path)).collect(),
             ttl: None,
-            ready: false,
             staged: None,
         };
         ids.push(store.create_image(request).expect("a placement").placement);

@@ -53,7 +53,7 @@ use tokio::sync::{Notify, watch};
 use crate::server::lock::{self, LockFile};
 
 use super::evict::joined;
-use super::extents;
+use super::index::Index;
 use super::metrics::add;
 use super::rescan::{Listing, Snapshot};
 use super::{Inner, LocalCache, layout, locked};
@@ -349,7 +349,7 @@ impl Inner {
     /// It empties `.stage/` and lists the whole objects of `obj/`, deleting what is not whole: the
     /// first take after a read-only open reads again only the directories that changed since the
     /// open and takes the objects of the others from the index (`rescan`); any other take reads
-    /// every directory. It reads `extents-v1/` with deletes. Then it removes the files of the
+    /// every directory. `extents-v1/` is neither read nor touched. Then it removes the files of the
     /// objects a delete or put through this cache, while it was read-only, said are gone or
     /// replaced at the upstream, and leaves them out of the index; if more were noted than the
     /// limit holds, it removes every object and the index starts empty. Nothing is trusted that
@@ -371,7 +371,6 @@ impl Inner {
         };
         drop(snapshot);
         let mut found = std::mem::take(&mut listing.listed);
-        let partials = extents::scan(&self.config, &self.counters, &found, true);
         let mut pending = std::mem::take(&mut *locked(&self.hold.forgotten));
         let mut rounds = 0;
         loop {
@@ -391,9 +390,8 @@ impl Inner {
                     &self.counters.discarded_at_start,
                     listing.discarded + removed,
                 );
-                let distrust = |hex: &str| pending.overflowed || pending.names.contains(hex);
-                let index = extents::build_index(root, found, partials, &distrust);
-                let held = (index.len(), index.partials.len());
+                let index = Index::of_found(found);
+                let held = index.len();
                 *locked(&self.index) = index;
                 *forgotten = Forgotten::default();
                 let _ = self.hold.read_write.swap(true, Ordering::SeqCst);
@@ -445,10 +443,10 @@ impl Inner {
         Ok(())
     }
 
-    /// Says on stderr what the take read and how long it took: `held` objects and entries by
-    /// extents in the index it made, and the clock when it began and when it had listed them
-    /// (the rest is the calls before the cache said read-write).
-    fn say_taken(&self, listing: &Listing, held: (usize, usize), (started, listed): (u64, u64)) {
+    /// Says on stderr what the take read and how long it took: `held` objects in the index it
+    /// made, and the clock when it began and when it had listed them (the rest is the calls
+    /// before the cache said read-write).
+    fn say_taken(&self, listing: &Listing, held: usize, (started, listed): (u64, u64)) {
         #[cfg(test)]
         {
             *locked(&self.hold.taken) = Some(Taken {
@@ -460,15 +458,14 @@ impl Inner {
         let now = self.clock.now();
         tracing::info!(
             "tierstore: local cache at {}: took the write role in {} ms: {} objects, {} of them read \
-             from {} of {} directories of objects (the rest as the open read them), {} entries by \
-             extents; the stores beside it read the directory in {} ms of that",
+             from {} of {} directories of objects (the rest as the open read them); the stores \
+             beside it read the directory in {} ms of that",
             self.config.path.display(),
             now.saturating_sub(started),
-            held.0,
+            held,
             listing.read_objects,
             listing.read_dirs,
             listing.dirs,
-            held.1,
             now.saturating_sub(listed),
         );
     }

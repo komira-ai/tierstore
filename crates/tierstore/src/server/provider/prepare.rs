@@ -162,7 +162,6 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
             digest,
             at: vec![at],
             ttl: Some(ttl),
-            ready: false,
             staged,
         };
         let created = store.create_image(request).map_err(stage_of)?;

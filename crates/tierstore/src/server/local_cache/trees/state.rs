@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::super::layout::name_of;
@@ -25,8 +25,6 @@ pub(super) struct TreeInfo {
     pub closure: Vec<TreeDigest>,
     /// What the tree is made of.
     pub content: Content,
-    /// Whether every range of the tree was in the cache and pinned when it was last said.
-    pub ready: AtomicBool,
 }
 
 /// What a tree is made of.

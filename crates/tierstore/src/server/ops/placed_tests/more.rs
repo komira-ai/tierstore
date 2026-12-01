@@ -41,7 +41,6 @@ async fn a_get_of_a_file_of_a_large_pack_is_served_through_the_engine() {
         built: build_tree(None, vec![entry], &TreeLimits::default()).unwrap(),
         at: vec![Location::s3(BUCKET, "big/").unwrap()],
         ttl: None,
-        ready: false,
     };
     store.create(request).unwrap();
     let held = store.clone();

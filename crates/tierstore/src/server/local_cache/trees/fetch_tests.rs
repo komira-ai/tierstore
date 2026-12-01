@@ -77,7 +77,6 @@ fn place_file(
         built: built(vec![entry]),
         at: vec![s3_at(prefix)],
         ttl: None,
-        ready: false,
     };
     store.create(request).unwrap().placement
 }

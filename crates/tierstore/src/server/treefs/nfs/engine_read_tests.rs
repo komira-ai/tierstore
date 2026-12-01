@@ -79,7 +79,6 @@ impl Rig {
                 image: open_image(v2.clone()),
                 at: vec![fs_at("jobs")],
                 ttl: None,
-                ready: false,
                 staged: None,
             })
             .expect("placed");

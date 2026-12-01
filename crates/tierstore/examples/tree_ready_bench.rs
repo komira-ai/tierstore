@@ -138,7 +138,6 @@ fn image_request(
         digest,
         at: vec![place()?],
         ttl: None,
-        ready: false,
         staged,
     })
 }
@@ -149,7 +148,6 @@ fn request(built: tierstore::BuiltTree, at: Location) -> CreateRequest {
         built,
         at: vec![at],
         ttl: None,
-        ready: false,
     }
 }
 

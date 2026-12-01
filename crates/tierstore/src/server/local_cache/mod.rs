@@ -94,10 +94,11 @@
 //! A fill that panics or is cancelled frees its key and its permit, and the readers that waited for it get an error
 //! (`Unavailable`, counted as a failed fill with the reason `aborted`).
 //!
-//! # Entries by extents
+//! # The directory `extents-v1/`
 //!
-//! A pack of which only some ranges are wanted is kept as an entry by extents, in `extents-v1/` beside
-//! `obj/`: see the module `extents`.
+//! A release before this one kept the ranges of a pack that a tree used in `extents-v1/` beside `obj/`.
+//! This release neither reads nor writes it: the start does not list it, and it stays on disk until
+//! `tierstore gc legacy` removes it.
 //!
 //! # Eviction
 //!
@@ -128,7 +129,6 @@ pub(super) mod attaches;
 mod calls;
 mod disk;
 mod evict;
-mod extents;
 mod fill;
 mod hold;
 mod index;
@@ -257,7 +257,6 @@ use crate::{
 };
 
 pub use disk::{Disk, Space, SystemDisk};
-pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
 pub use metrics::Counters;
 pub use pins::PinAnswer;
@@ -480,8 +479,6 @@ pub(super) struct Inner {
     permits: Arc<Semaphore>,
     /// One permit for each put that may be copied to the stage directory; held until it ends.
     keeps: Arc<Semaphore>,
-    /// The fills of ranges of packs and their counters (see `extents`).
-    extents: extents::ExtentState,
     /// Called after a keep has put its object in the index.
     observer: Option<KeepObserver>,
     /// Run by a test just before a kept object is put in the index (see `keep`).
@@ -586,8 +583,7 @@ impl LocalCache {
         let writable = !matches!(standing, Standing::Waiting);
         let (scanned, snapshot) = rescan::open_scan(&config, &counters, &*clock, writable)?;
         let found: Vec<layout::Whole> = scanned.found.into_iter().map(Into::into).collect();
-        let partials = extents::scan(&config, &counters, &found, writable);
-        let index = extents::build_index(&config.path, found, partials, &|_| false);
+        let index = index::Index::of_found(found);
         let permits = Arc::new(Semaphore::new(config.max_concurrent_fills.max(1)));
         let keeps = Arc::new(Semaphore::new(config.max_concurrent_keeps.max(1)));
         let inner = Inner {
@@ -605,7 +601,6 @@ impl LocalCache {
             reserved: AtomicU64::new(0),
             permits,
             keeps,
-            extents: extents::ExtentState::default(),
             observer,
             #[cfg(test)]
             before_insert: Mutex::new(None),

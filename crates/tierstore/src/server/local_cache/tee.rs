@@ -458,10 +458,9 @@ impl LocalCache {
 }
 
 impl Inner {
-    /// Whether the index holds the object, or ranges of it (an entry by extents).
+    /// Whether the index holds the object.
     fn holds_entry(&self, name: &Name) -> bool {
-        let index = locked(&self.index);
-        index.get(&name.hex).is_some() || index.partials.get(&name.hex).is_some()
+        locked(&self.index).get(&name.hex).is_some()
     }
 
     /// The upstream's GET of `span` of `key`, given on and keeping nothing; with `then`, the name

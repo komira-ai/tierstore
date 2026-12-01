@@ -110,7 +110,6 @@ impl Fixture {
             built,
             at,
             ttl: None,
-            ready: false,
         };
         self.store.create(request).expect("a placement").placement
     }

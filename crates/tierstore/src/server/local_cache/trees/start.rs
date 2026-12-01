@@ -2,10 +2,10 @@
 //! and `placements/`.
 //!
 //! A tree is kept only if its records file reads and every record hashes to the digest it is
-//! named by, its root among them, its sources file reads, every tree it holds by digest is kept
-//! and, if it was ready, the cache still holds every range of its files. A tree that is an image
-//! is kept only if its image hashes to the digest it is named by and is a version 2 tree list
-//! whose every entry checks, and, if it was ready, the cache still holds every file's span. A
+//! named by, its root among them, its sources file reads, every tree it holds by digest is kept.
+//! A tree that is an image is kept only if its image hashes to the digest it is named by and is a
+//! version 2 tree list whose every entry checks. What the cache holds of the packs is no
+//! condition of a tree: its files are read through the read path when they are asked for. A
 //! placement is kept only if its file reads, it is named by the id of what it holds, its tree is
 //! kept, its lease has not ended and no location of it meets one kept before (in the order of the
 //! ids). A tree no kept
@@ -16,17 +16,16 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use super::TreeStore;
 use super::files::{
-    At, IMAGE, PlacementFile, READY, RECORDS, SOURCES, STAGING, Sources, parse_records,
-    placement_file, placements_dir, tree_dir, trees_dir,
+    At, IMAGE, PlacementFile, RECORDS, SOURCES, STAGING, Sources, parse_records, placement_file,
+    placements_dir, tree_dir, trees_dir,
 };
 use super::location::{Location, PlacementId, meets};
 use super::mapped::MappedLists;
 use super::state::{Content, Placement, Shared, State, TreeInfo};
-use crate::tree_image_list::{ImageKind, ListImage};
+use crate::tree_image_list::ListImage;
 use crate::{RecordChild, TreeDigest, TreeImage, TreeRecord};
 
 /// The entries of the directory `dir`, by name: none if it is not there.
@@ -73,16 +72,14 @@ struct Read {
     root: TreeDigest,
     children: Vec<TreeDigest>,
     content: Content,
-    ready: bool,
 }
 
 /// Reads the directory of the tree `root`, or says why it is not a tree. An image is kept in
 /// `lists`, mapped from its file.
 fn read_tree(dir: &Path, root: TreeDigest, lists: &MappedLists) -> Result<Read, String> {
-    let ready = dir.join(READY).exists();
     let image = dir.join(IMAGE);
     match std::fs::read(&image) {
-        Ok(bytes) => return read_image(bytes, (root, &image), ready, lists),
+        Ok(bytes) => return read_image(bytes, (root, &image), lists),
         Err(why) if why.kind() != io::ErrorKind::NotFound => return Err(format!("image: {why}")),
         Err(_) => {}
     }
@@ -120,7 +117,6 @@ fn read_tree(dir: &Path, root: TreeDigest, lists: &MappedLists) -> Result<Read, 
         root,
         children,
         content: Content::Records { records, sources },
-        ready,
     })
 }
 
@@ -129,7 +125,6 @@ fn read_tree(dir: &Path, root: TreeDigest, lists: &MappedLists) -> Result<Read, 
 fn read_image(
     bytes: Vec<u8>,
     (root, path): (TreeDigest, &Path),
-    ready: bool,
     lists: &MappedLists,
 ) -> Result<Read, String> {
     if TreeDigest::of(&bytes) != root {
@@ -140,7 +135,6 @@ fn read_image(
         root,
         children: Vec::new(),
         content: Content::Image(lists.keep(root, ListImage::stored(&image, path))),
-        ready,
     })
 }
 
@@ -169,28 +163,6 @@ struct Kept {
 }
 
 impl Shared {
-    /// Whether the cache holds every range of the files of `tree`.
-    fn holds_all(&self, tree: &Read) -> bool {
-        match &tree.content {
-            Content::Records { sources, .. } => sources.files.values().all(|source| {
-                let pack = &sources.packs[source.pack as usize];
-                self.cache
-                    .span_of(pack, source.offset, source.size)
-                    .is_some()
-            }),
-            Content::Image(image) => (0..image.len() as u32)
-                .filter_map(|index| image.entry(index))
-                .all(|entry| match entry.kind {
-                    ImageKind::File {
-                        size,
-                        span: Some((key, offset)),
-                        ..
-                    } => self.cache.span_of(&key, offset, size).is_some(),
-                    _ => true,
-                }),
-        }
-    }
-
     /// Reads the directory and checks it (see the module docs).
     pub(super) fn read_directory(&self, owned: bool) -> State {
         let now = self.now();
@@ -213,17 +185,6 @@ impl Shared {
                     discard(owned, &path);
                 }
             }
-        }
-        // A ready tree whose bytes the cache lost is not ready: dropped.
-        let lost: Vec<TreeDigest> = read
-            .values()
-            .filter(|tree| tree.ready && !self.holds_all(tree))
-            .map(|tree| tree.root)
-            .collect();
-        for root in lost {
-            tracing::warn!("tierstore: trees: {root} is dropped: the cache lost some of its bytes");
-            read.remove(&root);
-            discard(owned, &tree_dir(&self.root, &root));
         }
         // A tree whose child is gone is gone too, and so are the trees of that, in turn.
         loop {
@@ -255,7 +216,6 @@ impl Shared {
                 root,
                 closure: closures[&root].clone(),
                 content: tree.content,
-                ready: AtomicBool::new(tree.ready),
             };
             state.trees.insert(root, Arc::new(info));
         }

@@ -50,13 +50,11 @@
 //! A tree pins each pack it reads files from, once however many files it has in it, as the owner
 //! `("tree", <T>)` of the cache's pin table (module `pins`, with a mount id of the cache's own):
 //! the pins are in memory, in no file, and the store takes them again when it reads the
-//! directory. A pack the cache does not hold is not pinned; [`TreeStore::pin`]
-//! pins what the cache holds now, and [`TreeStore::mark_ready`] says that every range is held.
+//! directory. A pack the cache does not hold is not pinned.
 //!
 //! # A start, and the lock
 //!
-//! [`TreeStore::open`] reads the directory (module `start` has what it keeps). A tree that was
-//! marked ready is dropped if the cache no longer holds a range of it. A store over a cache that
+//! [`TreeStore::open`] reads the directory (module `start` has what it keeps). A store over a cache that
 //! holds no lock reads and removes nothing, refuses to create, and serves what it read. When the
 //! cache takes the lock (at a tick, or handed over by the process before it), the take reads the
 //! directory again before the cache says read-write (`LocalCache::before_read_write`), keeping

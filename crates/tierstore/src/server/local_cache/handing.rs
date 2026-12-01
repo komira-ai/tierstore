@@ -37,12 +37,11 @@ use super::{Mode, Standing, Tick};
 const WRITES_LOOK: Duration = Duration::from_millis(20);
 
 impl Inner {
-    /// Whether a write this cache started is running: a fill of an object or of a range, a put,
+    /// Whether a write this cache started is running: a fill of an object, a put,
     /// a keep, or a pass of the eviction.
     fn writing(&self) -> bool {
         let keeps = self.config.max_concurrent_keeps.max(1);
         !locked(&self.flights).is_empty()
-            || self.extents.filling()
             || !locked(&self.writers).is_empty()
             || self.keeps.available_permits() < keeps
             || self.evicting.load(Ordering::SeqCst)
@@ -93,8 +92,7 @@ impl LocalCache {
     }
 
     /// Returns once no write this cache started is running (see [`hand_writes`](Self::hand_writes),
-    /// after which none starts): a fill of an object or a range (the fills of the mounts are
-    /// fills of the table too), a put, a keep, or an eviction pass. It looks
+    /// after which none starts): a fill of an object, a put, a keep, or an eviction pass. It looks
     /// every 20 ms. The short writes that are not counted (a stamp of file times, a
     /// scrub's removal of a damaged object) look at the mode before each file they write, as on a
     /// lost lock, so what is left of them is the step under way.

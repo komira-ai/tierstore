@@ -37,7 +37,6 @@ async fn create_writes_the_tree_and_its_placement_and_pins_the_pack_once() {
     );
     let dir = tree_path(&bench.rig, &tree);
     assert!(dir.join(RECORDS).is_file() && dir.join(SOURCES).is_file());
-    assert!(!dir.join("ready").exists());
     assert!(placement_file(&bench.rig.config.path, &made.placement).is_file());
     let trees = bench.rig.config.path.join("trees");
     let names: Vec<_> = std::fs::read_dir(&trees).unwrap().collect();
@@ -46,41 +45,14 @@ async fn create_writes_the_tree_and_its_placement_and_pins_the_pack_once() {
     assert_eq!(bench.store.sizes(), (1, 1));
 }
 
-/// Asserts that a pack the cache does not hold is not pinned (counted absent), and that a tree
-/// asked to be ready is marked so.
+/// Asserts that a pack the cache does not hold is not pinned: the create counts it absent, and
+/// nothing is pinned.
 #[tokio::test]
-async fn a_pack_the_cache_lacks_is_not_pinned_and_ready_marks_the_tree() {
+async fn a_pack_the_cache_lacks_is_not_pinned() {
     let bench = Bench::new("trees-create-absent").await;
     let made = bench.store.create(bench.request(vec![fs_at("a")])).unwrap();
     assert_eq!((made.pins.pinned, made.pins.absent), (0, 1));
     assert_eq!(bench.rig.cache.pinned_bytes(), 0);
-    let ready = CreateRequest {
-        ready: true,
-        ..bench.request(vec![fs_at("b")])
-    };
-    let again = bench.store.create(ready).unwrap();
-    assert!(again.created && !again.new_tree);
-    assert!(tree_path(&bench.rig, &made.tree).join("ready").is_file());
-    assert!(bench.store.placement(&again.placement).unwrap().ready);
-    let refreshed = CreateRequest {
-        ready: true,
-        ..bench.request(vec![fs_at("b")])
-    };
-    assert!(!bench.store.create(refreshed).unwrap().created);
-}
-
-/// Asserts that a tree made ready at its first create is marked, and pinned.
-#[tokio::test]
-async fn a_new_tree_made_ready_is_marked_and_pinned() {
-    let bench = Bench::new("trees-create-ready").await;
-    bench.fill_all().await;
-    let request = CreateRequest {
-        ready: true,
-        ..bench.request(vec![fs_at("a")])
-    };
-    let made = bench.store.create(request).unwrap();
-    assert!(tree_path(&bench.rig, &made.tree).join("ready").is_file());
-    assert_eq!(made.pins.pinned, 1);
 }
 
 /// Asserts that a create of the same tree at the same locations is one placement: the answer says
@@ -166,7 +138,6 @@ async fn a_location_that_meets_another_is_refused_and_nothing_is_made() {
         }]),
         at,
         ttl: None,
-        ready: false,
     };
     let taken = bench.store.create(other(vec![s3_at("jobs/1/")]));
     assert_eq!(taken.unwrap_err(), CreateError::Taken(s3_at("jobs/1/")));
@@ -234,7 +205,6 @@ async fn a_create_that_cannot_be_made_is_refused_by_kind() {
         }]),
         at: vec![fs_at("one")],
         ttl: None,
-        ready: false,
     };
     bench.store.create(one()).unwrap();
     let more = CreateRequest {
@@ -252,7 +222,6 @@ async fn a_create_that_cannot_be_made_is_refused_by_kind() {
         built: built(vec![tree_entry("below", missing)]),
         at: vec![fs_at("a")],
         ttl: None,
-        ready: false,
     };
     let unknown = bench.store.create(holds).unwrap_err();
     assert_eq!(unknown, CreateError::UnknownChild(missing));
@@ -300,7 +269,6 @@ async fn a_tree_holds_another_by_digest_and_keeps_it() {
             ]),
             at: vec![fs_at("jobs/1")],
             ttl: None,
-            ready: false,
         })
         .unwrap();
     assert_eq!((parent.files, parent.packs, parent.pins.pinned), (0, 0, 0));
@@ -381,7 +349,6 @@ async fn a_file_with_no_source_is_the_whole_object_named_by_its_digest() {
         }]),
         at: vec![fs_at("a")],
         ttl: None,
-        ready: false,
     };
     let made: Created = bench.store.create(request).unwrap();
     assert_eq!((made.files, made.bytes, made.packs), (1, 100, 1));
@@ -389,10 +356,10 @@ async fn a_file_with_no_source_is_the_whole_object_named_by_its_digest() {
 }
 
 /// Asserts that a tree held by two trees that a third holds is listed once in the third's closure,
-/// that all four stay at a restart, and that a tree whose marker cannot be written (its directory
-/// is gone) is not an error of a refresh.
+/// that all four stay at a restart, and that a refresh of a placement whose tree directory is gone
+/// is not an error.
 #[tokio::test]
-async fn a_tree_held_twice_is_one_tree_and_a_marker_that_cannot_be_written_is_not_an_error() {
+async fn a_tree_held_twice_is_one_tree() {
     let bench = Bench::new("trees-diamond").await;
     bench.fill_all().await;
     let base = bench
@@ -403,7 +370,6 @@ async fn a_tree_held_twice_is_one_tree_and_a_marker_that_cannot_be_written_is_no
         built: built(vec![tree_entry(name, below)]),
         at: vec![fs_at(at)],
         ttl: None,
-        ready: false,
     };
     let left = bench.store.create(held("l", base.tree, "left")).unwrap();
     let right = bench.store.create(held("r", base.tree, "right")).unwrap();
@@ -416,7 +382,6 @@ async fn a_tree_held_twice_is_one_tree_and_a_marker_that_cannot_be_written_is_no
             ]),
             at: vec![fs_at("top")],
             ttl: None,
-            ready: false,
         })
         .unwrap();
     assert_eq!(bench.store.sizes(), (4, 4));
@@ -441,11 +406,10 @@ async fn a_tree_held_twice_is_one_tree_and_a_marker_that_cannot_be_written_is_no
     );
 
     std::fs::remove_dir_all(tree_path(&bench.rig, &base.tree)).unwrap();
-    let again = CreateRequest {
-        ready: true,
-        ..bench.request(vec![fs_at("base")])
-    };
-    let refreshed = bench.store.create(again).unwrap();
+    let refreshed = bench
+        .store
+        .create(bench.request(vec![fs_at("base")]))
+        .unwrap();
     assert!(!refreshed.created);
     assert_eq!(refreshed.placement, base.placement);
 }

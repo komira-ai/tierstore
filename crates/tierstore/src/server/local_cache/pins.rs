@@ -80,7 +80,7 @@ impl Inner {
         for sha256 in blobs {
             // A blob is the entry named by its digest, whichever path filled it.
             let hex = sha256;
-            let size = index.held_size(hex);
+            let size = index.get(hex).map(|entry| entry.size);
             match index.pins.pin(&owner, hex, size, limit) {
                 Pinned::Yes => answer.pinned += 1,
                 Pinned::Absent => answer.absent += 1,

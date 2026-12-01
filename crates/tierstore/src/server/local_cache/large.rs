@@ -3,7 +3,7 @@
 //!
 //! A cache serves its objects from `obj/`, filled whole. With a [`LargeObjects`] attached
 //! ([`LocalCache::route_large`]), a GET through the S3 front ([`Backend::open_read`]) of a key the
-//! cache keeps, which neither `obj/` nor an entry by extents holds, asks first what the object
+//! cache keeps, which `obj/` does not hold, asks first what the object
 //! is. The answer comes from the front's book of the objects it has met, else from `LOCATE` (one
 //! call of the engine's [`Upstream`]):
 //! - **Small** (at most `whole_fill_limit`, [`CacheConfig::whole_limit`]): nothing changes; the
@@ -420,8 +420,7 @@ impl Inner {
             return Ok(None);
         };
         {
-            let index = locked(&self.index);
-            if index.get(&name.hex).is_some() || index.partials.get(&name.hex).is_some() {
+            if locked(&self.index).get(&name.hex).is_some() {
                 return Ok(None);
             }
         }
