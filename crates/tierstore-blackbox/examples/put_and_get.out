@@ -1,0 +1,11 @@
+put notes/a.txt: 11 bytes
+put notes/b.txt: 12 bytes
+put readme.txt: 21 bytes
+get readme.txt: "hello from tierstore\n"
+head notes/a.txt: 11 bytes
+list: readme.txt
+list: notes/ (a prefix)
+list notes/: notes/a.txt (11 bytes)
+list notes/: notes/b.txt (12 bytes)
+delete notes/b.txt: done
+get notes/b.txt: NoSuchKey

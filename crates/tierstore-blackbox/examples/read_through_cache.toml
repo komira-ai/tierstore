@@ -1,0 +1,24 @@
+[[interface]]
+type   = "s3"
+params = { addresses = ["127.0.0.1:9400"] }
+
+[server]
+proxy_id        = "cookbook-cache"
+bucket          = "cookbook"
+access_key_file = "/srv/tierstore-example/access.key"
+
+[local_cache]
+path       = "/srv/tierstore-example/cache"
+budget     = "64MiB"
+# Keep 1% of the disk free, not the default 10%: a fill is skipped when it would leave less.
+free_floor = 1
+
+[cold_store]
+kind             = "s3"
+bucket           = "artifacts"
+endpoint         = "http://127.0.0.1:9000"
+credentials_file = "/srv/tierstore-example/upstream.key"
+
+[[policy]]
+prefix = "cas/"
+cache  = true

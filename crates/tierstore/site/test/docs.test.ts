@@ -11,7 +11,7 @@ import { join, relative, sep } from 'node:path';
 import { test } from 'node:test';
 import { buildSite } from '../tools/build';
 import { listFiles } from '../tools/check-dist';
-import { loadDocs, renderMarkdown, slug } from '../tools/docs';
+import { EXAMPLE_ORDER, loadDocs, renderMarkdown, slug } from '../tools/docs';
 import { guideStems } from '../tools/manifest';
 import { buildReal, copyTree, DOCS, REPO, scratch, SITE } from './support';
 
@@ -72,7 +72,9 @@ test('an extra docs directory or a stray file under docs/ is refused (the check 
 
 test('the guide is read in its order (the landing page, the reference, the examples, the guide), and a page the site has not heard of follows by name', () => {
   const order = loadDocs(DOCS).map((d) => d.stem);
-  assert.deepEqual(order.slice(0, 7), ['index', 'configuration', 'examples/directory-as-bucket', 'examples/cache-in-front-of-s3', 'examples/cache-hot-cold', 'overview', 'configure']);
+  const examples = EXAMPLE_ORDER.map((e) => `examples/${e}`);
+  assert.deepEqual(order.slice(0, examples.length + 4), ['index', 'configuration', ...examples, 'overview', 'configure']);
+  assert.deepEqual(examples.slice(0, 3), ['examples/directory-as-bucket', 'examples/cache-in-front-of-s3', 'examples/cache-hot-cold'], 'the set-ups come first');
   const dir = copyDocs('docs-order');
   writeFileSync(join(dir, 'zzz.md'), '# A page\n\nText.\n');
   const after = loadDocs(dir).map((d) => d.stem);
@@ -139,14 +141,18 @@ test('the first paragraph is the lede, and the page names the guide in its navig
   assert.match(page, /<a href="\/docs\/" aria-current="page">Docs<\/a>/, 'the header marks Docs as the current section');
 });
 
-test('the workflow runs the site tests when the guide or the crate source changes, on a pull request and on a push', () => {
+test('the workflow runs the site tests when the guide, the crate source or a file of the cookbook changes, on a pull request and on a push, and the publish follows them', () => {
   const wf = readFileSync(join(REPO, '.github', 'workflows', 'tierstore-site.yml'), 'utf8');
+  const publish = readFileSync(join(REPO, '.github', 'workflows', 'tierstore-site-publish.yml'), 'utf8');
   const docs = relative(REPO, DOCS).split(sep).join('/');
   // test/claims.test.ts reads the crate's src/ (the directory beside docs/): a code change that makes a page wrong must fail on its own pull request.
   const src = `${docs.replace(/\/docs$/, '')}/src`;
-  for (const dir of [docs, src]) {
+  // The cookbook's pages are filled from the files of tierstore-blackbox's examples/ (docs.ts, withFiles): a change to one changes a page.
+  const cookbook = 'crates/tierstore-blackbox/examples';
+  for (const dir of [docs, src, cookbook]) {
     const glob = `      - ${dir}/**\n`;
     assert.equal(wf.split(glob).length - 1, 2, `the workflow's paths: filters (pull_request and push) each name ${glob.trim()}`);
+    assert.equal(publish.split(glob).length - 1, 1, `the publish workflow's paths: filter names ${glob.trim()}`);
   }
 });
 

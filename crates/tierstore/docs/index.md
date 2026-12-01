@@ -1,6 +1,6 @@
 # Configure tierstore
 
-tierstore reads one TOML file, given with `--config`. This page helps you pick a shape, shows the smallest file that works, says what each key in it does, and lists every key of every table. Three complete examples, each with a diagram, follow the list.
+tierstore reads one TOML file, given with `--config`. This page helps you pick a shape, shows the smallest file that works, says what each key in it does, and lists every key of every table. Complete examples, each with a diagram, follow the list: the set-ups of a node, then the cookbook, programs whose commands and output the repository's tests run as written.
 
 ## Pick a shape
 
@@ -78,8 +78,18 @@ Every table of the file, with each key's type, its default and what it does. The
 
 ## Examples
 
-Three complete files, each with a diagram, the commands to run it, what to expect and where it stops:
+Complete files, each with a diagram, the commands to run it, what to expect and where it stops. The set-ups of a node come first. The cookbook follows: each page is a program of the AWS SDK for Rust, the node file it runs against, its commands and its output, and the cookbook test of the repository (`crates/tierstore-blackbox/tests/cookbook`) runs each as written, against a local tierstore and a local S3 service:
 
 - [Two directories as one S3 bucket](examples/directory-as-bucket.md): a hot directory on a fast disk, a cold directory on a big one.
 - [A cache in front of a remote S3-compatible store](examples/cache-in-front-of-s3.md): a disk cache that reads from a MinIO or RustFS bucket.
 - [A cache in front of a hot and a cold store](examples/cache-hot-cold.md): all three tables in one process.
+- [Put, get, list and delete with the AWS SDK](examples/put-and-get.md): the first requests of any client.
+- [Create-only puts](examples/create-only-puts.md): `If-None-Match: *`, and the 412 of a key that exists.
+- [Range reads](examples/range-reads.md): a part of an object, and the 416 of a range past its end.
+- [Presigned URLs](examples/presigned-urls.md): a get and a put for a client that holds no key.
+- [A read-through cache over an S3 bucket](examples/read-through-cache.md): a miss, a hit, and the counters that tell them apart.
+- [Scrape the metrics](examples/metrics-scrape.md): `/healthz`, `/readyz` and the Prometheus text of `/metricz`.
+- [A fast disk in front of an S3 bucket](examples/disk-in-front-of-a-bucket.md): new objects on a local disk, every object copied to a bucket.
+- [A CI cache with a scoped key](examples/ci-cache.md): a key that reads and writes one prefix and nothing else.
+- [A build cache keyed by content digest](examples/content-addressed-cache.md): SHA-256 keys, checked on the way in.
+- [Multipart upload](examples/multipart-upload.md): a large object in parts, and an upload abandoned.
