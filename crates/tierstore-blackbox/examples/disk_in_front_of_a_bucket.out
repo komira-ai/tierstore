@@ -1,0 +1,6 @@
+put hello.txt: 26 bytes
+get hello.txt: "written through tierstore\n"
+bucket holds hello.txt: 26 bytes
+bucket copy equals the put: true
+put archive/old.txt into the bucket: 25 bytes
+get archive/old.txt: "only the bucket has this\n"

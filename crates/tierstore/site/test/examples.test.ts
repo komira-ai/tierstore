@@ -6,20 +6,24 @@
 // limits, or a card that does not link to it; a diagram that cannot be drawn (a box off the grid, an arrow to nothing,
 // words too long for a box) and is not an error; a diagram that needs a script, an id or a style attribute, or whose
 // colours are below 4.5:1; Markdown that is served with links that do not resolve from where it is, or with the
-// diagram left as a fence; an llms.txt that does not follow the llmstxt.org format or leaves a page out.
+// diagram left as a fence; an llms.txt that does not follow the llmstxt.org format or leaves a page out; a cookbook page
+// whose page, Markdown or llms-full.txt is not the bytes of the node file, program and output the cookbook test runs, a
+// fence that names a file and is filled by hand, and a program of the cookbook with no page.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { describeDiagram, parseDiagram, renderDiagram, sizeOf } from '../tools/diagram';
-import { configTables, landingMarkdown, loadDocs, rawMarkdown, TABLE_SECTIONS } from '../tools/docs';
+import { configTables, COOKBOOK, EXAMPLE_ORDER, landingMarkdown, loadDocs, rawMarkdown, SETUPS, TABLE_SECTIONS, withFiles } from '../tools/docs';
 import { llmsFull, llmsTxt } from '../tools/llms';
-import { buildReal, DOCS, SITE } from './support';
+import { buildReal, DOCS, REPO, scratch, SITE } from './support';
 
 const dist = buildReal('examples');
 const docs = loadDocs(DOCS);
+/** The set-ups (the three cards of the home page), and every example in the order of the cards of /docs/. */
 const EXAMPLES = ['directory-as-bucket', 'cache-in-front-of-s3', 'cache-hot-cold'];
+const ALL = [...EXAMPLES, ...COOKBOOK];
 const read = (...p: string[]): string => readFileSync(join(dist, ...p), 'utf8');
 const text = (html: string): string => html.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
 
@@ -100,7 +104,9 @@ test('on a phone the words of a diagram are set larger, so that they stay readab
 // ---- the examples ----
 
 test('each example is a page with what it is for, a diagram, the file, the commands, what to expect and the limits, in that order', () => {
-  for (const name of EXAMPLES) {
+  assert.deepEqual(EXAMPLE_ORDER, ALL);
+  assert.deepEqual(SETUPS, EXAMPLES);
+  for (const name of ALL) {
     const html = read('docs', 'examples', name, 'index.html');
     const headings = [...html.matchAll(/<h2 id="([a-z-]+)"/g)].map((m) => m[1]);
     assert.deepEqual(headings, ['what-it-is-for', 'the-file', 'commands', 'what-to-expect', 'limits'], name);
@@ -143,7 +149,7 @@ test('each diagram shows the arrows its page names, in one vocabulary: solid is 
   assert.equal(dashed('directory-as-bucket'), 1);
   assert.equal(dashed('cache-hot-cold'), 1);
   assert.equal(dashed('cache-in-front-of-s3'), 0);
-  for (const name of EXAMPLES) assert.doesNotMatch(read('docs', 'examples', name, 'index.html'), /freed|dg-ghost/, name);
+  for (const name of ALL) assert.doesNotMatch(read('docs', 'examples', name, 'index.html'), /freed|dg-ghost/, name);
 });
 
 test('a diagram sits in a box that scrolls sideways and can be focused; a card shows an icon of it, with boxes and arrows and no words', () => {
@@ -215,9 +221,9 @@ test('a change to a table of the reference changes the landing page, and a missi
 test('the landing page lists the examples as cards, each a link with its diagram, title and one line', () => {
   const html = read('docs', 'index.html');
   const cards = [...html.matchAll(/<li class="card"><a href="([^"]+)">([\s\S]*?)<\/a><\/li>/g)];
-  assert.deepEqual(cards.map((c) => c[1]), EXAMPLES.map((n) => `/docs/examples/${n}/`));
+  assert.deepEqual(cards.map((c) => c[1]), ALL.map((n) => `/docs/examples/${n}/`));
   for (const c of cards) assert.ok(c[2].includes('<svg class="diagram-svg"') && !c[2].includes('<figcaption>') && /<h3>[^<]+<\/h3><p>[^<]+<\/p>/.test(c[2]), c[1]);
-  assert.match(html, /<h2 id="examples">Examples<\/h2>\n<p>Three complete files/);
+  assert.match(html, /<h2 id="examples">Examples<\/h2>\n<p>Complete files, each with a diagram, the commands to run it, what to expect and where it stops\. The set-ups of a node come first\. The cookbook follows/);
 });
 
 // ---- the Markdown and the files for programs ----
@@ -264,7 +270,7 @@ test('llms.txt follows llmstxt.org: a title, a one-paragraph summary in a quote,
   const links = [...llms.matchAll(/^- \[([^\]]+)\]\((https:\/\/[^)]+)\): .+$/gm)].map((m) => m[2]);
   for (const d of docs) assert.ok(links.includes(`https://tierstore.dev/docs/${d.stem}.md`), `llms.txt does not link ${d.stem}`);
   const examples = llms.slice(llms.indexOf('## Examples'), llms.indexOf('## Optional'));
-  assert.equal(examples.match(/^- \[/gm)?.length, 3);
+  assert.equal(examples.match(/^- \[/gm)?.length, ALL.length);
   assert.ok(llms.includes('(https://komira.ai/research/tierstore)'));
   assert.ok(llms.endsWith('\n') && !llms.includes('\n\n\n'));
 });
@@ -281,4 +287,58 @@ test('llms-full.txt has every page of the docs, in the order of the sidebar, eac
     assert.ok(full.includes(`# ${d.title}\n`), d.title);
   }
   assert.ok(full.length > 100_000, `${full.length} bytes: the pages are in it whole`);
+});
+
+// ---- the cookbook: pages made from the files the cookbook test runs ----
+
+/** The files of a cookbook page, from the repository root: its node file, its program and the program's output. */
+const filesOf = (name: string): string[] => ['toml', 'rs', 'out'].map((ext) => `crates/tierstore-blackbox/examples/${name.replace(/-/g, '_')}.${ext}`);
+const LANG: Readonly<Record<string, string>> = { toml: 'toml', rs: 'rust', out: 'text' };
+
+test('a cookbook page, its Markdown and llms-full.txt carry the node file, the program and the output byte for byte, each fence naming its file', () => {
+  const full = read('llms-full.txt');
+  for (const name of COOKBOOK) {
+    const raw = read('docs', 'examples', `${name}.md`);
+    const html = read('docs', 'examples', name, 'index.html');
+    for (const path of filesOf(name)) {
+      const bytes = readFileSync(join(REPO, path), 'utf8');
+      const fence = `\`\`\`${LANG[path.split('.').pop() as string]} file=${path}\n${bytes}\`\`\`\n`;
+      assert.ok(raw.includes(fence), `${name}.md does not carry ${path} as it is`);
+      assert.ok(full.includes(fence), `llms-full.txt does not carry ${path} as it is`);
+      const shown = [...html.matchAll(/<pre[^>]*>([\s\S]*?)<\/pre>/g)].map((m) => text(m[1]));
+      assert.ok(shown.includes(bytes.slice(0, -1)), `the page of ${name} does not show ${path} as it is`);
+    }
+    assert.match(raw, /\n## Commands\n[\s\S]*?\n```sh\n[\s\S]*?\ncargo run -p tierstore-blackbox --example [a-z_]+ -- /, `${name}: the commands end in the program`);
+  }
+});
+
+test('every program of the cookbook has its page, and every cookbook page its program', () => {
+  const programs = readdirSync(join(REPO, 'crates', 'tierstore-blackbox', 'examples')).filter((f) => f.endsWith('.rs')).map((f) => f.replace(/\.rs$/, '').replace(/_/g, '-')).sort();
+  assert.deepEqual(programs, [...COOKBOOK].sort());
+  const pages = readdirSync(join(DOCS, 'examples')).filter((f) => f.endsWith('.md')).map((f) => f.replace(/\.md$/, ''));
+  assert.deepEqual(pages.filter((p) => !SETUPS.includes(p)).sort(), [...COOKBOOK].sort(), 'a page of docs/examples that is neither a set-up nor in the cookbook');
+});
+
+test('a fence that names a file is that file: a change to the file changes the page, and a fence it cannot fill is an error that says why', () => {
+  const repo = scratch('with-files');
+  mkdirSync(join(repo, 'ex'));
+  writeFileSync(join(repo, 'ex', 'a.toml'), 'x = 1\n');
+  const md = '# T\n\n```toml file=ex/a.toml\n```\n\nAfter.\n';
+  assert.equal(withFiles(md, repo, 'p.md'), '# T\n\n```toml file=ex/a.toml\nx = 1\n```\n\nAfter.\n');
+  writeFileSync(join(repo, 'ex', 'a.toml'), 'x = 2\ny = 3\n');
+  assert.equal(withFiles(md, repo, 'p.md'), '# T\n\n```toml file=ex/a.toml\nx = 2\ny = 3\n```\n\nAfter.\n');
+  assert.equal(withFiles('# T\n\n```toml\nx = 1\n```\n', repo, 'p.md'), '# T\n\n```toml\nx = 1\n```\n', 'a fence that names no file is left as it is');
+  const bad = (page: string, why: RegExp): void => assert.throws(() => withFiles(page, repo, 'p.md'), why);
+  bad('```toml file=ex/a.toml\nx = 1\n```\n', /p\.md, line 1: ex\/a\.toml: a fence that names a file has no body of its own: the file is its body/);
+  bad('```toml file=ex/missing.toml\n```\n', /ex\/missing\.toml: no such file/);
+  bad('```toml file=../a.toml\n```\n', /not a path from the repository root in plain segments/);
+  bad('```toml file=/etc/a.toml\n```\n', /not a path from the repository root in plain segments/);
+  bad('```toml file=ex/../ex/a.toml\n```\n', /not a path from the repository root in plain segments/);
+  bad('```toml file=ex/a.toml', /has no body of its own/);
+  writeFileSync(join(repo, 'ex', 'fence.md'), 'a\n```\nb\n');
+  bad('```text file=ex/fence.md\n```\n', /a line that starts with ```, which would close the fence/);
+  writeFileSync(join(repo, 'ex', 'open.txt'), 'no newline');
+  bad('```text file=ex/open.txt\n```\n', /empty or does not end in a newline/);
+  writeFileSync(join(repo, 'ex', 'empty.txt'), '');
+  bad('```text file=ex/empty.txt\n```\n', /empty or does not end in a newline/);
 });

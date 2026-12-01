@@ -2,11 +2,12 @@
 
 The black-box test of a released `tierstore`: the binary of the package under test, started with a
 node file of the farm's shape and driven only from outside, as the job agent drives its mount
-provider. None of the node's runtime is linked in (the driver links the tree-list format, to write
-trees, and the provider's messages): it sees the node's provider socket, its mount, the `/metricz`
+provider. None of the node's runtime is used by the driver (it uses the tree-list format, to write
+trees, and the provider's messages; the package links the server only for `cookbook-tierstore`,
+below): it sees the node's provider socket, its mount, the `/metricz`
 of its S3 front, its process (`/proc/<pid>/status`, signals) and the files of its cache directory.
 
-Three programs:
+Three programs (and a fourth, `cookbook-tierstore`, for the cookbook below):
 
 - `tierstore-blackbox`, the driver. It runs the cases below, each against a node of its own in
   `<scratch>/<case>`, prints `PASS <case>: ...` or `FAIL <case>: ...` for each, and exits 0 when
@@ -191,3 +192,31 @@ fails `mount taken away`: it looked at its mount once, at its start, and answere
 with no mount. The steps are tested against a model of a Mac and a node (`src/mac/model.rs`), which
 is each of those releases by a switch. The real Mac's parts are tested on any system
 (`src/mac/real_tests.rs`).
+
+## The cookbook
+
+The cookbook pages of the guide (`crates/tierstore/docs/examples/`, the pages after the set-ups in
+the site's `COOKBOOK` list, `crates/tierstore/site/tools/docs.ts`) are each a program of
+`examples/` and run here as they are written, by `tests/cookbook`, an ordinary test target of this
+package (so on the farm in `//:ci`, and in `ci.yml`). The page is the source of what runs:
+
+- its `## Commands` block is the script. `tests/cookbook/commands.rs` reads it in a small grammar
+  (`mkdir -p`, a key file by `printf` or a `cat` heredoc, `chmod 600`, `tierstore --config <file> &`,
+  then `cargo run -p tierstore-blackbox --example <name> -- <args>`) and refuses any other line;
+- the node file the node starts on, the program and the output it must print are the files the page
+  shows (`examples/<name>.toml`, `.rs`, `.out`): the page names each in a fence the site fills with
+  the file's bytes, so the page, its Markdown and `llms-full.txt` carry what the test ran.
+
+`tests/cookbook/rig.rs` puts four things of the test in place of the reader's: a scratch directory
+for `/srv/tierstore-example`, a free port for `127.0.0.1:9400`, the loopback S3 service of
+`objstore_s3::s3::fake` for an S3-compatible store at `http://127.0.0.1:9000` (and `:9001`), which
+refuses any request not signed with the key the node file gives that tier, and for `tierstore` this
+commit's binary: `cookbook-tierstore` (`src/bin/cookbook-tierstore.rs`) is the `tierstore` crate's
+`main` under another name, since a test reaches only its own package's programs. The node binds TCP
+on loopback only, with no Unix socket, mount or network, so a farm action runs it. A test passes
+when the program's output equals the `.out` file byte for byte.
+
+A program is the reader's to copy: one file, the AWS SDK for Rust with its plain-HTTP client, a
+`run` that writes to any `Write`, and a `main` that passes it the command line and stdout. To add a
+page: write the four files, add the page's name to `COOKBOOK`, and add its program to
+`tests/cookbook/main.rs`.

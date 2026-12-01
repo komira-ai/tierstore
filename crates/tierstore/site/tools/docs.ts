@@ -11,17 +11,36 @@
 // are the pages under /docs/examples/. docs/index.md is the landing page, /docs/: the tables of every configuration
 // table are copied into it from configuration.md when the pages are loaded, so the list on the landing page cannot
 // differ from the reference. The Markdown each page is made from is also served as it is (rawMarkdown), for programs.
+//
+// A fence whose info names a file of the repository and that is closed at once (```rust file=crates/x/examples/y.rs,
+// then ```) is that file: its text is put inside the fence when the pages are loaded (withFiles), so the page, its
+// Markdown and llms-full.txt carry the bytes of the file a test runs, and no copy of it is written by hand.
 
 import { existsSync, readdirSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { join, resolve } from 'path';
 import { describeDiagram, parseDiagram, renderDiagram } from './diagram';
 import { escapeText } from './layout';
 import { DOMAIN, type Page } from './pages';
 
 /** The guide's pages after the configuration pages, in the order they read; any other page of docs/ follows, by name. */
 export const DOC_ORDER: readonly string[] = ['overview', 'configure', 'install', 'keys', 'operations', 'troubleshooting', 'limits', 'metrics', 'update-hook', 'clients'];
+/** The examples that are a node's whole set-up, which the home page shows as its three cards. */
+export const SETUPS: readonly string[] = ['directory-as-bucket', 'cache-in-front-of-s3', 'cache-hot-cold'];
+/** The cookbook: examples whose commands, node file, program and output the cookbook test of tierstore-blackbox runs. */
+export const COOKBOOK: readonly string[] = [
+  'put-and-get',
+  'create-only-puts',
+  'range-reads',
+  'presigned-urls',
+  'read-through-cache',
+  'metrics-scrape',
+  'disk-in-front-of-a-bucket',
+  'ci-cache',
+  'content-addressed-cache',
+  'multipart-upload',
+];
 /** The examples, in the order the pages and the cards list them. */
-export const EXAMPLE_ORDER: readonly string[] = ['directory-as-bucket', 'cache-in-front-of-s3', 'cache-hot-cold'];
+export const EXAMPLE_ORDER: readonly string[] = [...SETUPS, ...COOKBOOK];
 /** The page that is /docs/ itself, and the page that is the reference of every key. */
 export const LANDING = 'index';
 export const REFERENCE = 'configuration';
@@ -248,13 +267,54 @@ function stemsOf(dir: string): string[] {
   return [...lead, ...examples, ...guide];
 }
 
+/** The repository `dir` is in: the nearest directory above it that has .github/workflows. */
+export function repoOf(dir: string): string {
+  for (let d = resolve(dir); ; d = resolve(d, '..')) {
+    if (existsSync(join(d, '.github', 'workflows'))) return d;
+    if (resolve(d, '..') === d) throw new Error(`docs: no repository (.github/workflows) above ${dir}`);
+  }
+}
+
+/**
+ * `md` with each fence that names a file (```<lang> file=<path>, closed by the next line) holding that file's text.
+ * The path is from the repository root `repo`, in plain segments. A file that is missing or empty, does not end in a
+ * newline or has a line that would close the fence is an error, and so is a fence that names a file and has a body
+ * of its own: the file is the only copy, and a copy kept in the page by hand would go stale.
+ */
+export function withFiles(md: string, repo: string, name: string): string {
+  const lines = md.split('\n');
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const named = /^```[a-z]+ file=(.*)$/.exec(lines[i]);
+    if (named === null) {
+      out.push(lines[i]);
+      continue;
+    }
+    const path = named[1];
+    const fail = (why: string): never => {
+      throw new Error(`docs: ${name}, line ${i + 1}: ${path}: ${why}`);
+    };
+    if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*(\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$/.test(path)) fail('not a path from the repository root in plain segments');
+    if (lines[i + 1] !== '```') fail('a fence that names a file has no body of its own: the file is its body');
+    const file = join(repo, path);
+    if (!existsSync(file)) fail('no such file');
+    const text = readFileSync(file, 'utf8');
+    if (text === '' || !text.endsWith('\n')) fail('the file is empty or does not end in a newline');
+    if (/^```/m.test(text)) fail('the file has a line that starts with ```, which would close the fence');
+    out.push(lines[i], ...text.slice(0, -1).split('\n'), '```');
+    i++;
+  }
+  return out.join('\n');
+}
+
 /** Every page of `dir` (docs/*.md and docs/examples/*.md): the landing page, the reference, the examples, then the rest of the guide. */
 export function loadDocs(dir: string): Doc[] {
   const stems = stemsOf(dir);
   const known = new Set(stems);
   const config = readFileSync(join(dir, `${REFERENCE}.md`), 'utf8');
+  const repo = repoOf(dir);
   return stems.map((stem) => {
-    const source = readFileSync(join(dir, `${stem}.md`), 'utf8');
+    const source = withFiles(readFileSync(join(dir, `${stem}.md`), 'utf8'), repo, `docs/${stem}.md`);
     const md = stem === LANDING ? landingMarkdown(source, config) : source;
     return { stem, md, ...renderMarkdown(md, known, `docs/${stem}.md`) };
   });
@@ -275,9 +335,10 @@ function docsNav(docs: readonly Doc[], current: string | null): string {
   return `<details class="docs-menu" open>\n<summary>Docs menu</summary>\n<nav class="docs-nav" aria-label="Guide">\n${group('Configure', lead)}\n${group('Examples', examples)}\n${group('More guides', guide)}\n</nav>\n</details>`;
 }
 
-/** The examples as cards, each with its picture small: for the docs landing page and the home page. */
-export function exampleCards(docs: readonly Doc[]): string {
-  const cards = docs.filter((d) => isExample(d.stem)).map((d) => {
+/** The examples as cards, each with its picture small: every example for the docs landing page, and the set-ups alone (`only`) for the home page. */
+export function exampleCards(docs: readonly Doc[], only?: readonly string[]): string {
+  const shown = (d: Doc): boolean => isExample(d.stem) && (only === undefined || only.includes(d.stem.slice('examples/'.length)));
+  const cards = docs.filter(shown).map((d) => {
     const fence = /```diagram\n([\s\S]*?)```/.exec(d.md);
     if (fence === null) throw new Error(`docs: ${d.stem} has no diagram`);
     const picture = renderDiagram(parseDiagram(fence[1], d.stem), false, true);

@@ -3551,6 +3551,9 @@ dependencies = [
 name = "tierstore-blackbox"
 version = "0.1.0"
 dependencies = [
+ "aws-sdk-s3",
+ "aws-smithy-http-client",
+ "base64 0.23.1",
  "bytes",
  "clap",
  "hex",
@@ -3560,6 +3563,8 @@ dependencies = [
  "objstore-s3 0.1.0",
  "prost",
  "rustix",
+ "serde_json",
+ "sha2 0.11.0",
  "thiserror",
  "tierstore 0.3.0",
  "tierstore-list 0.1.0",

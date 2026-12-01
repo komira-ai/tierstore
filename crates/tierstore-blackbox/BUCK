@@ -3,11 +3,15 @@ load("//:buildrules.bzl", "cargo_package")
 load(":blackbox.bzl", "blackbox_driver", "release_file")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
-# declared: the farm's Mac node file, which the tests of `tierstore-mac-check` (src/mac) install.
+# declared: the farm's Mac node file, which the tests of `tierstore-mac-check` (src/mac) install;
+# and, for the cookbook test (tests/cookbook), the cookbook's programs, node files and outputs
+# (examples/), which it reads in, and the pages of the guide whose commands it runs.
 cargo_package(
     path = ".",
     extra_srcs = [
+        "//crates/tierstore:docs/examples",
         "//crates/tierstore:tests/live_configs/mac-build-node.toml",
+        "examples",
     ],
 )
 

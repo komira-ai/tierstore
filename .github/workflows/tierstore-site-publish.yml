@@ -33,6 +33,7 @@ on:
   push:
     branches: [main]
     paths:
+      - crates/tierstore-blackbox/examples/**
       - crates/tierstore/site/**
       - crates/tierstore/docs/**
       - crates/tierstore/src/**

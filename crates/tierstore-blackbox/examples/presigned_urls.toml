@@ -1,0 +1,18 @@
+[[interface]]
+type   = "s3"
+params = { addresses = ["127.0.0.1:9400"] }
+
+[server]
+proxy_id          = "cookbook"
+bucket            = "cookbook"
+access_key_file   = "/srv/tierstore-example/access.key"
+presign_key_files = ["/srv/tierstore-example/uploads.key"]
+
+[hot_store]
+kind   = "dir"
+path   = "/srv/tierstore-example/hot"
+budget = "64MiB"
+
+[cold_store]
+kind = "dir"
+path = "/srv/tierstore-example/cold"

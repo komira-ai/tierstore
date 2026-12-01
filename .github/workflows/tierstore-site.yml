@@ -15,6 +15,7 @@ name: tierstore-site
 on:
   pull_request:
     paths:
+      - crates/tierstore-blackbox/examples/**
       - crates/tierstore/site/**
       - crates/tierstore/docs/**
       - crates/tierstore/src/**
@@ -23,6 +24,7 @@ on:
   push:
     branches: [main]
     paths:
+      - crates/tierstore-blackbox/examples/**
       - crates/tierstore/site/**
       - crates/tierstore/docs/**
       - crates/tierstore/src/**

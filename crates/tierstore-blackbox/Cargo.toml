@@ -30,6 +30,14 @@ path = "src/bin/fake-s3.rs"
 name = "tierstore-mac-check"
 path = "src/bin/mac-check.rs"
 
+# The `tierstore` binary of this commit under another name, for the cookbook test
+# (tests/cookbook): it forwards to the same `tierstore::server::cli::main` that the `tierstore`
+# crate's own binary does, so the test starts the node each page's commands start. A program of
+# this package, because a test reaches only its own package's binaries.
+[[bin]]
+name = "cookbook-tierstore"
+path = "src/bin/cookbook-tierstore.rs"
+
 [dependencies]
 bytes.workspace = true
 clap.workspace = true
@@ -45,9 +53,9 @@ prost.workspace = true
 # SIGTERM to a process the rig started, and the size of a file system (`statvfs`).
 rustix = { workspace = true, features = ["fs", "process"] }
 thiserror.workspace = true
-# The tree lists the trees are written as: the version 2 list and its key (no feature: the
-# format alone, no server).
-tierstore.workspace = true
+# The tree lists the trees are written as: the version 2 list and its key. `server` for
+# `cookbook-tierstore`, which is the `tierstore` binary; the driver uses the format alone.
+tierstore = { workspace = true, features = ["server"] }
 # The L2 sidecar beside each list, as a CAS service writes it.
 tierstore-list.workspace = true
 # The provider's messages and the paths of its methods.
@@ -59,6 +67,15 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-mu
 tonic = { workspace = true, features = ["codegen"] }
 
 [dev-dependencies]
+# The cookbook's programs (examples/, read into tests/cookbook): the AWS SDK for Rust with its own
+# plain-HTTP client, sha2 and base64 for a checksum, and serde_json for a key file in JSON. A
+# request the SDK does not send (a presigned URL, `/metricz`) goes over hyper, as src/http.rs
+# sends its own.
+aws-sdk-s3.workspace = true
+aws-smithy-http-client.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 # The provider's server trait, for the provider the tests serve on a socket of their own.
 tierstore-trees-api = { workspace = true, features = ["server"] }
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }

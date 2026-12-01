@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { dirname, join, resolve } from 'path';
 import { checkDist, importsOf, INSTALL_SCRIPT, listFiles } from './check-dist';
 import { renderPage, STYLESHEETS } from './layout';
-import { docsPages, exampleCards, loadDocs, rawMarkdown } from './docs';
+import { docsPages, exampleCards, loadDocs, rawMarkdown, SETUPS } from './docs';
 import { llmsFull, llmsTxt, rawPath } from './llms';
 import { highlightBlocks } from './highlight';
 import { renderTabs } from './tabs';
@@ -108,7 +108,7 @@ export function buildSite(opts: BuildOptions): { id: string; files: string[] } {
   rmSync(opts.outDir, { recursive: true, force: true });
   for (const [path, bytes] of assets) write(join(opts.outDir, 'assets', id, path), bytes);
   for (const page of pages) {
-    const copy = (page.html ?? readFileSync(join(opts.contentDir, `${page.source}.html`), 'utf8')).replace(EXAMPLE_CARDS, exampleCards(docs));
+    const copy = (page.html ?? readFileSync(join(opts.contentDir, `${page.source}.html`), 'utf8')).replace(EXAMPLE_CARDS, exampleCards(docs, SETUPS));
     const main = highlightBlocks(rewriteLinks(renderTabs(copy), pages));
     write(join(opts.outDir, outPath(page.route)), renderPage(page, main, refs));
   }
