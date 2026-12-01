@@ -261,30 +261,32 @@ fn locked_cache(rig: &Rig) -> LocalCache {
 /// node's cache, which the cache does not take while it has no write role (it lost the lock of its
 /// directory), the readers still answer: a request the kernel sends once the quiesce waits is
 /// answered. Once the cache takes the lock again the announcement is made, the quiesce returns
-/// with the core held, reads nothing more, and a resume answers what waited. Catches a quiesce
-/// that stops the readers before it waits for the announcement, which leaves the mount answering
-/// nothing for as long as the cache has no write role.
+/// with the core held, reads nothing more, and a resume answers what waited. The announcement is
+/// the one the start's own thread sends (`core_of`), over a cache that was read-only before the
+/// start, so that one attempt is being sent, and waits for the write role, from the first look.
+/// Catches a quiesce that stops the readers before it waits for the announcement, which leaves the
+/// mount answering nothing for as long as the cache has no write role.
 #[test]
 fn the_readers_answer_while_a_hand_over_waits_for_the_announcement() {
     let (rig, mut settings) = left_behind("tfs-rec-quiesce-announce", false);
     // Longer than the test: the announcement ends by the write role coming back, not by its wait.
     settings.fetch_timeout = Duration::from_secs(600);
     let cache = locked_cache(&rig);
+    // The cache loses its lock file before the start: read-only until its next tick takes the
+    // lock again. The start's thread then finds it so at its one attempt.
+    std::fs::remove_file(rig.cache.join(".lock")).unwrap();
+    assert_eq!(cache.tick().unwrap(), Tick::Lost);
+    let _back = OnDrop(|| {
+        let _ = cache.tick();
+    });
     let calls = Calls {
         cache: cache.clone(),
         trees: None,
         runtime: rig.work.handle(),
     };
     let (device, kernel) = fakedev::pair();
-    let running = Arc::new(adopt_over(&calls, &settings, device, false));
-    // The cache loses its lock file: read-only until its next tick takes the lock again.
-    std::fs::remove_file(rig.cache.join(".lock")).unwrap();
-    assert_eq!(cache.tick().unwrap(), Tick::Lost);
-    let _back = OnDrop(|| {
-        let _ = cache.tick();
-    });
     let watchers = cache.mode_watchers();
-    running.core().tell_live_later().unwrap();
+    let running = Arc::new(adopt_over(&calls, &settings, device, false));
     until(|| cache.mode_watchers() > watchers && running.core().announcing());
     let quiescing = Arc::clone(&running);
     let quiesce = std::thread::spawn(move || quiescing.quiesce());
