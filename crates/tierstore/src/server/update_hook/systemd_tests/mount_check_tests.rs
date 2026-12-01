@@ -25,7 +25,7 @@ fn cut_over() -> SystemdFake {
 /// that reports such a release healthy because it is active and answers `/readyz`, so that a
 /// rollout converges on it while every job of that form fails.
 #[test]
-fn verify_fails_when_the_mount_provider_refuses_the_tree_for_want_of_a_sidecar() {
+fn verify_fails_when_the_mount_provider_refuses_the_tree_for_want_of_a_manifest() {
     let fake = cut_over();
     let p = params(NEW, Some(OLD));
     let reason = "tree list not supported: missing_sidecar";

@@ -161,14 +161,7 @@ impl Bench {
 
     /// A request to place the small tree as an image at `at`, with its image not staged.
     pub(in crate::server) fn image_request(&self, at: Vec<Location>) -> ImageRequest {
-        let bytes = self.image_bytes();
-        ImageRequest {
-            digest: TreeDigest::of(&bytes),
-            image: open_image(bytes),
-            at,
-            ttl: None,
-            staged: None,
-        }
+        image_request_of(&self.list(), at)
     }
 
     /// Reads the whole pack through the cache, which keeps it as an object.
@@ -177,6 +170,18 @@ impl Bench {
             .get(&self.pack.key)
             .await
             .expect("a whole read of the pack");
+    }
+}
+
+/// A request to place the tree `list` as an image at `at`, with its image not staged.
+pub(in crate::server) fn image_request_of(list: &TreeList, at: Vec<Location>) -> ImageRequest {
+    let bytes = Bytes::from(list.encode_v2().expect("an encoding"));
+    ImageRequest {
+        digest: TreeDigest::of(&bytes),
+        image: open_image(bytes),
+        at,
+        ttl: None,
+        staged: None,
     }
 }
 

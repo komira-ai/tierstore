@@ -65,7 +65,7 @@ fn files_of(rig: &Rig, hex: &str) -> (bool, bool) {
 /// reads it as it reads any `cas/l` object), and that a sidecar of origin `span`, which an earlier
 /// release wrote, still reads as one.
 #[tokio::test]
-async fn an_object_sidecar_has_no_origin_and_a_span_sidecar_still_reads() {
+async fn an_object_entry_has_no_origin_and_a_span_entry_still_reads() {
     let rig = Rig::new("tnames-origin");
     let body = pattern(500);
     let sha = digest(&body);

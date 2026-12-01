@@ -6,6 +6,8 @@
 //! The core's requests block on the tasks of the cache that run on the test's runtime: run the
 //! test on a runtime of more than one thread and call the core through [`Live::on_core`].
 
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +19,8 @@ use crate::server::local_cache::trees::testing::Bench;
 use crate::server::local_cache::trees::{Created, Location, TreeStore};
 use crate::{Clock, Mono};
 
+#[cfg(target_os = "linux")]
+use super::config::FsSettings;
 use super::core::{Core, Looked, Settings};
 use super::in_process::InProcess;
 use super::ino;
@@ -41,6 +45,9 @@ pub(in crate::server) struct Live {
     /// How long the core waits for an answer.
     fetch_timeout: Duration,
     pub runtime: PathBuf,
+    /// The directory a test mounts the core's file system at.
+    #[cfg(target_os = "linux")]
+    pub mountpoint: PathBuf,
     /// Last: the directories go after everything in them.
     _dir: TestDir,
 }
@@ -49,9 +56,15 @@ impl Live {
     /// A bench called `name`, and a core that counts lookups and calls the bench's cache and
     /// tree store.
     pub(in crate::server) async fn new(name: &str) -> Self {
+        Self::owned(name, OWNER).await
+    }
+
+    /// [`Live::new`], whose entries report `owner`: a test that mounts the core as the user of
+    /// the tests gives that user, so that the kernel's checks of the modes pass for them.
+    pub(in crate::server) async fn owned(name: &str, owner: (u32, u32)) -> Self {
         let bench = Bench::new(name).await;
         let cache = bench.rig.cache.clone();
-        Self::made(bench, name, (cache, FETCH_TIMEOUT)).await
+        Self::made(bench, name, (cache, FETCH_TIMEOUT, owner)).await
     }
 
     /// A bench called `name`, and a core that calls the tree store of the bench and `cache_of` the
@@ -64,13 +77,13 @@ impl Live {
     ) -> Self {
         let bench = Bench::new(name).await;
         let cache = cache_of(&bench);
-        Self::made(bench, name, (cache, fetch_timeout)).await
+        Self::made(bench, name, (cache, fetch_timeout, OWNER)).await
     }
 
     async fn made(
         bench: Bench,
         name: &str,
-        (cache, fetch_timeout): (LocalCache, Duration),
+        (cache, fetch_timeout, owner): (LocalCache, Duration, (u32, u32)),
     ) -> Self {
         let dir = TestDir::under(std::env::temp_dir(), &format!("{name}-fs"));
         let runtime = dir.path().join("run");
@@ -82,7 +95,7 @@ impl Live {
         let asks = Self::asks_of((&cache, &bench.store), fetch_timeout);
         let core = Arc::new(Core::new(
             Settings {
-                owner: OWNER,
+                owner,
                 cache_path: bench.rig.config.path.clone(),
                 mount_id: MOUNT.to_owned(),
                 generation: 1,
@@ -101,7 +114,32 @@ impl Live {
             cache,
             fetch_timeout,
             runtime,
+            #[cfg(target_os = "linux")]
+            mountpoint,
             _dir: dir,
+        }
+    }
+
+    /// Settings of the file system over the scratch directories of the core: the mount point, the
+    /// runtime directory and the cache's.
+    #[cfg(target_os = "linux")]
+    pub(in crate::server) fn settings(&self) -> FsSettings {
+        FsSettings {
+            mountpoint: self.mountpoint.clone(),
+            runtime_dir: self.runtime.clone(),
+            control_socket: self.runtime.join("control.sock"),
+            client_group: std::fs::metadata(&self.runtime).unwrap().gid(),
+            owner: self.core.settings().owner,
+            cache_path: self.bench.rig.config.path.clone(),
+            fetch_timeout: FETCH_TIMEOUT,
+            threads: 4,
+            handoff_wait: Duration::from_secs(30),
+            recover_wait: Duration::from_secs(30),
+            tree_idle: TREE_IDLE,
+            tree_list_ram_bytes: TREE_LIST_RAM,
+            allow_other: false,
+            nfs: super::nfs::config::NfsSettings::default(),
+            put: None,
         }
     }
 

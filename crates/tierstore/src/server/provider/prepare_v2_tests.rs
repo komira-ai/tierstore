@@ -106,7 +106,7 @@ fn break_entry(bytes: &mut [u8], index: usize) {
 /// projection, named by the tree id, the digest of the key the job names; that the sidecar is read
 /// once and the list `cas/l/<id>` never; and that nothing is counted as refused.
 #[tokio::test]
-async fn a_tree_run_to_its_end_from_its_sidecar_is_placed_as_its_list_and_served() {
+async fn a_tree_run_to_its_end_from_its_manifest_is_placed_as_its_list_and_served() {
     let rig = Rig::new("prov-v2-ready").await;
     let key = rig.key.clone();
     let (job, seen) = held(&rig, "js.2", &key);

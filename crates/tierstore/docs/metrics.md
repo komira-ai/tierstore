@@ -434,15 +434,15 @@ but refuses the aborts.
 
 The mount provider holds a source from its `Prepare` to its `Release` or a `Sweep`, at most
 `trees.max_sources` of them: a `Prepare` of a new source past that is answered `UNAVAILABLE`. A
-preparation holds its tree's sidecar whole (at most 256 MiB) and the walk of it while it reads the
-sidecar and makes the tree, so at most `trees.prepare_concurrency` do that at once; the others wait
+preparation holds its tree's manifest whole (at most 256 MiB) and the walk of it while it reads the
+manifest and makes the tree, so at most `trees.prepare_concurrency` do that at once; the others wait
 for a turn, and a `Mount` of their source waits for them as for any preparation.
 
 | name | type | labels | value |
 |---|---|---|---|
 | `tierstore_provider_sources` | gauge | none | the sources the provider holds now |
 | `tierstore_provider_sources_limit` | gauge | none | the most it holds, `trees.max_sources` as the node started with it |
-| `tierstore_provider_preparing` | gauge | none | the preparations that read their sidecar or make their tree now |
+| `tierstore_provider_preparing` | gauge | none | the preparations that read their manifest or make their tree now |
 | `tierstore_provider_preparing_limit` | gauge | none | the most that do at once, `trees.prepare_concurrency` as the node started with it |
 | `tierstore_provider_prepare_refused_total` | counter | none | the `Prepare` calls of a new source refused because the provider held `trees.max_sources` |
 
@@ -622,15 +622,15 @@ one that serves no provider.
 
 | name | type | labels | what it says |
 |---|---|---|---|
-| `tierstore_list_refused_total` | counter | `reason`: `v1_list`, `missing_sidecar`, `unknown_cell_digest`, `unknown_version` | the preparations refused because the store has no sidecar of the tree (`missing_sidecar`), or the object at the sidecar's key is a version 1 or 2 list (`v1_list`) or an L2 list of a major version or a cell digest function this release does not read |
+| `tierstore_list_refused_total` | counter | `reason`: `v1_list`, `missing_sidecar`, `unknown_cell_digest`, `unknown_version` | the preparations refused because the store has no manifest of the tree (`missing_sidecar`), or the object at the manifest's key is an older manifest format (`v1_list`: a version 1 or 2 list) or a manifest of a major version or a cell digest function this release does not read |
 
 What it does not count:
 
 - A sidecar that is there and refused as malformed (another tree's, a projection that does not hash to the id, a cell shift other than 20): the provider's log line names it.
 - A `Mount` asked again of a refused source: a preparation is counted once.
 
-Trees with no sidecar, over a day: each fails the job's start, so this stays at zero when the CAS
-service writes the sidecar of every tree:
+Trees with no manifest, over a day: each fails the job's start, so this stays at zero when the CAS
+service writes the manifest of every tree:
 
 ```promql
 sum(increase(tierstore_list_refused_total{reason="missing_sidecar"}[1d]))
@@ -649,7 +649,7 @@ provider.
 
 | name | type | labels | what it says |
 |---|---|---|---|
-| `tierstore_provider_unavailable_total` | counter | `reason`: `no_fs`, `not_ready`, `not_prepared_here`, `tree_gone`, `read_failed`, `store_failed`, `not_released`, `no_read_path` | the provider's answers `UNAVAILABLE`: a `Prepare` or `Mount` of a provider whose mount no process serves (`no_fs`; a file with a mount provider and no `fs` interface is refused at load, so a node that started does not count it); a `Mount` whose tree was not placed within its wait (`not_ready`), of a source this process has no preparation and finds no placement of, as after a restart between the agent's `Prepare` and `Mount` (`not_prepared_here`), whose placement ended without a release (`tree_gone`), whose preparation could not read the tree's sidecar (`read_failed`), or whose tree list the read path could not map as an image (`read_failed`, the sidecar is read again), or whose tree the store could not make now, such as at `trees.max_placements`, or whose session the read path could not open now, such as when the evictor's admission refuses its bytes (`store_failed`, the next `Mount` tries again); a `Release` or `Sweep` whose placement the store could not remove now (`not_released`); a `Prepare` or `Mount` of a provider over a cache with no read path, the node's file having no `[cache]` table (`no_read_path`). A `Prepare` refused at `trees.max_sources` is counted in `tierstore_provider_prepare_refused_total` instead |
+| `tierstore_provider_unavailable_total` | counter | `reason`: `no_fs`, `not_ready`, `not_prepared_here`, `tree_gone`, `read_failed`, `store_failed`, `not_released`, `no_read_path` | the provider's answers `UNAVAILABLE`: a `Prepare` or `Mount` of a provider whose mount no process serves (`no_fs`; a file with a mount provider and no `fs` interface is refused at load, so a node that started does not count it); a `Mount` whose tree was not placed within its wait (`not_ready`), of a source this process has no preparation and finds no placement of, as after a restart between the agent's `Prepare` and `Mount` (`not_prepared_here`), whose placement ended without a release (`tree_gone`), whose preparation could not read the tree's manifest (`read_failed`), or whose manifest the read path could not map as an image (`read_failed`, the manifest is read again), or whose tree the store could not make now, such as at `trees.max_placements`, or whose session the read path could not open now, such as when the evictor's admission refuses its bytes (`store_failed`, the next `Mount` tries again); a `Release` or `Sweep` whose placement the store could not remove now (`not_released`); a `Prepare` or `Mount` of a provider over a cache with no read path, the node's file having no `[cache]` table (`no_read_path`). A `Prepare` refused at `trees.max_sources` is counted in `tierstore_provider_prepare_refused_total` instead |
 
 What it does not count: a start the agent fails on its own look at the directory the provider
 answered (the agent's failure text says so), and the waits a `Mount` ends with its directory.

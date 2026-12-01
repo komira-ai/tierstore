@@ -161,7 +161,7 @@ async fn the_check_passes_against_the_real_provider_and_leaves_no_placement() {
 /// with `provider_refused` and the provider's own reason, and leaves no placement. Catches a
 /// verify that passes a node whose provider refuses the tree.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_real_provider_that_refuses_the_tree_for_want_of_a_sidecar_fails_the_check() {
+async fn a_real_provider_that_refuses_the_tree_for_want_of_a_manifest_fails_the_check() {
     let served = Served::start("hook-prov-refuse", true).await;
     let done = checked(&served).await.expect_err("the check fails");
     assert_eq!(done.outcome, Outcome::Failure);

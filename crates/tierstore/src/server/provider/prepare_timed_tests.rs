@@ -195,7 +195,7 @@ async fn a_tree_this_process_did_not_place_is_answered_with_no_times() {
 /// of the sidecar that found none), samples no parse, no place and no whole, and that its `Mount`
 /// is refused with the reason and no times.
 #[tokio::test]
-async fn a_tree_with_no_sidecar_samples_the_steps_it_took_and_answers_no_times() {
+async fn a_tree_with_no_manifest_samples_the_steps_it_took_and_answers_no_times() {
     let rig = Rig::new("prov-timed-unlisted").await;
     let key = rig.put_bytes(&bare(&rig).encode_v2().unwrap()).await;
     let refused = "tree list not supported: missing_sidecar";

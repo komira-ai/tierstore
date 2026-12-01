@@ -74,7 +74,7 @@ async fn a_sidecar_not_in_the_cache_is_one_get_and_no_head_and_kept_for_the_next
 /// it), is placed nowhere and served from nowhere, and that its list `cas/l/<id>`, which the store
 /// holds, is never asked for.
 #[tokio::test]
-async fn a_tree_with_no_sidecar_is_one_get_of_it_and_refused_with_no_read_of_its_list() {
+async fn a_tree_with_no_manifest_is_one_get_of_it_and_refused_with_no_read_of_an_older_format() {
     let rig = lazy("prov-reads-list").await;
     let mut list = list_of(&rig.bench.pack);
     list.entries.push(member(&rig.bench.pack, "more", 1, 0o644));
@@ -105,7 +105,7 @@ async fn a_tree_with_no_sidecar_is_one_get_of_it_and_refused_with_no_read_of_its
 /// provider remembers nothing of the refusal), each preparation refused alike and counted once
 /// under `missing_sidecar`.
 #[tokio::test]
-async fn a_tree_with_no_sidecar_is_asked_for_its_sidecar_by_every_preparation() {
+async fn a_tree_with_no_manifest_is_asked_for_its_manifest_by_every_preparation() {
     let rig = lazy("prov-reads-again").await;
     // A list of its own (the rig's has its sidecar in the store), stored with none.
     let mut list = list_of(&rig.bench.pack);

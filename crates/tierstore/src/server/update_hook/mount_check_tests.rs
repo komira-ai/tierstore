@@ -79,7 +79,7 @@ fn a_check_that_passes_makes_every_call_in_order_and_leaves_nothing() {
 /// key, the status and the provider's reason in full, and that the source is released before the
 /// check ends. Catches a verify that passes a release whose provider refuses every job's tree.
 #[test]
-fn a_refusal_of_the_tree_for_want_of_a_sidecar_fails_the_check_and_releases_it() {
+fn a_refusal_of_the_tree_for_want_of_a_manifest_fails_the_check_and_releases_it() {
     let provider = FakeProvider::default();
     let reason = "tree list not supported: missing_sidecar";
     provider.answer("Mount", 0, ProviderCode::FailedPrecondition, reason);

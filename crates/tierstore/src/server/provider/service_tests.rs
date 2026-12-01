@@ -237,7 +237,7 @@ async fn the_four_calls_are_answered_over_the_socket() {
 /// the list is never read, the refusal is counted under `missing_sidecar` once for each
 /// preparation, and nothing is placed.
 #[tokio::test]
-async fn a_tree_with_no_sidecar_is_refused_over_the_socket_and_counted() {
+async fn a_tree_with_no_manifest_is_refused_over_the_socket_and_counted() {
     let rig = Rig::new("prov-no-sidecar").await;
     let place = Place::new("prov-no-sidecar");
     let served = Served::start(&rig.provider, &rig.bench.rig.cache, &place.path);

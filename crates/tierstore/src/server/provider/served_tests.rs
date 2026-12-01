@@ -463,7 +463,7 @@ async fn with_none_the_first_mount_answers_the_refusal_of_the_admission() {
 /// refused (`tree list not supported: missing_sidecar`) and is not served: the read path knows
 /// nothing of the source and no pack is asked for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_tree_with_no_sidecar_is_refused_and_not_served_from_the_read_path() {
+async fn a_tree_with_no_manifest_is_refused_and_not_served_from_the_read_path() {
     let (rig, served) = roomy("prov-served-no-sidecar").await;
     // A list of its own (the rig's has its sidecar in the store), stored with none.
     let mut list = super::testing::list_of(&rig.bench.pack);
