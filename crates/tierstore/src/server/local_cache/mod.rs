@@ -278,10 +278,12 @@ use stream::eager;
 /// The most an uncached object may be, for a ranged read of it to fill the whole of it.
 pub const WHOLE_FILL_LIMIT: u64 = 64 << 20;
 
-/// The bytes a fill reads from the upstream at a time.
+/// The bytes a fill reads from the upstream at a time: no key of the file sets it (the
+/// `local_cache.fill_chunk` of the release before is warned about and ignored).
 pub const FILL_CHUNK: u64 = 8 << 20;
 
-/// The fills that may run at once, unless the settings say otherwise.
+/// The fills that may run at once: no key of the file sets it (the
+/// `local_cache.max_concurrent_fills` of the release before is warned about and ignored).
 pub const MAX_CONCURRENT_FILLS: usize = 4;
 
 /// The keys a read-only cache remembers it deleted or replaced, unless the settings say

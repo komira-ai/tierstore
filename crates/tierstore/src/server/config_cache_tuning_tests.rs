@@ -8,7 +8,7 @@ use super::super::config_cache::{CacheSettings, LocalCacheTable};
 use super::super::config_testing::DEFAULTS;
 use super::super::config_unknown::fields_of;
 use super::super::local_cache::{
-    CacheConfig, FILL_CHUNK, FORGET_LIMIT, LOCK_INTERVAL, PASS_INTERVAL, SCRUB_TICK,
+    CacheConfig, FORGET_LIMIT, LOCK_INTERVAL, PASS_INTERVAL, SCRUB_TICK,
 };
 
 /// The least a build node's file can say, with `more` lines in `[local_cache]`.
@@ -57,7 +57,7 @@ fn refusal(more: &str) -> String {
 
 /// Every key of this change, each at a value that is not its default.
 const ALL: &str = "pass_interval = \"20s\"\nlock_interval = \"3s\"\nscrub_tick = \"2s\"\n\
-    listing_calls = 7\nforget_limit = 11\nfill_chunk = \"1MiB\"\nkeep_queue_bytes = \"2MiB\"";
+    listing_calls = 7\nforget_limit = 11\nkeep_queue_bytes = \"2MiB\"";
 
 /// A file that gives none of the keys has the values the code had before they were keys: the
 /// defaults of the cache, which are the constants the loops used.
@@ -70,7 +70,6 @@ fn a_file_that_gives_none_of_the_keys_has_the_old_values() {
     assert_eq!(cache.scrub_tick, old.scrub_tick);
     assert_eq!(cache.listing_calls, old.listing_calls);
     assert_eq!(cache.forget_limit, old.forget_limit);
-    assert_eq!(cache.fill_chunk, old.fill_chunk);
     assert_eq!(cache.keep_queue_bytes, old.keep_queue_bytes);
     let secs = Duration::from_secs;
     assert_eq!(
@@ -82,7 +81,6 @@ fn a_file_that_gives_none_of_the_keys_has_the_old_values() {
     assert_eq!(old.scrub_tick, SCRUB_TICK);
     assert_eq!(old.listing_calls, 100);
     assert_eq!((old.forget_limit, FORGET_LIMIT), (65_536, 65_536));
-    assert_eq!((old.fill_chunk, FILL_CHUNK), (8 << 20, 8 << 20));
     assert_eq!(old.keep_queue_bytes, 4 << 20);
 }
 
@@ -97,7 +95,6 @@ fn every_key_reaches_the_setting_it_stands_for() {
     assert_eq!(cache.scrub_tick, secs(2));
     assert_eq!(cache.listing_calls, 7);
     assert_eq!(cache.forget_limit, 11);
-    assert_eq!(cache.fill_chunk, 1 << 20);
     assert_eq!(cache.keep_queue_bytes, 2 << 20);
 }
 
@@ -157,19 +154,6 @@ fn a_count_or_size_out_of_range_is_refused_by_name_and_the_ends_are_taken() {
         cache_of(&format!("{key} = {high}"));
     }
     let gib = 1_u64 << 30;
-    assert_eq!(
-        refusal("fill_chunk = \"4095B\""),
-        format!("local_cache.fill_chunk: 4095 is not between 4096 and {gib}")
-    );
-    assert_eq!(
-        refusal("fill_chunk = \"1025MiB\""),
-        format!(
-            "local_cache.fill_chunk: {} is not between 4096 and {gib}",
-            1025_u64 << 20
-        )
-    );
-    assert_eq!(cache_of("fill_chunk = \"4KiB\"").cache.fill_chunk, 4096);
-    assert_eq!(cache_of("fill_chunk = \"1GiB\"").cache.fill_chunk, gib);
     assert_eq!(
         refusal("keep_queue_bytes = \"0B\""),
         format!("local_cache.keep_queue_bytes: 0 is not between 1 and {gib}")

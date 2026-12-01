@@ -15,7 +15,6 @@
 //! low_water  = 75
 //! critical   = 95
 //! free_floor = 10
-//! max_concurrent_fills = 4
 //! max_concurrent_keeps = 8
 //! keep_wait            = "0s"   # how long a put waits for its copy; 0s answers at once
 //! keep_deadline        = "60s"
@@ -144,9 +143,6 @@ pub(super) struct LocalCacheTable {
     /// The most bytes of objects that trees may pin (0 to the budget, default half the budget).
     #[serde(default)]
     pub pin_limit: Option<Size>,
-    /// The most fills that run at once (1 to 64, default 4).
-    #[serde(default)]
-    pub max_concurrent_fills: Option<u8>,
     /// The most create-only puts that are copied into the cache at once (1 to 64, default 8).
     #[serde(default)]
     pub max_concurrent_keeps: Option<u8>,
@@ -205,9 +201,6 @@ pub(super) struct LocalCacheTable {
     /// tiers; an S3 store refuses by `If-None-Match`).
     #[serde(default)]
     pub head_before_put: Option<bool>,
-    /// The bytes a fill reads from the upstream at a time (4KiB to 1GiB, default 8MiB).
-    #[serde(default)]
-    pub fill_chunk: Option<Size>,
     /// The most bytes of a put's body that wait for the disk before its copy is dropped (1 byte
     /// to 1GiB, default 4MiB).
     #[serde(default)]
@@ -355,10 +348,6 @@ impl CachePart {
         cache.low_water = low;
         cache.critical = critical;
         cache.free_floor = floor;
-        if let Some(fills) = table.max_concurrent_fills {
-            let fills = within("local_cache", "max_concurrent_fills", fills, 1, 64)?;
-            cache.max_concurrent_fills = usize::from(fills);
-        }
         if let Some(keeps) = table.max_concurrent_keeps {
             let keeps = within("local_cache", "max_concurrent_keeps", keeps, 1, 64)?;
             cache.max_concurrent_keeps = usize::from(keeps);

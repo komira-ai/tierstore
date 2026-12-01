@@ -33,7 +33,6 @@ fn looks_secret(key: &str) -> bool {
 const LOCAL_CACHE_KEYS: &[&str] = &[
     "path",
     "layout",
-    "max_concurrent_fills",
     "max_concurrent_keeps",
     "keep_wait",
     "keep_deadline",
@@ -47,7 +46,6 @@ const LOCAL_CACHE_KEYS: &[&str] = &[
     "scrub_tick",
     "listing_calls",
     "forget_limit",
-    "fill_chunk",
     "keep_queue_bytes",
     "revalidate_after",
     "head_before_put",

@@ -8,8 +8,8 @@
 //! | `control_socket` | the socket clients attach on | `<runtime_dir>/control.sock` |
 //! | `client_group` | the group (a name of this system, or a number) that may use that socket | needed |
 //! | `owner` | `user:group` every entry of every tree reports, each side a name of this system or a number | needed |
-//! | `fetch_timeout` | how long a fill, or the write role of the node's cache, is waited for | `60s` |
-//! | `threads` | threads that serve the kernel's requests, and as many that make the opens that wait on a fill (`fetches.rs`), at most 252 | `16` |
+//! | `fetch_timeout` | how long an answer of the node's cache, or its write role, is waited for | `60s` |
+//! | `threads` | threads that serve the kernel's requests, and as many that make the requests that may wait on the node's cache (`fetches.rs`), at most 252 | `16` |
 //! | `nfs` | the settings of the NFS frontend (macOS), see `nfs/config.rs` | its defaults |
 //! | `handoff_wait` | how long the hand-over of the mount may last, from the connect to the end | `120s` |
 //! | `recover_wait` | after a restart on a kernel without resend: how long the connection may show requests no one answers before it is aborted | `30s` |

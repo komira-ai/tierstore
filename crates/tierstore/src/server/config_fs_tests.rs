@@ -225,6 +225,40 @@ fn a_retired_reattach_concurrency_loads_with_one_warning_and_changes_nothing() {
     }
 }
 
+/// Asserts that `trees.fill_concurrency`, a key of the `[trees]` of a build node with an `fs`
+/// interface that a release before this one read to bound the fills of the mount's files, loads,
+/// whatever its value (0 and a number over its old bound too): it is ignored, with one warning
+/// that names it, and the settings of the fs interface and of the trees are those of the file
+/// without it, since nothing reads it.
+#[test]
+fn a_config_that_sets_a_deleted_fill_key_loads_with_a_warning_and_the_key_does_nothing() {
+    use crate::server::treefs::testing::{Logged, logged};
+    let entries = [s3(), fs("")].concat();
+    let node = build_node("", "");
+    let cache_of = |trees: &str| {
+        let text = format!("{entries}{node}\n[trees]\n{trees}\n");
+        settings_from_text(&text, run(one_volume))
+            .expect("a file that loads")
+            .into_cache()
+            .expect("a build node")
+    };
+    let without = cache_of("");
+    for value in [0, 3, 5000] {
+        let log = Logged::default();
+        let guard = logged(&log, tracing::Level::WARN);
+        let with = cache_of(&format!("fill_concurrency = {value}"));
+        drop(guard);
+        assert_eq!(with.fs, without.fs, "{value}");
+        assert_eq!(with.trees, without.trees, "{value}");
+        assert_eq!(
+            log.text(),
+            "tierstore: config key trees.fill_concurrency is not known to this release and is \
+             ignored\n",
+            "{value}"
+        );
+    }
+}
+
 /// The `nfs` sub-table both say, none at its default.
 const SAME_NFS: &str = r#"listen = "127.0.0.1:12050"
 mount = false

@@ -4,9 +4,11 @@
 //! request to are `enabled`, `ttl`, `ttl_max`, `max_placements` and `max_bytes`; `max_entries`,
 //! `max_depth` and `max_dir_entries` are the limits [`TreesConfig::limits`] hands the builder of a
 //! tree. `prepare_concurrency` and `prepare_prefetch` are read by the mount provider's `Prepare`
-//! (`server/provider`), which also holds its table of sources to `max_sources`. The others (`max_request_bytes`, `prefetch_default`, `create_timeout`,
-//! `max_failures`) are read and checked at start so that a file that sets them still loads;
-//! nothing in this module uses them, since the create call that read them was removed.
+//! (`server/provider`), which also holds its table of sources to `max_sources`. The others
+//! (`max_request_bytes`, `prefetch_default`, `create_timeout`, `max_failures`) are read and
+//! checked at start so that a file that sets them still loads; nothing in this module uses them,
+//! since the create call that read them was removed. `fill_concurrency`, which sized the reads of
+//! the mount's files, is not read at all: it is warned about as a key this release does not know.
 
 use std::time::Duration;
 

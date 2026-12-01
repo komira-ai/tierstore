@@ -4,7 +4,10 @@
 //! file written for a release that served one still starts. Its two sizing keys,
 //! `fill_socket_concurrency` and `fill_socket_wait`, are not read at all: the file system reads
 //! through the read path of `[cache]`, so no pool of fills is left for them to size, and each is
-//! warned about as a key this release does not know (`config_unknown.rs`).
+//! warned about as a key this release does not know (`config_unknown.rs`). So are the other keys
+//! of the fills that nothing reads any more: `max_concurrent_fills` and `fill_chunk`, which are
+//! constants of the cache now (`local_cache::MAX_CONCURRENT_FILLS` and `FILL_CHUNK`), and
+//! `prefetch_concurrency`.
 
 use super::config_cache::LocalCacheTable;
 

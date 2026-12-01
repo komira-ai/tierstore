@@ -8,7 +8,9 @@ use super::config::{from_text, settings_from_text};
 use super::config_cache::{CacheSettings, LocalCacheTable, Rate};
 use super::config_testing::{DEFAULT_DRAIN, DEFAULTS, GOLDEN, MINIMAL, oci_interface};
 use super::config_unknown::{fields_of, unknown_key_warnings};
-use super::local_cache::{FILL_CHUNK, SCRUB_MIN_ROUND, SCRUB_RATE, WHOLE_FILL_LIMIT};
+use super::local_cache::{
+    FILL_CHUNK, MAX_CONCURRENT_FILLS, SCRUB_MIN_ROUND, SCRUB_RATE, WHOLE_FILL_LIMIT,
+};
 
 /// A build node's file with every key given a value that is not the default.
 const CACHE: &str = r#"
@@ -46,7 +48,6 @@ high_water = 85
 low_water  = 60
 critical   = 97
 free_floor = 15
-max_concurrent_fills = 6
 max_concurrent_keeps = 3
 keep_wait  = "45s"
 keep_deadline = "5m"
@@ -231,7 +232,7 @@ fn a_build_node_file_makes_a_cache() {
         (8 << 20, 128 << 20)
     );
     assert_eq!((FILL_CHUNK, WHOLE_FILL_LIMIT), (8 << 20, 64 << 20));
-    assert_eq!(config.max_concurrent_fills, 6);
+    assert_eq!(config.max_concurrent_fills, MAX_CONCURRENT_FILLS);
     assert_eq!(config.max_concurrent_keeps, 3);
     assert_eq!(config.keep_wait, Duration::from_secs(45));
     assert_eq!(config.keep_deadline, Duration::from_secs(300));
@@ -270,7 +271,7 @@ fn a_build_node_file_has_the_defaults_of_the_flags_and_of_the_cache() {
         ),
         (90, 75, 95, 10)
     );
-    assert_eq!(config.max_concurrent_fills, 4);
+    assert_eq!(config.max_concurrent_fills, MAX_CONCURRENT_FILLS);
     assert_eq!(config.max_concurrent_keeps, 8);
     assert_eq!(config.keep_wait, Duration::ZERO);
     assert_eq!(config.keep_deadline, Duration::from_secs(60));
@@ -522,8 +523,6 @@ fn the_water_marks_are_judged_at_their_edges() {
         cache_with("high_water = 85", "high_water = 97"),
         cache_with("free_floor = 15", "free_floor = 99"),
         cache_with("free_floor = 15", "free_floor = 0"),
-        cache_with("max_concurrent_fills = 6", "max_concurrent_fills = 1"),
-        cache_with("max_concurrent_fills = 6", "max_concurrent_fills = 64"),
         cache_with("max_concurrent_keeps = 3", "max_concurrent_keeps = 1"),
         cache_with("max_concurrent_keeps = 3", "max_concurrent_keeps = 64"),
         cache_with("keep_wait  = \"45s\"", "keep_wait  = \"0s\""),
@@ -556,14 +555,6 @@ fn the_water_marks_are_judged_at_their_edges() {
         (
             cache_with("free_floor = 15", "free_floor = 100"),
             "local_cache.free_floor",
-        ),
-        (
-            cache_with("max_concurrent_fills = 6", "max_concurrent_fills = 0"),
-            "local_cache.max_concurrent_fills",
-        ),
-        (
-            cache_with("max_concurrent_fills = 6", "max_concurrent_fills = 65"),
-            "local_cache.max_concurrent_fills",
         ),
         (
             cache_with("max_concurrent_keeps = 3", "max_concurrent_keeps = 0"),
@@ -776,7 +767,7 @@ fn the_whole_fill_limit_is_a_size_between_one_byte_and_the_budget() {
 }
 
 /// The keys of `[local_cache]`, which the README of the packaging must document each in a row.
-const LOCAL_CACHE_KEYS: [&str; 28] = [
+const LOCAL_CACHE_KEYS: [&str; 26] = [
     "fill_socket",
     "put_ingest",
     "path",
@@ -786,7 +777,6 @@ const LOCAL_CACHE_KEYS: [&str; 28] = [
     "low_water",
     "critical",
     "free_floor",
-    "max_concurrent_fills",
     "max_concurrent_keeps",
     "keep_wait",
     "keep_deadline",
@@ -801,7 +791,6 @@ const LOCAL_CACHE_KEYS: [&str; 28] = [
     "scrub_tick",
     "listing_calls",
     "forget_limit",
-    "fill_chunk",
     "keep_queue_bytes",
     "revalidate_after",
     "head_before_put",
@@ -842,13 +831,13 @@ fn an_interface_defect_is_named_before_a_local_cache_one() {
     let oci = "\n[[interface]]\ntype = \"oci\"\nparams = { prefix = \"oci/\" }\n";
     let broken = LEAST.replacen(
         "budget = 1000",
-        "budget = 1000\nmax_concurrent_fills = 0",
+        "budget = 1000\nmax_concurrent_keeps = 0",
         1,
     );
     let why = refusal(&format!("{broken}{oci}"));
     assert_eq!(why, "interface[1].params: it needs port or addresses");
     let why = refusal(&format!("{broken}{}", oci_interface("127.0.0.1:5000", "")));
-    assert!(why.contains("local_cache.max_concurrent_fills"), "{why}");
+    assert!(why.contains("local_cache.max_concurrent_keeps"), "{why}");
 }
 
 /// Asserts that the example in the header of `config_cache.rs` is a file the loader reads as a
@@ -901,4 +890,50 @@ fn a_file_with_the_removed_queue_and_hold_keys_loads_with_a_warning_for_each() {
             "tierstore: config key local_cache.prefetch_queue_ttl is not known to this release and is ignored",
         ]
     );
+}
+
+/// Asserts that a build node's file written for the release that sized the fills by keys, which
+/// sets the five keys of them (`local_cache.max_concurrent_fills`, `fill_socket_concurrency`,
+/// `prefetch_concurrency` and `fill_chunk`, and `trees.fill_concurrency`; at values in range and at
+/// values that release refused), still loads: the cache and the trees have the settings they have
+/// without them (the S3 front's fills run at the constants of the cache), and each key is warned
+/// about by name, once, in the order of the names, and ignored.
+#[test]
+fn retired_fill_keys_load_with_one_warning_each() {
+    let keys = "max_concurrent_fills = 9\nfill_socket_concurrency = 3\nprefetch_concurrency = 5\n\
+                fill_chunk = \"1MiB\"\n";
+    let refused = "max_concurrent_fills = 0\nfill_socket_concurrency = 1025\n\
+                   prefetch_concurrency = 0\nfill_chunk = \"1B\"\n";
+    let plain = cache_of(LEAST);
+    for (given, trees) in [
+        (keys, "fill_concurrency = 3"),
+        (refused, "fill_concurrency = 0"),
+    ] {
+        let text = LEAST.replacen("budget = 1000", &format!("budget = 1000\n{given}"), 1);
+        let text = format!("{text}\n[trees]\n{trees}\n");
+        let loaded = cache_of(&text);
+        assert_eq!(
+            format!("{:?}", loaded.cache),
+            format!("{:?}", plain.cache),
+            "{given}"
+        );
+        assert_eq!(
+            loaded.cache.max_concurrent_fills, MAX_CONCURRENT_FILLS,
+            "{given}"
+        );
+        assert_eq!(loaded.cache.fill_chunk, FILL_CHUNK, "{given}");
+        assert_eq!(loaded.trees, plain.trees, "{given}");
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(
+            unknown_key_warnings(&table),
+            [
+                "tierstore: config key local_cache.fill_chunk is not known to this release and is ignored",
+                "tierstore: config key local_cache.fill_socket_concurrency is not known to this release and is ignored",
+                "tierstore: config key local_cache.max_concurrent_fills is not known to this release and is ignored",
+                "tierstore: config key local_cache.prefetch_concurrency is not known to this release and is ignored",
+                "tierstore: config key trees.fill_concurrency is not known to this release and is ignored",
+            ],
+            "{given}"
+        );
+    }
 }
