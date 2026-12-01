@@ -1,8 +1,8 @@
 //! `tierstore mcp stdio` as an MCP client starts it: a child process spoken to over its standard
 //! input and output, one JSON-RPC message per line, and ended by closing its input.
 //!
-//! The client opens as a legacy (2025-11-25) client does, with `initialize`, then lists and calls
-//! the tools, and asks as a modern (2026-07-28) client does in the same process. There is no
+//! The client opens as a legacy client does, with `initialize`, then lists and calls the tools,
+//! and asks as a modern client (a version in each request) does in the same process. There is no
 //! provider on the socket: a call is a tool error naming it, which is what the binary adds to the
 //! calls the unit tests make of a fake provider (`src/server/verbs/mcp/`).
 
@@ -64,13 +64,13 @@ fn meta() -> Value {
     })
 }
 
-/// Asserts a client's session from start to end through the binary: `initialize` settles
-/// 2025-11-25, the notification gets no answer, the list has the read-only `Mount` alone, its
-/// call with no provider on the socket is a tool error naming the socket, a write is refused as
-/// an unknown tool, a modern `server/discover` in the same process answers the versions served,
-/// and the process exits 0 when its input closes, having written nothing on stderr. Catches a
-/// binary that writes anything but messages on stdout, does not flush an answer, or waits after
-/// its input ends.
+/// Asserts a client's session from start to end through the binary: `initialize` settles the
+/// version the client asks for, the notification gets no answer, the list has the read-only
+/// `Mount` alone, its call with no provider on the socket is a tool error naming the socket, a
+/// write is refused as an unknown tool, a modern `server/discover` in the same process answers
+/// the versions served, and the process exits 0 when its input closes, having written nothing on
+/// stderr. Catches a binary that writes anything but messages on stdout, does not flush an
+/// answer, or waits after its input ends.
 #[test]
 fn a_client_lists_and_calls_the_tools_over_stdio() {
     let dir = TestDir::under(env!("CARGO_TARGET_TMPDIR"), "mcp-stdio");

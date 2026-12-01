@@ -1,18 +1,21 @@
 //! The Model Context Protocol of `tierstore mcp stdio`: one JSON-RPC 2.0 message per line in, at
 //! most one answer per line out, served in both eras of the published specification
-//! (modelcontextprotocol.io, revision 2026-07-28, "Backward Compatibility with
-//! Initialization-Based Versions": a dual-era server).
+//! (modelcontextprotocol.io, its current revision [`MODERN`], "Backward Compatibility with
+//! Initialization-Based Versions": a dual-era server). The protocol names its revisions by the
+//! dates of their texts; those names appear only as the protocol's values, [`MODERN`] and
+//! [`LEGACY`].
 //!
-//! - Modern (2026-07-28): a request names its protocol version and the client's capabilities in
+//! - Modern ([`MODERN`]): a request names its protocol version and the client's capabilities in
 //!   `params._meta` (`io.modelcontextprotocol/protocolVersion`, `.../clientCapabilities`) and is
 //!   served alone. The methods are `server/discover`, `tools/list` and `tools/call`; every result
 //!   has `resultType: "complete"` and the server's name in `_meta`, and the results of
 //!   `server/discover` and `tools/list` say how long they may be cached (`ttlMs`, `cacheScope`).
 //!   A version this server does not serve is error -32022 with the versions it does.
-//! - Legacy (2025-11-25 and 2025-06-18): `initialize` negotiates a version for the rest of the
-//!   process (the client's if it is one of the two, else 2025-11-25), after which a request
-//!   without the modern `_meta` is served in that version: `ping`, `tools/list`, `tools/call`.
-//!   Earlier revisions are not served: 2025-03-26 allowed batches and had no structured results.
+//! - Legacy ([`LEGACY`], the two revisions before it): `initialize` negotiates a version for the
+//!   rest of the process (the client's if it is one of the two, else the later), after which a
+//!   request without the modern `_meta` is served in that version: `ping`, `tools/list`,
+//!   `tools/call`. Earlier revisions are not served: the one before them allowed batches and had
+//!   no structured results.
 //!
 //! A request with neither (no modern version and no `initialize` before it) is -32602; so is a
 //! tool this server does not offer, as the specification says of an unknown tool. A failure of

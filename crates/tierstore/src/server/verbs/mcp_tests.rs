@@ -43,8 +43,9 @@ async fn served(input: &str) -> Vec<Value> {
 }
 
 /// Asserts the verb's help is status 0 on standard output and names `stdio`, and that a call
-/// without a transport, or `stdio` without `--socket`, is a usage error (status 2) on standard
-/// error, before anything is read.
+/// without a transport, with one the verb does not have, or `stdio` without `--socket`, is status
+/// 2 with the usage on standard error (clap prints the help there for a missing transport, and an
+/// `error:` line before the usage otherwise), before anything is read.
 #[test]
 fn the_flags_are_a_transport_and_a_socket() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -57,7 +58,9 @@ fn the_flags_are_a_transport_and_a_socket() {
         assert_eq!(format!("{refused:?}"), status(2), "{words:?}");
         assert!(out.is_empty());
         assert!(
-            String::from_utf8(err).unwrap().starts_with("error: "),
+            String::from_utf8(err)
+                .unwrap()
+                .contains("Usage: tierstore mcp"),
             "{words:?}"
         );
     }
