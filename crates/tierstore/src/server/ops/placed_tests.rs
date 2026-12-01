@@ -1,27 +1,26 @@
 //! The S3 front under the placement of a node-local tree, through `Server::handle`: what a read of
 //! a key under the placement answers, what a write there answers, and what a listing shows. The
-//! tree's files are members of a pack in the upstream of a local cache; the first read of a file
-//! fills its bytes into the cache, and the progress a test waits for is never a time.
+//! tree's files are members of a pack in the upstream of a local cache; a read of a file reads its
+//! range of the pack as the front reads any object, and the progress a test waits for is never a
+//! time.
 
 use futures::StreamExt as _;
 use http_body_util::BodyExt;
 use hyper::StatusCode;
 use hyper::header::HeaderMap;
 
-use super::placed::{file_body, unanswered, unfilled};
+use super::placed::{file_body, unanswered, unread};
 use crate::server::auth::sign;
 use crate::server::delete_objects_tests::{document, errors};
 use crate::server::local_cache::pack_testing::Pack;
-use crate::server::local_cache::testing::Rig as CacheRig;
+use crate::server::local_cache::testing::{Rig as CacheRig, settled, until};
 use crate::server::local_cache::trees::{
-    CreateRequest, FetchError, Location, OpenFile, PlacementId, ReadError, Resolved, TreeStore,
-    TreesConfig,
+    CreateRequest, FetchError, Location, PlacementId, ReadError, Resolved, TreeStore, TreesConfig,
 };
-use crate::server::local_cache::{RangeError, Span};
 use crate::server::request::Query;
 use crate::server::testing::{BUCKET, Rig, checksum, texts};
 use crate::server::time::http_date;
-use crate::{BlobSource, Mode, NewEntry, NewKind, Op, TreeDigest, TreeLimits, build_tree};
+use crate::{BlobSource, Error, Mode, NewEntry, NewKind, Op, TreeDigest, TreeLimits, build_tree};
 
 mod more;
 
@@ -129,10 +128,9 @@ impl Fixture {
             .created_ms
     }
 
-    /// Whether the cache holds the bytes of the blob `blob`.
-    fn held(&self, blob: usize) -> bool {
-        let (_, offset, size) = &self.pack.blobs[blob];
-        self.cache.cache.span_of(PACK, *offset, *size).is_some()
+    /// Whether the cache keeps the pack whole in `obj/`.
+    fn kept(&self) -> bool {
+        self.cache.has_file(PACK)
     }
 
     /// The tag a file of the blob `blob` is shown with: its SHA-256 in quotes.
@@ -314,7 +312,7 @@ async fn a_range_of_a_file_is_served_as_for_an_object() {
 
 /// Asserts that a HEAD of a file answers the headers of the GET (the length, `ETag`,
 /// `Last-Modified`, mode, `Accept-Ranges`) with no body, and fetches nothing: the cache does not
-/// hold the file's bytes afterwards and the upstream was not read.
+/// keep the pack afterwards and the upstream was not read.
 #[tokio::test]
 async fn a_head_answers_the_headers_and_fetches_nothing() {
     let fx = Fixture::new("placed-head").await;
@@ -328,7 +326,7 @@ async fn a_head_answers_the_headers_and_fetches_nothing() {
     assert_eq!(reply.header("x-amz-meta-mode"), "4755");
     assert_eq!(reply.header("accept-ranges"), "bytes");
     assert_eq!(reply.header("content-type"), "application/octet-stream");
-    assert!(!fx.held(0));
+    assert!(!fx.kept());
     assert_eq!(fx.pack_reads(), 0);
 }
 
@@ -410,7 +408,7 @@ async fn the_conditions_of_a_read_are_judged_on_the_files_tag() {
     assert_eq!(not_modified.status, StatusCode::NOT_MODIFIED);
     assert!(not_modified.body.is_empty());
     assert_eq!(not_modified.header("etag"), tag);
-    assert!(!fx.held(1));
+    assert_eq!(fx.pack_reads(), 0);
     let other = "\"0000\"";
     let failed = raw(&fx.rig, "GET", &key, &[("if-match", other)]).await;
     assert_eq!(failed.status, StatusCode::PRECONDITION_FAILED);
@@ -732,25 +730,24 @@ async fn the_keys_of_a_tree_are_listed_in_key_order() {
     assert_eq!(common_prefixes(&reply.body), ["k/a/"]);
 }
 
-/// Asserts that the first GET of a file whose bytes are not in the cache fills them from the
-/// upstream (the answer has the right bytes and the cache holds the range afterwards), that a range
-/// of a file that is not cached is served from the fill, and that a second GET is served from the
-/// cache without another read of the pack.
+/// Asserts that a GET of a file whose pack the cache does not hold gives the file's bytes, read
+/// from the file's range of the upstream's pack; that the cache then keeps the pack whole in
+/// `obj/`; and that a GET of the same file and a ranged GET of another are then served from the
+/// cache with no other read of the pack.
 #[tokio::test]
-async fn the_first_get_fills_the_files_bytes_into_the_cache() {
+async fn a_get_reads_the_files_range_of_its_pack_and_the_cache_keeps_the_pack() {
     let fx = Fixture::new("placed-fill").await;
     fx.placed();
-    assert!(!fx.held(1));
+    assert!(!fx.kept());
     let reply = get(&fx.rig, &at("bin/other")).await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.body, fx.pack.content(1));
-    assert!(fx.held(1));
-    assert!(!fx.held(2));
+    assert!(fx.pack_reads() > 0);
+    until("the pack is kept", || fx.kept()).await;
+    settled(&fx.cache.cache).await;
     let reads = fx.pack_reads();
-    assert!(reads > 0);
     let again = get(&fx.rig, &at("bin/other")).await;
     assert_eq!(again.body, fx.pack.content(1));
-    assert_eq!(fx.pack_reads(), reads);
     let ranged = raw(
         &fx.rig,
         "GET",
@@ -760,21 +757,37 @@ async fn the_first_get_fills_the_files_bytes_into_the_cache() {
     .await;
     assert_eq!(ranged.status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(ranged.body, &fx.pack.content(2)[10..20]);
-    assert!(fx.held(2));
+    assert_eq!(fx.pack_reads(), reads);
 }
 
-/// Asserts that a file whose source does not hash to the SHA-256 the tree names (the right size,
-/// at a real offset) is 500 `InternalError` on every GET, and that nothing is cached for it, while
-/// a good file of the same tree is still served.
+/// A GET of `key` with the headers `extra`: the status, and the body as the bytes it gave or the
+/// error that ended it.
+async fn attempt(
+    rig: &Rig,
+    key: &str,
+    extra: &[(&str, &str)],
+) -> (StatusCode, Result<Vec<u8>, Error>) {
+    let uri = format!("/{BUCKET}/{key}");
+    let request = sign(&rig.config, "GET", &uri, extra, b"");
+    let (parts, body) = rig.server.handle(request).await.into_parts();
+    let bytes = body.collect().await.map(|bytes| bytes.to_bytes().to_vec());
+    (parts.status, bytes)
+}
+
+/// Asserts that a file whose pack does not hash to the SHA-256 the tree names (the right size, at a
+/// real offset) is answered `200` as any file of its size is and its body ends with an error that
+/// names the pack, the offset and the digest, on every GET, whole or ranged; and that a good file
+/// of the same tree is still served.
 #[tokio::test]
-async fn a_source_that_does_not_hash_to_the_digest_is_an_error_and_caches_nothing() {
+async fn a_pack_that_does_not_hash_to_the_digest_ends_the_body_with_an_error() {
     let fx = Fixture::new("placed-mismatch").await;
     let (_, offset, size) = fx.pack.blobs[0].clone();
+    let wrong = TreeDigest::of(b"other bytes");
     let bad = NewEntry {
         path: "bad".to_owned(),
         kind: NewKind::File {
             mode: None,
-            sha256: TreeDigest::of(b"other bytes"),
+            sha256: wrong,
             size,
             from: Some(BlobSource {
                 key: PACK.into(),
@@ -783,13 +796,15 @@ async fn a_source_that_does_not_hash_to_the_digest_is_an_error_and_caches_nothin
         },
     };
     fx.place("jobs/3/", vec![bad, fx.member("good", 1, None)]);
+    let said = format!("the {size} bytes of the pack {PACK} from {offset} do not hash to {wrong}");
     for _ in 0..2 {
-        let reply = get(&fx.rig, "jobs/3/bad").await;
-        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(reply.code(), "InternalError");
-        assert!(!fx.held(0));
-        assert!(fx.cache.cache.span_of(PACK, offset, size).is_none());
+        let (status, body) = attempt(&fx.rig, "jobs/3/bad", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.err(), Some(Error::Other(said.clone())));
     }
+    let (status, body) = attempt(&fx.rig, "jobs/3/bad", &[("range", "bytes=0-9")]).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body.err(), Some(Error::Other(said)));
     let good = get(&fx.rig, "jobs/3/good").await;
     assert_eq!(good.status, StatusCode::OK);
     assert_eq!(good.body, fx.pack.content(1));
@@ -826,40 +841,33 @@ fn a_path_the_store_does_not_answer_is_told_by_why() {
     );
 }
 
-/// Asserts that a fill a retry can mend is `503 SlowDown` with `Retry-After: 1`, and that a source
-/// that does not hold the file's bytes is `500 InternalError` naming the key and the reason; for
-/// every reason a fill gives.
+/// Asserts that a read of the pack that a retry can mend (the upstream not answering, the key busy,
+/// the cache full) is `503 SlowDown` with `Retry-After: 1`, and that any other refusal (the pack
+/// not there, the upstream refusing the server's key, another failure) is `500 InternalError`
+/// naming the key and the reason.
 #[test]
-fn a_failed_fill_is_slow_down_when_a_retry_can_mend_it_and_an_error_otherwise() {
+fn a_pack_that_cannot_be_read_is_slow_down_when_a_retry_can_mend_it_and_an_error_otherwise() {
     let retried = [
-        RangeError::Upstream(500),
-        RangeError::Upstream(503),
-        RangeError::Busy,
-        RangeError::ReadOnly,
-        RangeError::NoSpace,
-        RangeError::Io,
-        RangeError::Changed,
-        RangeError::Aborted,
+        Error::Unavailable("down".to_owned()),
+        Error::SlowDown("busy".to_owned()),
+        Error::Full("full".to_owned()),
     ];
     for error in retried {
-        let said = told(unfilled("k", &error));
+        let said = told(unread("k", &error));
         assert_eq!(
             said,
             (StatusCode::SERVICE_UNAVAILABLE, "1".to_owned()),
             "{error}"
         );
-        assert_eq!(unfilled("k", &error).code(), "SlowDown", "{error}");
+        assert_eq!(unread("k", &error).code(), "SlowDown", "{error}");
     }
     let failed = [
-        RangeError::Upstream(404),
-        RangeError::NotKept,
-        RangeError::Empty,
-        RangeError::Past,
-        RangeError::Mismatch,
-        RangeError::Short,
+        Error::NotFound("cas/pack/none".to_owned()),
+        Error::Denied("403".to_owned()),
+        Error::Other("odd".to_owned()),
     ];
     for error in failed {
-        let refused = unfilled("k", &error);
+        let refused = unread("k", &error);
         let kind = (StatusCode::INTERNAL_SERVER_ERROR, "InternalError");
         assert_eq!(refused.kind(), kind, "{error}");
         let detail = format!(
@@ -871,46 +879,64 @@ fn a_failed_fill_is_slow_down_when_a_retry_can_mend_it_and_an_error_otherwise() 
 
 /// Asserts how a body is made of what the store gives for a file: none (an ordinary key) for a
 /// placement that ended; `500` for a damaged tree; `404 NoSuchKey` for a path that is not a file;
-/// the fill's answer for a fill that failed; `503 SlowDown` for a range gone from the cache, or a
-/// cache file gone before it was opened; and no bytes for a file with no span.
+/// `500` for a pack the upstream does not have and `503 SlowDown` for an upstream that is down;
+/// the file's bytes for a file whose pack is read; and no bytes for the empty file.
 #[tokio::test]
 async fn a_file_body_answers_each_way_a_file_is_not_had() {
     let fx = Fixture::new("placed-body").await;
     let id = fx.placed();
-    let gone = file_body("k", Err(FetchError::Read(ReadError::NoPlacement)), 0, 1);
+    let gone = file_body("k", Err(FetchError::Read(ReadError::NoPlacement)), 0, 1).await;
     assert!(gone.expect("no error").is_none());
     let damaged = Err(FetchError::Read(ReadError::Corrupt("x".into())));
-    let damaged = file_body("k", damaged, 0, 1).err().expect("an error");
+    let damaged = file_body("k", damaged, 0, 1).await.err().expect("an error");
     assert_eq!(damaged.code(), "InternalError");
     let dir = Resolved::Dir {
         mode: Mode::DIR,
         entries: 0,
     };
-    let dir = file_body("k", Err(FetchError::NotAFile(dir)), 0, 1).err();
+    let dir = file_body("k", Err(FetchError::NotAFile(dir)), 0, 1)
+        .await
+        .err();
     assert_eq!(dir.expect("an error").code(), "NoSuchKey");
-    let mismatch = Err(FetchError::Fill(RangeError::Mismatch));
-    let mismatch = file_body("k", mismatch, 0, 1).err().expect("an error");
-    assert_eq!(mismatch.code(), "InternalError");
-    let lost = file_body("k", Err(FetchError::Lost), 0, 1).err();
-    assert_eq!(lost.expect("an error").code(), "SlowDown");
-    let open = |span| OpenFile {
-        mode: Mode::FILE,
-        size: 10,
-        sha256: TreeDigest::of(b""),
-        span,
-        hold: fx.store.open_read(&id).expect("a hold"),
-    };
-    let none = file_body("k", Ok(open(None)), 0, 10)
+
+    let open = |path: &str| fx.store.open_file(&id, path);
+    fx.cache.upstream.set_down(true);
+    let down = file_body("k", open("lib/deep/data"), 0, 1).await.err();
+    assert_eq!(down.expect("an error").code(), "SlowDown");
+    fx.cache.upstream.set_down(false);
+    let body = file_body("k", open("bin/tool"), 10, 20).await;
+    let pieces = body
         .expect("a body")
-        .expect("some");
-    assert!(none.collect::<Vec<_>>().await.is_empty());
-    let missing = Span {
-        path: fx.cache.config.path.join("no-such-file"),
-        offset: 0,
-        whole: true,
+        .expect("some")
+        .collect::<Vec<_>>()
+        .await;
+    let bytes: Vec<u8> = pieces
+        .into_iter()
+        .flat_map(|piece| piece.unwrap())
+        .collect();
+    assert_eq!(bytes, &fx.pack.content(0)[10..30]);
+    let empty = file_body("k", open("zero"), 0, 0).await;
+    let empty = empty.expect("a body").expect("some");
+    assert!(empty.collect::<Vec<_>>().await.is_empty());
+    let lost = NewEntry {
+        path: "lost".to_owned(),
+        kind: NewKind::File {
+            mode: None,
+            sha256: TreeDigest::of(b"x"),
+            size: 1,
+            from: Some(BlobSource {
+                key: "cas/pack/none".into(),
+                offset: 0,
+            }),
+        },
     };
-    let missing = file_body("k", Ok(open(Some(missing))), 0, 10).err();
-    assert_eq!(missing.expect("an error").code(), "SlowDown");
+    let other = fx.place("jobs/4/", vec![lost]);
+    let open = fx.store.open_file(&other, "lost");
+    let lost = file_body("k", open, 0, 1).await.err().expect("an error");
+    assert_eq!(
+        lost.kind(),
+        (StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
+    );
 }
 
 /// Asserts that a placement released and swept after a key was located under it, and before the

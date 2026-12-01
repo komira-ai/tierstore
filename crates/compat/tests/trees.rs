@@ -7,13 +7,19 @@
 //! Each release writes the two kinds of tree: a tree of records (`records` and `sources`, what a
 //! version 1 tree list becomes) placed at a bucket prefix and a mount path, and an image (`image`,
 //! a version 2 tree list as it is) placed at a mount path the way the mount provider places one:
-//! staged ahead, created, its ranges filled and then marked ready. The other release opens the
+//! staged ahead, created, its ranges filled and then marked ready. The previous release reads the
 //! directory with an upstream that holds nothing, so every byte it serves is one the writer left
-//! in the cache directory, and a ready tree it keeps is one whose ranges it found there.
+//! in the cache directory, and a ready tree it keeps is one whose ranges it found there. This
+//! release reads the bytes of a file through its read of the pack's key (`OpenFile::body`), which
+//! checks them against the file's SHA-256 as they stream, so its upstream holds the pack; the
+//! ranges the previous release left in the directory are kept or ignored as the cache finds them.
 //!
 //! What a release does over the directory is one macro (`release!`), expanded once with each
 //! release's crate, and the tests are another (`direction!`), expanded once for each direction, so
-//! that both directions run the same steps and check the same answers.
+//! that both directions run the same steps and check the same answers. The two things that differ
+//! between the releases, how the ranges of a placed tree are filled and how the bytes of a file are
+//! read, are a macro each (`fill_now!`, `fill_before!`, `bytes_now!`, `bytes_before!`), named in
+//! the release's expansion.
 
 #![allow(
     clippy::unwrap_used,
@@ -119,8 +125,8 @@ fn read_span(path: &Path, offset: u64, size: u64) -> Vec<u8> {
     bytes
 }
 
-/// The directories of the scratch directory of a test: the upstream that holds the pack (the
-/// writer's), an upstream that holds nothing (the reader's), and the cache directory.
+/// The directories of the scratch directory of a test: the upstream that holds the pack, an
+/// upstream that holds nothing (what the previous release reads with), and the cache directory.
 struct Dirs {
     _dir: TestDir,
     upstream: PathBuf,
@@ -202,11 +208,76 @@ macro_rules! ample_disk {
 ample_disk!(tierstore);
 ample_disk!(tierstore_trees_prev);
 
+/// Fills every blob of the pack into the cache directory, in the previous release: its tree store
+/// does it (`fetch_parts`).
+macro_rules! fill_before {
+    ($store:expr, $cache:expr, $blobs:expr) => {{
+        let _ = &$cache;
+        let parts: Vec<(u64, u64, TreeDigest)> = $blobs
+            .iter()
+            .map(|(hex, offset, size)| (*offset, *size, sha(hex)))
+            .collect();
+        $store.fetch_parts(PACK, &parts).await.unwrap();
+    }};
+}
+
+/// The same in this release, whose tree store makes no fill of its own: the cache fills the ranges
+/// of the pack (`fill_parts`), as the cache's own reads of a pack do.
+macro_rules! fill_now {
+    ($store:expr, $cache:expr, $blobs:expr) => {{
+        use tierstore::server::local_cache::{PartsWant, RangePart};
+        let _ = &$store;
+        let parts: Vec<RangePart<'_>> = $blobs
+            .iter()
+            .map(|(sha256, offset, size)| RangePart {
+                offset: *offset,
+                len: *size,
+                sha256,
+            })
+            .collect();
+        let want = PartsWant {
+            pack: PACK,
+            known: None,
+            parts: &parts,
+        };
+        $cache.fill_parts(&want).await.unwrap();
+    }};
+}
+
+/// The `size` bytes of the file `path` of the placement `id`, read as the previous release does:
+/// from the span of the cache file that holds them.
+macro_rules! bytes_before {
+    ($store:expr, $id:expr, $path:expr, $size:expr) => {{
+        let open = $store.open_file($id, $path).await.unwrap();
+        match &open.span {
+            Some(held) => $crate::read_span(&held.path, held.offset, $size),
+            None => Vec::new(),
+        }
+    }};
+}
+
+/// The same as this release does: the body of the open file, which hashes the bytes as they
+/// stream and ends with an error if they are not the file's.
+macro_rules! bytes_now {
+    ($store:expr, $id:expr, $path:expr, $size:expr) => {{
+        use futures::StreamExt as _;
+        let open = $store.open_file($id, $path).unwrap();
+        let body = open.body(0, $size).await.unwrap();
+        let chunks: Vec<bytes::Bytes> = body.map(|chunk| chunk.unwrap()).collect().await;
+        chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect::<Vec<u8>>()
+    }};
+}
+
 /// The functions of one release over a cache directory, in the module `$name`, written with the
 /// crate `$krate`: open a cache and its tree store, place the two trees, and answer what a
-/// placement and its paths are.
+/// placement and its paths are. `$fill` and `$bytes` are the macros that fill the ranges of a
+/// placed tree and read the bytes of a file, and `$from` the field of `Dirs` that is the upstream
+/// the release reads with.
 macro_rules! release {
-    ($name:ident, $krate:ident) => {
+    ($name:ident, $krate:ident, $fill:ident, $bytes:ident, $from:ident) => {
         mod $name {
             use std::path::Path;
             use std::sync::Arc;
@@ -222,7 +293,12 @@ macro_rules! release {
                 TestClock, TreeDigest, TreeImage, TreeLimits, TreeList, build_tree,
             };
 
-            use super::{AmpleDisk, BUCKET, PACK, PATHS, Placed, Seen, TTL, Written};
+            use super::{AmpleDisk, BUCKET, Dirs, PACK, PATHS, Placed, Seen, TTL, Written};
+
+            /// The directory of the upstream this release reads with.
+            pub fn reads_from(dirs: &Dirs) -> &Path {
+                &dirs.$from
+            }
 
             /// A cache over `cache` with the upstream `upstream` and the clock `clock`: one that
             /// takes the directory's lock if `locked` (and is read-only while another holds it),
@@ -360,20 +436,12 @@ macro_rules! release {
                 list.encode_v2().unwrap()
             }
 
-            /// Fills every blob of the pack into the cache of `store`.
-            async fn fill(store: &TreeStore, blobs: &[(String, u64, u64)]) {
-                let parts: Vec<(u64, u64, TreeDigest)> = blobs
-                    .iter()
-                    .map(|(hex, offset, size)| (*offset, *size, sha(hex)))
-                    .collect();
-                store.fetch_parts(PACK, &parts).await.unwrap();
-            }
-
             /// Places an image of `bytes` at the mount path `at` as the mount provider does: the
             /// image staged ahead, the tree created with it, and marked ready once its ranges are
-            /// held (`fill` first).
+            /// held (filled into `cache`, the cache of `store`, first).
             pub async fn place_image(
                 store: &TreeStore,
+                cache: &LocalCache,
                 blobs: &[(String, u64, u64)],
                 bytes: &[u8],
                 at: &str,
@@ -391,7 +459,7 @@ macro_rules! release {
                         staged: Some(staged),
                     })
                     .unwrap();
-                fill(store, blobs).await;
+                $fill!(store, cache, blobs);
                 let pins = store.mark_ready(&made.tree).unwrap();
                 assert_eq!((pins.refused, pins.absent), (0, 0), "every pack held");
                 made.placement
@@ -401,6 +469,7 @@ macro_rules! release {
             /// version 1 list is placed: created, then marked ready once its ranges are held.
             pub async fn place_records(
                 store: &TreeStore,
+                cache: &LocalCache,
                 blobs: &[(String, u64, u64)],
             ) -> PlacementId {
                 let built = build_tree(None, records_entries(blobs), &TreeLimits::default());
@@ -415,7 +484,7 @@ macro_rules! release {
                         ready: false,
                     })
                     .unwrap();
-                fill(store, blobs).await;
+                $fill!(store, cache, blobs);
                 store.mark_ready(&made.tree).unwrap();
                 made.placement
             }
@@ -428,11 +497,16 @@ macro_rules! release {
                 std::mem::forget(staged);
             }
 
-            /// Writes both trees into the cache of `store`, and what the writer answers of them.
-            pub async fn write(store: &TreeStore, blobs: &[(String, u64, u64)]) -> Written {
+            /// Writes both trees into the cache of `store`, which `cache` is, and what the writer
+            /// answers of them.
+            pub async fn write(
+                store: &TreeStore,
+                cache: &LocalCache,
+                blobs: &[(String, u64, u64)],
+            ) -> Written {
                 let image_bytes = image_bytes(blobs, 0o644);
-                let image = place_image(store, blobs, &image_bytes, "img").await;
-                let records = place_records(store, blobs).await;
+                let image = place_image(store, cache, blobs, &image_bytes, "img").await;
+                let records = place_records(store, cache, blobs).await;
                 Written {
                     records: placed(store, &records),
                     image: placed(store, &image),
@@ -503,11 +577,7 @@ macro_rules! release {
                             sha256,
                             span,
                         }) => {
-                            let open = store.open_file(id, path).await.unwrap();
-                            let bytes = match &open.span {
-                                Some(held) => super::read_span(&held.path, held.offset, size),
-                                None => Vec::new(),
-                            };
+                            let bytes = $bytes!(store, id, path, size);
                             assert_eq!(TreeDigest::of(&bytes), sha256, "{path}");
                             let stat = store.stat(id, path).unwrap();
                             assert_eq!((stat.size, stat.mode), (size, mode), "{path}");
@@ -531,12 +601,15 @@ macro_rules! release {
             /// and at `old`.
             pub async fn leave_ended(
                 store: &TreeStore,
+                cache: &LocalCache,
                 blobs: &[(String, u64, u64)],
                 clock: &TestClock,
             ) -> (Placed, Placed) {
-                let ended = place_image(store, blobs, &image_bytes(blobs, 0o600), "old").await;
+                let bytes = image_bytes(blobs, 0o600);
+                let ended = place_image(store, cache, blobs, &bytes, "old").await;
                 clock.advance(TTL.as_millis() as u64 / 2);
-                let live = place_image(store, blobs, &image_bytes(blobs, 0o644), "img").await;
+                let bytes = image_bytes(blobs, 0o644);
+                let live = place_image(store, cache, blobs, &bytes, "img").await;
                 leave_staged(store, &image_bytes(blobs, 0o640));
                 (placed(store, &live), placed(store, &ended))
             }
@@ -566,8 +639,14 @@ macro_rules! release {
     };
 }
 
-release!(now, tierstore);
-release!(before, tierstore_trees_prev);
+release!(now, tierstore, fill_now, bytes_now, upstream);
+release!(
+    before,
+    tierstore_trees_prev,
+    fill_before,
+    bytes_before,
+    empty
+);
 
 /// When the writer's trees are placed; the reader starts later.
 const START: u64 = 1_000_000;
@@ -640,8 +719,9 @@ macro_rules! direction {
         /// and both placements (nothing in `trees/` or `placements/` is removed), finds each
         /// location the writer placed (the bucket prefix and both mount paths) at the same
         /// placement id, says of each placement what the writer said (tree, locations, lease,
-        /// ready) and of every path what the writer said, with the bytes of every file read from
-        /// the cache the writer filled (the reader's upstream holds nothing), and that the image
+        /// ready) and of every path what the writer said, with the bytes of every file as the
+        /// reader reads them (the previous release from the cache the writer filled, with an
+        /// upstream that holds nothing; this one through its read of the pack), and that the image
         /// file is the version 2 list's bytes as they are. Then the reader places the same image
         /// at the same path again (the next preparation of the source): it is a refresh, not a
         /// new placement or tree, and the writer, started again, reads the refreshed lease.
@@ -653,7 +733,8 @@ macro_rules! direction {
             let written = {
                 let clock = $writer::clock(START);
                 let cache = $writer::cache(&dirs.cache, &dirs.upstream, &clock, false);
-                $writer::write(&$writer::store(cache), &blobs).await
+                let store = $writer::store(cache.clone());
+                $writer::write(&store, &cache, &blobs).await
             };
             assert_tree(&written.records_seen, &blobs, &pack);
             assert_tree(&written.image_seen, &blobs, &pack);
@@ -667,7 +748,8 @@ macro_rules! direction {
             assert_eq!(dirs.names(), (trees.clone(), ids.clone()));
 
             let clock = $reader::clock(START + 1000);
-            let reader = $reader::store($reader::cache(&dirs.cache, &dirs.empty, &clock, false));
+            let from = $reader::reads_from(&dirs);
+            let reader = $reader::store($reader::cache(&dirs.cache, from, &clock, false));
             let at = |id: &str, path: &str| Some((id.to_owned(), path.to_owned()));
             let records = written.records.id.as_str();
             let image = written.image.id.as_str();
@@ -702,7 +784,8 @@ macro_rules! direction {
             drop(reader);
             assert_eq!(dirs.names(), (trees, ids));
             let clock = $writer::clock(START + 2000);
-            let writer = $writer::store($writer::cache(&dirs.cache, &dirs.empty, &clock, false));
+            let from = $writer::reads_from(&dirs);
+            let writer = $writer::store($writer::cache(&dirs.cache, from, &clock, false));
             let refreshed = $writer::placed(&writer, &$writer::at(&writer, "img"));
             assert_eq!(refreshed.expires_ms, START + 1000 + TTL_MS);
             assert_eq!(refreshed.created_ms, written.image.created_ms);
@@ -723,12 +806,14 @@ macro_rules! direction {
             let (live, ended) = {
                 let clock = $writer::clock(START);
                 let cache = $writer::cache(&dirs.cache, &dirs.upstream, &clock, false);
-                $writer::leave_ended(&$writer::store(cache), &blobs, &clock).await
+                let store = $writer::store(cache.clone());
+                $writer::leave_ended(&store, &cache, &blobs, &clock).await
             };
             assert_left(&dirs, &live, &ended);
 
             let clock = $reader::clock(START + TTL_MS + 1);
-            let reader = $reader::store($reader::cache(&dirs.cache, &dirs.empty, &clock, false));
+            let from = $reader::reads_from(&dirs);
+            let reader = $reader::store($reader::cache(&dirs.cache, from, &clock, false));
             assert_eq!(
                 $reader::locate_fs(&reader, "old/bin/tool"),
                 None,
@@ -752,12 +837,12 @@ macro_rules! direction {
             let clock = $writer::clock(START);
             let cache = $writer::cache(&dirs.cache, &dirs.upstream, &clock, true);
             assert_eq!(cache.mode().as_str(), "read-write");
-            let writer = $writer::store(cache);
-            let (live, ended) = $writer::leave_ended(&writer, &blobs, &clock).await;
+            let writer = $writer::store(cache.clone());
+            let (live, ended) = $writer::leave_ended(&writer, &cache, &blobs, &clock).await;
             let left = assert_left(&dirs, &live, &ended);
 
             let clock = $reader::clock(START + TTL_MS + 1);
-            let cache = $reader::cache(&dirs.cache, &dirs.empty, &clock, true);
+            let cache = $reader::cache(&dirs.cache, $reader::reads_from(&dirs), &clock, true);
             assert_eq!(cache.mode().as_str(), "read-only");
             let reader = $reader::store(cache);
             assert_eq!(

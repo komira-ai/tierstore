@@ -264,8 +264,8 @@ impl TreeStore {
         Ok(node)
     }
 
-    /// What `path` of the placement is. A file says where its bytes are in a pack; the cache says
-    /// whether it holds them ([`LocalCache::span_of`](super::super::LocalCache::span_of)).
+    /// What `path` of the placement is. A file says where its bytes are in a pack (what
+    /// [`TreeStore::open_file`] reads them from).
     ///
     /// # Errors
     /// [`ReadError`].

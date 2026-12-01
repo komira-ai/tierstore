@@ -64,7 +64,7 @@ impl Budget for Unlimited {
 
 /// The fake upstream, with scripted `LOCATE` answers and an optional gate that holds `LOCATE`s
 /// until the test lets them go.
-pub(in crate::server::local_cache) struct Gated {
+pub(in crate::server) struct Gated {
     /// The fake that answers.
     pub fake: FakeUpstream,
     /// Woken at each `LOCATE` that reaches the upstream.
@@ -148,7 +148,7 @@ impl Upstream for Gated {
 }
 
 /// A cache with the large-object path attached.
-pub(in crate::server::local_cache) struct LargeRig {
+pub(in crate::server) struct LargeRig {
     /// The cache, its memory upstream (for the small objects of `obj/`) and its clock.
     pub rig: Rig,
     /// The engine's upstream.
@@ -163,7 +163,7 @@ pub(in crate::server::local_cache) struct LargeRig {
 
 impl LargeRig {
     /// A rig named `name`, whose cache's `whole_fill_limit` is [`LIMIT`].
-    pub(in crate::server::local_cache) fn new(name: &str) -> Self {
+    pub(in crate::server) fn new(name: &str) -> Self {
         Self::with(name, usize::MAX, EngineConfig::default())
     }
 
@@ -230,12 +230,7 @@ impl LargeRig {
     }
 
     /// Puts a stored object: its location names `generation` and a hot copy.
-    pub(in crate::server::local_cache) fn stored(
-        &self,
-        key: &str,
-        bytes: &Bytes,
-        generation: Generation,
-    ) {
+    pub(in crate::server) fn stored(&self, key: &str, bytes: &Bytes, generation: Generation) {
         let size = bytes.len() as u64;
         let location = Location {
             generation,
@@ -263,7 +258,7 @@ impl LargeRig {
     }
 
     /// The GETs the upstream answered or holds, in order.
-    pub(in crate::server::local_cache) fn gets(&self) -> Vec<GetRequest> {
+    pub(in crate::server) fn gets(&self) -> Vec<GetRequest> {
         self.upstream.fake.gets()
     }
 
@@ -332,7 +327,7 @@ pub(in crate::server) fn object(len: u64, seed: u8) -> Bytes {
 }
 
 /// A generation made of one byte.
-pub(in crate::server::local_cache) fn generation(b: u8) -> Generation {
+pub(in crate::server) fn generation(b: u8) -> Generation {
     Generation([b; 16])
 }
 

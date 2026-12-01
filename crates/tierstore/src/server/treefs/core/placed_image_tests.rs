@@ -4,13 +4,13 @@
 //! tree's session, so one with no session is `EIO`.
 
 use super::{Errno, Unread, key_of};
-use crate::TreeDigest;
 use crate::server::local_cache::trees::testing::fs_at;
 use crate::server::local_cache::trees::{Created, MountTree, image_path};
 use crate::server::treefs::core::{Core, Entry, Kind, Looked};
 use crate::server::treefs::ino;
 use crate::server::treefs::live_testing::{Live, walk};
 use crate::server::treefs::testing::{Built, Rig, image_bytes, open_cached};
+use crate::{Op, TreeDigest};
 
 /// A live core whose tree store places the image of the bench's small tree (`Bench::image_request`)
 /// at the fs location `jobs`.
@@ -251,13 +251,13 @@ async fn a_listing_after_an_inode_of_an_image_directory_gives_the_children_above
 }
 
 /// Asserts that a file with bytes of an image placement that has no session of the read path is
-/// `EIO` to open, and the cache is asked for no span of its pack; a file with no source reads empty.
+/// `EIO` to open, and the upstream is asked for nothing of its pack; a file with no source reads
+/// empty.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_of_an_image_placement_with_no_session_is_eio_and_an_empty_one_reads_empty() {
     let (live, _) = placed("tfs-img-read").await;
-    let (_, offset, size) = live.bench.pack.blobs[0].clone();
     let pack = live.bench.pack.key.clone();
-    assert!(live.bench.store.held_span(&pack, offset, size).is_none());
+    assert_eq!(live.bench.rig.calls_on(Op::Get, &pack), 0);
     live.on_core(move |core| {
         let root = found(core, ino::ROOT, "jobs");
         let bin = found(core, root.attr.ino, "bin");
@@ -269,7 +269,7 @@ async fn a_file_of_an_image_placement_with_no_session_is_eio_and_an_empty_one_re
         core.release(fh);
     })
     .await;
-    assert!(live.bench.store.held_span(&pack, offset, size).is_none());
+    assert_eq!(live.bench.rig.calls_on(Op::Get, &pack), 0);
 }
 
 /// Asserts that an image file that is not in the tree's directory is a tree that is gone (its

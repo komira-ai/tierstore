@@ -20,8 +20,8 @@
 //!   under, and the path below the root of its tree. A key under no placement is an ordinary key.
 //! - [`TreeStore::resolve`], [`TreeStore::stat`] and [`TreeStore::list`]: what a path of a
 //!   placement is. A file resolves to a **span**, the key of a pack and an offset in it
-//!   ([`FileSpan`]): the interface then asks the cache for the range ([`LocalCache::span_of`]) and
-//!   reads the pack's own file at the offset. Nothing is copied. The answers read one directory
+//!   ([`FileSpan`]): [`TreeStore::open_file`] opens the file, and [`OpenFile::body`] reads its
+//!   bytes through the cache's read of the pack (module `fetch`). The answers read one directory
 //!   record at a time from the tree's records file; no tree of records is read whole. An image is
 //!   in memory whole and is read in place: a name is found by a binary search of its directory's
 //!   children, and nothing is read from a file.

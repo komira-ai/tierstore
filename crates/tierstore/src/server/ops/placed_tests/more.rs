@@ -1,70 +1,73 @@
-//! More of the S3 front under a placement: the reading of a cache file a chunk at a time, the
+//! More of the S3 front under a placement: a file of a large pack read through the engine, the
 //! escaping of a link's target, the `response-*` overrides and the date conditions, the paging of
 //! a delimited listing, and the time a listing shows.
 
-use futures::StreamExt as _;
 use hyper::StatusCode;
 
-use super::super::placed::{CHUNK, span_body};
 use super::{Fixture, ROOT, at, link, raw, texts};
+use crate::server::local_cache::large::testing::{LargeRig, MIB, generation, object};
+use crate::server::local_cache::trees::{CreateRequest, Location, TreeStore, TreesConfig};
+use crate::server::testing::{BUCKET, Rig};
 use crate::server::time::{http_date, iso8601};
+use crate::{BlobSource, NewEntry, NewKind, Op, TreeDigest, TreeLimits, build_tree};
 
-/// `len` bytes of a pattern that does not repeat within a chunk's alignment.
-fn pattern(len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i % 251) as u8).collect()
-}
-
-/// The bytes of a body, or the error that ended it, piece by piece.
-async fn pieces(body: crate::ReadBody) -> Vec<Result<Vec<u8>, String>> {
-    body.map(|piece| {
-        piece
-            .map(|bytes| bytes.to_vec())
-            .map_err(|why| why.to_string())
-    })
-    .collect()
-    .await
-}
-
-/// Asserts that a body read from a cache file of more than two chunks gives exactly the bytes of
-/// the window asked for, in pieces of at most a chunk: the whole file, and a window that crosses a
-/// chunk's edge.
+/// Asserts that a GET of a file of a pack too large for `obj/` is served through the engine: the
+/// whole file and a range across a cell's edge are its bytes of the pack with the headers of the
+/// file, the engine fetched the pack, and the cache's own upstream was never asked for it.
 #[tokio::test]
-async fn a_body_across_chunks_gives_exactly_its_window() {
-    let fx = Fixture::new("placed-chunks").await;
-    let id = fx.placed();
-    let chunk = usize::try_from(CHUNK).unwrap();
-    let bytes = pattern(2 * chunk + 5);
-    let path = fx.cache.config.path.join("big");
-    std::fs::write(&path, &bytes).unwrap();
-    for (offset, len) in [(0, bytes.len()), (chunk - 3, 10), (1, 2 * chunk)] {
-        let hold = fx.store.open_read(&id).unwrap();
-        let got = pieces(span_body(&path, offset as u64, len as u64, hold).unwrap()).await;
-        assert!(
-            got.iter()
-                .all(|piece| piece.as_ref().is_ok_and(|p| p.len() <= chunk))
-        );
-        let joined: Vec<u8> = got.into_iter().flat_map(Result::unwrap).collect();
-        assert_eq!(joined, &bytes[offset..offset + len], "{offset}+{len}");
-    }
-}
-
-/// Asserts that a body read from a cache file shorter than its window gives the whole chunks the
-/// file holds and then ends with the error of the chunk it could not read, so the answer is cut
-/// and never completed with other bytes.
-#[tokio::test]
-async fn a_short_cache_file_gives_its_whole_chunks_and_then_an_error() {
-    let fx = Fixture::new("placed-short-chunks").await;
-    let id = fx.placed();
-    let chunk = usize::try_from(CHUNK).unwrap();
-    let bytes = pattern(chunk + 10);
-    let path = fx.cache.config.path.join("short");
-    std::fs::write(&path, &bytes).unwrap();
-    let hold = fx.store.open_read(&id).unwrap();
-    let got = pieces(span_body(&path, 0, CHUNK + 100, hold).unwrap()).await;
-    assert_eq!(got.len(), 2);
-    assert_eq!(got[0].as_deref(), Ok(&bytes[..chunk]));
-    let why = got[1].clone().unwrap_err();
-    assert!(why.contains("reading a tree file: "), "{why}");
+async fn a_get_of_a_file_of_a_large_pack_is_served_through_the_engine() {
+    let large = LargeRig::new("placed-large");
+    let pack = object(3 * MIB, 9);
+    large.stored("cas/big", &pack, generation(3));
+    let (offset, size) = (
+        usize::try_from(MIB / 2).unwrap(),
+        2 * usize::try_from(MIB).unwrap() + 5,
+    );
+    let file = &pack[offset..offset + size];
+    let entry = NewEntry {
+        path: "data".to_owned(),
+        kind: NewKind::File {
+            mode: None,
+            sha256: TreeDigest::of(file),
+            size: size as u64,
+            from: Some(BlobSource {
+                key: "cas/big".into(),
+                offset: offset as u64,
+            }),
+        },
+    };
+    let store = TreeStore::open(large.rig.cache.clone(), TreesConfig::default()).unwrap();
+    let request = CreateRequest {
+        built: build_tree(None, vec![entry], &TreeLimits::default()).unwrap(),
+        at: vec![Location::s3(BUCKET, "big/").unwrap()],
+        ttl: None,
+        ready: false,
+    };
+    store.create(request).unwrap();
+    let held = store.clone();
+    let rig = Rig::with(1 << 20, move |config| config.trees = Some(held)).await;
+    assert!(large.gets().is_empty());
+    let whole = raw(&rig, "GET", "big/data", &[]).await;
+    assert_eq!(whole.status, StatusCode::OK);
+    assert_eq!(whole.body, file);
+    assert_eq!(
+        whole.header("etag"),
+        format!("\"{}\"", TreeDigest::of(file))
+    );
+    assert!(!large.gets().is_empty());
+    let (from, to) = (
+        usize::try_from(MIB / 2).unwrap() - 9,
+        usize::try_from(MIB / 2).unwrap() + 90,
+    );
+    let range = format!("bytes={from}-{to}");
+    let part = raw(&rig, "GET", "big/data", &[("range", range.as_str())]).await;
+    assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(part.body, &file[from..=to]);
+    assert_eq!(
+        part.header("content-range"),
+        format!("bytes {from}-{to}/{size}")
+    );
+    assert_eq!(large.rig.calls_on(Op::Get, "cas/big"), 0);
 }
 
 /// Asserts that every byte of a link's target that is not printable ASCII (a tab, a newline,
