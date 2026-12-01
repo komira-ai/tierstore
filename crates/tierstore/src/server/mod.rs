@@ -873,6 +873,10 @@ impl Server {
         tracing::warn!("tierstore: request {id} ({method} {path}): {why} Closed.");
     }
 
+    /// The answer to a request: a probe (`/healthz`, `/readyz`, `/usagez`, `/metricz`) on a host
+    /// that is not a bucket's, or else, once its signature or presigned grant and the role's
+    /// permission are checked, the bucket and key resolved from the host or the path, and the
+    /// checks of the body's hashes and limits set up, what `dispatch` answers.
     async fn respond<B>(&self, parts: &Parts, body: B) -> Result<Answer, S3Error>
     where
         B: hyper::body::Body + Send,
