@@ -108,6 +108,9 @@ function codeSpan(s: string): string {
   return `${fence}${pad}${s}${pad}${fence}`;
 }
 
+/** A block's text with a leading character that would start other markup ('>', '#', '+', '-', '1.', '1)') escaped, so it stays a paragraph. */
+const asParagraph = (s: string): string => s.replace(/^([>#+-])/, '\\$1').replace(/^(\d+)([.)])/, '$1\\$2');
+
 const HEADINGS: Readonly<Record<string, number>> = { h1: 1, h2: 2, h3: 3, h4: 4 };
 const classes = (el: El): string[] => (el.attrs.get('class') ?? '').split(/\s+/).filter((c) => c !== '');
 
@@ -164,7 +167,7 @@ export function htmlToMarkdown(html: string, name: string, links: ReadonlyMap<st
 
   /** A list item: its text, or, when it holds blocks (a heading and a paragraph), the heading in bold and the rest after it. */
   const item = (li: El): string => {
-    if (li.kids.every((k) => typeof k === 'string' || INLINE.has(k.tag))) return inline(li.kids);
+    if (li.kids.every((k) => typeof k === 'string' || INLINE.has(k.tag))) return asParagraph(inline(li.kids));
     const parts: string[] = [];
     for (const k of li.kids) {
       if (typeof k === 'string') {
@@ -227,7 +230,7 @@ export function htmlToMarkdown(html: string, name: string, links: ReadonlyMap<st
     switch (n.tag) {
       case 'p':
       case 'figcaption': {
-        const text = inline(n.kids);
+        const text = asParagraph(inline(n.kids));
         return text === '' ? [] : [text];
       }
       case 'ul':

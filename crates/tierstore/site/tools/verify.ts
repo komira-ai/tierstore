@@ -2,12 +2,12 @@
 // the sources (content/, static/, the guide in ../docs, the tools) are what is reviewed, and dist/ is never written
 // but by build.ts. It builds the sources again into a scratch directory and compares the two trees file by file:
 // a file whose bytes differ was changed after the build, a file the build does not make was added, and a file the
-// build makes that is not there was removed. The build is deterministic (golden.test.ts holds two builds equal), so a
-// clean dist/ always passes.
+// build makes that is not there was removed. A clean dist/ passes because the build is deterministic: the same
+// sources and the same pinned tsc give the same bytes (golden.test.ts holds two builds equal).
 //
 //   npm run verify    after `npm run build`: compares dist/ with a fresh build in build/verify-dist/
 
-import { readFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { join, resolve } from 'path';
 import { type BuildOptions, buildSite } from './build';
 import { listFiles } from './check-dist';
@@ -28,6 +28,7 @@ export function treeDiff(want: string, have: string): string[] {
 
 /** Builds the sources of `opts` into `scratch` and returns what differs from `opts.outDir`, which is not written. */
 export function verifyBuilt(opts: BuildOptions, scratch: string): string[] {
+  if (!existsSync(opts.outDir)) return [`${opts.outDir} does not exist: run npm run build first`];
   buildSite({ ...opts, outDir: scratch });
   return treeDiff(scratch, opts.outDir);
 }

@@ -40,6 +40,11 @@ test('headings, paragraphs and running text: code, bold, emphasis, and the chara
   );
   assert.equal(md('<h1>T</h1><p><code>a`b</code> and <code>`x</code></p>'), '# T\n\n``a`b`` and `` `x ``\n');
   assert.equal(md('<h1>T</h1><p>a<span aria-hidden="true"> hidden</span><span> shown</span></p><p>  </p>'), '# T\n\na shown\n');
+  // Text that would open other markup at the start of a block stays a paragraph or a list item.
+  assert.equal(
+    md('<h1>T</h1><p>&gt; quoted</p><p># hash</p><p>- dash</p><p>+ plus</p><p>2026. a year</p><p>3) three</p><p>1x. not a number</p><ul><li>- item</li></ul>'),
+    '# T\n\n\\> quoted\n\n\\# hash\n\n\\- dash\n\n\\+ plus\n\n2026\\. a year\n\n3\\) three\n\n1x. not a number\n\n- \\- item\n',
+  );
 });
 
 test('a link to a page with Markdown is written to its Markdown, fragment kept; any other link is kept as it is', () => {
@@ -186,6 +191,13 @@ test('llms-full.txt that leaves a page out, lists it out of order, or holds othe
   plant(swapped, 'llms.txt', install, '');
   plant(swapped, 'llms.txt', /^(- \[Demo\]\(.*\n)/m, `$1${line}`);
   assert.deepEqual(llms(swapped), ['llms-full.txt: install.md is missing, or out of the order of llms.txt']);
+  const appended = copyTree(dist, 'md-full-appended');
+  plant(appended, 'llms-full.txt', '\n---\n\n<!-- https://tierstore.dev/install/ ', '\nA paragraph added by hand.\n\n---\n\n<!-- https://tierstore.dev/install/ ');
+  assert.deepEqual(llms(appended), ['llms-full.txt: the text after the line naming index.md is not index.md']);
+  const tail = copyTree(dist, 'md-full-tail');
+  plant(tail, 'llms-full.txt', /\n$/, '\nA line added at the end.\n');
+  assert.equal(llms(tail).length, 1);
+  assert.match(llms(tail)[0], /^llms-full\.txt: the text after the line naming docs\/examples\/[a-z-]+\.md is not docs\/examples\/[a-z-]+\.md$/);
   const edited = copyTree(dist, 'md-full-edited');
   plant(edited, 'llms-full.txt', '(https://tierstore.dev/docs/keys.md) -->\n\n# Keys and roles\n', '(https://tierstore.dev/docs/keys.md) -->\n\n# Keys and roles, edited\n');
   assert.deepEqual(llms(edited), ['llms-full.txt: the text after the line naming docs/keys.md is not docs/keys.md']);
@@ -198,6 +210,18 @@ test('a page that does not name its Markdown, or names one that is not in dist, 
   const missing = copyTree(dist, 'md-alternate-missing');
   plant(missing, 'demo/index.html', 'href="/demo.md"', 'href="/demo-gone.md"');
   assert.throws(() => checkDist(missing), /demo\/index\.html: its Markdown \/demo-gone\.md is not a \.md file of dist/);
+  const twice = copyTree(dist, 'md-alternate-twice');
+  plant(twice, 'install/index.html', '<link rel="alternate" type="text/markdown" href="/install.md">', '<link rel="alternate" type="text/markdown" href="/install.md">\n<link rel="alternate" type="text/markdown" href="/install.md">');
+  assert.throws(() => checkDist(twice), /install\/index\.html: an indexed page names its Markdown once .*; it names it 2 times/);
+  for (const href of ['/install.html', '/install.md?x', 'install.md']) {
+    const bad = copyTree(dist, 'md-alternate-shape');
+    plant(bad, 'install/index.html', 'href="/install.md"', `href="${href}"`);
+    assert.throws(() => checkDist(bad), new RegExp(`install/index\\.html: its Markdown ${href.replace(/[.?]/g, '\\$&')} is not a \\.md file of dist`), href);
+  }
+  // A page that is not indexed needs no Markdown, and one that names a built one is let through.
+  const stub = copyTree(dist, 'md-alternate-noindex');
+  plant(stub, 'why/index.html', '</head>', '<link rel="alternate" type="text/markdown" href="/install.md">\n</head>');
+  assert.doesNotThrow(() => checkDist(stub));
 });
 
 // ---- the outputs are what the build makes ----
@@ -218,6 +242,8 @@ test('a dist/ that is what the build makes passes; one changed, added to or cut 
     'notes.md: not made by the build (added by hand?)',
   ]);
   assert.deepEqual(treeDiff(dist, clean), []);
+  const never = join(scratch('verify-never-built'), 'dist');
+  assert.deepEqual(verifyBuilt({ ...opts, outDir: never }, join(scratch('verify-fresh-c'), 'dist')), [`${never} does not exist: run npm run build first`]);
 });
 
 test('no generated file is among the sources: dist/ and build/ are ignored, and no llms file or page Markdown is written by hand', () => {

@@ -276,7 +276,7 @@ test('llms.txt follows llmstxt.org: a title, a one-paragraph summary in a quote,
 test('llms-full.txt has every page llms.txt links, whole and in that order, each after a line that names its address', () => {
   const full = read('llms-full.txt');
   assert.equal(full, llmsFull(pages));
-  const order = [...read('llms.txt').matchAll(/\((https:\/\/tierstore\.dev\/[^)]+\.md)\)/g)].map((m) => m[1]);
+  const order = [...read('llms.txt').matchAll(/^- \[[^\]]+\]\((https:\/\/tierstore\.dev\/[^)]+\.md)\)/gm)].map((m) => m[1]);
   assert.equal(order.length, pages.length, 'llms.txt links every page once');
   let at = 0;
   for (const url of order) {

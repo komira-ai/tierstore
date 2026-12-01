@@ -340,8 +340,11 @@ export function llmsProblems(dir: string, files: readonly string[]): string[] {
       continue;
     }
     at = found + head.length;
+    // The page's section runs to the separator before the next page's line, or to the end of the file.
+    const next = full.indexOf('\n---\n\n<!-- ', at);
+    const section = full.slice(at, next < 0 ? full.length : next + 1);
     const body = readFileSync(join(dir, f), 'utf8').trim();
-    if (!full.startsWith(`${body}\n`, at)) problems.push(`llms-full.txt: the text after the line naming ${f} is not ${f}`);
+    if (section !== `${body}\n`) problems.push(`llms-full.txt: the text after the line naming ${f} is not ${f}`);
   }
   return problems;
 }
