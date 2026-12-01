@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use super::super::config::NfsSettings;
-use super::super::fixtures::{EPOCH, attached, endless, loopback, settings};
+use super::super::fixtures::{EPOCH, RUN, attached, endless, loopback, settings};
 use super::super::wire_client::{Client, Cred, Dec, Enc, GETATTR, LOOKUP, NFS};
 use super::tests::{Recorder, euid};
 use super::{Leaving, Running};
@@ -84,21 +84,33 @@ async fn the_write_side_of_each_connection_is_shut_down_before_the_offer() {
 
 /// Asserts that once the old image has handed over, it changes neither the table of tree numbers
 /// nor the attachments file, though its clients were connected to it: its core is held, an attach
-/// and a detach through it are refused, and the files are as they were when it handed over.
+/// and a detach through it are refused, and the files are as they were when it handed over. The
+/// files are read once the start's restore behind the serving has ended (it attached the run of
+/// the file again), so that what they hold is the image's last write before the hand-over; a
+/// restore that begins after the hold is tested in `core/restore_tests.rs`.
 #[tokio::test]
 async fn the_old_image_writes_no_state_once_it_has_handed_over() {
     let (rig, digest) = attached("nfs-handoff-held");
     let (old, client, _, _) = running(&rig).await;
+    let core = Arc::clone(&old._setup.core);
+    let restored = tokio::task::spawn_blocking({
+        let core = Arc::clone(&core);
+        move || core.attachments()
+    });
+    let restored = within("the restore behind the serving", restored)
+        .await
+        .unwrap();
+    let runs: Vec<String> = restored.into_iter().map(|(_, run)| run).collect();
+    assert_eq!(runs, [RUN]);
     let table = std::fs::read(rig.runtime.join("trees")).unwrap();
     let saved = std::fs::read(rig.runtime.join("attachments")).unwrap();
-    let core = Arc::clone(&old._setup.core);
     assert!(!core.is_held());
     drop(client);
     let _offer = old.hand_to_image().await.unwrap();
     assert!(core.is_held());
     let why = core.attach(&digest, "late-run").unwrap_err();
     assert!(matches!(why, AttachError::Replaced), "{why}");
-    assert_eq!(core.detach("run-1"), None);
+    assert_eq!(core.detach(RUN), None);
     assert_eq!(std::fs::read(rig.runtime.join("trees")).unwrap(), table);
     assert_eq!(
         std::fs::read(rig.runtime.join("attachments")).unwrap(),
