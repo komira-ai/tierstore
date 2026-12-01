@@ -239,6 +239,17 @@ async fn read(client: &mut Client, handle: &[u8]) -> (u32, bool) {
     (status, holds)
 }
 
+/// What `/readyz` of `node` answers while its mount cannot be made: the fake mount command says
+/// `refused` to each of the 60 tries of the default `fs.nfs.mount_wait` and `fs.nfs.mount_retry`.
+fn refused(node: &NfsNode) -> (u16, String) {
+    let point = node.mountpoint();
+    let point = point.display();
+    (
+        503,
+        format!("not mounted: {point} (mounting {point} did not succeed in 60 tries: refused)"),
+    )
+}
+
 /// The loopback address of `port`.
 fn loopback(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
@@ -340,8 +351,9 @@ async fn a_restart_with_the_mount_up_makes_no_second_mount() {
 }
 
 /// Asserts, through the whole node, that `/readyz` follows the mount of the `fs` interface: 200
-/// while the export is listed; 503 with `not mounted: <mount point>` once the watch finds it gone
-/// (a Mac whose mount went while the process served) and while the mount cannot be made again;
+/// while the export is listed; 503 with `not mounted: <mount point> (<why>)` once the watch finds
+/// it gone (a Mac whose mount went while the process served) and while the mount cannot be made
+/// again, the reason holding what the mount said;
 /// 200 again once the watch has mounted it; and that the stop ends the watch and unmounts. Catches a node that answers `/readyz` 200 with no mount, which hostkeeper and the
 /// update hook then call a success.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -367,7 +379,7 @@ async fn readyz_is_503_while_the_mount_is_gone_and_200_once_the_watch_mounts_it(
 
     runner.mounts_work(false);
     runner.unmounted_by_hand();
-    let gone = (503, format!("not mounted: {}", node.mountpoint().display()));
+    let gone = refused(&node);
     while probe(addresses.s3, "/readyz").await != gone {
         tokio::task::yield_now().await;
     }
@@ -396,8 +408,8 @@ async fn readyz_is_503_while_the_mount_is_gone_and_200_once_the_watch_mounts_it(
 /// over), the next image finds the mount in the listing and keeps it, making none, as before; then
 /// the mount goes (the kernel unmounts the hard mount it marked dead while no image answered it,
 /// from the drain of the NFS connections until the next image served). The next image notes it
-/// gone (`/readyz` 503 `not mounted: <mount point>` while the mount cannot be made), mounts it
-/// again on the NFS socket it was handed, and answers `/readyz` 200 with the mount listed; its
+/// gone (`/readyz` 503 `not mounted: <mount point> (<why>)` while the mount cannot be made),
+/// mounts it again on the NFS socket it was handed, and answers `/readyz` 200 with the mount listed; its
 /// stop then unmounts. Before the watch the next image answered `/readyz` 200 with no mount for
 /// good, and this test stopped at its first wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -447,7 +459,7 @@ async fn a_hand_over_whose_mount_goes_after_the_next_image_found_it_ends_mounted
 
     new_runner.mounts_work(false);
     new_runner.unmounted_by_hand();
-    let gone = (503, format!("not mounted: {}", node.mountpoint().display()));
+    let gone = refused(&node);
     within("the next image says its mount is gone", async {
         while probe(addresses.s3, "/readyz").await != gone {
             tokio::task::yield_now().await;
@@ -720,35 +732,97 @@ async fn a_handed_offer_without_the_nfs_front_is_refused_before_anything_is_moun
     assert!(runner.calls().is_empty());
 }
 
-/// Asserts that a start whose mount does not succeed fails before any socket of a front is bound:
-/// the node never says it serves.
+/// Asserts the start of a Mac whose mount cannot be made (`mount_nfs` fails each try of
+/// `fs.nfs.mount_wait`): the start does not end; the fronts bind and the node answers `/readyz` 503
+/// `not mounted: <mount point> (<what the mount said>)` from its first answer; the process says why
+/// in one line at ERROR; the watch makes the mount once the mount command works, after which
+/// `/readyz` is 200; and the stop unmounts it. Catches the start that ended with the mount's error
+/// before any front was bound, which launchd started again about once a minute with no `/readyz`
+/// answered and no mount made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_mount_that_fails_fails_the_start_before_the_fronts_bind() {
+async fn a_start_whose_mount_fails_serves_not_ready_and_the_watch_mounts_it() {
     let node = NfsNode::new("nfs-one-nomount");
     let settings = node.settings("127.0.0.1:0", "127.0.0.1:0");
-    let mountpoint = node.mountpoint();
+    let point = node.mountpoint().display().to_string();
+    let runner = Recorder::new(false);
+    let mut system = node.service(&settings, &runner, handle);
+    system.nfs = system.nfs.map(|nfs| nfs.watching(Duration::from_millis(1)));
+    let log = Logged::default();
+    let mut started = start_logged(
+        settings,
+        Arc::new(MemoryBackend::new()),
+        (system, Arc::clone(&runner)),
+        (None, None),
+        Some(&log),
+    );
+    let (addresses, ran) = within("the node serves", &mut started.bound).await.unwrap();
+    // The start's own tries; looks of the watch may follow them before the node says it serves.
+    let tries: Vec<&str> = std::iter::once(LISTING)
+        .chain(std::iter::repeat_n(MOUNT_NFS, 60))
+        .collect();
+    assert_eq!(ran[..61], tries);
+    assert!(!runner.has_mount());
+    assert_eq!(probe(addresses.s3, "/readyz").await, refused(&node));
+    let said = format!(
+        "tierstore fs: {point} is not mounted (mounting {point} did not succeed in 60 tries: \
+         refused): the node serves without it, /readyz answers 503 until the watch of the mount \
+         makes it"
+    );
+    assert_eq!(
+        log.text()
+            .lines()
+            .filter(|line| line.contains(&said))
+            .count(),
+        1,
+        "{}",
+        log.text()
+    );
+
+    runner.mounts_work(true);
+    within("the watch mounts", async {
+        while probe(addresses.s3, "/readyz").await.0 != 200 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(runner.has_mount());
+    assert_eq!(
+        probe(addresses.s3, "/readyz").await,
+        (200, "ready read-write".to_owned())
+    );
+
+    started.stop.send(()).unwrap();
+    within("the node ends", started.ended)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(programs(&runner).last().map(String::as_str), Some(UMOUNT));
+    assert!(!runner.has_mount());
+}
+
+/// Asserts that a start whose mount cannot be made answers `/readyz` 503 with the reason even with
+/// no watch of the mount running: the state the start found is what `/readyz` reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_whose_mount_fails_is_not_ready_without_a_watch() {
+    let node = NfsNode::new("nfs-one-nowatch");
+    let settings = node.settings("127.0.0.1:0", "127.0.0.1:0");
     let runner = Recorder::new(false);
     let system = node.service(&settings, &runner, handle);
-    let started = start(
+    let mut started = start(
         settings,
         Arc::new(MemoryBackend::new()),
         (system, Arc::clone(&runner)),
         None,
         None,
     );
-    let failed = within("the start fails", started.ended)
+    let (addresses, _) = within("the node serves", &mut started.bound).await.unwrap();
+    assert_eq!(probe(addresses.s3, "/readyz").await, refused(&node));
+    started.stop.send(()).unwrap();
+    within("the node ends", started.ended)
         .await
         .unwrap()
-        .unwrap_err();
-    assert!(
-        failed.to_string().starts_with(&format!(
-            "mounting {} did not succeed in",
-            mountpoint.display()
-        )),
-        "{failed}"
-    );
-    assert!(started.bound.await.is_err(), "the node never served");
-    assert!(!programs(&runner).contains(&UMOUNT.to_owned()));
+        .unwrap();
+    assert!(!runner.has_mount());
 }
 
 /// Asserts that a start that fails after the NFS front serves (its S3 address is taken) leaves the

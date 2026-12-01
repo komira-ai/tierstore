@@ -36,7 +36,12 @@ fn package_name(platform: &str) -> String {
     format!("tierstore-{VERSION}-{platform}.tar.zst")
 }
 
-/// The file name of the RPM package of `architecture`.
+/// The file name of the tarball of the Mac check.
+fn mac_check_name() -> String {
+    format!("tierstore-mac-check-{COMMIT}-macos-arm64.tar.gz")
+}
+
+/// The file name of the signed macOS installer.
 fn pkg_name() -> String {
     "tierstore-0.4.0-macos-arm64.pkg".to_owned()
 }
@@ -156,6 +161,30 @@ impl Release {
                 ));
             }
         }
+        std::fs::write(release.dir.join("SHA256SUMS"), sums).expect("sums");
+        release
+    }
+
+    /// The good release that also holds the tarball of the Mac check, with its own bundle
+    /// (provenance online, and the bundle bound to the commit) and no SBOM, so no SBOM
+    /// attestation, listed in the sums.
+    fn with_mac_check(name: &str) -> Release {
+        let mut release = Release::good(name);
+        let file = mac_check_name();
+        let bytes = b"the Mac check".to_vec();
+        let digest = sha(&bytes);
+        std::fs::write(release.dir.join(&file), &bytes).expect("file");
+        let own = bundle(&digest);
+        std::fs::write(release.dir.join(format!("{file}.sigstore.json")), &own).expect("bundle");
+        release
+            .ledger
+            .push(format!("{digest}|{SIGNER}|{PROVENANCE}|-|-"));
+        release.ledger.push(format!(
+            "{digest}|{SIGNER}|{PROVENANCE}|{}|{COMMIT}",
+            sha(own.as_bytes())
+        ));
+        let mut sums = std::fs::read_to_string(release.dir.join("SHA256SUMS")).expect("sums");
+        sums.push_str(&format!("{digest}  {file}\n"));
         std::fs::write(release.dir.join("SHA256SUMS"), sums).expect("sums");
         release
     }
@@ -831,6 +860,47 @@ fn every_tarball_needs_its_own_bundle_the_macos_arm64_one_included() {
         failed.contains(&format!(
             "{mac}: its bundle {mac}.sigstore.json does not verify"
         )),
+        "{failed}"
+    );
+}
+
+#[test]
+fn the_mac_check_tarball_verifies_with_provenance_and_bundle_and_no_sbom_attestation() {
+    // Asserts that the tarball of the Mac check, which has no SBOM, is verified by its build
+    // provenance and its own bundle alone, named as such, and that the files around it are
+    // verified as before.
+    let release = Release::with_mac_check("mac-check-good");
+    let printed = release.verify().expect("verify");
+    let line = format!("verified: {} (provenance, bundle)", mac_check_name());
+    assert!(printed.contains(&line), "{printed:?}");
+    assert_eq!(printed.len(), 6 + 1 + 1, "{printed:?}");
+}
+
+#[test]
+fn the_mac_check_tarball_without_its_bundle_is_refused_before_gh_is_run() {
+    // Asserts that a Mac check tarball with no bundle is refused naming the bundle it lacks:
+    // the missing SBOM is not what excuses it from the bundle every tarball has.
+    let mut release = Release::with_mac_check("mac-check-no-bundle");
+    release.ledger.clear();
+    let name = mac_check_name();
+    std::fs::remove_file(release.dir.join(format!("{name}.sigstore.json"))).expect("rm");
+    assert_eq!(
+        failure(release.verify()),
+        format!("{name}: no provenance bundle {name}.sigstore.json")
+    );
+}
+
+#[test]
+fn the_mac_check_tarball_with_no_online_provenance_is_refused() {
+    // Asserts that the build provenance of the Mac check tarball is still required.
+    let good = Release::with_mac_check("mac-check-no-provenance");
+    let digest = good.digest_of(&mac_check_name());
+    let failed = failure(
+        good.filtered(|l| !(l.starts_with(&digest) && l.ends_with("|-|-")))
+            .verify(),
+    );
+    assert!(
+        failed.contains("no build provenance attestation signed by"),
         "{failed}"
     );
 }

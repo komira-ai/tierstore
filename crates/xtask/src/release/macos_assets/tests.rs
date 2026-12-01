@@ -34,7 +34,7 @@ fn the_steps_name_the_runs_version_commit_and_scratch() {
         .iter()
         .map(Step::shown)
         .collect();
-    assert_eq!(shown.len(), 21);
+    assert_eq!(shown.len(), 25);
     assert_eq!(shown[0], "cargo cyclonedx --version");
     assert_eq!(shown[1], "cargo xtask release set-version --version 1.2.3");
     assert_eq!(shown[2], "cp Cargo.lock s/Cargo.lock.release");
@@ -53,6 +53,26 @@ fn the_steps_name_the_runs_version_commit_and_scratch() {
     assert_eq!(
         shown[19],
         "pkgutil --expand pkg/tierstore-1.2.3-macos-arm64.pkg s/pkg-expanded"
+    );
+    // The Mac check of the release: built, its crates' notice, packaged under its own directory
+    // with no SBOM, after everything of `tierstore`.
+    assert_eq!(
+        shown[21],
+        "cargo build --locked --release --target aarch64-apple-darwin -p tierstore-blackbox --bin tierstore-mac-check"
+    );
+    assert_eq!(
+        shown[22],
+        "cargo metadata --locked --format-version 1 --manifest-path crates/tierstore-blackbox/Cargo.toml --filter-platform aarch64-apple-darwin > s/mac-check-metadata.json"
+    );
+    assert_eq!(
+        shown[23],
+        "cargo xtask licenses --metadata s/mac-check-metadata.json --package tierstore-blackbox --out s/mac-check-licenses.txt"
+    );
+    assert_eq!(
+        shown[24],
+        format!(
+            "cargo xtask package --binary target/aarch64-apple-darwin/release/tierstore-mac-check --licenses s/mac-check-licenses.txt --dir tierstore-mac-check --platform macos-arm64 --commit {COMMIT} --out dist"
+        )
     );
 }
 
@@ -108,13 +128,13 @@ fn every_step_runs_in_order_from_the_checkout() {
     assert!(root.join("pkg").is_dir());
     let log = String::from_utf8(log).expect("utf-8");
     assert!(
-        log.starts_with("macos-assets: step 1 of 21: cargo cyclonedx --version\n"),
+        log.starts_with("macos-assets: step 1 of 25: cargo cyclonedx --version\n"),
         "{log}"
     );
     assert!(
-        log.ends_with(
-            "macos-assets: step 21 of 21: cargo xtask release check-macos-pkg s/pkg-expanded --version 1.2.3 --binary target/aarch64-apple-darwin/release/tierstore\n"
-        ),
+        log.ends_with(&format!(
+            "macos-assets: step 25 of 25: cargo xtask package --binary target/aarch64-apple-darwin/release/tierstore-mac-check --licenses s/mac-check-licenses.txt --dir tierstore-mac-check --platform macos-arm64 --commit {COMMIT} --out dist\n"
+        )),
         "{log}"
     );
 }

@@ -152,17 +152,18 @@ fn the_build_and_signing_commands_name_the_platform_and_nothing_else() {
     let attest = attest_commands(&["macos-arm64"]);
     assert_eq!(
         attest.len(),
-        6,
-        "the two sums checks, the tarball's bundle, the package's, the tap tarball's, the installer's"
+        2 + 1 + 1 + 1 + 1 + 1,
+        "the two sums checks, the tarball's bundle, the Mac check tarball's, the package's, the tap tarball's, the installer's"
     );
     assert!(attest[2].ends_with("-macos-arm64.tar.gz.sigstore.json\""));
-    assert!(attest[3].ends_with("-macos-arm64.tar.zst.sigstore.json\""));
+    assert_eq!(attest[3], super::mac_check::mac_check_copy());
+    assert!(attest[4].ends_with("-macos-arm64.tar.zst.sigstore.json\""));
     assert_eq!(
-        attest[4],
+        attest[5],
         "cp \"$BUNDLE\" \"dist/tierstore-${RELEASE_VERSION}-macos-arm64.tar.gz.sigstore.json\""
     );
     assert_eq!(
-        attest[5],
+        attest[6],
         "cp \"$BUNDLE\" \"dist/tierstore-${RELEASE_VERSION}-macos-arm64.pkg.sigstore.json\""
     );
 }

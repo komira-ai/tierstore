@@ -34,12 +34,12 @@ fn a_create_github_fails_with_a_server_error_is_tried_again_from_no_draft() {
     );
     assert_eq!(
         printed[printed.len() - 1],
-        format!("published v0.3.0 at {COMMIT} with 33 files")
+        format!("published v0.3.0 at {COMMIT} with 35 files")
     );
     let releases = gh.releases.borrow();
     assert_eq!(releases.len(), 1, "{releases:?}");
     assert_eq!(releases[0]["draft"], false);
-    assert_eq!(releases[0]["assets"].as_array().map(Vec::len), Some(33));
+    assert_eq!(releases[0]["assets"].as_array().map(Vec::len), Some(35));
 }
 
 #[test]
