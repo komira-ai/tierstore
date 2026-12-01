@@ -34,7 +34,7 @@ async fn keep(rig: &Rig, cache: &LocalCache, key: &str, body: &[u8]) {
 
 /// Writes the files of an object of `key` with `body` into the directory as a publish does, with
 /// no file in `.stage/`: what a crash between the publish and the index leaves.
-fn plant(rig: &Rig, key: &str, body: &[u8]) {
+fn write_files(rig: &Rig, key: &str, body: &[u8]) {
     let hex = name_of(key).hex;
     let root = &rig.config.path;
     std::fs::create_dir_all(data_path(root, &hex).parent().unwrap()).unwrap();
@@ -42,7 +42,7 @@ fn plant(rig: &Rig, key: &str, body: &[u8]) {
         key: key.to_owned(),
         size: body.len() as u64,
         sha256: digest(body),
-        tag: "\"planted\"".to_owned(),
+        tag: "\"t2\"".to_owned(),
         modified: 3,
         origin: Origin::Object,
     };
@@ -64,7 +64,7 @@ async fn the_check_adds_an_object_the_saved_index_does_not_hold() {
     let rig = Rig::new("tscache-reconcile-add");
     keep(&rig, &rig.cache, "cas/b/one", &pattern(30)).await;
     save(&rig, &rig.cache).await;
-    plant(&rig, "cas/b/two", &pattern(20));
+    write_files(&rig, "cas/b/two", &pattern(20));
     rig.put("cas/b/two", &pattern(20)).await;
     let again = rig.reopen();
     assert!(!indexed(&again, "cas/b/two"));
@@ -142,7 +142,7 @@ async fn the_check_adds_an_entry_by_extents_the_saved_index_does_not_hold() {
 async fn the_check_puts_back_nothing_removed_and_stops_when_the_directory_is_lost() {
     let rig = Rig::new("tscache-reconcile-removed");
     save(&rig, &rig.cache).await;
-    plant(&rig, "cas/b/two", &pattern(20));
+    write_files(&rig, "cas/b/two", &pattern(20));
     let again = rig.reopen();
     let found = Whole {
         hex: name_of("cas/b/two").hex,
@@ -162,7 +162,7 @@ async fn the_check_puts_back_nothing_removed_and_stops_when_the_directory_is_los
     locked(&again.inner.index).removed_since = None;
 
     let calls = Cell::new(0);
-    plant(&rig, "cas/b/three", &pattern(21));
+    write_files(&rig, "cas/b/three", &pattern(21));
     let stopped = again.inner.reconcile_while(&|| {
         calls.set(calls.get() + 1);
         false
@@ -192,6 +192,13 @@ async fn the_check_puts_back_nothing_removed_and_stops_when_the_directory_is_los
 async fn a_start_after_a_fill_since_the_write_reads_the_directory() {
     let rig = Rig::new("tscache-reconcile-stale");
     keep(&rig, &rig.cache, "cas/b/one", &pattern(30)).await;
+    until("the stage is empty", || rig.staged_files() == 0).await;
+    // `.stage/` is given a time long past before the file is written with its stamp: the fill
+    // below gives it another, however coarse the system's times.
+    let stage = std::fs::File::open(rig.config.path.join(".stage")).unwrap();
+    stage
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
     save(&rig, &rig.cache).await;
     keep(&rig, &rig.cache, "cas/b/two", &pattern(30)).await;
     until("the stage is empty", || rig.staged_files() == 0).await;
@@ -218,7 +225,7 @@ async fn the_hold_writes_the_index_at_its_end_and_runs_the_check_after_a_load() 
     halt.notify_one();
     rig.cache.hold(Duration::from_secs(1), halt).await;
     assert!(rig.config.path.join(INDEX).is_file());
-    plant(&rig, "cas/b/two", &pattern(20));
+    write_files(&rig, "cas/b/two", &pattern(20));
     let again = rig.reopen();
     let halt = Arc::new(Notify::new());
     let holding = {

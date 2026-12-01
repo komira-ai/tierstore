@@ -4,6 +4,7 @@
 //! <path>/obj/<aa>/<bb>/<hex>        the raw bytes of an object, mode 0444
 //! <path>/obj/<aa>/<bb>/<hex>.meta   JSON: the key, the size, the SHA-256 of the bytes, the tag
 //! <path>/.stage/                    fills in progress; emptied at start, never served
+//! <path>/index                      the saved index, which a start loads in place of the scan
 //! ```
 //!
 //! The sidecar's `origin` says whether the bytes are the upstream object of the key (the default,

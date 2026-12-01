@@ -7,10 +7,13 @@
 //! itself. Nothing tells it to: [`LocalCache::tick`] tries the lock, and [`LocalCache::hold`]
 //! calls it on an interval until it is halted.
 //!
-//! A read-only cache serves the hits its scan found from `obj/`, sends every miss and every write
-//! to the upstream, and starts no fill, no keep, no eviction pass and no write of file times. It
-//! creates, changes and removes nothing in the directory. An object the holder publishes after
-//! the scan is not in the index of the read-only cache: it is a miss, answered from the upstream.
+//! A read-only cache serves from `obj/` the hits its scan found, or the objects of the saved index
+//! it loaded (module `saved_index`), each checked against its files; it sends every miss and every
+//! write to the upstream, and starts no fill, no keep, no eviction pass and no write of file times.
+//! It creates, changes and removes nothing in the directory; one that handed its lock over writes
+//! the saved index once, when its writes have ended (`handing.rs`). An object the holder publishes
+//! after the scan, or after the last write of the saved index, is not in the index of the
+//! read-only cache: it is a miss, answered from the upstream.
 //!
 //! A write-through delete or put sent to a read-only cache goes to the upstream, and the cache
 //! forgets the object in its index, so a read of it goes to the upstream too. The holder's files
@@ -25,8 +28,9 @@
 //! the one that held the lock are not kept), loads the saved index the holder wrote as it gave
 //! the directory up (module `saved_index`) or, where that file is not loaded, reads `obj/` again
 //! with deletes (a sidecar whose data file was never linked is the middle of a publish that did
-//! not finish), and replaces the index; only then does the cache say it is read-write. The first take after a read-only open
-//! reads again only the directories of `obj/` that changed since the open read them, and keeps
+//! not finish), and replaces the index; only then does the cache say it is read-write. The first
+//! take after a read-only open that read `obj/` and that loads no saved index reads again only
+//! the directories of `obj/` that changed since the open read them, and keeps
 //! the open's reading of the others (`rescan.rs`), so that the take of a large cache is as long
 //! as the holder's changes since the open, not as the cache. The holder checks, at every tick, that
 //! `.lock` still leads to the file it holds: a file that was replaced is a lock that nothing
@@ -171,7 +175,7 @@ enum Read {
 type Said = Result<(), (Listing, String)>;
 
 impl Read {
-    /// Leaves out the entries of the names `drop` says yes to.
+    /// Keeps the entries of the names `keep` says yes to, and leaves out the others.
     fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         match self {
             Read::Loaded(entries) => entries.retain(|saved| keep(saved_index::name_of(saved))),
@@ -438,7 +442,8 @@ impl Inner {
         let root = &self.config.path;
         let started = self.clock.now();
         // Looked at before `.stage/` is emptied, which changes it.
-        let saved = saved_index::load_held(root, saved_index::stage_stamp(root));
+        let stage = saved_index::stage_stamp(root);
+        let saved = saved_index::load_held(root, stage);
         saved_index::remove_leftovers(root, false);
         let removed = layout::clear_stage(root)?;
         let snapshot = locked(&self.hold.snapshot).take();
@@ -474,7 +479,8 @@ impl Inner {
                 let (index, said) = read.index(self, removed, &distrust);
                 let held = (index.len(), index.partials.len());
                 let loaded = said.is_ok();
-                *locked(&self.saved) = rescan::written_after(&index, loaded, self.clock.now());
+                let stood = loaded.then_some(stage);
+                *locked(&self.saved) = rescan::written_after(&index, stood, self.clock.now());
                 *locked(&self.index) = index;
                 *forgotten = Forgotten::default();
                 let _ = self.hold.read_write.swap(true, Ordering::SeqCst);
@@ -658,7 +664,8 @@ impl LocalCache {
         }
     }
 
-    /// One try of the lock, which blocks the thread for as long as the scan it may run takes:
+    /// One try of the lock, and the writes of the pins file and of the saved index when they are
+    /// due, which blocks the thread for as long as the scan it may run, or those writes, take:
     /// call it from a thread that may block. A cache that holds the lock checks that the lock
     /// file is still the one at the path ([`Tick::Held`], or [`Tick::Lost`] if it is not); a
     /// read-only one tries to take the lock without waiting ([`Tick::Waiting`], or [`Tick::Took`]

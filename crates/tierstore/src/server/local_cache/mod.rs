@@ -116,18 +116,20 @@
 //! The cache keeps its objects under `budget` bytes. Above `high_water` percent of it, and whenever the file system's
 //! free space is under `free_floor` percent, a pass ([`LocalCache::evict`]) removes the least recently used objects
 //! until the cache is down to `low_water` percent and the free space is back at the floor. The order of use is in
-//! memory, seeded at start from the files' times, or loaded from the saved index (module `saved_index`), and written
-//! back to them (`utimensat`, once per object per pass however often it was used) so that a restart keeps it. An object with more than one link is in use by another tree:
-//! it is skipped, counted, and stays charged to the budget. So is an object that a tree pins (module `pins`), counted
-//! separately. Files in `.stage/` are never evicted and are removed at start.
+//! memory, seeded at start from the files' times or loaded from the saved index (module `saved_index`), and written
+//! back to the files (`utimensat`, once per object per pass however often it was used) so that a restart keeps it. An
+//! object with more than one link is in use by another tree: it is skipped, counted, and stays charged to the budget.
+//! So is an object that a tree pins (module `pins`), counted separately. Files in `.stage/` are never evicted and are
+//! removed at start.
 //!
 //! # The lock and read-only mode
 //!
 //! A cache opened with [`LocalCache::open_locked`] takes an exclusive lock on `<path>/.lock`.
 //! A second process over the directory (the next release, started beside the one that runs) is
-//! read-only until the first exits: it serves the hits its scan found, sends every miss and every
-//! write to the upstream, and creates, changes and removes nothing in the directory (no clean-up
-//! at open, no probe, no fill, no eviction, no file time, no deletion on a read error). When the
+//! read-only until the first exits: it serves the hits its scan, or the saved index it loaded,
+//! found, sends every miss and every write to the upstream, and creates, changes and removes
+//! nothing in the directory (no clean-up at open, no probe, no fill, no eviction, no file time, no
+//! deletion on a read error). When the
 //! lock is free, [`LocalCache::tick`] takes it, cleans up, reads again what changed since the
 //! open and makes the cache read-write. The module `hold` has the rules.
 //!

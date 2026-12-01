@@ -21,7 +21,9 @@
 //! its object is in the index, so a fill whose object the file does not hold changes `.stage/`
 //! after the stamp was read. A start that finds `.stage/` with another stamp knows that a fill
 //! ran since, by this process after the write or by another (a release that does not write the
-//! file, after a roll back), and does not load the file.
+//! file, after a roll back), and does not load the file. A system whose times are coarse can give
+//! `.stage/` the same time after a fill that ended within its granularity of the read: the object
+//! of that fill is then not in the file, and the check behind the serving puts it in the index.
 //!
 //! The holder writes the file at a tick of its hold when the index changed since the last write
 //! (an entry was added, removed or grew; a use alone is not a change) and the last write is at
@@ -198,8 +200,9 @@ pub(super) enum Loaded {
     Ignored(String),
 }
 
-/// The entries of `index`, the least recently used first.
-pub(super) fn entries_of(index: &Index) -> Vec<Saved> {
+/// The entries of `index`, each with its place in the order of use, in no order: what is taken
+/// under the lock of the index ([`in_order`] sorts them outside it).
+pub(super) fn entries_of(index: &Index) -> Vec<(u64, Saved)> {
     let wholes = index.saved_wholes();
     let partials = index.extents_in_order();
     let mut all: Vec<(u64, Saved)> = Vec::with_capacity(wholes.len() + partials.len());
@@ -213,8 +216,13 @@ pub(super) fn entries_of(index: &Index) -> Vec<Saved> {
             .into_iter()
             .map(|(used, hex, object, map)| (used, Saved::Extents { hex, object, map })),
     );
-    all.sort_by_key(|(used, _)| *used);
-    all.into_iter().map(|(_, saved)| saved).collect()
+    all
+}
+
+/// `entries`, the least recently used first.
+pub(super) fn in_order(mut entries: Vec<(u64, Saved)>) -> Vec<Saved> {
+    entries.sort_by_key(|(used, _)| *used);
+    entries.into_iter().map(|(_, saved)| saved).collect()
 }
 
 /// The line of one entry.
@@ -468,6 +476,9 @@ pub(super) struct Written {
     pub at: Option<u64>,
     /// [`Index::stamp`] at the last write.
     pub stamp: u64,
+    /// The stamp of `.stage/` the file was written with, or loaded with: a file whose stamp
+    /// `.stage/` no longer has is not loaded, so a change of `.stage/` is a change to write.
+    pub stage: Option<DirStamp>,
     /// Whether the cache wrote the file as it handed its lock over: it writes it once only, as
     /// the successor holds the directory from then on.
     pub handed: bool,
@@ -506,7 +517,7 @@ impl Inner {
         let (entries, stamp) = {
             let index = locked(&self.index);
             let stamp = index.stamp();
-            let changed = written.at.is_none() || stamp != written.stamp;
+            let changed = written.at.is_none() || stamp != written.stamp || stage != written.stage;
             let waited = written
                 .at
                 .is_none_or(|at| now.saturating_sub(at) >= SAVE_EVERY_MS);
@@ -516,12 +527,14 @@ impl Inner {
             (entries_of(&index), stamp)
         };
         let owns = || self.generation() == generation;
+        let entries = in_order(entries);
         let wrote =
             encode(stage, &entries).and_then(|text| write(root, &self.stage_prefix, &text, &owns));
         match wrote {
             Ok(()) => {
                 written.at = Some(now);
                 written.stamp = stamp;
+                written.stage = stage;
             }
             Err(why) => {
                 // Tried again once the wait is over, not at every tick.

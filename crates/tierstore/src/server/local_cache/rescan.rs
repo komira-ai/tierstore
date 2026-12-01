@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use super::index::Index;
 use super::layout::{self, Whole};
 use super::metrics::{Counters, add};
-use super::saved_index::{self, Written};
+use super::saved_index::{self, DirStamp, Written};
 use super::{CacheConfig, Inner, extents, locked, pins};
 use crate::Clock;
 
@@ -135,7 +135,8 @@ pub(super) fn open_index(
     let started = clock.now();
     if writable {
         // Looked at before `.stage/` is emptied, which changes it.
-        let loaded = saved_index::load_held(root, saved_index::stage_stamp(root));
+        let stage = saved_index::stage_stamp(root);
+        let loaded = saved_index::load_held(root, stage);
         saved_index::remove_leftovers(root, false);
         let removed = layout::clear_stage(root)?;
         layout::make_dirs(root, &layout::objects_dir(root))?;
@@ -157,7 +158,7 @@ pub(super) fn open_index(
             }
         };
         say_opened(root, &index, &loaded, clock.now().saturating_sub(started));
-        let written = written_after(&index, loaded.is_ok(), clock.now());
+        let written = written_after(&index, loaded.is_ok().then_some(stage), clock.now());
         return Ok(Opened {
             index,
             snapshot: None,
@@ -200,17 +201,18 @@ pub(super) fn open_index(
 }
 
 /// The write of the saved index a cache that just read its directory stands at: one that loaded
-/// the file holds what the file holds, and writes it again once the index changes; one that read
-/// the directory writes it at its first tick.
-pub(super) fn written_after(index: &Index, loaded: bool, now: u64) -> Written {
-    if loaded {
-        Written {
+/// the file, written with the stamp `loaded` of `.stage/`, holds what the file holds, and writes
+/// it again once the index or `.stage/` changes; one that read the directory (`None`) writes it at
+/// its first tick.
+pub(super) fn written_after(index: &Index, loaded: Option<Option<DirStamp>>, now: u64) -> Written {
+    match loaded {
+        Some(stage) => Written {
             at: Some(now),
             stamp: index.stamp(),
+            stage,
             handed: false,
-        }
-    } else {
-        Written::default()
+        },
+        None => Written::default(),
     }
 }
 

@@ -5,8 +5,8 @@ use super::super::extents::table::Object;
 use super::super::layout::{Origin, Whole, stage_dir};
 use super::super::testing::Rig;
 use super::{
-    DirStamp, File, INDEX, Loaded, SAVE_EVERY_MS, Saved, decode, encode, entries_of, index_of,
-    load_held, read, remove_leftovers, stage_stamp, write,
+    DirStamp, File, INDEX, Loaded, SAVE_EVERY_MS, Saved, decode, encode, entries_of, in_order,
+    index_of, load_held, read, remove_leftovers, stage_stamp, write,
 };
 
 /// A 64-digit name that starts with `first`.
@@ -299,7 +299,7 @@ fn the_index_of_a_file_is_unverified_and_in_its_order() {
     assert_eq!(names, vec![hex_of("aa"), hex_of("bb"), hex_of("cc")]);
     let index = index_of(vec![whole("aa", 3), extents("bb", &[[0, 10]])], true);
     assert_eq!(index.partials.unverified_names(), vec![hex_of("bb")]);
-    assert_eq!(entries_of(&index).len(), 2);
+    assert_eq!(in_order(entries_of(&index)).len(), 2);
     let read_only = index_of(vec![whole("aa", 3), extents("bb", &[[0, 10]])], false);
     assert_eq!((read_only.len(), read_only.partials.len()), (1, 0));
 }

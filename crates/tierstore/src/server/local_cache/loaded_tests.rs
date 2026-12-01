@@ -100,7 +100,7 @@ async fn an_entry_whose_manifest_is_another_version_or_gone_is_dropped_at_its_fi
     let meta = again.head(KEY).await.unwrap();
     assert_eq!(rig.calls(Op::Head), heads + 1);
     assert_eq!(meta.size, 40);
-    assert!(again.held().1 == 0 || !unverified(&again));
+    assert_eq!(again.held().1, 0);
     assert!(!rig.has_file(KEY));
 
     let (rig, _) = kept().await;
@@ -249,7 +249,7 @@ async fn a_cache_that_lost_its_lock_gives_no_span_of_a_bad_loaded_entry() {
 /// a look at any of their files: none of them has a file, and every one is in the index after the
 /// open, none removed. A start that checked each entry's files would find none.
 #[tokio::test]
-async fn a_start_loads_a_hundred_thousand_entries_without_their_files() {
+async fn a_start_loads_a_large_saved_index_without_reading_its_files() {
     let rig = Rig::new("tscache-loaded-many");
     let root = rig.config.path.clone();
     let entries: Vec<Saved> = (0..100_000_u64)
