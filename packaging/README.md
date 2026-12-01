@@ -740,8 +740,8 @@ After=tierstore@a.service tierstore@b.service
 
 This is right for either letter, at boot and after any number of updates, with nothing to edit:
 both instances are enabled and no marker decides which starts, so the `Wants=` starts both, and the
-one that took the sockets and the mount drains and exits 0 (not a failure, so it fails nothing that
-wants it). The unit is `Type=simple`, so `After=` orders the unit after the process has started, not
+one that handed its sockets and mount over drains and exits 0 (not a failure, so it fails nothing
+that wants it). The unit is `Type=simple`, so `After=` orders the unit after the process has started, not
 after it has made the mount; a unit that must see the mount waits for it. A unit that names one
 letter is right only until the next update: after it, the instance it names has drained and exited.
 

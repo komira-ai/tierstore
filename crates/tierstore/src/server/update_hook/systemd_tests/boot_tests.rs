@@ -117,7 +117,7 @@ fn restore_leaves_an_update_that_is_only_prepared_to_its_own_steps() {
     fake.drive(&p, &[Step::Prepare]);
     fake.reboot();
     assert_eq!(fake.serving(), Some(Instance::B));
-    let before = fake.snapshot();
+    let (record, markers) = (fake.record(), fake.markers());
     let actions = fake.actions().len();
     let done = fake.run(Step::Restore, &p);
     assert_ok(&done);
@@ -126,8 +126,20 @@ fn restore_leaves_an_update_that_is_only_prepared_to_its_own_steps() {
         "tierstore@b runs and tierstore@a does not: the update on record is not finished, and \
          its own steps decide which instance serves; nothing is changed"
     );
-    assert_eq!(fake.snapshot(), before);
-    assert_eq!(fake.actions().len(), actions);
+    // The old instance `a` ends its drain on its own while the step runs; what the step decides is
+    // the record, the markers, and that it only reads: it neither starts, stops nor saves anything.
+    assert_eq!((fake.record(), fake.markers()), (record, markers));
+    let acted: Vec<_> = fake.actions()[actions..]
+        .iter()
+        .filter(|line| {
+            !["units.state", "state.lock", "state.load"]
+                .iter()
+                .any(|read| line.starts_with(read))
+        })
+        .cloned()
+        .collect();
+    assert_eq!(acted, Vec::<String>::new());
+    assert_eq!(fake.serving(), Some(Instance::B));
 }
 
 /// Asserts that an instance that only drains (deactivating) is not adopted: with no update in

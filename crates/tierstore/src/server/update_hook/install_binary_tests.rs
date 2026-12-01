@@ -14,19 +14,19 @@ use super::super::machine::testing::{FakeRunner, LIMIT, me, scratch};
 use super::{Exec, SystemHost, USAGE, WORD, main, run, selected};
 
 /// The packages of a host, as hostkeeper names them.
-const PACKAGES: &str = "/var/lib/hostkeeper/packages/tierstore";
+pub(super) const PACKAGES: &str = "/var/lib/hostkeeper/packages/tierstore";
 
-fn mode(path: &Path, bits: u32) {
+pub(super) fn mode(path: &Path, bits: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
 }
 
 /// `absolute` under `root`.
-fn at(root: &Path, absolute: &str) -> PathBuf {
+pub(super) fn at(root: &Path, absolute: &str) -> PathBuf {
     root.join(absolute.trim_start_matches('/'))
 }
 
 /// The copy the units run, under `root`.
-fn copy(root: &Path) -> PathBuf {
+pub(super) fn copy(root: &Path) -> PathBuf {
     at(root, SERVICE_BINARY)
 }
 
@@ -39,14 +39,14 @@ fn args(words: &[&str]) -> Vec<OsString> {
         .collect()
 }
 
-fn status(code: u8) -> String {
+pub(super) fn status(code: u8) -> String {
     format!("{:?}", ExitCode::from(code))
 }
 
 /// What the verb said and how it ended.
-struct Ran {
-    status: String,
-    err: String,
+pub(super) struct Ran {
+    pub(super) status: String,
+    pub(super) err: String,
 }
 
 /// Runs the verb over `host`, whose `--run-as` program is handed to `exec`, as the binary in the
@@ -61,7 +61,7 @@ fn ran(words: &[&str], host: &SystemHost<'_>, exec: &dyn Fn(Exec) -> io::Error) 
 }
 
 /// Runs the verb over `host` as the binary `own` names.
-fn ran_from(
+pub(super) fn ran_from(
     words: &[&str],
     host: &SystemHost<'_>,
     own: &dyn Fn() -> io::Result<PathBuf>,
@@ -76,13 +76,13 @@ fn ran_from(
 }
 
 /// A program that must not be executed.
-fn never(_: Exec) -> io::Error {
+pub(super) fn never(_: Exec) -> io::Error {
     panic!("a program was executed")
 }
 
 /// A release of the archive package at `release` under `root`, whose `bin/tierstore` holds
 /// `bytes`, with the packages closed to every user but root as hostkeeper closes them.
-fn archive_release(root: &Path, release: &str, bytes: &str) {
+pub(super) fn archive_release(root: &Path, release: &str, bytes: &str) {
     let bin = at(root, release).join("bin");
     fs::create_dir_all(&bin).unwrap();
     mode(&bin, 0o755);
@@ -98,7 +98,7 @@ fn archive_release(root: &Path, release: &str, bytes: &str) {
 }
 
 /// Points the link `current` of the packages at the directory `version` (a name beside it).
-fn point_current_at(root: &Path, version: &str) {
+pub(super) fn point_current_at(root: &Path, version: &str) {
     let current = at(root, PACKAGES).join("current");
     let _ = fs::remove_file(&current);
     symlink(version, current).unwrap();

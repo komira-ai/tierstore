@@ -185,3 +185,7 @@ pub(super) fn main(args: &[OsString], err: &mut dyn Write) -> ExitCode {
 #[cfg(test)]
 #[path = "install_binary_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "install_binary_unit_tests.rs"]
+mod unit_tests;
