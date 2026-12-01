@@ -17,8 +17,8 @@ use crate::server::{AccessKey, Drained};
 
 use super::super::cli_serve::cut_note;
 use super::{
-    Args, Cli, InvalidFlags, S3Client, S3Flags, build, exit_status, open_tier, parse_duration,
-    probe_run_id, read_key, share, tier,
+    Args, Cli, InvalidFlags, S3Client, S3Flags, build, commands, exit_status, open_tier,
+    parse_duration, probe_run_id, read_key, share, tier,
 };
 
 #[path = "cli_tests/settings.rs"]
@@ -225,4 +225,30 @@ fn the_put_permit_wait_of_a_file_reaches_the_built_server() {
     let server = crate::server::front::server_config(&front, Arc::new(crate::SystemClock), false)
         .expect("a server");
     assert_eq!(server.put_permit_wait, Duration::from_secs(25));
+}
+
+/// Asserts that the command line a reference is made from is the start and then each verb clap
+/// parses, by the program name it is parsed under, and that each passes clap's own checks of a
+/// command.
+#[test]
+fn the_commands_are_the_start_and_then_the_verbs_clap_parses() {
+    let all = commands();
+    let names: Vec<&str> = all
+        .iter()
+        .map(|command| command.get_bin_name().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "tierstore",
+            "tierstore format-epoch",
+            "tierstore entries",
+            "tierstore attachments",
+            "tierstore gc",
+            "tierstore mcp",
+        ]
+    );
+    for command in all {
+        command.debug_assert();
+    }
 }
