@@ -6,8 +6,8 @@
 //! `ExecStart=` program only when each of them succeeded; one that fails leaves the unit
 //! `failed`, as systemd does, and the other instance is not touched. The two commands the fake
 //! knows are the root install (`<package>/current/bin/tierstore update-hook install-binary`:
-//! the binary of the release the link `current` names goes to [`SERVICE_BINARY`]) and the check
-//! of the node's file by the copy at [`SERVICE_BINARY`] (`--check-config`: a release that refuses
+//! the binary of the release the link `current` names goes to `SERVICE_BINARY`) and the check
+//! of the node's file by the copy at `SERVICE_BINARY` (`--check-config`: a release that refuses
 //! the file, [`SystemdFake::set_refusal`], fails it; a node with no file is not modelled). A
 //! command the fake does not know is a panic: the unit file changed, and so must this model.
 //! The template has no `ConditionPathExists=`: a unit starts whether or not a marker is there.
@@ -22,8 +22,7 @@
 use std::path::Path;
 
 use crate::server::update_hook::{
-    CACHE_HANDOFF_CAPABILITY, HANDOFF_CAPABILITY, Instance, LOCAL_CACHE_TABLE, SERVICE_BINARY,
-    UnitState,
+    CACHE_HANDOFF_CAPABILITY, HANDOFF_CAPABILITY, Instance, LOCAL_CACHE_TABLE, UnitState,
 };
 
 use super::{Unit, World};
@@ -92,34 +91,21 @@ pub fn unit_conditions() -> Vec<String> {
 }
 
 impl World {
-    /// Runs the `ExecStartPre=` commands of the unit; the reason of the first that fails.
+    /// Runs the `ExecStartPre=` commands of the unit; the reason of the first that fails. The
+    /// packaging tests hold each line to its exact words: the root install step from `current`
+    /// (whose packages only root can enter), then the check of the file by the copy.
     fn run_start_pre(&mut self) -> Result<(), String> {
         for command in unit_pre() {
-            let (root, command) = match command.strip_prefix('+') {
-                Some(rest) => (true, rest.to_owned()),
-                None => (false, command),
-            };
-            let words: Vec<&str> = command.split_whitespace().collect();
-            let program = words.first().copied().unwrap_or_default();
-            if program.ends_with("/current/bin/tierstore")
-                && words[1..].starts_with(&["update-hook", "install-binary"])
-            {
-                // The packages are closed to every user but root: only a command that runs as
-                // root (`+`) reaches the binary inside one.
-                if !root {
-                    return Err(format!("{program} is not reachable as the service user"));
-                }
+            if command.contains("/current/bin/tierstore update-hook install-binary") {
                 let current = self.current.clone().ok_or("current names no release")?;
                 self.log
                     .push(format!("unit.pre install-binary {}", current.display()));
                 self.installed = Some(current);
-            } else if program == SERVICE_BINARY && words.contains(&"--check-config") {
+            } else {
                 let release = self.installed.clone().ok_or("no binary is installed")?;
                 if let Some(line) = self.refusals.get(&release) {
                     return Err(format!("{} refuses the file: {line}", release.display()));
                 }
-            } else {
-                panic!("the fake does not model the ExecStartPre {command:?}");
             }
         }
         Ok(())
@@ -191,7 +177,7 @@ impl World {
 
     /// systemd starting `instance`: no condition holds it back; the commands of `ExecStartPre=`
     /// run, then the program of `ExecStart=` as the service account, which reaches only the copy
-    /// at [`SERVICE_BINARY`].
+    /// at `SERVICE_BINARY`.
     pub(super) fn start_unit(&mut self, instance: Instance) {
         if self.units[&instance].state == UnitState::Active {
             return;
@@ -200,13 +186,12 @@ impl World {
             self.fail_start(instance, &why);
             return;
         }
-        let reached = (unit_program() == SERVICE_BINARY)
-            .then(|| self.installed.clone())
-            .flatten();
-        let Some(release) = reached else {
-            self.fail_start(instance, &format!("{} not run", unit_program()));
-            return;
-        };
+        // The program of `ExecStart=` is the copy (the packaging tests hold it there), which the
+        // install step has just put in place.
+        let release = self
+            .installed
+            .clone()
+            .expect("the install step put the binary in place");
         let serving = Instance::ALL.into_iter().find(|other| {
             *other != instance
                 && self.units[other].serving

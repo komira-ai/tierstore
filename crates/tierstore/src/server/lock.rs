@@ -89,21 +89,20 @@ fn try_lock(file: &File) -> io::Result<bool> {
 /// What the system said about the file: it cannot be opened, it is a link, it is on a network
 /// file system, or the lock failed.
 pub(super) fn take_waiting(path: &Path, on_wait: impl FnOnce()) -> io::Result<LockFile> {
-    let mut on_wait = Some(on_wait);
-    loop {
-        let file = open_checked(path)?;
-        if !try_lock(&file)? {
-            if let Some(on_wait) = on_wait.take() {
-                on_wait();
-            }
-            file.lock()?;
-        }
-        let taken = LockFile::of(file, path);
-        if taken.is_current() {
-            tracing::debug!("tierstore: lock file taken: {}", path.display());
-            return Ok(taken);
-        }
+    let file = open_checked(path)?;
+    if !try_lock(&file)? {
+        on_wait();
+        file.lock()?;
     }
+    let mut taken = LockFile::of(file, path);
+    // The wait has been said already: a file replaced under the name is locked again, waiting.
+    while !taken.is_current() {
+        let file = open_checked(path)?;
+        file.lock()?;
+        taken = LockFile::of(file, path);
+    }
+    tracing::debug!("tierstore: lock file taken: {}", path.display());
+    Ok(taken)
 }
 
 /// Why `path` cannot be a lock file, if it cannot: the words that follow its name in a refusal.

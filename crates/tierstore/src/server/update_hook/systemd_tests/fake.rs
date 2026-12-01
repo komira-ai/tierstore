@@ -478,6 +478,18 @@ impl SystemdFake {
         });
     }
 
+    /// Sets `instance` deactivating, running `release`, for `looks` asks of its state: the old
+    /// instance of a hand-over that drains and then ends by itself.
+    pub fn set_draining(&self, instance: Instance, release: &str, looks: u32) {
+        self.set_unit(instance, UnitState::Deactivating, Some(release), false);
+        self.w
+            .borrow_mut()
+            .units
+            .get_mut(&instance)
+            .expect("both instances")
+            .left = looks;
+    }
+
     /// Puts `instance` in a state, running `release` and serving or not; a hand-over under way ends
     /// there.
     pub fn set_unit(

@@ -150,8 +150,8 @@ fn restore_leaves_an_update_that_is_only_prepared_to_its_own_steps() {
 fn restore_starts_the_named_instance_beside_one_that_only_drains() {
     let fake = SystemdFake::installed();
     fake.set_record(&Record::idle(Some(Instance::B)));
-    fake.set_unit(Instance::A, UnitState::Deactivating, Some(OLD), false);
     fake.set_unit(Instance::B, UnitState::Failed, None, false);
+    fake.set_draining(Instance::A, OLD, 10);
     let done = fake.run(Restore, &params(NEW, None));
     assert_ok(&done);
     assert_eq!(detail(&done), "tierstore@b started");

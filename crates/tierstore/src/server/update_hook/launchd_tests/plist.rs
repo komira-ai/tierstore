@@ -35,18 +35,10 @@ pub fn plist_arguments() -> Vec<&'static str> {
         .collect()
 }
 
-/// Whether the program arguments begin with the root install step.
-fn install_step() -> bool {
-    plist_arguments().get(1..3) == Some(&["update-hook", "install-binary"][..])
-}
-
-/// The program of the plist that serves: what follows the separator of the install step, or the
-/// first argument of a plist with none.
+/// The program of the plist that serves: what follows the separator of the install step, the
+/// plist's first arguments (the packaging tests hold the plist to them).
 pub fn plist_program() -> &'static str {
     let arguments = plist_arguments();
-    if !install_step() {
-        return arguments[0];
-    }
     let separator = arguments
         .iter()
         .position(|argument| *argument == "--")
@@ -55,14 +47,12 @@ pub fn plist_program() -> &'static str {
 }
 
 impl World {
-    /// launchd starts the job's process: the install step first, when the plist has one, then the
+    /// launchd starts the job's process: the install step first, then the
     /// program as `_tierstore`, which reaches only the copy at [`SERVICE_BINARY`]. The release
     /// that runs; `None` when the install has no release to copy or the program is not the copy,
     /// or the copy is not there.
     pub(super) fn start_job_process(&mut self) -> Option<PathBuf> {
-        if install_step() {
-            self.installed = Some(self.current.clone()?);
-        }
+        self.installed = Some(self.current.clone()?);
         (plist_program() == SERVICE_BINARY)
             .then(|| self.installed.clone())
             .flatten()

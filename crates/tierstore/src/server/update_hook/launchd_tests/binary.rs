@@ -40,7 +40,8 @@ fn the_plist_installs_currents_binary_and_runs_the_copy() {
     assert!(arguments.contains(&"--run-as"), "{arguments:?}");
     assert_eq!(plist_program(), SERVICE_BINARY);
     let plist = include_str!("../../../../../../packaging/hostkeeper/units/tierstore.plist");
-    assert!(!plist.contains("<key>UserName</key>") && !plist.contains("<key>GroupName</key>"));
+    assert!(!plist.contains("<key>UserName</key>"));
+    assert!(!plist.contains("<key>GroupName</key>"));
 
     let fake = Fake::new();
     fake.set_installed(None);
@@ -161,5 +162,23 @@ fn a_first_install_rollback_removes_the_binary() {
         Some("host.remove_binary")
     );
     assert_eq!(fake.snapshot().installed, None);
+    assert_eq!(fake.snapshot().job, None);
+}
+
+/// Asserts that a job that is loaded and runs nothing (its program exited and launchd has not
+/// started it again) refuses a bootstrap of the plist, as launchd refuses a job that is loaded,
+/// and stays as it was. Catches a fake whose loaded job could be loaded a second time.
+#[test]
+fn a_loaded_job_that_runs_nothing_refuses_a_second_bootstrap() {
+    let fake = Fake::new();
+    fake.set_job_idle();
+    let refused = fake
+        .bootstrap(Path::new(LAUNCHD_PLIST))
+        .expect_err("a loaded job is not loaded again");
+    assert!(
+        refused.to_string().contains("(the job is loaded)"),
+        "{refused}"
+    );
+    assert!(fake.loaded(LABEL).unwrap());
     assert_eq!(fake.snapshot().job, None);
 }
