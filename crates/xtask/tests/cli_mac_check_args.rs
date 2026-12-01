@@ -1,0 +1,106 @@
+//! `release mac-check-args` end to end: the verb is run as a process, and its exit status, output
+//! file and words are read. This holds its dispatch from `release`, the flags clap checks, that a
+//! refused flag ends 2 naming the flag and writes nothing, and that the good input prints and
+//! appends the one `args=` line. The line itself is tested beside the verb.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "an integration test: a failed unwrap or expect is the failure it reports"
+)]
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use sha2::{Digest, Sha256};
+use tierstore_testkit::dir::TestDir;
+
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn run(dist: &Path, loopback: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["release", "mac-check-args", "--dist"])
+        .arg(dist)
+        .args(["--repository", "example/tierstore", "--tag", "v0.4.0"])
+        .args(["--commit", COMMIT])
+        .args(["--macos-properties", "arch=arm64"])
+        .args(["--loopback-properties", loopback])
+        .args(["--mount-properties", "mount=true"])
+        .arg("--output")
+        .arg(dist.join("output.txt"))
+        .output()
+        .expect("run xtask")
+}
+
+fn dist(name: &str) -> TestDir {
+    let dir = TestDir::under(env!("CARGO_TARGET_TMPDIR"), name);
+    let mut sums = String::new();
+    for file in [
+        format!("tierstore-{COMMIT}-macos-arm64.tar.gz"),
+        format!("tierstore-mac-check-{COMMIT}-macos-arm64.tar.gz"),
+    ] {
+        let bytes = format!("bytes of {file}");
+        std::fs::write(dir.path().join(&file), &bytes).expect("file");
+        sums.push_str(&format!(
+            "{}  {file}\n",
+            hex::encode(Sha256::digest(&bytes))
+        ));
+    }
+    std::fs::write(dir.path().join("SHA256SUMS"), sums).expect("sums");
+    dir
+}
+
+#[test]
+fn the_good_input_prints_the_args_line_and_appends_it_to_the_output() {
+    // Asserts exit 0, the line printed once and written to the output file, naming the target
+    // and the loopback property set it was given.
+    let dir = dist("cli-mac-check-args-good");
+    let out = run(dir.path(), "loopback=true");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        said.starts_with("args=test //crates/tierstore-blackbox:released_macos_arm64 -c "),
+        "{said}"
+    );
+    assert!(
+        said.ends_with(
+            " -c buildrules_re.macos_loopback_properties=loopback=true -c buildrules_re.macos_mount_properties=mount=true\n"
+        ),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("output.txt")).expect("output"),
+        said
+    );
+}
+
+#[test]
+fn an_empty_property_set_ends_2_naming_the_flag_and_writes_nothing() {
+    // Asserts exit status 2 with the message naming the flag, and no output file: an unset
+    // repository variable fails the job instead of letting Buck2 skip the test.
+    let dir = dist("cli-mac-check-args-empty");
+    let out = run(dir.path(), "");
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "xtask: --loopback-properties is empty\n"
+    );
+    assert!(!dir.path().join("output.txt").exists());
+}
+
+#[test]
+fn a_missing_flag_is_a_usage_error() {
+    // Asserts that a run without the flags the verb needs is refused by clap with exit status
+    // 2, naming a flag it lacks.
+    let dir = dist("cli-mac-check-args-usage");
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["release", "mac-check-args", "--dist"])
+        .arg(dir.path())
+        .output()
+        .expect("run xtask");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--repository"),
+        "{out:?}"
+    );
+}

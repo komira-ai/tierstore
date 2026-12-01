@@ -540,8 +540,9 @@ fn a_tarball_with_the_notice_holds_the_binary_then_the_notice_and_extracts_the_b
     let out = dir.join("dist");
     package_with(
         &binary,
-        &sbom,
+        Some(&sbom),
         Some(&notice),
+        None,
         Platform::LinuxX86_64,
         COMMIT,
         &out,
@@ -689,8 +690,9 @@ fn package_refuses_an_empty_or_unreadable_notice_before_writing_anything() {
     assert_eq!(
         package_with(
             &binary,
-            &sbom,
+            Some(&sbom),
             Some(&empty),
+            None,
             Platform::LinuxArm64,
             COMMIT,
             &out
@@ -700,8 +702,9 @@ fn package_refuses_an_empty_or_unreadable_notice_before_writing_anything() {
     let missing = dir.join("absent.txt");
     let e = package_with(
         &binary,
-        &sbom,
+        Some(&sbom),
         Some(&missing),
+        None,
         Platform::LinuxArm64,
         COMMIT,
         &out,
@@ -713,4 +716,125 @@ fn package_refuses_an_empty_or_unreadable_notice_before_writing_anything() {
         "{e}"
     );
     assert!(!out.exists(), "nothing is written for a refused notice");
+}
+
+#[test]
+fn a_package_without_an_sbom_writes_the_tarball_and_its_one_sums_line() {
+    // Asserts that with no SBOM the output holds the tarball and no `.cdx.json`, and
+    // `SHA256SUMS.<platform>` holds one line, the tarball's digest.
+    let dir = scratch("no-sbom");
+    let (binary, _) = inputs(&dir);
+    let out = dir.join("dist");
+    let printed = package_with(
+        &binary,
+        None,
+        None,
+        None,
+        Platform::MacosArm64,
+        COMMIT,
+        &out,
+    )
+    .expect("package");
+    let stem = format!("tierstore-{COMMIT}-macos-arm64");
+    let tgz = std::fs::read(out.join(format!("{stem}.tar.gz"))).expect("tgz");
+    assert!(!out.join(format!("{stem}.cdx.json")).exists());
+    let sums = std::fs::read_to_string(out.join("SHA256SUMS.macos-arm64")).expect("sums");
+    assert_eq!(sums, format!("{}  {stem}.tar.gz\n", Sha256::of(&tgz)));
+    assert_eq!(
+        printed,
+        [format!("packaged {stem}:"), sums.trim_end().to_owned()]
+    );
+}
+
+#[test]
+fn a_package_under_a_directory_holds_the_binary_and_the_notice_below_it() {
+    // Asserts the entry names `tierstore-mac-check/tierstore` and
+    // `tierstore-mac-check/THIRD-PARTY-LICENSES.txt`, in that order, with the modes and owners
+    // of an undirected tarball, so that it unpacks beside another tarball that ships
+    // `tierstore` at its top without sharing a path with it.
+    let dir = scratch("under-dir");
+    let (binary, _) = inputs(&dir);
+    let notice = dir.join("THIRD-PARTY-LICENSES.txt");
+    std::fs::write(&notice, NOTICE).expect("notice");
+    let out = dir.join("dist");
+    package_with(
+        &binary,
+        None,
+        Some(&notice),
+        Some("tierstore-mac-check"),
+        Platform::MacosArm64,
+        COMMIT,
+        &out,
+    )
+    .expect("package");
+    let tgz =
+        std::fs::read(out.join(format!("tierstore-{COMMIT}-macos-arm64.tar.gz"))).expect("tgz");
+    assert_eq!(
+        check_entries(
+            &tgz,
+            &[
+                ("tierstore-mac-check/tierstore", 0o755, BINARY),
+                (
+                    "tierstore-mac-check/THIRD-PARTY-LICENSES.txt",
+                    0o644,
+                    NOTICE
+                )
+            ]
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_directory_that_is_not_one_name_is_refused_before_anything_is_written() {
+    // Asserts the refusal, naming the flag and the value, of an empty prefix, `.`, `..` and a
+    // prefix with a slash or a backslash, and that nothing is written for them.
+    let dir = scratch("bad-dir");
+    let (binary, _) = inputs(&dir);
+    let out = dir.join("dist");
+    for bad in ["", ".", "..", "a/b", "/abs", "a\\b"] {
+        assert_eq!(
+            package_with(
+                &binary,
+                None,
+                None,
+                Some(bad),
+                Platform::MacosArm64,
+                COMMIT,
+                &out
+            ),
+            Err(Error::Failed(format!(
+                "--dir {bad:?} is not one directory name"
+            )))
+        );
+    }
+    assert!(!out.exists(), "nothing is written for a refused directory");
+}
+
+#[test]
+fn a_package_without_an_sbom_refuses_a_sums_line_of_its_tarball_alone() {
+    // Asserts that the tarball's sums line already there is refused although no SBOM is
+    // written, and that a second package of the same binary does not repeat the line.
+    let dir = scratch("no-sbom-twice");
+    let (binary, _) = inputs(&dir);
+    let out = dir.join("dist");
+    let again = || {
+        package_with(
+            &binary,
+            None,
+            None,
+            None,
+            Platform::MacosArm64,
+            COMMIT,
+            &out,
+        )
+    };
+    again().expect("first");
+    assert_eq!(
+        again(),
+        Err(Error::Failed(format!(
+            "{} already lists tierstore-{COMMIT}-macos-arm64.tar.gz",
+            out.join("SHA256SUMS.macos-arm64").display()
+        )))
+    );
 }

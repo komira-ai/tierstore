@@ -3560,7 +3560,6 @@ dependencies = [
  "objstore-s3 0.1.0",
  "prost",
  "rustix",
- "serde_json",
  "thiserror",
  "tierstore 0.3.0",
  "tierstore-list 0.1.0",
