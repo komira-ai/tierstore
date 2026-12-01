@@ -219,7 +219,6 @@ impl Running {
             std::net::TcpListener::from(listener.as_fd().try_clone_to_owned().map_err(listen)?);
         let fs = TreeNfs::new(
             Arc::clone(&setup.core),
-            nfs,
             patience.unwrap_or_else(|| timer(nfs.jukebox_after)),
             epoch,
         );

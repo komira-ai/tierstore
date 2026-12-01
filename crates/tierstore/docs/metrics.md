@@ -736,57 +736,23 @@ The median attach, over an hour:
 histogram_quantile(0.5, sum by (le) (rate(tierstore_fs_tree_attach_seconds_bucket{outcome="ok"}[1h])))
 ```
 
-### Build node: the mount's descriptors
-
-The file system of the `fs` interface shares one descriptor per cache file (a blob or a pack) across all its open handles,
-and at each look for idle trees (every quarter of `fs.tree_idle_secs`, at most a minute apart: a
-minute by default) reports to the node's cache how many cache files it holds open and
-how many opens failed for lack of descriptors since its previous report (the cache file could not
-be opened, or the call of the cache could not be made). The families are on
-every process with a cache, with a `# TYPE` line, and have no series until a mount reports. The
-node keeps at most 64 mounts; a report of a 65th mount is answered `ok` and dropped, so a client
-that makes up mount ids cannot grow the node's memory. The fs unit's descriptor limit is 1,048,576.
-
-| name | type | labels | what it says |
-|---|---|---|---|
-| `tierstore_fs_cache_descriptors` | gauge | `mount`: the mount's id | the cache files that mount's fs process held open at its last report |
-| `tierstore_fs_open_descriptor_failures_total` | counter | `mount` | opens of files of that mount that failed for lack of descriptors (`EMFILE`, `ENFILE`), summed over its reports. It keeps counting across restarts of the mount process, since each report carries only the failures since the previous one |
-
-What they do not count: a report that was lost, as a `started` is lost (above), so the gauge may be
-a minute old and a failure whose report was lost is never counted; the store process's own
-descriptors; descriptors that are not cache files, such as the copies of the FUSE device, the
-splice pipes and the sockets.
-
-An alert when a mount holds more than nine tenths of the limit:
-
-```promql
-tierstore_fs_cache_descriptors > 0.9 * 1048576
-```
-
-Any open that found no descriptor in the last hour:
-
-```promql
-increase(tierstore_fs_open_descriptor_failures_total[1h]) > 0
-```
-
 ### Build node: the opens of files
 
 The file system of the `fs` interface times every open of a file of a tree, from the arrival of its request to its answer
 on the mount's clock, to the millisecond, and counts the opens waiting for an answer. Over FUSE that
-is an `OPEN`, answered at once by the reader that read it or parked until the node answers a fill;
-over NFS, which has no open, it is the fill of the file's descriptor that the first read of the file
-starts, from that read's arrival. The mount reports the counts to the node's cache at
+is an `OPEN`, answered at once by the reader that read it or parked until the tree of the file is
+read into memory; over NFS, which has no open, no open is counted. The mount reports the counts to the node's cache at
 each look for idle trees (every quarter of `fs.tree_idle_secs`, at most a minute apart: a minute by
 default) and when its readers stop for a hand-over or a restart, as running totals of the process;
 the node adds what each process's totals grew by since its previous report, so a report that was
 lost loses nothing the next one carries, and the two instances of a hand-over, reporting in turns,
 are each counted once. The families are on every process with a cache, with a `# TYPE` line, and
 stay at zero on a node whose mount reports nothing. The buckets are those of the attach histogram
-above. The node keeps at most 64 mounts, as for the descriptors.
+above. The node keeps at most 64 mounts: a report of a 65th mount is answered `ok` and dropped, so a client that makes up mount ids cannot grow the node's memory.
 
 | name | type | labels | what it says |
 |---|---|---|---|
-| `tierstore_fs_open_seconds` | histogram | `outcome`: `ok`, `error`; `source`: `cached`, `filled`; `le` on `_bucket` | one sample per open of a file of a tree: the seconds from its request's arrival to its answer. `ok` is an open answered with a handle, `error` one answered with an error (`EIO` for a fill that failed, `EISDIR`, `EROFS` and the like). `filled` is an open that asked the node for the file's bytes (a fill of its blob, or the span of a pack) and waited for the answer; `cached` is one that had them without asking the node |
+| `tierstore_fs_open_seconds` | histogram | `outcome`: `ok`, `error`; `source`: `cached`, `filled`; `le` on `_bucket` | one sample per open of a file of a tree: the seconds from its request's arrival to its answer. `ok` is an open answered with a handle, `error` one answered with an error (`EIO` for a file of a tree with no session of the read path, `EISDIR`, `EROFS` and the like). No open asks the node for the file's bytes (a file is read through its tree's session), so every open is `cached` and the `filled` series stay at zero |
 | `tierstore_fs_open_seconds_bucket` | counter | `outcome`, `source`, `le` | the opens of that outcome and source at or under `le` seconds |
 | `tierstore_fs_open_seconds_sum` | counter | `outcome`, `source` | their seconds |
 | `tierstore_fs_open_seconds_count` | counter | `outcome`, `source` | the opens of that outcome and source |
@@ -799,8 +765,8 @@ before a hand-over gave out, which opens the file again for that read. A node of
 answers the report `refused unknown request`, which the mount ignores, and no open waits for it: the
 report is sent by a thread of its own, and an open only adds to counters of its process.
 
-A high p99 of `source="filled"` with a growing `tierstore_fs_opens_waiting` is a build that waits on
-the node's fills: the processes held in an open are those opens (see
+A growing `tierstore_fs_opens_waiting` is a build whose opens wait for the read of a tree: the
+processes held in an open are those opens (see
 [operations](operations.md#the-virtual-build-file-system)).
 
 The 99th percentile of an open over five minutes, by source:
@@ -824,7 +790,7 @@ in its process now and their bytes, the cap, and as running totals of the proces
 released and those it mapped past the cap; the node adds what each process's totals grew by since
 its previous report, so a report that was lost loses no release the next one carries. The families
 are on every process with a cache, with a `# TYPE` line, and have no series until a mount reports.
-The node keeps at most 64 mounts, as for the descriptors.
+The node keeps at most 64 mounts: a report of a 65th mount is answered `ok` and dropped, so a client that makes up mount ids cannot grow the node's memory.
 
 | name | type | labels | what it says |
 |---|---|---|---|
@@ -863,7 +829,7 @@ since its previous report; the node adds what each process's totals grew by, as 
 above, so a report that was lost loses nothing the next one carries. The family is on every
 process with a cache, with a `# TYPE` line, and stays at zero on a node whose mount reports
 nothing. The buckets are those of the attach histogram above. The node keeps at most 64 mounts, as
-for the descriptors.
+for the opens.
 
 | name | type | labels | what it says |
 |---|---|---|---|

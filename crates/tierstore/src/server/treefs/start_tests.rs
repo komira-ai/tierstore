@@ -4,7 +4,7 @@ use super::{Identity, Setup, Signals, new_mount_id};
 use crate::server::treefs::config::FsSettings;
 use crate::server::treefs::core::Errno;
 use crate::server::treefs::ino;
-use crate::server::treefs::testing::{PACK, Rig, SIGNALS, attach_tree, file, sample, sha};
+use crate::server::treefs::testing::{Rig, SIGNALS, attach_tree, file, sample};
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
@@ -12,25 +12,6 @@ use std::os::unix::net::UnixStream;
 /// Settings over the scratch directories of a rig.
 fn settings(rig: &Rig) -> FsSettings {
     rig.settings()
-}
-
-/// Fills the blob `content` of the sample tree into the rig's cache, and pins it for `tree` of
-/// `mount`; the bytes the cache then holds pinned.
-fn pinned_for(rig: &Rig, (mount, tree): (&str, &str), content: &[u8]) -> u64 {
-    let digest = sha(content);
-    let offset = rig.upstream.built.lock().unwrap().offsets[&digest];
-    let asks = rig.asks();
-    asks.fill_blob(
-        (digest.as_str(), content.len() as u64),
-        (PACK, offset),
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        asks.pin(mount, tree, &[digest.as_str()]).unwrap(),
-        "ok 1 0 0"
-    );
-    rig.node.pinned_bytes()
 }
 
 fn ask(path: &std::path::Path, request: &str) -> serde_json::Value {
@@ -45,8 +26,7 @@ fn ask(path: &std::path::Path, request: &str) -> serde_json::Value {
 
 /// Asserts that a start neither reads nor writes the attachments file of an earlier release in the
 /// runtime directory, so that no tree is attached again, whatever the file holds; tells the cache
-/// which trees are attached, none, so that what the mount pinned for a tree is taken away; serves
-/// the control socket, where an attach by digest is refused and the core has no attachment; and
+/// which placements are attached, none; serves the control socket, where an attach by digest is refused and the core has no attachment; and
 /// starts the thread that detaches the idle trees lookups attached.
 #[test]
 fn setup_attaches_nothing_from_the_attachments_file_and_serves_the_control_socket() {
@@ -55,16 +35,11 @@ fn setup_attaches_nothing_from_the_attachments_file_and_serves_the_control_socke
     let gone = "ab".repeat(32);
     let saved = format!("{root} run-1\n{gone} run-2\n");
     std::fs::write(rig.runtime.join("attachments"), &saved).unwrap();
-    let mount = "nfs-00000007";
-    let kept = pinned_for(&rig, (mount, &root), b"int a;");
-    let cc: Vec<u8> = (0..3000u32).map(|i| (i % 241) as u8).collect();
-    assert!(pinned_for(&rig, (mount, "not-attached"), &cc) > kept);
     let settings = settings(&rig);
     let setup = Setup::start((&settings, &rig.calls()), true, Identity::Boot(7), None).unwrap();
     assert!(setup.core.implicit().is_empty());
     assert_eq!(setup.core.trees_in_memory(), 0);
     setup.core.settled().unwrap();
-    assert_eq!(rig.node.pinned_bytes(), 0);
     let answer = ask(
         &settings.control_socket,
         &format!("attach {root} for run-3"),
@@ -144,8 +119,8 @@ fn setup_creates_a_fresh_table_of_tree_numbers() {
         assert_eq!(attach_tree(&first.core, &first_root), 1);
         assert_eq!(attach_tree(&first.core, &second_root), 2);
         assert!(first.core.getattr(ino::of(2, 0)).is_ok());
-        assert!(first.core.detach_tree(1).is_empty());
-        assert!(first.core.detach_tree(2).is_empty());
+        first.core.detach_tree(1);
+        first.core.detach_tree(2);
     }
     let second = Setup::start((&settings, &rig.calls()), true, Identity::Fresh, None).unwrap();
     rig.reads(&second.core);
@@ -168,7 +143,7 @@ fn setup_passes_the_lookup_choice_to_the_core() {
     let _ = attach_tree(&setup.core, &root);
     let ino = ino::of(1, 0);
     setup.core.count(ino);
-    assert!(setup.core.detach_tree(1).is_empty());
+    setup.core.detach_tree(1);
     assert_eq!(setup.core.trees_in_memory(), 0);
 }
 

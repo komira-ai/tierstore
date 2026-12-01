@@ -9,7 +9,6 @@ use nfsserve::vfs::NFSFileSystem as _;
 
 use super::{LENGTH, NAMED, SPREAD, ino_of, of};
 use crate::server::treefs::ino;
-use crate::server::treefs::nfs::config::NfsSettings;
 use crate::server::treefs::nfs::fixtures::{EPOCH, attached, endless, failed, fs_of, fs_over};
 use crate::server::treefs::testing::attach_tree;
 
@@ -101,7 +100,7 @@ fn the_sums_of_the_handles_spread_over_thousands_of_values() {
 #[tokio::test]
 async fn a_handle_of_another_mount_id_is_stale() {
     let (rig, _) = attached("nfs-handle-epoch");
-    let fs = fs_of(&rig, &NfsSettings::default(), endless());
+    let fs = fs_of(&rig, endless());
     let stale = nfsstat3::NFS3ERR_STALE as u32;
     let earlier = of(ino::ROOT, EPOCH ^ 1);
     assert_eq!(failed(fs.fh_to_id(&earlier)), stale);
@@ -129,7 +128,7 @@ fn handle_with_wrong_length_is_badhandle() {
 #[tokio::test]
 async fn handle_of_an_unknown_tree_is_stale() {
     let (rig, _) = attached("nfs-handle-stale");
-    let fs = fs_of(&rig, &NfsSettings::default(), endless());
+    let fs = fs_of(&rig, endless());
     let stale = nfsstat3::NFS3ERR_STALE as u32;
     let gone = ino::of(9, 1);
     assert_eq!(failed(fs.getattr(gone).await), stale);
@@ -147,7 +146,7 @@ async fn handle_of_an_unknown_tree_is_stale() {
 async fn handle_of_an_attached_tree_entry_round_trips_to_the_same_entry_after_a_fresh_core_is_built_from_the_same_table()
  {
     let (rig, root) = attached("nfs-handle-round");
-    let first = fs_of(&rig, &NfsSettings::default(), endless());
+    let first = fs_of(&rig, endless());
     // `bin/tool` of the sample tree, the first numbered: the entry 4.
     let tool = ino::of(1, 4);
     let handle = first.id_to_fh(tool);
@@ -168,6 +167,4 @@ async fn handle_of_an_attached_tree_entry_round_trips_to_the_same_entry_after_a_
         (before.fileid, before.size, before.mode, before.uid)
     );
     assert_eq!(before.size, 10);
-    let (bytes, end) = second.read(tool, 0, 100).await.unwrap();
-    assert_eq!((bytes.as_slice(), end), (&b"tool bytes"[..], true));
 }

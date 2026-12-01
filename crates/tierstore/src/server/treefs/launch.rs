@@ -19,8 +19,8 @@
 //!    serving it by then: it is aborted and detached first, and the mount point is not looked at
 //!    (`run.rs`).
 //!
-//! None of these waits for the announcement of the mount's pins and placements to the node's
-//! cache: a thread of the core tells it the pins once the cache takes the write role
+//! None of these waits for the announcement of the mount's placements to the node's
+//! cache: a thread of the core tells it the placements once the cache takes the write role
 //! (`core/live.rs`). A start asks the cache nothing before it is ready (`start.rs`). Each step's
 //! time is said as it ends (`steps.rs`), on the clock of the platform.
 //!

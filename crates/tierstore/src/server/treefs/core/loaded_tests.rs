@@ -1,17 +1,15 @@
 //! The trees in memory with no lock: the word that counts a tree's lookups and marks its removal,
-//! the sets of pinned blobs, the map of the trees, and what the requests that name a tree in
-//! memory take.
+//! the map of the trees, and what the requests that name a tree in memory take.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::{Loaded, Lookups, Pinned, Trees};
-use crate::server::local_cache::Blob;
+use super::{Loaded, Lookups, Trees};
 use crate::server::treefs::core::{Core, Looked};
 use crate::server::treefs::ino;
 use crate::server::treefs::locked;
-use crate::server::treefs::testing::{Rig, TREE_IDLE, file, open_cached, sample, sha};
+use crate::server::treefs::testing::{Rig, TREE_IDLE, file, open_cached, sample};
 use crate::tree_manifest::TreeDigest;
 
 /// A digest whose first byte is `first`.
@@ -118,21 +116,6 @@ fn the_sweeps_mark_is_set_whatever_the_count_and_keeps_it() {
     );
 }
 
-/// Asserts that the pinned blobs are found, kept and cleared across every set they are split in.
-#[test]
-fn pinned_blobs_are_kept_in_every_set_and_cleared_together() {
-    let pinned = Pinned::default();
-    let blobs: Vec<TreeDigest> = (0..=255).map(digest).collect();
-    assert!(blobs.iter().all(|blob| !pinned.contains(blob)));
-    blobs.iter().for_each(|blob| pinned.insert(*blob));
-    pinned.insert(blobs[3]);
-    assert_eq!(pinned.len(), 256);
-    assert!(blobs.iter().all(|blob| pinned.contains(blob)));
-    pinned.clear();
-    assert_eq!(pinned.len(), 0);
-    assert!(blobs.iter().all(|blob| !pinned.contains(blob)));
-}
-
 /// Asserts that the map keeps the tree it has and drops the one that is offered after it, that a
 /// tree is taken out only where it is the tree the map has and is marked removed, and that a
 /// lookup puts back a tree that is gone, or counts on the tree the map has now.
@@ -173,8 +156,8 @@ fn the_map_keeps_one_tree_per_number_and_takes_out_only_a_marked_tree() {
 
 /// Asserts that the requests that name a tree in memory take the state lock no time at all: a
 /// lookup, `getattr`, `readlink`, `opendir`, a listing, the count of a listing's entry, an open of
-/// a blob pinned already, a read, a release, and a forget that leaves a lookup counted. (The
-/// attach and the first open of a blob take it: to see whether the tree is attached.)
+/// a file of no bytes, a read, a release, and a forget that leaves a lookup counted. (The attach
+/// takes it: to see whether the tree is attached.)
 #[test]
 fn requests_that_name_a_tree_in_memory_take_no_state_lock() {
     let rig = attached("tfs-loaded-nolock");
@@ -182,12 +165,9 @@ fn requests_that_name_a_tree_in_memory_take_no_state_lock() {
     let root = ino::of(1, 0);
     let bin = found(core, root, "bin");
     let link = found(core, root, "lib");
-    let big = found(core, root, "big.bin");
-    // The first open of a blob pins it, which looks at the attachments.
-    let warm = open_cached(core, big, false).unwrap();
-    core.release(warm);
+    let empty = found(core, root, "empty.h");
     let before = core.state_locks.load(Ordering::Acquire);
-    assert!(before > 0, "the attach and the first open took the lock");
+    assert!(before > 0, "the attach took the lock");
 
     let _ = found(core, root, "bin");
     let _ = found(core, bin, "tool");
@@ -196,8 +176,8 @@ fn requests_that_name_a_tree_in_memory_take_no_state_lock() {
     assert!(core.opendir(root).is_ok());
     core.readdir(root, 0, &mut |_, _| true).unwrap();
     core.count(bin);
-    let fh = open_cached(core, big, false).unwrap();
-    assert_eq!(core.read(fh, 0, 16).unwrap().len(), 16);
+    let fh = open_cached(core, empty, false).unwrap();
+    assert_eq!(core.read(fh, 0).unwrap().len(), 0);
     core.release(fh);
     core.forget(bin, 1);
     assert_eq!(core.state_locks.load(Ordering::Acquire), before);
@@ -212,7 +192,7 @@ fn a_lookup_counted_between_the_mark_and_the_removal_puts_the_tree_back() {
     let rig = attached("tfs-loaded-race");
     let core = &rig.core;
     let bin = found(core, ino::of(1, 0), "bin");
-    assert!(core.detach_tree(1).is_empty());
+    core.detach_tree(1);
     let held = core.tree(1).unwrap();
     let counted = Arc::clone(&held);
     *locked(&core.hooks.marked) = Some(Box::new(move |core| {
@@ -239,7 +219,7 @@ fn a_lookup_counted_between_the_sweeps_mark_and_removal_keeps_the_tree() {
     let core = &rig.core;
     let bin = found(core, ino::of(1, 0), "bin");
     core.forget(bin, 5);
-    assert!(core.detach_tree(1).is_empty());
+    core.detach_tree(1);
     let held = core.tree(1).unwrap();
     let counted = Arc::clone(&held);
     rig.clock.advance(TREE_IDLE + Duration::from_millis(1));
@@ -260,7 +240,7 @@ fn a_lookup_of_a_tree_that_was_read_again_counts_on_the_new_read() {
     let core = &rig.core;
     let bin = found(core, ino::of(1, 0), "bin");
     let old = core.tree(1).unwrap();
-    assert!(core.detach_tree(1).is_empty());
+    core.detach_tree(1);
     core.forget(bin, 1);
     assert_eq!(core.trees_in_memory(), 0);
     let new = core.tree(1).unwrap();
@@ -285,7 +265,7 @@ fn a_forget_of_more_than_counted_marks_the_tree_uncounted_and_it_stays() {
         (loaded.lookups.count(), loaded.lookups.uncounted()),
         (0, true)
     );
-    assert!(core.detach_tree(1).is_empty());
+    core.detach_tree(1);
     assert_eq!(core.trees_in_memory(), 1);
     core.count(bin);
     core.forget(bin, 1);
@@ -328,39 +308,19 @@ fn many_trees_come_into_memory_and_leave_it_with_their_attachments() {
         assert!(core.getattr(ino::of(number, 0)).is_ok(), "tree {number}");
     }
     for number in 1..=70 {
-        assert!(core.detach_tree(number).is_empty());
+        core.detach_tree(number);
     }
     assert_eq!(core.trees_in_memory(), 0);
 }
 
-/// Asserts that a forget, a drop and an unpin of a tree that is not in memory change nothing: the
-/// tree is still not there, and the unpin is sent (the cache, which pinned a blob for that tree of
-/// the mount, no longer pins it).
+/// Asserts that a forget, a drop and the giving back of the hold of a tree that is not in memory
+/// change nothing: the tree is still not there.
 #[test]
-fn a_tree_that_is_not_in_memory_is_forgotten_dropped_and_unpinned_with_no_change() {
+fn a_tree_that_is_not_in_memory_is_forgotten_dropped_and_freed_with_no_change() {
     let rig = Rig::new("tfs-loaded-absent", sample());
     let core = &rig.core;
-    let tool = sha(b"tool bytes");
-    let from = format!("cas/l/{tool}");
-    let blob = Blob {
-        sha256: &tool,
-        size: 10,
-        from: &from,
-        offset: 0,
-    };
-    rig.work
-        .handle()
-        .block_on(rig.node.fill_blob(&blob))
-        .unwrap();
-    let pins = rig
-        .node
-        .pin("mount-1", &digest(1).to_string(), &[tool])
-        .unwrap();
-    assert_eq!(pins.pinned, 1);
-    assert_eq!(rig.node.pinned_bytes(), 10);
     core.forget(ino::of(9, 3), 1);
     core.drop_if_forgotten(9);
     core.free_tree(9, &digest(1));
     assert_eq!(core.trees_in_memory(), 0);
-    assert_eq!(rig.node.pinned_bytes(), 0);
 }

@@ -73,16 +73,6 @@ pub(in crate::server) fn fills(cache: &LocalCache) -> u64 {
     super::metrics::read(&cache.counters().fills)
 }
 
-/// The names of the objects of `cache` in the order of their use, the least recently used first.
-pub(in crate::server) fn recency(cache: &LocalCache) -> Vec<String> {
-    let index = super::locked(&cache.inner.index);
-    index
-        .oldest_first()
-        .into_iter()
-        .map(|(hex, _)| hex)
-        .collect()
-}
-
 /// The name on disk of the blob `sha256` of the core: its digest, as for any object
 /// `cas/l/<sha256>`.
 pub(in crate::server) fn blob_hex(sha256: &str) -> String {

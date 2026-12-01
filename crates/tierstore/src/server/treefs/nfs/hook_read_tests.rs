@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use super::config::NfsSettings;
 use super::fixtures::{attached, endless, fs_of};
 use super::wire_client::serve;
 use crate::server::update_hook::machine::{ProviderSocket, ProviderTimes};
@@ -34,7 +33,7 @@ async fn read(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_path_the_front_does_not_have_is_a_failure_naming_it() {
     let (rig, digest) = attached("nfs-hook-missing");
-    let (front, task) = serve(fs_of(&rig, &NfsSettings::default(), endless())).await;
+    let (front, task) = serve(fs_of(&rig, endless())).await;
     let below = format!("trees/{digest}/missing");
     let read = read(front, below.clone()).await;
     assert_eq!(

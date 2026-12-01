@@ -9,8 +9,8 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream;
 
+use super::layout::data_path;
 use super::pack_testing::Pack;
-use super::source::blob_path;
 use super::testing::{Rig, pattern};
 use crate::{Backend as _, ByteRange, Op};
 
@@ -38,7 +38,7 @@ async fn a_fill_request_for_a_blob_of_the_wrong_size_fetches_it_again() {
     let rig = Rig::new("tsize-blob");
     let pack = Pack::put(&rig, "packs/size", &[800, 2000]).await;
     rig.cache.fill_blob(&pack.blob(1)).await.unwrap();
-    let file = blob_path(&rig.config.path, &pack.blobs[1].0);
+    let file = data_path(&rig.config.path, &pack.blobs[1].0);
     cut(&file, 0);
     rig.cache.fill_blob(&pack.blob(1)).await.unwrap();
     assert_eq!(rig.calls(Op::Get), 2);

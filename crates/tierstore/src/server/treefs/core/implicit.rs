@@ -25,7 +25,6 @@ use std::time::Duration;
 use crate::server::local_cache::attaches::{Attach, Outcome};
 use crate::tree_manifest::TreeDigest;
 
-use super::super::attach::Failure;
 use super::super::fills::Report;
 #[cfg(test)]
 use super::Looked;
@@ -190,16 +189,14 @@ impl Core {
 
     /// Ends the implicit attachment of every tree no request has named for `fs.tree_idle_secs`;
     /// how many ended. The node's hold of the tree is then given back, with no lock of the core
-    /// held but that of its pins (`Core::free_tree`), and the tree leaves memory when the kernel
-    /// holds none of its inodes. Nothing ends while a successor takes over. Then every tree that
-    /// nothing has attached and no request has named for that long leaves memory, whatever lookups
-    /// of it the kernel holds (`Core::drop_idle`, `core/memory.rs`), once the unpins are made and
-    /// a hold no longer waits for them. The opens that failed under an implicit attachment that
-    /// ends are said on stderr, one line for the tree ([`ended_with`]).
+    /// held but that of its set of trees (`Core::free_tree`), and the tree leaves memory when the
+    /// kernel holds none of its inodes. Nothing ends while a successor takes over. Then every tree
+    /// that nothing has attached and no request has named for that long leaves memory, whatever
+    /// lookups of it the kernel holds (`Core::drop_idle`, `core/memory.rs`), once the holds are
+    /// given back and a hold no longer waits for them.
     pub(in crate::server::treefs) fn detach_idle(&self) -> usize {
         let now = self.now();
         let idle = u64::try_from(self.settings.tree_idle.as_millis()).unwrap_or(u64::MAX);
-        let mut failed = Vec::new();
         let (freed, freeing): (Vec<(u64, TreeDigest)>, _) = {
             let _lifecycle = locked(&self.lifecycle);
             if self.is_held() {
@@ -217,21 +214,15 @@ impl Core {
                     })
                 })
                 .collect();
-            for (number, digest) in &ended {
-                let failures = state.attachments.remove_implicit(*number);
-                if !failures.is_empty() {
-                    failed.push((*number, *digest, failures));
-                }
+            for (number, _) in &ended {
+                state.attachments.remove_implicit(*number);
             }
             (ended, freeing)
         };
-        for (number, digest, failures) in &failed {
-            tracing::warn!("{}", ended_with((digest, *number), failures));
-        }
         for (number, digest) in &freed {
             self.free_tree(*number, digest);
         }
-        // The unpins are made: a hold waits no more. The guard goes before the drop of idle trees
+        // The holds are given back: a hold waits no more. The guard goes before the drop of idle trees
         // takes the lifecycle lock, which a hold keeps while it waits for this guard (`Core::hold`).
         drop(freeing);
         let _ = self.drop_idle(idle);
@@ -264,22 +255,21 @@ impl Core {
 
     /// Ends the implicit attachment of the tree `number` at once, whatever its use, with the steps
     /// of the sweep ([`Core::detach_idle`]): the node's hold is given back, and the tree leaves
-    /// memory if the kernel holds none of its inodes. The opens that failed under it, by path.
+    /// memory if the kernel holds none of its inodes.
     #[cfg(test)]
-    pub(in crate::server::treefs) fn detach_tree(&self, number: u64) -> Vec<Failure> {
-        let (digest, failures, _freeing) = {
+    pub(in crate::server::treefs) fn detach_tree(&self, number: u64) {
+        let (digest, _freeing) = {
             let _lifecycle = locked(&self.lifecycle);
             let freeing = self.freeing();
             let mut state = self.state();
             let at = state.attachments.implicit();
             let digest = at.into_iter().find(|(at, _)| *at == number);
-            let failures = state.attachments.remove_implicit(number);
-            (digest, failures, freeing)
+            state.attachments.remove_implicit(number);
+            (digest, freeing)
         };
         if let Some((_, digest)) = digest {
             self.free_tree(number, &digest);
         }
-        failures
     }
 
     /// The trees a lookup attached, by number.
@@ -306,34 +296,6 @@ impl Core {
             }
         }
     }
-}
-
-/// The most failed opens named in the line of an implicit attachment that ended.
-const NAMED: usize = 8;
-
-/// The line said when the implicit attachment of the tree `digest`, numbered `number`, ends with
-/// `failures`: their count, and the first [`NAMED`] of them by path, each with its reason.
-pub(super) fn ended_with((digest, number): (&TreeDigest, u64), failures: &[Failure]) -> String {
-    let named: Vec<String> = failures
-        .iter()
-        .take(NAMED)
-        .map(|failure| format!("{} ({}: {})", failure.path, failure.digest, failure.reason))
-        .collect();
-    let rest = failures.len().saturating_sub(NAMED);
-    let more = if rest == 0 {
-        String::new()
-    } else {
-        format!("; and {rest} more")
-    };
-    let count = match failures.len() {
-        1 => "1 failed open".to_owned(),
-        n => format!("{n} failed opens"),
-    };
-    format!(
-        "tierstore fs: the attachment of the tree {digest} (number {number}) by a lookup ended \
-         with {count}: {}{more}",
-        named.join("; "),
-    )
 }
 
 /// Detaches the idle trees of `core` every `every`, and looks around (`Core::look_around`), until

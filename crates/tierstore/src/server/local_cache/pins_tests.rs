@@ -441,7 +441,7 @@ async fn a_blob_a_fill_kept_is_pinned_by_the_sha256_of_its_bytes() {
     // A fill past the high water mark runs the pass, which takes the oldest blob it may: not the
     // pinned one.
     let _ = filled_from(&rig, 0..1, 250).await;
-    assert!(super::blob_path(&rig.config.path, &first).exists());
-    assert!(!super::blob_path(&rig.config.path, &pack.blobs[1].0).exists());
+    assert!(super::layout::data_path(&rig.config.path, &first).exists());
+    assert!(!super::layout::data_path(&rig.config.path, &pack.blobs[1].0).exists());
     assert_eq!(rig.cache.unpin(MOUNT, "tree-a"), Ok(1));
 }

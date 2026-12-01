@@ -2,14 +2,10 @@
 //! A mount needs `/dev/fuse` and `fusermount3` (the mounting user is not root); where either is
 //! missing the test says so on stderr and ends.
 
-use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::Path;
 
 use tsfuse::abi::InitFlags;
 
-use crate::server::treefs::core::FIXED_MTIME;
-use crate::server::treefs::ino;
 use crate::server::treefs::serving::Serving;
 use crate::server::treefs::testing::{Built, Rig, file, sample, sha, with_fuse};
 
@@ -81,56 +77,6 @@ fn errno_of(error: &std::io::Error) -> i32 {
 const EACCES: i32 = 13;
 const ENOENT: i32 = 2;
 
-/// Asserts that a tree reads as the manifests say through a real mount: the names, the contents of
-/// a small and a large file, an empty file, a link, the modes, sizes, owner, link counts and the
-/// fixed modification time.
-#[test]
-fn a_tree_reads_through_the_mount_as_its_manifests_say() {
-    with_mount("tfs-fuse-read", |m| {
-        let mut names: Vec<String> = std::fs::read_dir(m.at(""))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["big.bin", "bin", "empty.h", "include", "lib"]);
-        let built = m.rig.upstream.built.lock().unwrap().blobs.clone();
-        let big = std::fs::read(m.at("big.bin")).unwrap();
-        assert_eq!(big, built[&sha(&big)]);
-        assert_eq!(big.len(), 300_000);
-        assert_eq!(std::fs::read(m.at("include/a.h")).unwrap(), b"int a;");
-        assert_eq!(std::fs::read(m.at("bin/tool")).unwrap(), b"tool bytes");
-        assert!(std::fs::read(m.at("empty.h")).unwrap().is_empty());
-        assert_eq!(std::fs::read_link(m.at("lib")).unwrap(), Path::new("bin"));
-        assert_eq!(std::fs::read(m.at("lib/tool")).unwrap(), b"tool bytes");
-        let me = (
-            rustix::process::geteuid().as_raw(),
-            rustix::process::getegid().as_raw(),
-        );
-        let cc = std::fs::metadata(m.at("bin/cc")).unwrap();
-        assert_eq!(
-            (cc.mode() & 0o7777, cc.size(), cc.nlink()),
-            (0o755, 3000, 1)
-        );
-        assert_eq!((cc.uid(), cc.gid()), me);
-        assert_eq!(cc.mtime(), FIXED_MTIME as i64);
-        assert_eq!(
-            std::fs::metadata(m.at("big.bin")).unwrap().mode() & 0o7777,
-            0o644
-        );
-        let bin = std::fs::metadata(m.at("bin")).unwrap();
-        assert!(bin.is_dir());
-        assert_eq!((bin.mode() & 0o7777, bin.nlink()), (0o755, 2));
-        assert_eq!(std::fs::metadata(m.at("")).unwrap().nlink(), 4);
-        let link = std::fs::symlink_metadata(m.at("lib")).unwrap();
-        assert!(link.file_type().is_symlink());
-        assert_eq!((link.mode() & 0o777, link.size()), (0o777, 3));
-        assert_eq!(
-            std::fs::metadata(m.at("big.bin")).unwrap().ino(),
-            ino::of(1, 1)
-        );
-    });
-}
-
 /// Asserts the namespace through the mount: the root and `trees` can be passed through and not
 /// listed (`EACCES`), `views` and a digest the upstream has no tree of are not there, the answers
 /// about the namespace are not kept by the kernel (a second miss is a second request), and a tree
@@ -175,8 +121,7 @@ fn the_namespace_can_be_passed_through_and_not_listed_and_a_tree_resolves_at_the
 }
 
 /// Asserts that what is below a tree's root is kept by the kernel: a name that is there, a name
-/// that is not (a negative entry), a link's target and the bytes of a file read twice cost the
-/// core one request each, and the second open of a file is a request and its read is not.
+/// that is not (a negative entry) and a link's target cost the core one request each.
 #[test]
 fn what_is_below_a_tree_root_is_asked_of_the_core_once() {
     with_mount("tfs-fuse-cache", |m| {
@@ -195,11 +140,6 @@ fn what_is_below_a_tree_root_is_asked_of_the_core_once() {
         }
         assert_eq!(m.served("lookup"), lookups);
         assert_eq!(m.served("readlink"), links);
-        let first = std::fs::read(m.at("bin/cc")).unwrap();
-        let second = std::fs::read(m.at("bin/cc")).unwrap();
-        assert_eq!(first, second);
-        assert_eq!(m.served("open"), 2);
-        assert_eq!(m.served("read"), 1);
     });
 }
 
@@ -293,43 +233,7 @@ fn every_request_that_would_change_a_tree_is_read_only() {
         assert_eq!(get.unwrap_err().raw_os_error(), unsupported);
         let list = rustix::fs::listxattr(&file, &mut [0u8; 8]);
         assert_eq!(list.unwrap_err().raw_os_error(), unsupported);
-        assert_eq!(std::fs::read(&file).unwrap(), b"int a;");
-    });
-}
-
-/// Asserts that a file whose fill fails cannot be opened (`EIO`), that the failure is on the
-/// attachment, and that the file opens once the blob can be had; and that a directory cannot be
-/// read as a file.
-#[test]
-fn a_file_whose_fill_fails_is_an_io_error_until_the_blob_can_be_had() {
-    with_mount("tfs-fuse-eio", |m| {
-        let a = sha(b"int a;");
-        let _ = m
-            .rig
-            .upstream
-            .failing
-            .lock()
-            .unwrap()
-            .insert(a, "upstream 503".to_owned());
-        let error = std::fs::File::open(m.at("include/a.h")).unwrap_err();
-        assert_eq!(errno_of(&error), rustix::io::Errno::IO.raw_os_error());
-        assert_eq!(std::fs::read(m.at("bin/tool")).unwrap(), b"tool bytes");
-        m.rig.upstream.failing.lock().unwrap().clear();
-        let mut text = String::new();
-        let _ = std::fs::File::open(m.at("include/a.h"))
-            .unwrap()
-            .read_to_string(&mut text)
-            .unwrap();
-        assert_eq!(text, "int a;");
-        let directory = std::fs::read(m.at("bin")).unwrap_err();
-        assert_eq!(
-            errno_of(&directory),
-            rustix::io::Errno::ISDIR.raw_os_error()
-        );
-        let failures = m.rig.core.detach_tree(1);
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].path, "/include/a.h");
-        assert_eq!(failures[0].reason, "upstream 503");
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 6);
     });
 }
 
@@ -368,17 +272,12 @@ fn a_directory_too_large_for_one_reply_is_listed_whole() {
 }
 
 /// Asserts that a mount never asks the kernel for passthrough, whatever the kernel offers, and so
-/// leaves the stack depth 0, on which the job's overlay stacks; and that every open is a cached
-/// one: the reads of a file reach the core.
+/// leaves the stack depth 0, on which the job's overlay stacks.
 #[test]
-fn a_mount_does_not_ask_for_passthrough_and_its_reads_reach_the_core() {
+fn a_mount_does_not_ask_for_passthrough() {
     with_mount("tfs-fuse-no-passthrough", |m| {
         let outcome = m.serving.as_ref().unwrap().outcome();
         assert!(!outcome.flags.contains(InitFlags::PASSTHROUGH));
         assert_eq!(outcome.max_stack_depth, 0);
-        let blobs = m.rig.upstream.built.lock().unwrap().blobs.clone();
-        let bytes = std::fs::read(m.at("bin/cc")).unwrap();
-        assert_eq!(bytes, blobs[&sha(&bytes)]);
-        assert!(m.served("read") > 0);
     });
 }

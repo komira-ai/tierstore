@@ -26,6 +26,12 @@ use crate::{
 use super::layout::{data_path, name_of};
 use super::{CacheConfig, Disk, LocalCache, Space, SystemDisk};
 
+/// The path of the file of the blob or object named by `sha256` under the cache directory `root`:
+/// where the entry of that digest is kept.
+pub(in crate::server) fn blob_path(root: &Path, sha256: &str) -> PathBuf {
+    data_path(root, sha256)
+}
+
 /// What a listing of a directory tree says of one entry.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::server) struct Seen {

@@ -16,8 +16,8 @@ use tsfuse::{DevFd, Fs, Session};
 
 use super::NodeFs;
 use super::{
-    BIN, CC, Delivery, Reply, TOOL, Wire, assert_not_taken, attr_out, cstr, entry_out, node, op,
-    open_in, parse_reply, read_in, reads, request,
+    BIN, CC, Delivery, EMPTY, Reply, TOOL, Wire, assert_not_taken, attr_out, cstr, entry_out, node,
+    op, open_in, parse_reply, read_in, reads, request,
 };
 use crate::server::treefs::init_record::Outcome;
 use crate::server::treefs::serving::init_config;
@@ -113,7 +113,7 @@ fn the_kernel_forgetting_an_inode_reaches_the_core() {
     assert_eq!(entry_out(&cc).nodeid, node(CC));
     assert_eq!(kernel.ask(op::LOOKUP, node(BIN), &cstr(b"cc")).error, 0);
     assert_eq!(kernel.ask(op::LOOKUP, node(BIN), &cstr(b"tool")).error, 0);
-    let _ = wire.rig.core.detach_tree(1);
+    wire.rig.core.detach_tree(1);
     assert_eq!(wire.rig.core.trees_in_memory(), 1);
     assert_eq!(wire.served("forget"), 0);
 
@@ -254,11 +254,11 @@ fn a_lookup_the_kernel_did_not_take_is_forgotten_again() {
 #[test]
 fn an_open_the_kernel_did_not_take_is_released_again() {
     let taken = Wire::new("nodefs-open-taken");
-    let _ = taken.ask(op::OPEN, node(CC), &open_in(0));
+    let _ = taken.ask(op::OPEN, node(EMPTY), &open_in(0));
     assert_eq!(taken.rig.core.open_files(), 1);
     for how in [Delivery::Interrupted, Delivery::Gone] {
         let wire = Wire::new(&format!("nodefs-open-lost-{how:?}"));
-        let replies = wire.deliver(how, op::OPEN, node(CC), &open_in(0));
+        let replies = wire.deliver(how, op::OPEN, node(EMPTY), &open_in(0));
         assert_not_taken(how, &replies);
         assert_eq!(wire.rig.core.open_files(), 0, "{how:?}");
     }

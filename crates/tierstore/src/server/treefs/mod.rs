@@ -2,9 +2,9 @@
 //! build node's file, served by the node's own process (`interface` on Linux, `nfs` on macOS). One
 //! mount per node, `fs.mountpoint`, shows the trees the node's tree store places at fs locations
 //! (`core/placed.rs`, attached by the lookup that finds them, until they are idle for
-//! `fs.tree_idle_secs`), lazily: a file's bytes are read through the tree's session of the read
-//! path, or filled into the node's cache on the file's first open, by calls of the cache of this
-//! process (`in_process`, with the values of `fills`). No tree is attached by its digest: the
+//! `fs.tree_idle_secs`), lazily: a file's bytes are read only through the tree's session of the
+//! read path (a file of a tree with no session is `EIO`); the placements and the put directory
+//! are calls of the cache of this process (`in_process`, with the values of `fills`). No tree is attached by its digest: the
 //! control socket refuses it and `trees/<digest>` is not there (`control`). The verb `tierstore
 //! fs` serves nothing: it says so and exits 2.
 //!
@@ -13,8 +13,8 @@
 //!   the runtime directory, and a flattened tree.
 //! - [`attach`], [`control`]: the attachments of lookups, and the control socket, which refuses
 //!   an attach by digest and answers the verbs that end or list attachments.
-//! - [`in_process`]: the core's requests of the node's cache and tree store (fills, touches and
-//!   pins, the placements, the put, the reports).
+//! - [`in_process`]: the core's requests of the node's cache and tree store (the placements, the
+//!   put, the reports).
 //! - [`core`]: the operations of a filesystem on inode numbers, with no protocol in them.
 //! - `start`: what a start does before a frontend serves (the runtime directory, the core, the
 //!   control socket), and the signals that end the process. It has no mount in it, so that the FUSE frontend and one
@@ -43,12 +43,13 @@
 //!
 //! The core serves a frontend in either of two ways: with opens and handles, and a count of the
 //! lookups the kernel holds until it forgets them (FUSE); or by inode alone, with the reads of
-//! [`core::Core::blob_file`] and no count, so that a tree leaves memory when it is detached (a
+//! [`core::Core::served_file`] and no count, so that a tree leaves memory when it is detached (a
 //! protocol with no open and no forget, as NFS).
 //!
-//! Every open is a cached open: every read the page cache misses is answered by a `pread` of the
-//! cache file, or of the span of the pack a file of a placed tree is. There is no passthrough, not
-//! even on a connection an earlier release negotiated it on.
+//! Every open is a cached open: every read the page cache misses is answered through the session
+//! of the file's tree (`core/served.rs`); the core reads no file itself, and a file of a tree with
+//! no session is `EIO`. There is no passthrough, not even on a connection an earlier release
+//! negotiated it on.
 
 mod attach;
 mod config;

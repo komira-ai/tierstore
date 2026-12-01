@@ -7,7 +7,6 @@ use std::path::PathBuf;
 
 use tierstore_testkit::dir::TestDir;
 
-use super::config::NfsSettings;
 use super::fixtures::{EPOCH, endless};
 use super::fs::TreeNfs;
 use super::wire_client::serve;
@@ -39,7 +38,7 @@ impl NfsFront {
             std::fs::create_dir_all(path).unwrap();
         }
         let core = core_over((cache, trees), cache_path, &runtime);
-        let fs = TreeNfs::new(core, &NfsSettings::default(), endless(), EPOCH);
+        let fs = TreeNfs::new(core, endless(), EPOCH);
         let (address, task) = serve(fs).await;
         NfsFront {
             address,

@@ -23,11 +23,9 @@
 //! (`ino::placed_dir`); a process that took the mount over and does not know the path of such a
 //! number asks the tree store for the paths of the locations (`mounted`) and finds it there.
 //!
-//! A file of a placed tree is a span of a cached pack: an open asks the node's cache for the span
-//! (`span`), which fills it if the cache does not hold it, and reads the pack's own file at the
-//! span's offset. It is always a cached open, since the kernel would map the whole pack onto a
-//! file opened by passthrough, and the core pins nothing for it: the tree store pins the packs of
-//! its trees.
+//! A file of a placed tree is read through the tree's session of the read path, when it has one
+//! (`core/served.rs`): the core asks the node's cache for no span, and pins nothing; the tree
+//! store pins the packs of its trees.
 
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -343,11 +341,11 @@ impl Core {
     }
 
     /// Makes the node's hold of the placement whose tree at `path` has the key `key` agree with
-    /// the attachment, under the lock of the key's pins, which an idle detach gives holds back
+    /// the attachment, under the lock of the key's set, which an idle detach gives holds back
     /// under (`Core::free_tree`): held again if the tree is attached (a detach between the
     /// lookup's `place` and its attach gave it back), given back if it is not (the lookup failed,
     /// or the tree went idle since). The `place` is made under the lock of the placement, as an
-    /// `unplace` is (`core/pins.rs`). The lookups of other paths do not wait for it. A settling
+    /// `unplace` is (`core/places.rs`). The lookups of other paths do not wait for it. A settling
     /// in progress is waited for by `Core::hold`, and none is made after it: the successor
     /// settles the holds.
     fn settle_hold(&self, key: &TreeDigest, path: &str) {
@@ -355,11 +353,11 @@ impl Core {
         if self.is_held() {
             return;
         }
-        let _settling = self.pins.unpin(key);
+        let _settling = self.places.settling(key);
         let number = self.table.find(key);
         let attached = number.is_some_and(|n| self.attached(n));
         if attached {
-            let _placing = self.pins.placement(key);
+            let _placing = self.places.placement(key);
             let _ = self
                 .settled()
                 .map(|()| self.fills.place(&self.settings.mount_id, path));
@@ -437,29 +435,22 @@ impl Core {
     }
 
     /// Gives back the hold of the node's tree store on the placement whose tree at a location has
-    /// the key `digest`, unless the tree of another of its locations is attached still; the pins of
-    /// a key that is no placement's are taken away instead. The look at the other locations and the `unplace` are made
-    /// under the lock of the placement (`core/pins.rs`).
+    /// the key `digest`, unless the tree of another of its locations is attached still; a key that
+    /// is no placement's has no hold. The look at the other locations and the `unplace` are made
+    /// under the lock of the placement (`core/places.rs`).
     pub(in crate::server::treefs) fn let_go(&self, digest: &TreeDigest) {
-        match placement_of(digest) {
-            Some((id, _)) => {
-                let _unplacing = self.pins.unplace(digest);
-                let trees = self.state().attachments.trees();
-                let held = trees
-                    .iter()
-                    .any(|other| placement_of(other).is_some_and(|(other, _)| other == id));
-                if !held {
-                    let _ = self
-                        .settled()
-                        .map(|()| self.fills.unplace(&self.settings.mount_id, &id));
-                }
-            }
-            None => {
-                let _ = self.settled().and_then(|()| {
-                    self.fills
-                        .unpin(&self.settings.mount_id, &digest.to_string())
-                });
-            }
+        let Some((id, _)) = placement_of(digest) else {
+            return;
+        };
+        let _unplacing = self.places.unplace(digest);
+        let trees = self.state().attachments.trees();
+        let held = trees
+            .iter()
+            .any(|other| placement_of(other).is_some_and(|(other, _)| other == id));
+        if !held {
+            let _ = self
+                .settled()
+                .map(|()| self.fills.unplace(&self.settings.mount_id, &id));
         }
     }
 }

@@ -2,7 +2,7 @@
 //! keeps the fills the node's cache made of it in the words of the core's requests.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Condvar, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -29,20 +29,12 @@ pub(in crate::server) struct Upstream {
     store: MemoryBackend,
     /// What of the built objects is in `store`, by key.
     published: Mutex<HashMap<String, Bytes>>,
-    /// Whether the fills of blobs wait (see [`Upstream::hold_fills`]).
-    holding: Mutex<bool>,
-    released: Condvar,
     /// The fills of manifests in flight (see [`Upstream::gate_manifests`]).
     gate: Mutex<Gate>,
     gate_changed: Condvar,
-    /// The fills in flight, once a test closes their gate ([`Upstream::gate_verb`]).
-    fills: Mutex<Option<Arc<VerbGate>>>,
 }
 
-/// The gate of the fills, and what wakes the fills that wait at it.
-type VerbGate = (Mutex<Gate>, Condvar);
-
-/// The progress of the fills, which a test may pace.
+/// The progress of the fills of manifests, which a test may pace.
 #[derive(Default)]
 struct Gate {
     /// Whether a fill waits for a permit.
@@ -55,9 +47,6 @@ struct Gate {
     /// The permits given and the permits used.
     given: usize,
     used: usize,
-    /// Whether the permits go to the fills in the order they were received (the gate of
-    /// [`Upstream::gate_verb`]), and not to whichever asks first.
-    ordered: bool,
 }
 
 /// What a read of the upstream is a fill of.
@@ -83,11 +72,8 @@ impl Upstream {
             requests: Mutex::new(Vec::new()),
             store: MemoryBackend::new(),
             published: Mutex::new(HashMap::new()),
-            holding: Mutex::new(false),
-            released: Condvar::new(),
             gate: Mutex::new(Gate::default()),
             gate_changed: Condvar::new(),
-            fills: Mutex::new(None),
         }
     }
 
@@ -146,14 +132,10 @@ impl Upstream {
         Some((Fill::Blob(digest.clone()), line))
     }
 
-    /// Takes the fill of a read: keeps its words, and waits at the gates a test closed. The
-    /// failure the test named for its digest, if any.
+    /// Takes the fill of a read: keeps its words, and waits at the gate of the manifests a test
+    /// closed. The failure the test named for its digest, if any.
     fn take(&self, fill: &Fill, line: String) -> Option<String> {
         locked(&self.requests).push(line);
-        let gate = locked(&self.fills).clone();
-        if let Some(gate) = &gate {
-            tokio::task::block_in_place(|| Self::enter(&gate.0, &gate.1));
-        }
         let digest = match fill {
             Fill::Manifest(digest) => {
                 tokio::task::block_in_place(|| {
@@ -162,14 +144,8 @@ impl Upstream {
                 });
                 digest
             }
-            Fill::Blob(digest) => {
-                tokio::task::block_in_place(|| self.wait_while_held());
-                digest
-            }
+            Fill::Blob(digest) => digest,
         };
-        if let Some(gate) = &gate {
-            Self::leave(&gate.0, &gate.1);
-        }
         locked(&self.failing).get(digest).cloned()
     }
 
@@ -216,61 +192,14 @@ impl Upstream {
         Self::leave(&self.gate, &self.gate_changed);
     }
 
-    /// Makes every fill received from now on (`verb` is `fill`: the upstream sees no other
-    /// request) wait for a permit of [`Upstream::permit_verb`], once received: for a test that
-    /// needs a fill in flight.
-    pub(in crate::server) fn gate_verb(&self, verb: &str) {
-        assert_eq!(verb, "fill", "the upstream sees the fills alone");
-        let gate = Gate {
-            gating: true,
-            ordered: true,
-            ..Gate::default()
-        };
-        *locked(&self.fills) = Some(Arc::new((Mutex::new(gate), Condvar::new())));
-    }
-
-    /// The gate of the fills.
-    fn verb(&self, verb: &str) -> Arc<VerbGate> {
-        assert_eq!(verb, "fill", "the upstream sees the fills alone");
-        locked(&self.fills).clone().expect("a gate of the fills")
-    }
-
-    /// Lets `count` more fills go on: the next ones in the order they were received.
-    pub(in crate::server) fn permit_verb(&self, verb: &str, count: usize) {
-        let gate = self.verb(verb);
-        locked(&gate.0).given += count;
-        gate.1.notify_all();
-    }
-
-    /// Waits until `count` fills have been received in all, since the gate was closed.
-    pub(in crate::server) fn wait_for_verb(&self, verb: &str, count: usize) {
-        let gate = self.verb(verb);
-        let _gate = gate
-            .1
-            .wait_while(locked(&gate.0), |gate| gate.started < count)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-    }
-
-    /// The fills received in all, since the gate was closed.
-    pub(in crate::server) fn received(&self, verb: &str) -> usize {
-        locked(&self.verb(verb).0).started
-    }
-
     /// Counts a fill received on `gate`, and waits for a permit if the gate is closed.
     fn enter(gate: &Mutex<Gate>, changed: &Condvar) {
         let mut gate = locked(gate);
         gate.started += 1;
         gate.in_flight += 1;
         gate.most = gate.most.max(gate.in_flight);
-        let mine = gate.started;
         changed.notify_all();
-        while gate.gating
-            && (if gate.ordered {
-                mine > gate.given
-            } else {
-                gate.used >= gate.given
-            })
-        {
+        while gate.gating && gate.used >= gate.given {
             gate = changed
                 .wait(gate)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -282,28 +211,6 @@ impl Upstream {
     fn leave(gate: &Mutex<Gate>, changed: &Condvar) {
         locked(gate).in_flight -= 1;
         changed.notify_all();
-    }
-
-    /// Makes every fill of a blob wait, once it is received, until [`Upstream::release_fills`]: for
-    /// a test that needs a fill in flight.
-    pub(in crate::server) fn hold_fills(&self) {
-        *locked(&self.holding) = true;
-    }
-
-    /// Lets the fills that wait go on, and those that come.
-    pub(in crate::server) fn release_fills(&self) {
-        *locked(&self.holding) = false;
-        self.released.notify_all();
-    }
-
-    fn wait_while_held(&self) {
-        let mut holding = locked(&self.holding);
-        while *holding {
-            holding = self
-                .released
-                .wait(holding)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
     }
 
     /// The requests that begin with `verb` (`fill`: the upstream sees no other).

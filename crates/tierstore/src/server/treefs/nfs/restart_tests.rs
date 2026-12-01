@@ -10,7 +10,7 @@ use super::super::fixtures::{EPOCH, attached, loopback, settings, tree_handle};
 use super::super::wire_client::{Client, Cred, Dec, Enc, GETATTR, LOOKUP, NFS, READ};
 use super::tests::{Recorder, closed, euid};
 use super::{Leaving, Running};
-use crate::server::treefs::testing::{PACK, Rig, attach_tree, sha};
+use crate::server::treefs::testing::{Rig, attach_tree};
 
 fn me() -> Cred {
     Cred::Sys(euid(), 0)
@@ -77,8 +77,8 @@ async fn attrs_and_bytes(client: &mut Client, handle: &[u8]) -> ((u32, Vec<u8>),
 
 /// Asserts that handles a client got before a restart are answered after it with the same entries:
 /// the mount is made again by nothing (the clients' hard mount waits), the table of tree numbers is
-/// the one the first start left, so the handle of `bin/tool` names `bin/tool`, and reads give its
-/// bytes.
+/// the one the first start left, so the handle of `bin/tool` names `bin/tool`, and answers the same
+/// as before.
 #[tokio::test]
 async fn handles_issued_before_a_restart_are_answered_after_it_with_the_same_entries() {
     let (rig, digest) = attached("nfs-restart-handles");
@@ -146,7 +146,7 @@ async fn the_table_of_tree_numbers_is_reopened_not_recreated_when_it_matches() {
     let (second, address, mut again, _, _) = started(&rig, EPOCH).await;
     assert!(second._setup.reopened);
     assert!(second._setup.core.implicit().is_empty());
-    assert_eq!(attrs_and_bytes(&mut again, &tool).await.1.0, 0);
+    assert_eq!(attrs_and_bytes(&mut again, &tool).await.0.0, 0);
     drop(again);
     second.leave(Leaving::Signal).await.unwrap();
     closed(address).await;
@@ -175,7 +175,7 @@ async fn a_resent_lookup_or_read_after_restart_is_answered_identically() {
         Enc::default().opaque(&tool).u64(2).u32(5),
     )
     .await;
-    assert_eq!(first_read.0, 0);
+    assert_eq!(first_read.0, 5, "NFS3ERR_IO: the tree has no session");
     drop(client);
     first.leave(Leaving::Signal).await.unwrap();
     closed(address).await;
@@ -188,52 +188,20 @@ async fn a_resent_lookup_or_read_after_restart_is_answered_identically() {
     second.leave(Leaving::Signal).await.unwrap();
 }
 
-/// Fills the blob `content` of the sample tree into the rig's cache, and pins it for `tree` of
-/// `mount`.
-fn pin_for(rig: &Rig, (mount, tree): (&str, &str), content: &[u8]) {
-    let digest = sha(content);
-    let offset = rig.upstream.built.lock().unwrap().offsets[&digest];
-    let asks = rig.asks();
-    asks.fill_blob(
-        (digest.as_str(), content.len() as u64),
-        (PACK, offset),
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        asks.pin(mount, tree, &[digest.as_str()]).unwrap(),
-        "ok 1 0 0"
-    );
-}
-
-/// Asserts that a restart attaches nothing again, and tells the cache under the mount's id (the
-/// same for both starts of one boot, another for the next boot) that the mount has no tree
-/// attached: what the mount pinned for a tree, and what another boot's mount pinned, is taken away
-/// when the cache is told, and none is left for it to take away after.
+/// Asserts that a restart attaches nothing again, and tells the cache that the mount has no
+/// placement attached: the announcement is made and answered.
 #[tokio::test]
-async fn a_restart_attaches_nothing_and_has_the_cache_take_the_pins_of_the_mount_away() {
-    let (rig, digest) = attached("nfs-restart-pins");
+async fn a_restart_attaches_nothing_and_tells_the_cache_the_mount_has_no_placement() {
+    let (rig, _) = attached("nfs-restart-announce");
     let (first, address, client, _, _) = started(&rig, EPOCH).await;
     drop(client);
     first._setup.core.settled().unwrap();
     first.leave(Leaving::Signal).await.unwrap();
     closed(address).await;
-    let mount = format!("nfs-{EPOCH:08x}");
-    let next_boot = format!("nfs-{:08x}", EPOCH + 1);
-    let cc: Vec<u8> = (0..3000u32).map(|i| (i % 241) as u8).collect();
-    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-    pin_for(&rig, (&mount, &digest), b"int a;");
-    pin_for(&rig, (&mount, "not-attached"), &cc);
-    pin_for(&rig, (&next_boot, &digest), &big);
-
     let (second, _, client, _, _) = started(&rig, EPOCH).await;
     drop(client);
     assert!(second._setup.core.implicit().is_empty());
     second._setup.core.settled().unwrap();
-    // The start told the cache no tree is attached: the pins of the mount are gone, and none of it
-    // was left for the cache to take away.
-    assert_eq!(rig.node.pins_live(&mount, &[]).unwrap(), 0);
-    assert_eq!(rig.node.unpin(&mount, &digest).unwrap(), 0);
     second.leave(Leaving::Signal).await.unwrap();
 }
 

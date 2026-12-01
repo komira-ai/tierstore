@@ -2,12 +2,12 @@
 //! attached trees, with no protocol in it. The FUSE frontend (`node_fs.rs`) decodes the kernel's
 //! requests into these calls; a test makes them directly.
 //!
-//! A frontend uses the core in one of two ways. With opens: [`Core::open`] gives a handle that
-//! [`Core::read`] reads and [`Core::release`] closes, and every lookup the kernel makes is counted
-//! until it is forgotten ([`Core::forget`]), so that a detached tree leaves memory as soon as the
-//! kernel holds none of its inodes. By inode alone ([`Core::read_ino`], in `core/read.rs`): no
-//! handle, no open and no count, because the protocol has no open, release or forget; a tree
-//! leaves memory when it is detached. `Settings::count_lookups` chooses. Either way a detached
+//! A frontend uses the core in one of two ways. With opens: [`Core::open`] gives a handle and
+//! [`Core::release`] closes it, and every lookup the kernel makes is counted until it is forgotten
+//! ([`Core::forget`]), so that a detached tree leaves memory as soon as the kernel holds none of
+//! its inodes. By inode alone (`core/served.rs`): no handle, no open and no count, because the
+//! protocol has no open, release or forget; a tree leaves memory when it is detached.
+//! `Settings::count_lookups` chooses. Either way a detached
 //! tree that no request has named for `fs.tree_idle_secs` leaves memory at the sweep for idle
 //! trees, whatever inodes of it the kernel holds, and is read again when one is named
 //! (`core/memory.rs`): the trees in memory are those attached and those detached lately.
@@ -20,6 +20,11 @@
 //! (`core/implicit.rs`), until it has been idle for `fs.tree_idle_secs`. Every inode number of a
 //! tree is derivable (`ino.rs`), so a tree that is not in memory is read again, from the table of
 //! tree numbers and the tree store, whenever a request names one of its inodes.
+//!
+//! The core holds no bytes of a file. A file of a placed tree is read only through the tree's
+//! session of the read path (`core/served.rs`): an open of one answers a handle that names the
+//! session, and a frontend reads through it; a file of a tree with no session is `EIO` to open
+//! (and to read, on a frontend that opens nothing), said on stderr.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -49,9 +54,7 @@ use super::tree::Tree;
 use handles::Handles;
 use loaded::{Loaded, Trees};
 use memory::Reads;
-#[cfg(any(target_os = "linux", test))]
-use opens::Timing;
-use pins::PinLocks;
+use places::PlaceLocks;
 
 /// How long the kernel may keep what it was told below a tree's root: the longest it keeps, about
 /// a year. Everything there is immutable.
@@ -134,9 +137,6 @@ pub(super) struct DirItem {
 enum Handle {
     /// A file of no bytes: nothing to read.
     Empty,
-    /// The cache file of a blob, or the span of a pack that a file of a placed tree is, of the
-    /// file `ino`.
-    Cached { bytes: FileBytes, ino: u64 },
     /// A file of a tree served from the read path (`core/served.rs`): the frontend reads it
     /// through the tree's session, never through [`Core::read`].
     #[cfg(target_os = "linux")]
@@ -155,7 +155,7 @@ struct State {
 pub(super) struct Settings {
     pub owner: (u32, u32),
     pub cache_path: PathBuf,
-    /// The id of this mount, which the pins are made under.
+    /// The id of this mount, which the node's holds of the placements are made under.
     pub mount_id: String,
     /// How many processes have served this connection, this one included (`init_record`): in the
     /// numbers of the file handles this core gives out.
@@ -191,22 +191,23 @@ pub(in crate::server) struct Core {
     /// `Core::hold` waits for that work and none starts after it. Not held across a call of the
     /// cache, nor while a tree is read.
     lifecycle: Mutex<()>,
-    /// The locks of the pins and unpins of the trees (`core/pins.rs`): a pin is never made after the
-    /// unpin of a tree it saw attached, and a tree attached again is not unpinned.
-    pins: PinLocks,
-    /// Read by an idle detach from its decision under the lifecycle lock to the end of its
-    /// unpins, which it makes after it released that lock, and written by `Core::hold`: so a hold
-    /// waits for the unpins of the detaches already decided, and no unpin of this process follows
-    /// the pins of a successor. Also written, with no other lock held, by `Core::wait_freeing`,
-    /// which waits for those unpins before the readers of a hand-over stop. Only the threads that
-    /// detach, hold and quiesce take it. The lifecycle lock is never taken while it is read: a
-    /// hold keeps the lifecycle lock while it waits to write it.
+    /// The locks of the settling of the trees' holds and of the holds of the placements
+    /// (`core/places.rs`): a settling is never made after the end of an attachment it saw, and a
+    /// tree attached again is not given back.
+    places: PlaceLocks,
+    /// Read by an idle detach from its decision under the lifecycle lock to the end of its giving
+    /// back of holds, which it makes after it released that lock, and written by `Core::hold`: so
+    /// a hold waits for the givings back of the detaches already decided, and none of this process
+    /// follows the holds of a successor. Also written, with no other lock held, by
+    /// `Core::wait_freeing`, which waits for those before the readers of a hand-over stop. Only
+    /// the threads that detach, hold and quiesce take it. The lifecycle lock is never taken while
+    /// it is read: a hold keeps the lifecycle lock while it waits to write it.
     freeing: RwLock<()>,
     /// Whether a successor is taking over: no tree is attached or detached, so that this process
     /// writes no table of tree numbers (`Core::hold`).
     held: AtomicBool,
-    /// Whether the node's cache is still to be told the mount's pins and placements, or is being
-    /// told them (`core/live.rs`).
+    /// Whether the node's cache is still to be told the mount's placements, or is being told them
+    /// (`core/live.rs`).
     live: live::Announcement,
     /// The reads of trees that run now, which every request for the same tree waits for
     /// (`core/memory.rs`).
@@ -222,8 +223,6 @@ pub(in crate::server) struct Core {
     handles: Handles,
     #[cfg(any(target_os = "linux", test))]
     next_handle: AtomicU64,
-    /// The files of the cache the handles read, one descriptor each (`core/blob.rs`).
-    open_files: blob::OpenFiles,
     /// How long the opens took, and how many wait now (`core/opens.rs`): shared with their timings.
     opens: Arc<opens::OpenTimes>,
     /// How long the requests of the frontend took, by kind (`core/requests.rs`).
@@ -281,7 +280,7 @@ impl Core {
             trees: Trees::default(),
             dirs: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
-            pins: PinLocks::new(),
+            places: PlaceLocks::new(),
             freeing: RwLock::new(()),
             held: AtomicBool::new(false),
             live: live::Announcement::default(),
@@ -293,7 +292,6 @@ impl Core {
             handles: Handles::new(),
             #[cfg(any(target_os = "linux", test))]
             next_handle: AtomicU64::new(1),
-            open_files: blob::OpenFiles::new(),
             opens: Arc::default(),
             requests: requests::RequestTimes::default(),
             lines: said::Lines::default(),
@@ -383,16 +381,13 @@ impl Core {
     /// Gives the node back its hold of the tree `number`, `digest`, which a detach has found that
     /// nothing attaches, and takes it out of memory if the kernel holds none of its inodes. The
     /// caller has released the lifecycle lock: the call of the cache holds only the lock of the
-    /// tree's pins (`core/pins.rs`), and a tree that was attached again since the caller decided
+    /// tree's set (`core/places.rs`), and a tree that was attached again since the caller decided
     /// is left as it is, held.
     pub(super) fn free_tree(&self, number: u64, digest: &TreeDigest) {
         {
-            let _unpinning = self.pins.unpin(digest);
+            let _settling = self.places.settling(digest);
             if self.attached(number) {
                 return;
-            }
-            if let Some(loaded) = self.trees.get(number) {
-                loaded.pinned.clear();
             }
             self.let_go(digest);
         }
@@ -402,25 +397,25 @@ impl Core {
     /// Stops this process from changing the table of tree numbers (`on`), or lets it do so again.
     /// A successor that takes over reads it once it has taken the sockets, and this process must
     /// have written its last by then: the call waits for the attach or detach that is changing it,
-    /// waits for the unpins of the detaches decided before it, and every later attach is refused
-    /// (a lookup of a tree with no number is `EIO`, `core/implicit.rs`; the control socket's
+    /// waits for the holds the detaches decided before it give back, and every later attach is
+    /// refused (a lookup of a tree with no number is `EIO`, `core/implicit.rs`; the control socket's
     /// `detach` is answered `this instance is being replaced`: ask `Core::is_held`). It also
-    /// waits, the lifecycle lock released, for the mount's pins being announced (`core/live.rs`);
-    /// none after.
+    /// waits, the lifecycle lock released, for the mount's placements being announced
+    /// (`core/live.rs`); none after.
     pub(super) fn hold(&self, on: bool) {
         {
             let _lifecycle = locked(&self.lifecycle);
             self.held.store(on, Ordering::SeqCst);
-            // The unpins of the detaches decided before, which run with the lifecycle lock
+            // The holds the detaches decided before give back, which run with the lifecycle lock
             // released.
             drop(self.freeing.write().unwrap_or_else(PoisonError::into_inner));
         }
         self.live.wait_sent();
     }
 
-    /// Waits, with no lock of the core held, for the unpins of the detaches decided now and for the
-    /// announcement being sent: what [`Core::hold`] waits for, waited for before the readers of a
-    /// hand-over stop (`Running::quiesce`). A detach decided after it is waited for by the hold.
+    /// Waits, with no lock of the core held, for the holds the detaches decided now give back and
+    /// for the announcement being sent: what [`Core::hold`] waits for, waited for before the
+    /// readers of a hand-over stop (`Running::quiesce`). A detach decided after it is waited for by the hold.
     /// While it waits, a detach that comes waits too, under the lifecycle lock, and so does what
     /// takes that lock (a lookup that attaches a tree): the wait `Core::hold` makes as well.
     pub(super) fn wait_freeing(&self) {
@@ -428,19 +423,9 @@ impl Core {
         self.live.wait_sent();
     }
 
-    /// Marks a detach whose unpins are to come, until the guard is dropped (`Core::hold`).
+    /// Marks a detach whose holds are to be given back, until the guard is dropped (`Core::hold`).
     pub(super) fn freeing(&self) -> RwLockReadGuard<'_, ()> {
         self.freeing.read().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Whether a write of `freeing` is waited for (by [`Core::hold`] or [`Core::wait_freeing`]): a
-    /// read is then refused.
-    #[cfg(test)]
-    pub(super) fn freeing_awaited(&self) -> bool {
-        matches!(
-            self.freeing.try_read(),
-            Err(std::sync::TryLockError::WouldBlock)
-        )
     }
 
     /// Whether [`Core::hold`] is on.
@@ -614,38 +599,29 @@ impl Core {
         Ok(())
     }
 
-    /// Opens the file `ino` for reading: the cache file of its blob, filled first if the cache
-    /// does not hold it. A fill that fails fails the open (`Errno::Io`) and is recorded on the
-    /// attachments of the tree.
-    ///
-    /// Every open is a cached one. No lock the opens of other files take is held across a fill or
-    /// a pin.
+    /// Opens the file `ino` for reading: a file of no bytes is a handle that reads nothing, a file
+    /// of a tree served from the read path (`core/served.rs`) is a handle that names the tree's
+    /// session, and any other file with bytes fails the open (`Errno::Io`), said on stderr.
     ///
     /// # Errors
     /// [`Errno::RoFs`] for an open for writing, [`Errno::IsDir`] for a directory, [`Errno::Inval`]
-    /// for a link, [`Errno::Io`] for a blob that cannot be had.
+    /// for a link, [`Errno::Io`] for a file of a tree with no session.
     #[cfg(test)]
     pub(super) fn open(&self, ino: u64, writing: bool) -> Result<u64, Errno> {
-        let mut timing = self.open_begins();
-        let opened = self.open_from(ino, writing, &mut timing);
+        let timing = self.open_begins();
+        let opened = self.open_from(ino, writing);
         self.open_ends(timing, opened.is_ok());
         opened
     }
 
-    /// [`Core::open`] of a request timed by `timing` (`core/opens.rs`), which began at its `begun`
-    /// on the core's clock (it may have been parked, and waited, `fetches.rs`): its fills are
-    /// answered by `fs.fetch_timeout` after `begun`, and its `source` is set where it asks the node
-    /// for the file's bytes.
+    /// [`Core::open`], timed by the frontend (`core/opens.rs`): the open that [`Core::open_now`]
+    /// leaves to a thread of the fetches, because its tree is not in memory and reading it may ask
+    /// the node.
     ///
     /// # Errors
     /// As [`Core::open`].
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn open_from(
-        &self,
-        ino: u64,
-        writing: bool,
-        timing: &mut Timing,
-    ) -> Result<u64, Errno> {
+    pub(super) fn open_from(&self, ino: u64, writing: bool) -> Result<u64, Errno> {
         #[cfg(test)]
         self.note("open");
         if writing {
@@ -656,30 +632,7 @@ impl Core {
             return Err(Errno::IsDir);
         }
         let loaded = self.tree(number)?;
-        let entry = loaded.tree.entry(index).ok_or(Errno::NoEnt)?;
-        // A file of a tree served from the read path (`core/served.rs`).
-        #[cfg(target_os = "linux")]
-        if let Some(served) = self.served(&loaded, index, ino) {
-            return Ok(self.new_handle(Handle::Served(served)));
-        }
-        let handle = match &entry.kind {
-            EntryKind::Dir { .. } => return Err(Errno::IsDir),
-            EntryKind::Symlink { .. } => return Err(Errno::Inval),
-            EntryKind::File { size: 0, .. } => Handle::Empty,
-            EntryKind::File {
-                digest,
-                size,
-                source,
-                ..
-            } => {
-                let blob = (digest, *size, source.as_ref());
-                let opening = (timing.begun, &mut timing.source);
-                Handle::Cached {
-                    bytes: self.blob((&loaded, number), &entry, blob, opening)?,
-                    ino,
-                }
-            }
-        };
+        let handle = self.file_handle(&loaded, (number, index), ino)?;
         Ok(self.new_handle(handle))
     }
 
@@ -692,55 +645,26 @@ impl Core {
         fh
     }
 
-    /// Asks the cache to keep the blob for `loaded`, the tree `number`, the first time it is opened
-    /// under it while the tree is attached: a tree no run and no lookup has attached is kept by
-    /// recency alone, since nothing would take its pins away. A blob pinned already is seen without
-    /// any lock the core shares; the pins of different opens are asked at once. The set of
-    /// pinned blobs and the state are never locked together.
-    fn pin_once(&self, (loaded, number): (&Loaded, u64), digest: &TreeDigest) {
-        if loaded.pinned.contains(digest) {
-            return;
-        }
-        let _pinning = self.pins.pin(&loaded.digest);
-        if loaded.pinned.contains(digest) {
-            return;
-        }
-        if !self.attached(number) {
-            return;
-        }
-        let sha = digest.to_string();
-        self.fills.touch(&[&sha]);
-        let pinned = self.settled().and_then(|()| {
-            self.fills
-                .pin(&self.settings.mount_id, &loaded.digest.to_string(), &[&sha])
-        });
-        if pinned.is_ok_and(|answer| answer.starts_with("ok")) {
-            loaded.pinned.insert(*digest);
-        }
-    }
-
-    /// Reads up to `size` bytes at `offset` of the open file `fh`; fewer at the end of the file.
+    /// Reads the open file `fh` at `offset`: no bytes, for a file of no bytes. The core reads no
+    /// other file: a handle that names a session is read through it by the frontend
+    /// (`Core::served_open`).
     ///
     /// # Errors
-    /// [`Errno::Inval`] for a handle that is not open, [`Errno::Io`] for a read that fails, said
-    /// on stderr (`Core::unreadable`).
+    /// [`Errno::Inval`] for a handle that is not open, [`Errno::Io`] for a handle of a served file
+    /// that is read here, said on stderr (`Core::unreadable`).
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
+    pub(super) fn read(&self, fh: u64, offset: u64) -> Result<Vec<u8>, Errno> {
         #[cfg(test)]
         self.note("read");
         let handle = self.handles.get(fh).ok_or(Errno::Inval)?;
-        let (bytes, ino) = match handle.as_ref() {
-            Handle::Cached { bytes, ino } => (bytes, *ino),
-            Handle::Empty => return Ok(Vec::new()),
+        match handle.as_ref() {
+            Handle::Empty => Ok(Vec::new()),
             #[cfg(target_os = "linux")]
             Handle::Served(served) => {
                 let why = "a file of a tree served from the read path is read through its session";
-                return Err(self.unreadable(served.ino, offset, why));
+                Err(self.unreadable(served.ino, offset, why))
             }
-        };
-        bytes
-            .read(offset, size as usize)
-            .map_err(|error| self.unreadable(ino, offset, &error.to_string()))
+        }
     }
 
     /// Closes the open file `fh`.
@@ -758,7 +682,6 @@ impl Core {
 
 #[cfg(any(target_os = "linux", test))]
 mod adopt;
-mod blob;
 #[cfg(any(target_os = "linux", test))]
 mod handles;
 mod implicit;
@@ -769,8 +692,8 @@ mod memory;
 #[cfg(any(target_os = "linux", test))]
 mod now;
 mod opens;
-mod pins;
 mod placed;
+mod places;
 mod read;
 mod requests;
 mod said;
@@ -779,7 +702,6 @@ mod served;
 pub(super) use implicit::look_every;
 #[cfg(test)]
 pub(super) use placed::Unread;
-pub(super) use read::FileBytes;
 pub(super) use said::Failing;
 
 #[cfg(test)]

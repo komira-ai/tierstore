@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use super::super::blob::SAY_EVERY_MS;
 use super::super::placed::key_of;
+use super::super::said::SAY_EVERY_MS;
 use super::super::{Core, Entry, Errno, Looked};
 use crate::TreeDigest;
 use crate::server::local_cache::trees::testing::{fs_at, open_image};
@@ -23,7 +23,7 @@ use crate::server::treefs::ino;
 use crate::server::treefs::locked;
 use crate::server::treefs::table::TreeTable;
 use crate::server::treefs::testing::{
-    Built, Logged, Rig, TREE_IDLE, image_named, logged, open_cached, sample, until,
+    Built, Logged, Rig, TREE_IDLE, image_named, logged, sample, until,
 };
 use crate::tree_image_list::in_pages;
 
@@ -200,7 +200,7 @@ fn a_tree_of_manifests_is_never_released_for_the_cap() {
 }
 
 /// Asserts that a list a lookup attaches again while it is being released (the release has ended
-/// its attachment and waits to give the tree's pins back, which another request holds the lock of)
+/// its attachment and waits to give the tree's hold back, which another request holds the lock of)
 /// is not released: it stays in memory, attached, and is not counted as released; the new list,
 /// finding no other to release, is mapped past the cap.
 #[test]
@@ -211,8 +211,8 @@ fn a_list_attached_again_while_it_is_released_stays() {
     later(&rig);
     let core = Arc::clone(&rig.core);
     let digest = rig.digests[0];
-    let held = core.pins.unpin(&digest);
-    let asked = core.pins.unpins_asked();
+    let held = core.places.settling(&digest);
+    let asked = core.places.settlings_asked();
     let (second, first) = (rig.digests[1].to_string(), rig.digests[0].to_string());
     let releasing = {
         let core = Arc::clone(&rig.core);
@@ -220,9 +220,9 @@ fn a_list_attached_again_while_it_is_released_stays() {
             let _ = core.lookup_digest(&second);
         })
     };
-    // The lookup of `b` ended the implicit attachment of `a` for room, and its unpin of the tree
-    // waits for the lock the test holds.
-    until(|| core.pins.unpins_asked() == asked + 1 && !core.implicit().contains(&a));
+    // The lookup of `b` ended the implicit attachment of `a` for room, and its giving back of the
+    // tree's hold waits for the lock the test holds.
+    until(|| core.places.settlings_asked() == asked + 1 && !core.implicit().contains(&a));
     let again = {
         let core = Arc::clone(&rig.core);
         std::thread::spawn(move || {
@@ -370,37 +370,6 @@ fn a_forgotten_list_leaves_memory_when_it_is_released_and_is_counted_released() 
     let _ = found(&rig, 1);
     assert!(!in_memory(&rig, number(&rig, 0)));
     assert_eq!(counted(&rig), [1, 0, 0]);
-}
-
-/// Asserts that a list released for the cap says the opens that failed under it (here, of a file
-/// whose blob the upstream does not have), as the sweep for idle trees does when that attachment
-/// ends.
-#[test]
-fn a_list_released_for_the_cap_says_the_opens_that_failed_under_it() {
-    let rig = listed("tfs-lists-failed", 1, 2);
-    let a = found(&rig, 0);
-    let tool = match rig.core.lookup(a.attr.ino, "bin").unwrap() {
-        Looked::Found(bin) => match rig.core.lookup(bin.attr.ino, "tool").unwrap() {
-            Looked::Found(tool) => tool,
-            other => panic!("{other:?}"),
-        },
-        other => panic!("{other:?}"),
-    };
-    assert!(open_cached(&rig.core, tool.attr.ino, false).is_err());
-    let log = Logged::default();
-    let _logging = logged(&log, tracing::Level::WARN);
-    later(&rig);
-    let _ = found(&rig, 1);
-    let key = rig.digests[0];
-    let number = number(&rig, 0);
-    let hello = TreeDigest::of(b"hello");
-    assert_eq!(
-        log.text().lines().collect::<Vec<_>>(),
-        [format!(
-            "tierstore fs: the attachment of the tree {key} (number {number}) by a lookup ended \
-             with 1 failed open: /bin/tool ({hello}: upstream 404)"
-        )]
-    );
 }
 
 /// Asserts that a cap lowered while the mount serves releases at once the lists over it that

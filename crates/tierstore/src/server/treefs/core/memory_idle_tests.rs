@@ -70,7 +70,7 @@ fn a_counted_tree_detached_and_idle_leaves_at_the_sweep_and_is_read_again_the_sa
     let (rig, bin) = attached("tfs-idle-counted");
     let core = &rig.core;
     let before = answers(core, bin);
-    assert!(core.detach_tree(1).is_empty());
+    core.detach_tree(1);
     assert_eq!(core.trees_in_memory(), 1, "a lookup is counted");
     rig.clock.advance(TREE_IDLE - Duration::from_millis(1));
     let _ = core.detach_idle();
@@ -94,7 +94,7 @@ fn a_counted_tree_detached_and_idle_leaves_at_the_sweep_and_is_read_again_the_sa
 fn a_tree_gone_after_the_sweep_took_it_out_is_no_entry() {
     let (rig, bin) = attached("tfs-idle-gone");
     let core = &rig.core;
-    assert!(core.detach_tree(1).is_empty());
+    core.detach_tree(1);
     rig.clock.advance(TREE_IDLE);
     let _ = core.detach_idle();
     assert_eq!(core.trees_in_memory(), 0);
@@ -110,7 +110,7 @@ fn a_tree_gone_after_the_sweep_took_it_out_is_no_entry() {
 fn a_forget_of_a_tree_read_again_keeps_it_until_the_next_idle_sweep() {
     let (rig, bin) = attached("tfs-idle-reread-forget");
     let core = &rig.core;
-    assert!(core.detach_tree(1).is_empty());
+    core.detach_tree(1);
     rig.clock.advance(TREE_IDLE);
     let _ = core.detach_idle();
     assert_eq!(core.trees_in_memory(), 0);
@@ -131,7 +131,7 @@ fn a_forget_of_a_tree_read_again_keeps_it_until_the_next_idle_sweep() {
 fn a_sweep_leaves_a_tree_a_forget_is_taking_out_to_it() {
     let (rig, bin) = attached("tfs-idle-forget-race");
     let core = &rig.core;
-    assert!(core.detach_tree(1).is_empty());
+    core.detach_tree(1);
     rig.clock.advance(TREE_IDLE);
     let swept = Arc::new(Mutex::new(None));
     let seen = Arc::clone(&swept);
@@ -196,7 +196,7 @@ fn a_look_says_the_trees_in_memory_when_they_change() {
     let lines = memory_lines(|| {
         core.look_around();
         core.look_around();
-        assert!(core.detach_tree(1).is_empty());
+        core.detach_tree(1);
         core.look_around();
         rig.clock.advance(TREE_IDLE);
         let _ = core.detach_idle();

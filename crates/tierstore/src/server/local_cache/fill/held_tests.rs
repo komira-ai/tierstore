@@ -7,10 +7,9 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream;
 
-use crate::server::local_cache::layout::{Origin, Sidecar, meta_path, name_of};
+use crate::server::local_cache::layout::{Origin, Sidecar, data_path, meta_path, name_of};
 use crate::server::local_cache::metrics::{FailedFill, read};
 use crate::server::local_cache::pack_testing::Pack;
-use crate::server::local_cache::source::blob_path;
 use crate::server::local_cache::testing::Rig;
 use crate::server::treefs::testing::{Logged, logged};
 use crate::{Backend as _, Op, PutOutcome, TreeDigest};
@@ -35,7 +34,7 @@ async fn kept(rig: &Rig, key: &str, sizes: &[usize]) -> Pack {
 
 /// The bytes the cache keeps for the blob `i` of `pack`.
 fn blob_bytes(rig: &Rig, pack: &Pack, i: usize) -> Vec<u8> {
-    std::fs::read(blob_path(&rig.config.path, &pack.blobs[i].0)).unwrap()
+    std::fs::read(data_path(&rig.config.path, &pack.blobs[i].0)).unwrap()
 }
 
 /// Writes `bytes` over the cache's copy of `key` (its file is mode 0444).

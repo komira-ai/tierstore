@@ -228,8 +228,6 @@ mount = false
 mount_user = "builder"
 mount_wait = "5s"
 mount_retry = "1s"
-fd_cache_shards = 8
-fd_cache_per_shard = 16
 jukebox_after = "2s"
 drain_wait = "3s"
 dead_timeout = "90s"
@@ -349,14 +347,11 @@ fn an_fs_param_this_release_lacks_is_refused() {
         "{put}"
     );
     let typed = refusal(
-        &[
-            s3(),
-            fs("[interface.params.nfs]\nfd_cache_shards = \"many\""),
-        ],
+        &[s3(), fs("[interface.params.nfs]\nmount = \"many\"")],
         &node,
     );
     assert!(
-        typed.ends_with("not a value this key takes (it is not shown); expected u32"),
+        typed.ends_with("not a value this key takes (it is not shown); expected a boolean"),
         "{typed}"
     );
     assert!(!typed.contains("many"), "{typed}");

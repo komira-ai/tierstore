@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use super::super::Errno;
-use super::super::blob::SAY_EVERY_MS;
+use super::super::said::SAY_EVERY_MS;
 use crate::server::treefs::ino;
 use crate::server::treefs::testing::{Logged, Rig, logged, sample};
 
@@ -46,7 +46,7 @@ fn an_open_of_the_namespace_or_of_no_entry_is_refused_at_once() {
 fn a_table_that_cannot_be_read_is_said_once_in_ten_seconds() {
     let rig = attached("tfs-now-table");
     let core = &rig.core;
-    assert!(core.detach_tree(1).is_empty());
+    core.detach_tree(1);
     assert_eq!(core.trees_in_memory(), 0);
     let table = std::fs::OpenOptions::new()
         .write(true)

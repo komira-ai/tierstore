@@ -5,8 +5,7 @@
 //! The core times every open of a file from the request's arrival to its answer, on its own clock
 //! (`treefs/core/opens.rs`), and counts the opens in flight. At each look for idle trees (every
 //! quarter of `fs.tree_idle_secs`, at most a minute apart) and when its readers stop for a
-//! hand-over, it reports them, as `descriptors` are reported (`descriptors.rs`), by calling the
-//! cache in this process (`treefs/in_process.rs`): an [`Opens`] of
+//! hand-over, it reports them by calling the cache in this process (`treefs/in_process.rs`): an [`Opens`] of
 //!
 //! - `mount`: the id of the mount;
 //! - `process`: the id of the mount process (its pid);
@@ -19,10 +18,10 @@
 //! The node adds to `tierstore_fs_open_seconds` what each process's totals grew by since its
 //! report before, and the whole totals of a process it has not seen (or one of whose totals went
 //! down: a new process given the same id). The totals of the
-//! [`PROCESSES`](super::descriptors::PROCESSES) latest processes of a mount are kept, so the two
+//! [`PROCESSES`] latest processes of a mount are kept, so the two
 //! processes of a hand-over, reporting in turns, are counted apart and neither twice. The gauge
 //! `tierstore_fs_opens_waiting` is the sum over the mounts of each one's last `waiting`. At most
-//! [`MOST_MOUNTS`](super::descriptors::MOST_MOUNTS) mounts are kept: a report of another, when
+//! [`MOST_MOUNTS`] mounts are kept: a report of another, when
 //! that many are, is counted nowhere.
 //!
 //! The report is advice, like the others of the core: it reaches the cache's counts at once, on
@@ -33,8 +32,13 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 
 use super::attaches::{BUCKETS, Histogram};
-use super::descriptors::{MOST_MOUNTS, PROCESSES};
 use super::{LocalCache, locked};
+
+/// The most mounts the node keeps the reports of.
+pub(in crate::server) const MOST_MOUNTS: usize = 64;
+
+/// The most processes of one mount whose last total is kept.
+pub(in crate::server) const PROCESSES: usize = 2;
 
 /// The families, each with a `# TYPE` line, and the series of the histogram, each written out for
 /// `docs/metrics.md`.
@@ -53,13 +57,13 @@ pub(in crate::server) enum Outcome {
     Error,
 }
 
-/// Where the bytes of an open came from.
+/// Where the bytes of an open came from: the series are kept for the dashboards that read them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::server) enum Source {
     /// The mount had them without asking the node: the cache held the file.
     Cached,
-    /// The mount asked the node for them (a fill of the blob, or the span of a pack) and waited
-    /// for its answer.
+    /// The mount asked the node for them and waited for its answer: no open does, since a file of
+    /// a tree is read through its session, so the series of this source stays at zero.
     Filled,
 }
 

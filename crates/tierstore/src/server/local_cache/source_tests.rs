@@ -8,10 +8,11 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use super::fill::Stop;
 use super::hold::Trace;
+use super::layout::data_path;
 use super::layout::{Origin, Sidecar, meta_path, name_of};
 use super::metrics::{FailedFill, read};
 use super::pack_testing::Pack;
-use super::source::{Blob, FillError, blob_path, status_of};
+use super::source::{Blob, FillError, status_of};
 use super::testing::{Quirk, Rig, digest, pattern, until};
 use super::{LocalCache, Mode, Tick, locked};
 use crate::server::treefs::testing::{Logged, logged};
@@ -34,7 +35,7 @@ async fn a_blob_inside_a_larger_object_is_kept_as_the_entry_named_by_its_digest(
     let pack = Pack::put(&rig, "packs/one", &[3000, 5000, 700]).await;
     rig.cache.fill_blob(&pack.blob(1)).await.unwrap();
     let sha = &pack.blobs[1].0;
-    let file = blob_path(&rig.config.path, sha);
+    let file = data_path(&rig.config.path, sha);
     assert_eq!(std::fs::read(&file).unwrap(), pack.content(1));
     assert_eq!(
         std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
@@ -62,7 +63,7 @@ async fn a_blob_is_read_in_chunks_from_its_offset() {
     let pack = Pack::put(&rig, "packs/two", &[100, 10_000]).await;
     rig.cache.fill_blob(&pack.blob(1)).await.unwrap();
     assert_eq!(rig.calls(Op::Get), 3);
-    let file = blob_path(&rig.config.path, &pack.blobs[1].0);
+    let file = data_path(&rig.config.path, &pack.blobs[1].0);
     assert_eq!(std::fs::read(file).unwrap(), pack.content(1));
 }
 
@@ -96,7 +97,7 @@ async fn bytes_that_do_not_hash_to_the_digest_are_a_mismatch_and_leave_nothing()
         ..pack.blob(1)
     };
     assert_eq!(rig.cache.fill_blob(&wrong).await, Err(FillError::Mismatch));
-    assert!(!blob_path(&rig.config.path, &pack.blobs[1].0).exists());
+    assert!(!data_path(&rig.config.path, &pack.blobs[1].0).exists());
     assert_eq!((staged(&rig), rig.cache.held()), (0, (0, 0)));
     let counters = rig.cache.counters();
     assert_eq!(counters.failures(FailedFill::HashMismatch), 1);
@@ -235,7 +236,7 @@ async fn a_read_only_cache_fills_nothing() {
     );
     waiting.touch_blobs([pack.blobs[0].0.as_str()]);
     assert_eq!(rig.calls(Op::Get) + rig.calls(Op::Head), 0);
-    assert!(!blob_path(&rig.config.path, &pack.blobs[0].0).exists());
+    assert!(!data_path(&rig.config.path, &pack.blobs[0].0).exists());
     drop(holder);
 }
 
@@ -266,7 +267,7 @@ async fn a_fill_that_loses_the_lock_in_flight_is_read_only_and_leaves_nothing() 
     assert_eq!(cache.tick().unwrap(), Tick::Lost);
     gate.add_permits(4);
     assert_eq!(filling.await.unwrap(), Err(FillError::ReadOnly));
-    assert!(!blob_path(&rig.config.path, &pack.blobs[0].0).exists());
+    assert!(!data_path(&rig.config.path, &pack.blobs[0].0).exists());
     assert_eq!(staged(&rig), 0);
 }
 
@@ -350,7 +351,7 @@ async fn twenty_cold_fills_with_the_s3_paths_permits_all_taken_complete_and_none
     assert_eq!(s3_permits.available_permits(), 0);
     drop(held);
     for i in 0..20 {
-        let file = blob_path(&rig.config.path, &pack.blobs[i].0);
+        let file = data_path(&rig.config.path, &pack.blobs[i].0);
         assert_eq!(std::fs::read(file).unwrap(), pack.content(i));
     }
 }
@@ -603,7 +604,7 @@ async fn an_entry_whose_file_is_gone_is_filled_again() {
     let rig = Rig::new("tsrc-gone");
     let pack = Pack::put(&rig, "packs/sixteen", &[350]).await;
     rig.cache.fill_blob(&pack.blob(0)).await.unwrap();
-    let file = blob_path(&rig.config.path, &pack.blobs[0].0);
+    let file = data_path(&rig.config.path, &pack.blobs[0].0);
     std::fs::remove_file(&file).unwrap();
     rig.cache.fill_blob(&pack.blob(0)).await.unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), pack.content(0));
@@ -671,7 +672,7 @@ async fn a_fill_racing_an_eviction_leaves_the_cache_whole_and_the_next_request_f
     assert_eq!(pass.await.unwrap().evicted, 1);
     rig.cache.inner.set_trace(Trace::default());
     rig.disk.set_space(1 << 40, 1 << 40);
-    let file = blob_path(&rig.config.path, &pack.blobs[0].0);
+    let file = data_path(&rig.config.path, &pack.blobs[0].0);
     assert!(!file.exists());
     assert_eq!(rig.cache.held(), (1500, 1));
     assert_eq!(rig.cache.fill_blob(&pack.blob(0)).await, Ok(()));
@@ -688,8 +689,8 @@ async fn the_pass_a_fill_starts_keeps_the_blob_it_just_filled() {
     let pack = Pack::put(&rig, "packs/eighteen", &[1900, 1900]).await;
     rig.cache.fill_blob(&pack.blob(0)).await.unwrap();
     rig.cache.fill_blob(&pack.blob(1)).await.unwrap();
-    assert!(!blob_path(&rig.config.path, &pack.blobs[0].0).exists());
-    assert!(blob_path(&rig.config.path, &pack.blobs[1].0).exists());
+    assert!(!data_path(&rig.config.path, &pack.blobs[0].0).exists());
+    assert!(data_path(&rig.config.path, &pack.blobs[1].0).exists());
     assert_eq!(rig.cache.held(), (1900, 1));
 }
 

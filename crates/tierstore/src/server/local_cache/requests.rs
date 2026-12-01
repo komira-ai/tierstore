@@ -20,7 +20,7 @@
 //!
 //! The node adds to `tierstore_fs_request_seconds` what each process's totals grew by since its
 //! report before, by the rule of the opens ([`grown`], `opens.rs`): the totals of the
-//! [`PROCESSES`](super::super::descriptors::PROCESSES) latest processes of a mount are kept, and at most
+//! [`PROCESSES`](super::PROCESSES) latest processes of a mount are kept, and at most
 //! [`MOST_MOUNTS`] mounts; a report of another, when that many are, is counted nowhere.
 //!
 //! The report is advice, like the others of the mount: one is lost when the thread that reports it
@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::super::attaches::Histogram;
-use super::super::descriptors::MOST_MOUNTS;
+use super::super::opens::MOST_MOUNTS;
 use super::super::{LocalCache, locked};
 use super::{Spans, grown};
 

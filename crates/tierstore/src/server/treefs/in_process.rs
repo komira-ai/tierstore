@@ -7,36 +7,31 @@
 //!
 //! Only the process that holds the lock of the cache directory writes the cache. A request made
 //! while the cache is read-only waits for the write role (`LocalCache::watch_mode`), up to
-//! `fs.fetch_timeout`, or to the end the request was given where that is sooner. The mode says
-//! read-write only after the tree store has read its directory again
-//! (`LocalCache::before_read_write`), so a request that waited finds every placement the process
-//! before this one made, also those made after this process opened its store: a read of a file
-//! the process before opened is answered from it, not with `EIO` (a job that maps the file would
-//! take that as SIGBUS). A read of the directory that fails is said on stderr, and the store's
-//! next pass reads it again. A request still waiting for the write role at the end fails: a
-//! fill or a span with the words `read-only`, which the core asks again while its open has time
-//! and then fails with `EIO`; any other with [`AskError::ReadOnly`], or [`AskError::Spent`] where
-//! the request's own end came first. A touch and the reports do not wait: the cache passes over a
-//! touch while it is read-only, and the reports reach the cache's metrics at once, with no queue
-//! and no thread of their own.
+//! `fs.fetch_timeout`. The mode says read-write only after the tree store has read its directory
+//! again (`LocalCache::before_read_write`), so a request that waited finds every placement the
+//! process before this one made, also those made after this process opened its store: a lookup
+//! of the file's tree the process before opened is answered from it, not with `EIO`. A read of
+//! the directory that fails is said on stderr, and the store's next pass reads it again. A
+//! request still waiting for the write role at the end fails with [`AskError::ReadOnly`]. The
+//! reports do not wait: they reach the cache's metrics at once, with no queue and no thread of
+//! their own.
 //!
 //! # Threads
 //!
 //! The core is called on blocking threads (the FUSE readers, the blocking tasks of the NFS
-//! frontend), never on a thread of the runtime. A request that awaits the cache (a fill, a span, a
-//! put) runs as a task on the runtime of the cache, and its caller waits for the answer on a
-//! channel, no longer than the wait above; the fill or the put is a task of its own, which goes on
-//! when its caller stops waiting. The other requests wait for the write role the same way and then call the
-//! cache or the tree store on the caller's thread.
+//! frontend), never on a thread of the runtime. A request that awaits the cache (a put) runs as a
+//! task on the runtime of the cache, and its caller waits for the answer on a channel, no longer
+//! than the wait above; the put is a task of its own, which goes on when its caller stops waiting.
+//! The other requests wait for the write role the same way and then call the cache or the tree
+//! store on the caller's thread.
 //!
 //! # Checks
 //!
-//! The words a request is made of come from the trees (the keys of the upstream objects) and from
-//! the names a job gives in the put directory, so they are checked first ([`checks`]), and a
-//! request that fails a check is answered `refused` and the words of the refusal.
+//! The words a request is made of come from the names a job gives in the put directory and from
+//! the placement ids of the requests, so they are checked first ([`checks`]), and a request that
+//! fails a check is answered `refused` and the words of the refusal.
 
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
@@ -44,14 +39,15 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::time::{Instant, timeout_at};
 
+#[cfg(any(target_os = "linux", test))]
 use crate::TreeDigest;
 use crate::server::local_cache::trees::{
-    FileSpan, FlatError, MappedLists, MountPlace, MountTree, ReadError, TreeStore, placement_id,
+    FlatError, MappedLists, MountPlace, MountTree, ReadError, TreeStore, placement_id,
 };
-use crate::server::local_cache::{Blob, FillError, LocalCache, Mode, PinError};
+use crate::server::local_cache::{LocalCache, Mode};
 
-use super::fills::{AskError, FillFailure, PAUSE, Place, PlacedTree, Report, Until};
-use checks::{Refusal, check_blob};
+use super::fills::{AskError, PAUSE, Place, PlacedTree, Report};
+use checks::Refusal;
 
 pub(super) mod checks;
 #[cfg(any(target_os = "linux", test))]
@@ -69,14 +65,6 @@ enum Missed {
 /// The answer to a request refused for `why`.
 fn refused(why: &Refusal) -> String {
     format!("refused {why}")
-}
-
-/// The words of a fill or a span that got no answer: `read-only`, or `late`'s.
-fn unfilled(missed: &Missed, late: AskError) -> String {
-    match missed {
-        Missed::ReadOnly => FillError::ReadOnly.to_string(),
-        Missed::Late => late.to_string(),
-    }
 }
 
 /// The error of a request that got no answer: [`AskError::ReadOnly`], or `late`.
@@ -135,20 +123,6 @@ impl InProcess {
         (self.runtime.clone(), self.fetch_timeout)
     }
 
-    /// How long a request given `until` waits, and what it fails with when it got no answer in
-    /// that time: `fetch_timeout` and [`AskError::TimedOut`], or the time left before `until` and
-    /// [`AskError::Spent`] where that is shorter.
-    ///
-    /// # Errors
-    /// [`AskError::Spent`] when `until` has passed.
-    fn wait(&self, until: Option<Until<'_>>) -> Result<(Duration, AskError), AskError> {
-        match until.map(|until| until.left()) {
-            Some(left) if left.is_zero() => Err(AskError::Spent),
-            Some(left) if left < self.fetch_timeout => Ok((left, AskError::Spent)),
-            _ => Ok((self.fetch_timeout, AskError::TimedOut)),
-        }
-    }
-
     /// The answer of `work`, run on the runtime as a task of its own once the cache is
     /// read-write, waiting `wait` in all for the write role and for the answer. A `work` that
     /// started goes on when its answer is not waited for; one that did not start never does. The
@@ -204,90 +178,6 @@ impl InProcess {
         self.writer()
             .map_err(|missed| unasked(&missed, AskError::TimedOut))?;
         Ok(answer(&self.cache))
-    }
-
-    /// Puts a blob in the cache by `fill`, answered by `until` where given.
-    fn fill(
-        &self,
-        fill: impl Future<Output = Result<(), FillError>> + Send + 'static,
-        until: Option<Until<'_>>,
-    ) -> Result<(), FillFailure> {
-        let (wait, late) = self.wait(until).map_err(|spent| spent.to_string())?;
-        match self.call(wait, fill) {
-            Ok(filled) => filled.map_err(|why| why.to_string()),
-            Err(missed) => Err(unfilled(&missed, late)),
-        }
-    }
-
-    /// The time an answer is waited for, and the write role of the cache: `fs.fetch_timeout`.
-    pub(super) fn answer_timeout(&self) -> Duration {
-        self.fetch_timeout
-    }
-
-    /// Puts the blob `sha256` of `size` bytes at `offset` of the upstream object `key` in the
-    /// cache, answered by `until` where given.
-    ///
-    /// # Errors
-    /// The words of the fill's failure, or that it was not answered in time.
-    pub(super) fn fill_blob(
-        &self,
-        (sha256, size): (&str, u64),
-        (key, offset): (&str, u64),
-        until: Option<Until<'_>>,
-    ) -> Result<(), FillFailure> {
-        check_blob((sha256, size), (key, offset)).map_err(|why| refused(&why))?;
-        let (cache, sha256, from) = (self.cache.clone(), sha256.to_owned(), key.to_owned());
-        let fill = async move {
-            let blob = Blob {
-                sha256: &sha256,
-                size,
-                from: &from,
-                offset,
-            };
-            cache.fill_blob(&blob).await
-        };
-        self.fill(fill, until)
-    }
-
-    /// Counts the blobs as used now, at once: a read-only cache passes over them.
-    pub(super) fn touch(&self, sha256: &[&str]) {
-        self.cache.touch_blobs(sha256.iter().copied());
-    }
-
-    /// Pins `blobs` for `tree` of `mount`, once the cache is read-write: `ok <pinned> <refused>
-    /// <absent>` (the blobs now pinned by the tree, the blobs refused for the cache's
-    /// `pin_limit`, the blobs the cache does not hold), or the words of the refusal (`read-only`,
-    /// or that the mount id `hold`, which the cache reserves, may not be named).
-    ///
-    /// # Errors
-    /// The cache did not become read-write in `fetch_timeout`.
-    pub(super) fn pin(&self, mount: &str, tree: &str, blobs: &[&str]) -> Result<String, AskError> {
-        let blobs: Vec<String> = blobs.iter().map(|&blob| blob.to_owned()).collect();
-        self.asked(|cache| {
-            pinned(
-                cache
-                    .pin(mount, tree, &blobs)
-                    .map(|got| format!("{} {} {}", got.pinned, got.refused, got.absent)),
-            )
-        })
-    }
-
-    /// Takes away the pins of `tree` of `mount`: `ok <blobs>` (the blobs the tree had pinned), or
-    /// the words of the refusal, as [`InProcess::pin`].
-    ///
-    /// # Errors
-    /// As [`InProcess::pin`].
-    pub(super) fn unpin(&self, mount: &str, tree: &str) -> Result<String, AskError> {
-        self.asked(|cache| pinned(cache.unpin(mount, tree).map(|count| count.to_string())))
-    }
-
-    /// Keeps the pins of `trees` of `mount` and takes away the others: `ok <trees>` (the trees
-    /// whose pins were taken away), or the words of the refusal, as [`InProcess::pin`].
-    ///
-    /// # Errors
-    /// As [`InProcess::pin`].
-    pub(super) fn pins_live(&self, mount: &str, trees: &[String]) -> Result<String, AskError> {
-        self.asked(|cache| pinned(cache.pins_live(mount, trees).map(|count| count.to_string())))
     }
 
     /// Puts the `size` bytes of the staged file at `path`, which hash to `sha256`, as the object
@@ -369,52 +259,6 @@ impl InProcess {
         }
     }
 
-    /// The file of the cache that holds the `size` bytes at `offset` of the pack `pack`, which
-    /// hash to `sha256`, and the offset of their first byte in it, filled first if the cache does
-    /// not hold them, answered by `until` where given.
-    ///
-    /// # Errors
-    /// The words of the failure, `none` for a node with no tree store, or that it got no answer.
-    pub(super) fn span(
-        &self,
-        (sha256, size): (&str, u64),
-        (pack, offset): (&str, u64),
-        until: Option<Until<'_>>,
-    ) -> Result<(u64, PathBuf), String> {
-        check_blob((sha256, size), (pack, offset)).map_err(|why| refused(&why))?;
-        let digest = TreeDigest::from_hex(sha256).ok_or_else(|| refused(&Refusal::Digest))?;
-        let trees = self.trees.clone().ok_or("none")?;
-        let (wait, late) = self.wait(until).map_err(|spent| spent.to_string())?;
-        let span = FileSpan {
-            pack: pack.to_owned(),
-            offset,
-        };
-        let fetched = async move { trees.fetch_span(&span, size, &digest).await };
-        match self.call(wait, fetched) {
-            Ok(Ok(held)) => Ok((held.offset, held.path)),
-            Ok(Err(why)) => Err(why.to_string()),
-            Err(missed) => Err(unfilled(&missed, late)),
-        }
-    }
-
-    /// The span from the node's tree store, if the cache is read-write now and holds it; never
-    /// waited for. A read-only cache's index is its holder's as of the last time this process
-    /// read it, so a span it names is not taken: the open asks [`InProcess::span`], which waits
-    /// for the write role. So the open of a file of a placed tree whose bytes the node holds is
-    /// answered by the reader that took it (`Core::open_now`).
-    pub(super) fn span_held(
-        &self,
-        (_, size): (&str, u64),
-        (pack, offset): (&str, u64),
-    ) -> Option<(u64, PathBuf)> {
-        let trees = self.trees.as_ref()?;
-        if *self.cache.watch_mode().borrow() != Mode::ReadWrite {
-            return None;
-        }
-        let held = trees.held_span(pack, offset, size)?;
-        Some((held.offset, held.path))
-    }
-
     /// Ends the hold, once the cache is read-write; nothing is lost if it does not become so.
     pub(super) fn unplace(&self, mount: &str, id: &str) {
         if self.writer().is_err() {
@@ -429,7 +273,7 @@ impl InProcess {
     /// a refused id.
     ///
     /// # Errors
-    /// As [`InProcess::pin`].
+    /// The cache did not become read-write in `fetch_timeout`.
     pub(super) fn places_live(&self, mount: &str, ids: &[String]) -> Result<String, AskError> {
         let keep: Option<Vec<_>> = ids.iter().map(|id| placement_id(id)).collect();
         let Some(keep) = keep else {
@@ -449,7 +293,6 @@ impl InProcess {
                 let _ = self.cache.run_started(&path);
             }
             Report::Attached(attach) => self.cache.tree_attached(attach),
-            Report::Descriptors(descriptors) => self.cache.descriptors_reported(descriptors),
             Report::Opens(opens) => self.cache.opens_reported(*opens),
             Report::TreeLists(lists) => self.cache.tree_lists_reported(lists),
             Report::Requests(requests) => self.cache.requests_reported(*requests),
@@ -463,34 +306,10 @@ impl InProcess {
         self.trees.as_ref().map(|trees| Arc::clone(trees.lists()))
     }
 
-    /// Waits `pause`: a sleep, or what a test puts in its place.
-    pub(super) fn pause(&self, pause: Duration) {
-        (self.pause)(pause);
-    }
-
-    /// Waits as long as the core waits between two tries.
+    /// Waits as long as the core waits between two tries of the announcement: a sleep, or what a
+    /// test puts in its place.
     pub(super) fn rest(&self) {
-        self.pause(PAUSE);
-    }
-
-    /// [`InProcess::rest`], if that leaves time before `until` for another try; whether it did.
-    pub(super) fn rest_before(&self, until: Until<'_>) -> bool {
-        // A pause that leaves no time would be followed by a try that is not made.
-        if until.left() <= PAUSE {
-            return false;
-        }
-        self.pause(PAUSE);
-        true
-    }
-}
-
-/// The answer to a pin request: `ok` and the numbers, or the words of the failure: a read-only
-/// cache, or the reserved mount id `hold`.
-fn pinned(done: Result<String, PinError>) -> String {
-    match done {
-        Ok(numbers) => format!("ok {numbers}"),
-        Err(PinError::ReadOnly) => "read-only".to_owned(),
-        Err(other) => other.to_string(),
+        (self.pause)(PAUSE);
     }
 }
 

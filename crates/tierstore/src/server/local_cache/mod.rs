@@ -138,7 +138,6 @@
 
 pub(super) mod attaches;
 mod calls;
-pub(super) mod descriptors;
 mod disk;
 mod evict;
 mod extents;
@@ -291,7 +290,7 @@ use metrics::bump;
 pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
 pub(super) use queued_reads::QueuedReads;
 use revalidate::Verdict;
-pub(super) use source::{Blob, FillError, blob_path};
+pub use source::{Blob, FillError};
 pub(super) use starts::prepare_times::Step as PrepareStep;
 pub(super) use starts::provider_unavailable::Unavailable;
 use stream::eager;

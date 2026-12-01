@@ -43,7 +43,6 @@ use crate::server::local_cache::tree_lists::{Totals, TreeLists};
 use crate::server::local_cache::trees::{Mapped, MappedLists};
 
 use super::super::fills::Report;
-use super::implicit::ended_with;
 use super::said::Failing;
 use super::{Core, Errno, Loaded, locked};
 
@@ -152,10 +151,7 @@ impl Core {
             let Some((number, loaded)) = victim else {
                 return false;
             };
-            let failures = state.attachments.remove_implicit(*number);
-            if !failures.is_empty() {
-                tracing::warn!("{}", ended_with((&loaded.digest, *number), &failures));
-            }
+            state.attachments.remove_implicit(*number);
             (*number, Arc::clone(loaded), freeing)
         };
         drop(all);

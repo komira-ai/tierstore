@@ -11,30 +11,11 @@ use super::{
 };
 use crate::server::treefs::config::FsSettings;
 use crate::server::treefs::start::StartError;
-use crate::server::treefs::testing::{PACK, Rig, sample, sha, with_fuse};
+use crate::server::treefs::testing::{Rig, sample, with_fuse};
 
 /// Settings over the scratch directories of a rig, with the sample tree to be served.
 fn settings(rig: &Rig) -> FsSettings {
     rig.settings()
-}
-
-/// Fills the blob `content` of the sample tree into the rig's cache, and pins it for `tree` of
-/// `mount`; the bytes the cache then holds pinned.
-fn pinned_for(rig: &Rig, (mount, tree): (&str, &str), content: &[u8]) -> u64 {
-    let digest = sha(content);
-    let offset = rig.upstream.built.lock().unwrap().offsets[&digest];
-    let asks = rig.asks();
-    asks.fill_blob(
-        (digest.as_str(), content.len() as u64),
-        (PACK, offset),
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        asks.pin(mount, tree, &[digest.as_str()]).unwrap(),
-        "ok 1 0 0"
-    );
-    rig.node.pinned_bytes()
 }
 
 fn mounted(mountpoint: &std::path::Path) -> bool {
@@ -57,8 +38,7 @@ fn ask(path: &std::path::Path, request: &str) -> Value {
 /// release left in the runtime directory are left as they are, a client's attach by digest over
 /// the control socket is refused and `trees/<digest>` is not there on the mount; a stop unmounts
 /// and leaves both files; and a second start over the same runtime directory attaches nothing
-/// again, and tells the cache the mount has no tree attached, so that what the mount pinned for a
-/// tree is taken away.
+/// again, and tells the cache the mount has no placement attached.
 #[test]
 fn a_start_mounts_refuses_an_attach_by_digest_and_serves_and_a_stop_unmounts() {
     with_fuse(start_and_stop);
@@ -101,13 +81,8 @@ fn start_and_stop() {
     let again = Running::start((&settings, &rig.calls()), &Kernel::real()).unwrap();
     assert!(again.core().implicit().is_empty());
     again.core().settled().unwrap();
-    // The cache is told the mount has no tree attached: what the mount pinned is taken away.
-    let mount = crate::server::treefs::init_record::read(&rig.runtime)
-        .unwrap()
-        .mount_id;
-    assert!(pinned_for(&rig, (&mount, &root), b"int a;") > 0);
+    // The cache is told the mount has no placement attached.
     again.core().tell_live().unwrap();
-    assert_eq!(rig.node.pinned_bytes(), 0);
     again.stop().unwrap();
     assert_eq!(kept("attachments"), attachments);
 }
@@ -216,8 +191,8 @@ fn a_cache_on_a_stacked_file_system_is_refused_by_name() {
     check_cache(&rig.cache).unwrap();
 }
 
-/// Asserts that a start that makes the mount records the handshake: generation 1, the id the pins
-/// are made under, and the outcome the kernel and the frontend agreed on.
+/// Asserts that a start that makes the mount records the handshake: generation 1, the id the holds
+/// of the placements are made under, and the outcome the kernel and the frontend agreed on.
 #[test]
 fn a_start_records_the_handshake_for_the_process_that_takes_the_connection_over() {
     with_fuse(records_the_handshake);

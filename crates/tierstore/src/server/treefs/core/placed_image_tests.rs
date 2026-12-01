@@ -1,18 +1,16 @@
 //! A placement whose tree is an image, end to end through the core over the real tree store: the
 //! tree store answers where a path is and what the tree of a placement is, the image is held in
-//! the tree store's directory of the cache directory, and a file's bytes are a span of the pack
-//! the cache fills.
+//! the tree store's directory of the cache directory, and a file with bytes is read through the
+//! tree's session, so one with no session is `EIO`.
 
 use super::{Errno, Unread, key_of};
 use crate::TreeDigest;
 use crate::server::local_cache::trees::testing::fs_at;
 use crate::server::local_cache::trees::{Created, MountTree, image_path};
-#[cfg(target_os = "linux")]
-use crate::server::treefs::core::blob::descriptor_tests::descriptors_on;
 use crate::server::treefs::core::{Core, Entry, Kind, Looked};
 use crate::server::treefs::ino;
 use crate::server::treefs::live_testing::{Live, walk};
-use crate::server::treefs::testing::{Built, Logged, Rig, image_bytes, logged, open_cached};
+use crate::server::treefs::testing::{Built, Rig, image_bytes, open_cached};
 
 /// A live core whose tree store places the image of the bench's small tree (`Bench::image_request`)
 /// at the fs location `jobs`.
@@ -252,14 +250,11 @@ async fn a_listing_after_an_inode_of_an_image_directory_gives_the_children_above
     .await;
 }
 
-/// Asserts that a file of an image is read as the span of the pack the cache fills: the bytes are
-/// the member's own, a read in the middle and past the end are clipped, a file with no source
-/// reads empty, the open is a cached one, and the cache holds the span once the file was opened
-/// and did not before.
+/// Asserts that a file with bytes of an image placement that has no session of the read path is
+/// `EIO` to open, and the cache is asked for no span of its pack; a file with no source reads empty.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_of_an_image_placement_reads_as_its_span() {
+async fn a_file_of_an_image_placement_with_no_session_is_eio_and_an_empty_one_reads_empty() {
     let (live, _) = placed("tfs-img-read").await;
-    let want = live.bench.pack.content(0).to_vec();
     let (_, offset, size) = live.bench.pack.blobs[0].clone();
     let pack = live.bench.pack.key.clone();
     assert!(live.bench.store.held_span(&pack, offset, size).is_none());
@@ -267,107 +262,14 @@ async fn a_file_of_an_image_placement_reads_as_its_span() {
         let root = found(core, ino::ROOT, "jobs");
         let bin = found(core, root.attr.ino, "bin");
         let tool = found(core, bin.attr.ino, "tool");
-        let fh = open_cached(core, tool.attr.ino, false).unwrap();
-        assert_eq!(core.read(fh, 0, 100_000).unwrap(), want);
-        assert_eq!(core.read(fh, 1, 3).unwrap(), want[1..4]);
-        assert_eq!(core.read(fh, 900, 500).unwrap(), want[900..]);
-        assert!(core.read(fh, 1000, 10).unwrap().is_empty());
-        assert!(core.read(fh, 5000, 10).unwrap().is_empty());
-        core.release(fh);
+        assert_eq!(open_cached(core, tool.attr.ino, false), Err(Errno::Io));
         let zero = found(core, root.attr.ino, "zero");
         let fh = open_cached(core, zero.attr.ino, false).unwrap();
-        assert!(core.read(fh, 0, 10).unwrap().is_empty());
+        assert_eq!(core.read(fh, 0), Ok(Vec::new()));
         core.release(fh);
     })
     .await;
-    assert!(live.bench.store.held_span(&pack, offset, size).is_some());
-}
-
-/// Asserts that the open files of one pack share one descriptor of it, whichever of the pack's
-/// files they are, and that it is closed with the last of them; and that a pack file the cache
-/// holds a span in that is not there is tried three times in all, said so, and then fails the open
-/// with `EIO`.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_files_of_a_pack_share_its_descriptor_and_a_pack_file_that_is_gone_is_an_io_error() {
-    let (live, _) = placed("tfs-img-shared").await;
-    let (tool, other) = live
-        .on_core(|core| {
-            let root = found(core, ino::ROOT, "jobs");
-            let bin = found(core, root.attr.ino, "bin");
-            let tool = found(core, bin.attr.ino, "tool").attr.ino;
-            (tool, found(core, bin.attr.ino, "other").attr.ino)
-        })
-        .await;
-    live.on_core(move |core| {
-        let first = open_cached(core, tool, false).unwrap();
-        let second = open_cached(core, other, false).unwrap();
-        let third = open_cached(core, tool, false).unwrap();
-        assert_eq!(core.open_descriptors(), 1);
-        core.release(first);
-        core.release(second);
-        assert_eq!(core.open_descriptors(), 1);
-        core.release(third);
-        assert_eq!(core.open_descriptors(), 0);
-    })
-    .await;
-    let (_, offset, size) = live.bench.pack.blobs[0].clone();
-    let held = live
-        .bench
-        .store
-        .held_span(&live.bench.pack.key, offset, size)
-        .expect("the span is held");
-    std::fs::remove_file(&held.path).unwrap();
-    let log = Logged::default();
-    let said = log.clone();
-    let opened = live
-        .on_core(move |core| {
-            let _logging = logged(&said, tracing::Level::WARN);
-            open_cached(core, tool, false)
-        })
-        .await;
-    assert_eq!(opened, Err(Errno::Io));
-    let said = log.text();
-    assert!(said.contains("(after 3 fills)"), "{said}");
-    assert!(said.contains(": io: "), "{said}");
-}
-
-/// Asserts that three thousand handles of the two files of one pack, all open at once, hold one
-/// real descriptor of the pack file (counted in `/proc/self/fd`), read their own file's bytes, and
-/// leave none once the last is released.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread")]
-async fn three_thousand_handles_of_the_files_of_a_pack_hold_one_real_descriptor() {
-    let (live, _) = placed("tfs-img-fds").await;
-    live.bench.fill_all().await;
-    let (_, offset, size) = live.bench.pack.blobs[0].clone();
-    let path = live
-        .bench
-        .store
-        .held_span(&live.bench.pack.key, offset, size)
-        .expect("the span is held")
-        .path;
-    let (want_tool, want_other) = (
-        live.bench.pack.content(0).to_vec(),
-        live.bench.pack.content(1).to_vec(),
-    );
-    live.on_core(move |core| {
-        let root = found(core, ino::ROOT, "jobs");
-        let bin = found(core, root.attr.ino, "bin");
-        let tool = found(core, bin.attr.ino, "tool").attr.ino;
-        let other = found(core, bin.attr.ino, "other").attr.ino;
-        let before = descriptors_on(&path);
-        let handles: Vec<u64> = (0..3000)
-            .map(|i| open_cached(core, [tool, other][i % 2], false).unwrap())
-            .collect();
-        assert_eq!(descriptors_on(&path), before + 1);
-        assert_eq!(core.read(handles[0], 0, 100_000).unwrap(), want_tool);
-        assert_eq!(core.read(handles[2999], 0, 100_000).unwrap(), want_other);
-        for fh in handles {
-            core.release(fh);
-        }
-        assert_eq!(descriptors_on(&path), before);
-    })
-    .await;
+    assert!(live.bench.store.held_span(&pack, offset, size).is_none());
 }
 
 /// Asserts that an image file that is not in the tree's directory is a tree that is gone (its

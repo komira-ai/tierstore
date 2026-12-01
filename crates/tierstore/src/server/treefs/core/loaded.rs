@@ -12,14 +12,10 @@
 //! then removes the tree from the map; the sweep for idle trees sets it whatever the count
 //! (`core/memory.rs`). A lookup that finds the mark does not count: it puts the tree back under
 //! the lock of the changes (`Trees::put_back`), so that a lookup is never lost.
-//!
-//! The blobs a tree has asked the cache to pin are a set split by the blob's digest
-//! ([`Pinned`]), so that the opens of one tree do not queue on one lock.
 
-use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 
@@ -27,7 +23,6 @@ use crate::tree_manifest::TreeDigest;
 
 use super::super::locked;
 use super::super::tree::Tree;
-use super::read::FileBytes;
 
 /// The mark of a tree that is being taken out of memory, in a [`Lookups`].
 const REMOVED: u64 = 1 << 63;
@@ -38,9 +33,6 @@ const UNCOUNTED: u64 = 1 << 62;
 /// The bits of a [`Lookups`] that hold the count.
 #[cfg(any(target_os = "linux", test))]
 const COUNT: u64 = UNCOUNTED - 1;
-
-/// How many sets the blobs of a tree that are pinned are split in.
-const PIN_SHARDS: usize = 16;
 
 /// The lookups of a tree's inodes that the kernel has not forgotten, as far as this process
 /// counted them, with the marks of the module docs.
@@ -129,39 +121,6 @@ impl Lookups {
     }
 }
 
-/// The blobs of a tree that it has asked the cache to pin, in sets split by the digest of the
-/// blob.
-#[derive(Debug, Default)]
-pub(super) struct Pinned([Mutex<HashSet<TreeDigest>>; PIN_SHARDS]);
-
-impl Pinned {
-    /// The set that holds `digest`.
-    fn shard(&self, digest: &TreeDigest) -> &Mutex<HashSet<TreeDigest>> {
-        &self.0[usize::from(digest.as_bytes()[0]) % PIN_SHARDS]
-    }
-
-    /// Whether the blob `digest` is pinned for the tree.
-    pub(super) fn contains(&self, digest: &TreeDigest) -> bool {
-        locked(self.shard(digest)).contains(digest)
-    }
-
-    /// Records that the blob `digest` is pinned.
-    pub(super) fn insert(&self, digest: TreeDigest) {
-        let _ = locked(self.shard(&digest)).insert(digest);
-    }
-
-    /// Forgets every pin, one set at a time.
-    pub(super) fn clear(&self) {
-        self.0.iter().for_each(|shard| locked(shard).clear());
-    }
-
-    /// The blobs pinned.
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.0.iter().map(|shard| locked(shard).len()).sum()
-    }
-}
-
 /// A tree that is in memory.
 #[derive(Debug)]
 pub(super) struct Loaded {
@@ -173,48 +132,21 @@ pub(super) struct Loaded {
     pub(super) lookups: Lookups,
     /// When a request last named the tree or one of its inodes, on the core's clock.
     pub(super) used: AtomicU64,
-    /// The blobs this tree has asked the cache to pin.
-    pub(super) pinned: Pinned,
     /// Whether a lookup in a directory of the tree, or a listing of one, was served while it is in
     /// memory (`Core::looked_into`).
     pub(super) looked_into: AtomicBool,
-    /// For a placed tree, the span of the pack each file it opened was given, by the file's blob:
-    /// where it begins, and the pack's file it was read from while that is open
-    /// ([`Loaded::held_span`]).
-    spans: Mutex<HashMap<TreeDigest, (u64, Weak<File>)>>,
 }
 
 impl Loaded {
-    /// The tree `digest`, which was last named at `used`, with no lookup counted and no blob
-    /// pinned.
+    /// The tree `digest`, which was last named at `used`, with no lookup counted.
     pub(super) fn new(digest: TreeDigest, tree: Tree, used: u64) -> Self {
         Self {
             digest,
             tree,
             lookups: Lookups::default(),
             used: AtomicU64::new(used),
-            pinned: Pinned::default(),
             looked_into: AtomicBool::new(false),
-            spans: Mutex::new(HashMap::new()),
         }
-    }
-
-    /// Keeps the span `bytes` the file of the blob `digest` was given, for [`Loaded::held_span`].
-    pub(super) fn keep_span(&self, digest: &TreeDigest, bytes: &FileBytes) {
-        let _ = locked(&self.spans).insert(*digest, (bytes.base, Arc::downgrade(&bytes.file)));
-    }
-
-    /// The `size` bytes of the file of the blob `digest`, from the span it was given, while the
-    /// pack's file that span was read from is open: the node said that file holds the span, and
-    /// the bytes of an open file stay as they are (a pack of the cache is filled in place, never
-    /// cut), so the node need not be asked again. None for a span never given or a file closed.
-    pub(super) fn held_span(&self, digest: &TreeDigest, size: u64) -> Option<FileBytes> {
-        let (base, file) = locked(&self.spans).get(digest).cloned()?;
-        Some(FileBytes {
-            file: file.upgrade()?,
-            base,
-            size,
-        })
     }
 }
 

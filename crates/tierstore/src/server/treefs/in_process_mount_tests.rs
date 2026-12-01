@@ -1,21 +1,18 @@
 //! The requests of the core about the placements, answered in process from the node's tree store:
-//! where a path is among the placements and the hold a lookup takes, the tree of a placement, the
-//! span of a member of a pack, and the holds a start ends.
+//! where a path is among the placements and the hold a lookup takes, the tree of a placement, and
+//! the holds a start ends.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::super::unread;
-use super::{MOUNT, after, ask, shared};
+use super::{MOUNT, ask, shared};
 use crate::server::local_cache::trees::testing::{Bench, flat_of, fs_at, s3_at};
 use crate::server::local_cache::trees::{
     FlatError, ImageRequest, Location, PlacementId, ReadError, placement_id,
 };
-use crate::server::treefs::fills::{AskError, Place, PlacedTree};
+use crate::server::treefs::fills::{Place, PlacedTree};
 use crate::server::treefs::in_process::InProcess;
-use crate::{
-    BlobSource, ListEntry, ListKind, Mode, Op, TreeDigest, TreeImage, TreeLimits, TreeList,
-};
+use crate::{BlobSource, ListEntry, ListKind, Mode, TreeDigest, TreeImage, TreeLimits, TreeList};
 
 /// A bench with one placement, at the fs location `jobs/1/root` and the s3 location
 /// `jobs/1/root/`, and the requests of a core to its cache and tree store.
@@ -227,59 +224,6 @@ async fn the_image_of_a_version_2_placement_is_its_digest_and_its_fs_paths() {
     );
 }
 
-/// The file the span of the blob `blob` of the bench's pack is in, and where in it.
-async fn span(over: &Arc<InProcess>, bench: &Bench, blob: usize) -> Result<(u64, PathBuf), String> {
-    let (sha256, offset, size) = bench.pack.blobs[blob].clone();
-    let pack = bench.pack.key.clone();
-    ask(over, move |over| {
-        over.span((sha256.as_str(), size), (pack.as_str(), offset), None)
-    })
-    .await
-}
-
-/// Asserts that a span of a member the cache does not hold is filled, and says the file and the
-/// offset of its bytes, that reading the file at the offset gives exactly the member's bytes, and
-/// that asking again makes no second request of the upstream.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_span_fills_a_member_once_and_says_where_its_bytes_are() {
-    let bench = Bench::new("tfs-in-span").await;
-    let over = shared(&bench.rig.cache, Some(&bench.store));
-    for blob in [1, 0] {
-        let (offset, file) = span(&over, &bench, blob).await.unwrap();
-        let offset = usize::try_from(offset).unwrap();
-        let bytes = std::fs::read(file).unwrap();
-        let want = bench.pack.content(blob);
-        assert_eq!(&bytes[offset..offset + want.len()], want);
-    }
-    let gets = bench.rig.upstream.calls_on(Op::Get, &bench.pack.key);
-    assert!(gets >= 1);
-    for blob in [1, 0] {
-        assert!(span(&over, &bench, blob).await.is_ok());
-    }
-    assert_eq!(bench.rig.upstream.calls_on(Op::Get, &bench.pack.key), gets);
-}
-
-/// Asserts that a span whose digest is not that of the bytes at the range is answered with the
-/// words of the failed fill, and so is one of a pack the upstream does not have.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_span_that_cannot_be_filled_says_why() {
-    let bench = Bench::new("tfs-in-span-refused").await;
-    let over = shared(&bench.rig.cache, Some(&bench.store));
-    let (other, _, _) = bench.pack.blobs[1].clone();
-    let (sha256, offset, size) = bench.pack.blobs[0].clone();
-    let key = bench.pack.key.clone();
-    let wrong = ask(&over, move |over| {
-        over.span((other.as_str(), size), (key.as_str(), offset), None)
-    })
-    .await;
-    assert!(wrong.unwrap_err().starts_with("fill: mismatch"));
-    let lacking = ask(&over, move |over| {
-        over.span((sha256.as_str(), size), ("cas/pack/lacking", offset), None)
-    })
-    .await;
-    assert_eq!(lacking.unwrap_err(), "fill: upstream 404");
-}
-
 /// Asserts that the ending of the holds of the mount keeps those of the placements it lists and of
 /// other mounts, and says how many ended.
 #[tokio::test(flavor = "multi_thread")]
@@ -306,24 +250,4 @@ async fn places_live_ends_the_holds_of_the_mount_it_does_not_list() {
     assert_eq!(places_live(&over, vec![]).await, Ok("ok 1".to_owned()));
     assert_eq!(held(&kept), 0);
     assert_eq!(places_live(&over, vec![]).await, Ok("ok 0".to_owned()));
-}
-
-/// Asserts that a span whose end has passed is not asked: it fails with the words of a request out
-/// of time, and the upstream is not read.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_span_whose_end_has_passed_is_not_asked() {
-    let bench = Bench::new("tfs-in-span-spent").await;
-    let over = shared(&bench.rig.cache, Some(&bench.store));
-    let (sha256, offset, size) = bench.pack.blobs[0].clone();
-    let pack = bench.pack.key.clone();
-    let spent = ask(&over, move |over| {
-        over.span(
-            (sha256.as_str(), size),
-            (pack.as_str(), offset),
-            Some(after(0)),
-        )
-    })
-    .await;
-    assert_eq!(spent.unwrap_err(), AskError::Spent.to_string());
-    assert_eq!(bench.rig.upstream.calls_on(Op::Get, &bench.pack.key), 0);
 }

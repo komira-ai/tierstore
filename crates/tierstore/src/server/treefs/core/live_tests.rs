@@ -1,4 +1,4 @@
-//! The announcement of a start (`pins-live`, `places-live`): sent by a thread of its own, asked
+//! The announcement of a start (`places-live`): sent by a thread of its own, asked
 //! again until the node's cache answers (it waits for the write role), before every request that
 //! changes what the node holds for the mount, and never by a process whose successor is taking
 //! over. The announcement is seen in the tree store: the hold of the mount on a placement that the
@@ -188,7 +188,7 @@ async fn a_request_that_finds_the_cache_read_only_fails_and_the_announcement_sta
             .unwrap();
     assert_eq!(looked, Err(Errno::Io));
     assert_eq!(settled, Err(AskError::ReadOnly));
-    // The end of a tree of manifests (`unpin`) and of a placement (`unplace`) is not sent either.
+    // The end of a tree that holds nothing and of a placement (`unplace`) is not sent either.
     let letting = Arc::clone(&core);
     let placement = key_of(created.placement.as_str(), "jobs/1f3a/root").unwrap();
     tokio::task::spawn_blocking(move || {

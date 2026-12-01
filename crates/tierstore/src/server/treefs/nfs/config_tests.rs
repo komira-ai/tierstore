@@ -45,7 +45,6 @@ fn nfs_table_defaults() {
     assert_eq!(nfs.mount_user, None);
     assert_eq!(nfs.mount_wait, Duration::from_secs(30));
     assert_eq!(nfs.mount_retry, Duration::from_millis(500));
-    assert_eq!((nfs.fd_cache_shards, nfs.fd_cache_per_shard), (64, 64));
     assert_eq!(nfs.jukebox_after, Duration::from_secs(20));
 }
 
@@ -54,7 +53,7 @@ fn nfs_table_defaults() {
 fn every_nfs_key_is_taken_when_it_is_set() {
     let text = with(
         "listen = \"127.0.0.2:9999\"\nmount = false\nmount_user = \"build.user-1\"\n\
-         mount_wait = \"2m\"\nmount_retry = \"1s\"\nfd_cache_shards = 8\nfd_cache_per_shard = 9\n\
+         mount_wait = \"2m\"\nmount_retry = \"1s\"\n\
          jukebox_after = \"750ms\"\n",
     );
     let nfs = from_params(&text, &builders).unwrap().nfs;
@@ -65,8 +64,39 @@ fn every_nfs_key_is_taken_when_it_is_set() {
         (nfs.mount_wait, nfs.mount_retry),
         (Duration::from_secs(120), Duration::from_secs(1))
     );
-    assert_eq!((nfs.fd_cache_shards, nfs.fd_cache_per_shard), (8, 9));
     assert_eq!(nfs.jukebox_after, Duration::from_millis(750));
+}
+
+/// Asserts that `fd_cache_shards` and `fd_cache_per_shard`, keys of a release that read the files
+/// of a tree from the cache, load whatever their values (0 and a number over their old bounds
+/// too): they are ignored, with one warning each that names the key, and the settings are those of
+/// the table without them.
+#[test]
+fn the_retired_fd_cache_keys_load_with_one_warning_each_and_change_nothing() {
+    use crate::server::treefs::testing::{Logged, logged};
+    let without = from_params(&with("mount = false\n"), &builders)
+        .unwrap()
+        .nfs;
+    for (shards, per_shard) in [(0, 0), (8, 9), (5000, 70_000)] {
+        let log = Logged::default();
+        let guard = logged(&log, tracing::Level::WARN);
+        let text = with(&format!(
+            "mount = false\nfd_cache_shards = {shards}\nfd_cache_per_shard = {per_shard}\n"
+        ));
+        let nfs = from_params(&text, &builders).unwrap().nfs;
+        drop(guard);
+        assert_eq!(nfs, without, "{shards} {per_shard}");
+        assert_eq!(
+            log.text(),
+            format!(
+                "tierstore: config key {TEST_PLACE}.nfs.fd_cache_shards is not known to this \
+                 release and is ignored\n\
+                 tierstore: config key {TEST_PLACE}.nfs.fd_cache_per_shard is not known to this \
+                 release and is ignored\n"
+            ),
+            "{shards} {per_shard}"
+        );
+    }
 }
 
 /// Asserts that every key whose value is out of its range, or is not what the key takes, is
@@ -74,10 +104,6 @@ fn every_nfs_key_is_taken_when_it_is_set() {
 #[test]
 fn each_nfs_key_rejects_out_of_range_values_by_name() {
     let cases = [
-        ("fd_cache_shards = 0", "fd_cache_shards"),
-        ("fd_cache_shards = 4097", "fd_cache_shards"),
-        ("fd_cache_per_shard = 0", "fd_cache_per_shard"),
-        ("fd_cache_per_shard = 65537", "fd_cache_per_shard"),
         ("mount_wait = \"0s\"", "mount_wait"),
         ("mount_wait = \"2h\"", "mount_wait"),
         ("mount_retry = \"0ms\"", "mount_retry"),

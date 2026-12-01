@@ -10,12 +10,12 @@ use std::os::fd::AsFd as _;
 use std::path::PathBuf;
 
 use super::super::fixtures::{EPOCH, attached, endless, tree_handle};
-use super::super::wire_client::{Client, Dec, Enc, NFS, READ};
-use super::handoff_tests::{getattr, handing, lookup, me, running};
+use super::super::wire_client::Client;
+use super::handoff_tests::{getattr, handing, running};
 use super::tests::{Recorder, ask, closed, euid};
 use super::{Leaving, Running};
-use crate::server::handoff::testing::{identity, settle, within};
-use crate::server::handoff::{Front, Handing, HandoffError, Image, Own, Want, read_handed};
+use crate::server::handoff::testing::{identity, within};
+use crate::server::handoff::{Handing, HandoffError, Image, Own, Want, read_handed};
 use crate::server::treefs::config::FsSettings;
 
 /// The offer of `handing` as the next image finds it: written into the pair, and the end it reads.
@@ -40,59 +40,6 @@ fn programs(runner: &Recorder) -> Vec<String> {
         .into_iter()
         .map(|call| call[0].clone())
         .collect()
-}
-
-/// Asserts that the old image answers every request it has read before it gives its sockets to the
-/// offer (and so before the exec, which comes after): a READ that waits for a fill when the
-/// hand-over is asked for is answered, with the file's bytes, on its connection, which is then shut
-/// down from the server's side, not reset; until then no offer is made. The offer holds the
-/// listening socket the clients used, still open, so a client that connects meanwhile is queued, not
-/// refused; and the mount is not touched.
-#[tokio::test]
-async fn every_owed_nfs_reply_is_sent_before_the_exec() {
-    let (rig, _) = attached("nfs-exec-owed");
-    let (old, mut client, _root, old_runner) = running(&rig).await;
-    let tree = tree_handle(EPOCH);
-    let bin = lookup(&mut client, &tree, "bin").await;
-    let tool = lookup(&mut client, &bin, "tool").await;
-    let before = rig.upstream.asked("fill").len();
-    rig.upstream.hold_fills();
-    let read = Enc::default().opaque(&tool).u64(0).u32(100);
-    client.send(NFS, READ, me(), read).await;
-    // The request is read, and its fill is with the upstream, which holds it.
-    while rig.upstream.asked("fill").len() == before {
-        tokio::task::yield_now().await;
-    }
-    let address = old.address;
-    let handing = tokio::spawn(old.hand_to_image());
-    settle().await;
-    assert!(!handing.is_finished(), "no offer while a READ is owed");
-
-    rig.upstream.release_fills();
-    let reply = client.read().await;
-    assert_eq!(Dec::new(&reply.body).u32(), 0, "the owed READ is answered");
-    assert!(
-        reply.body.windows(10).any(|window| window == b"tool bytes"),
-        "with the file's bytes"
-    );
-    assert!(
-        client.ended_cleanly().await,
-        "and the connection is shut down, not reset"
-    );
-    drop(client);
-    let handing = within("the offer", handing).await.unwrap().unwrap();
-    assert_eq!(handing.sockets.len(), 1);
-    assert_eq!(handing.sockets[0].front(), Front::Nfs);
-    assert_eq!(handing.sockets[0].local_addr().unwrap(), address);
-    let queued = tokio::net::TcpStream::connect(address).await;
-    assert!(queued.is_ok(), "the socket stays open: {queued:?}");
-    assert!(handing.lock.is_none());
-    assert!(
-        programs(&old_runner)
-            .iter()
-            .all(|program| program != "/sbin/umount"),
-        "the mount is left as it is"
-    );
 }
 
 /// Asserts that the next image, started from the offer, serves on the very listening socket the

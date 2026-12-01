@@ -18,14 +18,15 @@
 //!   the kernel keeps as a negative entry; a name that is not UTF-8 is not there (`ENOENT`).
 //!   READDIRPLUS counts a lookup of every entry it sends but `.` and `..`, as the kernel takes one.
 //! - OPEN: every open is a cached open (`FOPEN_KEEP_CACHE`): every read the page cache misses is
-//!   answered here, from the cache file of the blob or the span of the pack. There is no
-//!   passthrough: this release never asks for it, and answers no open with a backing id, even on a
-//!   connection an earlier release negotiated it on. OPEN and OPENDIR are never answered
-//!   `ENOSYS`, so the `NO_OPEN` flags the handshake grants change nothing. OPENDIR is answered
-//!   `FOPEN_CACHE_DIR`.
+//!   answered here, through the session of the file's tree (`core/served.rs`); the open of a file
+//!   of a tree with no session is `EIO`. There is no passthrough: this release never asks for it,
+//!   and answers no open with a backing id, even on a connection an earlier release negotiated it
+//!   on. OPEN and OPENDIR are never answered `ENOSYS`, so the `NO_OPEN` flags the handshake grants
+//!   change nothing. OPENDIR is answered `FOPEN_CACHE_DIR`.
 //! - READ, RELEASE, RELEASEDIR, STATFS (no blocks, blocks of 512, names of 255): as the core
 //!   says. A read or a release that names a handle an earlier process gave out is the core's to
-//!   make sense of (`core/adopt.rs`).
+//!   make sense of (`core/adopt.rs`): the first read makes the open again, and is answered as any
+//!   read of that open.
 //! - FLUSH and FSYNC: `ENOSYS` (a tree is never written; the kernel stops sending them after the
 //!   first).
 //! - SETATTR, MKNOD, MKDIR, UNLINK, RMDIR, SYMLINK, RENAME, RENAME2, LINK, WRITE, CREATE, SETXATTR,
@@ -34,10 +35,10 @@
 //! - FORGET and BATCH_FORGET reach the core (or the put directory) through [`Fs::forget`].
 //!
 //! Every request of the core is answered on the reader that read it, inline, but those that may
-//! wait on the node's cache: an open whose bytes the core cannot have without asking the cache
-//! (`core/now.rs`), a read of a handle an earlier process gave out, and a lookup in the namespace
-//! are parked and answered by the fetches' threads (`fetches.rs`), so that a node that takes fills
-//! and does not end holds none of the readers. (A rename of the put
+//! wait on the node's cache: an open of a file of a tree that is not in memory (`core/now.rs`), a
+//! read of a handle an earlier process gave out, and a lookup in the namespace are parked and
+//! answered by the fetches' threads (`fetches.rs`), so that a node whose cache does not answer
+//! holds none of the readers. (A rename of the put
 //! directory whose commit waits or uploads is parked and answered from the commit's thread,
 //! `put_fs.rs`.) The session leaves INTERRUPTs unanswered (`serving.rs`), so every request gets
 //! its own answer; where the kernel does not take one (the connection is gone, or a session that
@@ -175,7 +176,7 @@ pub(super) struct NodeFs {
     fetches: Fetches,
     /// The READs of the files of the trees served from the read path (`core/served.rs`), once
     /// the session's terms are known ([`NodeFs::reading_trees`]).
-    reads: Option<TreeReads>,
+    reads: Option<Arc<TreeReads>>,
 }
 
 /// The kind of the request `op`, for `tierstore_fs_request_seconds` (`core/requests.rs`).
@@ -218,6 +219,41 @@ fn lookup(core: &Core, parent: u64, name: &[u8], replier: Replier) {
             send(replier, Err(errno(error)));
         }
     }
+}
+
+/// READ of `arg` of a file of a tree served from the read path, answered or parked; the replier
+/// back if the handle is not one. A READ that parks is the tree session's to count
+/// (`launch_before_ready_total`).
+fn read_served(
+    reads: Option<&TreeReads>,
+    core: &Core,
+    arg: &ReadIn,
+    replier: Replier,
+) -> Result<Handled, Replier> {
+    let (Some(reads), Some((session, node))) = (reads, core.served_open(arg.fh)) else {
+        return Err(replier);
+    };
+    // A session read in this process is the NFS front's; the core answers its READ `EIO`.
+    let Some(tree) = session.tree() else {
+        return Err(replier);
+    };
+    let handled = reads.read(tree, node, *arg, replier);
+    if handled == Handled::Parked {
+        session.parked();
+    }
+    Ok(handled)
+}
+
+/// READ of `arg` of an open file: through its session if it names one, else as the core reads it
+/// (no bytes for a file of no bytes, `EIO` for a file the core does not read).
+fn read(core: &Core, reads: Option<&TreeReads>, arg: &ReadIn, replier: Replier) -> Handled {
+    let replier = match read_served(reads, core, arg, replier) {
+        Ok(handled) => return handled,
+        Err(replier) => replier,
+    };
+    let read = core.read(arg.fh, arg.offset);
+    send(replier, read.as_deref().map_err(|&error| errno(error)));
+    Handled::Done
 }
 
 /// Answers an OPEN with what `core` opened; whether that is a handle, whether or not the kernel
@@ -265,27 +301,12 @@ impl NodeFs {
     pub(super) fn reading_trees(mut self, config: ReplyConfig) -> io::Result<Self> {
         let path = ReplyPath::new(config).map_err(io::Error::other)?;
         let (parker, bound) = self.core.parker();
-        self.reads = Some(TreeReads::new(Arc::new(path), parker, Some(bound)));
+        self.reads = Some(Arc::new(TreeReads::new(
+            Arc::new(path),
+            parker,
+            Some(bound),
+        )));
         Ok(self)
-    }
-
-    /// READ of `arg` of a file of a tree served from the read path, answered or parked; the
-    /// replier back if the handle is not one. A READ that parks is the tree session's to count
-    /// (`launch_before_ready_total`).
-    fn read_served(&self, arg: &ReadIn, replier: Replier) -> Result<Handled, Replier> {
-        let (Some(reads), Some((session, node))) = (&self.reads, self.core.served_open(arg.fh))
-        else {
-            return Err(replier);
-        };
-        // A session read in this process is the NFS front's; the core answers its READ `EIO`.
-        let Some(tree) = session.tree() else {
-            return Err(replier);
-        };
-        let handled = reads.read(tree, node, *arg, replier);
-        if handled == Handled::Parked {
-            session.parked();
-        }
-        Ok(handled)
     }
 
     /// Waits until every request parked on the fetches is answered (`Fetches::drain`), then tells
@@ -428,10 +449,9 @@ impl Fs for NodeFs {
                 // Timed and waiting from now to the answer (`core/opens.rs`).
                 let timing = self.core.open_begins();
                 let Some(opened) = self.core.open_now(node, writing) else {
-                    // Parked, and answered by `fs.fetch_timeout` from now.
+                    // Parked: its tree is read first.
                     return self.park(move |core| {
-                        let mut timing = timing;
-                        let opened = core.open_from(node, writing, &mut timing);
+                        let opened = core.open_from(node, writing);
                         let ok = answer_open(core, opened, replier);
                         core.open_ends(timing, ok);
                         core.request_ends(arrival, kind);
@@ -441,25 +461,27 @@ impl Fs for NodeFs {
                 self.core.open_ends(timing, ok);
             }
             Operation::Read(arg) => {
-                let replier = match self.read_served(&arg, replier) {
-                    // A READ parked on the session is answered by a task, and not timed.
-                    Ok(handled) => {
-                        if handled == Handled::Done {
-                            self.core.request_ends(arrival, kind);
-                        }
-                        return handled;
-                    }
-                    Err(replier) => replier,
-                };
                 if self.core.read_reopens(arg.fh) {
+                    // The open is made again first, which may read the tree into memory.
+                    let reads = self.reads.clone();
                     return self.park(move |core| {
-                        let read = core.read_open(node, arg.fh, arg.offset, arg.size);
-                        send(replier, read.as_deref().map_err(|&error| errno(error)));
-                        core.request_ends(arrival, kind);
+                        let handled = match core.reopen_foreign(node, arg.fh, arg.offset) {
+                            Ok(()) => read(core, reads.as_deref(), &arg, replier),
+                            Err(error) => {
+                                send(replier, Err(errno(error)));
+                                Handled::Done
+                            }
+                        };
+                        // A READ parked on the session is answered by a task, and not timed.
+                        if handled == Handled::Done {
+                            core.request_ends(arrival, kind);
+                        }
                     });
                 }
-                let read = self.core.read_open(node, arg.fh, arg.offset, arg.size);
-                send(replier, read.as_deref().map_err(|&error| errno(error)));
+                // A READ parked on the session is answered by a task, and not timed.
+                if read(&self.core, self.reads.as_deref(), &arg, replier) == Handled::Parked {
+                    return Handled::Parked;
+                }
             }
             Operation::Release(arg) => {
                 self.core.release(arg.fh);

@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use super::super::{Core, Errno, Looked};
 use super::{SLOW_READ_MS, STOPPED, said};
-use crate::server::treefs::core::blob::SAY_EVERY_MS;
 use crate::server::treefs::core::placed::Unread;
+use crate::server::treefs::core::said::SAY_EVERY_MS;
 use crate::server::treefs::ino;
 use crate::server::treefs::testing::{Logged, Rig, TREE_IDLE, logged, sample, until};
 use std::sync::atomic::Ordering;
@@ -38,7 +38,7 @@ fn found(core: &Core, parent: u64, name: &str) -> u64 {
 /// Takes the tree of `attached` out of memory, counted exactly: the attachment ended and the one
 /// lookup of `bin` forgotten.
 fn out_of_memory(rig: &Rig, bin: u64) {
-    assert!(rig.core.detach_tree(1).is_empty());
+    rig.core.detach_tree(1);
     rig.core.forget(bin, 1);
     assert_eq!(rig.core.trees_in_memory(), 0);
 }
@@ -136,7 +136,7 @@ fn a_lookup_counted_on_a_tree_that_just_left_memory_puts_it_back() {
     let (rig, bin) = attached("tfs-memory-count");
     let core = &rig.core;
     let taken = core.tree(1).unwrap();
-    assert!(core.detach_tree(1).is_empty());
+    core.detach_tree(1);
     core.forget(bin, 1);
     assert_eq!(core.trees_in_memory(), 0);
     core.count_lookup(1, &taken);
@@ -160,7 +160,7 @@ fn an_uncounted_tree_stays_until_it_is_idle_and_unattached() {
     let (rig, bin) = attached("tfs-memory-uncounted");
     let core = &rig.core;
     core.forget(bin, 5);
-    assert!(core.detach_tree(1).is_empty());
+    core.detach_tree(1);
     core.forget(bin, 1);
     core.forget(root_ino(), 1);
     assert_eq!(core.trees_in_memory(), 1);
@@ -188,7 +188,7 @@ fn an_uncounted_tree_that_is_attached_stays() {
     rig.clock.advance(TREE_IDLE * 2);
     assert_eq!(core.drop_idle(1), 0);
     assert_eq!(core.trees_in_memory(), 1);
-    assert!(core.detach_tree(1).is_empty());
+    core.detach_tree(1);
     assert_eq!(core.drop_idle(1), 1);
     assert_eq!(core.trees_in_memory(), 0);
 }

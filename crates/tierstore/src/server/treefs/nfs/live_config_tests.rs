@@ -58,17 +58,11 @@ async fn names_in(client: &mut Client, dir: &[u8]) -> Vec<String> {
     entries.into_iter().map(|entry| entry.name).collect()
 }
 
-/// The bytes a READ of `handle` returns from its start, asking for at most `count`, and whether
-/// the reply says the file ended.
-async fn bytes_of(client: &mut Client, handle: &[u8], count: u32) -> (Vec<u8>, bool) {
+/// The status a READ of `handle` from its start is answered with, asking for at most `count`.
+async fn read_status(client: &mut Client, handle: &[u8], count: u32) -> u32 {
     let args = Enc::default().opaque(handle).u64(0).u32(count);
     let reply = client.call(NFS, READ, me(), args).await;
-    let mut body = Dec::new(&reply.body);
-    assert_eq!(body.u32(), 0, "READ is answered");
-    let _ = body.post_op_attr();
-    let _count = body.u32();
-    let ended = body.u32() == 1;
-    (body.opaque(), ended)
+    Dec::new(&reply.body).u32()
 }
 
 /// The handle of the directory `place` below the root of the export, a component at a time.
@@ -112,8 +106,9 @@ async fn mounted(client: &mut ProviderClient, run: &str, key: &str) -> String {
 /// socket, one whose list has its L2 sidecar upstream and one whose list is alone, are each
 /// answered with the directory its run has under the file's mount point; and through the NFS front
 /// that mount reaches, the directory of each answer lists exactly the entries of its tree, an
-/// empty directory of it lists nothing, and a file of it reads as the bytes its pack holds, to the
-/// end; a Release of each is answered and the stop unmounts. Catches a release that loads the
+/// empty directory of it lists nothing, and a file of it is read through no session (the farm's Mac
+/// file has no `[cache]` read path, and a file of a tree is read only through the session of one):
+/// `NFS3ERR_IO`; a Release of each is answered and the stop unmounts. Catches a release that loads the
 /// farm's Mac file and answers its jobs' Mounts with a directory nothing serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
@@ -202,14 +197,9 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
         assert_eq!(names_in(&mut client, &empty).await, Vec::<String>::new());
         let bin = lookup(&mut client, &tree, "bin").await;
         let tool = lookup(&mut client, &bin, "tool").await;
-        let (_, offset, size) = pack.blobs[0].clone();
-        let (offset, size) = (offset as usize, size as usize);
-        let held = &pack.bytes()[offset..offset + size];
+        let (_, _, size) = pack.blobs[0].clone();
         let count = u32::try_from(size + 100).unwrap();
-        assert_eq!(
-            bytes_of(&mut client, &tool, count).await,
-            (held.to_vec(), true)
-        );
+        assert_eq!(read_status(&mut client, &tool, count).await, 5, "{run}");
     }
     drop(client);
     for run in ["js.1", "js.2"] {

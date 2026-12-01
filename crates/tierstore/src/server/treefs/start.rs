@@ -169,7 +169,7 @@ pub(super) fn core_of(
         table,
     ));
     core.tell_live_later().map_err(io(
-        "starting the thread that tells the cache the mount's pins",
+        "starting the thread that tells the cache the mount's placements",
     ))?;
     core.sweep_idle(core::look_every(settings.tree_idle))
         .map_err(io("starting the thread that detaches idle trees"))?;

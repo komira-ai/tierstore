@@ -49,10 +49,7 @@ async fn one_digest_is_one_entry_whichever_path_fills_it() {
     assert_eq!(rig.calls_on(Op::Get, &key), reads);
     assert_eq!(blob_hex(&sha), name_of(&key).hex);
     assert_eq!(name_of(&key).hex, sha);
-    assert_eq!(
-        super::source::blob_path(&rig.config.path, &sha),
-        rig.file(&key)
-    );
+    assert_eq!(data_path(&rig.config.path, &sha), rig.file(&key));
     assert!(rig.has_file(&key));
 
     let other = pattern(700);

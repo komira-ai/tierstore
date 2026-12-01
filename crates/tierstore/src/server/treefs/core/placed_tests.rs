@@ -1,20 +1,20 @@
 //! Placements at fs locations, end to end: a core over the real tree store, which it calls in
-//! process (`live_testing.rs`), the lookups that find a placement, the
-//! reads of its files as spans of the pack, the hold of the placement while a tree is attached,
-//! and the refusals.
+//! process (`live_testing.rs`), the lookups that find a placement, the open of its files (a
+//! placement the cache serves from no read path has no session, and its files with bytes are
+//! `EIO`), the hold of the placement while a tree is attached, and the refusals.
 
 use std::time::Duration;
 
 use super::{dir_ino, key_of};
-use crate::server::local_cache::trees::testing::Bench;
-use crate::server::local_cache::trees::testing::{built, fs_at};
-use crate::server::local_cache::trees::{CreateRequest, Created};
-use crate::server::local_cache::{Mode, Tick, blob_path};
+use crate::Op;
+use crate::server::local_cache::Mode;
+use crate::server::local_cache::testing::blob_path;
+use crate::server::local_cache::trees::Created;
+use crate::server::local_cache::trees::testing::{Bench, fs_at};
 use crate::server::treefs::core::{Core, Entry, Errno, Kind, Looked};
 use crate::server::treefs::ino;
 use crate::server::treefs::live_testing::{Live, MOUNT};
 use crate::server::treefs::testing::{TREE_IDLE, open_cached};
-use crate::{NewKind, Op, TreeDigest};
 
 /// The wait for the write role of the cores that call a read-only cache in process: what a test
 /// that waits it out takes.
@@ -63,18 +63,14 @@ fn dotdot(core: &Core, dir: u64) -> u64 {
 
 /// Asserts that a tree placed at an fs location, with no fill, is read by the mount from the
 /// tree store alone: the directories above the location are of mode 0711 and the tree's root of
-/// 0755, all with a timeout of zero; the files have the modes they were stored with; each file
-/// reads as the bytes of its member of the pack, a read past its end gets only its own bytes and
-/// never the next member's, a read in the middle gets the bytes at that offset, and an empty file
-/// reads empty; the link reads as its target; and the upstream was asked for no manifest and the
-/// cache holds no copy of any blob.
+/// 0755, all with a timeout of zero; the files have the modes they were stored with; an empty file
+/// opens and reads empty; a file with bytes, whose tree has no session of the read path, fails its
+/// open with `EIO`; the link reads as its target; and the upstream was asked for no manifest and
+/// the cache holds no copy of any blob.
 #[tokio::test(flavor = "multi_thread")]
-async fn fs_core_reads_created_tree_without_manifest() {
+async fn fs_core_serves_created_tree_without_manifest() {
     let live = Live::new("tfs-placed-read").await;
     let created = live.place(vec![fs_at("jobs/1f3a/root")]);
-    let contents: Vec<Vec<u8>> = (0..3)
-        .map(|i| live.bench.pack.content(i).to_vec())
-        .collect();
     live.on_core(move |core| {
         let jobs = found(core, ino::ROOT, "jobs");
         assert!(ino::is_placed_dir(jobs.attr.ino));
@@ -92,26 +88,16 @@ async fn fs_core_reads_created_tree_without_manifest() {
         let other = found(core, bin.attr.ino, "other");
         let deep = found(core, found(core, root.attr.ino, "lib").attr.ino, "deep");
         let data = found(core, deep.attr.ino, "data");
-        let read_all = |entry: &Entry| {
-            let fh = open_cached(core, entry.attr.ino, false).unwrap();
-            let bytes = core.read(fh, 0, 10_000).unwrap();
-            core.release(fh);
-            bytes
-        };
-        assert_eq!(read_all(&tool), contents[0]);
-        assert_eq!(read_all(&other), contents[1]);
-        assert_eq!(read_all(&data), contents[2]);
-
-        let fh = open_cached(core, tool.attr.ino, false).unwrap();
-        assert_eq!(core.read(fh, 900, 500).unwrap(), contents[0][900..]);
-        assert_eq!(core.read(fh, 10, 20).unwrap(), contents[0][10..30]);
-        assert!(core.read(fh, 1000, 10).unwrap().is_empty());
-        assert!(core.read(fh, 5000, 10).unwrap().is_empty());
-        core.release(fh);
+        for entry in [&tool, &other, &data] {
+            assert_eq!(open_cached(core, entry.attr.ino, false), Err(Errno::Io));
+        }
+        assert_eq!(core.open_files(), 0);
 
         let zero = found(core, root.attr.ino, "zero");
         assert_eq!(zero.attr.size, 0);
-        assert!(read_all(&zero).is_empty());
+        let fh = open_cached(core, zero.attr.ino, false).unwrap();
+        assert_eq!(core.read(fh, 0), Ok(Vec::new()));
+        core.release(fh);
         let link = found(core, root.attr.ino, "link");
         assert_eq!(link.attr.kind, Kind::Symlink);
         assert_eq!(&*core.readlink(link.attr.ino).unwrap(), "bin/tool");
@@ -124,19 +110,44 @@ async fn fs_core_reads_created_tree_without_manifest() {
     }
 }
 
-/// Asserts that the open of a file of a placed tree is a cached open, since the kernel would map the
-/// whole pack onto a file opened by passthrough; the file reads as its member of the pack.
+/// Asserts that the open of a file with bytes of a placed tree that has no session of the read
+/// path (no `[cache]` read path serves it) is `EIO`, leaves no handle, asks the cache for no span
+/// (the pack is not in the cache after), and is said once at warn, whole: the path, the tree's key
+/// and number, and why.
 #[tokio::test(flavor = "multi_thread")]
-async fn mount_reads_pack_member() {
-    let live = Live::new("tfs-placed-pass").await;
-    let _ = live.place(vec![fs_at("jobs/1f3a/root")]);
-    let want = live.bench.pack.content(1).to_vec();
-    live.on_core(move |core| {
-        let file = walk(core, &["jobs", "1f3a", "root", "bin", "other"]);
-        let fh = core.open(file.attr.ino, false).unwrap();
-        assert_eq!(core.read(fh, 0, 5000).unwrap(), want);
-    })
-    .await;
+async fn an_open_of_a_placed_file_with_no_session_is_eio_and_said() {
+    use crate::server::treefs::testing::{Logged, logged};
+    let live = Live::new("tfs-placed-nosession").await;
+    let created = live.place(vec![fs_at("jobs/1f3a/root")]);
+    let key = key_of(created.placement.as_str(), "jobs/1f3a/root").unwrap();
+    let (number, opened, open_files, said) = live
+        .on_core(|core| {
+            // The core says its lines on the thread that calls it.
+            let log = Logged::default();
+            let guard = logged(&log, tracing::Level::WARN);
+            let root = walk(core, &["jobs", "1f3a", "root"]);
+            let file = found(core, found(core, root.attr.ino, "bin").attr.ino, "other");
+            let opened = open_cached(core, file.attr.ino, false);
+            drop(guard);
+            (
+                ino::split(root.attr.ino).0,
+                opened,
+                core.open_files(),
+                log.text(),
+            )
+        })
+        .await;
+    assert_eq!((opened, open_files), (Err(Errno::Io), 0));
+    assert_eq!(
+        said.lines().collect::<Vec<_>>(),
+        [format!(
+            "tierstore fs: cannot open /bin/other in the tree {key} (number {number}): the tree \
+             has no session of the read path, and the files of a tree are read only through one"
+        )]
+    );
+    for (sha, _, _) in &live.bench.pack.blobs {
+        assert!(!blob_path(&live.bench.rig.config.path, sha).exists());
+    }
 }
 
 /// Asserts that a lookup holds the placement for the mount once, however many names are looked
@@ -182,22 +193,21 @@ async fn a_placement_with_two_locations_is_held_until_both_are_idle() {
 }
 
 /// Asserts that a placement that is released stops resolving at the next lookup, with `ENOENT` at
-/// the first name of its location, while a file that was open before still reads its bytes.
+/// the first name of its location, while a file that was open before stays open.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_released_placement_stops_resolving_but_an_open_file_reads() {
+async fn a_released_placement_stops_resolving_but_an_open_file_stays_open() {
     let live = Live::new("tfs-placed-released").await;
     let created = live.place(vec![fs_at("jobs/1f3a/root")]);
-    let want = live.bench.pack.content(0).to_vec();
     let fh = live
         .on_core(|core| {
-            let tool = walk(core, &["jobs", "1f3a", "root", "bin", "tool"]);
-            open_cached(core, tool.attr.ino, false).unwrap()
+            let zero = walk(core, &["jobs", "1f3a", "root", "zero"]);
+            open_cached(core, zero.attr.ino, false).unwrap()
         })
         .await;
     live.bench.store.release(&created.placement).unwrap();
     live.on_core(move |core| {
         assert_eq!(core.lookup(ino::ROOT, "jobs"), Err(Errno::NoEnt));
-        assert_eq!(core.read(fh, 0, 5000).unwrap(), want);
+        assert_eq!(core.read(fh, 0), Ok(Vec::new()));
         core.release(fh);
     })
     .await;
@@ -250,7 +260,7 @@ async fn placed_directories_have_their_parents_up_to_the_root() {
 }
 
 /// Asserts the refusals on a directory above a location: it cannot be opened as a directory
-/// (`EACCES`), is no link (`EINVAL`), cannot be opened or read as a file (`EISDIR`), and its
+/// (`EACCES`), is no link (`EINVAL`), cannot be opened as a file (`EISDIR`), and its
 /// attributes are those of a namespace directory, as a lookup answered.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_directory_above_a_location_is_a_namespace_directory() {
@@ -262,10 +272,7 @@ async fn a_directory_above_a_location_is_a_namespace_directory() {
         assert_eq!(core.opendir(at), Err(Errno::Acces));
         assert_eq!(core.readlink(at), Err(Errno::Inval));
         assert_eq!(core.open(at, false).unwrap_err(), Errno::IsDir);
-        assert_eq!(
-            core.blob_file(at, &mut core.open_begins()).unwrap_err(),
-            Errno::IsDir
-        );
+        assert_eq!(core.open_now(at, false), Some(Err(Errno::IsDir)));
         assert_eq!(core.getattr(at), Ok(jobs));
         assert_eq!(jobs.attr.perm, 0o711);
     })
@@ -327,32 +334,6 @@ async fn a_name_that_is_no_location_is_not_found() {
     .await;
 }
 
-/// Asserts that a file whose bytes do not hash to its stated digest cannot be opened (`EIO`),
-/// while the tree around it is found.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_placed_file_that_cannot_be_filled_fails_its_open() {
-    let live = Live::new("tfs-placed-badspan").await;
-    let mut entry = live.bench.member("f", 0);
-    if let NewKind::File { sha256, .. } = &mut entry.kind {
-        *sha256 = TreeDigest::of(b"not the member");
-    }
-    let _ = live
-        .bench
-        .store
-        .create(CreateRequest {
-            built: built(vec![entry]),
-            at: vec![fs_at("bad/tree")],
-            ttl: None,
-            ready: false,
-        })
-        .expect("a placement");
-    live.on_core(|core| {
-        let file = walk(core, &["bad", "tree", "f"]);
-        assert_eq!(open_cached(core, file.attr.ino, false), Err(Errno::Io));
-    })
-    .await;
-}
-
 /// Asserts that, for a core that calls the cache in process, while the cache stays read-only
 /// (another process holds the lock of its directory) for the whole of `fs.fetch_timeout`, a lookup
 /// of a name that could be a location is `EIO`, while the names of the mount are `ENOENT`.
@@ -370,122 +351,6 @@ async fn a_lookup_while_the_cache_stays_read_only_is_an_io_error_except_for_name
         assert_eq!(core.lookup(ino::ROOT, "put"), Err(Errno::NoEnt));
     })
     .await;
-}
-
-/// Asserts that an open of a file of a placed tree, by a core that calls the cache in process,
-/// fails with `EIO` when the cache lost the write role after the lookup and has not taken it back
-/// within `fs.fetch_timeout`: the span of the pack is not filled by a read-only cache, and the
-/// open is not left waiting. Once the cache takes the lock again, the same file opens.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_fill_still_read_only_after_fetch_timeout_fails_with_eio() {
-    let live = Live::in_process_with("tfs-placed-readonly-fill", |b| b.rig.locked(), SHORT).await;
-    let _ = live.place(vec![fs_at("jobs/1f3a/root")]);
-    let tool = live
-        .on_core(|core| {
-            walk(core, &["jobs", "1f3a", "root", "bin", "tool"])
-                .attr
-                .ino
-        })
-        .await;
-    std::fs::remove_file(live.bench.rig.config.path.join(".lock")).unwrap();
-    assert_eq!(live.cache.tick().unwrap(), Tick::Lost);
-    let opened = live
-        .on_core(move |core| open_cached(core, tool, false))
-        .await;
-    assert_eq!(opened, Err(Errno::Io));
-    assert_eq!(live.cache.tick().unwrap(), Tick::Took);
-    let opened = live
-        .on_core(move |core| open_cached(core, tool, false))
-        .await;
-    assert!(opened.is_ok(), "{opened:?}");
-}
-
-/// Asserts that the first open of a file of a placed tree whose span the node holds (filled
-/// before, as the whole pack of a job's output is on the node that wrote it) is answered at once,
-/// on the reader that took it, by a core in the node's process: not parked in the queue of the
-/// fetches, which every job of the node shares; it reads as its member of the pack, and the next
-/// open of it is answered from the span kept with the tree. An open of a file whose span the
-/// node does not hold is parked, since it waits for a fill.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_open_of_a_span_the_node_holds_is_answered_at_once_in_process() {
-    let live = Live::new("tfs-placed-now").await;
-    let _ = live.place(vec![fs_at("jobs/1f3a/root")]);
-    let (tool, other) = live
-        .on_core(|core| {
-            let bin = walk(core, &["jobs", "1f3a", "root", "bin"]).attr.ino;
-            let tool = found(core, bin, "tool").attr.ino;
-            (tool, found(core, bin, "other").attr.ino)
-        })
-        .await;
-    let parked = live.on_core(move |core| core.open_now(tool, false)).await;
-    assert!(parked.is_none(), "{parked:?}");
-    live.bench.fill(0).await;
-    let read_now = move |core: &Core| {
-        let Some(Ok(fh)) = core.open_now(tool, false) else {
-            return None;
-        };
-        let bytes = core.read(fh, 0, 10_000).unwrap();
-        core.release(fh);
-        Some(bytes)
-    };
-    let (first, again) = live
-        .on_core(move |core| (read_now(core), read_now(core)))
-        .await;
-    let want = Some(live.bench.pack.content(0).to_vec());
-    assert_eq!(first, want);
-    assert_eq!(again, want);
-    let parked = live.on_core(move |core| core.open_now(other, false)).await;
-    assert!(parked.is_none(), "{parked:?}");
-}
-
-/// Asserts that an open of a file whose span the node holds is parked, not failed, when the pack's
-/// file the node names cannot be opened now (gone from the cache's directory): the open asks the
-/// span on a thread of the fetches, which fills it again.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_held_span_whose_file_does_not_open_is_parked() {
-    let live = Live::new("tfs-placed-now-gone").await;
-    let _ = live.place(vec![fs_at("jobs/1f3a/root")]);
-    let tool = live
-        .on_core(|core| {
-            walk(core, &["jobs", "1f3a", "root", "bin", "tool"])
-                .attr
-                .ino
-        })
-        .await;
-    live.bench.fill(0).await;
-    let (_, offset, size) = &live.bench.pack.blobs[0];
-    let held = live
-        .bench
-        .store
-        .held_span(&live.bench.pack.key, *offset, *size);
-    std::fs::remove_file(held.expect("the span is held").path).unwrap();
-    let parked = live.on_core(move |core| core.open_now(tool, false)).await;
-    assert!(parked.is_none(), "{parked:?}");
-}
-
-/// Asserts that a core in process answers no open at once from a cache that does not hold the
-/// write role, though the span is in the index: the index of a read-only cache is the holder's as
-/// of its last read, so the open is parked and asks the span, which waits for the write role. Once
-/// the cache takes the lock again, the same open is answered at once.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_read_only_cache_answers_no_open_at_once() {
-    let live = Live::in_process_with("tfs-placed-now-ro", |b| b.rig.locked(), SHORT).await;
-    let _ = live.place(vec![fs_at("jobs/1f3a/root")]);
-    let tool = live
-        .on_core(|core| {
-            walk(core, &["jobs", "1f3a", "root", "bin", "tool"])
-                .attr
-                .ino
-        })
-        .await;
-    live.bench.fill(0).await;
-    std::fs::remove_file(live.bench.rig.config.path.join(".lock")).unwrap();
-    assert_eq!(live.cache.tick().unwrap(), Tick::Lost);
-    let parked = live.on_core(move |core| core.open_now(tool, false)).await;
-    assert!(parked.is_none(), "{parked:?}");
-    assert_eq!(live.cache.tick().unwrap(), Tick::Took);
-    let opened = live.on_core(move |core| core.open_now(tool, false)).await;
-    assert!(matches!(opened, Some(Ok(_))), "{opened:?}");
 }
 
 /// Asserts that a lookup of a location whose tree is attached holds the placement again when its

@@ -353,15 +353,10 @@ impl Wire {
         found.unwrap_or_else(|| panic!("no sample {series} in the cache's metrics"))
     }
 
-    /// The reads of the mount that joined a fill the cache already had running.
-    fn joins(&self) -> u64 {
-        self.metric("tierstore_cache_fill_joins_total{path=\"mount\"}")
-    }
-
     /// The trees the core keeps in memory once the run is detached: those of which the kernel
     /// holds a lookup, as far as the core counted.
     fn kept_after_detach(&self) -> usize {
-        let _ = self.rig.core.detach_tree(1);
+        self.rig.core.detach_tree(1);
         self.rig.core.trees_in_memory()
     }
 }
@@ -522,42 +517,53 @@ fn getattr_answers_the_attributes_and_readlink_the_target() {
     assert_eq!(file, reads(rustix::io::Errno::INVAL));
 }
 
-/// Asserts that an OPEN is a cached open (`FOPEN_KEEP_CACHE`, no backing id) with a handle, that a
-/// READ of the handle gives the file's bytes, that a RELEASE ends the open, that a READ of the
-/// closed handle is `EINVAL`, and that a file of no bytes opens and reads as empty.
+/// Asserts that an OPEN of a file with bytes of a tree that has no session of the read path is
+/// `EIO` and leaves no handle; that an OPEN of a file of no bytes is a cached open
+/// (`FOPEN_KEEP_CACHE`, no backing id) with a handle whose READ is empty, that a RELEASE ends the
+/// open, and that a READ of the closed handle is `EINVAL`.
 #[test]
-fn an_open_is_cached_and_its_reads_reach_the_core_until_it_is_released() {
+fn an_open_of_a_file_with_no_session_is_eio_and_an_empty_one_is_a_cached_open() {
     let wire = Wire::new("nodefs-open");
-    let opened = open_out(&wire.ask(op::OPEN, node(CC), &open_in(0)));
+    assert_eq!(
+        wire.error(op::OPEN, node(CC), &open_in(0)),
+        reads(rustix::io::Errno::IO)
+    );
+    assert_eq!(wire.rig.core.open_files(), 0);
+    let opened = open_out(&wire.ask(op::OPEN, node(EMPTY), &open_in(0)));
     assert_eq!(
         (opened.open_flags, opened.backing_id),
         (fopen::KEEP_CACHE, 0)
     );
     assert_eq!(wire.rig.core.open_files(), 1);
-    let read = wire.ask(op::READ, node(CC), &read_in(opened.fh, 0, 16));
-    let first: Vec<u8> = (0..16u32).map(|i| (i % 241) as u8).collect();
-    assert_eq!((read.error, read.body), (0, first));
-    let released = wire.ask(op::RELEASE, node(CC), &release_in(opened.fh));
+    let none = wire.ask(op::READ, node(EMPTY), &read_in(opened.fh, 0, 16));
+    assert_eq!((none.error, none.body.len()), (0, 0));
+    let released = wire.ask(op::RELEASE, node(EMPTY), &release_in(opened.fh));
     assert_eq!((released.error, released.body.len()), (0, 0));
     assert_eq!(wire.rig.core.open_files(), 0);
-    let closed = wire.error(op::READ, node(CC), &read_in(opened.fh, 0, 16));
+    let closed = wire.error(op::READ, node(EMPTY), &read_in(opened.fh, 0, 16));
     assert_eq!(closed, reads(rustix::io::Errno::INVAL));
-
-    let empty = open_out(&wire.ask(op::OPEN, node(EMPTY), &open_in(0)));
-    let none = wire.ask(op::READ, node(EMPTY), &read_in(empty.fh, 0, 16));
-    assert_eq!((none.error, none.body.len()), (0, 0));
 }
 
-/// Asserts that a READ that names a handle an earlier process gave out is made again as a cached
-/// open and answered, and that its RELEASE ends it.
+/// Asserts that a READ that names a handle an earlier process gave out is made again from its
+/// inode: an empty file is answered empty and its RELEASE ends the open; a file with bytes of a
+/// tree with no session is `EIO` and leaves no handle.
 #[test]
-fn a_read_of_a_handle_an_earlier_process_gave_out_is_answered() {
+fn a_read_of_a_handle_an_earlier_process_gave_out_is_made_again_or_is_eio() {
     let wire = Wire::new("nodefs-foreign-handle");
     let earlier = handle::make(7, 3);
-    let read = wire.ask(op::READ, node(A_H), &read_in(earlier, 0, 100));
-    assert_eq!((read.error, read.body), (0, b"int a;".to_vec()));
+    let read = wire.ask(op::READ, node(EMPTY), &read_in(earlier, 0, 100));
+    assert_eq!((read.error, read.body), (0, Vec::new()));
     assert_eq!(wire.rig.core.open_files(), 1);
-    assert_eq!(wire.error(op::RELEASE, node(A_H), &release_in(earlier)), 0);
+    assert_eq!(
+        wire.error(op::RELEASE, node(EMPTY), &release_in(earlier)),
+        0
+    );
+    assert_eq!(wire.rig.core.open_files(), 0);
+    let with_bytes = handle::make(7, 4);
+    assert_eq!(
+        wire.error(op::READ, node(A_H), &read_in(with_bytes, 0, 100)),
+        reads(rustix::io::Errno::IO)
+    );
     assert_eq!(wire.rig.core.open_files(), 0);
 }
 
@@ -847,9 +853,6 @@ mod session;
 
 #[path = "node_fs_kernel_tests.rs"]
 mod kernel;
-
-#[path = "node_fs_shared_read_tests.rs"]
-mod shared_reads;
 
 #[path = "node_fs_stall_tests.rs"]
 mod stall;

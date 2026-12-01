@@ -186,19 +186,18 @@ fn locked_cache(rig: &Rig) -> LocalCache {
     LocalCache::open_locked(config, backend, disk, clock).unwrap()
 }
 
-/// Asserts that while a hand-over waits for the unpin of a detach decided before it, which the
-/// node's cache does not take while it has no write role (it lost the lock of its directory), the
-/// readers still answer: a request the kernel sends once the quiesce waits is answered. Once the
-/// cache takes the lock again the unpin is made, the quiesce returns with the core held, reads
-/// nothing more, and a resume answers what waited. Catches a quiesce that stops the readers before
-/// it waits for the unpins, which leaves the mount answering nothing for as long as the cache has
-/// no write role.
+/// Asserts that while a hand-over waits for the announcement of the mount's placements to the
+/// node's cache, which the cache does not take while it has no write role (it lost the lock of its
+/// directory), the readers still answer: a request the kernel sends once the quiesce waits is
+/// answered. Once the cache takes the lock again the announcement is made, the quiesce returns
+/// with the core held, reads nothing more, and a resume answers what waited. Catches a quiesce
+/// that stops the readers before it waits for the announcement, which leaves the mount answering
+/// nothing for as long as the cache has no write role.
 #[test]
-fn the_readers_answer_while_a_hand_over_waits_for_an_unpin() {
-    let (rig, mut settings) = left_behind("tfs-rec-quiesce-unpin", false);
-    // Longer than the test: the unpin ends by the write role coming back, not by its wait.
+fn the_readers_answer_while_a_hand_over_waits_for_the_announcement() {
+    let (rig, mut settings) = left_behind("tfs-rec-quiesce-announce", false);
+    // Longer than the test: the announcement ends by the write role coming back, not by its wait.
     settings.fetch_timeout = Duration::from_secs(600);
-    let root = rig.upstream.built.lock().unwrap().root.clone();
     let cache = locked_cache(&rig);
     let calls = Calls {
         cache: cache.clone(),
@@ -207,8 +206,6 @@ fn the_readers_answer_while_a_hand_over_waits_for_an_unpin() {
     };
     let (device, kernel) = fakedev::pair();
     let running = Arc::new(adopt_over(&calls, &settings, device, false));
-    rig.reads(running.core());
-    let _ = attach_tree(running.core(), &root);
     // The cache loses its lock file: read-only until its next tick takes the lock again.
     std::fs::remove_file(rig.cache.join(".lock")).unwrap();
     assert_eq!(cache.tick().unwrap(), Tick::Lost);
@@ -216,24 +213,21 @@ fn the_readers_answer_while_a_hand_over_waits_for_an_unpin() {
         let _ = cache.tick();
     });
     let watchers = cache.mode_watchers();
-    let detaching = Arc::clone(&running);
-    let detach = std::thread::spawn(move || detaching.core().detach_tree(1));
-    until(|| cache.mode_watchers() > watchers);
+    running.core().tell_live_later().unwrap();
+    until(|| cache.mode_watchers() > watchers && running.core().announcing());
     let quiescing = Arc::clone(&running);
     let quiesce = std::thread::spawn(move || quiescing.quiesce());
-    // The quiesce waits for the unpin.
-    until(|| running.core().freeing_awaited());
     assert_eq!(
         running.reading_now(),
         Some(true),
-        "the readers stopped before the quiesce waited for the unpin"
+        "the readers stopped before the quiesce waited for the announcement"
     );
     kernel.getattr(7, ino::ROOT);
     answered(&kernel.reply(), 7);
     assert!(!quiesce.is_finished());
+    assert!(running.core().announcing());
     assert_eq!(cache.tick().unwrap(), Tick::Took);
     quiesce.join().unwrap();
-    assert!(detach.join().unwrap().is_empty());
     assert!(running.core().is_held());
     kernel.getattr(8, ino::ROOT);
     kernel.assert_silent();
@@ -260,8 +254,9 @@ fn the_offer_of_a_hand_over_is_copies_of_the_connection_and_the_control_socket()
     running.give_up();
 }
 
-/// Asserts the handles of a process before: a file open in it is read and released through the
-/// next, which makes the open again from the inode.
+/// Asserts the handles of a process before: a file open in it (an empty file: a tree with no
+/// session has no file the core reads) is read and released through the next, which makes the open
+/// again from the inode.
 #[test]
 fn a_file_open_across_a_takeover_is_read_and_released_by_the_next_process() {
     let (rig, settings) = left_behind("tfs-rec-handles", false);
@@ -269,14 +264,15 @@ fn a_file_open_across_a_takeover_is_read_and_released_by_the_next_process() {
     let (device, kernel) = fakedev::pair();
     let first = adopt(&rig, &settings, device, false);
     let _ = attach_tree(first.core(), &root);
-    let header = ino::of(1, 7);
+    let header = ino::of(1, 5);
     kernel.open(1, header);
     let opened = kernel.reply();
     answered(&opened, 1);
     let fh = opened.handle();
     kernel.read(2, header, (fh, 0, 6));
     let first_read = kernel.reply();
-    assert_eq!(first_read.body, b"int a;");
+    answered(&first_read, 2);
+    assert_eq!(first_read.body, b"");
     first.quiesce();
     let copy = first.device().unwrap();
     drop(first);
@@ -287,7 +283,7 @@ fn a_file_open_across_a_takeover_is_read_and_released_by_the_next_process() {
     kernel.read(3, header, (fh, 2, 100));
     let second_read = kernel.reply();
     answered(&second_read, 3);
-    assert_eq!(second_read.body, b"t a;");
+    assert_eq!(second_read.body, b"");
     assert_eq!(next.core().open_files(), 1);
     kernel.release(4, header, fh);
     answered(&kernel.reply(), 4);
@@ -363,7 +359,8 @@ fn a_takeover_of_a_connection_with_passthrough_answers_cached_opens_and_leaves_t
     let (device, kernel) = fakedev::pair();
     let running = adopt(&rig, &settings, device, false);
     let _ = attach_tree(running.core(), &root);
-    for (unique, node) in [(1, ino::of(1, 4)), (2, ino::of(1, 7))] {
+    // Files of no bytes: a file with bytes of a tree with no session is `EIO` to open.
+    for (unique, node) in [(1, ino::of(1, 5)), (2, ino::of(1, 5))] {
         kernel.open(unique, node);
         let opened = kernel.reply();
         answered(&opened, unique);

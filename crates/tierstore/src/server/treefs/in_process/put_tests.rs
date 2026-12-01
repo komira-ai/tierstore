@@ -14,8 +14,8 @@ use tracing::subscriber::{DefaultGuard, set_default};
 
 use super::{answer, send};
 use crate::server::build_info::stderr_log::LineLog;
-use crate::server::local_cache::blob_path;
 use crate::server::local_cache::pack_testing::Pack;
+use crate::server::local_cache::testing::blob_path;
 use crate::server::local_cache::testing::{Quirk, Rig, until};
 use crate::server::put_ingest::chunks::chunks;
 use crate::{Backend as _, Error, Op, TreeDigest};

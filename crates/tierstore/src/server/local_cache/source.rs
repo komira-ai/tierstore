@@ -1,12 +1,12 @@
-//! Fills asked for by the file system's core, which calls them in this process
-//! (`treefs/in_process.rs`): a blob that lies inside a larger object of the upstream.
+//! Fills of a blob that lies inside a larger object of the upstream, which the file system's core
+//! no longer asks for (it reads a file only through its tree's session): they are public API
+//! until the fill path is deleted.
 //!
 //! - [`LocalCache::fill_blob`] reads `size` bytes from `offset` of the upstream object `from`,
 //!   hashes them as they pass, and keeps them as the entry named by `<sha256>` (the name of the
 //!   object `cas/l/<sha256>`) if they hash to `<sha256>`. The entry is the same one the S3 front
 //!   keeps for that object: one entry and one fill for a digest, whichever path asks. A blob cut
-//!   out of a larger object is of origin `span`, which the S3 front does not serve as an object;
-//!   the core opens its file at the path the layout gives the name ([`blob_path`]).
+//!   out of a larger object is of origin `span`, which the S3 front does not serve as an object.
 //! - [`LocalCache::touch_blobs`] counts blobs as used now, for the cache's order of eviction.
 //!
 //! These fills have a pool of permits of their own (`fill_socket_concurrency`) and wait for one
@@ -37,7 +37,7 @@ use super::{Inner, LocalCache, Mode, locked};
 
 /// A blob that lies inside an object of the upstream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::server) struct Blob<'a> {
+pub struct Blob<'a> {
     /// The SHA-256 the bytes must have, as sixty-four lower-case hex digits.
     pub sha256: &'a str,
     /// The bytes of the blob, above 0.
@@ -51,7 +51,7 @@ pub(in crate::server) struct Blob<'a> {
 /// Why a fill asked for by the core left nothing in the cache. The text is the words of the
 /// failure.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub(in crate::server) enum FillError {
+pub enum FillError {
     /// The upstream failed, refused the request (403: it does not accept this node's key) or has
     /// no such object; the number is the HTTP status that stands for the failure.
     #[error("upstream {0}")]
@@ -97,13 +97,6 @@ pub(super) fn status_of(error: &Error) -> u16 {
 /// The key of the object the entry named by `sha256` stands for.
 pub(super) fn object_key(sha256: &str) -> String {
     format!("cas/l/{sha256}")
-}
-
-/// The path of the file of the blob `sha256` under the cache directory `root`, where the
-/// core opens it once a fill has been answered `ok`: the file of the entry named by
-/// the digest, the same one a whole object `cas/l/<sha256>` has.
-pub(in crate::server) fn blob_path(root: &std::path::Path, sha256: &str) -> std::path::PathBuf {
-    data_path(root, sha256)
 }
 
 /// What a request for a fill is about.
@@ -243,7 +236,7 @@ impl LocalCache {
     ///
     /// # Errors
     /// Why nothing was kept: see [`FillError`].
-    pub(in crate::server) async fn fill_blob(&self, blob: &Blob<'_>) -> Result<(), FillError> {
+    pub async fn fill_blob(&self, blob: &Blob<'_>) -> Result<(), FillError> {
         let inner = &self.inner;
         if blob.size > inner.config.budget {
             return Err(FillError::NoSpace);
@@ -262,7 +255,7 @@ impl LocalCache {
     /// Counts the blobs and whole objects of these digests as used now, for the order of
     /// eviction. A digest the cache does not hold is passed over; so is every one in a cache
     /// that is read-only.
-    pub(in crate::server) fn touch_blobs<'a>(&self, sha256s: impl IntoIterator<Item = &'a str>) {
+    pub fn touch_blobs<'a>(&self, sha256s: impl IntoIterator<Item = &'a str>) {
         let inner = &self.inner;
         if !inner.read_write() {
             return;

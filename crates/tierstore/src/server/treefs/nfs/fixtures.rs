@@ -59,8 +59,8 @@ pub(super) fn attached(name: &str) -> (Rig, String) {
 }
 
 /// A file system over the core of `rig`.
-pub(super) fn fs_of(rig: &Rig, settings: &NfsSettings, patience: Patience) -> TreeNfs {
-    TreeNfs::new(Arc::clone(&rig.core), settings, patience, EPOCH)
+pub(super) fn fs_of(rig: &Rig, patience: Patience) -> TreeNfs {
+    TreeNfs::new(Arc::clone(&rig.core), patience, EPOCH)
 }
 
 /// The credential of a call by `uid` and `gid`, and the groups `gids`, as the client sends it.
@@ -85,18 +85,7 @@ pub(super) fn failed<T: std::fmt::Debug>(result: Result<T, nfsserve::nfs::nfssta
 
 /// A file system over `core`.
 pub(super) fn fs_over(core: Arc<crate::server::treefs::core::Core>, patience: Patience) -> TreeNfs {
-    TreeNfs::new(core, &NfsSettings::default(), patience, EPOCH)
-}
-
-/// The bytes of the blob of `length` bytes that the rig's upstream holds.
-pub(super) fn blob_of(rig: &Rig, length: usize) -> Vec<u8> {
-    let built = rig.upstream.built.lock().unwrap();
-    built
-        .blobs
-        .values()
-        .find(|bytes| bytes.len() == length)
-        .cloned()
-        .unwrap()
+    TreeNfs::new(core, patience, EPOCH)
 }
 
 /// The names of the entries of a listing.
