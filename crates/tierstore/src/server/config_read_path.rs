@@ -29,9 +29,9 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use super::super::config::{ConfigError, invalid, require, within};
+use super::super::config::{ConfigError, TierParts, invalid, require, within};
 use super::super::config_units::Size;
-use super::CacheSettings;
+use super::super::local_cache::CacheConfig;
 use crate::server::boot_source::BootSource;
 
 /// The name of the table.
@@ -96,19 +96,20 @@ pub(in crate::server) fn read_path_of(
     }))
 }
 
-/// The settings of the build node `cache` with the read path `read` of its `[cache]` table, or,
-/// without the table, the read path of the local cache (see the module), checked against its
-/// upstream: a build node reads its cold store with ranged GETs that carry `If-Match`, so the
-/// cold store is of kind `s3` whether or not the file has `[cache]`.
+/// The read path of a build node whose cold store is `upstream` and whose local cache is `cache`:
+/// `read`, the one of its `[cache]` table, or, without the table, the local cache's (see the
+/// module). A build node reads its cold store with ranged GETs that carry `If-Match`, so the cold
+/// store is of kind `s3` whether or not the file has `[cache]`.
 ///
 /// # Errors
 /// [`ConfigError::Invalid`] naming `cold_store.kind` and the kind the file gave, when the cold
 /// store is not of kind `s3`.
 pub(in crate::server) fn over_upstream(
     read: Option<ReadPath>,
-    mut cache: CacheSettings,
-) -> Result<CacheSettings, ConfigError> {
-    let kind = cache.upstream.spec.split(':').next().unwrap_or_default();
+    upstream: &TierParts,
+    cache: &CacheConfig,
+) -> Result<ReadPath, ConfigError> {
+    let kind = upstream.spec.split(':').next().unwrap_or_default();
     if kind != "s3" {
         let why = format!(
             "a build node reads its cold store with ranged GETs that carry If-Match: it needs \
@@ -116,13 +117,12 @@ pub(in crate::server) fn over_upstream(
         );
         return Err(invalid("cold_store.kind", why));
     }
-    cache.read_path = Some(read.unwrap_or_else(|| ReadPath {
-        root: cache.cache.path.clone(),
-        budget: cache.cache.budget,
+    Ok(read.unwrap_or_else(|| ReadPath {
+        root: cache.path.clone(),
+        budget: cache.budget,
         shared: true,
         boot: BootSource::system(),
-    }));
-    Ok(cache)
+    }))
 }
 
 #[cfg(test)]

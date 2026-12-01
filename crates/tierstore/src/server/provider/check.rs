@@ -45,10 +45,10 @@ pub(in crate::server) const RUN: &str = "js.tierstore-verify";
 /// The first part of the key of the check's pack, before the hex of its SHA-256.
 pub(in crate::server) const PACK_PREFIX: &str = "cas/check/";
 
-/// The bytes of the executable file of both trees.
+/// The bytes of the executable file of the tree.
 const TOOL: &[u8] = b"#!/bin/sh\n# tierstore update check: read back through the mount\nexit 0\n";
 
-/// The bytes of the plain file of both trees.
+/// The bytes of the plain file of the tree.
 const DATA: &[u8] = b"tierstore update check: the bytes of a file the provider placed\n";
 
 /// The bytes of `variant` in the tree.

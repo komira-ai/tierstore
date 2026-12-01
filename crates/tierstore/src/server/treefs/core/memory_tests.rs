@@ -10,6 +10,7 @@ use super::{SLOW_READ_MS, STOPPED, said};
 use crate::server::treefs::core::placed::Unread;
 use crate::server::treefs::core::said::SAY_EVERY_MS;
 use crate::server::treefs::ino;
+use crate::server::treefs::locked;
 use crate::server::treefs::testing::{Logged, Rig, TREE_IDLE, logged, sample, until};
 use std::sync::atomic::Ordering;
 
@@ -461,4 +462,34 @@ fn the_failed_reads_of_a_tree_are_said_once_in_ten_seconds_with_the_count_not_sa
     drop(guard);
     assert_eq!(core.times_read(1), 8);
     assert_eq!(log.text().lines().count(), 3);
+}
+
+/// Asserts that a tree the table of tree numbers names by a key that is no placement's (a tree the
+/// release before attached by its digest) is read by no one, on a core as the process builds it,
+/// which has no test hook to read such a tree: a `getattr` and a lookup below its root are `EIO`,
+/// the upstream is asked for nothing, and the first of them says at warn that the tree was attached
+/// by its digest, which this release does not serve, word for word; the second, at the same time,
+/// says nothing. Catches a read that makes a tree of a key it cannot place, or answers it `ENOENT`
+/// as a placement that has ended.
+#[test]
+fn a_tree_the_table_names_by_a_digest_is_an_io_error_and_is_not_read() {
+    let (rig, bin) = attached("tfs-memory-digest-key");
+    out_of_memory(&rig, bin);
+    let asked = rig.upstream.asked("fill").len();
+    *locked(&rig.core.hooks.read) = None;
+    let root = rig.upstream.built.lock().unwrap().root.clone();
+    let why =
+        format!("the tree {root} was attached by its digest, which this release does not serve");
+    let log = Logged::default();
+    let guard = logged(&log, tracing::Level::WARN);
+    assert_eq!(rig.core.getattr(root_ino()), Err(Errno::Io));
+    assert_eq!(
+        log.text(),
+        format!("{}\n", read_line(&rig, 1, "failed", &why))
+    );
+    assert_eq!(rig.core.lookup(root_ino(), "bin").err(), Some(Errno::Io));
+    drop(guard);
+    assert_eq!(rig.core.times_read(1), 2);
+    assert_eq!(log.text().lines().count(), 1, "{}", log.text());
+    assert_eq!(rig.upstream.asked("fill").len(), asked);
 }

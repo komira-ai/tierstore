@@ -337,7 +337,6 @@ fn the_update_check_passes_on_the_linux_build_nodes_file_over_fuse() {
         .unwrap();
     let cold = runtime.block_on(FakeS3::start());
     let settings = settings_on(dir.path(), cold.endpoint());
-    assert!(settings.read_path.is_some(), "a read path");
     let socket = dir.path().join("state/provider.sock");
     let mountpoint = settings.fs.as_ref().unwrap().mountpoint.clone();
     with_fuse(|| {

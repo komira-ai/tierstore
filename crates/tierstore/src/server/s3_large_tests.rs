@@ -55,7 +55,7 @@ fn on_own_boot(dir: &TestDir, text: &str) -> CacheSettings {
     let mut settings = cache_settings(text);
     let boot = dir.path().join("boot_id");
     std::fs::write(&boot, "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0\n").unwrap();
-    settings.read_path.as_mut().unwrap().boot = BootSource::of(&boot, "false", &[]);
+    settings.read_path.boot = BootSource::of(&boot, "false", &[]);
     settings.cache.free_floor = 0;
     settings
 }

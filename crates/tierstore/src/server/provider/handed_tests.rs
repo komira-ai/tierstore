@@ -79,7 +79,7 @@ async fn a_successor_over_a_cache_of_many_objects_mounts_without_reading_them_ag
     cache.clock.set(LATER_MS);
     let successor = cache.locked();
     let _read_path = read_path(&successor, "prov-handed-served");
-    let provider = Provider::with(
+    let provider = Provider::over(
         Bench::reopen(successor.clone()),
         successor.clone(),
         settings(),

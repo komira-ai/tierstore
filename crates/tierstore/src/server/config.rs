@@ -56,8 +56,7 @@ use super::cli::{
     DEFAULT_PUT_PERMIT_WAIT, DEFAULT_REGION,
 };
 use super::cli_heartbeat::HeartbeatFlags;
-use super::config_cache::read_path::{CacheTable, over_upstream, read_path_of};
-use super::config_cache::{CacheSettings, LocalCacheTable};
+use super::config_cache::{CacheSettings, LocalCacheTable, read_path};
 use super::config_combined::{CombinedSettings, combined};
 #[path = "config_cold.rs"]
 pub(super) mod cold;
@@ -314,7 +313,7 @@ pub(super) struct File {
     pub trees: Option<TreesTable>,
     /// The new cache of a build node (see `config_read_path`).
     #[serde(default)]
-    pub cache: Option<CacheTable>,
+    pub cache: Option<read_path::CacheTable>,
 }
 
 /// `[server]`: what the process is, its limits, and two retired no-op `grant_*` keys. A key that
@@ -699,7 +698,7 @@ pub(super) fn settings(
     }
     let listed = with_legacy(interface, server.listen.take(), oci)?;
     let fronts = interfaces(&listed)?;
-    let read_path = read_path_of(read_table, hot_store.is_none() && local_cache.is_some())?;
+    let read = read_path::read_path_of(read_table, hot_store.is_none() && local_cache.is_some())?;
     match (hot_store, cold_store, local_cache) {
         (Some(hot), Some(cold), None) => {
             check_policies(&policy, false)?;
@@ -708,8 +707,9 @@ pub(super) fn settings(
             Ok(Settings::Storage(Box::new(cli)))
         }
         (None, Some(cold), Some(cache)) => {
-            let cache = CacheSettings::new(server, (cache, cold), fronts, &policy, per_run, trees)?;
-            Ok(Settings::Cache(Box::new(over_upstream(read_path, cache)?)))
+            let extra = (trees, read);
+            let cache = CacheSettings::new(server, (cache, cold), fronts, &policy, per_run, extra)?;
+            Ok(Settings::Cache(Box::new(cache)))
         }
         (Some(hot), Some(cold), Some(cache)) => {
             no_tree_store(&fronts, "a storage node with a cache")?;

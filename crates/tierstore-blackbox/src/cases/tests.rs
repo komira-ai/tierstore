@@ -282,17 +282,14 @@ async fn t3_fails_a_memory_that_does_not_level_off() {
     let mut model = Model::healthy();
     model.leak_per_read = 5 << 20;
     let out = against(Case::Stall, &mut model).await;
-    assert_eq!(out.failures.len(), 1, "{:?}", out.failures);
-    assert!(
-        out.failures[0].starts_with("the resident memory grew "),
-        "{:?}",
-        out.failures
-    );
-    assert!(
-        out.failures[0]
-            .ends_with("MiB over the last 60s of the stall, over 32 MiB: it did not level off"),
-        "{:?}",
-        out.failures
+    // The model's memory grows by 5 MiB at each read, and it is read every 5 s from the idle read
+    // (205 MiB) on: 450 MiB at 240 s, where the last 60 s of the 300 s stall begin, to 510 MiB at
+    // 300 s.
+    assert_eq!(
+        out.failures,
+        [
+            "the resident memory grew 60 MiB over the last 60s of the stall, over 32 MiB: it did not level off"
+        ]
     );
 }
 

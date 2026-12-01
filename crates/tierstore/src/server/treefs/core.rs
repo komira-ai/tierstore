@@ -332,7 +332,7 @@ impl Core {
 
     /// Notes that a request of the kind `what` was served.
     #[cfg(test)]
-    fn note(&self, what: &'static str) {
+    pub(super) fn note(&self, what: &'static str) {
         locked(&self.served).push(what);
     }
 
@@ -654,8 +654,6 @@ impl Core {
     /// that is read here, said on stderr (`Core::unreadable`).
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn read(&self, fh: u64, offset: u64) -> Result<Vec<u8>, Errno> {
-        #[cfg(test)]
-        self.note("read");
         let handle = self.handles.get(fh).ok_or(Errno::Inval)?;
         match handle.as_ref() {
             Handle::Empty => Ok(Vec::new()),

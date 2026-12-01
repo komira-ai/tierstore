@@ -12,12 +12,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use bytes::Bytes;
+#[cfg(target_os = "linux")]
+use tierstore_list::TreeListL2;
 use tierstore_testkit::dir::TestDir;
 
 use crate::server::local_cache::LocalCache;
+#[cfg(target_os = "linux")]
+use crate::server::local_cache::served::testing::Served;
 use crate::server::local_cache::trees::testing::Bench;
+#[cfg(target_os = "linux")]
+use crate::server::local_cache::trees::testing::{fs_at, image_request_of};
 use crate::server::local_cache::trees::{Created, Location, TreeStore};
+#[cfg(target_os = "linux")]
+use crate::server::provider::testing::sidecar_of;
 use crate::{Clock, Mono};
+#[cfg(target_os = "linux")]
+use crate::{TreeDigest, TreeList};
 
 #[cfg(target_os = "linux")]
 use super::config::FsSettings;
@@ -141,6 +153,25 @@ impl Live {
             nfs: super::nfs::config::NfsSettings::default(),
             put: None,
         }
+    }
+
+    /// Places `list` at the fs location `at` of the node's tree store, and has the read path of
+    /// `served` know its tree at that location (the tree's session is opened by the caller); the
+    /// tree's digest.
+    #[cfg(target_os = "linux")]
+    pub(in crate::server) fn place_served(
+        &self,
+        served: &Served,
+        list: &TreeList,
+        at: &str,
+    ) -> TreeDigest {
+        let request = image_request_of(list, vec![fs_at(at)]);
+        let digest = request.digest;
+        self.bench.store.create_image(request).expect("placed");
+        let v2 = Bytes::from(list.encode_v2().expect("an encoding"));
+        let l2 = TreeListL2::open(sidecar_of(&self.bench.pack, &v2)).expect("a list");
+        served.trees.known(digest, at, Arc::new(l2));
+        digest
     }
 
     /// What a core asks: the cache and the tree store in process, each request waiting

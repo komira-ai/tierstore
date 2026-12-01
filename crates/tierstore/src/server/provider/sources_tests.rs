@@ -414,7 +414,7 @@ async fn after_a_restart_the_placements_are_found_by_their_paths() {
     let rig = Rig::new("prov-restart").await;
     rig.mounted("js.1", 0).await;
     rig.mounted("js.2", 0).await;
-    let restarted = Provider::with(
+    let restarted = Provider::over(
         rig.bench.store.clone(),
         rig.bench.rig.cache.clone(),
         settings(),
@@ -449,7 +449,7 @@ async fn a_placement_above_a_sources_path_is_not_the_sources() {
         .store
         .create(bench.request(vec![fs_at(parent)]))
         .unwrap();
-    let provider = Provider::with(bench.store.clone(), bench.rig.cache.clone(), settings());
+    let provider = Provider::over(bench.store.clone(), bench.rig.cache.clone(), settings());
     let answer = provider.mount(source("js.1", 0)).await.unwrap_err();
     assert_eq!(unavailable(answer), "the source is not prepared here");
     assert_eq!(provider.release(source("js.1", 0)), Ok(()));
@@ -465,7 +465,8 @@ async fn a_release_the_store_cannot_make_is_unavailable() {
     rig.mounted("js.1", 0).await;
     let holder = rig.bench.rig.locked();
     let waiting = rig.bench.rig.locked();
-    let provider = Provider::with(Bench::reopen(waiting.clone()), waiting, settings());
+    let store = Bench::reopen(waiting.clone());
+    let provider = Provider::with(store, (waiting, rig.served.trees.clone()), settings());
     let answer = provider.release(source("js.1", 0)).unwrap_err();
     assert_eq!(
         unavailable(answer),
@@ -510,7 +511,8 @@ async fn a_sweep_the_store_cannot_make_is_unavailable() {
     rig.mounted("js.1", 0).await;
     let holder = rig.bench.rig.locked();
     let waiting = rig.bench.rig.locked();
-    let provider = Provider::with(Bench::reopen(waiting.clone()), waiting, settings());
+    let store = Bench::reopen(waiting.clone());
+    let provider = Provider::with(store, (waiting, rig.served.trees.clone()), settings());
     let answer = provider.sweep(AGENT, &[], &[]).unwrap_err();
     assert!(unavailable(answer).starts_with("the placement was not released: "));
     drop(holder);
@@ -522,7 +524,7 @@ async fn a_sweep_the_store_cannot_make_is_unavailable() {
 async fn a_source_prepared_again_after_a_restart_is_mounted() {
     let rig = Rig::new("prov-restart-prepare").await;
     rig.mounted("js.1", 0).await;
-    let restarted = Provider::with(
+    let restarted = Provider::over(
         rig.bench.store.clone(),
         rig.bench.rig.cache.clone(),
         settings(),

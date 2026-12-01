@@ -9,19 +9,15 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bytes::Bytes;
-use tierstore_list::TreeListL2;
 use tsfuse::abi::InitFlags;
 
 use crate::server::local_cache::served::Session;
 use crate::server::local_cache::served::testing::Served;
-use crate::server::local_cache::trees::testing::{fs_at, image_request_of};
-use crate::server::provider::testing::sidecar_of;
 use crate::server::treefs::core::FIXED_MTIME;
 use crate::server::treefs::live_testing::Live;
 use crate::server::treefs::serving::Serving;
 use crate::server::treefs::testing::{sha, with_fuse};
-use crate::{ListEntry, ListKind, Mode, TreeDigest, TreeList};
+use crate::{ListEntry, ListKind, Mode, TreeDigest};
 
 /// The fs location the tree of a [`Mounted`] is placed at: below a directory the mount passes
 /// through.
@@ -47,18 +43,6 @@ fn me() -> (u32, u32) {
         rustix::process::geteuid().as_raw(),
         rustix::process::getegid().as_raw(),
     )
-}
-
-/// Places `list` at the fs location `at` of the node's tree store of `live`, and has the read path
-/// know its tree at that location; the tree's digest.
-fn place(live: &Live, served: &Served, list: &TreeList, at: &str) -> TreeDigest {
-    let request = image_request_of(list, vec![fs_at(at)]);
-    let digest = request.digest;
-    live.bench.store.create_image(request).expect("placed");
-    let v2 = Bytes::from(list.encode_v2().expect("an encoding"));
-    let l2 = TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).expect("a list");
-    served.trees.known(digest, at, Arc::new(l2));
-    digest
 }
 
 /// A file of no bytes, `path`.
@@ -88,7 +72,7 @@ fn mounted_over(name: &str, make: fn(&str, u64, u64) -> Served, extra: Vec<ListE
         assert!(live.cache.serve_trees(served.trees.clone()));
         let mut list = live.bench.list();
         list.entries.extend(extra);
-        let digest = place(&live, &served, &list, AT);
+        let digest = live.place_served(&served, &list, AT);
         let session = served.trees.open(&digest).await.expect("a session");
         (live, served, session)
     });
@@ -247,7 +231,7 @@ fn the_namespace_can_be_passed_through_and_not_listed_and_a_tree_resolves_at_the
             .retain(|entry| entry.path == "bin/other" || entry.path == "empty");
         {
             let _entered = m.runtime.enter();
-            let _ = place(&m.live, &m.read_path, &list, "jobs/two");
+            let _ = m.live.place_served(&m.read_path, &list, "jobs/two");
         }
         assert_eq!(names(&later), ["bin", "empty"].map(str::to_owned));
         assert_eq!(m.live.core.implicit().len(), 1);
@@ -255,7 +239,8 @@ fn the_namespace_can_be_passed_through_and_not_listed_and_a_tree_resolves_at_the
 }
 
 /// Asserts that what is below a tree's root is kept by the kernel: a name that is there, a name
-/// that is not (a negative entry) and a link's target cost the core one request each.
+/// that is not (a negative entry), a link's target and the bytes of a file read twice cost the
+/// core one request each, and the second open of a file is a request and its read is not.
 #[test]
 fn what_is_below_a_tree_root_is_asked_of_the_core_once() {
     with_mount("tfs-fuse-cache", |m| {
@@ -274,6 +259,12 @@ fn what_is_below_a_tree_root_is_asked_of_the_core_once() {
         }
         assert_eq!(m.served("lookup"), lookups);
         assert_eq!(m.served("readlink"), links);
+        let first = std::fs::read(m.at("bin/tool")).unwrap();
+        let second = std::fs::read(m.at("bin/tool")).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first, m.blob(0));
+        assert_eq!(m.served("open"), 2);
+        assert_eq!(m.served("read"), 1);
     });
 }
 
@@ -397,13 +388,16 @@ fn a_directory_too_large_for_one_reply_is_listed_whole() {
 }
 
 /// Asserts that a mount never asks the kernel for passthrough, whatever the kernel offers, and so
-/// leaves the stack depth 0, on which the job's overlay stacks.
+/// leaves the stack depth 0, on which the job's overlay stacks; and that every open is a cached
+/// one: the reads of a file reach the frontend, which answers them through the tree's session.
 #[test]
 fn a_mount_does_not_ask_for_passthrough() {
     with_mount("tfs-fuse-no-passthrough", |m| {
         let outcome = m.serving.as_ref().unwrap().outcome();
         assert!(!outcome.flags.contains(InitFlags::PASSTHROUGH));
         assert_eq!(outcome.max_stack_depth, 0);
+        assert_eq!(std::fs::read(m.at("bin/tool")).unwrap(), m.blob(0));
+        assert!(m.served("read") > 0);
     });
 }
 

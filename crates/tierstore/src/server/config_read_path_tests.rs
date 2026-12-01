@@ -34,15 +34,15 @@ fn a_cache_table_gives_the_root_and_the_budget() {
     let settings = cache_settings(&file(&dir, "root = \"/srv/cache\"\nbudget = \"185GiB\""));
     assert_eq!(
         settings.read_path,
-        Some(ReadPath {
+        ReadPath {
             root: PathBuf::from("/srv/cache"),
             budget: 185 << 30,
             shared: false,
             boot: BootSource::system(),
-        })
+        }
     );
     let one = cache_settings(&file(&dir, "root = \"/srv/cache\"\nbudget = \"1B\""));
-    assert_eq!(one.read_path.unwrap().budget, 1);
+    assert_eq!(one.read_path.budget, 1);
 }
 
 /// Asserts that a build node's file without `[cache]`, over an S3 cold store, has the read path of
@@ -54,14 +54,14 @@ fn a_file_without_the_table_has_the_read_path_of_its_local_cache() {
     let settings = cache_settings(&file(&dir, ""));
     assert_eq!(
         settings.read_path,
-        Some(ReadPath {
+        ReadPath {
             root: dir.path().join("cache"),
             budget: 64 << 20,
             shared: true,
             boot: BootSource::system(),
-        })
+        }
     );
-    assert_eq!(settings.read_path.unwrap().root, settings.cache.path);
+    assert_eq!(settings.read_path.root, settings.cache.path);
 }
 
 /// Asserts that a missing root, a relative root, a missing budget and a zero budget are each
@@ -129,14 +129,14 @@ fn a_build_node_over_a_cold_store_not_s3_is_refused() {
 fn a_build_node_over_a_cold_store_s3_loads() {
     let dir = TestDir::under(std::env::temp_dir(), "tsreadpath-s3");
     let with = cache_settings(&file(&dir, "root = \"/srv/cache\"\nbudget = \"1GiB\""));
-    assert!(with.read_path.is_some());
+    assert!(!with.read_path.shared);
     assert!(
         with.upstream.spec.starts_with("s3:"),
         "{}",
         with.upstream.spec
     );
     let without = cache_settings(&file(&dir, ""));
-    assert!(without.read_path.is_some_and(|read| read.shared));
+    assert!(without.read_path.shared);
 }
 
 /// Asserts that the table is refused, naming `cache`, in a file that is not a build node's (a
@@ -172,7 +172,7 @@ fn an_unknown_key_of_the_table_is_one_warning() {
         warnings,
         ["tierstore: config key cache.shared_socket is not known to this release and is ignored"]
     );
-    assert_eq!(cache_settings(&text).read_path.unwrap().budget, 1 << 30);
+    assert_eq!(cache_settings(&text).read_path.budget, 1 << 30);
 }
 
 /// Asserts that the page of the configuration names every key of `[cache]` as `cache.<key>`, the

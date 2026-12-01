@@ -5,11 +5,11 @@
 //! A start, in order: the runtime directory and the mount point are made; the runtime directory
 //! gets a table of tree numbers (afresh, or, for an NFS mount that outlives the server, the one the
 //! mount of this boot left, see [`Identity`]); the core is made, calling the node's cache and tree
-//! store it is given (`fills.rs`: `Calls`); the thread is started that tells the cache which
-//! trees are attached, so that it drops the pins of any other, once the cache answers
-//! (`core/live.rs`: the start does not wait for it); and the control socket is bound. The
-//! attachments file of an earlier release, if the runtime directory has one, is neither read nor
-//! written: no tree is attached by digest any more (`control.rs`).
+//! store it is given (`fills.rs`: `Calls`); the thread is started that tells the cache the
+//! placements of the trees attached, so that the tree store ends every other hold of this mount,
+//! once the cache answers (`core/live.rs`: the start does not wait for it); and the control socket
+//! is bound. The attachments file of an earlier release, if the runtime directory has one, is
+//! neither read nor written: no tree is attached by digest any more (`control.rs`).
 //!
 //! The pieces a process that takes a connection over also needs (the directories, the core over a
 //! table that was read, the control socket's error) are here too: `run.rs` calls them.
@@ -96,7 +96,8 @@ pub(super) fn io(what: impl Into<String>) -> impl FnOnce(std::io::Error) -> Star
     move |source| StartError::Io { what, source }
 }
 
-/// An id for this mount: sixteen random bytes as hex, which the pins are made under.
+/// An id for this mount: sixteen random bytes as hex, which the holds of its placements are made
+/// under.
 #[cfg(any(target_os = "linux", test))]
 fn new_mount_id() -> Result<String, StartError> {
     let mut bytes = [0u8; 16];
@@ -115,7 +116,7 @@ pub(super) enum Identity {
     Fresh,
     /// The mount of this boot, which a restart of the server does not end: the table of tree
     /// numbers is reopened when it is of this epoch (a nonzero hash of the boot), and the mount id
-    /// is the epoch, so that the pins of the earlier start stay this mount's (NFS).
+    /// is the epoch, so that the holds of the earlier start's placements stay this mount's (NFS).
     Boot(u32),
 }
 
@@ -188,7 +189,7 @@ pub(super) fn control_error(settings: &FsSettings) -> impl FnOnce(std::io::Error
 pub(super) struct Setup {
     /// The core a frontend serves from.
     pub core: Arc<Core>,
-    /// The id of this mount, which the pins are made under.
+    /// The id of this mount, which the holds of its placements are made under.
     #[cfg(target_os = "linux")]
     pub mount_id: String,
     /// The control socket; it is closed when this is dropped.

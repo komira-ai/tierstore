@@ -121,7 +121,11 @@ async fn the_start_line_states_the_mode() {
         fetch_timeout: DEFAULT_FETCH_TIMEOUT,
         served: true,
     };
-    let provider = Provider::new(rig.bench.store.clone(), rig.bench.rig.cache.clone(), &flags);
+    let provider = Provider::new(
+        rig.bench.store.clone(),
+        (rig.bench.rig.cache.clone(), rig.served.trees.clone()),
+        &flags,
+    );
     assert_eq!(
         provider.shared.store.config().prepare_prefetch,
         PreparePrefetch::None

@@ -229,6 +229,8 @@ pub(in crate::server) mod testing;
 #[cfg(test)]
 mod tiered_tests;
 #[cfg(test)]
+pub(in crate::server) mod tree_testing;
+#[cfg(test)]
 mod upstream_counts_tests;
 #[cfg(test)]
 mod write_front_tests;

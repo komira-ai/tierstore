@@ -1,20 +1,15 @@
 //! A tree the read path cannot serve: a session that cannot be opened is `UNAVAILABLE` and the
 //! source stays held, so that the next `Mount` opens it again (at the preparation, and at the first
-//! `Mount` with `trees.prepare_prefetch = "none"`); and a provider over a cache with no read path
-//! answers every `Prepare` and `Mount` `UNAVAILABLE` with the reason `no read path`.
+//! `Mount` with `trees.prepare_prefetch = "none"`).
 
 use tierstore_fetch_api::entry::{EntryError, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::ids::PackId;
 use tierstore_fetch_api::list::ListL2 as _;
 use tierstore_list::TreeListL2;
 
-use super::sources::NO_READ_PATH;
-use super::testing::{AGENT, READ_ONLY, Rig, list_of, settings, sidecar_of, source, unavailable};
-use super::{Provider, ProviderError};
+use super::testing::{READ_ONLY, Rig, list_of, sidecar_of, source, unavailable};
 use crate::server::local_cache::LocalCache;
-use crate::server::local_cache::trees::testing::Bench;
 use crate::server::local_cache::trees::{PreparePrefetch, TreesConfig};
-use crate::tree_list_key;
 
 /// The pack of the rig's tree as its L2 list names it, and its size.
 fn rig_pack(rig: &Rig) -> (PackId, u64) {
@@ -130,37 +125,4 @@ async fn with_none_a_session_that_cannot_be_opened_keeps_the_source_for_the_next
         Ok(Rig::path_of("js.1", 0))
     );
     assert!(rig.served.trees.at(&path).is_some());
-}
-
-/// Asserts that a provider over a cache with no read path (the node's file has no `[cache]`)
-/// answers `Prepare` and `Mount` `UNAVAILABLE` with the words `no read path`, counted once each
-/// under `no_read_path`, prepares nothing and places nothing; that a request wrong in itself is
-/// still `INVALID_ARGUMENT`; and that `Release` and `Sweep` still answer, so that an agent's
-/// clean-up is not held.
-#[tokio::test]
-async fn a_node_with_no_read_path_answers_prepare_and_mount_unavailable() {
-    let bench = Bench::new("prov-no-read-path").await;
-    let provider = Provider::with(bench.store.clone(), bench.rig.cache.clone(), settings());
-    let key = tree_list_key(b"a tree");
-    assert_eq!(NO_READ_PATH, "no read path");
-    let prepared = provider.prepare(source("js.1", 0), &key, READ_ONLY);
-    assert_eq!(unavailable(prepared.unwrap_err()), "no read path");
-    let mounted = provider.mount(source("js.1", 0)).await;
-    assert_eq!(unavailable(mounted.unwrap_err()), "no read path");
-    let twice = ["tierstore_provider_unavailable_total{reason=\"no_read_path\"} 2"];
-    assert_eq!(counted(&bench.rig.cache), twice);
-    assert!(bench.store.mount_paths().is_empty());
-    assert_eq!(
-        provider.prepare(source("js.1", 0), "cas/l/short", READ_ONLY),
-        Err(ProviderError::Invalid(
-            "the ref is not the key of a tree list: cas/l/ and 64 lowercase hex digits".into()
-        ))
-    );
-    assert_eq!(
-        provider.mount(None).await,
-        Err(ProviderError::Invalid("no source".into()))
-    );
-    assert_eq!(provider.release(source("js.1", 0)), Ok(()));
-    assert_eq!(provider.sweep(AGENT, &[], &[]), Ok(0));
-    assert_eq!(counted(&bench.rig.cache), twice);
 }

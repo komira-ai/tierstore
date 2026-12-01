@@ -42,7 +42,7 @@ use super::locked;
 use super::table::TreeTable;
 use super::tree::Tree;
 use crate::server::local_cache::testing::FakeDisk;
-use crate::server::local_cache::testing::blob_path;
+use crate::server::local_cache::tree_testing::blob_path;
 use crate::server::local_cache::{CacheConfig, LocalCache};
 
 pub(in crate::server::treefs) use super::testing_image::{image_bytes, image_named};

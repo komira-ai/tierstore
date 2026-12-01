@@ -24,8 +24,8 @@ use crate::server::local_cache::LocalCache;
 use crate::server::local_cache::pack_testing::Pack;
 use crate::server::local_cache::served::testing::Served;
 use crate::server::local_cache::testing::until;
-use crate::server::local_cache::trees::TreesConfig;
 use crate::server::local_cache::trees::testing::Bench;
+use crate::server::local_cache::trees::{TreeStore, TreesConfig};
 use crate::{
     BlobSource, ListEntry, ListKind, Mode, TreeDigest, TreeList, tree_list_digest, tree_list_key,
 };
@@ -126,6 +126,15 @@ pub(in crate::server) fn list_of(pack: &Pack) -> TreeList {
     }
 }
 
+impl Provider {
+    /// The provider over `store` and `cache`, serving from the read path attached to the cache
+    /// (see [`read_path`]).
+    pub(super) fn over(store: TreeStore, cache: LocalCache, settings: Settings) -> Self {
+        let served = cache.served().cloned().expect("a cache with a read path");
+        Self::with(store, (cache, served), settings)
+    }
+}
+
 /// A provider over the tree store's bench, with the pack's tree in the upstream: the version 2 list
 /// of [`list_of`] and its L2 sidecar; and a read path that serves the trees (over the fake engine,
 /// in this process, or the one the test gave).
@@ -170,7 +179,12 @@ impl Rig {
     async fn over(bench: Bench, served: Arc<Served>, change: impl FnOnce(&mut Settings)) -> Self {
         let mut settings = settings();
         change(&mut settings);
-        let provider = Provider::with(bench.store.clone(), bench.rig.cache.clone(), settings);
+        let trees = served.trees.clone();
+        let provider = Provider::with(
+            bench.store.clone(),
+            (bench.rig.cache.clone(), trees),
+            settings,
+        );
         let key = put_pack_list(&bench).await;
         Self {
             bench,

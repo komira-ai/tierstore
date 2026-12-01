@@ -65,11 +65,20 @@ async fn names_in(client: &mut Client, dir: &[u8]) -> Vec<String> {
     entries.into_iter().map(|entry| entry.name).collect()
 }
 
-/// The status a READ of `handle` from its start is answered with, asking for at most `count`.
-async fn read_status(client: &mut Client, handle: &[u8], count: u32) -> u32 {
+/// What a READ of `handle` from its start, asking for at most `count`, is answered with: its
+/// status and, when that is 0, the bytes and whether the reply says the file ended.
+async fn read_of(client: &mut Client, handle: &[u8], count: u32) -> (u32, Option<(Vec<u8>, bool)>) {
     let args = Enc::default().opaque(handle).u64(0).u32(count);
     let reply = client.call(NFS, READ, me(), args).await;
-    Dec::new(&reply.body).u32()
+    let mut body = Dec::new(&reply.body);
+    let status = body.u32();
+    if status != 0 {
+        return (status, None);
+    }
+    let _ = body.post_op_attr();
+    let _count = body.u32();
+    let ended = body.u32() == 1;
+    (status, Some((body.opaque(), ended)))
 }
 
 /// The handle of the directory `place` below the root of the export, a component at a time.
@@ -140,7 +149,7 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
         .unwrap()
         .into_cache()
         .unwrap();
-    assert!(settings.read_path.as_ref().is_some_and(|read| read.shared));
+    assert!(settings.read_path.shared);
     assert_eq!(settings.fs.as_ref().unwrap().control_socket, control);
     let node = NfsNode {
         node: Node::new("nfs-live-mac"),
@@ -214,12 +223,18 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
     assert_eq!(names_in(&mut client, &empty).await, Vec::<String>::new());
     let bin = lookup(&mut client, &tree, "bin").await;
     let tool = lookup(&mut client, &bin, "tool").await;
-    let (_, _, size) = one.blobs[0].clone();
+    let (_, offset, size) = one.blobs[0].clone();
+    let (offset, size) = (offset as usize, size as usize);
+    let held = &one.bytes()[offset..offset + size];
     let count = u32::try_from(size + 100).unwrap();
-    // `NFS3ERR_IO` (5) where the session is the FUSE front's, and the file's bytes (0) in this
-    // process's.
-    let status = if cfg!(target_os = "linux") { 5 } else { 0 };
-    assert_eq!(read_status(&mut client, &tool, count).await, status);
+    // `NFS3ERR_IO` (5) where the session is the FUSE front's (Linux), and the bytes the pack holds
+    // for the file, to the end, where it is this process's (macOS).
+    let wanted = if cfg!(target_os = "linux") {
+        (5, None)
+    } else {
+        (0, Some((held.to_vec(), true)))
+    };
+    assert_eq!(read_of(&mut client, &tool, count).await, wanted);
 
     // The tree whose list is alone has no sidecar: it is refused, not served.
     let prepare = PrepareRequest {

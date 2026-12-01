@@ -247,6 +247,8 @@ fn read_served(
 /// READ of `arg` of an open file: through its session if it names one, else as the core reads it
 /// (no bytes for a file of no bytes, `EIO` for a file the core does not read).
 fn read(core: &Core, reads: Option<&TreeReads>, arg: &ReadIn, replier: Replier) -> Handled {
+    #[cfg(test)]
+    core.note("read");
     let replier = match read_served(reads, core, arg, replier) {
         Ok(handled) => return handled,
         Err(replier) => replier,

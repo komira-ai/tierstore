@@ -288,6 +288,8 @@ mod bucket_tests;
 pub mod build_info;
 mod cache_cli;
 #[cfg(test)]
+mod cache_cli_cold_tests;
+#[cfg(test)]
 mod cache_cli_tests;
 #[cfg(test)]
 mod cache_handoff_lock_tests;

@@ -8,7 +8,7 @@ use std::time::Duration;
 use super::{dir_ino, key_of};
 use crate::Op;
 use crate::server::local_cache::Mode;
-use crate::server::local_cache::testing::blob_path;
+use crate::server::local_cache::tree_testing::blob_path;
 use crate::server::local_cache::trees::Created;
 use crate::server::local_cache::trees::testing::{Bench, fs_at};
 use crate::server::treefs::core::{Core, Entry, Errno, Kind, Looked};

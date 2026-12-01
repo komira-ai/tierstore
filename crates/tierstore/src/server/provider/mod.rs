@@ -58,8 +58,8 @@
 //! that holds it is failed with the cause `tree-lost`, which the next `Mount` of each answers
 //! `UNAVAILABLE` with, and the source is prepared again. A tree the evictor's admission refuses, or
 //! whose session cannot be opened, is not served: its `Mount` answers `UNAVAILABLE` with the
-//! reason, and the next `Mount` tries again. A provider over a cache with no read path answers
-//! every `Prepare` and `Mount` `UNAVAILABLE` with the reason `no read path`.
+//! reason, and the next `Mount` tries again. The provider is made over the read path of its node
+//! (`Provider::new` takes it), which every build node has.
 //!
 //! The trees are served by the `fs` interface of the node's file, in this process, and the load
 //! refuses a file with a `mount-provider` entry and no `fs` entry (`tierstore fs` is no longer a

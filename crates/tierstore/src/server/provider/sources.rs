@@ -4,9 +4,9 @@
 //! `Mount` waits on. The table holds at most `trees.max_sources` sources: a `Prepare` of a new
 //! source past that is refused `UNAVAILABLE`, and a `Release` or a `Sweep` makes room. At most
 //! `trees.prepare_concurrency` preparations read and make their tree at once; the others wait for a
-//! turn (`local_cache/preparations.rs`). Every tree is served from the read path of `[cache]`
-//! (module `serving`): a provider over a cache that has none answers every `Prepare` and `Mount`
-//! `UNAVAILABLE` with [`NO_READ_PATH`]. What a release, a sweep or a mount needs beyond the table
+//! turn (`local_cache/preparations.rs`). Every tree is served from the read path of the node
+//! (module `serving`), which the provider is given when it is made: every build node has one. What
+//! a release, a sweep or a mount needs beyond the table
 //! it finds in the tree store by the source's path (module `names`), so that after a restart of
 //! this process, which empties the table, a source the agent prepared before is still mounted and
 //! released.
@@ -32,10 +32,6 @@ use crate::{MAX_TREE_LIST_BYTES, TreeDigest, tree_list_digest};
 
 /// What a `Mount` of a source whose tree is lost says after the cause.
 pub(super) const LOST: &str = "the tree's packs could not be read: it is being prepared again";
-
-/// The reason of every `Prepare` and `Mount` of a provider over a cache that has no read path
-/// (the node's file has no `[cache]` table): no tree is served without one.
-pub(super) const NO_READ_PATH: &str = "no read path";
 
 /// Where the preparation of a source is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,8 +109,10 @@ pub(super) fn no_fs(mountpoint: &std::path::Path) -> String {
 pub(super) struct Shared {
     /// The node's trees.
     pub store: TreeStore,
-    /// The node's cache, which the sidecars are read through.
+    /// The node's cache.
     pub cache: LocalCache,
+    /// The read path every tree is served from: its sessions are opened and released here.
+    pub served: Arc<ServedTrees>,
     pub settings: Settings,
     /// The turns of the preparations that read and make their tree: `trees.prepare_concurrency`
     /// at once. Closed when the process stops, and a preparation waiting for one then fails.
@@ -155,12 +153,13 @@ pub(super) fn mode_line(mode: PreparePrefetch) -> String {
 }
 
 impl Provider {
-    /// The provider of the node whose trees are `store`, over `cache`, as the interface's `flags`
-    /// say: its placements last `trees.ttl_max`, and `trees.prepare_prefetch` says whether
-    /// `Prepare` asks the read path for the tree's packs, which the log says once here.
+    /// The provider of the node whose trees are `store`, over `cache` and the read path `served`
+    /// that serves them, as the interface's `flags` say: its placements last `trees.ttl_max`, and
+    /// `trees.prepare_prefetch` says whether `Prepare` asks the read path for the tree's packs,
+    /// which the log says once here.
     pub(in crate::server) fn new(
         store: TreeStore,
-        cache: LocalCache,
+        (cache, served): (LocalCache, Arc<ServedTrees>),
         flags: &ProviderFlags,
     ) -> Self {
         tracing::info!("{}", mode_line(store.config().prepare_prefetch));
@@ -172,12 +171,16 @@ impl Provider {
             ttl: store.config().ttl_max,
             max_list_bytes: MAX_TREE_LIST_BYTES,
         };
-        Self::with(store, cache, settings)
+        Self::with(store, (cache, served), settings)
     }
 
     /// The same, with `settings`. It tells the cache's counts its bounds, which `/metricz` shows
     /// beside what is held.
-    pub(super) fn with(store: TreeStore, cache: LocalCache, settings: Settings) -> Self {
+    pub(super) fn with(
+        store: TreeStore,
+        (cache, served): (LocalCache, Arc<ServedTrees>),
+        settings: Settings,
+    ) -> Self {
         let turns = Semaphore::new(store.config().prepare_concurrency);
         let counts = cache.preparations();
         counts.set_sources(0);
@@ -189,6 +192,7 @@ impl Provider {
             shared: Arc::new(Shared {
                 store,
                 cache,
+                served,
                 settings,
                 turns,
                 counts,
@@ -212,15 +216,6 @@ impl Provider {
         Err(self.unavailable(Unavailable::NoFs, why))
     }
 
-    /// The read path the trees are served from, or `UNAVAILABLE` with [`NO_READ_PATH`] if the
-    /// cache has none.
-    fn read_path(&self) -> Result<Arc<ServedTrees>, ProviderError> {
-        match self.shared.cache.served() {
-            Some(served) => Ok(Arc::clone(served)),
-            None => Err(self.unavailable(Unavailable::NoReadPath, NO_READ_PATH.to_owned())),
-        }
-    }
-
     fn lock(&self) -> MutexGuard<'_, BTreeMap<SourceId, Held>> {
         self.shared
             .sources
@@ -241,9 +236,8 @@ impl Provider {
     /// # Errors
     /// [`ProviderError::Invalid`] for a source or a ref that is not well formed;
     /// [`ProviderError::Refused`] for a mode other than read-only, or a source prepared with
-    /// another ref; [`ProviderError::Unavailable`] ([`no_fs`]) if no process serves the mount,
-    /// ([`NO_READ_PATH`]) if the cache has no read path, and for a new source while the table
-    /// holds `trees.max_sources` sources, counted.
+    /// another ref; [`ProviderError::Unavailable`] ([`no_fs`]) if no process serves the mount, and
+    /// for a new source while the table holds `trees.max_sources` sources, counted.
     pub(super) fn prepare(
         &self,
         source: Option<Source>,
@@ -265,7 +259,7 @@ impl Provider {
             return Err(ProviderError::Refused(why.to_owned()));
         }
         self.served()?;
-        let served = self.read_path()?;
+        let served = Arc::clone(&self.shared.served);
         // The first `Prepare` of the run stamps it; a later one keeps the stamp while the cache
         // keeps the run (until a release or a sweep of a source of it, or the cache's bound).
         self.shared.cache.run_requested(&id.run_dir());
@@ -304,7 +298,7 @@ impl Provider {
     /// begun now on the cache's clock.
     #[cfg(test)]
     pub(super) fn hold(&self, id: SourceId, key: &str) -> (Job, watch::Receiver<Stage>) {
-        let served = self.read_path().expect("a cache with a read path");
+        let served = Arc::clone(&self.shared.served);
         let held = Held {
             key: key.to_owned(),
             digest: tree_list_digest(key).expect("a list key"),
@@ -372,10 +366,10 @@ impl Provider {
     /// preparation that was then begun again.
     ///
     /// # Errors
-    /// [`ProviderError::Unavailable`] if no process serves the mount ([`no_fs`]), the cache has no
-    /// read path ([`NO_READ_PATH`]), the tree is not placed within the wait, or its preparation
-    /// failed (and is begun again), or its session could not be opened (the next `Mount` tries
-    /// again), or the source was never prepared here, each counted under its reason;
+    /// [`ProviderError::Unavailable`] if no process serves the mount ([`no_fs`]), the tree is not
+    /// placed within the wait, or its preparation failed (and is begun again), or its session
+    /// could not be opened (the next `Mount` tries again), or the source was never prepared here,
+    /// each counted under its reason;
     /// [`ProviderError::Refused`] if the ref cannot be used, or the source was released.
     pub(super) async fn mount_timed(
         &self,
@@ -383,7 +377,7 @@ impl Provider {
     ) -> Result<(PathBuf, Option<Timings>), ProviderError> {
         let id = SourceId::of(source)?;
         self.served()?;
-        let served = self.read_path()?;
+        let served = Arc::clone(&self.shared.served);
         let path = self.shared.settings.mountpoint.join(id.path());
         let (mut stage, timings, digest) = {
             let sources = self.lock();

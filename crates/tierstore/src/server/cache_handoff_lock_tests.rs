@@ -32,9 +32,8 @@ use super::combined_cli_tests::Node as CombinedNode;
 use super::config::settings_from_text;
 use super::config_cache::CacheSettings;
 use super::config_combined::CombinedSettings;
-use super::local_cache::testing::{
-    Rig, age, digest, pattern, tree, tree_beside_read_path, wait_until,
-};
+use super::local_cache::testing::{Rig, age, digest, pattern, tree, wait_until};
+use super::local_cache::tree_testing::tree_beside_read_path;
 use super::local_cache::{Disk, SystemDisk};
 use super::lock::try_take;
 use crate::{Backend, Op};

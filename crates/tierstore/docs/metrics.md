@@ -80,7 +80,7 @@ What they do not count:
 | `tierstore_cache_scrubbed_bytes_total` | counter | none | the bytes the scrub read for those objects |
 | `tierstore_cache_scrub_mismatches_total` | counter | none | the scrub dropped an object whose bytes no longer matched its digest |
 | `tierstore_cache_scrub_errors_total` | counter | none | the scrub could not judge an object because a read failed, or its check panicked |
-| `tierstore_cache_discarded_at_start_total` | counter | none | a file was removed at start: a file the scan did not find whole, or what a fill left in the stage directory at the last stop |
+| `tierstore_cache_discarded_at_start_total` | counter | none | a file was removed at start: a file the scan did not find whole, what a fill left in the stage directory at the last stop, or an entry of origin `span` or under `_tiering/fill/` that an earlier release left, which a start that may write deletes |
 
 The reasons of a failed fill:
 
@@ -583,7 +583,7 @@ histogram_quantile(0.99, sum by (le) (rate(tierstore_request_to_start_seconds_bu
 
 The mount provider times each preparation of a source on the node's clock, to the millisecond,
 from the `Prepare` that began it: the wait for one of the node's `trees.prepare_concurrency` turns,
-the read of the tree's L2 sidecar, the parse (the check of what was read and the walk of it, with
+the read of the tree's manifest, the parse (the check of what was read and the walk of it, with
 the wait for the thread that does them) and the place (the tree store's create). The two families are in the cache's block, with a `# TYPE`
 line, on every process with a cache, and stay at zero on one that serves no provider. The same
 times are in the answer to `Mount` (`MountResponse.prepare_ms` and `prepare_steps`, named as the
@@ -611,12 +611,12 @@ The median of each step, over an hour:
 histogram_quantile(0.5, sum by (step, le) (rate(tierstore_prepare_step_seconds_bucket[1h])))
 ```
 
-### Build node: tree lists the mount provider refused
+### Build node: trees the mount provider refused
 
-The mount provider reads a tree's L2 sidecar, `cas/l2/<id>`, and refuses a tree whose sidecar is
+The mount provider reads a tree's manifest, `cas/l2/<id>`, and refuses a tree whose manifest is
 not there, or is there and not of a version it reads, with `tree list not supported: <reason>`
-(`ListVersionUnsupported`, `docs/design/fetch-cache-serve.md`, 3.5). No list `cas/l/<id>` is read
-or placed for a tree with no sidecar ([operations](operations.md#the-mount-provider)). The family
+(`ListVersionUnsupported`, `docs/design/fetch-cache-serve.md`, 3.5). No older manifest format
+`cas/l/<id>` is read or placed for a tree with no manifest ([operations](operations.md#the-mount-provider)). The family
 is in the cache's block, with a `# TYPE` line, on every process with a cache, and stays at zero on
 one that serves no provider.
 
@@ -649,7 +649,7 @@ provider.
 
 | name | type | labels | what it says |
 |---|---|---|---|
-| `tierstore_provider_unavailable_total` | counter | `reason`: `no_fs`, `not_ready`, `not_prepared_here`, `tree_gone`, `read_failed`, `store_failed`, `not_released`, `no_read_path` | the provider's answers `UNAVAILABLE`: a `Prepare` or `Mount` of a provider whose mount no process serves (`no_fs`; a file with a mount provider and no `fs` interface is refused at load, so a node that started does not count it); a `Mount` whose tree was not placed within its wait (`not_ready`), of a source this process has no preparation and finds no placement of, as after a restart between the agent's `Prepare` and `Mount` (`not_prepared_here`), whose placement ended without a release (`tree_gone`), whose preparation could not read the tree's manifest (`read_failed`), or whose manifest the read path could not map as an image (`read_failed`, the manifest is read again), or whose tree the store could not make now, such as at `trees.max_placements`, or whose session the read path could not open now, such as when the evictor's admission refuses its bytes (`store_failed`, the next `Mount` tries again); a `Release` or `Sweep` whose placement the store could not remove now (`not_released`); a `Prepare` or `Mount` of a provider over a cache with no read path, the node's file having no `[cache]` table (`no_read_path`). A `Prepare` refused at `trees.max_sources` is counted in `tierstore_provider_prepare_refused_total` instead |
+| `tierstore_provider_unavailable_total` | counter | `reason`: `no_fs`, `not_ready`, `not_prepared_here`, `tree_gone`, `read_failed`, `store_failed`, `not_released` | the provider's answers `UNAVAILABLE`: a `Prepare` or `Mount` of a provider whose mount no process serves (`no_fs`; a file with a mount provider and no `fs` interface is refused at load, so a node that started does not count it); a `Mount` whose tree was not placed within its wait (`not_ready`), of a source this process has no preparation and finds no placement of, as after a restart between the agent's `Prepare` and `Mount` (`not_prepared_here`), whose placement ended without a release (`tree_gone`), whose preparation could not read the tree's manifest (`read_failed`), or whose manifest the read path could not map as an image (`read_failed`, the manifest is read again), or whose tree the store could not make now, such as at `trees.max_placements`, or whose session the read path could not open now, such as when the evictor's admission refuses its bytes (`store_failed`, the next `Mount` tries again); a `Release` or `Sweep` whose placement the store could not remove now (`not_released`). A `Prepare` refused at `trees.max_sources` is counted in `tierstore_provider_prepare_refused_total` instead |
 
 What it does not count: a start the agent fails on its own look at the directory the provider
 answered (the agent's failure text says so), and the waits a `Mount` ends with its directory.

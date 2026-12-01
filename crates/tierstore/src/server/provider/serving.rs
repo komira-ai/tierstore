@@ -139,9 +139,7 @@ pub(super) async fn mounted(
 /// Forgets the source `id` in the read path: its failure, and its tree once no other source
 /// holds it.
 pub(super) fn released(shared: &Shared, id: &SourceId) {
-    if let Some(served) = shared.cache.served() {
-        served.release(&id.path());
-    }
+    shared.served.release(&id.path());
 }
 
 #[cfg(test)]

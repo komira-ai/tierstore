@@ -180,7 +180,7 @@ async fn a_v2_list_over_a_read_only_store_fails_and_stages_nothing() {
     let holder = rig.bench.rig.locked();
     let waiting = rig.bench.rig.locked();
     let store = Bench::reopen(waiting);
-    rig.provider = Provider::with(store, rig.bench.rig.cache.clone(), settings());
+    rig.provider = Provider::over(store, rig.bench.rig.cache.clone(), settings());
     let key = rig.key.clone();
     assert_eq!(
         prepared(&rig, "js.1", &key).await,

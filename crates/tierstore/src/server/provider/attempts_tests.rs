@@ -123,7 +123,8 @@ async fn a_release_of_an_attempt_the_store_cannot_make_is_unavailable() {
     rig.mounted("js.2", 0).await;
     let holder = rig.bench.rig.locked();
     let waiting = rig.bench.rig.locked();
-    let provider = Provider::with(Bench::reopen(waiting.clone()), waiting, settings());
+    let store = Bench::reopen(waiting.clone());
+    let provider = Provider::with(store, (waiting, rig.served.trees.clone()), settings());
     let why = "the placement was not released: this node does not hold the lock of its cache \
                directory";
     for source in [attempt_of("js.1", 0, 2), attempt_of("js.2", 0, 5)] {
@@ -162,7 +163,7 @@ async fn an_attempt_finds_the_same_source_placed_without_one() {
     let store = &rig.bench.store;
     rig.mounted("js.1", 0).await;
     rig.mounted("js.2", 0).await;
-    let restarted = Provider::with(store.clone(), rig.bench.rig.cache.clone(), settings());
+    let restarted = Provider::over(store.clone(), rig.bench.rig.cache.clone(), settings());
     assert_eq!(
         restarted.mount(attempt_of("js.1", 0, 3)).await,
         Ok(Rig::path_of("js.1", 0))
@@ -257,7 +258,7 @@ async fn a_sweep_keeps_a_run_from_the_attempt_it_names() {
         assert!(readable(store, &place(run, attempt)), "{run} {attempt}");
     }
     assert_eq!(store.mount_paths().len(), 6);
-    let restarted = Provider::with(store.clone(), rig.bench.rig.cache.clone(), settings());
+    let restarted = Provider::over(store.clone(), rig.bench.rig.cache.clone(), settings());
     let keep = ["js.1".to_owned(), "js.5".to_owned()];
     assert_eq!(restarted.sweep(AGENT, &keep, &[from("js.1", 3)]), Ok(3));
     let mut left = store.mount_paths();

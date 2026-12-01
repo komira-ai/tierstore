@@ -419,8 +419,9 @@ impl Running {
         let mut parts = locked(&self.parts);
         parts.control.pause();
         parts.serving.stop_reading();
-        // From here the successor numbers trees and owns the pins of this mount: no idle tree is
-        // detached (an unpin of a tree the successor pinned again) until a resume.
+        // From here the successor numbers trees and owns the holds of this mount's placements: no
+        // idle tree is detached (which would give back a hold the successor made again) until a
+        // resume.
         self.core.hold(true);
         hand_put(&self.core, &self.settings.runtime_dir, true);
     }
