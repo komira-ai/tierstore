@@ -28,7 +28,11 @@
 //!   mode 0644) and installed. A download of other bytes is one more failed attempt. When every
 //!   attempt failed, the error names each one, in order, and nothing is written.
 //!
-//! Without `--cache` there is one `--url` and one attempt, given up after [`DOWNLOAD_TIMEOUT`].
+//! Without `--cache` there is one `--url`, tried in the same [`WAITS`]`.len()` rounds
+//! ([`fetch_retrying`]), each attempt given up after [`DOWNLOAD_TIMEOUT`]: a download cut short
+//! (fewer bytes than its `Content-Length`, which the client refuses) or of other bytes than the
+//! pin is one more failed attempt, and only a download whose SHA-256 is the pinned one is
+//! installed. When every attempt failed, the error names each one, in order.
 
 use std::fmt;
 use std::io::Read;
@@ -51,7 +55,8 @@ pub const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 /// How long one download without `--cache` may take, redirects included.
 pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// The pause before each round of downloads of [`first_pinned`]: none before the first.
+/// The pause before each round of downloads of [`first_pinned`], with `--cache` or without:
+/// none before the first.
 pub const WAITS: [Duration; 3] = [
     Duration::ZERO,
     Duration::from_secs(10),
@@ -151,7 +156,8 @@ impl Args {
 }
 
 /// The verb, with the host's roots: [`fetch_cached`] with `--cache` (each attempt given up after
-/// [`ATTEMPT_TIMEOUT`], sleeping between rounds), else [`fetch`] of the one `--url`.
+/// [`ATTEMPT_TIMEOUT`], sleeping between rounds), else [`fetch`] of the one `--url` (each attempt
+/// given up after [`DOWNLOAD_TIMEOUT`], sleeping between rounds).
 pub fn run(args: &Args, unpack: &Unpack) -> Result<String, Error> {
     let roots = host_roots();
     match &args.cache {
@@ -295,6 +301,16 @@ pub enum Error {
         /// Each attempt, in order: its URL and why it failed.
         attempts: Vec<String>,
     },
+    /// No download of the one URL of a fetch without `--cache` was the pinned file, in any round.
+    #[error(
+        "no download of {url} was the pinned file: {}; nothing was installed",
+        attempts.join("; ")
+    )]
+    NotPinned {
+        url: String,
+        /// Each attempt, in order: its URL and why it failed.
+        attempts: Vec<String>,
+    },
 }
 
 /// The error for an archive that could not be decoded.
@@ -411,7 +427,9 @@ pub fn file_of(bytes: &[u8], sha256: &Sha256, unpack: &Unpack) -> Result<Vec<u8>
     }
 }
 
-/// [`download`]s `url` and [`install`]s it at `out`: the line to print.
+/// Installs `url` at `out` as [`fetch_retrying`] does, downloading over HTTPS alone with the host's
+/// `roots`, each attempt given up after [`DOWNLOAD_TIMEOUT`], sleeping between rounds: the line
+/// to print.
 pub fn fetch(
     url: &str,
     sha256: &Sha256,
@@ -419,23 +437,38 @@ pub fn fetch(
     out: &Path,
     roots: &[CertificateDer<'static>],
 ) -> Result<String, Error> {
-    fetch_with(url, sha256, unpack, out, |url| download(url, roots))
+    let get = https(roots, DOWNLOAD_TIMEOUT);
+    fetch_retrying(url, sha256, unpack, out, &get, &std::thread::sleep)
 }
 
-/// [`fetch`] with the way the bytes are downloaded (the tests pass a stand-in).
-pub fn fetch_with(
+/// Installs at `out` the first download of `url` by `get` whose SHA-256 is `sha256`
+/// ([`first_pinned`]: up to [`WAITS`]`.len()` attempts, `pause` waiting the [`WAITS`] before
+/// each): the line to print, which names the attempts that failed before it. A download that
+/// failed, was cut short, or is of other bytes is tried again; when none is the pinned file the
+/// error names every attempt and nothing is installed. A URL that is not `https://` is refused
+/// before any attempt or pause, and not tried again.
+pub fn fetch_retrying(
     url: &str,
     sha256: &Sha256,
     unpack: &Unpack,
     out: &Path,
-    download: impl FnOnce(&str) -> Result<Vec<u8>, Error>,
+    get: Get<'_>,
+    pause: &dyn Fn(Duration),
 ) -> Result<String, Error> {
-    let bytes = download(url)?;
+    if !url.starts_with("https://") {
+        return Err(Error::Download {
+            url: url.to_owned(),
+            why: PLAIN_HTTP.to_owned(),
+        });
+    }
+    let urls = [url.to_owned()];
+    let (bytes, line) =
+        first_pinned(&urls, sha256, get, pause).map_err(|attempts| Error::NotPinned {
+            url: url.to_owned(),
+            attempts,
+        })?;
     install(&bytes, sha256, unpack, out)?;
-    Ok(format!(
-        "ok: {url} has SHA-256 {sha256}; installed {}",
-        out.display()
-    ))
+    Ok(format!("ok: {line}; installed {}", out.display()))
 }
 
 /// Downloads over HTTPS alone with one [`agent`] of `roots` and `timeout` for every attempt;

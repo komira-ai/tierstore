@@ -29,6 +29,7 @@ use crate::{
 };
 
 use super::auth::{sign, sign_claiming};
+use super::handoff::testing::within;
 use super::handover::PIECES_QUEUED;
 use super::request::BoxError;
 use super::testing::{BUCKET, KEY_ID, NOW, Reply, Rig, SECRET, Scripted, Step, live_proxy, texts};
@@ -74,6 +75,8 @@ fn truth(pieces: usize) -> (String, String) {
 struct Generated {
     next: usize,
     pieces: usize,
+    /// How many pieces the client sends before it waits, for good, for the answer.
+    sent: usize,
     flip_last: bool,
     made: Arc<AtomicUsize>,
     /// A clock, and the milliseconds it is moved by before each piece comes: a client that is
@@ -89,6 +92,7 @@ impl Generated {
         Self {
             next: 0,
             pieces,
+            sent: pieces,
             flip_last: false,
             made: Arc::clone(made),
             tick: None,
@@ -117,6 +121,14 @@ impl Generated {
         body
     }
 
+    /// The same, from a client that sends `sent` pieces and then waits for the answer.
+    fn stopping(pieces: usize, sent: usize, made: &Arc<AtomicUsize>) -> Self {
+        Self {
+            sent,
+            ..Self::new(pieces, made)
+        }
+    }
+
     /// The same, with the last byte of the last piece not the one the hash was made of.
     fn flipped(pieces: usize) -> Self {
         let mut body = Self::new(pieces, &Arc::default());
@@ -136,6 +148,9 @@ impl Body for Generated {
         let this = self.get_mut();
         if this.next == this.pieces {
             return Poll::Ready(None);
+        }
+        if this.next == this.sent {
+            return Poll::Pending;
         }
         if let Some((clock, millis)) = &this.tick {
             clock.advance(*millis);
@@ -486,9 +501,10 @@ async fn a_streamed_body_over_the_limit_leaves_nothing_and_one_of_the_limit_is_s
 }
 
 /// Asserts that a put of a key that exists is refused 412 whichever tier holds it, that the
-/// first object and its entry are all there is afterwards, and that a key the cold tier
-/// holds is refused without the body being read to its end: the pieces the body made are no more
-/// than the queue and the pieces in hand.
+/// first object and its entry are all there is afterwards, and that a key the cold tier holds is
+/// refused without the body being read to its end: a client that sent a few pieces and waits is
+/// answered, and the server has let go of its body when it answers. The hot tier writes the body
+/// while the tiers are asked, so how many pieces it took before the refusal is the scheduler's.
 #[tokio::test]
 async fn create_only_refuses_an_existing_key_and_stops_reading_a_body_it_will_not_store() {
     let tiers = Tiers::new(256 << 20).await;
@@ -511,13 +527,20 @@ async fn create_only_refuses_an_existing_key_and_stops_reading_a_body_it_will_no
         .unwrap();
     let read = Arc::new(AtomicUsize::new(0));
     let (claim, _) = truth(100);
-    let third = put_request(&tiers.config, "c", &claim, &[], Generated::new(100, &read));
-    let refused = answer(&tiers.server, third).await;
+    let body = Generated::stopping(100, 3, &read);
+    let third = put_request(&tiers.config, "c", &claim, &[], body);
+    let refused = within("the refusal", answer(&tiers.server, third)).await;
     assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED);
-    assert!(read.load(Ordering::SeqCst) <= PIECES_QUEUED + 2);
+    assert_eq!(Arc::strong_count(&read), 1, "the body is still held");
     assert_eq!(tiers.cold.get("c", None).await.unwrap(), "old");
     assert_eq!(Tiers::data_keys(&tiers.hot).await, ["k"]);
-    assert!(!Tiers::has_temporary_file(&tiers.hot_dir));
+    // The file the refused put staged goes when the write of its last piece taken has ended.
+    let staged = async {
+        while Tiers::has_temporary_file(&tiers.hot_dir) {
+            tokio::task::yield_now().await;
+        }
+    };
+    within("the staged file is removed", staged).await;
 }
 
 /// Asserts that a body that fails half way is answered 400 `IncompleteBody`, and that a request

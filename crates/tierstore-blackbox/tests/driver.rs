@@ -12,21 +12,39 @@
 mod support;
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use tierstore_testkit::dir::TestDir;
+use tierstore_testkit::forks::one_at_a_time;
+
+/// What `Command::output` returns, with the fork and exec of the child run one at a time with
+/// those of the other tests of this binary (the three tests are threads of one process). A child
+/// forked while another test has a file it just copied open for writing holds that descriptor
+/// until it execs, and the exec of the copy then fails with `ETXTBSY`. The child is waited for
+/// outside the lock.
+fn run(command: &mut Command) -> Output {
+    let child = one_at_a_time(|| {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    });
+    child.wait_with_output().unwrap()
+}
 
 fn driver(scratch: &Path, flags: &[&str]) -> Output {
-    Command::new(support::DRIVER)
+    let mut command = Command::new(support::DRIVER);
+    command
         .arg("--tierstore")
         .arg(support::FAKE_S3)
         .arg("--fake-s3")
         .arg(support::FAKE_S3)
         .arg("--scratch")
         .arg(scratch)
-        .args(flags)
-        .output()
-        .unwrap()
+        .args(flags);
+    run(&mut command)
 }
 
 /// Asserts that a case whose node ends before its start line is reported FAIL with the reason,
@@ -112,7 +130,7 @@ fn a_case_whose_node_does_not_start_fails_with_the_reason() {
 /// `disk-full` without a small disk (naming the flag), and 0 for `--help`.
 #[test]
 fn flags_the_driver_refuses_exit_2() {
-    let missing = Command::new(support::DRIVER).output().unwrap();
+    let missing = run(&mut Command::new(support::DRIVER));
     assert_eq!(missing.status.code(), Some(2));
     let dir = TestDir::under(std::env::temp_dir(), "driver-flags");
     let no_size = driver(dir.path(), &[]);
@@ -121,10 +139,7 @@ fn flags_the_driver_refuses_exit_2() {
         String::from_utf8(no_size.stderr).unwrap(),
         "tierstore-blackbox: the case disk-full needs --small-disk, a file system of its own that it fills; give one, or name the other cases with --case\n"
     );
-    let help = Command::new(support::DRIVER)
-        .arg("--help")
-        .output()
-        .unwrap();
+    let help = run(Command::new(support::DRIVER).arg("--help"));
     assert_eq!(help.status.code(), Some(0));
     assert!(
         String::from_utf8(help.stdout)
@@ -134,14 +149,19 @@ fn flags_the_driver_refuses_exit_2() {
 }
 
 /// The driver and `fake-s3` copied into `<dir>/<bin>`, beside each other as a `blackbox_test`'s
-/// driver has them (only the driver when `fake` is false): the driver's path.
+/// driver has them (only the driver when `fake` is false): the driver's path. Each call is given
+/// a `bin` no earlier call used: a file that has been run may still be the executable image of a
+/// process that is not gone, and opening it for writing fails with `ETXTBSY`. The copies are made
+/// while no other test forks, so that no child holds their write descriptors when they are run.
 fn bundled(dir: &Path, bin: &str, fake: bool) -> std::path::PathBuf {
     let bin = dir.join(bin);
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(support::DRIVER, bin.join("tierstore-blackbox")).unwrap();
-    if fake {
-        std::fs::copy(support::FAKE_S3, bin.join("fake-s3")).unwrap();
-    }
+    one_at_a_time(|| {
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::copy(support::DRIVER, bin.join("tierstore-blackbox")).unwrap();
+        if fake {
+            std::fs::copy(support::FAKE_S3, bin.join("fake-s3")).unwrap();
+        }
+    });
     bin.join("tierstore-blackbox")
 }
 
@@ -150,7 +170,9 @@ fn bundled(dir: &Path, bin: &str, fake: bool) -> std::path::PathBuf {
 /// fails with that reason and the driver exits 1), the `fake-s3` beside the driver as the
 /// upstream (its log is in the case's directory under the root's scratch directory); that a
 /// driver with no `fake-s3` beside it fails the case naming that; and that a root where the
-/// scratch directory cannot be made exits 1, naming it.
+/// scratch directory cannot be made exits 1, naming it. Each driver is a copy at a path of its
+/// own, and the copies and the forks of the three tests of this binary run one at a time, so no
+/// copy is written while it or a child of another test holds it open.
 #[test]
 fn a_root_runs_the_case_with_no_mount_with_the_programs_it_finds() {
     let temp = std::env::temp_dir();
@@ -161,11 +183,8 @@ fn a_root_runs_the_case_with_no_mount_with_the_programs_it_finds() {
     );
     let binary = dir.path().join("usr/libexec/tierstore");
     std::fs::create_dir_all(&binary).unwrap();
-    std::fs::copy(support::FAKE_S3, binary.join("tierstore")).unwrap();
-    let ran = Command::new(bundled(dir.path(), "bin", true))
-        .arg(dir.path())
-        .output()
-        .unwrap();
+    one_at_a_time(|| std::fs::copy(support::FAKE_S3, binary.join("tierstore")).unwrap());
+    let ran = run(Command::new(bundled(dir.path(), "bin", true)).arg(dir.path()));
     assert_eq!(ran.status.code(), Some(1));
     assert_eq!(
         String::from_utf8(ran.stdout).unwrap(),
@@ -181,10 +200,7 @@ fn a_root_runs_the_case_with_no_mount_with_the_programs_it_finds() {
     );
     std::fs::remove_dir_all(&case).unwrap();
 
-    let lone = Command::new(bundled(dir.path(), "lone", false))
-        .arg(dir.path())
-        .output()
-        .unwrap();
+    let lone = run(Command::new(bundled(dir.path(), "lone", false)).arg(dir.path()));
     assert_eq!(lone.status.code(), Some(1));
     let report = String::from_utf8(lone.stdout).unwrap();
     assert!(
@@ -196,10 +212,7 @@ fn a_root_runs_the_case_with_no_mount_with_the_programs_it_finds() {
 
     let file = dir.path().join("a-file");
     std::fs::write(&file, b"x").unwrap();
-    let blocked = Command::new(bundled(dir.path(), "bin", true))
-        .arg(&file)
-        .output()
-        .unwrap();
+    let blocked = run(Command::new(bundled(dir.path(), "blocked", true)).arg(&file));
     assert_eq!(blocked.status.code(), Some(1));
     let said = String::from_utf8(blocked.stderr).unwrap();
     assert!(
