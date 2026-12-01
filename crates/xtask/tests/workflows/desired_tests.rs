@@ -7,9 +7,9 @@
 use super::checks::APT_IF;
 use super::desired::{
     AUDIENCE, CLIENT_COMMIT, CLIENT_RELEASE, COORDINATOR_VARS, DEPLOY_CHECK_IF, DEPLOY_IF,
-    DESIRED_IF, FILE, MAX_POLLS, OUTPUTS, SET_DESIRED, SET_IF, caller_problems, check_command,
-    coordinator_problems, deploy_command, deploy_problems, desired_problems, with_wanted,
-    with_wanted_from,
+    DEPLOY_MAC_IF, DESIRED_IF, FILE, MAX_POLLS, OUTPUTS, SET_DESIRED, SET_IF, caller_problems,
+    check_command, coordinator_problems, deploy_command, deploy_problems, desired_problems,
+    with_wanted, with_wanted_from,
 };
 use super::farm::{APT_FLOOR, farm_problems};
 use super::hostkeeper::at;
@@ -698,7 +698,7 @@ fn no_workflow_reads_another_coordinator_variable_names_deploy_farm_or_calls_the
 }
 
 /// The problems of the deploy of release.yml in `text`.
-fn deploy(text: &str) -> Vec<String> {
+pub fn deploy(text: &str) -> Vec<String> {
     deploy_problems(&yaml::load(text).expect("parses"), text)
 }
 
@@ -720,9 +720,28 @@ const DEPLOY_DEFECTS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "deploy-mac",
+        "    needs: [check-mac, deploy-check]\n",
+        "    needs: [check-mac, deploy-check, check-brew]\n",
+        "deploy-mac: needs are [\"check-brew\", \"check-mac\", \"deploy-check\"], not [\"check-mac\", \"deploy-check\"]",
+    ),
+    // The Macs sent the release without the test of the macOS build having passed.
+    (
+        "deploy-mac",
+        "    needs: [check-mac, deploy-check]\n",
         "    needs: [deploy-check]\n",
-        "    needs: [deploy-check, check-brew]\n",
-        "deploy-mac: needs are [\"check-brew\", \"deploy-check\"], not [\"deploy-check\"]",
+        "deploy-mac: needs are [\"deploy-check\"], not [\"check-mac\", \"deploy-check\"]",
+    ),
+    (
+        "deploy-mac",
+        " && needs.check-mac.result == 'success' }}",
+        " }}",
+        "deploy-mac: `if` is Some(",
+    ),
+    (
+        "deploy-mac",
+        " && needs.check-mac.result == 'success' }}",
+        " && needs.check-mac.result != 'failure' }}",
+        "deploy-mac: `if` is Some(",
     ),
     // A deploy before the suite lists the release, without the variable, or of another release.
     (
@@ -848,7 +867,7 @@ fn the_deploy_of_release_yml_sets_the_release_once_the_testing_suite_lists_it() 
     );
     let gone = text.replacen("\n  deploy-mac:\n", "\n  deploy-macs:\n", 1);
     assert!(
-        deploy(&gone).contains(&format!("deploy-mac: `if` is None, not {DEPLOY_IF}")),
+        deploy(&gone).contains(&format!("deploy-mac: `if` is None, not {DEPLOY_MAC_IF}")),
         "a missing deploy-mac"
     );
 }
