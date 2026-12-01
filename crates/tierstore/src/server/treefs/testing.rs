@@ -461,14 +461,18 @@ pub(in crate::server::treefs) fn read_manifests(
         // The cache's fill of an object: a HEAD, then the bytes by range.
         let fetched = {
             let upstream = Arc::clone(&upstream);
-            runtime.block_on(async move {
-                tokio::spawn(async move {
+            // The caller may be a thread of a runtime of its own (a test of the core under
+            // `#[tokio::test]`), which `Handle::block_on` refuses: the fill runs on `runtime` and
+            // the calling thread waits on a plain channel.
+            let (sent, received) = std::sync::mpsc::channel();
+            runtime.spawn(async move {
+                let fetched = async {
                     let meta = upstream.head(&key).await?;
                     upstream.get(&key, Some(ByteRange::new(0, meta.size))).await
-                })
-                .await
-                .unwrap()
-            })
+                };
+                let _ = sent.send(fetched.await);
+            });
+            received.recv().unwrap()
         };
         let cannot = |why: &str| format!("cannot fetch manifest {digest}: {why}");
         match fetched {

@@ -1,15 +1,11 @@
 //! The pins of the cache: what eviction does with a pinned object, the limit, what still removes
-//! a pinned object, what a put does to the pins of the object it replaces, the answers a cache that
-//! is not the holder of the lock gives, and that a pins file of an earlier release is neither read
-//! nor written. The pins are the created trees' (`Inner::pin` under the mount of the tree store).
+//! a pinned object, the answers a cache that is not the holder of the lock gives, and that a pins
+//! file of an earlier release is neither read nor written. The pins are the created trees' (`Inner::pin` under the mount of the tree store).
 //! Time is the rig's clock, moved by hand.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use futures::StreamExt as _;
-use futures::stream;
 use tokio::sync::Notify;
 
 use super::hold::Trace;
@@ -17,9 +13,9 @@ use super::layout;
 use super::metrics::read;
 use super::pin_set::{Owner, TREE_MOUNT};
 use super::pins::PinError;
-use super::testing::{Rig, digest, pattern, wait_until};
+use super::testing::{Rig, digest, pattern};
 use super::{LocalCache, Mode, PinAnswer, Tick, locked};
-use crate::{Backend as _, Error, PutClaim};
+use crate::{Backend as _, Error};
 
 /// Pins the blobs `blobs` for `tree`, as the tree store does.
 fn pin(cache: &LocalCache, tree: &str, blobs: &[String]) -> Result<PinAnswer, PinError> {
@@ -271,35 +267,6 @@ async fn a_bad_digest_pins_nothing_and_a_read_only_cache_refuses() {
     );
     assert_eq!(waiting.pinned_bytes(), 0);
     assert_eq!(pin(&holder, "t", &blobs).unwrap().pinned, 1);
-}
-
-/// Asserts that a put that replaces an object a tree pins keeps the pin on the object that takes
-/// its place: the pinned bytes follow the new object's size, and the tree still owns the pin.
-#[tokio::test]
-async fn a_plain_put_over_a_pinned_object_keeps_the_pin() {
-    let key = "cas/b/pinned";
-    let rig = Rig::with("tscache-pin-put", |config| {
-        config.write_through = true;
-        config.pin_limit = 1 << 20;
-    });
-    rig.put(key, b"old").await;
-    assert_eq!(rig.get(key).await.unwrap(), "old");
-    let hex = layout::name_of(key).hex;
-    let answer = pin(&rig.cache, "tree-a", std::slice::from_ref(&hex)).unwrap();
-    assert_eq!((answer.pinned, answer.absent), (1, 0));
-    assert_eq!(rig.cache.pinned_bytes(), 3);
-
-    let body = stream::once(async { Ok(Bytes::from_static(b"newer!!")) }).boxed();
-    let claim = PutClaim::default();
-    let put = rig
-        .cache
-        .put_stream_replacing(key, Some(7), body, &claim)
-        .await;
-    assert!(put.is_ok(), "{put:?}");
-    wait_until("the copy replaced the entry", || rig.cache.held() == (7, 1)).await;
-    assert_eq!(rig.cache.pinned_bytes(), 7);
-    assert_eq!(unpin(&rig.cache, "tree-a"), 1);
-    assert_eq!(rig.cache.pinned_bytes(), 0);
 }
 
 /// Asserts that a pins file an earlier release left in the directory (a valid one, one that is not

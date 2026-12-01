@@ -299,10 +299,10 @@ pub(super) fn euid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-/// Asserts a start: the control socket takes an attach, the socket named in the mount command is
-/// served (a client of the protocol reads the tree through it), the mount command is the documented
-/// one for that port as the user of the process, the core counts no lookups, and a stop unmounts
-/// and closes the socket.
+/// Asserts a start: the control socket refuses an attach of a tree by its digest by name, the
+/// socket named in the mount command is served (a client of the protocol reads the tree through
+/// it), the mount command is the documented one for that port as the user of the process, the core
+/// counts no lookups, and a stop unmounts and closes the socket.
 #[tokio::test]
 async fn a_start_serves_mounts_and_a_stop_unmounts() {
     let (rig, root) = attached("nfs-run-start");
@@ -331,7 +331,14 @@ async fn a_start_serves_mounts_and_a_stop_unmounts() {
         &settings.control_socket,
         &format!("attach {root} for run-2"),
     );
-    assert_eq!(answer["ok"], serde_json::json!(true));
+    assert_eq!(
+        answer,
+        serde_json::json!({
+            "ok": false,
+            "error": "trees attached by digest are not served by this release (jobscheduler \
+                      retired its tree wire)",
+        })
+    );
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut client = Client::connect(address).await;
     let handle = client.mount("/").await;

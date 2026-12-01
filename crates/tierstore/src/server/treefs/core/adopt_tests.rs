@@ -53,8 +53,9 @@ fn a_handle_an_earlier_process_gave_is_made_again_once_and_released() {
 }
 
 /// Asserts that the handle of a file with bytes of a tree that has no session is `EIO` when it is
-/// made again, as an open of it now would be, and leaves no open; that a name that is not a file
-/// is `EINVAL` and one that is not there `EIO` too (a read is never answered `ENOENT`).
+/// made again, as an open of it now would be, and leaves no open; that a directory is `EISDIR`
+/// and a link `EINVAL`, as an open of them is, and a name that is not there `EIO` (a read is never
+/// answered `ENOENT`).
 #[test]
 fn a_foreign_handle_of_a_file_with_no_session_or_of_no_file_is_refused() {
     let rig = rig("tfs-adopt-refused");
@@ -63,6 +64,10 @@ fn a_foreign_handle_of_a_file_with_no_session_or_of_no_file_is_refused() {
     assert_eq!(next.reopen_foreign(header(), foreign, 0), Err(Errno::Io));
     assert_eq!(
         next.reopen_foreign(include(), foreign + 1, 0),
+        Err(Errno::IsDir)
+    );
+    assert_eq!(
+        next.reopen_foreign(ino::of(1, 8), foreign + 3, 0),
         Err(Errno::Inval)
     );
     assert_eq!(

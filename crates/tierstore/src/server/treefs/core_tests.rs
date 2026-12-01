@@ -85,6 +85,7 @@ fn no_name_of_trees_is_found_whatever_the_digest() {
     let rig = Rig::new("tfs-core-trees", built);
     let first = rig.upstream.built.lock().unwrap().root.clone();
     assert_eq!(rig.attach(&first), 1);
+    let attach_asked = rig.upstream.asked("fill");
     let core = &rig.core;
     let names = [
         first.clone(),
@@ -97,7 +98,7 @@ fn no_name_of_trees_is_found_whatever_the_digest() {
     for name in names {
         assert_eq!(core.lookup(ino::TREES, &name), Err(Errno::NoEnt), "{name}");
     }
-    assert!(rig.upstream.asked("fill").is_empty());
+    assert_eq!(rig.upstream.asked("fill"), attach_asked);
     assert_eq!(core.implicit(), vec![1]);
     let numbered = |digest: &str| core.table.find(&TreeDigest::from_hex(digest).unwrap());
     assert_eq!((numbered(&first), numbered(&second)), (Some(1), None));
@@ -246,13 +247,14 @@ fn a_listing_has_the_dots_then_the_children_and_resumes_from_a_position() {
 fn an_open_is_refused_for_writing_and_for_what_is_not_a_file() {
     let rig = attached("tfs-core-open-refused");
     let core = &rig.core;
+    let attach_asked = rig.upstream.asked("fill");
     assert_eq!(open_cached(core, ino::of(1, 1), true), Err(Errno::RoFs));
     assert_eq!(open_cached(core, ino::of(1, 2), false), Err(Errno::IsDir));
     assert_eq!(open_cached(core, ino::ROOT, false), Err(Errno::IsDir));
     assert_eq!(open_cached(core, ino::of(1, 8), false), Err(Errno::Inval));
     assert_eq!(open_cached(core, ino::of(1, 99), false), Err(Errno::NoEnt));
     assert_eq!(core.open_files(), 0);
-    assert!(rig.upstream.asked("fill").is_empty());
+    assert_eq!(rig.upstream.asked("fill"), attach_asked);
 }
 
 /// Asserts an open: a file of no bytes opens with nothing asked of the cache and reads as no bytes
@@ -263,6 +265,7 @@ fn an_open_is_refused_for_writing_and_for_what_is_not_a_file() {
 fn an_open_of_no_bytes_reads_nothing_and_an_open_with_no_session_is_eio() {
     let rig = attached("tfs-core-open");
     let core = &rig.core;
+    let attach_asked = rig.upstream.asked("fill");
     let empty = open_cached(core, ino::of(1, 5), false).unwrap();
     assert_eq!(core.open_files(), 1);
     assert_eq!(core.read(empty, 0), Ok(Vec::new()));
@@ -271,7 +274,7 @@ fn an_open_of_no_bytes_reads_nothing_and_an_open_with_no_session_is_eio() {
         assert_eq!(open_cached(core, ino::of(1, index), false), Err(Errno::Io));
     }
     assert_eq!(core.open_files(), 1);
-    assert!(rig.upstream.asked("fill").is_empty());
+    assert_eq!(rig.upstream.asked("fill"), attach_asked);
     core.release(empty);
     assert_eq!(core.open_files(), 0);
     assert_eq!(core.read(empty, 0), Err(Errno::Inval));
@@ -286,6 +289,8 @@ fn an_open_of_no_bytes_reads_nothing_and_an_open_with_no_session_is_eio() {
 fn a_tree_leaves_memory_when_unattached_and_forgotten_and_comes_back_on_a_request() {
     let rig = attached("tfs-core-memory");
     let core = &rig.core;
+    // The kernel's lookup of the tree's root, and of `bin`.
+    core.count(root_ino());
     let bin = found(core, root_ino(), "bin");
     assert_eq!(core.trees_in_memory(), 1);
     core.detach_tree(1);

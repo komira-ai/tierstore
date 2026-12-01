@@ -73,6 +73,16 @@ pub(in crate::server) fn tree(root: &Path) -> BTreeMap<PathBuf, Seen> {
     listing
 }
 
+/// [`tree`] without the directory of the read path of a build node, `packs-v2/`, and what is in
+/// it: a start over an S3 cold store makes it and probes it (`InProcStore::new` makes a file there
+/// and removes it), so it stands apart from the cache's own directories. A test that compares two
+/// listings makes the directory before the first.
+pub(in crate::server) fn tree_beside_read_path(root: &Path) -> BTreeMap<PathBuf, Seen> {
+    let mut listing = tree(root);
+    listing.retain(|below, _| !below.starts_with("packs-v2"));
+    listing
+}
+
 /// The time [`age`] stamps a tree with, in seconds since the epoch: midnight UTC at the start of
 /// 2026-09-01. A write in a test happens later, so it stamps another time.
 const STAMP_SECS: u64 = 1_788_220_800;

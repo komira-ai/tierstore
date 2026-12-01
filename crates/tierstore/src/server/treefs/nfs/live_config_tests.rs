@@ -5,8 +5,9 @@
 //! made) and real loopback and Unix sockets, with the file's six upstreams replaced by one
 //! loopback S3 service holding what the upstream holds, which the node's read path (its local
 //! cache's: the file has no `[cache]`) asks and reads packs from. On Linux, whose read path serves
-//! its trees through the mount protocol to FUSE alone, the node runs without its read path; no
-//! assertion is about time.
+//! its trees through the mount protocol to FUSE alone, a file read through the NFS front is
+//! `NFS3ERR_IO`; on macOS it is read through the tree's session in this process. No assertion is
+//! about time.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -26,8 +27,6 @@ use super::{
 };
 use crate::server::cache_cli_tests::{Node, QUICK};
 use crate::server::config::{PerRun, settings_from_text};
-#[cfg(target_os = "linux")]
-use crate::server::config_cache::CacheSettings;
 use crate::server::config_testing::live_configs::{self, HOST, MAC_KEYS};
 use crate::server::handoff::testing::within;
 use crate::server::local_cache::Disk;
@@ -111,13 +110,15 @@ async fn mounted(client: &mut ProviderClient, run: &str, key: &str) -> String {
 /// mount provider answers: the node says it serves once it has listed the mounts and made the
 /// export's (the `fs` interface the file declares is served over NFS, and a file's 200 GiB budget
 /// is the file system's to judge); a job agent's Prepare and Mount of two trees on the provider's
-/// socket, one whose list has its L2 sidecar upstream and one whose list is alone, are each
-/// answered with the directory its run has under the file's mount point; and through the NFS front
-/// that mount reaches, the directory of each answer lists exactly the entries of its tree, an
-/// empty directory of it lists nothing, and a file of it is read through no session (the farm's Mac
-/// file has no `[cache]` read path, and a file of a tree is read only through the session of one):
-/// `NFS3ERR_IO`; a Release of each is answered and the stop unmounts. Catches a release that loads the
-/// farm's Mac file and answers its jobs' Mounts with a directory nothing serves.
+/// socket, one whose list has its L2 sidecar upstream and one whose list is alone, are answered
+/// each as the release serves a tree: the first with the directory its run has under the file's
+/// mount point, the second (no sidecar) refused with `tree list not supported: missing_sidecar`;
+/// and through the NFS front that mount reaches, the directory of the first lists exactly the
+/// entries of its tree, an empty directory of it lists nothing, and a file of it is read through
+/// the tree's session on the read path the file's cold store gives it (macOS, status 0) or, where
+/// the read path serves the mount protocol alone (Linux), is `NFS3ERR_IO`; a Release of each is
+/// answered and the stop unmounts. Catches a release that loads the farm's Mac file and answers its
+/// jobs' Mounts with a directory nothing serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
     // The longest socket of the file is the control socket's, below its runtime directory.
@@ -140,16 +141,6 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
         .into_cache()
         .unwrap();
     assert!(settings.read_path.as_ref().is_some_and(|read| read.shared));
-    // A Linux build makes the read path's trees for its FUSE front, read through the mount
-    // protocol, which no NFS front reads (`Session::read` answers them unreadable); the Mac's
-    // build makes them in this process for its NFS front. On Linux the test serves the Mac's file
-    // without the read path, so a tree with its sidecar is read as one without; on macOS the tree
-    // with its sidecar is served from the read path.
-    #[cfg(target_os = "linux")]
-    let settings = CacheSettings {
-        read_path: None,
-        ..settings
-    };
     assert_eq!(settings.fs.as_ref().unwrap().control_socket, control);
     let node = NfsNode {
         node: Node::new("nfs-live-mac"),
@@ -207,28 +198,56 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
         .expect("the provider listens");
     let mountpoint = node.mountpoint();
     let mut client = Client::connect(loopback(runner.mounted_port().unwrap())).await;
-    for (run, key, pack) in [("js.1", &first, &one), ("js.2", &second, &two)] {
-        let answered = within(
-            "the provider mounts the source",
-            mounted(&mut agent, run, key),
-        )
-        .await;
-        let place = Rig::place_of(run, 0);
-        assert_eq!(answered, mountpoint.join(&place).to_string_lossy(), "{run}");
+    let answered = within(
+        "the provider mounts the source",
+        mounted(&mut agent, "js.1", &first),
+    )
+    .await;
+    let place = Rig::place_of("js.1", 0);
+    assert_eq!(answered, mountpoint.join(&place).to_string_lossy());
+    let tree = walk(&mut client, &place).await;
+    let mut names = names_in(&mut client, &tree).await;
+    names.sort();
+    let wanted: Vec<String> = top_of(&list_of(&one)).into_iter().collect();
+    assert_eq!(names, wanted);
+    let empty = lookup(&mut client, &tree, "empty").await;
+    assert_eq!(names_in(&mut client, &empty).await, Vec::<String>::new());
+    let bin = lookup(&mut client, &tree, "bin").await;
+    let tool = lookup(&mut client, &bin, "tool").await;
+    let (_, _, size) = one.blobs[0].clone();
+    let count = u32::try_from(size + 100).unwrap();
+    // `NFS3ERR_IO` (5) where the session is the FUSE front's, and the file's bytes (0) in this
+    // process's.
+    let status = if cfg!(target_os = "linux") { 5 } else { 0 };
+    assert_eq!(read_status(&mut client, &tool, count).await, status);
 
-        let tree = walk(&mut client, &place).await;
-        let mut names = names_in(&mut client, &tree).await;
-        names.sort();
-        let wanted: Vec<String> = top_of(&list_of(pack)).into_iter().collect();
-        assert_eq!(names, wanted, "{run}");
-        let empty = lookup(&mut client, &tree, "empty").await;
-        assert_eq!(names_in(&mut client, &empty).await, Vec::<String>::new());
-        let bin = lookup(&mut client, &tree, "bin").await;
-        let tool = lookup(&mut client, &bin, "tool").await;
-        let (_, _, size) = pack.blobs[0].clone();
-        let count = u32::try_from(size + 100).unwrap();
-        assert_eq!(read_status(&mut client, &tool, count).await, 5, "{run}");
-    }
+    // The tree whose list is alone has no sidecar: it is refused, not served.
+    let prepare = PrepareRequest {
+        source: source("js.2", 0),
+        r#ref: second.clone(),
+        mode: READ_ONLY,
+        host: String::new(),
+    };
+    let _: PrepareResponse = agent
+        .try_call("Prepare", &prepare)
+        .await
+        .expect("an answer")
+        .expect("prepared");
+    let mount = MountRequest {
+        source: source("js.2", 0),
+    };
+    let refused = agent
+        .try_call::<MountResponse>("Mount", &mount)
+        .await
+        .expect("an answer")
+        .unwrap_err();
+    assert_eq!(
+        (refused.code(), refused.message()),
+        (
+            tonic::Code::FailedPrecondition,
+            "tree list not supported: missing_sidecar"
+        )
+    );
     drop(client);
     for run in ["js.1", "js.2"] {
         let release = ReleaseRequest {

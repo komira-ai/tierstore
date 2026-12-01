@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 
 use super::auth::sign;
 use super::cache_cli::serve_cache;
-use super::cache_cli_tests::Node as BuildNode;
+use super::cache_cli_tests::{ColdFake, Node as BuildNode};
 use super::cli::{Addresses, Cli, run_serving};
 use super::combined_cli::serve_combined;
 use super::combined_cli_tests::Node as CombinedNode;
@@ -165,6 +165,10 @@ struct Rig {
     socket: PathBuf,
     memory: Arc<MemoryBackend>,
     upstream: Arc<FaultyBackend>,
+    /// The cold store of a build node (on a runtime of its own: the scenarios count the tasks of
+    /// theirs), which holds what the upstream holds for reading: the node's read path locates
+    /// there.
+    fake: Option<ColdFake>,
 }
 
 /// A node that is not started yet: how it ends, and what it is bound to.
@@ -181,15 +185,27 @@ impl Rig {
         let socket = control.path().join("control.sock");
         let memory = Arc::new(MemoryBackend::new());
         let upstream = Arc::new(FaultyBackend::new(memory.clone()));
+        let fake = matches!(shape, Shape::Build).then(ColdFake::start);
+        let build = BuildNode::new("tsdrain-build");
         Self {
             shape,
-            build: BuildNode::new("tsdrain-build"),
+            build: match &fake {
+                Some(fake) => build.over(fake.endpoint()),
+                None => build,
+            },
             combined,
             _control: control,
             socket,
             memory,
             upstream,
+            fake,
         }
+    }
+
+    /// Puts `body` at `key` in the cold store of the build node.
+    async fn cold(&self, key: &str, body: &[u8]) {
+        let fake = self.fake.as_ref().expect("a build node has a cold store");
+        fake.put(key, body).await;
     }
 
     /// The file of a node with an S3 and an OCI front, handing off its sockets over the control
@@ -280,6 +296,7 @@ impl Rig {
                     .put(&key, Bytes::from(pattern(100)))
                     .await
                     .unwrap();
+                self.cold(&key, &pattern(100)).await;
                 let mut connection = connect(at).await;
                 let head = signed("GET", &format!("/tier-bucket/{key}"), &[], b"");
                 connection.write_all(head.as_bytes()).await.unwrap();
@@ -312,6 +329,7 @@ impl Rig {
                     .put(&key, Bytes::from(pattern(100)))
                     .await
                     .unwrap();
+                self.cold(&key, &pattern(100)).await;
                 let mut connection = connect(at).await;
                 let head = signed("GET", &format!("/tier-bucket/{key}"), &[], b"");
                 connection.write_all(head.as_bytes()).await.unwrap();

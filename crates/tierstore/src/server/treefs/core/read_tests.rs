@@ -65,6 +65,8 @@ fn no_forget_core_does_not_count_lookups() {
 fn forget_core_keeps_a_tree_until_forgotten_after_detach_unchanged() {
     let rig = attached("tfs-read-forget");
     let core = &rig.core;
+    // The kernel's lookup of the tree's root, and of `bin`.
+    core.count(ino::of(1, 0));
     let bin = bin_of(core);
     core.detach_tree(1);
     assert_eq!(core.trees_in_memory(), 1);

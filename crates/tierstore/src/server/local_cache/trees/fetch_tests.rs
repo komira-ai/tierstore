@@ -271,10 +271,25 @@ async fn a_pack_whose_bytes_do_not_hash_to_the_files_digest_ends_the_body_with_a
 #[tokio::test]
 async fn a_pack_shorter_than_the_file_ends_the_body_with_an_error() {
     let bench = Bench::new("trees-body-short").await;
-    let sha = TreeDigest::of(b"anything");
     let key = bench.pack.key.as_str();
-    let past = place_file(&bench.store, "past/", "file", (key, 5500), 1000, sha);
-    let after = place_file(&bench.store, "after/", "file", (key, 7000), 1000, sha);
+    // Each file has a SHA-256 of its own: a tree is kept by what its files are, so two files of
+    // one SHA-256 are one source, whichever offsets they are placed at.
+    let past = place_file(
+        &bench.store,
+        "past/",
+        "file",
+        (key, 5500),
+        1000,
+        TreeDigest::of(b"a file that runs past the end"),
+    );
+    let after = place_file(
+        &bench.store,
+        "after/",
+        "file",
+        (key, 7000),
+        1000,
+        TreeDigest::of(b"a file that starts past the end"),
+    );
     for (id, gave, from) in [(past, 500, 5500), (after, 0, 7000)] {
         let open = bench.store.open_file(&id, "file").unwrap();
         let (bytes, error) = chunks(open.body(0, 1000).await.unwrap()).await;

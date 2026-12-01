@@ -56,8 +56,9 @@ fn node_file(rig: &Rig, socket: &std::path::Path) -> PathBuf {
 }
 
 /// Asserts that the verb asks the control socket that the `fs` interface of the node's file names
-/// (not the default one in the runtime directory): nothing is listed while nothing is attached,
-/// then one line for each attachment, the digest of the tree and the run, in the order of the runs.
+/// (not the default one in the runtime directory): nothing is listed while nothing is attached, and
+/// still nothing after an `attach` of a tree by its digest, which the socket refuses by name (this
+/// release serves no tree attached so), the line of each refusal whole.
 #[test]
 fn attachments_reads_the_control_socket_from_the_fs_interface() {
     let rig = Rig::new("tfs-attach-list", sample());
@@ -77,11 +78,15 @@ fn attachments_reads_the_control_socket_from_the_fs_interface() {
             .unwrap();
         let mut line = String::new();
         let _ = BufReader::new(&stream).read_line(&mut line).unwrap();
-        assert!(line.contains("\"ok\":true"), "{line}");
+        assert_eq!(
+            line,
+            "{\"error\":\"trees attached by digest are not served by this release (jobscheduler \
+             retired its tree wire)\",\"ok\":false}\n"
+        );
     }
     let (code, out, err) = attachments(&["--config", path.to_str().unwrap()]);
     assert_eq!(code, status(0), "{err}");
-    assert_eq!(out, format!("{root} run-a\n{root} run-b\n"));
+    assert!(out.is_empty(), "{out}");
     assert!(err.is_empty(), "{err}");
 }
 

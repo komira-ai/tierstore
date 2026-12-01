@@ -149,14 +149,14 @@ fn a_failed_open_is_said_once_in_ten_seconds_for_each_tree() {
     assert_eq!(log.text().lines().count(), 1, "{}", log.text());
     rig.clock.advance(Duration::from_millis(SAY_EVERY_MS));
     assert_eq!(open_cached(core, ino::of(1, CC), false), Err(Errno::Io));
-    let two = "; 2 more failed opens of this tree since the last line";
+    let two = "; 2 more failed opens since the last line";
     let said: Vec<String> = log.text().lines().map(str::to_owned).collect();
     assert_eq!(said, [line(""), line(two)]);
     rig.clock.advance(Duration::from_millis(SAY_EVERY_MS - 1));
     assert_eq!(open_cached(core, ino::of(1, CC), false), Err(Errno::Io));
     rig.clock.advance(Duration::from_millis(1));
     assert_eq!(open_cached(core, ino::of(1, CC), false), Err(Errno::Io));
-    let one = "; 1 more failed open of this tree since the last line";
+    let one = "; 1 more failed open since the last line";
     let said: Vec<String> = log.text().lines().map(str::to_owned).collect();
     assert_eq!(said, [line(""), line(two), line(one)]);
     // Another tree has its own count of lines.
@@ -305,6 +305,8 @@ fn a_tree_that_leaves_memory_says_its_counts_not_said() {
     let core = &rig.core;
     let root = rig.upstream.built.lock().unwrap().root.clone();
     assert_eq!(rig.attach(&root), 1);
+    // The kernel's lookup of the tree's root, which the forget below ends.
+    core.count(ino::of(1, 0));
     let log = Logged::default();
     let guard = logged(&log, tracing::Level::WARN);
     for _ in 0..3 {

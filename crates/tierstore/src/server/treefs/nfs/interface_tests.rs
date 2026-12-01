@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use nfsserve::tcp::NFSTcpListener;
+use objstore_s3::s3::fake::FakeS3;
 use objstore_s3::{ByteRange as ObjectRange, ObjectKey, ObjectStore as _};
 use tierstore_testkit::dir::TestDir;
 use tokio::sync::{Notify, oneshot};
@@ -35,7 +36,7 @@ use crate::server::boot_source::BootSource;
 use crate::server::build_info::stderr_log::LineLog;
 use crate::server::cache_cli::next_image::NextImage;
 use crate::server::cache_cli::{Imaging, OnSystem, serve_cache_on};
-use crate::server::cache_cli_tests::{Node, QUICK, probe};
+use crate::server::cache_cli_tests::{Node, QUICK, cold_put, probe};
 use crate::server::cli::{Addresses, Error};
 use crate::server::config::settings_from_text;
 use crate::server::config_cache::CacheSettings;
@@ -71,6 +72,12 @@ impl NfsNode {
             dir,
             control,
         }
+    }
+
+    /// This node with its cold store at `endpoint`, the address of a fake S3.
+    fn over(mut self, endpoint: &str) -> Self {
+        self.node = self.node.over(endpoint);
+        self
     }
 
     fn mountpoint(&self) -> PathBuf {
@@ -527,7 +534,8 @@ impl Backend for Held {
 /// leaves a busy mount no unmount clears.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_unmounts_after_the_fronts_drain() {
-    let node = NfsNode::new("nfs-one-drain");
+    let fake = FakeS3::start().await;
+    let node = NfsNode::new("nfs-one-drain").over(fake.endpoint());
     let settings = node.settings("127.0.0.1:0", "127.0.0.1:0");
     let runner = Recorder::new(true);
     let held = Arc::new(Held {
@@ -540,6 +548,7 @@ async fn a_stop_unmounts_after_the_fronts_drain() {
         .put("cas/held", Bytes::from_static(b"held"))
         .await
         .unwrap();
+    cold_put(&fake, "cas/held", b"held").await;
     held.armed.store(true, Ordering::SeqCst);
     let system = node.service(&settings, &runner, handle);
     let upstream: Arc<dyn Backend> = held.clone();

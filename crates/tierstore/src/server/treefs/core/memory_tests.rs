@@ -92,8 +92,8 @@ fn requests_at_once_for_a_tree_out_of_memory_read_it_once() {
     // Four reads would have had four roots in flight.
     assert_eq!(rig.upstream.most_manifest_fills(), 1);
     assert_eq!(rig.core.waiting_for_reads(), 0);
-    // Read at the attach and once again now.
-    assert_eq!(rig.core.times_read(1), 2);
+    // The attach's own read is not one of those counted: the one read of the four requests is.
+    assert_eq!(rig.core.times_read(1), 1);
     assert_eq!(rig.core.trees_in_memory(), 1);
 }
 
@@ -144,7 +144,7 @@ fn a_lookup_counted_on_a_tree_that_just_left_memory_puts_it_back() {
     assert_eq!(core.getattr(bin).unwrap().attr.ino, bin);
     assert_eq!(
         core.times_read(1),
-        1,
+        0,
         "the tree came back from the lookup, not a read"
     );
     core.forget(bin, 1);
@@ -175,7 +175,8 @@ fn an_uncounted_tree_stays_until_it_is_idle_and_unattached() {
     rig.clock.advance(Duration::from_millis(1));
     let _ = core.detach_idle();
     assert_eq!(core.trees_in_memory(), 0);
-    assert_eq!(core.times_read(1), 1);
+    // The attach's own read is not one of those counted, and no request read the tree again.
+    assert_eq!(core.times_read(1), 0);
 }
 
 /// Asserts that an uncounted tree that a lookup has attached is not taken out by the sweep,
@@ -254,7 +255,7 @@ fn a_slow_read_again_answers_its_request() {
         assert_eq!(asked.join().unwrap(), Ok(bin));
     }
     assert_eq!(root_fills(&rig), before + 1);
-    assert_eq!(rig.core.times_read(1), 2);
+    assert_eq!(rig.core.times_read(1), 1);
 }
 
 /// Asserts that the attach of a digest for a tree that has a number and is out of memory (a
@@ -278,7 +279,8 @@ fn a_lookup_of_a_numbered_tree_out_of_memory_reads_it_once_or_fails() {
         panic!("the tree is not found");
     };
     assert_eq!(entry.attr.ino, root_ino());
-    assert_eq!(rig.core.times_read(1), 3);
+    // The failed read and the one that read the tree: the attach's own read is not counted.
+    assert_eq!(rig.core.times_read(1), 2);
 }
 
 /// Asserts that requests that waited for a read whose leader stopped before it ended (it
@@ -316,8 +318,8 @@ fn requests_that_waited_for_a_read_that_stopped_fail_and_the_next_reads_again() 
     rig.core.forget(bin, 1);
     assert_eq!(rig.core.trees_in_memory(), 0);
     assert_eq!(rig.core.getattr(bin).unwrap().attr.ino, bin);
-    // The read of the attach and this one; the stopped read never ended, so is not counted.
-    assert_eq!(rig.core.times_read(1), 2);
+    // This one; the attach's own read is not counted, and the stopped read never ended.
+    assert_eq!(rig.core.times_read(1), 1);
 }
 
 /// Asserts the failure a stopped read leaves to those that waited for it, word for word.

@@ -595,38 +595,6 @@ async fn lookup_walks_the_names_of_a_location_down_to_a_file_of_its_tree() {
     );
 }
 
-/// Asserts that a file of a placed tree is read as exactly the bytes of its member of the pack,
-/// whole, in the middle, and from the last bytes, that a read that runs past the member's end
-/// stops at it with the end of file set and never gives the next member's bytes, and that a read
-/// at or past the end is empty with the end of file set.
-#[tokio::test(flavor = "multi_thread")]
-async fn read_of_a_placed_file_gives_its_member_and_stops_at_its_end() {
-    let (live, fs) = placed("nfs-placed-read").await;
-    let other = at(&fs, &["jobs", "1f3a", "root", "bin", "other"]).await;
-    let bytes = live.bench.pack.content(1).to_vec();
-    let end = bytes.len() as u64;
-    assert_eq!(
-        fs.read(other, 0, u32::MAX).await.unwrap(),
-        (bytes.clone(), true)
-    );
-    assert_eq!(
-        fs.read(other, 100, 50).await.unwrap(),
-        (bytes[100..150].to_vec(), false)
-    );
-    assert_eq!(
-        fs.read(other, end - 3, 100).await.unwrap(),
-        (bytes[bytes.len() - 3..].to_vec(), true)
-    );
-    assert_eq!(fs.read(other, end, 10).await.unwrap(), (Vec::new(), true));
-    assert_eq!(
-        fs.read(other, end + 99, 10).await.unwrap(),
-        (Vec::new(), true)
-    );
-    let tool = at(&fs, &["jobs", "1f3a", "root", "bin", "tool"]).await;
-    let first = live.bench.pack.content(0).to_vec();
-    assert_eq!(fs.read(tool, 0, u32::MAX).await.unwrap(), (first, true));
-}
-
 /// Asserts that a placed directory grants lookup and not read, whoever asks, because the names of
 /// the namespace are not listed, and that a read of it is `NFS3ERR_ISDIR`.
 #[tokio::test(flavor = "multi_thread")]

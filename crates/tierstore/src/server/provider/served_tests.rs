@@ -465,13 +465,10 @@ async fn with_none_the_first_mount_answers_the_refusal_of_the_admission() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tree_with_no_sidecar_is_refused_and_not_served_from_the_read_path() {
     let (rig, served) = roomy("prov-served-no-sidecar").await;
-    let key = rig
-        .put_bytes(
-            &super::testing::list_of(&rig.bench.pack)
-                .encode_v2()
-                .unwrap(),
-        )
-        .await;
+    // A list of its own (the rig's has its sidecar in the store), stored with none.
+    let mut list = super::testing::list_of(&rig.bench.pack);
+    list.entries.truncate(1);
+    let key = rig.put_bytes(&list.encode_v2().unwrap()).await;
     rig.provider
         .prepare(source("js.1", 0), &key, super::testing::READ_ONLY)
         .expect("prepared");

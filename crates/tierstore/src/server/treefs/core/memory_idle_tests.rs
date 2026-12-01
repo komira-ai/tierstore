@@ -81,9 +81,10 @@ fn a_counted_tree_detached_and_idle_leaves_at_the_sweep_and_is_read_again_the_sa
     core.forget(bin, 1);
     core.forget(root_ino(), 3);
     assert_eq!(core.trees_in_memory(), 0);
-    assert_eq!(core.times_read(1), 1);
+    // The attach's own read is not one of those counted (`attach_tree`).
+    assert_eq!(core.times_read(1), 0);
     assert_eq!(answers(core, bin), before);
-    assert_eq!(core.times_read(1), 2);
+    assert_eq!(core.times_read(1), 1);
     assert_eq!(core.trees_in_memory(), 1);
 }
 
@@ -121,7 +122,8 @@ fn a_forget_of_a_tree_read_again_keeps_it_until_the_next_idle_sweep() {
     rig.clock.advance(TREE_IDLE);
     let _ = core.detach_idle();
     assert_eq!(core.trees_in_memory(), 0);
-    assert_eq!(core.times_read(1), 2);
+    // The attach's own read is not one of those counted; the request after the sweep read once.
+    assert_eq!(core.times_read(1), 1);
 }
 
 /// Asserts that a sweep that comes while a forget is taking a tree out (the tree is marked as

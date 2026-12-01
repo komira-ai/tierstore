@@ -210,12 +210,82 @@ where
     drained
 }
 
+/// The bucket of `fake` as a backend: the cold store a build node's file names. The read path of a
+/// build node over it locates a key it does not hold there (`local_cache::large`), so a test that
+/// gives the node an upstream of its own puts the objects the upstream holds in this bucket too,
+/// or makes this bucket the upstream.
+pub(super) fn cold_bucket(fake: &FakeS3) -> crate::S3Backend {
+    let config = fake.config(Capabilities {
+        conditional_put: true,
+        object_lock: false,
+    });
+    crate::S3Backend::new(config).unwrap()
+}
+
+/// Puts `body` at `key` in the bucket of `fake` (see [`cold_bucket`]).
+pub(super) async fn cold_put(fake: &FakeS3, key: &str, body: &[u8]) {
+    let body = Bytes::copy_from_slice(body);
+    cold_bucket(fake).put(key, body).await.unwrap();
+}
+
+/// A fake S3 on a runtime of its own: the cold store of a build node in a test that counts the
+/// tasks of its own runtime, which the fake's server is none of.
+pub(super) struct ColdFake {
+    runtime: Option<tokio::runtime::Runtime>,
+    fake: Arc<FakeS3>,
+}
+
+impl ColdFake {
+    /// A fake S3 serving on loopback.
+    pub(super) fn start() -> Self {
+        // Made on a thread of its own: the caller may run on a runtime, which `block_on` refuses.
+        let (runtime, fake) = std::thread::spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let fake = runtime.block_on(FakeS3::start());
+            (runtime, fake)
+        })
+        .join()
+        .unwrap();
+        Self {
+            runtime: Some(runtime),
+            fake: Arc::new(fake),
+        }
+    }
+
+    /// The address of the fake: what a node's `[cold_store]` names.
+    pub(super) fn endpoint(&self) -> &str {
+        self.fake.endpoint()
+    }
+
+    /// Puts `body` at `key` in the bucket of the fake (see [`cold_bucket`]).
+    pub(super) async fn put(&self, key: &str, body: &[u8]) {
+        let (fake, key, body) = (Arc::clone(&self.fake), key.to_owned(), body.to_vec());
+        let runtime = self.runtime.as_ref().unwrap();
+        let put = runtime.spawn(async move { cold_put(&fake, &key, &body).await });
+        put.await.unwrap();
+    }
+}
+
+impl Drop for ColdFake {
+    /// Ends the runtime without waiting for it, which a drop on a runtime's thread may not do.
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 /// Asserts that a build node serves what its upstream holds and reads it from the upstream once;
 /// refuses a write with the upstream untouched; shows its counters on `/metricz`, and `/readyz`;
 /// keeps the object in its directory; and drains with nothing cut.
 #[tokio::test]
 async fn a_build_node_serves_the_upstream_through_its_cache() {
-    let node = Node::new("tscache-cli-serve");
+    let fake = FakeS3::start().await;
+    let node = Node::new("tscache-cli-serve").over(fake.endpoint());
     let settings = node.settings("", "scrub_rate = \"1MiB/s\"");
     let memory = Arc::new(MemoryBackend::new());
     let body = pattern(1000);
@@ -223,6 +293,7 @@ async fn a_build_node_serves_the_upstream_through_its_cache() {
         .put("cas/obj", Bytes::from(body.clone()))
         .await
         .unwrap();
+    cold_put(&fake, "cas/obj", &body).await;
     let upstream = Arc::new(FaultyBackend::new(memory.clone()));
     let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
     let seen = Arc::clone(&upstream);

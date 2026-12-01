@@ -107,9 +107,10 @@ async fn a_tree_with_no_sidecar_is_one_get_of_it_and_refused_with_no_read_of_its
 #[tokio::test]
 async fn a_tree_with_no_sidecar_is_asked_for_its_sidecar_by_every_preparation() {
     let rig = lazy("prov-reads-again").await;
-    let key = rig
-        .put_bytes(&list_of(&rig.bench.pack).encode_v2().unwrap())
-        .await;
+    // A list of its own (the rig's has its sidecar in the store), stored with none.
+    let mut list = list_of(&rig.bench.pack);
+    list.entries.truncate(1);
+    let key = rig.put_bytes(&list.encode_v2().unwrap()).await;
     let refused = Stage::Refused("tree list not supported: missing_sidecar".to_owned());
     let sidecar = sidecar_key_of(&key);
     assert_eq!(prepared(&rig, "js.1", &key).await, refused);
