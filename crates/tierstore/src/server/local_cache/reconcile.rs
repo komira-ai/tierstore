@@ -16,10 +16,10 @@
 //! them, runs that scan: a fill under way at the crash changed `.stage/`.
 //!
 //! A name is put in the index only if, under the lock of the index, the index has no entry of it,
-//! whole or by extents, no fill or put of it runs, and nothing removed it since the check began
-//! (`Index::removed_since`, which notes a removal even of a name the index did not hold): a fill
-//! that kept the name since is newer than what the check read, and a delete or an eviction since
-//! took away what it read. The check stops when the cache no longer owns the directory.
+//! whole or by extents, and nothing removed it since the check began (`Index::removed_since`,
+//! which notes a removal even of a name the index did not hold): a fill that kept the name since
+//! is newer than what the check read, one that keeps it later replaces it, and a delete or an
+//! eviction since took away what it read. The check stops when the cache no longer owns the directory.
 
 use std::collections::HashSet;
 
@@ -59,73 +59,70 @@ impl Inner {
     pub(super) fn reconcile_while(&self, owns: &dyn Fn() -> bool) -> Reconciled {
         let mut done = Reconciled::default();
         let started = self.clock.now();
-        locked(&self.index).removed_since = Some(HashSet::new());
         let root = &self.config.path;
-        'leaves: for leaf in layout::leaves(root) {
-            for hex in layout::data_names(&leaf.path) {
-                if !owns() {
-                    done.stopped = true;
-                    break 'leaves;
-                }
-                if self.knows(&hex) {
-                    continue;
-                }
-                let found = layout::found_at(root, &hex).filter(|found| found.hex == hex);
-                if let Some(found) = found
-                    && self.add_found(Whole::from(found))
-                {
-                    done.added += 1;
-                }
+        // What was loaded is taken first: an entry the check adds is checked as it is read.
+        let loaded = {
+            let mut index = locked(&self.index);
+            index.removed_since = Some(HashSet::new());
+            index.unverified_names()
+        };
+        let objects = layout::leaves(root)
+            .into_iter()
+            .flat_map(|leaf| layout::data_names(&leaf.path))
+            .map(Step::Object);
+        let extents = extent_files::names(root).into_iter().map(Step::Extents);
+        let steps = objects
+            .chain(extents)
+            .chain(loaded.into_iter().map(Step::Loaded));
+        for step in steps {
+            if !owns() {
+                done.stopped = true;
+                break;
             }
-        }
-        if !done.stopped {
-            for hex in extent_files::names(root) {
-                if !owns() {
-                    done.stopped = true;
-                    break;
-                }
-                if self.knows(&hex) {
-                    continue;
-                }
-                if let Some(found) = extent_files::found_at(root, &hex)
-                    && self.add_extents(found)
-                {
-                    done.added_extents += 1;
-                }
-            }
-        }
-        if !done.stopped {
-            let names = locked(&self.index).unverified_names();
-            for hex in names {
-                if !owns() {
-                    done.stopped = true;
-                    break;
-                }
-                match self.check_loaded(&hex) {
-                    Checked::Good => done.checked += 1,
-                    Checked::Bad => done.dropped += 1,
-                    Checked::Nothing => {}
-                }
-            }
+            self.step(step, &mut done);
         }
         locked(&self.index).removed_since = None;
-        tracing::info!(
+        let stopped = if done.stopped {
+            "; stopped: the cache no longer holds the directory"
+        } else {
+            ""
+        };
+        let line = format!(
             "tierstore: local cache at {}: checked the directory against the saved index in {} \
              ms: {} objects and {} entries by extents added, {} loaded entries checked, {} \
-             dropped{}",
+             dropped{stopped}",
             root.display(),
             self.clock.now().saturating_sub(started),
             done.added,
             done.added_extents,
             done.checked,
             done.dropped,
-            if done.stopped {
-                "; stopped: the cache no longer holds the directory"
-            } else {
-                ""
-            },
         );
+        tracing::info!("{line}");
         done
+    }
+
+    /// One step of the check, counted in `done`.
+    fn step(&self, step: Step, done: &mut Reconciled) {
+        let root = &self.config.path;
+        match step {
+            Step::Object(hex) if !self.knows(&hex) => {
+                let found = layout::found_at(root, &hex).filter(|found| found.hex == hex);
+                let added = found.is_some_and(|found| self.add_found(Whole::from(found)));
+                done.added += usize::from(added);
+            }
+            Step::Extents(hex) if !self.knows(&hex) => {
+                let found = extent_files::found_at(root, &hex);
+                let added = found.is_some_and(|found| self.add_extents(found));
+                done.added_extents += usize::from(added);
+            }
+            Step::Loaded(hex) => match self.check_loaded(&hex) {
+                Checked::Good => done.checked += 1,
+                Checked::Bad => done.dropped += 1,
+                Checked::Nothing => {}
+            },
+            Step::Object(_) | Step::Extents(_) => {}
+        }
     }
 
     /// Whether the index has an entry of `hex`, whole or by extents.
@@ -146,13 +143,9 @@ impl Inner {
     }
 
     /// Puts the object the check read in the index, unless it is passed over; says whether it did.
+    /// A fill or a keep of the name that runs needs no look of its own: one that put its entry in
+    /// the index first is newer and stays, and one that puts it after replaces what the check put.
     fn add_found(&self, found: Whole) -> bool {
-        // A fill or a put that runs puts the name in the index itself, with what it wrote.
-        if locked(&self.flights).contains_key(&found.hex)
-            || locked(&self.writers).contains_key(&found.hex)
-        {
-            return false;
-        }
         let mut index = locked(&self.index);
         if self.passed_over(&found.hex, &index) {
             return false;
@@ -179,6 +172,14 @@ impl Inner {
         index.extent_found(&found.hex, object, found.map);
         true
     }
+}
+
+/// One name the check reads: a data file of `obj/`, one of `extents-v1/`, or an entry loaded from
+/// the saved index.
+enum Step {
+    Object(String),
+    Extents(String),
+    Loaded(String),
 }
 
 #[cfg(test)]

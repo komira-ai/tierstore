@@ -98,7 +98,7 @@ impl Index {
         checked: Option<u64>,
         origin: Origin,
     ) {
-        self.insert_seeded(hex, meta, checked, origin, 0);
+        self.insert_seeded(hex, meta, checked, origin, (0, true));
     }
 
     /// The state of the index as far as a save is concerned: it changed since a save if this is
@@ -122,7 +122,7 @@ impl Index {
         (size, tag, modified): (u64, String, u64),
         checked: Option<u64>,
         origin: Origin,
-        seed: u64,
+        (seed, verified): (u64, bool),
     ) {
         let _ = self.detach(hex);
         let used = self.next;
@@ -136,7 +136,7 @@ impl Index {
             used,
             origin,
             seed,
-            verified: true,
+            verified,
         };
         self.order.insert(used, hex.to_owned());
         self.entries.insert(hex.to_owned(), entry);
@@ -149,6 +149,17 @@ impl Index {
     /// time of check (how long ago the upstream last held this version is not known), keeping
     /// the time of its data file as the seed of the order.
     pub(super) fn insert_found(&mut self, listed: Whole) {
+        self.insert_listed(listed, true);
+    }
+
+    /// [`insert_found`](Self::insert_found) of an object the saved index holds: its files are
+    /// checked at its first use (see `saved_index`).
+    pub(super) fn insert_loaded(&mut self, listed: Whole) {
+        self.insert_listed(listed, false);
+    }
+
+    /// The work of both: `verified` says whether the files were seen to be the entry.
+    fn insert_listed(&mut self, listed: Whole, verified: bool) {
         let Whole {
             hex,
             size,
@@ -157,17 +168,8 @@ impl Index {
             origin,
             used,
         } = listed;
-        self.insert_seeded(&hex, (size, tag, modified), None, origin, used);
-    }
-
-    /// [`insert_found`](Self::insert_found) of an object the saved index holds: its files are
-    /// checked at its first use (see `saved_index`).
-    pub(super) fn insert_loaded(&mut self, listed: Whole) {
-        let hex = listed.hex.clone();
-        self.insert_found(listed);
-        if let Some(entry) = self.entries.get_mut(&hex) {
-            entry.verified = false;
-        }
+        let meta = (size, tag, modified);
+        self.insert_seeded(&hex, meta, None, origin, (used, verified));
     }
 
     /// Whether the object `hex` is in the index and was loaded from the saved index and not
@@ -176,17 +178,27 @@ impl Index {
         self.entries.get(hex).is_some_and(|entry| !entry.verified)
     }
 
-    /// Notes that the files of the object `hex` were found to be what the entry says, and takes
-    /// from its manifest the time and the origin, which the size and the tag do not say.
-    pub(super) fn verify(&mut self, hex: &str, modified: u64, origin: Origin) {
-        if let Some(entry) = self.entries.get_mut(hex) {
-            if (entry.modified, entry.origin) != (modified, origin) {
-                entry.modified = modified;
-                entry.origin = origin;
-                self.changes += 1;
-            }
-            entry.verified = true;
-        }
+    /// Notes that the files of the object `hex` were found to be what the entry says, if it is the
+    /// entry loaded and not checked with the size and the tag `size` and `tag`, and takes from its
+    /// manifest the time `modified` and the origin `origin`, which the size and the tag do not
+    /// say. An entry a fill made since is left as it is.
+    pub(super) fn verify(
+        &mut self,
+        hex: &str,
+        (size, tag, modified, origin): (u64, &str, u64, Origin),
+    ) {
+        let loaded = self
+            .entries
+            .get_mut(hex)
+            .filter(|entry| (entry.verified, entry.size, entry.tag.as_str()) == (false, size, tag));
+        let Some(entry) = loaded else {
+            return;
+        };
+        let changed = (entry.modified, entry.origin) != (modified, origin);
+        entry.modified = modified;
+        entry.origin = origin;
+        entry.verified = true;
+        self.changes += u64::from(changed);
     }
 
     /// The names of the objects and of the entries by extents loaded from the saved index and not

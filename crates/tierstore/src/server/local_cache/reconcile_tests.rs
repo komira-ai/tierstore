@@ -129,10 +129,18 @@ async fn the_check_adds_an_entry_by_extents_the_saved_index_does_not_hold() {
         sha256: &sha,
     };
     rig.cache.fill_range(&want).await.unwrap();
+    // A data file of an entry by extents with no manifest is not one: it is passed over.
+    let stray =
+        super::super::extents::files::data_of(&rig.config.path, &name_of("cas/b/stray").hex);
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    std::fs::write(&stray, b"no manifest").unwrap();
     let again = rig.reopen();
     assert_eq!(again.span_of(&pack.key, 0, 1000), None);
     assert_eq!(again.inner.reconcile().added_extents, 1);
     assert!(again.span_of(&pack.key, 0, 1000).is_some());
+    // A second check finds it in the index and adds nothing.
+    assert_eq!(again.inner.reconcile(), Reconciled::default());
+    assert!(stray.exists());
 }
 
 /// Asserts (T13) that the check puts back nothing removed since it began, even a name the index
@@ -158,7 +166,30 @@ async fn the_check_puts_back_nothing_removed_and_stops_when_the_directory_is_los
     assert!(!again.inner.add_found(found.clone()));
     locked(&again.inner.index).removed_since = Some(HashSet::new());
     assert!(again.inner.add_found(found.clone()));
-    assert!(!again.inner.add_found(found));
+    assert!(!again.inner.add_found(found.clone()));
+    // Neither kind is put over an entry of the other kind of the same name.
+    let pack = Pack::put(&rig, "cas/pack/two", &[1000]).await;
+    let sha = digest(&pack.bytes()[0..500]);
+    let want = RangeWant {
+        pack: &pack.key,
+        known: None,
+        offset: 0,
+        len: 500,
+        sha256: &sha,
+    };
+    again.fill_range(&want).await.unwrap();
+    let hex = name_of(&pack.key).hex;
+    let as_whole = Whole {
+        hex: hex.clone(),
+        ..found
+    };
+    assert!(!again.inner.add_found(as_whole));
+    let entry = super::super::extents::files::found_at(&rig.config.path, &hex).unwrap();
+    assert!(!again.inner.add_extents(entry));
+    let entry = super::super::extents::files::found_at(&rig.config.path, &hex).unwrap();
+    locked(&again.inner.index).removed_since = Some([hex.clone()].into());
+    drop(locked(&again.inner.index).extent_drop(&hex));
+    assert!(!again.inner.add_extents(entry));
     locked(&again.inner.index).removed_since = None;
 
     let calls = Cell::new(0);

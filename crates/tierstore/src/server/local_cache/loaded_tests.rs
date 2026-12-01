@@ -59,6 +59,50 @@ async fn a_loaded_entry_whose_files_are_good_is_a_hit() {
     assert_eq!(again.counters().discarded_at_start(), 0);
 }
 
+/// Asserts that a HEAD of a loaded entry whose files are good is answered by the index after the
+/// check, with no call upstream; and that the core's look at a loaded object whose data file is
+/// gone (`present`) is no, and drops the entry.
+#[tokio::test]
+async fn a_head_and_the_cores_look_check_a_loaded_entry_first() {
+    let (rig, again) = kept().await;
+    let heads = rig.calls(Op::Head);
+    assert_eq!(again.head(KEY).await.unwrap().size, 40);
+    assert_eq!(rig.calls(Op::Head), heads);
+    assert!(!unverified(&again));
+
+    let (rig, again) = kept().await;
+    std::fs::remove_file(rig.file(KEY)).unwrap();
+    assert!(!again.inner.present(&name_of(KEY)).await);
+    assert_eq!(again.held().1, 0);
+}
+
+/// Asserts (T13) that the marks of a check change only the entry that was loaded and not checked:
+/// a name the index does not hold, an object of another size or tag, one checked already, and an
+/// entry by extents of another serial are left as they are.
+#[tokio::test]
+async fn a_check_marks_only_the_entry_that_was_loaded() {
+    use super::super::extents::map::ExtentMap;
+    use super::super::layout::Origin;
+    let (_rig, again) = kept().await;
+    let hex = name_of(KEY).hex;
+    let mut index = locked(&again.inner.index);
+    let tag = index.get(&hex).unwrap().tag.clone();
+    index.verify(&"0".repeat(64), (40, &tag, 1, Origin::Object));
+    index.verify(&hex, (41, &tag, 1, Origin::Object));
+    index.verify(&hex, (40, "other", 1, Origin::Object));
+    assert!(index.unverified(&hex));
+    let changes = index.stamp();
+    index.verify(&hex, (40, &tag, 9, Origin::Span));
+    assert!(!index.unverified(&hex));
+    assert_eq!(index.get(&hex).unwrap().modified, 9);
+    assert_eq!(index.stamp(), changes + 1);
+    index.verify(&hex, (40, &tag, 10, Origin::Object));
+    assert_eq!(index.get(&hex).unwrap().modified, 9);
+    let map = ExtentMap::from_pairs(&[[0, 1]], 2).unwrap();
+    index.extent_verified(&"1".repeat(64), 1, map);
+    assert_eq!(index.partials.len(), 0);
+}
+
 /// Asserts (T13) that an entry whose data file was cut short after the index was written is not
 /// dropped at the start (it is in the index, its files on the disk) and is dropped at its first
 /// read, which is a miss that gives the upstream's bytes and fills the object again; the short

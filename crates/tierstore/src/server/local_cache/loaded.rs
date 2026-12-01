@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use super::extents::files::{self as extent_files, ExtentSidecar};
 use super::extents::map::ExtentMap;
-use super::layout::{Name, Sidecar, data_path, is_digest, meta_path};
+use super::layout::{Name, Sidecar, data_path, meta_path};
 use super::scrub::identity;
 use super::{Inner, locked};
 
@@ -96,30 +96,28 @@ impl Inner {
             Ok((file, meta))
         });
         let (found, sized) = match &opened {
-            Ok((_, meta)) => (Some(identity(meta)), meta.is_file() && meta.len() == size),
+            Ok((_, meta)) => (Some(identity(meta)), file_size(meta) == Some(size)),
             Err(_) => (None, false),
         };
         // Read after the data file was opened: a new version's manifest is renamed into place
         // before its data file is linked (see `stream::open_believed`).
-        let manifest = std::fs::read(meta_path(root, hex))
-            .ok()
-            .and_then(|text| serde_json::from_slice::<Sidecar>(&text).ok())
-            .filter(|manifest| sized && manifest.size == size && manifest.tag == tag);
-        let mut index = locked(&self.index);
-        // Still the entry that was loaded: a fill that put the object again since made a verified one.
-        let same = index
-            .get(hex)
-            .is_some_and(|entry| !entry.verified && entry.size == size && entry.tag == tag);
+        let manifest = if sized {
+            std::fs::read(meta_path(root, hex))
+                .ok()
+                .and_then(|text| serde_json::from_slice::<Sidecar>(&text).ok())
+                .filter(|manifest| (manifest.size, manifest.tag.as_str()) == (size, tag.as_str()))
+        } else {
+            None
+        };
         if let Some(manifest) = manifest {
-            if same {
-                index.verify(hex, manifest.modified, manifest.origin);
-            }
+            // Only the entry that was loaded is marked: one a fill made since is its own.
+            let verifying = (size, tag.as_str(), manifest.modified, manifest.origin);
+            locked(&self.index).verify(hex, verifying);
             return Checked::Good;
         }
-        drop(index);
-        if same {
-            let _ = self.drop_if_unchanged(hex, found);
-        }
+        // Dropped only if the name is still the file that was checked and no fill of it runs: an
+        // object a fill put again since is another file.
+        let _ = self.drop_if_unchanged(hex, found);
         drop(opened);
         Checked::Bad
     }
@@ -139,17 +137,14 @@ impl Inner {
         };
         let root = &self.config.path;
         let sized = std::fs::metadata(extent_files::data_of(root, hex))
-            .is_ok_and(|meta| meta.is_file() && meta.len() == object.size);
+            .ok()
+            .and_then(|meta| file_size(&meta))
+            == Some(object.size);
         let read = std::fs::read(extent_files::meta_of(root, hex)).ok();
         let manifest = read.and_then(|text| serde_json::from_slice::<ExtentSidecar>(&text).ok());
+        let wanted = (true, object.key.as_str(), object.size, object.tag.as_str());
         let map = manifest
-            .filter(|manifest| {
-                sized
-                    && is_digest(hex)
-                    && manifest.key == object.key
-                    && manifest.size == object.size
-                    && manifest.tag == object.tag
-            })
+            .filter(|got| (sized, got.key.as_str(), got.size, got.tag.as_str()) == wanted)
             .and_then(|manifest| ExtentMap::from_pairs(&manifest.extents, manifest.size))
             .filter(|map| !map.is_empty());
         match map {
@@ -165,6 +160,11 @@ impl Inner {
             }
         }
     }
+}
+
+/// The size of the file whose metadata is `meta`; none if it is not a file.
+fn file_size(meta: &std::fs::Metadata) -> Option<u64> {
+    meta.is_file().then_some(meta.len())
 }
 
 #[cfg(test)]

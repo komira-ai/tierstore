@@ -74,6 +74,22 @@ impl Index {
         object: Object,
         map: ExtentMap,
     ) {
+        self.extent_listed(hex, (object, map), true);
+    }
+
+    /// [`extent_found`](Self::extent_found) of an entry the saved index holds: its ranges are
+    /// served once its manifest was read again (see `saved_index`).
+    pub(in crate::server::local_cache) fn extent_loaded(
+        &mut self,
+        hex: &str,
+        object: Object,
+        map: ExtentMap,
+    ) {
+        self.extent_listed(hex, (object, map), false);
+    }
+
+    /// The work of both: `verified` says whether the manifest was seen to say the entry.
+    fn extent_listed(&mut self, hex: &str, (object, map): (Object, ExtentMap), verified: bool) {
         let used = self.next;
         self.next += 1;
         self.changes += 1;
@@ -89,23 +105,9 @@ impl Index {
             used,
             serial,
             filling,
-            verified: true,
+            verified,
         };
         table.entries.insert(hex.to_owned(), entry);
-    }
-
-    /// [`extent_found`](Self::extent_found) of an entry the saved index holds: its ranges are
-    /// served once its manifest was read again (see `saved_index`).
-    pub(in crate::server::local_cache) fn extent_loaded(
-        &mut self,
-        hex: &str,
-        object: Object,
-        map: ExtentMap,
-    ) {
-        self.extent_found(hex, object, map);
-        if let Some(entry) = self.partials.entries.get_mut(hex) {
-            entry.verified = false;
-        }
     }
 
     /// Replaces the ranges of the entry `hex` of `serial`, loaded from the saved index, by those
@@ -117,17 +119,14 @@ impl Index {
         serial: u64,
         map: ExtentMap,
     ) {
-        let Some(entry) = self.partials.entries.get_mut(hex) else {
+        let loaded = (self.partials.entries.get_mut(hex))
+            .filter(|entry| (entry.serial, entry.verified) == (serial, false));
+        let Some(entry) = loaded else {
             return;
         };
-        if entry.serial != serial || entry.verified {
-            return;
-        }
         let (before, after) = (entry.map.bytes(), map.bytes());
-        if entry.map != map {
-            entry.map = map;
-            self.changes += 1;
-        }
+        self.changes += u64::from(entry.map != map);
+        entry.map = map;
         entry.verified = true;
         self.partials.bytes = self.partials.bytes - before + after;
         self.pins.resize(hex, after);
