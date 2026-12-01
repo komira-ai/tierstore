@@ -609,6 +609,9 @@ pub async fn run_engine(
     .into_iter()
     .map(|(name, kind)| (name.to_owned(), stats.gets(kind)))
     .collect();
+    // The last cell of a part is handed on before its body is polled to its end, which is when
+    // the part is written down: the totals wait for it.
+    rig.recorder.settled().await;
     let parts = rig.recorder.parts();
     Ok(Totals {
         client,

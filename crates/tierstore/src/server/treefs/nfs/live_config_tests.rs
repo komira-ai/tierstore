@@ -32,7 +32,7 @@ use crate::server::config_testing::live_configs::{self, HOST, MAC_KEYS};
 use crate::server::handoff::testing::within;
 use crate::server::local_cache::Disk;
 use crate::server::local_cache::pack_testing::Pack;
-use crate::server::local_cache::testing::{FakeDisk, until};
+use crate::server::local_cache::testing::FakeDisk;
 use crate::server::provider::testing::{
     Client as ProviderClient, READ_ONLY, Rig, list_of, source, tree_objects,
 };
@@ -116,7 +116,9 @@ async fn mounted(client: &mut ProviderClient, run: &str, key: &str) -> String {
 /// Asserts that the Mac build node of the farm, started from the farm's own file, serves what its
 /// mount provider answers: the node says it serves once it has listed the mounts and made the
 /// export's (the `fs` interface the file declares is served over NFS, and a file's 200 GiB budget
-/// is the file system's to judge); a job agent's Prepare and Mount of two trees on the provider's
+/// is the file system's to judge); a job agent, which waits until the provider's socket takes a
+/// connection and its handshake completes (the socket file is there from bind, before it
+/// listens), makes its Prepare and Mount of two trees on the provider's
 /// socket, one whose list has its L2 sidecar upstream and one whose list is alone, are each
 /// answered with the directory its run has under the file's mount point; and through the NFS front
 /// that mount reaches, the directory of each answer lists exactly the entries of its tree, an
@@ -206,10 +208,7 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
     let (_, ran) = within("the node serves", &mut started.bound).await.unwrap();
     assert_eq!(ran, [LISTING, MOUNT_NFS]);
 
-    until("the provider binds its socket", || provider.exists()).await;
-    let mut agent = ProviderClient::try_connect(&provider)
-        .await
-        .expect("the provider listens");
+    let mut agent = within("the provider listens", ProviderClient::connected(&provider)).await;
     let mountpoint = node.mountpoint();
     let mut client = Client::connect(loopback(runner.mounted_port().unwrap())).await;
     for (run, key, pack) in [("js.1", &first, &one), ("js.2", &second, &two)] {
