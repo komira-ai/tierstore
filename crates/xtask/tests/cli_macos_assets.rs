@@ -101,7 +101,7 @@ fn the_steps_run_with_the_cargo_that_runs_the_verb_from_the_checkout() {
     assert_eq!(out.status.code(), Some(1));
     let said = stderr(&out);
     assert!(
-        said.starts_with("macos-assets: step 1 of 21: cargo cyclonedx --version\n"),
+        said.starts_with("macos-assets: step 1 of 25: cargo cyclonedx --version\n"),
         "{said}"
     );
     assert!(

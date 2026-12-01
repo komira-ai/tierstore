@@ -138,3 +138,34 @@ code signature are checked on the Mac that built it, not again here.
   be lost unseen.
 - `release.yml`'s `check-brew` and the macOS leg of `check-install-sh`: they install the released
   files over the network from a clean machine, which is their purpose.
+
+## The check before the Macs are sent a release
+
+A release's macOS build is also tested on a farm Mac before `deploy-mac` of `release.yml` gives the
+release to the Macs of the host group `mac-build`. This is not the build above: it is a Buck2 test
+(`//crates/tierstore-blackbox:released_macos_arm64`) that `mac-check.yml` runs through komira's
+buck2-farm action, from a hosted Linux runner joined to the farm's network, with the release's own
+`tierstore` tarball and the tarball of the check program
+(`tierstore-mac-check-<commit>-macos-arm64.tar.gz`, a release file `artifacts.yml` builds with the
+macOS files, in both of the two paths on this page). `release.yml`'s `check-mac` calls it once
+`publish` ran, so the files are on the release at the URLs the test is given; `deploy-mac` waits for
+`check-mac` and runs only when it succeeded. docs/ci-and-release.md, "The Mac check", says what is
+built, what the arguments are and what the verb refuses.
+
+It needs, beside the variables above (`TS_CLIENT_ID`, `TS_AUDIENCE`, `FARM_ADDRESS`, `FARM_INSTANCE`,
+`FARM_TLS`; `farm-connect` is given `FARM_LINUX_X86_64_PROPERTIES` as in `farm.yml`, and no Mac
+properties, which are `-c` keys of the test), three repository variables of `key=value` pairs, comma
+separated:
+
+- `FARM_DARWIN_ARM64_PROPERTIES`: the Mac workers' set (`buildrules_re.macos_aarch64_properties`);
+- `FARM_MACOS_LOOPBACK_PROPERTIES`: a Mac whose action may bind loopback sockets
+  (`buildrules_re.macos_loopback_properties`), which the build above does not need and a farm Mac's
+  default sandbox denies;
+- `FARM_MACOS_MOUNT_PROPERTIES`: a Mac whose action may mount a file system
+  (`buildrules_re.macos_mount_properties`).
+
+While either of the two last is unset, `check-mac` fails (an empty property is refused, never passed on
+to Buck2), `deploy-mac` is skipped and the build nodes' `deploy` is not held: the failure is in the issue
+`RELEASE-RED: tierstore release`. Every step of the job has a time limit of its own (docs/farm.md,
+"Time limits"), and the workflow lint holds the file, its call and its pins to `farm.yml`'s
+(crates/xtask/tests/workflows/mac_check.rs).

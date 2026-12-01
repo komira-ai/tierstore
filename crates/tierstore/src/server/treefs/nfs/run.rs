@@ -10,7 +10,11 @@
 //! mounted at `fs.mountpoint`, as the mount user, unless something is mounted there already (a
 //! mount outlives the server: a restart, or the image this one replaces, left it, and its clients
 //! wait); a mount there that was made from another address than this instance serves on reaches no
-//! one, and is unmounted first. launchd needs no notification of readiness.
+//! one, and is unmounted first. A mount that cannot be made (it fails for `fs.nfs.mount_wait`, the
+//! mount point is not the mount user's, the listing cannot be read, or a mount of another address
+//! will not go) does not fail the start: the process says why in one line, serves without it, and
+//! the watch of the mount (`watch.rs`) has `/readyz` answer 503 `not mounted: <mount point>
+//! (<why>)` and makes the mount once it can. launchd needs no notification of readiness.
 //!
 //! The process unmounts before it stops serving, on every way out it controls, by one function,
 //! [`Running::leave`]: SIGTERM and SIGINT (the process then ends with status 0); a start that fails
@@ -35,6 +39,7 @@
 
 use std::os::fd::AsFd as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::FutureExt as _;
@@ -47,7 +52,7 @@ use super::boot::epoch;
 use super::error::NfsError;
 use super::fs::{Patience, TreeNfs};
 use super::mount::{Mounter, Runner};
-use super::watch::{MountState, Watch};
+use super::watch::{MountState, Watch, one_line};
 #[cfg(test)]
 use crate::server::boot_source::BootSource;
 use crate::server::handoff::{Front, Handed, Handing, Socket};
@@ -121,10 +126,14 @@ pub(super) struct Running {
     /// Where the protocols are served.
     #[cfg(test)]
     pub(super) address: std::net::SocketAddr,
-    /// Set where the mount was made, so that it is unmounted.
+    /// Set where the process mounts, so that a leave unmounts what is there.
     mounted: Option<Mounter>,
+    /// Whether the mount at the mount point is this process's (the start made it or kept the one
+    /// it found, or the watch made it): the leave unmounts only then, so a start that could not
+    /// clear a mount of another address does not try to unmount it again for ever at its stop.
+    owns: Arc<AtomicBool>,
     /// What the watch of the mount needs (`watch.rs`): set where the process mounts, once its
-    /// start has made the mount or found it.
+    /// start has made the mount, found it, or failed to make it (its state then not ready).
     watch: Option<Watch>,
 }
 
@@ -133,7 +142,8 @@ impl Running {
     /// a table of tree numbers of this epoch is reopened, and the handles carry it.
     ///
     /// # Errors
-    /// [`NfsError`]: why nothing was served or mounted.
+    /// [`NfsError`]: why nothing was served (a mount that cannot be made is not one: the start
+    /// serves, and its watch says why it is not ready).
     #[cfg(test)]
     pub(super) async fn start(
         (settings, reach): (&FsSettings, &Calls),
@@ -264,6 +274,7 @@ impl Running {
             #[cfg(test)]
             address,
             mounted: None,
+            owns: Arc::new(AtomicBool::new(false)),
             watch: None,
         };
         if nfs.mount {
@@ -290,30 +301,49 @@ impl Running {
             })
             .await;
             let made = match joined {
-                // A mount that failed, or a mount of another address that would not go: nothing
-                // of this instance is mounted.
-                Ok(made) => made?,
+                Ok(made) => made,
                 // The command died: whether it mounted is not known, so the leave looks.
                 Err(why) => {
                     let why = io("waiting for the mount")(std::io::Error::other(why.to_string()));
+                    running.owns.store(true, Ordering::SeqCst);
                     running.mounted = Some(mounter);
                     return Err(running.failed_start(why.into()).await);
                 }
             };
+            let point = settings.mountpoint.display().to_string();
+            // A mount that failed, or a mount of another address that would not go, does not end
+            // the start: the node serves, `/readyz` says why it is not ready, and the watch makes
+            // the mount once it can. A start that ended instead was started again by launchd, and
+            // failed the same way, about once a minute, with no `/readyz` to say why.
+            let (made, state) = match made {
+                Ok(made) => (made, MountState::listed(&settings.mountpoint)),
+                Err(why) => {
+                    let state =
+                        MountState::not_mounted_because(&settings.mountpoint, &why.to_string());
+                    tracing::error!(
+                        "tierstore fs: {point} is not mounted ({}): the node serves without it, \
+                         /readyz answers 503 until the watch of the mount makes it",
+                        one_line(&why.to_string())
+                    );
+                    (false, state)
+                }
+            };
+            let listed = state.problem().is_none();
+            running.owns.store(listed, Ordering::SeqCst);
             running.watch = Some(Watch {
                 mounter: mounter.clone(),
                 address,
                 runtime_dir: settings.runtime_dir.clone(),
-                state: MountState::listed(&settings.mountpoint),
+                state,
+                owns: Arc::clone(&running.owns),
             });
             running.mounted = Some(mounter);
-            let point = settings.mountpoint.display().to_string();
             if made {
                 if let Err(why) = Mounter::record(&settings.runtime_dir, address) {
                     return Err(running.failed_start(why).await);
                 }
                 tracing::info!("tierstore fs: mounted at {point}");
-            } else {
+            } else if listed {
                 tracing::info!(
                     "tierstore fs: {point} is mounted already: the clients' mount goes on"
                 );
@@ -412,7 +442,17 @@ impl Running {
         // A server that has ended (handed over, or stopped) drops the answer unsent.
         let _ = self.closing.take().map(|closing| closing.send(ack));
         let _ = acked.await;
-        let unmounted = match self.mounted.take() {
+        let mounted = self.mounted.take();
+        if let Some(mounter) = mounted
+            .as_ref()
+            .filter(|_| !self.owns.load(Ordering::SeqCst))
+        {
+            tracing::info!(
+                "tierstore fs: what is at {} is not this process's mount: it is left as it is",
+                mounter.mountpoint().display()
+            );
+        }
+        let unmounted = match mounted.filter(|_| self.owns.load(Ordering::SeqCst)) {
             Some(mounter) => {
                 tracing::info!(
                     "tierstore fs: unmounting {} before the serving ends",

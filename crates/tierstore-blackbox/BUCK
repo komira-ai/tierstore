@@ -1,6 +1,6 @@
 load("@buildrules//rules/blackbox:defs.bzl", "blackbox_test")
 load("//:buildrules.bzl", "cargo_package")
-load(":blackbox.bzl", "blackbox_driver")
+load(":blackbox.bzl", "blackbox_driver", "release_file")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
 # declared: the farm's Mac node file, which the tests of `tierstore-mac-check` (src/mac) install.
@@ -34,4 +34,44 @@ blackbox_test(
         },
     ],
     driver = ":driver",
+)
+
+# The release's macOS build as a black-box test on a farm Mac (`buck2 test`; README.md, "The Mac check"): the release's macOS tarball (`tierstore`)
+# and the archive of the check (`tierstore-mac-check/tierstore-mac-check`) put onto a fresh root in the job's directory, and the check run from
+# it with that root, as the job's account (not root), with Unix sockets and mounts below the job's directory. release.yml's `check-mac` runs it
+# with the two files the release published, and `deploy-mac` gives the farm's Macs the release only when it passed:
+# `-c blackbox.tierstore_macos_url=... -c blackbox.tierstore_macos_sha256=... -c blackbox.tierstore_macos_size=...` and the same three of
+# `tierstore_mac_check_macos`. Without them the two files are no targets anyone can build (`release_file`), so this test is incompatible: it runs
+# a release's own files or nothing. It is incompatible too while `[buildrules_re] macos_aarch64_properties` is not set (buildrules' rule).
+blackbox_test(
+    name = "released_macos_arm64",
+    platform = "macos-arm64",
+    access = ["loopback", "mount"],
+    packages = [
+        ":tierstore_macos",
+        ":tierstore_mac_check_macos",
+    ],
+    driver_in_package = "tierstore-mac-check/tierstore-mac-check",
+)
+
+# The release's `tierstore-<commit>-macos-arm64.tar.gz`: `tierstore` and `THIRD-PARTY-LICENSES.txt` at its top.
+release_file(
+    name = "tierstore_macos",
+    candidate = "tierstore_macos",
+    waiting = ":waiting_on_release_keys",
+)
+
+# The release's `tierstore-mac-check-<commit>-macos-arm64.tar.gz`: the check and its licence notice in `tierstore-mac-check/`.
+release_file(
+    name = "tierstore_mac_check_macos",
+    candidate = "tierstore_mac_check_macos",
+    waiting = ":waiting_on_release_keys",
+)
+
+# The constraint no platform has, which a `release_file` without its keys requires.
+constraint_setting(name = "release_keys")
+
+constraint_value(
+    name = "waiting_on_release_keys",
+    constraint_setting = ":release_keys",
 )

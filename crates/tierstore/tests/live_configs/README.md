@@ -52,5 +52,6 @@ the file is stated, so a copy that gains or loses a path fails the test that rea
   of the hook's tests: each ends with the node serving its mount, or fails and rolls back.
 
 One file is read outside this crate: `crates/tierstore-blackbox`'s `tierstore-mac-check`, the
-check of the release's macOS package on a Mac (komira-ai/tierstore#643), installs the release's macOS package with `mac-build-node.toml` as its node file, changing only
-its upstream, its proxy id, its key files and its cache budget (`src/mac/node.rs` of that crate).
+check of the release's macOS build on a farm Mac (komira-ai/tierstore#643), starts the release's binary with `mac-build-node.toml` as its node file, compiled
+in: every path moved below the black-box job's directory, its sockets' places shortened, its fronts on ports of the system's choosing, and its upstream,
+proxy id, account and cache budget made the check's (`src/mac/node.rs` of that crate); a path it does not move fails the check.

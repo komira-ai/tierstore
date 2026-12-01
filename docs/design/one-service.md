@@ -660,7 +660,10 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
   the S3 unit has today. The cache lock is freed with the process unless an old instance of a hand-over still holds it, in
   which case that one unlocks when its connection to the crashed process ends (3.2); the new one takes it at its next tick.
 - **A crash** (macOS): launchd starts the job again after its throttle; the new start binds its sockets on the same
-  addresses, finds its mount and reopens the table for the boot epoch (today's NFS restart arm).
+  addresses, finds its mount and reopens the table for the boot epoch (today's NFS restart arm). A start (after a crash or
+  not) whose mount cannot be made serves all the same, and `/readyz` answers 503 `not mounted: <mount point> (<why>)`
+  until the watch of the mount (`nfs/watch.rs`) makes it: a start that ended instead would be started again by launchd
+  and fail the same way, about once a minute, with nothing answering `/readyz`.
 - **A fresh start that finds a mount at the mount point** (Linux): it gets there only when no process answered on the
   hand-over socket (nor, in release M, on the old layout's fs socket) and the store was empty, so no process serves the
   mount. The hook starts one instance at a time, as today. A running instance that accepts on the hand-over socket and

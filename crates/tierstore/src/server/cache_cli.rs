@@ -63,10 +63,11 @@
 //! too (see [`NfsService`]): after the cache and the tree store are open it serves the front (on the
 //! sockets it was handed, or on its own) and mounts the export where the `mount` listing does not
 //! show it mounted, and only then takes or binds the S3 and OCI
-//! sockets; a start that fails after that leaves the mount where it is. While it serves, the watch
-//! of the mount looks every few seconds, makes `/readyz` say 503 `not mounted: <mount point>` while
-//! the mount is gone, and mounts the export again. A stop drains the fronts, serving the
-//! mount, and then unmounts while the NFS front still answers; an NFS server that stops by itself
+//! sockets; a start that fails after that leaves the mount where it is, and a mount that cannot be
+//! made does not fail the start (`/readyz` says why, below). While it serves, the watch of the
+//! mount looks every few seconds, makes `/readyz` say 503 `not mounted: <mount point>` while the
+//! mount is gone (with ` (<why>)` once a mount of it failed), and mounts the export again. A stop
+//! drains the fronts, serving the mount, and then unmounts while the NFS front still answers; an NFS server that stops by itself
 //! stops the fronts as a signal does, and the start ends in failure.
 //!
 //! On SIGTERM or SIGINT the process drains as a storage node does; the eviction pass, the lock
@@ -531,7 +532,8 @@ pub(super) async fn serve_front(
     };
     // On macOS the NFS front of the `fs` interface serves, and its export is mounted where it is
     // not mounted already, before any socket of a front is bound, as the mount is got first on
-    // Linux.
+    // Linux. A mount that cannot be made does not end the start: the fronts bind, and `/readyz`
+    // says why the node is not ready until the watch makes the mount.
     #[cfg(any(target_os = "macos", test))]
     let nfs_served: Option<NfsServed> = match nfs {
         Some(service) => Some(

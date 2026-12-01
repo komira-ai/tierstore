@@ -1,5 +1,5 @@
-//! `package --binary <path> --sbom <path> [--licenses <path>] --platform <platform> --commit <sha>
-//! --out <dir>`: one binary as a release asset.
+//! `package --binary <path> [--sbom <path>] [--licenses <path>] [--dir <prefix>] --platform
+//! <platform> --commit <sha> --out <dir>`: one binary as a release asset.
 //!
 //! It writes, in `<out>`:
 //!
@@ -8,10 +8,15 @@
 //!   given, the third-party licence notice ([`crate::licenses`]) as a second entry named
 //!   [`LICENSES_NAME`] (mode 0644). A host extracts the binary by its name, so the second entry
 //!   changes nothing for it;
-//! - `<name>-<commit>-<platform>.cdx.json`: a copy of `--sbom`;
+//! - `<name>-<commit>-<platform>.cdx.json`: a copy of `--sbom`, written when `--sbom` is given
+//!   (a program that is not shipped to hosts, the Mac check, has none);
 //!
-//! and appends both files' lines to `<out>/SHA256SUMS.<platform>` ([`crate::sums`]).
+//! and appends the lines of the files it wrote to `<out>/SHA256SUMS.<platform>` ([`crate::sums`]).
 //! Neither asset may exist already, and the sums file may not list either yet.
+//!
+//! With `--dir <prefix>` the entries of the tarball are `<prefix>/<name>` and
+//! `<prefix>/THIRD-PARTY-LICENSES.txt`, so a tarball that is unpacked beside another one (the
+//! black-box runner refuses two packages that ship the same path) does not collide with it.
 //!
 //! The tarball is the same bytes for the same binary (and notice) on every runner: ustar
 //! entries, the binary with mode 0755, owner and group 0 and no owner names (so an extraction as
@@ -288,15 +293,27 @@ pub fn package(
     commit: &str,
     out: &Path,
 ) -> Result<Vec<String>, Error> {
-    package_with(binary, sbom, None, platform, commit, out)
+    package_with(binary, Some(sbom), None, None, platform, commit, out)
 }
 
-/// The `package` verb: the lines to print. `licenses` is the notice file to put in the
-/// tarball beside the binary, when given.
+/// `dir` as the prefix of the entries of a tarball: one name, not a path.
+fn check_prefix(dir: &str) -> Result<(), Error> {
+    if dir.is_empty() || dir == "." || dir == ".." || dir.contains(['/', '\\']) {
+        return Err(Error::Failed(format!(
+            "--dir {dir:?} is not one directory name"
+        )));
+    }
+    Ok(())
+}
+
+/// The `package` verb: the lines to print. `sbom` is the SBOM to copy beside the tarball, when
+/// given. `licenses` is the notice file to put in the tarball beside the binary, when given.
+/// `dir` is the directory the entries of the tarball are below, when given.
 pub fn package_with(
     binary: &Path,
-    sbom: &Path,
+    sbom: Option<&Path>,
     licenses: Option<&Path>,
+    dir: Option<&str>,
     platform: Platform,
     commit: &str,
     out: &Path,
@@ -310,14 +327,23 @@ pub fn package_with(
             binary.display()
         )));
     };
-    let bytes = read(binary)?;
-    let sbom_bytes = read(sbom)?;
-    if sbom_bytes.is_empty() {
-        return Err(Error::Failed(format!(
-            "the SBOM {} is empty",
-            sbom.display()
-        )));
+    if let Some(dir) = dir {
+        check_prefix(dir)?;
     }
+    let bytes = read(binary)?;
+    let sbom_bytes = match sbom {
+        Some(path) => {
+            let held = read(path)?;
+            if held.is_empty() {
+                return Err(Error::Failed(format!(
+                    "the SBOM {} is empty",
+                    path.display()
+                )));
+            }
+            Some(held)
+        }
+        None => None,
+    };
     let notice = licenses.map(read).transpose()?;
     if notice.as_ref().is_some_and(Vec::is_empty) {
         return Err(Error::Failed("the licence notice is empty".to_owned()));
@@ -326,31 +352,38 @@ pub fn package_with(
     let tgz_name = format!("{stem}.tar.gz");
     let sbom_name = format!("{stem}.cdx.json");
     let (sums_path, mut lines) = open_sums(out, platform)?;
-    if let Some(l) = lines
-        .iter()
-        .find(|l| [&tgz_name, &sbom_name].contains(&&l.name))
-    {
+    let written: Vec<&String> = if sbom_bytes.is_some() {
+        vec![&tgz_name, &sbom_name]
+    } else {
+        vec![&tgz_name]
+    };
+    if let Some(l) = lines.iter().find(|l| written.contains(&&l.name)) {
         return Err(Error::Failed(format!(
             "{} already lists {}",
             sums_path.display(),
             l.name
         )));
     }
-    let mut expected = vec![(name, MODE, &bytes[..])];
+    let entry_name = |file: &str| dir.map_or_else(|| file.to_owned(), |d| format!("{d}/{file}"));
+    let binary_entry = entry_name(name);
+    let licenses_entry = entry_name(LICENSES_NAME);
+    let mut expected = vec![(binary_entry.as_str(), MODE, &bytes[..])];
     if let Some(notice) = &notice {
-        expected.push((LICENSES_NAME, LICENSES_MODE, &notice[..]));
+        expected.push((licenses_entry.as_str(), LICENSES_MODE, &notice[..]));
     }
     let tgz = entries_to(Vec::new(), &expected).map_err(Error::Failed)?;
     write_entries(&out.join(&tgz_name), &tgz, &expected)?;
-    write_new(&out.join(&sbom_name), &sbom_bytes)?;
     lines.push(sums::Line {
         sha256: Sha256::of(&tgz),
         name: tgz_name,
     });
-    lines.push(sums::Line {
-        sha256: Sha256::of(&sbom_bytes),
-        name: sbom_name,
-    });
+    if let Some(sbom_bytes) = &sbom_bytes {
+        write_new(&out.join(&sbom_name), sbom_bytes)?;
+        lines.push(sums::Line {
+            sha256: Sha256::of(sbom_bytes),
+            name: sbom_name,
+        });
+    }
     let text = write_sums(&sums_path, &lines)?;
     let mut printed = vec![format!("packaged {stem}:")];
     printed.extend(text.lines().map(str::to_owned));
