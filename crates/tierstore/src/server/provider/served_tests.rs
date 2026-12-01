@@ -1,14 +1,16 @@
 //! The trees the provider serves from the read path (`serving.rs`, `local_cache::served`): Prepare
 //! through the planner, one hold on every pack of a tree until its last source is released,
 //! nothing ensured or held by Prepare with `trees.prepare_prefetch = "none"`, the admission's
-//! refusals, `launch_before_ready_total`, and the first touches of a served tree
+//! refusals, a session that could not be opened (answered `UNAVAILABLE` and opened again),
+//! `launch_before_ready_total`, and the first touches of a served tree
 //! (`first_touch_total{ready}`, `first_read_seconds`).
 
 use std::sync::Arc;
 
 use tierstore_evict::ReserveError;
-use tierstore_fetch_api::entry::{Entry as _, EntryStore as _};
+use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::ids::{CellRun, Class, PackId};
+use tierstore_fetch_api::list::ListL2 as _;
 use tierstore_metrics::labels::AdmissionReason;
 use tierstore_tree::ReadStep;
 
@@ -323,6 +325,112 @@ async fn with_none_the_first_read_is_timed_from_the_prepare_not_the_mount() {
     served.clock.advance(100);
     assert!(matches!(read(&tree, "bin/tool"), ReadStep::Served(_)));
     assert_eq!(served.touched(), ((1, 0), (1, 0.5)));
+}
+
+/// The pack of the rig's tree, with an entry of it opened in the read path's store at another
+/// size than the tree's list says: an open of the tree's session fails on it until it is removed.
+#[expect(
+    clippy::expect_used,
+    reason = "a test helper: the module is cfg(all(test, linux)), which allow-expect-in-tests does not see"
+)]
+fn unopenable(rig: &Rig, served: &Served) -> PackId {
+    let v2 = super::testing::list_of(&rig.bench.pack)
+        .encode_v2()
+        .expect("a list");
+    let l2 = tierstore_list::TreeListL2::open(super::testing::sidecar_of(&rig.bench.pack, &v2))
+        .expect("a sidecar");
+    let record = l2.pack_record(0).expect("the pack's record");
+    let pack = PackId {
+        key: record.key,
+        root: l2.pack_root(0).expect("the pack's root"),
+    };
+    let spec = EntrySpec {
+        pack: pack.clone(),
+        size: record.pack_size + 1,
+    };
+    served.store.open(&spec).expect("an entry of another size");
+    pack
+}
+
+/// The count of `Mount`s and `Prepare`s answered `UNAVAILABLE` for `reason`, on the rig's
+/// `/metricz`.
+#[expect(
+    clippy::expect_used,
+    reason = "a test helper: the module is cfg(all(test, linux)), which allow-expect-in-tests does not see"
+)]
+fn unavailable(rig: &Rig, reason: &str) -> String {
+    let line = format!("tierstore_provider_unavailable_total{{reason=\"{reason}\"}} ");
+    rig.bench
+        .rig
+        .cache
+        .metrics()
+        .lines()
+        .find_map(|each| each.strip_prefix(&line).map(str::to_owned))
+        .expect("the reason's line")
+}
+
+/// Asserts that the `Mount` of `run` is answered `UNAVAILABLE` because its tree's session could
+/// not be opened, counted as `store_failed`, with no session of the tree.
+async fn mount_is_unopened(rig: &Rig, served: &Served, run: &str) {
+    let Err(ProviderError::Unavailable(why)) = rig.provider.mount(source(run, 0)).await else {
+        panic!("a tree whose session cannot be opened is not mounted");
+    };
+    assert!(why.starts_with("the tree could not be opened: "), "{why}");
+    assert_eq!(unavailable(rig, "store_failed"), "1");
+    assert!(served.trees.at(&Rig::place_of(run, 0)).is_none());
+}
+
+/// Asserts that with the default `trees.prepare_prefetch`, a tree whose session cannot be opened
+/// (a pack of it cannot be opened) is not mounted from a path with no session: the `Mount` is
+/// answered `UNAVAILABLE` (`store_failed`), and once the pack can be opened, the next `Mount`
+/// prepares the source again and is answered through the tree's session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_cannot_be_opened_is_unavailable_and_the_next_mount_prepares_it_again() {
+    let (rig, served) = roomy("prov-served-unopened").await;
+    let pack = unopenable(&rig, &served);
+    rig.prepared("js.1", 0);
+    mount_is_unopened(&rig, &served, "js.1").await;
+    assert!(served.store.remove(&pack).expect("removed"));
+    rig.provider
+        .mount(source("js.1", 0))
+        .await
+        .expect("mounted");
+    let session = served.trees.at(&Rig::place_of("js.1", 0)).expect("served");
+    assert_eq!(
+        holders(&served, &session.tree().unwrap().image().packs()[0].id),
+        1
+    );
+    assert_eq!(unavailable(&rig, "store_failed"), "1");
+}
+
+/// Asserts that with `trees.prepare_prefetch = "none"`, a first `Mount` that cannot open the
+/// tree's session is answered `UNAVAILABLE` (`store_failed`) and the source stays held by the read
+/// path, so that the next `Mount`, once the pack can be opened, opens the session and is answered
+/// through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_none_a_first_mount_that_cannot_open_the_session_is_unavailable_and_tried_again() {
+    let config = TreesConfig {
+        prepare_prefetch: PreparePrefetch::None,
+        ..TreesConfig::default()
+    };
+    let (rig, served) = served_rig("prov-served-none-unopened", config, 1 << 30, 1 << 40).await;
+    let pack = unopenable(&rig, &served);
+    rig.prepared("js.1", 0);
+    let path = Rig::place_of("js.1", 0);
+    until("the tree is placed", || served.trees.holds(&path)).await;
+    mount_is_unopened(&rig, &served, "js.1").await;
+    assert!(served.trees.holds(&path), "the source stays held");
+    assert!(served.store.remove(&pack).expect("removed"));
+    rig.provider
+        .mount(source("js.1", 0))
+        .await
+        .expect("mounted");
+    let session = served.trees.at(&path).expect("the mount opened the tree");
+    assert_eq!(
+        holders(&served, &session.tree().unwrap().image().packs()[0].id),
+        1
+    );
+    assert!(served.engine.ensures().is_empty());
 }
 
 /// Asserts that with `trees.prepare_prefetch = "none"` a tree the admission refuses is refused at

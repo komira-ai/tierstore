@@ -92,7 +92,7 @@ use tierstore_mount_server::{Config as ServerConfig, MountServer, Parts, random_
 use tierstore_plan::config::PlanConfig;
 use tierstore_plan::plan::{Backlog, Needed, PlanInput, plan};
 #[cfg(target_os = "linux")]
-use tierstore_tree::{Image, ImageOptions, TouchMetrics, Tree, TreeConfig};
+use tierstore_tree::{Image, ImageOptions, TouchMetrics, Tree, TreeConfig, TreeError};
 
 use crate::TreeDigest;
 
@@ -143,10 +143,15 @@ pub(in crate::server) enum ServeError {
     #[cfg(target_os = "linux")]
     #[error("the mount protocol server: {0}")]
     Server(String),
-    /// The tree's list could not be put where its image is mapped from.
+    /// The tree's list could not be put where its image is mapped from, or read or mapped there:
+    /// a failure that may pass.
     #[cfg(target_os = "linux")]
     #[error("the image of the tree: {0}")]
     Image(String),
+    /// The tree's list is not an image of the tree: its sidecar is read again.
+    #[cfg(target_os = "linux")]
+    #[error("the list of the tree is not its image: {0}")]
+    List(String),
     /// The tree could not be opened: a pack could not be opened and held.
     #[error("the tree could not be opened: {0}")]
     Open(String),
@@ -249,6 +254,17 @@ fn image_file(list: &TreeListL2<Vec<u8>>) -> std::io::Result<std::fs::File> {
     let seals = SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL;
     rustix::fs::fcntl_add_seals(&file, seals)?;
     Ok(file)
+}
+
+/// Why the image of a tree's list could not be opened (`error`): the file could not be read or
+/// mapped ([`ServeError::Image`], which may pass), or the list is not an image of the tree
+/// ([`ServeError::List`]).
+#[cfg(target_os = "linux")]
+fn image_error(error: TreeError) -> ServeError {
+    match error {
+        TreeError::Io { .. } => ServeError::Image(error.to_string()),
+        other => ServeError::List(other.to_string()),
+    }
 }
 
 /// What a session reads its tree's packs through ([`Reads`]).
@@ -615,8 +631,8 @@ impl ServedTrees {
         prepared_ms: u64,
     ) -> Result<(Reader, Reservation), ServeError> {
         let file = image_file(list).map_err(|error| ServeError::Image(error.to_string()))?;
-        let image = Image::open(file, list.tree_id(), ImageOptions::default())
-            .map_err(|error| ServeError::Image(error.to_string()))?;
+        let image =
+            Image::open(file, list.tree_id(), ImageOptions::default()).map_err(image_error)?;
         let held: u64 = image.packs().iter().map(|pack| pack.size).sum();
         let reserved = self.admission.reserve(held)?;
         let client = PackClient::start(
@@ -766,5 +782,8 @@ impl ServedTrees {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "served/image_tests.rs"]
+mod image_tests;
 #[cfg(test)]
 pub(in crate::server) mod testing;
