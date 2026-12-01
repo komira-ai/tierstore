@@ -75,6 +75,18 @@ impl Node {
         hot_extra: &str,
         interfaces: &str,
     ) -> String {
+        let cold = format!("kind = \"dir\"\npath = \"{}\"", self.cold().display());
+        self.text_over(server_extra, hot_extra, interfaces, &cold)
+    }
+
+    /// As [`Node::text_with`], with `cold` as the lines of `[cold_store]`.
+    pub(super) fn text_over(
+        &self,
+        server_extra: &str,
+        hot_extra: &str,
+        interfaces: &str,
+        cold: &str,
+    ) -> String {
         format!(
             r#"
 [[interface]]
@@ -94,8 +106,7 @@ budget = "1MiB"
 {hot_extra}
 
 [cold_store]
-kind = "dir"
-path = "{cold}"
+{cold}
 
 [local_cache]
 path   = "{cache}"
@@ -110,7 +121,6 @@ cache  = true
 "#,
             key = self.key.display(),
             hot = self.hot().display(),
-            cold = self.cold().display(),
             cache = self.cache_dir().display(),
         )
     }

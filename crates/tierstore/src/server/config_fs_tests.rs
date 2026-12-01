@@ -66,7 +66,10 @@ budget = "40GiB"
 {local}
 
 [cold_store]
-kind = "memory"
+kind             = "s3"
+bucket           = "tier-cold"
+endpoint         = "http://127.0.0.1:9"
+credentials_file = "/etc/tierstore-cache/cold.credentials"
 
 [[policy]]
 prefix = "cas/"

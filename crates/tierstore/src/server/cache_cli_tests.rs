@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use objstore_s3::s3::fake::FakeS3;
 use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store};
 use objstore_s3::{ByteRange, Capabilities, ObjectKey, ObjectStore};
 use tierstore_testkit::dir::TestDir;
@@ -47,6 +48,11 @@ pub(super) const QUICK: PerRun = PerRun {
 pub(super) struct Node {
     dir: TestDir,
     key: PathBuf,
+    /// The key file of the cold store (`[cold_store] credentials_file`).
+    credentials: PathBuf,
+    /// The endpoint of the cold store: an address no one answers at, for a test that hands the
+    /// node its upstream, or the endpoint of a fake S3, for one that makes the node open it.
+    endpoint: String,
 }
 
 impl Node {
@@ -55,7 +61,22 @@ impl Node {
         let key = dir.path().join("key");
         std::fs::write(&key, format!("{KEY_ID}\n{SECRET}\n")).unwrap();
         std::fs::set_permissions(&key, Permissions::from_mode(0o600)).unwrap();
-        Self { dir, key }
+        let credentials = dir.path().join("cold.credentials");
+        std::fs::write(&credentials, "fake-key\nfake-secret\n").unwrap();
+        std::fs::set_permissions(&credentials, Permissions::from_mode(0o600)).unwrap();
+        let endpoint = "http://192.0.2.1:9000".to_owned();
+        Self {
+            dir,
+            key,
+            credentials,
+            endpoint,
+        }
+    }
+
+    /// This node with its cold store at `endpoint`, the address of a fake S3.
+    pub(super) fn over(mut self, endpoint: &str) -> Self {
+        endpoint.clone_into(&mut self.endpoint);
+        self
     }
 
     pub(super) fn cache_dir(&self) -> PathBuf {
@@ -82,7 +103,10 @@ budget = "1MiB"
 {local}
 
 [cold_store]
-kind = "memory"
+kind             = "s3"
+bucket           = "tier-cold"
+endpoint         = "{endpoint}"
+credentials_file = "{credentials}"
 
 [[policy]]
 prefix = "cas/"
@@ -90,6 +114,8 @@ cache  = true
 "#,
             key = self.key.display(),
             cache = self.cache_dir().display(),
+            endpoint = self.endpoint,
+            credentials = self.credentials.display(),
         )
     }
 
@@ -240,11 +266,12 @@ async fn a_build_node_serves_the_upstream_through_its_cache() {
     assert_eq!(std::fs::read(file).unwrap(), pattern(1000));
 }
 
-/// Asserts that `run_cache` makes the upstream of the file (a memory tier here, empty) and
-/// serves it: a key that is not there is not found, and the start line is the cache's.
+/// Asserts that `run_cache` makes the upstream of the file (an S3 bucket on a loopback fake,
+/// empty) and serves it: a key that is not there is not found, and the start line is the cache's.
 #[tokio::test]
 async fn run_cache_opens_the_upstream_the_file_names() {
-    let node = Node::new("tscache-cli-run");
+    let fake = FakeS3::start().await;
+    let node = Node::new("tscache-cli-run").over(fake.endpoint());
     let settings = node.settings("", "");
     let (stop, stopped) = oneshot::channel::<()>();
     let (told, addr) = oneshot::channel::<SocketAddr>();
@@ -334,11 +361,10 @@ async fn a_build_node_that_cannot_start_exits_with_the_status_of_the_reason() {
     assert_eq!(exit_status(&why), 1);
 
     let missing = node.dir.path().join("no-such-credentials");
-    let s3 = format!(
-        "kind = \"s3\"\nbucket = \"b\"\nendpoint = \"http://127.0.0.1:1\"\ncredentials_file = \"{}\"",
-        missing.display()
+    let text = node.text("", "").replace(
+        &node.credentials.display().to_string(),
+        &missing.display().to_string(),
     );
-    let text = node.text("", "").replace("kind = \"memory\"", &s3);
     let remote = settings_from_text(&text, QUICK)
         .unwrap()
         .into_cache()

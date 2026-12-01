@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
+use objstore_s3::s3::fake::FakeS3;
 use rustix::process::{Pid, Signal, kill_process};
 use tierstore_testkit::dir::TestDir;
 
@@ -47,10 +48,51 @@ const KEPT: &str = "is mounted already: the clients' mount goes on";
 const NFS: u32 = 100_003;
 const NULL: u32 = 0;
 
-/// A node's scratch directory, the control socket of its file system in it, and its file.
+/// A loopback fake S3 on a runtime of its own: the cold store of a build node started as a
+/// process, which is an S3 bucket and nothing else.
+struct Upstream {
+    fake: FakeS3,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Upstream {
+    fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fake = runtime.block_on(FakeS3::start());
+        Self {
+            fake,
+            _runtime: runtime,
+        }
+    }
+
+    /// The `[cold_store]` lines over this fake, with `credentials` as the key file.
+    fn cold_store(&self, credentials: &Path) -> String {
+        format!(
+            "kind = \"s3\"\nbucket = \"tier-cold\"\nendpoint = \"{}\"\ncredentials_file = {:?}\n",
+            self.fake.endpoint(),
+            credentials.display().to_string()
+        )
+    }
+}
+
+/// The lines the fake's key file holds.
+const COLD_KEY: &str = "cold-key\ncold-secret\n";
+
+/// The `[cold_store]` lines of a file that is only checked, which opens no upstream: an address
+/// that nothing answers at.
+const CHECKED_COLD: &str = "kind = \"s3\"\nbucket = \"tier-cold\"\nendpoint = \"http://192.0.2.1:9000\"\n\
+                            credentials_file = \"/etc/tierstore/cold.credentials\"\n";
+
+/// A node's scratch directory, the control socket of its file system in it, its file, and the
+/// upstream of its cold store.
 struct Node {
     dir: TestDir,
     config: PathBuf,
+    _upstream: Upstream,
 }
 
 impl Node {
@@ -79,6 +121,14 @@ impl Node {
             rustix::process::geteuid().as_raw(),
             rustix::process::getegid().as_raw(),
         );
+        let upstream = Upstream::start();
+        let credentials = dir.path().join("cold.credentials");
+        std::fs::write(&credentials, COLD_KEY).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let cold = upstream.cold_store(&credentials);
         let text = format!(
             "[[interface]]\ntype = \"s3\"\nparams = {{ addresses = [\"127.0.0.1:0\"] }}\n\n\
              [[interface]]\ntype = \"fs\"\n[interface.params]\nmountpoint = {mountpoint:?}\n\
@@ -89,11 +139,15 @@ impl Node {
              [server]\nproxy_id = \"fs-interface\"\nbucket = \"b\"\naccess_key_file = {key:?}\n\
              drain_lb_wait = \"50ms\"\n\n\
              [local_cache]\npath = {cache:?}\nbudget = \"64MiB\"\n\n\
-             [cold_store]\nkind = \"memory\"\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
+             [cold_store]\n{cold}\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
         );
         let config = dir.path().join("node.toml");
         std::fs::write(&config, text).unwrap();
-        Self { dir, config }
+        Self {
+            dir,
+            config,
+            _upstream: upstream,
+        }
     }
 
     fn mountpoint(&self) -> PathBuf {
@@ -371,7 +425,7 @@ fn check(name: &str, group: &str, owner: &str) -> (std::process::Output, TestDir
          runtime_dir = {runtime:?}\nclient_group = \"{group}\"\nowner = \"{owner}\"\n\n\
          [server]\nproxy_id = \"fs-interface\"\nbucket = \"b\"\naccess_key_file = {key:?}\n\n\
          [local_cache]\npath = {cache:?}\nbudget = \"64MiB\"\n\n\
-         [cold_store]\nkind = \"memory\"\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
+         [cold_store]\n{CHECKED_COLD}\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
     );
     let file = dir.path().join("node.toml");
     std::fs::write(&file, text).unwrap();
@@ -466,7 +520,7 @@ fn the_next_image_serves_a_new_file_with_the_mount_and_an_open_handle_kept() {
     assert!(held.is_dir());
 
     let refused = node.dir.path().join("refused.toml");
-    std::fs::write(&refused, first.replace("kind = \"memory\"", "kind = 7")).unwrap();
+    std::fs::write(&refused, first.replace("kind = \"s3\"", "kind = 7")).unwrap();
     let check = Command::new(BIN)
         .arg("--config")
         .arg(&refused)

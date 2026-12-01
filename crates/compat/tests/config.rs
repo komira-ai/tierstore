@@ -481,15 +481,17 @@ fn proxy_id_from_facts_is_read_here_and_refused_by_the_release_before() {
 }
 
 /// A build node's file in the scratch directory of `node`, with `cache_extra` in `[local_cache]`:
-/// a cache in front of a memory tier, keeping `cas/`.
+/// a cache in front of an S3 bucket, keeping `cas/`; `--check-config` opens no upstream.
 fn build_node_file(node: &Node, cache_extra: &str) -> OsString {
     let text = format!(
         "[server]\nlisten = \"127.0.0.1:0\"\nproxy_id = \"c1\"\nbucket = \"tier-bucket\"\n\
          access_key_file = \"{key}\"\n\n\
          [local_cache]\npath = \"{cache}\"\nbudget = 1000\n{cache_extra}\n\n\
-         [cold_store]\nkind = \"memory\"\n\n\
+         [cold_store]\nkind = \"s3\"\nbucket = \"cold\"\nendpoint = \"http://cold.invalid\"\n\
+         credentials_file = \"{credentials}\"\n\n\
          [[policy]]\nprefix = \"cas/\"\ncache = true\n",
         key = node.key,
+        credentials = node.credentials,
         cache = node.dir.path().join("cache").display(),
     );
     let path = node.dir.path().join("build-node.toml");

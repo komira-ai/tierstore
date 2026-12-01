@@ -96,7 +96,10 @@ path   = "/c"
 budget = 1000
 
 [cold_store]
-kind = "memory"
+kind             = "s3"
+bucket           = "tier-cold"
+endpoint         = "http://127.0.0.1:9"
+credentials_file = "/k"
 
 [[policy]]
 prefix = "cas/"
@@ -119,7 +122,10 @@ path   = "/c"
 budget = 1000
 
 [cold_store]
-kind = "memory"
+kind             = "s3"
+bucket           = "tier-cold"
+endpoint         = "http://127.0.0.1:9"
+credentials_file = "/k"
 
 [[policy]]
 prefix = "oci/"
@@ -285,7 +291,7 @@ fn a_build_node_file_has_the_defaults_of_the_flags_and_of_the_cache() {
     assert_eq!(cache.scrub_min_round, SCRUB_MIN_ROUND);
     assert_eq!(SCRUB_MIN_ROUND, Duration::from_secs(3600));
     assert_eq!(SCRUB_RATE, 16 << 20);
-    assert_eq!(cache.upstream.spec, "memory");
+    assert_eq!(cache.upstream.spec, "s3:tier-cold");
 }
 
 /// Asserts that `scrub_rate` of `"off"` or of zero bytes turns the scrub off.

@@ -9,8 +9,10 @@
 //! ```
 //!
 //! The table is a build node's alone (a file with `[local_cache]` and `[cold_store]` and no
-//! `[hot_store]`), over a cold store of kind `s3`: the engine reads the parts of a large object
-//! with ranged GETs that carry `If-Match`, which only that kind is read with. Both keys are
+//! `[hot_store]`). A build node's cold store is of kind `s3`, with or without the table, and a file
+//! whose cold store is `memory` or `dir` is refused at load (`over_upstream`): the engine reads
+//! the parts of a large object with ranged GETs that carry `If-Match`, which only that kind is
+//! read with. Both keys are
 //! required: `root` an absolute path, `budget` a size of at least one byte. A file without the
 //! table builds no new cache, as the release before did not. A key of the table that this
 //! release does not know is warned of and left out (`config_unknown`), as in every table. The
@@ -83,19 +85,24 @@ pub(in crate::server) fn read_path_of(
     }))
 }
 
-/// The settings of the build node `cache` with the read path `read`, checked against its upstream.
+/// The settings of the build node `cache` with the read path `read` (if any), checked against its
+/// upstream: a build node reads its cold store with ranged GETs that carry `If-Match`, so the
+/// cold store is of kind `s3` whether or not the file has `[cache]`.
 ///
 /// # Errors
-/// [`ConfigError::Invalid`] naming `cache.root` when there is a read path and the cold store is
-/// not of kind `s3`.
+/// [`ConfigError::Invalid`] naming `cold_store.kind` and the kind the file gave, when the cold
+/// store is not of kind `s3`.
 pub(in crate::server) fn over_upstream(
     read: Option<ReadPath>,
     mut cache: CacheSettings,
 ) -> Result<CacheSettings, ConfigError> {
-    if read.is_some() && !cache.upstream.spec.starts_with("s3:") {
-        let why = "the new cache reads the cold store with ranged GETs that carry If-Match: it \
-                   needs [cold_store] kind = \"s3\"";
-        return Err(invalid("cache.root", why));
+    let kind = cache.upstream.spec.split(':').next().unwrap_or_default();
+    if kind != "s3" {
+        let why = format!(
+            "a build node reads its cold store with ranged GETs that carry If-Match: it needs \
+             kind = \"s3\", not \"{kind}\""
+        );
+        return Err(invalid("cold_store.kind", why));
     }
     cache.read_path = read;
     Ok(cache)

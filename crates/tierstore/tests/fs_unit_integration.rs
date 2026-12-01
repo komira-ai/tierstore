@@ -26,6 +26,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use objstore_s3::s3::fake::FakeS3;
 use tierstore_testkit::dir::TestDir;
 
 /// The packaged unit whose service options the test runs the process with.
@@ -119,8 +120,43 @@ impl Drop for Started {
     }
 }
 
-/// The file of a build node in `dir` with an `fs` interface whose mount point is `mountpoint`.
-fn node_file(dir: &Path, mountpoint: &Path) -> PathBuf {
+/// A loopback fake S3 on a runtime of its own: the cold store of a build node started as a
+/// process, which is an S3 bucket and nothing else.
+struct Upstream {
+    fake: FakeS3,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Upstream {
+    fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fake = runtime.block_on(FakeS3::start());
+        Self {
+            fake,
+            _runtime: runtime,
+        }
+    }
+
+    /// The `[cold_store]` lines over this fake, with `credentials` as the key file.
+    fn cold_store(&self, credentials: &Path) -> String {
+        format!(
+            "kind = \"s3\"\nbucket = \"tier-cold\"\nendpoint = \"{}\"\ncredentials_file = {:?}\n",
+            self.fake.endpoint(),
+            credentials.display().to_string()
+        )
+    }
+}
+
+/// The lines the fake's key file holds.
+const COLD_KEY: &str = "cold-key\ncold-secret\n";
+
+/// The file of a build node in `dir` with an `fs` interface whose mount point is `mountpoint`,
+/// over the cold store of `upstream`.
+fn node_file(dir: &Path, mountpoint: &Path, upstream: &Upstream) -> PathBuf {
     let (uid, gid) = (
         rustix::process::geteuid().as_raw(),
         rustix::process::getegid().as_raw(),
@@ -128,6 +164,10 @@ fn node_file(dir: &Path, mountpoint: &Path) -> PathBuf {
     let key = dir.join("access.key");
     std::fs::write(&key, "AKIDINTEGRATION\nsecretintegration\n").unwrap();
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let credentials = dir.join("cold.credentials");
+    std::fs::write(&credentials, COLD_KEY).unwrap();
+    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let cold = upstream.cold_store(&credentials);
     let text = format!(
         r#"[[interface]]
 type = "fs"
@@ -151,8 +191,7 @@ path   = {cache:?}
 budget = "1MiB"
 
 [cold_store]
-kind = "memory"
-
+{cold}
 [[policy]]
 prefix = "cas/"
 cache  = true
@@ -193,7 +232,8 @@ fn the_mount_reaches_the_host_namespace_from_the_unit() {
     }
     let dir = TestDir::under(std::env::temp_dir(), "tsfs-unit");
     let mountpoint = dir.path().join("mnt");
-    let file = node_file(dir.path(), &mountpoint);
+    let upstream = Upstream::start();
+    let file = node_file(dir.path(), &mountpoint, &upstream);
     let unit = format!("tierstore-fs-integration-{}", std::process::id());
     let started = Started {
         unit: unit.clone(),
