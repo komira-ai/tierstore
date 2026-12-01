@@ -477,6 +477,29 @@ fn both_plists_allow_1048576_open_files() {
     }
 }
 
+/// Asserts that the plist of the installer package, and the plist of hostkeeper's archive package,
+/// run the job as `ProcessType` `Interactive`, which launchd does not throttle, and with `Nice` -10,
+/// below the 0 the Mac's jobs run at and inside the -20 to 20 that nice(3) takes. It would catch a
+/// plist going back to `Standard` or to no `Nice`, with which the jobs of a busy Mac take the CPU
+/// from their own mount and reads, and a positive `Nice`, which would put the process behind them.
+#[test]
+fn both_plists_run_the_process_ahead_of_the_jobs() {
+    for (name, plist) in [
+        ("archive", plist()),
+        ("package", plist_in(&package_plist_text())),
+    ] {
+        assert_eq!(
+            plist.get("ProcessType"),
+            Some(&Value::Text("Interactive".to_owned())),
+            "{name}"
+        );
+        let Some(&Value::Integer(nice)) = plist.get("Nice") else {
+            panic!("{name}: Nice is an integer");
+        };
+        assert_eq!(nice, -10, "{name}");
+    }
+}
+
 /// Asserts that the plist of the installer package is the plist of hostkeeper's archive package
 /// but for the program: every key is the same, and the first of `ProgramArguments` is the
 /// package's binary instead of the copy the update hook installs for the archive, the rest of the

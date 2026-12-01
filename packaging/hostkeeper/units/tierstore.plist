@@ -64,8 +64,11 @@
   <integer>10</integer>
   <key>ExitTimeOut</key>
   <integer>210</integer>
+  <!-- A Mac's jobs read their trees through this process (the NFS mount, the cache's fills), so on a busy host it is put ahead of them: Interactive takes it out of launchd's throttling of CPU and IO, and Nice -10 schedules it ahead of the jobs, which run at the default 0, when the CPUs are contended. Neither is a limit or a reservation: an idle Mac gives the jobs every cycle this process does not use. -->
   <key>ProcessType</key>
-  <string>Standard</string>
+  <string>Interactive</string>
+  <key>Nice</key>
+  <integer>-10</integer>
   <key>Umask</key>
   <integer>63</integer>
   <!-- This process serves the node's cache and the mount of its `fs` interface, whose jobs keep files of it open as long as they run. -->
