@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::*;
 use crate::testdir::TestDir;
@@ -423,53 +424,157 @@ fn a_download_over_plain_http_is_refused_before_any_connection() {
     assert_eq!(server.requests(), Vec::<String>::new());
 }
 
+/// [`fetch_retrying`] of `url` pinned to `TOOL`, as is, into `out`, with downloads answered in
+/// turn from `answers` (a refused connection once they run out): what it gave, the URLs asked
+/// for and the pauses, recorded rather than slept.
+fn fetch_answered(
+    url: &str,
+    out: &Path,
+    answers: &[Result<&[u8], &str>],
+) -> (Result<String, Error>, Vec<String>, Vec<Duration>) {
+    let answers = std::cell::RefCell::new(answers.iter());
+    let asked = std::cell::RefCell::new(Vec::new());
+    let paused = std::cell::RefCell::new(Vec::new());
+    let get = |url: &str| {
+        asked.borrow_mut().push(url.to_owned());
+        match answers.borrow_mut().next() {
+            Some(answer) => (*answer).map(<[u8]>::to_vec).map_err(str::to_owned),
+            None => Err("connection refused".to_owned()),
+        }
+    };
+    let fetched = fetch_retrying(url, &Sha256::of(TOOL), &Unpack::Raw, out, &get, &|d| {
+        paused.borrow_mut().push(d);
+    });
+    (fetched, asked.into_inner(), paused.into_inner())
+}
+
+const URL: &str = "https://example.invalid/tool";
+
 #[test]
-fn fetch_downloads_checks_and_installs_and_prints_what_it_did() {
-    // Catches: a fetch that installs without the check, or prints nothing a log can show.
+fn a_fetch_installs_the_first_download_and_prints_what_it_did() {
+    // Asserts: a download of the pinned bytes at the first attempt is installed, with one
+    // request and no pause, and the line names the URL and the digest.
     let dir = scratch("fetch-ok");
     let out = dir.join("bin").join("tool");
-    let line = fetch_with(
-        "https://example.invalid/tool",
-        &Sha256::of(TOOL),
-        &Unpack::new(None, None, false).expect("unpack"),
-        &out,
-        |url| {
-            assert_eq!(url, "https://example.invalid/tool");
-            Ok(TOOL.to_vec())
-        },
-    )
-    .expect("fetch");
-    assert!(
-        line.starts_with("ok: https://example.invalid/tool has SHA-256 "),
-        "{line}"
+    let (fetched, asked, paused) = fetch_answered(URL, &out, &[Ok(TOOL)]);
+    assert_eq!(
+        fetched.expect("fetch"),
+        format!(
+            "ok: {URL} has SHA-256 {}; installed {}",
+            Sha256::of(TOOL),
+            out.display()
+        )
     );
+    assert_eq!(asked, [URL]);
+    assert_eq!(paused, [Duration::ZERO]);
     assert_eq!(std::fs::read(&out).expect("tool"), TOOL);
+}
 
-    let e = fetch_with(
-        "https://example.invalid/tool",
-        &Sha256::of(b"another file"),
-        &Unpack::new(None, None, false).expect("unpack"),
-        &dir.join("never"),
-        |_| Ok(TOOL.to_vec()),
-    )
-    .expect_err("mismatch");
-    assert!(matches!(e, Error::Mismatch { .. }), "{e}");
-    assert!(!dir.join("never").exists());
+#[test]
+fn a_fetch_whose_download_is_short_or_wrong_downloads_again_and_installs_the_pinned_bytes() {
+    // Asserts: a download cut short (an error of the client) and then one of other bytes are
+    // each one failed attempt, the next round comes after the pause of `WAITS`, and the third,
+    // pinned, download is installed; the line names both failures in order.
+    let dir = scratch("fetch-again");
+    let out = dir.join("bin").join("tool");
+    let short = "download https://example.invalid/tool: the body ended before its length";
+    let (fetched, asked, paused) =
+        fetch_answered(URL, &out, &[Err(short), Ok(b"\x7fELF a pinned"), Ok(TOOL)]);
+    assert_eq!(
+        fetched.expect("fetch"),
+        format!(
+            "ok: {URL} has SHA-256 {}, after 2 failed: {URL}: {short}; {URL}: SHA-256 {}, not \
+             the pinned one; installed {}",
+            Sha256::of(TOOL),
+            Sha256::of(b"\x7fELF a pinned"),
+            out.display()
+        )
+    );
+    assert_eq!(asked, [URL, URL, URL]);
+    assert_eq!(paused, WAITS);
+    assert_eq!(std::fs::read(&out).expect("tool"), TOOL);
+}
 
-    let e = fetch_with(
-        "https://example.invalid/tool",
-        &Sha256::of(TOOL),
-        &Unpack::new(None, None, false).expect("unpack"),
-        &dir.join("never"),
-        |url| {
-            Err(Error::Download {
-                url: url.to_owned(),
-                why: "down".into(),
-            })
-        },
-    )
-    .expect_err("download");
-    assert!(matches!(e, Error::Download { .. }), "{e}");
+#[test]
+fn a_fetch_whose_downloads_are_never_the_pin_installs_nothing_and_names_each_hash() {
+    // Asserts: when every round gives bytes of another SHA-256, the error, by exact equality,
+    // names each attempt with the digest it got, after exactly the pauses of `WAITS`, and nothing
+    // is installed: the pin is never relaxed.
+    let dir = scratch("fetch-never");
+    let out = dir.join("bin").join("tool");
+    let wrong: [&[u8]; 3] = [b"one", b"two", b"three"];
+    let (fetched, asked, paused) = fetch_answered(URL, &out, &wrong.map(Ok));
+    let attempts: Vec<String> = wrong
+        .iter()
+        .map(|bytes| format!("{URL}: SHA-256 {}, not the pinned one", Sha256::of(bytes)))
+        .collect();
+    let e = fetched.expect_err("never the pin");
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "no download of {URL} was the pinned file: {}; nothing was installed",
+            attempts.join("; ")
+        )
+    );
+    assert_eq!(
+        e,
+        Error::NotPinned {
+            url: URL.to_owned(),
+            attempts
+        }
+    );
+    assert_eq!(asked, [URL, URL, URL]);
+    assert_eq!(paused, WAITS);
+    assert!(!out.exists() && !part_path(&out).exists());
+}
+
+#[test]
+fn a_fetch_of_a_plain_http_url_is_refused_without_an_attempt_or_a_pause() {
+    // Asserts: a URL that is not https:// is refused naming the rule, before any download or
+    // pause, so a wrong URL is not tried again for the length of the rounds.
+    let dir = scratch("fetch-http");
+    let out = dir.join("tool");
+    let (fetched, asked, paused) = fetch_answered("http://example.invalid/tool", &out, &[Ok(TOOL)]);
+    assert_eq!(
+        fetched.expect_err("http"),
+        Error::Download {
+            url: "http://example.invalid/tool".to_owned(),
+            why: PLAIN_HTTP.to_owned()
+        }
+    );
+    assert!(asked.is_empty() && paused.is_empty());
+    assert!(!out.exists());
+}
+
+#[test]
+fn a_download_cut_short_of_its_length_is_an_error() {
+    // Asserts: a body that ends before the bytes its Content-Length says is a download error, not
+    // a shorter file, so the fetch takes it as a failed attempt and downloads again.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/tool", listener.local_addr().expect("addr"));
+    let server = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut line = String::new();
+        while reader.read_line(&mut line).expect("request") > 2 {
+            line.clear();
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            TOOL.len()
+        );
+        stream.write_all(head.as_bytes()).expect("head");
+        stream
+            .write_all(&TOOL[..TOOL.len() / 2])
+            .expect("half the body");
+    });
+    let e = download_from(&url, &[], false).expect_err("short");
+    assert!(
+        matches!(&e, Error::Download { url: u, .. } if *u == url),
+        "{e}"
+    );
+    server.join().expect("server");
 }
 
 #[test]

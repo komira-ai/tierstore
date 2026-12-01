@@ -54,7 +54,7 @@ fn platform(manager: &FakeManager, stored: Option<i32>, kernel: Kernel) -> Platf
 
 /// Waits for the manager to be told the unit is ready.
 fn until_ready(manager: &FakeManager) {
-    until(|| manager.texts().iter().any(|text| text == "READY=1"));
+    manager.wait_for_text("READY=1");
 }
 
 fn sigterm() {
@@ -256,7 +256,8 @@ fn a_start_says_ready_before_the_cache_takes_the_pins() {
 /// Asserts the bound of a restart on a kernel that cannot send requests again: the connection is
 /// watched for `fs.recover_wait`; one that never shows nothing waiting is aborted, taken out of the
 /// store, and the process ends in failure so that the unit starts again; one that shows nothing
-/// waiting, and one the kernel does not show, are left alone.
+/// waiting, and one the kernel does not show, are left alone. The manager's receiving thread may
+/// not have recorded the removal when the server returns, so the test waits for the message itself.
 #[test]
 fn a_restart_without_resend_aborts_a_connection_that_stays_hung() {
     let _one_at_a_time = SIGNALS
@@ -283,11 +284,7 @@ fn a_restart_without_resend_aborts_a_connection_that_stays_hung() {
         std::fs::read_to_string(kernel.connections.join("77/abort")).unwrap(),
         "1"
     );
-    assert!(
-        manager
-            .texts()
-            .contains(&"FDSTOREREMOVE=1\nFDNAME=fuse".to_owned())
-    );
+    manager.wait_for_text("FDSTOREREMOVE=1\nFDNAME=fuse");
 
     // Nothing waits: the watch ends and the process serves until the signal.
     std::fs::write(kernel.connections.join("77/waiting"), "0\n").unwrap();
