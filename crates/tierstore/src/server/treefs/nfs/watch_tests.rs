@@ -287,8 +287,14 @@ async fn a_listed_mount_recorded_from_another_address_is_replaced_once_it_can_be
     assert_eq!(watch.look(), Looked::Listed);
     assert_eq!(freed.programs()[before..], ["/sbin/mount"]);
     assert_eq!(watch.state.problem(), None);
+    // The stop unmounts the process's own mount: `umount` finds it busy, and the forced unmount
+    // takes it.
+    let before = freed.programs().len();
     running.leave(Leaving::Signal).await.unwrap();
-    assert_eq!(freed.programs().last().unwrap(), "/sbin/umount");
+    assert_eq!(
+        freed.programs()[before..],
+        ["/sbin/mount", "/sbin/umount", "/usr/sbin/diskutil"]
+    );
     assert!(!freed.has_mount());
 }
 
