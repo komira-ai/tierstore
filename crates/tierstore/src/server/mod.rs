@@ -132,7 +132,8 @@
 //! no upload is begun; and if [`ServerConfig::max_concurrent_puts`] bodies (streamed, or read
 //! whole: see `bounds`) are already being taken, the request waits for one of them to end, in the
 //! queue of its client (`admission`), without reading its body, and is answered 503 `SlowDown`
-//! and `Retry-After` only once [`ServerConfig::put_permit_wait`] has passed with no slot freed. A body that then comes in at an average rate
+//! and `Retry-After` only once [`ServerConfig::put_permit_wait`] has passed with no slot freed.
+//! A body that then comes in at an average rate
 //! under [`ServerConfig::put_min_bytes_per_sec`], once [`ServerConfig::put_rate_grace`] has
 //! passed, is cut with 400 `RequestTimeout`, which ends the stream with an error, so nothing is
 //! stored and an upload at an S3 tier is aborted.

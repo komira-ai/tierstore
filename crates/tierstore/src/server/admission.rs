@@ -37,7 +37,8 @@ tokio::task_local! {
 /// Who a body is from, for the fair share of the slots: the IP address of the connection the
 /// request came on, or none for a request handed to the server in the process
 /// ([`Server::handle`](super::Server::handle)). The port is not part of it: the connections of
-/// one client are one client.
+/// one client are one client. Clients behind one address (a NAT, a proxy) are one client, and
+/// their bodies share its queue, first come first served.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Client(Option<IpAddr>);
 
@@ -151,14 +152,14 @@ impl Slots {
     /// A slot for `client`: at once if one is free, otherwise once one is given to it (module
     /// docs), or none when `wait` passes with no slot freed.
     pub(crate) async fn take(self: &Arc<Self>, client: Client, wait: Duration) -> Option<Slot> {
-        if let Some(slot) = self.try_take(client) {
-            return Some(slot);
-        }
         if wait.is_zero() {
-            return None;
+            return self.try_take(client);
         }
         let since = Instant::now();
-        let mut waiting = Waiting::enter(self, client);
+        let mut waiting = match self.take_or_queue(client) {
+            Ok(slot) => return Some(slot),
+            Err(waiting) => waiting,
+        };
         let wake = Arc::clone(&waiting.wake);
         loop {
             let woken = wake.notified();
@@ -176,6 +177,32 @@ impl Slots {
                 }
             }
         }
+    }
+
+    /// A free slot for `client`, or else its place at the end of its client's queue, under one
+    /// lock: a slot freed between a look that found none free and the entry into the queue would
+    /// otherwise stay free while the body waited behind it.
+    fn take_or_queue(self: &Arc<Self>, client: Client) -> Result<Slot, Waiting> {
+        let mut state = self.lock();
+        if state.taken < self.most {
+            state.hold(client);
+            return Ok(self.slot(client));
+        }
+        let wake = Arc::new(Notify::new());
+        let ticket = state.next;
+        state.next += 1;
+        let waiter = Waiter {
+            ticket,
+            wake: Arc::clone(&wake),
+        };
+        state.queues.entry(client).or_default().push_back(waiter);
+        Err(Waiting {
+            slots: Arc::clone(self),
+            client,
+            ticket,
+            wake,
+            left: false,
+        })
     }
 
     /// Whether `waiting` was given a slot, and if not, until when it waits: `wait` after `since`
@@ -251,15 +278,21 @@ impl State {
             return;
         };
         let client = *client;
+        // A queue in the map is never empty, so this is its first waiter.
         let first = queue.pop_front();
         if queue.is_empty() {
             self.queues.remove(&client);
         }
-        if let Some(waiter) = first {
-            self.hold(client);
-            self.granted.insert(waiter.ticket);
-            waiter.wake.notify_one();
-        }
+        first
+            .into_iter()
+            .for_each(|waiter| self.grant(client, waiter));
+    }
+
+    /// Gives `waiter` of `client` a slot, and wakes it to take it.
+    fn grant(&mut self, client: Client, waiter: Waiter) {
+        self.hold(client);
+        self.granted.insert(waiter.ticket);
+        waiter.wake.notify_one();
     }
 
     /// Takes the waiter `ticket` of `client` off its queue.
@@ -285,26 +318,6 @@ struct Waiting {
 }
 
 impl Waiting {
-    /// Queues a body of `client` behind those of that client.
-    fn enter(slots: &Arc<Slots>, client: Client) -> Self {
-        let wake = Arc::new(Notify::new());
-        let mut state = slots.lock();
-        let ticket = state.next;
-        state.next += 1;
-        let waiter = Waiter {
-            ticket,
-            wake: Arc::clone(&wake),
-        };
-        state.queues.entry(client).or_default().push_back(waiter);
-        Self {
-            slots: Arc::clone(slots),
-            client,
-            ticket,
-            wake,
-            left: false,
-        }
-    }
-
     /// The slot it was given.
     fn taken(mut self) -> Slot {
         self.left = true;

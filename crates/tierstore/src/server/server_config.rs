@@ -66,8 +66,8 @@ pub struct ServerConfig {
     /// The most request bodies taken at once: the streamed ones (puts and parts of uploads) and
     /// those held whole (`bounds`), each at most 8 MiB, which take theirs at their first byte. A
     /// request over the limit waits for one to end (`admission`), or is answered 503 `SlowDown`
-    /// with a `Retry-After` (`put_permit_wait`); a streamed body is not read while it waits. Each streamed
-    /// body holds a few pieces (`PIECES_QUEUED`, of the size the connection delivers),
+    /// with a `Retry-After` (`put_permit_wait`); a streamed body is not read while it waits. Each
+    /// streamed body holds a few pieces (`PIECES_QUEUED`, of the size the connection delivers),
     /// and an S3 tier up to 16 MiB more, so the memory of the puts is bounded by this number
     /// times that.
     pub max_concurrent_puts: usize,

@@ -131,25 +131,25 @@ async fn a_put_is_not_refused_while_slots_are_being_freed() {
 }
 
 /// Asserts that a put still waits after `put_permit_wait` when a slot was freed (to another
-/// waiter) within it, and is refused 503 `SlowDown` with `Retry-After` once that long has passed
-/// since the last slot freed: the only slot is held by a body that stalls 10 s, then by one that
-/// stalls 100 s; the put that waits behind both is still waiting 20 s after it came, and is
-/// then refused, and both stalled bodies are stored. Catches a wait counted from when the body
-/// came (refused at 15 s although a slot was freed at 10 s), and a server whose bodies are stuck
-/// taking new ones into a queue that never moves.
+/// waiter) within it, and is refused 503 once that long has passed since the last slot freed:
+/// the only slot is held by a body that stalls 10 s, then by one that stalls 20 s (to 30 s); the
+/// put that waits behind both is still waiting at 20 s, is refused (at 25 s), and is not stored,
+/// and both stalled bodies are stored. Catches a wait counted from when the body came (refused
+/// at 15 s although a slot was freed at 10 s), and a server whose bodies are stuck taking new
+/// ones into a queue that never moves.
 #[tokio::test(start_paused = true)]
 async fn a_put_is_refused_once_no_slot_was_freed_for_the_wait() {
     let rig = rig(1).await;
     let first = put_from(&rig, BURST, "first", Some(STALL));
     until_waiting(&rig, 0).await;
-    let second = put_from(&rig, BURST, "second", Some(Duration::from_secs(100)));
+    // Past the 15 s wait, and within the 30 s a body may go without a byte.
+    let second = put_from(&rig, BURST, "second", Some(Duration::from_secs(20)));
     until_waiting(&rig, 1).await;
-    let came = tokio::time::Instant::now();
     let third = put_from(&rig, OTHER, "third", None);
     until_waiting(&rig, 2).await;
 
-    // Past the wait from when the third came, but not from when the first was freed.
-    tokio::time::sleep_until(came + Duration::from_secs(20)).await;
+    // To 20 s: past the wait from when the third came, but not from when the first was freed.
+    tokio::time::sleep(Duration::from_secs(20)).await;
     assert!(!third.is_finished());
     assert_eq!(rig.server.puts.waiting(), 1);
     let refused = third.await.expect("the put's task");
@@ -157,6 +157,8 @@ async fn a_put_is_refused_once_no_slot_was_freed_for_the_wait() {
     assert!(rig.hot_mem.get("third", None).await.is_err());
     assert_eq!(first.await.expect("the put's task"), StatusCode::OK);
     assert_eq!(second.await.expect("the put's task"), StatusCode::OK);
+    assert_eq!(rig.hot_mem.get("first", None).await.unwrap(), "abcd");
+    assert_eq!(rig.hot_mem.get("second", None).await.unwrap(), "abcd");
     assert_eq!(rig.server.puts.waiting(), 0);
     assert_eq!(rig.server.put_permits_free(), 1);
 }

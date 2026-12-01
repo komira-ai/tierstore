@@ -11,8 +11,9 @@ impl Server {
     /// (413, so that nothing is stored and no upload is begun), and one that comes when the
     /// server is taking as many as it may and no slot is freed for
     /// [`put_permit_wait`](crate::server::ServerConfig::put_permit_wait) (503 `SlowDown`, with
-    /// `Retry-After`; see [`permit`](Self::permit)). The checks of the head come first, so a request that is refused for them
-    /// does not wait; the wait is on the permit alone and no byte of the body is read during it.
+    /// `Retry-After`; see [`permit`](Self::permit)). The checks of the head come first, so a
+    /// request that is refused for them does not wait; the wait is on the permit alone and no
+    /// byte of the body is read during it.
     /// Gives the permit that is held until the body is stored or refused.
     pub(super) async fn admit(
         &self,
