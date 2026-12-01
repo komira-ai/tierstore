@@ -219,7 +219,7 @@ async fn the_hold_writes_the_index_at_its_end_and_runs_the_check_after_a_load() 
     let rig = Rig::new("tscache-reconcile-hold");
     keep(&rig, &rig.cache, "cas/b/one", &pattern(30)).await;
     until("the stage is empty", || rig.staged_files() == 0).await;
-    // The waits of the hold pass at once from here: the runtime's clock moves when it is idle.
+    // The runtime's clock is moved by the test from here: the waits of the hold pass at once.
     tokio::time::pause();
     let halt = Arc::new(Notify::new());
     halt.notify_one();
@@ -232,6 +232,9 @@ async fn the_hold_writes_the_index_at_its_end_and_runs_the_check_after_a_load() 
         let (again, halt) = (again.clone(), halt.clone());
         tokio::spawn(async move { again.hold(Duration::from_secs(1), halt).await })
     };
+    // The runtime's clock moves only when this task gives it a wait: the hold's first tick is
+    // after its interval.
+    tokio::time::advance(Duration::from_secs(2)).await;
     until("the check ran", || indexed(&again, "cas/b/two")).await;
     assert!(!again.inner.reconcile_due.load(Ordering::SeqCst));
     halt.notify_one();

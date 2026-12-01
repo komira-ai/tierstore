@@ -3,7 +3,7 @@
 use super::super::extents::map::ExtentMap;
 use super::super::extents::table::Object;
 use super::super::layout::{Origin, Whole, stage_dir};
-use super::super::testing::Rig;
+use super::super::testing::{Rig, until};
 use super::{
     DirStamp, File, INDEX, Loaded, SAVE_EVERY_MS, Saved, decode, encode, entries_of, in_order,
     index_of, load_held, read, remove_leftovers, stage_stamp, write,
@@ -305,31 +305,36 @@ fn the_index_of_a_file_is_unverified_and_in_its_order() {
 }
 
 /// Asserts when a cache that holds the directory writes the file: at its first tick after a
-/// start that read the directory, not again while the index does not change, not before
-/// `SAVE_EVERY_MS` once it changed, then at a tick, and at once when forced; a use is no change.
+/// start that read the directory, not again while nothing changes (a use is no change), at a tick
+/// once the index changed and `SAVE_EVERY_MS` passed since the last write, not before, and at once
+/// when forced.
 #[tokio::test]
 async fn the_holder_writes_the_file_when_it_changed_and_the_wait_is_over() {
     let rig = Rig::new("tscache-index-due");
     let root = rig.config.path.clone();
-    rig.put("cas/b/one", b"one").await;
-    let _ = rig.get("cas/b/one").await.unwrap();
+    let keep = |key: &'static str| {
+        let rig = &rig;
+        async move {
+            rig.put(key, key.as_bytes()).await;
+            let _ = rig.get(key).await.unwrap();
+            // The fill's staging file is gone: `.stage/` changes no more.
+            until("the stage is empty", || rig.staged_files() == 0).await;
+        }
+    };
+    keep("cas/b/one").await;
     let modified = || std::fs::read(root.join(INDEX)).ok();
     assert_eq!(modified(), None);
     rig.cache.tick().unwrap();
     let first = modified().unwrap();
     rig.cache.tick().unwrap();
     assert_eq!(modified().unwrap(), first);
-    // A use is not a change.
+    // A use is not a change, however long after the write.
     let _ = rig.get("cas/b/one").await.unwrap();
     rig.clock.advance(SAVE_EVERY_MS);
     rig.cache.tick().unwrap();
     assert_eq!(modified().unwrap(), first);
-    rig.put("cas/b/two", b"two").await;
-    let _ = rig.get("cas/b/two").await.unwrap();
-    rig.clock.advance(SAVE_EVERY_MS - 1);
-    rig.cache.tick().unwrap();
-    assert_eq!(modified().unwrap(), first);
-    rig.clock.advance(1);
+    // A change after the wait is written at the next tick.
+    keep("cas/b/two").await;
     rig.cache.tick().unwrap();
     let second = modified().unwrap();
     assert_ne!(second, first);
@@ -337,10 +342,18 @@ async fn the_holder_writes_the_file_when_it_changed_and_the_wait_is_over() {
         panic!("not read");
     };
     assert_eq!(file.entries.len(), 2);
-    rig.put("cas/b/three", b"three").await;
-    let _ = rig.get("cas/b/three").await.unwrap();
+    // A change within the wait is not, until the wait is over.
+    keep("cas/b/three").await;
+    rig.clock.advance(SAVE_EVERY_MS - 1);
+    rig.cache.tick().unwrap();
+    assert_eq!(modified().unwrap(), second);
+    rig.clock.advance(1);
+    rig.cache.tick().unwrap();
+    let third = modified().unwrap();
+    assert_ne!(third, second);
+    keep("cas/b/four").await;
     rig.cache.inner.save_index(true);
-    assert_ne!(modified().unwrap(), second);
+    assert_ne!(modified().unwrap(), third);
 }
 
 /// Asserts (T13) that a write that fails is tried again only once the wait is over, and that a
