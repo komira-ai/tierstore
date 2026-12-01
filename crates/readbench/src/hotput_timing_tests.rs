@@ -192,7 +192,10 @@ async fn every_call_reaches_the_wrapped_backend() {
     let part = hot.upload_part("v", &id, 1, stream("q")).await.unwrap();
     let parts = [(1, part)];
     let conditional = hot.complete_upload_if_match("v", &id, &parts, &done).await;
-    assert!(conditional.is_err() || conditional.is_ok());
+    // An upload of `v` but no object `v`: the replacement by the tag finds nothing to replace,
+    // and the wrapper passes that answer on as it is.
+    assert_eq!(conditional, Err(Error::NotFound("v".to_owned())));
+    assert!(mem.head("v").await.is_err());
     let id = hot.create_upload("w").await.unwrap();
     hot.abort_upload("w", &id).await.unwrap();
     calls += 11;
