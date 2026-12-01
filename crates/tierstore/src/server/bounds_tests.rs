@@ -23,6 +23,7 @@ use super::super::xml::{
 };
 use super::{bound_families, limit_families};
 use crate::Backend as _;
+use crate::server::admission::Client;
 
 /// The line of `family` with `value` in the text of `/metricz` of the rig's server.
 fn shows(rig: &Rig, family: &str, value: u64) -> bool {
@@ -35,12 +36,12 @@ fn tier_calls(rig: &Rig) -> usize {
     rig.hot.call_log().len() + rig.cold.call_log().len()
 }
 
-/// Asserts the text of the families of the bounds in full: three gauges and a counter, each with
+/// Asserts the text of the families of the bounds in full: four gauges and a counter, each with
 /// its type line.
 #[test]
-fn the_families_are_three_gauges_and_the_counter_of_refused_reads() {
+fn the_families_are_four_gauges_and_the_counter_of_refused_reads() {
     assert_eq!(
-        bound_families(3, 2, 7, 1),
+        bound_families(3, 2, 7, (1, 4)),
         "# TYPE tierstore_s3_connections_open gauge\n\
          tierstore_s3_connections_open 3\n\
          # TYPE tierstore_s3_reads_in_flight gauge\n\
@@ -48,7 +49,9 @@ fn the_families_are_three_gauges_and_the_counter_of_refused_reads() {
          # TYPE tierstore_s3_reads_refused_total counter\n\
          tierstore_s3_reads_refused_total 7\n\
          # TYPE tierstore_s3_bodies_in_flight gauge\n\
-         tierstore_s3_bodies_in_flight 1\n"
+         tierstore_s3_bodies_in_flight 1\n\
+         # TYPE tierstore_s3_bodies_waiting gauge\n\
+         tierstore_s3_bodies_waiting 4\n"
     );
 }
 
@@ -117,8 +120,10 @@ async fn a_body_held_whole_is_refused_slow_down_while_every_permit_is_taken() {
     })
     .await;
     let bucket = format!("/{BUCKET}");
-    let taken = Arc::clone(&rig.server.puts)
-        .try_acquire_owned()
+    let taken = rig
+        .server
+        .puts
+        .try_take(Client::default())
         .expect("the only permit");
     assert!(shows(&rig, "tierstore_s3_bodies_in_flight", 1));
 
