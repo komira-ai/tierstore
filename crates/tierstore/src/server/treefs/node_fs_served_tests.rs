@@ -187,6 +187,22 @@ async fn a_served_file_is_opened_with_no_cache_request_and_read_through_its_sess
     assert_eq!(served.launched_before_ready(), 0);
 }
 
+/// Asserts that a file with bytes of a served tree has the session and the index it is read
+/// through by its inode (as the NFS front opens no handle), and an empty file of it has none: it
+/// reads as no bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_file_of_a_served_tree_is_read_through_no_session() {
+    let (live, _served, _session) = served("nodefs-served-empty").await;
+    let core = Arc::clone(&live.core);
+    live.on_core(move |_| {
+        let tool = walk(&core, &["jobs", "bin", "tool"]);
+        assert!(core.served_file(tool).is_some());
+        let zero = walk(&core, &["jobs", "zero"]);
+        assert!(core.served_file(zero).is_none());
+    })
+    .await;
+}
+
 /// Asserts that a READ of cells not present parks, counts once in `launch_before_ready_total`
 /// while Prepare's runs are not present, is answered `EIO` once the tree is lost, and that a
 /// drain of the frontend returns once it is answered.

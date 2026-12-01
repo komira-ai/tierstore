@@ -21,7 +21,7 @@ use super::hold::Trace;
 use super::layout::{Origin, Sidecar, data_path, meta_path, name_of, stage_dir};
 use super::metrics::{Evicted, read};
 use super::scrub::{ScrubPass, Scrubber};
-use super::testing::{Rig, age, pattern, tree, wait_advancing};
+use super::testing::{Rig, age, digest, pattern, tree, wait_advancing};
 use super::{Mode, Tick};
 use crate::{Backend as _, ByteRange};
 
@@ -305,4 +305,25 @@ async fn the_delete_scan_waits_for_the_lock_and_removes_what_was_deleted_once() 
     assert_eq!(reader.counters().discarded_at_start(), 3);
     let range = Some(ByteRange::new(0, 30));
     assert_eq!(reader.get("cas/b/k2", range).await.unwrap(), pattern(30));
+}
+
+/// Asserts that a read-only cache answers a HEAD of an object kept under a key named by its
+/// content from its index, as a hit, with no read of the holder's sidecar: the name says what the
+/// bytes are, so a put of the object again by the holder cannot have changed them.
+#[tokio::test]
+async fn a_head_of_an_object_named_by_its_content_is_a_hit_of_a_read_only_cache() {
+    let rig = Rig::writing("tscache-ro-head-content");
+    let body = pattern(30);
+    let key = format!("cas/l/{}", digest(&body));
+    rig.put(&key, &body).await;
+    let _ = rig.cache.get(&key, None).await.unwrap();
+    let holder = rig.locked();
+    let reader = rig.locked();
+    assert_eq!(reader.mode(), Mode::ReadOnly);
+    assert_eq!(reader.held(), (30, 1));
+    let meta = reader.head(&key).await.unwrap();
+    assert_eq!(meta.size, 30);
+    assert_eq!(read(&reader.counters().head_hits), 1);
+    assert_eq!(read(&reader.counters().head_misses), 0);
+    assert_eq!(holder.mode(), Mode::ReadWrite);
 }

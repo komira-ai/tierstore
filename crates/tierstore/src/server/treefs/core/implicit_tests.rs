@@ -349,3 +349,14 @@ fn an_implicit_attachment_that_ends_with_no_failure_says_nothing() {
     assert_eq!(said_at_idle_end(&rig), "");
     assert!(rig.core.implicit().is_empty());
 }
+
+/// Asserts that ending the implicit attachment of a number no tree has ends nothing: the tree that
+/// is attached stays attached and numbered.
+#[test]
+fn ending_the_attachment_of_a_number_no_tree_has_ends_none() {
+    let rig = Rig::new("tfs-imp-detach-none", sample());
+    let root = root_of(&rig);
+    assert_eq!(resolved(&rig.core, &root), ROOT);
+    rig.core.detach_tree(7);
+    assert_eq!(rig.core.implicit(), vec![1]);
+}

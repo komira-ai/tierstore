@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::locked;
-use super::testing::{Built, PACK};
+use super::testing::Built;
 
 /// The upstream of the node's cache: it holds the objects of a [`Built`], which a test may change
 /// at any time, and keeps the fills the cache made of them in the words of the core's requests.
@@ -22,8 +22,7 @@ pub(in crate::server) struct Upstream {
     /// The digests whose fill fails with these words: `upstream <status>` (an answer of that
     /// status), or `mismatch` (bytes that are not the digest's).
     pub failing: Mutex<HashMap<String, String>>,
-    /// The fills received, in order, each in the words of the core's request: `fill <sha256>` for
-    /// a manifest, `fill <sha256> <size> from <key> @ <offset>` for a blob.
+    /// The fills received, in order, each in the words of the core's request: `fill <sha256>`.
     pub requests: Mutex<Vec<String>>,
     /// The objects, as the cache reads and writes them.
     store: MemoryBackend,
@@ -47,14 +46,6 @@ struct Gate {
     /// The permits given and the permits used.
     given: usize,
     used: usize,
-}
-
-/// What a read of the upstream is a fill of.
-enum Fill {
-    /// The manifest of this digest.
-    Manifest(String),
-    /// The blob of this digest, whose bytes begin at the read.
-    Blob(String),
 }
 
 impl Default for Upstream {
@@ -104,48 +95,27 @@ impl Upstream {
         }
     }
 
-    /// What a HEAD of `key` (`head`) or a read of `range` of it is a fill of: a HEAD of a
-    /// manifest, or the read of a blob's first bytes. Other reads (the chunks after a blob's
-    /// first, the GET of a manifest after its HEAD) are of no fill.
-    fn fill_of(&self, key: &str, range: Option<ByteRange>) -> Option<(Fill, String)> {
+    /// The digest of the manifest a HEAD of `key` (`range` is `None`) is a fill of. A read of a
+    /// range, the read of a blob and the read of any other object are of no fill; the node reads
+    /// nothing else of the upstream than manifests and the objects it holds.
+    fn fill_of(&self, key: &str, range: Option<ByteRange>) -> Option<String> {
+        let digest = key.strip_prefix("cas/l/")?;
         let built = locked(&self.built);
-        let offset = range.map_or(0, |range| range.offset());
-        if let Some(digest) = key.strip_prefix("cas/l/") {
-            let manifest =
-                built.manifests.contains_key(digest) || !built.blobs.contains_key(digest);
-            return match (manifest, range) {
-                (true, None) => Some((Fill::Manifest(digest.to_owned()), format!("fill {digest}"))),
-                (false, Some(range)) if range.offset() == 0 => {
-                    let size = built.blobs[digest].len();
-                    let line = format!("fill {digest} {size} from {key} @ 0");
-                    Some((Fill::Blob(digest.to_owned()), line))
-                }
-                _ => None,
-            };
+        let manifest = built.manifests.contains_key(digest) || !built.blobs.contains_key(digest);
+        match (manifest, range) {
+            (true, None) => Some(digest.to_owned()),
+            _ => None,
         }
-        if key != PACK {
-            return None;
-        }
-        let (digest, _) = built.offsets.iter().find(|(_, at)| **at == offset)?;
-        let size = built.blobs[digest].len();
-        let line = format!("fill {digest} {size} from {key} @ {offset}");
-        Some((Fill::Blob(digest.clone()), line))
     }
 
-    /// Takes the fill of a read: keeps its words, and waits at the gate of the manifests a test
-    /// closed. The failure the test named for its digest, if any.
-    fn take(&self, fill: &Fill, line: String) -> Option<String> {
-        locked(&self.requests).push(line);
-        let digest = match fill {
-            Fill::Manifest(digest) => {
-                tokio::task::block_in_place(|| {
-                    self.enter_manifest();
-                    self.leave_manifest();
-                });
-                digest
-            }
-            Fill::Blob(digest) => digest,
-        };
+    /// Takes the fill of the manifest `digest`: keeps its words, and waits at the gate of the
+    /// manifests a test closed. The failure the test named for its digest, if any.
+    fn take(&self, digest: &str) -> Option<String> {
+        locked(&self.requests).push(format!("fill {digest}"));
+        tokio::task::block_in_place(|| {
+            self.enter_manifest();
+            self.leave_manifest();
+        });
         locked(&self.failing).get(digest).cloned()
     }
 
@@ -275,10 +245,9 @@ impl Backend for Upstream {
 
     async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes, Error> {
         self.publish().await;
-        let why = match self.fill_of(key, range) {
-            Some((fill, line)) => self.take(&fill, line),
-            None => None,
-        };
+        let why = self
+            .fill_of(key, range)
+            .and_then(|digest| self.take(&digest));
         // A manifest's fill fails at its HEAD; its bytes, read after, are the digest's or not.
         let why = why.or_else(|| {
             let digest = key.strip_prefix("cas/l/")?;
@@ -297,8 +266,8 @@ impl Backend for Upstream {
 
     async fn head(&self, key: &str) -> Result<Meta, Error> {
         self.publish().await;
-        if let Some((fill @ Fill::Manifest(_), line)) = self.fill_of(key, None)
-            && let Some(why) = self.take(&fill, line)
+        if let Some(digest) = self.fill_of(key, None)
+            && let Some(why) = self.take(&digest)
             && why != "mismatch"
         {
             return Err(Self::failure(key, &why));

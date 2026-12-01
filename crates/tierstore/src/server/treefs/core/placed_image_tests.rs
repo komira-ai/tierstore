@@ -273,11 +273,11 @@ async fn a_file_of_an_image_placement_with_no_session_is_eio_and_an_empty_one_re
 }
 
 /// Asserts that an image file that is not in the tree's directory is a tree that is gone (its
-/// placement ended between the tree store's answer and the read: `ENOENT`, not `EIO`), that one
-/// that is not a tree list, one that is cut short and one a byte over the largest tree list are
-/// each refused when the core reads the image from the file (`Core::image_of`, the read of a list
-/// that no holder has in memory), as a failed read of the tree, and that the read succeeds once
-/// the file is the image again.
+/// placement ended between the tree store's answer and the read: `ENOENT`, not `EIO`), that a
+/// directory in its place, one that is not a tree list, one that is cut short and one a byte over
+/// the largest tree list are each refused when the core reads the image from the file
+/// (`Core::image_of`, the read of a list that no holder has in memory), as a failed read of the
+/// tree, and that the read succeeds once the file is the image again.
 #[test]
 fn a_missing_image_file_is_gone_and_a_malformed_one_fails_the_read_of_the_tree() {
     let rig = Rig::new("tfs-img-bad", Built::of(Vec::new()));
@@ -293,6 +293,16 @@ fn a_missing_image_file_is_gone_and_a_malformed_one_fails_the_read_of_the_tree()
         why.starts_with(&format!("the image of {tree} at jobs: ")),
         "{why}"
     );
+    // A directory where the file should be cannot be read, and is no tree that is gone.
+    std::fs::create_dir(&file).unwrap();
+    let Err(Unread::Failed(why)) = read() else {
+        panic!("an image file that cannot be read is a failed read of the tree");
+    };
+    assert!(
+        why.starts_with(&format!("the image of {tree} at jobs: ")),
+        "{why}"
+    );
+    std::fs::remove_dir(&file).unwrap();
     std::fs::write(&file, b"not a tree list at all").unwrap();
     assert!(matches!(read(), Err(Unread::Failed(_))));
     std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();

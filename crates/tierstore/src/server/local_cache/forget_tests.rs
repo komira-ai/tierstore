@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 
 use super::hold::Trace;
-use super::layout::{data_path, name_of};
+use super::layout::{data_path, meta_path, name_of};
 use super::metrics::read;
 use super::testing::{Rig, pattern, tree};
 use super::{Mode, Tick};
@@ -105,6 +105,42 @@ async fn more_deletes_than_the_cache_remembers_empty_it_when_it_takes_the_lock()
         assert!(!rig.has_file(key), "{key}");
     }
     assert_eq!(reader.get("cas/b/kept", None).await.unwrap(), pattern(30));
+    assert_eq!(read(&reader.counters().fills), 1);
+}
+
+/// Asserts that the emptying of a take that noted more names than it holds goes on over an object
+/// whose sidecar is gone already and one whose data file is gone (each removed after the scan, in
+/// the first round of the take, as a process that is deleting them would): it fails on neither,
+/// and no object is left.
+#[tokio::test]
+async fn the_emptying_of_a_take_goes_on_over_files_that_are_gone_already() {
+    let rig = Rig::writing("tscache-forget-overflow-gone");
+    let keys = ["cas/b/a", "cas/b/b", "cas/b/c"];
+    for key in keys {
+        rig.put(key, &pattern(30)).await;
+        let _ = rig.cache.get(key, None).await.unwrap();
+    }
+    let holder = rig.locked();
+    let reader = rig.locked_with(|config| config.forget_limit = 1);
+    for key in &keys[..2] {
+        reader.delete(key).await.unwrap();
+    }
+    let root = rig.config.path.clone();
+    let (a, b) = (name_of("cas/b/a").hex, name_of("cas/b/b").hex);
+    reader.inner.set_trace(Trace {
+        promote_round: Some(Arc::new(move || {
+            let _ = std::fs::remove_file(meta_path(&root, &a));
+            let _ = std::fs::remove_file(data_path(&root, &b));
+        })),
+        ..Trace::default()
+    });
+    drop(holder);
+    assert_eq!(reader.tick().unwrap(), Tick::Took);
+    assert_eq!(reader.held(), (0, 0));
+    for key in keys {
+        assert!(!rig.has_file(key), "{key}");
+    }
+    assert_eq!(reader.get("cas/b/c", None).await.unwrap(), pattern(30));
     assert_eq!(read(&reader.counters().fills), 1);
 }
 

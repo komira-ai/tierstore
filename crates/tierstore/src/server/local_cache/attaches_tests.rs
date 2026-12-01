@@ -20,7 +20,7 @@ const LE: [&str; BUCKETS] = [
     "10", "30", "60", "300", "+Inf",
 ];
 
-/// The lines of the histogram `name` with `label` (`outcome="ok",` or nothing) whose cumulative
+/// The lines of the histogram `name` with `label` (`outcome="ok",`) whose cumulative
 /// bucket counts are `below`, and whose sum is `sum` as rendered.
 fn histogram(name: &str, label: &str, below: [u64; BUCKETS], sum: &str) -> Vec<String> {
     let mut lines: Vec<String> = LE
@@ -28,12 +28,7 @@ fn histogram(name: &str, label: &str, below: [u64; BUCKETS], sum: &str) -> Vec<S
         .zip(below)
         .map(|(le, n)| format!("{name}_bucket{{{label}le=\"{le}\"}} {n}"))
         .collect();
-    let alone = label.trim_end_matches(',');
-    let braces = if alone.is_empty() {
-        String::new()
-    } else {
-        format!("{{{alone}}}")
-    };
+    let braces = format!("{{{}}}", label.trim_end_matches(','));
     lines.push(format!("{name}_sum{braces} {sum}"));
     lines.push(format!("{name}_count{braces} {}", below[BUCKETS - 1]));
     lines

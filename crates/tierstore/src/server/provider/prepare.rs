@@ -320,7 +320,7 @@ async fn read_whole(shared: &Shared, key: &str) -> Result<Option<Vec<u8>>, Error
 
 /// Resolves once `stage` is released; never if its sender is gone without a release (a
 /// preparation holds the sender while it runs).
-async fn gone(stage: &mut watch::Receiver<Stage>) {
+pub(super) async fn gone(stage: &mut watch::Receiver<Stage>) {
     let released = stage
         .wait_for(|stage| *stage == Stage::Released)
         .await
