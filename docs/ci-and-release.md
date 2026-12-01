@@ -723,6 +723,25 @@ an hour, a halt (`halted`) and a newer version set meanwhile (`superseded`) end 
 roll goes on whatever the job says: `hkctl releases status --service tierstore` shows each host and
 why it is not ordered.
 
+A halt stands on the coordinator until an operator lifts it. When a host reports a halt of a
+version (its update hook halted, or its rollback failed), the coordinator halts the service in the
+host's group. Setting a newer version does not clear that halt; it narrows it: every other host is
+ordered the new version, the host that reported it stays held, and the convergence stays `halted`
+(komira-ai/hostkeeper, `docs/operations/holds-and-force.md`). So the release that carries the fix
+for that halt is set, but its `deploy` and `deploy-mac` jobs end red within a second of the set
+with `the version X.Y.Z of tierstore is set; the wait ended with halted`. This is not a fault of
+the release, and no change in this repository mends it. A re-run before the halt is lifted ends
+red the same way. The operator steps, once the fixed version is set:
+
+1. `hk releases status --service tierstore` shows the halt, the version it was reported at, and
+   the host that holds it.
+2. `hk releases clear-halt --service tierstore --reason <why>` lifts the halt in every group that
+   has one, and the halts hosts hold of their own.
+3. A host whose report is the hook's own halt is still not ordered:
+   `hk hosts retry --node-id <the host> --service tierstore` orders it again.
+4. Re-run the failed jobs of the release run. The set is taken again (same version, same
+   targets), and the wait follows the roll to `converged`.
+
 The deploy and the workflow are off until a maintainer sets them up once:
 
 1. The coordinator's allow-list entry for this repository: its id, `refs/heads/main`, the events
