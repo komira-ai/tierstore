@@ -6,7 +6,7 @@
 //! | `fs.nfs.listen` | the loopback address and port the NFS and MOUNT protocols are served on | `127.0.0.1:12049` |
 //! | `fs.nfs.mount` | make the mount at `fs.mountpoint` (`false`: serve only, for a mount made by hand or by an earlier instance) | `true` |
 //! | `fs.nfs.mount_user` | the user the mount is made as, who must own `fs.mountpoint` | the user of the process |
-//! | `fs.nfs.mount_wait` | how long a mount that fails is tried again | `30s` |
+//! | `fs.nfs.mount_wait` | how long a mount that fails is tried again, at the start and at each look of the watch of the mount (a start whose mount still fails serves without it, not ready) | `30s` |
 //! | `fs.nfs.mount_retry` | the pause between two tries | `500ms` |
 //! | `fs.nfs.fd_cache_shards` | shards of the cache of open cache files | `64` |
 //! | `fs.nfs.fd_cache_per_shard` | open cache files kept in one shard | `64` |

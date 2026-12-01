@@ -530,14 +530,16 @@ async fn a_start_on_params_that_list_no_users_serves_every_user() {
     assert!(runner.calls().is_empty());
 }
 
-/// Asserts that a mount that fails every try fails the start with what the command said, and leaves
-/// no server behind; and that an address that is taken is an error naming it.
+/// Asserts that a mount that fails every try does not fail the start: the front serves, its watch
+/// holds `not mounted: <mount point> (<what the command said>)` for `/readyz`, and its leave
+/// unmounts nothing, since nothing is mounted; and that an address that is taken is an error naming
+/// it.
 #[tokio::test]
-async fn a_start_whose_mount_fails_or_whose_address_is_taken_is_refused() {
+async fn a_start_whose_mount_fails_serves_not_ready_and_one_whose_address_is_taken_is_refused() {
     let (rig, _) = attached("nfs-run-refused");
     let settings = settings(&rig, loopback());
     let runner = Recorder::new(false);
-    let why = Running::start(
+    let mut running = Running::start(
         (&settings, &rig.calls()),
         runner.clone(),
         euid(),
@@ -545,15 +547,20 @@ async fn a_start_whose_mount_fails_or_whose_address_is_taken_is_refused() {
         EPOCH,
     )
     .await
-    .err()
     .unwrap();
-    assert!(
-        why.to_string()
-            .contains("did not succeed in 3 tries: refused"),
-        "{why}"
+    let point = settings.mountpoint.display();
+    let watch = running.take_watch().unwrap();
+    assert_eq!(
+        watch.state.problem(),
+        Some(format!(
+            "not mounted: {point} (mounting {point} did not succeed in 3 tries: refused)"
+        ))
     );
-    assert!(matches!(why, NfsError::Mount { .. }), "{why}");
-    let port = runner.mounted_port().unwrap();
+    assert!(!runner.has_mount());
+    let port = running.address.port();
+    assert_eq!(runner.mounted_port(), Some(port));
+    running.leave(Leaving::Signal).await.unwrap();
+    assert!(!runner.programs().contains(&"/sbin/umount".to_owned()));
     closed(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await;
 
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

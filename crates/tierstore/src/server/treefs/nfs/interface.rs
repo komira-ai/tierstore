@@ -12,8 +12,10 @@
 //! `params.control_socket` (or both are those the image before this one handed over), the
 //! protocols are served, and the export is mounted at the mount point as `params.nfs.mount_user`,
 //! unless the listing of `mount` shows it mounted there already, as a restart, a crash or the image
-//! before this one left it: then it is not made again ([`Running::start_from`]). There is no
-//! running instance to take anything from: launchd runs one process of the job.
+//! before this one left it: then it is not made again ([`Running::start_from`]). A mount that
+//! cannot be made does not end the start: the fronts serve, `/readyz` answers 503 `not mounted:
+//! <mount point> (<why>)` from the first answer, and the watch makes the mount once it can. There
+//! is no running instance to take anything from: launchd runs one process of the job.
 //!
 //! A stop drains the fronts first and serves the mount throughout, since a fill a job waits for may
 //! need the upstream; then it unmounts while the NFS front still answers, and only then ends the
@@ -142,27 +144,31 @@ impl NfsService {
             runtime: runtime.clone(),
         };
         // The start may block (the mount's commands, the files of the runtime directory) and the
-        // cache's answers are worked out on the runtime: it runs on a thread of its own.
+        // cache's answers are worked out on the runtime: it runs on a thread of its own, on which
+        // the lines the start says itself go where the caller's go (the process's log; a test's).
+        let logging = tracing::dispatcher::get_default(Clone::clone);
         let mut running = tokio::task::spawn_blocking(move || {
-            let epoch = epoch(&boot)?;
-            let ways = (runner, euid, None, epoch);
-            runtime.block_on(Running::start_from(
-                (&settings, &reach),
-                ways,
-                serve,
-                handed,
-            ))
+            tracing::dispatcher::with_default(&logging, || {
+                let epoch = epoch(&boot)?;
+                let ways = (runner, euid, None, epoch);
+                runtime.block_on(Running::start_from(
+                    (&settings, &reach),
+                    ways,
+                    serve,
+                    handed,
+                ))
+            })
         })
         .await
         .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))?;
-        // The watch, where the front mounts: `/readyz` reads its state from here on.
-        let (watcher, state) = match (watch_every, running.take_watch()) {
-            (Some(every), Some(watch)) => {
-                let state = Arc::clone(&watch.state);
-                (Some(Watcher::start(watch, every)), Some(state))
-            }
-            _ => (None, None),
-        };
+        // Where the front mounts, `/readyz` reads the state of the mount from here on (not ready
+        // from the start when the mount could not be made), and the watch, where there is one,
+        // keeps it.
+        let watch = running.take_watch();
+        let state = watch.as_ref().map(|watch| Arc::clone(&watch.state));
+        let watcher = watch
+            .zip(watch_every)
+            .map(|(watch, every)| Watcher::start(watch, every));
         Ok(NfsServed {
             running,
             watcher,
@@ -190,8 +196,9 @@ impl NfsServed {
         drop(self.running);
     }
 
-    /// What `/readyz` asks of the mount: why the node is not ready while the watch finds the mount
-    /// gone (`not mounted: <mount point>`). None where nothing is watched (`fs.nfs.mount = false`).
+    /// What `/readyz` asks of the mount: why the node is not ready while the start or the watch
+    /// finds the mount gone (`not mounted: <mount point>`, with the mount's error once one failed).
+    /// None where the process does not mount (`fs.nfs.mount = false`).
     pub(in crate::server) fn ready_check(&self) -> Option<ReadyCheck> {
         self.state
             .clone()

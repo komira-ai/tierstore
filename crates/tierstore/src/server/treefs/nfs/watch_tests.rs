@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::super::fixtures::{EPOCH, attached, loopback, settings};
-use super::super::watch::{Looked, MountState, WATCH_EVERY, Watch, Watcher};
+use super::super::watch::{Looked, MountState, WATCH_EVERY, Watch, Watcher, one_line};
 use super::tests::{Recorder, euid};
 use super::{Leaving, Running};
 use crate::server::treefs::config::FsSettings;
@@ -24,9 +24,10 @@ async fn started(name: &str, runner: &Arc<Recorder>) -> (Rig, Running, FsSetting
     (rig, running, fs, watch)
 }
 
-/// The reason `/readyz` gives for the mount point of `settings`.
-fn not_mounted(settings: &FsSettings) -> String {
-    format!("not mounted: {}", settings.mountpoint.display())
+/// The reason `/readyz` gives for the mount point of `settings` once a mount of it failed for
+/// `why`.
+fn not_mounted(settings: &FsSettings, why: &str) -> String {
+    format!("not mounted: {} ({why})", settings.mountpoint.display())
 }
 
 /// Asserts that a front that mounted hands over a watch whose state is listed (no reason for
@@ -95,9 +96,9 @@ async fn a_mount_that_goes_while_the_front_serves_is_mounted_again() {
 }
 
 /// Asserts that a mount that goes and cannot be made again leaves the node not ready, with the
-/// reason `not mounted: <mount point>` and the mount's error in what the look found, look after
-/// look; that the look after the mount works again mounts it and ends the reason; and that a look
-/// whose listing cannot be had changes nothing, whether the mount was last listed or not.
+/// reason `not mounted: <mount point> (<the mount's error>)`, the same error in what the look
+/// found, look after look; that the look after the mount works again mounts it and ends the
+/// reason; and that a look whose listing cannot be had changes nothing, whether the mount was last listed or not.
 #[tokio::test]
 async fn a_mount_that_cannot_be_made_again_keeps_the_node_not_ready() {
     let runner = Recorder::new(true);
@@ -110,19 +111,20 @@ async fn a_mount_that_cannot_be_made_again_keeps_the_node_not_ready() {
 
     runner.unmounted_by_hand();
     runner.mounts_work(false);
-    let refused = Looked::NotMounted(format!(
+    let why = format!(
         "mounting {} did not succeed in 3 tries: refused",
         settings.mountpoint.display()
-    ));
+    );
+    let refused = Looked::NotMounted(why.clone());
     assert_eq!(watch.look(), refused);
-    assert_eq!(watch.state.problem(), Some(not_mounted(&settings)));
+    assert_eq!(watch.state.problem(), Some(not_mounted(&settings, &why)));
     assert_eq!(watch.look(), refused);
-    assert_eq!(watch.state.problem(), Some(not_mounted(&settings)));
+    assert_eq!(watch.state.problem(), Some(not_mounted(&settings, &why)));
     assert!(!runner.has_mount());
 
     runner.listing_fails(true);
     assert!(matches!(watch.look(), Looked::Unknown(_)));
-    assert_eq!(watch.state.problem(), Some(not_mounted(&settings)));
+    assert_eq!(watch.state.problem(), Some(not_mounted(&settings, &why)));
     runner.listing_fails(false);
 
     runner.mounts_work(true);
@@ -204,6 +206,178 @@ async fn a_mount_made_again_whose_address_cannot_be_recorded_still_counts() {
     assert_eq!(lost.state.problem(), None);
     assert!(!lost.runtime_dir.join("nfs-mounted").exists());
     running.leave(Leaving::Signal).await.unwrap();
+}
+
+/// Asserts what a look does with an NFS mount of this host that the runtime directory says was
+/// made from another address than the front serves on, which the start could not unmount (a hard
+/// mount whose server is gone): it does not take that mount for the front's. While its unmount
+/// fails the node stays not ready with what the unmount said, nothing is mounted over it, and a
+/// stop leaves it as it is (no unmount tried, and the stop ends); once the unmount works the look
+/// mounts the export from the front's address, records it and ends the reason; and from then on
+/// the mount is the front's, so a record that still names another address (one that could not be
+/// written) never makes a look unmount it. Catches a watch that answers `/readyz` 200 for a mount
+/// no one serves because its line names this host, a watch that unmounts its own mount look after
+/// look, and a stop that tries for ever to unmount a mount that is not its own.
+#[tokio::test]
+async fn a_listed_mount_recorded_from_another_address_is_replaced_once_it_can_be() {
+    let (rig, _) = attached("nfs-watch-stale");
+    let settings = settings(&rig, loopback());
+    let record = settings.runtime_dir.join("nfs-mounted");
+    std::fs::create_dir_all(&settings.runtime_dir).unwrap();
+    std::fs::write(&record, "127.0.0.1:1").unwrap();
+    let point = settings.mountpoint.display();
+    let why = format!(
+        "unmounting {point}: umount(mnt): Resource busy -- try 'diskutil unmount'; diskutil \
+         unmount force: Unmount failed for mnt; unmount(2) with MNT_FORCE: refused"
+    );
+
+    let stuck = Recorder::busy_at(&rig.mountpoint, false);
+    let mut uncleared = Running::start(
+        (&settings, &rig.calls()),
+        stuck.clone(),
+        euid(),
+        None,
+        EPOCH,
+    )
+    .await
+    .unwrap();
+    let watch = uncleared.take_watch().unwrap();
+    assert_eq!(watch.state.problem(), Some(not_mounted(&settings, &why)));
+    let before = stuck.programs().len();
+    assert_eq!(watch.look(), Looked::NotMounted(why.clone()));
+    assert_eq!(watch.state.problem(), Some(not_mounted(&settings, &why)));
+    assert!(!stuck.programs()[before..].contains(&"/sbin/mount_nfs".to_owned()));
+    let before = stuck.programs().len();
+    uncleared.leave(Leaving::Signal).await.unwrap();
+    assert!(stuck.programs()[before..].is_empty());
+    assert!(stuck.has_mount());
+
+    let freed = Recorder::stuck_for(&rig.mountpoint, 1);
+    let mut running = Running::start(
+        (&settings, &rig.calls()),
+        freed.clone(),
+        euid(),
+        None,
+        EPOCH,
+    )
+    .await
+    .unwrap();
+    let watch = running.take_watch().unwrap();
+    assert_eq!(watch.state.problem(), Some(not_mounted(&settings, &why)));
+    let before = freed.programs().len();
+    assert_eq!(watch.look(), Looked::Mounted);
+    assert_eq!(
+        freed.programs()[before..],
+        [
+            "/sbin/mount",
+            "/sbin/mount",
+            "/sbin/umount",
+            "/usr/sbin/diskutil",
+            "/sbin/mount_nfs"
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        running.address.to_string()
+    );
+    assert_eq!(watch.state.problem(), None);
+
+    std::fs::write(&record, "127.0.0.1:1").unwrap();
+    let before = freed.programs().len();
+    assert_eq!(watch.look(), Looked::Listed);
+    assert_eq!(freed.programs()[before..], ["/sbin/mount"]);
+    assert_eq!(watch.state.problem(), None);
+    running.leave(Leaving::Signal).await.unwrap();
+    assert_eq!(freed.programs().last().unwrap(), "/sbin/umount");
+    assert!(!freed.has_mount());
+}
+
+/// Asserts that a start whose look at the mount point cannot be had (the listing of the mounts is
+/// killed at its limit) serves all the same, not ready, with the listing's error as the reason, and
+/// that the first look that can list the mounts makes the mount and ends the reason.
+#[tokio::test]
+async fn a_start_whose_listing_fails_serves_not_ready_until_a_look_mounts() {
+    let (rig, _) = attached("nfs-watch-unlisted");
+    let settings = settings(&rig, loopback());
+    let runner = Recorder::new(true);
+    runner.listing_fails(true);
+    let mut running = Running::start(
+        (&settings, &rig.calls()),
+        runner.clone(),
+        euid(),
+        None,
+        EPOCH,
+    )
+    .await
+    .unwrap();
+    let watch = running.take_watch().unwrap();
+    let problem = watch.state.problem().unwrap();
+    assert!(
+        problem.starts_with(&format!(
+            "not mounted: {} (running /sbin/mount: ",
+            settings.mountpoint.display()
+        )),
+        "{problem}"
+    );
+    assert_eq!(runner.programs(), ["/sbin/mount"]);
+    runner.listing_fails(false);
+    assert_eq!(watch.look(), Looked::Mounted);
+    assert_eq!(watch.state.problem(), None);
+    running.leave(Leaving::Signal).await.unwrap();
+    assert!(!runner.has_mount());
+}
+
+/// Asserts that a look that unmounted a mount of another address and then cannot mount the export
+/// says what the mount said, and that the mount of a later look clears it.
+#[tokio::test]
+async fn a_replaced_mount_that_cannot_be_made_again_says_why() {
+    let (rig, _) = attached("nfs-watch-replace-refused");
+    let settings = settings(&rig, loopback());
+    let record = settings.runtime_dir.join("nfs-mounted");
+    std::fs::create_dir_all(&settings.runtime_dir).unwrap();
+    std::fs::write(&record, "127.0.0.1:1").unwrap();
+    let runner = Recorder::stuck_for(&rig.mountpoint, 1);
+    let mut running = Running::start(
+        (&settings, &rig.calls()),
+        runner.clone(),
+        euid(),
+        None,
+        EPOCH,
+    )
+    .await
+    .unwrap();
+    let watch = running.take_watch().unwrap();
+    runner.mounts_work(false);
+    let why = format!(
+        "mounting {} did not succeed in 3 tries: refused",
+        settings.mountpoint.display()
+    );
+    assert_eq!(watch.look(), Looked::NotMounted(why.clone()));
+    assert_eq!(watch.state.problem(), Some(not_mounted(&settings, &why)));
+    assert!(!runner.has_mount());
+    runner.mounts_work(true);
+    assert_eq!(watch.look(), Looked::Mounted);
+    assert_eq!(watch.state.problem(), None);
+    running.leave(Leaving::Signal).await.unwrap();
+}
+
+/// Asserts the reason a state made by a start that could not mount gives: `not mounted: <mount
+/// point> (<why>)`, the why on one line (each line break and the white space around it become
+/// `; `, empty lines are dropped), so that `/readyz` and the log say it in one line.
+#[test]
+fn a_state_not_mounted_because_of_a_why_of_many_lines_says_it_on_one() {
+    let point = std::path::Path::new("/private/var/tierstore/fs");
+    let state =
+        MountState::not_mounted_because(point, "mount_nfs: can't mount\n\n  / from x  \nbusy\n");
+    assert_eq!(
+        state.problem(),
+        Some(
+            "not mounted: /private/var/tierstore/fs (mount_nfs: can't mount; / from x; busy)"
+                .to_owned()
+        )
+    );
+    assert_eq!(one_line("one"), "one");
+    assert_eq!(one_line(""), "");
 }
 
 /// Asserts what each finding of a look says in the log of the watch.
