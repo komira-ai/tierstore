@@ -109,13 +109,19 @@ fn samples<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
 }
 
 /// Every file and directory under `root`, with its size (0 for a directory) and mode: what a
-/// read-only instance must leave as it is.
+/// read-only instance must leave as it is. `packs-v2/` is left out: it is the store of the
+/// node's read path (the local cache's, the node's file having no `[cache]`), which each process
+/// opens for itself and whose evictor is whichever process holds `packs-v2/.lock`, not the
+/// local cache whose files a read-only instance leaves alone.
 fn tree(root: &Path) -> BTreeMap<PathBuf, (u64, u32)> {
     let mut files = BTreeMap::new();
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir).expect("a directory") {
             let path = entry.expect("an entry").path();
+            if path == root.join("packs-v2") {
+                continue;
+            }
             let meta = fs::symlink_metadata(&path).expect("metadata");
             let size = if meta.is_dir() { 0 } else { meta.len() };
             let relative = path.strip_prefix(root).expect("under the root").to_owned();

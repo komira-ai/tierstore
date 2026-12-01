@@ -272,6 +272,7 @@ mod auth;
 mod auth_tests;
 #[cfg(test)]
 mod body_stall_tests;
+mod boot_source;
 mod bounds;
 mod bucket;
 #[cfg(test)]

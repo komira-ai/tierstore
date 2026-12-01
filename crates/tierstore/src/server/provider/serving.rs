@@ -1,6 +1,6 @@
-//! The provider's side of the trees served from the read path of `[cache]`
-//! (`local_cache::served`; `docs/design/fetch-cache-serve.md`, 4.6, 5.3, 5.6, 6 and 7), on Linux
-//! and macOS alike.
+//! The provider's side of the trees served from the read path of a build node over an S3 cold store
+//! (`[cache]`'s or its local cache's; `local_cache::served`; `docs/design/fetch-cache-serve.md`,
+//! 4.6, 5.3, 5.6, 6 and 7), on Linux and macOS alike.
 //!
 //! A tree placed from its L2 sidecar on a node whose cache has the read path is served from it:
 //! the provider tells the read path which source holds the tree, at the source's path. Unless

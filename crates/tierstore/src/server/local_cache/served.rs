@@ -1,8 +1,9 @@
-//! The trees the mount provider prepares from an L2 sidecar, served from the read path of
-//! `[cache]` (`docs/design/fetch-cache-serve.md`, 4.6, 5.3, 5.4, 5.6, 6 and 7): the tree's packs
-//! are opened and held, Prepare asks for them through the planner, and the node's mount reads a
-//! file of such a tree through the reader protocol of 5.1 with its post-read recheck. How the
-//! packs are held and read depends on the front that serves the node's mount ([`Reads`]):
+//! The trees the mount provider prepares from an L2 sidecar, served from the read path of a build
+//! node over an S3 cold store (`[cache]`'s or its local cache's;
+//! `docs/design/fetch-cache-serve.md`, 4.6, 5.3, 5.4, 5.6, 6 and 7): the tree's packs are opened
+//! and held, Prepare asks for them through the planner, and the node's mount reads a file of such a
+//! tree through the reader protocol of 5.1 with its post-read recheck. How the packs are held and
+//! read depends on the front that serves the node's mount ([`Reads`]):
 //!
 //! - **Linux, the FUSE front: through the mount protocol.** One mount protocol server
 //!   ([`MountServer`]) in this process, over the read path's entry store and engine, with the

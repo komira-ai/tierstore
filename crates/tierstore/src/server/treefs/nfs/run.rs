@@ -46,11 +46,13 @@ use nfsserve::tcp::{NFSTcp as _, NFSTcpListener};
 use tokio::sync::{Notify, oneshot};
 
 #[cfg(test)]
-use super::boot::BootSource;
+use super::boot::epoch;
 use super::error::NfsError;
 use super::fs::{Patience, TreeNfs};
 use super::mount::{Mounter, Runner};
 use super::watch::{MountState, Watch};
+#[cfg(test)]
+use crate::server::boot_source::BootSource;
 use crate::server::handoff::{Front, Handed, Handing, Socket};
 use crate::server::treefs::config::FsSettings;
 use crate::server::treefs::fills::Calls;
@@ -541,7 +543,7 @@ pub(super) fn serve_with(
         .enable_all()
         .build()
         .map_err(io("starting the runtime"))?;
-    let epoch = boot.epoch()?;
+    let epoch = epoch(boot)?;
     runtime.block_on(async {
         // The handlers are in place before the mount is: a signal after it is never lost.
         let mut signals = Signals::install()?;

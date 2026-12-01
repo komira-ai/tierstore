@@ -2,12 +2,16 @@
 //! moved onto a scratch directory by `live_configs.rs`): started as the process starts on it, over
 //! a real FUSE mount where one can be made, and asked for trees on the mount provider's socket as a
 //! job agent asks. The file's own settings are all that is served from: the test changes nothing in
-//! it but the mount's `allow_other`.
+//! it but the mount's `allow_other` and the address of its cold store, a loopback S3 service that
+//! holds what the upstream holds, which the read path of the node (the local cache's, the file
+//! having no `[cache]`) asks and reads packs from.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use objstore_s3::s3::fake::FakeS3;
+use objstore_s3::{Capabilities, ObjectKey, ObjectStore as _};
 use tierstore_testkit::dir::TestDir;
 use tierstore_trees_api::provider::v1::{
     MountRequest, MountResponse, PrepareRequest, PrepareResponse, ReleaseRequest, ReleaseResponse,
@@ -21,7 +25,9 @@ use crate::server::cache_cli_tests::{QUICK, probe};
 use crate::server::cli::Addresses;
 use crate::server::config::{PerRun, settings_from_text};
 use crate::server::config_cache::CacheSettings;
-use crate::server::config_testing::live_configs::{HOST, LINUX_KEYS, linux_on, write_keys};
+use crate::server::config_testing::live_configs::{
+    HOST, LINUX_KEYS, linux_cold_at, linux_on, write_keys,
+};
 use crate::server::handoff::testing::within;
 use crate::server::local_cache::Disk;
 use crate::server::local_cache::pack_testing::Pack;
@@ -36,9 +42,9 @@ use crate::{Backend, MemoryBackend};
 /// 185 GiB budget and the put directory's 20 GiB of free space it keeps.
 const DISK: u64 = 1 << 40;
 
-/// The Linux node's settings from the farm's file moved onto `dir`, loaded as the process loads it
-/// on a host whose accounts are the test's own.
-fn settings_on(dir: &Path) -> CacheSettings {
+/// The Linux node's settings from the farm's file moved onto `dir`, its cold store at `cold`,
+/// loaded as the process loads it on a host whose accounts are the test's own.
+fn settings_on(dir: &Path, cold: &str) -> CacheSettings {
     write_keys(dir, &LINUX_KEYS);
     // The service manager makes the state directory of the unit before the process starts.
     std::fs::create_dir_all(dir.join("state")).unwrap();
@@ -46,7 +52,7 @@ fn settings_on(dir: &Path) -> CacheSettings {
         host: HOST,
         ..QUICK
     };
-    let mut settings = settings_from_text(&linux_on(dir), per_run)
+    let mut settings = settings_from_text(&linux_cold_at(&linux_on(dir), cold), per_run)
         .unwrap()
         .into_cache()
         .unwrap();
@@ -93,17 +99,26 @@ fn start_node(settings: CacheSettings, upstream: Arc<dyn Backend>, platform: Pla
     Started { bound, stop, ended }
 }
 
-/// Puts `pack` in `upstream`, and the tree of its files as the build service writes it: with its L2
-/// sidecar beside its list when `sidecar`, and with the list alone otherwise; the list's key.
-async fn put_tree(upstream: &MemoryBackend, pack: &Pack, sidecar: bool) -> String {
-    upstream
-        .put(&pack.key, Bytes::copy_from_slice(pack.bytes()))
-        .await
-        .unwrap();
+/// Puts `bytes` at `key` in `upstream` and in the cold store `cold`: the node's read path asks
+/// the cold store what an object is before the cache reads it from `upstream`, so an object the
+/// cold store lacks is a definitive miss.
+async fn put_both(upstream: &MemoryBackend, cold: &FakeS3, key: &str, bytes: Bytes) {
+    upstream.put(key, bytes.clone()).await.unwrap();
+    let object = ObjectKey::new(key).unwrap();
+    let store = cold.store(Capabilities::default());
+    store.put_new(&object, bytes, None).await.unwrap();
+}
+
+/// Puts `pack`, and the tree of its files as the build service writes it, in `upstream` and in
+/// the cold store `cold` ([`put_both`]): with its L2 sidecar beside its list when `sidecar`, and
+/// with the list alone otherwise; the list's key.
+async fn put_tree(upstream: &MemoryBackend, cold: &FakeS3, pack: &Pack, sidecar: bool) -> String {
+    let bytes = Bytes::copy_from_slice(pack.bytes());
+    put_both(upstream, cold, &pack.key, bytes).await;
     let [(key, list), (sidecar_key, l2)] = tree_objects(pack);
-    upstream.put(&key, Bytes::from(list)).await.unwrap();
+    put_both(upstream, cold, &key, Bytes::from(list)).await;
     if sidecar {
-        upstream.put(&sidecar_key, Bytes::from(l2)).await.unwrap();
+        put_both(upstream, cold, &sidecar_key, Bytes::from(l2)).await;
     }
     key
 }
@@ -191,22 +206,23 @@ fn the_linux_build_nodes_file_serves_its_mount_provider_over_fuse() {
         "tsfs-live-linux",
         "state/handoff.sock",
     );
-    let settings = settings_on(dir.path());
-    let socket = dir.path().join("state/provider.sock");
-    let mountpoint = settings.fs.as_ref().unwrap().mountpoint.clone();
-    assert_eq!(mountpoint, dir.path().join("mnt"));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
+    let cold = runtime.block_on(FakeS3::start());
+    let settings = settings_on(dir.path(), cold.endpoint());
+    let socket = dir.path().join("state/provider.sock");
+    let mountpoint = settings.fs.as_ref().unwrap().mountpoint.clone();
+    assert_eq!(mountpoint, dir.path().join("mnt"));
     with_fuse(|| {
         runtime.block_on(async {
             let upstream = MemoryBackend::new();
             let one = Pack::new("cas/pack/one", &[1000, 2000, 3000]);
             let two = Pack::new("cas/pack/two", &[1500, 2500, 3500]);
-            let with = put_tree(&upstream, &one, true).await;
-            let without = put_tree(&upstream, &two, false).await;
+            let with = put_tree(&upstream, &cold, &one, true).await;
+            let without = put_tree(&upstream, &cold, &two, false).await;
             let manager = FakeManager::start(&dir.path().join("manager.sock"));
             let on = platform(&manager, None, kernel_showing_nothing(dir.path()));
             let _detached = Detached(mountpoint.clone());

@@ -55,7 +55,8 @@
 //! `tierstore_prepare_seconds` and `tierstore_prepare_step_seconds{step}`
 //! (`local_cache/prepare_times.rs`).
 //!
-//! On a build node whose cache has the read path of `[cache]`, a tree placed from its L2 sidecar
+//! On a build node with a read path (over an S3 cold store, `[cache]`'s or its local cache's), a
+//! tree placed from its L2 sidecar
 //! is served from it instead of the reads above (module `serving`, `local_cache::served`): its
 //! packs are held (through the mount protocol on Linux, in this process for the NFS front on
 //! macOS), `Prepare` asks the planner's runs of the fetch engine at class `prepare` (none with

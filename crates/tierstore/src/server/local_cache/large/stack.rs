@@ -1,6 +1,6 @@
-//! The read path a build node builds at its start when its file has `[cache]`
-//! (`docs/design/fetch-cache-serve.md`, sections 4, 7, 8, 9, 12 and 13), attached to the S3
-//! front's large objects
+//! The read path a build node over an S3 cold store builds at its start (`[cache]`'s, or the
+//! local cache's without it: `config_read_path`; `docs/design/fetch-cache-serve.md`, sections 4,
+//! 7, 8, 9, 12 and 13), attached to the S3 front's large objects
 //! ([`LocalCache::route_large`](crate::server::local_cache::LocalCache::route_large)).
 //!
 //! What [`start`] builds, over the upstream it is given (the daemon's is the S3 cold store of
@@ -17,7 +17,8 @@
 //!   evictor; a process that finds the lock held (the other side of a hand-over) runs without
 //!   evicting and tries the lock again at each pass ([`EVICT_EVERY`]). A pass commits the cells
 //!   published so far, then removes whole unheld entries by age, then punches cells of held ones,
-//!   down to its target: the budget, or
+//!   down to its target: the budget (less what the local cache holds, when the two share
+//!   `local_cache.budget`: see the overlap below), or
 //!   less when the file system of `cache.root` has less free space than `local_cache.free_floor`
 //!   percent of its size, by as much as is missing (`Evicting::target`). It has no grace window:
 //!   the only holder of this store is the S3 front of the same process, whose holds last as long
@@ -32,11 +33,19 @@
 //! - the registry of the section 12 families of the engine, its budget and the node cache, which
 //!   `/metricz` shows after the local cache's own counters.
 //!
-//! **The overlap budget** (section 13). While the layout of the release before (`digest-v1`:
-//! files under `obj/` or `extents-v1/` of `local_cache.path`) holds a file, the budget of
-//! `packs-v2/` is half of `cache.budget`, so the two layouts fit the file system they share; with
-//! neither holding a file at the start, it is the whole of `cache.budget`. It is judged once, at
-//! the start: `tierstore gc legacy` removes the old layout while no process serves it.
+//! **The overlap budget** (section 13). With a `[cache]` table, while the layout of the release
+//! before (`digest-v1`: files under `obj/` or `extents-v1/` of `local_cache.path`) holds a file,
+//! the budget of `packs-v2/` is half of `cache.budget`, so the two layouts fit the file system
+//! they share; with neither holding a file at the start, it is the whole of `cache.budget`. It is
+//! judged once, at the start: `tierstore gc legacy` removes the old layout while no process serves
+//! it. Without the table there is one budget, `local_cache.budget`, and no halving: the evictor's
+//! target is that budget less the bytes the local cache holds at each pass, so the local cache
+//! (which keeps itself under its own water marks of the same budget) and `packs-v2/` together stay
+//! within it. The S3 front's large objects go to `packs-v2/` and its small ones to `obj/`, so
+//! neither side takes the other's objects; what the local cache holds is the first claim on the
+//! budget, and `packs-v2/` has the rest. The admission of the trees the mount provider serves is
+//! judged against the whole budget: it is an estimate made at a tree's Prepare, and the passes
+//! keep the share.
 //!
 //! **Before the start** ([`check`], also run by `--check-config`, so that the update hook's
 //! `prepare` refuses the file before any cutover): `packs-v2/` under `cache.root` exists or can be
@@ -44,7 +53,10 @@
 //! it may write and search), and the budgets fit the file system: `cache.budget`, and
 //! `local_cache.budget` too when `local_cache.path` is on the same file system, at most its size
 //! less `local_cache.free_floor` percent. A file system whose size cannot be read, or that reports
-//! 0 bytes, is not judged, as for `local_cache.budget`: it is said on stderr.
+//! 0 bytes, is not judged, as for `local_cache.budget`: it is said on stderr. Without the table,
+//! `packs-v2/` under `local_cache.path` is checked the same way (naming `local_cache.path`), and
+//! the one budget, `local_cache.budget`, is not judged again: the local cache's start judges it
+//! against the same file system.
 //!
 //! **Stop.** Dropping the [`Stack`] stops both loops, commits what is pending and folds every
 //! open entry's journal into its snapshot.
@@ -97,12 +109,20 @@ pub(crate) const QUEUE_DEPTH: u32 = 8;
 /// The directories of the layout of the release before under `local_cache.path`.
 pub(crate) const LEGACY_DIRS: [&str; 2] = ["obj", "extents-v1"];
 
+/// The bytes the local cache holds now ([`LocalCache::held`]), read at each pass of the evictor of
+/// a read path that shares its budget.
+pub(crate) type Held = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// What [`start`] builds the read path of.
 pub(crate) struct StackParts {
-    /// The directory `packs-v2/` is made in (`cache.root`).
+    /// The directory `packs-v2/` is made in (`cache.root`, or `local_cache.path`).
     pub root: PathBuf,
-    /// `cache.budget`, before the overlap halves it.
+    /// `cache.budget`, before the overlap halves it; or, with `beside`, `local_cache.budget`.
     pub budget: u64,
+    /// What the local cache holds when `budget` is its own, shared with it (a file without
+    /// `[cache]`): the evictor keeps `packs-v2/` to the budget less it, and the overlap does not
+    /// halve the budget. None for a budget of the read path's alone.
+    pub beside: Option<Held>,
     /// The directory of the layout of the release before (`local_cache.path`).
     pub legacy: PathBuf,
     /// Where the engine's parts come from.
@@ -142,10 +162,11 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The read path of the `[cache]` table of the build node of `settings`, over its S3 cold store,
-/// attached to `cache`, on the file system `disk`; none for a file without the table. The boot is
-/// read from the file the settings name (`/proc/sys/kernel/random/boot_id` on Linux; a system
-/// without it restores every cell as `recheck`).
+/// The read path of the build node of `settings` (its `[cache]` table's, or the local cache's),
+/// over its S3 cold store, attached to `cache`, on the file system `disk`; none for a node with
+/// none (a cold store not of kind `s3`). The boot is read from the source the settings name (the
+/// file of Linux, `sysctl kern.bootsessionuuid` on macOS; with neither, every restored cell is
+/// `recheck`).
 ///
 /// # Errors
 /// What [`check`] refuses ([`InvalidFlags`], exit status 2), what [`start`] could not do, and a
@@ -168,12 +189,17 @@ pub(in crate::server) fn for_build_node(
         let upstream = upstream.clone();
         Arc::new(move |key, generation| upstream.tag(key, generation))
     };
+    let beside = read.shared.then(|| -> Held {
+        let cache = cache.clone();
+        Arc::new(move || cache.held().0)
+    });
     let stack = start(StackParts {
         root: read.root.clone(),
         budget: read.budget,
+        beside,
         legacy: settings.cache.path.clone(),
         upstream,
-        boot: BootId::read(&read.boot_id_file).ok(),
+        boot: read.boot.boot_id(),
         clock: Arc::new(MonotonicClock::new()),
         evict_every: EVICT_EVERY,
         tags: Some(tags),
@@ -186,11 +212,14 @@ pub(in crate::server) fn for_build_node(
 }
 
 /// What the read path of `settings` needs of the file system `disk`, checked before it is started
-/// (see the module); nothing for a file without `[cache]`.
+/// (see the module); nothing for a node with no read path. A read path that shares the local
+/// cache's budget (no `[cache]`) has no budget of its own to judge: the one budget,
+/// `local_cache.budget`, is judged against the same file system by the local cache's start.
 ///
 /// # Errors
-/// [`InvalidFlags`] naming the key: `cache.root` when `packs-v2/` cannot be made or written
-/// there, `cache.budget` when the budgets do not fit the file system.
+/// [`InvalidFlags`] naming the key: `cache.root` (`local_cache.path` without `[cache]`) when
+/// `packs-v2/` cannot be made or written there, `cache.budget` when the budgets do not fit the
+/// file system.
 pub(in crate::server) fn check(
     settings: &CacheSettings,
     disk: &dyn Disk,
@@ -198,11 +227,16 @@ pub(in crate::server) fn check(
     let Some(read) = &settings.read_path else {
         return Ok(());
     };
+    let root_key = if read.shared {
+        "local_cache.path"
+    } else {
+        "cache.root"
+    };
     let packs = read.root.join(PACKS_DIR);
     let at = nearest(&packs);
     if !at.is_dir() {
         return Err(InvalidFlags(format!(
-            "cache.root: {} cannot be made: {} is not a directory",
+            "{root_key}: {} cannot be made: {} is not a directory",
             packs.display(),
             at.display()
         )));
@@ -210,11 +244,14 @@ pub(in crate::server) fn check(
     let wanted = rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK;
     if let Err(why) = rustix::fs::access(at, wanted) {
         return Err(InvalidFlags(format!(
-            "cache.root: {} cannot be made or written: this user may not write in {} ({})",
+            "{root_key}: {} cannot be made or written: this user may not write in {} ({})",
             packs.display(),
             at.display(),
             std::io::Error::from(why)
         )));
+    }
+    if read.shared {
+        return Ok(());
     }
     let total = match disk.space(at) {
         Ok(space) if space.total > 0 => space.total,
@@ -255,7 +292,8 @@ fn device(path: &Path) -> Option<u64> {
 
 /// Whether the budgets fit a file system of `total` bytes at `at`, less `local.free_floor`
 /// percent of it: `read.budget`, plus `local.budget` when `local.path` is on the same file
-/// system (`shared`).
+/// system (`shared`): two budgets on one file system are judged together. (A read path that
+/// shares the local cache's budget is not judged here: [`check`].)
 ///
 /// # Errors
 /// [`InvalidFlags`] naming `cache.budget` when they do not.
@@ -292,7 +330,11 @@ pub(super) fn budgets(
 /// What the start could not do, named: making `packs-v2/`, starting the hash pool, a loop's
 /// thread.
 pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
-    let budget = overlap_budget(parts.budget, &parts.legacy);
+    let budget = if parts.beside.is_some() {
+        parts.budget
+    } else {
+        overlap_budget(parts.budget, &parts.legacy)
+    };
     let store = InProcStore::new(&parts.root, parts.boot);
     let store = Arc::new(store.map_err(|error| format!("the new cache: {error}"))?);
     let committer = Arc::new(Committer::new(CommitPolicy::default()));
@@ -377,6 +419,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         store: entries,
         clock: parts.clock.clone(),
         budget,
+        beside: parts.beside,
         disk: parts.disk,
         free_floor: parts.free_floor,
         committer: committer.clone(),
@@ -518,6 +561,8 @@ struct Evicting {
     store: Arc<dyn EntryStore>,
     clock: Arc<dyn Clock>,
     budget: u64,
+    /// What the local cache holds, when `budget` is its own too.
+    beside: Option<Held>,
     disk: Arc<dyn Disk>,
     free_floor: u8,
     /// The node's committer, whose pending cells a pass commits first.
@@ -538,18 +583,23 @@ impl Evicting {
         cells.saturating_mul(tierstore_evict::CELL_BYTES)
     }
 
-    /// What a pass brings the store down to: the budget, less what the file system of the root
-    /// lacks of `free_floor` percent of its size free, and never more than the store takes less
-    /// that. A file system whose space cannot be read is judged by the budget alone.
+    /// What a pass brings the store down to: the budget (less what the local cache holds, when
+    /// the two share it), less what the file system of the root lacks of `free_floor` percent of
+    /// its size free, and never more than the store takes less that. A file system whose space
+    /// cannot be read is judged by the budget alone.
     fn target(&self) -> u64 {
+        let budget = self
+            .beside
+            .as_ref()
+            .map_or(self.budget, |held| self.budget.saturating_sub(held()));
         let Ok(space) = self.disk.space(&self.root) else {
-            return self.budget;
+            return budget;
         };
         let lacking = percent_of(space.total, self.free_floor).saturating_sub(space.free);
         if lacking == 0 {
-            return self.budget;
+            return budget;
         }
-        self.budget.min(self.used().saturating_sub(lacking))
+        budget.min(self.used().saturating_sub(lacking))
     }
 
     /// Takes the evictor lock if this process does not hold it yet, removing what the entries

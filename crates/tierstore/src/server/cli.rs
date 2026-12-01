@@ -906,7 +906,8 @@ pub(super) fn checked(settings: &Settings) -> Result<(), Error> {
             let server = server_config(&cache.front, clock, false)?;
             // The `[oci]` table, with the checks a start makes of it.
             oci_setup_of(&cache.oci, &server, false)?;
-            // `[cache]`: its root and its budgets on their file system, as a start checks them.
+            // The read path (`[cache]`'s, or the local cache's): its root, and the budgets of
+            // `[cache]` on their file system, as a start checks them.
             Ok(read_path::check(cache, &SystemDisk)?)
         }
         Settings::Combined(combined) => {

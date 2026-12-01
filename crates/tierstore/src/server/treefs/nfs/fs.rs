@@ -7,15 +7,16 @@
 //! A file's bytes are read one of two ways:
 //!
 //! - **A file of a tree served from the read path** (`local_cache::served`; a tree placed from its
-//!   L2 sidecar on a node whose cache has `[cache]`; `docs/design/fetch-cache-serve.md` 5.6): read
-//!   through the tree's session in this process, from the entry of its pack in the in-process
-//!   entry store, by the reader protocol of 5.1 with its post-read recheck. A read whose cells are
-//!   not present awaits the engine for them, as a parked FUSE read does, and reads again when they
-//!   land; a cell evicted between the wait and the read is waited for again. A `bad` cell, a wait
-//!   answered `eio`, and a lost fill answer `NFS3ERR_IO`; a lost fill also marks the whole tree
-//!   lost, so that every later read of it answers `NFS3ERR_IO` and the sources that hold it are
-//!   failed (`tree-lost`). LOOKUP, GETATTR, ACCESS, READLINK and READDIR of such a tree answer
-//!   from the placed tree, the version 2 projection of the same L2 list, lost or not.
+//!   L2 sidecar on a node with a read path, `[cache]`'s or its local cache's;
+//!   `docs/design/fetch-cache-serve.md` 5.6): read through the tree's session in this process, from
+//!   the entry of its pack in the in-process entry store, by the reader protocol of 5.1 with its
+//!   post-read recheck. A read whose cells are not present awaits the engine for them, as a parked
+//!   FUSE read does, and reads again when they land; a cell evicted between the wait and the read
+//!   is waited for again. A `bad` cell, a wait answered `eio`, and a lost fill answer `NFS3ERR_IO`;
+//!   a lost fill also marks the whole tree lost, so that every later read of it answers
+//!   `NFS3ERR_IO` and the sources that hold it are failed (`tree-lost`). LOOKUP, GETATTR, ACCESS,
+//!   READLINK and READDIR of such a tree answer from the placed tree, the version 2 projection of
+//!   the same L2 list, lost or not.
 //! - **Any other file**: from the cache file of its blob, which the core fills on the first read;
 //!   the open cache files are kept in a sharded cache.
 //!
