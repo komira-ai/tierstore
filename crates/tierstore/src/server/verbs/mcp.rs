@@ -44,7 +44,7 @@ pub(super) const VERB: &str = "mcp";
 /// The arguments of the verb.
 #[derive(Debug, Parser)]
 #[command(about = "A Model Context Protocol server of the node's mount provider")]
-struct Args {
+pub(super) struct Args {
     /// The transport.
     #[command(subcommand)]
     transport: Transport,

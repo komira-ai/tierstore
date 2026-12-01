@@ -26,6 +26,15 @@ _READ_BY_CRATES = [
     for path in _READ_BY_CRATES
 ]
 
+# The workspace's manifest, read by the tests of tierstore-docgen (the crate graph); by reference, under
+# another name: `cargo_workspace` exports a copy of it as `Cargo.toml`.
+export_file(
+    name = "manifest",
+    src = "Cargo.toml",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
 # The check script of the agent skill, run by //crates/tierstore-blackbox:skill; exported by reference, so it stays at its path.
 export_file(
     name = "skill_verify",
