@@ -31,7 +31,7 @@ use crate::server::config_testing::live_configs::{self, HOST, MAC_KEYS};
 use crate::server::handoff::testing::within;
 use crate::server::local_cache::Disk;
 use crate::server::local_cache::pack_testing::Pack;
-use crate::server::local_cache::testing::{FakeDisk, until};
+use crate::server::local_cache::testing::FakeDisk;
 use crate::server::provider::testing::{
     Client as ProviderClient, READ_ONLY, Rig, list_of, source, tree_objects,
 };
@@ -118,16 +118,18 @@ async fn mounted(client: &mut ProviderClient, run: &str, key: &str) -> String {
 /// Asserts that the Mac build node of the farm, started from the farm's own file, serves what its
 /// mount provider answers: the node says it serves once it has listed the mounts and made the
 /// export's (the `fs` interface the file declares is served over NFS, and a file's 200 GiB budget
-/// is the file system's to judge); a job agent's Prepare and Mount of two trees on the provider's
-/// socket, one whose list has its L2 sidecar upstream and one whose list is alone, are answered
-/// each as the release serves a tree: the first with the directory its run has under the file's
-/// mount point, the second (no sidecar) refused with `tree list not supported: missing_sidecar`;
-/// and through the NFS front that mount reaches, the directory of the first lists exactly the
-/// entries of its tree, an empty directory of it lists nothing, and a file of it is read through
-/// the tree's session on the read path the file's cold store gives it (macOS, status 0) or, where
-/// the read path serves the mount protocol alone (Linux), is `NFS3ERR_IO`; a Release of each is
-/// answered and the stop unmounts. Catches a release that loads the farm's Mac file and answers its
-/// jobs' Mounts with a directory nothing serves.
+/// is the file system's to judge); a job agent, which waits until the provider's socket takes a
+/// connection (the socket file is there from bind, before it listens), makes its Prepare and
+/// Mount of two trees on the provider's socket, one whose list has its manifest upstream and one
+/// whose list is alone, which are answered each as the release serves a tree: the first with the
+/// directory its run has under the file's mount point, the second (no manifest) refused with
+/// `tree list not supported: missing_sidecar`; and through the NFS front that mount reaches, the
+/// directory of the first lists exactly the entries of its tree, an empty directory of it lists
+/// nothing, and a file of it is read through the tree's session on the read path the file's cold
+/// store gives it (macOS, status 0) or, where the read path serves the mount protocol alone
+/// (Linux), is `NFS3ERR_IO`; a Release of each is answered and the stop unmounts. Catches a
+/// release that loads the farm's Mac file and answers its jobs' Mounts with a directory nothing
+/// serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
     // The longest socket of the file is the control socket's, below its runtime directory.
@@ -201,10 +203,7 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
     let (_, ran) = within("the node serves", &mut started.bound).await.unwrap();
     assert_eq!(ran, [LISTING, MOUNT_NFS]);
 
-    until("the provider binds its socket", || provider.exists()).await;
-    let mut agent = ProviderClient::try_connect(&provider)
-        .await
-        .expect("the provider listens");
+    let mut agent = within("the provider listens", ProviderClient::connected(&provider)).await;
     let mountpoint = node.mountpoint();
     let mut client = Client::connect(loopback(runner.mounted_port().unwrap())).await;
     let answered = within(

@@ -25,8 +25,9 @@ use super::cli::{checked, exit_status};
 use super::config::{PerRun, Settings, settings_from_text};
 use super::config_cache::CacheSettings;
 use super::config_testing::oci_interface;
+use super::handoff::testing::within;
 use super::listen::LoopbackBind;
-use super::local_cache::testing::{FakeDisk, Quirk, TURNS, digest, pattern};
+use super::local_cache::testing::{FakeDisk, Quirk, digest, pattern};
 use super::local_cache::{CacheConfig, Disk, SystemDisk};
 use super::testing::{beside_loopback, established_unaccepted};
 use crate::{
@@ -159,21 +160,33 @@ pub(super) async fn probe(addr: SocketAddr, path: &str) -> (u16, String) {
     (reply.status().as_u16(), reply.text().await.unwrap())
 }
 
-/// Waits until the node at `addr` says on `/metricz` that it has kept `fills` objects: the copy of
-/// a read of the S3 front is kept after its last byte, off the reader's way, so a read that comes
-/// before it is a miss of its own. The event is the page's answer; the wait is a count of turns of
-/// the scheduler, not a time.
-pub(super) async fn kept(addr: SocketAddr, fills: u64) {
-    let line = format!("tierstore_cache_fills_total {fills}\n");
-    for _ in 0..TURNS {
-        let (status, text) = probe(addr, "/metricz").await;
-        assert_eq!(status, 200, "{text}");
-        if text.contains(&line) {
+/// Asks `path` at `addr` over one connection, again and again, until `says` holds for its answer.
+/// A hang is stopped by the caller's `within`, not by a count of asks.
+pub(super) async fn until_says(addr: SocketAddr, path: &str, says: impl Fn(u16, &str) -> bool) {
+    let http = tierstore_testkit::http::client();
+    loop {
+        let reply = http
+            .get(format!("http://{addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        let status = reply.status().as_u16();
+        if says(status, &reply.text().await.unwrap()) {
             return;
         }
         tokio::task::yield_now().await;
     }
-    panic!("after {TURNS} turns of the scheduler, the node never kept {fills} objects");
+}
+
+/// Waits until the node at `addr` says on `/metricz` that it has kept `fills` objects: the copy of
+/// a read of the S3 front is kept after its last byte, off the reader's way, so a read that comes
+/// before it is a miss of its own. The event is the page's answer; `within` stops a wait that
+/// never ends, and no count of asks or turns of the scheduler does.
+pub(super) async fn kept(addr: SocketAddr, fills: u64) {
+    let line = format!("tierstore_cache_fills_total {fills}\n");
+    let says = |status: u16, text: &str| status == 200 && text.contains(&line);
+    let waiting = until_says(addr, "/metricz", says);
+    within(format!("{addr} has kept {fills} objects"), waiting).await;
 }
 
 /// Runs `serve_cache` over this upstream and disk, calls `work` with the address, then stops it.

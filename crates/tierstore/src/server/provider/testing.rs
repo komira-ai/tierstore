@@ -393,6 +393,19 @@ impl Client {
         Self { sender }
     }
 
+    /// Connects to the socket at `path` as soon as one listens on it. A socket file is there
+    /// from `bind(2)`, before `listen(2)`, so the file alone does not say a connect is taken; a
+    /// connect that succeeds is queued until the server accepts it, and the first call waits for
+    /// that. Bound it with `within`.
+    pub(in crate::server) async fn connected(path: &Path) -> Self {
+        loop {
+            if let Some(client) = Self::try_connect(path).await {
+                return client;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Connects to the socket at `path` once: none when no socket is there or none listens on it
     /// (between two instances of a hand-over, the file of the one that went is still there).
     pub(in crate::server) async fn try_connect(path: &Path) -> Option<Self> {

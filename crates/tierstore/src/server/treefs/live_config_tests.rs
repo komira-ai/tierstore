@@ -180,15 +180,6 @@ async fn refused_mount(socket: &Path, run: &str, key: &str) -> tonic::Status {
         .unwrap_err()
 }
 
-/// Waits until the provider's socket at `socket` takes a connection. The node binds it once its
-/// cache is read-write, which can be after it says where it serves; until then `verify`'s check
-/// defers (`NotReady`, the socket not there yet) and hostkeeper asks again.
-async fn answering(socket: &Path) {
-    while Client::try_connect(socket).await.is_none() {
-        tokio::task::yield_now().await;
-    }
-}
-
 /// Releases the source `run` on the provider's socket at `socket`, which is listening.
 async fn release(socket: &Path, run: &str) {
     let mut client = Client::try_connect(socket).await.unwrap();
@@ -348,8 +339,10 @@ fn the_update_check_passes_on_the_linux_build_nodes_file_over_fuse() {
             let as_backend: Arc<dyn Backend> = upstream.clone();
             let mut node = start_node(settings, as_backend, on);
             within("the node serves", &mut node.bound).await.unwrap();
-            // The check is run as hostkeeper's retry runs it: once the provider answers.
-            within("the provider answers", answering(&socket)).await;
+            // The check is run as hostkeeper's retry runs it: once the provider answers. The node
+            // binds the socket once its cache is read-write, which can be after it says where it
+            // serves.
+            within("the provider answers", Client::connected(&socket)).await;
 
             let shape = ProviderShape {
                 socket: socket.clone(),
