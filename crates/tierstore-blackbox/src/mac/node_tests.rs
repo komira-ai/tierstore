@@ -1,66 +1,139 @@
-//! The farm's Mac node file as the check installs it.
+//! The farm's Mac node file as the check starts the node with it.
 
 use std::path::PathBuf;
 
 use super::*;
+use crate::mac::FARM;
 
-/// The farm's Mac node file, as the release job gives it.
-const FARM: &str = include_str!("../../../tierstore/tests/live_configs/mac-build-node.toml");
+const DIR: &str = "/job/blackbox-root/n";
 
-/// Asserts what the check reads from the farm's file: its S3 front, provider socket, mount point,
-/// key files, upstream key and bucket, and the directories it writes.
+fn place(dir: &Path) -> Place<'_> {
+    Place {
+        dir,
+        upstream: "127.0.0.1:9999",
+        ids: (502, 20),
+    }
+}
+
+fn derived(farm: &str) -> Result<(String, Layout), String> {
+    derive(farm, &place(Path::new(DIR)), BUDGET)
+}
+
+/// Asserts what the check reads from the file it writes: the node file's place, the logs', the
+/// provider's socket, the mount point, every key file and the bucket, and the directories it
+/// makes, all below its directory.
 #[test]
-fn the_layout_is_read_from_the_farms_file() {
-    let (_, layout) = derive(FARM, "127.0.0.1:9999", BUDGET).unwrap();
+fn the_layout_is_below_the_checks_directory() {
+    let (_, layout) = derived(FARM).unwrap();
     assert_eq!(
         layout,
         Layout {
-            front: "127.0.0.1:9300".to_owned(),
-            socket: PathBuf::from("/usr/local/tierstore/run/provider.sock"),
-            mountpoint: PathBuf::from("/private/var/tierstore/fs"),
+            config: PathBuf::from(format!("{DIR}/etc/tierstore.toml")),
+            logs: PathBuf::from(format!("{DIR}/log")),
+            socket: PathBuf::from(format!("{DIR}/p.sock")),
+            mountpoint: PathBuf::from(format!("{DIR}/mnt")),
             keys: vec![
-                PathBuf::from("/usr/local/tierstore/etc/access.key"),
-                PathBuf::from("/usr/local/tierstore/etc/daemons.key"),
+                PathBuf::from(format!("{DIR}/etc/access.key")),
+                PathBuf::from(format!("{DIR}/etc/daemons.key")),
+                PathBuf::from(format!("{DIR}/etc/upstream.key")),
             ],
-            upstream_key: PathBuf::from("/usr/local/tierstore/etc/upstream.key"),
             bucket: "build-cas".to_owned(),
             dirs: vec![
-                PathBuf::from("/usr/local/tierstore/cache/build-cas"),
-                PathBuf::from("/usr/local/tierstore/put"),
+                PathBuf::from(format!("{DIR}/mnt")),
+                PathBuf::from(format!("{DIR}/f")),
+                PathBuf::from(format!("{DIR}/cache/build-cas")),
+                PathBuf::from(format!("{DIR}/put")),
             ],
         }
     );
 }
 
-/// Asserts that the file installed is the farm's with exactly the upstream, the proxy id and the
-/// budget changed: every other table and key is the farm's, value for value.
+/// Asserts that the file is the farm's with exactly the listed keys changed, each to its value:
+/// the paths moved below the directory, the sockets' places shortened, the fronts on ports of the
+/// system's choosing, the upstream, the proxy id, the account and the budget; every other table
+/// and key is the farm's, value for value.
 #[test]
-fn only_the_upstream_the_proxy_id_and_the_budget_change() {
-    let (text, _) = derive(FARM, "127.0.0.1:9999", "3GiB").unwrap();
-    let mut installed: Table = text.parse().unwrap();
+fn only_the_paths_ports_upstream_proxy_id_account_and_budget_change() {
+    let (text, _) = derive(FARM, &place(Path::new(DIR)), "3GiB").unwrap();
+    let mut started: Table = text.parse().unwrap();
     let mut farm: Table = FARM.parse().unwrap();
+    let s3 = &started["interface"][0]["params"];
+    assert_eq!(s3["addresses"], strings(&["127.0.0.1:0"]));
+    let provider = &started["interface"][1]["params"];
+    assert_eq!(provider["socket"].as_str(), Some(&*format!("{DIR}/p.sock")));
     assert_eq!(
-        installed["cold_store"]["endpoints"],
-        Value::Array(vec![Value::String("http://127.0.0.1:9999".to_owned())])
+        provider["mountpoint"].as_str(),
+        Some(&*format!("{DIR}/mnt"))
     );
-    assert_eq!(installed["server"]["proxy_id"].as_str(), Some(PROXY_ID));
-    assert!(installed["server"].get("proxy_id_from_facts").is_none());
-    assert_eq!(installed["local_cache"]["budget"].as_str(), Some("3GiB"));
-    for table in [&mut installed, &mut farm] {
+    let fs = &started["interface"][2]["params"];
+    assert_eq!(fs["mountpoint"].as_str(), Some(&*format!("{DIR}/mnt")));
+    assert_eq!(fs["runtime_dir"].as_str(), Some(&*format!("{DIR}/f")));
+    assert_eq!(fs["owner"].as_str(), Some("502:20"));
+    assert_eq!(fs["client_group"].as_str(), Some("20"));
+    assert_eq!(fs["nfs"]["listen"].as_str(), Some("127.0.0.1:0"));
+    let server = &started["server"];
+    assert_eq!(server["proxy_id"].as_str(), Some(PROXY_ID));
+    assert!(server.get("proxy_id_from_facts").is_none());
+    assert_eq!(
+        server["access_key_file"].as_str(),
+        Some(&*format!("{DIR}/etc/access.key"))
+    );
+    assert_eq!(
+        server["read_only_key_files"],
+        strings(&[&format!("{DIR}/etc/daemons.key")])
+    );
+    let cache = &started["local_cache"];
+    assert_eq!(cache["budget"].as_str(), Some("3GiB"));
+    assert_eq!(
+        cache["path"].as_str(),
+        Some(&*format!("{DIR}/cache/build-cas"))
+    );
+    assert_eq!(cache["put_ingest"].as_str(), Some(&*format!("{DIR}/put")));
+    let cold = &started["cold_store"];
+    assert_eq!(cold["endpoints"], strings(&["http://127.0.0.1:9999"]));
+    assert_eq!(
+        cold["credentials_file"].as_str(),
+        Some(&*format!("{DIR}/etc/upstream.key"))
+    );
+    let changed = [
+        (0, "addresses"),
+        (1, "socket"),
+        (1, "mountpoint"),
+        (2, "mountpoint"),
+        (2, "runtime_dir"),
+        (2, "owner"),
+        (2, "client_group"),
+    ];
+    for table in [&mut started, &mut farm] {
+        for (n, key) in changed {
+            table["interface"][n]["params"]
+                .as_table_mut()
+                .unwrap()
+                .remove(key);
+        }
+        table["interface"][2]["params"]["nfs"]
+            .as_table_mut()
+            .unwrap()
+            .remove("listen");
         for (name, key) in [
             ("cold_store", "endpoints"),
+            ("cold_store", "credentials_file"),
             ("server", "proxy_id"),
             ("server", "proxy_id_from_facts"),
+            ("server", "access_key_file"),
+            ("server", "read_only_key_files"),
             ("local_cache", "budget"),
+            ("local_cache", "path"),
+            ("local_cache", "put_ingest"),
         ] {
             table[name].as_table_mut().unwrap().remove(key);
         }
     }
-    assert_eq!(installed, farm);
+    assert_eq!(started, farm);
 }
 
-/// Asserts that a file with no read-only keys and no put ingest has none to write, and that the
-/// two budgets differ, so the config update changes the file.
+/// Asserts that a file with no read-only keys and no put ingest has none to write or make, and
+/// that the two budgets differ, so the config update changes the file.
 #[test]
 fn a_file_without_read_only_keys_or_put_ingest_has_none() {
     let farm = FARM
@@ -69,39 +142,90 @@ fn a_file_without_read_only_keys_or_put_ingest_has_none() {
             "",
         )
         .replace("put_ingest       = \"/usr/local/tierstore/put\"\n", "");
-    let (_, layout) = derive(&farm, "127.0.0.1:1", BUDGET).unwrap();
+    let (_, layout) = derived(&farm).unwrap();
     assert_eq!(
         layout.keys,
-        [PathBuf::from("/usr/local/tierstore/etc/access.key")]
+        [
+            PathBuf::from(format!("{DIR}/etc/access.key")),
+            PathBuf::from(format!("{DIR}/etc/upstream.key")),
+        ]
+    );
+    assert_eq!(layout.dirs.len(), 3);
+    assert_ne!(BUDGET, UPDATED_BUDGET);
+}
+
+/// Asserts that a file that names a path the check does not move is refused naming the key and
+/// the path, at the top of the file and inside an array of a table; and that a relative path or
+/// a word is no path.
+#[test]
+fn a_path_the_check_does_not_move_is_refused_naming_it() {
+    let farm = FARM.replace(
+        "bucket               = \"build-cas\"",
+        "bucket               = \"build-cas\"\nhandoff_socket = \"/var/run/tierstore.sock\"",
+    );
+    assert_ne!(farm, FARM);
+    assert_eq!(
+        derived(&farm).unwrap_err(),
+        format!(
+            "the farm's node file names /var/run/tierstore.sock at server.handoff_socket, which the check does not move below {DIR}"
+        )
+    );
+    let farm = FARM.replace(
+        "read_only_key_files  = [\"/usr/local/tierstore/etc/daemons.key\"]",
+        "read_only_key_files  = [\"/usr/local/tierstore/etc/daemons.key\", \"/etc/other.key\"]",
     );
     assert_eq!(
-        layout.dirs,
-        [PathBuf::from("/usr/local/tierstore/cache/build-cas")]
+        derived(&farm).unwrap_err(),
+        format!(
+            "the farm's node file names /etc/other.key at server.read_only_key_files[1], which the check does not move below {DIR}"
+        )
     );
-    assert_ne!(BUDGET, UPDATED_BUDGET);
+    let farm = FARM.replace(
+        "bucket               = \"build-cas\"",
+        "bucket               = \"build-cas\"\nnote = \"relative/path\"",
+    );
+    assert!(derived(&farm).is_ok());
+}
+
+/// Asserts that a directory so long that a socket's path would pass the most a Unix socket's path
+/// may be is refused naming the socket and its length, and that a directory one byte shorter is
+/// taken.
+#[test]
+fn a_directory_too_long_for_a_socket_is_refused() {
+    // `<dir>/f/control.sock` is the longer socket: 15 bytes after the directory.
+    let longest = format!("/{}", "d".repeat(MOST_SOCKET_PATH - 16));
+    assert!(derive(FARM, &place(Path::new(&longest)), BUDGET).is_ok());
+    let over = format!("{longest}d");
+    let socket = format!("{over}/f/control.sock");
+    assert_eq!(
+        derive(FARM, &place(Path::new(&over)), BUDGET).unwrap_err(),
+        format!(
+            "the socket {socket} is {} bytes, more than the {MOST_SOCKET_PATH} of a Unix socket's path: the job's directory is too long",
+            MOST_SOCKET_PATH + 1
+        )
+    );
 }
 
 /// Asserts that a file that lacks what the check reads or changes is refused naming it, each
 /// with its whole message.
 #[test]
 fn a_file_that_lacks_a_key_is_refused_naming_it() {
-    let refused = |farm: &str| derive(farm, "127.0.0.1:1", BUDGET).unwrap_err();
-    assert!(refused("[[x").starts_with("the farm's node file is not TOML: "));
+    assert_eq!(
+        derived("[[x").unwrap_err(),
+        "the farm's node file is not TOML: unclosed array table, expected `]]`"
+    );
     let cases = [
         (
             FARM.replace("type   = \"s3\"", "type   = \"s4\""),
             "the farm's node file has no [[interface]] of type \"s3\" with params",
         ),
         (
-            FARM.replace("addresses = [\"127.0.0.1:9300\"]", "addresses = []"),
-            "the farm's node file has no address of its s3 interface",
+            FARM.replace("type   = \"mount-provider\"", "type   = \"provider\""),
+            "the farm's node file has no [[interface]] of type \"mount-provider\" with params",
         ),
         (
-            FARM.replace(
-                "socket = \"/usr/local/tierstore/run/provider.sock\"",
-                "sock = 1",
-            ),
-            "the farm's node file has no socket",
+            FARM.replace("mountpoint   = \"/private/var/tierstore/fs\"\n", ""),
+            "the farm's node file has no mountpoint",
         ),
         (
             FARM.replace("access_key_file      =", "key_file ="),
@@ -135,31 +259,42 @@ fn a_file_that_lacks_a_key_is_refused_naming_it() {
     ];
     for (farm, said) in cases {
         assert_ne!(farm, FARM, "the case changes nothing: {said}");
-        assert_eq!(refused(&farm), said);
+        assert_eq!(derived(&farm).unwrap_err(), said);
     }
 }
 
 /// Asserts that a file whose table the check changes is not a table (or is not there) is
-/// refused naming the table.
+/// refused naming the table, and that an interface without params, or of a type the check does
+/// not change, is left as it is.
 #[test]
 fn a_file_whose_changed_table_is_not_a_table_is_refused() {
     let mut farm: Table = FARM.parse().unwrap();
     let cold = farm["cold_store"].clone();
     farm.insert("cold_store".to_owned(), Value::Array(vec![cold]));
     assert_eq!(
-        derive(&farm.to_string(), "127.0.0.1:1", BUDGET).unwrap_err(),
+        derived(&farm.to_string()).unwrap_err(),
         "the farm's node file has no [cold_store] table"
     );
     let mut farm: Table = FARM.parse().unwrap();
     farm.remove("server");
     assert_eq!(
-        derive(&farm.to_string(), "127.0.0.1:1", BUDGET).unwrap_err(),
+        derived(&farm.to_string()).unwrap_err(),
         "the farm's node file has no [server] table"
     );
     let mut farm: Table = FARM.parse().unwrap();
     farm.insert("local_cache".to_owned(), Value::Integer(1));
     assert_eq!(
-        derive(&farm.to_string(), "127.0.0.1:1", BUDGET).unwrap_err(),
+        derived(&farm.to_string()).unwrap_err(),
         "the farm's node file has no [local_cache] table"
     );
+    let extra = format!(
+        "{FARM}\n[[interface]]\ntype = \"oci\"\nparams = {{ addresses = [\"127.0.0.1:5000\"] }}\n\n[[interface]]\ntype = \"none\"\n"
+    );
+    let (text, _) = derived(&extra).unwrap();
+    let started: Table = text.parse().unwrap();
+    assert_eq!(
+        started["interface"][3]["params"]["addresses"],
+        strings(&["127.0.0.1:5000"])
+    );
+    assert!(started["interface"][4].get("params").is_none());
 }

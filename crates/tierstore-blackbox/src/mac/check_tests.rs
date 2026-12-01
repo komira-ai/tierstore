@@ -1,32 +1,24 @@
 //! The check against the model of a Mac and its node (`model.rs`): a release that keeps its mount
-//! passes every step; 0.3.215, which lost its mount after a config update and went on answering
-//! `/readyz` 200, fails; and each other thing a release, the package or the machine can get wrong
-//! fails the step it belongs to, with a line that says what.
+//! passes every step; a release whose Mac binary cannot mount fails at its start; 0.3.215, which
+//! lost its mount after a config update and went on answering `/readyz` 200, fails; and each
+//! other thing a release or the machine can get wrong fails the step it belongs to, with a line
+//! that says what, followed by the node's last lines of standard error, and the node is stopped.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use super::*;
-use crate::mac::model::{Model, POINT, UPSTREAM};
-
-/// The farm's Mac node file, as the release job gives it.
-const FARM: &str = include_str!("../../../tierstore/tests/live_configs/mac-build-node.toml");
-
-const PKG: &str = "/dist/tierstore-0.3.230-macos-arm64.pkg";
-
-fn plan() -> Plan {
-    Plan {
-        pkg: PathBuf::from(PKG),
-        version: "0.3.230".to_owned(),
-        farm: FARM.to_owned(),
-        scratch: PathBuf::from("/scratch"),
-    }
-}
+use crate::mac::FARM;
+use crate::mac::model::{CONFIG, FRONT, IDS, Model, POINT, ROOT, START_LINE, UPSTREAM};
 
 /// The check on `mac`: whether it passed, and its lines.
 fn checked(mac: &mut Model) -> (bool, Vec<String>) {
+    checked_with(mac, FARM)
+}
+
+/// The check on `mac` with the farm's file `farm`: whether it passed, and its lines.
+fn checked_with(mac: &mut Model, farm: &str) -> (bool, Vec<String>) {
     let mut out = Vec::new();
-    let passed = check(&plan(), mac, &mut out).is_ok();
+    let passed = check(Path::new(ROOT), farm, mac, &mut out).is_ok();
     let text = String::from_utf8(out).unwrap();
     (passed, text.lines().map(str::to_owned).collect())
 }
@@ -39,30 +31,57 @@ fn steps(lines: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The last line of a run that failed.
+/// The FAIL line of a run that failed: the last line that is not the node's log.
 fn failed(mac: &mut Model) -> String {
     let (passed, lines) = checked(mac);
     assert!(!passed, "{lines:#?}");
-    lines.last().unwrap().clone()
+    lines
+        .iter()
+        .rev()
+        .find(|line| !line.starts_with("LOG "))
+        .unwrap()
+        .clone()
 }
 
-const ALL: [&str; 9] = [
+const ALL: [&str; 10] = [
     "PASS upstream",
-    "PASS install",
-    "PASS serves after the install",
+    "PASS start",
+    "PASS serves after the start",
     "PASS config update",
     "PASS serves after the config update",
     "PASS mount taken away",
     "PASS serves after the mount came back",
     "PASS another file system at the mount point",
     "PASS serves after the other file system left",
+    "PASS stop",
 ];
 
-/// Asserts that a release that keeps its mount passes every step, in order; that the package
-/// was staged, installed and its job enabled as hostkeeper's installer does, the update hook run
-/// for a first install from the staged release and the config hook from the installed binary,
-/// each step in hostkeeper's order with `prepare` given the staged directory; that the tree was
-/// put into the upstream; and what the steps of the mount say.
+/// The digest of the node file the check writes with the budget `budget`.
+fn digest(budget: &str) -> String {
+    let dir = Path::new(ROOT).join("n");
+    let (text, _) = node::derive(
+        FARM,
+        &node::Place {
+            dir: &dir,
+            upstream: UPSTREAM,
+            ids: IDS,
+        },
+        budget,
+    )
+    .unwrap();
+    tierstore::TreeDigest::of(text.as_bytes()).to_string()
+}
+
+fn image_line() -> String {
+    format!("/dev/disk4s1 on {POINT} (hfs, local, nodev, nosuid, mounted by mac-check)")
+}
+
+/// Asserts that a release that keeps its mount passes every step, in order, each with its exact
+/// line: the start names the node's start line, the config update the digest of the new file, a
+/// mount taken away comes back at the watch's next look, another file system is noticed and the
+/// mount comes back once it left, and the stop leaves nothing mounted; that the tree was put into
+/// the upstream; that the node was started from the root with its file, sent `SIGUSR2` once and
+/// `SIGTERM` once; and what the steps of the mount ran.
 #[test]
 fn a_release_that_keeps_its_mount_passes_every_step() {
     let mut mac = Model::healthy();
@@ -70,9 +89,31 @@ fn a_release_that_keeps_its_mount_passes_every_step() {
     assert!(passed, "{lines:#?}");
     assert_eq!(steps(&lines), ALL);
     let tree = Tree::new("mac-check", TREE_FILES, TREE_FILE_BYTES).unwrap();
+    let read = |n: u32| {
+        format!(
+            "{POINT} mounted, /readyz 200, the tree read at {POINT}/trees/js.tierstore-mac-check-{n}/0"
+        )
+    };
     assert_eq!(
-        lines[0],
-        format!("PASS upstream: {UPSTREAM}, the tree {}", tree.key())
+        lines,
+        [
+            format!("PASS upstream: {UPSTREAM}, the tree {}", tree.key()),
+            format!("PASS start: {START_LINE}; {POINT} mounted and /readyz 200 after 0s"),
+            format!("PASS serves after the start: {}", read(1)),
+            format!(
+                "PASS config update: SIGUSR2; /metricz names the file {} after 0s",
+                digest(node::UPDATED_BUDGET)
+            ),
+            format!("PASS serves after the config update: {}", read(2)),
+            format!("PASS mount taken away: {POINT} mounted and /readyz 200 after 5s"),
+            format!("PASS serves after the mount came back: {}", read(3)),
+            format!(
+                "PASS another file system at the mount point: /readyz 503 not tierstore's mount: {POINT} has {}; then {POINT} mounted and /readyz 200 after 5s",
+                image_line()
+            ),
+            format!("PASS serves after the other file system left: {}", read(4)),
+            format!("PASS stop: the node exited 0 after 0s; nothing is mounted at {POINT}"),
+        ]
     );
     assert_eq!(
         mac.puts,
@@ -82,136 +123,109 @@ fn a_release_that_keeps_its_mount_passes_every_step() {
             .collect::<Vec<_>>()
     );
     assert_eq!(
-        mac.ran_of("/usr/sbin/pkgutil"),
-        [format!(
-            "/usr/sbin/pkgutil --expand-full {PKG} /scratch/expanded"
-        )]
+        mac.started(),
+        Some(&(
+            PathBuf::from(format!("{ROOT}/tierstore")),
+            vec!["--config".to_owned(), CONFIG.to_owned()]
+        ))
     );
+    assert_eq!(mac.signals, [Signal::Usr2, Signal::Term]);
     assert_eq!(
-        mac.ran_of("/usr/bin/ditto"),
-        ["/usr/bin/ditto /scratch/expanded/tierstore.pkg/Payload /scratch/release/tree"]
+        mac.ran_of("/sbin/umount"),
+        vec![format!("/sbin/umount -f {POINT}"); 2]
     );
+    let image = format!("{ROOT}/n/other.dmg");
     assert_eq!(
-        mac.ran_of("/usr/sbin/installer"),
-        [format!(
-            "/usr/sbin/installer -allowUntrusted -pkg {PKG} -target /"
-        )]
-    );
-    assert_eq!(
-        mac.ran_of("/bin/launchctl"),
-        ["/bin/launchctl enable system/tierstore"]
-    );
-    let staged = "/scratch/release/tree/Library/Application Support/tierstore/bin/tierstore";
-    assert_eq!(
-        mac.ran_of(staged),
+        mac.ran_of("/usr/bin/hdiutil"),
         [
-            format!(
-                "{staged} update-hook prepare /scratch/release --params /scratch/release.params"
-            ),
-            format!("{staged} update-hook cutover --params /scratch/release.params"),
-            format!("{staged} update-hook verify --params /scratch/release.params"),
-            format!("{staged} update-hook cleanup --params /scratch/release.params"),
+            format!("/usr/bin/hdiutil create -size 8m -fs HFS+ -volname mac-check -ov {image}"),
+            format!("/usr/bin/hdiutil attach -nobrowse -noverify -mountpoint {POINT} {image}"),
+            format!("/usr/bin/hdiutil detach -force {POINT}"),
         ]
     );
-    assert_eq!(
-        mac.ran_of(INSTALLED),
-        [
-            format!(
-                "{INSTALLED} config-hook prepare /scratch/config --params /scratch/config.params"
-            ),
-            format!("{INSTALLED} config-hook cutover --params /scratch/config.params"),
-            format!("{INSTALLED} config-hook verify --params /scratch/config.params"),
-            format!("{INSTALLED} config-hook cleanup --params /scratch/config.params"),
-        ]
-    );
-    assert_eq!(
-        lines[2],
-        format!(
-            "PASS serves after the install: {POINT} mounted, /readyz 200, the tree read at {POINT}/trees/js.tierstore-mac-check-1/0"
-        )
-    );
-    assert_eq!(
-        lines[5],
-        "PASS mount taken away: mounted again and /readyz 200 after 5s"
-    );
-    assert_eq!(
-        lines[7],
-        format!(
-            "PASS another file system at the mount point: /readyz 503 not tierstore's mount: {POINT} has /dev/disk4s1 on {POINT} (hfs, local, nodev, nosuid, mounted by root); then mounted again and /readyz 200 after 5s"
-        )
-    );
-    assert!(lines[3].ends_with(&format!(
-        "/metricz names the file {}",
-        tierstore::TreeDigest::of(&mac.files[Path::new(hook::CONFIG_FILE)].0)
-    )));
 }
 
-/// Asserts what the check installs: its scratch directory root's alone, the farm's file with the check's upstream and the first
-/// budget, root's and the account's to read (0640, chowned `root:_tierstore`), each key file the
-/// file names the account's alone (0600), the cache and put directories made and the account's,
-/// the params of both hooks, and the config package's copy of the updated file at the path
-/// hostkeeper stages it and then in place.
+/// Asserts that the check writes the farm's file moved below the root, as `node::derive` makes
+/// it, mode 0600, at the node's `--config`, and its file of the config update in its place; that
+/// each key file the file names is written once, the account's alone (0600), with a key of its
+/// own; and that the mount point, the runtime directory and the cache's and put ingest's
+/// directories are made before the node starts.
 #[test]
-fn the_check_installs_the_farms_file_with_its_upstream_and_keys() {
+fn the_node_starts_with_the_farms_file_below_the_root() {
     let mut mac = Model::healthy();
-    assert!(checked(&mut mac).0);
-    let (updated, layout) = node::derive(FARM, UPSTREAM, node::UPDATED_BUDGET).unwrap();
+    let (passed, lines) = checked(&mut mac);
+    assert!(passed, "{lines:#?}");
+    let (bytes, mode) = &mac.files[Path::new(CONFIG)];
+    assert_eq!(*mode, 0o600);
     assert_eq!(
-        mac.files[Path::new(hook::CONFIG_FILE)],
-        (updated.clone().into_bytes(), 0o640)
+        tierstore::TreeDigest::of(bytes).to_string(),
+        digest(node::UPDATED_BUDGET)
     );
-    assert_eq!(
-        mac.files[Path::new("/scratch/config/tree/usr/local/tierstore/etc/tierstore.toml")],
-        (updated.into_bytes(), 0o640)
-    );
-    for (n, key) in layout.keys.iter().chain([&layout.upstream_key]).enumerate() {
-        assert_eq!(
-            mac.files[key.as_path()],
+    let keys: Vec<(PathBuf, String, u32)> = mac
+        .files
+        .iter()
+        .filter(|(path, _)| path.extension().is_some_and(|end| end == "key"))
+        .map(|(path, (bytes, mode))| {
             (
-                format!("mac-check-{n}\nmac-check-secret-of-key-{n}\n").into_bytes(),
-                0o600
+                path.clone(),
+                String::from_utf8(bytes.clone()).unwrap(),
+                *mode,
             )
-        );
-    }
+        })
+        .collect();
+    let key = |name: &str, n: u32| {
+        (
+            PathBuf::from(format!("{ROOT}/n/etc/{name}")),
+            format!("mac-check-{n}\nmac-check-secret-of-key-{n}\n"),
+            0o600,
+        )
+    };
     assert_eq!(
-        mac.ran_of("/usr/sbin/chown"),
+        keys,
         [
-            "/usr/sbin/chown _tierstore:_tierstore /usr/local/tierstore/etc/access.key",
-            "/usr/sbin/chown _tierstore:_tierstore /usr/local/tierstore/etc/daemons.key",
-            "/usr/sbin/chown _tierstore:_tierstore /usr/local/tierstore/etc/upstream.key",
-            "/usr/sbin/chown root:_tierstore /usr/local/tierstore/etc/tierstore.toml",
-            "/usr/sbin/chown _tierstore:_tierstore /usr/local/tierstore/cache/build-cas",
-            "/usr/sbin/chown _tierstore:_tierstore /usr/local/tierstore/put",
-            "/usr/sbin/chown root:_tierstore /usr/local/tierstore/etc/tierstore.toml",
+            key("access.key", 0),
+            key("daemons.key", 1),
+            key("upstream.key", 2)
         ]
     );
     assert_eq!(
-        mac.ran_of("/bin/mkdir"),
+        mac.dirs,
         [
-            "/bin/mkdir -p -m 0700 /scratch",
-            "/bin/mkdir -p /usr/local/tierstore/cache/build-cas",
-            "/bin/mkdir -p /usr/local/tierstore/put",
+            PathBuf::from(POINT),
+            PathBuf::from(format!("{ROOT}/n/f")),
+            PathBuf::from(format!("{ROOT}/n/cache/build-cas")),
+            PathBuf::from(format!("{ROOT}/n/put")),
         ]
-    );
-    assert_eq!(
-        mac.files[Path::new("/scratch/release.params")],
-        (
-            hook::params(Path::new("/scratch/release"), "0.3.230").into_bytes(),
-            0o600
-        )
-    );
-    assert_eq!(
-        mac.files[Path::new("/scratch/config.params")],
-        (
-            hook::params(Path::new("/scratch/config"), CONFIG_VERSION).into_bytes(),
-            0o600
-        )
     );
 }
 
-/// Asserts that 0.3.215, which looked at its mount once at its start, fails when its mount goes
-/// after the config update: the mount is never made again and `/readyz` answered 200 without
-/// it. Every step before passes, so the failure is the lost mount and nothing else.
+/// Asserts that a release whose Mac binary cannot mount (its `mount_nfs` fails at its start and at
+/// every look of its watch) fails the start, naming the empty mount point and `/readyz`'s 503,
+/// then prints the node's standard error, and that the node is then stopped.
+#[test]
+fn a_release_whose_mac_binary_cannot_mount_fails_at_its_start() {
+    let mut mac = Model::cannot_mount();
+    let (passed, lines) = checked(&mut mac);
+    assert!(!passed);
+    let tree = Tree::new("mac-check", TREE_FILES, TREE_FILE_BYTES).unwrap();
+    assert_eq!(
+        lines,
+        [
+            format!("PASS upstream: {UPSTREAM}, the tree {}", tree.key()),
+            format!(
+                "FAIL start: tierstore's mount was not at {POINT} with /readyz 200 within 180s: nothing is mounted there, /readyz 503 not mounted: {POINT}"
+            ),
+            format!(
+                "LOG tierstore: mount_nfs of 127.0.0.1:/ at {POINT} failed: Operation not permitted"
+            ),
+        ]
+    );
+    assert_eq!(mac.signals, [Signal::Term]);
+}
+
+/// Asserts that 0.3.215's behaviour (no watch of its mount) passes every step up to the mount
+/// taken away, which fails naming the empty mount point and the 200 `/readyz` gave meanwhile,
+/// and that the node is stopped after its log.
 #[test]
 fn release_0_3_215_fails_when_its_mount_goes_after_the_config_update() {
     let mut mac = Model::release_0_3_215();
@@ -219,19 +233,27 @@ fn release_0_3_215_fails_when_its_mount_goes_after_the_config_update() {
     assert!(!passed);
     assert_eq!(
         steps(&lines),
-        [&ALL[..5], &["FAIL mount taken away"]].concat()
+        [
+            "PASS upstream",
+            "PASS start",
+            "PASS serves after the start",
+            "PASS config update",
+            "PASS serves after the config update",
+            "FAIL mount taken away",
+            "LOG tierstore",
+        ]
     );
     assert_eq!(
         lines[5],
         format!(
-            "FAIL mount taken away: tierstore's mount was not at {POINT} with /readyz 200 within 180s: nothing is mounted there, /readyz 200 ready; /readyz answered 200 while it was not"
+            "FAIL mount taken away: tierstore's mount was not at {POINT} with /readyz 200 within 180s: nothing is mounted there, /readyz 200 ready read-only; /readyz answered 200 while it was not"
         )
     );
-    assert_eq!(mac.now(), BACK_WITHIN);
+    assert_eq!(mac.signals, [Signal::Usr2, Signal::Term]);
 }
 
-/// Asserts that a release that mounts again but answers `/readyz` 200 with another file system
-/// at its mount point fails, and that the image is taken away before the check ends.
+/// Asserts that a release that answers `/readyz` 200 with another file system at its mount point
+/// fails, naming it, and that the image is detached and the node stopped.
 #[test]
 fn a_release_that_answers_200_over_another_file_system_fails() {
     let mut mac = Model::healthy();
@@ -239,52 +261,69 @@ fn a_release_that_answers_200_over_another_file_system_fails() {
     assert_eq!(
         failed(&mut mac),
         format!(
-            "FAIL another file system at the mount point: /readyz answered 200 ready for 60s while {POINT} held another file system (/dev/disk4s1 on {POINT} (hfs, local, nodev, nosuid, mounted by root))"
+            "FAIL another file system at the mount point: /readyz answered 200 ready read-only for 60s while {POINT} held another file system ({})",
+            image_line()
         )
     );
     assert_eq!(
-        mac.ran_of("/usr/bin/hdiutil").last().unwrap(),
-        &format!("/usr/bin/hdiutil detach -force {POINT}")
+        mac.ran_of("/usr/bin/hdiutil detach"),
+        [format!("/usr/bin/hdiutil detach -force {POINT}")]
     );
+    assert_eq!(mac.signals, [Signal::Usr2, Signal::Term]);
 }
 
-/// Asserts that a mount the watch makes again before the image is attached is taken away and the
-/// image attached again, that the check gives up after three tries naming both file systems, and
-/// that a try that finds nothing mounted attaches without an unmount.
+/// Asserts that when tierstore's watch mounts again before the image is attached, the image is
+/// detached and attached again; that after three tries the check gives up naming both file
+/// systems, the image detached; and that a try that finds nothing mounted attaches without an
+/// unmount.
 #[test]
 fn an_image_over_tierstores_mount_is_tried_again() {
-    // The first remount at once is the mount taken away's; the next two beat the image.
     let mut mac = Model::healthy();
-    mac.eager_remounts = 3;
+    mac.eager_remounts = 2;
     let (passed, lines) = checked(&mut mac);
     assert!(passed, "{lines:#?}");
-    assert_eq!(
-        mac.ran_of("/usr/bin/hdiutil attach").len(),
-        3,
-        "{:#?}",
-        mac.ran_of("/usr/bin/hdiutil")
-    );
+    assert_eq!(mac.ran_of("/usr/bin/hdiutil attach").len(), 2);
+    assert_eq!(mac.ran_of("/usr/bin/hdiutil detach").len(), 2);
 
     let mut mac = Model::healthy();
-    mac.eager_remounts = u32::MAX;
+    mac.eager_remounts = 10;
+    let nfs =
+        format!("127.0.0.1:/ on {POINT} (nfs, nodev, nosuid, read-only, mounted by mac-check)");
     assert_eq!(
         failed(&mut mac),
         format!(
-            "FAIL another file system at the mount point: the image never covered {POINT} alone in 3 tries: 2 file systems: 127.0.0.1:/ on {POINT} (nfs, nodev, nosuid, read-only, mounted by _tierstore); /dev/disk4s1 on {POINT} (hfs, local, nodev, nosuid, mounted by root)"
+            "FAIL another file system at the mount point: the image never covered {POINT} alone in 3 tries: 2 file systems: {nfs}; {}",
+            image_line()
         )
     );
+    assert_eq!(mac.ran_of("/usr/bin/hdiutil attach").len(), 3);
+    assert_eq!(mac.ran_of("/usr/bin/hdiutil detach").len(), 3);
 
     let mut mac = Model::healthy();
     mac.eager_remounts = 2;
     mac.detach_takes_all = true;
-    assert!(checked(&mut mac).0);
-    let umounts = mac.ran_of("/sbin/umount");
-    // The mount taken away, then the first try's; the second try found nothing to take away.
-    assert_eq!(umounts.len(), 2, "{umounts:#?}");
+    let (passed, lines) = checked(&mut mac);
+    assert!(passed, "{lines:#?}");
+    // The one of the mount taken away and the first try's; the second try found nothing.
+    assert_eq!(mac.ran_of("/sbin/umount").len(), 2);
 }
 
-/// Asserts that a hand-over of the config update that loses the mount fails at once, before the
-/// watch could make it again: the node must serve when the config hook's verify ends.
+/// Asserts that a mount that is back at the first look is taken at once: the wait ends with no
+/// pause, so it is a bound and not a sleep.
+#[test]
+fn a_mount_that_is_back_at_the_first_look_is_taken_at_once() {
+    let mut mac = Model::healthy();
+    mac.eager_remounts = 1;
+    let (passed, lines) = checked(&mut mac);
+    assert!(passed, "{lines:#?}");
+    assert_eq!(
+        lines[5],
+        format!("PASS mount taken away: {POINT} mounted and /readyz 200 after 0s")
+    );
+}
+
+/// Asserts that a hand-over of a config update that drops the mount fails where the node serves
+/// next, naming the empty mount point.
 #[test]
 fn a_config_update_that_loses_the_mount_fails_where_it_serves() {
     let mut mac = Model::healthy();
@@ -297,56 +336,113 @@ fn a_config_update_that_loses_the_mount_fails_where_it_serves() {
     );
 }
 
-/// A change to a healthy model, and the last line of the check on it.
-type Spoiled = (fn(&mut Model), String);
-
-/// Asserts each way the node may not serve after its install, each with its line.
+/// Asserts that a config update the node does not take fails, each with its exact line: a node
+/// that ignores `SIGUSR2`, one that ends on it (and is then sent nothing more), one whose front
+/// answers nothing after it, a `/metricz` that answers 503, and a signal that cannot be sent.
 #[test]
-fn a_node_that_does_not_serve_fails_naming_what() {
-    let cases: [Spoiled; 6] = [
-        (
-            |mac| mac.mounts = false,
-            format!(
-                "FAIL serves after the install: {POINT} is not tierstore's mount: nothing is mounted there"
-            ),
-        ),
-        (
-            |mac| mac.trees_dir = false,
-            format!(
-                "FAIL serves after the install: {POINT}/trees is not a directory: the mount does not answer as tierstore's"
-            ),
-        ),
-        (
-            |mac| mac.readyz = Some((503, "draining\n".to_owned())),
-            "FAIL serves after the install: /readyz answered 503 draining with the mount in place"
-                .to_owned(),
-        ),
-        (
-            |mac| mac.front_down = true,
-            "FAIL serves after the install: GET http://127.0.0.1:9300/readyz: Connection refused"
-                .to_owned(),
-        ),
-        (
-            |mac| mac.refuses = true,
-            "FAIL serves after the install: the provider refused js.tierstore-mac-check-1: FailedPrecondition: no such tree"
-                .to_owned(),
-        ),
-        (
-            |mac| mac.outside = true,
-            format!(
-                "FAIL serves after the install: the Mount answered /elsewhere/js.tierstore-mac-check-1/0, which is not below the mount point {POINT}"
-            ),
-        ),
-    ];
-    for (spoil, line) in cases {
-        let mut mac = Model::healthy();
-        spoil(&mut mac);
-        assert_eq!(failed(&mut mac), line);
-    }
+fn a_config_update_the_node_does_not_take_fails_naming_what() {
+    let named = format!(
+        "tierstore_config_info{{sha256=\"{}\"}} 1",
+        digest(node::UPDATED_BUDGET)
+    );
+    let mut mac = Model::healthy();
+    mac.ignores_usr2 = true;
+    assert_eq!(
+        failed(&mut mac),
+        format!(
+            "FAIL config update: no line {named} within 180s of SIGUSR2: /metricz answered 200 without it"
+        )
+    );
+    let mut mac = Model::healthy();
+    mac.handover_ends = Some(Exit::Code(1));
+    assert_eq!(
+        failed(&mut mac),
+        "FAIL config update: the node exited 1 after SIGUSR2, the hand-over to the new file"
+    );
+    assert_eq!(mac.signals, [Signal::Usr2]);
+    let mut mac = Model::healthy();
+    mac.handover_front_gone = true;
+    assert_eq!(
+        failed(&mut mac),
+        format!(
+            "FAIL config update: no line {named} within 180s of SIGUSR2: GET http://{FRONT}/metricz: Connection refused"
+        )
+    );
+    let mut mac = Model::healthy();
+    mac.metricz_down = true;
+    assert_eq!(
+        failed(&mut mac),
+        format!(
+            "FAIL config update: no line {named} within 180s of SIGUSR2: /metricz answered 503 without it"
+        )
+    );
+    let mut mac = Model::healthy();
+    mac.digest_shown = false;
+    assert_eq!(
+        failed(&mut mac),
+        format!(
+            "FAIL config update: no line {named} within 180s of SIGUSR2: /metricz answered 200 without it"
+        )
+    );
+    let mut mac = Model::healthy();
+    mac.signal_fails = true;
+    assert_eq!(
+        failed(&mut mac),
+        "FAIL config update: Usr2 to the node: No such process"
+    );
 }
 
-/// Asserts that a tree read through the mount that fails, and a Release that is not answered,
-/// fail the step, and that the source is released when its read failed.
+/// Asserts that a node that does not serve fails the step, each with its exact line: `/readyz`
+/// not 200 at its start, the S3 front answering nothing, `trees` not a directory, `/readyz` not
+/// 200 once it served, a refusal of the provider, and a Mount answered outside the mount point.
+#[test]
+fn a_node_that_does_not_serve_fails_naming_what() {
+    let mut mac = Model::healthy();
+    mac.readyz = Some((503, "draining\n".to_owned()));
+    assert_eq!(
+        failed(&mut mac),
+        format!(
+            "FAIL start: tierstore's mount was not at {POINT} with /readyz 200 within 180s: tierstore's mount, /readyz 503 draining"
+        )
+    );
+    let mut mac = Model::healthy();
+    mac.front_down = true;
+    assert_eq!(
+        failed(&mut mac),
+        format!("FAIL start: GET http://{FRONT}/readyz: Connection refused")
+    );
+    let mut mac = Model::healthy();
+    mac.trees_dir = false;
+    assert_eq!(
+        failed(&mut mac),
+        format!(
+            "FAIL serves after the start: {POINT}/trees is not a directory: the mount does not answer as tierstore's"
+        )
+    );
+    let mut mac = Model::healthy();
+    mac.readyz = Some((503, "draining\n".to_owned()));
+    mac.readyz_good = 1;
+    assert_eq!(
+        failed(&mut mac),
+        "FAIL serves after the start: /readyz answered 503 draining with the mount in place"
+    );
+    let mut mac = Model::healthy();
+    mac.refuses = true;
+    assert_eq!(
+        failed(&mut mac),
+        "FAIL serves after the start: the provider refused js.tierstore-mac-check-1: FailedPrecondition: no such tree"
+    );
+    let mut mac = Model::healthy();
+    mac.outside = true;
+    assert_eq!(
+        failed(&mut mac),
+        format!(
+            "FAIL serves after the start: the Mount answered /elsewhere/js.tierstore-mac-check-1/0, which is not below the mount point {POINT}"
+        )
+    );
+}
+
+/// Asserts that a read error through the mount, or a Release with no answer, fails the step.
 #[test]
 fn a_tree_that_cannot_be_read_or_released_fails() {
     let mut mac = Model::healthy();
@@ -354,318 +450,250 @@ fn a_tree_that_cannot_be_read_or_released_fails() {
     assert_eq!(
         failed(&mut mac),
         format!(
-            "FAIL serves after the install: the tree at {POINT}/trees/js.tierstore-mac-check-1/0: d0000/f0000000: Operation not permitted"
+            "FAIL serves after the start: the tree at {POINT}/trees/js.tierstore-mac-check-1/0: d0000/f0000000: Operation not permitted"
         )
     );
     let mut mac = Model::healthy();
     mac.release_fails = true;
     assert_eq!(
         failed(&mut mac),
-        "FAIL serves after the install: the Release of js.tierstore-mac-check-1: not now (no answer within 5s)"
+        "FAIL serves after the start: the Release of js.tierstore-mac-check-1: not now (no answer within 5s)"
     );
 }
 
-/// Asserts that a provider that answers "not now" is asked again a second later, as the agent
-/// asks, and that one that answers it past the agent's 120 s fails naming its last answer.
+/// Asserts that a provider that answers "not now" is asked again a second later, and that the
+/// check gives up after the agent's 120 s, naming the last answer.
 #[test]
 fn a_provider_that_answers_not_now_is_asked_again_within_the_bound() {
     let mut mac = Model::healthy();
     mac.again = 3;
     let (passed, lines) = checked(&mut mac);
     assert!(passed, "{lines:#?}");
-
     let mut mac = Model::healthy();
     mac.again = u32::MAX;
     assert_eq!(
         failed(&mut mac),
-        "FAIL serves after the install: no tree for js.tierstore-mac-check-1 within 120s: Unavailable: too many placements"
+        "FAIL serves after the start: no tree for js.tierstore-mac-check-1 within 120s: Unavailable: too many placements"
     );
-    assert_eq!(mac.now(), TREE_WITHIN);
 }
 
-/// Asserts that the install fails at the first thing that does not succeed, naming it: the
-/// upstream, the expansion of the package, its components, the installer, a file the check
-/// writes, a directory it makes, and a hook step.
+/// Asserts that a start that cannot be done fails it, naming what, each with its exact line: a
+/// farm file that cannot be used (and then nothing is started and no log printed), the upstream
+/// refusing the tree, a directory or a file that cannot be made, and a node that ends before its
+/// start line (its log printed, no signal sent).
 #[test]
-fn an_install_that_cannot_be_done_fails_naming_what() {
+fn a_start_that_cannot_be_done_fails_naming_what() {
+    let mut mac = Model::healthy();
+    let (passed, lines) = checked_with(&mut mac, "[[x");
+    assert!(!passed);
+    assert_eq!(
+        lines[1],
+        "FAIL start: the farm's node file is not TOML: unclosed array table, expected `]]`"
+    );
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(mac.started(), None);
+
     let mut mac = Model::healthy();
     mac.put_fails = true;
-    let tree = Tree::new("mac-check", TREE_FILES, TREE_FILE_BYTES).unwrap();
+    let first = Tree::new("mac-check", TREE_FILES, TREE_FILE_BYTES).unwrap();
     assert_eq!(
         failed(&mut mac),
         format!(
-            "FAIL install: PUT /build-cas/{} to the upstream answered 500",
-            tree.objects()[0].0
+            "FAIL start: PUT /build-cas/{} to the upstream answered 500",
+            first.objects()[0].0
         )
     );
-
     let mut mac = Model::healthy();
-    mac.fail("/usr/sbin/pkgutil", "pkgutil: no such file");
+    mac.unmakeable = Some(PathBuf::from(POINT));
     assert_eq!(
         failed(&mut mac),
-        format!(
-            "FAIL install: /usr/sbin/pkgutil --expand-full {PKG} /scratch/expanded exited Some(1): pkgutil: no such file"
-        )
+        format!("FAIL start: {POINT}: Operation not permitted")
     );
-
+    let key = format!("{ROOT}/n/etc/daemons.key");
     let mut mac = Model::healthy();
-    mac.components = Some(vec![
-        "a.pkg".to_owned(),
-        "Distribution".to_owned(),
-        "b.pkg".to_owned(),
-    ]);
+    mac.unwritable = Some(PathBuf::from(&key));
     assert_eq!(
         failed(&mut mac),
-        format!("FAIL install: {PKG} expanded to 2 components, not one: a.pkg, b.pkg")
+        format!("FAIL start: {key}: Permission denied")
     );
-
     let mut mac = Model::healthy();
-    mac.components = None;
+    mac.unwritable = Some(PathBuf::from(CONFIG));
     assert_eq!(
         failed(&mut mac),
-        "FAIL install: /scratch/expanded: No such file or directory"
+        format!("FAIL start: {CONFIG}: Permission denied")
     );
 
     let mut mac = Model::healthy();
-    mac.unstartable("/usr/sbin/installer");
+    let ended = format!(
+        "{ROOT}/tierstore exited 2 before its start line: tierstore: the file {CONFIG}: unknown key"
+    );
+    mac.start_fails = Some(ended.clone());
+    mac.log = vec!["tierstore: the file: unknown key".to_owned()];
+    let (passed, lines) = checked(&mut mac);
+    assert!(!passed);
     assert_eq!(
-        failed(&mut mac),
-        "FAIL install: /usr/sbin/installer could not be started"
+        lines[1..],
+        [
+            format!("FAIL start: {ended}"),
+            "LOG tierstore: the file: unknown key".to_owned(),
+        ]
     );
-
-    let mut mac = Model::healthy();
-    mac.unwritable = Some(PathBuf::from("/usr/local/tierstore/etc/access.key"));
-    assert_eq!(
-        failed(&mut mac),
-        "FAIL install: /usr/local/tierstore/etc/access.key: Permission denied"
-    );
-
-    let mut mac = Model::healthy();
-    mac.unwritable = Some(PathBuf::from(hook::CONFIG_FILE));
-    assert_eq!(
-        failed(&mut mac),
-        "FAIL install: /usr/local/tierstore/etc/tierstore.toml: Permission denied"
-    );
-
-    let mut mac = Model::healthy();
-    mac.unwritable = Some(PathBuf::from("/scratch/release.params"));
-    assert_eq!(
-        failed(&mut mac),
-        "FAIL install: /scratch/release.params: Permission denied"
-    );
-
-    let mut mac = Model::healthy();
-    mac.fail("/bin/mkdir -p /usr", "mkdir: Read-only file system");
-    assert_eq!(
-        failed(&mut mac),
-        "FAIL install: /bin/mkdir -p /usr/local/tierstore/cache/build-cas exited Some(1): mkdir: Read-only file system"
-    );
-
-    let mut mac = Model::healthy();
-    mac.script_err(
-        "update-hook verify",
-        Some(1),
-        "{\"reason\":\"not_ready\"}",
-        "",
-    );
-    assert_eq!(
-        failed(&mut mac),
-        "FAIL install: update-hook verify exited 1: {\"reason\":\"not_ready\"} (standard error: )"
-    );
+    assert_eq!(mac.signals, []);
 }
 
-/// Asserts that a farm file the check cannot read stops it before it installs anything.
+/// Asserts that a node that ends by itself fails the step it ends in, naming how it ended, and is
+/// sent no signal after; and that a node whose standard error is empty says so.
 #[test]
-fn a_farm_file_without_a_mount_point_stops_the_install() {
+fn a_node_that_ends_fails_the_step_it_ends_in() {
     let mut mac = Model::healthy();
-    let mut out = Vec::new();
-    let plan = Plan {
-        farm: FARM.replace("mountpoint   =", "elsewhere   ="),
-        ..plan()
-    };
-    assert!(check(&plan, &mut mac, &mut out).is_err());
-    let text = String::from_utf8(out).unwrap();
+    mac.dies = Some(Exit::Signal(6));
+    mac.log.clear();
+    let (passed, lines) = checked(&mut mac);
+    assert!(!passed);
     assert_eq!(
-        text.lines().last().unwrap(),
-        format!("FAIL install: {}", node_error(&plan.farm))
+        lines[1..],
+        [
+            "FAIL start: the node ended by signal 6".to_owned(),
+            format!("LOG {ROOT}/n/log/tierstore.err: nothing"),
+        ]
     );
-    assert_eq!(
-        node_error(&plan.farm),
-        "the farm's node file has no mountpoint"
-    );
-    assert!(mac.ran_of("/usr/sbin/installer").is_empty());
+    assert_eq!(mac.signals, []);
 }
 
-/// What [`node::derive`] says of `farm`.
-fn node_error(farm: &str) -> String {
-    node::derive(farm, UPSTREAM, node::BUDGET).unwrap_err()
-}
-
-/// Asserts that the config update fails at the first thing that does not succeed, naming it: a
-/// config hook step, the file put in place, and a `/metricz` that does not name the new file.
+/// Asserts that the stop fails, each with its exact line, when the node does not end within the
+/// launchd job's 210 s of `SIGTERM` (it is then sent `SIGKILL`), ends with another status, leaves
+/// its mount behind, or had ended before it was asked to stop.
 #[test]
-fn a_config_update_that_cannot_be_applied_fails_naming_what() {
+fn the_stop_fails_when_the_node_does_not_end_as_asked() {
     let mut mac = Model::healthy();
-    mac.script_err(
-        "config-hook cutover",
-        Some(1),
-        "{\"reason\":\"probe_failed\"}",
-        "",
-    );
+    mac.term_ends = None;
     assert_eq!(
         failed(&mut mac),
-        "FAIL config update: config-hook cutover exited 1: {\"reason\":\"probe_failed\"} (standard error: )"
+        "FAIL stop: the node did not end within 210s of SIGTERM"
     );
-
+    assert_eq!(
+        mac.signals,
+        [Signal::Usr2, Signal::Term, Signal::Term, Signal::Kill]
+    );
+    // The killed node's mount is taken away.
+    assert_eq!(mac.ran_of("/sbin/umount").len(), 3);
+    assert!(!mac.mounted());
     let mut mac = Model::healthy();
-    mac.unwritable = Some(PathBuf::from(
-        "/scratch/config/tree/usr/local/tierstore/etc/tierstore.toml",
-    ));
+    mac.term_ends = Some(Exit::Code(1));
     assert_eq!(
         failed(&mut mac),
-        "FAIL config update: /scratch/config/tree/usr/local/tierstore/etc/tierstore.toml: Permission denied"
+        "FAIL stop: the node exited 1 on SIGTERM, not 0"
     );
-
     let mut mac = Model::healthy();
-    mac.unwritable = Some(PathBuf::from("/scratch/config.params"));
+    mac.leaves_mount = true;
     assert_eq!(
         failed(&mut mac),
-        "FAIL config update: /scratch/config.params: Permission denied"
+        format!("FAIL stop: the node exited 0 and left {POINT} with tierstore's mount")
     );
-
+    // The mount left behind is taken away after the failure: the two of the steps, then this one.
+    assert_eq!(
+        mac.ran_of("/sbin/umount"),
+        vec![format!("/sbin/umount -f {POINT}"); 3]
+    );
+    assert!(!mac.mounted());
     let mut mac = Model::healthy();
-    mac.digest_shown = false;
-    let (updated, _) = node::derive(FARM, UPSTREAM, node::UPDATED_BUDGET).unwrap();
-    let digest = tierstore::TreeDigest::of(updated.as_bytes());
+    mac.dies = Some(Exit::Code(0));
+    mac.dies_after = 14;
     assert_eq!(
         failed(&mut mac),
-        format!(
-            "FAIL config update: /metricz (200) does not name the installed file: no line tierstore_config_info{{sha256=\"{digest}\"}} 1"
-        )
+        "FAIL stop: the node exited 0 before it was asked to stop"
     );
-
-    let mut mac = Model::healthy();
-    mac.metricz_down = true;
-    assert_eq!(
-        failed(&mut mac),
-        format!(
-            "FAIL config update: /metricz (503) does not name the installed file: no line tierstore_config_info{{sha256=\"{digest}\"}} 1"
-        )
-    );
+    assert_eq!(mac.signals, [Signal::Usr2]);
 }
 
-/// Asserts that a node whose mount is made again at once but whose `/readyz` stays 503 fails the
-/// step: the mount back is not enough, the node must say it is ready, and the line does not say
-/// it answered 200 without its mount, since it never did.
+/// Asserts that a command of the steps that fails is named with its line, status and standard
+/// error: the listing of the mounts, `umount`, and `hdiutil` `create`, `attach` and `detach`
+/// (the plain detach, and the retry's).
 #[test]
-fn a_node_that_mounts_again_but_stays_not_ready_fails() {
+fn a_command_of_the_steps_that_fails_is_named() {
     let mut mac = Model::healthy();
-    mac.eager_remounts = 1;
-    mac.stuck_not_ready = true;
+    mac.fail("/sbin/mount", "mount: sysctl failed");
     assert_eq!(
         failed(&mut mac),
-        format!(
-            "FAIL mount taken away: tierstore's mount was not at {POINT} with /readyz 200 within 180s: tierstore's mount, /readyz 503 not mounted: {POINT}"
-        )
+        "FAIL start: /sbin/mount  exited Some(1): mount: sysctl failed"
     );
-}
-
-/// Asserts that a mount that cannot be taken away, a listing of the mounts that fails, and an
-/// image that cannot be made or taken away each fail their step, naming the command.
-#[test]
-fn a_command_of_the_mount_steps_that_fails_is_named() {
     let mut mac = Model::healthy();
-    mac.fail("/sbin/umount -f", "umount: Resource busy");
+    mac.unstartable("/sbin/mount");
     assert_eq!(
         failed(&mut mac),
-        format!(
-            "FAIL mount taken away: /sbin/umount -f {POINT} exited Some(1): umount: Resource busy"
-        )
+        "FAIL start: /sbin/mount could not be started"
     );
-
     let mut mac = Model::healthy();
-    mac.fail("/sbin/mount", "mount: cannot list");
+    mac.fail("/sbin/umount", "umount: busy");
     assert_eq!(
         failed(&mut mac),
-        "FAIL serves after the install: /sbin/mount  exited Some(1): mount: cannot list"
+        format!("FAIL mount taken away: /sbin/umount -f {POINT} exited Some(1): umount: busy")
     );
-
+    let image = format!("{ROOT}/n/other.dmg");
     let mut mac = Model::healthy();
     mac.fail("/usr/bin/hdiutil create", "hdiutil: create failed");
     assert_eq!(
         failed(&mut mac),
-        "FAIL another file system at the mount point: /usr/bin/hdiutil create -size 8m -fs HFS+ -volname mac-check -ov /scratch/other.dmg exited Some(1): hdiutil: create failed"
+        format!(
+            "FAIL another file system at the mount point: /usr/bin/hdiutil create -size 8m -fs HFS+ -volname mac-check -ov {image} exited Some(1): hdiutil: create failed"
+        )
     );
-
     let mut mac = Model::healthy();
-    mac.fail("/usr/bin/hdiutil detach", "hdiutil: detach failed");
+    mac.fail("/usr/bin/hdiutil attach", "hdiutil: attach failed");
     assert_eq!(
         failed(&mut mac),
         format!(
-            "FAIL another file system at the mount point: /usr/bin/hdiutil detach -force {POINT} exited Some(1): hdiutil: detach failed"
+            "FAIL another file system at the mount point: /usr/bin/hdiutil attach -nobrowse -noverify -mountpoint {POINT} {image} exited Some(1): hdiutil: attach failed"
         )
     );
-
-    // The detach of a try whose image went over tierstore's mount.
+    let detach = format!(
+        "FAIL another file system at the mount point: /usr/bin/hdiutil detach -force {POINT} exited Some(1): hdiutil: busy"
+    );
+    let mut mac = Model::healthy();
+    mac.fail("/usr/bin/hdiutil detach", "hdiutil: busy");
+    assert_eq!(failed(&mut mac), detach);
     let mut mac = Model::healthy();
     mac.eager_remounts = 2;
-    mac.fail("/usr/bin/hdiutil detach", "hdiutil: detach failed");
-    assert_eq!(
-        failed(&mut mac),
-        format!(
-            "FAIL another file system at the mount point: /usr/bin/hdiutil detach -force {POINT} exited Some(1): hdiutil: detach failed"
-        )
-    );
+    mac.fail("/usr/bin/hdiutil detach", "hdiutil: busy");
+    assert_eq!(failed(&mut mac), detach);
+    assert_eq!(mac.ran_of("/usr/bin/hdiutil attach").len(), 1);
 }
 
-/// Asserts that the steps that need the tree or the installed node file say so when they run
-/// without them, rather than look at a node that was never set up.
+/// Asserts that each step called without what an earlier step makes says what is missing.
 #[test]
-fn a_step_without_its_tree_or_node_file_says_so() {
+fn a_step_without_what_an_earlier_one_makes_says_so() {
     let mut mac = Model::healthy();
     let mut out = Vec::new();
     let mut run = Run {
         mac: &mut mac,
         out: &mut out,
+        root: Path::new(ROOT),
+        farm: FARM,
         tree: None,
         layout: None,
+        front: None,
+        started: false,
+        image: None,
         asked: 0,
     };
-    assert_eq!(run.install(&plan()).unwrap_err(), "no tree");
-    assert_eq!(run.serves().unwrap_err(), "no node file was installed");
-    assert_eq!(run.taken_away().unwrap_err(), "no node file was installed");
-    assert_eq!(
-        run.covered(&plan()).unwrap_err(),
-        "no node file was installed"
-    );
-    let (_, layout) = node::derive(FARM, UPSTREAM, node::BUDGET).unwrap();
+    assert_eq!(run.start().unwrap_err(), "no tree");
+    let no_file = "the node has no file";
+    assert_eq!(run.serves().unwrap_err(), no_file);
+    assert_eq!(run.config_update().unwrap_err(), no_file);
+    assert_eq!(run.taken_away().unwrap_err(), no_file);
+    assert_eq!(run.covered().unwrap_err(), no_file);
+    assert_eq!(run.stop().unwrap_err(), no_file);
+    let (_, layout) = run.derive(node::BUDGET).unwrap();
+    run.layout = Some(layout.clone());
+    let not_started = "the node has not started";
+    assert_eq!(run.serves().unwrap_err(), not_started);
+    assert_eq!(run.config_update().unwrap_err(), not_started);
+    assert_eq!(run.covered().unwrap_err(), not_started);
+    assert_eq!(run.back(Path::new(POINT)).unwrap_err(), not_started);
     assert_eq!(run.read(&layout).unwrap_err(), "no tree");
-    assert_eq!(
-        run.config_update(&plan()).unwrap_err(),
-        "no node file was installed"
-    );
-    let bad = Plan {
-        farm: "not = [toml".to_owned(),
-        ..plan()
-    };
-    assert!(
-        run.config_update(&bad)
-            .unwrap_err()
-            .starts_with("the farm's node file is not TOML: ")
-    );
-}
-
-/// Asserts that the waits are bounds on what the check looks for, not pauses: a release that
-/// comes back at once is taken at its first look, so the check's clock moved only by the looks.
-#[test]
-fn a_mount_that_is_back_at_the_first_look_is_taken_at_once() {
-    let mut mac = Model::healthy();
-    mac.eager_remounts = 1;
-    let (passed, lines) = checked(&mut mac);
-    assert!(passed, "{lines:#?}");
-    assert_eq!(
-        lines[5],
-        "PASS mount taken away: mounted again and /readyz 200 after 0s"
-    );
-    assert!(mac.now() < Duration::from_secs(60));
+    // A run that failed before the node started prints no log and signals nothing.
+    run.after_failure();
+    drop(run);
+    assert!(out.is_empty());
+    assert_eq!(mac.signals, []);
 }

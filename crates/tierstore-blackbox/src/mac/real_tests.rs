@@ -72,27 +72,26 @@ fn a_file_is_written_with_its_mode() {
     );
 }
 
-/// Asserts the names of a directory, sorted, a directory that is not there, whether a path is a
-/// directory, and a path resolved through a link or left as it is when it is not there.
+/// Asserts that a directory is made with its parents, that one already there is taken, and that
+/// one below a file is refused naming it; whether a path is a directory; and a path resolved
+/// through a link or left as it is when it is not there.
 #[test]
-fn a_directory_is_listed_and_a_path_resolved() {
-    let dir = TestDir::under(std::env::temp_dir(), "mac-check-list");
+fn a_directory_is_made_and_a_path_resolved() {
+    let dir = TestDir::under(std::env::temp_dir(), "mac-check-dir");
     let mut mac = mac();
-    for name in ["b.pkg", "Distribution", "a.pkg"] {
-        std::fs::write(dir.path().join(name), b"").unwrap();
-    }
-    assert_eq!(
-        mac.list(dir.path()).unwrap(),
-        ["Distribution", "a.pkg", "b.pkg"]
+    let made = dir.path().join("a/b/c");
+    mac.make_dir(&made).unwrap();
+    mac.make_dir(&made).unwrap();
+    assert!(mac.is_dir(&made));
+    std::fs::write(dir.path().join("file"), b"").unwrap();
+    assert!(!mac.is_dir(&dir.path().join("file")));
+    let below = dir.path().join("file/x");
+    assert!(
+        mac.make_dir(&below)
+            .unwrap_err()
+            .starts_with(&format!("{}: ", below.display()))
     );
     let none = dir.path().join("none");
-    assert!(
-        mac.list(&none)
-            .unwrap_err()
-            .starts_with(&format!("{}: ", none.display()))
-    );
-    assert!(mac.is_dir(dir.path()));
-    assert!(!mac.is_dir(&dir.path().join("a.pkg")));
     std::os::unix::fs::symlink(dir.path(), dir.path().join("link")).unwrap();
     let real = std::fs::canonicalize(dir.path()).unwrap();
     assert_eq!(mac.resolve(&dir.path().join("link")), real);
@@ -182,13 +181,192 @@ fn a_tree_is_listed_and_read() {
     );
 }
 
-/// Asserts that the user is root exactly when the process's effective user is, and that the
-/// clock moves forward and a pause of nothing returns.
+/// Asserts that the ids are the process's effective user and group, and that the clock moves
+/// forward and a pause of nothing returns.
 #[test]
-fn the_user_and_the_clock_are_the_processes() {
+fn the_ids_and_the_clock_are_the_processes() {
     let mut mac = mac();
-    assert_eq!(mac.is_root(), rustix::process::geteuid().is_root());
+    assert_eq!(
+        mac.ids(),
+        (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw()
+        )
+    );
     let before = mac.now();
     mac.pause(Duration::ZERO);
     assert!(mac.now() >= before);
+}
+
+/// A shell script at `dir/name` that runs `body`.
+fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// A node that prints its start line, then runs until a signal: `SIGUSR2` is written to its
+/// standard error and taken, `SIGTERM` ends it with status 0.
+const NODE: &str = "trap 'echo usr2 >&2' USR2\ntrap 'exit 0' TERM\necho \"tierstore 0.3.230 listen=127.0.0.1:49152 mode=read-cache args=$*\"\necho second\nwhile :; do sleep 1; done";
+
+/// Asserts that a node that prints its start line is started: its line and front, its standard
+/// output copied to `tierstore.out` and its standard error to `tierstore.err` (made with their
+/// directory); that a signal reaches it and is taken; that it runs until `SIGTERM`, which ends it
+/// with status 0; and that a node still running when the check ends is killed.
+#[test]
+fn a_node_is_started_signalled_and_stopped() {
+    let dir = TestDir::under(std::env::temp_dir(), "mac-check-node");
+    let program = script(dir.path(), "tierstore", NODE);
+    let logs = dir.path().join("n/log");
+    let mut mac = mac();
+    assert_eq!(mac.ended(), None);
+    let started = mac
+        .start(
+            &program,
+            &["--config", "/c.toml"],
+            &logs,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(
+        started,
+        Started {
+            line: "tierstore 0.3.230 listen=127.0.0.1:49152 mode=read-cache args=--config /c.toml"
+                .to_owned(),
+            front: "127.0.0.1:49152".to_owned(),
+        }
+    );
+    assert_eq!(mac.ended(), None);
+    mac.signal(Signal::Usr2).unwrap();
+    while mac.tail(&logs.join("tierstore.err"), 1) != ["usr2"] {
+        mac.pause(Duration::from_millis(10));
+    }
+    assert_eq!(mac.ended(), None);
+    mac.signal(Signal::Term).unwrap();
+    let exit = loop {
+        if let Some(exit) = mac.ended() {
+            break exit;
+        }
+        mac.pause(Duration::from_millis(10));
+    };
+    assert_eq!(exit, Exit::Code(0));
+    assert_eq!(
+        mac.tail(&logs.join("tierstore.out"), 5),
+        [started.line.as_str(), "second"]
+    );
+    assert!(mac.signal(Signal::Term).is_err());
+
+    let mut mac = self::mac();
+    mac.start(&program, &[], &logs, Duration::from_secs(60))
+        .unwrap();
+    let pid = mac.node.as_ref().unwrap().id();
+    drop(mac);
+    // Killed and reaped: no process has the id any more.
+    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    assert!(rustix::process::test_kill_process(pid).is_err());
+}
+
+/// Asserts that a node killed by a signal is said to have ended by it, and that `SIGKILL` is
+/// sent as asked.
+#[test]
+fn a_node_ended_by_a_signal_says_which() {
+    let dir = TestDir::under(std::env::temp_dir(), "mac-check-kill");
+    let program = script(dir.path(), "tierstore", NODE);
+    let mut mac = mac();
+    mac.start(&program, &[], dir.path(), Duration::from_secs(60))
+        .unwrap();
+    mac.signal(Signal::Kill).unwrap();
+    let exit = loop {
+        if let Some(exit) = mac.ended() {
+            break exit;
+        }
+        mac.pause(Duration::from_millis(10));
+    };
+    assert_eq!(exit, Exit::Signal(9));
+}
+
+/// Asserts that a start fails, naming why, for a program that cannot be started, one that ends
+/// before its start line (with its status and the first line of its standard error), one that
+/// is ended by a signal before it, one that closes its standard output and runs on (it is
+/// killed), one that prints no start line within the bound (it is killed),
+/// and logs that cannot be made; and that no signal can be sent with no node.
+#[test]
+fn a_start_that_fails_says_why() {
+    let dir = TestDir::under(std::env::temp_dir(), "mac-check-start");
+    let logs = dir.path().join("log");
+    let mut mac = mac();
+    let none = dir.path().join("none");
+    let said = mac
+        .start(&none, &[], &logs, Duration::from_secs(60))
+        .unwrap_err();
+    assert!(
+        said.starts_with(&format!("{} could not be started: ", none.display())),
+        "{said}"
+    );
+    let ends = script(
+        dir.path(),
+        "ends",
+        "echo 'tierstore: the file: unknown key' >&2\necho more >&2\nexit 2",
+    );
+    assert_eq!(
+        mac.start(&ends, &[], &logs, Duration::from_secs(60))
+            .unwrap_err(),
+        format!(
+            "{} exited 2 before its start line: tierstore: the file: unknown key",
+            ends.display()
+        )
+    );
+    let killed = script(dir.path(), "killed", "kill -9 $$");
+    let quiet = TestDir::under(std::env::temp_dir(), "mac-check-start-quiet");
+    assert_eq!(
+        mac.start(&killed, &[], quiet.path(), Duration::from_secs(60))
+            .unwrap_err(),
+        format!(
+            "{} ended by signal 9 before its start line",
+            killed.display()
+        )
+    );
+    let closes = script(dir.path(), "closes", "exec >&-\nexec sleep 1000");
+    assert_eq!(
+        mac.start(&closes, &[], quiet.path(), Duration::from_secs(60))
+            .unwrap_err(),
+        format!(
+            "{} ended by signal 9 before its start line",
+            closes.display()
+        )
+    );
+    let silent = script(dir.path(), "silent", "exec sleep 1000");
+    assert_eq!(
+        mac.start(&silent, &[], &logs, Duration::ZERO).unwrap_err(),
+        format!(
+            "{} printed no start line within 0s, and was killed",
+            silent.display()
+        )
+    );
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    assert!(
+        mac.start(&silent, &[], &file, Duration::ZERO)
+            .unwrap_err()
+            .starts_with(&format!("{}: ", file.join("tierstore.out").display()))
+    );
+    assert_eq!(mac.ended(), None);
+    assert_eq!(
+        mac.signal(Signal::Usr2).unwrap_err(),
+        "the node was not started"
+    );
+}
+
+/// Asserts that the tail of a file is its last lines, all of a shorter one, and none of a file
+/// that cannot be read.
+#[test]
+fn a_tail_is_the_last_lines() {
+    let dir = TestDir::under(std::env::temp_dir(), "mac-check-tail");
+    let mut mac = mac();
+    let path = dir.path().join("err");
+    std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+    assert_eq!(mac.tail(&path, 2), ["two", "three"]);
+    assert_eq!(mac.tail(&path, 20), ["one", "two", "three"]);
+    assert!(mac.tail(&dir.path().join("none"), 2).is_empty());
 }
