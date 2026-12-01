@@ -34,3 +34,11 @@ export_file(
     mode = "reference",
     visibility = ["PUBLIC"],
 )
+
+# The check script of the agent skill, run by //crates/tierstore-blackbox:skill; exported by reference, so it stays at its path.
+export_file(
+    name = "skill_verify",
+    src = ".agents/skills/tierstore/verify.sh",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)

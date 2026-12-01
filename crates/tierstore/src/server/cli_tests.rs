@@ -245,6 +245,7 @@ fn the_commands_are_the_start_and_then_the_verbs_clap_parses() {
             "tierstore entries",
             "tierstore attachments",
             "tierstore gc",
+            "tierstore mcp",
         ]
     );
     for command in all {

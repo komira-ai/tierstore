@@ -27,3 +27,12 @@ fn the_operator_verbs_are_answered_by_name() {
     let entries = answer(&args(&["entries", "--help"])).unwrap();
     assert_eq!(format!("{entries:?}"), status(0));
 }
+
+/// Asserts that `mcp` is answered by name, before any flag of a start is read: its help is a
+/// status 0.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_mcp_server_is_answered_by_name() {
+    let mcp = answer(&args(&["mcp", "--help"])).unwrap();
+    assert_eq!(format!("{mcp:?}"), status(0));
+}

@@ -10,9 +10,10 @@
 # assert_remote sources, the same komira commit for farm-connect and buck2-farm, and the farm's
 # address and tailnet identity from the organisation's variables. farm-connect is given farm.yml's
 # inputs and no Mac properties: the Mac workers' property sets are given to the test by `-c` keys
-# (the target is incompatible without them), from the repository variables FARM_DARWIN_ARM64_PROPERTIES
-# (the Mac workers), FARM_MACOS_LOOPBACK_PROPERTIES (a Mac that lets an action bind loopback sockets)
-# and FARM_MACOS_MOUNT_PROPERTIES (a Mac that lets an action mount a file system).
+# (the target is incompatible without them), from the organisation variables FARM_DARWIN_ARM64_PROPERTIES
+# (the Mac workers), FARM_MACOS_LOOPBACK_PROPERTIES (the properties that give a Mac job Unix sockets
+# below its directory) and FARM_MACOS_MOUNT_PROPERTIES (the properties that give it a mount below its
+# directory), which sit beside the farm's other FARM_* variables (docs/mac-farm.md).
 #
 # The arguments of the test are made by one xtask step (`cargo xtask release mac-check-args`) from
 # the run's `release-assets` artifact, the files `verify` checked and `publish` published: it finds
