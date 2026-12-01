@@ -257,3 +257,77 @@ fn the_linux_build_nodes_file_serves_its_mount_provider_over_fuse() {
         });
     });
 }
+
+/// Asserts that the update check of `verify` passes against the node started on the farm's Linux
+/// file, over a real FUSE mount, with nothing of the check in its upstream or its cold store: both
+/// trees of the check are prepared, mounted, read back through the mount byte for byte and
+/// released, the one placed from its manifest served from the read path of the node (the file
+/// has no `[cache]`: the local cache's), and no request for the check's objects reaches the cold
+/// store. Catches a read path that asks the cold store for the check's pack, which no store
+/// holds: the file `variant` of the tree placed from its manifest is then an I/O error through the
+/// mount, and `verify` fails every release on every Linux build node with `mounted_tree_wrong`.
+#[test]
+fn the_update_check_passes_on_the_linux_build_nodes_file_over_fuse() {
+    use crate::server::provider::check::{TREES, pack_key};
+    use crate::server::update_hook::machine::{ProviderSocket, ProviderTimes};
+    use crate::server::update_hook::{ProviderShape, check_provider};
+
+    let (dir, _) = TestDir::for_socket(
+        &[&std::env::temp_dir()],
+        "tsfs-live-check",
+        "state/handoff.sock",
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let cold = runtime.block_on(FakeS3::start());
+    let settings = settings_on(dir.path(), cold.endpoint());
+    assert!(settings.read_path.is_some(), "a read path");
+    let socket = dir.path().join("state/provider.sock");
+    let mountpoint = settings.fs.as_ref().unwrap().mountpoint.clone();
+    with_fuse(|| {
+        runtime.block_on(async {
+            let upstream = Arc::new(MemoryBackend::new());
+            let manager = FakeManager::start(&dir.path().join("manager.sock"));
+            let on = platform(&manager, None, kernel_showing_nothing(dir.path()));
+            let _detached = Detached(mountpoint.clone());
+            let as_backend: Arc<dyn Backend> = upstream.clone();
+            let mut node = start_node(settings, as_backend, on);
+            within("the node serves", &mut node.bound).await.unwrap();
+
+            let shape = ProviderShape {
+                socket: socket.clone(),
+                mountpoint,
+                nfs: None,
+            };
+            let checked = tokio::task::spawn_blocking(move || {
+                let provider = ProviderSocket::new("/".into(), ProviderTimes::default());
+                check_provider(&provider, &shape, 5)
+            });
+            let said = checked.await.unwrap().unwrap();
+            let expected = format!(
+                "the mount provider at {} placed, served and released a tree with its L2 sidecar \
+                 and one without an L2 sidecar",
+                socket.display()
+            );
+            assert_eq!(said, expected);
+            let mut keys = vec![pack_key()];
+            for tree in TREES {
+                keys.extend([tree.key(), tree.sidecar_key()]);
+            }
+            let asked: Vec<String> = cold
+                .requests()
+                .into_iter()
+                .filter(|line| keys.iter().any(|key| line.contains(key.as_str())))
+                .collect();
+            assert!(asked.is_empty(), "{asked:?}");
+            assert!(cold.keys().is_empty(), "{:?}", cold.keys());
+            assert!(upstream.list("").await.unwrap().is_empty());
+
+            assert_eq!(stop(node).await.unwrap(), Drained { abandoned: 0 });
+            drop(manager);
+        });
+    });
+}

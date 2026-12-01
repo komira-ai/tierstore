@@ -4,7 +4,9 @@
 //! ([`LocalCache::route_large`](crate::server::local_cache::LocalCache::route_large)).
 //!
 //! What [`start`] builds, over the upstream it is given (the daemon's is the S3 cold store of
-//! its file, [`S3Upstream`](super::upstream::S3Upstream)):
+//! its file, [`S3Upstream`](super::upstream::S3Upstream), with the update check's objects in front
+//! of it on a node with a mount provider,
+//! [`CheckObjects`](crate::server::provider::check::CheckObjects)):
 //! - the in-process entry store of `tierstore-entry` at `<cache.root>/packs-v2/`, each pack a
 //!   sparse `<aa>/<bb>/<hash>.pack` with its journal and snapshot beside it. An entry opened again
 //!   after a restart comes back from its journal: the cells committed before are `present` in
@@ -96,6 +98,7 @@ use crate::server::config_cache::read_path::ReadPath;
 use crate::server::front::InvalidFlags;
 use crate::server::local_cache::served::{ServedParts, ServedTrees};
 use crate::server::local_cache::{CacheConfig, Disk, LocalCache, percent_of};
+use crate::server::provider::check::CheckObjects;
 
 /// The holder whose hold keeps an entry while the S3 front reads it.
 pub(crate) const FRONT: HolderId = HolderId(1);
@@ -184,11 +187,12 @@ pub(in crate::server) fn for_build_node(
     let bucket = tier.spec.strip_prefix("s3:").unwrap_or_default();
     let limits = (settings.s3_request_timeout, &settings.s3_client);
     let backend = s3_backend("--cold", &tier.spec, bucket, &upstream_flags(tier), limits)?;
-    let upstream = Arc::new(S3Upstream::new(Arc::new(backend)));
+    let s3 = Arc::new(S3Upstream::new(Arc::new(backend)));
     let tags: TagOf = {
-        let upstream = upstream.clone();
-        Arc::new(move |key, generation| upstream.tag(key, generation))
+        let s3 = s3.clone();
+        Arc::new(move |key, generation| s3.tag(key, generation))
     };
+    let upstream = read_upstream(s3, settings.provider.is_some());
     let beside = read.shared.then(|| -> Held {
         let cache = cache.clone();
         Arc::new(move || cache.held().0)
@@ -209,6 +213,19 @@ pub(in crate::server) fn for_build_node(
     cache.route_large(stack.large());
     cache.serve_trees(stack.served());
     Ok(Some(stack))
+}
+
+/// The upstream of the read path over the cold store's client `s3`: with the update check's
+/// objects in front of it on a node with a mount provider (`provider`), as the node has them in
+/// front of its own upstream (`provider/check.rs`). The cache locates a key it does not hold here
+/// first, and the tree of the check placed from its manifest is served from the read path, so
+/// both find the check's objects in memory and in no store; every other key is the cold store's.
+pub(super) fn read_upstream(s3: Arc<S3Upstream>, provider: bool) -> Arc<dyn Upstream> {
+    if provider {
+        Arc::new(CheckObjects::new(s3))
+    } else {
+        s3
+    }
 }
 
 /// What the read path of `settings` needs of the file system `disk`, checked before it is started
