@@ -1,16 +1,21 @@
-//! The provider's side of the trees served from the read path of `[cache]`
-//! (`local_cache::served`; `docs/design/fetch-cache-serve.md`, 4.6, 5.3, 5.6, 6 and 7), on Linux
-//! and macOS alike.
+//! The provider's side of the trees served from the read path of a build node over an S3 cold store
+//! (`[cache]`'s or its local cache's; `local_cache::served`; `docs/design/fetch-cache-serve.md`,
+//! 4.6, 5.3, 5.6, 6 and 7), on Linux and macOS alike.
 //!
 //! Every tree the provider places is served from the read path: it is placed from its L2 sidecar,
 //! and the provider tells the read path which source holds the tree, at the source's path. Unless
 //! `trees.prepare_prefetch` is `none`, the preparation then opens the tree's session (every pack
 //! held, the tree's bytes reserved from the evictor's admission) and asks the planner's ensures at
 //! class `prepare`, before the `Mount` is answered; with `none`, the first `Mount` of the tree
-//! opens the session, and nothing is ensured. A session that cannot be opened leaves the source
-//! held, so that the next `Mount` tries again (see [`Unserved`]): the evictor's admission refusing
-//! the tree's bytes, or the session failing for any other reason, is `UNAVAILABLE` with its words;
-//! a tree list the read path cannot map as an image is read again.
+//! opens the session, and nothing is ensured.
+//!
+//! A tree the read path serves is read only through its session: one that could not be opened is
+//! never left to a path that serves it with no session. A `Mount` of its source is answered
+//! `UNAVAILABLE`, and the next `Mount` tries again. A list that is not an image of its tree is
+//! `read_failed`, and its sidecar is read again by a new preparation; any other failure (the
+//! admission refused the tree's bytes, a pack could not be opened, the image's file could not be
+//! made) may pass, and is `store_failed`: the preparation is begun again by the next `Mount`
+//! (`Unmade`), or, with `none`, the source stays held and the next `Mount` opens the session again.
 //!
 //! A `Mount` of a source whose tree was lost is answered `UNAVAILABLE` with a reason that begins
 //! with the cause `tree-lost`, counted as `tree_gone`, and the source is prepared again.
@@ -24,7 +29,8 @@ use tierstore_list::TreeListL2;
 
 use super::names::SourceId;
 use super::prepare::Job;
-use super::sources::{Shared, Stage};
+use super::sources::{LOST, Shared, Stage};
+use crate::server::local_cache::Unavailable;
 use crate::server::local_cache::served::{ServeError, ServedTrees};
 
 /// What a `Mount` of a served source finds.
@@ -32,56 +38,45 @@ use crate::server::local_cache::served::{ServeError, ServedTrees};
 pub(super) enum Mounted {
     /// The source is served from its session.
     Ready,
-    /// The source was failed with this cause: its tree is lost.
-    Failed(&'static str),
-    /// The tree's session could not be opened now: why. The source stays, and the next `Mount`
-    /// opens it again.
+    /// The source is prepared again, and the `Mount` answered `UNAVAILABLE` with this reason and
+    /// these words: its tree is lost, or its list is not an image of the tree.
+    Again(Unavailable, String),
+    /// The tree's session could not be opened now: why. The source stays held, and the next
+    /// `Mount` opens the session again.
     Unmade(String),
-    /// The tree's list is not an image the read path can map: why. The tree is prepared again,
-    /// which reads its sidecar again.
-    Unread(String),
 }
 
-/// Why the session of a tree could not be opened, as the provider answers it.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Unserved {
-    /// Not now (the evictor's admission refuses the tree's bytes, a pack cannot be held, the tree is
-    /// unknown to the read path, or the like): `UNAVAILABLE`, and the next `Mount` tries again.
-    Unmade(String),
-    /// The list is not a tree image: `UNAVAILABLE`, and the sidecar is prepared again.
-    Unread(String),
-}
-
-/// Whether the failure to open a session is that of a list the read path cannot map as a tree
-/// image (the one failure a new sidecar read may mend).
+/// Whether the session of a tree that could not be opened for `why` needs its sidecar read again:
+/// its list is not an image of the tree. Any other cause may pass.
 #[cfg(target_os = "linux")]
-fn unreadable(why: &ServeError) -> bool {
-    matches!(why, ServeError::Image(_))
+fn list_refused(why: &ServeError) -> bool {
+    matches!(why, ServeError::List(_))
 }
 
-/// Whether the failure to open a session is that of a list the read path cannot map as a tree
-/// image: the sessions of this system map none.
+/// Whether the session of a tree that could not be opened needs its sidecar read again: never
+/// where the read path maps no image of a list (macOS).
 #[cfg(not(target_os = "linux"))]
-fn unreadable(_why: &ServeError) -> bool {
+fn list_refused(_: &ServeError) -> bool {
     false
 }
 
-impl Unserved {
-    /// What the failure to open a session with `why` is.
-    pub(super) fn of(why: &ServeError) -> Self {
-        if unreadable(why) {
-            Self::Unread(why.to_string())
-        } else {
-            Self::Unmade(why.to_string())
-        }
+/// The stage of a preparation whose tree's session could not be opened for `why`: `Failed` if its
+/// sidecar is read again, `Unmade` otherwise. The next `Mount` begins it again either way.
+fn unopened(why: &ServeError) -> Stage {
+    if list_refused(why) {
+        Stage::Failed(why.to_string())
+    } else {
+        Stage::Unmade(why.to_string())
     }
+}
 
-    /// The stage of a preparation that ends with this failure: the next `Mount` begins it again.
-    pub(super) fn stage(self) -> Stage {
-        match self {
-            Self::Unmade(why) => Stage::Unmade(why),
-            Self::Unread(why) => Stage::Failed(why),
-        }
+/// What a `Mount` finds of a source whose tree's session could not be opened for `why`: prepared
+/// again (`read_failed`) if its sidecar is read again, `Unmade` otherwise.
+fn mounted_unopened(why: &ServeError) -> Mounted {
+    if list_refused(why) {
+        Mounted::Again(Unavailable::ReadFailed, why.to_string())
+    } else {
+        Mounted::Unmade(why.to_string())
     }
 }
 
@@ -89,8 +84,8 @@ impl Unserved {
 /// With `lazy` (`trees.prepare_prefetch = "none"`) no session is opened and nothing is ensured.
 ///
 /// # Errors
-/// The stage of a session that could not be opened ([`Unserved::stage`]); the source is forgotten
-/// by the read path, and the next preparation of it begins again.
+/// `Failed` when the tree's list is not an image of the tree; `Unmade` when the session could not
+/// be opened otherwise (module docs). The read path then forgets the source.
 pub(super) async fn serve(
     job: &Job,
     list: Arc<TreeListL2<Vec<u8>>>,
@@ -114,7 +109,7 @@ pub(super) async fn serve(
         }
         Err(why) => {
             served.release(&path);
-            Err(Unserved::of(&why).stage())
+            Err(unopened(&why))
         }
     }
 }
@@ -128,7 +123,7 @@ pub(super) async fn mounted(
 ) -> Mounted {
     let path = id.path();
     if let Some(cause) = served.failed(&path) {
-        return Mounted::Failed(cause);
+        return Mounted::Again(Unavailable::TreeGone, format!("{cause}: {LOST}"));
     }
     // A source this process did not place has no session to open: its files are read through no
     // session until a later release gives every placed tree one.
@@ -137,10 +132,7 @@ pub(super) async fn mounted(
     }
     match served.open(digest).await {
         Ok(_) => Mounted::Ready,
-        Err(why) => match Unserved::of(&why) {
-            Unserved::Unmade(why) => Mounted::Unmade(why),
-            Unserved::Unread(why) => Mounted::Unread(why),
-        },
+        Err(why) => mounted_unopened(&why),
     }
 }
 
@@ -151,3 +143,7 @@ pub(super) fn released(shared: &Shared, id: &SourceId) {
         served.release(&id.path());
     }
 }
+
+#[cfg(test)]
+#[path = "serving_tests.rs"]
+mod tests;

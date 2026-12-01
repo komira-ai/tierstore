@@ -613,6 +613,24 @@ fn every_unit_and_job_allows_1048576_open_files() {
     }
 }
 
+/// The `CPUWeight=` and `IOWeight=` systemd gives a unit that sets neither (`man systemd.resource-control`).
+const SYSTEMD_DEFAULT_WEIGHT: u32 = 100;
+
+/// Asserts that both templates, hostkeeper's and the deb and rpm packages', set `CPUWeight=` and
+/// `IOWeight=` once each to 1000 (inside the 1 to 10000 systemd takes), ten times the weight of a
+/// unit at systemd's default, which is what the job agent's unit, and the jobs inside it, have. It
+/// would catch either line dropped or set back to the default, with which a node's jobs take the
+/// CPU and the disk from their own mounts and reads on a busy host.
+#[test]
+fn both_templates_weigh_the_process_ten_times_a_default_unit() {
+    for (name, unit) in [("archive", read(TEMPLATE)), ("package", package_template())] {
+        for key in ["CPUWeight", "IOWeight"] {
+            let weight: u32 = value(&unit, key).parse().expect("a weight");
+            assert_eq!(weight, 10 * SYSTEMD_DEFAULT_WEIGHT, "{name}: {key}");
+        }
+    }
+}
+
 /// The template the deb and rpm packages install.
 fn package_template() -> String {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/tierstore@.service");

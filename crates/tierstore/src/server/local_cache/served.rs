@@ -1,8 +1,9 @@
-//! The trees the mount provider prepares from an L2 sidecar, served from the read path of
-//! `[cache]` (`docs/design/fetch-cache-serve.md`, 4.6, 5.3, 5.4, 5.6, 6 and 7): the tree's packs
-//! are opened and held, Prepare asks for them through the planner, and the node's mount reads a
-//! file of such a tree through the reader protocol of 5.1 with its post-read recheck. How the
-//! packs are held and read depends on the front that serves the node's mount ([`Reads`]):
+//! The trees the mount provider prepares from an L2 sidecar, served from the read path of a build
+//! node over an S3 cold store (`[cache]`'s or its local cache's;
+//! `docs/design/fetch-cache-serve.md`, 4.6, 5.3, 5.4, 5.6, 6 and 7): the tree's packs are opened
+//! and held, Prepare asks for them through the planner, and the node's mount reads a file of such a
+//! tree through the reader protocol of 5.1 with its post-read recheck. How the packs are held and
+//! read depends on the front that serves the node's mount ([`Reads`]):
 //!
 //! - **Linux, the FUSE front: through the mount protocol.** One mount protocol server
 //!   ([`MountServer`]) in this process, over the read path's entry store and engine, with the
@@ -40,6 +41,15 @@
 //!
 //! A read of a tree's file that waits for its cells while the tree's Prepare has not made them all
 //! present is counted in `launch_before_ready_total` ([`Session::parked`]).
+//!
+//! **First touches** (6.1, 17.3; the FUSE front): a session's [`Tree`] counts the first read of
+//! each of its cells in `first_touch_total{ready}`, and samples `first_read_seconds` once, at its
+//! first served read, from the provider's Prepare of the tree: the first Prepare of a source of it
+//! that this module was told of ([`ServedTrees::known`]), or, for a session opened again after its
+//! tree was lost, the Prepare that followed the loss. One sample per session: the jobs that share a
+//! tree share its session, and with `trees.prepare_prefetch = "none"` the session opened at the
+//! first `Mount` is still timed from the Prepare. The reads in this process (the NFS front) count
+//! neither.
 
 #[cfg(target_os = "linux")]
 mod connect;
@@ -61,7 +71,6 @@ use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, Reservation, ReserveError};
 use tierstore_fetch_api::TREE_LOST_CAUSE;
 use tierstore_fetch_api::cell::CellState;
-#[cfg(any(target_os = "macos", test))]
 use tierstore_fetch_api::clock::Clock;
 use tierstore_fetch_api::engine::{Engine, PackDigests, PackSpec};
 use tierstore_fetch_api::entry::EntryStore;
@@ -73,6 +82,8 @@ use tierstore_fetch_api::list::ListL2;
 use tierstore_fetch_api::list::NodeIndex;
 use tierstore_list::TreeListL2;
 use tierstore_metrics::Fetch;
+#[cfg(target_os = "linux")]
+use tierstore_metrics::FirstTouch;
 use tierstore_metrics::labels::PackLostPhase;
 #[cfg(target_os = "linux")]
 use tierstore_mount_client::{Config as ClientConfig, PackClient, TokioTimer};
@@ -81,7 +92,7 @@ use tierstore_mount_server::{Config as ServerConfig, MountServer, Parts, random_
 use tierstore_plan::config::PlanConfig;
 use tierstore_plan::plan::{Backlog, Needed, PlanInput, plan};
 #[cfg(target_os = "linux")]
-use tierstore_tree::{Image, ImageOptions, Tree, TreeConfig};
+use tierstore_tree::{Image, ImageOptions, TouchMetrics, Tree, TreeConfig, TreeError};
 
 use crate::TreeDigest;
 
@@ -96,7 +107,7 @@ const FIRST_HOLDER: u64 = 1 << 32;
 const TREE_JOB: u64 = 1 << 62;
 
 /// What the trees are served from: the read path's entry store and engine, the evictor's
-/// admission and the fetch metrics.
+/// admission, the fetch and first-touch metrics, and the clock.
 pub(in crate::server) struct ServedParts {
     /// The entry store of the read path, as the engine and the evictor see it.
     pub entries: Arc<dyn EntryStore>,
@@ -109,10 +120,13 @@ pub(in crate::server) struct ServedParts {
     pub admission: Admission,
     /// The fetch families of `/metricz`.
     pub fetch: Arc<Fetch>,
+    /// The first-touch families of `/metricz`, which the trees of the FUSE front count into.
+    #[cfg(target_os = "linux")]
+    pub touches: Arc<FirstTouch>,
     /// The runtime the server and the sessions' watches run on.
     pub runtime: tokio::runtime::Handle,
-    /// The clock the reads in this process touch the groups they read at (7), the evictor's.
-    #[cfg(any(target_os = "macos", test))]
+    /// The evictor's clock: what a tree's Prepare and its first served read are stamped on, and
+    /// what the reads in this process touch the groups they read at (7).
     pub clock: Arc<dyn Clock>,
 }
 
@@ -129,10 +143,15 @@ pub(in crate::server) enum ServeError {
     #[cfg(target_os = "linux")]
     #[error("the mount protocol server: {0}")]
     Server(String),
-    /// The tree's list could not be put where its image is mapped from.
+    /// The tree's list could not be put where its image is mapped from, or read or mapped there:
+    /// a failure that may pass.
     #[cfg(target_os = "linux")]
     #[error("the image of the tree: {0}")]
     Image(String),
+    /// The tree's list is not an image of the tree: its sidecar is read again.
+    #[cfg(target_os = "linux")]
+    #[error("the list of the tree is not its image: {0}")]
+    List(String),
     /// The tree could not be opened: a pack could not be opened and held.
     #[error("the tree could not be opened: {0}")]
     Open(String),
@@ -161,6 +180,9 @@ pub(in crate::server) struct ServedTrees {
     engine: Arc<dyn Engine>,
     admission: Admission,
     fetch: Arc<Fetch>,
+    #[cfg(target_os = "linux")]
+    touches: Arc<FirstTouch>,
+    clock: Arc<dyn Clock>,
     runtime: tokio::runtime::Handle,
     #[cfg(target_os = "linux")]
     lists: Arc<lists::Lists>,
@@ -184,6 +206,9 @@ struct Known {
     list: Arc<TreeListL2<Vec<u8>>>,
     paths: BTreeSet<String>,
     session: Option<Arc<Session>>,
+    /// When the provider's Prepare of the tree was taken, on the clock: what a session's first
+    /// served read is timed from.
+    prepared_ms: u64,
     /// Held while a session of the tree is being opened, so two sources of the tree opening it
     /// at once open one session (one hold of each pack, one reservation).
     opening: Arc<tokio::sync::Mutex<()>>,
@@ -229,6 +254,17 @@ fn image_file(list: &TreeListL2<Vec<u8>>) -> std::io::Result<std::fs::File> {
     let seals = SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL;
     rustix::fs::fcntl_add_seals(&file, seals)?;
     Ok(file)
+}
+
+/// Why the image of a tree's list could not be opened (`error`): the file could not be read or
+/// mapped ([`ServeError::Image`], which may pass), or the list is not an image of the tree
+/// ([`ServeError::List`]).
+#[cfg(target_os = "linux")]
+fn image_error(error: TreeError) -> ServeError {
+    match error {
+        TreeError::Io { .. } => ServeError::Image(error.to_string()),
+        other => ServeError::List(other.to_string()),
+    }
 }
 
 /// What a session reads its tree's packs through ([`Reads`]).
@@ -422,6 +458,9 @@ impl ServedTrees {
             engine: parts.engine,
             admission: parts.admission,
             fetch: parts.fetch,
+            #[cfg(target_os = "linux")]
+            touches: parts.touches,
+            clock: parts.clock,
             runtime: parts.runtime,
             #[cfg(target_os = "linux")]
             lists: Arc::default(),
@@ -432,7 +471,8 @@ impl ServedTrees {
     }
 
     /// Records that the source at `path` holds the tree `digest`, whose L2 list is `list`, as the
-    /// provider placed it: a failure of the source from before is forgotten.
+    /// provider placed it: a failure of the source from before is forgotten. The Prepare is stamped
+    /// on the clock for a tree not known yet, or one whose session was lost.
     pub(in crate::server) fn known(
         &self,
         digest: TreeDigest,
@@ -446,12 +486,17 @@ impl ServedTrees {
         {
             self.forget(&mut state, &old, path);
         }
+        let now = self.clock.now_ms();
         let known = state.trees.entry(digest).or_insert_with(|| Known {
             list: list.clone(),
             paths: BTreeSet::new(),
             session: None,
+            prepared_ms: now,
             opening: Arc::default(),
         });
+        if known.session.as_ref().is_some_and(|s| s.is_lost()) {
+            known.prepared_ms = now;
+        }
         known.paths.insert(path.to_owned());
         #[cfg(target_os = "linux")]
         self.lists.add(tree_ref(&digest), known.list.clone());
@@ -498,7 +543,7 @@ impl ServedTrees {
         };
         // One opening of the tree at a time: one that waited finds the session made.
         let _opening = opening.lock().await;
-        let list = {
+        let (list, prepared_ms) = {
             let state = lock(&self.state);
             let known = state
                 .trees
@@ -507,9 +552,9 @@ impl ServedTrees {
             if let Some(session) = known.session.as_ref().filter(|s| !s.is_lost()) {
                 return Ok(session.clone());
             }
-            known.list.clone()
+            (known.list.clone(), known.prepared_ms)
         };
-        let session = Arc::new(self.session(digest, &list).await?);
+        let session = Arc::new(self.session(digest, &list, prepared_ms).await?);
         let mut state = lock(&self.state);
         let known = state
             .trees
@@ -525,19 +570,26 @@ impl ServedTrees {
         }
     }
 
-    /// A new session of `digest`, whose list is `list`.
+    /// A new session of `digest`, whose list is `list` and whose Prepare was taken at
+    /// `prepared_ms` (the FUSE front's trees time their first served read from it).
     async fn session(
         &self,
         digest: &TreeDigest,
         list: &Arc<TreeListL2<Vec<u8>>>,
+        prepared_ms: u64,
     ) -> Result<Session, ServeError> {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let (holder, job) = (HolderId(FIRST_HOLDER + n), JobId(TREE_JOB | n));
         let (reader, reserved) = match &self.reads {
             #[cfg(target_os = "linux")]
-            Reads::Mount(server) => self.mounted(server, digest, list, (holder, job)).await?,
+            Reads::Mount(server) => {
+                self.mounted(server, digest, list, (holder, job), prepared_ms)
+                    .await?
+            }
             #[cfg(any(target_os = "macos", test))]
             Reads::InProcess { store, clock } => {
+                // The reads in this process count no first touches: nothing is timed from it.
+                let _ = prepared_ms;
                 self.in_process_tree(list, (store, clock), (holder, job))
                     .await?
             }
@@ -567,7 +619,8 @@ impl ServedTrees {
     }
 
     /// The tree `digest`, whose list is `list`, opened through the mount protocol by a client of
-    /// `holder` for `job`, and its bytes reserved.
+    /// `holder` for `job`, counting its first touches from the Prepare at `prepared_ms`, and its
+    /// bytes reserved.
     #[cfg(target_os = "linux")]
     async fn mounted(
         &self,
@@ -575,10 +628,11 @@ impl ServedTrees {
         digest: &TreeDigest,
         list: &Arc<TreeListL2<Vec<u8>>>,
         (holder, job): (HolderId, JobId),
+        prepared_ms: u64,
     ) -> Result<(Reader, Reservation), ServeError> {
         let file = image_file(list).map_err(|error| ServeError::Image(error.to_string()))?;
-        let image = Image::open(file, list.tree_id(), ImageOptions::default())
-            .map_err(|error| ServeError::Image(error.to_string()))?;
+        let image =
+            Image::open(file, list.tree_id(), ImageOptions::default()).map_err(image_error)?;
         let held: u64 = image.packs().iter().map(|pack| pack.size).sum();
         let reserved = self.admission.reserve(held)?;
         let client = PackClient::start(
@@ -597,7 +651,12 @@ impl ServedTrees {
         };
         let tree = Tree::open(image, &client, config)
             .await
-            .map_err(|error| ServeError::Open(error.to_string()))?;
+            .map_err(|error| ServeError::Open(error.to_string()))?
+            .with_touch_metrics(TouchMetrics {
+                families: self.touches.clone(),
+                clock: self.clock.clone(),
+                prepared_ms,
+            });
         let reader = Reader::Mount {
             tree: Arc::new(tree),
             _client: client,
@@ -723,5 +782,8 @@ impl ServedTrees {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "served/image_tests.rs"]
+mod image_tests;
 #[cfg(test)]
 pub(in crate::server) mod testing;

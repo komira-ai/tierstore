@@ -24,7 +24,6 @@ use tokio::task::JoinHandle;
 use tracing::Level;
 use tracing::instrument::WithSubscriber as _;
 
-use super::super::boot::BootSource;
 use super::super::fs::TreeNfs;
 use super::super::interface::NfsService;
 use super::super::wire_client::{Client, Dec, Enc, LOOKUP, NFS};
@@ -32,6 +31,7 @@ use super::handoff_tests::{getattr, lookup, me};
 use super::tests::{Recorder, ask, closed, euid};
 use super::{Serve, handle};
 use crate::server::Drained;
+use crate::server::boot_source::BootSource;
 use crate::server::build_info::stderr_log::LineLog;
 use crate::server::cache_cli::next_image::NextImage;
 use crate::server::cache_cli::{Imaging, OnSystem, serve_cache_on};

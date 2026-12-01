@@ -1,24 +1,20 @@
 //! A tree the read path cannot serve: a session that cannot be opened is `UNAVAILABLE` and the
 //! source stays held, so that the next `Mount` opens it again (at the preparation, and at the first
-//! `Mount` with `trees.prepare_prefetch = "none"`); a list the read path cannot map is read again;
-//! and a provider over a cache with no read path answers every `Prepare` and `Mount`
-//! `UNAVAILABLE` with the reason `no read path`.
+//! `Mount` with `trees.prepare_prefetch = "none"`); and a provider over a cache with no read path
+//! answers every `Prepare` and `Mount` `UNAVAILABLE` with the reason `no read path`.
 
-use tierstore_evict::ReserveError;
 use tierstore_fetch_api::entry::{EntryError, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::ids::PackId;
 use tierstore_fetch_api::list::ListL2 as _;
 use tierstore_list::TreeListL2;
 
-use super::serving::Unserved;
-use super::sources::{NO_READ_PATH, Stage};
+use super::sources::NO_READ_PATH;
 use super::testing::{AGENT, READ_ONLY, Rig, list_of, settings, sidecar_of, source, unavailable};
 use super::{Provider, ProviderError};
 use crate::server::local_cache::LocalCache;
-use crate::server::local_cache::served::ServeError;
 use crate::server::local_cache::trees::testing::Bench;
 use crate::server::local_cache::trees::{PreparePrefetch, TreesConfig};
-use crate::{TreeDigest, tree_list_key};
+use crate::tree_list_key;
 
 /// The pack of the rig's tree as its L2 list names it, and its size.
 fn rig_pack(rig: &Rig) -> (PackId, u64) {
@@ -134,36 +130,6 @@ async fn with_none_a_session_that_cannot_be_opened_keeps_the_source_for_the_next
         Ok(Rig::path_of("js.1", 0))
     );
     assert!(rig.served.trees.at(&path).is_some());
-}
-
-/// Asserts how a failure to open a session is answered: every failure of the read path (the
-/// admission refusing the bytes, a pack that cannot be held, a tree it does not know) is a session
-/// not made now, whose words are the failure's, and ends a preparation `Unmade`; and, where the
-/// session maps the list as an image (Linux), a list that cannot be mapped is a list to read again,
-/// which ends a preparation `Failed`, so that the next `Mount` reads the sidecar again.
-#[test]
-fn a_failure_to_open_a_session_is_unmade_and_a_list_not_mapped_is_read_again() {
-    let refused = ServeError::Refused(ReserveError::Oversize {
-        estimate: 7,
-        budget: 5,
-    });
-    let said = "the cache cannot hold the tree: 7 bytes needed exceed the cache budget of 5 bytes";
-    assert_eq!(Unserved::of(&refused), Unserved::Unmade(said.to_owned()));
-    let opened = ServeError::Open("pack 2: lost".to_owned());
-    let said = "the tree could not be opened: pack 2: lost";
-    assert_eq!(Unserved::of(&opened), Unserved::Unmade(said.to_owned()));
-    let digest = TreeDigest::of(b"a tree");
-    let unknown = ServeError::Unknown(digest);
-    let said = format!("the tree {digest} has no L2 list here");
-    assert_eq!(Unserved::of(&unknown), Unserved::Unmade(said.clone()));
-    assert_eq!(Unserved::Unmade(said.clone()).stage(), Stage::Unmade(said));
-    #[cfg(target_os = "linux")]
-    {
-        let image = ServeError::Image("not a tree image".to_owned());
-        let said = "the image of the tree: not a tree image";
-        assert_eq!(Unserved::of(&image), Unserved::Unread(said.to_owned()));
-        assert_eq!(Unserved::of(&image).stage(), Stage::Failed(said.to_owned()));
-    }
 }
 
 /// Asserts that a provider over a cache with no read path (the node's file has no `[cache]`)

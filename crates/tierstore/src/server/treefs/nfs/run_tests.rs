@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::super::boot::BootSource;
 use super::super::error::NfsError;
 use super::super::fixtures::{EPOCH, attached, handle_of, loopback, settings};
 use super::super::fs::TreeNfs;
 use super::super::mount::{Ran, Runner};
 use super::super::wire_client::{Client, Cred, Dec, Enc, GETATTR, NFS};
 use super::{Leaving, Running, Serve, serve_with, timer};
+use crate::server::boot_source::BootSource;
 use crate::server::treefs::config::{FsSettings, builders, from_params};
 use crate::server::treefs::ino;
 use crate::server::treefs::locked;

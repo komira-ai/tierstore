@@ -247,8 +247,9 @@ pub(super) struct CacheSettings {
     pub fs: Option<FsSettings>,
     /// The root of the put ingest (`local_cache.put_ingest`), or none.
     pub put_ingest: Option<std::path::PathBuf>,
-    /// The new cache (`[cache]`), whose read path serves the S3 front's large objects; none
-    /// without the table.
+    /// The read path of the new cache, which serves the S3 front's large objects: `[cache]`'s, or,
+    /// without it, the local cache's; none over a cold store not of kind `s3` (see
+    /// `config_read_path`).
     pub read_path: Option<read_path::ReadPath>,
 }
 

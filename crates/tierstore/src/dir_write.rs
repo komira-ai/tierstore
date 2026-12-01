@@ -109,25 +109,6 @@ pub(super) async fn join_files(
     seal(&mut out, hasher).await.map_err(io_error(path))
 }
 
-/// Writes the chunks of `body` to a new file at `path` behind room for the content tag and
-/// `header`, then the tag of the whole, which is known only after the last chunk, and syncs the
-/// file. A body that ends with an error leaves a file that is not an object (the caller removes
-/// it). Gives the tag.
-pub(super) async fn write_object_stream(
-    path: &Path,
-    header: &[u8],
-    body: &mut PartBody<'_>,
-) -> Result<[u8; TAG_LEN], Error> {
-    let mut out = start_object(path, header).await?;
-    let mut hasher = Sha256::new();
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk?;
-        hasher.update(&chunk);
-        out.write_all(&chunk).await.map_err(io_error(path))?;
-    }
-    seal(&mut out, hasher).await.map_err(io_error(path))
-}
-
 /// Writes the tag of the hash `hasher` has come to over the room at the start of `out`, and
 /// syncs the file. Gives the tag.
 async fn seal(out: &mut File, hasher: Sha256) -> std::io::Result<[u8; TAG_LEN]> {

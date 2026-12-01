@@ -5,18 +5,18 @@
 //! Every entry reports one fixed, old time, so that the client's caches never revalidate.
 //!
 //! A file's bytes are read only through the session of its tree, **a tree served from the read
-//! path** (`local_cache::served`; a tree placed from its L2 sidecar on a node whose cache has
-//! `[cache]`; `docs/design/fetch-cache-serve.md` 5.6): through the tree's session in this process,
-//! from the entry of its pack in the in-process entry store, by the reader protocol of 5.1 with
-//! its post-read recheck. A read whose cells are not present awaits the engine for them, as a
-//! parked FUSE read does, and reads again when they land; a cell evicted between the wait and the
-//! read is waited for again. A read that waits longer than `fs.nfs.jukebox_after` is answered
-//! `NFS3ERR_JUKEBOX`, which has the client ask again, while the fill goes on. A `bad` cell, a wait
-//! answered `eio`, and a lost fill answer `NFS3ERR_IO`; a lost fill also marks the whole tree
-//! lost, so that every later read of it answers `NFS3ERR_IO` and the sources that hold it are
-//! failed (`tree-lost`). LOOKUP, GETATTR, ACCESS, READLINK and READDIR of such a tree answer from
-//! the placed tree, the version 2 projection of the same L2 list, lost or not. A READ of a file
-//! of a tree with no session answers `NFS3ERR_IO`, said on stderr (`Core::unreadable`).
+//! path** (`local_cache::served`; a tree placed from its L2 sidecar on a node with a read path,
+//! `[cache]`'s or its local cache's; `docs/design/fetch-cache-serve.md` 5.6): through the tree's
+//! session in this process, from the entry of its pack in the in-process entry store, by the reader
+//! protocol of 5.1 with its post-read recheck. A read whose cells are not present awaits the engine
+//! for them, as a parked FUSE read does, and reads again when they land; a cell evicted between
+//! the wait and the read is waited for again. A read that waits longer than `fs.nfs.jukebox_after`
+//! is answered `NFS3ERR_JUKEBOX`, which has the client ask again, while the fill goes on. A `bad`
+//! cell, a wait answered `eio`, and a lost fill answer `NFS3ERR_IO`; a lost fill also marks the
+//! whole tree lost, so that every later read of it answers `NFS3ERR_IO` and the sources that hold
+//! it are failed (`tree-lost`). LOOKUP, GETATTR, ACCESS, READLINK and READDIR of such a tree answer
+//! from the placed tree, the version 2 projection of the same L2 list, lost or not. A READ of a
+//! file of a tree with no session answers `NFS3ERR_IO`, said on stderr (`Core::unreadable`).
 //!
 //! Every call of `nfsserve` into the file system is timed from its start to its end, under its
 //! kind (`core/requests.rs`): `lookup`, `getattr`, `access`, `read`, `readdir` (READDIR and

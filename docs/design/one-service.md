@@ -264,6 +264,8 @@ Restart=on-failure
 RestartSec=2
 RestartPreventExitStatus=2 3
 LimitNOFILE=1048576
+CPUWeight=1000
+IOWeight=1000
 UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_SYS_ADMIN
@@ -289,6 +291,10 @@ FileDescriptorStorePreserve=restart
   The S3 unit's values today are 30 s and 5 in an hour.
 - `TimeoutStopSec=960`: the S3 drain (10 s settle, 15 minutes deadline). `TimeoutStartSec=300`: above `params.handoff_wait`
   plus the attachments made again.
+- `CPUWeight=1000`, `IOWeight=1000`: ten times the share of a unit at systemd's default of 100, the job agent's unit
+  (and the jobs in it) among them, so that on a busy build node the jobs wait and not their mounts and reads. Shares, not
+  limits: an idle host gives the jobs every cycle the process does not use. `IOWeight=` acts where the device's IO
+  controller honours `io.weight` (BFQ or io.cost).
 - The runtime directory keeps the name `/run/tierstore-fs`, so a process of the new layout reads the state a `tierstore fs`
   process left there (section 4.2), and `/run/tierstore` is the mount point's parent, as today.
 - The job runtime's unit orders itself after the mount by `After=` and `Wants=` on `tierstore@a.service tierstore@b.service`
@@ -307,6 +313,8 @@ what the file system needs:
   unmounts while it still serves NFS (at most four steps of 25 s and 5 s to collect a killed command, 120 s), and exits; 210
   s is the sum with a margin, so launchd never kills it in the middle of an unmount. Today: 90 s and 150 s for the two jobs.
 - `ThrottleInterval` 10 s (today 30 s and 10 s): a hard mount waits for its server, so the server comes back fast.
+- `ProcessType` `Interactive` and `Nice` -10 (today `Standard` and no `Nice`): launchd does not throttle the job, and it is
+  scheduled ahead of the jobs, at the default 0, when the CPUs are contended; the Mac's counterpart of the Linux weights.
 - `NumberOfFiles` 1048576, `Umask` 63, no environment, `AbandonProcessGroup` not set: as both plists have today.
 
 The installer package's postinstall keeps making `/usr/local/tierstore/run/fs` and the mount point.

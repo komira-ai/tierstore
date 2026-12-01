@@ -10,7 +10,7 @@ mod drive;
 mod shared;
 mod store;
 
-pub use client::{Cache, Fetch, Fuse, Prepare, ReadReply};
+pub use client::{Cache, Fetch, FirstTouch, Fuse, Prepare, ReadReply};
 pub use cold::{Cold, Movement};
 pub use drive::Drives;
 pub use shared::{CopyGeneration, Disks, Durability, Process};

@@ -1,6 +1,6 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{Clock, MachineClock, ManualClock, epoch_ms, micros};
+use super::{Clock, MachineClock, ManualClock, SteppingClock, epoch_ms, micros};
 
 #[test]
 fn a_manual_clock_starts_at_zero_and_moves_only_when_told() {
@@ -56,4 +56,16 @@ fn the_machine_clock_can_be_made_and_shared() {
         shared.wall_ms(),
     );
     assert!(format!("{clock:?}").starts_with("MachineClock"));
+}
+
+/// Asserts that the stepping clock reads ten microseconds later at each reading, and its wall
+/// clock reads zero.
+#[test]
+fn a_stepping_clock_moves_ten_microseconds_at_each_reading() {
+    let clock = SteppingClock::default();
+    assert_eq!(
+        [clock.now_us(), clock.now_us(), clock.now_us()],
+        [0, 10, 20]
+    );
+    assert_eq!(clock.wall_ms(), 0);
 }

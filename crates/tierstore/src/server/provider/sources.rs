@@ -420,20 +420,15 @@ impl Provider {
             }
             Stage::Preparing | Stage::Placed => match mounted(&served, &id, &digest).await {
                 Mounted::Ready => Ok((path, kept(&timings))),
-                // The tree is lost (4.6): the source is prepared again, and the agent asks again.
-                Mounted::Failed(cause) => {
+                // The tree is lost (4.6), or its list is not its image: the source is prepared
+                // again, and the agent asks again.
+                Mounted::Again(reason, why) => {
                     forget_served(&self.shared, &id);
                     self.begin_again(&id, &served);
-                    Err(self.unavailable(Unavailable::TreeGone, format!("{cause}: {LOST}")))
+                    Err(self.unavailable(reason, why))
                 }
                 // The source is held as it is: the next `Mount` opens the session again.
                 Mounted::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),
-                // The tree's list could not be mapped: the sidecar is read again.
-                Mounted::Unread(why) => {
-                    forget_served(&self.shared, &id);
-                    self.begin_again(&id, &served);
-                    Err(self.unavailable(Unavailable::ReadFailed, why))
-                }
             },
             Stage::Refused(why) => Err(ProviderError::Refused(why)),
             Stage::Failed(why) => Err(self.unavailable(Unavailable::ReadFailed, why)),

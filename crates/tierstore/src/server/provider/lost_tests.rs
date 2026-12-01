@@ -71,7 +71,8 @@ async fn a_lost_tree_fails_each_holding_job_with_the_retriable_cause_tree_lost()
 }
 
 /// Asserts that a lost tree fails the sources that hold it and no source of another tree, and
-/// that a source failed so is prepared again: its next `Mount` is answered with a new session.
+/// that a source failed so is prepared again: its next `Mount` is answered with a new session,
+/// whose first served read is timed from that Prepare, not the first one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_tree_fails_its_holders_with_tree_lost() {
     let (rig, served) = served_rig("prov-lost-holders").await;
@@ -108,6 +109,7 @@ async fn a_lost_tree_fails_its_holders_with_tree_lost() {
     .await;
     assert_eq!(served.trees.failed(&three), None);
     assert!(!kept.is_lost());
+    served.clock.advance(2_000);
     assert_eq!(
         rig.provider.mount(source("js.1", 0)).await,
         Err(ProviderError::Unavailable(LOST.to_owned()))
@@ -123,4 +125,9 @@ async fn a_lost_tree_fails_its_holders_with_tree_lost() {
     let again = served.trees.at(&one).expect("the tree is served again");
     assert!(!Arc::ptr_eq(&again, &lost), "a new session");
     assert!(!again.is_lost());
+    let tree = again.tree().expect("read through the mount protocol");
+    served.publish_first(tree, rig.bench.pack.bytes());
+    served.clock.advance(700);
+    assert!(matches!(read(tree, "bin/other"), ReadStep::Served(_)));
+    assert_eq!(served.touched().1, (1, 0.7));
 }

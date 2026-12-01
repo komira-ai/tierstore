@@ -49,7 +49,8 @@
 //! `tierstore_prepare_seconds` and `tierstore_prepare_step_seconds{step}`
 //! (`local_cache/prepare_times.rs`).
 //!
-//! Every tree is served from the read path of `[cache]` (module `serving`, `local_cache::served`):
+//! Every tree is served from the read path of the node (over an S3 cold store, `[cache]`'s or its
+//! local cache's; module `serving`, `local_cache::served`):
 //! its packs are held (through the mount protocol on Linux, in this process for the NFS front on
 //! macOS), `Prepare` asks the planner's runs of the fetch engine at class `prepare` (none with
 //! `trees.prepare_prefetch = "none"`, where the first `Mount` opens the tree), its files are read
@@ -89,6 +90,8 @@ mod timings;
 
 #[cfg(test)]
 mod attempts_tests;
+#[cfg(test)]
+mod check_objects_tests;
 #[cfg(test)]
 mod check_tests;
 #[cfg(test)]

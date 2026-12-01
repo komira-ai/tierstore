@@ -71,6 +71,10 @@ use std::process::ExitCode;
 
 pub use args::{ArgsError, Invocation, Step};
 pub use look::{POLL_INTERVAL, PROBE_ATTEMPTS, PROBE_HITS, READY_ATTEMPTS};
+/// The mount check of `verify`, for the tests that run it against a node started from a file of
+/// the farm.
+#[cfg(test)]
+pub(in crate::server) use mount_check::check as check_provider;
 pub use params::{
     CONFIG_FILE_KEY, FS_LAUNCHD_LABEL_KEY, LAUNCHD, LAUNCHD_LABEL_KEY, MODE_KEY,
     PREVIOUS_RELEASE_KEY, PREVIOUS_VERSION_KEY, PROMOTION_CEILING_KEY, Params, ParamsError,
@@ -87,6 +91,9 @@ pub use record::{
     Invalid, Kind, ListCap, Marker, Mode, RECORD_MAX, Record, RecordError, Reload, SCHEMA,
 };
 pub use report::{Class, Done, MAX_REASON_LEN, Outcome, Reason, Report, is_reason_token};
+/// The provider entry the mount check is run against, for the same tests.
+#[cfg(test)]
+pub(in crate::server) use shape::ProviderShape;
 
 /// The first argument that selects the verb.
 pub const VERB: &str = "update-hook";

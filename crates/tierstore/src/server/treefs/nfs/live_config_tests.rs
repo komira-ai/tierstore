@@ -2,12 +2,18 @@
 //! (`tests/live_configs/mac-build-node.toml`, moved onto a scratch directory by
 //! `server/live_configs.rs`): the node serves the mount provider's answers over its NFS front, as a
 //! job agent of the farm meets them. Over the fake mount command of `run_tests.rs` (no mount is
-//! made) and real loopback and Unix sockets; no assertion is about time.
+//! made) and real loopback and Unix sockets, with the file's six upstreams replaced by one
+//! loopback S3 service holding what the upstream holds, which the node's read path (its local
+//! cache's: the file has no `[cache]`) asks and reads packs from. On Linux, whose read path serves
+//! its trees through the mount protocol to FUSE alone, the node runs without its read path; no
+//! assertion is about time.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use objstore_s3::s3::fake::FakeS3;
+use objstore_s3::{Capabilities, ObjectKey, ObjectStore as _};
 use tierstore_testkit::dir::TestDir;
 use tierstore_trees_api::provider::v1::{
     MountRequest, MountResponse, PrepareRequest, PrepareResponse, ReleaseRequest, ReleaseResponse,
@@ -20,6 +26,8 @@ use super::{
 };
 use crate::server::cache_cli_tests::{Node, QUICK};
 use crate::server::config::{PerRun, settings_from_text};
+#[cfg(target_os = "linux")]
+use crate::server::config_cache::CacheSettings;
 use crate::server::config_testing::live_configs::{self, HOST, MAC_KEYS};
 use crate::server::handoff::testing::within;
 use crate::server::local_cache::Disk;
@@ -121,7 +129,8 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
     std::fs::write(dir.path().join("boot_id"), "boot-1\n").unwrap();
     live_configs::write_keys(dir.path(), &MAC_KEYS);
     let provider = dir.path().join("run/provider.sock");
-    let text = live_configs::mac_on(dir.path());
+    let cold = FakeS3::start().await;
+    let text = live_configs::mac_cold_at(&live_configs::mac_on(dir.path()), cold.endpoint());
     let host = PerRun {
         host: HOST,
         ..QUICK
@@ -130,6 +139,17 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
         .unwrap()
         .into_cache()
         .unwrap();
+    assert!(settings.read_path.as_ref().is_some_and(|read| read.shared));
+    // A Linux build makes the read path's trees for its FUSE front, read through the mount
+    // protocol, which no NFS front reads (`Session::read` answers them unreadable); the Mac's
+    // build makes them in this process for its NFS front. On Linux the test serves the Mac's file
+    // without the read path, so a tree with its sidecar is read as one without; on macOS the tree
+    // with its sidecar is served from the read path.
+    #[cfg(target_os = "linux")]
+    let settings = CacheSettings {
+        read_path: None,
+        ..settings
+    };
     assert_eq!(settings.fs.as_ref().unwrap().control_socket, control);
     let node = NfsNode {
         node: Node::new("nfs-live-mac"),
@@ -139,22 +159,30 @@ async fn the_mac_build_nodes_file_serves_its_mount_provider_over_nfs() {
     assert_eq!(settings.fs.as_ref().unwrap().mountpoint, node.mountpoint());
 
     // The upstream holds two trees: one with its list and its L2 sidecar, and one with its list
-    // alone, of a pack of its own.
+    // alone, of a pack of its own; the cold store the read path reads holds the same objects.
     let upstream = MemoryBackend::new();
     let (one, two) = (
         Pack::new("cas/pack/one", &[1000, 2000, 3000]),
         Pack::new("cas/pack/two", &[1500, 2500, 3500]),
     );
-    for pack in [&one, &two] {
-        let bytes = Bytes::copy_from_slice(pack.bytes());
-        upstream.put(&pack.key, bytes).await.unwrap();
-    }
+    let store = cold.store(Capabilities::default());
+    let mut objects: Vec<(String, Bytes)> = [&one, &two]
+        .iter()
+        .map(|pack| (pack.key.clone(), Bytes::copy_from_slice(pack.bytes())))
+        .collect();
     let [(first, list), (sidecar, l2)] = tree_objects(&one);
-    upstream.put(&first, Bytes::from(list)).await.unwrap();
-    upstream.put(&sidecar, Bytes::from(l2)).await.unwrap();
+    objects.push((first.clone(), Bytes::from(list)));
+    objects.push((sidecar, Bytes::from(l2)));
     let alone = list_of(&two).encode();
     let second = tree_list_key(&alone);
-    upstream.put(&second, Bytes::from(alone)).await.unwrap();
+    objects.push((second.clone(), Bytes::from(alone)));
+    // The read path asks the cold store what an object is before the cache reads it from the
+    // upstream, so the cold store holds every object the upstream holds.
+    for (key, bytes) in objects {
+        upstream.put(&key, bytes.clone()).await.unwrap();
+        let object = ObjectKey::new(key).unwrap();
+        store.put_new(&object, bytes, None).await.unwrap();
+    }
 
     // The 200 GiB budget of the file fits the file system the node is told it has.
     let disk = FakeDisk::new();

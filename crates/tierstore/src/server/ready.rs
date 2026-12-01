@@ -45,7 +45,7 @@ impl Server {
     #[doc(hidden)]
     #[must_use]
     pub fn put_permits_free(&self) -> usize {
-        self.puts.available_permits()
+        self.puts.free_count()
     }
 
     /// The connections that are open now, those that wait for a request included.
