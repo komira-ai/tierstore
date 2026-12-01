@@ -435,10 +435,10 @@ pub fn hosted_commands() -> Vec<String> {
     build_commands(mac)
 }
 
-/// Whether `value` is the one `uses:` of a local path the lint lets a workflow name: [`CALL`] in
-/// artifacts.yml.
+/// Whether `value` is a `uses:` of a local path the lint lets a workflow name: [`CALL`] in
+/// artifacts.yml, and [`super::mac_check::CALL`] in release.yml.
 pub fn local_call_allowed(file: &str, value: &str) -> bool {
-    file == "artifacts.yml" && value == CALL
+    (file == "artifacts.yml" && value == CALL) || super::mac_check::local_call_allowed(file, value)
 }
 
 /// Whether the job `job` is [`CALLER`] as it must be for the pull-request rule: a call of
