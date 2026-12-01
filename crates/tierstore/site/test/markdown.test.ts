@@ -197,8 +197,9 @@ test('llms-full.txt that leaves a page out, lists it out of order, or holds othe
   assert.deepEqual(llms(appended), ['llms-full.txt: the text after the line naming index.md is not index.md']);
   const tail = copyTree(dist, 'md-full-tail');
   plant(tail, 'llms-full.txt', /\n$/, '\nA line added at the end.\n');
-  assert.equal(llms(tail).length, 1);
-  assert.match(llms(tail)[0], /^llms-full\.txt: the text after the line naming docs\/examples\/[a-z-]+\.md is not docs\/examples\/[a-z-]+\.md$/);
+  // The last page of llms.txt is the one whose section ends the file.
+  const last = [...read(tail, 'llms.txt').matchAll(/^- \[[^\]]+\]\(https:\/\/tierstore\.dev\/([^)]+\.md)\)/gm)].map((m) => m[1]).pop();
+  assert.deepEqual(llms(tail), [`llms-full.txt: the text after the line naming ${last} is not ${last}`]);
   const edited = copyTree(dist, 'md-full-edited');
   plant(edited, 'llms-full.txt', '(https://tierstore.dev/docs/keys.md) -->\n\n# Keys and roles\n', '(https://tierstore.dev/docs/keys.md) -->\n\n# Keys and roles, edited\n');
   assert.deepEqual(llms(edited), ['llms-full.txt: the text after the line naming docs/keys.md is not docs/keys.md']);
