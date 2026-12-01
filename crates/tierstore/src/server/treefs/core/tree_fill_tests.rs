@@ -106,6 +106,15 @@ impl Drop for Opens {
     }
 }
 
+/// Lets every fill go on when dropped, so that a test that fails with a fill held ends.
+struct Permitted(Arc<Upstream>);
+
+impl Drop for Permitted {
+    fn drop(&mut self) {
+        self.0.permit_verb("fill", 1 << 20);
+    }
+}
+
 /// The lines a lookup said of its attaches.
 fn said(log: &Logged) -> Vec<String> {
     let text = log.text();
@@ -229,21 +238,24 @@ fn a_fill_tree_that_fails_leaves_the_manifests_to_the_read() {
         .lock()
         .unwrap()
         .insert(child.clone(), "upstream 503".to_owned());
-    rig.upstream.gate_manifests();
+    rig.upstream.gate_verb("fill");
     let log = Logged::default();
     let found = std::thread::scope(|scope| {
         let upstream = Arc::clone(&rig.upstream);
         let _driver = scope.spawn(move || {
-            let opens = Opens(upstream);
-            let up = &opens.0;
+            let permitted = Permitted(upstream);
+            let up = &permitted.0;
             // The root, then the two directories of the first level, which fail or not as they
-            // are set to.
-            up.permit_manifests(1);
-            up.wait_for_manifest_fills(3);
-            up.permit_manifests(2);
+            // are set to. The permits go to the fills in the order they were received, so that
+            // the read's own fill, the fourth, cannot take one of the two before the fills of
+            // the tree have used them.
+            up.permit_verb("fill", 1);
+            up.wait_for_verb("fill", 3);
+            up.permit_verb("fill", 2);
             // The fill of the tree has failed: the next fill is the read's own, for the
-            // directory the fill of the tree failed at. The upstream gives it now.
-            up.wait_for_manifest_fills(4);
+            // directory the fill of the tree failed at. It is held until the failure below is
+            // taken away, and goes on when `permitted` is dropped.
+            up.wait_for_verb("fill", 4);
             let _ = up.failing.lock().unwrap().remove(&child);
         });
         let _logging = logged(&log, tracing::Level::INFO);
