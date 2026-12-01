@@ -579,7 +579,7 @@ impl FakeManager {
     /// receiving thread's notice of a message; the limit of 120 s, a hang guard as `within`'s is,
     /// only turns a message that never comes into a failure that names it instead of a hang.
     pub(in crate::server::treefs) fn wait_for_text(&self, text: &str) {
-        let (_, result) = self
+        let (messages, result) = self
             .arrived
             .wait_timeout_while(
                 locked(&self.messages),
@@ -588,6 +588,7 @@ impl FakeManager {
             )
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(!result.timed_out(), "{text:?} never reached the manager");
+        drop(messages);
     }
 
     /// Takes the descriptors that came with the first message whose text is `text`.
