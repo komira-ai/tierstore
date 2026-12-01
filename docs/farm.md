@@ -197,8 +197,9 @@ refuses them apart.
 
 ## Time limits
 
-Every step of `farm.yml` and of `macos-farm.yml`, the two workflows that reach the build farm, has
-a `timeout-minutes` of its own, under its job's, so no step can hang the job to its limit. The
+Every step of `farm.yml`, `mac-check.yml` and `macos-farm.yml`, the three workflows that reach the
+build farm, has a `timeout-minutes` of its own, under its job's, so no step can hang the job to its
+limit. The
 workflow lint holds it (`crates/xtask/tests/workflows/farm_steps.rs`): in any workflow with a step
 that uses farm-connect or buck2-farm or runs `cargo xtask mac-farm`, every job with steps has a
 whole-number `timeout-minutes` and every step one of its own from 1 and under the job's; and no
@@ -211,7 +212,9 @@ percentile), farm-connect 1.6, every other step 0.3 or less. `macos-farm.yml` ha
 caller in `artifacts.yml` was skipped in all 49 of its runs among the 60 newest successful pushes),
 so its steps' bounds come from the same steps elsewhere: checkout and `rustup toolchain install`
 0.2 minutes at most, `Compile xtask` (cold, no cache) 1.0 in `artifacts.yml`'s `version` job, and
-the farm step keeps its bound.
+the farm step keeps its bound. `mac-check.yml` (the black-box test of a release's macOS build, called
+by `release.yml`) has never run either: its steps reuse `farm.yml`'s bounds, and the test step's 90
+minutes is a bound chosen under the job's 120, not a measurement.
 
 | workflow | step | longest green run | bound (minutes) |
 |---|---|---|---|
@@ -221,6 +224,12 @@ the farm step keeps its bound.
 | | Connect to the farm (its own wait for the farm is at most 20) | 1.6 | 30 |
 | | `cargo xtask farm-check` | new | 10 |
 | | `buck2 build //:ci` through buck2-farm | 45.2 | 120 |
+| | Stop buck2 | new | 5 |
+| `mac-check.yml` (job 120) | checkout, `rustup toolchain install`, komira's sources, Build assert_remote, the download of `release-assets`, the arguments of the test | never run | 10 |
+| | Compile xtask, Install buck2 | 0.3 | 20 |
+| | Install Zig | new | 10 |
+| | Connect to the farm | 1.6 | 30 |
+| | the black-box test of the macOS release through buck2-farm | never run | 90 |
 | | Stop buck2 | new | 5 |
 | `macos-farm.yml` (job 90) | checkout, `rustup toolchain install`, the tailnet join, the two uploads | 0.2 | 10 |
 | | Compile xtask | 1.0 | 20 |

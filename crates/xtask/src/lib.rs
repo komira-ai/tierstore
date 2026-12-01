@@ -131,17 +131,20 @@ enum Verb {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Package one binary and its SBOM as release assets in `--out`.
+    /// Package one binary, and its SBOM when given, as release assets in `--out`.
     Package {
         /// The binary; its file name is the asset's name.
         #[arg(long)]
         binary: PathBuf,
-        /// Its CycloneDX SBOM.
+        /// Its CycloneDX SBOM; without it only the tarball is written.
         #[arg(long)]
-        sbom: PathBuf,
+        sbom: Option<PathBuf>,
         /// The third-party licence notice (`licenses`) to put in the tarball beside the binary.
         #[arg(long)]
         licenses: Option<PathBuf>,
+        /// The one directory the tarball's entries are below (`<dir>/<binary>`).
+        #[arg(long)]
+        dir: Option<String>,
         /// The platform it was built for.
         #[arg(long, value_enum)]
         platform: package::Platform,
@@ -398,6 +401,9 @@ enum ReleaseVerb {
     /// Build, package and check the macOS release files of a commit into `dist/` and `pkg/`, as
     /// artifacts.yml's macOS job does, in one command (run on a farm Mac by `mac-farm`).
     MacosAssets(release::macos_assets::Args),
+    /// The arguments of the black-box test of a release's macOS build on a farm Mac, from the
+    /// release's files and the farm's properties, for `mac-check.yml`.
+    MacCheckArgs(release::mac_check_args::Args),
     /// The installer pkg of the macOS binary, `<out>/tierstore-<version>-macos-arm64.pkg`
     /// (unsigned; run on macOS, where `pkgbuild` and `productbuild` are).
     MacosPkg {
@@ -633,10 +639,19 @@ fn run(cli: Cli) -> Result<Vec<String>, Error> {
             binary,
             sbom,
             licenses,
+            dir,
             platform,
             commit,
             out,
-        } => package::package_with(&binary, &sbom, licenses.as_deref(), platform, &commit, &out),
+        } => package::package_with(
+            &binary,
+            sbom.as_deref(),
+            licenses.as_deref(),
+            dir.as_deref(),
+            platform,
+            &commit,
+            &out,
+        ),
         Verb::Sums(SumsVerb::Assemble {
             dir,
             expect,
@@ -805,6 +820,9 @@ fn run(cli: Cli) -> Result<Vec<String>, Error> {
                 out: &out,
             },
         ),
+        Verb::Release(ReleaseVerb::MacCheckArgs(args)) => {
+            release::mac_check_args::mac_check_args(&args)
+        }
         Verb::Release(ReleaseVerb::MacosAssets(args)) => {
             release::macos_assets::macos_assets(&args, &root, Path::new(&cargo_program()))
         }

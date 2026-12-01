@@ -6,8 +6,9 @@
 //! (`cargo xtask mac-farm ... -- xtask release macos-assets ...`, docs/mac-farm.md), where a
 //! workflow's steps cannot run: an action is one command.
 //!
-//! The steps write `dist/` (the tarball, the SBOM, the hostkeeper package, the tap tarball and
-//! `SHA256SUMS.macos-arm64`) and `pkg/` (the unsigned installer), the two outputs the farm job
+//! The steps write `dist/` (the tarball, the SBOM, the hostkeeper package, the tap tarball, the
+//! tarball of the Mac check of the release (`tierstore-mac-check-<commit>-macos-arm64.tar.gz`,
+//! with no SBOM) and `SHA256SUMS.macos-arm64`) and `pkg/` (the unsigned installer), the two outputs the farm job
 //! brings back and uploads as the hosted job does; `--scratch` takes what the hosted job writes
 //! to `$RUNNER_TEMP`. A step that fails ends the run, naming the step; nothing after it runs.
 //!
@@ -26,6 +27,7 @@ use clap::Args as ClapArgs;
 
 use crate::Error;
 use crate::package::Platform;
+use crate::release::{MAC_CHECK, MAC_CHECK_DIR};
 
 /// The Rust target of the macOS build.
 pub const TARGET: &str = "aarch64-apple-darwin";
@@ -135,6 +137,9 @@ pub fn steps(version: &str, commit: &str, scratch: &str) -> Vec<Step> {
     let hostkeeper_binary =
         format!("{hostkeeper}/packages/tierstore/{package_version}/bin/tierstore");
     let stage = format!("{scratch}/pkg-root");
+    let mac_check_binary = format!("target/{TARGET}/release/{MAC_CHECK}");
+    let mac_check_metadata = format!("{scratch}/mac-check-metadata.json");
+    let mac_check_licenses = format!("{scratch}/mac-check-licenses.txt");
     vec![
         run(Program::Cargo, &["cyclonedx", "--version"]),
         run(
@@ -326,6 +331,66 @@ pub fn steps(version: &str, commit: &str, scratch: &str) -> Vec<Step> {
                 version,
                 "--binary",
                 &binary,
+            ],
+        ),
+        run(
+            Program::Cargo,
+            &[
+                "build",
+                "--locked",
+                "--release",
+                "--target",
+                TARGET,
+                "-p",
+                "tierstore-blackbox",
+                "--bin",
+                MAC_CHECK,
+            ],
+        ),
+        Step::Run {
+            program: Program::Cargo,
+            args: [
+                "metadata",
+                "--locked",
+                "--format-version",
+                "1",
+                "--manifest-path",
+                "crates/tierstore-blackbox/Cargo.toml",
+                "--filter-platform",
+                TARGET,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            stdout: Some(mac_check_metadata.clone()),
+        },
+        run(
+            Program::Xtask,
+            &[
+                "licenses",
+                "--metadata",
+                &mac_check_metadata,
+                "--package",
+                "tierstore-blackbox",
+                "--out",
+                &mac_check_licenses,
+            ],
+        ),
+        run(
+            Program::Xtask,
+            &[
+                "package",
+                "--binary",
+                &mac_check_binary,
+                "--licenses",
+                &mac_check_licenses,
+                "--dir",
+                MAC_CHECK_DIR,
+                "--platform",
+                platform,
+                "--commit",
+                commit,
+                "--out",
+                "dist",
             ],
         ),
     ]

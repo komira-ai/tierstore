@@ -9,15 +9,16 @@
 //! and `fake-s3 listen=<address> ...`. A program that ends first is an error naming its exit.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process};
 
 use crate::clock::Stopwatch;
+use crate::start_line::copy;
 
 /// The bytes a [`fill`] writes at a time.
 const FILL_CHUNK: usize = 1 << 20;
@@ -243,31 +244,6 @@ impl Drop for Process {
             let _ = self.child.wait();
         }
     }
-}
-
-/// Copies `stdout` line by line to `log`, sending the first line with a `listen=` word and the
-/// address it names.
-fn copy(stdout: Option<ChildStdout>, mut log: File, sent: &mpsc::Sender<(String, String)>) {
-    let mut first = true;
-    let lines = stdout
-        .map(BufReader::new)
-        .into_iter()
-        .flat_map(BufRead::lines);
-    for line in lines.map_while(Result::ok) {
-        let _ = writeln!(log, "{line}");
-        if let Some(listen) = listen_of(&line).filter(|_| first) {
-            first = false;
-            let listen = listen.to_owned();
-            let _ = sent.send((line, listen));
-        }
-    }
-}
-
-/// The address of the word `listen=<address>` of `line`.
-fn listen_of(line: &str) -> Option<&str> {
-    line.split_whitespace()
-        .find_map(|word| word.strip_prefix("listen="))
-        .filter(|address| !address.is_empty())
 }
 
 /// The resident memory a `/proc/<pid>/status` text names, in bytes.

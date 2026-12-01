@@ -41,7 +41,7 @@ const MAC_STEP: &str =
     "job package, step 5 (The macOS release files, built and checked on a farm Mac)";
 
 #[test]
-fn the_workflows_that_reach_the_farm_are_farm_yml_and_macos_farm_yml() {
+fn the_workflows_that_reach_the_farm_are_farm_yml_mac_check_yml_and_macos_farm_yml() {
     // Catches: a farm workflow the bound rule does not see (so its steps could go unbounded), or
     // one it sees that does not reach the farm (a tailnet join alone is not the build farm).
     let reaching: Vec<String> = workflows()
@@ -49,7 +49,7 @@ fn the_workflows_that_reach_the_farm_are_farm_yml_and_macos_farm_yml() {
         .filter(|(_, text)| reaches_farm(&load(text).expect("parses")))
         .map(|(file, _)| file)
         .collect();
-    assert_eq!(reaching, ["farm.yml", "macos-farm.yml"]);
+    assert_eq!(reaching, ["farm.yml", "mac-check.yml", "macos-farm.yml"]);
 }
 
 #[test]

@@ -1,19 +1,24 @@
 //! The Mac the check runs on: its programs, its files, the check's loopback upstream (the S3
 //! service of `objstore_s3::s3::fake`, on a runtime of its own for as long as the check runs),
-//! the node's S3 front and provider socket, and the clock.
+//! the node's process, S3 front and provider socket, and the clock.
 
-use std::io::Write as _;
+use std::fs::File;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use hyper::Method;
 use objstore_s3::s3::fake::FakeS3;
+use rustix::process::{Pid, kill_process};
 
-use super::{Asked, Mac, Ran};
+use super::{Asked, Exit, Mac, Ran, Signal, Started};
 use crate::clock::Stopwatch;
 use crate::provider::{Bounds, Provider, Refusal};
+use crate::start_line::copy;
 use crate::tree::Tree;
 use tierstore_trees_api::provider::v1::Source;
 
@@ -24,6 +29,8 @@ pub(crate) struct RealMac {
     began: Stopwatch,
     /// The client of the provider's socket, kept across calls as the agent keeps its connection.
     provider: Option<(PathBuf, Provider)>,
+    /// The node's process, once started.
+    node: Option<Child>,
 }
 
 impl RealMac {
@@ -43,6 +50,7 @@ impl RealMac {
             upstream,
             began: Stopwatch::start(),
             provider: None,
+            node: None,
         })
     }
 
@@ -59,6 +67,18 @@ impl RealMac {
     }
 }
 
+impl Drop for RealMac {
+    /// A node still running when the check ends is killed: the job ends with no process of it.
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.node
+            && matches!(child.try_wait(), Ok(None))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// A refusal as the agent takes it.
 fn asked(refusal: &Refusal) -> Asked {
     if refusal.fails_the_start() {
@@ -68,9 +88,29 @@ fn asked(refusal: &Refusal) -> Asked {
     }
 }
 
+/// How a process ended, from its status.
+fn exit_of(status: ExitStatus) -> Exit {
+    // Unix gives a status or a signal, never neither.
+    status
+        .code()
+        .map_or_else(|| Exit::Signal(status.signal().unwrap_or(0)), Exit::Code)
+}
+
+/// The first line of the file `path`, for a message: `: <line>`, or nothing.
+fn first_line(path: &Path) -> String {
+    File::open(path)
+        .ok()
+        .and_then(|file| BufReader::new(file).lines().next())
+        .and_then(Result::ok)
+        .map_or_else(String::new, |line| format!(": {line}"))
+}
+
 impl Mac for RealMac {
-    fn is_root(&self) -> bool {
-        rustix::process::geteuid().is_root()
+    fn ids(&self) -> (u32, u32) {
+        (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        )
     }
 
     fn run(&mut self, program: &str, args: &[&str]) -> Result<Ran, String> {
@@ -102,15 +142,8 @@ impl Mac for RealMac {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(failed)
     }
 
-    fn list(&mut self, dir: &Path) -> Result<Vec<String>, String> {
-        let failed = |why: std::io::Error| format!("{}: {why}", dir.display());
-        let mut names = std::fs::read_dir(dir)
-            .map_err(failed)?
-            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(failed)?;
-        names.sort();
-        Ok(names)
+    fn make_dir(&mut self, dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|why| format!("{}: {why}", dir.display()))
     }
 
     fn is_dir(&mut self, path: &Path) -> bool {
@@ -150,6 +183,87 @@ impl Mac for RealMac {
             self.runtime
                 .block_on(crate::http::call(address, Method::GET, path, Vec::new()))?;
         Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    fn start(
+        &mut self,
+        program: &Path,
+        args: &[&str],
+        logs: &Path,
+        within: Duration,
+    ) -> Result<Started, String> {
+        let name = program.display();
+        let log = |end: &str| {
+            let path = logs.join(format!("tierstore.{end}"));
+            std::fs::create_dir_all(logs)
+                .and_then(|()| File::options().create(true).append(true).open(&path))
+                .map_err(|why| format!("{}: {why}", path.display()))
+        };
+        let (out, err) = (log("out")?, log("err")?);
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(err)
+            .spawn()
+            .map_err(|why| format!("{name} could not be started: {why}"))?;
+        let (sent, lines) = mpsc::channel();
+        let stdout = child.stdout.take();
+        std::thread::spawn(move || copy(stdout, out, &sent));
+        match lines.recv_timeout(within) {
+            Ok((line, front)) => {
+                self.node = Some(child);
+                Ok(Started { line, front })
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(format!(
+                    "{name} printed no start line within {}s, and was killed",
+                    within.as_secs()
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // Its standard output closed: it ended, or it closed that and runs on, and then
+                // it is killed, so the wait has a bound. (Killing one that ended changes nothing
+                // of the status it ended with.)
+                let _ = child.kill();
+                let status = child
+                    .wait()
+                    .map_or_else(|why| why.to_string(), |status| exit_of(status).to_string());
+                Err(format!(
+                    "{name} {status} before its start line{}",
+                    first_line(&logs.join("tierstore.err"))
+                ))
+            }
+        }
+    }
+
+    fn signal(&mut self, signal: Signal) -> Result<(), String> {
+        let child = self.node.as_ref().ok_or("the node was not started")?;
+        let sent = match signal {
+            Signal::Usr2 => rustix::process::Signal::USR2,
+            Signal::Term => rustix::process::Signal::TERM,
+            Signal::Kill => rustix::process::Signal::KILL,
+        };
+        kill_process(Pid::from_child(child), sent)
+            .map_err(|why| format!("{signal:?} to the node: {why}"))
+    }
+
+    fn ended(&mut self) -> Option<Exit> {
+        let child = self.node.as_mut()?;
+        child.try_wait().ok().flatten().map(exit_of)
+    }
+
+    fn tail(&mut self, path: &Path, lines: usize) -> Vec<String> {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let all: Vec<&str> = text.lines().collect();
+        all[all.len().saturating_sub(lines)..]
+            .iter()
+            .map(|line| (*line).to_owned())
+            .collect()
     }
 
     fn prepare(&mut self, socket: &Path, source: &Source, tree: &str) -> Result<(), Asked> {
