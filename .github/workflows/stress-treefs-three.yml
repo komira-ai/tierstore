@@ -1,0 +1,63 @@
+# Throwaway: runs three treefs tests many times under CPU load, before and after their fix. Never merged.
+name: stress-treefs-three
+on:
+  push:
+    branches: [stress/treefs-three-race]
+permissions: {}
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  stress:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref:
+          - 48a3b6b18374565273d1921b38c22a0e0d5d41b7
+          - b2c7e3fc64f9ecee083975bf085787464c953c23
+        test:
+          - server::treefs::core::live::tests::a_request_that_finds_the_cache_read_only_fails_and_the_announcement_stays_owed
+          - server::treefs::nfs::run::exec_tests::the_control_socket_is_paused_before_the_nfs_connections_are_drained
+          - server::treefs::core::placed::tree_fill_tests::a_fill_tree_that_fails_leaves_the_manifests_to_the_read
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: sudo apt-get install --yes --no-install-recommends fuse3
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-lint-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-lint-
+      - name: Build the test binary
+        run: |
+          cargo test -p tierstore --features s3 --lib --locked --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.kind == ["lib"]) | .executable' > bin.txt
+          cat bin.txt
+      - name: Run the test 100 rounds of 4 copies under 8 CPU hogs
+        run: |
+          set +e +o pipefail
+          bin=$(head -1 bin.txt)
+          name='${{ matrix.test }}'
+          for _ in 1 2 3 4 5 6 7 8; do (while :; do :; done) & done
+          mkdir -p logs
+          for round in $(seq 1 100); do
+            for copy in 1 2 3 4; do
+              timeout 300 "$bin" --exact "$name" --test-threads 1 > "logs/$round-$copy.log" 2>&1 &
+            done
+            wait $(jobs -p | tail -4)
+          done
+          passed=$(grep -l 'test result: ok. 1 passed' logs/*.log | wc -l)
+          failed=$(grep -L 'test result: ok. 1 passed' logs/*.log | wc -l)
+          echo "${{ matrix.ref }} ${name##*::}: runs $(ls logs | wc -l), passed $passed, failed $failed" | tee -a "$GITHUB_STEP_SUMMARY"
+          for f in $(grep -L 'test result: ok. 1 passed' logs/*.log | head -3); do echo "== $f"; grep -m2 'panicked\|left:' "$f"; done
+          kill $(jobs -p)
+          test "$failed" -eq 0
