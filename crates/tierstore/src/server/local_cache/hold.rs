@@ -56,7 +56,7 @@ use super::evict::joined;
 use super::extents;
 use super::metrics::add;
 use super::rescan::{Listing, Snapshot};
-use super::{Inner, LocalCache, layout, locked, pins};
+use super::{Inner, LocalCache, layout, locked};
 
 /// The rounds a take makes at most to remove the files of the names noted while it ran.
 const MAX_ROUNDS: u32 = 8;
@@ -297,18 +297,8 @@ impl Inner {
         self.config.path.join(LOCK)
     }
 
-    /// One try of the lock, and the write of the pins file if the cache holds the lock and the
-    /// file is due; see [`LocalCache::tick`].
+    /// One try of the lock; see [`LocalCache::tick`].
     pub(super) fn tick(&self) -> io::Result<Tick> {
-        let outcome = self.try_lock();
-        if matches!(outcome, Ok(Tick::Held | Tick::Took)) {
-            self.save_pins(false);
-        }
-        outcome
-    }
-
-    /// One try of the lock.
-    fn try_lock(&self) -> io::Result<Tick> {
         let mut standing = locked(&self.hold.standing);
         if let Standing::Holding(file) = &*standing {
             if file.is_current() {
@@ -402,8 +392,7 @@ impl Inner {
                     listing.discarded + removed,
                 );
                 let distrust = |hex: &str| pending.overflowed || pending.names.contains(hex);
-                let mut index = extents::build_index(root, found, partials, &distrust);
-                pins::restore(&self.config, &mut index, &listing.renamed);
+                let index = extents::build_index(root, found, partials, &distrust);
                 let held = (index.len(), index.partials.len());
                 *locked(&self.index) = index;
                 *forgotten = Forgotten::default();
@@ -571,6 +560,19 @@ impl LocalCache {
         }
     }
 
+    /// The mode of the cache now, and each time it changes: the mount provider's socket and the
+    /// put ingest serve while the cache is read-write and only then.
+    pub(in crate::server) fn watch_mode(&self) -> watch::Receiver<Mode> {
+        self.inner.hold.subscribe()
+    }
+
+    /// The receivers [`LocalCache::watch_mode`] made that are not dropped: for a test that waits
+    /// for a request to watch the mode.
+    #[cfg(test)]
+    pub(in crate::server) fn mode_watchers(&self) -> usize {
+        self.inner.hold.watchers()
+    }
+
     /// One try of the lock, which blocks the thread for as long as the scan it may run takes:
     /// call it from a thread that may block. A cache that holds the lock checks that the lock
     /// file is still the one at the path ([`Tick::Held`], or [`Tick::Lost`] if it is not); a
@@ -586,10 +588,10 @@ impl LocalCache {
         self.inner.tick()
     }
 
-    /// Calls [`tick`](Self::tick) every `interval` until `halt` is notified, and then writes the
-    /// pins file, as the cache gives up the lock. A tick runs on a
-    /// thread that may block, so nothing waits on the lock inside a request or on the runtime.
-    /// What a tick changed, and what went wrong, is said on stderr.
+    /// Calls [`tick`](Self::tick) every `interval` until `halt` is notified, which is the cache
+    /// giving up the lock. A tick runs on a thread that may block, so nothing waits on the lock
+    /// inside a request or on the runtime. What a tick changed, and what went wrong, is said on
+    /// stderr.
     pub async fn hold(&self, interval: Duration, halt: Arc<Notify>) {
         loop {
             tokio::select! {
@@ -609,8 +611,6 @@ impl LocalCache {
             #[cfg(test)]
             self.inner.trace_after_tick();
         }
-        // Halted: the cache gives up the lock, and the next holder reads the pins.
-        self.inner.save_pins(true);
     }
 }
 

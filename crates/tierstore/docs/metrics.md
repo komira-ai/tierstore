@@ -54,7 +54,6 @@ Every name in this section starts with `tierstore_cache_`; the text below shorte
 
 What they do not count:
 
-- A fill that the file system asks of the cache (see [operations](operations.md#fills-for-the-file-system)), in this process, is counted as any fill is: in `fills_total`, in `fill_failures_total` under its reason, in `fills_skipped_total` when it finds no room, and in `upstream_reads_total` and `upstream_bytes_read_total`. It is a read of no client, so it counts no hit, miss or bytes served.
 - A key the cache is not set to keep (outside every keep policy, or under a reserved prefix) is passed through to the upstream. It counts bytes under `bytes_served_upstream` and is neither a hit nor a miss.
 - A miss counts once for each reader. Readers that share one fill each count a miss, and the fill counts once.
 - A GET of the S3 front of a key that is not held counts its miss before its one GET of the upstream, whatever the upstream answers. A ranged GET of an object over the whole-object limit is passed through: it fills nothing and counts bytes under `bytes_served_upstream`. Any other GET of a key that is not held counts its miss before the fill starts, so a failed fill still shows as a miss. A file that could not be read from disk is a miss on the paths that count one.
@@ -116,20 +115,17 @@ These four are gauges, measured when `/metricz` is read.
 
 ### Fills and extents
 
-The fills that the file system and the S3 front share, and the entries by extents (see [fills for the file system](operations.md#fills-for-the-file-system)). The hydrate and release calls, the holds and the prefetch queue were removed with their series (see [operations](operations.md#the-hydrate-and-release-calls-were-removed)).
+The fills of the S3 front, and the entries by extents. The hydrate and release calls, the holds and the prefetch queue were removed with their series (see [operations](operations.md#the-hydrate-and-release-calls-were-removed)).
 
 | name | type | labels | increments when |
 |---|---|---|---|
-| `tierstore_cache_fill_joins_total` | counter | `path`: `mount`, `s3` | a fill the file system asked of the cache (`mount`) or a read of the S3 front joined a fill that was running instead of starting one |
-| `tierstore_cache_fill_socket_waiting` | gauge | none | fills the file system asks of the cache (blob, manifest and range fills) waiting now for a permit of `fill_socket_concurrency`; counts down when the request gets a permit, is answered `busy` or is dropped |
-| `tierstore_cache_fill_socket_running` | gauge | none | fills that hold a permit of `fill_socket_concurrency` now (the size of the pool less its free permits) |
-| `tierstore_cache_upstream_reads_in_flight` | gauge | none | HEADs and GETs the cache has sent the upstream and not had answered: a GET counts until its body has been read; a call that is dropped counts down. Requests waiting in `tierstore_cache_fill_socket_waiting` while this is 0 for a long time are a stall of the cache itself (see [fills for the file system](operations.md#fills-for-the-file-system)) |
-| `tierstore_cache_fill_socket_busy_total` | counter | none | fills the file system asked of the cache answered `busy` because no permit of `fill_socket_concurrency` came free within `fill_socket_wait` |
+| `tierstore_cache_fill_joins_total` | counter | `path`: `mount`, `s3` | a read of the S3 front (`s3`) joined a fill that was running instead of starting one (`mount` is no longer counted: no read of the file system joins a fill, and its series stays at 0) |
+| `tierstore_cache_upstream_reads_in_flight` | gauge | none | HEADs and GETs the cache has sent the upstream and not had answered: a GET counts until its body has been read; a call that is dropped counts down |
 | `tierstore_cache_extent_entries` | gauge | none | the packs the cache holds only some ranges of (entries by extents, in `extents-v1/` beside `obj/`); `tierstore_cache_objects` does not count them |
 | `tierstore_cache_extent_bytes` | gauge | none | the bytes those entries have filled, each counted once; they are in `tierstore_cache_bytes`, in the budget and in the marks |
 | `tierstore_cache_extent_fills_total` | counter | none | ranges filled from the upstream and hashed against the digest the caller gave |
 | `tierstore_cache_extent_fill_bytes_total` | counter | none | the bytes those fills added to the cache (a byte a held range has is not added again) |
-| `tierstore_cache_extent_fill_failures_total` | counter | `reason`: `upstream`, `mismatch`, `short`, `no_space`, `busy`, `read_only`, `io`, `changed`, `aborted` | a fill of a range left nothing: the upstream failed or has no such pack, the bytes did not hash to the digest, the upstream gave another length, the range does not fit the budget or the critical mark, no permit of the file system's fill pool came free in `fill_socket_wait`, this process does not hold the lock of the cache directory, the directory could not be written, the entry was removed or replaced while it was read, or the task did not end |
+| `tierstore_cache_extent_fill_failures_total` | counter | `reason`: `upstream`, `mismatch`, `short`, `no_space`, `busy`, `read_only`, `io`, `changed`, `aborted` | a fill of a range left nothing: the upstream failed or has no such pack, the bytes did not hash to the digest, the upstream gave another length, the range does not fit the budget or the critical mark, every permit of `max_concurrent_fills` was taken, this process does not hold the lock of the cache directory, the directory could not be written, the entry was removed or replaced while it was read, or the task did not end |
 | `tierstore_cache_extent_joins_total` | counter | none | a request for a range joined a fill of the same range that was running |
 | `tierstore_cache_extent_held_total` | counter | none | a request for a range found it in the cache (an entry by extents or the whole pack) and asked the upstream nothing |
 | `tierstore_cache_extent_promotions_total` | counter | none | an entry filled to the whole pack and was moved into `obj/` as an ordinary object |
@@ -347,7 +343,7 @@ release counts into yet stays at 0.
 The series of "The build-node cache (v1)" above change as follows, and the cache gains the series
 of the sections after this one. They all start with `tierstore_cache_`.
 
-- Each family gets one `# TYPE` line, before its samples: a counter, or a gauge for `tierstore_cache_bytes`, `tierstore_cache_objects`, `tierstore_cache_fs_free_bytes`, `tierstore_cache_staging_files`, `tierstore_cache_fill_socket_waiting`, `tierstore_cache_fill_socket_running`, `tierstore_cache_upstream_reads_in_flight` and `tierstore_cache_mode`. `tierstore_cache_discarded_at_start_total` is declared a counter that is set once, when the cache is opened.
+- Each family gets one `# TYPE` line, before its samples: a counter, or a gauge for `tierstore_cache_bytes`, `tierstore_cache_objects`, `tierstore_cache_fs_free_bytes`, `tierstore_cache_staging_files`, `tierstore_cache_upstream_reads_in_flight` and `tierstore_cache_mode`. `tierstore_cache_discarded_at_start_total` is declared a counter that is set once, when the cache is opened.
 - A read of a kept key that the cache does not serve is one miss on every path, counted right after the lookup and before any call the read itself makes to the upstream (only the HEAD that checks an old hit, with `local_cache.revalidate_after`, comes before the lookup): a ranged GET whose size HEAD to the upstream then fails, a ranged GET of an object over the whole-object limit, a fill that then fails, and every miss of a read-only cache. So a ranged GET whose HEAD fails now counts a miss. A range past the end of a held object is still neither a hit nor a miss.
 - The bytes the cache fetched from the upstream are `tierstore_cache_upstream_bytes_read_total`, in the next section.
 

@@ -1,12 +1,10 @@
 //! The counters of the local cache, shown by `GET /metricz` in the Prometheus text format.
 
 use std::fmt::Write as _;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Error, ShortObjects};
 
-use super::stall::BusyLog;
 use super::{LocalCache, locked};
 
 /// Why a fill did not leave an object in the cache.
@@ -148,8 +146,9 @@ pub(super) enum Call {
 /// The label of each [`Call`], in the order of the enum.
 const CALLS: [&str; 4] = ["get", "head", "list", "list_uploads"];
 
-/// The label of the path of each read that joined a fill that was running, in the order of
-/// [`Counters::joined`]'s argument: the core (the mount), then the S3 front.
+/// The label of the path of each read that joined a fill that was running: the file system's
+/// (`mount`, which no read of the file system has joined since it reads through the read path
+/// of `[cache]`, so its series stays at 0), then the S3 front's.
 const JOIN_PATHS: [&str; 2] = ["mount", "s3"];
 
 /// The kind of a family that only goes up (or is set once, when the cache is opened).
@@ -196,16 +195,13 @@ const EVICTIONS: &str = "tierstore_cache_evictions_total";
 const REVALIDATIONS: &str = "tierstore_cache_revalidations_total";
 const MODE: &str = "tierstore_cache_mode";
 const FILL_JOINS: &str = "tierstore_cache_fill_joins_total";
-const FILL_SOCKET_WAITING: &str = "tierstore_cache_fill_socket_waiting";
-const FILL_SOCKET_RUNNING: &str = "tierstore_cache_fill_socket_running";
 const UPSTREAM_READS_IN_FLIGHT: &str = "tierstore_cache_upstream_reads_in_flight";
-const FILL_SOCKET_BUSY: &str = "tierstore_cache_fill_socket_busy_total";
 const UPSTREAM_SHORT_OBJECTS: &str = "tierstore_cache_upstream_short_objects_total";
 const UPSTREAM_FAILED_ABORTS: &str = "tierstore_cache_upstream_failed_aborts";
 const UPSTREAM_ABORTS_DROPPED: &str = "tierstore_cache_upstream_failed_aborts_dropped_total";
 
 /// The families of one sample, with their kinds, in the order `/metricz` shows them.
-pub(super) const PLAIN: [(&str, &str); 32] = [
+pub(super) const PLAIN: [(&str, &str); 29] = [
     (HITS, COUNTER),
     (MISSES, COUNTER),
     (BYTES_SERVED_LOCAL, COUNTER),
@@ -234,10 +230,7 @@ pub(super) const PLAIN: [(&str, &str); 32] = [
     (OBJECTS, GAUGE),
     (FS_FREE_BYTES, GAUGE),
     (STAGING_FILES, GAUGE),
-    (FILL_SOCKET_WAITING, GAUGE),
-    (FILL_SOCKET_RUNNING, GAUGE),
     (UPSTREAM_READS_IN_FLIGHT, GAUGE),
-    (FILL_SOCKET_BUSY, COUNTER),
 ];
 
 /// The families of one sample for each value of a label: the name, the kind, the name of the
@@ -312,14 +305,8 @@ pub struct Counters {
     pub(super) staging_files: AtomicU64,
     /// The reads that joined a fill that was running instead of starting one, by path.
     joins: [AtomicU64; JOIN_PATHS.len()],
-    /// The requests of the core that wait for a permit now (a gauge).
-    pub(super) socket_waiting: AtomicU64,
     /// The HEADs and GETs sent to the upstream and not answered yet (a gauge).
     pub(super) upstream_in_flight: AtomicU64,
-    /// The requests of the core answered `busy`.
-    pub(super) socket_busy: AtomicU64,
-    /// When a line about those answers was last said.
-    pub(super) busy_log: Mutex<BusyLog>,
 }
 
 /// One more of `counter`.
@@ -411,16 +398,15 @@ impl Counters {
         read(&self.evictions[why as usize])
     }
 
-    /// Counts a read that joined a fill that was running, of the S3 front if `s3`, else of the
-    /// core.
-    pub(super) fn joined(&self, s3: bool) {
-        bump(&self.joins[usize::from(s3)]);
+    /// Counts a read of the S3 front that joined a fill that was running.
+    pub(super) fn joined(&self) {
+        bump(&self.joins[1]);
     }
 
-    /// The reads of the S3 front (`s3`) or of the core that joined a running fill.
+    /// The reads of the S3 front that joined a running fill.
     #[cfg(test)]
-    pub(super) fn joins(&self, s3: bool) -> u64 {
-        read(&self.joins[usize::from(s3)])
+    pub(super) fn joins(&self) -> u64 {
+        read(&self.joins[1])
     }
 
     /// The text of `/metricz`, with the gauges the caller measured now. Each family has one
@@ -431,7 +417,6 @@ impl Counters {
         cache_objects: u64,
         fs_free_bytes: u64,
         read_write: bool,
-        socket_running: u64,
     ) -> String {
         let mut text = String::new();
         // In the order of `PLAIN`, which holds the name and the kind of each.
@@ -465,10 +450,7 @@ impl Counters {
             cache_objects,
             fs_free_bytes,
             read(&self.staging_files),
-            read(&self.socket_waiting),
-            socket_running,
             read(&self.upstream_in_flight),
-            read(&self.socket_busy),
         ];
         for ((name, kind), value) in PLAIN.iter().zip(plain) {
             let _ = writeln!(text, "# TYPE {name} {kind}");
@@ -516,13 +498,9 @@ impl LocalCache {
             let index = locked(&inner.index);
             (index.partials.len() as u64, index.partials.bytes())
         };
-        let mut text = inner.counters.render(
-            bytes,
-            objects as u64,
-            free,
-            read_write,
-            inner.socket_running(),
-        );
+        let mut text = inner
+            .counters
+            .render(bytes, objects as u64, free, read_write);
         text.push_str(&short_objects(inner.upstream.short_objects()));
         text.push_str(&inner.extents.counters.render(entries, filled));
         text.push_str(&inner.starts.render());

@@ -9,12 +9,22 @@ use super::super::hold::Trace;
 use super::super::layout::{self, name_of};
 use super::super::metrics::read;
 use super::super::pack_testing::Pack;
+use super::super::pin_set::Owner;
 use super::super::testing::{Rig, digest, pattern};
 use super::super::{Disk, SystemDisk, locked};
 use super::files::{data_of, meta_of};
 use super::fill_tests::{data, fill, pack_in};
 use super::{RangeWant, Span};
 use crate::{Backend, ByteRange, Op};
+
+/// Takes away every pin of `tree` of `mount`; gives the number of blobs it pinned.
+fn unpin(rig: &Rig, mount: &str, tree: &str) -> usize {
+    let owner = Owner {
+        mount: mount.to_owned(),
+        tree: tree.to_owned(),
+    };
+    locked(&rig.cache.inner.index).pins.unpin(&owner)
+}
 
 /// The names of every file under `dir`, relative to it, sorted.
 fn files_under(dir: &std::path::Path) -> Vec<String> {
@@ -93,20 +103,20 @@ async fn a_pack_is_pinned_once_for_every_tree_and_the_pin_follows_its_bytes() {
     let rig = Rig::new("tsext-pins");
     let pack = pack_in(&rig).await;
     let key = [name_of(&pack.key).hex];
-    let answer = rig.cache.pin("m", "t1", &key).unwrap();
+    let answer = rig.cache.inner.pin("m", "t1", &key).unwrap();
     assert_eq!((answer.pinned, answer.absent), (0, 1));
     fill(&rig, &pack, 0, 1000).await.unwrap();
-    assert_eq!(rig.cache.pin("m", "t1", &key).unwrap().pinned, 1);
-    assert_eq!(rig.cache.pin("m", "t2", &key).unwrap().pinned, 1);
+    assert_eq!(rig.cache.inner.pin("m", "t1", &key).unwrap().pinned, 1);
+    assert_eq!(rig.cache.inner.pin("m", "t2", &key).unwrap().pinned, 1);
     assert_eq!(rig.cache.pinned_bytes(), 1000);
     fill(&rig, &pack, 1000, 3000).await.unwrap();
     assert_eq!(rig.cache.pinned_bytes(), 3000);
-    assert_eq!(rig.cache.unpin("m", "t1").unwrap(), 1);
+    assert_eq!(unpin(&rig, "m", "t1"), 1);
     assert_eq!(rig.cache.pinned_bytes(), 3000);
     fill(&rig, &pack, 3000, 6000).await.unwrap();
     assert!(rig.has_file(&pack.key));
     assert_eq!(rig.cache.pinned_bytes(), 6000);
-    assert_eq!(rig.cache.unpin("m", "t2").unwrap(), 1);
+    assert_eq!(unpin(&rig, "m", "t2"), 1);
     assert_eq!(rig.cache.pinned_bytes(), 0);
 }
 
@@ -117,7 +127,11 @@ async fn an_entry_over_the_pin_limit_is_not_pinned() {
     let rig = Rig::with("tsext-pin-limit", |config| config.pin_limit = 500);
     let pack = pack_in(&rig).await;
     fill(&rig, &pack, 0, 1000).await.unwrap();
-    let answer = rig.cache.pin("m", "t", &[name_of(&pack.key).hex]).unwrap();
+    let answer = rig
+        .cache
+        .inner
+        .pin("m", "t", &[name_of(&pack.key).hex])
+        .unwrap();
     assert_eq!((answer.pinned, answer.refused), (0, 1));
     assert_eq!(rig.cache.pinned_bytes(), 0);
 }
@@ -131,7 +145,10 @@ async fn an_ordinary_read_never_serves_a_hole() {
     let rig = Rig::new("tsext-read");
     let pack = pack_in(&rig).await;
     fill(&rig, &pack, 1000, 3000).await.unwrap();
-    rig.cache.pin("m", "t", &[name_of(&pack.key).hex]).unwrap();
+    rig.cache
+        .inner
+        .pin("m", "t", &[name_of(&pack.key).hex])
+        .unwrap();
     let gets = rig.calls(Op::Get);
     let held = rig
         .cache
@@ -275,7 +292,10 @@ async fn a_delete_through_the_cache_removes_the_entry() {
     let rig = Rig::writing("tsext-delete");
     let pack = pack_in(&rig).await;
     fill(&rig, &pack, 1000, 3000).await.unwrap();
-    rig.cache.pin("m", "t", &[name_of(&pack.key).hex]).unwrap();
+    rig.cache
+        .inner
+        .pin("m", "t", &[name_of(&pack.key).hex])
+        .unwrap();
     rig.cache.delete(&pack.key).await.unwrap();
     assert_eq!(rig.cache.extents_held(), (0, 0));
     assert!(!data(&rig, &pack).exists());
@@ -399,12 +419,15 @@ async fn a_pinned_entry_or_one_being_filled_is_not_evicted() {
     rig.disk.set_space(1_000_000, 1_000_000);
     let pack = pack_in(&rig).await;
     fill(&rig, &pack, 0, 1000).await.unwrap();
-    rig.cache.pin("m", "t", &[name_of(&pack.key).hex]).unwrap();
+    rig.cache
+        .inner
+        .pin("m", "t", &[name_of(&pack.key).hex])
+        .unwrap();
     let pass = rig.cache.evict();
     assert_eq!((pass.evicted, pass.pin_skips), (0, 1));
     assert_eq!(rig.cache.extents_held(), (1, 1000));
 
-    rig.cache.unpin("m", "t").unwrap();
+    unpin(&rig, "m", "t");
     let hex = name_of(&pack.key).hex;
     let object = super::super::locked(&rig.cache.inner.index)
         .partials

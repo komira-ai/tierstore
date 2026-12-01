@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::Meta;
 
 use super::extents::ExtentTable;
-use super::layout::{Origin, Whole};
+use super::layout::Whole;
 use super::pin_set::PinSet;
 
 /// One object.
@@ -24,8 +24,6 @@ pub(super) struct Entry {
     checked: Option<u64>,
     /// The place in the order of use.
     used: u64,
-    /// Where the bytes came from: an entry of origin `span` is not an object of the upstream.
-    pub(super) origin: Origin,
     /// The time of last change of the data file when a scan found it, in milliseconds: the seed
     /// of the order, kept so that the index can be made again from this one (see
     /// [`Index::listed`]). Zero for an object the cache put in itself.
@@ -77,27 +75,15 @@ impl Index {
     /// Adds the object `hex`, as the most recently used; replaces one of that name. `checked` is
     /// when the upstream was last seen to hold this version of it (see [`Entry::checked`]).
     pub(super) fn insert(&mut self, hex: &str, meta: (u64, String, u64), checked: Option<u64>) {
-        self.insert_from(hex, meta, checked, Origin::Object);
+        self.insert_seeded(hex, meta, checked, 0);
     }
 
-    /// [`insert`](Self::insert) of an object of the given origin.
-    pub(super) fn insert_from(
-        &mut self,
-        hex: &str,
-        meta: (u64, String, u64),
-        checked: Option<u64>,
-        origin: Origin,
-    ) {
-        self.insert_seeded(hex, meta, checked, origin, 0);
-    }
-
-    /// [`insert_from`](Self::insert_from), with `seed` as the seed of the order.
+    /// [`insert`](Self::insert), with `seed` as the seed of the order.
     fn insert_seeded(
         &mut self,
         hex: &str,
         (size, tag, modified): (u64, String, u64),
         checked: Option<u64>,
-        origin: Origin,
         seed: u64,
     ) {
         let _ = self.detach(hex);
@@ -109,7 +95,6 @@ impl Index {
             modified,
             checked,
             used,
-            origin,
             seed,
         };
         self.order.insert(used, hex.to_owned());
@@ -119,7 +104,7 @@ impl Index {
         self.pins.resize(hex, size);
     }
 
-    /// Adds an object a scan found on the disk, as [`insert_from`](Self::insert_from) does with no
+    /// Adds an object a scan found on the disk, as [`insert`](Self::insert) does with no
     /// time of check (how long ago the upstream last held this version is not known), keeping
     /// the time of its data file as the seed of the order.
     pub(super) fn insert_found(&mut self, listed: Whole) {
@@ -128,10 +113,9 @@ impl Index {
             size,
             tag,
             modified,
-            origin,
             used,
         } = listed;
-        self.insert_seeded(&hex, (size, tag, modified), None, origin, used);
+        self.insert_seeded(&hex, (size, tag, modified), None, used);
     }
 
     /// The objects whose names `wanted` says yes to, as a scan of their files would list them:
@@ -144,7 +128,6 @@ impl Index {
                 size: entry.size,
                 tag: entry.tag.clone(),
                 modified: entry.modified,
-                origin: entry.origin,
                 used: entry.seed,
             })
             .collect()

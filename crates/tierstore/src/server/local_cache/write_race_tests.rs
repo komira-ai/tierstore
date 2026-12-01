@@ -7,8 +7,6 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 
-use super::LocalCache;
-use super::source::{Blob, FillError};
 use super::testing::{Rig, digest, pattern};
 use crate::{Backend, Error};
 
@@ -157,74 +155,25 @@ async fn a_wait_for_an_event_that_never_comes_fails_with_what_it_waited_for() {
     until("the gate parked", || false).await;
 }
 
-/// Fills the object `cas/l/<sha>` of 300 bytes, whole, as a request of the core for the one blob it
-/// holds is.
-async fn fill_whole(cache: &LocalCache, sha: &str) -> Result<(), FillError> {
-    let from = format!("cas/l/{sha}");
-    cache
-        .fill_blob(&Blob {
-            sha256: sha,
-            size: 300,
-            from: &from,
-            offset: 0,
-        })
-        .await
-}
-
-/// Asserts that a delete that comes while a socket fill of `cas/l/<sha256>` holds every byte of
-/// the object leaves nothing in the cache: the fill answers `changed`, no entry, data file or
-/// staged file is left, and the mark and the fill's place are gone, so the key written again is
-/// filled by the next request. Without the mark the fill keeps the deleted object and reads serve it.
-#[tokio::test]
-async fn a_socket_fill_that_a_delete_overtakes_does_not_keep_the_object() {
-    let rig = Rig::writing("tscache-race-socket");
-    let bytes = pattern(300);
-    let sha = digest(&bytes);
-    let key = format!("cas/l/{sha}");
-    rig.put(&key, &bytes).await;
-    let parked = rig.tamper.hold_key_after_read(&key);
-    let (cache, wanted) = (rig.cache.clone(), sha.clone());
-    let filling = tokio::spawn(async move { fill_whole(&cache, &wanted).await });
-    until("the fill read the object and parked", || {
-        rig.tamper.parked() >= 1
-    })
-    .await;
-
-    assert_eq!(rig.cache.delete(&key).await, Ok(()));
-    parked.add_permits(16);
-    assert_eq!(filling.await.unwrap(), Err(FillError::Changed));
-    assert_eq!(rig.cache.held(), (0, 0));
-    assert!(!rig.has_file(&key));
-    assert_eq!(rig.staged_files(), 0);
-    assert!(super::locked(&rig.cache.inner.flights).is_empty());
-    assert!(super::locked(&rig.cache.inner.invalidated).is_empty());
-
-    rig.put(&key, &bytes).await;
-    assert_eq!(fill_whole(&rig.cache, &sha).await, Ok(()));
-    assert_eq!(rig.cache.held(), (300, 1));
-}
-
-/// Asserts that a delete during a fill that the S3 path started and the fill socket joined marks
-/// that one fill, and that both are told the object is gone: the reader of the S3 path gets
-/// `NotFound`, the request of the socket gets `changed`, nothing is kept, and the mark and the
-/// place in the table leave with the fill. There is one fill of the name now, so the mark has one
-/// owner.
+/// Asserts that a delete during a fill that one read started and another joined marks that one
+/// fill, and that both are told the object is gone: both reads get `NotFound`, nothing is kept,
+/// and the mark and the place in the table leave with the fill. There is one fill of the name, so
+/// the mark has one owner.
 #[tokio::test]
 async fn a_delete_marks_the_one_fill_of_the_key_whoever_joined_it() {
     let rig = Rig::writing("tscache-race-both");
     let bytes = pattern(300);
     let key = content_key(&bytes);
-    let sha = digest(&bytes);
     let hex = super::layout::name_of(&key).hex;
     rig.put(&key, &bytes).await;
     let parked = rig.tamper.hold_key_after_read(&key);
     let (cache, name) = (rig.cache.clone(), key.clone());
     let reader = tokio::spawn(async move { cache.get(&name, None).await });
     until("the S3 fill parked", || rig.tamper.parked() >= 1).await;
-    let (cache, wanted) = (rig.cache.clone(), sha.clone());
-    let socket = tokio::spawn(async move { fill_whole(&cache, &wanted).await });
-    until("the socket request joined the fill", || {
-        super::locked(&rig.cache.inner.flights).len() == 1 && rig.tamper.parked() >= 1
+    let (cache, name) = (rig.cache.clone(), key.clone());
+    let joiner = tokio::spawn(async move { cache.get(&name, None).await });
+    until("the second read joined the fill", || {
+        rig.cache.counters().joins() == 1
     })
     .await;
     assert_eq!(rig.cache.delete(&key).await, Ok(()));
@@ -232,7 +181,8 @@ async fn a_delete_marks_the_one_fill_of_the_key_whoever_joined_it() {
     parked.add_permits(16);
     let read = reader.await.unwrap();
     assert!(matches!(read, Err(Error::NotFound(_))), "{read:?}");
-    assert_eq!(socket.await.unwrap(), Err(FillError::Changed));
+    let joined = joiner.await.unwrap();
+    assert!(matches!(joined, Err(Error::NotFound(_))), "{joined:?}");
     assert!(!rig.cache.inner.is_invalidated(&hex));
     assert!(super::locked(&rig.cache.inner.flights).is_empty());
     assert_eq!(rig.cache.held(), (0, 0));

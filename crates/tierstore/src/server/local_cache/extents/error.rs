@@ -2,8 +2,6 @@
 
 use crate::Error;
 
-use super::super::source::status_of;
-
 /// Why [`LocalCache::fill_range`](super::super::LocalCache::fill_range) kept nothing. The text
 /// is the word the caller reports.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -32,7 +30,7 @@ pub enum RangeError {
     /// The range does not fit the budget, or would take the cache past its critical mark.
     #[error("no space")]
     NoSpace,
-    /// No permit of the pool of `fill_socket_concurrency` came free in time.
+    /// Every permit of `max_concurrent_fills` was taken.
     #[error("busy")]
     Busy,
     /// This process does not hold the lock of the cache directory, or lost it during the fill.
@@ -48,6 +46,18 @@ pub enum RangeError {
     /// The task of the fill panicked or was cancelled.
     #[error("aborted")]
     Aborted,
+}
+
+/// The HTTP status that stands for `error` of the upstream.
+fn status_of(error: &Error) -> u16 {
+    match error {
+        Error::NotFound(_) => 404,
+        Error::Reserved(_) | Error::Denied(_) => 403,
+        Error::InvalidKey(_) | Error::InvalidSegment(_) => 400,
+        Error::Unsupported(_) => 501,
+        Error::Unavailable(_) | Error::SlowDown(_) => 503,
+        _ => 500,
+    }
 }
 
 impl From<Error> for RangeError {

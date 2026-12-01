@@ -52,8 +52,6 @@ const LOCAL_CACHE_KEYS: &[&str] = &[
     "revalidate_after",
     "head_before_put",
     "fill_socket",
-    "fill_socket_concurrency",
-    "fill_socket_wait",
     "put_ingest",
 ];
 

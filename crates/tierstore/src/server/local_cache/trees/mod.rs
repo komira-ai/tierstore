@@ -48,9 +48,9 @@
 //! # Pins
 //!
 //! A tree pins each pack it reads files from, once however many files it has in it, as the owner
-//! `("tree", <T>)` of the cache's pin table ([`LocalCache::pin`]'s, with a mount id of the cache's
-//! own): the pins are in memory, are not in the cache's pins file, and the store takes them again
-//! when it reads the directory. A pack the cache does not hold is not pinned; [`TreeStore::pin`]
+//! `("tree", <T>)` of the cache's pin table (module `pins`, with a mount id of the cache's own):
+//! the pins are in memory, in no file, and the store takes them again when it reads the
+//! directory. A pack the cache does not hold is not pinned; [`TreeStore::pin`]
 //! pins what the cache holds now, and [`TreeStore::mark_ready`] says that every range is held.
 //!
 //! # A start, and the lock
@@ -61,7 +61,7 @@
 //! cache takes the lock (at a tick, or handed over by the process before it), the take reads the
 //! directory again before the cache says read-write (`LocalCache::before_read_write`), keeping
 //! the attachments and reads the store had: a request that waits for the write role (the mount's
-//! opens and reads, the provider, the fill socket) finds every placement the holder made, also
+//! opens and reads, the provider) finds every placement the holder made, also
 //! those it made after this store was opened. The loop reads it again if that read failed.
 
 mod config;

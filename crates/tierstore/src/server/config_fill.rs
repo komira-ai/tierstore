@@ -1,9 +1,10 @@
-//! The keys of `[local_cache]` that the fill socket of a build node had: `local_cache.fill_socket`,
+//! The key of `[local_cache]` that the fill socket of a build node had: `local_cache.fill_socket`,
 //! read and ignored with a line on stderr (no fill socket is served: the file system of an `fs`
 //! interface calls the cache in this process, `docs/design/one-service.md` section 5), so that a
-//! file written for a release that served one still starts; and `fill_socket_concurrency` and
-//! `fill_socket_wait`, which keep their names and bound the fills the file system asks for
-//! (`config_cache_tuning.rs`).
+//! file written for a release that served one still starts. Its two sizing keys,
+//! `fill_socket_concurrency` and `fill_socket_wait`, are not read at all: the file system reads
+//! through the read path of `[cache]`, so no pool of fills is left for them to size, and each is
+//! warned about as a key this release does not know (`config_unknown.rs`).
 
 use super::config_cache::LocalCacheTable;
 

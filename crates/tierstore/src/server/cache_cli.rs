@@ -658,8 +658,7 @@ pub(super) async fn serve_front(
     let (watcher, oci_stopped) = stop_watcher(stop, Arc::clone(&server), oci_drain, fronts.lb_wait);
     // One Notify for each loop: `notify_one` wakes one waiter, and keeps the wake for a loop that
     // is not waiting just now.
-    let halts: [Arc<Notify>; 9] = [
-        Arc::new(Notify::new()),
+    let halts: [Arc<Notify>; 8] = [
         Arc::new(Notify::new()),
         Arc::new(Notify::new()),
         Arc::new(Notify::new()),
@@ -675,7 +674,6 @@ pub(super) async fn serve_front(
         scrub_halt,
         trees_halt,
         provider_halt,
-        watch_halt,
         ingest_halt,
         fs_halt,
         _,
@@ -714,10 +712,6 @@ pub(super) async fn serve_front(
             .scrub(loops.per_tick, loops.min_round, every, scrub_halt)
             .await;
         tracing::debug!("tierstore: scrub ended");
-    };
-    let watching = async {
-        cache.watch_fills(watch_halt).await;
-        tracing::debug!("tierstore: fill watchdog ended");
     };
     let sweeping = async {
         if let Some(trees) = &trees {
@@ -760,7 +754,7 @@ pub(super) async fn serve_front(
         let _unmounted = (fs_halt, failed);
         Ok::<Option<Handing>, Error>(None)
     };
-    let ((drained, oci_cut), (), (), (), (), (), (), (), (), mounted) = tokio::join!(
+    let ((drained, oci_cut), (), (), (), (), (), (), (), mounted) = tokio::join!(
         serving,
         beside,
         maintaining,
@@ -768,7 +762,6 @@ pub(super) async fn serve_front(
         scrubbing,
         sweeping,
         providing,
-        watching,
         ingesting,
         mounting
     );

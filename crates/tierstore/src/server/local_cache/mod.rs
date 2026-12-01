@@ -48,18 +48,6 @@
 //! into `obj/` with a create-only link, so a name appears whole or not at all (layout:
 //! [`layout`]). A fill that fails is counted by reason and removed.
 //!
-//! # Fills for the file system
-//!
-//! The file system's core asks for blobs by calling the cache in this process
-//! (`treefs/in_process.rs`): `source` fills a blob that lies inside a larger
-//! upstream object, ranged, as the entry named by `<sha256>` (the entry of the object
-//! `cas/l/<sha256>`, of origin `span`), and a whole `cas/l/<sha256>`, with the same fetch as every
-//! fill. Those fills have their own permits (`fill_socket_concurrency`) and wait for one up to
-//! `fill_socket_wait`; they never take one of `max_concurrent_fills`, and the S3 path never takes
-//! theirs. There is one table of running fills for both paths: a request for a digest that has a
-//! fill running, whichever path started it, joins it and takes no permit. A cache that does not
-//! hold the lock fills nothing for the core.
-//!
 //! # A read of `get_stream`
 //!
 //! A reader of the fill is given the bytes as the fill writes them (see `stream.rs`): every read
@@ -118,8 +106,8 @@
 //! until the cache is down to `low_water` percent and the free space is back at the floor. The order of use is in
 //! memory, seeded at start from the files' times and written back to them (`utimensat`, once per object per pass
 //! however often it was used) so that a restart keeps it. An object with more than one link is in use by another tree:
-//! it is skipped, counted, and stays charged to the budget. So is an object that a tree pins (module `pins`), counted
-//! separately. Files in `.stage/` are never evicted and are removed at start.
+//! it is skipped, counted, and stays charged to the budget. So is an object that a created tree pins (module `pins`),
+//! counted separately. Files in `.stage/` are never evicted and are removed at start.
 //!
 //! # The lock and read-only mode
 //!
@@ -159,8 +147,6 @@ mod scrub;
 mod selfcheck;
 pub(in crate::server) mod served;
 mod settle;
-mod source;
-mod stall;
 mod starts;
 mod stream;
 mod tee;
@@ -184,6 +170,8 @@ mod front_tests;
 mod hit_tests;
 #[cfg(test)]
 mod hold_tests;
+#[cfg(test)]
+mod in_flight_tests;
 #[cfg(test)]
 mod keep_head_tests;
 #[cfg(test)]
@@ -227,11 +215,7 @@ mod short_object_tests;
 #[cfg(test)]
 mod size_tests;
 #[cfg(test)]
-mod source_tests;
-#[cfg(test)]
 mod stale_index_tests;
-#[cfg(test)]
-mod stall_tests;
 #[cfg(test)]
 mod start_tests;
 #[cfg(test)]
@@ -276,7 +260,7 @@ pub use disk::{Disk, Space, SystemDisk};
 pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
 pub use metrics::Counters;
-pub use pins::{PinAnswer, PinError};
+pub use pins::PinAnswer;
 pub use scrub::{Every, SCRUB_MIN_ROUND, SCRUB_RATE, SCRUB_TICK, ScrubPass, Scrubber, Ticker};
 pub use selfcheck::{LocalTierFailure, check_local};
 
@@ -288,7 +272,6 @@ use layout::{Name, name_of};
 use metrics::bump;
 pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
 use revalidate::Verdict;
-pub use source::{Blob, FillError};
 pub(super) use starts::prepare_times::Step as PrepareStep;
 pub(super) use starts::provider_unavailable::Unavailable;
 use stream::eager;
@@ -313,13 +296,6 @@ pub const PASS_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a cache waits between two tries of the lock of its directory, unless the settings say
 /// otherwise.
 pub const LOCK_INTERVAL: Duration = Duration::from_secs(1);
-
-/// The fills of the core that may run at once, unless the settings say otherwise.
-pub const FILL_SOCKET_CONCURRENCY: usize = 16;
-
-/// How long a request of the core waits for a permit of its pool, unless the settings say
-/// otherwise.
-pub const FILL_SOCKET_WAIT: Duration = Duration::from_secs(60);
 
 /// The keeps of a put that may run at once, unless the settings say otherwise.
 pub const MAX_CONCURRENT_KEEPS: usize = 8;
@@ -353,8 +329,8 @@ pub struct CacheConfig {
     pub low_water: u8,
     /// The percent of the budget above which a fill is skipped.
     pub critical: u8,
-    /// The most bytes of objects that trees may pin (see [`LocalCache::pin`]); a pin that would
-    /// take the pinned bytes over it is refused. Half the budget unless the settings say otherwise.
+    /// The most bytes of objects that created trees may pin (see the module `pins`); a pin that
+    /// would take the pinned bytes over it is refused. Half the budget unless the settings say otherwise.
     pub pin_limit: u64,
     /// The percent of the file system that is kept free: below it a pass evicts.
     pub free_floor: u8,
@@ -368,13 +344,6 @@ pub struct CacheConfig {
     /// The most fills that run at once. A miss that finds all of them running is served from
     /// the upstream and keeps nothing. At least one (0 is read as 1).
     pub max_concurrent_fills: usize,
-    /// The most fills that the core's requests run at once: a pool of its own, which the S3 path's
-    /// `max_concurrent_fills` never draws on. A request that finds them all running waits for one
-    /// (see `fill_socket_wait`). At least one (0 is read as 1).
-    pub fill_socket_concurrency: usize,
-    /// The longest a request of the core waits for a permit of its pool before it is
-    /// answered `busy`.
-    pub fill_socket_wait: Duration,
     /// The most create-only puts that are copied to the stage directory at once, apart from the
     /// fills. A put that finds them all running is not kept. At least one (0 is read as 1).
     pub max_concurrent_keeps: usize,
@@ -437,8 +406,6 @@ impl CacheConfig {
             fill_chunk: FILL_CHUNK,
             whole_limit: WHOLE_FILL_LIMIT,
             max_concurrent_fills: MAX_CONCURRENT_FILLS,
-            fill_socket_concurrency: FILL_SOCKET_CONCURRENCY,
-            fill_socket_wait: FILL_SOCKET_WAIT,
             max_concurrent_keeps: MAX_CONCURRENT_KEEPS,
             keep_wait: KEEP_WAIT,
             keep_deadline: KEEP_DEADLINE,
@@ -511,8 +478,6 @@ pub(super) struct Inner {
     /// One permit for each fill that may run; a fill holds one until it ends, and the copy of a
     /// front GET until its body ends and its bytes are written (module `tee`).
     permits: Arc<Semaphore>,
-    /// One permit for each fill of the core that may run; a request waits for one.
-    source_permits: Arc<Semaphore>,
     /// One permit for each put that may be copied to the stage directory; held until it ends.
     keeps: Arc<Semaphore>,
     /// The fills of ranges of packs and their counters (see `extents`).
@@ -622,13 +587,9 @@ impl LocalCache {
         let (scanned, snapshot) = rescan::open_scan(&config, &counters, &*clock, writable)?;
         let found: Vec<layout::Whole> = scanned.found.into_iter().map(Into::into).collect();
         let partials = extents::scan(&config, &counters, &found, writable);
-        let mut index = extents::build_index(&config.path, found, partials, &|_| false);
-        if writable {
-            pins::restore(&config, &mut index, &scanned.renamed);
-        }
+        let index = extents::build_index(&config.path, found, partials, &|_| false);
         let permits = Arc::new(Semaphore::new(config.max_concurrent_fills.max(1)));
         let keeps = Arc::new(Semaphore::new(config.max_concurrent_keeps.max(1)));
-        let source_permits = Arc::new(Semaphore::new(config.fill_socket_concurrency.max(1)));
         let inner = Inner {
             upstream,
             disk,
@@ -643,7 +604,6 @@ impl LocalCache {
             stage_prefix: layout::stage_prefix(),
             reserved: AtomicU64::new(0),
             permits,
-            source_permits,
             keeps,
             extents: extents::ExtentState::default(),
             observer,
@@ -874,7 +834,7 @@ impl Backend for LocalCache {
             let offset = range.map_or(0, ByteRange::offset);
             eager(inner.chunked(key, (offset, range.map(ByteRange::size)), None, None))
         };
-        let Some(name) = inner.served_name(key) else {
+        let Some(name) = inner.cacheable(key) else {
             return passed(range).await;
         };
         // An old hit is checked first. An entry that is not the upstream's any more is dropped
@@ -896,7 +856,7 @@ impl Backend for LocalCache {
                 return passed(Some(wanted)).await;
             }
         }
-        match inner.join_or_start(key, &name, fill::Plan::Object, fill::Class::S3) {
+        match inner.join_or_start(key, &name) {
             Ok(pending) => eager(inner.follow(key, range, pending)).await,
             Err(fill::Filled::Kept) => match inner.open_kept(&name, range, false).await? {
                 Some(body) => Ok(body),
@@ -913,7 +873,7 @@ impl Backend for LocalCache {
     async fn head(&self, key: &str) -> Result<Meta, Error> {
         refuse_reserved(key)?;
         let inner = &self.inner;
-        let name = inner.served_name(key);
+        let name = inner.cacheable(key);
         let kept = name.as_ref().and_then(|name| inner.kept(name));
         // A HEAD the index answers is a head hit, and one the upstream answers a head miss.
         let (Some(meta), Some(name)) = (kept, name) else {

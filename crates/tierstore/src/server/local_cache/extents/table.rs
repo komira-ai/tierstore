@@ -161,7 +161,7 @@ impl Index {
     }
 
     /// Takes the entry `hex` out, and leaves its pins (they go to the whole object that replaces
-    /// it, see `Index::insert_from`).
+    /// it, see `Index::insert`).
     pub(in crate::server::local_cache) fn extent_take(&mut self, hex: &str) -> Option<Partial> {
         let entry = self.partials.entries.remove(hex)?;
         self.partials.order.remove(&entry.used);

@@ -788,9 +788,8 @@ impl Inner {
     /// A reader of the S3 front that finds the place taken does not wait: the entry stands for a
     /// keep, which such a reader has no reason to wait for (the keep may be held up by a disk that
     /// hangs, and the object is at the upstream), so it is a fill that is already over, with no
-    /// object: that reader is answered from the upstream and starts no fill. A request of the fill
-    /// socket waits for the place to leave the table (the keep ends within its deadline) and then
-    /// looks again (see [`Pending::keeping`]).
+    /// object: that reader is answered from the upstream and starts no fill (see
+    /// [`Pending::keeping`]).
     fn enter(self: &Arc<Self>, name: &Name) -> Option<Flight> {
         let (pending, gate) = Pending::keeping();
         {
@@ -869,8 +868,8 @@ impl Inner {
         // ownership, which costs a refill of a whole object and never gives wrong bytes: what
         // is removed is a valid object or nothing, and a read that misses goes to the upstream.
         //
-        // The entry may be a blob a mount pinned (a `span` of the same digest: the bytes are
-        // the same by their hash), whose owners keep their pins on the object that replaces it.
+        // The entry may be a pack a created tree pinned, whose owners keep their pins on the
+        // object that replaces it.
         let owners = locked(&self.index).pins.owners_of(&name.hex);
         self.drop_entry(&name.hex);
         let sidecar = Sidecar {

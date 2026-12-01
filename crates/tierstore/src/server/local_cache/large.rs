@@ -416,7 +416,7 @@ impl Inner {
         let Some(large) = self.large.get() else {
             return Ok(None);
         };
-        let Some(name) = self.served_name(key) else {
+        let Some(name) = self.cacheable(key) else {
             return Ok(None);
         };
         {

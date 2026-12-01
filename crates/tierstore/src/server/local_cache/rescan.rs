@@ -12,17 +12,16 @@
 //!
 //! It holds because of how the holder writes the directory: it changes a name in a directory for
 //! every change of an object in it. A publish renames the sidecar in and links the data file, a
-//! removal (a delete, an eviction, a scrub) unlinks them, and the rename of an old fill entry
-//! renames them; a system moves the time of last change of a directory at each. The one change in
+//! removal (a delete, an eviction, a scrub) unlinks them; a system moves the time of last change of a directory at each. The one change in
 //! place is the time of a data file, the record of its recency: it moves no name, so the order of
 //! use of an object in a directory that did not change is the one the open read, and the uses the
 //! holder recorded after the open are not seen, which makes the eviction's order less exact and
 //! changes nothing else.
 //!
 //! The open notes a directory only if every file in it was part of a whole object (a file that is
-//! not is the middle of a publish, or what a process that ended in one left: the take reads the
-//! directory again and deletes it), none of its objects has a key of the previous release's fills
-//! (the take renames those), and its time of last change was at least [`SETTLED_MS`] before the
+//! not is the middle of a publish, or what a process that ended in one left, or an entry that an
+//! earlier release kept for the file system and this one does not, see `layout::is_retired`: the
+//! take reads the directory again and deletes it), and its time of last change was at least [`SETTLED_MS`] before the
 //! cache's clock when the open began to read it. A system stamps a change with a clock that may
 //! be behind the machine's by as much as its granularity (a second on some), so without the
 //! margin a change made just after the open read a directory could carry the very time the open
@@ -145,8 +144,6 @@ pub(super) struct Listing {
     pub listed: Vec<Whole>,
     /// The files that were not part of a whole object and were deleted.
     pub discarded: u64,
-    /// The old fill entries given the name of their digest (see `layout::Scanned::renamed`).
-    pub renamed: HashMap<String, String>,
     /// The directories of objects there are.
     pub dirs: usize,
     /// The directories read again: those that changed since the open, or all of them.
@@ -162,7 +159,6 @@ impl Listing {
         Self {
             listed: scanned.found.into_iter().map(Whole::from).collect(),
             discarded: scanned.discarded,
-            renamed: scanned.renamed,
             dirs: scanned.dirs,
             read_dirs: scanned.dirs,
             read_objects,
@@ -190,9 +186,8 @@ impl Inner {
         let same: HashSet<[u8; 4]> = same.iter().filter_map(|leaf| leaf.digits).collect();
         let kept = locked(&self.index)
             .listed(|hex| layout::digits_of(hex).is_some_and(|digits| same.contains(&digits)));
-        let names: HashSet<&str> = kept.iter().map(|listed| listed.hex.as_str()).collect();
         let changed: Vec<PathBuf> = changed.into_iter().map(|leaf| leaf.path).collect();
-        let scanned = layout::scan_leaves(root, &changed, &|hex| names.contains(hex));
+        let scanned = layout::scan_leaves(root, &changed);
         let mut listing = Listing::of(scanned);
         listing.dirs = dirs;
         listing.listed.extend(kept);

@@ -14,9 +14,8 @@
 //!   whole object in `obj/`) asks the upstream nothing. The fills of one range are one flight:
 //!   a second request for the same `(pack, range, sha256)` joins it, and a request for a range
 //!   that overlaps a running flight of the pack waits for it and looks again, so that no two
-//!   fills write the same bytes of a file. A fill takes a permit of the pool of
-//!   `fill_socket_concurrency` (waited for up to `fill_socket_wait`) and never one of
-//!   `max_concurrent_fills`.
+//!   fills write the same bytes of a file. A fill takes a permit of `max_concurrent_fills`, which
+//!   it does not wait for: it is answered [`RangeError::Busy`] when they are all taken.
 //! - [`LocalCache::fill_parts`] fills several parts of a pack, each with its own digest, in one
 //!   such pass from the first part's start to the last one's end: each part is hashed as its
 //!   bytes pass and recorded as filled if it hashes to its digest, and the bytes between the
@@ -25,9 +24,9 @@
 //! - [`LocalCache::span_of`] says which file holds a range and where: the pack's own file, in
 //!   `obj/` if the pack is whole and in `extents-v1/` if not. Nothing is copied: the span is a
 //!   range of the pack's file.
-//! - A pin of a pack's name ([`LocalCache::pin`], the pins of module `pins`, which are per object
-//!   and count the object's bytes once however many trees pin it) pins an entry by extents for
-//!   the bytes it has filled, and the pin grows when the entry does.
+//! - A pin of a pack's name (the pins of module `pins`, which are per object and count the
+//!   object's bytes once however many trees pin it) pins an entry by extents for the bytes it has
+//!   filled, and the pin grows when the entry does.
 //! - An ordinary ranged read of the pack's key is served from the entry if the range is held
 //!   (and `revalidate_after` is not set), and is otherwise a miss, filled or passed through as it
 //!   is today; the entry is never read for a range it does not hold.

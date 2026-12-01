@@ -279,3 +279,26 @@ fn a_file_is_removed_a_missing_one_is_no_error_and_one_that_cannot_be_is() {
     assert!(remove_if_there(&directory).is_err());
     assert!(directory.is_dir());
 }
+
+/// Asserts that the mode channel follows the lock: a cache that holds it says read-write, one that
+/// waits says read-only, a tick that takes the lock changes it to read-write, and a tick that finds
+/// the lock file replaced to read-only.
+#[tokio::test]
+async fn the_mode_channel_follows_the_lock() {
+    let rig = Rig::new("tsrc-mode");
+    let holder = rig.locked();
+    let waiting = rig.locked();
+    let mut held = holder.watch_mode();
+    let mut modes = waiting.watch_mode();
+    assert_eq!(*held.borrow_and_update(), Mode::ReadWrite);
+    assert_eq!(*modes.borrow_and_update(), Mode::ReadOnly);
+    drop(holder);
+    assert_eq!(waiting.tick().unwrap(), Tick::Took);
+    modes.changed().await.unwrap();
+    assert_eq!(*modes.borrow_and_update(), Mode::ReadWrite);
+    std::fs::remove_file(rig.config.path.join(".lock")).unwrap();
+    assert_eq!(waiting.tick().unwrap(), Tick::Lost);
+    modes.changed().await.unwrap();
+    assert_eq!(*modes.borrow_and_update(), Mode::ReadOnly);
+    assert_eq!(*rig.cache.watch_mode().borrow(), Mode::ReadWrite);
+}

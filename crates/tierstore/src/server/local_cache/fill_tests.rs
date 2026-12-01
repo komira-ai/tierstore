@@ -6,10 +6,10 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use futures::{StreamExt as _, stream};
 
-use super::fill::{Class, Plan};
 use super::layout::{Origin, Sidecar, data_path, meta_path, name_of};
 use super::metrics::{FailedFill, SkippedKeep, read};
 use super::testing::{Quirk, Rig, digest, pattern, until};
+use crate::server::treefs::testing::{Logged, logged};
 use crate::{Backend, Error, Op};
 
 /// The number of entries in the stage directory of the rig.
@@ -379,10 +379,7 @@ async fn a_fill_that_ended_after_the_miss_is_not_run_again() {
     assert_eq!(rig.get("cas/b/obj").await.unwrap().len(), 100);
     let (heads, gets) = (rig.calls(Op::Head), rig.calls(Op::Get));
     let name = name_of("cas/b/obj");
-    let late = rig
-        .cache
-        .inner
-        .join_or_start("cas/b/obj", &name, Plan::Object, Class::S3);
+    let late = rig.cache.inner.join_or_start("cas/b/obj", &name);
     assert_eq!(late.err(), Some(super::fill::Filled::Kept));
     assert_eq!((rig.calls(Op::Head), rig.calls(Op::Get)), (heads, gets));
     assert_eq!(read(&rig.cache.counters().fills), 1);
@@ -616,4 +613,30 @@ async fn a_put_whose_copy_would_take_the_file_system_under_its_floor_is_not_kept
     let made = rig.cache.put_stream("cas/b/kept", Some(50), one(&body));
     assert_eq!(made.await, Ok(()));
     assert_eq!(rig.cache.held(), (50, 1));
+}
+
+/// Asserts that a fill the upstream refuses (an answer 403: the store does not accept this node's
+/// key) is the reader's error, is counted as an upstream error, leaves nothing, and is logged once
+/// with the key of the object read and the store's own answer, its code included, word for word.
+#[tokio::test]
+async fn a_fill_the_upstream_refuses_is_the_readers_error_and_logs_the_store_code() {
+    let rig = Rig::new("tscache-refused");
+    rig.put("cas/b/refused", &pattern(500)).await;
+    let said = "store answered 403 InvalidAccessKeyId: not a key of this store";
+    rig.upstream
+        .fail_next_with(Op::Get, Error::Denied(said.to_owned()));
+    let log = Logged::default();
+    let guard = logged(&log, tracing::Level::WARN);
+    let read = rig.get("cas/b/refused").await;
+    drop(guard);
+    assert_eq!(read, Err(Error::Denied(said.to_owned())));
+    assert_eq!(rig.cache.counters().failures(FailedFill::UpstreamError), 1);
+    assert_eq!((staged(&rig), rig.cache.held()), (0, (0, 0)));
+    let lines: Vec<String> = log.text().lines().map(str::to_owned).collect();
+    assert_eq!(
+        lines,
+        [format!(
+            "tierstore: the upstream refused the read of cas/b/refused: {said}"
+        )]
+    );
 }

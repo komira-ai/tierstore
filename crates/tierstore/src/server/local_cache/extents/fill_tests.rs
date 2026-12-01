@@ -451,15 +451,11 @@ async fn an_overlapping_range_waits_for_the_fill_that_runs() {
     assert_eq!(file[..4000], pack.bytes()[..4000]);
 }
 
-/// Asserts that the pool of the fill socket is waited for, and `busy` is the answer when no
-/// permit comes free in time, with the fill that held the permit not hurt and the entry of the
-/// refused range not made. The clock is paused and moves by itself when every task waits.
-#[tokio::test(start_paused = true)]
+/// Asserts that `busy` is the answer, at once, when every permit of `max_concurrent_fills` is
+/// taken, with the fill that held the permit not hurt and the entry of the refused range not made.
+#[tokio::test]
 async fn a_fill_is_busy_when_no_permit_comes_free() {
-    let rig = Rig::with("tsext-busy", |config| {
-        config.fill_socket_concurrency = 1;
-        config.fill_socket_wait = std::time::Duration::from_secs(5);
-    });
+    let rig = Rig::with("tsext-busy", |config| config.max_concurrent_fills = 1);
     let pack = pack_in(&rig).await;
     let gate = rig.tamper.hold();
     let first = {

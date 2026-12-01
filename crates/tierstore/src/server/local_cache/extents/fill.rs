@@ -18,8 +18,9 @@ use tokio::task::JoinHandle;
 use crate::{ByteRange, Meta};
 
 use super::super::fill::{Published, publish, tagged};
-use super::super::layout::{Name, Origin, Sidecar, is_digest};
+use super::super::layout::{Name, Origin, Sidecar, data_path, is_digest};
 use super::super::metrics::{add, bump};
+use super::super::scrub::identity;
 use super::super::{Inner, LocalCache, locked};
 use super::counts::ExtentCounters;
 use super::error::RangeError;
@@ -200,6 +201,38 @@ impl LocalCache {
 }
 
 impl Inner {
+    /// Whether the object is in the cache, counted as used. An entry whose file is not there (an
+    /// eviction removed it while a fill linked it) or is not the size recorded for it (a power cut
+    /// left it short) is dropped, so that the fill makes it again: only while no fill of the name
+    /// runs and the name is still the file that was found (or still none), so that an object a
+    /// fill put again since the size was read is kept (see `drop_if_unchanged`).
+    pub(in crate::server::local_cache) async fn present(&self, name: &Name) -> bool {
+        let Some(size) = locked(&self.index).get(&name.hex).map(|entry| entry.size) else {
+            return false;
+        };
+        // The file is held open until the drop has looked at the name again, so that its inode
+        // number cannot have been given to a file put on the name meanwhile.
+        let path = data_path(&self.config.path, &name.hex);
+        let found = match tokio::fs::File::open(&path).await {
+            Ok(file) => file.metadata().await.map(|meta| (file, meta)),
+            Err(error) => Err(error),
+        };
+        let lost = match &found {
+            Ok((_, meta)) if meta.len() == size => None,
+            Ok((_, meta)) => Some(Some(identity(meta))),
+            Err(_) => Some(None),
+        };
+        if let Some(found_identity) = lost {
+            #[cfg(test)]
+            self.trace_before_lost_drop();
+            let _ = self.drop_if_unchanged(&name.hex, found_identity);
+            drop(found);
+            return false;
+        }
+        let _ = locked(&self.index).used(&name.hex, self.clock.now());
+        true
+    }
+
     /// See [`LocalCache::fill_range`].
     async fn fill_range(self: &Arc<Self>, want: &RangeWant<'_>) -> Result<(), RangeError> {
         if !self.read_write() {
@@ -379,7 +412,7 @@ impl Inner {
         name: &Name,
         wanted: &Wanted,
     ) -> Result<(), RangeError> {
-        let Some(_permit) = self.socket_permit().await else {
+        let Ok(_permit) = Arc::clone(&self.permits).try_acquire_owned() else {
             return Err(RangeError::Busy);
         };
         // A range that was filled while this waited for its permit is held.
@@ -646,7 +679,7 @@ impl Inner {
             .is_some_and(|entry| entry.serial == serial);
         match published {
             Ok(Published::New) if same => {
-                index.insert_from(hex, kept, Some(self.clock.now()), Origin::Object);
+                index.insert(hex, kept, Some(self.clock.now()));
                 let _ = index.extent_take(hex);
                 files::remove(&self.config.path, hex);
                 bump(&self.extents.counters.promotions);

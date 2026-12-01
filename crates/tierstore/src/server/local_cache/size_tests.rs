@@ -9,8 +9,6 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream;
 
-use super::layout::data_path;
-use super::pack_testing::Pack;
 use super::testing::{Rig, pattern};
 use crate::{Backend as _, ByteRange, Op};
 
@@ -29,20 +27,6 @@ fn cut(path: &std::path::Path, len: u64) {
         .unwrap()
         .set_len(len)
         .unwrap();
-}
-
-/// Asserts the same for a blob inside a larger object: a file cut to a size that is not the
-/// blob's is fetched again by the next fill request, and what is kept is the blob's bytes.
-#[tokio::test]
-async fn a_fill_request_for_a_blob_of_the_wrong_size_fetches_it_again() {
-    let rig = Rig::new("tsize-blob");
-    let pack = Pack::put(&rig, "packs/size", &[800, 2000]).await;
-    rig.cache.fill_blob(&pack.blob(1)).await.unwrap();
-    let file = data_path(&rig.config.path, &pack.blobs[1].0);
-    cut(&file, 0);
-    rig.cache.fill_blob(&pack.blob(1)).await.unwrap();
-    assert_eq!(rig.calls(Op::Get), 2);
-    assert_eq!(std::fs::read(&file).unwrap(), pack.content(1));
 }
 
 /// Asserts that a read is not served from a file whose size is not the recorded one, even when

@@ -21,8 +21,6 @@
 //! keep_deadline        = "60s"
 //! write_through        = false  # true: take writes and send them to the upstream
 //! # fill_socket        = "/var/lib/tierstore/fill.sock"   # read and ignored: no fill socket is served
-//! # fill_socket_concurrency = 16
-//! # fill_socket_wait        = "60s"
 //! # put_ingest              = "/usr/local/tierstore/put"   # a Mac's: needs write_through = true
 //!
 //! [cold_store]                  # the upstream: an S3 endpoint
@@ -217,14 +215,6 @@ pub(super) struct LocalCacheTable {
     /// Read and ignored, with a line on stderr (`config_fill.rs`): no fill socket is served.
     #[serde(default)]
     pub fill_socket: Option<serde::de::IgnoredAny>,
-    /// The most fills of blobs inside larger objects the cache runs at once for the file system
-    /// (1 to 1024, default 16).
-    #[serde(default)]
-    pub fill_socket_concurrency: Option<u32>,
-    /// The longest a fill for the file system waits for one of those fills to come free (1ms to
-    /// 1h, default `60s`).
-    #[serde(default)]
-    pub fill_socket_wait: Option<Dur>,
     /// The root of the put ingest: an absolute path, under which the jobs' put directories are
     /// plain directories `cas/b/<build>/<nonce>` (a Mac's). Left out, nothing is ingested.
     #[serde(default)]

@@ -244,19 +244,16 @@ fn with_cache_line(line: &str) -> String {
     )
 }
 
-/// Asserts that `fill_socket_concurrency` and `fill_socket_wait` size the pool of a combined
-/// node's cache, and that a `local_cache.fill_socket` line, whatever its value, does not change the
-/// node it loads.
+/// Asserts that the keys that sized the pool of the file system's fills (`fill_socket_concurrency`
+/// and `fill_socket_wait`) and a `local_cache.fill_socket` line, whatever its value, do not change
+/// the cache of the combined node they load.
 #[test]
-fn a_combined_node_sizes_its_fill_pool_and_ignores_a_fill_socket_line() {
-    use std::time::Duration;
+fn a_combined_node_ignores_the_fill_socket_keys() {
+    let plain = format!("{:?}", combined(&text()).cache.config);
     let sized = with_cache_line("fill_socket_concurrency = 4\nfill_socket_wait = \"5s\"");
-    let cache = combined(&sized).cache;
-    assert_eq!(cache.config.fill_socket_concurrency, 4);
-    assert_eq!(cache.config.fill_socket_wait, Duration::from_secs(5));
+    assert_eq!(format!("{:?}", combined(&sized).cache.config), plain);
     for value in ["/run/tierstore/fill.sock", "fill.sock"] {
         let named = with_cache_line(&format!("fill_socket = \"{value}\""));
-        let cache = combined(&named).cache;
-        assert_eq!(cache.config.fill_socket_concurrency, 16);
+        assert_eq!(format!("{:?}", combined(&named).cache.config), plain);
     }
 }
