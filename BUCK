@@ -25,3 +25,11 @@ _READ_BY_CRATES = [
     )
     for path in _READ_BY_CRATES
 ]
+
+# The check script of the agent skill, run by //crates/tierstore-blackbox:skill; exported by reference, so it stays at its path.
+export_file(
+    name = "skill_verify",
+    src = ".agents/skills/tierstore/verify.sh",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)

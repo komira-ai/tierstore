@@ -41,12 +41,11 @@ mod linux_only;
 /// The title of the sections that the exists-in-code checks leave out.
 const NOT_YET: &str = "Not in a release yet";
 
-/// Flags of other programs that a page may name (an example of a podman or curl call, and the
-/// `aws s3api` calls of the examples, and the
-/// verify commands of the install guide: `sha256sum -c`, `gh attestation verify` online and with
-/// a bundle and a trusted root, and `cosign verify-blob-attestation`), and the flags of the
-/// verbs (`update-hook`, `format-epoch`, `entries`), which are read before the server's flags and are not among them
-/// (the verbs take the hot tier by `--hot` and its companions, which the server reads from the file),
+/// Flags of other programs that a page may name (a podman or curl call, the `aws s3api` calls of
+/// the examples, the install guide's `sha256sum -c`, `gh attestation verify` online and with a
+/// bundle and a trusted root, and `cosign verify-blob-attestation`); the flags of the verbs
+/// (`update-hook`, `format-epoch`, `entries`, `mcp`), read before the server's flags and not among
+/// them (the hot tier by `--hot` and its companions; the socket and the writes of `mcp stdio`);
 /// and the flag of jobscheduler's agent that names the mount provider's socket.
 const FOREIGN_FLAGS: &[&str] = &[
     "--mount-provider",
@@ -77,11 +76,12 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--marks-bucket",
     "--old-release-fenced",
     "--apply",
+    "--allow-writes",
+    "--socket",
     "--departed",
     "--beat",
     "--beats",
     "--poll",
-    "--key",
     "--hot",
     "--hot-endpoint",
     "--hot-region",
