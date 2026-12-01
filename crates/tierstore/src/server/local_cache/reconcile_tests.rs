@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use super::super::layout::{Origin, Sidecar, Whole, data_path, meta_path, name_of};
 use super::super::pack_testing::Pack;
 use super::super::saved_index::INDEX;
-use super::super::testing::{Rig, digest, pattern, until};
+use super::super::testing::{Rig, digest, pattern, until, wait_advancing};
 use super::super::{LocalCache, Mode, RangeWant, Tick, locked};
 use super::Reconciled;
 use crate::server::lock::Received;
@@ -232,10 +232,11 @@ async fn the_hold_writes_the_index_at_its_end_and_runs_the_check_after_a_load() 
         let (again, halt) = (again.clone(), halt.clone());
         tokio::spawn(async move { again.hold(Duration::from_secs(1), halt).await })
     };
-    // The runtime's clock moves only when this task gives it a wait: the hold's first tick is
-    // after its interval.
-    tokio::time::advance(Duration::from_secs(2)).await;
-    until("the check ran", || indexed(&again, "cas/b/two")).await;
+    // The paused clock is moved at each turn: the hold's first tick is after its interval.
+    wait_advancing("the check ran", Duration::from_millis(100), || {
+        indexed(&again, "cas/b/two")
+    })
+    .await;
     assert!(!again.inner.reconcile_due.load(Ordering::SeqCst));
     halt.notify_one();
     holding.await.unwrap();
