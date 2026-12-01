@@ -290,108 +290,108 @@ async fn abandoning_a_start_with_no_mount_does_nothing() {
 /// process's discard may abort under it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_take_over_from_an_instance_with_no_lock_takes_the_lock_before_ready() {
-    let node = FsNode::new("tsfs-one-no-lock");
+    lockless_take_over("tsfs-one-no-lock-held", true).await;
+    lockless_take_over("tsfs-one-no-lock-free", false).await;
+}
+
+/// A take-over from an instance that offers no lock, on a node of its own called `name`, with the
+/// lock of the mount held by another process (`held`) or free.
+async fn lockless_take_over(name: &str, held: bool) {
+    let node = FsNode::new(name);
     let fs = node.settings("", "", "127.0.0.1:0").fs.unwrap();
     left_state(&fs);
-    let rig = Rig::new("tsfs-one-no-lock-cache", sample());
+    let rig = Rig::new(&format!("{name}-cache"), sample());
     let (device, _kernel) = fakedev::pair();
     let prepared = Prepared::load(&fs).unwrap();
     let running =
         Arc::new(Running::adopt((&fs, &rig.calls()), prepared, device, (None, false)).unwrap());
     let socket = node.dir.path().join("old-handoff.sock");
-    let serve_offer = || {
-        let mount = mount_offered(
-            &running,
-            &fs,
-            (Manager::new(None), Held::default()),
-            (Arc::new(|_| {}), Arc::default()),
-        );
-        let offer = Offer::bind(&socket, Vec::new())
-            .unwrap()
-            .with_ready_wait(WAIT)
-            .with_mount(mount);
-        tokio::spawn(offer.serve())
+    let mount = mount_offered(
+        &running,
+        &fs,
+        (Manager::new(None), Held::default()),
+        (Arc::new(|_| {}), Arc::default()),
+    );
+    let offer = Offer::bind(&socket, Vec::new())
+        .unwrap()
+        .with_ready_wait(WAIT)
+        .with_mount(mount);
+    let serving = tokio::spawn(offer.serve());
+    let handoff = Handoff {
+        socket: socket.clone(),
+        wait: WAIT,
     };
-    let take = || async {
-        let handoff = Handoff {
-            socket: socket.clone(),
+    let want = Want {
+        s3: &[],
+        oci: &[],
+        nfs: &[],
+    };
+    let ask = Ask {
+        mount: Some(MountWant {
+            mountpoint: &fs.mountpoint,
+            control: &fs.control_socket,
             wait: WAIT,
-        };
-        let want = Want {
-            s3: &[],
-            oci: &[],
-            nfs: &[],
-        };
-        let ask = Ask {
-            mount: Some(MountWant {
-                mountpoint: &fs.mountpoint,
-                control: &fs.control_socket,
-                wait: WAIT,
-                device: |_| Ok(()),
-                lock: std::path::Path::new("mount.lock"),
-                prepare: Box::new(|_| Ok(())),
-            }),
-            lock: None,
-            leaves_another_lock: false,
-        };
-        let mut taken = within("the take", take_service(&handoff, &want, ask))
-            .await
-            .unwrap()
-            .expect("an instance answers");
-        let (mount, ready) = (taken.mount.take().expect("the mount"), taken.ready.take());
-        assert!(mount.lock.is_none(), "no lock is offered");
-        let prepared = Prepared::load(&fs).unwrap();
-        let successor =
-            Running::take_over((&fs, &rig.calls()), prepared, mount.device, mount.control).unwrap();
-        Taking {
-            manager: Manager::new(None),
-            kernel: node.kernel(false),
-            lock: Held::default(),
-            mount: Some((
-                fs.clone(),
-                Started {
-                    running: Arc::new(successor),
-                    hung: None,
-                    connection: None,
-                },
-            )),
-            ready,
-        }
+            device: |_| Ok(()),
+            lock: std::path::Path::new("mount.lock"),
+            prepare: Box::new(|_| Ok(())),
+        }),
+        lock: None,
+        leaves_another_lock: false,
     };
-
-    // Another process holds the lock: the mount is not taken over.
-    let other = MountLock::try_take(&fs).unwrap().expect("free");
-    let serving = serve_offer();
-    let taking = take().await;
-    let error = within("the start fails", taking.serve())
+    let other = held.then(|| MountLock::try_take(&fs).unwrap().expect("free"));
+    let mut taken = within("the take", take_service(&handoff, &want, ask))
         .await
-        .err()
-        .expect("the start fails");
-    assert!(
-        error.to_string().contains("another process holds it"),
-        "{error}"
-    );
-    assert!(fs.control_socket.exists());
-    within("the instance serves on", async {
-        while running.reading_now() != Some(true) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
-    assert!(!serving.is_finished(), "the instance was not told ready");
-    serving.abort();
-    drop(other);
-
-    // Free: the start takes the lock, then the mount, and holds the lock.
-    let serving = serve_offer();
-    let taking = take().await;
-    let served = within("the start serves", taking.serve()).await.unwrap();
-    assert!(
-        MountLock::try_take(&fs).unwrap().is_none(),
-        "the taker holds it"
-    );
-    within("the end of the offer", serving).await.unwrap();
-    drop(served);
-    assert!(MountLock::try_take(&fs).unwrap().is_some());
+        .unwrap()
+        .expect("an instance answers");
+    let (mount, ready) = (taken.mount.take().expect("the mount"), taken.ready.take());
+    assert!(mount.lock.is_none(), "no lock is offered");
+    let prepared = Prepared::load(&fs).unwrap();
+    let successor =
+        Running::take_over((&fs, &rig.calls()), prepared, mount.device, mount.control).unwrap();
+    let taking = Taking {
+        manager: Manager::new(None),
+        kernel: node.kernel(false),
+        lock: Held::default(),
+        mount: Some((
+            fs.clone(),
+            Started {
+                running: Arc::new(successor),
+                hung: None,
+                connection: None,
+            },
+        )),
+        ready,
+    };
+    if held {
+        // Another process holds the lock: the mount is not taken over.
+        let error = within("the start fails", taking.serve())
+            .await
+            .err()
+            .expect("the start fails");
+        assert!(
+            error.to_string().contains("another process holds it"),
+            "{error}"
+        );
+        assert!(fs.control_socket.exists());
+        within("the instance serves on", async {
+            while running.reading_now() != Some(true) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(!serving.is_finished(), "the instance was not told ready");
+        serving.abort();
+        drop(other);
+    } else {
+        // Free: the start takes the lock, then the mount, and holds the lock.
+        let served = within("the start serves", taking.serve()).await.unwrap();
+        assert!(
+            MountLock::try_take(&fs).unwrap().is_none(),
+            "the taker holds it"
+        );
+        within("the end of the offer", serving).await.unwrap();
+        drop(served);
+        assert!(MountLock::try_take(&fs).unwrap().is_some());
+    }
     drop(running);
 }
