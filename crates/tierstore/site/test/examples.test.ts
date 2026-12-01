@@ -1,12 +1,13 @@
-// The docs landing page, the examples with their diagrams, and the files for programs (the Markdown of every page,
-// llms.txt and llms-full.txt).
+// The docs landing page, the examples with their diagrams, and the files for programs (the Markdown of every docs page,
+// llms.txt and llms-full.txt; the hand-made pages' Markdown is markdown.test.ts's).
 //
 // Catches: a landing page whose configuration tables differ from the reference (a key that is in configuration.md and
 // not on /docs/, or a changed default that did not reach it); an example page without its diagram, file, commands or
 // limits, or a card that does not link to it; a diagram that cannot be drawn (a box off the grid, an arrow to nothing,
 // words too long for a box) and is not an error; a diagram that needs a script, an id or a style attribute, or whose
 // colours are below 4.5:1; Markdown that is served with links that do not resolve from where it is, or with the
-// diagram left as a fence; an llms.txt that does not follow the llmstxt.org format or leaves a page out.
+// diagram left as a fence; an llms.txt that does not follow the llmstxt.org format or leaves a page out, and an llms-full.txt that leaves one out
+// or lists the pages in another order.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -15,10 +16,12 @@ import { test } from 'node:test';
 import { describeDiagram, parseDiagram, renderDiagram, sizeOf } from '../tools/diagram';
 import { configTables, landingMarkdown, loadDocs, rawMarkdown, TABLE_SECTIONS } from '../tools/docs';
 import { llmsFull, llmsTxt } from '../tools/llms';
+import { markdownPages } from '../tools/markdown';
 import { buildReal, DOCS, SITE } from './support';
 
 const dist = buildReal('examples');
 const docs = loadDocs(DOCS);
+const pages = markdownPages(join(SITE, 'content'), docs);
 const EXAMPLES = ['directory-as-bucket', 'cache-in-front-of-s3', 'cache-hot-cold'];
 const read = (...p: string[]): string => readFileSync(join(dist, ...p), 'utf8');
 const text = (html: string): string => html.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
@@ -254,31 +257,35 @@ test('every relative link of the served Markdown names a file that is served', (
   assert.ok(named > 20, `only ${named} links were checked`);
 });
 
-test('llms.txt follows llmstxt.org: a title, a one-paragraph summary in a quote, sections of links, every doc and example as .md', () => {
+test('llms.txt follows llmstxt.org: a title, a one-paragraph summary in a quote, sections of links, every page of the site as .md', () => {
   const llms = read('llms.txt');
-  assert.equal(llms, llmsTxt(docs));
+  assert.equal(llms, llmsTxt(pages));
   const lines = llms.split('\n');
   assert.equal(lines[0], '# tierstore');
   assert.match(lines[2], /^> tierstore is an open source S3 server in front of a small, fast store and a large, cheap one\./);
-  assert.deepEqual(lines.filter((l) => l.startsWith('## ')), ['## Docs', '## Examples', '## Optional']);
+  assert.deepEqual(lines.filter((l) => l.startsWith('## ')), ['## Pages', '## Docs', '## Examples', '## Optional']);
   const links = [...llms.matchAll(/^- \[([^\]]+)\]\((https:\/\/[^)]+)\): .+$/gm)].map((m) => m[2]);
   for (const d of docs) assert.ok(links.includes(`https://tierstore.dev/docs/${d.stem}.md`), `llms.txt does not link ${d.stem}`);
-  const examples = llms.slice(llms.indexOf('## Examples'), llms.indexOf('## Optional'));
-  assert.equal(examples.match(/^- \[/gm)?.length, 3);
+  const section = (from: string, to: string): string[] => [...llms.slice(llms.indexOf(from), llms.indexOf(to)).matchAll(/^- \[([^\]]+)\]\(([^)]+)\)/gm)].map((m) => `${m[1]} ${m[2]}`);
+  assert.deepEqual(section('## Pages', '## Docs'), ['Home https://tierstore.dev/index.md', 'Install https://tierstore.dev/install.md', 'Demo https://tierstore.dev/demo.md']);
+  assert.equal(section('## Examples', '## Optional').length, 3);
   assert.ok(llms.includes('(https://komira.ai/research/tierstore)'));
   assert.ok(llms.endsWith('\n') && !llms.includes('\n\n\n'));
 });
 
-test('llms-full.txt has every page of the docs, in the order of the sidebar, each after a line that names its address', () => {
+test('llms-full.txt has every page llms.txt links, whole and in that order, each after a line that names its address', () => {
   const full = read('llms-full.txt');
-  assert.equal(full, llmsFull(docs));
+  assert.equal(full, llmsFull(pages));
+  const order = [...read('llms.txt').matchAll(/\((https:\/\/tierstore\.dev\/[^)]+\.md)\)/g)].map((m) => m[1]);
+  assert.equal(order.length, pages.length, 'llms.txt links every page once');
   let at = 0;
-  for (const d of docs) {
-    const marker = `<!-- https://tierstore.dev${d.stem === 'index' ? '/docs/' : `/docs/${d.stem}/`} (https://tierstore.dev/docs/${d.stem}.md) -->`;
-    const found = full.indexOf(marker, at);
-    assert.ok(found >= at, `${d.stem} is missing or out of order`);
+  for (const url of order) {
+    const found = full.indexOf(`(${url}) -->`, at);
+    assert.ok(found >= at, `${url} is missing from llms-full.txt or out of the order of llms.txt`);
     at = found;
-    assert.ok(full.includes(`# ${d.title}\n`), d.title);
   }
+  for (const p of pages) assert.ok(full.includes(`${p.md.trim()}\n`), `${p.path} is not in llms-full.txt whole`);
+  assert.ok(full.includes('<!-- https://tierstore.dev/docs/ (https://tierstore.dev/docs/index.md) -->'));
+  assert.ok(full.includes('<!-- https://tierstore.dev/install/ (https://tierstore.dev/install.md) -->'));
   assert.ok(full.length > 100_000, `${full.length} bytes: the pages are in it whole`);
 });

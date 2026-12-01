@@ -23,6 +23,8 @@ export interface Page {
   redirect?: string;
   /** The inside of <main>, when the page is generated (docs.ts) and not copy under content/. */
   html?: string;
+  /** The file of dist the page is served from as Markdown, for programs (markdown.ts sitePages sets it); none for a page that is not indexed. */
+  markdown?: string;
 }
 
 export const SITE_NAME = 'tierstore';

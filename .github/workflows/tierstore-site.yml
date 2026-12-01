@@ -54,6 +54,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - run: npm run verify
       - name: Install the infrastructure tests' dependencies
         working-directory: infra/site
         run: npm ci --ignore-scripts --no-audit --no-fund

@@ -12,13 +12,17 @@
 //  - no script fetches (no connect-src), evaluates a string, or writes markup from a string;
 //  - only .html, .js, .css, .md and .txt files are published (the last two are the docs as Markdown and llms.txt: plain
 //    text that is never run), JavaScript and CSS within their budgets, and the one other file, install.sh at the root (the
-//    install script served at /install.sh), which is a POSIX shell script within its budget.
+//    install script served at /install.sh), which is a POSIX shell script within its budget;
+//  - the files for programs agree with the pages (llmsProblems): every page that is indexed names its Markdown with a
+//    <link rel="alternate" type="text/markdown"> that is in dist, every Markdown file is linked from llms.txt, every
+//    link of llms.txt to this site names a file of dist, and llms-full.txt holds every linked Markdown file whole, in
+//    the order of llms.txt.
 //
 // The scanner and the attribute decoding are mopm.dev's (komira-ai/mopm, site/tools/check-dist.ts), the same rules.
 
 import { readdirSync, readFileSync, statSync } from 'fs';
 import { join, posix, relative, sep } from 'path';
-import { outPath, PAGES } from './pages';
+import { DOMAIN, outPath, PAGES } from './pages';
 
 /** Relative paths ('/'-separated) of the files under dir, sorted. */
 export function listFiles(dir: string): string[] {
@@ -269,6 +273,11 @@ export function checkDist(dir: string): void {
         if (asset && !have.has(asset[1])) problems.push(`${f}: references /${asset[1]}, which is not in dist`);
       }
     }
+    const attr = (a: [string, string][], k: string): string | undefined => a.find(([n]) => n === k)?.[1];
+    const noindex = tags.some(([t, a]) => t === 'meta' && attr(a, 'name') === 'robots' && /\bnoindex\b/.test(attr(a, 'content') ?? ''));
+    const alternates = tags.filter(([t, a]) => t === 'link' && attr(a, 'rel') === 'alternate' && attr(a, 'type') === 'text/markdown').map(([, a]) => attr(a, 'href') ?? '');
+    if (!noindex && alternates.length !== 1) problems.push(`${f}: an indexed page names its Markdown once (<link rel="alternate" type="text/markdown">); it names it ${alternates.length} times`);
+    for (const href of alternates) if (!/^\/[^#?]+\.md$/.test(href) || !have.has(href.slice(1))) problems.push(`${f}: its Markdown ${href} is not a .md file of dist`);
     if (pageCss > PAGE_CSS_MAX_BYTES) problems.push(`${f} links ${pageCss} bytes of CSS; the limit for one page is ${PAGE_CSS_MAX_BYTES}`);
     const mods = new Set<string>();
     const queue = loaded.filter((m) => have.has(m));
@@ -282,5 +291,57 @@ export function checkDist(dir: string): void {
     const js = [...mods].reduce((a, m) => a + (size.get(m) ?? 0), 0);
     if (js > PAGE_JS_MAX_BYTES) problems.push(`${f} loads ${js} bytes of JavaScript; the limit for one page is ${PAGE_JS_MAX_BYTES}`);
   }
+  problems.push(...llmsProblems(dir, files));
   if (problems.length > 0) throw new DistError(problems);
+}
+
+/** The site's own address: a link of llms.txt under it names a file of dist. */
+const SITE_URL = `https://${DOMAIN}/`;
+/** A link line of llms.txt (llmstxt.org): '- [name](url)', and ': notes' after it if there are any. */
+const LLMS_LINK = /^- \[([^\]\n]+)\]\((\S+)\)(?:: .+)?$/;
+
+/** The file of dist a path of the site is served from ('' and 'x/' are their index.html), or null. */
+function servedFile(path: string, have: ReadonlySet<string>): string | null {
+  const file = path === '' || path.endsWith('/') ? `${path}index.html` : path;
+  return have.has(file) ? file : null;
+}
+
+/** What is wrong with the files for programs in a built tree: llms.txt, llms-full.txt and the Markdown of the pages. */
+export function llmsProblems(dir: string, files: readonly string[]): string[] {
+  const have = new Set(files);
+  if (!have.has('llms.txt') || !have.has('llms-full.txt')) return []; // REQUIRED reports them missing
+  const problems: string[] = [];
+  const llms = readFileSync(join(dir, 'llms.txt'), 'utf8');
+  if (!/^# \S[^\n]*\n\n> \S/.test(llms)) problems.push('llms.txt: does not start with a "# " title and a "> " summary (llmstxt.org)');
+  const linked: string[] = [];
+  for (const l of llms.split('\n')) {
+    if (!l.startsWith('- ')) continue;
+    const m = LLMS_LINK.exec(l);
+    if (m === null) {
+      problems.push(`llms.txt: a list line that is not a link: ${l}`);
+      continue;
+    }
+    const url = m[2];
+    if (!url.startsWith('https://')) problems.push(`llms.txt: ${url} is not an https link`);
+    if (!url.startsWith(SITE_URL)) continue;
+    const file = /[#?]/.test(url) ? null : servedFile(url.slice(SITE_URL.length), have);
+    if (file === null) problems.push(`llms.txt: ${url} names no file of dist`);
+    else linked.push(file);
+  }
+  for (const f of files) if (f.endsWith('.md') && !linked.includes(f)) problems.push(`${f} is not linked from llms.txt`);
+  // llms-full.txt: each linked Markdown file after the line that names it, whole, in the order of llms.txt.
+  const full = readFileSync(join(dir, 'llms-full.txt'), 'utf8');
+  let at = 0;
+  for (const f of linked.filter((x) => x.endsWith('.md'))) {
+    const head = `(${SITE_URL}${f}) -->\n\n`;
+    const found = full.indexOf(head, at);
+    if (found < 0) {
+      problems.push(`llms-full.txt: ${f} is missing, or out of the order of llms.txt`);
+      continue;
+    }
+    at = found + head.length;
+    const body = readFileSync(join(dir, f), 'utf8').trim();
+    if (!full.startsWith(`${body}\n`, at)) problems.push(`llms-full.txt: the text after the line naming ${f} is not ${f}`);
+  }
+  return problems;
 }

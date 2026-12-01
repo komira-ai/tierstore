@@ -48,6 +48,7 @@ test('the manifest ignores the files made from the guide and sees every hand-mad
     assert.notEqual(manifestOf(changed, stems), clean, `a change to ${page} must change the manifest`);
   }
   assert.ok(golden.includes('  install/index.html'), 'the committed manifest lacks the install page');
+  for (const md of ['index.md', 'install.md', 'demo.md']) assert.ok(golden.includes(`  ${md}\n`), `the committed manifest lacks ${md}, the Markdown of a hand-made page`);
   assert.ok(!stems.some((s) => golden.includes(`  docs/${s}/index.html`) || golden.includes(`  docs/${s}.md`)), 'the committed manifest lists a file made from the guide');
   assert.ok(!golden.includes('  docs/index.html') && !golden.includes('  llms'), 'the committed manifest lists the docs landing page or an llms file');
 });

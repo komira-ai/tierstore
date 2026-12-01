@@ -28,6 +28,12 @@ export const REFERENCE = 'configuration';
 /** The sections of the reference whose tables the landing page lists, in order, and the heading each has. */
 export const TABLE_SECTIONS: readonly string[] = ['`[[interface]]`', '`[server]`', '`[hot_store]` and `[cold_store]`', '`[local_cache]`', '`[[policy]]`', '`params.upstream`'];
 
+/** Where a page's copy puts the cards of the examples (exampleCards): the home page has them in a band. */
+export const EXAMPLE_CARDS = '{{example-cards}}';
+
+/** The file of dist a docs page's Markdown is served from: /docs/<stem>.md (the landing page, /docs/, at /docs/index.md). */
+export const rawPath = (stem: string): string => `docs/${stem}.md`;
+
 /** The title of the sections that say what is planned and not in the code. */
 export const NOT_YET = 'Not in a release yet';
 
@@ -309,6 +315,7 @@ export function docsPages(docs: readonly Doc[]): Page[] {
       nav: 'docs' as const,
       scripts: ['copy.js', 'docs-menu.js'],
       bands: false,
+      markdown: rawPath(d.stem),
       html: `<div class="docs-layout">\n${docsNav(docs, d.stem)}\n<div class="docs-body">\n${body}\n</div>\n</div>`,
     };
   });

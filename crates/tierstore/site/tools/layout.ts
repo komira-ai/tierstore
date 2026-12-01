@@ -58,6 +58,8 @@ export function renderPage(page: Page, main: string, assets: Assets): string {
     `<title>${escapeText(`${page.title} - ${SITE_NAME}`)}</title>`,
     `<meta name="description" content="${escapeText(page.description)}">`,
     page.noindex ? '<meta name="robots" content="noindex">' : '',
+    // The page as Markdown, for a program that reads the site (llms.ts): the browser loads nothing for it.
+    page.markdown === undefined ? '' : `<link rel="alternate" type="text/markdown" href="/${escapeText(page.markdown)}">`,
     page.redirect === undefined ? '' : `<meta http-equiv="refresh" content="0; url=${escapeText(page.redirect)}">`,
     ...STYLESHEETS.map((css) => `<link rel="stylesheet" href="${assets.base}${css}">`),
     ...page.scripts.map((js) => `<script type="module" src="${assets.base}${js}"></script>`),
