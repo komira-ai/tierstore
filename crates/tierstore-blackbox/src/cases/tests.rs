@@ -55,7 +55,8 @@ fn every_case_has_its_name() {
 
 /// Asserts that every case passes against a healthy node, at the plan's numbers, with what it
 /// saw noted: T1's cycles, T2's refusals of the whole burst, T3's held requests and its idle
-/// queues, the restart's two kills, the waits of the case of errors, the refusals of a full disk.
+/// preparations, the restart's two kills, the waits of the case of errors, the refusals of a
+/// full disk.
 #[tokio::test]
 async fn every_case_passes_against_a_healthy_node() {
     for case in Case::ALL.into_iter().filter(|case| *case != Case::NoFs) {
@@ -83,11 +84,11 @@ async fn every_case_passes_against_a_healthy_node() {
         "{stall:?}"
     );
     assert!(
-        stall.contains(&"the queues were idle 0ns after the stall".to_owned()),
+        stall.contains(&"the preparations were idle 0ns after the stall".to_owned()),
         "{stall:?}"
     );
     assert!(
-        stall.contains(&"the peak resident memory: 456 MiB over 61 samples".to_owned()),
+        stall.contains(&"the peak resident memory: 200 MiB over 61 samples".to_owned()),
         "{stall:?}"
     );
     assert!(
