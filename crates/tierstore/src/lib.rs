@@ -242,7 +242,7 @@ mod tree_record_tests;
 
 pub use backend::{
     Backend, ByteRange, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer, ReadBody, Span,
-    UploadedPart, UploadsAfter, Window,
+    Staged, UploadedPart, UploadsAfter, Window,
 };
 pub use bounded::Bounded;
 pub use cache::CachedStore;
