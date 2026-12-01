@@ -649,6 +649,13 @@ async fn a_storage_node_successor_over_a_warm_directory_writes_nothing_until_the
                 data.exists() && staged(&root) == ["0000000000000009"]
             })
             .await;
+            // Its writes ended with the fill: it writes its saved index for the successor then,
+            // once, and the index holds the object it published.
+            let hex = data.file_name().unwrap().to_str().unwrap().to_owned();
+            wait_until("the old instance wrote its saved index", || {
+                std::fs::read_to_string(root.join("index")).is_ok_and(|text| text.contains(&hex))
+            })
+            .await;
             age(&root);
             let published = tree(&root);
             assert_eq!(read(new, "cas/late").await, body);
