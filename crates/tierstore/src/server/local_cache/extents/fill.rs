@@ -256,6 +256,9 @@ impl Inner {
 
     /// Fills what `wanted` names unless it is held: the flight of it, joined if one runs.
     async fn fill_wanted(self: &Arc<Self>, name: &Name, wanted: &Wanted) -> Result<(), RangeError> {
+        // An entry loaded from the saved index takes the ranges its manifest says before a fill
+        // adds to them and writes them (`loaded`).
+        let _ = self.check_loaded_name(name).await;
         loop {
             if self.wanted_held(name, wanted).await? {
                 bump(&self.extents.counters.held);
@@ -273,7 +276,11 @@ impl Inner {
     }
 
     /// Whether every part of `wanted` is in the cache, each counted as used.
-    async fn wanted_held(&self, name: &Name, wanted: &Wanted) -> Result<bool, RangeError> {
+    async fn wanted_held(
+        self: &Arc<Self>,
+        name: &Name,
+        wanted: &Wanted,
+    ) -> Result<bool, RangeError> {
         for (start, end, _) in &wanted.parts {
             if !self.range_held(name, *start, *end).await? {
                 return Ok(false);
@@ -284,7 +291,12 @@ impl Inner {
 
     /// Whether `[start, end)` of the pack `name` is in the cache, whole in `obj/` or in an entry
     /// by extents, counted as used.
-    async fn range_held(&self, name: &Name, start: u64, end: u64) -> Result<bool, RangeError> {
+    async fn range_held(
+        self: &Arc<Self>,
+        name: &Name,
+        start: u64,
+        end: u64,
+    ) -> Result<bool, RangeError> {
         let whole = locked(&self.index).get(&name.hex).map(|entry| entry.size);
         if let Some(size) = whole {
             if end > size {

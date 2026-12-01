@@ -1,0 +1,6 @@
+{"format":"tierstore-cache-index","version":1,"stage":[1,1,1,1],"written_by":"a later release"}
+{"whole":{"hex":"bad625a3890ea33470a191b8cf197639d3565ab738e4d040304dbf4c1707d7af","size":13,"tag":"\"a1\"","modified":1790000000000,"seed":1790000000000,"checked_at":5}}
+{"tombstone":{"hex":"e7ed08e3f2ee28fd633ddc0f0cfb2d2595350ad2de931564158ca0eef7ba9a8c"}}
+{"whole":{"hex":"5b01284624fce1a0d6579b3cf26f3ea3e678034f66789da9e20fedbc858cc472","size":7,"tag":"\"b1\"","modified":1790000000000,"seed":1790000000001}}
+{"extents":{"hex":"12b3b178996cd91e0e6dfd04499b007e2f3ac35fd4291836e55fa677a2051e99","key":"models/pack.bin","size":16,"tag":"\"p1\"","modified":1790000000000,"extents":[[4,5],[10,3]]}}
+{"end":{"entries":4,"sha256":"45c590b1570edd4876ba1135372b36316a93580c852245b925181c931c5a7d58"}}

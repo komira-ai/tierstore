@@ -317,6 +317,22 @@ fn whole(root: &Path, path: &Path) -> Option<Found> {
     })
 }
 
+/// The object `hex` under `root` as the scan reads it, if it is whole: its data file and its
+/// manifest are there, and the manifest reads and says the size the file has.
+pub(super) fn found_at(root: &Path, hex: &str) -> Option<Found> {
+    whole(root, &data_path(root, hex))
+}
+
+/// The names of the data files in the directory of objects `leaf`, unchecked; none if it cannot
+/// be read.
+pub(super) fn data_names(leaf: &Path) -> Vec<String> {
+    let names = children(leaf, |_| true)
+        .into_iter()
+        .filter(|path| !is_sidecar(path));
+    let names = names.filter_map(|path| Some(path.file_name()?.to_str()?.to_owned()));
+    names.filter(|name| is_digest(name)).collect()
+}
+
 /// Whether `path` is the name of a sidecar.
 fn is_sidecar(path: &Path) -> bool {
     path.to_str().is_some_and(|text| text.ends_with(SIDECAR))

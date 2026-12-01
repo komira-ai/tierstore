@@ -118,14 +118,21 @@ fn samples<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
 /// read-only instance must leave as it is. `packs-v2/` is left out: it is the store of the
 /// node's read path (the local cache's, the node's file having no `[cache]`), which each process
 /// opens for itself and whose evictor is whichever process holds `packs-v2/.lock`, not the
-/// local cache whose files a read-only instance leaves alone.
+/// local cache whose files a read-only instance leaves alone. The saved index (`index`, and the
+/// `index.<prefix>.new` it is written as) is left out too: the holder writes it at its ticks.
 fn tree(root: &Path) -> BTreeMap<PathBuf, (u64, u32)> {
     let mut files = BTreeMap::new();
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir).expect("a directory") {
             let path = entry.expect("an entry").path();
-            if path == root.join("packs-v2") {
+            // The holder's saved index is the holder's to write at any of its ticks.
+            let saved = path.parent() == Some(root)
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name == "index" || name.starts_with("index."));
+            if path == root.join("packs-v2") || saved {
                 continue;
             }
             let meta = fs::symlink_metadata(&path).expect("metadata");

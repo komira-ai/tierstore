@@ -40,6 +40,7 @@ use crate::Error;
 use super::attaches::Via;
 use super::fill::{Class, Ended, Filled, Pending, Plan, Stop};
 use super::layout::{Name, Origin, data_path, name_of};
+use super::loaded::Checked;
 use super::scrub::identity;
 use super::{Inner, LocalCache, Mode, locked};
 
@@ -230,7 +231,11 @@ impl Inner {
     /// left it short) is dropped, so that the fill makes it again: only while no fill of the name
     /// runs and the name is still the file that was found (or still none), so that an object a
     /// fill put again since the size was read is kept (see `drop_if_unchanged`).
-    pub(super) async fn present(&self, name: &Name) -> bool {
+    pub(super) async fn present(self: &Arc<Self>, name: &Name) -> bool {
+        // An entry loaded from the saved index is checked at its first use (`loaded`).
+        if self.check_loaded_name(name).await == Checked::Bad {
+            return false;
+        }
         let Some(size) = locked(&self.index).get(&name.hex).map(|entry| entry.size) else {
             return false;
         };

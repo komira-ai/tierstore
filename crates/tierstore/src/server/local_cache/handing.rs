@@ -25,11 +25,13 @@
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::server::lock::Received;
 
+use super::super::evict::joined;
 use super::super::{Inner, LocalCache, locked};
 use super::{Mode, Standing, Tick};
 
@@ -37,6 +39,12 @@ use super::{Mode, Standing, Tick};
 const WRITES_LOOK: Duration = Duration::from_millis(20);
 
 impl Inner {
+    /// Whether this cache handed over a lock it held: what lets it write the saved index once its
+    /// writes have ended, read-only as it is.
+    pub(in crate::server::local_cache) fn handed_a_lock(&self) -> bool {
+        matches!(&*locked(&self.hold.standing), Standing::Handed(Some(_)))
+    }
+
     /// Whether a write this cache started is running: a fill of an object or of a range, a put,
     /// a keep, or a pass of the eviction.
     fn writing(&self) -> bool {
@@ -104,6 +112,11 @@ impl LocalCache {
         while self.inner.writing() {
             tokio::time::sleep(WRITES_LOOK).await;
         }
+        // Nothing changes the directory from here: the index the successor loads at its take of
+        // the write role is written now, before `written` is said.
+        let inner = Arc::clone(&self.inner);
+        let saving = tokio::task::spawn_blocking(move || inner.save_index_handed());
+        let _ = joined(saving.await, "the write of the saved index");
     }
 
     /// Unlocks the lock this cache handed over, for every descriptor of it: its successor is gone,

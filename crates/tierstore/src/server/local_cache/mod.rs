@@ -116,8 +116,8 @@
 //! The cache keeps its objects under `budget` bytes. Above `high_water` percent of it, and whenever the file system's
 //! free space is under `free_floor` percent, a pass ([`LocalCache::evict`]) removes the least recently used objects
 //! until the cache is down to `low_water` percent and the free space is back at the floor. The order of use is in
-//! memory, seeded at start from the files' times and written back to them (`utimensat`, once per object per pass
-//! however often it was used) so that a restart keeps it. An object with more than one link is in use by another tree:
+//! memory, seeded at start from the files' times, or loaded from the saved index (module `saved_index`), and written
+//! back to them (`utimensat`, once per object per pass however often it was used) so that a restart keeps it. An object with more than one link is in use by another tree:
 //! it is skipped, counted, and stays charged to the budget. So is an object that a tree pins (module `pins`), counted
 //! separately. Files in `.stage/` are never evicted and are removed at start.
 //!
@@ -149,14 +149,17 @@ mod keep;
 pub mod large;
 pub(super) mod layout;
 mod listing;
+mod loaded;
 mod metrics;
 pub(super) mod opens;
 mod pin_set;
 mod pins;
 mod preparations;
 mod queued_reads;
+mod reconcile;
 mod rescan;
 mod revalidate;
+mod saved_index;
 mod scrub;
 mod selfcheck;
 pub(in crate::server) mod served;
@@ -540,6 +543,10 @@ pub(super) struct Inner {
     large: std::sync::OnceLock<Arc<large::LargeObjects>>,
     /// The trees the mount provider serves from the read path, once attached (see `served`).
     served: std::sync::OnceLock<Arc<served::ServedTrees>>,
+    /// The last write of the saved index (`saved_index`), and whether a check of the directory
+    /// is due after a load of it (`reconcile`).
+    saved: Mutex<saved_index::Written>,
+    reconcile_due: AtomicBool,
 }
 
 /// A read-through cache of an upstream, on a directory of the local file system.
@@ -555,10 +562,10 @@ impl LocalCache {
         &self.inner.config
     }
 
-    /// Opens the cache in `config.path`: makes the directory, removes what a fill that was
-    /// running left in `.stage/`, and reads the objects back (an object whose sidecar does not
-    /// say what the file holds is deleted), the least recently used first by the time of the
-    /// file.
+    /// Opens the cache in `config.path`: makes the directory, removes what a fill that was running
+    /// left in `.stage/`, and loads the saved index if it holds what the directory does (module
+    /// `saved_index`), or reads the objects back (an object whose manifest does not say what the
+    /// file holds is deleted), the least recently used first by the time of the file.
     ///
     /// This cache takes no lock: it is read-write whatever else has the directory open. The
     /// binary uses [`open_locked`](Self::open_locked); a second cache over a directory that has
@@ -625,13 +632,7 @@ impl LocalCache {
     ) -> io::Result<Self> {
         let counters = Counters::default();
         let writable = !matches!(standing, Standing::Waiting);
-        let (scanned, snapshot) = rescan::open_scan(&config, &counters, &*clock, writable)?;
-        let found: Vec<layout::Whole> = scanned.found.into_iter().map(Into::into).collect();
-        let partials = extents::scan(&config, &counters, &found, writable);
-        let mut index = extents::build_index(&config.path, found, partials, &|_| false);
-        if writable {
-            pins::restore(&config, &mut index, &scanned.renamed);
-        }
+        let opened = rescan::open_index(&config, &counters, &*clock, writable)?;
         let permits = Arc::new(Semaphore::new(config.max_concurrent_fills.max(1)));
         let keeps = Arc::new(Semaphore::new(config.max_concurrent_keeps.max(1)));
         let source_permits = Arc::new(Semaphore::new(config.fill_socket_concurrency.max(1)));
@@ -640,7 +641,7 @@ impl LocalCache {
             disk,
             clock,
             config,
-            index: Mutex::new(index),
+            index: Mutex::new(opened.index),
             counters,
             flights: Mutex::new(HashMap::new()),
             invalidated: Mutex::new(HashSet::new()),
@@ -659,9 +660,11 @@ impl LocalCache {
             queued_reads: Arc::default(),
             preparations: Arc::default(),
             evicting: AtomicBool::new(false),
-            hold: Hold::new(standing, snapshot),
+            hold: Hold::new(standing, opened.snapshot),
             large: std::sync::OnceLock::new(),
             served: std::sync::OnceLock::new(),
+            saved: Mutex::new(opened.written),
+            reconcile_due: AtomicBool::new(opened.loaded && writable),
         };
         Ok(Self {
             inner: Arc::new(inner),

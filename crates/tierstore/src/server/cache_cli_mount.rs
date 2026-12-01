@@ -24,6 +24,7 @@ use crate::server::cli_serve::{Got, ask_sockets};
 use crate::server::handoff::{Handoff, Offer, Offered};
 use crate::server::local_cache::LocalCache;
 use crate::server::local_cache::trees::TreeStore;
+use crate::server::start_times::StartTimes;
 use crate::server::treefs::{Mounted, Served, Service};
 
 /// The addresses of a start's own S3 and OCI fronts, and its cache's lock file: what it asks a
@@ -32,6 +33,9 @@ pub(super) struct Own<'a> {
     pub(super) s3: &'a [SocketAddr],
     pub(super) oci: &'a [SocketAddr],
     pub(super) lock: &'a Path,
+    /// The times of the steps of the start: the running instance's answer and its hand-over are
+    /// timed apart from the take of the mount.
+    pub(super) times: &'a StartTimes,
 }
 
 /// The mount of the `fs` interface of `service`, and the sockets of the running instance on
@@ -63,8 +67,12 @@ pub(super) async fn take_mount_and_sockets(
     let asked = ask_sockets(handoff, (own.s3, own.oci), own.lock, want)
         .await
         .map_err(HandingError::into_boxed)?;
+    own.times
+        .done("asking the running instance for its mount and sockets");
     match asked {
-        Some(offered) if offered.has_mount() => take_handed(mounted, stores, offered).await,
+        Some(offered) if offered.has_mount() => {
+            take_handed(mounted, stores, offered, own.times).await
+        }
         asked => switch(mounted.service(), stores, asked).await,
     }
 }
@@ -80,11 +88,14 @@ async fn take_handed(
     mounted: Mounted,
     stores: (LocalCache, Option<TreeStore>),
     offered: Offered,
+    times: &StartTimes,
 ) -> Result<(Served, Option<Got>), Error> {
     let (sockets, mount, ready) = offered
         .accept_with_mount()
         .await
         .map_err(|why| HandingError::from(why).into_boxed())?;
+    // The running instance's quiesce of its mount is the wait from `ack` to `done`.
+    times.done("the running instance's quiesce of its mount");
     let taking = mounted.take_handed(stores, mount, ready).await?;
     let mut served = taking.serve().await?;
     let predecessor = served.predecessor();
