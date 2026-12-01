@@ -253,7 +253,11 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         .lines()
         .filter(|line| !line.contains("tierstore_build_info"))
         .collect();
-    assert_eq!(lines.len(), 26, "{}", reply.body);
+    let bounds = super::bounds::bound_families(0, 0, 0, (0, 0));
+    let limits = super::bounds::limit_families(8192, 512, 32);
+    // The source line, two of the drain, nine of the failed puts, then the bounds and limits.
+    let own = 12 + bounds.lines().count() + limits.lines().count();
+    assert_eq!(lines.len(), own, "{}", reply.body);
     for name in ["proxy", "OCI read front", "local cache"] {
         assert!(
             lines[0].starts_with('#') && lines[0].contains(name),
@@ -281,8 +285,6 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         let want = format!("tierstore_s3_put_failures_total{{reason=\"{reason}\"}} 0");
         assert_eq!(*line, want);
     }
-    let bounds = super::bounds::bound_families(0, 0, 0, (0, 0));
-    let limits = super::bounds::limit_families(8192, 512, 32);
     assert_eq!(lines[12..].join("\n") + "\n", bounds + &limits);
 }
 
