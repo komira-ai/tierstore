@@ -1,5 +1,7 @@
 //! The lock file of a tierstore process: an exclusive `flock(2)` on a file, taken without
-//! waiting, that decides which of two processes over one directory may write to it.
+//! waiting, that decides which of two processes over one directory may write to it. A start's
+//! turn (`handoff/turn.rs`) takes the same kind of lock and waits for it ([`take_waiting`]), and
+//! so does the dir hot tier's instance lock (`instance_lock.rs`), without waiting.
 //!
 //! The build node's lock is `<cache>/.lock` (see [`local_cache`](super::local_cache)); a storage
 //! node's is the file `--lock-file` names. The process that holds it is the writer; one that
@@ -45,20 +47,11 @@ pub(super) struct LockFile {
 /// What the system said about the file: it cannot be opened, it is a link, or it is on a
 /// network file system.
 pub(super) fn try_take(path: &Path) -> io::Result<Option<LockFile>> {
-    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = openat(CWD, path, flags, Mode::RUSR | Mode::WUSR)?;
-    let file = File::from(fd);
-    check_file_system(&file, path)?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(None),
-        Err(TryLockError::Error(why)) => return Err(why),
+    let file = open_checked(path)?;
+    if !try_lock(&file)? {
+        return Ok(None);
     }
-    let taken = LockFile {
-        file,
-        path: path.to_owned(),
-        armed: true,
-    };
+    let taken = LockFile::of(file, path);
     // The name may have been given to another file between the open and the lock: a lock on a
     // file nothing else will look at. It is dropped, and the caller tries again.
     let current = taken.is_current();
@@ -66,6 +59,51 @@ pub(super) fn try_take(path: &Path) -> io::Result<Option<LockFile>> {
         tracing::debug!("tierstore: lock file taken: {}", path.display());
     }
     Ok(current.then_some(taken))
+}
+
+/// Opens the lock file at `path` as [`try_take`] does, and refuses a network file system.
+fn open_checked(path: &Path) -> io::Result<File> {
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = openat(CWD, path, flags, Mode::RUSR | Mode::WUSR)?;
+    let file = File::from(fd);
+    check_file_system(&file, path)?;
+    Ok(file)
+}
+
+/// Tries the exclusive lock of `file` without waiting: whether this call holds it now.
+fn try_lock(file: &File) -> io::Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(why)) => Err(why),
+    }
+}
+
+/// Opens the lock file at `path` (making it, mode 0600, if it is not there) and takes the
+/// exclusive lock, waiting for the holder to let go of it: what orders the starts of two
+/// processes. `on_wait` runs once, when the lock is found held and before the wait begins. A lock
+/// that was taken on a file the name no longer leads to is dropped and taken again on the file
+/// the name leads to.
+///
+/// # Errors
+/// What the system said about the file: it cannot be opened, it is a link, it is on a network
+/// file system, or the lock failed.
+pub(super) fn take_waiting(path: &Path, on_wait: impl FnOnce()) -> io::Result<LockFile> {
+    let mut on_wait = Some(on_wait);
+    loop {
+        let file = open_checked(path)?;
+        if !try_lock(&file)? {
+            if let Some(on_wait) = on_wait.take() {
+                on_wait();
+            }
+            file.lock()?;
+        }
+        let taken = LockFile::of(file, path);
+        if taken.is_current() {
+            tracing::debug!("tierstore: lock file taken: {}", path.display());
+            return Ok(taken);
+        }
+    }
 }
 
 /// Why `path` cannot be a lock file, if it cannot: the words that follow its name in a refusal.
@@ -82,6 +120,15 @@ pub(super) fn check_lock_path(path: &Path) -> Result<(), &'static str> {
 }
 
 impl LockFile {
+    /// The lock held through `file`, which was opened at `path`.
+    fn of(file: File, path: &Path) -> Self {
+        Self {
+            file,
+            path: path.to_owned(),
+            armed: true,
+        }
+    }
+
     /// Whether the name this lock was taken under still leads to the file that is held (the
     /// `fstat` of the descriptor against the `lstat` of the path). `false` if the file was
     /// replaced, turned into a link or removed.

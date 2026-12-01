@@ -111,26 +111,29 @@ fn plist_in(text: &str) -> BTreeMap<String, Value> {
     dict
 }
 
-/// The plist's `ProgramArguments`.
-fn arguments() -> Vec<String> {
-    match plist().get("ProgramArguments") {
-        Some(Value::Array(words)) => words
-            .iter()
-            .map(|word| match word {
-                Value::Text(text) => text.clone(),
-                other => panic!("an argument is {other:?}"),
-            })
-            .collect(),
-        other => panic!("ProgramArguments is {other:?}"),
-    }
+/// The plist's whole `ProgramArguments`: the install step, `--`, and the command that serves.
+fn program_arguments() -> Vec<String> {
+    words(&plist())
 }
 
-/// The value the plist gives `flag`, which it gives once.
-fn flag(flag: &str) -> String {
-    let words = arguments();
+/// The command the plist serves with: the words of `ProgramArguments` after the `--` that ends the
+/// install step, the program first (the copy the install step executes as `_tierstore`).
+fn arguments() -> Vec<String> {
+    let all = program_arguments();
+    let at = all.iter().position(|word| word == "--").expect("a `--`");
+    all[at + 1..].to_vec()
+}
+
+/// The word after `flag` in `words`, where the flag appears once.
+fn flag_in(words: &[String], flag: &str) -> String {
     let at: Vec<usize> = (0..words.len()).filter(|i| words[*i] == flag).collect();
     assert_eq!(at.len(), 1, "{flag} appears once: {words:?}");
     words[at[0] + 1].clone()
+}
+
+/// The value the plist's serving command gives `flag`, which it gives once.
+fn flag(flag: &str) -> String {
+    flag_in(&arguments(), flag)
 }
 
 /// The build-node file.
@@ -169,7 +172,7 @@ fn table<'a>(table: &'a toml::Table, key: &str) -> &'a toml::Table {
     table[key].as_table().unwrap_or_else(|| panic!("[{key}]"))
 }
 
-/// Asserts that the plist's command line is `--config` with the file's place
+/// Asserts that the plist's serving command line (after the install step's `--`) is `--config` with the file's place
 /// of the drain, each once and nothing else (a start refuses any other flag beside a file; the
 /// test below runs the binary on it), and that no key of the file holds a secret (each names a
 /// file); and that the file is a build node that serves on loopback only: `[local_cache]` and `[cold_store]` and no
@@ -179,6 +182,7 @@ fn table<'a>(table: &'a toml::Table, key: &str) -> &'a toml::Table {
 fn the_plist_runs_a_local_cache_on_loopback_from_its_file() {
     let words = arguments();
     assert_eq!(words.len(), 3, "{words:?}");
+    assert_eq!(words[0], "/usr/local/libexec/tierstore/tierstore");
     assert_eq!(
         Path::new(&flag("--config")),
         Path::new(LAUNCHD_LINKS_DIR).join("etc/tierstore.toml")
@@ -501,25 +505,67 @@ fn both_plists_run_the_process_ahead_of_the_jobs() {
 }
 
 /// Asserts that the plist of the installer package is the plist of hostkeeper's archive package
-/// but for the program: every key is the same, and the first of `ProgramArguments` is the
-/// package's binary instead of the copy the update hook installs for the archive, the rest of the
-/// command line unchanged. It
-/// would catch a change to one plist that the other does not follow, which would run a Mac with
-/// another account, limit or drain than the archive's.
+/// but for how the program starts: every other key is the same, and the archive plist's
+/// `ProgramArguments` is the install step (the release `current` names, `--run-as _tierstore`, `--`)
+/// in front of the copy it executes as `_tierstore`, with no `UserName` and no `GroupName`, where
+/// the package's is its own binary, with the account named by those two keys, the rest of the
+/// command line unchanged. It would catch a change to one plist that the other does not follow,
+/// which would run a Mac with another account, limit or drain than the archive's.
 #[test]
-fn the_package_plist_differs_from_the_archive_plist_only_in_the_program() {
+fn the_package_plist_differs_from_the_archive_plist_only_in_how_the_program_starts() {
     let archive = plist();
     let package = plist_in(&package_plist_text());
     let mut changed = archive.clone();
-    let Some(Value::Array(program)) = changed.get_mut("ProgramArguments") else {
-        panic!("ProgramArguments is an array");
-    };
+    let serving = arguments();
     assert_eq!(
-        program[0],
-        Value::Text("/usr/local/libexec/tierstore/tierstore".to_owned())
+        serving[0],
+        "/usr/local/libexec/tierstore/tierstore".to_owned()
     );
-    program[0] = Value::Text(PACKAGE_PROGRAM.to_owned());
+    let mut own = vec![PACKAGE_PROGRAM.to_owned()];
+    own.extend_from_slice(&serving[1..]);
+    changed.insert(
+        "ProgramArguments".to_owned(),
+        Value::Array(own.into_iter().map(Value::Text).collect()),
+    );
+    for key in ["UserName", "GroupName"] {
+        assert_eq!(
+            changed.insert(key.to_owned(), Value::Text("_tierstore".to_owned())),
+            None
+        );
+    }
     assert_eq!(package, changed);
+}
+
+/// Asserts that the archive plist's job runs as root only for the install step: it names no
+/// `UserName` or `GroupName`, and the account the copy is executed as is `_tierstore`, the one the
+/// installer package's plist and the Mac's file (`owner`, `client_group`) name. It would catch a
+/// `UserName` put back, which would run the install step as an account that cannot enter hostkeeper's
+/// package directories, and a job that serves as root.
+#[test]
+fn the_archive_plist_serves_as_the_service_account_through_its_install_step() {
+    let job = plist();
+    for key in ["UserName", "GroupName"] {
+        assert!(!job.contains_key(key), "{key}");
+    }
+    let words = program_arguments();
+    assert_eq!(flag_in(&words, "--run-as"), "_tierstore");
+    assert_eq!(
+        flag_in(&words, "--release"),
+        "/var/lib/hostkeeper/packages/tierstore/current"
+    );
+    assert_eq!(
+        words[..3],
+        [
+            "/var/lib/hostkeeper/packages/tierstore/current/bin/tierstore",
+            "update-hook",
+            "install-binary"
+        ]
+    );
+    let package = plist_in(&package_plist_text());
+    assert_eq!(
+        package.get("UserName"),
+        Some(&Value::Text("_tierstore".to_owned()))
+    );
 }
 
 /// Asserts that the binary accepts the command line of the installer package's plist: run with

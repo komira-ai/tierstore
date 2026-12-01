@@ -19,7 +19,7 @@ use super::first_beat::wait_first_beat;
 use super::first_format::first_format;
 use super::handoff::{
     Ask, Front, Handoff, HandoffError, Inherited, MAX_SOCKETS, MountWant, Offer, Offered,
-    Predecessor, Socket, Want, check_control_path, offered_with, take,
+    Predecessor, Socket, Want, check_control_path, end_turn, offered_with, take,
 };
 use super::listen::{bind_all_with, duplicates, local_addrs};
 use super::lock::Received;
@@ -411,7 +411,9 @@ fn before_asking(handoff: &Handoff, sockets: usize) -> Result<(), HandingError> 
 /// message carries; before the `ack`, the taken sockets are made listeners, their addresses read
 /// and a copy of each made for this start's own offer. After `done` nothing fails the start: a
 /// control socket that cannot be made then is said on stderr and the start serves without one,
-/// so that it is not handed over before it restarts.
+/// so that it is not handed over before it restarts. The start's turn (`handoff/turn.rs`: the
+/// lock that orders starts at the same time) ends here, once the control socket is made or its
+/// making failed, so that the next start finds the control socket and takes the sockets over.
 ///
 /// Sockets taken with the `ready` step ([`ask_sockets`]) are told `ready` here, before the control
 /// socket is made and before anything is served: the running instance serves on until then; those
@@ -466,7 +468,11 @@ pub(super) async fn bind_fronts(
         };
         let addresses = Addresses::of(local_addrs(&listeners)?, oci.as_ref())?;
         let offer = match handoff {
-            Some(handoff) => Some(offer_of(handoff, &listeners, oci.as_ref())?),
+            Some(handoff) => {
+                let made = offer_of(handoff, &listeners, oci.as_ref());
+                end_turn(&handoff.socket);
+                Some(made?)
+            }
             None => None,
         };
         return Ok(Bound {
@@ -514,14 +520,18 @@ pub(super) async fn bind_fronts(
         _ => None,
     };
     let addresses = Addresses::taken(s3_addrs, oci_addrs, oci.as_ref().map(OciListener::mode));
-    let offer = handoff.and_then(|handoff| match Offer::bind(&handoff.socket, copies) {
-        Ok(offer) => Some(offer),
-        Err(why) => {
-            tracing::warn!(
-                "tierstore: warning: {why}; this instance serves without a control socket and \
-                 cannot be handed over until it restarts"
-            );
-            None
+    let offer = handoff.and_then(|handoff| {
+        let bound = Offer::bind(&handoff.socket, copies);
+        end_turn(&handoff.socket);
+        match bound {
+            Ok(offer) => Some(offer),
+            Err(why) => {
+                tracing::warn!(
+                    "tierstore: warning: {why}; this instance serves without a control socket \
+                     and cannot be handed over until it restarts"
+                );
+                None
+            }
         }
     });
     Ok(Bound {

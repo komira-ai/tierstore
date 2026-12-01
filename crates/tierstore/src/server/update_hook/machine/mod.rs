@@ -79,6 +79,8 @@ mod clock_tests;
 #[cfg(test)]
 mod control_tests;
 #[cfg(test)]
+mod host_release_tests;
+#[cfg(test)]
 mod host_tests;
 #[cfg(test)]
 mod instances_tests;
@@ -92,6 +94,8 @@ mod nfs_read_tests;
 mod provider_tests;
 #[cfg(test)]
 mod runner_tests;
+#[cfg(test)]
+mod service_binary_lock_tests;
 #[cfg(test)]
 mod service_binary_tests;
 #[cfg(test)]

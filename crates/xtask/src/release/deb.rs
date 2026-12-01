@@ -31,9 +31,9 @@
 //! make `/etc/tierstore` (root, group `tierstore`, mode 0750) only when there is nothing at that
 //! path and the group exists, and run `systemctl daemon-reload` when systemd runs. An
 //! `/etc/tierstore` that is there is left as it is. Nothing starts an instance and nothing enables
-//! one: an instance starts only under its marker file (`/var/lib/tierstore/run-<letter>`), which
-//! the update hook writes and the package does not, so a host with no configuration starts no
-//! server. Removing the package leaves the account and `/etc/tierstore` (which holds the keys) in
+//! one: the markers (`/var/lib/tierstore/run-<letter>`) are the update hook's and the package
+//! writes none, and a host with no configuration starts no server because nothing starts an
+//! instance. Removing the package leaves the account and `/etc/tierstore` (which holds the keys) in
 //! place. Both scripts take the paths they look at below `$DPKG_ROOT`, the root dpkg installs into
 //! (empty for the host itself).
 //!

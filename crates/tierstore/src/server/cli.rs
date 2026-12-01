@@ -60,9 +60,16 @@
 //! it serves for `--drain-lb-wait`, stops accepting and closes idle connections, waits for the
 //! requests in flight, the answers it is sending and the connections it closes for at most
 //! `--drain-deadline`, gives the reconciler's lease up and
-//! exits with status 0. A start that fails exits with status 1. Arguments that are not valid exit
+//! exits with status 0. A start that fails exits with status 1, or with 3 for a cache file system
+//! that fails its check, or with 4 when the `dir` hot tier is held by another instance (see
+//! `instance_lock.rs`). Arguments that are not valid exit
 //! with status 2: those the parser refuses, a flag that went, two keys that have one id, and a
 //! config file that is refused.
+//!
+//! A start that has a hand-off socket first takes its turn (`handoff/turn.rs`): of two starts at
+//! the same time one waits until the other has bound its control socket, and then takes the
+//! sockets over. A `dir` hot tier is locked for the life of the process, so that a second
+//! instance over it is refused.
 //!
 //! tierstore does not test or probe the tiers it is given: no probe key is written and no check of
 //! what a store answers is made. It opens the proxy and binds the address. Opening the proxy reads
@@ -115,6 +122,7 @@ use super::deprecated;
 use super::front::read_key;
 use super::front::{InvalidFlags, S3Tls, server_config};
 use super::handoff::Handoff;
+use super::instance_lock::{InstanceLockError, before_opening};
 use super::launch::{Launch, Refused, resolve};
 use super::listen::joined;
 use super::local_cache::large::stack as read_path;
@@ -850,6 +858,12 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
     if check_only {
         return check_config(&settings);
     }
+    // The start's turn and a `dir` hot tier's instance lock, held to the end of the process (the
+    // turn until the control socket is bound): before anything is opened.
+    let _held = match before_opening(&settings, handed) {
+        Ok(held) => held,
+        Err(why) => return failed(&why),
+    };
     let handed = match handed_offer(handed, &settings) {
         Ok(handed) => handed,
         Err(status) => return status,
@@ -862,12 +876,15 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
     };
     match started {
         Ok(()) => ExitCode::SUCCESS,
-        Err(why) => {
-            // The messages of the checks name flags; the operator wrote keys.
-            tracing::error!("tierstore: {}", keys_for_flags(&why.to_string()));
-            ExitCode::from(exit_status(&why))
-        }
+        Err(why) => failed(&why),
     }
+}
+
+/// Says why a start failed on stderr, and the exit status for it.
+fn failed(why: &Error) -> ExitCode {
+    // The messages of the checks name flags; the operator wrote keys.
+    tracing::error!("tierstore: {}", keys_for_flags(&why.to_string()));
+    ExitCode::from(exit_status(why))
 }
 
 /// `--check-config`: what a start refuses before it opens anything, asked of the settings of a
@@ -926,11 +943,15 @@ pub(super) fn checked(settings: &Settings) -> Result<(), Error> {
 }
 
 /// The exit status of a start that failed: 2 for flags that cannot go together, 3 for a cache
-/// directory whose file system answered the check of the cache wrongly, 1 for anything else (a
+/// directory whose file system answered the check of the cache wrongly, 4 for a `dir` hot tier
+/// that another instance holds (the instance lock, `instance_lock.rs`), 1 for anything else (a
 /// hot tier that could not be reached when the proxy was opened among it: a restart may mend that).
 pub(super) fn exit_status(why: &Error) -> u8 {
     if why.downcast_ref::<InvalidFlags>().is_some() {
         return 2;
+    }
+    if let Some(InstanceLockError::Held { .. }) = why.downcast_ref() {
+        return 4;
     }
     if why.downcast_ref::<LocalTierFailure>().is_some() {
         return 3;

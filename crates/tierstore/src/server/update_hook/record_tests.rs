@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use super::{
-    Instance, Invalid, Kind, ListCap, Marker, Mode, RECORD_MAX, Record, RecordError, Reload, SCHEMA,
+    Instance, Invalid, Kind, ListCap, Marker, Mode, Params, RECORD_MAX, Record, RecordError,
+    Reload, SCHEMA,
 };
 
 fn release(name: &str) -> PathBuf {
@@ -588,4 +589,114 @@ fn reload_holds_to_its_rules() {
         Invalid::ReloadStarts.to_string(),
         "reload is set with next, mode, fs_next or fs_switch: a reload starts no instance"
     );
+}
+
+/// The params of an update to `0.6.0` from the release `previous` names (a first install for
+/// `None`).
+fn params_after(previous: Option<&str>) -> Params {
+    let mut text = format!(
+        "\"updater.staged_release\" = \"{}\"\n\"updater.target_version\" = \"0.6.0\"\n",
+        release("0.6.0").display()
+    );
+    if let Some(previous) = previous {
+        text.push_str(&format!(
+            "\"updater.previous_release\" = \"{}\"\n\"updater.previous_version\" = \"{previous}\"\n",
+            release(previous).display()
+        ));
+    }
+    Params::parse(&text).unwrap()
+}
+
+/// Asserts that a record of an update past its cutover that is not committed is one a force left
+/// only when the params' previous release, which `current` names, is a third release: neither the
+/// update's staged release nor the one it started from. The record of an update the params name,
+/// one before its cutover, a committed one, one that names an fs instance or says `fs_switch`, a
+/// reload in place, and params with no previous release are none.
+#[test]
+fn a_record_is_one_a_force_left_only_with_a_third_release_in_use() {
+    let past = with_markers(updating(), &[Marker::Swapped]);
+    let third = params_after(Some("0.3.0"));
+    assert_eq!(
+        past.left_by_a_force(&third).map(|p| p.version.as_str()),
+        Some("0.3.0")
+    );
+    // From a first install: nothing it started from, and a third release.
+    let first = Record {
+        from: None,
+        mode: None,
+        live: None,
+        ..past.clone()
+    };
+    assert!(first.left_by_a_force(&third).is_some());
+
+    // `current` names what a real update has it name: the staged release or the one before.
+    assert!(past.left_by_a_force(&params_after(Some("0.5.0"))).is_none());
+    assert!(past.left_by_a_force(&params_after(Some("0.4.0"))).is_none());
+    let staged_in_use = Record {
+        to: Some(release("0.3.0")),
+        ..past.clone()
+    };
+    assert!(staged_in_use.left_by_a_force(&third).is_none());
+    assert!(past.left_by_a_force(&params_after(None)).is_none());
+
+    // The update the params name, and an update the force did not leave past its cutover.
+    let own = Record {
+        to: Some(release("0.6.0")),
+        version: Some("0.6.0".to_owned()),
+        ..past.clone()
+    };
+    assert!(own.left_by_a_force(&third).is_none());
+    assert!(updating().left_by_a_force(&third).is_none());
+    assert!(
+        Record::idle(Some(Instance::A))
+            .left_by_a_force(&third)
+            .is_none()
+    );
+    let committed = with_markers(
+        updating(),
+        &[Marker::Swapped, Marker::Verified, Marker::Stopping],
+    );
+    assert!(committed.left_by_a_force(&third).is_none());
+
+    // An earlier release's two-process layout and a reload in place keep their refusals.
+    for kept in [
+        Record {
+            fs_live: Some(Instance::A),
+            fs_next: Some(Instance::B),
+            ..past.clone()
+        },
+        Record {
+            fs_switch: true,
+            ..past.clone()
+        },
+        Record {
+            reload: Some(Reload::default()),
+            next: None,
+            mode: None,
+            ..past.clone()
+        },
+    ] {
+        assert!(kept.left_by_a_force(&third).is_none(), "{kept:?}");
+    }
+}
+
+/// Asserts that the record at rest that a step leaves after it adopted a force's record names the
+/// instance that serves and no update, and keeps `fs_live`, so that `prepare` still refuses a node
+/// of the earlier two-process layout.
+#[test]
+fn the_adopted_record_is_at_rest_and_keeps_the_fs_instance() {
+    let past = Record {
+        fs_live: Some(Instance::B),
+        ..with_markers(updating(), &[Marker::Swapped])
+    };
+    let at_rest = past.adopting(Some(Instance::A));
+    assert_eq!(
+        at_rest,
+        Record {
+            fs_live: Some(Instance::B),
+            ..Record::idle(Some(Instance::A))
+        }
+    );
+    assert_eq!(at_rest.check(), Ok(()));
+    assert_eq!(past.adopting(None).live, None);
 }

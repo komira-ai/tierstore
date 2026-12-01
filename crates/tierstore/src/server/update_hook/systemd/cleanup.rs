@@ -51,13 +51,14 @@ pub(super) fn cleanup(c: &Ctx<'_, '_>, params: &Params, record: &Record) -> Resu
 /// An old instance of a hand-over is never stopped here: it ends by itself, in a time the hook
 /// does not know (the store's within its drain deadline). Nothing waits for it, since nothing of
 /// the update is left to do once the new instance serves and the commit is written. Its marker
-/// goes while it runs: systemd reads `ConditionPathExists=` only when it starts a unit from
-/// inactive or failed, so a process that runs is not touched, and without the marker the unit is
-/// not started again by a boot. `Restart=on-failure` does not start again one that ended with
-/// status 0, as an old instance that drained does. Every later step looks at the units
-/// themselves: a `prepare` that finds both instances of a template running waits for the drain,
-/// and the boot step leaves the old instance to end. A crash in here leaves the record committed and in flight, which the next `cleanup`,
-/// `prepare` or boot step finishes the same way.
+/// goes while it runs: no unit of this release reads the markers (both instances are enabled and
+/// start by themselves; the unit of an earlier release, which a rollback of the package brings
+/// back, starts only the instance that has its marker). `Restart=on-failure` does not start
+/// again one that ended with status 0, as an old instance that drained does. Every later step
+/// looks at the units themselves: a `prepare` that finds both instances of a template running
+/// waits for the drain, and the boot step leaves the old instance to end. A crash in here leaves
+/// the record committed and in flight, which the next `cleanup`, `prepare` or boot step finishes
+/// the same way.
 pub(super) fn finish(c: &Ctx<'_, '_>, committed: &Record) -> Result<(Record, Vec<String>), Done> {
     let next = next_of(committed)?;
     let mut drains = Vec::new();

@@ -17,8 +17,9 @@ use xtask::package::Platform;
 use xtask::release::hostkeeper_package::{BINARY, hostkeeper_package};
 
 use crate::support::{
-    LINUX, MIN_HOSTKEEPER, PACKAGES, SERVICE_BINARY, Scratch, VERSION, binary, flag, hk_platform,
-    manifest_toml, package, pinned_binary, text, unit_value, unpack, version_dir, write_tree,
+    LINUX, MIN_HOSTKEEPER, PACKAGES, SERVICE_BINARY, Scratch, VERSION, assignments, binary, flag,
+    hk_platform, manifest_toml, package, pinned_binary, text, unit_value, unpack, version_dir,
+    write_tree,
 };
 
 /// The unit template of the Linux packages.
@@ -213,14 +214,29 @@ fn the_loader_refuses_an_install_bound_or_an_unknown_key_and_the_package_has_nei
     }
 }
 
+/// The install step of the unit: the one command that runs as root (`+`), from the release the
+/// link `current` names, which hostkeeper's placed-path lint accepts only through `current`.
+const INSTALL_STEP: &str =
+    "+/var/lib/hostkeeper/packages/tierstore/current/bin/tierstore update-hook install-binary";
+
+/// The value of every assignment of `key` in `section` of `unit`, in order.
+fn unit_values(unit: &str, section: &str, key: &str) -> Vec<String> {
+    assignments(unit)
+        .into_iter()
+        .filter(|(s, k, _)| (s == section) & (k == key))
+        .map(|(_, _, value)| value)
+        .collect()
+}
+
 #[test]
 fn the_unit_runs_the_installed_binary_as_tierstore_and_its_stop_covers_the_drain() {
     // Catches: an ExecStart inside the package directories (the account `tierstore` cannot reach
-    // them: hostkeeper keeps them root's alone) or at another path than the copy the update hook
-    // installs, a configuration file other than the manifest's
+    // them: hostkeeper keeps them root's alone) or at another path than the copy the install
+    // step puts in place, a configuration file other than the manifest's
     // `config_file`, a stop timeout or cleanup bound shorter than the drain (systemd would kill a
     // drain in progress), a unit that runs as root, a run unit hostkeeper cannot enable (no
-    // WantedBy=), and instances not gated on their marker.
+    // WantedBy=), and a start condition that would let a start no hook step drives leave no
+    // instance.
     for platform in LINUX {
         let archive = package(platform);
         let unit = text(&archive, UNIT);
@@ -252,8 +268,8 @@ fn the_unit_runs_the_installed_binary_as_tierstore_and_its_stop_covers_the_drain
         assert!(u64::try_from(cleanup).expect("positive") > stop);
         assert_eq!(wanted_by(&unit), ["multi-user.target"]);
         assert_eq!(
-            unit_value(&unit, "[Unit]", "ConditionPathExists"),
-            "/var/lib/tierstore/run-%i"
+            unit_values(&unit, "[Unit]", "ConditionPathExists"),
+            Vec::<String>::new()
         );
         assert_eq!(
             check_unit_text(
@@ -263,6 +279,45 @@ fn the_unit_runs_the_installed_binary_as_tierstore_and_its_stop_covers_the_drain
                 &unit
             ),
             Ok(())
+        );
+    }
+}
+
+#[test]
+fn the_unit_installs_the_binary_as_root_and_checks_the_file_before_it_serves() {
+    // Catches: a start that serves with the copy of an earlier release (no install step before
+    // ExecStart, or one that runs after the check), an install step that names the package
+    // through a version directory (hostkeeper's lint refuses it), a `+` on any command but the
+    // install step (the one command the unit runs as root), a file check that runs as root or
+    // names another file than the process serves, and a restart policy that leaves the unit
+    // failed for good or retries a status a restart cannot mend.
+    for platform in LINUX {
+        let unit = text(&package(platform), UNIT);
+        let exec = unit_value(&unit, "[Service]", "ExecStart");
+        let pre = unit_values(&unit, "[Service]", "ExecStartPre");
+        assert_eq!(pre.len(), 2, "{pre:?}");
+        assert_eq!(pre[0], INSTALL_STEP);
+        assert_eq!(pre[1], format!("{exec} --check-config"));
+        let prefixed: Vec<String> = assignments(&unit)
+            .into_iter()
+            .filter(|(_, key, value)| key.starts_with("Exec") && value.starts_with(['+', '!']))
+            .map(|(_, key, _)| key)
+            .collect();
+        assert_eq!(
+            prefixed,
+            ["ExecStartPre"],
+            "the one command that runs as root"
+        );
+        let service = |key: &str| unit_value(&unit, "[Service]", key);
+        assert_eq!(service("Restart"), "on-failure");
+        assert_eq!(service("RestartSec"), "2");
+        assert_eq!(service("RestartSteps"), "10");
+        assert_eq!(service("RestartMaxDelaySec"), "60");
+        assert_eq!(service("RestartPreventExitStatus"), "3 4");
+        assert_eq!(unit_value(&unit, "[Unit]", "StartLimitIntervalSec"), "0");
+        assert_eq!(
+            unit_values(&unit, "[Unit]", "StartLimitBurst"),
+            Vec::<String>::new()
         );
     }
 }
@@ -298,9 +353,10 @@ fn placed_lint(
 #[test]
 fn each_run_entry_is_an_instance_of_the_linked_template_and_the_units_pass_the_placed_lint() {
     // Catches: a run entry that is not an instance of a unit file of the package, a unit that
-    // names a package file other than through `current`, and a run unit with no WantedBy=. The
-    // two edited units (one running the binary through a version directory), refused, are the
-    // control that the lint reads the package's units.
+    // names a package file other than through `current` (the install step's, the check before
+    // the process, the process itself), and a run unit with no WantedBy=. The edited units
+    // (each naming the binary through a version directory), refused, are the control that the
+    // lint reads every command of the package's units, the install step's `+` line included.
     let scratch = Scratch::new("hostkeeper-package-placed");
     for platform in LINUX {
         let dir = scratch.path().join(platform.name());
@@ -312,8 +368,28 @@ fn each_run_entry_is_an_instance_of_the_linked_template_and_the_units_pass_the_p
             unit.replace(SERVICE_BINARY, &pinned_binary())
         });
         assert!(
-            matches!(&pinned, Err(LintError::PackagePath { key, .. }) if key == "ExecStart="),
+            matches!(&pinned, Err(LintError::PackagePath { key, .. }) if key == "ExecStartPre="),
             "{pinned:?}"
+        );
+        let serving = placed_lint(&dir.join("serving"), platform, |unit| {
+            unit.replace(
+                "\nExecStart=/usr/local/libexec/tierstore/tierstore",
+                &format!("\nExecStart={}", pinned_binary()),
+            )
+        });
+        assert!(
+            matches!(&serving, Err(LintError::PackagePath { key, .. }) if key == "ExecStart="),
+            "{serving:?}"
+        );
+        let versioned = placed_lint(&dir.join("versioned"), platform, |unit| {
+            unit.replace(
+                "packages/tierstore/current/",
+                &format!("packages/tierstore/{VERSION}/"),
+            )
+        });
+        assert!(
+            matches!(&versioned, Err(LintError::PackagePath { key, .. }) if key == "ExecStartPre="),
+            "{versioned:?}"
         );
         let unwanted = placed_lint(&dir.join("unwanted"), platform, |unit| {
             unit.replace("WantedBy=multi-user.target", "")

@@ -75,9 +75,13 @@
 //! A record of another update, in flight and not committed, that returns the host to the params'
 //! previous release is one whose updater is gone: a `prepare` that finds it past its cutover, and
 //! a `rollback`, roll it back first with the params it was written under, then do their own step
-//! (`Record::stale`).
+//! (`Record::stale`). A record of an update past its cutover, not committed, with `current` naming
+//! a third release (one hostkeeper's force put there with no step of the hook), is adopted by a
+//! `prepare` and a `rollback` when the job is loaded and answers that release: the record is
+//! saved at rest and the step goes on (`Record::left_by_a_force`).
 
 mod exec;
+mod forced;
 pub(in crate::server) mod fs;
 mod volume;
 
@@ -364,11 +368,22 @@ fn prepare(c: &Ctx<'_, '_>, params: &Params, record: &mut Record) -> Result<Done
         if let Stale::Own(own) = record.stale(params) {
             return roll_back_first(c, Step::Prepare, params, record, &own);
         }
-        return Err(Done::fail(
-            Reason::OutOfOrder,
-            "an update is past its cutover: finish or roll it back first",
-        ));
+        // A record a force left is adopted, and the update is prepared from the record at rest.
+        let Some(note) = forced::adopt(c, params, record)? else {
+            return Err(Done::fail(
+                Reason::OutOfOrder,
+                "an update is past its cutover: finish or roll it back first",
+            ));
+        };
+        return prepare_at_rest(c, params, record)
+            .map(|done| led_by(done, &note))
+            .map_err(|done| led_by(done, &note));
     }
+    prepare_at_rest(c, params, record)
+}
+
+/// `prepare` over a record that has no update past its cutover.
+fn prepare_at_rest(c: &Ctx<'_, '_>, params: &Params, record: &mut Record) -> Result<Done, Done> {
     let Some(config) = &params.config_file else {
         return Err(Done::fail(
             Reason::BadParams,
@@ -516,6 +531,12 @@ fn rollback(c: &Ctx<'_, '_>, params: &Params, record: &mut Record) -> Result<Don
         Stale::Not => same_update(record, params)?,
         Stale::Own(own) => return roll_back_first(c, Step::Rollback, params, record, &own),
         Stale::Kept(why) => {
+            // A record a force left is adopted: nothing of it runs, so there is nothing to undo.
+            if let Some(note) = forced::adopt(c, params, record)? {
+                return Ok(Done::ok(format!(
+                    "{note}; no update in flight: nothing to roll back"
+                )));
+            }
             let mut done = another_update(record, params);
             let said = done.report.detail.take().unwrap_or_default();
             done.report.detail = Some(format!("{said}: {why}"));

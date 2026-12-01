@@ -256,10 +256,11 @@ fn unit_values(unit: &str, key: &str) -> Vec<String> {
 #[test]
 fn the_template_runs_the_installed_binary_on_the_hosts_file_as_the_account_the_scripts_create() {
     // Catches: a template whose ExecStart is not where the package puts the binary or reads
-    // another file than the host's /etc/tierstore/config.toml (the example, say), an instance
-    // that starts without the start marker the update hook writes (a fresh install would start a
-    // server with no configuration), and a template that runs as an account the sysusers entry
-    // does not create.
+    // another file than the host's /etc/tierstore/config.toml (the example, say), a file check
+    // before the process that runs another binary or file than the process (a refused file would
+    // reach the serving instance of a hand-over), a start condition on the markers of the update
+    // hook (a start that no hook step drives would leave no instance), and a template that runs
+    // as an account the sysusers entry does not create.
     let exec: Vec<String> = unit_values(UNIT, "ExecStart")
         .iter()
         .flat_map(|v| v.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
@@ -277,10 +278,25 @@ fn the_template_runs_the_installed_binary_on_the_hosts_file_as_the_account_the_s
             .iter()
             .any(|(path, mode, _)| path == BINARY_PATH && *mode == 0o755)
     );
+    let checked: Vec<String> = unit_values(UNIT, "ExecStartPre")
+        .iter()
+        .flat_map(|v| v.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(
+        checked,
+        [
+            format!("/{BINARY_PATH}"),
+            "--config".to_owned(),
+            CONFIG_FILE.to_owned(),
+            "--check-config".to_owned()
+        ]
+    );
     assert_eq!(
         unit_values(UNIT, "ConditionPathExists"),
-        ["/var/lib/tierstore/run-%i"]
+        Vec::<String>::new()
     );
+    assert_eq!(unit_values(UNIT, "StartLimitIntervalSec"), ["0"]);
+    assert_eq!(unit_values(UNIT, "RestartPreventExitStatus"), ["3 4"]);
     assert_eq!(unit_values(UNIT, "User"), ["tierstore"]);
     assert_eq!(unit_values(UNIT, "StateDirectory"), ["tierstore"]);
     assert_eq!(unit_values(UNIT, "WantedBy"), ["multi-user.target"]);
@@ -629,8 +645,8 @@ fn the_package_depends_on_the_glibc_the_binary_is_linked_against() {
 fn postinst_configure_on_a_fresh_host_makes_the_config_directory_and_starts_nothing() {
     // Catches: a postinst that does not make /etc/tierstore (root, group tierstore, 0750) on a
     // host that has none, one that writes a configuration (the example as the live file) or a
-    // start marker, so that an instance would start with no configuration of the host's, and one
-    // that starts, enables or restarts a unit.
+    // start marker (the hook's file, which the package does not write), and one that starts,
+    // enables or restarts a unit.
     let host = Host::new("postinst-fresh", true, true);
     let (ok, calls) = host.run(POSTINST, &["configure", ""]);
     assert!(ok);

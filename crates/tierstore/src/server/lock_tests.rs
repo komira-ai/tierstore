@@ -5,7 +5,7 @@ use std::path::Path;
 
 use tierstore_testkit::dir::TestDir;
 
-use super::lock::{NETWORK, Received, check_lock_path, check_type, try_take};
+use super::lock::{NETWORK, Received, check_lock_path, check_type, take_waiting, try_take};
 
 /// Asserts that the lock is held by the one that took it until it is dropped: a second try, while
 /// the first is held, gets nothing and is not an error; the file is made with mode 0600; and a
@@ -200,4 +200,74 @@ fn a_received_lock_only_closes_until_it_is_the_writer() {
     assert!(try_take(&path).unwrap().is_none(), "the writer's");
     drop(writer);
     assert!(try_take(&path).unwrap().is_some());
+}
+
+/// Asserts that taking a free lock by waiting does not wait: the wait hook is not called, the file
+/// is made with mode 0600, and the lock is held until the result is dropped.
+#[test]
+fn a_waiting_take_of_a_free_lock_does_not_wait() {
+    let dir = TestDir::under(std::env::temp_dir(), "tierstore-lock-wait-free");
+    let path = dir.path().join("instance.lock");
+    let waited = std::cell::Cell::new(false);
+    let taken = take_waiting(&path, || waited.set(true)).unwrap();
+    assert!(!waited.get());
+    assert!(taken.is_current());
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(try_take(&path).unwrap().is_none());
+    drop(taken);
+    assert!(try_take(&path).unwrap().is_some());
+}
+
+/// Asserts that a waiting take of a held lock calls the wait hook once, before it waits, and
+/// returns the lock after the holder has dropped it: the second thread reports that it found the
+/// lock held, the holder drops it then, and the take returns the lock.
+#[test]
+fn a_waiting_take_goes_on_when_the_holder_drops_the_lock() {
+    let dir = TestDir::under(std::env::temp_dir(), "tierstore-lock-wait-held");
+    let path = dir.path().join("instance.lock");
+    let holder = try_take(&path).unwrap().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = {
+        let path = path.clone();
+        std::thread::spawn(move || take_waiting(&path, move || tx.send(()).unwrap()).unwrap())
+    };
+    rx.recv().unwrap();
+    drop(holder);
+    let taken = waiter.join().unwrap();
+    assert!(taken.is_current());
+    assert!(try_take(&path).unwrap().is_none(), "the waiter holds it");
+}
+
+/// Asserts that a waiting take whose lock was taken on a file that the holder removed before it
+/// let go does not return that lock, which nothing else looks at: it takes the lock of the file
+/// the name leads to now (the lock it returns is current).
+#[test]
+fn a_waiting_take_of_a_removed_file_takes_the_file_the_name_leads_to() {
+    let dir = TestDir::under(std::env::temp_dir(), "tierstore-lock-wait-removed");
+    let path = dir.path().join("instance.lock");
+    let holder = try_take(&path).unwrap().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = {
+        let path = path.clone();
+        std::thread::spawn(move || take_waiting(&path, move || tx.send(()).unwrap()).unwrap())
+    };
+    rx.recv().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    drop(holder);
+    let taken = waiter.join().unwrap();
+    assert!(taken.is_current());
+}
+
+/// Asserts that a waiting take of a path that is a link, or whose directory is not there, is an
+/// error and does not wait.
+#[test]
+fn a_waiting_take_of_a_link_or_a_missing_directory_is_an_error() {
+    let dir = TestDir::under(std::env::temp_dir(), "tierstore-lock-wait-link");
+    let target = dir.path().join("target");
+    std::fs::write(&target, b"").unwrap();
+    let link = dir.path().join("link.lock");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(take_waiting(&link, || {}).is_err());
+    assert!(take_waiting(&dir.path().join("none/instance.lock"), || {}).is_err());
 }

@@ -236,3 +236,33 @@ fn the_page_describes_the_second_unit_as_the_refusal() {
         );
     }
 }
+
+/// Asserts that the page says what the unit and the steps do about a node with no hook step:
+/// the template has no start condition and both instances start by themselves, `restore` never
+/// stops the instance that serves, and a record a force left is adopted with the words the code
+/// says. Catches a page that still tells an operator that a marker decides which instance
+/// starts.
+#[test]
+fn the_page_describes_a_node_that_needs_no_hook_step() {
+    for needle in [
+        "the template has no start condition",
+        "the first `ExecStartPre=` of the template",
+        "never stops the instance that serves",
+        "## A record a force left",
+        "was left by a force: the host runs <version> on <unit>; adopted",
+        "`<unit> serves and is kept: the record named <unit>, and now names <unit>`",
+    ] {
+        assert!(
+            PAGE.contains(needle),
+            "update-hook.md does not say {needle:?}"
+        );
+    }
+    for stale in [
+        "An instance starts only when its start marker exists",
+        "Either way only the one with a marker runs",
+        "it has no marker), so a Force reports a failure",
+        "starts only the new instance: the old one has no marker",
+    ] {
+        assert!(!PAGE.contains(stale), "update-hook.md still says {stale:?}");
+    }
+}

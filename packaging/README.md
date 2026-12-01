@@ -26,11 +26,11 @@ fails a build whose binary asks for a newer `GLIBC_` symbol version (`docs/ci-an
 | file | what |
 |---|---|
 | `tierstore.service` | the unit to place by hand: the binary as `tierstore` run with `/etc/tierstore/config.toml`, an account that is not root, a stop that waits for the drain, and the hardening of the other example units |
-| `tierstore@.service` | the instance template the deb and rpm packages install at `/usr/lib/systemd/system`: `tierstore@a` and `tierstore@b`, each running `/usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml` and starting only under its marker file ([The Debian and RPM template](#the-debian-and-rpm-template)) |
+| `tierstore@.service` | the instance template the deb and rpm packages install at `/usr/lib/systemd/system`: `tierstore@a` and `tierstore@b`, each running `/usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml`, with no marker deciding which starts ([The Debian and RPM template](#the-debian-and-rpm-template)) |
 | `tierstore.conf` | the sysusers.d entry of the `tierstore` account (no login, no home) |
 | `tierstore-guard.service` | the nft guard the deb and rpm packages install at `/usr/lib/systemd/system`: it loads `/etc/tierstore/guard.nft` when the host has that file, and `tierstore@.service` wants it and starts after it ([The nft guard unit](#the-nft-guard-unit)) |
 | `config.toml` | the example of `/etc/tierstore/config.toml`, the configuration file of every Linux route (`tierstore.service`, `tierstore@.service`, hostkeeper's template): one `s3` interface, the keys, and an S3 bucket for each tier |
-| `hostkeeper/units/tierstore@.service` | the instance template of the update hook on Linux: `tierstore@a.service` and `tierstore@b.service`, each running `/usr/local/libexec/tierstore/tierstore`, the copy the hook makes of the binary of hostkeeper's release link `current`, and starting only under its marker file ([Moving to the update hook](#moving-to-the-update-hook)) |
+| `hostkeeper/units/tierstore@.service` | the instance template of the update hook on Linux: `tierstore@a.service` and `tierstore@b.service`, each running `/usr/local/libexec/tierstore/tierstore`, the copy that every start makes of the binary of hostkeeper's release link `current`, with no marker deciding which starts ([Moving to the update hook](#moving-to-the-update-hook)) |
 | `hostkeeper/units/tierstore.plist` | the LaunchDaemon of the update hook on a Mac: one job, labelled `tierstore`, running the same copy, which serves the whole Mac, the file system of its `fs` interface included |
 
 The values in the unit are examples (`192.0.2.10`, `s3-hot.example`, the bucket names, the
@@ -39,10 +39,11 @@ and its files and checks that the command line parses as the binary parses it an
 that the binary's loader takes, that no secret is on it or in the file (every key and credential
 names a file), that the stop timeout covers the drain, and that nothing starts the unit by itself.
 `crates/tierstore/tests/packaging_hostkeeper.rs` reads the files of `hostkeeper/units` and checks
-that the template and the plist run the hook's copy of the binary (`/usr/local/libexec/tierstore/tierstore`,
-never a path inside hostkeeper's package directories) with flags the binary parses,
-that the template's start condition is the marker file the hook writes, that it is enabled at
-boot, that both wait for the drain, that no secret is on the command line, and that the plist is
+that the template and the plist serve with the copy of the binary (`/usr/local/libexec/tierstore/tierstore`,
+never a path inside hostkeeper's package directories) with flags the binary parses, and put the copy in place
+at every start through `current` alone (the template's first `ExecStartPre=`, the one `+` line of the unit; the plist's program),
+that the template has no start condition, runs the file check before it serves, restarts with a growing wait and no start limit,
+that it is enabled at boot, that both wait for the drain, that no secret is on the command line, and that the plist is
 the file the hook bootstraps.
 
 
@@ -191,13 +192,22 @@ no declaration file (the nft guard is the separate `tierstore-guard.service` of 
 On Linux the package has one template, `tierstore@.service`, and the hook alternates between its
 two instances, `tierstore@a` and `tierstore@b`. Both run `/usr/local/libexec/tierstore/tierstore`
 and serve port 9300: a copy of the binary of the release hostkeeper's link `current` names, which
-the hook makes before it starts an instance, since hostkeeper keeps its package directories closed
-to every user but root and the instances run as `tierstore`. An update starts the idle instance,
+every start of an instance makes first (the template's first `ExecStartPre=`, which runs
+`tierstore update-hook install-binary` of that release as root, the one command of the unit that
+runs as root), since hostkeeper keeps its package directories closed to every user but root and the
+instances run as `tierstore`. A restart after a crash, a boot and hostkeeper's force, which run no
+step of the hook, thereby run the binary of the release `current` names. The second `ExecStartPre=`
+is the copy with `--check-config`: a file the process refuses fails the start before it serves,
+so a start beside a serving instance never touches the file. An update starts the idle instance,
 which takes the listening sockets of the live one over
 the hand-over socket (`server.handoff_socket` in `/etc/tierstore/config.toml`, which defaults to
-`handoff.sock` in the unit's state directory, `/var/lib/tierstore/handoff.sock`, so the file need not name it), and the live one drains and exits 0. An instance starts only
-when its marker file, `/var/lib/tierstore/run-a` or `run-b`, exists, so that at boot, with both
-units enabled, only the one the hook's record names starts. A host whose releases cannot hand over (a node with `[local_cache]` needs `handoff-cache-v1` as well as `handoff-socket-v1`, and a configuration that leaves the socket out needs `handoff-state-dir-v1`) restarts, and so does a node with a `dir:` hot tier, which the hook reads from the configuration; `mode = "restart"` in the package's params forces it too:
+`handoff.sock` in the unit's state directory, `/var/lib/tierstore/handoff.sock`, so the file need not name it), and the live one drains and exits 0. No marker file decides which instance
+starts: both units are enabled and either may start at any time, and a start takes its turn (a lock
+beside the hand-over socket, `handoff.sock.start`, held until the start has bound its control
+socket) and takes the sockets of the instance that serves over the hand-over socket, so of two
+starts at once the later one serves and the earlier one drains and exits 0. The hook still writes the
+markers `/var/lib/tierstore/run-a` and `run-b`, which no unit of this release reads. A failed start
+is tried again after 2 s, with a wait that grows to 60 s, and the unit has no start limit. A host whose releases cannot hand over (a node with `[local_cache]` needs `handoff-cache-v1` as well as `handoff-socket-v1`, and a configuration that leaves the socket out needs `handoff-state-dir-v1`) restarts, and so does a node with a `dir:` hot tier, which the hook reads from the configuration; `mode = "restart"` in the package's params forces it too:
 the update then stops the live instance and starts the other, with a gap in serving.
 
 On a Mac the package has one job, `tierstore.plist` (label `tierstore`, installed as
@@ -732,13 +742,12 @@ After=tierstore@a.service tierstore@b.service
 ```
 
 This is right for either letter, at boot and after any number of updates, with nothing to edit:
-each instance starts only when its marker (`/var/lib/tierstore/run-<letter>`) is there, and only
-the letter the update hook's record names has one, so the `Wants=` starts that one and the other
-is skipped (a start whose condition fails is not a failure, and it fails nothing that wants it).
-The unit is `Type=simple`, so `After=` orders the unit after the process has started, not after
+both instances are enabled and no marker decides which starts, so the `Wants=` starts both, a
+start takes its turn and takes the sockets and the mount of the one that serves, and the one it
+took them from drains and exits 0 (not a failure, so it fails nothing that wants it). The unit is `Type=simple`, so `After=` orders the unit after the process has started, not after
 it has made the mount; a unit that must see the mount waits for it. A unit that names one letter
-is right only until the next update: after it, its `Wants=` starts nothing and its `After=` orders
-it after nothing.
+is right only until the next update: after it, the instance it names has drained and exited, and
+its `Wants=` and `After=` stand for a unit that no longer serves.
 
 Use `Wants=`, not `Requires=` or `BindsTo=`: after a hand-over the old instance ends by itself, and
 a unit bound to it would be stopped with it. Do not name the mount point instead
@@ -1133,8 +1142,8 @@ which serves nothing else. Without an `oci` interface the path says the front is
 
 The unit placed by hand (`tierstore.service`) does not start at install and does not start at
 boot: it has no `[Install]` section, so `systemctl enable` has nothing to link, and it is skipped
-while `/etc/tierstore/access.key` does not exist. (The template of the deb and rpm packages starts
-under a marker file instead: see below.) Start it by hand when the files are in place:
+while `/etc/tierstore/access.key` does not exist. (The template of the deb and rpm packages has no start condition and is started
+by hand: see below.) Start it by hand when the files are in place:
 
 ```sh
 systemctl start tierstore
@@ -1148,17 +1157,19 @@ the operator's choice, and the shipped file does not make it.
 
 The deb and rpm packages install `tierstore@.service`, the a/b template of the update hook, in
 place of a single unit. It is the template of `hostkeeper/units` except that it runs
-`/usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml`. An instance starts only
-when its marker, `/var/lib/tierstore/run-a` or `run-b`, exists (`ConditionPathExists=`); the
-template has `StateDirectory=tierstore` (mode 0700, holding the markers and the hand-over socket)
+`/usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml`, and has no step that puts
+a binary in place (the package manager replaces the binary). No marker decides which instance
+starts (no `ConditionPathExists=`); before it serves, an instance runs the binary with
+`--check-config` (`ExecStartPre=`). The
+template has `StateDirectory=tierstore` (mode 0700, holding the hand-over socket and the lock of a start)
 and `[Install] WantedBy=multi-user.target`. It is the one unit of `docs/design/one-service.md`
 (section 1.4): it sets no option that gives the service a mount namespace of its own
 (`ProtectSystem=`, `PrivateTmp=`, `PrivateDevices=`, the path options such as `ReadWritePaths=`,
 and the others of section 2.2), so that a FUSE mount the process makes reaches the host; it limits
 the devices with `DevicePolicy=closed` and `DeviceAllow=/dev/fuse rw` instead, grants
 `CAP_SYS_ADMIN` and no other capability, has a descriptor store of one and the runtime directories
-`/run/tierstore-fs` and `/run/tierstore`, and restarts a failed start after 2 seconds, up to 5
-starts in 60 seconds. The process writes where its account may, with no path to make writable; a
+`/run/tierstore-fs` and `/run/tierstore`, and restarts a failed start after 2 seconds, with a wait that grows in ten steps to 60 seconds
+and no start limit. The process writes where its account may, with no path to make writable; a
 drop-in of the host's that adds a path option (`ReadWritePaths=` for a cache directory, say) gives
 the service a mount namespace again, which a node whose file system is served by this process
 cannot run under. The packages write no file in
@@ -1196,7 +1207,6 @@ as in "Placing the unit", then start an instance by hand:
 
 ```sh
 install -d -m 0700 -o tierstore -g tierstore /var/lib/tierstore   # optional; systemd makes it
-touch /var/lib/tierstore/run-a
 systemctl enable --now tierstore@a
 ```
 
@@ -1233,9 +1243,11 @@ the connections for at most `server.drain_deadline`, gives up the reconciler's l
 the sum of the two drain keys and the lease's wait, so that systemd does not send SIGKILL to a drain
 in progress; if `server.drain_deadline` is raised, raise it too. A start that fails is tried again
 after 30 seconds under `tierstore.service` and after 2 seconds under the template
-`tierstore@.service`, up to the unit's start limit (5 starts in an hour, and 5 in 60 seconds); exit status 2 (a command line or a file the process refused: an unknown flag, a flag of the data
-path that went, a file that does not load; or two keys with one access key id) is not, since a
-restart cannot mend it. Other combinations of settings and key files refused after parsing exit 1, and are tried again
+`tierstore@.service`, with the wait growing as described under "What tierstore requires of a store" below, and with no start limit. Exit status 2 (a command line or a file the process refused: an unknown flag, a flag of the data
+path that went, a file that does not load; or two keys with one access key id) is tried again too, since a file
+that is mended is picked up by the next start. Exit status 3 (a cache directory whose file system answered the cache's check wrongly)
+and exit status 4 (a `dir` hot tier that another instance holds) are not: a restart would ask the same file system the same questions,
+and the other instance serves. Other combinations of settings and key files refused after parsing exit 1, and are tried again
 in the same way.
 
 ## What tierstore requires of a store
@@ -1250,17 +1262,16 @@ later, and writes no probe key: it does not verify what is said here.
   multipart upload, and an atomic `If-Match` PUT (the completion of a multipart upload included),
   which the reconciler uses to replace a reservation with its object.
 - Known to meet them: Amazon S3, MinIO (for the conditional PUT) and tierstore's `dir` store,
-  among the calls of one process only (two processes over one `dir` hot tier are held apart by
-  `hot_store.lock_file`, not by the store).
+  among the calls of one process only (a second process over one `dir` hot tier is refused at start with exit status 4, by a lock
+  on `.instance.lock` in the directory; `hot_store.lock_file` decides which process over one node reconciles).
 - A cold store that cannot be reached at start does not fail the start; the first request that
   needs it fails as an ordinary request does. Opening the proxy reads and writes the hot tier's own
   state, so a hot tier that cannot be reached fails the start (exit 1, `opening the proxy: ...`).
-  That, an address in use or a key file refused exits 1 and is tried again after 30 seconds, up to
-  the start limit (5 starts in an hour, then systemd gives up until
-  `systemctl reset-failed tierstore`), under `tierstore.service`; under the template
-  `tierstore@.service`, after 2 seconds, up to 5 starts in 60 seconds
-  (`systemctl reset-failed tierstore@a`). Exit 3 (`RestartPreventExitStatus=2 3`) is now only the file
-  system of a cache directory answering the cache's start-up check wrongly.
+  That, an address in use or a key file refused exits 1 and is tried again, under both
+  `tierstore.service` and the template `tierstore@.service`, after 2 seconds at first and after a
+  wait that grows in ten steps to 60 seconds, with no start limit. Exit 3 (`RestartPreventExitStatus=3 4`) is the file
+  system of a cache directory answering the cache's start-up check wrongly, and exit 4 is a `dir` hot tier that another instance
+  holds (see above).
 - `conditional_delete` (`hot_store.conditional_delete`, `cold_store.conditional_delete`) says whether a
   conditional delete of an `s3` tier is sent with `If-Match` (`true`, for a store that enforces it
   on a DELETE, as Amazon S3 does) or as a read of the tag before a plain DELETE (`false`, the

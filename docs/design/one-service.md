@@ -236,17 +236,16 @@ left to compare: the mount-provider socket and the mountpoint against the job ag
 ### 1.4 Units and jobs
 
 **Linux.** One template, `tierstore@.service` (`packaging/hostkeeper/units/`, and its copy `packaging/tierstore@.service`
-for the Debian and RPM packages, which differs only in the binary), instances `a` and `b` with the markers `run-a` and `run-b` as
-today. It gains what the file system needs from `tierstore-fs@.service`, and loses what the host mount namespace rules out
+for the Debian and RPM packages, which differs only in the binary and in the step that puts the archive's binary in place),
+instances `a` and `b`. No marker decides which starts: both are enabled and a start's turn leaves one serving (the hook still
+writes the markers `run-a` and `run-b`, which no unit of this release reads). It gains what the file system needs from `tierstore-fs@.service`, and loses what the host mount namespace rules out
 (section 2.2 has every option with its reason):
 
 ```ini
 [Unit]
 After=network-online.target tierstore-guard.service
 Wants=network-online.target tierstore-guard.service
-ConditionPathExists=/var/lib/tierstore/run-%i
-StartLimitIntervalSec=60
-StartLimitBurst=5
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
@@ -256,13 +255,17 @@ StateDirectory=tierstore
 StateDirectoryMode=0700
 RuntimeDirectory=tierstore-fs tierstore
 RuntimeDirectoryPreserve=yes
+ExecStartPre=+/var/lib/hostkeeper/packages/tierstore/current/bin/tierstore update-hook install-binary
+ExecStartPre=/usr/local/libexec/tierstore/tierstore --config /etc/tierstore/config.toml --check-config
 ExecStart=/usr/local/libexec/tierstore/tierstore --config /etc/tierstore/config.toml
 KillSignal=SIGTERM
 TimeoutStartSec=300
 TimeoutStopSec=960
 Restart=on-failure
 RestartSec=2
-RestartPreventExitStatus=2 3
+RestartSteps=10
+RestartMaxDelaySec=60
+RestartPreventExitStatus=3 4
 LimitNOFILE=1048576
 CPUWeight=1000
 IOWeight=1000
@@ -285,10 +288,20 @@ FileDescriptorStorePreserve=restart
 
 - `Type=notify`: `READY=1` once the process serves its mount and its fronts (a successor: once the old instance has said
   `bye`, section 3.1). The cache may still be opening then; `/readyz` says so, as today.
-- `RestartSec=2`, `StartLimitIntervalSec=60`, `StartLimitBurst=5`: the file system's values. While the process is down,
-  jobs' requests queue in the kernel, so it comes back fast; a process that cannot come back makes the unit fail, systemd
-  drops the descriptor store, the kernel aborts the connection, and jobs fail instead of hanging (virtual-build-fs.md 7.2).
-  The S3 unit's values today are 30 s and 5 in an hour.
+- `RestartSec=2`, and no start limit (`StartLimitIntervalSec=0`): while the process is down, jobs' requests queue in the
+  kernel, so it comes back fast, and a failure that repeats must never leave the unit failed for good. `RestartSteps=10`
+  and `RestartMaxDelaySec=60` grow the wait from 2 s to 60 s for a start that keeps failing (a file that does not load), so
+  the unit does not spin. The earlier values were `StartLimitIntervalSec=60` and `StartLimitBurst=5`, after which the unit
+  was left failed, systemd dropped the descriptor store, the kernel aborted the connection and jobs failed instead of hanging
+  (virtual-build-fs.md 7.2). The S3 unit's values were 30 s and 5 in an hour. `RestartPreventExitStatus=3 4`: exit 3 (the cache file system answered wrongly)
+  and exit 4 (a directory hot tier is held by another instance, which serves) are not mended by a restart; exit 2 (a file or
+  flags refused) is retried, so a mended file is picked up.
+- `ExecStartPre=+...install-binary`: the copy the unit serves with, `/usr/local/libexec/tierstore/tierstore`, is made by
+  every start from the binary of the release hostkeeper's `current` names, so a start no hook step drives (a crash, a boot,
+  hostkeeper's force) serves with the right binary. It runs as root (`+`), the one command of the unit that does: the
+  package directories are root's alone and the copy is root's. The second `ExecStartPre=` is the file check, as `tierstore`:
+  a file the process refuses fails the start before it touches anything, so a start beside a serving instance leaves that
+  instance running.
 - `TimeoutStopSec=960`: the S3 drain (10 s settle, 15 minutes deadline). `TimeoutStartSec=300`: above `params.handoff_wait`
   plus the attachments made again.
 - `CPUWeight=1000`, `IOWeight=1000`: ten times the share of a unit at systemd's default of 100, the job agent's unit
@@ -298,7 +311,7 @@ FileDescriptorStorePreserve=restart
 - The runtime directory keeps the name `/run/tierstore-fs`, so a process of the new layout reads the state a `tierstore fs`
   process left there (section 4.2), and `/run/tierstore` is the mount point's parent, as today.
 - The job runtime's unit orders itself after the mount by `After=` and `Wants=` on `tierstore@a.service tierstore@b.service`
-  (only the instance whose marker exists starts), instead of on `tierstore-fs@a.service`.
+  (both start, and one is left serving), instead of on `tierstore-fs@a.service`.
 
 A node with no `fs` interface runs the same template. `packaging/tierstore.service`, the example unit for a host placed
 by hand, is not a copy of the template: it has no instances, no marker and no hand-over (`packaging/README.md`). It keeps
@@ -306,7 +319,11 @@ its options and gains none, and its header says that a node with an `fs` interfa
 store and hand-over the file system needs.
 
 **macOS.** One job, `tierstore` (`/Library/LaunchDaemons/tierstore.plist`, the installer package's and the archive package's
-copies as today), `--config /usr/local/tierstore/etc/tierstore.toml`, as `_tierstore`. It takes from `tierstore-fs.plist`
+copies as today), `--config /usr/local/tierstore/etc/tierstore.toml`, as `_tierstore`. The archive package's job runs
+`tierstore update-hook install-binary --release <current> --run-as _tierstore -- <copy> --config ...` as root, which puts the
+copy of the release's binary in place and executes it as `_tierstore` in the same process (a job has no step before its
+program, and `UserName` would run the install as `_tierstore`); the installer package's runs its own binary as `_tierstore`.
+It takes from `tierstore-fs.plist`
 what the file system needs:
 
 - `ExitTimeOut` 210 s: on bootout the process drains S3 (1 s and 60 s on a Mac) while the mount is still served, then
@@ -919,8 +936,8 @@ The design documents follow the code: each pull request rewrites the sections of
    files to keep loading.
 10. **`owner` from subordinate ids** (1.2): without it the one file is per node on Linux.
 11. **The fill-socket permit keys keep their names** (1.2): they still bound the file system's fills.
-12. **The unit takes the file system's restart values** (`RestartSec=2`, 5 in 60 s) (1.4): a hard-waiting mount needs a fast
-    return, and a process that cannot return must let the kernel abort.
+12. **The unit takes the file system's restart value** (`RestartSec=2`, growing to 60 s, no start limit) (1.4): a
+    hard-waiting mount needs a fast return, and a failure that repeats must never leave the unit failed for good.
 13. **`RestrictNamespaces=yes` is kept** (2.2): it is a system-call filter, and the process makes no namespace.
 14. **`DevicePolicy=closed`** replaces `PrivateDevices` (2.2): the same device fence without a namespace.
 15. **An update that cannot hand the mount over is refused, not restarted**, unless `mode = "restart"` (3.6): a restart drops
