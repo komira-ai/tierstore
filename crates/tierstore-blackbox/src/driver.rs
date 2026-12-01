@@ -158,7 +158,7 @@ struct Programs {
 }
 
 /// Where the binary of the package is under the root it was unpacked onto.
-const PACKAGED_BINARY: &str = "usr/libexec/tierstore/tierstore";
+pub(crate) const PACKAGED_BINARY: &str = "usr/libexec/tierstore/tierstore";
 
 /// The scratch directory under the root.
 const ROOT_SCRATCH: &str = "var/tmp/tierstore-blackbox";
@@ -235,6 +235,9 @@ impl Rigs for Nodes<'_> {
             small_disk,
             budget_mib,
             max_placements,
+            write_through: false,
+            max_concurrent_fills: None,
+            answer_delay_ms: 0,
             fs: case.mounts(),
             socket_wait: SOCKET_WAIT,
         };
@@ -250,7 +253,7 @@ impl Rigs for Nodes<'_> {
 
 /// The budget, in MiB, of a cache on a file system of `size` bytes: a share of it, and at most
 /// [`BUDGET_MIB`] unless the file system is the case's own disk.
-fn budget_mib(size: u64, own_disk: bool) -> u64 {
+pub(crate) fn budget_mib(size: u64, own_disk: bool) -> u64 {
     let share = ((size / SMALL_DISK_SHARE) >> 20).max(1);
     if own_disk {
         share

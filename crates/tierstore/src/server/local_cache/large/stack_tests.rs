@@ -62,6 +62,14 @@ impl Front {
         }
     }
 
+    /// Puts `objects` in the cache's own upstream, whose GET the front's read sends first (the
+    /// stack's upstream is the engine's; in production both are one store).
+    async fn holds(&self, objects: &[(&str, &Bytes)]) {
+        for (key, bytes) in objects {
+            self.rig.put(key, bytes).await;
+        }
+    }
+
     /// A signed GET of `key`: the status and the body.
     async fn get(&self, key: &str) -> (StatusCode, Vec<u8>) {
         let uri = format!("/{BUCKET}/{key}");
@@ -172,6 +180,7 @@ async fn a_cache_section_builds_a_stack_that_serves_a_large_get_through_the_engi
     ));
     let stack = stack.unwrap();
     let front = Front::over("tsstack-serve-front", &stack);
+    front.holds(&[("cas/big", &bytes)]).await;
     let (status, got) = front.get("cas/big").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(got, bytes.to_vec());
@@ -234,6 +243,7 @@ async fn the_first_pass_evicts_down_to_the_halved_budget() {
         let stack = stack::start(stack_parts).unwrap();
         assert_eq!(stack.budget(), budget);
         let front = Front::over(&format!("{name}-front"), &stack);
+        front.holds(&[("cas/a", &a), ("cas/b", &b)]).await;
         assert_eq!(front.get("cas/a").await, (StatusCode::OK, a.to_vec()));
         assert_eq!(front.get("cas/b").await, (StatusCode::OK, b.to_vec()));
         settled(&stack).await;
@@ -271,6 +281,7 @@ async fn a_shared_budget_leaves_packs_v2_what_the_local_cache_does_not_hold() {
     assert_eq!(stack.budget(), 8 * MIB);
     assert_eq!(stack.target(), 8 * MIB);
     let front = Front::over("tsstack-shared-front", &stack);
+    front.holds(&[("cas/a", &a), ("cas/b", &b)]).await;
     assert_eq!(front.get("cas/a").await, (StatusCode::OK, a.to_vec()));
     assert_eq!(front.get("cas/b").await, (StatusCode::OK, b.to_vec()));
     settled(&stack).await;
@@ -315,6 +326,7 @@ async fn old_entries_are_ignored_and_packs_v2_is_served() {
     let stack = stack::start(parts(&root, 64 * MIB, &root, &upstream)).unwrap();
     assert_eq!(stack.budget(), 32 * MIB);
     let front = Front::over("tsstack-old-front", &stack);
+    front.holds(&[("cas/big", &bytes)]).await;
     assert_eq!(front.get("cas/big").await, (StatusCode::OK, bytes.to_vec()));
     assert!(!upstream.gets().is_empty());
     let entry = stack.store().entry(&pack_id("cas/big", g)).unwrap();
@@ -364,6 +376,7 @@ async fn a_pass_keeps_the_free_floor_of_the_file_system() {
     stack_parts.disk = full.clone();
     let stack = stack::start(stack_parts).unwrap();
     let front = Front::over("tsstack-floor-front", &stack);
+    front.holds(&[("cas/a", &a), ("cas/b", &b)]).await;
     assert_eq!(front.get("cas/a").await, (StatusCode::OK, a.to_vec()));
     assert_eq!(front.get("cas/b").await, (StatusCode::OK, b.to_vec()));
     settled(&stack).await;
@@ -421,10 +434,16 @@ async fn a_root_that_cannot_be_made_refuses_the_start() {
 /// Starts a stack at `root` over `upstream`, reads `key` through a front once, then stops the
 /// stack and waits until every file of the store is closed: what was read, and the path of the
 /// entry's data file.
-async fn read_once(root: &Path, upstream: &Arc<FakeUpstream>, key: &str, g: Generation) -> PathBuf {
+async fn read_once(
+    root: &Path,
+    upstream: &Arc<FakeUpstream>,
+    (key, bytes): (&str, &Bytes),
+    g: Generation,
+) -> PathBuf {
     let stack = stack::start(parts(root, 64 * MIB, &root.join("cache"), upstream)).unwrap();
     let store = Arc::downgrade(stack.store());
     let front = Front::over(&format!("tsstack-once-{}", key.replace('/', "-")), &stack);
+    front.holds(&[(key, bytes)]).await;
     let (status, _) = front.get(key).await;
     assert_eq!(status, StatusCode::OK);
     settled(&stack).await;
@@ -448,11 +467,12 @@ async fn restart_replays_the_journal_and_serves_journaled_cells_without_refetch(
     let bytes = object(3 * MIB + 7, 5);
     let g = generation(5);
     let before = holding(&[("cas/big", &bytes, g)]);
-    read_once(&root, &before, "cas/big", g).await;
+    read_once(&root, &before, ("cas/big", &bytes), g).await;
     assert!(!before.gets().is_empty());
     let after = holding(&[("cas/big", &bytes, g)]);
     let stack = stack::start(parts(&root, 64 * MIB, &dir.path().join("cache"), &after)).unwrap();
     let front = Front::over("tsstack-restart-front", &stack);
+    front.holds(&[("cas/big", &bytes)]).await;
     assert_eq!(front.get("cas/big").await, (StatusCode::OK, bytes.to_vec()));
     assert!(after.gets().is_empty(), "{:?}", after.gets());
 }
@@ -469,9 +489,9 @@ async fn entries_left_by_an_earlier_process_are_removed_oldest_first_past_the_bu
     let (ga, gb, gc) = (generation(6), generation(7), generation(8));
     let upstream = holding(&[("cas/a", &a, ga), ("cas/b", &b, gb), ("cas/c", &c, gc)]);
     let paths = [
-        read_once(&root, &upstream, "cas/a", ga).await,
-        read_once(&root, &upstream, "cas/b", gb).await,
-        read_once(&root, &upstream, "cas/c", gc).await,
+        read_once(&root, &upstream, ("cas/a", &a), ga).await,
+        read_once(&root, &upstream, ("cas/b", &b), gb).await,
+        read_once(&root, &upstream, ("cas/c", &c), gc).await,
     ];
     for (path, seconds) in paths.iter().zip([10, 20, 30]) {
         let file = std::fs::File::options().write(true).open(path).unwrap();
@@ -519,6 +539,7 @@ async fn the_families_of_the_read_path_are_on_the_metrics_page() {
     let root = dir.path().join("new");
     let stack = stack::start(parts(&root, 64 * MIB, &dir.path().join("cache"), &upstream)).unwrap();
     let front = Front::over("tsstack-metrics-front", &stack);
+    front.holds(&[("cas/big", &bytes)]).await;
     assert_eq!(front.get("cas/big").await.0, StatusCode::OK);
     let fetched = format!("tierstore_bytes_fetched_total {}\n", 3 * MIB);
     for _ in 0..2 {

@@ -1,0 +1,134 @@
+//! The flags of the bench and the programs they name.
+
+use tierstore_testkit::dir::TestDir;
+
+use super::*;
+
+fn parse(flags: &[&str]) -> Result<Args, clap::Error> {
+    Args::try_parse_from(std::iter::once("tierstore-bench").chain(flags.iter().copied()))
+}
+
+/// Asserts the defaults of the tunables, the plan they make, and that every tunable is taken from
+/// its flag.
+#[test]
+fn the_tunables_have_their_defaults_and_their_flags() {
+    let args = parse(&["--tierstore", "t", "--fake-s3", "f", "--scratch", "s"]).unwrap();
+    assert_eq!(
+        args.plan(),
+        Plan {
+            put_count: 30,
+            miss_count: 30,
+            objects: 32,
+            readers: 16,
+            hit_rounds: 4,
+            object_bytes: 8 << 20,
+        }
+    );
+    assert_eq!(args.upstream_delay_ms(), 10);
+    let args = parse(&[
+        "--tierstore",
+        "t",
+        "--fake-s3",
+        "f",
+        "--scratch",
+        "s",
+        "--put-count",
+        "1",
+        "--miss-count",
+        "2",
+        "--objects",
+        "3",
+        "--readers",
+        "4",
+        "--hit-rounds",
+        "5",
+        "--object-mib",
+        "6",
+        "--upstream-delay-ms",
+        "0",
+    ])
+    .unwrap();
+    assert_eq!(
+        args.plan(),
+        Plan {
+            put_count: 1,
+            miss_count: 2,
+            objects: 3,
+            readers: 4,
+            hit_rounds: 5,
+            object_bytes: 6 << 20,
+        }
+    );
+    assert_eq!(args.upstream_delay_ms(), 0);
+}
+
+/// Asserts the flags the program refuses: a root with a flag of the other form, neither form, a
+/// count of 0 and an object of over 64 MiB.
+#[test]
+fn flags_that_do_not_fit_are_refused() {
+    assert!(parse(&["/root", "--scratch", "s"]).is_err());
+    assert!(parse(&[]).is_err());
+    assert!(parse(&["--tierstore", "t", "--fake-s3", "f"]).is_err());
+    for flag in [
+        "--put-count",
+        "--miss-count",
+        "--objects",
+        "--readers",
+        "--hit-rounds",
+    ] {
+        assert!(parse(&["/root", flag, "0"]).is_err(), "{flag}");
+    }
+    assert!(parse(&["/root", "--object-mib", "65"]).is_err());
+    assert!(parse(&["/root", "--object-mib", "0"]).is_err());
+    assert!(parse(&["/root"]).is_ok());
+}
+
+/// Asserts the programs of the flags' form as given, those of a root (the package's binary, the
+/// fake beside this program, the root's scratch directory made), and why a root's programs are not
+/// known: a path of this program that is not known, or one in no directory, or a root whose scratch
+/// directory cannot be made.
+#[test]
+fn the_programs_are_the_flags_or_those_under_a_root() {
+    let args = parse(&["--tierstore", "t", "--fake-s3", "f", "--scratch", "s"]).unwrap();
+    let given = args.programs(Err(std::io::Error::other("unused"))).unwrap();
+    assert_eq!(
+        given,
+        Programs {
+            tierstore: "t".into(),
+            fake_s3: "f".into(),
+            scratch: "s".into()
+        }
+    );
+    let dir = TestDir::under(std::env::temp_dir(), "bench-args");
+    let root = dir.path().to_str().unwrap();
+    let args = parse(&[root]).unwrap();
+    let under = args
+        .programs(Ok("/farm/bin/tierstore-bench".into()))
+        .unwrap();
+    assert_eq!(
+        under.tierstore,
+        dir.path().join("usr/libexec/tierstore/tierstore")
+    );
+    assert_eq!(under.fake_s3, PathBuf::from("/farm/bin/fake-s3"));
+    assert_eq!(under.scratch, dir.path().join("var/tmp/tierstore-bench"));
+    assert!(under.scratch.is_dir());
+    let unknown = args
+        .programs(Err(std::io::Error::other("gone")))
+        .unwrap_err();
+    assert_eq!(unknown, "the path of this program: gone");
+    let nowhere = args.programs(Ok("/".into())).unwrap_err();
+    assert_eq!(nowhere, "/ is in no directory");
+    let blocked = TestDir::under(std::env::temp_dir(), "bench-args-blocked");
+    std::fs::write(blocked.path().join("var"), b"a file").unwrap();
+    let refused = parse(&[blocked.path().to_str().unwrap()])
+        .unwrap()
+        .programs(Ok("/farm/bin/tierstore-bench".into()))
+        .unwrap_err();
+    assert!(
+        refused.starts_with(&format!(
+            "{}: ",
+            blocked.path().join("var/tmp/tierstore-bench").display()
+        )),
+        "{refused}"
+    );
+}

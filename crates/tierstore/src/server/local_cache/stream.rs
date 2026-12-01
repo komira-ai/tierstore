@@ -2,7 +2,8 @@
 //! file or from the upstream, so that a read holds one chunk (`fill_chunk` bytes) in memory
 //! whatever the size of the object.
 //!
-//! - A hit is read from the object's file a chunk at a time.
+//! - A hit is read from the object's file a piece at a time (a MiB, or `fill_chunk` if that is
+//!   less), the next piece read while one is sent, so a read holds at most two pieces.
 //! - A miss whose fill runs is read from the file the fill stages, up to the bytes the fill has
 //!   written, while the fill goes on: the readers of one key each read the file with a handle of
 //!   their own and share no bytes in memory. The last `fill_chunk` bytes of the window a reader
@@ -104,18 +105,78 @@ enum Served {
     Upstream,
 }
 
+/// The most bytes a read of a cached file holds in one piece: a hit of an object of many MiB is
+/// handed on a MiB at a time, with the next MiB read meanwhile ([`Inner::from_file`]).
+pub(super) const FILE_PIECE: u64 = 1 << 20;
+
+/// The piece a read of a cached file is made of: [`FILE_PIECE`], or `fill_chunk` if that is less,
+/// so that a read holds at most two pieces (the one being sent and the one read ahead), never more
+/// than two chunks.
+pub(super) fn file_piece(chunk: u64) -> u64 {
+    chunk.clamp(1, FILE_PIECE)
+}
+
+/// A read of a window of a cached file a piece at a time, with the read of the next piece begun
+/// when a piece is handed on (see [`Inner::from_file`]).
+struct Ahead {
+    inner: Arc<Inner>,
+    file: Arc<File>,
+    /// The offset of the next piece to hand on.
+    at: u64,
+    end: u64,
+    piece: u64,
+    /// The read of the piece at `at`, once begun.
+    reading: Option<tokio::task::JoinHandle<io::Result<Bytes>>>,
+}
+
+impl Ahead {
+    /// The read of the piece at `offset`, begun on a thread that may block.
+    fn begin(&self, offset: u64) -> tokio::task::JoinHandle<io::Result<Bytes>> {
+        let len = (self.end - offset).min(self.piece);
+        let file = Arc::clone(&self.file);
+        tokio::task::spawn_blocking(move || read_at(&file, offset, len))
+    }
+
+    /// The next piece, `None` at the end of the window; the read of the one after it is begun
+    /// before this one is returned.
+    #[expect(
+        clippy::expect_used,
+        reason = "a blocking task's panic is a bug, passed on"
+    )]
+    async fn next(&mut self) -> Result<Option<Bytes>, Error> {
+        if self.at >= self.end {
+            return Ok(None);
+        }
+        let reading = match self.reading.take() {
+            Some(reading) => reading,
+            None => self.begin(self.at),
+        };
+        let bytes = reading.await.expect("a read does not panic");
+        let bytes =
+            bytes.map_err(|error| Error::Other(format!("reading the cached object: {error}")))?;
+        self.at += bytes.len() as u64;
+        if self.at < self.end {
+            self.reading = Some(self.begin(self.at));
+        }
+        Ok(Some(bytes))
+    }
+}
+
+/// `len` bytes of `file` from `offset`, read on the calling thread, which may block.
+fn read_at(file: &File, offset: u64, len: u64) -> io::Result<Bytes> {
+    // `len` is at most a chunk, which memory holds.
+    let mut bytes = vec![0; len as usize];
+    file.read_exact_at(&mut bytes, offset)?;
+    Ok(Bytes::from(bytes))
+}
+
 /// `len` bytes of `file` from `offset`, read on a thread that may block.
 #[expect(
     clippy::expect_used,
     reason = "a blocking task's panic is a bug, passed on"
 )]
 pub(super) async fn read_piece(file: Arc<File>, offset: u64, len: u64) -> io::Result<Bytes> {
-    let reading = tokio::task::spawn_blocking(move || {
-        // `len` is at most a chunk, which memory holds.
-        let mut bytes = vec![0; len as usize];
-        file.read_exact_at(&mut bytes, offset)?;
-        Ok(Bytes::from(bytes))
-    });
+    let reading = tokio::task::spawn_blocking(move || read_at(&file, offset, len));
     reading.await.expect("a read does not panic")
 }
 
@@ -398,20 +459,28 @@ impl Inner {
         })
     }
 
-    /// `len` bytes of `file` from `offset`, a chunk at a time.
+    /// `len` bytes of `file` from `offset`, a piece at a time ([`file_piece`]), each piece read
+    /// while the one before it is sent: the read of the next piece starts as a piece is handed
+    /// on, so the disk and the client's socket work at once, and the first byte goes out after one
+    /// piece, not after the whole object. No thread waits for the client: the read ahead is a
+    /// blocking task of its own, whose bytes wait in memory (one piece) until they are asked for.
     fn from_file(self: &Arc<Self>, file: Arc<File>, window: (u64, u64), from: Served) -> ReadBody {
         let (offset, len) = window;
-        let start = (Arc::clone(self), file, offset, offset + len);
-        stream::try_unfold(start, move |(inner, file, at, end)| async move {
-            if at >= end {
+        let piece = file_piece(self.chunk());
+        let start = Ahead {
+            inner: Arc::clone(self),
+            file,
+            at: offset,
+            end: offset + len,
+            piece,
+            reading: None,
+        };
+        stream::try_unfold(start, move |mut ahead| async move {
+            let Some(bytes) = ahead.next().await? else {
                 return Ok(None);
-            }
-            let len = (end - at).min(inner.chunk());
-            let bytes = read_piece(Arc::clone(&file), at, len)
-                .await
-                .map_err(|error| Error::Other(format!("reading the cached object: {error}")))?;
-            inner.served(from, len);
-            Ok(Some((bytes, (inner, file, at + len, end))))
+            };
+            ahead.inner.served(from, bytes.len() as u64);
+            Ok(Some((bytes, ahead)))
         })
         .boxed()
     }

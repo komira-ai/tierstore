@@ -1,0 +1,33 @@
+//! `tierstore-bench`: the passthrough bench. It runs the same client against two ways to the same
+//! bytes, a tierstore node (a local cache over an S3 upstream) and the upstream itself, `fake-s3`,
+//! on one machine, and prints what each arm took, with samples of the machine (README.md, "The
+//! passthrough bench").
+//!
+//! ```text
+//! tierstore-bench <root>
+//! tierstore-bench --tierstore <binary> --fake-s3 <binary> --scratch <dir>
+//!     [--put-count <n>] [--miss-count <n>] [--objects <n>] [--readers <n>] [--hit-rounds <n>]
+//!     [--object-mib <n>] [--upstream-delay-ms <n>]
+//! ```
+//!
+//! The first form is the driver of a `blackbox_test` of buildrules: the node is
+//! `<root>/usr/libexec/tierstore/tierstore`, `fake-s3` is beside this program and the scratch
+//! directory is `<root>/var/tmp/tierstore-bench`. It prints one `ROW` line per arm of each pass,
+//! a `PAIR` line for the paired passes, a `CHECK` line, and the samples of each pass (`COUNTERS`,
+//! `UPSTREAM`, `CPU`, `THREADS`, `DISK`), and exits 0 when every request was answered right
+//! (status, length and bytes), 1 on a wrong answer or a failure (a `FAIL` line says which) and 2
+//! when its flags are refused. It never judges a time.
+
+mod args;
+mod client;
+mod counters;
+mod data;
+mod passes;
+mod plan;
+mod procfs;
+mod run;
+mod sample;
+mod stats;
+
+pub use args::{Args, Programs};
+pub use run::{main, run};

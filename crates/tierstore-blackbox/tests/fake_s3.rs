@@ -86,7 +86,7 @@ fn the_control_socket_switches_how_the_service_serves() {
         ask(&control, &["fail 503 p/", "stats", "halt", "serve"]),
         [
             "ok",
-            "stalled=0 begun=1",
+            "stalled=0 begun=1 requests_get=0 requests_head=0 requests_put=1 requests_post=0 requests_delete=0 requests_other=0",
             "refused: unknown command \"halt\"",
             "ok"
         ]
@@ -102,7 +102,11 @@ fn the_control_socket_switches_how_the_service_serves() {
     held.write_all(format!("GET /cas/p/one HTTP/1.1\r\nhost: {address}\r\n\r\n").as_bytes())
         .unwrap();
     let mut counted = ask(&control, &["stats"]);
-    while counted != ["stalled=1 begun=3"] {
+    while counted
+        != [
+            "stalled=1 begun=3 requests_get=0 requests_head=0 requests_put=1 requests_post=0 requests_delete=0 requests_other=0",
+        ]
+    {
         std::thread::sleep(std::time::Duration::from_millis(10));
         counted = ask(&control, &["stats"]);
     }
@@ -194,4 +198,39 @@ fn the_service_is_served_on_the_address_it_is_given() {
     assert_eq!(status_of(&busy, "PUT", "k"), "HTTP/1.1 200 OK");
     assert_eq!(ask(&control, &["stop"]), ["ok"]);
     assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+/// Asserts that a service started with `--answer-delay-ms` still answers a PUT and a GET with their
+/// status, and that a flag that is no number is refused with status 2.
+#[test]
+fn a_service_with_an_answer_delay_still_answers() {
+    let (_dir, control) = scratch("fake-s3-delay");
+    let mut child = Command::new(support::FAKE_S3)
+        .arg("--control")
+        .arg(&control)
+        .args(["--answer-delay-ms", "2"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let address = line
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("listen="))
+        .unwrap()
+        .to_owned();
+    assert_eq!(status_of(&address, "PUT", "k"), "HTTP/1.1 200 OK");
+    assert_eq!(status_of(&address, "GET", "k"), "HTTP/1.1 200 OK");
+    assert_eq!(ask(&control, &["stop"]), ["ok"]);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+
+    let refused = Command::new(support::FAKE_S3)
+        .arg("--control")
+        .arg(&control)
+        .args(["--answer-delay-ms", "soon"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
 }

@@ -3553,6 +3553,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
+ "futures",
  "hex",
  "http-body-util",
  "hyper",
@@ -3861,6 +3862,13 @@ dependencies = [
  "tierstore-testkit",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "tierstore-node"
+version = "0.1.0"
+dependencies = [
+ "tierstore 0.3.0",
 ]
 
 [[package]]
