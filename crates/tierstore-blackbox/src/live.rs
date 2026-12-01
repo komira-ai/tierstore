@@ -635,14 +635,19 @@ impl Rig for Live {
         tokio::time::sleep(time).await;
     }
 
-    /// Stops every instance that runs (SIGTERM, so that it takes its mount down) and the upstream.
-    /// A process that could not be stopped fails, and so does a node that did not end as asked.
+    /// Stops every instance the rig started and did not see end (SIGTERM, so that it takes its
+    /// mount down) and the upstream. A process that could not be stopped fails, and so does a node
+    /// that did not end as asked, one that ended by itself before the stop among them.
     async fn stop(mut self) -> Result<(), String> {
         let nodes: Vec<_> = self
             .units
             .iter_mut()
-            .filter_map(|unit| unit.runs().then(|| unit.process.take()).flatten())
-            .map(|node| node.terminate(STOP_GRACE))
+            .filter_map(|unit| unit.process.take())
+            .map(|mut node| match node.ended_within(Duration::ZERO) {
+                // Ended by itself already: judged by how it ended.
+                Ok(Some(status)) => Ok(status),
+                _ => node.terminate(STOP_GRACE),
+            })
             .collect();
         let upstream = self.upstream.terminate(STOP_GRACE);
         for node in nodes {

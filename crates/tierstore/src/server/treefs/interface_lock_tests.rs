@@ -162,3 +162,69 @@ async fn a_node_is_ready_only_while_it_serves_the_mount_at_its_mount_point() {
     assert_eq!(exit_status(&error), 1, "{error}");
     manager.wait_for_text("FDSTOREREMOVE=1\nFDNAME=fuse");
 }
+
+/// Asserts that a start that finds the lock of the mount held refuses (`nak`) the sockets an
+/// instance that holds no mount offers, so that instance serves on, and asks again, rather than
+/// taking the sockets and making a mount beside the process that holds the lock. Catches a start
+/// that, offered sockets alone, aborts the mount the lock's holder serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_refuses_sockets_offered_without_the_mount_while_the_mount_is_locked() {
+    let node = FsNode::new("tsfs-lock-sockets");
+    let control = node.dir.path().join("handoff.sock");
+    let server = format!(
+        "handoff_socket = {:?}\nhandoff_wait = \"30s\"",
+        control.display().to_string()
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let settings = node.settings(&server, "", &addr.to_string());
+    let fs = settings.fs.clone().unwrap();
+    let held = MountLock::try_take(&fs).unwrap().expect("free");
+    // An instance that holds no mount: it refuses the mount line, offers its one S3 socket to the
+    // ask without it, and counts the `nak`s it is told.
+    let naks = Arc::new(AtomicUsize::new(0));
+    let socket = UnixListener::bind(&control).unwrap();
+    let counted = Arc::clone(&naks);
+    let sockets = tokio::spawn(async move {
+        loop {
+            let (stream, _) = socket.accept().await.unwrap();
+            let request = wire::recv(&stream).await.unwrap();
+            if request.lines.iter().any(|line| line == "mount") {
+                let refused = [
+                    "refused".to_owned(),
+                    "this instance holds no mount".to_owned(),
+                ];
+                wire::send(&stream, &refused, &[]).await.unwrap();
+                continue;
+            }
+            let lines = ["offer".to_owned(), format!("s3 {addr}")];
+            use std::os::fd::AsFd as _;
+            wire::send(&stream, &lines, &[listener.as_fd()])
+                .await
+                .unwrap();
+            let answer = wire::recv(&stream).await.unwrap();
+            if answer.lines == ["nak"] {
+                let _ = counted.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    let manager = FakeManager::start(&node.dir.path().join("notify.sock"));
+    let on_platform = platform(&manager, None, node.kernel(true));
+    let waiting = start_on(settings, memory(), on_platform);
+    within("the start refuses twice", async {
+        while naks.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(!waiting.ended.is_finished(), "the start waits");
+    assert!(!node.aborted());
+    assert!(manager.texts().is_empty(), "{:?}", manager.texts());
+    waiting.stop.send(()).unwrap();
+    let ended = within("the waiting start ends", waiting.ended)
+        .await
+        .unwrap();
+    assert_eq!(ended.unwrap(), Drained { abandoned: 0 });
+    sockets.abort();
+    drop(held);
+}

@@ -336,6 +336,19 @@ impl Taking {
         // A mount taken over is read only once the instance it came from has said `bye`; one
         // adopted or made has no instance to tell, and its readers run.
         let mut predecessor = None;
+        // A mount taken from an instance that offered no lock with it (a release before the lock)
+        // is taken with the lock before `ready`: that instance holds none, and one that another
+        // process holds means that process may serve a mount here too, which the taker does not
+        // take over.
+        if ready.is_some()
+            && !lock.holds()
+            && let Err(why) = take_lock_before(&settings, &lock)
+        {
+            // The instance it came from has not been told `ready`, and serves on.
+            running.give_up();
+            abandon(running).await;
+            return Err(why);
+        }
         let told = match ready {
             None => Ok(()),
             Some(ready) => match ready.send_keeping().await {
@@ -355,9 +368,6 @@ impl Taking {
         if let Err(why) = told {
             abandon(running).await;
             return Err(why);
-        }
-        if !lock.holds() {
-            take_lock_after(&settings, &lock);
         }
         let health = Arc::new(Health::default());
         let look = match running.device() {
@@ -420,18 +430,26 @@ async fn abandon(running: Arc<Running>) {
         .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()));
 }
 
-/// Takes the lock of the mount of `settings` into `lock`, where a mount was taken over from an
-/// instance that offered no lock with it (a release before the lock): that instance has said
-/// `bye`, and held none. One that another process holds already is said, and the mount is served
-/// all the same: it is this process's from here.
-fn take_lock_after(settings: &FsSettings, lock: &Held) {
-    match MountLock::try_take(settings) {
-        Ok(Some(taken)) => lock.hold(taken),
-        Ok(None) => tracing::warn!(
-            "tierstore fs: another process holds the lock of the mount {}",
-            mount_lock::path_in(&settings.runtime_dir).display()
-        ),
-        Err(why) => tracing::warn!("tierstore fs: the lock of the mount is not taken: {why}"),
+/// Takes the lock of the mount of `settings` into `lock`, where a mount is taken over from an
+/// instance that offered no lock with it (a release before the lock), before `ready`.
+///
+/// # Errors
+/// [`StartError::Io`]: another process holds the lock, or its file cannot be opened; the mount is
+/// not taken over, and the instance it came from serves on.
+fn take_lock_before(settings: &FsSettings, lock: &Held) -> Result<(), StartError> {
+    let path = mount_lock::path_in(&settings.runtime_dir);
+    match MountLock::try_take(settings)? {
+        Some(taken) => {
+            lock.hold(taken);
+            Ok(())
+        }
+        None => Err(StartError::Io {
+            what: format!(
+                "taking the mount over, the lock of the mount {}",
+                path.display()
+            ),
+            source: std::io::Error::new(std::io::ErrorKind::WouldBlock, "another process holds it"),
+        }),
     }
 }
 
