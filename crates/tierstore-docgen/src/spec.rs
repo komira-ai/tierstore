@@ -522,3 +522,7 @@ pub(crate) const WALK_PAGES: &[&WalkPage] = &[&REQUEST_PATHS, &HANDOVER];
 pub(crate) fn server_file(file: &str) -> String {
     format!("{SERVER}/{file}")
 }
+
+#[cfg(test)]
+#[path = "spec_tests.rs"]
+mod tests;

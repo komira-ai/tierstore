@@ -10,7 +10,11 @@ fn files(lib: &'static str) -> Vec<(&'static str, &'static str)> {
         ("crates/my-api/src/lib.rs", lib),
         (
             "crates/my-api/src/flat.rs",
-            "//! Flat, in its file.\n/// A trait.\npub trait Tr {\n    /// Its method. More.\n    fn m(&self);\n}\n",
+            "//! Flat, in its file.\n/// A trait.\npub trait Tr {\n    /// Its method. More.\n    fn m(&self);\n}\n/// Inner.\npub mod inner;\n",
+        ),
+        (
+            "crates/my-api/src/flat/inner.rs",
+            "/// A function.\npub fn f() {}\n",
         ),
         (
             "crates/my-api/src/nested/mod.rs",
@@ -41,7 +45,8 @@ fn made(files: &[(&str, &str)]) -> String {
 
 /// Asserts the whole page: the crate's doc, then each public item with its kind, its path and
 /// the first paragraph of its doc, with its members' first sentences, then each module in a file
-/// of its own (beside the crate root, and in a directory of its own), with the doc where it is
+/// of its own (beside the crate root, in a directory of its own, and in the directory of a module
+/// that is a file of its own), with the doc where it is
 /// declared or else its file's, followed by its items; a re-export says what it names.
 #[test]
 fn the_page_lists_the_public_items_of_each_module() {
@@ -59,6 +64,8 @@ fn the_page_lists_the_public_items_of_each_module() {
          \n### use `my_api::Tr`\n\nA re-export of `flat::Tr`.\n\
          \n### mod `my_api::flat`\n\nFlat, in its file.\n\
          \n### trait `my_api::flat::Tr`\n\nA trait.\n\n- `m`: Its method.\n\
+         \n### mod `my_api::flat::inner`\n\nInner.\n\
+         \n### fn `my_api::flat::inner::f`\n\nA function.\n\
          \n### mod `my_api::nested`\n\nNested.\n\
          \n### mod `my_api::nested::deep`\n\nDeeper.\n\
          \n### const `my_api::nested::deep::K`\n\nA constant.\n"

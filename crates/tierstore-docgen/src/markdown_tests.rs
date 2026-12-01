@@ -21,10 +21,10 @@ fn brackets_that_are_no_link_are_kept() {
         ["keep [b], `[[interface]]`, [`d` e, [a c and [open"]
     );
     // Brackets inside a code span of the label; a label that is a code span with more after it;
-    // an empty label.
+    // an empty label; a label that is plain words.
     assert_eq!(
-        blocks("[`a[b]`](t), [`x` y] z, [] e"),
-        ["`a[b]`, [`x` y] z, [] e"]
+        blocks("[`a[b]`](t), [`x` y] z, [] e, [ab] f"),
+        ["`a[b]`, [`x` y] z, [] e, [ab] f"]
     );
 }
 
@@ -68,6 +68,8 @@ fn a_table_is_kept_in_a_text_fence() {
         blocks(doc),
         ["```text\n| a | b |\n|---|---|\n| 1 | 2 |\n```", "after"]
     );
+    // A table that ends the doc.
+    assert_eq!(blocks("| a |\n| 1 |"), ["```text\n| a |\n| 1 |\n```"]);
 }
 
 /// Asserts that a heading of a doc comment is a bold paragraph, or a plain one when it holds a

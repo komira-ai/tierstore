@@ -228,9 +228,13 @@ impl<'ast> Visit<'ast> for Calls {
     }
 
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
-        if let Some(last) = path.path.segments.last() {
-            self.names.insert(last.ident.to_string());
-        }
+        // A path has at least one segment.
+        let last = path
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string());
+        self.names.extend(last);
         syn::visit::visit_expr_path(self, path);
     }
 
