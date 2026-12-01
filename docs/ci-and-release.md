@@ -725,9 +725,9 @@ The three property sets are organisation variables the farm's owner sets, beside
 it), `FARM_MACOS_LOOPBACK_PROPERTIES` (the properties that let a Mac job bind and connect Unix
 sockets below its directory) and `FARM_MACOS_MOUNT_PROPERTIES` (the properties that let it mount a
 file system below its directory), each `key=value` pairs, comma separated (docs/mac-farm.md, "The
-check before the Macs are sent a release", says where their words come from). Until the two new ones are set
-`check-mac` fails and holds `deploy-mac`, by design; `deploy`, the build nodes' call, never waits for it,
-and `red` reports the failure in the issue `RELEASE-RED: tierstore release`. A failed or skipped
+check before the Macs are sent a release", says where their words come from). Until
+`FARM_MACOS_LOOPBACK_PROPERTIES` and `FARM_MACOS_MOUNT_PROPERTIES` are set `check-mac` fails and
+holds `deploy-mac`, by design; `deploy`, the build nodes' call, never waits for it, and `red` reports the failure in the issue `RELEASE-RED: tierstore release`. A failed or skipped
 `check-mac` sends no Mac the release (`deploy-mac` runs only when `needs.check-mac.result` is
 `success`).
 

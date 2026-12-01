@@ -155,8 +155,8 @@ built, what the arguments are and what the verb refuses.
 It needs, beside the variables above (`TS_CLIENT_ID`, `TS_AUDIENCE`, `FARM_ADDRESS`, `FARM_INSTANCE`,
 `FARM_TLS`; `farm-connect` is given `FARM_LINUX_X86_64_PROPERTIES` as in `farm.yml`, and no Mac
 properties, which are `-c` keys of the test), three variables of `key=value` pairs, comma
-separated. Like the other `FARM_*` variables they are the organisation's, not this repository's (a
-workflow reads either kind as `vars.<NAME>`), because what they hold is the farm's, not tierstore's:
+separated, set at the organisation level beside the other `FARM_*` variables (a workflow reads an
+organisation variable and a repository variable alike, as `vars.<NAME>`):
 
 - `FARM_DARWIN_ARM64_PROPERTIES`: the Mac workers' set (`buildrules_re.macos_aarch64_properties`);
 - `FARM_MACOS_LOOPBACK_PROPERTIES`: the platform properties that let a Mac job bind and connect
