@@ -43,9 +43,15 @@ const SETTLE: &str = "1h";
 /// does what it waits for, and then the test fails: nothing asserts how long anything takes.
 const SAFETY: Duration = Duration::from_secs(60);
 
-/// The key of `[local_cache]` of both nodes: a client's put goes to the upstream, and a node
-/// that holds the lock keeps a copy.
+/// The key of `[local_cache]` of the holder, and of the new node with one more: a client's put
+/// goes to the upstream, and a node that holds the lock keeps a copy.
 const WRITE_THROUGH: &str = "write_through = true";
+
+/// The keys of `[local_cache]` of the new, read-only node: [`WRITE_THROUGH`], and a put that is
+/// answered only once its keep has ended (`keep_wait`, at most [`SAFETY`]), so that the keep's
+/// skip is counted before the test reads `/metricz`. With the default `0s` the put is answered
+/// first and the skip is counted by a task of its own, which a read of `/metricz` can come before.
+const READ_ONLY_LOCAL: &str = "write_through = true\nkeep_wait = \"60s\"";
 
 /// A request a client writes after the server ended the stream: one the lingering close reads,
 /// drops and counts.
@@ -423,7 +429,7 @@ async fn handover_v1_is_listed_with_the_three_behaviours_it_promises() {
     launch.listen = wildcards(ports.0);
     launch.oci_listen = wildcards(ports.1);
     launch.cache = Some(holder.cache_dir.clone());
-    launch.local = WRITE_THROUGH.to_owned();
+    launch.local = READ_ONLY_LOCAL.to_owned();
     let next = Node::launch(&fake, "handover-v1-next", &launch);
 
     both_families_answer(&next, ports, &missed).await;
