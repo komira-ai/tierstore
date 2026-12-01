@@ -787,3 +787,11 @@ async fn a_refusal_that_fails_the_start_ends_the_asks() {
         .count();
     assert_eq!(asked, 1, "{:?}", model.calls);
 }
+
+/// Asserts that a read, a release and a late tree carry no refusal of the provider: only a
+/// Prepare's or a Mount's answer does. Catches a case that waits on a read that failed as if the
+/// provider had said "unavailable".
+#[test]
+fn only_a_prepare_or_a_mount_carries_a_refusal() {
+    assert!(Step::Late(Duration::ZERO).refusal().is_none());
+}

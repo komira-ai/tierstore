@@ -45,6 +45,10 @@ const START_WAIT: Duration = Duration::from_secs(60);
 /// drain (`server.drain_lb_wait` and `server.drain_deadline` of its file) and the unmount.
 const STOP_GRACE: Duration = Duration::from_secs(30);
 
+/// How long the live unit of a hand-over may take to exit by itself, in a run of the driver: as
+/// long as a stop's grace.
+pub const HANDOVER_WAIT: Duration = STOP_GRACE;
+
 /// The command that runs a node with the node file at a path.
 pub type NodeCommand = Box<dyn Fn(&Path) -> Command + Send>;
 
@@ -70,6 +74,9 @@ pub struct Setup {
     /// Whether the node runs as the two units of a switch (module docs): a fixed port, a hand-over
     /// socket, and a notify socket and descriptor store for each unit.
     pub switching: bool,
+    /// How long the live unit of a hand-over may take to exit by itself once the other serves
+    /// ([`HANDOVER_WAIT`] in a run of the driver).
+    pub handover_wait: Duration,
 }
 
 /// One of the two units a node runs as: its process, when it runs, and its manager, when the rig
@@ -133,6 +140,7 @@ pub struct Live {
     ballast: Option<PathBuf>,
     provides: bool,
     socket_wait: Duration,
+    handover_wait: Duration,
     clock: Stopwatch,
 }
 
@@ -188,6 +196,7 @@ impl Live {
             ballast: setup.small_disk.map(|disk| disk.join("ballast")),
             provides: setup.fs,
             socket_wait: setup.socket_wait,
+            handover_wait: setup.handover_wait,
             clock,
         };
         live.start_node().await?;
@@ -322,10 +331,8 @@ impl Live {
         // Looked at between pauses of the runtime, so that the rest of the case runs meanwhile.
         let since = self.clock.elapsed();
         let ended = loop {
-            let ended = process
-                .ended_within(Duration::ZERO)
-                .map_err(|e| e.to_string())?;
-            if ended.is_some() || self.clock.elapsed().saturating_sub(since) >= STOP_GRACE {
+            let ended = process.ended();
+            if ended.is_some() || self.clock.elapsed().saturating_sub(since) >= self.handover_wait {
                 break ended;
             }
             tokio::time::sleep(SOCKET_LOOK).await;
@@ -333,7 +340,8 @@ impl Live {
         match ended {
             None => {
                 return Err(format!(
-                    "{name} did not exit by itself within {STOP_GRACE:?}"
+                    "{name} did not exit by itself within {:?}",
+                    self.handover_wait
                 ));
             }
             Some(status) if !status.success() => {
@@ -643,10 +651,10 @@ impl Rig for Live {
             .units
             .iter_mut()
             .filter_map(|unit| unit.process.take())
-            .map(|mut node| match node.ended_within(Duration::ZERO) {
+            .map(|mut node| match node.ended() {
                 // Ended by itself already: judged by how it ended.
-                Ok(Some(status)) => Ok(status),
-                _ => node.terminate(STOP_GRACE),
+                Some(status) => Ok(status),
+                None => node.terminate(STOP_GRACE),
             })
             .collect();
         let upstream = self.upstream.terminate(STOP_GRACE);

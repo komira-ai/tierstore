@@ -236,11 +236,16 @@ fn a_program_that_ignores_sigterm_is_killed() {
 fn a_program_is_waited_for_without_being_signalled_and_reads_the_input_it_is_given() {
     let (dir, control) = scratch("os-ended");
     let mut process = Process::start(fake(&control), "fake-s3", dir.path(), WAIT).unwrap();
-    assert!(process.ended_within(Duration::ZERO).unwrap().is_none());
+    assert!(process.ended().is_none());
     assert!(process.alive());
     let mut stream = UnixStream::connect(&control).unwrap();
     stream.write_all(b"stop\n").unwrap();
-    let status = process.ended_within(WAIT).unwrap().unwrap();
+    let status = loop {
+        if let Some(status) = process.ended() {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert!(status.success(), "{status}");
 
     let mut cat = Command::new("/bin/sh");
@@ -251,5 +256,11 @@ fn a_program_is_waited_for_without_being_signalled_and_reads_the_input_it_is_giv
     let stdin = std::process::Stdio::from(std::fs::File::open(&input).unwrap());
     let mut reader = Process::start_with_stdin(cat, "reader", dir.path(), WAIT, stdin).unwrap();
     assert_eq!(reader.line(), "listen=127.0.0.1:1 read=given");
-    assert!(reader.ended_within(WAIT).unwrap().unwrap().success());
+    let status = loop {
+        if let Some(status) = reader.ended() {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success());
 }

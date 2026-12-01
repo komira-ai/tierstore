@@ -200,23 +200,10 @@ impl Process {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// Waits for it to end by itself, at most `grace`: how it ended, or none when it still runs
-    /// then. It is not signalled.
-    ///
-    /// # Errors
-    /// [`OsError`]: the wait failed.
-    pub fn ended_within(&mut self, grace: Duration) -> Result<Option<ExitStatus>, OsError> {
-        let since = Stopwatch::start();
-        loop {
-            let ended = self.child.try_wait().map_err(|source| OsError::Io {
-                what: format!("waiting for {}", self.name),
-                source,
-            })?;
-            if ended.is_some() || since.elapsed() >= grace {
-                return Ok(ended);
-            }
-            std::thread::sleep(STOP_LOOK);
-        }
+    /// How it ended, once it has ended by itself; none while it runs. It is not signalled, and a
+    /// look the system refuses is taken as one that found it running.
+    pub fn ended(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().ok().flatten()
     }
 
     /// Its resident memory, in bytes.

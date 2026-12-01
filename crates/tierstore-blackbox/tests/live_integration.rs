@@ -81,6 +81,7 @@ fn setup(dir: &Path, small_disk: Option<PathBuf>) -> Setup {
         fs: true,
         socket_wait: Duration::from_secs(30),
         switching: false,
+        handover_wait: Duration::from_secs(30),
     }
 }
 

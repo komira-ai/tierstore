@@ -70,6 +70,7 @@ fn setup(dir: &Path) -> Setup {
         fs: false,
         socket_wait: Duration::from_secs(30),
         switching: true,
+        handover_wait: Duration::from_secs(30),
     }
 }
 
@@ -277,4 +278,20 @@ async fn a_rig_whose_notify_socket_cannot_be_bound_does_not_start() {
         )),
         "{refused}"
     );
+}
+
+/// Asserts that a hand-over whose live unit does not exit by itself within the rig's wait fails
+/// naming it, and that the unit is still the rig's to stop. Catches a rig that waits for ever on an
+/// old instance that never ends, or calls such a hand-over a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_over_whose_live_unit_does_not_exit_fails_naming_it() {
+    let (dir, _) = scratch("switch-no-exit");
+    let mut setup = setup(dir.path());
+    setup.handover_wait = Duration::ZERO;
+    let mut live = Live::start(setup, stand_in()).await.unwrap();
+    let refused = live.switch(Switch::HandOver).await.unwrap_err();
+    assert_eq!(refused, "tierstore-a did not exit by itself within 0ns");
+    std::fs::write(dir.path().join("exit-a"), b"").unwrap();
+    std::fs::write(dir.path().join("exit-b"), b"").unwrap();
+    live.stop().await.unwrap();
 }

@@ -38,7 +38,7 @@ use std::time::Duration;
 use clap::Parser;
 
 use crate::cases::{self, Case, Outcome, Params};
-use crate::live::{Live, Setup};
+use crate::live::{HANDOVER_WAIT, Live, Setup};
 use crate::os;
 use crate::rig::Rig;
 
@@ -288,6 +288,7 @@ impl Rigs for Nodes<'_> {
             fs: case.mounts(),
             socket_wait: SOCKET_WAIT,
             switching: case == Case::Switch,
+            handover_wait: HANDOVER_WAIT,
         };
         let tierstore = self.programs.tierstore.clone();
         let command = Box::new(move |file: &Path| {
@@ -354,6 +355,39 @@ fn line(case: Case, outcome: &Outcome) -> String {
     }
 }
 
+/// Runs the program at `exe` again with `args` in namespaces of its own ([`in_namespace`]) by
+/// `run`, and exits as it does; a path of the program that cannot be had is said on `err`, and is
+/// status 1.
+fn into_namespaces(
+    exe: std::io::Result<PathBuf>,
+    args: impl IntoIterator<Item = OsString>,
+    run: impl FnOnce(&mut Command) -> ExitCode,
+) -> ExitCode {
+    into_namespaces_saying(exe, args, run, &mut std::io::stderr())
+}
+
+/// [`into_namespaces`], saying on `err` why it cannot.
+fn into_namespaces_saying(
+    exe: std::io::Result<PathBuf>,
+    args: impl IntoIterator<Item = OsString>,
+    run: impl FnOnce(&mut Command) -> ExitCode,
+    err: &mut impl Write,
+) -> ExitCode {
+    match exe {
+        Ok(exe) => run(&mut in_namespace(&exe, args)),
+        Err(why) => {
+            let _ = writeln!(err, "tierstore-blackbox: the path of this program: {why}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// [`rerun`] of `command`, saying a failure on this program's standard error; its own failure to
+/// find the program is said there too.
+fn rerun_here(command: &mut Command) -> ExitCode {
+    rerun(command, &mut std::io::stderr())
+}
+
 /// The program: the flags, then every case.
 pub fn main() -> ExitCode {
     let args = match Args::try_parse() {
@@ -375,19 +409,11 @@ pub fn main() -> ExitCode {
         args.in_namespace,
         rustix::process::geteuid().is_root(),
     ) {
-        return match std::env::current_exe() {
-            Ok(exe) => rerun(
-                &mut in_namespace(&exe, std::env::args_os().skip(1)),
-                &mut std::io::stderr(),
-            ),
-            Err(why) => {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "tierstore-blackbox: the path of this program: {why}"
-                );
-                ExitCode::from(1)
-            }
-        };
+        return into_namespaces(
+            std::env::current_exe(),
+            std::env::args_os().skip(1),
+            rerun_here,
+        );
     }
     let programs = match args.programs(std::env::current_exe()) {
         Ok(programs) => programs,

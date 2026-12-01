@@ -228,3 +228,63 @@ async fn a_start_refuses_sockets_offered_without_the_mount_while_the_mount_is_lo
     sockets.abort();
     drop(held);
 }
+
+/// Asserts that a start whose running instance refuses while the lock of the mount is free (an
+/// instance of a release before the lock, busy with another taker) fails with that refusal, as
+/// before the lock: it asks again only while another process holds the lock. Catches a start that
+/// waits on an instance that holds no lock and so may never hand the mount over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_while_the_mount_is_not_locked_ends_the_start() {
+    let node = FsNode::new("tsfs-lock-free-busy");
+    let control = node.dir.path().join("handoff.sock");
+    let server = format!(
+        "handoff_socket = {:?}\nhandoff_wait = \"30s\"",
+        control.display().to_string()
+    );
+    let settings = node.settings(&server, "", "127.0.0.1:0");
+    let socket = UnixListener::bind(&control).unwrap();
+    let busy = tokio::spawn(async move {
+        let (stream, _) = socket.accept().await.unwrap();
+        let _request = wire::recv(&stream).await.unwrap();
+        let refused = [
+            "refused".to_owned(),
+            "another taker is taking the sockets".to_owned(),
+        ];
+        wire::send(&stream, &refused, &[]).await.unwrap();
+    });
+    let manager = FakeManager::start(&node.dir.path().join("notify.sock"));
+    let on_platform = platform(&manager, None, node.kernel(true));
+    let started = start_on(settings, memory(), on_platform);
+    let error = within("the start fails", started.ended)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("another taker is taking the sockets"),
+        "{error}"
+    );
+    assert!(!node.aborted());
+    within("the instance's answer", busy).await.unwrap();
+}
+
+/// Asserts that a start whose lock of the mount cannot be taken (the runtime directory's path is a
+/// regular file), with no instance to ask, fails naming the directory and touches no mount.
+/// Catches a start that goes on to discard and mount without the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_whose_lock_cannot_be_taken_fails_naming_the_runtime_directory() {
+    let node = FsNode::new("tsfs-lock-nodir");
+    std::fs::write(node.runtime(), b"").unwrap();
+    let settings = node.settings("", "", "127.0.0.1:0");
+    let manager = FakeManager::start(&node.dir.path().join("notify.sock"));
+    let on_platform = platform(&manager, None, node.kernel(true));
+    let started = start_on(settings, memory(), on_platform);
+    let error = within("the start fails", started.ended)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("fs.runtime_dir"), "{error}");
+    assert!(!node.aborted());
+    assert!(manager.texts().is_empty(), "{:?}", manager.texts());
+}

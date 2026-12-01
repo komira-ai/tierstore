@@ -502,3 +502,26 @@ fn a_discard_ends_at_a_mount_that_stays_and_is_bounded() {
         MOST_DISCARDED
     );
 }
+
+/// Asserts that a mount of this file system whose device has no minor number (a table line the
+/// kernel did not write) is detached with no connection aborted, and that the discard then looks
+/// again. Catches a discard that skips such a mount, or aborts a connection it cannot name.
+#[test]
+fn a_dead_mount_with_no_connection_number_is_detached_without_an_abort() {
+    use super::discard_with;
+    use std::cell::Cell;
+    let rig = Rig::new("tfs-run-nominor", sample());
+    let point = rig.mountpoint.display().to_string();
+    let kernel = kernel_of(
+        &rig,
+        &format!("36 24 none / {point} rw - fuse.tierstore-fs x rw\n"),
+    );
+    let detached = Cell::new(0);
+    let detach = |_: &std::path::Path| {
+        detached.set(detached.get() + 1);
+        std::fs::write(&kernel.mountinfo, "")
+    };
+    discard_with(&rig.mountpoint, &kernel, &detach);
+    assert_eq!(detached.get(), 1);
+    assert_eq!(std::fs::read_dir(&kernel.connections).unwrap().count(), 0);
+}

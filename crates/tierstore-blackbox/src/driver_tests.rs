@@ -331,3 +331,53 @@ fn a_run_again_exits_as_the_program_does() {
     let said = String::from_utf8(err).unwrap();
     assert!(said.starts_with("tierstore-blackbox: unshare: "), "{said}");
 }
+
+/// Asserts that the program runs itself again by `unshare` with its arguments, and exits as that
+/// run does, and that a path of the program that cannot be had is said and is status 1. Catches a
+/// driver that runs the mounting cases outside the namespaces it needs, or ends without a reason.
+#[test]
+fn the_program_runs_itself_again_in_namespaces_or_says_why_it_cannot() {
+    let mut err = Vec::new();
+    let mut ran = Vec::new();
+    let code = into_namespaces_saying(
+        Ok(PathBuf::from("/root/tierstore-blackbox")),
+        ["--case", "switch", "/root"].map(OsString::from),
+        |command| {
+            ran.push(command.get_program().to_owned());
+            ExitCode::from(4)
+        },
+        &mut err,
+    );
+    assert_eq!(code, ExitCode::from(4));
+    assert_eq!(ran, [OsString::from("unshare")]);
+    assert!(err.is_empty());
+    let code = into_namespaces_saying(
+        Err(std::io::Error::other("gone")),
+        Vec::<OsString>::new(),
+        |_| panic!("nothing runs without the program's path"),
+        &mut err,
+    );
+    assert_eq!(code, ExitCode::from(1));
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "tierstore-blackbox: the path of this program: gone\n"
+    );
+}
+
+/// Asserts that the namespaces' entry with this program's own standard error runs the command it
+/// is given. Catches a wrapper that drops the program's arguments.
+#[test]
+fn the_entry_with_the_programs_own_error_runs_the_command() {
+    let mut args = Vec::new();
+    let code = into_namespaces(
+        Ok(PathBuf::from("/x")),
+        [OsString::from("/root")],
+        |command| {
+            args = command.get_args().map(OsString::from).collect();
+            ExitCode::SUCCESS
+        },
+    );
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(args.contains(&OsString::from("/root")), "{args:?}");
+    assert_eq!(args.last(), Some(&OsString::from("--in-namespace")));
+}
