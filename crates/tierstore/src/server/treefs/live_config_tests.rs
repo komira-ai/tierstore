@@ -273,9 +273,10 @@ fn the_linux_build_nodes_file_serves_its_mount_provider_over_fuse() {
 /// released, the one placed from its manifest served from the read path of the node (the file
 /// has no `[cache]`: the local cache's), and no request for the check's objects reaches the cold
 /// store. The check runs once the provider's socket answers, which can be after the node says
-/// where it serves: before it, the check defers (`NotReady`) and hostkeeper asks again. Catches a read path that asks the cold store for the check's pack, which no store
-/// holds: the file `variant` of the tree placed from its manifest is then an I/O error through the
-/// mount, and `verify` fails every release on every Linux build node with `mounted_tree_wrong`.
+/// where it serves: before it, the check defers (`NotReady`) and hostkeeper asks again. Catches a
+/// read path that asks the cold store for the check's pack, which no store holds: the file
+/// `variant` of the tree placed from its manifest is then an I/O error through the mount, and
+/// `verify` fails every release on every Linux build node with `mounted_tree_wrong`.
 #[test]
 fn the_update_check_passes_on_the_linux_build_nodes_file_over_fuse() {
     use crate::server::provider::check::{TREES, pack_key};
