@@ -817,6 +817,19 @@ fn capabilities(args: &[OsString]) -> ExitCode {
     }
 }
 
+/// The command line of the binary as clap describes it, for a reference made from it: the flags
+/// of a start ([`Args`]), then each verb that clap parses (`format-epoch`, `entries`, `attachments`
+/// and `gc`), each with the program name it is parsed under as its bin name
+/// (`Command::get_bin_name`). The verbs read by hand (`update-hook`, `config-hook` and `fs`) are
+/// not among them.
+#[must_use]
+pub fn commands() -> Vec<clap::Command> {
+    let start = <Args as clap::CommandFactory>::command().bin_name("tierstore");
+    std::iter::once(start)
+        .chain(super::verbs::commands())
+        .collect()
+}
+
 /// The binary: flags in, exit status out.
 #[must_use]
 pub fn main(args: Vec<OsString>) -> ExitCode {

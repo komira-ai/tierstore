@@ -34,7 +34,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Args, Parser};
+use clap::{Args, CommandFactory, Parser};
 
 use super::cli::{S3Flags, open_tier, parse_duration};
 use super::config_tier::{SourceName, SourceSetting};
@@ -212,6 +212,21 @@ fn parsed<A: Parser>(
             ExitCode::SUCCESS
         }
     })
+}
+
+/// The verbs that clap parses, in the order of the usage above, each with the program name it is
+/// parsed under (`tierstore <verb>`, as [`parsed`] gives it) as its bin name: what
+/// [`super::cli::commands`] lists after the flags of a start.
+pub(super) fn commands() -> Vec<clap::Command> {
+    [
+        (FORMAT_EPOCH, format_epoch::Cli::command()),
+        (ENTRIES, entries::Cli::command()),
+        (ATTACHMENTS, attachments::Args::command()),
+        (gc_legacy::VERB, gc_legacy::Args::command()),
+    ]
+    .into_iter()
+    .map(|(verb, command)| command.bin_name(format!("tierstore {verb}")))
+    .collect()
 }
 
 /// Runs `work` to its end on a runtime of its own.
