@@ -42,7 +42,7 @@ function docsTreeProblems(tree: string): string[] {
   return [...[...want].filter((f) => !have.has(f)).map((f) => `missing ${f}`), ...[...have].filter((f) => !want.has(f)).map((f) => `unexpected ${f}`)];
 }
 
-test('every file of docs/ and docs/examples/ is a page of the site and has its Markdown beside it, and every page is in the sidebar of every other', () => {
+test('every file of docs/, docs/examples/ and docs/reference/ is a page of the site and has its Markdown beside it, and every page is in the sidebar of every other', () => {
   assert.ok(stems.length >= 12, `the guide has ${stems.length} pages`);
   assert.ok(stems.includes('index') && stems.includes('examples/cache-hot-cold'));
   const nav = (html: string): string => /<nav class="docs-nav"[\s\S]*?<\/nav>/.exec(html)?.[0] ?? '';

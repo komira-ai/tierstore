@@ -150,8 +150,8 @@ impl T {
 "#;
 
 /// Asserts that the calls of a body are the methods called, the paths called or named, and the
-/// names followed by a parenthesis inside a macro, and that the calls on `self` are those outside
-/// a macro.
+/// names followed by a parenthesis inside a macro, and that the calls on `self` are those made as
+/// `self.name(..)`, inside a macro too.
 #[test]
 fn the_calls_of_a_body_are_read_inside_macros_too() {
     let (_dir, repo) = repo("docgen-calls", &[("src/t.rs", CALLS)]);
@@ -168,7 +168,7 @@ fn the_calls_of_a_body_are_read_inside_macros_too() {
             "f", "g", "h", "k", "m", "map", "n", "other", "s", "self", "v"
         ])
     );
-    assert_eq!(facts.self_calls, names(&["m"]));
+    assert_eq!(facts.self_calls, names(&["m", "s"]));
     assert_eq!(facts.docs, "Walks.");
     // The second read is of the parsed file.
     assert!(sources.get("src/t.rs").is_ok());
@@ -244,6 +244,11 @@ fn a_constant_array_of_strings_is_read() {
 /// A module with every kind of public item, and items that are not listed.
 const PUBLIC: &str = r#"
 use std::fmt;
+pub use std::fmt as shown;
+/// Documented.
+pub use a::{b, c::*};
+#[doc(hidden)]
+pub use x::y;
 /// F.
 pub fn f() {}
 fn private() {}
@@ -293,8 +298,9 @@ pub mod tests {}
 "#;
 
 /// Asserts that the public items are listed in order with their kind, doc and members (public
-/// fields with a name, variants, trait methods that are not hidden), an inline module's items
-/// under its name, and nothing private, restricted, hidden or under `#[cfg(test)]`.
+/// fields with a name, variants, trait methods that are not hidden), each name a `pub use` brings
+/// in with its path (renamed, in a group, a glob), an inline module's items under its name, and
+/// nothing private, restricted, hidden or under `#[cfg(test)]`.
 #[test]
 fn public_items_are_listed_in_order() {
     let source = Source::parse("f.rs", PUBLIC).expect("parses");
@@ -308,30 +314,34 @@ fn public_items_are_listed_in_order() {
                 .map(|(name, docs)| format!("{name}={docs}"))
                 .collect();
             format!(
-                "{} {} [{}] {} {}",
+                "{} {} [{}] {} {} {}",
                 item.kind,
                 item.name,
                 item.docs,
                 members.join(","),
-                item.outlined
+                item.outlined,
+                item.target.as_deref().unwrap_or("-")
             )
         })
         .collect();
     assert_eq!(
         listed,
         [
-            "fn f [F.]  false",
-            "fn aliased [Not hidden.]  false",
-            "struct S [S.] a=A. false",
-            "struct Tuple [Tuple.]  false",
-            "enum E [E.] V=V. false",
-            "trait Tr [Tr.] m=M. false",
-            "const K [K.]  false",
-            "static ST [St.]  false",
-            "type Ty [Ty.]  false",
-            "mod out [Out.]  true",
-            "mod inline [In.]  false",
-            "fn inline::g [G.]  false",
+            "use shown []  false std::fmt",
+            "use b [Documented.]  false a::b",
+            "use * [Documented.]  false a::c::*",
+            "fn f [F.]  false -",
+            "fn aliased [Not hidden.]  false -",
+            "struct S [S.] a=A. false -",
+            "struct Tuple [Tuple.]  false -",
+            "enum E [E.] V=V. false -",
+            "trait Tr [Tr.] m=M. false -",
+            "const K [K.]  false -",
+            "static ST [St.]  false -",
+            "type Ty [Ty.]  false -",
+            "mod out [Out.]  true -",
+            "mod inline [In.]  false -",
+            "fn inline::g [G.]  false -",
         ]
     );
 }

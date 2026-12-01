@@ -8,7 +8,7 @@ use prost_types::{
     DescriptorProto, EnumDescriptorProto, FieldDescriptorProto, FileDescriptorProto,
 };
 
-use crate::markdown::text;
+use crate::markdown::{one_line, text};
 use crate::repo::Repo;
 use crate::spec::Proto;
 use crate::{Error, Page};
@@ -61,10 +61,18 @@ impl Comments {
     /// # Errors
     /// [`Error::Undocumented`] naming `what` when it has none.
     fn at(&self, path: &[i32], what: &str) -> Result<String, Error> {
+        Ok(text(&self.raw(path, what)?))
+    }
+
+    /// The comment before `path`, as the file has it less the space each line starts with.
+    ///
+    /// # Errors
+    /// As [`Comments::at`].
+    fn raw(&self, path: &[i32], what: &str) -> Result<String, Error> {
         let comment = self.by_path.get(path).ok_or_else(|| Error::Undocumented {
             what: format!("{what} in {}", self.file),
         })?;
-        Ok(text(&dedent_comment(comment)))
+        Ok(dedent_comment(comment))
     }
 }
 
@@ -155,13 +163,14 @@ fn message_section(
     }
     for (f, field) in message.field.iter().enumerate() {
         let at = [path, &[tag::FIELD, index(f)]].concat();
-        let comment = comments.at(&at, &format!("field {name}.{}", field.name()))?;
+        let what = format!("field {name}.{}", field.name());
+        let comment = one_line(&what, &comments.raw(&at, &what)?)?;
         out.push_str(&format!(
             "- `{}` (`{}`, {}): {}\n",
             field.name(),
             field_type(field, message, package),
             field.number(),
-            comment.replace('\n', " ")
+            comment
         ));
     }
     let inner = format!("{name}.");
@@ -194,12 +203,13 @@ fn enum_section(
     ));
     for (v, value) in enumeration.value.iter().enumerate() {
         let at = [path, &[tag::MEMBER, index(v)]].concat();
-        let comment = comments.at(&at, &format!("value {name}.{}", value.name()))?;
+        let what = format!("value {name}.{}", value.name());
+        let comment = one_line(&what, &comments.raw(&at, &what)?)?;
         out.push_str(&format!(
             "- `{}` = {}: {}\n",
             value.name(),
             value.number(),
-            comment.replace('\n', " ")
+            comment
         ));
     }
     Ok(())

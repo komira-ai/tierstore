@@ -24,7 +24,7 @@ fn files(lib: &'static str) -> Vec<(&'static str, &'static str)> {
 }
 
 /// The crate root of the test.
-const LIB: &str = "//! My interfaces.\npub mod flat;\n/// Nested.\npub mod nested;\n/// A struct.\n///\n/// More.\npub struct S {\n    /// A field.\n    pub a: u8,\n}\n";
+const LIB: &str = "//! My interfaces.\npub mod flat;\n/// Nested.\npub mod nested;\n/// A struct.\n///\n/// More.\npub struct S {\n    /// A field.\n    pub a: u8,\n}\npub use flat::Tr;\n";
 
 /// The page of a repository of `files`, or its error.
 fn made(files: &[(&str, &str)]) -> String {
@@ -42,7 +42,7 @@ fn made(files: &[(&str, &str)]) -> String {
 /// Asserts the whole page: the crate's doc, then each public item with its kind, its path and
 /// the first paragraph of its doc, with its members' first sentences, then each module in a file
 /// of its own (beside the crate root, and in a directory of its own), with the doc where it is
-/// declared or else its file's, followed by its items.
+/// declared or else its file's, followed by its items; a re-export says what it names.
 #[test]
 fn the_page_lists_the_public_items_of_each_module() {
     assert_eq!(
@@ -56,6 +56,7 @@ fn the_page_lists_the_public_items_of_each_module() {
          with the first paragraph of each one's documentation; `cargo doc` has the rest.\n\
          \n## my-api\n\nMy interfaces.\n\
          \n### struct `my_api::S`\n\nA struct.\n\n- `a`: A field.\n\
+         \n### use `my_api::Tr`\n\nA re-export of `flat::Tr`.\n\
          \n### mod `my_api::flat`\n\nFlat, in its file.\n\
          \n### trait `my_api::flat::Tr`\n\nA trait.\n\n- `m`: Its method.\n\
          \n### mod `my_api::nested`\n\nNested.\n\

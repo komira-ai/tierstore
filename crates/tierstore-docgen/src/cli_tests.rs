@@ -173,6 +173,15 @@ fn a_verb_or_step_that_is_not_documented_or_read_is_refused() {
         verb_section(
             &hook,
             "h.rs",
+            "//! The hook.\npub enum Step {\n/// ```\n/// x\n/// ```\nPrepare }\n"
+        ),
+        "the step Prepare of h.rs cannot be written as the site's Markdown: a fence in text that \
+         is one item of a list"
+    );
+    assert_eq!(
+        verb_section(
+            &hook,
+            "h.rs",
             "//! The hook.\npub enum Step {\n/// X.\nBogus }\n"
         ),
         "h.rs has no step named bogus, as the variant Bogus is: the selection in \

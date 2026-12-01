@@ -263,8 +263,12 @@ test('llms.txt follows llmstxt.org: a title, a one-paragraph summary in a quote,
   assert.deepEqual(lines.filter((l) => l.startsWith('## ')), ['## Docs', '## Examples', '## Reference', '## Optional']);
   const links = [...llms.matchAll(/^- \[([^\]]+)\]\((https:\/\/[^)]+)\): .+$/gm)].map((m) => m[2]);
   for (const d of docs) assert.ok(links.includes(`https://tierstore.dev/docs/${d.stem}.md`), `llms.txt does not link ${d.stem}`);
-  const examples = llms.slice(llms.indexOf('## Examples'), llms.indexOf('## Optional'));
+  const examples = llms.slice(llms.indexOf('## Examples'), llms.indexOf('## Reference'));
   assert.equal(examples.match(/^- \[/gm)?.length, 3);
+  // The pages generated from the code, each a link of its own section.
+  const generated = llms.slice(llms.indexOf('## Reference'), llms.indexOf('## Optional'));
+  assert.equal(generated.match(/^- \[/gm)?.length, docs.filter((d) => d.stem.startsWith('reference/')).length);
+  assert.ok(generated.includes('(https://tierstore.dev/docs/reference/cli.md)'));
   assert.ok(llms.includes('(https://komira.ai/research/tierstore)'));
   assert.ok(llms.endsWith('\n') && !llms.includes('\n\n\n'));
 });

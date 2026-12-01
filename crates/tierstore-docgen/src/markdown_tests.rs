@@ -1,7 +1,7 @@
 //! The doc text of the code made into the site's Markdown, and the refusals of a page the site's
 //! renderer would refuse.
 
-use super::{blocks, first_paragraph, first_sentence, mermaid, text, validate};
+use super::{blocks, first_paragraph, first_sentence, mermaid, one_line, text, validate};
 
 /// Asserts that the lines of a paragraph are one line, and that every kind of link is its label:
 /// an intra-doc link, an https link, a code span in brackets and a reference link.
@@ -156,14 +156,33 @@ fn what_the_renderer_refuses_is_refused() {
         says(2, "a heading deeper than ###")
     );
     assert_eq!(refusal("# T\nsee [a](b)"), says(2, "a link"));
-    assert_eq!(
-        refusal("# T\n**open `x` close**"),
-        says(2, "an unpaired **")
-    );
+    for bold in ["**open `x` close**", "**a*b**", "a **** b"] {
+        assert_eq!(
+            refusal(&format!("# T\n{bold}")),
+            says(2, "bold the renderer does not read"),
+            "{bold}"
+        );
+    }
     assert_eq!(
         refusal("# T\n```\nx"),
         says(3, "a fence that is not closed")
     );
     assert_eq!(refusal("# T\n# U"), says(1, "not one # title"));
     assert_eq!(refusal("no title"), says(1, "not one # title"));
+}
+
+/// Asserts that a doc of several blocks is one line for a list item, its white space made single,
+/// and that a doc with a fence is refused, which a line cannot hold.
+#[test]
+fn one_line_joins_blocks_and_refuses_a_fence() {
+    assert_eq!(
+        one_line("w", "First,  with\n\n- a list").expect("fits"),
+        "First, with - a list"
+    );
+    assert_eq!(
+        one_line("w", "Text\n```\nx\n```")
+            .expect_err("refused")
+            .to_string(),
+        "w cannot be written as the site's Markdown: a fence in text that is one item of a list"
+    );
 }

@@ -107,6 +107,42 @@ pub(crate) fn first_sentence(doc: &str) -> String {
     para
 }
 
+/// `doc` as Markdown on one line, for a list item: its blocks joined, white space made single.
+///
+/// # Errors
+/// [`Error::Markup`] naming `what` when `doc` holds a fence, which a line cannot hold.
+pub(crate) fn one_line(what: &str, doc: &str) -> Result<String, Error> {
+    let blocks = blocks(doc);
+    if blocks.iter().any(|block| block.starts_with("```")) {
+        return Err(Error::Markup {
+            what: what.to_owned(),
+            why: "a fence in text that is one item of a list".to_owned(),
+        });
+    }
+    Ok(blocks
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+/// Whether the bold of `plain` (text outside code spans) is what the renderer reads: pairs of `**`
+/// around text that holds no `*`.
+fn bold_is_read(plain: &str) -> bool {
+    let mut rest = plain;
+    while let Some(open) = rest.find("**") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("**") else {
+            return false;
+        };
+        if close == 0 || after[..close].contains('*') {
+            return false;
+        }
+        rest = &after[close + 2..];
+    }
+    true
+}
+
 /// `text` as the words of a Mermaid diagram (a participant or a message), which may not hold a
 /// character Mermaid reads as markup.
 pub(crate) fn mermaid<'a>(what: &str, text: &'a str) -> Result<&'a str, Error> {
@@ -124,7 +160,7 @@ pub(crate) fn mermaid<'a>(what: &str, text: &'a str) -> Result<&'a str, Error> {
 
 /// Refuses a page the site's renderer would refuse or misread: other than one `#` title, a
 /// heading deeper than `###`, an indented line or a table outside a fence, a fence not closed, and
-/// a link or an unpaired `**` outside code spans.
+/// outside code spans a link or a `**` that is not one of a pair around text without a `*`.
 pub(crate) fn validate(name: &str, page: &str) -> Result<(), Error> {
     let refused = |line: usize, why: &str| Error::Markup {
         what: format!("{name}, line {line}"),
@@ -161,8 +197,8 @@ pub(crate) fn validate(name: &str, page: &str) -> Result<(), Error> {
             if plain.contains("](") {
                 return Err(refused(number, "a link"));
             }
-            if plain.matches("**").count() % 2 == 1 {
-                return Err(refused(number, "an unpaired **"));
+            if !bold_is_read(plain) {
+                return Err(refused(number, "bold the renderer does not read"));
             }
         }
     }

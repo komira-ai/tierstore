@@ -8,7 +8,8 @@
 // uses more is a build error and not a page that is quietly wrong. No dependency.
 //
 // Three more things come from the same Markdown. A ```diagram fence is drawn as an SVG (diagram.ts). docs/examples/*.md
-// are the pages under /docs/examples/. docs/index.md is the landing page, /docs/: the tables of every configuration
+// are the pages under /docs/examples/, and docs/reference/*.md, written from the code by crates/tierstore-docgen, those
+// under /docs/reference/. docs/index.md is the landing page, /docs/: the tables of every configuration
 // table are copied into it from configuration.md when the pages are loaded, so the list on the landing page cannot
 // differ from the reference. The Markdown each page is made from is also served as it is (rawMarkdown), for programs.
 

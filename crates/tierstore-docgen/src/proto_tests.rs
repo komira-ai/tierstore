@@ -137,6 +137,21 @@ fn an_element_without_a_comment_is_refused() {
     }
 }
 
+/// Asserts that a field whose comment holds a fence, which a list item cannot hold, is refused.
+#[test]
+fn a_field_comment_with_a_fence_is_refused() {
+    let fenced = FULL.replacen(
+        "  // A name.\n",
+        "  // A name:\n  // ```\n  // x\n  // ```\n",
+        1,
+    );
+    assert_eq!(
+        made(&fenced),
+        "field GetRequest.name cannot be written as the site's Markdown: a fence in text that is \
+         one item of a list"
+    );
+}
+
 /// Asserts that a file that does not compile is refused with its path.
 #[test]
 fn a_file_that_does_not_compile_is_refused() {

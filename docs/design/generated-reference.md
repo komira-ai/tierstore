@@ -28,8 +28,8 @@ The sources are of two kinds:
   front is, which functions make up the path of a GET, a PUT and the hand-over, and which crates'
   public items are listed. It says what to show; every fact on a page comes from the code.
 
-`cargo run -p tierstore-docgen -- --root . --write` writes the pages (and removes a page it no
-longer makes); `--check` writes nothing and names each page that differs. The test
+`cargo run -p tierstore-docgen -- --root . --write` writes the pages (and removes a page it
+wrote and no longer makes; a page a person put there is left, and the check names it); `--check` writes nothing and names each page that differs. The test
 `crates/tierstore-docgen/tests/current.rs` makes them again from the same sources and fails, naming
 each page, when one differs from the checked-in file or the directory holds another: a hand edit of
 a page fails it, and so does a change of the code that the pages describe, until the pages are

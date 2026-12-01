@@ -4,7 +4,7 @@
 
 use clap::{Arg, Command};
 
-use crate::markdown::text;
+use crate::markdown::{one_line, text};
 use crate::source::Sources;
 use crate::spec::{HAND_VERBS, HandVerb};
 use crate::{Error, Page};
@@ -31,7 +31,7 @@ pub(crate) fn page(commands: &[Command], sources: &mut Sources<'_>) -> Result<Pa
             .to_owned();
         section(&mut out, command, &name)?;
     }
-    for verb in &HAND_VERBS {
+    for verb in HAND_VERBS {
         hand_verb(&mut out, verb, sources)?;
     }
     Ok(Page {
@@ -171,7 +171,8 @@ fn hand_verb(out: &mut String, verb: &HandVerb, sources: &mut Sources<'_>) -> Re
                 path: verb.file.to_owned(),
             });
         }
-        out.push_str(&format!("- `{word}`: {}\n", text(&docs).replace('\n', " ")));
+        let line = one_line(&format!("the step {variant} of {}", verb.file), &docs)?;
+        out.push_str(&format!("- `{word}`: {line}\n"));
     }
     Ok(())
 }

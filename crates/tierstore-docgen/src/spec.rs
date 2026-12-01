@@ -179,7 +179,7 @@ pub(crate) const MOUNT_PROVIDER: Proto = Proto {
 };
 
 /// The crates whose public items are listed: the interfaces between the parts of tierstore.
-pub(crate) const API_CRATES: [&str; 3] = [
+pub(crate) const API_CRATES: &[&str] = &[
     "tierstore-trees-api",
     "tierstore-fetch-api",
     "tierstore-store-api",
@@ -196,7 +196,7 @@ pub(crate) struct HandVerb {
 }
 
 /// The verbs read by hand.
-pub(crate) const HAND_VERBS: [HandVerb; 3] = [
+pub(crate) const HAND_VERBS: &[HandVerb] = &[
     HandVerb {
         verb: "update-hook",
         file: "crates/tierstore/src/server/update_hook/args.rs",
@@ -516,7 +516,7 @@ pub(crate) const HANDOVER: WalkPage = WalkPage {
 };
 
 /// The pages of paths.
-pub(crate) const WALK_PAGES: [&WalkPage; 2] = [&REQUEST_PATHS, &HANDOVER];
+pub(crate) const WALK_PAGES: &[&WalkPage] = &[&REQUEST_PATHS, &HANDOVER];
 
 /// The file of the server's source tree whose name is `file`.
 pub(crate) fn server_file(file: &str) -> String {

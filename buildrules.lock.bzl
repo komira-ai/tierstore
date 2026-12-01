@@ -6,7 +6,7 @@ RUSTC = "1.95.0"
 TARGET = "x86_64-unknown-linux-gnu"
 CARGO_LOCK_SHA256 = "69093076d734a69e49cce7e850827e7a080ffc5223c7fbf3a85f673e5c90c3c0"
 MANIFEST_SHA256 = {
-    "Cargo.toml": "98c2093b7d43e8e9559e5e2ca6d5c4e9713dad08ff98a75d4159b35aae131901",
+    "Cargo.toml": "e10113650f44fd2a19c2139a2ca8a7803f5927be77482123ef536c1274670789",
     "crates/compat/Cargo.toml": "27608ece8658afbf5b8363535e31f84663767b21fd54ac9afc1fc171627f39ec",
     "crates/coverage-gate/Cargo.toml": "bb00915e8794b425cba2f2a40d749eecc891c65939d260904969d052ac138b95",
     "crates/fsbench/Cargo.toml": "e6b927e5ad2d2127014fb0e339f0eeb4c854ff4a846ab16680cdca255aeba75e",

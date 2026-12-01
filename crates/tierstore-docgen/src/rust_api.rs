@@ -1,6 +1,7 @@
 //! The page of the interface crates' public items: for each crate its crate-root doc comment, then
 //! each public item of each public module (following `pub mod name;` to its file), with the first
-//! paragraph of its doc comment and its public fields, variants or trait methods.
+//! paragraph of its doc comment and its public fields, variants or trait methods, and each name a
+//! `pub use` re-exports, with the path it names.
 
 use crate::markdown::{first_paragraph, first_sentence, text};
 use crate::source::{PubItem, Sources};
@@ -94,7 +95,11 @@ fn module(
 /// The section of `item` of the module `path` (in `file`).
 fn item_section(out: &mut String, item: &PubItem, path: &str, file: &str) -> Result<(), Error> {
     let full = format!("{path}::{}", item.name);
-    let summary = first_paragraph(&item.docs);
+    // A re-export without a doc of its own is said to be one; its item is documented where it is.
+    let summary = match (first_paragraph(&item.docs), &item.target) {
+        (summary, Some(target)) if summary.is_empty() => format!("A re-export of `{target}`."),
+        (summary, _) => summary,
+    };
     if summary.is_empty() {
         return Err(Error::Undocumented {
             what: format!("{} {full} in {file}", item.kind),

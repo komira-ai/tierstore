@@ -89,6 +89,8 @@ pub(crate) struct PubItem {
     pub(crate) members: Vec<(String, String)>,
     /// For a module declared without a body: that it is in a file of its own.
     pub(crate) outlined: bool,
+    /// For a re-export (`use`): the path it names.
+    pub(crate) target: Option<String>,
 }
 
 impl Source {
@@ -207,7 +209,8 @@ impl Function<'_> {
     }
 }
 
-/// The names a body calls ([`Function::calls`]), and the methods it calls on `self`.
+/// The names a body calls ([`Function::calls`]), and the methods it calls on `self` (in the
+/// tokens of a macro too).
 #[derive(Default)]
 struct Calls {
     names: BTreeSet<String>,
@@ -232,28 +235,53 @@ impl<'ast> Visit<'ast> for Calls {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        tokens(mac.tokens.clone(), &mut self.names);
+        tokens(mac.tokens.clone(), self);
         syn::visit::visit_macro(self, mac);
     }
 }
 
-/// Each name of `stream` followed by a parenthesised group, into `names`, at every depth.
-fn tokens(stream: TokenStream, names: &mut BTreeSet<String>) {
-    let mut previous: Option<String> = None;
+/// Each name of `stream` followed by a parenthesised group, at every depth, into the names of
+/// `calls`, and into its calls on `self` too when the name follows `self.`.
+fn tokens(stream: TokenStream, calls: &mut Calls) {
+    // The name just read, and whether `self.` came before it; and how much of `self.` was just read.
+    let mut previous: Option<(String, bool)> = None;
+    let mut seen = Seen::Nothing;
     for tree in stream {
+        let next = match &tree {
+            TokenTree::Ident(ident) if ident == "self" => Seen::SelfWord,
+            TokenTree::Punct(punct) if punct.as_char() == '.' && seen == Seen::SelfWord => {
+                Seen::SelfDot
+            }
+            _ => Seen::Nothing,
+        };
         match tree {
             TokenTree::Group(group) => {
                 if group.delimiter() == Delimiter::Parenthesis
-                    && let Some(name) = previous.take()
+                    && let Some((name, on_self)) = previous.take()
                 {
-                    names.insert(name);
+                    if on_self {
+                        calls.on_self.insert(name.clone());
+                    }
+                    calls.names.insert(name);
                 }
-                tokens(group.stream(), names);
+                tokens(group.stream(), calls);
             }
-            TokenTree::Ident(ident) => previous = Some(ident.to_string()),
+            TokenTree::Ident(ident) => previous = Some((ident.to_string(), seen == Seen::SelfDot)),
             TokenTree::Punct(_) | TokenTree::Literal(_) => previous = None,
         }
+        seen = next;
     }
+}
+
+/// How much of `self.` the tokens just read are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// Neither.
+    Nothing,
+    /// `self`.
+    SelfWord,
+    /// `self.`.
+    SelfDot,
 }
 
 /// The text of the doc attributes of `attrs` (`///`, `//!` and `#[doc = "..."]`), a line for
@@ -370,10 +398,46 @@ fn hidden(attrs: &[syn::Attribute]) -> bool {
         })
 }
 
+/// The names a `use` tree brings in, each with the path it names, under `prefix`: `a::b` is `b`,
+/// `a::b as c` is `c`, `a::*` is `*`, and a group is each of its trees.
+fn leaves(tree: &syn::UseTree, prefix: &str) -> Vec<(String, String)> {
+    match tree {
+        syn::UseTree::Path(path) => leaves(&path.tree, &format!("{prefix}{}::", path.ident)),
+        syn::UseTree::Name(name) => {
+            vec![(name.ident.to_string(), format!("{prefix}{}", name.ident))]
+        }
+        syn::UseTree::Rename(rename) => vec![(
+            rename.rename.to_string(),
+            format!("{prefix}{}", rename.ident),
+        )],
+        syn::UseTree::Glob(_) => vec![("*".to_owned(), format!("{prefix}*"))],
+        syn::UseTree::Group(group) => group
+            .items
+            .iter()
+            .flat_map(|tree| leaves(tree, prefix))
+            .collect(),
+    }
+}
+
 /// The public items of `items`, in order.
 fn public_items(items: &[syn::Item]) -> Vec<PubItem> {
     let mut out = Vec::new();
     for item in items {
+        if let syn::Item::Use(reexport) = item {
+            if public(&reexport.vis) && !hidden(&reexport.attrs) {
+                for (name, target) in leaves(&reexport.tree, "") {
+                    out.push(PubItem {
+                        kind: "use",
+                        name,
+                        docs: docs(&reexport.attrs),
+                        members: Vec::new(),
+                        outlined: false,
+                        target: Some(target),
+                    });
+                }
+            }
+            continue;
+        }
         let (kind, vis, attrs, name, members, outlined): (_, _, _, String, _, _) = match item {
             syn::Item::Fn(f) => (
                 "fn",
@@ -469,6 +533,7 @@ fn public_items(items: &[syn::Item]) -> Vec<PubItem> {
             docs: docs(attrs),
             members,
             outlined,
+            target: None,
         });
         if let syn::Item::Mod(syn::ItemMod {
             content: Some((_, inner)),
