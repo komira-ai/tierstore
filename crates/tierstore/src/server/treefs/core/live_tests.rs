@@ -13,6 +13,7 @@ use super::super::placed::key_of;
 use super::super::{Core, Errno};
 use super::announce;
 use crate::TreeDigest;
+use crate::server::handoff::testing::within;
 use crate::server::local_cache::testing::until;
 use crate::server::local_cache::trees::Created;
 use crate::server::local_cache::trees::testing::{Bench, fs_at};
@@ -166,21 +167,21 @@ async fn a_request_that_finds_the_cache_read_only_fails_and_the_announcement_sta
     let created = held_placement(&live);
     let (rest, resting) = mpsc::channel::<()>();
     let resting = Mutex::new(resting);
-    let entered = Arc::new(AtomicUsize::new(0));
-    let pause = {
-        let entered = Arc::clone(&entered);
-        Arc::new(move |_: Duration| {
-            let _ = entered.fetch_add(1, Ordering::SeqCst);
-            // The thread rests until the test ends.
-            let _ = resting.lock().unwrap().recv();
-        })
-    };
+    let (entering, entered) = mpsc::channel::<()>();
+    let pause = Arc::new(move |_: Duration| {
+        let _ = entering.send(());
+        // The thread rests until the test ends.
+        let _ = resting.lock().unwrap().recv();
+    });
     let core = core_over(&live, pause);
     core.tell_live_later().unwrap();
-    until("the thread rested after its first try", || {
-        entered.load(Ordering::SeqCst) == 1
-    })
-    .await;
+    // The first try waits `SHORT` of real time for the write role, which a count of turns of the
+    // scheduler can run out before; the pause says the first try has ended.
+    let rested = tokio::task::spawn_blocking(move || entered.recv());
+    within("the thread rested after its first try", rested)
+        .await
+        .unwrap()
+        .unwrap();
     let asked = Arc::clone(&core);
     let (looked, settled) =
         tokio::task::spawn_blocking(move || (asked.lookup(ino::ROOT, "jobs"), asked.settled()))

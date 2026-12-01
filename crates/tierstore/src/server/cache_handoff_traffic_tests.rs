@@ -22,7 +22,7 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 
 use super::cache_cli::serve_cache;
-use super::cache_cli_tests::{Node as BuildNode, QUICK, cold_put, probe};
+use super::cache_cli_tests::{Node as BuildNode, QUICK, cold_put, kept, probe};
 use super::cli::{Addresses, Error};
 use super::combined_cli::serve_combined;
 use super::combined_cli_tests::Node as StorageNode;
@@ -545,8 +545,9 @@ async fn a_put_half_sent_before_the_take_is_stored_whole_when_it_completes_after
 /// (a hit) and of one it does not (a miss, which fills), read in part before the take and to the
 /// end after it, gives the object byte for byte (compared by hash) with no reset, for a build
 /// node and for a storage node; and that the second instance, on a connection known to be its
-/// own, gives the same bytes for both objects. Catches: a take that cuts an answer being written
-/// or tears the file a hit is read from.
+/// own, gives the same bytes for both objects. The second GET of the hit waits until the node has
+/// kept the first one's copy, which it does after the answer's last byte. Catches: a take that
+/// cuts an answer being written or tears the file a hit is read from.
 #[tokio::test]
 async fn a_streamed_get_of_a_hit_and_of_a_miss_is_whole_across_the_take() {
     let shapes = [
@@ -564,10 +565,13 @@ async fn a_streamed_get_of_a_hit_and_of_a_miss_is_whole_across_the_take() {
             let at = pair.at;
             let mut plain = Conn::served(at, false).await;
             let ask = wire("GET", &obj("cas/hit"), b"");
-            for _ in 0..2 {
-                let answer = plain.call(&ask).await;
-                assert_eq!(digest(&answer.body), digest(hit));
-            }
+            let answer = plain.call(&ask).await;
+            assert_eq!(digest(&answer.body), digest(hit));
+            // The miss's copy is kept after its last byte, off the reader's way: the second GET
+            // is a hit once the node has kept it.
+            kept(at, 1).await;
+            let answer = plain.call(&ask).await;
+            assert_eq!(digest(&answer.body), digest(hit));
             let (status, text) = probe(at, "/metricz").await;
             assert_eq!(status, 200);
             assert!(text.contains("tierstore_cache_hits_total 1\n"), "{text}");

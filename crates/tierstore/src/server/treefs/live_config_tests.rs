@@ -180,6 +180,15 @@ async fn refused_mount(socket: &Path, run: &str, key: &str) -> tonic::Status {
         .unwrap_err()
 }
 
+/// Waits until the provider's socket at `socket` takes a connection. The node binds it once its
+/// cache is read-write, which can be after it says where it serves; until then `verify`'s check
+/// defers (`NotReady`, the socket not there yet) and hostkeeper asks again.
+async fn answering(socket: &Path) {
+    while Client::try_connect(socket).await.is_none() {
+        tokio::task::yield_now().await;
+    }
+}
+
 /// Releases the source `run` on the provider's socket at `socket`, which is listening.
 async fn release(socket: &Path, run: &str) {
     let mut client = Client::try_connect(socket).await.unwrap();
@@ -304,10 +313,12 @@ fn the_linux_build_nodes_file_serves_its_mount_provider_over_fuse() {
 /// file, over a real FUSE mount, with nothing of the check in its upstream or its cold store: the
 /// tree of the check is prepared, mounted, read back through the mount byte for byte and released,
 /// placed from its manifest and served from the read path of the node (the file has no `[cache]`:
-/// the local cache's), and no request for the check's objects reaches the cold store. Catches a
-/// read path that asks the cold store for the check's pack, which no store holds: the file
-/// `variant` of the tree is then an I/O error through the mount, and `verify` fails every release
-/// on every Linux build node with `mounted_tree_wrong`.
+/// the local cache's), and no request for the check's objects reaches the cold store. The check
+/// runs once the provider's socket answers, which can be after the node says where it serves:
+/// before it, the check defers (`NotReady`) and hostkeeper asks again. Catches a read path that
+/// asks the cold store for the check's pack, which no store holds: the file `variant` of the tree
+/// is then an I/O error through the mount, and `verify` fails every release on every Linux build
+/// node with `mounted_tree_wrong`.
 #[test]
 fn the_update_check_passes_on_the_linux_build_nodes_file_over_fuse() {
     use crate::server::provider::check::{TREES, pack_key};
@@ -338,6 +349,8 @@ fn the_update_check_passes_on_the_linux_build_nodes_file_over_fuse() {
             let as_backend: Arc<dyn Backend> = upstream.clone();
             let mut node = start_node(settings, as_backend, on);
             within("the node serves", &mut node.bound).await.unwrap();
+            // The check is run as hostkeeper's retry runs it: once the provider answers.
+            within("the provider answers", answering(&socket)).await;
 
             let shape = ProviderShape {
                 socket: socket.clone(),

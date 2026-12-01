@@ -205,6 +205,20 @@ async fn the_control_socket_is_paused_before_the_nfs_connections_are_drained() {
     let mut client = Client::connect(old.address).await;
     let _root = client.mount("/").await;
     let control = std::os::unix::net::UnixStream::connect(&settings.control_socket).unwrap();
+    // The connection is open, as the hand-over is asked to find it, once its first request is
+    // answered: the acceptor takes a connection from the backlog in its own time, and a pause that
+    // comes first leaves it there for good, with neither an answer nor a refusal.
+    let asked = tokio::task::spawn_blocking(move || {
+        (&control).write_all(b"attachments\n").unwrap();
+        let mut line = String::new();
+        let _ = BufReader::new(&control).read_line(&mut line).unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(answer["ok"], serde_json::Value::Bool(true), "{answer}");
+        control
+    });
+    let control = within("the control socket's first answer", asked)
+        .await
+        .unwrap();
     let handing = tokio::spawn(old.hand_to_image());
     // Asked again and again until it refuses, at most a number of times that the answers take
     // far longer than the pause does: a socket that is never paused ends the loop with an answer.
