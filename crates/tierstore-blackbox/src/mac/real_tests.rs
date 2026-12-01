@@ -198,12 +198,17 @@ fn the_ids_and_the_clock_are_the_processes() {
     assert!(mac.now() >= before);
 }
 
-/// A shell script at `dir/name` that runs `body`.
-fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+/// The shell the tests' scripts are run with.
+const SH: &str = "/bin/sh";
+
+/// A shell script at `dir/name` that runs `body`, as an argument of [`SH`]: the script is read,
+/// never executed itself. A file written by one test and executed while a child that another
+/// test thread forked still holds it open for writing fails with "Text file busy"; read by the
+/// shell, it cannot.
+fn script(dir: &Path, name: &str, body: &str) -> String {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
+    std::fs::write(&path, format!("{body}\n")).unwrap();
+    path.display().to_string()
 }
 
 /// A node that prints its start line, then runs until a signal: `SIGUSR2` is written to its
@@ -223,8 +228,8 @@ fn a_node_is_started_signalled_and_stopped() {
     assert_eq!(mac.ended(), None);
     let started = mac
         .start(
-            &program,
-            &["--config", "/c.toml"],
+            Path::new(SH),
+            &[&program, "--config", "/c.toml"],
             &logs,
             Duration::from_secs(60),
         )
@@ -258,7 +263,7 @@ fn a_node_is_started_signalled_and_stopped() {
     assert!(mac.signal(Signal::Term).is_err());
 
     let mut mac = self::mac();
-    mac.start(&program, &[], &logs, Duration::from_secs(60))
+    mac.start(Path::new(SH), &[&program], &logs, Duration::from_secs(60))
         .unwrap();
     let pid = mac.node.as_ref().unwrap().id();
     drop(mac);
@@ -274,8 +279,13 @@ fn a_node_ended_by_a_signal_says_which() {
     let dir = TestDir::under(std::env::temp_dir(), "mac-check-kill");
     let program = script(dir.path(), "tierstore", NODE);
     let mut mac = mac();
-    mac.start(&program, &[], dir.path(), Duration::from_secs(60))
-        .unwrap();
+    mac.start(
+        Path::new(SH),
+        &[&program],
+        dir.path(),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     mac.signal(Signal::Kill).unwrap();
     let exit = loop {
         if let Some(exit) = mac.ended() {
@@ -310,44 +320,43 @@ fn a_start_that_fails_says_why() {
         "echo 'tierstore: the file: unknown key' >&2\necho more >&2\nexit 2",
     );
     assert_eq!(
-        mac.start(&ends, &[], &logs, Duration::from_secs(60))
+        mac.start(Path::new(SH), &[&ends], &logs, Duration::from_secs(60))
             .unwrap_err(),
-        format!(
-            "{} exited 2 before its start line: tierstore: the file: unknown key",
-            ends.display()
-        )
+        format!("{SH} exited 2 before its start line: tierstore: the file: unknown key")
     );
     let killed = script(dir.path(), "killed", "kill -9 $$");
     let quiet = TestDir::under(std::env::temp_dir(), "mac-check-start-quiet");
     assert_eq!(
-        mac.start(&killed, &[], quiet.path(), Duration::from_secs(60))
-            .unwrap_err(),
-        format!(
-            "{} ended by signal 9 before its start line",
-            killed.display()
+        mac.start(
+            Path::new(SH),
+            &[&killed],
+            quiet.path(),
+            Duration::from_secs(60)
         )
+        .unwrap_err(),
+        format!("{SH} ended by signal 9 before its start line")
     );
     let closes = script(dir.path(), "closes", "exec >&-\nexec sleep 1000");
     assert_eq!(
-        mac.start(&closes, &[], quiet.path(), Duration::from_secs(60))
-            .unwrap_err(),
-        format!(
-            "{} ended by signal 9 before its start line",
-            closes.display()
+        mac.start(
+            Path::new(SH),
+            &[&closes],
+            quiet.path(),
+            Duration::from_secs(60)
         )
+        .unwrap_err(),
+        format!("{SH} ended by signal 9 before its start line")
     );
     let silent = script(dir.path(), "silent", "exec sleep 1000");
     assert_eq!(
-        mac.start(&silent, &[], &logs, Duration::ZERO).unwrap_err(),
-        format!(
-            "{} printed no start line within 0s, and was killed",
-            silent.display()
-        )
+        mac.start(Path::new(SH), &[&silent], &logs, Duration::ZERO)
+            .unwrap_err(),
+        format!("{SH} printed no start line within 0s, and was killed")
     );
     let file = dir.path().join("file");
     std::fs::write(&file, b"").unwrap();
     assert!(
-        mac.start(&silent, &[], &file, Duration::ZERO)
+        mac.start(Path::new(SH), &[&silent], &file, Duration::ZERO)
             .unwrap_err()
             .starts_with(&format!("{}: ", file.join("tierstore.out").display()))
     );

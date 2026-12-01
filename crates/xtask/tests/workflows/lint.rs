@@ -295,7 +295,7 @@ pub const WRITE_ALLOWED: &[Allowed] = &[
         file: "release.yml",
         job: "deploy-mac",
         scope: "id-token",
-        condition: super::desired::DEPLOY_IF,
+        condition: super::desired::DEPLOY_MAC_IF,
     },
     Allowed {
         file: "release.yml",

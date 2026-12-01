@@ -142,8 +142,11 @@ fn a_main_or_manual_run_builds_the_macos_package_in_the_macos_job_and_its_index_
         commands[codesign + 1..]
             .iter()
             .map(String::as_str)
-            .eq(MACOS_PKG_COMMANDS),
-        "only the installer's commands come after the signature check"
+            .eq(MACOS_PKG_COMMANDS
+                .iter()
+                .chain(&super::mac_check::COMMANDS)
+                .copied()),
+        "only the installer's commands, then the Mac check's, come after the signature check"
     );
     assert!(SUMS_IF.contains("needs.macos-arm64.result == 'success'"));
     assert_eq!(
