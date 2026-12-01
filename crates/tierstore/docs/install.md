@@ -151,7 +151,7 @@ To start it at boot, add the section in a drop-in (`systemctl edit tierstore`, w
 
 ## Restarts and the unit's exit rules
 
-The unit restarts a failed start after 30 seconds. It does not restart exit status 2 (a command line or file the process refused, which a restart cannot mend) or 3 (the file system of a cache directory answered the start-up check of the cache wrongly). After 5 failed starts in an hour systemd stops trying; `systemctl reset-failed tierstore` and a new start try again. [Troubleshooting](troubleshooting.md) lists the exit statuses.
+The unit restarts a failed start after 2 seconds, and the wait grows to 60 seconds for a start that keeps failing (the growing wait needs systemd 254; an earlier systemd ignores it with a warning and waits 2 seconds each time). There is no start limit, so the unit is never left failed and `systemctl reset-failed` is not needed. A command line or file the process refused (exit status 2) is tried again too, so a mended file is picked up; `--check-config` runs before the process and fails the start first. It does not restart exit status 3 (the file system of a cache directory answered the start-up check of the cache wrongly) or 4 (a `dir` hot tier held by another instance, which serves). [Troubleshooting](troubleshooting.md) lists the exit statuses.
 
 `TimeoutStopSec=` in the unit is above the sum of `server.drain_lb_wait`, `server.drain_deadline` (10s and 15m unless the file sets them) and the reconciler's lease wait, so systemd does not kill a drain in progress. If you raise `server.drain_deadline`, raise it too.
 

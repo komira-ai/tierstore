@@ -40,16 +40,18 @@ pub(super) fn uninstall(c: &Ctx<'_, '_>) -> Result<Done, Done> {
 ///
 /// - The instance the record names runs: the other, if it runs, drains and ends by itself and
 ///   loses only its marker.
-/// - The record names the instance that does not run, and the other one runs, with no update in
-///   flight or one that `cutover` has not begun (no marker): the other one is the one that
-///   serves. The record is saved with the letters exchanged (`live` is the instance that runs,
-///   `next` the other), the markers follow, and nothing is stopped.
-/// - The same, with an update in flight that `cutover` has begun and `cleanup` has not committed:
-///   the record, the markers and the units are left as they are. The update's own steps
+/// - The record names the instance that does not run, the other one serves (it is active or
+///   activating), and no update is in flight: the other one is the one that serves. The record is
+///   saved with the letters exchanged (`live` is the instance that runs), the markers follow, and
+///   nothing is stopped.
+/// - The same, with an update in flight that `cleanup` has not committed (whether or not its
+///   `cutover` saved a marker: a `cutover` that ended before it saved `swapped` may have started
+///   `next`): the record, the markers and the units are left as they are. The update's own steps
 ///   (`cutover` again, or `rollback`, which starts the instance the record names as `live` and
 ///   has it take the sockets) decide, and a record with its letters exchanged would send a
 ///   `rollback` to the instance that runs the staged release.
-/// - Neither runs: the instance the record names is started.
+/// - The other one only drains (deactivating) and the record names no update in flight, or
+///   neither runs: the instance the record names is started.
 ///
 /// A record whose update is committed and still in flight (a `cleanup` that ended before it
 /// finished, or one of an earlier release that gave up while the old instance drained) is
@@ -73,13 +75,15 @@ pub(super) fn restore(
     let named = desired;
     let mut drains = Vec::new();
     let mut adopted = None;
-    if c.ports.units.state(desired.other())?.running() {
+    let other = c.ports.units.state(desired.other())?;
+    if other.running() {
         let state = c.ports.units.state(desired)?;
+        let serving = matches!(other, UnitState::Active | UnitState::Activating);
         if matches!(state, UnitState::Active | UnitState::Activating) {
             drains.push(unit_name(desired.other()));
-        } else if !record.updating || record.markers.is_empty() {
-            // The instance that runs serves, whatever the record says: it is adopted. The letters
-            // are exchanged: an update that is prepared names the instance that runs as `next`.
+        } else if !record.updating && serving {
+            // The instance that runs serves, whatever the record says: it is adopted, and the
+            // letters are exchanged.
             desired = desired.other();
             c.save(&Record {
                 live: Some(desired),
@@ -87,7 +91,7 @@ pub(super) fn restore(
                 ..record.clone()
             })?;
             adopted = Some(desired);
-        } else if !record.committed() {
+        } else if record.updating && !record.committed() {
             return Ok(Done::ok(format!(
                 "{} runs and {} does not: the update on record is not finished, and its own \
                  steps decide which instance serves; nothing is changed",

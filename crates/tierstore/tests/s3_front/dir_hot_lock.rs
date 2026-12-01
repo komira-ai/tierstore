@@ -7,10 +7,9 @@ use crate::files::{Files, Tables, activate_dir};
 
 /// Asserts that a second process over the directory hot tier of a running one exits with status
 /// 4 and prints, on stderr alone, exactly the line that names the tier and its lock file and says
-/// two instances must not share a dir hot tier, while the first still answers `/readyz` 200; that
-/// the refusal makes nothing in the tier (no `_uploads`) beyond what the first made; and that a
-/// process started over the tier after the first has stopped serves. The lock is on a file, so
-/// nothing is asserted about timing.
+/// two instances must not share a dir hot tier, while the first still answers `/readyz` 200; and
+/// that a process started over the tier after the first has stopped serves. The lock is on a file,
+/// so nothing is asserted about timing.
 #[tokio::test]
 async fn a_second_process_over_a_dir_hot_tier_exits_4_and_the_first_goes_on_serving() {
     let files = Files::new("bin-dir-hot-lock");

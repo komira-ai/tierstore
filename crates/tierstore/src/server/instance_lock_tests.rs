@@ -137,8 +137,9 @@ fn a_hot_directory_that_cannot_be_used_is_an_error_naming_the_lock_file() {
 }
 
 /// Asserts that the start of a storage node whose hot tier is a directory another start holds is
-/// refused with exit status 4 and the exact message, before anything is opened (the hot tier has
-/// no `_uploads`), and that a start of a node over another directory is not refused.
+/// refused with exit status 4 and the exact message, having made nothing in the tier (it holds the
+/// lock file alone, and the dir backend's `.uploads` is not there), and that a start of a node over
+/// another directory is not refused.
 #[test]
 fn a_storage_node_over_a_held_dir_hot_tier_is_refused_with_status_4() {
     let node = Node::new("instance-lock-storage");
@@ -147,7 +148,11 @@ fn a_storage_node_over_a_held_dir_hot_tier_is_refused_with_status_4() {
     let error = refused(&storage(&text));
     assert_eq!(error.to_string(), refusal(&node.hot()));
     assert_eq!(exit_status(&error), 4);
-    assert!(!node.hot().join("_uploads").exists());
+    let names: Vec<_> = std::fs::read_dir(node.hot())
+        .expect("the hot directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(names, [std::ffi::OsString::from(".instance.lock")]);
 
     let other = storage_text(&node, "", &dir_lines(&node.cold()), "kind = \"memory\"");
     assert!(before_opening(&storage(&other), false).is_ok());

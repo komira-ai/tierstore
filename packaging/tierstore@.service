@@ -65,7 +65,8 @@
 # Restarts: Restart=on-failure starts an instance again when its process fails or a start step
 # fails, and not when it exits 0 (the end of a drain). The wait before a start again is 2 s and
 # grows in ten steps to 60 s for a start that keeps failing (RestartSec=, RestartSteps=,
-# RestartMaxDelaySec=), and there is no start limit (StartLimitIntervalSec=0): a failure that
+# RestartMaxDelaySec=; both are systemd 254's: an earlier systemd ignores them with a warning
+# and waits 2 s each time), and there is no start limit (StartLimitIntervalSec=0): a failure that
 # repeats must never leave the unit failed for good. The exit statuses of the process are 2, a
 # command line or a file it refused, which is tried again (a file that is mended is picked up by the
 # next start); 3, a cache directory whose file system answered the check of the cache wrongly, and

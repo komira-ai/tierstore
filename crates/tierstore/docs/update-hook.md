@@ -217,7 +217,7 @@ This binary has the hand-over socket and lists `handoff-socket-v1`: the new inst
 
 ### The order of releases
 
-A release that refuses `server.handoff_socket` on a build node or a storage node with `[local_cache]` (v0.3.47 and earlier) exits 2 at start when the key is there, and the unit's `RestartPreventExitStatus=2 3` then keeps it from being started again. So the key goes in by this order:
+A release that refuses `server.handoff_socket` on a build node or a storage node with `[local_cache]` (v0.3.47 and earlier) exits 2 at start when the key is there, and the unit of a release before this one (`RestartPreventExitStatus=2 3`) does not start it again; this release's unit tries it again with a growing wait. So the key goes in by this order:
 
 1. The first release that accepts the key on every shape of node (it lists `handoff-cache-v1`) goes in with `mode = "restart"` in the manifest's params. A restart needs no `handoff_socket` key, and the configuration still has none.
 2. Only when that release is live is `server.handoff_socket` added to the node's configuration. While the live release still refuses the key, `prepare` of any update refuses the edited configuration with `config_refused`, naming the previous release, before anything is stopped.

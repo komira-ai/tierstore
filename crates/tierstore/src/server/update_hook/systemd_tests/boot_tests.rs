@@ -104,30 +104,59 @@ fn a_reboot_with_no_hook_starts_both_units_and_restore_adopts_the_one_that_serve
     assert_eq!(fake.markers(), [Instance::B]);
 }
 
-/// Asserts that a record whose update is prepared and not begun (no marker) is adopted too: the
-/// instance that runs is `live`, and the instance `prepare` named as `next` is `next` no more
-/// than the other one is, so the letters are exchanged and the update stays in flight. Catches a
-/// boot step that stops the serving instance of a node whose update was only prepared.
+/// Asserts that a record whose update is prepared and not begun (no marker) is left as it is when
+/// a reboot left the other instance serving: the record, the markers and the units are not
+/// changed, and nothing is stopped. A `cutover` that ended before it saved `swapped` leaves the
+/// same record with `next` running the staged release, which no step can tell apart from this one,
+/// and exchanging the letters there would send the update's `rollback` to that instance. Catches a
+/// boot step that exchanges the letters of any update in flight.
 #[test]
-fn restore_adopts_an_instance_that_serves_over_an_update_that_only_prepared() {
+fn restore_leaves_an_update_that_is_only_prepared_to_its_own_steps() {
     let p = params(NEW, Some(OLD));
     let fake = SystemdFake::installed();
     fake.drive(&p, &[Step::Prepare]);
     fake.reboot();
     assert_eq!(fake.serving(), Some(Instance::B));
-    assert_ok(&fake.run(Step::Restore, &p));
-    let record = fake.record();
+    let before = fake.snapshot();
+    let actions = fake.actions().len();
+    let done = fake.run(Step::Restore, &p);
+    assert_ok(&done);
     assert_eq!(
-        (record.updating, record.live, record.next),
-        (true, Some(Instance::B), Some(Instance::A))
+        detail(&done),
+        "tierstore@b runs and tierstore@a does not: the update on record is not finished, and \
+         its own steps decide which instance serves; nothing is changed"
     );
-    assert_eq!(fake.running(), [Instance::B]);
+    assert_eq!(fake.snapshot(), before);
+    assert_eq!(fake.actions().len(), actions);
+}
+
+/// Asserts that an instance that only drains (deactivating) is not adopted: with no update in
+/// flight, the record names `b`, which does not run, and `a` deactivates, `restore` starts `b` and
+/// keeps the record, stopping nothing. Catches a boot step that names the old instance of a
+/// finished hand-over as the one that serves, which then ends by itself and leaves nothing serving.
+#[test]
+fn restore_starts_the_named_instance_beside_one_that_only_drains() {
+    let fake = SystemdFake::installed();
+    fake.set_record(&Record::idle(Some(Instance::B)));
+    fake.set_unit(Instance::A, UnitState::Deactivating, Some(OLD), false);
+    fake.set_unit(Instance::B, UnitState::Failed, None, false);
+    let done = fake.run(Restore, &params(NEW, None));
+    assert_ok(&done);
+    assert_eq!(detail(&done), "tierstore@b started");
+    assert_eq!(fake.record(), Record::idle(Some(Instance::B)));
     assert_eq!(fake.markers(), [Instance::B]);
+    assert!(
+        fake.actions().iter().any(|line| line == "units.start b"),
+        "{:?}",
+        fake.actions()
+    );
     assert!(
         !fake
             .actions()
             .iter()
-            .any(|line| line.starts_with("units.stop"))
+            .any(|line| line.starts_with("units.stop")),
+        "{:?}",
+        fake.actions()
     );
 }
 

@@ -4,7 +4,7 @@
 //! ```text
 //! tierstore update-hook prepare <staged release> --params <file>
 //! tierstore update-hook <cutover|verify|rollback|cleanup|uninstall|restore> --params <file>
-//! tierstore update-hook install-binary --release <dir> [--run-as <account> -- <program> <args>...]
+//! tierstore update-hook install-binary [--release <dir>] [--run-as <account> -- <program> <args>...]
 //! ```
 //!
 //! The last form is not a step: no params file, no record, no report on standard output. A start

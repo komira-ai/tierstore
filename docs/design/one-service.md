@@ -686,9 +686,8 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
   mount: the start aborts its connection, detaches it (`MNT_DETACH`), and mounts afresh, with
   a new mount id and an empty table of tree numbers. Jobs that held clones of the dead mount see `ENOTCONN`, which the job
   agent records as an unreadable input (`crun/fs/kernel.rs`: `unreadable`) and fails as an infrastructure failure; that
-  happens only after the unit gave up or the node lost every holder, as today.
-- **If the unit gives up** (5 starts in 60 s): systemd drops the store, the kernel aborts the connection, jobs fail fast,
-  and the next start mounts afresh.
+  happens only after the node lost every holder, as today.
+- **If the process keeps failing to start**: the unit has no start limit, so it is never left failed and systemd does not drop the store; it is started again after a wait that grows from 2 s to 60 s, the connection stays open while it is down, and the start that comes back mounts afresh only when no holder of the store is left.
 
 ### 3.6 What the hook does
 

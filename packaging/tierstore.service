@@ -65,7 +65,8 @@ KillSignal=SIGTERM
 TimeoutStopSec=960
 # A start that fails (a store that cannot be reached yet, an address in use, a file that does not
 # load) is tried again, after 2 s at first and after a wait that grows in ten steps to 60 s for a
-# start that keeps failing (RestartSec=, RestartSteps=, RestartMaxDelaySec=): a mended file or a
+# start that keeps failing (RestartSec=, RestartSteps=, RestartMaxDelaySec=; the last two are
+# systemd 254's: an earlier systemd ignores them with a warning and waits 2 s each time): a mended file or a
 # store that is back is picked up by the next start, and nothing leaves the service down for good.
 # Exit 2 is a command line or a file the process refused (an unknown flag, a flag of the data path
 # that went, a file that does not load) or two keys with one access key id, and exit 1 is any other
