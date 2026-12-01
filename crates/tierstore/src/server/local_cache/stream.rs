@@ -139,10 +139,6 @@ impl Ahead {
 
     /// The next piece, `None` at the end of the window; the read of the one after it is begun
     /// before this one is returned.
-    #[expect(
-        clippy::expect_used,
-        reason = "a blocking task's panic is a bug, passed on"
-    )]
     async fn next(&mut self) -> Result<Option<Bytes>, Error> {
         if self.at >= self.end {
             return Ok(None);
@@ -151,7 +147,11 @@ impl Ahead {
             Some(reading) => reading,
             None => self.begin(self.at),
         };
-        let bytes = reading.await.expect("a read does not panic");
+        // A read whose task panicked is an error of the read, as its own failure is.
+        let bytes = reading
+            .await
+            .map_err(io::Error::other)
+            .and_then(|read| read);
         let bytes =
             bytes.map_err(|error| Error::Other(format!("reading the cached object: {error}")))?;
         self.at += bytes.len() as u64;

@@ -18,7 +18,7 @@ blackbox_driver(
 )
 
 # The passthrough bench (README.md, "The passthrough bench"): `tierstore-bench` and `fake-s3`, the optimized units of this member, in one directory,
-# the bench the program; and the node it measures, `crates/tierstore-node`'s optimized `tierstore` built from this commit, as a .deb that puts it
+# the bench the program; and the node it measures, `crates/tierstore-node`'s optimized `tierstore-node` built from this commit, as a .deb that puts it
 # where the driver looks for the package's binary.
 blackbox_driver(
     name = "bench_driver",
@@ -30,7 +30,7 @@ blackbox_driver(
 bench_deb(
     name = "tierstore_node_deb",
     bins = "//crates/tierstore-node:release",
-    binary = "tierstore",
+    binary = "tierstore-node",
     dest = "usr/libexec/tierstore/tierstore",
 )
 

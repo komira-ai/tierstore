@@ -426,7 +426,8 @@ impl Keeping {
         self
     }
 
-    /// Takes a chunk of the body: hashes it and queues it for the stage file, without waiting.
+    /// Takes a chunk of the body: hashes it if the key is named by its content, and queues it for
+    /// the stage file without waiting.
     /// A copy that cannot be queued is dropped, not the put. The chunk that completes the
     /// declared length finishes the body (see [`finish`](Self::finish)), so that the check
     /// is made before the upstream has the last byte.

@@ -13,11 +13,12 @@
 //! Every object has a time of last write: the system clock until a test sets one
 //! ([`FakeS3::set_time`]), in whole seconds as S3 keeps them. The entity tag of an object is
 //! the quoted hex MD5 of its bytes, as S3 makes it for an object written by one PUT; it is worked
-//! out once, when the object is stored, run by run with no copy. The tag of a part depends on its bytes alone ([`part_etag`]; it is not an MD5,
-//! which a part of many MiB of zeros would cost the same), and the tag of an object made of
-//! parts is, as on S3, not the MD5 of its bytes: it is the quoted hex MD5 of the tags of the
-//! parts, a dash and the number of parts. The answer to the completion names it, and so does
-//! a HEAD.
+//! out once, when the object is stored, run by run with no copy (an object of many GiB of zeros
+//! costs a hash of its length at its PUT). The tag of a part depends on its bytes alone
+//! ([`part_etag`]; it is not an MD5, which a part of many MiB of zeros would cost the same), and
+//! the tag of an object made of parts is, as on S3, not the MD5 of its bytes: it is the quoted hex
+//! MD5 of the tags of the parts, a dash and the number of parts. The answer to the completion
+//! names it, and so does a HEAD.
 //!
 //! An upload is known by its id and its key: a part, a completion or an abort that names
 //! the id of an upload with another key finds no upload, as on S3 (`NoSuchUpload`, 404 for a
@@ -209,8 +210,7 @@ struct Upload {
 struct Stored {
     kept: Kept,
     modified: u64,
-    /// The entity tag, worked out when the object was stored: the tag of the parts for an object
-    /// made of parts, the quoted MD5 of its bytes for any other.
+    /// The entity tag, worked out once: the parts' tag for an object of parts, else its quoted MD5.
     etag: String,
     /// Its metadata and checksum.
     sums: Sums,

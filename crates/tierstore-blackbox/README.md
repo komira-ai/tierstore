@@ -154,8 +154,9 @@ Each pass is sampled before and after, and prints, after its rows:
   `tierstore_s3_*` and upstream series of the node's `/metricz` that moved (histogram buckets left
   out), so that hits, misses, fills and fills skipped for want of a slot show;
 - `UPSTREAM <pass> get=<n> head=<n> put=<n> ...`: the requests `fake-s3` handled in the pass, by
-  method, from its control socket's `stats`. The node's own extra HEAD on a miss is in no counter of
-  the node's, so this is where it shows;
+  method, from its control socket's `stats`. A HEAD the node sends of its own (the `LOCATE` of an
+  object whose GET answered over `whole_fill_limit`) is in no counter of the node's, so this is where
+  it shows;
 - `CPU <pass> wall_s=... node_cpu_s=... node_cores=... fake_cpu_s=... bench_cpu_s=...`: the user
   and system time of the node, of `fake-s3` and of the bench itself, from `/proc/<pid>/stat`, and the
   cores they make over the pass's wall time;
@@ -186,7 +187,8 @@ buck2 test //crates/tierstore-blackbox:passthrough_bench
 ```
 
 `:passthrough_bench` puts `:tierstore_node_deb` onto the farm's base image, a `.deb` of the optimized
-`tierstore` of `crates/tierstore-node` built from the commit (the release graph of
+`tierstore-node` of `crates/tierstore-node` built from the commit, at the path of the package's
+`tierstore` (the release graph of
 `crates/tierstore` alone has no optimized node, since its binary needs the `server` feature), and
 runs `:bench_driver`, the optimized `tierstore-bench` and `fake-s3` in one directory, with the root.
 The other form names its programs and its scratch:
