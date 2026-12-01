@@ -39,7 +39,6 @@ use tierstore_testkit::dir::{SHORT_ROOT, TestDir};
 use super::fake::{assert_failed, assert_ok};
 use super::package_provider::{Arranged, FILE_FRONT, PackageProvider, SOCKET};
 use crate::server::build_info::{config_gauge, gauge};
-use crate::server::provider::check::WITHOUT_SIDECAR;
 use crate::server::update_hook::launchd::{Package, run_step_with};
 use crate::server::update_hook::machine::testing::{exit, me};
 use crate::server::update_hook::machine::{
@@ -674,14 +673,14 @@ fn updates_by_hand_over(mac: &Mac) {
     );
     let verified = mac.step(Step::Verify, &params);
     assert_ok(&verified);
-    // The node's provider, on the socket of the Mac's file, placed both trees of the check under
-    // the file's mount point, they read back from the NFS front of the file (never the volume,
-    // which macOS does not let the hook's process read), and it released them.
+    // The node's provider, on the socket of the Mac's file, placed the tree of the check under
+    // the file's mount point, it read back from the NFS front of the file (never the volume,
+    // which macOS does not let the hook's process read), and it released it.
     let said = verified.report.detail.clone().unwrap_or_default();
     assert!(
         said.starts_with(&format!(
             "the mount provider at {SOCKET} placed, served and released a tree with its L2 \
-             sidecar and one without an L2 sidecar, read from the NFS front at {FILE_FRONT}; "
+             sidecar, read from the NFS front at {FILE_FRONT}; "
         )),
         "{said}"
     );
@@ -738,8 +737,8 @@ fn a_farm_mac_with_a_failed_attempt_staged_updates_the_same_way() {
     );
 }
 
-/// Asserts that a farm Mac whose next release's mount provider refuses the tree without an L2
-/// sidecar (its list is not in the store, as a release that refuses every such tree answers) fails
+/// Asserts that a farm Mac whose next release's mount provider refuses the tree for want of an L2
+/// sidecar (the store has none of it, as a release that refuses every such tree answers) fails
 /// `verify` with `provider_refused` after the volume was proved, records nothing verified and
 /// leaves no placement, and that the `rollback` hostkeeper runs next boots the job out and in on
 /// 0.3.202. Catches a Mac update reported healthy while its provider refuses every job's tree
@@ -748,7 +747,7 @@ fn a_farm_mac_with_a_failed_attempt_staged_updates_the_same_way() {
 fn a_farm_mac_whose_provider_refuses_a_tree_fails_verify_and_rolls_back() {
     let mac = farm_mac_with(Mac::with_provider(
         "mac-package-refused",
-        Arranged::NoPlainList,
+        Arranged::NoSidecar,
     ));
     let (pid, _) = mac.serving().expect("the job serves");
     mac.stage(NEXT);
@@ -761,12 +760,12 @@ fn a_farm_mac_whose_provider_refuses_a_tree_fails_verify_and_rolls_back() {
     let said = done.report.detail.clone().unwrap_or_default();
     assert!(
         said.starts_with(&format!(
-            "the mount provider at {SOCKET} refused Mount of the tree without an L2 sidecar"
+            "the mount provider at {SOCKET} refused Mount of the tree with its L2 sidecar"
         )),
         "{said}"
     );
     assert!(
-        said.ends_with(&format!("no tree list at {}", WITHOUT_SIDECAR.key())),
+        said.ends_with("tree list not supported: missing_sidecar"),
         "{said}"
     );
     assert!(!mac.record().has(Marker::Verified));

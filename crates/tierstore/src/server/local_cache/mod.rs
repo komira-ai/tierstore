@@ -153,7 +153,6 @@ pub(super) mod opens;
 mod pin_set;
 mod pins;
 mod preparations;
-mod queued_reads;
 mod rescan;
 mod revalidate;
 mod scrub;
@@ -288,7 +287,6 @@ use keep::Sent;
 use layout::{Name, name_of};
 use metrics::bump;
 pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
-pub(super) use queued_reads::QueuedReads;
 use revalidate::Verdict;
 pub use source::{Blob, FillError};
 pub(super) use starts::prepare_times::Step as PrepareStep;
@@ -526,8 +524,6 @@ pub(super) struct Inner {
     before_insert: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// The runs between request and start, and what the mounts report for `/metricz`.
     starts: starts::Starts,
-    /// The room of the reads the mount provider queues (`queued_reads`).
-    queued_reads: Arc<queued_reads::QueuedReads>,
     /// The counts of the mount provider's sources and preparations (`preparations`).
     preparations: Arc<preparations::Preparations>,
     /// Whether a pass of the eviction is running.
@@ -654,7 +650,6 @@ impl LocalCache {
             #[cfg(test)]
             before_insert: Mutex::new(None),
             starts: starts::Starts::default(),
-            queued_reads: Arc::default(),
             preparations: Arc::default(),
             evicting: AtomicBool::new(false),
             hold: Hold::new(standing, snapshot),

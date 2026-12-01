@@ -31,7 +31,7 @@ fn a_farm_mac_verifies_its_trees_from_the_nfs_front_and_never_the_volume() {
     assert!(
         said.starts_with(&format!(
             "the mount provider at {SOCKET} placed, served and released a tree with its L2 \
-             sidecar and one without an L2 sidecar, read from the NFS front at {FILE_FRONT}; "
+             sidecar, read from the NFS front at {FILE_FRONT}; "
         )),
         "{said}"
     );

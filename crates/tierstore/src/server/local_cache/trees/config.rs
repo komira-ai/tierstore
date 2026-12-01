@@ -3,9 +3,8 @@
 //! Every key has a default and none is required. The keys that the tree store itself holds a
 //! request to are `enabled`, `ttl`, `ttl_max`, `max_placements` and `max_bytes`; `max_entries`,
 //! `max_depth` and `max_dir_entries` are the limits [`TreesConfig::limits`] hands the builder of a
-//! tree. `fill_concurrency`, `prepare_concurrency` and `prepare_prefetch` are read by the mount
-//! provider's `Prepare` (`server/provider`), which also holds its table of sources to
-//! `max_sources`. The others (`max_request_bytes`, `prefetch_default`, `create_timeout`,
+//! tree. `prepare_concurrency` and `prepare_prefetch` are read by the mount provider's `Prepare`
+//! (`server/provider`), which also holds its table of sources to `max_sources`. The others (`max_request_bytes`, `prefetch_default`, `create_timeout`,
 //! `max_failures`) are read and checked at start so that a file that sets them still loads;
 //! nothing in this module uses them, since the create call that read them was removed.
 
@@ -30,11 +29,10 @@ pub enum Prefetch {
 /// placed (`trees.prepare_prefetch`). It never makes `Prepare` or `Mount` wait for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparePrefetch {
-    /// Every file is read into the cache in the background, and the tree is pinned (and marked
-    /// ready when every file was read) once the reads end. The default.
+    /// `Prepare` opens the tree's session in the read path and asks the planner's ensures for its
+    /// packs before the `Mount` is answered. The default.
     Background,
-    /// No file is read: each is filled when it is first opened, and the tree is neither pinned nor
-    /// marked ready by `Prepare`.
+    /// `Prepare` asks for nothing: the first `Mount` of the tree opens its session.
     None,
 }
 
@@ -78,8 +76,6 @@ pub struct TreesConfig {
     pub max_bytes: u64,
     /// The most placements alive at once.
     pub max_placements: usize,
-    /// The most ranged reads of creates that run at once, node-wide.
-    pub fill_concurrency: usize,
     /// The most preparations of the mount provider that read and make their tree at once,
     /// node-wide: each holds its tree's list (at most 256 MiB) and the walk of it meanwhile.
     pub prepare_concurrency: usize,
@@ -109,7 +105,6 @@ impl Default for TreesConfig {
             max_request_bytes: 256 << 20,
             max_bytes: 32 << 30,
             max_placements: 1024,
-            fill_concurrency: 8,
             prepare_concurrency: 8,
             max_sources: 16_384,
             prefetch_default: Prefetch::Wait,

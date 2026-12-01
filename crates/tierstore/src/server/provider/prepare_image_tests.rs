@@ -1,5 +1,5 @@
 //! A tree's version 2 list, the projection of its L2 sidecar, prepared as the tree it is: the image
-//! written beside the walk, each span read once.
+//! written beside the walk, and a span several files have placed once.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use super::sources::Stage;
 use super::testing::{AGENT, Rig, list_of, member, settings};
 use crate::server::local_cache::trees::testing::{Bench, tree_path};
 use crate::server::local_cache::trees::{Resolved, TreesConfig};
-use crate::{BlobSource, ListEntry, ListKind, Mode, Op, TreeDigest, TreeList, tree_list_digest};
+use crate::{Op, TreeDigest, TreeList, tree_list_digest};
 
 /// The preparation of the source `run`/0 with `key`, held by the provider as its own.
 fn held(rig: &Rig, run: &str, key: &str) -> (Job, watch::Receiver<Stage>) {
@@ -62,27 +62,6 @@ fn trees(rig: &Rig) -> Vec<String> {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| !name.starts_with('.'))
         .collect()
-}
-
-/// The GETs the upstream has had of the pack.
-fn pack_reads(rig: &Rig) -> u64 {
-    rig.bench.rig.calls_on(Op::Get, &rig.bench.pack.key)
-}
-
-/// A file of `size` bytes with the digest `sha256`, whose bytes are in `key` at `offset`.
-fn file_at(path: &str, key: &str, offset: u64, size: u64, sha256: &str) -> ListEntry {
-    ListEntry {
-        path: path.to_owned(),
-        kind: ListKind::File {
-            mode: Mode::new(0o644).unwrap(),
-            size,
-            source: Some(BlobSource {
-                key: key.into(),
-                offset,
-            }),
-            sha256: Some(TreeDigest::from_hex(sha256).unwrap()),
-        },
-    }
 }
 
 /// Asserts that a tree run to its end from its sidecar leaves the bytes of its version 2 list, the
@@ -144,9 +123,10 @@ async fn a_second_source_of_the_same_v2_list_shares_the_tree() {
 }
 
 /// Asserts that a list whose two files have one span (the same pack, offset, size and digest) is
-/// read once, one GET of the pack, and both files are in the tree as files of that digest and size.
+/// placed with both files in the tree as files of that digest and size, and that the provider reads
+/// no byte of the pack.
 #[tokio::test]
-async fn two_files_sharing_one_span_are_read_once() {
+async fn two_files_sharing_one_span_are_both_in_the_tree() {
     let rig = Rig::new("prov-image-shared-span").await;
     let list = TreeList {
         entries: vec![
@@ -156,11 +136,9 @@ async fn two_files_sharing_one_span_are_read_once() {
     };
     let key = rig.put_list_v2(&list).await;
     assert_eq!(prepared(&rig, "js.1", &key).await, Stage::Placed);
-    assert_eq!(pack_reads(&rig), 1);
-    assert!(rig.holds(1));
+    assert_eq!(rig.bench.rig.calls_on(Op::Get, &rig.bench.pack.key), 0);
     let store = &rig.bench.store;
     let located = store.locate_fs(&Rig::place_of("js.1", 0)).unwrap();
-    assert!(store.placement(&located.placement).unwrap().ready);
     let (sha, _, size) = &rig.bench.pack.blobs[1];
     for path in ["a", "b"] {
         let Resolved::File {
@@ -174,32 +152,6 @@ async fn two_files_sharing_one_span_are_read_once() {
         assert_eq!(found, *size, "{path}");
         assert_eq!(sha256, TreeDigest::from_hex(sha).unwrap(), "{path}");
     }
-}
-
-/// Asserts that two files of one digest at two spans (the same bytes twice in a pack) are both
-/// read: the two spans are in the cache, and the tree is ready.
-#[tokio::test]
-async fn two_files_of_one_digest_at_two_spans_are_both_read() {
-    let rig = Rig::new("prov-image-two-spans").await;
-    let pack = &rig.bench.pack;
-    let (sha, _, size) = pack.blobs[0].clone();
-    let twice = [pack.content(0), pack.content(0)].concat();
-    let twice_key = "cas/pack/twice";
-    rig.bench.rig.put(twice_key, &twice).await;
-    let list = TreeList {
-        entries: vec![
-            file_at("a", twice_key, 0, size, &sha),
-            file_at("b", twice_key, size, size, &sha),
-        ],
-    };
-    let key = rig.put_list_v2(&list).await;
-    assert_eq!(prepared(&rig, "js.1", &key).await, Stage::Placed);
-    let cache = &rig.bench.rig.cache;
-    assert!(cache.span_of(twice_key, 0, size).is_some());
-    assert!(cache.span_of(twice_key, size, size).is_some());
-    let store = &rig.bench.store;
-    let located = store.locate_fs(&Rig::place_of("js.1", 0)).unwrap();
-    assert!(store.placement(&located.placement).unwrap().ready);
 }
 
 /// Asserts that a run over a store with trees disabled fails as a tree not made, with nothing

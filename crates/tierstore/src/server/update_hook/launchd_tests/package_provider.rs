@@ -16,8 +16,10 @@
 //! (macOS answers `Operation not permitted` to a process that its privacy grant of network
 //! volumes does not cover), and a read of it here is answered so.
 //!
-//! The check's objects are in the store as a build service stores them (the pack, both lists, the
-//! one sidecar): the node's own `CheckUpstream` is proved by the node test of `serve_tests.rs`.
+//! The check's objects are in the store as a build service stores them (the pack, the list and its
+//! sidecar): the node's own `CheckUpstream` is proved by the node test of `serve_tests.rs`. The
+//! cells of the pack are present in the read path's entry store before the tree is placed, as the
+//! fetch engine leaves them once it has filled them, so that the front reads the files' bytes.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -25,10 +27,14 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
+use tierstore_fetch_api::ids::{CellRun, PackId};
+use tierstore_fetch_api::list::ListL2 as _;
+use tierstore_list::TreeListL2;
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 
-use crate::server::provider::check::{WITH_SIDECAR, WITHOUT_SIDECAR, pack, pack_key};
+use crate::server::provider::check::{TREES, WITH_SIDECAR, pack, pack_key};
 use crate::server::provider::serve;
 use crate::server::provider::testing::Rig;
 use crate::server::treefs::NfsFront;
@@ -50,9 +56,9 @@ pub(super) const NOT_PERMITTED: &str =
 pub(super) enum Arranged {
     /// As a build service stores the objects, and the placements as the provider makes them.
     Built,
-    /// The list of the tree without a sidecar left out of the store, so that the provider
-    /// refuses that tree (`no tree list at cas/l/<id>`).
-    NoPlainList,
+    /// The sidecar of the tree left out of the store, so that the provider refuses that tree
+    /// (`tree list not supported: missing_sidecar`).
+    NoSidecar,
     /// The placements let go of in the tree store just before the hook reads them, so that the
     /// front finds no tree at the sources' paths.
     GoneBeforeRead,
@@ -83,11 +89,11 @@ impl PackageProvider {
             let up = &rig.bench.rig;
             up.put(&pack_key(), &pack()).await;
             up.put(&WITH_SIDECAR.key(), WITH_SIDECAR.list).await;
-            up.put(&WITH_SIDECAR.sidecar_key(), WITH_SIDECAR.sidecar.unwrap())
-                .await;
-            if arranged != Arranged::NoPlainList {
-                up.put(&WITHOUT_SIDECAR.key(), WITHOUT_SIDECAR.list).await;
+            if arranged != Arranged::NoSidecar {
+                up.put(&WITH_SIDECAR.sidecar_key(), WITH_SIDECAR.sidecar)
+                    .await;
             }
+            fill_the_pack(&rig);
             let trees = (&rig.bench.rig.cache, &rig.bench.store);
             let front = NfsFront::over(name, trees, rig.bench.rig.config.path.clone()).await;
             (rig, front)
@@ -125,16 +131,38 @@ impl PackageProvider {
     /// Lets go of every placement of the check's sources in the tree store.
     fn let_go(&self) {
         let store = &self.rig.bench.store;
-        for index in 0..2 {
+        for tree in TREES {
             let place = format!(
-                "mount-provider/{}/{}/{index}",
+                "mount-provider/{}/{}/{}",
                 hex::encode(crate::server::provider::check::AGENT),
-                hex::encode(crate::server::provider::check::RUN)
+                hex::encode(crate::server::provider::check::RUN),
+                tree.index
             );
             if let Some(located) = store.locate_fs(&place) {
                 store.release_now(&located.placement).expect("let go");
             }
         }
+    }
+}
+
+/// Makes the cells of the check's pack present in the entry store of the rig's read path, as the
+/// fetch engine leaves them once it has filled them.
+fn fill_the_pack(rig: &Rig) {
+    let list = TreeListL2::open(WITH_SIDECAR.sidecar.to_vec()).expect("the check's sidecar");
+    let record = list.pack_record(0).expect("the check's pack");
+    let id = PackId {
+        key: record.key,
+        root: list.pack_root(0).expect("the root of the pack"),
+    };
+    let spec = EntrySpec {
+        pack: id,
+        size: record.pack_size,
+    };
+    let entry = rig.served.store.open(&spec).expect("an entry");
+    // The pack is a few hundred bytes: one cell.
+    let bytes = pack();
+    for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+        entry.publish(cell, &bytes).expect("a cell");
     }
 }
 

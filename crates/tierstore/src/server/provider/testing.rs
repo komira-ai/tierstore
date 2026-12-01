@@ -1,7 +1,8 @@
 //! What the tests of the provider share: the tree store's bench (a cache over an upstream with a
-//! pack of three blobs, and a tree store over it), a tree of the pack's files put in the upstream
-//! as a CAS service writes one (its version 2 list at `cas/l/<id>` and its L2 sidecar at
-//! `cas/l2/<id>`), the provider over them, and a gRPC client of the provider's socket.
+//! pack of three blobs, and a tree store over it), a read path that serves the trees (over the
+//! fake engine, in this process), a tree of the pack's files put in the upstream as a CAS service
+//! writes one (its version 2 list at `cas/l/<id>` and its L2 sidecar at `cas/l2/<id>`), the
+//! provider over them, and a gRPC client of the provider's socket.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +20,9 @@ use tonic::Status;
 
 use super::sources::Settings;
 use super::{Provider, ProviderError};
+use crate::server::local_cache::LocalCache;
 use crate::server::local_cache::pack_testing::Pack;
+use crate::server::local_cache::served::testing::Served;
 use crate::server::local_cache::testing::until;
 use crate::server::local_cache::trees::TreesConfig;
 use crate::server::local_cache::trees::testing::Bench;
@@ -40,13 +43,20 @@ pub(super) fn settings() -> Settings {
         mountpoint: PathBuf::from(MOUNT),
         served: true,
         list_timeout: long,
-        fill_timeout: long,
         mount_wait: long,
         ttl: long,
         max_list_bytes: crate::MAX_TREE_LIST_BYTES,
-        max_queued_bytes: super::sources::PREFETCH_QUEUE_BYTES,
-        most_missing: super::missing::MOST_MISSING,
     }
+}
+
+/// Attaches to `cache` a read path that serves its trees in this process, over the fake engine,
+/// with room for every tree (the NFS front's, which every platform of the tests has): what a
+/// provider needs of its cache to answer a `Prepare` or a `Mount`. The read path is dropped with
+/// what is returned.
+pub(in crate::server) fn read_path(cache: &LocalCache, name: &str) -> Arc<Served> {
+    let served = Arc::new(Served::in_process(name, 1 << 30, 1 << 40));
+    assert!(cache.serve_trees(served.trees.clone()));
+    served
 }
 
 /// The source `index` of the run `run` of [`AGENT`], naming no attempt.
@@ -117,12 +127,15 @@ pub(in crate::server) fn list_of(pack: &Pack) -> TreeList {
 }
 
 /// A provider over the tree store's bench, with the pack's tree in the upstream: the version 2 list
-/// of [`list_of`] and its L2 sidecar.
+/// of [`list_of`] and its L2 sidecar; and a read path that serves the trees (over the fake engine,
+/// in this process, or the one the test gave).
 pub(in crate::server) struct Rig {
     pub bench: Bench,
     /// The key of the version 2 list of [`list_of`].
     pub key: String,
     pub provider: Provider,
+    /// The trees served from the read path of the bench's cache.
+    pub served: Arc<Served>,
 }
 
 impl Rig {
@@ -137,6 +150,24 @@ impl Rig {
         change: impl FnOnce(&mut Settings),
     ) -> Self {
         let bench = Bench::with(name, config).await;
+        let served = read_path(&bench.rig.cache, &format!("{name}-served"));
+        Self::over(bench, served, change).await
+    }
+
+    /// The same, over a tree store of `config`, whose cache serves its trees from `served`, the
+    /// test's own read path (attached to the cache by the test: `LocalCache::serve_trees`).
+    pub(super) async fn served_by(
+        name: &str,
+        config: TreesConfig,
+        served: impl FnOnce(&LocalCache) -> Arc<Served>,
+    ) -> Self {
+        let bench = Bench::with(name, config).await;
+        let served = served(&bench.rig.cache);
+        Self::over(bench, served, |_| {}).await
+    }
+
+    /// The provider over `bench` and its `served` read path, with the settings changed by `change`.
+    async fn over(bench: Bench, served: Arc<Served>, change: impl FnOnce(&mut Settings)) -> Self {
         let mut settings = settings();
         change(&mut settings);
         let provider = Provider::with(bench.store.clone(), bench.rig.cache.clone(), settings);
@@ -145,20 +176,19 @@ impl Rig {
             bench,
             key,
             provider,
+            served,
         }
     }
 
     /// The same, over a tree store of `config`, with a `Mount` that waits at most `mount_wait` for
-    /// its tree and the reads of every preparation queued up to `max_queued_bytes`.
+    /// its tree.
     pub(in crate::server) async fn bounded(
         name: &str,
         config: TreesConfig,
         mount_wait: Duration,
-        max_queued_bytes: u64,
     ) -> Self {
         Self::with(name, config, |settings| {
             settings.mount_wait = mount_wait;
-            settings.max_queued_bytes = max_queued_bytes;
         })
         .await
     }
@@ -171,19 +201,14 @@ impl Rig {
         .await
     }
 
-    /// Puts the version 1 bytes of `list` in the upstream under its key, and no sidecar (none is
-    /// made of a version 1 list); the key.
-    pub(super) async fn put_list(&self, list: &TreeList) -> String {
-        put(&self.bench, &list.encode()).await
-    }
-
     /// Puts the version 2 bytes of `list` in the upstream under its key, and its L2 sidecar
     /// beside it; the key.
     pub(super) async fn put_list_v2(&self, list: &TreeList) -> String {
         put_tree(&self.bench, &list.encode_v2().expect("a list to encode")).await
     }
 
-    /// Puts raw `bytes` in the upstream under their own tree list key, and no sidecar; the key.
+    /// Puts the version 2 list `bytes` in the upstream under their own tree list key, and no
+    /// sidecar; the key.
     pub(super) async fn put_bytes(&self, bytes: &[u8]) -> String {
         put(&self.bench, bytes).await
     }
@@ -223,16 +248,6 @@ impl Rig {
         )
     }
 
-    /// Whether the cache holds the span of the blob `blob` of the pack.
-    pub(super) fn holds(&self, blob: usize) -> bool {
-        let (_, offset, size) = &self.bench.pack.blobs[blob];
-        self.bench
-            .rig
-            .cache
-            .span_of(&self.bench.pack.key, *offset, *size)
-            .is_some()
-    }
-
     /// Prepares the source `index` of `run` with the pack's list, and does not wait for it.
     pub(in crate::server) fn prepared(&self, run: &str, index: u32) {
         self.provider
@@ -255,14 +270,6 @@ impl Rig {
             .mount(attempt_of(run, index, attempt))
             .await
             .expect("mounted")
-    }
-
-    /// Waits until every blob of the pack is in the cache.
-    pub(super) async fn filled(&self) {
-        until("every file was read", || {
-            (0..3).all(|blob| self.holds(blob))
-        })
-        .await;
     }
 }
 

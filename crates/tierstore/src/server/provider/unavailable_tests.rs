@@ -7,7 +7,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::sources::no_fs;
-use super::testing::{AGENT, MOUNT, READ_ONLY, Rig, settings, sidecar_key_of, source, unavailable};
+use super::testing::{
+    AGENT, MOUNT, READ_ONLY, Rig, read_path, settings, sidecar_key_of, source, unavailable,
+};
 use super::{Provider, ProviderError};
 use crate::Op;
 use crate::server::local_cache::LocalCache;
@@ -15,7 +17,7 @@ use crate::server::local_cache::trees::TreesConfig;
 use crate::server::local_cache::trees::testing::Bench;
 
 /// The reasons of the family, in its order.
-const REASONS: [&str; 7] = [
+const REASONS: [&str; 8] = [
     "no_fs",
     "not_ready",
     "not_prepared_here",
@@ -23,6 +25,7 @@ const REASONS: [&str; 7] = [
     "read_failed",
     "store_failed",
     "not_released",
+    "no_read_path",
 ];
 
 /// The lines of `tierstore_provider_unavailable_total` on the `/metricz` of `cache`.
@@ -122,6 +125,7 @@ async fn a_mount_past_its_wait_counts_not_ready() {
 #[tokio::test]
 async fn a_mount_of_a_source_not_prepared_here_counts_so() {
     let bench = Bench::new("prov-unavail-here").await;
+    let _served = read_path(&bench.rig.cache, "prov-unavail-here-served");
     let provider = Provider::with(bench.store.clone(), bench.rig.cache.clone(), settings());
     let answer = provider.mount(source("js.1", 0)).await.unwrap_err();
     assert_eq!(unavailable(answer), "the source is not prepared here");

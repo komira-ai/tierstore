@@ -17,17 +17,22 @@ use crate::server::local_cache::served::testing::{Served, read};
 use crate::server::local_cache::testing::until;
 use crate::server::local_cache::trees::{PreparePrefetch, TreesConfig};
 
-/// A provider over a cache that serves its trees from a read path with a fake engine, whose
-/// budget is `budget` bytes on a device with `free` bytes free, over a tree store of `config`.
-async fn served_rig(name: &str, config: TreesConfig, budget: u64, free: u64) -> (Rig, Served) {
-    let rig = Rig::with(name, config, |_| {}).await;
-    let served = Served::new(&format!("{name}-served"), budget, free);
-    assert!(rig.bench.rig.cache.serve_trees(served.trees.clone()));
+/// A provider over a cache that serves its trees from a read path with a fake engine, through the
+/// mount protocol, whose budget is `budget` bytes on a device with `free` bytes free, over a tree
+/// store of `config`.
+async fn served_rig(name: &str, config: TreesConfig, budget: u64, free: u64) -> (Rig, Arc<Served>) {
+    let rig = Rig::served_by(name, config, |cache| {
+        let served = Arc::new(Served::new(&format!("{name}-served"), budget, free));
+        assert!(cache.serve_trees(served.trees.clone()));
+        served
+    })
+    .await;
+    let served = Arc::clone(&rig.served);
     (rig, served)
 }
 
 /// The same, with room for every tree.
-async fn roomy(name: &str) -> (Rig, Served) {
+async fn roomy(name: &str) -> (Rig, Arc<Served>) {
     served_rig(name, TreesConfig::default(), 1 << 30, 1 << 40).await
 }
 
@@ -294,20 +299,26 @@ async fn with_none_the_first_mount_answers_the_refusal_of_the_admission() {
 }
 
 /// Asserts that a tree with no L2 sidecar, on a node that serves trees from its read path, is
-/// placed and mounted as before, and is not served from the read path.
+/// refused (`tree list not supported: missing_sidecar`) and is not served: the read path knows
+/// nothing of the source and no pack is asked for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_tree_with_no_sidecar_is_not_served_from_the_read_path() {
+async fn a_tree_with_no_sidecar_is_refused_and_not_served_from_the_read_path() {
     let (rig, served) = roomy("prov-served-no-sidecar").await;
     let key = rig
-        .put_list(&super::testing::list_of(&rig.bench.pack))
+        .put_bytes(
+            &super::testing::list_of(&rig.bench.pack)
+                .encode_v2()
+                .unwrap(),
+        )
         .await;
     rig.provider
         .prepare(source("js.1", 0), &key, super::testing::READ_ONLY)
         .expect("prepared");
-    rig.provider
-        .mount(source("js.1", 0))
-        .await
-        .expect("mounted");
+    let refused = rig.provider.mount(source("js.1", 0)).await.unwrap_err();
+    assert_eq!(
+        super::testing::refused(refused),
+        "tree list not supported: missing_sidecar"
+    );
     let path = Rig::place_of("js.1", 0);
     assert!(!served.trees.holds(&path));
     assert!(served.trees.at(&path).is_none());

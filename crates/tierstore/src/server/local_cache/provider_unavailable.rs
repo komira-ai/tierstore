@@ -17,8 +17,12 @@
 //! - `read_failed`: a `Mount` whose preparation could not read the tree's sidecar or list (an
 //!   upstream error, or no answer within `fetch_timeout`); it is begun again.
 //! - `store_failed`: a `Mount` whose preparation the tree store could not make now (too many
-//!   placements, trees off or read-only, a disk error); it is begun again.
+//!   placements, trees off or read-only, a disk error), or whose tree's session could not be
+//!   opened now (the evictor's admission refuses its bytes, a pack cannot be held); the next
+//!   `Mount` tries again.
 //! - `not_released`: a `Release` or a `Sweep` whose placement the store could not remove now.
+//! - `no_read_path`: a `Prepare` or a `Mount` of a provider over a cache that has no read path
+//!   (the node's file has no `[cache]` table): no tree is served without one.
 //!
 //! Each answer counts once. A start the agent fails outside the provider (its own look at the
 //! directory the provider answered) is not seen here, and neither is a `Prepare` of a new source
@@ -52,10 +56,12 @@ pub(in crate::server) enum Unavailable {
     StoreFailed,
     /// The store could not remove a placement now.
     NotReleased,
+    /// The cache has no read path, which every tree is served from.
+    NoReadPath,
 }
 
 /// The reasons, in the order of their counters.
-const REASONS: [Unavailable; 7] = [
+const REASONS: [Unavailable; 8] = [
     Unavailable::NoFs,
     Unavailable::NotReady,
     Unavailable::NotPreparedHere,
@@ -63,6 +69,7 @@ const REASONS: [Unavailable; 7] = [
     Unavailable::ReadFailed,
     Unavailable::StoreFailed,
     Unavailable::NotReleased,
+    Unavailable::NoReadPath,
 ];
 
 impl Unavailable {
@@ -76,6 +83,7 @@ impl Unavailable {
             Self::ReadFailed => "read_failed",
             Self::StoreFailed => "store_failed",
             Self::NotReleased => "not_released",
+            Self::NoReadPath => "no_read_path",
         }
     }
 
@@ -89,6 +97,7 @@ impl Unavailable {
             Self::ReadFailed => 4,
             Self::StoreFailed => 5,
             Self::NotReleased => 6,
+            Self::NoReadPath => 7,
         }
     }
 }

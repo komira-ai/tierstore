@@ -11,12 +11,18 @@ use super::ProviderError;
 use super::testing::{READ_ONLY, Rig, list_of, source};
 use crate::server::local_cache::served::testing::{Served, read};
 use crate::server::local_cache::testing::until;
+use crate::server::local_cache::trees::TreesConfig;
 
-/// A provider over a cache that serves its trees from a read path with a fake engine.
-pub(super) async fn served_rig(name: &str) -> (Rig, Served) {
-    let rig = Rig::new(name).await;
-    let served = Served::new(&format!("{name}-served"), 1 << 30, 1 << 40);
-    assert!(rig.bench.rig.cache.serve_trees(served.trees.clone()));
+/// A provider over a cache that serves its trees from a read path with a fake engine, through the
+/// mount protocol.
+pub(super) async fn served_rig(name: &str) -> (Rig, Arc<Served>) {
+    let rig = Rig::served_by(name, TreesConfig::default(), |cache| {
+        let served = Arc::new(Served::new(&format!("{name}-served"), 1 << 30, 1 << 40));
+        assert!(cache.serve_trees(served.trees.clone()));
+        served
+    })
+    .await;
+    let served = Arc::clone(&rig.served);
     (rig, served)
 }
 

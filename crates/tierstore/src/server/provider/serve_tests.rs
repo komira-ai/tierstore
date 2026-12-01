@@ -96,9 +96,9 @@ async fn a_build_node_serves_its_mount_provider_beside_the_s3_front() {
 }
 
 /// Asserts that a build node with a mount provider has the update check's objects in front of its
-/// upstream: with nothing of the check in the upstream, both trees of the check are prepared and
-/// mounted over the socket (one from its sidecar, one from its list alone), read from no store, and
-/// released, and nothing is written to the upstream. Catches a node whose update check would need
+/// upstream: with nothing of the check in the upstream, the tree of the check is prepared and
+/// mounted over the socket (from its sidecar), read from no store, and released, and nothing is
+/// written to the upstream. Catches a node whose update check would need
 /// the objects in the store, or the network.
 #[tokio::test]
 async fn a_build_node_answers_the_check_trees_without_its_upstream() {

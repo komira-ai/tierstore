@@ -1,9 +1,9 @@
 //! One preparation of a tree from its L2 sidecar run to its end: its version 2 projection placed as
-//! its own tree, named by the tree id, the spans read as the walk queues them; a sidecar whose
-//! projection is not the tree, one of another tree, a list of the old version or a major version
-//! at the sidecar's key, a cell shift other than 20, a record the reader refuses, a pack flag it
-//! does not know; a tree the store refuses, a release before or during the placement, and a file
-//! whose pack is not there.
+//! its own tree, named by the tree id, and served from the read path; a sidecar whose projection is
+//! not the tree, one of another tree, a list of the old version or a major version at the sidecar's
+//! key, a cell shift other than 20, a record the reader refuses, a pack flag it does not know; a
+//! tree the store refuses, a release before or during the placement, and a file whose pack is not
+//! there.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -30,7 +30,7 @@ fn id_of(run: &str) -> SourceId {
 
 /// A preparation of the source `run`/0 with `key` that the provider does not hold (its source was
 /// released, or prepared again by another), and the stage it reports.
-fn job(run: &str, key: &str, released: bool) -> (Job, watch::Receiver<Stage>) {
+fn job(rig: &Rig, run: &str, key: &str, released: bool) -> (Job, watch::Receiver<Stage>) {
     let (stage, seen) = watch::channel(Stage::Preparing);
     let job = Job {
         id: id_of(run),
@@ -40,6 +40,7 @@ fn job(run: &str, key: &str, released: bool) -> (Job, watch::Receiver<Stage>) {
         released: Arc::new(AtomicBool::new(released)),
         began_ms: 0,
         timings: Default::default(),
+        served: Arc::clone(&rig.served.trees),
     };
     (job, seen)
 }
@@ -100,14 +101,12 @@ fn break_entry(bytes: &mut [u8], index: usize) {
     bytes[at..at + 2].copy_from_slice(&broken.to_le_bytes());
 }
 
-/// Asserts that a tree run to its end from its L2 sidecar leaves the source placed, every file's
-/// span in the cache from one grouped read of the pack (its three files are one range: one GET),
-/// and the tree marked ready; that the tree is the sidecar's version 2 projection, named by the
-/// tree id, the digest of the key the job names; that the sidecar is read once and the list
-/// `cas/l/<id>` never; and that nothing is counted as refused, as a missing sidecar or as a tree
-/// placed from its list.
+/// Asserts that a tree run to its end from its L2 sidecar leaves the source placed and served from
+/// the read path, with no read of the pack by the provider; that the tree is the sidecar's version 2
+/// projection, named by the tree id, the digest of the key the job names; that the sidecar is read
+/// once and the list `cas/l/<id>` never; and that nothing is counted as refused.
 #[tokio::test]
-async fn a_tree_run_to_its_end_from_its_sidecar_is_placed_as_its_list_and_reads_every_file() {
+async fn a_tree_run_to_its_end_from_its_sidecar_is_placed_as_its_list_and_served() {
     let rig = Rig::new("prov-v2-ready").await;
     let key = rig.key.clone();
     let (job, seen) = held(&rig, "js.2", &key);
@@ -115,20 +114,15 @@ async fn a_tree_run_to_its_end_from_its_sidecar_is_placed_as_its_list_and_reads_
     assert_eq!(*seen.borrow(), Stage::Placed);
     let store = &rig.bench.store;
     let located = store.locate_fs(&Rig::place_of("js.2", 0)).unwrap();
-    assert!(store.placement(&located.placement).unwrap().ready);
-    assert!((0..3).all(|blob| rig.holds(blob)));
-    assert_eq!(pack_reads(&rig), 1);
+    assert!(rig.served.trees.at(&Rig::place_of("js.2", 0)).is_some());
+    assert_eq!(pack_reads(&rig), 0);
     assert_eq!(located.tree, tree_list_digest(&key).unwrap());
     assert_eq!(located.tree, TreeDigest::of(&v2_bytes(&rig)));
     assert_eq!(rig.bench.rig.calls_on(Op::Get, &key), 0);
     assert_eq!(rig.bench.rig.calls_on(Op::Get, &sidecar_key_of(&key)), 1);
     let metricz = rig.bench.rig.cache.metrics();
-    for line in [
-        "tierstore_l2_sidecar_missing_total 0\n",
-        "tierstore_l2_sidecar_fallback_total 0\n",
-    ] {
-        assert!(metricz.contains(line), "{line} in {metricz}");
-    }
+    let refused = "tierstore_list_refused_total{reason=\"missing_sidecar\"} 0\n";
+    assert!(metricz.contains(refused), "{metricz}");
 }
 
 /// A tree of the pack's files and one more, whose version 2 list is stored with no sidecar, for a
@@ -153,9 +147,9 @@ async fn prepared(rig: &Rig, run_id: &str, key: &str) -> Stage {
     seen.borrow().clone()
 }
 
-/// Asserts that nothing is placed at the source `run`/0, no file of the pack was read, no refusal
-/// of a version was counted, and no missing sidecar or tree placed from its list: a sidecar that
-/// is there and refused is never answered with the list.
+/// Asserts that nothing is placed at the source `run`/0, no file of the pack was read, and no
+/// refusal of a version was counted: a sidecar that is there and refused is never answered with
+/// the list.
 fn nothing_placed_or_counted(rig: &Rig, run_id: &str) {
     assert!(rig.bench.store.mount_paths().is_empty());
     assert!(
@@ -174,12 +168,6 @@ fn nothing_placed_or_counted(rig: &Rig, run_id: &str) {
     ] {
         let line = format!("tierstore_list_refused_total{{reason=\"{reason}\"}} 0\n");
         assert!(metricz.contains(&line), "{line} in {metricz}");
-    }
-    for line in [
-        "tierstore_l2_sidecar_missing_total 0\n",
-        "tierstore_l2_sidecar_fallback_total 0\n",
-    ] {
-        assert!(metricz.contains(line), "{line} in {metricz}");
     }
 }
 
@@ -249,8 +237,6 @@ async fn a_list_of_the_old_version_at_the_sidecar_key_is_refused_v1_list_and_cou
     for line in [
         "tierstore_list_refused_total{reason=\"v1_list\"} 1\n",
         "tierstore_list_refused_total{reason=\"missing_sidecar\"} 0\n",
-        "tierstore_l2_sidecar_missing_total 0\n",
-        "tierstore_l2_sidecar_fallback_total 0\n",
     ] {
         assert!(metricz.contains(line), "{line} in {metricz}");
     }
@@ -315,7 +301,7 @@ async fn a_sidecar_with_a_cell_shift_other_than_20_is_refused() {
 }
 
 /// Asserts that a pack flag this release does not know (bit 7 of `pack_flags`, byte 29 of the
-/// pack's record) is ignored: the tree is placed and every file read.
+/// pack's record) is ignored: the tree is placed and served.
 #[tokio::test]
 async fn an_unknown_pack_flags_bit_is_ignored_and_the_tree_placed() {
     let rig = Rig::new("prov-l2-flags").await;
@@ -325,7 +311,7 @@ async fn an_unknown_pack_flags_bit_is_ignored_and_the_tree_placed() {
     l2[flags] |= 0x80;
     rig.put_sidecar(&key, &l2).await;
     assert_eq!(prepared(&rig, "js.1", &key).await, Stage::Placed);
-    assert!((0..3).all(|blob| rig.holds(blob)));
+    assert!(rig.served.trees.at(&Rig::place_of("js.1", 0)).is_some());
 }
 
 /// Asserts that a tree whose list has an entry of kind 3 is refused by the sidecar's reader with
@@ -435,7 +421,7 @@ async fn a_v2_list_the_store_cannot_place_now_is_failed() {
 async fn a_v2_list_of_a_released_source_ends_released_with_no_placement() {
     let rig = Rig::new("prov-v2-released").await;
     let key = rig.key.clone();
-    let (job, seen) = job("js.1", &key, true);
+    let (job, seen) = job(&rig, "js.1", &key, true);
     run(Arc::clone(&rig.provider.shared), job).await;
     assert_eq!(*seen.borrow(), Stage::Released);
     assert!(rig.bench.store.mount_paths().is_empty());
@@ -454,7 +440,7 @@ async fn an_earlier_v2_preparation_leaves_a_later_ones_placement() {
         .mount(source("js.1", 0))
         .await
         .expect("mounted");
-    let (earlier, seen) = job("js.1", &key, false);
+    let (earlier, seen) = job(&rig, "js.1", &key, false);
     run(Arc::clone(&rig.provider.shared), earlier).await;
     assert_eq!(*seen.borrow(), Stage::Released);
     assert!(
@@ -465,61 +451,17 @@ async fn an_earlier_v2_preparation_leaves_a_later_ones_placement() {
     );
 }
 
-/// Asserts that a version 2 list with a file of a pack that is not there leaves the tree placed,
-/// the file of the pack that is there read, and the tree not marked ready (pinned instead).
+/// Asserts that a version 2 list with a file of a pack that is not there still has its tree placed
+/// and served: the provider reads no pack, and the sidecar's cells are what the read path serves
+/// the tree's files from.
 #[tokio::test]
-async fn a_v2_file_of_a_missing_pack_leaves_the_tree_placed_and_not_ready() {
+async fn a_v2_file_of_a_missing_pack_leaves_the_tree_placed_and_served() {
     let rig = Rig::new("prov-v2-missing").await;
     let key = rig.put_list_v2(&list_of_missing_pack(&rig)).await;
     let (job, seen) = held(&rig, "js.1", &key);
     run(Arc::clone(&rig.provider.shared), job).await;
     assert_eq!(*seen.borrow(), Stage::Placed);
-    let store = &rig.bench.store;
-    let located = store.locate_fs(&Rig::place_of("js.1", 0)).unwrap();
-    assert!(!store.placement(&located.placement).unwrap().ready);
-    assert!(rig.holds(1));
-}
-
-/// A version 2 list of the pack's files in which the file `bin/tool` (the blob 0) has a digest no
-/// blob has.
-fn list_with_a_wrong_digest(rig: &Rig) -> TreeList {
-    let pack = &rig.bench.pack;
-    let (_, offset, size) = &pack.blobs[0];
-    let wrong = ListEntry {
-        path: "bin/tool".to_owned(),
-        kind: ListKind::File {
-            mode: Mode::new(0o755).unwrap(),
-            size: *size,
-            source: Some(BlobSource {
-                key: pack.key.as_str().into(),
-                offset: *offset,
-            }),
-            sha256: Some(TreeDigest::of(b"other bytes")),
-        },
-    };
-    TreeList {
-        entries: vec![
-            member(pack, "bin/other", 1, 0o644),
-            wrong,
-            member(pack, "lib/data", 2, 0o644),
-        ],
-    }
-}
-
-/// Asserts that a version 2 list one of whose files has a wrong digest is read as one group: the
-/// two good files are in the cache, the bad one is not, the tree is placed and not marked ready.
-#[tokio::test]
-async fn a_v2_group_with_a_wrong_digest_places_the_tree_and_keeps_the_good_spans() {
-    let rig = Rig::new("prov-v2-wrong-digest").await;
-    let key = rig.put_list_v2(&list_with_a_wrong_digest(&rig)).await;
-    let (job, seen) = held(&rig, "js.1", &key);
-    run(Arc::clone(&rig.provider.shared), job).await;
-    assert_eq!(*seen.borrow(), Stage::Placed);
-    let store = &rig.bench.store;
-    let located = store.locate_fs(&Rig::place_of("js.1", 0)).unwrap();
-    assert!(!store.placement(&located.placement).unwrap().ready);
-    assert_eq!(pack_reads(&rig), 1);
-    assert!(!rig.holds(0));
-    assert!(rig.holds(1));
-    assert!(rig.holds(2));
+    let path = Rig::place_of("js.1", 0);
+    assert!(rig.bench.store.locate_fs(&path).is_some());
+    assert!(rig.served.trees.at(&path).is_some());
 }

@@ -57,7 +57,6 @@ fn drift(page: &str, metricz: &str) -> Vec<String> {
 /// has said its bounds, started from a file (so it shows the file's digest).
 async fn every_block() -> String {
     let cache = CacheRig::new("tscache-metrics-page");
-    cache.cache.queued_reads().set_limit(256 << 20);
     cache.cache.preparations().set_limits(ProviderLimits {
         sources: 16_384,
         preparing: 8,

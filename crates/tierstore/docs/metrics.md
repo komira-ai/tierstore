@@ -442,47 +442,24 @@ next answers a request (after a pass that failed, the next waits 1 s, doubling t
 A `tierstore_cache_upstream_failed_aborts` that stays above 0 says the store answers other requests
 but refuses the aborts.
 
-### Build node: the reads the mount provider queues
-
-The mount provider's `Prepare` queues a read of every file of a source's tree (unless
-`trees.prepare_prefetch = "none"`), and the queue drains only as fast as the node's
-`trees.fill_concurrency` reads go. A queued read holds about a hundred bytes of heap for each file until it is made or dropped.
-While the upstream does not answer, the reads drain at a few a minute, so the queues of every
-source prepared meanwhile stay in memory. The reads of every source together are held under a
-bound of 256 MiB: a source whose reads do not fit queues none, and its files are read when they
-are first opened, as with `"none"`. A release of a source drops its queued reads at once.
-
-| name | type | labels | value |
-|---|---|---|---|
-| `tierstore_provider_prefetch_queued_bytes` | gauge | none | the bytes of heap the reads queued by every source's `Prepare` hold now (the reads and their spans; not the pack names they share) |
-| `tierstore_provider_prefetch_queued_bytes_limit` | gauge | none | the bound those bytes are held under, 268435456 (256 MiB); shown once the node's mount provider has started (a node with no `[trees]` table has none) |
-| `tierstore_provider_prefetch_skipped_total` | counter | none | the sources whose reads were not queued because they did not fit under the bound |
-
-```promql
-# The queued reads near their bound: the upstream is slow to answer the node's reads.
-tierstore_provider_prefetch_queued_bytes > 0.8 * tierstore_provider_prefetch_queued_bytes_limit
-# Sources prepared with no read queued: their files are read when first opened.
-increase(tierstore_provider_prefetch_skipped_total[10m]) > 0
-```
-
 ### Build node: the sources and preparations of the mount provider
 
 The mount provider holds a source from its `Prepare` to its `Release` or a `Sweep`, at most
 `trees.max_sources` of them: a `Prepare` of a new source past that is answered `UNAVAILABLE`. A
-preparation holds its tree's list whole (at most 256 MiB) and the walk of it while it reads the list
-and makes the tree, so at most `trees.prepare_concurrency` do that at once; the others wait for a
-turn, and a `Mount` of their source waits for them as for any preparation.
+preparation holds its tree's sidecar whole (at most 256 MiB) and the walk of it while it reads the
+sidecar and makes the tree, so at most `trees.prepare_concurrency` do that at once; the others wait
+for a turn, and a `Mount` of their source waits for them as for any preparation.
 
 | name | type | labels | value |
 |---|---|---|---|
 | `tierstore_provider_sources` | gauge | none | the sources the provider holds now |
 | `tierstore_provider_sources_limit` | gauge | none | the most it holds, `trees.max_sources` as the node started with it |
-| `tierstore_provider_preparing` | gauge | none | the preparations that read their list or make their tree now |
+| `tierstore_provider_preparing` | gauge | none | the preparations that read their sidecar or make their tree now |
 | `tierstore_provider_preparing_limit` | gauge | none | the most that do at once, `trees.prepare_concurrency` as the node started with it |
 | `tierstore_provider_prepare_refused_total` | counter | none | the `Prepare` calls of a new source refused because the provider held `trees.max_sources` |
 
-The two limits are shown once the node's mount provider has started, as is the limit of the queued
-reads above; a node with no `[trees]` table has none of the three.
+The two limits are shown once the node's mount provider has started; a node with no `[trees]`
+table has neither.
 
 ```promql
 # Sources that jobs prepare and never release or sweep: the table fills toward its bound.
@@ -615,9 +592,8 @@ histogram_quantile(0.99, sum by (le) (rate(tierstore_request_to_start_seconds_bu
 
 The mount provider times each preparation of a source on the node's clock, to the millisecond,
 from the `Prepare` that began it: the wait for one of the node's `trees.prepare_concurrency` turns,
-the read of the tree's L2 sidecar, the read of its list when the sidecar is not there, the parse
-(the check of what was read and the walk of it, with the wait for the thread that does them) and
-the place (the tree store's create). The two families are in the cache's block, with a `# TYPE`
+the read of the tree's L2 sidecar, the parse (the check of what was read and the walk of it, with
+the wait for the thread that does them) and the place (the tree store's create). The two families are in the cache's block, with a `# TYPE`
 line, on every process with a cache, and stay at zero on one that serves no provider. The same
 times are in the answer to `Mount` (`MountResponse.prepare_ms` and `prepare_steps`, named as the
 `step` label), for a tree this process placed.
@@ -628,16 +604,15 @@ times are in the answer to `Mount` (`MountResponse.prepare_ms` and `prepare_step
 | `tierstore_prepare_seconds_bucket` | counter | `le` | the trees placed at or under `le` seconds |
 | `tierstore_prepare_seconds_sum` | counter | none | the seconds of every sample, to the millisecond |
 | `tierstore_prepare_seconds_count` | counter | none | the trees placed |
-| `tierstore_prepare_step_seconds` | histogram | `step`: `turn`, `sidecar`, `list`, `parse`, `place`; `le` (on `_bucket`) as above | one sample per step a preparation ended: the seconds the step took |
+| `tierstore_prepare_step_seconds` | histogram | `step`: `turn`, `sidecar`, `parse`, `place`; `le` (on `_bucket`) as above | one sample per step a preparation ended: the seconds the step took |
 | `tierstore_prepare_step_seconds_bucket` | counter | `step`, `le` | the steps at or under `le` seconds |
 | `tierstore_prepare_step_seconds_sum` | counter | `step` | the seconds of every sample of the step, to the millisecond |
 | `tierstore_prepare_step_seconds_count` | counter | `step` | the steps ended |
 
-A step is sampled when it ends: a read whatever it found (the object, none, a failure), the parse
+A step is sampled when it ends: the read whatever it found (the object, none, a failure), the parse
 once the list is checked and walked, the place once the tree is placed. What it does not count:
 
 - A step a release of the source cut short, and a parse or place that refused the tree.
-- The read of a sidecar of a tree this process placed from its list for want of one: the provider remembers up to 4096 such trees, the oldest forgotten first, and reads their list at once. Such a preparation still counts in `tierstore_l2_sidecar_missing_total` (below).
 
 The median of each step, over an hour:
 
@@ -648,37 +623,26 @@ histogram_quantile(0.5, sum by (step, le) (rate(tierstore_prepare_step_seconds_b
 ### Build node: tree lists the mount provider refused
 
 The mount provider reads a tree's L2 sidecar, `cas/l2/<id>`, and refuses a tree whose sidecar is
-there and not of a version it reads with `tree list not supported: <reason>`
-(`ListVersionUnsupported`, `docs/design/fetch-cache-serve.md`, 3.5). A tree whose sidecar is not
-there is not refused: the provider places it from its list `cas/l/<id>`, as the release before
-the sidecar did ([operations](operations.md#the-mount-provider)). The three families are in the
-cache's block, with a `# TYPE` line, on every process with a cache, and stay at zero on one that
-serves no provider.
+not there, or is there and not of a version it reads, with `tree list not supported: <reason>`
+(`ListVersionUnsupported`, `docs/design/fetch-cache-serve.md`, 3.5). No list `cas/l/<id>` is read
+or placed for a tree with no sidecar ([operations](operations.md#the-mount-provider)). The family
+is in the cache's block, with a `# TYPE` line, on every process with a cache, and stays at zero on
+one that serves no provider.
 
 | name | type | labels | what it says |
 |---|---|---|---|
-| `tierstore_list_refused_total` | counter | `reason`: `v1_list`, `missing_sidecar`, `unknown_cell_digest`, `unknown_version` | the preparations refused because the object at the sidecar's key is a version 1 or 2 list (`v1_list`) or an L2 list of a major version or a cell digest function this release does not read; `missing_sidecar` is kept and stays at zero, since a tree with no sidecar is placed from its list |
-| `tierstore_l2_sidecar_missing_total` | counter | none | the preparations that found no sidecar of their tree, whether its list was then placed or refused: the one the rollout watches |
-| `tierstore_l2_sidecar_fallback_total` | counter | none | the trees placed from their list `cas/l/<id>` for want of a sidecar; the preparations it is below `tierstore_l2_sidecar_missing_total` by are those whose list was not there, not read or refused |
+| `tierstore_list_refused_total` | counter | `reason`: `v1_list`, `missing_sidecar`, `unknown_cell_digest`, `unknown_version` | the preparations refused because the store has no sidecar of the tree (`missing_sidecar`), or the object at the sidecar's key is a version 1 or 2 list (`v1_list`) or an L2 list of a major version or a cell digest function this release does not read |
 
 What it does not count:
 
 - A sidecar that is there and refused as malformed (another tree's, a projection that does not hash to the id, a cell shift other than 20): the provider's log line names it.
 - A `Mount` asked again of a refused source: a preparation is counted once.
 
-Trees with no sidecar, over a day, which must stay at zero for 7 days before the CAS service stops
-writing version 2 lists:
+Trees with no sidecar, over a day: each fails the job's start, so this stays at zero when the CAS
+service writes the sidecar of every tree:
 
 ```promql
-sum(increase(tierstore_l2_sidecar_missing_total[1d]))
-```
-
-Preparations with no sidecar whose list did not place the tree either, over an hour: a list not
-there or refused, which fails the job's start, or one not read, which the next `Mount` reads
-again:
-
-```promql
-sum(increase(tierstore_l2_sidecar_missing_total[1h])) - sum(increase(tierstore_l2_sidecar_fallback_total[1h]))
+sum(increase(tierstore_list_refused_total{reason="missing_sidecar"}[1d]))
 ```
 
 ### Build node: the mount provider's answers UNAVAILABLE
@@ -694,7 +658,7 @@ provider.
 
 | name | type | labels | what it says |
 |---|---|---|---|
-| `tierstore_provider_unavailable_total` | counter | `reason`: `no_fs`, `not_ready`, `not_prepared_here`, `tree_gone`, `read_failed`, `store_failed`, `not_released` | the provider's answers `UNAVAILABLE`: a `Prepare` or `Mount` of a provider whose mount no process serves (`no_fs`; a file with a mount provider and no `fs` interface is refused at load, so a node that started does not count it); a `Mount` whose tree was not placed within its wait (`not_ready`), of a source this process has no preparation and finds no placement of, as after a restart between the agent's `Prepare` and `Mount` (`not_prepared_here`), whose placement ended without a release (`tree_gone`), whose preparation could not read the tree's sidecar or list (`read_failed`) or whose tree the store could not make now, such as at `trees.max_placements` (`store_failed`); a `Release` or `Sweep` whose placement the store could not remove now (`not_released`). A `Prepare` refused at `trees.max_sources` is counted in `tierstore_provider_prepare_refused_total` instead |
+| `tierstore_provider_unavailable_total` | counter | `reason`: `no_fs`, `not_ready`, `not_prepared_here`, `tree_gone`, `read_failed`, `store_failed`, `not_released`, `no_read_path` | the provider's answers `UNAVAILABLE`: a `Prepare` or `Mount` of a provider whose mount no process serves (`no_fs`; a file with a mount provider and no `fs` interface is refused at load, so a node that started does not count it); a `Mount` whose tree was not placed within its wait (`not_ready`), of a source this process has no preparation and finds no placement of, as after a restart between the agent's `Prepare` and `Mount` (`not_prepared_here`), whose placement ended without a release (`tree_gone`), whose preparation could not read the tree's sidecar (`read_failed`), or whose tree list the read path could not map as an image (`read_failed`, the sidecar is read again), or whose tree the store could not make now, such as at `trees.max_placements`, or whose session the read path could not open now, such as when the evictor's admission refuses its bytes (`store_failed`, the next `Mount` tries again); a `Release` or `Sweep` whose placement the store could not remove now (`not_released`); a `Prepare` or `Mount` of a provider over a cache with no read path, the node's file having no `[cache]` table (`no_read_path`). A `Prepare` refused at `trees.max_sources` is counted in `tierstore_provider_prepare_refused_total` instead |
 
 What it does not count: a start the agent fails on its own look at the directory the provider
 answered (the agent's failure text says so), and the waits a `Mount` ends with its directory.

@@ -1,20 +1,20 @@
 //! The four calls of the provider over a real tree store and cache: a source prepared, placed at
-//! its path and filled; an open that joins the read of its file; the waits and refusals of
-//! `Mount`; the idempotence of `Prepare` and `Release`; a sweep; and a restart of the process,
-//! after which the placements are still found by their paths.
+//! its path and served from the read path; the waits and refusals of `Mount`; the idempotence of
+//! `Prepare` and `Release`; a sweep; and a restart of the process, after which the placements are
+//! still found by their paths.
 
 use std::time::Duration;
 
 use tierstore_trees_api::provider::v1::{MountMode, Source};
 
 use super::testing::{
-    AGENT, READ_ONLY, Rig, member, refused, settings, sidecar_key_of, source, unavailable,
+    AGENT, READ_ONLY, Rig, read_path, refused, settings, sidecar_key_of, source, unavailable,
 };
 use super::{Provider, ProviderError};
 use crate::server::local_cache::testing::until;
 use crate::server::local_cache::trees::testing::{Bench, fs_at};
-use crate::server::local_cache::trees::{FileSpan, Resolved, TreesConfig};
-use crate::{BlobSource, ListEntry, ListKind, Mode, Op, TreeDigest, TreeList, tree_list_key};
+use crate::server::local_cache::trees::{Resolved, TreesConfig};
+use crate::{ListEntry, ListKind, Mode, Op, TreeList, tree_list_key};
 
 /// The calls the upstream has had on `key`: GETs.
 fn gets(rig: &Rig, key: &str) -> u64 {
@@ -27,11 +27,10 @@ fn sidecar(rig: &Rig) -> String {
 }
 
 /// Asserts that a prepared source is placed at its path under the mount with exactly the list's
-/// tree, that `Mount` answers that directory, that every file of the tree is read into the cache
-/// (the three files are one range of the list: one read of the pack) and the tree then marked
-/// ready, and that the tree's sidecar is read once and its list never.
+/// tree, that `Mount` answers that directory, that the tree is served from the read path (its
+/// session is open), and that the tree's sidecar is read once and its list and its pack never.
 #[tokio::test]
-async fn a_prepared_source_is_placed_at_its_path_and_its_files_are_read() {
+async fn a_prepared_source_is_placed_at_its_path_and_served() {
     let rig = Rig::new("prov-place").await;
     let path = rig.mounted("js.1", 0).await;
     assert_eq!(path, Rig::path_of("js.1", 0));
@@ -46,58 +45,10 @@ async fn a_prepared_source_is_placed_at_its_path_and_its_files_are_read() {
     assert!(
         matches!(empty, Resolved::Dir { mode, entries: 0 } if mode == Mode::new(0o1777).unwrap())
     );
-    rig.filled().await;
-    until("the tree is marked ready", || {
-        store
-            .placement(&located.placement)
-            .is_some_and(|placement| placement.ready)
-    })
-    .await;
-    assert_eq!(gets(&rig, &rig.bench.pack.key), 1);
+    assert!(rig.served.trees.at(&Rig::place_of("js.1", 0)).is_some());
+    assert_eq!(gets(&rig, &rig.bench.pack.key), 0);
     assert_eq!(gets(&rig, &sidecar(&rig)), 1);
     assert_eq!(gets(&rig, &rig.key), 0);
-}
-
-/// Asserts that an open of a file whose bytes the preparation is reading (the span request the
-/// mount makes for it) joins that read: the cache counts a join, and the upstream is read once for
-/// the file, not once more for the open. The tree is of that one file, so its read is of its span
-/// alone, the read an open makes.
-#[tokio::test]
-async fn an_open_of_a_file_being_read_joins_that_read() {
-    let rig = Rig::new("prov-join").await;
-    let pack = rig.bench.pack.key.clone();
-    let list = TreeList {
-        entries: vec![member(&rig.bench.pack, "bin/tool", 0, 0o755)],
-    };
-    let key = rig.put_list_v2(&list).await;
-    let gate = rig.bench.rig.tamper.hold_key(&pack);
-    rig.provider
-        .prepare(source("js.1", 0), &key, READ_ONLY)
-        .unwrap();
-    rig.provider.mount(source("js.1", 0)).await.unwrap();
-    until("the read is at the upstream", || gets(&rig, &pack) == 1).await;
-    let store = rig.bench.store.clone();
-    let (sha, offset, size) = rig.bench.pack.blobs[0].clone();
-    let span = FileSpan {
-        pack: pack.clone(),
-        offset,
-    };
-    let open = tokio::spawn(async move {
-        let sha = TreeDigest::from_hex(&sha).unwrap();
-        store.fetch_span(&span, size, &sha).await.map(|_| ())
-    });
-    until("the open joined the read", || {
-        rig.bench
-            .rig
-            .cache
-            .metrics()
-            .contains("tierstore_cache_extent_joins_total 1\n")
-    })
-    .await;
-    gate.add_permits(1);
-    assert_eq!(open.await.unwrap(), Ok(()));
-    until("the file was read", || rig.holds(0)).await;
-    assert_eq!(gets(&rig, &pack), 1);
 }
 
 /// Asserts that a `Mount` asked while the tree list is being read waits, and answers the directory
@@ -166,11 +117,9 @@ fn empty_files(paths: &[&str]) -> TreeList {
 }
 
 /// Asserts that a ref the provider cannot use is refused at `Mount` with the reason, each by name:
-/// a tree with no sidecar whose list is not there either, whose list (version 1 here, read for
-/// want of a sidecar) has a malformed line or a file without its digest or is a tree the builder
-/// refuses; a sidecar over the bound, and a tree over the store's limit. Each tree with no sidecar
-/// counts once as a missing sidecar, none as a refusal of `missing_sidecar` or as a tree placed
-/// from its list.
+/// a tree with no sidecar (whatever the store holds at the list's key), a sidecar over the bound,
+/// and a tree over the store's limit; and that the one refusal of a missing sidecar is counted
+/// under its reason.
 #[tokio::test]
 async fn a_ref_the_provider_cannot_use_is_refused_with_its_reason() {
     let config = TreesConfig {
@@ -184,41 +133,7 @@ async fn a_ref_the_provider_cannot_use_is_refused_with_its_reason() {
     let missing = tree_list_key(b"never written");
     assert_eq!(
         refusal_of(&rig, "js.missing", &missing).await,
-        format!("no tree list at {missing}")
-    );
-
-    let malformed = b"{\"format\":\"tierstore.tree-list\",\"version\":1}\n{}\n";
-    let key = rig.put_bytes(malformed).await;
-    assert!(
-        refusal_of(&rig, "js.malformed", &key)
-            .await
-            .starts_with("tree list line 2: malformed: ")
-    );
-
-    let unhashed = TreeList {
-        entries: vec![ListEntry {
-            path: "a".into(),
-            kind: ListKind::File {
-                mode: Mode::FILE,
-                size: 5,
-                source: Some(BlobSource {
-                    key: "k".into(),
-                    offset: 0,
-                }),
-                sha256: None,
-            },
-        }],
-    };
-    let key = rig.put_list(&unhashed).await;
-    assert_eq!(
-        refusal_of(&rig, "js.unhashed", &key).await,
-        "tree list line 2: file without sha256"
-    );
-
-    let key = rig.put_list(&empty_files(&["a", "a/b"])).await;
-    assert_eq!(
-        refusal_of(&rig, "js.below", &key).await,
-        r#"the tree is refused: file and directory at one path "a/b""#
+        "tree list not supported: missing_sidecar"
     );
 
     let names: Vec<String> = (0..40).map(|n| format!("file-{n:02}")).collect();
@@ -235,35 +150,12 @@ async fn a_ref_the_provider_cannot_use_is_refused_with_its_reason() {
     );
     assert!(rig.bench.store.mount_paths().is_empty());
     let metricz = rig.bench.rig.cache.metrics();
-    for line in [
-        "tierstore_l2_sidecar_missing_total 4\n",
-        "tierstore_l2_sidecar_fallback_total 0\n",
-        "tierstore_list_refused_total{reason=\"missing_sidecar\"} 0\n",
-    ] {
-        assert!(metricz.contains(line), "{line} in {metricz}");
-    }
-}
-
-/// Asserts that a tree with no sidecar whose list is over the bound of a list is refused, naming
-/// the bound, and is not placed.
-#[tokio::test]
-async fn a_list_read_for_want_of_a_sidecar_over_the_bound_is_refused() {
-    let rig = Rig::with("prov-list-over", TreesConfig::default(), |settings| {
-        settings.max_list_bytes = 2000;
-    })
-    .await;
-    let names: Vec<String> = (0..40).map(|n| format!("file-{n:02}")).collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let key = rig.put_list(&empty_files(&names)).await;
-    assert_eq!(
-        refusal_of(&rig, "js.long", &key).await,
-        "the tree list is over 2000 bytes"
-    );
-    assert!(rig.bench.store.mount_paths().is_empty());
+    let counted = "tierstore_list_refused_total{reason=\"missing_sidecar\"} 1\n";
+    assert!(metricz.contains(counted), "{metricz}");
 }
 
 /// Asserts that a preparation that failed for a reason that may pass (the upstream failed the read
-/// of the list) is unavailable to `Mount`, and that the next `Mount` begins it again and answers
+/// of the sidecar) is unavailable to `Mount`, and that the next `Mount` begins it again and answers
 /// the directory.
 #[tokio::test]
 async fn a_failed_preparation_is_begun_again_by_the_next_mount() {
@@ -550,6 +442,7 @@ async fn after_a_restart_the_placements_are_found_by_their_paths() {
 #[tokio::test]
 async fn a_placement_above_a_sources_path_is_not_the_sources() {
     let bench = Bench::new("prov-above").await;
+    let _served = read_path(&bench.rig.cache, "prov-above-served");
     let parent = Rig::place_of("js.1", 0);
     let parent = parent.trim_end_matches("/0");
     bench
@@ -579,26 +472,6 @@ async fn a_release_the_store_cannot_make_is_unavailable() {
         "the placement was not released: this node does not hold the lock of its cache directory"
     );
     drop(holder);
-}
-
-/// Asserts that a list read for want of a sidecar whose bytes do not hash to its key is
-/// unavailable, not refused: the cache checks the bytes of a key of `cas/l/` as it fills them and
-/// fails the read, as it fails a read of a store that gave bad bytes, which a retry may mend.
-#[tokio::test]
-async fn a_list_that_does_not_hash_to_its_key_is_unavailable() {
-    let rig = Rig::new("prov-mismatch").await;
-    let other = tree_list_key(b"other bytes");
-    rig.bench
-        .rig
-        .put(&other, &TreeList::default().encode())
-        .await;
-    rig.provider
-        .prepare(source("js.1", 0), &other, READ_ONLY)
-        .unwrap();
-    let answer = rig.provider.mount(source("js.1", 0)).await.unwrap_err();
-    let why = unavailable(answer);
-    assert!(why.starts_with("the tree list was not read: "), "{why}");
-    assert!(rig.bench.store.mount_paths().is_empty());
 }
 
 /// Asserts that a source whose placement's lease ended (the run outlived `trees.ttl_max`) is made

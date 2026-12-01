@@ -35,7 +35,7 @@ fn series(name: &str, label: &str, below: [u64; BOUNDS_MS.len()], count: u64, su
 
 /// The whole text for the whole's histogram `whole` and each step's `steps`, as `series` gives
 /// them.
-fn expected(whole: String, steps: [String; 5]) -> String {
+fn expected(whole: String, steps: [String; 4]) -> String {
     let mut text = format!("# TYPE {PREPARE} histogram\n{whole}# TYPE {STEP} histogram\n");
     for step in steps {
         text.push_str(&step);
@@ -58,11 +58,11 @@ fn every_step_is_shown_at_zero_before_a_sample() {
     assert_eq!(PREPARE, "tierstore_prepare_seconds");
     assert_eq!(STEP, "tierstore_prepare_step_seconds");
     let names: Vec<&str> = Step::ALL.iter().map(|step| step.name()).collect();
-    assert_eq!(names, ["turn", "sidecar", "list", "parse", "place"]);
+    assert_eq!(names, ["turn", "sidecar", "parse", "place"]);
     let steps: Vec<String> = names.iter().map(|name| empty(Some(name))).collect();
     assert_eq!(
         PrepareTimes::default().render(),
-        expected(empty(None), steps.try_into().expect("five steps"))
+        expected(empty(None), steps.try_into().expect("four steps"))
     );
 }
 
@@ -74,11 +74,11 @@ fn every_step_is_shown_at_zero_before_a_sample() {
 fn a_sample_is_in_the_first_bucket_at_or_over_it_and_each_family_apart() {
     let times = PrepareTimes::default();
     for ms in [0, 1, 2, 3, 60_000, 60_001] {
-        times.step(Step::List, ms);
+        times.step(Step::Sidecar, ms);
     }
     times.placed(25);
-    let mut list = [0; 15];
-    for (bucket, below) in list.iter_mut().enumerate() {
+    let mut sidecar = [0; 15];
+    for (bucket, below) in sidecar.iter_mut().enumerate() {
         *below = match bucket {
             0 => 2,
             1 => 3,
@@ -90,8 +90,7 @@ fn a_sample_is_in_the_first_bucket_at_or_over_it_and_each_family_apart() {
     whole[..4].fill(0);
     let steps = [
         empty(Some("turn")),
-        empty(Some("sidecar")),
-        series(STEP, "step=\"list\"", list, 6, "120.007"),
+        series(STEP, "step=\"sidecar\"", sidecar, 6, "120.007"),
         empty(Some("parse")),
         empty(Some("place")),
     ];

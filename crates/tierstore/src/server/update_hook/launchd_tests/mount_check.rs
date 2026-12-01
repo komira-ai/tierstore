@@ -42,8 +42,8 @@ fn on_a_mac_the_volume_is_proved_before_the_tree_is_mounted() {
 }
 
 /// Asserts that on a Mac build node `verify` fails with `provider_refused` when the mount provider
-/// refuses the tree without an L2 sidecar, records nothing and leaves the `rollback` possible;
-/// and that with a provider that places both trees it passes, records `verified`, and leads its
+/// refuses the tree for want of an L2 sidecar, records nothing and leaves the `rollback` possible;
+/// and that with a provider that places the tree it passes, records `verified`, and leads its
 /// detail with what the check did. Catches a Mac update reported healthy while its provider
 /// refuses every job's tree of that form.
 #[test]
@@ -51,7 +51,7 @@ fn verify_runs_the_mount_check_on_a_mac_build_node() {
     let fake = build_node();
     fake.advance(&[Prepare, Cutover]);
     fake.provider
-        .answer("Mount", 1, ProviderCode::FailedPrecondition, "no tree list");
+        .answer("Mount", 0, ProviderCode::FailedPrecondition, "no tree list");
     let done = fake.run(Verify);
     assert_failed(&done, Reason::ProviderRefused);
     assert!(!fake.record().has(Marker::Verified));

@@ -14,7 +14,7 @@
 //! must equal when given (`config_fs.rs`); in a file without one it is the mountpoint given,
 //! `/run/tierstore/fs` if left out, which no process of this release serves: the provider then
 //! answers every `Prepare` and `Mount` `UNAVAILABLE` (see [`provider`](super)). `params.fetch_timeout` bounds one
-//! read of the store (a tree list, or the bytes of one file): longer than zero, `60s` if left out.
+//! read of the store (a tree's L2 sidecar): longer than zero, `60s` if left out.
 //! The interface listens on no address and takes no other param; a file has at most one, and only
 //! a build node's file has one, since the provider makes its trees in the node's tree store.
 

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use sha2::{Digest, Sha256};
 
-use super::check::{CheckUpstream, TREES, WITH_SIDECAR, WITHOUT_SIDECAR, pack, pack_key};
+use super::check::{CheckUpstream, TREES, WITH_SIDECAR, pack, pack_key};
 use crate::{
     Backend, BodyDigests, ByteRange, CopyTarget, Error, Listed, MemoryBackend, Meta, OpenUpload,
     Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects,
@@ -24,12 +24,11 @@ async fn collected(mut body: ReadBody) -> Vec<u8> {
     all
 }
 
-/// Asserts that every read of a check object (the pack, both lists, the one sidecar) is answered
+/// Asserts that every read of a check object (the pack, the list, the sidecar) is answered
 /// with its bytes, whole, ranged, streamed and opened over a span, its size, and the hex of its
-/// SHA-256 as its tag, though the store under it holds none of them; that every read of the sidecar
-/// of the tree without one is `NotFound`; and that a range past the end is refused as the store
-/// refuses it. Catches a check whose objects are asked of the upstream (the network), and a tree
-/// without a sidecar that is found to have one.
+/// SHA-256 as its tag, though the store under it holds none of them; and that a range past the end
+/// is refused as the store refuses it. Catches a check whose objects are asked of the upstream
+/// (the network).
 #[tokio::test]
 async fn the_reads_of_the_check_objects_are_answered_from_memory() {
     let inner = Arc::new(MemoryBackend::new());
@@ -73,22 +72,7 @@ async fn the_reads_of_the_check_objects_are_answered_from_memory() {
         assert_eq!(up.get(&tree.key(), None).await.unwrap(), tree.list);
     }
     let sidecar = up.get(&WITH_SIDECAR.sidecar_key(), None).await.unwrap();
-    assert_eq!(Some(sidecar.as_ref()), WITH_SIDECAR.sidecar);
-    let none = WITHOUT_SIDECAR.sidecar_key();
-    assert!(matches!(up.get(&none, None).await, Err(Error::NotFound(k)) if k == none));
-    assert!(matches!(
-        up.get_tagged(&none, None).await,
-        Err(Error::NotFound(_))
-    ));
-    assert!(matches!(
-        up.get_stream(&none, None).await,
-        Err(Error::NotFound(_))
-    ));
-    assert!(matches!(
-        up.open_read(&none, None).await,
-        Err(Error::NotFound(_))
-    ));
-    assert!(matches!(up.head(&none).await, Err(Error::NotFound(_))));
+    assert_eq!(sidecar.as_ref(), WITH_SIDECAR.sidecar);
     let past = Some(ByteRange::new(10_000, 1));
     assert!(matches!(up.get(&key, past).await, Err(Error::Other(_))));
     assert!(matches!(
