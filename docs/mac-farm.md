@@ -166,8 +166,8 @@ organisation variable and a repository variable alike, as `vars.<NAME>`):
 - `FARM_MACOS_MOUNT_PROPERTIES`: the platform properties that let a Mac job mount a file system at
   a directory below its own directory (`buildrules_re.macos_mount_properties`).
 
-Which property asks for each is the farm's: kbf's docs/platform-properties.md, "Unix sockets and
-mounts on a Mac", names them. buildrules adds each set to the test's executor beside the workers' set
+Which property asks for each is the farm's, and the farm's own documentation of a Mac action's
+platform properties names them. buildrules adds each set to the test's executor beside the workers' set
 (its rules/blackbox/README.md, "Loopback and a mount on a Mac"), and the farm's job service places the
 job only on a Mac whose agent reports it can give them. Nothing in this repository holds their values.
 
