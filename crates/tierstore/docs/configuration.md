@@ -555,7 +555,7 @@ On a Mac the `fs` interface has no FUSE: the node's `tierstore` serves the same 
 | `fs.nfs.listen` | `"ip:port"`, `127.0.0.1:12049` | where the NFS and MOUNT protocols are served, on one port. Must be an IPv4 loopback address. Port 0 takes a free port |
 | `fs.nfs.mount` | `true` or `false`, `true` | whether the process makes the mount. `false` serves only (a mount made by hand, or kept from an earlier instance) |
 | `fs.nfs.mount_user` | user name, the user of the process | the user the mount is made as, who must own `fs.mountpoint`. A process that is root runs the mount through `sudo -n -u`; one that is neither this user nor root refuses. The launchd job runs the process as `_tierstore`, the store's account (the fill socket answers no other user), and its file leaves this key out |
-| `fs.nfs.mount_wait` | duration, `30s` (1s to 1h) | how long a mount that fails is tried again |
+| `fs.nfs.mount_wait` | duration, `30s` (1s to 1h) | how long a mount that fails is tried again, at the start and at each look of the watch of the mount (a start whose mount still fails serves without it, not ready) |
 | `fs.nfs.mount_retry` | duration, `500ms` (1ms to 1m) | the pause between two tries |
 | `fs.nfs.fd_cache_shards` | count, 64 (1 to 4096) | the shards of the cache of open cache files, each with a lock of its own |
 | `fs.nfs.fd_cache_per_shard` | count, 64 (1 to 65536) | the open files one shard keeps; the oldest is closed first. Shards times this is the most descriptors the cache holds, and the process needs a limit of open files above that (the launchd job sets 1048576; with the default 256 of a shell, a read that cannot open a cache file is `NFS3ERR_IO`) |

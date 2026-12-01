@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 
 use super::super::config::NfsSettings;
 use super::super::fixtures::{EPOCH, attached, loopback, settings};
+use super::super::watch::Looked;
 use super::super::wire_client::{Client, Cred, Dec, Enc, GETATTR, LOOKUP, NFS, READ};
 use super::tests::{Recorder, closed, euid};
 use super::{Leaving, Running};
@@ -296,8 +297,9 @@ async fn a_mount_that_is_there_is_not_made_again() {
 /// address goes on with the mount; and that a start in the same boot that serves on another
 /// address than the mount at the mount point was made from (a hard mount no one serves, which every
 /// process that touches it would wait on forever) unmounts it, by force when it is busy, mounts
-/// the export afresh and notes the new address. A start whose clearing fails is refused with what
-/// the three steps of the unmount said. Catches a start that keeps, or refuses to replace, a mount to a server that
+/// the export afresh and notes the new address. A start whose clearing fails serves all the same,
+/// not ready, with what the three steps of the unmount said, and the watch does not take that mount
+/// for its own. Catches a start that keeps, or refuses to replace, a mount to a server that
 /// is gone.
 #[tokio::test]
 async fn a_mount_made_from_another_address_is_cleared_and_made_again() {
@@ -388,23 +390,33 @@ async fn a_mount_made_from_another_address_is_cleared_and_made_again() {
     drop(forced);
 
     let stuck = Recorder::busy_at(&rig.mountpoint, false);
-    let refused = Running::start(
+    let mut uncleared = Running::start(
         (&settings(&rig, loopback()), &rig.calls()),
         stuck.clone(),
         euid(),
         None,
         EPOCH,
     )
-    .await;
-    let why = refused.err().unwrap().to_string();
+    .await
+    .unwrap();
     let point = rig.mountpoint.display();
+    let unmounting = format!(
+        "unmounting {point}: umount(mnt): Resource busy -- try 'diskutil unmount'; diskutil \
+         unmount force: Unmount failed for mnt; unmount(2) with MNT_FORCE: refused"
+    );
+    let watch = uncleared.take_watch().unwrap();
     assert_eq!(
-        why,
-        format!(
-            "unmounting {point}: umount(mnt): Resource busy -- try 'diskutil unmount'; diskutil \
-             unmount force: Unmount failed for mnt; unmount(2) with MNT_FORCE: refused"
-        )
+        watch.state.problem(),
+        Some(format!("not mounted: {point} ({unmounting})"))
     );
     assert!(stuck.has_mount());
     assert!(!stuck.programs().contains(&"/sbin/mount_nfs".to_owned()));
+    // The watch does not take the stale mount, an NFS mount of this host, for this instance's: it
+    // tries the unmount again, and the node stays not ready.
+    assert_eq!(watch.look(), Looked::NotMounted(unmounting.clone()));
+    assert_eq!(
+        watch.state.problem(),
+        Some(format!("not mounted: {point} ({unmounting})"))
+    );
+    drop(uncleared);
 }
