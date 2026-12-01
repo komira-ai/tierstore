@@ -103,6 +103,8 @@ mod timings;
 #[cfg(test)]
 mod attempts_tests;
 #[cfg(test)]
+mod check_objects_tests;
+#[cfg(test)]
 mod check_tests;
 #[cfg(test)]
 mod check_upstream_tests;
