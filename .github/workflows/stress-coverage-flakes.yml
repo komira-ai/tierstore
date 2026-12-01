@@ -1,4 +1,4 @@
-# Throwaway: the coverage run of ci.yml's `test` job, three times per job under 8 CPU hogs, on main's head and on the fix. Never merged.
+# Throwaway: the coverage run of ci.yml's `test` job, three times per job under 8 CPU hogs at nice 19, on main's head and on the fix. Never merged.
 name: stress-coverage-flakes
 on:
   push:
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [012a0e007effdfb6ccd2fd089808b17cd3711b37]
+        ref: [461976362d1d0997a00f0a12f1b4c6bcd74afa23, 176d2f86c7662cf84c9b9fc13164f59cb3b7c32f]
         copy: [1, 2, 3, 4]
     runs-on: ubuntu-latest
     permissions:
@@ -65,10 +65,10 @@ jobs:
       # so a test that runs one installs its own.
       - name: Build the instrumented tests, running none of them
         run: cargo "+$COVERAGE_TOOLCHAIN" llvm-cov nextest --workspace --features tierstore/s3 --locked --branch --no-report -E 'none()' --no-tests pass
-      - name: Run every test under coverage three times under 8 CPU hogs
+      - name: Run every test under coverage three times under 8 CPU hogs at nice 19
         run: |
           set +e +o pipefail
-          for _ in 1 2 3 4 5 6 7 8; do (while :; do :; done) & done
+          for _ in 1 2 3 4 5 6 7 8; do nice -n 19 sh -c "while :; do :; done" & done
           red=0
           for round in 1 2 3; do
             cargo "+$COVERAGE_TOOLCHAIN" llvm-cov nextest --workspace --features tierstore/s3 --locked --branch --no-report --no-fail-fast > "round-$round.log" 2>&1
