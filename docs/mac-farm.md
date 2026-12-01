@@ -154,15 +154,22 @@ built, what the arguments are and what the verb refuses.
 
 It needs, beside the variables above (`TS_CLIENT_ID`, `TS_AUDIENCE`, `FARM_ADDRESS`, `FARM_INSTANCE`,
 `FARM_TLS`; `farm-connect` is given `FARM_LINUX_X86_64_PROPERTIES` as in `farm.yml`, and no Mac
-properties, which are `-c` keys of the test), three repository variables of `key=value` pairs, comma
-separated:
+properties, which are `-c` keys of the test), three variables of `key=value` pairs, comma
+separated, set at the organisation level beside the other `FARM_*` variables (a workflow reads an
+organisation variable and a repository variable alike, as `vars.<NAME>`):
 
 - `FARM_DARWIN_ARM64_PROPERTIES`: the Mac workers' set (`buildrules_re.macos_aarch64_properties`);
-- `FARM_MACOS_LOOPBACK_PROPERTIES`: a Mac whose action may bind loopback sockets
-  (`buildrules_re.macos_loopback_properties`), which the build above does not need and a farm Mac's
-  default sandbox denies;
-- `FARM_MACOS_MOUNT_PROPERTIES`: a Mac whose action may mount a file system
-  (`buildrules_re.macos_mount_properties`).
+- `FARM_MACOS_LOOPBACK_PROPERTIES`: the platform properties that let a Mac job bind and connect
+  Unix sockets below its own directory (`buildrules_re.macos_loopback_properties`), which the build
+  above does not need and a farm Mac's default sandbox denies (TCP and UDP on 127.0.0.1 every Mac
+  job has);
+- `FARM_MACOS_MOUNT_PROPERTIES`: the platform properties that let a Mac job mount a file system at
+  a directory below its own directory (`buildrules_re.macos_mount_properties`).
+
+Which property asks for each is the farm's, and the farm's own documentation of a Mac action's
+platform properties names them. buildrules adds each set to the test's executor beside the workers' set
+(its rules/blackbox/README.md, "Loopback and a mount on a Mac"), and the farm's job service places the
+job only on a Mac whose agent reports it can give them. Nothing in this repository holds their values.
 
 While either of the two last is unset, `check-mac` fails (an empty property is refused, never passed on
 to Buck2), `deploy-mac` is skipped and the build nodes' `deploy` is not held: the failure is in the issue

@@ -16,7 +16,7 @@ use super::{NextImage, exec_next, stop_or_next_on, take_write_role};
 use crate::server::cache_cli::{Imaging, OnSystem, serve_cache_on};
 use objstore_s3::{ByteRange, ObjectKey, ObjectStore as _};
 
-use crate::server::cache_cli_tests::{Node, client, probe};
+use crate::server::cache_cli_tests::{Node, client, kept, until_says};
 use crate::server::handoff::testing::{listening, settle, socket, within};
 use crate::server::handoff::{Front, Image, Own, Want, read_handed};
 use crate::server::local_cache::testing::{Rig, wait_until};
@@ -35,10 +35,14 @@ async fn image_of(next: &NextImage) -> Option<Image> {
 /// no offer, and once it has, its request is answered and nothing of it is left in the stage; that
 /// the step starts no write from the moment it begins (a miss read meanwhile is served and not
 /// written); and that the offer then holds the listening socket and the cache's lock, which stays
-/// locked once the cache is gone.
+/// locked once the cache is gone. The disk reports ample room, so the fill is never refused by the
+/// free-space check of the machine the test runs on (a refused fill passes the read through, and
+/// the hand-over would have no write to wait for); the hand-over then ends only once the gate of
+/// the parked fill is opened.
 #[tokio::test]
 async fn the_cache_writes_in_flight_end_before_the_exec() {
     let rig = Rig::new("next-image-writes");
+    rig.disk.set_space(1 << 40, 1 << 40);
     let cache = rig.locked();
     assert_eq!(cache.mode(), Mode::ReadWrite);
     rig.put("cas/held", b"held bytes").await;
@@ -113,10 +117,14 @@ async fn a_stop_that_is_not_a_hand_over_gives_no_image() {
 /// writes nothing (a miss is served and not written, the stage is left alone), and that with the
 /// handed lock it takes the write role at once, without waiting for a tick: the stage is emptied
 /// and the next miss is written; and that it may offer the lock in its turn, as no process is left
-/// to hand it back.
+/// to hand it back. The disk reports ample room, so the free-space check does not depend on the
+/// host, and the test waits for the end of the fill of the miss (`writes_ended`, under `within` as
+/// a guard against a hang) before it looks for the file: the reader is answered from the growing
+/// fill, and the file is kept after that.
 #[tokio::test]
 async fn the_new_image_takes_the_write_role_before_its_first_cache_write() {
     let rig = Rig::new("next-image-role");
+    rig.disk.set_space(1 << 40, 1 << 40);
     rig.put("cas/before", b"before bytes").await;
     rig.put("cas/after", b"after bytes").await;
     let old = rig.locked();
@@ -141,6 +149,7 @@ async fn the_new_image_takes_the_write_role_before_its_first_cache_write() {
     assert_eq!(rig.staged_files(), 0, "the stage was emptied first");
     let after = new.get("cas/after", None).await.unwrap();
     assert_eq!(after.as_ref(), b"after bytes");
+    within("the fill of the miss", new.writes_ended()).await;
     assert!(
         rig.has_file("cas/after"),
         "the first write comes after the take"
@@ -177,30 +186,27 @@ async fn readyz_on(stream: &mut tokio::net::TcpStream) -> String {
     answer.lines().next().unwrap_or_default().to_owned()
 }
 
-/// Yields until `/readyz` at `addr` says `ready read-write`, in a bounded number of
-/// probes, none of them timed.
+/// Waits until `/readyz` at `addr` says `ready read-write`.
 async fn read_write_at(addr: SocketAddr) {
-    for _ in 0..10_000 {
-        if probe(addr, "/readyz").await == (200, "ready read-write".to_owned()) {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!(
-        "{addr} never said it is ready and read-write: {:?}",
-        probe(addr, "/readyz").await
-    );
+    let ready = |status: u16, text: &str| status == 200 && text == "ready read-write";
+    within(
+        format!("{addr} says it is ready and read-write"),
+        until_says(addr, "/readyz", ready),
+    )
+    .await;
 }
 
 /// Asserts a build node's whole hand-over to its next image, in this process: the old image, told
 /// that its stop is a hand-over, drains and gives the offer; a client that connects meanwhile is
 /// queued on the socket the offer holds, not refused; the next image, started from the offer,
 /// serves on the same address (the queued client is answered by it), takes the write role with the
-/// handed lock (it says `ready`, read-write) and fills its cache.
+/// handed lock (it says `ready`, read-write) and fills its cache: the test waits for the node's
+/// count of kept objects to say the fill is done, then looks for the file.
 #[tokio::test]
 async fn a_build_node_hands_its_sockets_and_lock_to_the_next_image() {
     let node = Node::new("next-image-node");
-    let settings = node.settings("", "");
+    // No floor of free space, so that the disk of the machine cannot refuse the fill.
+    let settings = node.settings("", "free_floor = 0");
     let memory = Arc::new(MemoryBackend::new());
     memory
         .put("cas/one", Bytes::from_static(b"one"))
@@ -273,15 +279,8 @@ async fn a_build_node_hands_its_sockets_and_lock_to_the_next_image() {
         let got = client(addr).get_range(&key, all).await.unwrap();
         assert_eq!(got.as_ref(), b"one");
         let object = node.cache_dir().join("obj");
-        let mut filled = false;
-        for _ in 0..10_000 {
-            filled = walk_has_file(&object);
-            if filled {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(filled, "the next image wrote the fill");
+        kept(addr, 1).await;
+        assert!(walk_has_file(&object), "the next image wrote the fill");
         let _ = stop.send(());
     };
     let (drained, ()) = tokio::join!(new, driving);

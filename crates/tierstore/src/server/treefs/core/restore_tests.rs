@@ -212,3 +212,44 @@ fn a_restore_that_ends_under_a_hold_leaves_the_file_to_the_successor() {
         .collect();
     assert_eq!(runs, ["run-0"]);
 }
+
+/// Asserts that a restore that numbers its trees after a successor began to take over
+/// (`Core::hold`) writes nothing to the table of tree numbers, which is the successor's: of two
+/// trees of the file, one numbered before the hold (by an attach) and one never numbered, the
+/// first is attached in memory under the number it had and the second is given none and is not
+/// served; the table and the attachments file are byte for byte as they were at the hold. Catches
+/// a restore behind the serving of the old image of a hand-over that appends a number to the table
+/// after the image handed over.
+#[test]
+fn a_restore_that_begins_under_a_hold_numbers_no_tree() {
+    let (rig, roots) = many("tfs-restore-held-numbers", 2);
+    let (numbered, unnumbered) = (roots[0].clone(), roots[1].clone());
+    let _ = rig.core.attach(&numbered, "run-early").unwrap();
+    rig.core.hold(true);
+    let table = std::fs::read(rig.runtime.join("trees")).unwrap();
+    let file = std::fs::read(rig.runtime.join("attachments")).unwrap();
+    let saved = vec![
+        (digest(&numbered), "run-0".to_owned()),
+        (digest(&unnumbered), "run-1".to_owned()),
+    ];
+    rig.core.restore(saved, 1);
+    assert_eq!(std::fs::read(rig.runtime.join("trees")).unwrap(), table);
+    assert_eq!(
+        std::fs::read(rig.runtime.join("attachments")).unwrap(),
+        file
+    );
+    assert_eq!(rig.core.table.find(&digest(&unnumbered)), None);
+    let mut listed: Vec<(String, String)> = rig
+        .core
+        .attachments()
+        .into_iter()
+        .map(|(tree, run)| (tree.to_string(), run))
+        .collect();
+    listed.sort();
+    let mut expected = vec![
+        (numbered.clone(), "run-0".to_owned()),
+        (numbered, "run-early".to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(listed, expected);
+}
