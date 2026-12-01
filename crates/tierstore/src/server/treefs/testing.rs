@@ -576,7 +576,7 @@ impl FakeManager {
     }
 
     /// Waits until a message whose text is `text` has been received. The wait ends on the
-    /// receiving thread's notice of a message; the limit, the one `within` gives an async step,
+    /// receiving thread's notice of a message; the limit of 120 s, a hang guard as `within`'s is,
     /// only turns a message that never comes into a failure that names it instead of a hang.
     pub(in crate::server::treefs) fn wait_for_text(&self, text: &str) {
         let (_, result) = self
