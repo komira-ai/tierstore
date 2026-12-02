@@ -30,8 +30,8 @@ pub enum Switch {
     /// A crash and the restart after it: SIGKILL, and the same instance started again with the
     /// descriptors its store kept.
     Crash,
-    /// hostkeeper's force with both markers present: `systemctl stop` of each running instance,
-    /// which drops its store, then both instances started at once.
+    /// hostkeeper's force: `systemctl stop` of each running instance, which drops its store, then
+    /// both instances started at once (no start marker holds either back).
     Force,
     /// As [`Switch::Force`], with only the live instance started again.
     ForceOne,
