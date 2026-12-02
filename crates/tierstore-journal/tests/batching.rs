@@ -329,3 +329,38 @@ fn the_committer_visits_an_entry_again_after_an_eviction_of_an_undurable_cell_is
     assert!(e.evict_cell_cas(0, EvictStep::Abort));
     assert_eq!(e.journal().pending(), 0);
 }
+
+/// Asserts that a round now commits every dirty entry whatever is due, releases the entries it
+/// held, and leaves the clock of the rounds as it was: the next round the interval makes due comes
+/// as it would have. Catches a forced round (as before an eviction or a let-go of entries) after
+/// which the interval never makes a round due again, so that published cells wait for the byte
+/// threshold and the committer keeps holding their entries.
+#[test]
+fn a_round_now_commits_every_dirty_entry_and_leaves_the_interval_as_it_was() {
+    let committer = Committer::new(CommitPolicy::default());
+    let fs = MemFs::new();
+    let e = entry_on(&fs, pack());
+    let d: Arc<dyn Entry> = e.clone();
+    let empty = committer.commit_now();
+    assert_eq!((empty.entries, empty.data_syncs), (0, 0));
+    publish(&e, &[0], 1).unwrap();
+    committer.published(&d, MIB);
+    assert!(!committer.due(10), "not due by the clock");
+    let round = committer.commit_now();
+    assert_eq!((round.entries, round.cells_durable), (1, 1));
+    assert_eq!(committer.dirty(), 0);
+    drop(d);
+    assert_eq!(
+        Arc::strong_count(&e),
+        1,
+        "the committer holds the entry no more"
+    );
+    let d: Arc<dyn Entry> = e.clone();
+    publish(&e, &[1], 1).unwrap();
+    committer.published(&d, MIB);
+    assert!(
+        committer.due(1000),
+        "the interval from the start makes a round due"
+    );
+    assert_eq!(committer.commit_due(1000).unwrap().cells_durable, 1);
+}

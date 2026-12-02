@@ -386,8 +386,8 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });
     let served_parts = ServedParts {
         entries: entries.clone(),
-        #[cfg(any(target_os = "macos", test))]
         store: store.clone(),
+        committer: committer.clone(),
         engine: engine.clone(),
         admission: Admission::new(
             entries.clone(),
@@ -437,6 +437,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         committer: committer.clone(),
         cache,
         evictor: Mutex::new(None),
+        served: served.clone(),
     });
     let is_evictor = evicting.take_lock();
     tracing::info!(
@@ -488,11 +489,11 @@ fn commit_loop(committer: &Committer, wake: &Wake, clock: &dyn Clock) {
             .stop;
         say_round(committer.commit_due(clock.now_ms()));
     }
-    say_round(committer.commit_due(u64::MAX));
+    say_round(Some(committer.commit_now()));
 }
 
 /// Says on stderr which entries a round could not commit (the next round tries them again).
-fn say_round(round: Option<tierstore_journal::CommitRound>) {
+pub(in crate::server) fn say_round(round: Option<tierstore_journal::CommitRound>) {
     for (pack, error) in round.map(|round| round.failed).unwrap_or_default() {
         tracing::warn!("tierstore: new cache: committing {pack:?}: {error}");
     }
@@ -581,6 +582,9 @@ struct Evicting {
     committer: Arc<Committer>,
     cache: Arc<Cache>,
     evictor: Mutex<Option<Evictor>>,
+    /// The trees served over the store: once they are handed over, each pass lets go of the
+    /// entries nothing uses any more (`served/hand.rs`).
+    served: Arc<ServedTrees>,
 }
 
 impl Evicting {
@@ -645,14 +649,20 @@ impl Evicting {
         true
     }
 
-    /// One pass: the lock if it is not held yet, then the cells published so far committed, then
-    /// the eviction down to the target. The commit comes first so that no round of the committer
-    /// writes the journal of an entry the pass removed, which would be left without its data.
+    /// One pass: once the served trees are handed over, the let-go of the entries nothing uses
+    /// any more (an entry a fill or a read still used at the hand-over is let go by the first pass
+    /// after); then the lock if it is not held yet, then the cells published so far committed,
+    /// then the eviction down to the target. The commit comes first so that no round of the
+    /// committer writes the journal of an entry the pass removed, which would be left without its
+    /// data.
     fn pass(&self) -> Option<EvictReport> {
+        if self.served.is_handed() {
+            self.served.let_go();
+        }
         if !self.take_lock() {
             return None;
         }
-        say_round(self.committer.commit_due(u64::MAX));
+        say_round(Some(self.committer.commit_now()));
         let target = self.target();
         let evictor = locked(&self.evictor);
         evictor.as_ref()?.evict(target).ok()

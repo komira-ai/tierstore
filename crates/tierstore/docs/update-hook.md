@@ -14,10 +14,11 @@ tierstore update-hook install-binary [--release <dir>] [--run-as <account> -- <p
 
 hostkeeper runs one step per process. `prepare` is given the staged release directory twice, as the argument and as `updater.staged_release` in the params file; the two must agree, or the step is refused (`bad_args`). The verb is answered before the server's flags are parsed, and no value comes from the environment.
 
-A step reports in two ways:
+A step reports in two ways, and a step that did not succeed says it a third:
 
 - the exit status: `0` success, `1` failure, `75` deferred (not now: hostkeeper runs the step again after `retry_after_secs`, except a deferred `prepare` or `cutover`, which it rolls back and orders the update again later);
 - the last line of standard output, one JSON object: `class` (`release` or `environment`: whom a failure is blamed on), `reversible` (whether the hook can still undo what it did; `false` is the commit), `promotion_pending`, and when set `reason` (a token from [the reasons](update-hook.md#the-reasons)), `retry_after_secs` and `detail` (a sentence for the log).
+- for a step that ran and failed or was deferred, also one line of standard error, `tierstore update-hook <step>: exit <status> <reason>: <detail>`, the same reason and detail as the last line, so that whoever keeps the hook's standard error (a journal) can read why a step did not succeed without hostkeeper's state; a success writes nothing there (a command line or a params file that is refused, `bad_args` or `bad_params`, runs no step and says why on standard error as `tierstore update-hook: <why>`).
 
 The steps are `prepare`, `cutover`, `verify`, `rollback`, `cleanup`, `uninstall` and `restore`. `restore` is the boot step.
 
@@ -250,7 +251,7 @@ A release that refuses `server.handoff_socket` on a build node or a storage node
 
 ## The config hook
 
-`tierstore config-hook` is the hook of a **config package**: a package of one host group that replaces only the node's configuration files (`/etc/tierstore/config.toml` and the network guard's file beside it on Linux, `/usr/local/tierstore/etc/tierstore.toml` on a Mac) and carries no binary. hostkeeper runs it as it runs this hook: the same command line (`tierstore config-hook <step> [<staged release>] --params <file>`), the same params file, exit statuses, last line and reasons. Its steps are `prepare`, `cutover`, `verify`, `rollback`, `cleanup` and `uninstall`; it has no boot step, and `restore` is refused (`bad_args`).
+`tierstore config-hook` is the hook of a **config package**: a package of one host group that replaces only the node's configuration files (`/etc/tierstore/config.toml` and the network guard's file beside it on Linux, `/usr/local/tierstore/etc/tierstore.toml` on a Mac) and carries no binary. hostkeeper runs it as it runs this hook: the same command line (`tierstore config-hook <step> [<staged release>] --params <file>`), the same params file, exit statuses, last line, line of standard error (`tierstore config-hook <step>: ...`) and reasons. Its steps are `prepare`, `cutover`, `verify`, `rollback`, `cleanup` and `uninstall`; it has no boot step, and `restore` is refused (`bad_args`).
 
 The params may leave out `config_file` and `service_manager`: on Linux the file is `/etc/tierstore/config.toml` and the manager systemd; on a Mac the file is `/usr/local/tierstore/etc/tierstore.toml` and the manager launchd, with the job `tierstore`. What the params name is kept.
 
