@@ -8,10 +8,14 @@
 #   build gauge names. `min_hostkeeper` is a plain `x.y.z`.
 # - `platform` is linux-x86_64, linux-arm64 or macos-arm64; there is one package per platform.
 # - `[units] run`: on Linux the two instances of `units/tierstore@.service` that the update hook
-#   alternates between, a hand-over of the listening sockets from one to the other; on macOS the
+#   alternates between, a hand-over of the listening sockets from one to the other; both are
+#   enabled and either may start at any time (a hostkeeper start of every `run` unit, a boot, a
+#   restart after a crash), and a start's turn leaves one of them serving (the unit's header says
+#   how). Every start of a unit first puts the binary of the release `current` names in place
+#   (`tierstore update-hook install-binary`), so no start needs a step of the hook. On macOS the
 #   one launchd job, by its label, which an update hands over to the next image of the binary
 #   (SIGUSR2: the process keeps its pid and its mount) when both releases can, and restarts when
-#   they cannot.
+#   they cannot; its program puts the binary in place before it serves, in the same way.
 # - `[params]`: `config_file`, the node's configuration file, and `service_manager`, `systemd`
 #   or `launchd` (with `launchd_label` on macOS), as the update hook reads them
 #   (crates/tierstore/docs/update-hook.md, "The params file"). There is no `mode`, so an update

@@ -1,7 +1,8 @@
 //! The units of the two instances of a template (`tierstore@` or `tierstore-fs@`), through
 //! `systemctl`.
 //!
-//! A unit whose `ConditionPathExists=` fails is skipped by `systemctl start`: systemd.unit(5)
+//! A unit whose `ConditionPathExists=` fails (the template of an earlier release, or the second
+//! unit's) is skipped by `systemctl start`: systemd.unit(5)
 //! says a failing condition leaves the unit out of the `failed` state and the start "(mostly
 //! silently) skipped". The manual does not state `systemctl`'s exit status for that case; it is
 //! 0 on the systemd versions this was written against, and an exit that is not 0 is reported as

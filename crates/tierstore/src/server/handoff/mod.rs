@@ -70,6 +70,12 @@
 //! sockets itself. One that is not answered within [`Handoff::wait`] does not: the running
 //! instance may be alive, so the start fails.
 //!
+//! Starts that run at the same time take turns (`turn.rs`): a start with a control socket takes an
+//! exclusive lock on the file `<control socket>.start` before it opens anything, and gives it up
+//! once its own control socket is bound, so that of two instances started together the first
+//! serves and the second takes the sockets over. The file is only a lock; no release before it
+//! reads it.
+//!
 //! A line that names a front this release does not know is skipped, with its descriptor closed,
 //! so that a front added later (as `nfs` was, and as `fuse`, `control` and `lock` are for a taker
 //! of a release before them) is no protocol error for a taker that predates it.
@@ -80,6 +86,7 @@ mod exec;
 mod mount;
 mod offer;
 mod take;
+mod turn;
 pub(crate) mod wire;
 mod written;
 
@@ -104,6 +111,7 @@ pub(crate) use take::offered;
 #[cfg(test)]
 pub(crate) use take::take_service;
 pub(crate) use take::{Ask, Inherited, Offered, Ready, Want, offered_with, take};
+pub(crate) use turn::{Turn, end as end_turn};
 pub(crate) use written::{Predecessor, follow};
 
 /// What an instance is told to do about a hand-off: where the control socket is, and how long a
@@ -197,6 +205,16 @@ pub enum HandoffError {
     /// The path of the control socket is a directory, which the control socket cannot replace.
     #[error("hand-off: the control socket {}: is a directory, not a socket", .0.display())]
     ControlIsDirectory(PathBuf),
+    /// The file whose lock orders the starts over one control socket (`turn.rs`) could not be
+    /// opened or locked.
+    #[error("hand-off: the start lock {}: {source}", .path.display())]
+    StartLock {
+        /// The file, which is the control socket's path and `.start`.
+        path: PathBuf,
+        /// What the system said.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 impl HandoffError {

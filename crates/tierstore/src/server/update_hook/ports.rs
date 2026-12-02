@@ -98,8 +98,9 @@ impl Family {
         }
     }
 
-    /// The file name of `instance`'s start marker: the name the template's
-    /// `ConditionPathExists=` gives with `%i`, `run-a` or `run-fs-a`.
+    /// The file name of `instance`'s start marker, `run-a` or `run-fs-a`: the name that the
+    /// `ConditionPathExists=` of an earlier release's template, and of the second unit's template,
+    /// gives with `%i`.
     #[must_use]
     pub fn marker_file(self, instance: Instance) -> String {
         match self {
@@ -177,8 +178,9 @@ impl UnitState {
 
 /// The systemd units of the two instances of one template.
 pub trait Units {
-    /// Starts the instance's unit and returns when systemd has started it. A start whose
-    /// `ConditionPathExists=` fails (no marker) is not an error: the unit stays inactive.
+    /// Starts the instance's unit and returns when systemd has started it. A start of a unit that
+    /// runs is no change. A start whose `ConditionPathExists=` fails (a template of an earlier
+    /// release, with no marker) is not an error: the unit stays inactive.
     ///
     /// # Errors
     /// The program failed.
@@ -197,9 +199,10 @@ pub trait Units {
     fn state(&self, instance: Instance) -> Result<UnitState, PortError>;
 }
 
-/// The start markers: a file per instance in the service's state directory, whose presence the
-/// template's `ConditionPathExists=` requires. An instance without its marker does not start,
-/// at boot or on any start.
+/// The start markers: a file per instance in the service's state directory. The template of this
+/// release reads none; the template of an earlier release, and the second unit's, start only an
+/// instance whose marker is there (`ConditionPathExists=`), so the hook keeps laying them down
+/// and removing them, for the release a rollback of the package brings back.
 pub trait Markers {
     /// Whether the instance's marker is there.
     ///

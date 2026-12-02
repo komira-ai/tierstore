@@ -6,7 +6,7 @@ use tierstore_testkit::dir::TestDir;
 
 use super::params::{MAX_LABEL_LEN, MAX_VERSION_LEN, is_label, is_version};
 use super::{
-    CONFIG_FILE_KEY, FS_LAUNCHD_LABEL_KEY, LAUNCHD, LAUNCHD_LABEL_KEY, MODE_KEY,
+    AFTER_FORCE_KEY, CONFIG_FILE_KEY, FS_LAUNCHD_LABEL_KEY, LAUNCHD, LAUNCHD_LABEL_KEY, MODE_KEY,
     PREVIOUS_RELEASE_KEY, PREVIOUS_VERSION_KEY, PROMOTION_CEILING_KEY, Params, ParamsError,
     Previous, RESTART_MODE, SERVICE_MANAGER_KEY, STAGED_RELEASE_KEY, SYSTEMD, ServiceManager,
     TARGET_VERSION_KEY,
@@ -41,6 +41,32 @@ fn the_keys_are_spelt_as_hostkeeper_writes_them() {
     assert_eq!(CONFIG_FILE_KEY, "config_file");
     assert_eq!((MODE_KEY, RESTART_MODE), ("mode", "restart"));
     assert_eq!((SYSTEMD, LAUNCHD), ("systemd", "launchd"));
+    assert_eq!(AFTER_FORCE_KEY, "updater.after_force");
+}
+
+/// Asserts that `updater.after_force` is read as hostkeeper writes it: `true` sets it, `false` and
+/// an absent key leave it unset, a key `after_force` without the prefix is not it, and a string, a
+/// whole number or a float is refused with the key named, word for word. Catches a hook that
+/// ignores the key a force hands it, and one that takes a value hostkeeper never writes for a
+/// boolean.
+#[test]
+fn after_force_is_a_boolean_and_false_when_absent() {
+    let read = |extra: &str| Params::parse(&with(extra)).map(|params| params.after_force);
+    assert!(read("\"updater.after_force\" = true\n").unwrap());
+    assert!(!read("\"updater.after_force\" = false\n").unwrap());
+    assert!(!read("").unwrap());
+    assert!(!read("after_force = true\n").unwrap());
+    for bad in ["\"true\"", "1", "1.0"] {
+        let why = refused(&with(&format!("\"updater.after_force\" = {bad}\n")));
+        assert!(
+            matches!(why, ParamsError::NotBool(AFTER_FORCE_KEY)),
+            "{bad}: {why}"
+        );
+        assert_eq!(
+            why.to_string(),
+            "params key \"updater.after_force\" must be a boolean"
+        );
+    }
 }
 
 /// Asserts that the two required keys are read and the rest default: a first install, systemd, no
@@ -64,6 +90,7 @@ fn the_required_keys_are_read_and_the_rest_default() {
             config_file: None,
             declared_restart: false,
             verify_retry_secs: 5,
+            after_force: false,
         }
     );
     assert!(params.first_install());

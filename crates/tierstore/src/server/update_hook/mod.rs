@@ -4,7 +4,13 @@
 //! ```text
 //! tierstore update-hook prepare <staged release> --params <file>
 //! tierstore update-hook <cutover|verify|rollback|cleanup|uninstall|restore> --params <file>
+//! tierstore update-hook install-binary [--release <dir>] [--run-as <account> -- <program> <args>...]
 //! ```
+//!
+//! The last form is not a step: no params file, no record, no report on standard output. A start
+//! of the service runs it (the unit's `ExecStartPre`; the job of a Mac through `--run-as`) to put
+//! the binary of the release `current` names at [`SERVICE_BINARY`], so that a start the hook does
+//! not drive runs that binary too (`install_binary.rs`).
 //!
 //! hostkeeper runs one step per process, as root, and reads two things: the exit status and the
 //! last line of standard output, a JSON object ([`Report`]). Exit 0 is success, 1 failure and 75
@@ -49,6 +55,7 @@
 
 mod args;
 pub mod config_hook;
+mod install_binary;
 pub(super) mod launchd;
 mod look;
 pub mod machine;
@@ -76,7 +83,7 @@ pub use look::{POLL_INTERVAL, PROBE_ATTEMPTS, PROBE_HITS, READY_ATTEMPTS};
 #[cfg(test)]
 pub(in crate::server) use mount_check::check as check_provider;
 pub use params::{
-    CONFIG_FILE_KEY, FS_LAUNCHD_LABEL_KEY, LAUNCHD, LAUNCHD_LABEL_KEY, MODE_KEY,
+    AFTER_FORCE_KEY, CONFIG_FILE_KEY, FS_LAUNCHD_LABEL_KEY, LAUNCHD, LAUNCHD_LABEL_KEY, MODE_KEY,
     PREVIOUS_RELEASE_KEY, PREVIOUS_VERSION_KEY, PROMOTION_CEILING_KEY, Params, ParamsError,
     Previous, RESTART_MODE, SERVICE_MANAGER_KEY, STAGED_RELEASE_KEY, SYSTEMD, ServiceManager,
     TARGET_VERSION_KEY,
@@ -104,7 +111,8 @@ pub const PUBLIC_PORT: u16 = 9300;
 /// makes it when it is absent. hostkeeper does not remove it, and nor does `uninstall`.
 pub const STATE_DIR: &str = "/var/lib/tierstore-hook";
 /// The directory of the start markers of the systemd instances: the template's
-/// `StateDirectory=` (`/var/lib/tierstore`), which also holds the hand-over socket.
+/// `StateDirectory=` (`/var/lib/tierstore`), which also holds the hand-over socket. The markers
+/// are read by the template of an earlier release only.
 pub const MARKER_DIR: &str = "/var/lib/tierstore";
 /// The start marker of `instance`, in [`MARKER_DIR`]: the path the template's
 /// `ConditionPathExists=` names with `%i`.
@@ -279,9 +287,13 @@ fn run_verb(
     done.outcome.into()
 }
 
-/// The verb as the binary runs it.
+/// The verb as the binary runs it: `install-binary` is answered by its own form, any other word
+/// is a step.
 #[must_use]
 pub fn main(args: &[OsString]) -> ExitCode {
+    if install_binary::selected(args) {
+        return install_binary::main(args, &mut std::io::stderr());
+    }
     run(
         args,
         &mut std::io::stdout(),

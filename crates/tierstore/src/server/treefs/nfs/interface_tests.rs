@@ -726,7 +726,8 @@ async fn a_handed_offer_without_the_nfs_front_is_refused_before_anything_is_moun
 
 /// Asserts the start of a Mac whose mount cannot be made (`mount_nfs` fails each try of
 /// `fs.nfs.mount_wait`): the start does not end; the fronts bind and the node answers `/readyz` 503
-/// `not mounted: <mount point> (<what the mount said>)` from its first answer; the process says why
+/// `not mounted: <mount point> (<what the mount said>)` (or, read inside a look of the watch, the
+/// same without the parenthesis); the process says why
 /// in one line at ERROR; the watch makes the mount once the mount command works, after which
 /// `/readyz` is 200; and the stop unmounts it. Catches the start that ended with the mount's error
 /// before any front was bound, which launchd started again about once a minute with no `/readyz`
@@ -754,7 +755,22 @@ async fn a_start_whose_mount_fails_serves_not_ready_and_the_watch_mounts_it() {
         .collect();
     assert_eq!(ran[..61], tries);
     assert!(!runner.has_mount());
-    assert_eq!(probe(addresses.s3, "/readyz").await, refused(&node));
+    // The watch looks every millisecond, and a look first notes `not mounted: <mount point>` and
+    // adds the error of its own mount only once that mount has failed: an answer read inside a
+    // look has the shorter reason. Each answer is one of the two, and the node comes back to the
+    // reason with the mount's error between looks.
+    let short = (503, format!("not mounted: {point}"));
+    within("the node says why it is not mounted", async {
+        loop {
+            let answer = probe(addresses.s3, "/readyz").await;
+            if answer == refused(&node) {
+                break;
+            }
+            assert_eq!(answer, short);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     let said = format!(
         "tierstore fs: {point} is not mounted (mounting {point} did not succeed in 60 tries: \
          refused): the node serves without it, /readyz answers 503 until the watch of the mount \

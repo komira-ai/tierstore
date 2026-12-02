@@ -280,7 +280,7 @@ Offer the tools of the methods that change the provider's state (`Prepare`, `Rel
 
 ## tierstore update-hook
 
-The command line of the hook: `tierstore update-hook <step> [<artifact>] --params <file>`.
+The command line of the hook: `tierstore update-hook <step> [<artifact>] --params <file>`, and of its one other form, `tierstore update-hook install-binary [--release <dir>] [--run-as <account> -- <program> <args>...]` (`InstallBinary`).
 
 hostkeeper runs `<command> <step> --params <file>`, the command being the manifest's `["bin/tierstore", "update-hook"]`. This module parses what follows the verb: the step, the staged release directory (`prepare` only) and the params file, which every step takes: the five steps of an update, `uninstall`, and `restore`, the boot step the manifest names (`boot = "restore"`). Flags only: no value comes from the environment.
 

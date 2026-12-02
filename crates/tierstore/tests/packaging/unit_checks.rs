@@ -132,11 +132,20 @@ pub(crate) fn grants_cap_sys_admin_alone(unit: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The one command of hostkeeper's template that runs as root: it puts the binary of the release
+/// `current` names where the unit serves from. The package directories are root's alone, so no
+/// command of the unit's own user could read the binary there.
+pub(crate) const INSTALL_BINARY_LINE: &str = "ExecStartPre=+/var/lib/hostkeeper/packages/tierstore/current/bin/tierstore update-hook install-binary";
+
 /// Whether `line` is an `Exec*=` command whose prefix (systemd.service(5): any of `@`, `-`, `:`,
 /// `+`, `!`, `!!`, in any order, after the `=` and any blanks) has `+` or `!`, which run the
-/// command with privileges the unit's user and capabilities do not give it. A `+` or `!` after the
-/// program, in an argument, is not a prefix.
+/// command with privileges the unit's user and capabilities do not give it, but for the one line
+/// [`INSTALL_BINARY_LINE`], exactly. A `+` or `!` after the program, in an argument, is not a
+/// prefix.
 fn raises_privileges(line: &str) -> bool {
+    if line == INSTALL_BINARY_LINE {
+        return false;
+    }
     let Some((key, command)) = line.split_once('=') else {
         return false;
     };

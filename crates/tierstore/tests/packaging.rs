@@ -130,11 +130,14 @@ fn no_secret_is_on_the_command_line_or_in_the_environment() {
 /// Asserts that systemd stops the unit with SIGTERM, which the binary drains on, after a timeout
 /// that is no shorter than the wait of the load balancers plus the deadline of the drain plus the
 /// 5 s the reconciler's lease release may take (`STOP_WAIT` in `cli_reconcile.rs`), so that a drain in
-/// progress is not cut by SIGKILL; and that a start that fails is tried again, except when the
-/// argument parser refused the flags (exit status 2) or the file system of a cache directory
-/// answered the check of the cache wrongly (exit status 3), which a restart cannot mend.
+/// progress is not cut by SIGKILL; and that a start that fails is tried again, after 2 s and after
+/// a wait that grows in ten steps to 60 s, with no start limit and so never left failed for good,
+/// except when the file system of a cache directory answered the check of the cache wrongly (exit
+/// status 3) or a directory hot tier is held by another instance (exit status 4), which a restart
+/// cannot mend; a command line or a file the process refused (exit status 2) is tried again, so a
+/// mended file is picked up.
 #[test]
-fn the_stop_timeout_covers_the_drain_and_a_refused_command_line_is_not_restarted() {
+fn the_stop_timeout_covers_the_drain_and_a_start_that_cannot_be_mended_is_not_restarted() {
     let unit = read("tierstore.service");
     let cli = parse(&unit);
     assert_eq!(value(&unit, "KillSignal"), "SIGTERM");
@@ -143,13 +146,38 @@ fn the_stop_timeout_covers_the_drain_and_a_refused_command_line_is_not_restarted
     let timeout = Duration::from_secs(seconds);
     assert!(timeout >= drain, "{timeout:?} is less than {drain:?}");
     assert_eq!(value(&unit, "Restart"), "on-failure");
-    assert_eq!(value(&unit, "RestartPreventExitStatus"), "2 3");
-    // A start that fails with exit 1 for ever (an address in use, say) is given up on after 5
-    // starts in an hour, not retried for ever, with a restart gap of 30 s.
-    assert_eq!(value(&unit, "RestartSec"), "30");
-    assert_eq!(value(&unit, "StartLimitIntervalSec"), "1h");
-    let burst: u32 = value(&unit, "StartLimitBurst").parse().expect("a count");
-    assert_eq!(burst, 5);
+    assert_eq!(value(&unit, "RestartPreventExitStatus"), "3 4");
+    // A start that fails for ever (an address in use, a file that does not load) is never left
+    // failed: no start limit, and a restart wait that grows from 2 s to 60 s.
+    assert_eq!(value(&unit, "RestartSec"), "2");
+    assert_eq!(value(&unit, "RestartSteps"), "10");
+    assert_eq!(value(&unit, "RestartMaxDelaySec"), "60");
+    assert_eq!(value(&unit, "StartLimitIntervalSec"), "0");
+    assert_eq!(values(&unit, "StartLimitBurst"), Vec::<String>::new());
+}
+
+/// Asserts that the unit checks the file before it serves: its one `ExecStartPre=` is the words of
+/// `ExecStart=` and `--check-config`, as the account of the unit (no `+` or other prefix of
+/// privileges), so a file the process refuses fails the start before `ExecStart=` and is tried
+/// again. It would catch a unit with no check, one that checks another file than it serves, and
+/// one that runs the check as root.
+#[test]
+fn the_unit_checks_the_file_as_its_account_before_it_serves() {
+    let unit = read("tierstore.service");
+    let pre = values(&unit, "ExecStartPre");
+    assert_eq!(pre.len(), 1, "{pre:?}");
+    let words: Vec<String> = pre[0].split_whitespace().map(str::to_owned).collect();
+    let mut checked = exec_start(&unit);
+    checked.push("--check-config".to_owned());
+    assert_eq!(words, checked);
+    assert!(words[0].starts_with('/'), "{words:?}: no prefix");
+    let text: Vec<&str> = unit.lines().collect();
+    let at = |prefix: &str| {
+        text.iter()
+            .position(|line| line.starts_with(prefix))
+            .unwrap()
+    };
+    assert!(at("ExecStartPre=") < at("ExecStart="));
 }
 
 /// Asserts that placing the unit starts nothing: it has no `[Install]` section, nothing in it

@@ -390,6 +390,7 @@ mod hosted_tests;
 mod idle;
 #[cfg(test)]
 mod idle_tests;
+mod instance_lock;
 #[cfg(test)]
 mod key_rules_tests;
 mod keys;

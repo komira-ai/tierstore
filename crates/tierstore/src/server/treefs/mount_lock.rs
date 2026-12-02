@@ -6,7 +6,7 @@
 //! `server.handoff_socket`) and no descriptor in the service manager's store makes the mount
 //! afresh, and aborts and detaches the mount of this file system it finds at the mount point,
 //! since no process serves that one. Two instances started at once (both units of the update hook
-//! started together, as a host updater's force does while both have their markers) both found
+//! started together, as a host updater's force or a boot does) both found
 //! nothing to hand over, since neither had bound its hand-over socket yet, and the second aborted
 //! the mount the first had made and served: the first served on an aborted connection, and every
 //! lookup through the mount point answered `ENOTCONN`. The lock decides it: a start takes it before

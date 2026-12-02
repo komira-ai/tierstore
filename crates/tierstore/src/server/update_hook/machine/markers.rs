@@ -1,6 +1,7 @@
 //! The start markers of the two instances of a template: a file per instance in the service's
-//! state directory, which the template's `ConditionPathExists=` names (`run-a`, or `run-fs-a`
-//! for `tierstore-fs@.service`).
+//! state directory (`run-a`, or `run-fs-a` for `tierstore-fs@.service`), which the
+//! `ConditionPathExists=` of an earlier release's template and of the second unit names. The
+//! template of this release reads no marker.
 //!
 //! A marker is a regular file; the hook looks at its name with `lstat` and never follows a link.
 //! It is laid down with `O_NOFOLLOW`, and the directory is synced after a marker is made or
