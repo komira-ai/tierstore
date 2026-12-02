@@ -6,9 +6,19 @@
 //! its process group, and counts as failed, so that no command keeps the process waiting (a command
 //! that touches a mount whose server does not answer can wait in the kernel for ever).
 //!
-//! The mount is `hard` with `deadtimeout`: a server that restarts is waited for, and a mount whose
-//! server has not answered for `fs.nfs.dead_timeout` is marked dead by the kernel, after which
-//! every call on it fails (`ENXIO`) instead of waiting.
+//! The mount is `hard` with `deadtimeout` and `mutejukebox`: a server that restarts is waited for,
+//! a mount whose server has not answered for `fs.nfs.dead_timeout` is marked dead by the kernel,
+//! after which every call on it fails (`ENXIO`) instead of waiting, and a read the server answers
+//! `NFS3ERR_JUKEBOX` (a fill it waits for) is not counted as a server that does not answer.
+//!
+//! A mount point that `mount_nfs` refuses with `Resource busy` while the listing of the mounts has
+//! nothing there is held by the kernel: an unmount of an earlier mount there (the forced unmount of
+//! a mount the kernel marked dead) has begun and not ended, so the listing no longer shows it, a
+//! look-up of the path stops at the directory under it, and that directory is still covered, which
+//! is what `mount(2)` refuses. No unmount by path reaches it, and nothing but the end of that
+//! unmount frees it. [`Mounter::set_aside`] renames that directory beside it and makes a new one
+//! at the mount point's path, with its owner and mode, which can be mounted on; the parent must be
+//! writable by the process (the package makes it the mount user's).
 //!
 //! An unmount is `umount`; `diskutil unmount force` when `umount` fails; and the `unmount(2)` of
 //! this process with `MNT_FORCE` when that fails too, each within its limit. `umount` refuses a
@@ -58,9 +68,17 @@ const SUDO: &str = "/usr/bin/sudo";
 
 /// The mount options: NFS version 3 over TCP, read-only (without it every read ends with a
 /// `SETATTR` of the access time), `READDIRPLUS`, local locks, attributes and names kept for an
-/// hour (everything below a tree's root is immutable), and a hard mount, so that a client waits
-/// for a server that restarts and does not fail. `deadtimeout`, `port` and `mountport` are added.
-const OPTIONS: &str = "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard";
+/// hour (everything below a tree's root is immutable), a hard mount, so that a client waits for a
+/// server that restarts and does not fail, and `mutejukebox`, so that the `NFS3ERR_JUKEBOX` the
+/// server answers a read that waits for a fill with is an answer and not unresponsiveness.
+/// Without it macOS's client counts the mount as unresponsive from a read's second JUKEBOX until
+/// that read is answered otherwise, whatever else the server answers meanwhile, and reads that
+/// wait for fills one after another under load keep it so for longer than `deadtimeout`: the
+/// kernel then marks the mount dead while the server answers every request (`nfs_down` and
+/// `nfs_request_finish`, `kext/nfs_socket.c` of apple-oss-distributions/NFS). With it, only a
+/// server that answers nothing makes the mount unresponsive. `deadtimeout`, `port` and
+/// `mountport` are added.
+const OPTIONS: &str = "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,mutejukebox";
 
 /// How long a command killed at its limit is waited for once more, to be collected. A command
 /// asleep in the kernel ends only when it wakes: its thread is left to collect it.
@@ -471,6 +489,62 @@ impl Mounter {
         })
     }
 
+    /// Sets the directory at the mount point aside, when the kernel holds it (see the module's
+    /// text): renames it to `<name>.held-<n>` beside it, `<n>` the first number from 1 that names
+    /// nothing there, and makes a new directory at the mount point with the owner and the mode the
+    /// old one had. Gives the path it was renamed to. Nothing is removed: the held directory stays
+    /// until the kernel's unmount of it ends and someone removes it (after a restart of the Mac
+    /// it is an empty directory).
+    ///
+    /// # Errors
+    /// [`NfsError::SetAside`] with what the system said: the mount point is not a directory, its
+    /// parent cannot be written, or the new directory cannot be made or given the old owner (one
+    /// left without it is refused by the owner check of the mount that follows).
+    pub(super) fn set_aside(&self) -> Result<PathBuf, NfsError> {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        let failed = |source: std::io::Error| NfsError::SetAside {
+            path: self.mountpoint.clone(),
+            source,
+        };
+        let held = std::fs::symlink_metadata(&self.mountpoint).map_err(failed)?;
+        if !held.is_dir() {
+            return Err(failed(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a directory",
+            )));
+        }
+        let (Some(parent), Some(name)) = (self.mountpoint.parent(), self.mountpoint.file_name())
+        else {
+            return Err(failed(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a path with no parent",
+            )));
+        };
+        let mut number = 1u64;
+        let aside = loop {
+            let mut held_name = name.to_owned();
+            held_name.push(format!(".held-{number}"));
+            let path = parent.join(held_name);
+            if std::fs::symlink_metadata(&path).is_err() {
+                break path;
+            }
+            number += 1;
+        };
+        std::fs::rename(&self.mountpoint, &aside).map_err(failed)?;
+        let mode = held.permissions().mode() & 0o7777;
+        std::fs::DirBuilder::new()
+            .mode(mode)
+            .create(&self.mountpoint)
+            .map_err(failed)?;
+        // The owner of the old directory, which a process that is not root gives only to itself
+        // (the mount point is the mount user's, who that process is).
+        std::os::unix::fs::chown(&self.mountpoint, Some(held.uid()), Some(held.gid()))
+            .map_err(failed)?;
+        std::fs::set_permissions(&self.mountpoint, std::fs::Permissions::from_mode(mode))
+            .map_err(failed)?;
+        Ok(aside)
+    }
+
     /// One command of an unmount, as the mount user: none if it unmounted, else what it said
     /// (that it could not be run, failed, or was killed at its limit). Each says so in a line.
     fn step(&self, uid: u32, argv: Vec<String>) -> Result<Option<String>, NfsError> {
@@ -572,3 +646,7 @@ impl Ran {
 #[cfg(test)]
 #[path = "mount_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "set_aside_tests.rs"]
+mod set_aside_tests;
