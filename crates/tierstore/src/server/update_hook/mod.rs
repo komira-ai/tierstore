@@ -278,13 +278,42 @@ fn run_verb(
     machine: &Machine<'_>,
     read: ReadParams,
 ) -> ExitCode {
-    let done = step_of(args, machine, read).unwrap_or_else(|refusal| {
-        let _ = writeln!(err, "tierstore {verb}: {refusal}");
-        refusal.done()
-    });
+    let done = match step_of(args, machine, read) {
+        Ok(done) => {
+            if let Some(words) = unsuccessful(verb, args, &done) {
+                let _ = writeln!(err, "{words}");
+            }
+            done
+        }
+        Err(refusal) => {
+            let _ = writeln!(err, "tierstore {verb}: {refusal}");
+            refusal.done()
+        }
+    };
     // A closed standard output cannot be reported anywhere; the status still is.
     let _ = done.report.write_to(out);
     done.outcome.into()
+}
+
+/// The words a step that did not succeed writes to standard error, beside its last line on
+/// standard output: the step, the exit status, the reason and the detail, so that whoever keeps
+/// the hook's standard error (a journal) can read why without the updater's state. `None` for a
+/// success.
+fn unsuccessful(verb: &str, args: &[OsString], done: &Done) -> Option<String> {
+    if done.outcome == Outcome::Success {
+        return None;
+    }
+    let step = args
+        .get(2)
+        .map(|word| word.to_string_lossy())
+        .unwrap_or_default();
+    let report = &done.report;
+    let reason = report.reason.map_or("", Reason::as_str);
+    let detail = report.detail.as_deref().unwrap_or_default();
+    Some(format!(
+        "tierstore {verb} {step}: exit {} {reason}: {detail}",
+        done.outcome.code()
+    ))
 }
 
 /// The verb as the binary runs it: `install-binary` is answered by its own form, any other word

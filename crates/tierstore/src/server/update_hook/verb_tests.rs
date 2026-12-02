@@ -59,8 +59,10 @@ fn params_file(name: &str, text: &str) -> (TestDir, String) {
 
 /// Asserts that a step is handed what the command line and the params file say, and that its
 /// report is the last line, one object and a newline, and its outcome the status: 0 for a
-/// success, 1 for a failure, 75 for a deferral. It would catch a verb that runs a step with the
-/// wrong params, loses the report, or exits with a status hostkeeper reads as another outcome.
+/// success, 1 for a failure, 75 for a deferral; a step that did not succeed also writes one line
+/// to standard error with its step, status, reason and detail, and a success writes nothing there.
+/// It would catch a verb that runs a step with the wrong params, loses the report, exits with a
+/// status hostkeeper reads as another outcome, or leaves a failure's reason off standard error.
 #[test]
 fn the_step_is_run_with_the_params_and_its_report_is_the_line() {
     let (_dir, file) = params_file("tierstore-hook-verb", PARAMS);
@@ -89,12 +91,20 @@ fn the_step_is_run_with_the_params_and_its_report_is_the_line() {
     assert_eq!(failed.status, status(1));
     assert_eq!(failed.line["reason"], "wrong_build");
     assert_eq!(failed.line["class"], "release");
+    assert_eq!(
+        failed.err, "tierstore update-hook verify: exit 1 wrong_build: old\n",
+        "a failure says why on standard error too"
+    );
     let deferred = ran(&["prepare", "/releases/new", "--params", &file], &machine);
     assert_eq!(deferred.status, status(75));
     assert_eq!(deferred.line["reason"], "host_not_ready");
     assert_eq!(deferred.line["retry_after_secs"], 7);
     assert!(deferred.out.ends_with("}\n"));
     assert_eq!(deferred.out.lines().count(), 1);
+    assert_eq!(
+        deferred.err,
+        "tierstore update-hook prepare: exit 75 host_not_ready: later\n"
+    );
     let restore = ran(&["restore", "--params", &file], &machine);
     assert_eq!(restore.status, status(75));
 
