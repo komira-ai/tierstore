@@ -119,16 +119,16 @@ impl Core {
         };
         let core = Arc::clone(self);
         let mine = Arc::clone(&token);
-        let spawned = std::thread::Builder::new()
+        // A thread that cannot be made gives back its slot (dropped with the closure) and its
+        // marker, so that the next attach of the tree tries again.
+        let _ = std::thread::Builder::new()
             .name("fs-prefetch".to_owned())
             .spawn(move || {
                 let _slot = slot;
                 core.prefetch(number, &mine);
                 core.finish_prefetch(number, &mine);
-            });
-        if spawned.is_err() {
-            self.finish_prefetch(number, &token);
-        }
+            })
+            .map_err(|_| self.finish_prefetch(number, &token));
     }
 
     /// Removes the marker of the tree `number` if it is the one of `token`: a thread that a detach

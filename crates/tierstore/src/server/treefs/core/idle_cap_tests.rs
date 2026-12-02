@@ -176,3 +176,29 @@ fn a_tree_named_within_the_recent_window_is_not_taken_out_for_the_bound() {
     assert_eq!(core.drop_idle(u64::MAX), 1);
     assert_eq!(in_memory(core), Vec::<u64>::new());
 }
+
+/// Asserts that the bound takes out only a tree it marks itself and finds in the map: of three idle
+/// trees as the trim found them, one a sweep marked as removed meanwhile is passed over (the sweep
+/// takes it out), and one that left the map and was put back unmarked meanwhile is not taken out a
+/// second time; the third is taken out, and is the only one the trim gives to be freed.
+#[test]
+fn a_tree_another_sweep_marked_or_took_out_meanwhile_is_left_to_it() {
+    let rig = attached("tfs-idle-cap-raced", 3);
+    let core = &rig.core;
+    for number in 1..=3 {
+        assert!(core.detach(&run_of(number)).is_some());
+    }
+    let all = core.trees.all();
+    let of = |wanted: u64| &all.iter().find(|(number, _)| *number == wanted).unwrap().1;
+    assert!(of(1).lookups.remove());
+    assert!(of(2).lookups.remove());
+    drop(core.trees.take_out(2, of(2)).unwrap());
+    of(2).lookups.raise_and_keep();
+    let gone = {
+        let lifecycle = super::locked(&core.lifecycle);
+        core.trim_under(&lifecycle, &all, 0)
+    };
+    assert_eq!(gone.len(), 1);
+    assert_eq!(in_memory(core), [1]);
+    assert_eq!(core.finish_trim(gone), 1);
+}
