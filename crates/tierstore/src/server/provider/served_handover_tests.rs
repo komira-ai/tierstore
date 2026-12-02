@@ -10,7 +10,7 @@
 //! (`LocalCache::hand_writes`), and the successor serves once those have ended
 //! (`LocalCache::writes_ended`, which `written` waits for).
 
-use tierstore_fetch_api::entry::Entry as _;
+use tierstore_fetch_api::entry::{Entry as _, EntryStore as _};
 use tierstore_fetch_api::ids::PackId;
 use tierstore_journal::FileKind;
 

@@ -31,9 +31,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(target_os = "linux")]
-use super::Reads;
-use super::{ServeError, ServedTrees, lock};
+use super::{Reads, ServeError, ServedTrees, lock};
 use crate::server::local_cache::large::stack::say_round;
 
 /// A flag cleared when this is dropped.
@@ -69,10 +67,15 @@ impl ServedTrees {
             // Cleared when the task ends, however it ends: `written` is never held for good.
             let _letting_go = letting_go;
             drop(sessions);
-            #[cfg(target_os = "linux")]
-            if let Reads::Mount(server) = &trees.reads {
-                let ended = server.end_all().await;
-                tracing::info!("tierstore: hand-off: {ended} mount holders of the trees ended");
+            match &trees.reads {
+                #[cfg(target_os = "linux")]
+                Reads::Mount(server) => {
+                    let ended = server.end_all().await;
+                    tracing::info!("tierstore: hand-off: {ended} mount holders of the trees ended");
+                }
+                // The reads in this process hold their packs through the sessions alone.
+                #[cfg(any(target_os = "macos", test))]
+                Reads::InProcess { .. } => {}
             }
             let letting = trees.clone();
             // Only a let-go that panicked is an error here: what it left is let go by the next.
