@@ -1124,9 +1124,10 @@ So the server must come back on the same endpoint, quickly, and answer the handl
 - **A slow fill** is answered `NFS3ERR_JUKEBOX` or `NFS4ERR_DELAY` after `fs.nfs.jukebox_after` (20 s), and the client retries,
   so one slow upstream does not hold an RPC for the whole fetch. The wait is not shorter because macOS's client sleeps 4, 8, 16
   and then 30 s after each JUKEBOX before it asks again, and a fill that ends while it sleeps waits for the next ask: with a wait
-  of 5 s a fill of 15 s is answered at about 22 s (komira-ai/tierstore#474). Either way the client counts the mount
-  unresponsive while it waits (during a hold of more than about 5 s, or from the second JUKEBOX) until the answer comes, and the
-  mount's dead timeout, more than `fs.fetch_timeout`, bounds that (MP3).
+  of 5 s a fill of 15 s is answered at about 22 s (komira-ai/tierstore#474). The mount is `mutejukebox`, so the client
+  does not count the JUKEBOX answers as the mount unresponsive (without it, it does from the second JUKEBOX until the read is
+  answered otherwise, and a Mac lost its mount so); a hold of more than about 5 s counts only while nothing else on the mount is
+  answered, and the mount's dead timeout, more than `fs.fetch_timeout`, bounds that (MP3).
 
 ## 8. macOS
 
@@ -1184,7 +1185,7 @@ So the core's views (6.6) move out of the Linux design altogether and stay on ma
   was owned by that user (the mount shows `nodev, nosuid, mounted by <user>`) and failed `Operation not permitted` on a root-owned one; a root mount has no `nodev,nosuid`, so a root-run mount gives setuid binaries a chance (Measured: macos E14, where the unprivileged test was run as the admin user `adi` only). Per-user mounts get `nosuid`, which suits a build tree.
   **Who mounts at boot is a config key.** A boot mount made by root loses `nosuid`, so the mount is made by the user the launchd job of `tierstore fs` runs as, which owns the mount point. That user is `fs.nfs.mount_user` (default: the user of the process; a name or a number); the job runs as
   `_tierstore`, the store's account (the fill socket of the earlier layout answered only its own user), and its file leaves the key out, so the
-  mount user is `_tierstore`. The mount point must be owned by it, which the process checks at start and refuses with the owner it found. A root-run process mounts as that user, not as root. The mount helper runs `mount_nfs -o vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,deadtimeout=<fs.nfs.dead_timeout>,port=<fs.nfs.port>,mountport=<fs.nfs.port>` (`deadtimeout`, more than `fs.fetch_timeout`, so that a mount whose server is gone ends instead of making everything that touches it wait; operations.md, "The Mac's mount")
+  mount user is `_tierstore`. The mount point must be owned by it, which the process checks at start and refuses with the owner it found. A root-run process mounts as that user, not as root. The mount helper runs `mount_nfs -o vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,mutejukebox,deadtimeout=<fs.nfs.dead_timeout>,port=<fs.nfs.port>,mountport=<fs.nfs.port>` (`deadtimeout`, more than `fs.fetch_timeout`, so that a mount whose server is gone ends instead of making everything that touches it wait; `mutejukebox`, so that the JUKEBOX answers of reads that wait for fills do not count as a server that is gone; operations.md, "The Mac's mount")
   against `127.0.0.1` once the server listens, and is a retry loop bounded by `fs.nfs.mount_wait`; the key names, defaults and the mount at login-less boot are settled by the pull request that builds them and the farm Mac smoke test (Unmeasured: a boot mount without a login session).
 - **Attribute caching.** The macOS client does not take cache times from replies (Buildbarn's mount code notes that NFSv4
   has no per-reply way to give them [S5]). Within the mount's minimum and maximum, it caches a node's attributes for one

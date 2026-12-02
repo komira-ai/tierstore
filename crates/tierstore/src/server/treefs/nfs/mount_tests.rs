@@ -199,8 +199,8 @@ fn mount_line(path: &std::path::Path, port: u16) -> Vec<String> {
         "/sbin/mount_nfs".to_owned(),
         "-o".to_owned(),
         format!(
-            "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,deadtimeout=90,port={port},\
-             mountport={port}"
+            "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,mutejukebox,deadtimeout=90,\
+             port={port},mountport={port}"
         ),
         "127.0.0.1:/".to_owned(),
         path.display().to_string(),
@@ -663,11 +663,13 @@ const ROUND: [&str; 4] = [
     "unmount(2)",
 ];
 
-/// Asserts that the mount is `hard` and carries `deadtimeout` in whole seconds of
+/// Asserts that the mount is `hard` and `mutejukebox` and carries `deadtimeout` in whole seconds of
 /// `fs.nfs.dead_timeout` (rounded up), and nothing else beside the documented options. Catches a
-/// mount that waits for ever for a server that is gone, and one whose dead timeout is not the
-/// setting (one shorter than `fs.fetch_timeout` would end the mount during a fill the server still
-/// waits for; the config refuses that, see `config_tests.rs`).
+/// mount that waits for ever for a server that is gone, one whose dead timeout is not the setting
+/// (one shorter than `fs.fetch_timeout` would end the mount during a fill the server still waits
+/// for; the config refuses that, see `config_tests.rs`), and one without `mutejukebox`, which the
+/// kernel marks dead while the server answers every request, once reads that wait for fills are
+/// answered `NFS3ERR_JUKEBOX` one after another for longer than the dead timeout.
 #[test]
 fn the_mount_is_hard_and_dies_after_the_dead_timeout_of_the_setting() {
     let (_dir, path, owner) = mountpoint("nfs-mount-dead");
@@ -682,6 +684,7 @@ fn the_mount_is_hard_and_dies_after_the_dead_timeout_of_the_setting() {
         let command = mounter(Fake::new(0), &nfs, &path, owner).mount_command(LOOP, 7);
         let options: Vec<&str> = command[2].split(',').collect();
         assert!(options.contains(&"hard"), "{options:?}");
+        assert!(options.contains(&"mutejukebox"), "{options:?}");
         assert!(!options.contains(&"soft"), "{options:?}");
         assert_eq!(
             options,
@@ -693,6 +696,7 @@ fn the_mount_is_hard_and_dies_after_the_dead_timeout_of_the_setting() {
                 "locallocks",
                 "actimeo=3600",
                 "hard",
+                "mutejukebox",
                 &format!("deadtimeout={seconds}"),
                 "port=7",
                 "mountport=7",
