@@ -3553,6 +3553,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
+ "futures",
  "hex",
  "http-body-util",
  "hyper",
