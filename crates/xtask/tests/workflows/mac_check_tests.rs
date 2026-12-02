@@ -129,7 +129,7 @@ const FILE_DEFECTS: &[(&str, &str, &str)] = &[
         "mac-check.yml check: has continue-on-error",
     ),
     (
-        "      BUCK2_SHA256: 1268fce33fb61273091dd5dd8c60b65de1521a3caa36b88983813e882b7ffd89\n",
+        "      BUCK2_SHA256: 51d209f834c3509bc83024bf4ede62cd907135e7b289b29ed69d763dcde67b04\n",
         "      BUCK2_SHA256: 0268fce33fb61273091dd5dd8c60b65de1521a3caa36b88983813e882b7ffd89\n",
         "mac-check.yml check: env is not exactly farm.yml's buck2 and Zig versions and sums",
     ),

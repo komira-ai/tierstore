@@ -123,6 +123,10 @@
 //!   number of records dropped least recently used first, and nothing else. An entry's
 //!   [`NodeNumber`] is a hash of its directory's number and its place among the sorted children,
 //!   so one path of one tree has one number whatever order it was reached in.
+//! - [`input_tree`] makes the input tree of a job from a tree of those records: the version 2
+//!   list of the paths asked for, the directories above them and the [`ExtraBlob`]s, reading the
+//!   record of each directory on a path (and below a path that is a directory) and no other. It
+//!   writes nothing: the caller stores the bytes create-only under [`InputTree::key`].
 //!
 //! The keys under `_journal/` (the per-node journals of the releases before the entries, which
 //! this release does not apply; their formats stay readable as bytes, see [`decode_journal`]), `_entries/` and `_tiering/` belong to the proxy and the
@@ -179,6 +183,7 @@ mod format_tests;
 mod gate;
 #[cfg(test)]
 mod gate_tests;
+mod input_tree;
 mod journal;
 mod lease;
 #[cfg(test)]
@@ -274,6 +279,7 @@ pub use entry_reconciler::{EntryReconciler, EntryReconcilerConfig, StepReport};
 pub use error::Error;
 pub use faulty::{FaultyBackend, Op};
 pub use gate::{Gate, GateBackend, Phase};
+pub use input_tree::{ExtraBlob, InputTree, InputTreeError, input_tree};
 pub use journal::{
     Checkpoint, JournalEntry, JournalOp, decode_checkpoint, decode_journal, encode_checkpoint,
     encode_journal,

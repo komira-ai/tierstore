@@ -2,7 +2,8 @@
 //!
 //! **Locks.** As in the Linux store: the map of entries is locked while an entry is opened
 //! (making its directory, opening and locking its data file, replaying its journal) or removed
-//! (unlinking its files), and while a holder attaches; never across a read, a write, a sync or a
+//! (unlinking its files) or let go (closing it, which folds its journal), and while a holder
+//! attaches; never across a read, a write, a sync or a
 //! punch of a cell, and the read path never takes it (5.5). The order is: the map of entries, then
 //! the map of holders, then an entry's own locks.
 
@@ -104,6 +105,41 @@ impl InProcStore {
             }
         }
         first
+    }
+
+    /// Lets go of every entry nothing but the store holds: no holder holds it and no other
+    /// reference to it lives (a fill, a read, a pending commit, a mount's open pack). Each is
+    /// closed ([`InProcEntry::close`]) and forgotten, which unlocks its data file, so that another
+    /// process may open the pack; its files stay. The process an update takes over from calls it
+    /// once its successor has the node: a pack it no longer uses is the successor's to open. An
+    /// entry still in use is kept, and let go by a later call once it is not. How many were let
+    /// go.
+    ///
+    /// Under the map of entries, so no [`EntryStore::get`] or [`EntryStore::open`] takes a
+    /// reference to an entry between the look and its removal.
+    ///
+    /// # Errors
+    /// The first error of a close, after every entry was let go: an entry whose close fails is let
+    /// go all the same, as a crash leaves it (its next open replays its journal).
+    pub fn let_go_unused(&self) -> Result<usize, EntryError> {
+        let mut entries = lock(&self.entries);
+        let unused: Vec<PackId> = entries
+            .iter()
+            .filter(|(_, e)| Arc::strong_count(e) == 1 && e.holders() == 0)
+            .map(|(pack, _)| pack.clone())
+            .collect();
+        let let_go: Vec<Arc<InProcEntry>> = unused
+            .iter()
+            .filter_map(|pack| entries.remove(pack))
+            .collect();
+        let mut first = Ok(());
+        for entry in &let_go {
+            let closed = entry.close();
+            if first.is_ok() {
+                first = closed;
+            }
+        }
+        first.map(|()| let_go.len())
     }
 
     /// The store with eviction by punch turned off, as on a volume that cannot punch.

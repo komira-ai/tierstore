@@ -558,6 +558,13 @@ long. So the lock passes in the hand-over:
   sockets close) and lets the writes in
   flight end; when none is left it sends `written`. The new process becomes the writer on `written`, or when the connection
   ends (the old exited or crashed, so it writes nothing more).
+- **The packs of the read path.** Each process has its own entry store over the node's one `packs-v2/`, and a store
+  holds the `flock` of each entry it opened as long as it has it. At `ready` the old process also hands its served trees
+  over (`local_cache/served/hand.rs`): it opens no tree's session again, forgets its sessions, ends every holder of its
+  mount protocol server, commits the cells published so far and lets go of every entry nothing uses (the lock goes with
+  it), and `written` waits for that let-go; an entry still in use then (a fill, a drained GET's read) is let go by the
+  evictor's next pass once it is not. So the successor, which serves the mount provider from `written`, opens the packs
+  of the trees the old one served rather than having its `open-pack` refused until the old process exits.
 - **A successor that dies after `ready`.** Its descriptor of the lock closes with it, and the old process, which writes
   nothing new any more, is the lock's only holder. The old keeps the connection open until it exits; when it ends early,
   the old lets its cache writes in flight end (as before `written`) and then unlocks (the only `flock(LOCK_UN)` of the
@@ -651,8 +658,9 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
   its start is done). The mount's `deadtimeout` (`fetch_timeout` plus `drain_wait` plus 20 s, 90 s by default) must stay above the pause:
   the load refuses a `params.nfs.dead_timeout` that is not more than `params.nfs.drain_wait` and `params.fetch_timeout`
   together (the drain, and the hold, which waits for an answer of the cache), and the margin above that sum is for what
-  nothing in the file bounds (the exec, the opening of the cache). Repeated `NFS3ERR_JUKEBOX` answers do not help: the
-  client counts them as unresponsive too (`mutejukebox` in `mount_nfs(8)`).
+  nothing in the file bounds (the exec, the opening of the cache). Repeated `NFS3ERR_JUKEBOX` answers did not help while
+  the mount was made without `mutejukebox` (`mount_nfs(8)`): the client counted them as unresponsive too. The mount
+  carries it now, so that reads that wait for fills do not make a served mount dead (operations.md, "The Mac's mount").
 - **Compared with today**, where every update boots the fs job out (which unmounts: `launchd/fs.rs`), and every job that
   holds a tree then fails, this is a pause instead of a loss.
 - **Compared with Linux**, it is weaker in two ways. There is a gap: nothing is accepted from step 2 to the end of step 4

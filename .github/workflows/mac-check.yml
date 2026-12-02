@@ -52,8 +52,8 @@ jobs:
       # For farm-connect's tailnet join alone: the OIDC token the farm's network trusts.
       id-token: write
     env:
-      BUCK2_VERSION: 2026-09-15
-      BUCK2_SHA256: 1268fce33fb61273091dd5dd8c60b65de1521a3caa36b88983813e882b7ffd89
+      BUCK2_VERSION: 2026-11-15
+      BUCK2_SHA256: 51d209f834c3509bc83024bf4ede62cd907135e7b289b29ed69d763dcde67b04
       # The Zig komira builds assert_remote with (its toolchain `zig_next`).
       ZIG_VERSION: 0.15.2
       ZIG_SHA256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239

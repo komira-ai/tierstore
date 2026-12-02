@@ -19,6 +19,7 @@ use tierstore_fetch_api::fake::FakeEngine;
 use tierstore_fetch_api::ids::CellRun;
 #[cfg(target_os = "linux")]
 use tierstore_fetch_api::list::NodeIndex;
+use tierstore_journal::{CommitPolicy, Committer};
 #[cfg(target_os = "linux")]
 use tierstore_metrics::FirstTouch;
 #[cfg(target_os = "linux")]
@@ -45,6 +46,8 @@ pub(in crate::server) struct Served {
     pub trees: Arc<ServedTrees>,
     pub engine: Arc<FakeEngine>,
     pub store: Arc<InProcStore>,
+    /// The committer the trees commit with before they let entries go.
+    pub committer: Arc<Committer>,
     pub fetch: Arc<Fetch>,
     /// The node cache families (read by the Linux tests of the mount provider).
     #[cfg(target_os = "linux")]
@@ -54,7 +57,15 @@ pub(in crate::server) struct Served {
     pub touches: Arc<FirstTouch>,
     /// The clock of the trees: their Prepares are stamped on it.
     pub clock: ManualClock,
-    _dir: TestDir,
+    /// The directory of the read path, shared with every [`Served::beside`] of these trees.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "kept for its drop; only the Linux `beside` reads it"
+        )
+    )]
+    dir: Arc<TestDir>,
 }
 
 impl Served {
@@ -63,26 +74,38 @@ impl Served {
     /// of the caller.
     #[cfg(target_os = "linux")]
     pub(in crate::server) fn new(name: &str, budget: u64, free: u64) -> Self {
-        Self::with(name, budget, free, |parts| {
+        let dir = Arc::new(TestDir::under(std::env::temp_dir(), name));
+        Self::with(dir, budget, free, |parts| {
+            ServedTrees::new(parts).expect("served trees")
+        })
+    }
+
+    /// Trees served through the mount protocol as [`Served::new`] makes them, by a second instance
+    /// over the read path of these: a store, an engine and an admission of its own over the same
+    /// `packs-v2/`, as the instance that an update starts has beside the one it takes over from.
+    #[cfg(target_os = "linux")]
+    pub(in crate::server) fn beside(&self, budget: u64, free: u64) -> Self {
+        Self::with(self.dir.clone(), budget, free, |parts| {
             ServedTrees::new(parts).expect("served trees")
         })
     }
 
     /// Trees served in this process (the NFS front, 5.6), as [`Served::new`] makes them.
     pub(in crate::server) fn in_process(name: &str, budget: u64, free: u64) -> Self {
-        Self::with(name, budget, free, ServedTrees::in_process)
+        let dir = Arc::new(TestDir::under(std::env::temp_dir(), name));
+        Self::with(dir, budget, free, ServedTrees::in_process)
     }
 
-    /// Trees made by `make` over a read path as [`Served::new`] says.
+    /// Trees made by `make` over a read path in `dir` as [`Served::new`] says.
     fn with(
-        name: &str,
+        dir: Arc<TestDir>,
         budget: u64,
         free: u64,
         make: impl FnOnce(ServedParts) -> ServedTrees,
     ) -> Self {
-        let dir = TestDir::under(std::env::temp_dir(), name);
         let store = Arc::new(InProcStore::new(dir.path(), None).expect("an entry store"));
         let engine = Arc::new(FakeEngine::new());
+        let committer = Arc::new(Committer::new(CommitPolicy::default()));
         let registry = Metrics::new("test");
         let fetch = registry
             .fetch_engine(&FetchEngineConfig { drives: Vec::new() })
@@ -95,6 +118,7 @@ impl Served {
         let trees = make(ServedParts {
             entries: store.clone(),
             store: store.clone(),
+            committer: committer.clone(),
             engine: engine.clone(),
             admission: Admission::new(store.clone(), free, EvictConfig::new(budget), cache.clone()),
             fetch: fetch.clone(),
@@ -107,13 +131,14 @@ impl Served {
             trees: Arc::new(trees),
             engine,
             store,
+            committer,
             fetch,
             #[cfg(target_os = "linux")]
             cache,
             #[cfg(target_os = "linux")]
             touches,
             clock,
-            _dir: dir,
+            dir,
         }
     }
 
