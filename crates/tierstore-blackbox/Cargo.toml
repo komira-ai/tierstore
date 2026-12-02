@@ -59,6 +59,8 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-mu
 tonic = { workspace = true, features = ["codegen"] }
 
 [dev-dependencies]
+# The body of the create-only PUT that names another digest (tests/tree_records.rs).
+futures.workspace = true
 # The provider's server trait, for the provider the tests serve on a socket of their own.
 tierstore-trees-api = { workspace = true, features = ["server"] }
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
