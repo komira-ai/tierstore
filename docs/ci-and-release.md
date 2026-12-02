@@ -635,7 +635,8 @@ holds the automatic release only: a person can release a fix while the slow test
 release as a draft at the commit, reads its assets back and publishes it, which creates the tag.
 GitHub's release list may not show a draft made a moment ago: the read-back lists the releases
 again, up to twelve reads 10 s apart, until it shows a draft of the tag, and judges that draft's
-assets then; a draft that never shows up, or holds other files, is deleted and the job fails.
+assets then; a draft that never shows up, or holds other files, is deleted and the job fails, and
+so is every draft of the tag when the list shows more than one.
 A create that GitHub answers with a server error (HTTP 5xx) is tried again, up to three times in
 all, after removing any draft it left; a client error (HTTP 4xx) fails the job at once. A tag
 or release that exists is refused, and so is a commit that the highest release tag already

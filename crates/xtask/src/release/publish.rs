@@ -139,8 +139,9 @@ pub(super) const READBACK_READS: u32 = 12;
 /// See [`READBACK_READS`].
 const READBACK_PAUSE: Duration = Duration::from_secs(10);
 
-/// The drafts of `tag` the release list shows at the first of up to [`READBACK_READS`] reads
-/// that shows any, [`READBACK_PAUSE`] apart, and the number of that read (or none, and the last).
+/// Reads the release list up to [`READBACK_READS`] times, [`READBACK_PAUSE`] apart, until it
+/// shows a draft of `tag`: the drafts of the first read that shows any (none after the last
+/// read), with that read's number.
 fn read_back(
     gh: &dyn Gh,
     pause: &dyn Fn(Duration),
