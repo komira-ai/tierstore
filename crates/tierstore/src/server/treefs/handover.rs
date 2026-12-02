@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use crate::server::handoff::{Claim, Mount};
 
+use super::mount_lock::Held;
 use super::run::Running;
 use super::sd::{FUSE_NAME, Manager};
 
@@ -59,16 +60,18 @@ pub(super) type Stuck = Arc<dyn Fn(&std::io::Error) + Send + Sync>;
 /// The mount of `running`, served with `settings`, as the one hand-over offers it
 /// (`server/handoff/`: `take 1`, `ready`, `mount`): shared and quiesced at `ack`, resumed when the
 /// taker does not complete, within `settings.handoff_wait`, and at `ready` given up for good, with
-/// the descriptor's entry of `manager`'s store removed. `claim` tells the instance's `serve` that
-/// the mount was given up. A resume that cannot serve the mount again calls `stuck` with the
-/// error: the start stops the process there, so that its unit is started again and adopts the
-/// descriptor from its store.
+/// the descriptor's entry of `manager`'s store removed and this process's descriptor of the lock
+/// of the mount, `lock`, dropped (the taker holds its own, which the offer sends). `claim` tells
+/// the instance's `serve` that the mount was given up. A resume that cannot serve the mount again
+/// calls `stuck` with the error: the start stops the process there, so that its unit is started
+/// again and adopts the descriptor from its store.
 pub(in crate::server) fn offered(
     running: &Arc<Running>,
     settings: &super::config::FsSettings,
-    manager: Manager,
+    (manager, lock): (Manager, Held),
     (stuck, claim): (Stuck, Arc<Claim>),
 ) -> Mount {
+    let shared = lock.clone();
     // Weak: the offer that holds these does not keep the mount's state alive, so a process that
     // ends its service of the mount (a hang, a stop) takes it whole whatever the offer is doing.
     let weak = Arc::downgrade(running);
@@ -77,6 +80,7 @@ pub(in crate::server) fn offered(
         mountpoint: settings.mountpoint.clone(),
         control: settings.control_socket.clone(),
         share: Arc::new(move || alive(&sharing)?.share()),
+        lock: Arc::new(move || shared.share()),
         quiesce: Arc::new(move || drop(alive(&quiescing).map(|running| running.quiesce()))),
         resume: Arc::new(move || {
             let resumed = alive(&resuming).map(|running| running.resume());
@@ -87,6 +91,7 @@ pub(in crate::server) fn offered(
             if let Err(why) = manager.unstore(FUSE_NAME) {
                 tracing::warn!("tierstore: the descriptor's store entry was not removed: {why}");
             }
+            lock.drop_own();
         }),
         wait: settings.handoff_wait,
         claim,

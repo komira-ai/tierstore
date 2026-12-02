@@ -13,6 +13,8 @@ fn node(cache: &Path) -> Node {
         upstream: "127.0.0.1:4567".to_owned(),
         max_placements: None,
         fs: true,
+        s3_port: 0,
+        handoff: false,
         uid: 1000,
         gid: 1001,
     }
@@ -160,4 +162,32 @@ fn a_node_without_fs_has_no_fs_interface_and_no_provider() {
     assert!(without.contains("params = { addresses = [\"127.0.0.1:0\"] }\n\n[server]\n"));
     let mounts = "\n[[interface]]\ntype   = \"mount-provider\"\nparams = { socket = \"/s/t0/provider.sock\" }\n\n[[interface]]\ntype = \"fs\"\n[interface.params]\nmountpoint   = \"/s/t0/fs\"\nruntime_dir  = \"/s/t0/fsrun\"\nclient_group = \"1001\"\nowner        = \"1000:1001\"\n";
     assert_eq!(with.replacen(mounts, "", 1), without);
+}
+
+/// Asserts that a node of a switch listens on the port it is given and names the hand-over socket
+/// in `[server]`, and that a node of no switch has neither.
+#[test]
+fn a_node_of_a_switch_has_its_port_and_its_handover_socket() {
+    let paths = Paths::of(Path::new("/s/switch"));
+    let mut node = node(Path::new("/s/switch/cache"));
+    let plain = node.text(&paths);
+    assert!(!plain.contains("handoff_socket"));
+    node.s3_port = 41234;
+    node.handoff = true;
+    let text = node.text(&paths);
+    assert!(text.contains("params = { addresses = [\"127.0.0.1:41234\"] }\n"));
+    assert!(text.contains(
+        "drain_deadline  = \"10s\"\nhandoff_socket  = \"/s/switch/handoff.sock\"\n\n[local_cache]\n"
+    ));
+    assert_eq!(paths.handoff, Path::new("/s/switch/handoff.sock"));
+}
+
+/// Asserts that a free port is one the system chose for a loopback listener, never 0 (which a
+/// node file would read as "any port", so that two instances could not share it). The port is
+/// not bound again here: another test running beside this one may take it once it is freed.
+#[test]
+fn a_free_port_is_one_the_system_chose() {
+    for _ in 0..2 {
+        assert_ne!(free_port().unwrap(), 0);
+    }
 }

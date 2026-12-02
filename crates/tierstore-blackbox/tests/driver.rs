@@ -43,6 +43,8 @@ fn driver(scratch: &Path, flags: &[&str]) -> Output {
         .arg(support::FAKE_S3)
         .arg("--scratch")
         .arg(scratch)
+        // The cases run where the test runs: a host that cannot make a namespace runs them too.
+        .arg("--in-namespace")
         .args(flags);
     run(&mut command)
 }
@@ -222,4 +224,31 @@ fn a_root_runs_the_case_with_no_mount_with_the_programs_it_finds() {
         )),
         "{said}"
     );
+}
+
+/// Asserts that a run of a case that mounts, outside the namespaces of its own and as an
+/// ordinary user, runs no case itself: it runs again under `unshare` (which a host may refuse,
+/// or which may be missing), and here, with programs that are not there, that run fails too, so
+/// the driver fails whatever the host allows, and no case is reported as passed. Catches a
+/// driver that runs the mounting cases where they cannot mount.
+#[test]
+fn a_mounting_case_outside_its_namespaces_is_run_again_and_not_here() {
+    let temp = std::env::temp_dir();
+    let (dir, _) = TestDir::for_socket(
+        &[temp.as_path(), Path::new(support::SCRATCH)],
+        "driver-namespace",
+        "provider.sock",
+    );
+    let missing = dir.path().join("missing");
+    let out = run(Command::new(support::DRIVER)
+        .arg("--tierstore")
+        .arg(&missing)
+        .arg("--fake-s3")
+        .arg(&missing)
+        .arg("--scratch")
+        .arg(dir.path())
+        .args(["--case", "restart"]));
+    assert!(!out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(!said.contains("PASS"), "{said}");
 }

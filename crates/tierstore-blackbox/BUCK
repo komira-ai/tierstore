@@ -38,6 +38,38 @@ blackbox_test(
     driver = ":driver",
 )
 
+# The driver of `:switch`: the same two programs, the one case `switch` (`--case switch`, then the root the runner appends).
+blackbox_driver(
+    name = "switch_driver",
+    bins = ":bin",
+    cases = ["switch"],
+)
+
+# A job reading through the mount while tierstore is switched by each way a host switches it (`switch`, README.md): the update hook's hand-over,
+# `systemctl restart`, a crash and its restart, and hostkeeper's force with both units started or only the live one. The driver runs the node as the
+# two units `tierstore@a` and `tierstore@b`, each with a notify socket and a descriptor store of one, and fails a way when a read through the mount
+# fails while /readyz answers 200 (a dead mount behind a ready node), or when no tree is read within the agent's budget. The node opens /dev/fuse and
+# mounts in a user and a mount namespace the driver makes for it (`unshare --user --map-root-user --mount`), so the job is an ordinary user with
+# `devices = ["fuse"]` and nothing else. The farm does not yet pass /dev/fuse to a job (buildrules' rules/blackbox README, "A FUSE mount"; the farm's
+# `fuse-jobs`), so until it does this target is red on the farm for that reason, and it is in no workflow. Its pin is the latest release's .deb
+# (v0.3.231), which fails the `force` way (the second instance started at once aborts and detaches the first one's mount, which goes on to answer
+# /readyz 200); a release passes its own package with `-c blackbox.tierstore_url=... -c blackbox.tierstore_sha256=... -c blackbox.tierstore_size=...`.
+blackbox_test(
+    name = "switch",
+    # The farm's one base image, as `released` has it.
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [
+        {
+            "url": "https://github.com/komira-ai/tierstore/releases/download/v0.3.231/tierstore_0.3.231_amd64.deb",
+            "sha256": "9021671ae5bebbbaf77e5b95d27685f10b3ea01e7826eadf49148dad44d562bf",
+            "size": 8559034,
+            "candidate": "tierstore",
+        },
+    ],
+    devices = ["fuse"],
+    driver = ":switch_driver",
+)
+
 # The release's macOS build as a black-box test on a farm Mac (`buck2 test`; README.md, "The Mac check"): the release's macOS tarball (`tierstore`)
 # and the archive of the check (`tierstore-mac-check/tierstore-mac-check`) put onto a fresh root in the job's directory, and the check run from
 # it with that root, as the job's account (not root), with Unix sockets and mounts below the job's directory. release.yml's `check-mac` runs it

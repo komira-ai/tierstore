@@ -420,6 +420,15 @@ start runs it, and that the take is the one hand-over of 3.1:
       `discard_dead_mount` does a `stat` and acts only on `ENOTCONN`). Such a mount has no server: nothing answered the
       hand-over and the store had nothing. Abort its connection and detach it, make the mount point, open `/dev/fuse`,
       `mount(2)`, and put the descriptor in the store (`FDSTORE=1`, `FDNAME=fuse`, and wait for the barrier, as today).
+
+   Steps ii and iii are taken only while the start holds the lock of the mount, `<fs.runtime_dir>/mount.lock`
+   (`server/treefs/mount_lock.rs`), which the process that serves the mount holds from before it adopts or makes it, and
+   hands over with the mount in 3.1 (the `mount-lock <path>` line): nothing answering the hand-over and an empty store do
+   not prove that no process serves the mount, since an instance started at the same time binds its hand-over socket only
+   after it has its mount. A start that finds the lock held asks the hand-over again, every second, until the holder hands
+   the mount over or ends. Every mount of this file system stacked at the mount point is aborted and detached in step iii,
+   the table read again after each, down to a mount of another file system. A kept descriptor whose connection the kernel
+   aborted (its device says so to `poll(2)`) is not adopted in step ii: it is taken out of the store, and step iii follows.
 3. Open the cache (read-only until it holds the lock), take or bind the S3 and OCI sockets (in the same conversation, for a take), make the file system's state ready (the tree
    table, the attachments made again from their manifests, the control socket or, for a take, the one received, the put
    directory's stage and journal), start the session (the `INIT` handshake of a fresh mount, or the recorded `INIT` reply
@@ -688,6 +697,17 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
   agent records as an unreadable input (`crun/fs/kernel.rs`: `unreadable`) and fails as an infrastructure failure; that
   happens only after the node lost every holder, as today.
 - **If the process keeps failing to start**: the unit has no start limit, so it is never left failed and systemd does not drop the store; it is started again after a wait that grows from 2 s to 60 s, the connection stays open while it is down, and the start that comes back mounts afresh only when no holder of the store is left.
+- **Two instances started at once** (a host updater's force starts every unit it lists, and a boot starts both instances,
+  which no marker holds back): the start's turn (a lock beside the hand-over socket, held until the start has bound its
+  control socket) makes the second wait for the first, which then takes the mount from it as an update does. Where both
+  find no one on the hand-over socket and an empty store all the same, the lock of the mount (2.3) decides it: the first
+  to take it adopts or makes the mount, and the other asks the hand-over again until the first binds its socket. Before
+  the lock, the second aborted the mount the first served.
+- **A dead mount is never behind a ready process.** The watch of the mount (`server/treefs/health.rs`) looks every 5 s, and
+  once before `READY=1`, at the device (`poll(2)` says when the kernel aborted the connection) and at the table of mounts
+  (the connection the start found at the mount point must be the one shown there): an aborted connection ends the process
+  with status 1 (the unit mounts afresh), and a mount point that does not show the connection makes `/readyz` answer 503
+  with the reason until it does. The look never goes through the mount point (decision 2).
 
 ### 3.6 What the hook does
 
