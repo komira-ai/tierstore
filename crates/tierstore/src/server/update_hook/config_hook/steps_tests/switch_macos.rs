@@ -346,7 +346,7 @@ fn a_mac_switch_that_listens_otherwise_goes_on_and_a_refused_one_notes_nothing()
     let mut past = Record::idle(None);
     past.updating = true;
     past.to = Some(PathBuf::from(super::PKG_NEW));
-    past.version = Some(mac::OLD_VERSION.to_owned());
+    past.version = Some("1.1.0".to_owned());
     node.fake
         .set_record(&past.with(super::super::super::Marker::Swapped));
     let done = node.step(Prepare, &mac_update());

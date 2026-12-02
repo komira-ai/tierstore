@@ -419,42 +419,6 @@ impl Record {
         }
     }
 
-    /// The previous release `params` name when this record is of an update that a force left:
-    /// the update is in flight past its cutover (markers set) and not committed, it is not the
-    /// update `params` name, and `current`, which the params' previous release names, is a third
-    /// release, neither the update's staged release (`to`) nor the one it started from (`from`).
-    /// During a real update `current` names `from` (before its cutover, and after its rollback) or
-    /// `to` (from its cutover on), so a third release can only be one a force put there, with no
-    /// step of the hook. `None` for any other record, and for one that an older release's way back
-    /// goes through (`fs_next`, `fs_switch`) or that applies a reload in place: those keep the
-    /// refusals of [`Record::stale`].
-    pub(super) fn left_by_a_force<'p>(&self, params: &'p Params) -> Option<&'p Previous> {
-        if !self.updating
-            || self.committed()
-            || self.markers.is_empty()
-            || self.is_of(params)
-            || self.fs_next.is_some()
-            || self.fs_switch
-            || self.reload.is_some()
-        {
-            return None;
-        }
-        let previous = params.previous.as_ref()?;
-        let current = Some(previous.release.as_path());
-        (current != self.to.as_deref() && current != self.from.as_deref()).then_some(previous)
-    }
-
-    /// The record of a host with no update in flight, as a step that found a force's record
-    /// leaves it: `serving` is the instance that serves (`None` on launchd, whose one job has no
-    /// letter), and the keys of the earlier two-process layout stay as they are, so that
-    /// `prepare` still refuses a node that has not left it.
-    pub(super) fn adopting(&self, serving: Option<Instance>) -> Record {
-        Record {
-            fs_live: self.fs_live,
-            ..Record::idle(serving)
-        }
-    }
-
     /// The update on record that a force ended, as a step of the update `params` name finds it,
     /// with what the step says of it: `None` unless the params say `updater.after_force`.
     ///

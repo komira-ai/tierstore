@@ -47,12 +47,7 @@
 //! `cleanup`, `prepare` or `restore`, whichever comes first. A record of another update, in flight
 //! and not committed, that returns the host to the params' previous release is one whose updater
 //! is gone: a `prepare` that finds it past its cutover, and a `rollback`, roll it back first with
-//! the params it was written under, then do their own step (`Record::stale`). A record of an
-//! update in flight past its cutover, not committed, with `current` naming a third release (a
-//! release hostkeeper's force put there with no step of the hook, which restarted the units on
-//! it), is adopted by a `prepare` and a `rollback` when exactly one instance runs and answers that
-//! release: the record is saved at rest with that instance as the one that serves, and the step
-//! goes on (`Record::left_by_a_force`). Any other record of another update is refused as before.
+//! the params it was written under, then do their own step (`Record::stale`).
 //!
 //! A force runs no step of an update. A `prepare`, `rollback` or `restore` whose params say
 //! `updater.after_force` (hostkeeper's mark of a force since the hook last ran a step of an update
@@ -78,7 +73,6 @@
 mod boot;
 mod cleanup;
 mod cutover;
-mod forced;
 mod prepare;
 mod rollback;
 mod verify;
@@ -286,10 +280,7 @@ fn dispatch(
 /// `prepare` over a record whose `cutover` never swapped (it prepares over it, as before), a
 /// `cutover`, `verify` or `cleanup` (hostkeeper runs them only after a `prepare` of their own
 /// update succeeded, so another update's record there is a second order racing the first), and a
-/// record that [`Stale::Kept`] keeps, which a `rollback` refuses with why. A kept record that a
-/// force left ([`forced::adopt`]: `current` names a third release, and the one instance that runs
-/// answers it) is not kept: it is adopted, saved at rest with that instance serving, and the step
-/// runs on it.
+/// record that [`Stale::Kept`] keeps, which a `rollback` refuses with why.
 fn past_a_stale(
     c: &Ctx<'_, '_>,
     step: Step,
@@ -306,20 +297,12 @@ fn past_a_stale(
     }
     match record.stale(params) {
         Stale::Not => None,
-        Stale::Kept(why) => match forced::adopt(c, params, record) {
-            Err(done) => Some(Err(done)),
-            Ok(Some((at_rest, note))) => Some(
-                dispatch(c, step, params, Some(&at_rest))
-                    .map(|done| led_by(done, &note))
-                    .map_err(|done| led_by(done, &note)),
-            ),
-            Ok(None) => (step == Step::Rollback).then(|| {
-                let mut done = another_update(record, params);
-                let said = done.report.detail.take().unwrap_or_default();
-                done.report.detail = Some(format!("{said}: {why}"));
-                Err::<Done, Done>(done)
-            }),
-        },
+        Stale::Kept(why) => (step == Step::Rollback).then(|| {
+            let mut done = another_update(record, params);
+            let said = done.report.detail.take().unwrap_or_default();
+            done.report.detail = Some(format!("{said}: {why}"));
+            Err::<Done, Done>(done)
+        }),
         Stale::Own(own) => Some(
             old_layout::refuse_record(record)
                 .and_then(|()| roll_back_first(c, step, params, record, &own.params)),
