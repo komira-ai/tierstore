@@ -106,7 +106,12 @@ fn fresh_start() {
     until_ready(&manager);
     assert_eq!(
         manager.texts(),
-        ["FDSTORE=1\nFDNAME=fuse", "BARRIER=1", "READY=1"]
+        [
+            "FDSTOREREMOVE=1\nFDNAME=fuse",
+            "FDSTORE=1\nFDNAME=fuse",
+            "BARRIER=1",
+            "READY=1"
+        ]
     );
     assert_eq!(manager.take_fds("FDSTORE=1\nFDNAME=fuse").len(), 1);
     assert!(mounted(&rig.mountpoint));
@@ -367,16 +372,36 @@ fn a_restart_on_a_connection_the_kernel_does_not_show_is_served_unwatched() {
 /// store, its connection is aborted and detached where there is a mount, and the mount is made afresh.
 #[test]
 fn a_descriptor_whose_state_cannot_be_read_is_dropped_and_the_mount_made_afresh() {
-    with_fuse(|| dropped_and_remade(false));
+    with_fuse(|| dropped_and_remade(Kept::NoRecord));
 }
 
 /// Asserts the same for a descriptor number that is not open in the process.
 #[test]
 fn a_descriptor_that_cannot_be_taken_is_dropped_and_the_mount_made_afresh() {
-    with_fuse(|| dropped_and_remade(true));
+    with_fuse(|| dropped_and_remade(Kept::NotOpen));
 }
 
-fn dropped_and_remade(bogus: bool) {
+/// Asserts the same for a descriptor whose connection the kernel aborted (here the stand-in says
+/// so, as the device of an aborted connection does), though its state is there to serve it from:
+/// a start that adopted it would serve a connection that answers every request `ENOTCONN`, and
+/// answer `/readyz` 200 over it. Catches a start that serves an aborted connection.
+#[test]
+fn a_descriptor_whose_connection_was_aborted_is_dropped_and_the_mount_made_afresh() {
+    with_fuse(|| dropped_and_remade(Kept::Aborted));
+}
+
+/// What is wrong with a descriptor the service manager kept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// No state was left to serve it from.
+    NoRecord,
+    /// The number is not open in the process.
+    NotOpen,
+    /// The kernel aborted its connection.
+    Aborted,
+}
+
+fn dropped_and_remade(kept: Kept) {
     let _one_at_a_time = SIGNALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -389,9 +414,21 @@ fn dropped_and_remade(bogus: bool) {
     let kernel = kernel_of(&rig, &info);
     std::fs::create_dir_all(kernel.connections.join("79")).unwrap();
     let manager = FakeManager::start(&rig.dir.path().join("notify.sock"));
-    // No record was left, so the descriptor cannot be served; or it is not a descriptor.
+    // No record was left, so the descriptor cannot be served; or it is not a descriptor; or its
+    // connection was aborted, with the state there.
     let (device, _kernel) = fakedev::pair();
-    let number = if bogus { i32::MAX } else { device.as_raw_fd() };
+    if kept == Kept::Aborted {
+        let record = Record::first(fakedev::outcome(true), "mount-1".to_owned());
+        init_record::write(&rig.runtime, &record).unwrap();
+        let _table = crate::server::treefs::table::TreeTable::create(&rig.runtime).unwrap();
+        let copy = std::os::unix::net::UnixDatagram::from(device.try_clone().unwrap());
+        copy.shutdown(std::net::Shutdown::Both).unwrap();
+    }
+    let number = if kept == Kept::NotOpen {
+        i32::MAX
+    } else {
+        device.as_raw_fd()
+    };
     let platform = platform(&manager, Some(number), kernel.clone());
     let mine = settings.clone();
     let calls = rig.calls();
@@ -400,6 +437,7 @@ fn dropped_and_remade(bogus: bool) {
     assert_eq!(
         manager.texts(),
         [
+            "FDSTOREREMOVE=1\nFDNAME=fuse",
             "FDSTOREREMOVE=1\nFDNAME=fuse",
             "FDSTORE=1\nFDNAME=fuse",
             "BARRIER=1",
@@ -524,4 +562,35 @@ fn unreachable_manager() {
     sigterm();
     thread.join().unwrap().unwrap();
     detach(&rig.mountpoint);
+}
+
+/// Asserts that a taker of the one hand-over refuses, before its `ack`, a device whose connection
+/// the kernel aborted (the running instance then keeps it, and its watch ends it), and stores a
+/// live one, taking out what its store held under the name first. Catches a taker that takes over
+/// an aborted connection, or whose store, full of an older descriptor, refuses the new one.
+#[test]
+fn a_taker_refuses_an_aborted_device_and_replaces_what_its_store_held() {
+    let rig = Rig::new("tfs-launch-prepare", sample());
+    let settings = rig.settings();
+    let record = Record::first(fakedev::outcome(true), "mount-1".to_owned());
+    init_record::write(&rig.runtime, &record).unwrap();
+    let _table = crate::server::treefs::table::TreeTable::create(&rig.runtime).unwrap();
+    let manager = FakeManager::start(&rig.dir.path().join("notify.sock"));
+    let store = Manager::new(Some(manager.socket().as_os_str()));
+    let (live, _far) = fakedev::pair();
+    super::prepare(&settings, &store, &live).unwrap();
+    assert_eq!(
+        manager.texts(),
+        [
+            "FDSTOREREMOVE=1\nFDNAME=fuse",
+            "FDSTORE=1\nFDNAME=fuse",
+            "BARRIER=1"
+        ]
+    );
+    let (dead, _far) = fakedev::pair();
+    let copy = std::os::unix::net::UnixDatagram::from(dead.try_clone().unwrap());
+    copy.shutdown(std::net::Shutdown::Both).unwrap();
+    let refused = super::prepare(&settings, &store, &dead).unwrap_err();
+    assert_eq!(refused, "the offered connection was aborted by the kernel");
+    assert_eq!(manager.texts().len(), 3, "nothing more is stored");
 }

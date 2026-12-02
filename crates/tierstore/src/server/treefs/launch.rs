@@ -12,12 +12,14 @@
 //!    a process that died or was stopped: it is served from the recorded outcome, and where the
 //!    kernel can send requests again (`FUSE_HAS_RESEND`) it is asked to send those the process
 //!    before read and did not answer; where it cannot, `fs.recover_wait` bounds the wait for them
-//!    (`recover.rs`). A descriptor whose state cannot be read is taken out of the store and the
-//!    mount is made afresh, which aborts its connection, so that no job hangs on it.
+//!    (`recover.rs`). A descriptor whose connection the kernel aborted, or whose state cannot be
+//!    read, is taken out of the store and the mount is made afresh, which aborts its connection,
+//!    so that no job hangs on it.
 //! 2. Otherwise the mount is made, and the descriptor is put in the manager's store. A mount of
 //!    this file system that the kernel's table of mounts shows at the mount point has no process
-//!    serving it by then: it is aborted and detached first, and the mount point is not looked at
-//!    (`run.rs`).
+//!    serving it by then (the start holds the lock of the mount, `mount_lock.rs`, which the
+//!    process that serves a mount holds): each is aborted and detached first, and the mount point
+//!    is not looked at (`run.rs`).
 //!
 //! None of these waits for the announcement of the mount's placements to the node's
 //! cache: a thread of the core tells it the placements once the cache takes the write role
@@ -27,7 +29,8 @@
 //! The manager is then told the unit is ready, and the process serves until SIGTERM or SIGINT
 //! (it leaves the mount for the store to keep, where there is a manager; it unmounts where there is
 //! none), until a successor has taken the mount (status 0), or until the connection had to be
-//! aborted (status 1: the unit starts again).
+//! aborted (status 1: the unit starts again), either because requests stayed unanswered after a
+//! restart or because the watch of the mount found it aborted (`health.rs`).
 
 use std::os::fd::AsFd as _;
 use std::sync::Arc;
@@ -36,6 +39,7 @@ use tsfuse::abi::InitFlags;
 
 use super::config::FsSettings;
 use super::fills::Calls;
+use super::health;
 use super::recover;
 use super::run::{Kernel, Prepared, Running};
 use super::sd::{self, FUSE_NAME, Manager, Stored};
@@ -64,6 +68,9 @@ pub(super) struct Started {
     pub running: Arc<Running>,
     /// Receives when the watch of a restart has aborted the connection.
     pub hung: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// The number of the connection, as the kernel's table showed the mount of this file system at
+    /// the mount point once the start had it; none where it showed none.
+    pub connection: Option<u64>,
 }
 
 /// Serves the connection of the descriptor the service manager kept, and starts the watch of a
@@ -77,6 +84,17 @@ fn adopt_stored(
         what: "taking the descriptor of the store".to_owned(),
         source,
     })?;
+    // A connection the kernel aborted (a fresh start of another instance aborted its mount while
+    // no process read it) answers nothing again: it is not served, and a mount is made.
+    if !health::connected(&device).unwrap_or(true) {
+        return Err(StartError::Io {
+            what: "serving the descriptor of the store".to_owned(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "the kernel aborted its connection",
+            ),
+        });
+    }
     let prepared = Prepared::load(settings)?;
     let running = Running::adopt((settings, reach), prepared, device, (None, true))?;
     // A kernel that can send the requests again and refused to has left them as unanswered as
@@ -122,6 +140,9 @@ pub(super) fn prepare(
     device: &std::os::fd::OwnedFd,
 ) -> Result<(), String> {
     Prepared::load(settings).map_err(|why| why.to_string())?;
+    if !health::connected(device).unwrap_or(true) {
+        return Err("the offered connection was aborted by the kernel".to_owned());
+    }
     manager
         .store(FUSE_NAME, device.as_fd())
         .and_then(|()| manager.barrier())
@@ -144,7 +165,14 @@ pub(super) async fn start(
         match adopt_stored((settings, reach), (stored, &platform.kernel)) {
             Ok((running, hung)) => {
                 let _ = steps.done("serving the descriptor the service manager kept");
-                return Ok(Started { running, hung });
+                let connection = platform
+                    .kernel
+                    .tierstore_connection_of(&settings.mountpoint);
+                return Ok(Started {
+                    running,
+                    hung,
+                    connection,
+                });
             }
             Err(why) => {
                 // The fresh start below aborts and detaches the mount of the descriptor.
@@ -162,9 +190,13 @@ pub(super) async fn start(
         tracing::warn!("tierstore fs: the descriptor is not in the manager's store: {why}");
     }
     let _ = steps.done("making the mount");
+    let connection = platform
+        .kernel
+        .tierstore_connection_of(&settings.mountpoint);
     Ok(Started {
         running: Arc::new(running),
         hung: None,
+        connection,
     })
 }
 
@@ -202,7 +234,7 @@ async fn run(
     // The handlers are in place before the mount is: a signal after it is never lost.
     let mut signals = Signals::install()?;
     let mut steps = Steps::new(Arc::clone(&platform.clock));
-    let Started { running, hung } = start((settings, reach), &platform, &mut steps).await?;
+    let Started { running, hung, .. } = start((settings, reach), &platform, &mut steps).await?;
     let manager = &platform.manager;
     tracing::info!("tierstore fs: ready after {} ms", steps.total());
     if let Err(why) = manager.ready() {

@@ -7,7 +7,9 @@
 //! preparation is unmade; the next Prepare or Mount tries again). A Mount answers the placed
 //! source's directory, or "unavailable" with the node's reason. A Release frees the place, unless
 //! the model keeps it (komira-ai/tierstore#619 undone). A restart forgets the sources and keeps the
-//! placements, as the node keeps them on disk.
+//! placements, as the node keeps them on disk. A switch ends with the instances the model has
+//! running; a force can leave the mount dead for a time, with `/readyz` as the model has it say,
+//! and any switch can cut the sources mounted before it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -18,7 +20,7 @@ use tierstore_trees_api::provider::v1::Source;
 
 use crate::metrics::Gauges;
 use crate::provider::{Code, Refusal};
-use crate::rig::Rig;
+use crate::rig::{Rig, Switch};
 use crate::tree::{Tree, TreeFault};
 
 /// What a Prepare or a Mount of a node with no mount provider has for an answer.
@@ -30,6 +32,17 @@ pub(crate) fn unavailable(message: &str) -> Refusal {
         message: message.to_owned(),
     }
 }
+
+/// A mount that a force leaves dead: what `/readyz` answers meanwhile, and for how long (none:
+/// for good).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Dead {
+    pub ready: u16,
+    pub lasts: Option<Duration>,
+}
+
+/// The error a read through a dead mount gets.
+const DEAD_READ: &str = "Transport endpoint is not connected (os error 107)";
 
 /// The model (module docs); every switch is off in [`Model::healthy`].
 #[derive(Debug)]
@@ -91,6 +104,18 @@ pub(crate) struct Model {
     pub next: VecDeque<(&'static str, &'static str, Refusal)>,
     /// The rig fails at this call, by its name.
     pub rig_fails: Option<&'static str>,
+    /// The instances that run, by letter.
+    pub running: Vec<char>,
+    /// A force leaves the mount dead as this says; none: it leaves it working.
+    pub force_dead: Option<Dead>,
+    /// A force leaves these instances running; none: the live one alone.
+    pub force_leaves: Option<Vec<char>>,
+    /// A hand-over, a restart and a crash cut the sources mounted before them, as a force does.
+    pub switch_cuts_held: bool,
+    /// Until when the mount is dead, and what `/readyz` answers meanwhile.
+    dead: Option<(u16, Duration)>,
+    /// The directories of the sources a switch has cut, until they are mounted again.
+    cut: BTreeSet<PathBuf>,
 }
 
 impl Model {
@@ -132,6 +157,12 @@ impl Model {
             front_fails: false,
             next: VecDeque::new(),
             rig_fails: None,
+            running: vec!['a'],
+            force_dead: None,
+            force_leaves: None,
+            switch_cuts_held: false,
+            dead: None,
+            cut: BTreeSet::new(),
         }
     }
 
@@ -189,6 +220,14 @@ impl Model {
         Ok(())
     }
 
+    /// The status `/readyz` answers, and whether the mount is dead now.
+    fn readiness(&self) -> (u16, bool) {
+        match self.dead {
+            Some((ready, until)) if self.now < until => (ready, true),
+            _ => (self.ready, false),
+        }
+    }
+
     fn alive_or(&self) -> Result<(), Refusal> {
         if self.alive {
             Ok(())
@@ -232,7 +271,9 @@ impl Rig for Model {
         if known {
             self.place(&source.run)?;
         }
-        Ok(PathBuf::from("/m").join(&source.run))
+        let at = PathBuf::from("/m").join(&source.run);
+        self.cut.remove(&at);
+        Ok(at)
     }
 
     async fn release(&mut self, source: &Source) -> Result<(), Refusal> {
@@ -246,9 +287,15 @@ impl Rig for Model {
         Ok(())
     }
 
-    async fn read(&mut self, _at: &Path, _tree: &Tree) -> Result<(), TreeFault> {
+    async fn read(&mut self, at: &Path, _tree: &Tree) -> Result<(), TreeFault> {
         if let Some(fault) = &self.read_fault {
             return Err(fault.clone());
+        }
+        if self.readiness().1 || self.cut.contains(at) {
+            return Err(TreeFault::Unreadable {
+                path: "f0".to_owned(),
+                why: DEAD_READ.to_owned(),
+            });
         }
         match (&self.full_read, self.disk_full) {
             (Some(fault), true) => Err(fault.clone()),
@@ -282,7 +329,7 @@ impl Rig for Model {
 
     async fn ready(&mut self) -> Result<(u16, String), String> {
         self.rig("ready")?;
-        Ok((self.ready, "ready read-cache\n".to_owned()))
+        Ok((self.readiness().0, "ready read-cache\n".to_owned()))
     }
 
     async fn front_read(&mut self, key: &str, len: u64) -> Result<Vec<u8>, String> {
@@ -318,6 +365,39 @@ impl Rig for Model {
             self.placed.clear();
         }
         Ok(())
+    }
+
+    async fn switch(&mut self, how: Switch) -> Result<String, String> {
+        self.rig("switch")?;
+        self.calls.push(format!("switch {}", how.name()));
+        let live = *self.running.first().ok_or("no instance runs")?;
+        let other = if live == 'a' { 'b' } else { 'a' };
+        self.running = match how {
+            Switch::HandOver => vec![other],
+            Switch::Restart | Switch::Crash => vec![live],
+            Switch::Force => self.force_leaves.clone().unwrap_or_else(|| vec![live]),
+            Switch::ForceOne => vec![live],
+        };
+        // A start that finds the mount dead makes a new one.
+        self.dead = None;
+        if how == Switch::Force
+            && let Some(dead) = self.force_dead
+        {
+            let until = dead
+                .lasts
+                .map_or(Duration::MAX, |lasts| self.now.saturating_add(lasts));
+            self.dead = Some((dead.ready, until));
+        }
+        if !how.keeps_the_mount() || self.switch_cuts_held {
+            self.cut = (self.placed.iter())
+                .map(|run| PathBuf::from("/m").join(run))
+                .collect();
+        }
+        Ok(format!("the model ran {}", how.name()))
+    }
+
+    fn running(&mut self) -> Vec<char> {
+        self.running.clone()
     }
 
     fn alive(&mut self) -> bool {

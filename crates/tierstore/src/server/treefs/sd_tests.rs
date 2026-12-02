@@ -129,6 +129,7 @@ fn the_manager_is_told_ready_given_a_descriptor_and_waited_for() {
     assert_eq!(
         manager.texts(),
         [
+            "FDSTOREREMOVE=1\nFDNAME=fuse",
             "FDSTORE=1\nFDNAME=fuse",
             "READY=1",
             "FDSTOREREMOVE=1\nFDNAME=fuse",

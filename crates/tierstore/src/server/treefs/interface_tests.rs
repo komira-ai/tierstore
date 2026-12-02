@@ -295,7 +295,12 @@ fn a_start_adopts_before_it_mounts() {
             assert!(mounted(&node.mountpoint()));
             told(
                 &manager,
-                &["FDSTORE=1\nFDNAME=fuse", "BARRIER=1", "READY=1"],
+                &[
+                    "FDSTOREREMOVE=1\nFDNAME=fuse",
+                    "FDSTORE=1\nFDNAME=fuse",
+                    "BARRIER=1",
+                    "READY=1",
+                ],
             );
             stop(mounter).await.unwrap();
             assert!(mounted(&node.mountpoint()), "the store keeps the mount");
@@ -373,7 +378,12 @@ fn a_start_facing_an_instance_without_a_mount_takes_its_sockets_and_makes_the_mo
             assert!(!node.aborted());
             told(
                 &manager,
-                &["FDSTORE=1\nFDNAME=fuse", "BARRIER=1", "READY=1"],
+                &[
+                    "FDSTOREREMOVE=1\nFDNAME=fuse",
+                    "FDSTORE=1\nFDNAME=fuse",
+                    "BARRIER=1",
+                    "READY=1",
+                ],
             );
             assert!(!fs.runtime_dir.join("handoff.sock").exists());
             let (status, _) = probe(new_bound.s3, "/healthz").await;
@@ -538,7 +548,12 @@ async fn a_second_process_takes_the_mount_then_the_sockets_of_the_first() {
     told(&first_manager, &["READY=1", "FDSTOREREMOVE=1\nFDNAME=fuse"]);
     told(
         &second_manager,
-        &["FDSTORE=1\nFDNAME=fuse", "BARRIER=1", "READY=1"],
+        &[
+            "FDSTOREREMOVE=1\nFDNAME=fuse",
+            "FDSTORE=1\nFDNAME=fuse",
+            "BARRIER=1",
+            "READY=1",
+        ],
     );
     assert_answers(&kernel, 2);
     assert_eq!(init_record::read(&fs.runtime_dir).unwrap().generation, 3);
@@ -681,6 +696,8 @@ async fn a_start_whose_s3_address_is_taken_leaves_the_mount_it_served() {
 mod handover;
 #[path = "live_config_tests.rs"]
 mod live_config;
+#[path = "interface_lock_tests.rs"]
+mod lock;
 #[path = "interface_service_tests.rs"]
 mod service;
 #[path = "switch_tests.rs"]

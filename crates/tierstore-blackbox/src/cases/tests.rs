@@ -44,7 +44,8 @@ fn every_case_has_its_name() {
             "t3-stall",
             "restart",
             "upstream-errors",
-            "disk-full"
+            "disk-full",
+            "switch"
         ]
     );
     for case in Case::ALL {
@@ -59,7 +60,10 @@ fn every_case_has_its_name() {
 /// full disk.
 #[tokio::test]
 async fn every_case_passes_against_a_healthy_node() {
-    for case in Case::ALL.into_iter().filter(|case| *case != Case::NoFs) {
+    for case in Case::ALL
+        .into_iter()
+        .filter(|case| !matches!(case, Case::NoFs | Case::Switch))
+    {
         let mut model = Model::healthy();
         let out = against(case, &mut model).await;
         assert!(out.passed(), "{}: {:?}", case.name(), out.failures);
@@ -136,7 +140,10 @@ async fn a_release_that_keeps_the_place_fails_t1_and_t2() {
     );
     assert_eq!(t2.failures.len(), 65, "{:?}", t2.failures);
 
-    for case in Case::ALL.into_iter().filter(|case| *case != Case::NoFs) {
+    for case in Case::ALL
+        .into_iter()
+        .filter(|case| !matches!(case, Case::NoFs | Case::Switch))
+    {
         let out = against(case, &mut keeps()).await;
         assert!(
             out.failures.iter().any(|f| f.ends_with(LEFT)),
@@ -777,4 +784,12 @@ async fn a_refusal_that_fails_the_start_ends_the_asks() {
         .filter(|c| *c == "Mount js.disk-full-5")
         .count();
     assert_eq!(asked, 1, "{:?}", model.calls);
+}
+
+/// Asserts that a read, a release and a late tree carry no refusal of the provider: only a
+/// Prepare's or a Mount's answer does. Catches a case that waits on a read that failed as if the
+/// provider had said "unavailable".
+#[test]
+fn only_a_prepare_or_a_mount_carries_a_refusal() {
+    assert!(Step::Late(Duration::ZERO).refusal().is_none());
 }

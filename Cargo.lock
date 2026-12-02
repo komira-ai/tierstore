@@ -2357,6 +2357,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
+name = "ordered-float"
+version = "2.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "outref"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2530,10 +2539,13 @@ version = "0.16.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "01b80ea363c31af2de2b92e3c07ed1156628f7838c4afb4df75ee78a37fedbd1"
 dependencies = [
+ "base64 0.22.1",
  "logos",
  "miette",
  "prost",
  "prost-types",
+ "serde",
+ "serde-value",
 ]
 
 [[package]]
@@ -3041,6 +3053,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde-value"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a1a3341211875ef120e117ea7fd5228530ae7e7036a779fdc9117be6b3282c"
+dependencies = [
+ "ordered-float",
+ "serde",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3426,6 +3448,8 @@ dependencies = [
  "objstore-s3 0.1.0",
  "percent-encoding",
  "prost",
+ "prost-reflect",
+ "protox",
  "rcgen",
  "reqwest",
  "ring",
@@ -3604,6 +3628,21 @@ dependencies = [
  "tierstore-journal",
  "tierstore-testkit",
  "tokio",
+]
+
+[[package]]
+name = "tierstore-docgen"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "proc-macro2",
+ "prost-types",
+ "protox",
+ "syn 2.0.119",
+ "thiserror",
+ "tierstore 0.3.0",
+ "tierstore-testkit",
+ "toml",
 ]
 
 [[package]]

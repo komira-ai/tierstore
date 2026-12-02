@@ -90,11 +90,15 @@ mod fetches;
 #[cfg(target_os = "linux")]
 mod handover;
 #[cfg(target_os = "linux")]
+mod health;
+#[cfg(target_os = "linux")]
 mod init_record;
 #[cfg(target_os = "linux")]
 mod interface;
 #[cfg(target_os = "linux")]
 mod launch;
+#[cfg(target_os = "linux")]
+pub(in crate::server) mod mount_lock;
 #[cfg(target_os = "linux")]
 mod node_fs;
 // The put directory on `tsfuse` (section 18 of `docs/design/fetch-cache-serve.md`, row T-F9),

@@ -53,7 +53,7 @@ const LOWEST: i32 = 19;
 /// The arguments of the verb.
 #[derive(Debug, Parser)]
 #[command(about = "Garbage collection of a build node's cache directory")]
-struct Args {
+pub(super) struct Args {
     #[command(subcommand)]
     command: Command,
 }

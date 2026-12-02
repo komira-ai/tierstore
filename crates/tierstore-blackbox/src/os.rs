@@ -103,10 +103,25 @@ impl Process {
     /// [`OsError`]: a log file that cannot be opened, a program that cannot be started, one that
     /// ends before its start line, or one that has not printed it within `wait` (it is killed).
     pub fn start(
+        command: Command,
+        name: &str,
+        logs: &Path,
+        wait: Duration,
+    ) -> Result<Self, OsError> {
+        Self::start_with_stdin(command, name, logs, wait, Stdio::null())
+    }
+
+    /// As [`Process::start`], with `stdin` as the program's standard input (the null device for
+    /// [`Process::start`]).
+    ///
+    /// # Errors
+    /// As [`Process::start`].
+    pub fn start_with_stdin(
         mut command: Command,
         name: &str,
         logs: &Path,
         wait: Duration,
+        stdin: Stdio,
     ) -> Result<Self, OsError> {
         let log = |end: &str| {
             let path = logs.join(format!("{name}.{end}"));
@@ -122,7 +137,7 @@ impl Process {
         let (out, err) = (log("out")?, log("err")?);
         let err_from = err.metadata().map_or(0, |meta| meta.len());
         let spawned = command
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(err)
             .spawn();
@@ -183,6 +198,12 @@ impl Process {
     /// Whether it is still running.
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// How it ended, once it has ended by itself; none while it runs. It is not signalled, and a
+    /// look the system refuses is taken as one that found it running.
+    pub fn ended(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().ok().flatten()
     }
 
     /// Its resident memory, in bytes.

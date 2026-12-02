@@ -39,7 +39,8 @@
 //!
 //! - **The mount** (`mount.rs`). A request may have a third line, `mount`. An instance that holds
 //!   the mount (`Offer::with_mount`) offers it after the sockets, as `fuse <mountpoint>` with the
-//!   `/dev/fuse` descriptor and `control <path>` with the control socket's listening socket; it
+//!   `/dev/fuse` descriptor and `control <path>` with the control socket's listening socket, and
+//!   `mount-lock <path>` with a descriptor of the lock of the mount where it holds it; it
 //!   quiesces it at `ack`, resumes it when the taker is gone before `ready`, and gives it up at
 //!   `ready`, before its `bye`. It refuses a taker that does not ask for the mount, so that the
 //!   mount is never left with an instance about to end: at the request of a taker that asks
@@ -94,7 +95,6 @@ pub(crate) use offer::{Offer, Socket, check_control_path};
 pub(crate) const MAX_SOCKETS: usize = wire::MAX_FDS;
 pub(crate) use exec::read as read_handed;
 pub(crate) use exec::{Handed, Handing, Image, Own, handed_input};
-#[cfg(test)]
 pub(crate) use mount::Holding;
 #[cfg(test)]
 pub(crate) use mount::Prepare;

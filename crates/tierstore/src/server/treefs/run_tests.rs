@@ -378,3 +378,107 @@ fn takeover_of_live_mount() {
     second.stop().unwrap();
     detach(&rig.mountpoint);
 }
+
+/// Asserts that a fresh start detaches every mount of this file system stacked at the mount point,
+/// from the top down, aborting each one's connection, and stops at a mount of another file
+/// system: the table is read again after each detach, which uncovers the mount below. Catches a
+/// start that detaches only the top one and mounts over the dead one beneath, which answers
+/// `ENOTCONN` again once it is uncovered.
+#[test]
+fn a_fresh_start_detaches_every_dead_mount_stacked_at_the_mount_point() {
+    use super::discard_with;
+    use std::cell::RefCell;
+    let rig = Rig::new("tfs-run-stacked", sample());
+    let point = rig.mountpoint.display().to_string();
+    let lines = [
+        format!("34 24 0:43 / {point} rw - ext4 /dev/x rw\n"),
+        format!("35 34 0:44 / {point} rw - fuse.tierstore-fs x rw\n"),
+        format!("36 35 0:45 / {point} rw - fuse.tierstore-fs x rw\n"),
+    ];
+    let kernel = kernel_of(&rig, &lines.concat());
+    for number in ["44", "45"] {
+        std::fs::create_dir_all(kernel.connections.join(number)).unwrap();
+    }
+    // Each detach takes the last line of the table away, as the kernel's does.
+    let table = RefCell::new(lines.to_vec());
+    let detach = |_: &std::path::Path| {
+        let mut table = table.borrow_mut();
+        let _ = table.pop();
+        std::fs::write(&kernel.mountinfo, table.concat())
+    };
+    discard_with(&rig.mountpoint, &kernel, &detach);
+    for number in ["44", "45"] {
+        let abort = kernel.connections.join(number).join("abort");
+        assert_eq!(std::fs::read_to_string(abort).unwrap(), "1", "{number}");
+    }
+    assert_eq!(
+        *table.borrow(),
+        &lines[..1],
+        "the other file system is left"
+    );
+}
+
+/// Asserts that the discard ends when a detach does not take the mount away (the table still shows
+/// it), and that it is bounded when every detach uncovers another mount of this file system. Catches
+/// a start that spins on a mount it cannot detach.
+#[test]
+fn a_discard_ends_at_a_mount_that_stays_and_is_bounded() {
+    use super::{MOST_DISCARDED, discard_with};
+    use std::cell::Cell;
+    let rig = Rig::new("tfs-run-bounded", sample());
+    let point = rig.mountpoint.display().to_string();
+    let kernel = kernel_of(
+        &rig,
+        &format!("36 24 0:45 / {point} rw - fuse.tierstore-fs x rw\n"),
+    );
+    let tried = Cell::new(0);
+    let stays = |_: &std::path::Path| {
+        tried.set(tried.get() + 1);
+        Ok(())
+    };
+    discard_with(&rig.mountpoint, &kernel, &stays);
+    assert_eq!(
+        tried.get(),
+        1,
+        "a mount still shown after its detach ends it"
+    );
+
+    // Every detach uncovers another one.
+    let uncovered = Cell::new(100u32);
+    let endless = |_: &std::path::Path| {
+        uncovered.set(uncovered.get() + 1);
+        let n = uncovered.get();
+        std::fs::write(
+            &kernel.mountinfo,
+            format!("36 24 0:{n} / {point} rw - fuse.tierstore-fs x rw\n"),
+        )
+    };
+    discard_with(&rig.mountpoint, &kernel, &endless);
+    assert_eq!(
+        usize::try_from(uncovered.get() - 100).unwrap(),
+        MOST_DISCARDED
+    );
+}
+
+/// Asserts that a mount of this file system whose device has no minor number (a table line the
+/// kernel did not write) is detached with no connection aborted, and that the discard then looks
+/// again. Catches a discard that skips such a mount, or aborts a connection it cannot name.
+#[test]
+fn a_dead_mount_with_no_connection_number_is_detached_without_an_abort() {
+    use super::discard_with;
+    use std::cell::Cell;
+    let rig = Rig::new("tfs-run-nominor", sample());
+    let point = rig.mountpoint.display().to_string();
+    let kernel = kernel_of(
+        &rig,
+        &format!("36 24 none / {point} rw - fuse.tierstore-fs x rw\n"),
+    );
+    let detached = Cell::new(0);
+    let detach = |_: &std::path::Path| {
+        detached.set(detached.get() + 1);
+        std::fs::write(&kernel.mountinfo, "")
+    };
+    discard_with(&rig.mountpoint, &kernel, &detach);
+    assert_eq!(detached.get(), 1);
+    assert_eq!(std::fs::read_dir(&kernel.connections).unwrap().count(), 0);
+}

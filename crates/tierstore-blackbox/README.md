@@ -41,6 +41,11 @@ What each case needs of the host it runs on:
 | `t3-stall`, `upstream-errors` | yes | the node's pid, for its resident memory |
 | `restart` | yes | to kill the node and start it again on the same files |
 | `disk-full` | yes | a small file system of its own for the cache (`--small-disk`) |
+| `switch` | yes | `/bin/sh` and a free loopback port; the node file names `server.handoff_socket` and a fixed port for the S3 front, and the rig serves each of the two units a notify socket (below) |
+
+A run that is not root and selects a case that mounts runs itself again in a user namespace and a mount namespace of its own, where its user and group are root's, with `unshare --user --map-root-user --mount` (util-linux) and the same arguments
+plus the hidden flag `--in-namespace`; the node opens `/dev/fuse` and mounts there, with the ids it writes into its node file (`owner`, `client_group`) read from inside the namespace, and nothing outside sees its mount.
+A run that is root, or has the flag, runs the cases where it is. A host needs unprivileged user namespaces for that, and a farm job needs `/dev/fuse`.
 
 ## The cases
 
@@ -59,8 +64,15 @@ later, by a Prepare and a Mount again, for at most the agent's budget for a tree
 | `t2-placements` (T2) | 1,024 sources prepared, mounted and read (held, as running jobs hold their trees), then a burst of 64 more Prepares, a Mount of each, then the Releases of the held 1,024 | each Mount of the burst is "unavailable" for too many placements (none succeeds, none is a refusal that fails the job); within 60 s of the Releases every source of the burst has its tree; no placement is left 60 s after | a Release that leaves the place counted while the mount holds the tree (komira-ai/tierstore#619) |
 | `t3-stall` (T3) | the reads of every pack stalled for 300 s while 3,000 Prepares of new sources of one tree of 16,384 files arrive evenly over the first 60 s; the manifests are served, so the node places each tree and asks for its packs | the resident memory, read every 5 s, is under its idle size plus 1 GiB at every sample and grows by at most 32 MiB over the stall's last 60 s; the stall held requests of the node; the gauge of the preparations under way (`tierstore_provider_preparing`) is 0 within 120 s of the stall's end | memory that grows while the upstream stalls (komira-ai/tierstore#613) |
 | `restart` | the node killed (SIGKILL) right after a Prepare's answer, and again after a second source's placement is on disk, each time started again on the same files | each source, asked again as the agent asks, gets its tree, read as the tree, within the agent's budget | a node that forgets or refuses a source it was asked to prepare before a crash |
+| `switch` | the node run as the two units `tierstore@a` and `tierstore@b` of `packaging/hostkeeper/units/tierstore@.service` (below), switched by each way, in this order: `hand-over` (the update hook: the other instance started while the live one runs, which hands its sockets and mount over and exits 0 by itself), `restart` (SIGTERM, the wait, the same instance started with the descriptor its store kept), `crash` (SIGKILL, the same), `force` (each running instance stopped, which drops its store, then both instances started at once, as hostkeeper's force does when both markers exist) and `force-one` (the same with only the live instance started). Before each, a source is mounted and read and kept; after it a job asks as the agent does (Prepare, Mount, a read of the tree through the mount, `/readyz` read at each attempt) | a tree is read through the mount within the agent's budget after each way; a read that fails while `/readyz` is not 200 is noted and asked again; the source kept from before reads again after `hand-over`, `restart` and `crash` (after a force it is cut, which is noted); exactly one instance runs at the end of each way | a switch that leaves a dead mount behind a node that says it is ready: released tierstore, with both instances started at once, aborts the second start, which detaches the first one's mount, and answers `/readyz` 200 while every lookup answers ENOTCONN (os error 107) |
 | `upstream-errors` | every request to the upstream answered 503 for 60 s, while 8 sources ask for a tree not yet in the cache once a second | every answer meanwhile is "unavailable" with a reason (the start waits): never a tree, never a refusal that fails the job; the resident memory stays under idle plus 1 GiB; once the upstream serves, every source gets its tree | an upstream failure turned into a failed job, or into memory that grows while the starts wait |
 | `disk-full` | the cache on a file system of its own (`--small-disk`), filled to its last byte by a ballast file; 5 cycles of a tree not in the cache; the ballast removed; one more source | each answer is a tree read as the tree, a read that fails as the job sees it (an error of the mount, never other bytes), or a refusal with its reason; each Release succeeds; the node lives through it; once the disk has room, the new source gets its tree | a full disk that crashes the node, answers nothing, or serves wrong bytes |
+
+The two units of `switch` are what systemd gives `tierstore@.service` (`FileDescriptorStoreMax=1`, `FileDescriptorStorePreserve=restart`), emulated by the rig (`src/manager.rs`): each has a datagram socket, `NOTIFY_SOCKET`
+of its instance, served by a thread that takes `FDSTORE=1` with `FDNAME=` (the descriptor is kept; a second one while the store is full is refused and closed, as systemd refuses it), `FDSTOREREMOVE=1` with `FDNAME=`, and
+`BARRIER=1` (the descriptor it carries is closed at once, which releases the node's wait), and ignores `READY=1` and the rest. An instance is started with the descriptor its store holds as systemd starts one: at descriptor 3, with `LISTEN_FDS=1`,
+`LISTEN_FDNAMES` and `LISTEN_PID` its own pid, by `/bin/sh` that takes the descriptor as its standard input and runs the program (no `unsafe` code); an instance whose store is empty has none of the three. A store lives across `restart` and `crash` and
+is dropped when its instance stops, by a force or by its exit in a hand-over. Both instances read the one node file. `hand-over` fails when the live instance does not exit with status 0 by itself within 30 s; `force` fails when no instance comes up (an instance that aborts is noted).
 
 Every case also fails when the node is not running at its end, and when it does not end as asked
 (status 0, or by the SIGTERM) when its rig stops it. Each call on the provider's socket waits as
@@ -105,7 +117,10 @@ buck2 test //crates/tierstore-blackbox:released \
 A farm job is an ordinary user with no capabilities, no `/dev/fuse` and no network but loopback, so
 `:released` runs `start-without-fs` alone. The cases that mount (every other case of the table
 above) wait for `blackbox_test` to offer `/dev/fuse` and a right to mount on the farm; until then
-nothing runs them, and their code is tested against the model of a node. The driver's other form
+nothing runs them but `:switch`, and their code is tested against the model of a node. `:switch` runs the case `switch` alone
+against the package's pin, the latest release's `.deb` (`:switch_driver` is `:driver` with `--case switch`), with `devices = ["fuse"]`, which asks the farm for `/dev/fuse`; the driver makes its own namespaces
+for the node (above). The farm does not pass `/dev/fuse` to a job yet (buildrules' `rules/blackbox` README, "A FUSE mount"), so until it does `:switch` is red on the farm for that reason; it is in no workflow, and it takes a release's package by
+the same `-c blackbox.tierstore_*` keys as `:released`. Against the released package it fails `force`. The driver's other form
 names its programs and its scratch, for a host that can mount:
 
 ```sh
@@ -115,6 +130,20 @@ tierstore-blackbox --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> [--s
 Each case's directory keeps the node file and the logs of both programs (`logs/tierstore.out`,
 `.err`, `logs/fake-s3.out`, `.err`); a program that ends before its start line is reported with the
 first line it wrote to its standard error, since a farm job leaves no log to read.
+
+## The check of the agent skill
+
+`//crates/tierstore-blackbox:skill` (`skill.bzl`) runs `.agents/skills/tierstore/verify.sh`, the
+check of the agent skill `.agents/skills/tierstore/SKILL.md`, against the `tierstore` of this tree
+(the unit of the binary with its `server` feature, which `skill.bzl` finds in the generated table),
+in a farm action like every other. The action has busybox, pinned as
+buildrules pins it, as the script's shell and its only utilities, and curl from a pinned static
+build as its S3 client; the script starts a storage node and a build node on loopback ports the
+system picks, and fails the action at the first answer that is not the skill's.
+
+```sh
+buck2 build //crates/tierstore-blackbox:skill
+```
 
 ## The Mac check
 
