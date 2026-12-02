@@ -90,9 +90,9 @@ async fn hand_over(rig: &Rig) {
 
 /// The answer to a `Mount` of the source `index` of `run` of `rig`'s tree, prepared first.
 async fn mount_of(rig: &Rig, run: &str) -> Result<std::path::PathBuf, ProviderError> {
-    rig.provider
-        .prepare(source(run, 0), &rig.key, READ_ONLY)
-        .expect("prepared");
+    if let Err(why) = rig.provider.prepare(source(run, 0), &rig.key, READ_ONLY) {
+        panic!("{run} is not prepared: {why:?}");
+    }
     rig.provider.mount(source(run, 0)).await
 }
 

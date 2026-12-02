@@ -252,7 +252,8 @@ fn a_refusal_names_its_reason() {
 }
 
 /// Asserts that a standard output that is closed changes nothing about the status: the step ran,
-/// and its outcome is the exit status, though the line cannot be written anywhere.
+/// and its outcome is the exit status, though the line cannot be written anywhere; its reason is
+/// still written to standard error.
 #[test]
 fn a_closed_standard_output_does_not_change_the_status() {
     struct Closed;
@@ -275,7 +276,11 @@ fn a_closed_standard_output_does_not_change_the_status() {
         &machine,
     );
     assert_eq!(format!("{code:?}"), status(75));
-    assert!(err.is_empty());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "tierstore update-hook cutover: exit 75 draining: later\n",
+        "the reason still reaches standard error"
+    );
 }
 
 /// Asserts that the binary's entry reaches the verb before its own flags, and that the verb's own
