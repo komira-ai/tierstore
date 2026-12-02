@@ -54,6 +54,13 @@
 //! release: the record is saved at rest with that instance as the one that serves, and the step
 //! goes on (`Record::left_by_a_force`). Any other record of another update is refused as before.
 //!
+//! A force runs no step of an update. A `prepare`, `rollback` or `restore` whose params say
+//! `updater.after_force` (hostkeeper's mark of a force since the hook last ran a step of an update
+//! to its exit) and that finds another update in flight, not committed, not a first install and
+//! not one that moved the fs process, sets that record at rest on the instance that serves now,
+//! with no rollback, and then does its own step (`Record::ended_by_force`); its detail names the
+//! update it set aside.
+//!
 //! The earlier layout had a second unit, `tierstore-fs@a` and `tierstore-fs@b`, for the file system.
 //! This arm has no step for it: it only looks at it, and `prepare` refuses, before it saves
 //! anything or asks a release, a node that still runs it (a unit of it running, one of the markers
@@ -84,7 +91,7 @@ use super::look::Look;
 use super::old_layout;
 use super::params::Params;
 use super::ports::{Instance, Lock, SystemdPorts};
-use super::record::{Record, Stale};
+use super::record::{Marker, Record, Stale};
 use super::report::{Done, Reason};
 
 /// What a step works with.
@@ -231,6 +238,11 @@ fn dispatch(
     record: Option<&Record>,
 ) -> Result<Done, Done> {
     if let Some(record) = record
+        && let Some(ended) = record.ended_by_force(step, params)
+    {
+        return set_aside(c, step, params, record, &ended);
+    }
+    if let Some(record) = record
         && let Some(done) = past_a_stale(c, step, params, record)
     {
         return done;
@@ -344,6 +356,42 @@ fn roll_back_first(
     // `rollback` saved the record at rest.
     let at_rest = Record::decode(&c.ports.state.load()?.unwrap_or_default())?;
     dispatch(c, step, params, Some(&at_rest))
+        .map(|done| led_by(done, &note))
+        .map_err(|done| led_by(done, &note))
+}
+
+/// A `prepare`, `rollback` or boot step that finds an update a force ended
+/// ([`Record::ended_by_force`]; `ended` says which): the record is set at rest on the instance
+/// that serves now, the markers are made to say so, and `step` runs on the record at rest, its
+/// detail led by `ended`. Nothing is started or stopped here, and the update's rollback is not
+/// run: the force put the host on the release `current` names. The instance that serves is the
+/// one that runs; when none does (a force stops the units before its boot step) or both do, it
+/// is the one the boot step starts: `next` past the update's cutover, `live` before it.
+fn set_aside(
+    c: &Ctx<'_, '_>,
+    step: Step,
+    params: &Params,
+    record: &Record,
+    ended: &str,
+) -> Result<Done, Done> {
+    let next = next_of(record)?;
+    let a = c.ports.units.state(Instance::A)?.running();
+    let b = c.ports.units.state(Instance::B)?.running();
+    let live = match (a, b) {
+        (true, false) => Instance::A,
+        (false, true) => Instance::B,
+        _ if record.has(Marker::Swapped) => next,
+        _ => record.live.unwrap_or_else(|| next.other()),
+    };
+    c.ports.markers.clear(live.other())?;
+    c.ports.markers.set(live)?;
+    let mut idle = Record::idle(Some(live));
+    // Read, never set: a record that names an fs instance keeps naming it, so that `prepare` still
+    // refuses the node.
+    idle.fs_live = record.fs_live;
+    c.save(&idle)?;
+    let note = format!("{ended}, {} live", unit_name(live));
+    dispatch(c, step, params, Some(&idle))
         .map(|done| led_by(done, &note))
         .map_err(|done| led_by(done, &note))
 }

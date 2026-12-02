@@ -75,7 +75,16 @@
 //! A record of another update, in flight and not committed, that returns the host to the params'
 //! previous release is one whose updater is gone: a `prepare` that finds it past its cutover, and
 //! a `rollback`, roll it back first with the params it was written under, then do their own step
-//! (`Record::stale`). A record of an update past its cutover, not committed, with `current` naming
+//! (`Record::stale`).
+//!
+//! A force runs no step of an update. A `prepare`, `rollback` or `restore` whose params say
+//! `updater.after_force` (hostkeeper's mark of a force since the hook last ran a step of an update
+//! to its exit) and that finds another update in flight, not committed, not a first install and
+//! not one that moved the fs process or switched the node to one process, sets that record at rest
+//! with no rollback, and then does its own step (`Record::ended_by_force`); its detail names the
+//! update it set aside.
+//!
+//! Without that key, a record of an update past its cutover, not committed, with `current` naming
 //! a third release (one hostkeeper's force put there with no step of the hook), is adopted by a
 //! `prepare` and a `rollback` when the job is loaded and answers that release: the record is
 //! saved at rest and the step goes on (`Record::left_by_a_force`).
@@ -335,6 +344,15 @@ fn attempt(
         config,
         commit_written: Cell::new(false),
     };
+    // A `prepare`, `rollback` or boot step that finds an update a force ended
+    // (`Record::ended_by_force`) sets the record at rest, and then runs on it, its detail led by
+    // what was set aside. Nothing is booted out or in and no binary is put in place for it, and
+    // the update's rollback is not run: the force put the host on the release `current` names
+    // (the boot step loads the job when it is not loaded).
+    let ended = record.ended_by_force(step, params);
+    if ended.is_some() {
+        c.save(&mut record, Record::idle(None))?;
+    }
     let done = match step {
         Step::Prepare => prepare(&c, params, &mut record),
         Step::Cutover => cutover(&c, params, &mut record),
@@ -345,6 +363,10 @@ fn attempt(
         Step::Restore => restore(&c, params),
     }
     .unwrap_or_else(std::convert::identity);
+    let done = match ended {
+        Some(ended) => led_by(done, &ended),
+        None => done,
+    };
     let mut committed = record.commits(step, params);
     // Not committed after the write of `stopping` began means the write failed, and so did the
     // step: a write that succeeds commits the record.
