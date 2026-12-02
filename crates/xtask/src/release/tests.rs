@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -42,6 +43,10 @@ struct FakeGh {
     lags: u32,
     /// The reads of the release list that are still to leave out the draft made last.
     hidden: Cell<u32>,
+    /// Releases GitHub holds that the list does not show until a `release create` succeeds.
+    unseen: RefCell<Vec<Value>>,
+    /// Each pause `release publish` asked for, in turn.
+    paused: RefCell<Vec<Duration>>,
 }
 
 impl Gh for FakeGh {
@@ -94,6 +99,8 @@ impl Gh for FakeGh {
                     .borrow_mut()
                     .push(json!({ "tag_name": tag, "draft": true, "assets": assets }));
                 self.hidden.set(self.lags);
+                let caught_up: Vec<Value> = self.unseen.borrow_mut().drain(..).collect();
+                self.releases.borrow_mut().splice(0..0, caught_up);
             }
             ("release", "delete") => self
                 .releases
@@ -720,7 +727,8 @@ fn the_notes_name_the_commit_the_run_the_signer_and_the_extra_paragraphs() {
 fn publish_in(gh: &FakeGh, dir: &Path, tag: &str) -> Result<Vec<String>, Error> {
     // A file beside the directory, named after it: not one of the files the directory holds.
     let notes_file = dir.with_extension("notes.md");
-    publish(gh, dir, REPO, tag, COMMIT, 11, &notes_file, &[])
+    let pause = |d| gh.paused.borrow_mut().push(d);
+    publish(gh, &pause, dir, REPO, tag, COMMIT, 11, &notes_file, &[])
 }
 
 #[test]

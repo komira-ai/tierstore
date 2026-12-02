@@ -52,8 +52,9 @@
 #          tagged.
 # publish  the one job that holds `contents: write`. It checks the same files again, creates the
 #          release as a draft at the commit with those files (the tarballs, SBOMs, hostkeeper
-#          packages, bundles, index.json and SHA256SUMS), reads the draft's assets back, and
-#          only then publishes it, which is when GitHub creates the tag (cargo xtask release
+#          packages, bundles, index.json and SHA256SUMS), reads the draft's assets back
+#          (GitHub's release list may show the new draft late: it is read up to twelve times,
+#          10 s apart, until it does), and only then publishes it, which is when GitHub creates the tag (cargo xtask release
 #          publish). A tag or a release that exists is refused; a draft a failed run left is
 #          replaced. A create GitHub answers with a server error (HTTP 5xx) is tried again, up
 #          to three times in all, after removing any draft it left. Re-run the failed jobs of a

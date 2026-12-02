@@ -633,6 +633,9 @@ job refuses a commit that is not on `main`, that lacks a successful push run of 
 and of `ci.yml`, or whose files or attestations do not check. It does not ask for `beta.yml`, which
 holds the automatic release only: a person can release a fix while the slow tests are red. The `publish` job creates the
 release as a draft at the commit, reads its assets back and publishes it, which creates the tag.
+GitHub's release list may not show a draft made a moment ago: the read-back lists the releases
+again, up to twelve reads 10 s apart, until it shows a draft of the tag, and judges that draft's
+assets then; a draft that never shows up, or holds other files, is deleted and the job fails.
 A create that GitHub answers with a server error (HTTP 5xx) is tried again, up to three times in
 all, after removing any draft it left; a client error (HTTP 4xx) fails the job at once. A tag
 or release that exists is refused, and so is a commit that the highest release tag already

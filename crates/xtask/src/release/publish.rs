@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -114,26 +115,67 @@ pub(super) fn server_error(message: &str) -> bool {
     })
 }
 
-/// The names of the draft release `tag` holds as assets, or none when no draft has that tag.
-fn draft_assets(gh: &dyn Gh, repo: &str, tag: &str) -> Result<Option<Vec<String>>, Error> {
+/// The asset names of each draft release of `tag` the release list shows, each sorted.
+fn drafts_of(gh: &dyn Gh, repo: &str, tag: &str) -> Result<Vec<Vec<String>>, Error> {
     let releases = gh.api(&format!("repos/{repo}/releases?per_page=100"))?;
-    let found = array(&releases)
+    Ok(array(&releases)
         .iter()
-        .find(|r| r["tag_name"] == tag && r["draft"] == true);
-    Ok(found.map(|r| {
-        let mut names: Vec<String> = array(&r.get("assets").cloned())
-            .iter()
-            .filter_map(|a| a["name"].as_str().map(str::to_owned))
-            .collect();
-        names.sort();
-        names
-    }))
+        .filter(|r| r["tag_name"] == tag && r["draft"] == true)
+        .map(|r| {
+            let mut names: Vec<String> = array(&r.get("assets").cloned())
+                .iter()
+                .filter_map(|a| a["name"].as_str().map(str::to_owned))
+                .collect();
+            names.sort();
+            names
+        })
+        .collect())
 }
 
-/// The `release publish` verb: the lines to print.
+/// How many times `release publish` reads the release list for the draft it has just made, and
+/// the pause before each read after the first. GitHub's list is eventually consistent: a draft
+/// made a moment ago may not be in it yet. Twelve reads 10 s apart wait 110 s at most.
+pub(super) const READBACK_READS: u32 = 12;
+/// See [`READBACK_READS`].
+const READBACK_PAUSE: Duration = Duration::from_secs(10);
+
+/// The drafts of `tag` the release list shows at the first of up to [`READBACK_READS`] reads
+/// that shows any, [`READBACK_PAUSE`] apart, and the number of that read (or none, and the last).
+fn read_back(
+    gh: &dyn Gh,
+    pause: &dyn Fn(Duration),
+    repo: &str,
+    tag: &str,
+) -> Result<(Vec<Vec<String>>, u32), Error> {
+    let mut read = 1;
+    loop {
+        let drafts = drafts_of(gh, repo, tag)?;
+        if !drafts.is_empty() || read == READBACK_READS {
+            return Ok((drafts, read));
+        }
+        pause(READBACK_PAUSE);
+        read += 1;
+    }
+}
+
+/// `gh release delete <tag>`: one draft of `tag`, as `gh` finds it by its tag.
+fn delete(gh: &dyn Gh, repo: &str, tag: &str) -> Result<String, Error> {
+    gh.run(&[
+        "release".into(),
+        "delete".into(),
+        tag.into(),
+        "--repo".into(),
+        repo.into(),
+        "--yes".into(),
+    ])
+}
+
+/// The `release publish` verb: the lines to print. `pause` waits between two reads of the
+/// release list (`std::thread::sleep`; a test's returns at once).
 #[allow(clippy::too_many_arguments)]
 pub fn publish(
     gh: &dyn Gh,
+    pause: &dyn Fn(Duration),
     dir: &Path,
     repo: &str,
     tag: &str,
@@ -167,15 +209,8 @@ pub fn publish(
         )));
     }
     // A draft a failed run left holds no tag; it is replaced, never added to.
-    if draft_assets(gh, repo, tag)?.is_some() {
-        gh.run(&[
-            "release".into(),
-            "delete".into(),
-            tag.into(),
-            "--repo".into(),
-            repo.into(),
-            "--yes".into(),
-        ])?;
+    if !drafts_of(gh, repo, tag)?.is_empty() {
+        delete(gh, repo, tag)?;
         printed.push(format!("removed the draft {tag} an earlier run left"));
     }
     std::fs::write(notes_file, notes(repo, tag, commit, run_id, extra))
@@ -209,15 +244,8 @@ pub fn publish(
         }
         // GitHub may have made the draft, and some of its assets, before it failed: the next
         // attempt starts from no draft, as the first did.
-        if draft_assets(gh, repo, tag)?.is_some() {
-            gh.run(&[
-                "release".into(),
-                "delete".into(),
-                tag.into(),
-                "--repo".into(),
-                repo.into(),
-                "--yes".into(),
-            ])?;
+        if !drafts_of(gh, repo, tag)?.is_empty() {
+            delete(gh, repo, tag)?;
         }
         printed.push(format!(
             "creating the draft {tag} failed with a server error ({}): attempt {} of \
@@ -227,19 +255,42 @@ pub fn publish(
         ));
         attempt += 1;
     }
-    let held = draft_assets(gh, repo, tag)?;
-    if held.as_deref() != Some(files.as_slice()) {
-        gh.run(&[
-            "release".into(),
-            "delete".into(),
-            tag.into(),
-            "--repo".into(),
-            repo.into(),
-            "--yes".into(),
-        ])?;
-        return Err(Error::Failed(format!(
-            "the draft {tag} holds {held:?}, not exactly {files:?}: it was deleted"
-        )));
+    // The create succeeded, so its draft exists: a list that shows no draft of the tag has not
+    // caught up yet, and is read again. A draft it shows is judged at once.
+    let (drafts, read) = read_back(gh, pause, repo, tag)?;
+    match drafts.as_slice() {
+        [held] if *held == files => {}
+        [] => {
+            delete(gh, repo, tag)?;
+            return Err(Error::Failed(format!(
+                "the release list showed no draft {tag} in {READBACK_READS} reads, {} s apart, \
+                 after the create: it was deleted",
+                READBACK_PAUSE.as_secs()
+            )));
+        }
+        [held] => {
+            delete(gh, repo, tag)?;
+            return Err(Error::Failed(format!(
+                "the draft {tag} holds {held:?}, not exactly {files:?}: it was deleted"
+            )));
+        }
+        // An earlier draft a stale read before a create missed: `gh` finds a draft by its tag,
+        // so which of them it would publish is not known.
+        _ => {
+            for _ in &drafts {
+                delete(gh, repo, tag)?;
+            }
+            return Err(Error::Failed(format!(
+                "the release list shows {} drafts {tag}: each was deleted, and nothing is \
+                 published",
+                drafts.len()
+            )));
+        }
+    }
+    if read > 1 {
+        printed.push(format!(
+            "the release list showed the draft {tag} at read {read} of {READBACK_READS}"
+        ));
     }
     gh.run(&[
         "release".into(),
