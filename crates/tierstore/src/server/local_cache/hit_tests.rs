@@ -246,6 +246,10 @@ async fn a_file_that_vanished_or_was_cut_short_is_a_miss() {
     assert_eq!(read(&rig.cache.counters().hits), 0);
 }
 
+/// The budget of a rig whose objects are several MiB: the rig's own budget of one MiB keeps
+/// none of them, so every read of one would go to the upstream.
+const BIG_BUDGET: u64 = 64 << 20;
+
 /// The pieces of `body`, each as it came, or the first error.
 async fn pieces(mut body: crate::ReadBody) -> Result<Vec<Bytes>, Error> {
     let mut pieces = Vec::new();
@@ -261,7 +265,7 @@ async fn pieces(mut body: crate::ReadBody) -> Result<Vec<Bytes>, Error> {
 /// before its first byte (one piece of the object's size) fails the sizes.
 #[tokio::test]
 async fn a_hit_of_an_object_of_several_mib_is_handed_on_a_mib_at_a_time() {
-    let rig = Rig::new("tscache-hit-pieces");
+    let rig = Rig::with("tscache-hit-pieces", |config| config.budget = BIG_BUDGET);
     let mib = 1 << 20;
     let body = pattern(3 * mib + 5);
     rig.put("cas/b/big", &body).await;
@@ -300,7 +304,9 @@ async fn a_hit_with_a_chunk_under_a_mib_is_handed_on_a_chunk_at_a_time() {
 /// is read piece by piece from its first byte, not from the start of the object.
 #[tokio::test]
 async fn a_ranged_hit_across_pieces_gives_exactly_the_range() {
-    let rig = Rig::new("tscache-hit-range-pieces");
+    let rig = Rig::with("tscache-hit-range-pieces", |config| {
+        config.budget = BIG_BUDGET
+    });
     let mib = 1 << 20;
     let body = pattern(3 * mib);
     rig.put("cas/b/big", &body).await;
@@ -322,7 +328,7 @@ async fn a_ranged_hit_across_pieces_gives_exactly_the_range() {
 /// that one is handed on, after the cut, and finds the file short.
 #[tokio::test]
 async fn a_hit_whose_file_is_cut_short_while_it_is_read_ends_with_an_error() {
-    let rig = Rig::new("tscache-hit-cut");
+    let rig = Rig::with("tscache-hit-cut", |config| config.budget = BIG_BUDGET);
     let mib = 1 << 20;
     let body = pattern(4 * mib);
     rig.put("cas/b/big", &body).await;
