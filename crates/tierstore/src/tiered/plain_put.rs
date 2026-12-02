@@ -124,6 +124,9 @@ impl Inner {
         }))
     }
 
+    /// The put of a key under the marks protocol, once it is admitted with its marker: the
+    /// overwrite of an object the hot tier holds already, or the fast path of a new key, for a body
+    /// held whole or a stream.
     async fn put_plain(
         &self,
         key: &str,

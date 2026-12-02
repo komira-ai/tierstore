@@ -133,6 +133,22 @@ impl MountServer {
         stats.unwrap_or_default()
     }
 
+    /// Ends every live holder, as a `release` of each would: its handles are forgotten, its
+    /// counters, regions and holds dropped in the entry store, and no request of it is served
+    /// again (it is counted in [`Stats::holders_released`]). For a process that hands its mounts
+    /// over to another (an update's), whose holders no longer read through it: the entries of its
+    /// store are then held by nothing of theirs. A holder that handshakes after this is served.
+    /// How many it ended.
+    ///
+    /// [`Stats::holders_released`]: crate::Stats::holders_released
+    pub async fn end_all(&self) -> usize {
+        let mut ended = 0;
+        for holder in self.shared.registry.all() {
+            ended += usize::from(self.shared.end(&holder, End::Released).await);
+        }
+        ended
+    }
+
     /// Accepts mount connections on `listener` and serves each in its own task, until accepting
     /// fails.
     ///
@@ -447,12 +463,12 @@ impl Shared {
     }
 
     /// Ends `holder`, once: forgets its handles and drops its counters, regions and holds in the
-    /// entry store. A released holder's lifeline stays watched until it hangs up, which then
-    /// finds it ended and does nothing.
-    async fn end(&self, holder: &Arc<Holder>, how: End) {
+    /// entry store; whether this call ended it. A released holder's lifeline stays watched until
+    /// it hangs up, which then finds it ended and does nothing.
+    async fn end(&self, holder: &Arc<Holder>, how: End) -> bool {
         let _ending = self.holders.lock().await;
         if !self.registry.end(holder) {
-            return;
+            return false;
         }
         let (store, id) = (self.parts.store.clone(), holder.id);
         let released = blocking(move || store.drop_holder(id)).await;
@@ -461,6 +477,7 @@ impl Shared {
             End::HungUp => s.holders_hung_up += 1,
             End::Released => s.holders_released += 1,
         });
+        true
     }
 
     /// The connection's holder, if `epoch` is this server's and the holder is `id` and live.
@@ -525,8 +542,8 @@ impl Shared {
         );
         let attached = blocking(move || {
             let entry = store.open(&entry_spec)?;
-            // An entry with no descriptors (the in-process store) cannot be served to a mount;
-            // it is refused before the holder takes a hold.
+            // An entry with no descriptors (the in-process store of macOS, a fake) cannot be
+            // served to a mount; it is refused before the holder takes a hold.
             let Some(fds) = entry_fds(entry.as_ref()) else {
                 return Ok(None);
             };

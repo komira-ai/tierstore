@@ -119,9 +119,9 @@ async fn a_connection_that_ends_is_made_again() {
     let one = source("agent-1", "js.job-4", 0);
     let first = FakeProvider::serve(&socket, &dir.path().join("trees"));
     provider.prepare(&one, TREE).await.unwrap();
-    drop(first);
+    first.stop().await;
     std::fs::remove_file(&socket).unwrap();
-    // The server's task is gone, and with it the connection: the call finds it closed.
+    // The server's task has ended, and with it the connection: the call finds it closed.
     let gone = provider.mount(&one).await.unwrap_err();
     assert_eq!(gone.code, Code::NoAnswer, "{gone}");
     let second = FakeProvider::serve(&socket, &dir.path().join("trees"));

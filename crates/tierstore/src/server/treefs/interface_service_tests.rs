@@ -270,7 +270,7 @@ impl Old {
 /// `control` and whose lock is `lock`, offers to a taker that asks for the mount.
 fn offer_lines(
     bound: &Addresses,
-    (mountpoint, control): (&Path, &Path),
+    (mountpoint, control, mount_lock): (&Path, &Path, &Path),
     lock: &Path,
 ) -> Vec<String> {
     let mut lines = vec!["offer".to_owned()];
@@ -278,15 +278,16 @@ fn offer_lines(
     lines.extend(bound.oci_all.iter().map(|addr| format!("oci {addr}")));
     lines.push(format!("fuse {}", mountpoint.display()));
     lines.push(format!("control {}", control.display()));
+    lines.push(format!("mount-lock {}", mount_lock.display()));
     lines.push(format!("lock {}", lock.display()));
     lines
 }
 
 /// Asserts the offer of a running instance of the one process to a taker that asks `take 1`,
 /// `ready`, `mount` on `server.handoff_socket`: an `s3` line for each socket of its S3 front, an
-/// `oci` line for each of its OCI front, `fuse <mountpoint>`, `control <path>` and `lock <path>`,
-/// each with its descriptor (the sockets on those addresses, the device it serves, the control
-/// socket's listening socket, the lock file). At `ack` it reads the device no more and removes its
+/// `oci` line for each of its OCI front, `fuse <mountpoint>`, `control <path>`, `mount-lock <path>`
+/// and `lock <path>`, each with its descriptor (the sockets on those addresses, the device it
+/// serves, the control socket's listening socket, the lock of the mount, the lock file). At `ack` it reads the device no more and removes its
 /// socket's file; at `ready` it answers `bye`, has removed its descriptor store's entry, its cache
 /// starts no write (its mount provider, bound while it is the writer, closes) while it still
 /// drains, it says `written`, and it ends without unlocking the lock the taker holds. Catches an
@@ -300,7 +301,12 @@ async fn a_running_one_process_instance_offers_sockets_mount_control_and_lock_on
     let lock = old.lock();
     let taker = UnixStream::connect(&old.control).await.unwrap();
     let offer = ask(&taker, &["take 1", "ready", "mount"]).await;
-    let paths = (fs.mountpoint.as_path(), fs.control_socket.as_path());
+    let mount_lock = crate::server::treefs::mount_lock::path_in(&fs.runtime_dir);
+    let paths = (
+        fs.mountpoint.as_path(),
+        fs.control_socket.as_path(),
+        mount_lock.as_path(),
+    );
     assert_eq!(offer.lines, offer_lines(&old.bound, paths, &lock));
     assert_eq!(offer.fds.len(), offer.lines.len() - 1);
     let mut fds = offer.fds.into_iter();
@@ -313,6 +319,10 @@ async fn a_running_one_process_instance_offers_sockets_mount_control_and_lock_on
     let control = std::os::unix::net::UnixListener::from(fds.next().unwrap());
     let at = control.local_addr().unwrap();
     assert_eq!(at.as_pathname(), Some(fs.control_socket.as_path()));
+    let mount_held = fds.next().unwrap();
+    let mount_file = std::fs::File::open(&mount_lock).unwrap();
+    assert_eq!(identity(mount_held.as_fd()), identity(mount_file.as_fd()));
+    drop((mount_held, mount_file));
     let held = fds.next().unwrap();
     let file = std::fs::File::open(&lock).unwrap();
     assert_eq!(identity(held.as_fd()), identity(file.as_fd()));
@@ -362,7 +372,12 @@ async fn a_successor_of_one_process_is_writer_at_written_not_at_the_old_exit() {
     assert_answers(&old.kernel, 2);
     told(
         &manager,
-        &["FDSTORE=1\nFDNAME=fuse", "BARRIER=1", "READY=1"],
+        &[
+            "FDSTOREREMOVE=1\nFDNAME=fuse",
+            "FDSTORE=1\nFDNAME=fuse",
+            "BARRIER=1",
+            "READY=1",
+        ],
     );
     old.still_draining();
     // Still read-only while the old process's fill is in flight.
@@ -555,7 +570,14 @@ async fn a_start_whose_predecessor_says_no_bye_fails_and_leaves_the_mount_to_its
         Some(vec!["ready".to_owned()])
     );
     assert_unanswered(&kernel, 1);
-    told(&manager, &["FDSTORE=1\nFDNAME=fuse", "BARRIER=1"]);
+    told(
+        &manager,
+        &[
+            "FDSTOREREMOVE=1\nFDNAME=fuse",
+            "FDSTORE=1\nFDNAME=fuse",
+            "BARRIER=1",
+        ],
+    );
 }
 
 /// Asserts that a start whose take-over of the mount fails after its predecessor's `done` (the
@@ -584,7 +606,14 @@ async fn a_take_over_that_fails_after_done_ends_the_connection_before_ready() {
         None
     );
     assert_unanswered(&kernel, 1);
-    told(&manager, &["FDSTORE=1\nFDNAME=fuse", "BARRIER=1"]);
+    told(
+        &manager,
+        &[
+            "FDSTOREREMOVE=1\nFDNAME=fuse",
+            "FDSTORE=1\nFDNAME=fuse",
+            "BARRIER=1",
+        ],
+    );
 }
 
 /// Asserts that an instance whose resume after a taker gone before `ready` cannot serve the mount
@@ -650,7 +679,14 @@ async fn a_start_whose_predecessor_dies_after_ack_fails_with_the_mount_in_its_st
     assert!(error.starts_with("hand-off: "), "{error}");
     assert_eq!(within("the old goes", old).await.unwrap(), None);
     assert_unanswered(&kernel, 1);
-    told(&manager, &["FDSTORE=1\nFDNAME=fuse", "BARRIER=1"]);
+    told(
+        &manager,
+        &[
+            "FDSTOREREMOVE=1\nFDNAME=fuse",
+            "FDSTORE=1\nFDNAME=fuse",
+            "BARRIER=1",
+        ],
+    );
 }
 
 /// A running instance of the node without a mount, played by the test at `control`: it refuses the

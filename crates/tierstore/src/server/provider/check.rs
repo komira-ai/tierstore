@@ -11,10 +11,13 @@
 //!
 //! The objects are this module's, never the upstream's: [`CheckUpstream`] answers the reads of
 //! exactly their keys from memory (and that the second tree has no sidecar), and hands every other
-//! call to the upstream unchanged. So the check reads nothing from the network and writes nothing
-//! to the store. The lists and the sidecar are kept as the bytes the writers made
-//! (`check/*.list`, `check/*.l2`); a test makes them again with the writers of today
-//! (`TreeList::encode_v2`, `tierstore_list::sidecar_from_v2`) and compares.
+//! call to the upstream unchanged; on a node with a read path, which locates a key the cache does
+//! not hold with a client of the cold store of its own and serves the tree placed from its
+//! manifest from it, [`CheckObjects`] answers the same keys the same way, in front of that client.
+//! So the check reads nothing
+//! from the network and writes nothing to the store. The lists and the sidecar are kept as the
+//! bytes the writers made (`check/*.list`, `check/*.l2`); a test makes them again with the writers
+//! of today (`TreeList::encode_v2`, `tierstore_list::sidecar_from_v2`) and compares.
 //!
 //! The check's sources are [`AGENT`]'s, a name no agent of jobscheduler has (an agent is named by
 //! its host's id), so a check never touches a job's sources, and nothing sweeps them.
@@ -26,9 +29,12 @@ use sha2::{Digest, Sha256};
 use crate::server::update_hook::TreeNode;
 use crate::tree_list_key;
 
+#[path = "check_objects.rs"]
+mod objects;
 #[path = "check_upstream.rs"]
 mod upstream;
 
+pub(in crate::server) use objects::CheckObjects;
 pub(in crate::server) use upstream::CheckUpstream;
 
 /// The agent of the check's sources.

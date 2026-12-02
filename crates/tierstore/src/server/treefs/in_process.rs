@@ -120,6 +120,22 @@ impl InProcess {
         }
     }
 
+    /// The session of the tree placed at `location` that the cache serves from its read path, if
+    /// it does (`local_cache::served`).
+    pub(super) fn served(
+        &self,
+        location: &str,
+    ) -> Option<Arc<crate::server::local_cache::served::Session>> {
+        self.cache.served()?.at(location)
+    }
+
+    /// The runtime the cache's work runs on, which the reads of a served tree park on, and how
+    /// long one of them waits (`fs.fetch_timeout`).
+    #[cfg(target_os = "linux")]
+    pub(super) fn parker(&self) -> (Handle, Duration) {
+        (self.runtime.clone(), self.fetch_timeout)
+    }
+
     /// How long a request given `until` waits, and what it fails with when it got no answer in
     /// that time: `fetch_timeout` and [`AskError::TimedOut`], or the time left before `until` and
     /// [`AskError::Spent`] where that is shorter.

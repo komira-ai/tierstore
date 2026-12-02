@@ -11,7 +11,7 @@ import { join, relative, sep } from 'node:path';
 import { test } from 'node:test';
 import { buildSite } from '../tools/build';
 import { listFiles } from '../tools/check-dist';
-import { loadDocs, renderMarkdown, slug } from '../tools/docs';
+import { isGenerated, loadDocs, renderMarkdown, slug } from '../tools/docs';
 import { guideStems } from '../tools/manifest';
 import { buildReal, copyTree, DOCS, REPO, scratch, SITE } from './support';
 
@@ -42,7 +42,7 @@ function docsTreeProblems(tree: string): string[] {
   return [...[...want].filter((f) => !have.has(f)).map((f) => `missing ${f}`), ...[...have].filter((f) => !want.has(f)).map((f) => `unexpected ${f}`)];
 }
 
-test('every file of docs/ and docs/examples/ is a page of the site and has its Markdown beside it, and every page is in the sidebar of every other', () => {
+test('every file of docs/, docs/examples/ and docs/reference/ is a page of the site and has its Markdown beside it, and every page is in the sidebar of every other', () => {
   assert.ok(stems.length >= 12, `the guide has ${stems.length} pages`);
   assert.ok(stems.includes('index') && stems.includes('examples/cache-hot-cold'));
   const nav = (html: string): string => /<nav class="docs-nav"[\s\S]*?<\/nav>/.exec(html)?.[0] ?? '';
@@ -70,13 +70,17 @@ test('an extra docs directory or a stray file under docs/ is refused (the check 
   assert.deepEqual(docsTreeProblems(gone), ['missing docs/keys/index.html', 'missing docs/examples/cache-hot-cold.md']);
 });
 
-test('the guide is read in its order (the landing page, the reference, the examples, the guide), and a page the site has not heard of follows by name', () => {
+test('the guide is read in its order (the landing page, the reference, the examples, the guide, the pages generated from the code), and a page the site has not heard of follows the guide by name', () => {
   const order = loadDocs(DOCS).map((d) => d.stem);
   assert.deepEqual(order.slice(0, 7), ['index', 'configuration', 'examples/directory-as-bucket', 'examples/cache-in-front-of-s3', 'examples/cache-hot-cold', 'overview', 'configure']);
+  const generated = order.filter(isGenerated);
+  assert.ok(generated.length > 0 && generated.includes('reference/cli'), 'the pages of docs/reference are read');
+  assert.deepEqual(order.slice(order.length - generated.length), [...generated].sort(), 'the generated pages come last, by name');
   const dir = copyDocs('docs-order');
   writeFileSync(join(dir, 'zzz.md'), '# A page\n\nText.\n');
   const after = loadDocs(dir).map((d) => d.stem);
-  assert.equal(after[after.length - 1], 'zzz');
+  assert.equal(after[after.length - generated.length - 1], 'zzz');
+  assert.deepEqual(after.slice(after.length - generated.length), generated);
 });
 
 test('a page added to docs/ is built, and a change to the guide changes its page', () => {

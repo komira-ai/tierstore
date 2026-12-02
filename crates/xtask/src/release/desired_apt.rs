@@ -75,7 +75,7 @@ fn packages_url(apt_url: &str, arch: &str) -> String {
 /// bounds and deadlines, the boot step and the health URL are the archive manifest's (a test holds
 /// them equal). The template has a `[Install]` section, but hostkeeper finds no unit file named
 /// after an instance in the tree, so it writes no enablement link; it starts the run units at its
-/// own start instead, and only the instance with a start marker runs.
+/// own start instead, and a start's turn leaves one of the two instances serving.
 pub fn entry(version: &str, digest: &str, min_hostkeeper: &str) -> Value {
     json!({
         "installer": "apt",

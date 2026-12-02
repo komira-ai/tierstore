@@ -40,6 +40,7 @@ use crate::Error;
 use super::attaches::Via;
 use super::fill::{Class, Ended, Filled, Pending, Plan, Stop};
 use super::layout::{Name, Origin, data_path, name_of};
+use super::scrub::identity;
 use super::{Inner, LocalCache, Mode, locked};
 
 #[path = "tree_fill.rs"]
@@ -226,19 +227,32 @@ impl Inner {
 
     /// Whether the object is in the cache, counted as used. An entry whose file is not there (an
     /// eviction removed it while a fill linked it) or is not the size recorded for it (a power cut
-    /// left it short) is dropped, so that the fill makes it again.
+    /// left it short) is dropped, so that the fill makes it again: only while no fill of the name
+    /// runs and the name is still the file that was found (or still none), so that an object a
+    /// fill put again since the size was read is kept (see `drop_if_unchanged`).
     pub(super) async fn present(&self, name: &Name) -> bool {
         let Some(size) = locked(&self.index).get(&name.hex).map(|entry| entry.size) else {
             return false;
         };
         // The size of the file is the size recorded when it was kept: the filesystem process
         // opens the file as it is, so a file a power cut left short must not be answered `ok`.
-        let file = data_path(&self.config.path, &name.hex);
-        let whole = tokio::fs::metadata(&file)
-            .await
-            .is_ok_and(|meta| meta.len() == size);
-        if !whole {
-            self.drop_entry(&name.hex);
+        // The file is held open until the drop has looked at the name again, so that its inode
+        // number cannot have been given to a file put on the name meanwhile.
+        let path = data_path(&self.config.path, &name.hex);
+        let found = match tokio::fs::File::open(&path).await {
+            Ok(file) => file.metadata().await.map(|meta| (file, meta)),
+            Err(error) => Err(error),
+        };
+        let lost = match &found {
+            Ok((_, meta)) if meta.len() == size => None,
+            Ok((_, meta)) => Some(Some(identity(meta))),
+            Err(_) => Some(None),
+        };
+        if let Some(found_identity) = lost {
+            #[cfg(test)]
+            self.trace_before_lost_drop();
+            let _ = self.drop_if_unchanged(&name.hex, found_identity);
+            drop(found);
             return false;
         }
         let _ = locked(&self.index).used(&name.hex, self.clock.now());

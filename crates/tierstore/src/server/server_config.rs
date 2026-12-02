@@ -65,9 +65,9 @@ pub struct ServerConfig {
     pub aws_chunked_max_line_bytes: usize,
     /// The most request bodies taken at once: the streamed ones (puts and parts of uploads) and
     /// those held whole (`bounds`), each at most 8 MiB, which take theirs at their first byte. A
-    /// request over the limit waits up to `put_permit_wait` for one to end, and is then answered
-    /// 503 `SlowDown` with a `Retry-After`; a streamed body is not read either way. Each streamed
-    /// body holds a few pieces (`PIECES_QUEUED`, of the size the connection delivers),
+    /// request over the limit waits for one to end (`admission`), or is answered 503 `SlowDown`
+    /// with a `Retry-After` (`put_permit_wait`); a streamed body is not read while it waits. Each
+    /// streamed body holds a few pieces (`PIECES_QUEUED`, of the size the connection delivers),
     /// and an S3 tier up to 16 MiB more, so the memory of the puts is bounded by this number
     /// times that.
     pub max_concurrent_puts: usize,
@@ -79,9 +79,10 @@ pub struct ServerConfig {
     /// more until one closes, so a client over it waits in the listening socket's queue.
     pub max_connections: usize,
     /// How long a request body, streamed or held whole, that arrives with `max_concurrent_puts`
-    /// bodies already being taken waits for one of them to end, before it is answered 503
-    /// `SlowDown`. It is the time of the runtime (`tokio::time`), and the body is not read further
-    /// while the request waits.
+    /// bodies already being taken waits with no slot freed before it is answered 503
+    /// `SlowDown`: counted from when it began to wait, or from the last slot freed if that came
+    /// later, so a body waits on while the server finishes bodies (`admission`). It is the time of
+    /// the runtime (`tokio::time`), and the body is not read further while the request waits.
     /// Zero answers 503 at once.
     pub put_permit_wait: Duration,
     /// The least average rate, in bytes a second, at which a request body is taken, counted

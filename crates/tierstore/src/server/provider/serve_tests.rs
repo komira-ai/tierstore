@@ -18,8 +18,7 @@ use super::super::local_cache::pack_testing::Pack;
 use super::super::local_cache::{Disk, SystemDisk};
 use super::check::TREES;
 use super::sources::no_fs;
-use super::testing::{Client, MOUNT, READ_ONLY, Rig, source, tree_objects};
-use crate::server::local_cache::testing::until;
+use super::testing::{Client, MOUNT, READ_ONLY, Rig, listening, source, tree_objects};
 use crate::{Backend, FaultyBackend, MemoryBackend};
 
 /// The `mount-provider` interface of a node, on `socket`, under the tests' mount.
@@ -114,7 +113,7 @@ async fn a_build_node_answers_the_check_trees_without_its_upstream() {
     let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
     let path = socket.clone();
     let work = |_| async move {
-        until("the socket is bound", || path.exists()).await;
+        listening(&path).await;
         let answers = tokio::task::spawn_blocking(move || {
             let client = ProviderSocket::new("/".into(), ProviderTimes::default());
             let mut answers = Vec::new();

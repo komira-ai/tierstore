@@ -565,7 +565,8 @@ async fn warm_storage_node(node: &CombinedNode, socket: &Path, keys: &[&str]) {
 /// (slot 9422) takes the sockets and says `ready read-only`. Driven through the successor alone:
 /// a hit, a miss and a PUT, with the listing of the whole directory the same after them and the
 /// staged file still there, and the PUT in the hot tier. After the old instance has filled and
-/// published an object (read through it on a connection of its own), the listing is the same
+/// published an object (read through it on a connection of its own, and its own staged name
+/// gone, which is the last thing a fill does to the directory), the listing is the same
 /// across more reads through the successor, and that object is a miss for it (no hit counted).
 /// When the old instance has ended, `/readyz` says `ready read-write`, `.stage` is empty, the
 /// object the old one published is a hit, and every sidecar has its data file and back. Catches:
@@ -633,7 +634,14 @@ async fn a_storage_node_successor_over_a_warm_directory_writes_nothing_until_the
             hold.release.add_permits(1);
             assert_eq!(filling.await.unwrap(), body);
             let data = data_file(&root, "cas/late");
-            wait_until("the old instance published its fill", || data.exists()).await;
+            // The read is answered before the copy into the cache ends: the old instance links
+            // the staged file into `obj/`, indexes it, and only then removes its staged name.
+            // That removal is the last change a fill makes to the directory, so the listing is
+            // taken when only the file this test made is left in `.stage`.
+            wait_until("the old instance published its fill", || {
+                data.exists() && staged(&root) == ["0000000000000009"]
+            })
+            .await;
             age(&root);
             let published = tree(&root);
             assert_eq!(read(new, "cas/late").await, body);

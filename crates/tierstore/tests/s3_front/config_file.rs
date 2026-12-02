@@ -165,7 +165,8 @@ fn a_start_with_a_file_that_must_be_refused_says_why() {
 }
 
 /// Asserts that a start from a file whose settings the checks of the start refuse (water marks
-/// out of order) exits with status 1 and says so in the keys of the file, not in flags.
+/// out of order) exits with status 2, as `--check-config` of it does, and says so in the keys of
+/// the file, not in flags.
 #[test]
 fn a_refusal_of_the_start_speaks_of_the_keys_of_the_file() {
     let files = Files::new("cfg-keys");
@@ -173,8 +174,15 @@ fn a_refusal_of_the_start_speaks_of_the_keys_of_the_file() {
     let text = text.replacen("budget = \"1MiB\"", "budget = \"1MiB\"\nlow_water = 90", 1);
     let file = files.secret("marks.toml", &text);
     let (code, out, err) = run(&strings(&["--config", &file.display().to_string()]));
-    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!((code, out.as_str()), (2, ""));
     assert!(err.contains("hot_store.low_water"), "{err}");
+    let checking = ["--config", &file.display().to_string(), "--check-config"];
+    let (code, out, checked) = run(&strings(&checking));
+    assert_eq!((code, out.as_str()), (2, ""));
+    assert!(
+        checked.contains("hot_store.low_water must be below hot_store.high_water"),
+        "{checked}"
+    );
     assert!(err.contains("hot_store.high_water"), "{err}");
     assert!(!err.contains("--low-water"), "{err}");
 }

@@ -336,6 +336,20 @@ Every `/metricz`, with or without the front, ends with the build gauge, and, for
 Everything below is on main and not in a released tierstore yet; this page is updated when it
 ships. Do not build alerts on these series until they are in a release.
 
+### The read path of `[cache]`
+
+A build node with a read path (one over an `s3` cold store, with `[cache]` or without it: see
+[configuration](configuration.md#cache)) shows, after
+the cache's own series, the families of section 12 of `docs/design/fetch-cache-serve.md` for the
+fetch engine and its budget (`gets_total`, `bytes_fetched_total`, `budget_ceiling_parts`,
+`parts_in_flight`, `budget_reason` and the rest of the group, with
+`store_copy_generation_mismatch_total`) and for the node cache (`holds`, `evictions_total`,
+`punched_bytes_total` and the rest), each named with the prefix `tierstore_` and with a `# TYPE`
+line. The engine's GET counts, the bytes it fetched, the copies it found at
+another generation, and the budget's ceiling, parts in flight and reason are copied in each time
+the page is read; the evictor counts into its families as it runs. A family no part of this
+release counts into yet stays at 0.
+
 ### v1: changes in the next release
 
 The series of "The build-node cache (v1)" above change as follows, and the cache gains the series
@@ -490,8 +504,8 @@ tierstore_provider_preparing >= tierstore_provider_preparing_limit
 The S3 front holds at most `server.max_connections` connections open (past it, it accepts no more
 until one closes), streams at most `server.max_concurrent_reads` GETs of objects at once (past it,
 a GET is answered 503 `SlowDown`), and takes at most `server.max_concurrent_puts` request bodies
-at once, streamed or read whole (past it, a body waits `server.put_permit_wait` and is then
-answered 503 `SlowDown`). Every process with an S3 front has these series.
+at once, streamed or read whole (past it, a body waits for a slot, and is answered 503
+`SlowDown` once `server.put_permit_wait` passes with no slot freed). Every process with an S3 front has these series.
 
 | name | type | labels | value |
 |---|---|---|---|
@@ -501,6 +515,7 @@ answered 503 `SlowDown`). Every process with an S3 front has these series.
 | `tierstore_s3_reads_limit` | gauge | none | the most that may hold one, `server.max_concurrent_reads` as the process started with it |
 | `tierstore_s3_reads_refused_total` | counter | none | the GETs answered 503 `SlowDown` because every permit of the reads was taken |
 | `tierstore_s3_bodies_in_flight` | gauge | none | the request bodies, streamed or read whole, that hold a permit now |
+| `tierstore_s3_bodies_waiting` | gauge | none | the request bodies that wait for a permit now, with no byte of them read (a refused put is counted in `tierstore_s3_put_failures_total{reason="busy"}`) |
 | `tierstore_s3_bodies_limit` | gauge | none | the most that may hold one, `server.max_concurrent_puts` as the process started with it |
 | `tierstore_s3_detached_in_flight` | gauge | none | the calls (DeleteObject, DeleteObjects, CompleteMultipartUpload, copy) that run on a task of their own and hold one of the 1024 slots now; a task holds its slot until its call ends, even if its client has left |
 | `tierstore_s3_detached_refused_total` | counter | none | requests answered 503 `SlowDown` with `Retry-After: 1` because every slot of the detached calls was taken; nothing was called |
@@ -512,8 +527,10 @@ increase(tierstore_s3_reads_refused_total[5m]) > 0
 tierstore_s3_reads_in_flight > 0.9 * tierstore_s3_reads_limit
 # Connections near their bound: new clients wait in the listen queue.
 tierstore_s3_connections_open > 0.9 * tierstore_s3_connections_limit
-# Bodies near their bound: the next puts wait for a permit, then are refused.
+# Bodies near their bound: the next puts wait for a permit.
 tierstore_s3_bodies_in_flight > 0.9 * tierstore_s3_bodies_limit
+# Bodies queued for a permit: puts take longer; they are refused only if none ends for the wait.
+tierstore_s3_bodies_waiting > 0
 ```
 
 ### The process
@@ -624,6 +641,40 @@ The 99th percentile, over an hour:
 
 ```promql
 histogram_quantile(0.99, sum by (le) (rate(tierstore_request_to_start_seconds_bucket[1h])))
+```
+
+### Build node: the steps of a preparation
+
+The mount provider times each preparation of a source on the node's clock, to the millisecond,
+from the `Prepare` that began it: the wait for one of the node's `trees.prepare_concurrency` turns,
+the read of the tree's L2 sidecar, the read of its list when the sidecar is not there, the parse
+(the check of what was read and the walk of it, with the wait for the thread that does them) and
+the place (the tree store's create). The two families are in the cache's block, with a `# TYPE`
+line, on every process with a cache, and stay at zero on one that serves no provider. The same
+times are in the answer to `Mount` (`MountResponse.prepare_ms` and `prepare_steps`, named as the
+`step` label), for a tree this process placed.
+
+| name | type | labels | what it says |
+|---|---|---|---|
+| `tierstore_prepare_seconds` | histogram | `le` (on `_bucket`): `0.001`, `0.002`, `0.005`, `0.01`, `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10`, `30`, `60`, `+Inf` | one sample per tree placed: the seconds from the `Prepare` that began its preparation to the tree placed |
+| `tierstore_prepare_seconds_bucket` | counter | `le` | the trees placed at or under `le` seconds |
+| `tierstore_prepare_seconds_sum` | counter | none | the seconds of every sample, to the millisecond |
+| `tierstore_prepare_seconds_count` | counter | none | the trees placed |
+| `tierstore_prepare_step_seconds` | histogram | `step`: `turn`, `sidecar`, `list`, `parse`, `place`; `le` (on `_bucket`) as above | one sample per step a preparation ended: the seconds the step took |
+| `tierstore_prepare_step_seconds_bucket` | counter | `step`, `le` | the steps at or under `le` seconds |
+| `tierstore_prepare_step_seconds_sum` | counter | `step` | the seconds of every sample of the step, to the millisecond |
+| `tierstore_prepare_step_seconds_count` | counter | `step` | the steps ended |
+
+A step is sampled when it ends: a read whatever it found (the object, none, a failure), the parse
+once the list is checked and walked, the place once the tree is placed. What it does not count:
+
+- A step a release of the source cut short, and a parse or place that refused the tree.
+- The read of a sidecar of a tree this process placed from its list for want of one: the provider remembers up to 4096 such trees, the oldest forgotten first, and reads their list at once. Such a preparation still counts in `tierstore_l2_sidecar_missing_total` (below).
+
+The median of each step, over an hour:
+
+```promql
+histogram_quantile(0.5, sum by (step, le) (rate(tierstore_prepare_step_seconds_bucket[1h])))
 ```
 
 ### Build node: tree lists the mount provider refused

@@ -21,9 +21,12 @@
 //!   [`DELETE_BODY_LIMIT`](super::delete_objects::DELETE_BODY_LIMIT)), over which it is refused
 //!   with 413 `EntityTooLarge`. From its first byte until the call has answered, it holds a permit
 //!   of the bodies the server takes (`server.max_concurrent_puts`, which the streamed bodies hold
-//!   too): one over them waits up to `server.put_permit_wait` and is then answered 503 `SlowDown`
-//!   with `Retry-After`. A request with no body takes no permit. Gauge:
-//!   `tierstore_s3_bodies_in_flight`, the streamed and the whole bodies that hold a permit.
+//!   too): one over them waits for a slot, shared fairly between the clients that wait, and is
+//!   answered 503 `SlowDown` with `Retry-After` only once `server.put_permit_wait` has passed
+//!   with no slot freed (`admission`). A request with no body takes no permit. Gauges:
+//!   `tierstore_s3_bodies_in_flight`, the streamed and the whole bodies that hold a permit, and
+//!   `tierstore_s3_bodies_waiting`, those that wait for one (a refused put is counted in
+//!   `tierstore_s3_put_failures_total{reason="busy"}`).
 //! - **Detached calls.** A DeleteObject, a DeleteObjects, a completion of an upload and a copy run
 //!   on a task of their own that a client's leaving does not end. A request takes one of
 //!   [`MAX_DETACHED`](super::detached::MAX_DETACHED) slots before the task is spawned, and the
@@ -44,6 +47,7 @@ use hyper::body::Body;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::Server;
+use super::admission::Slot;
 use super::reply::S3Error;
 use super::request::{BoxError, Check, Reader};
 
@@ -72,6 +76,9 @@ const READS_REFUSED: &str = "tierstore_s3_reads_refused_total";
 
 /// The gauge of the bodies, streamed or held whole, that hold a permit.
 const BODIES_IN_FLIGHT: &str = "tierstore_s3_bodies_in_flight";
+
+/// The gauge of the bodies that wait for a permit.
+const BODIES_WAITING: &str = "tierstore_s3_bodies_waiting";
 
 /// The gauge of the most connections open at once.
 const CONNECTIONS_LIMIT: &str = "tierstore_s3_connections_limit";
@@ -119,13 +126,13 @@ impl Server {
     /// bytes), which the caller holds until it has answered.
     ///
     /// # Errors
-    /// As [`Reader::next`], the error of [`Check::finish`], and 503 `SlowDown` when no permit was
-    /// freed within `put_permit_wait`.
+    /// As [`Reader::next`], the error of [`Check::finish`], and 503 `SlowDown` when no slot was
+    /// freed for `put_permit_wait` (`admission`).
     pub(super) async fn whole_body<B>(
         &self,
         reader: Reader<B>,
         check: Check,
-    ) -> Result<(Bytes, Option<OwnedSemaphorePermit>), S3Error>
+    ) -> Result<(Bytes, Option<Slot>), S3Error>
     where
         B: Body + Send,
         B::Data: Send,
@@ -144,9 +151,9 @@ impl Server {
             self.config.max_concurrent_reads,
             self.reads.available_permits(),
         );
-        let bodies = taken(
-            self.config.max_concurrent_puts,
-            self.puts.available_permits(),
+        let bodies = (
+            taken(self.config.max_concurrent_puts, self.puts.free_count()),
+            self.puts.waiting(),
         );
         let refused = self.counts.reads_refused.load(Ordering::Relaxed);
         text.push_str(&bound_families(
@@ -166,14 +173,21 @@ impl Server {
     }
 }
 
-/// The text of the families of the bounds: the connections `open`, the `reads` and the `bodies`
-/// that hold a permit, gauges, and the reads `refused`, a counter.
-pub(super) fn bound_families(open: usize, reads: usize, refused: u64, bodies: usize) -> String {
+/// The text of the families of the bounds: the connections `open`, the `reads` that hold a
+/// permit, gauges, the reads `refused`, a counter, and the `bodies` that hold a slot and that
+/// wait for one, gauges.
+pub(super) fn bound_families(
+    open: usize,
+    reads: usize,
+    refused: u64,
+    (held, waiting): (usize, usize),
+) -> String {
     format!(
         "# TYPE {CONNECTIONS_OPEN} gauge\n{CONNECTIONS_OPEN} {open}\n\
          # TYPE {READS_IN_FLIGHT} gauge\n{READS_IN_FLIGHT} {reads}\n\
          # TYPE {READS_REFUSED} counter\n{READS_REFUSED} {refused}\n\
-         # TYPE {BODIES_IN_FLIGHT} gauge\n{BODIES_IN_FLIGHT} {bodies}\n"
+         # TYPE {BODIES_IN_FLIGHT} gauge\n{BODIES_IN_FLIGHT} {held}\n\
+         # TYPE {BODIES_WAITING} gauge\n{BODIES_WAITING} {waiting}\n"
     )
 }
 

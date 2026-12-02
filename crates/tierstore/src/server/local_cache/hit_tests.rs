@@ -3,8 +3,10 @@
 use std::os::unix::fs::PermissionsExt as _;
 
 use bytes::Bytes;
+use futures::StreamExt as _;
 
 use super::metrics::read;
+use super::stream::whole;
 use super::testing::{Rig, pattern};
 use crate::{Backend, ByteRange, Error, Op};
 
@@ -42,6 +44,37 @@ async fn a_hit_serves_the_upstream_bytes_and_makes_no_upstream_call() {
     assert_eq!(read(&counters.bytes_served_local), 1000 + 20 + 10);
     assert_eq!(read(&counters.bytes_served_upstream), 1000);
     assert_eq!(rig.cache.held(), (1000, 1));
+}
+
+/// Asserts that the hits of many readers at once are served side by side, through the S3 front's
+/// call: sixteen readers of sixteen kept objects, each object several chunks long, each take the
+/// first chunk of their body while every reader before them still holds its body open, and every
+/// body then gives the rest of its object. A lock, a single reader or a single descriptor held for
+/// the life of a body (one hit at a time) would never give the second reader a chunk while the
+/// first holds its body unread.
+#[tokio::test]
+async fn sixteen_hits_held_open_at_once_are_each_served() {
+    let rig = Rig::with("tscache-hits-at-once", |config| config.fill_chunk = 100);
+    let body = pattern(1000);
+    let keys: Vec<String> = (0..16).map(|i| format!("cas/b/obj-{i:02}")).collect();
+    for key in &keys {
+        rig.put(key, &body).await;
+        assert_eq!(rig.get(key).await.unwrap(), body);
+    }
+    let (gets, heads) = (rig.calls(Op::Get), rig.calls(Op::Head));
+    let hits = read(&rig.cache.counters().hits);
+    let mut open = Vec::new();
+    for key in &keys {
+        let mut reader = rig.cache.open_read(key, None).await.unwrap().body;
+        let first = reader.next().await.unwrap().unwrap();
+        assert_eq!(&first[..], &body[..100]);
+        open.push(reader);
+    }
+    for reader in open {
+        assert_eq!(&whole(reader).await.unwrap()[..], &body[100..]);
+    }
+    assert_eq!((rig.calls(Op::Get), rig.calls(Op::Head)), (gets, heads));
+    assert_eq!(read(&rig.cache.counters().hits), hits + 16);
 }
 
 /// Asserts that a range that starts past the end of a cached object is an error and one that

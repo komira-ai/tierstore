@@ -753,13 +753,18 @@ async fn a_put_dropped_while_the_files_are_linked_still_ends_kept_whole() {
 }
 
 /// Asserts that the put does not wait for the eviction pass its object calls for: the pass is held
-/// on its thread (at the question about free space), the put returns, the object is in the cache
-/// over the high water mark; when the pass is let go it evicts. It fails on a put that waits for
-/// the pass.
+/// on its thread (at the question about free space, held from just before the object is put in
+/// the index, after the keep asked it for its own room), the put returns, the object is in the
+/// cache over the high water mark; when the pass is let go it evicts. It fails on a put that waits
+/// for the pass.
 #[tokio::test]
 async fn a_put_does_not_wait_for_the_eviction_pass() {
     let rig = Rig::writing("tscache-keep-eviction");
-    let gate = rig.disk.hold_space();
+    let gate = Arc::new(std::sync::Mutex::new(None));
+    let holding = (Arc::clone(&gate), Arc::clone(&rig.disk));
+    *super::locked(&rig.cache.inner.before_insert) = Some(Box::new(move || {
+        *holding.0.lock().unwrap() = Some(holding.1.hold_space());
+    }));
     let bytes = pattern(960_000);
     let made = rig
         .cache
@@ -771,7 +776,11 @@ async fn a_put_does_not_wait_for_the_eviction_pass() {
     .await;
     assert_eq!(rig.cache.held(), (960_000, 1));
 
-    gate.open();
+    gate.lock()
+        .unwrap()
+        .take()
+        .expect("the gate was set")
+        .open();
     until("the pass evicted the object", || rig.cache.held() == (0, 0)).await;
     at_rest(&rig).await;
 }

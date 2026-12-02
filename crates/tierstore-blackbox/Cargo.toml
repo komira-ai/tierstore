@@ -13,6 +13,10 @@ publish = false
 # upstream it points that node at, `fake-s3`: the loopback S3 service of `objstore_s3::s3::fake`
 # as a program of its own, with a control socket that stalls or fails its keys. Linux only (the
 # mount is FUSE, the memory is read from /proc): on other systems both programs say so and exit 2.
+# A third program, `tierstore-mac-check`, runs on a Mac as the driver of the black-box test of the
+# release's macOS build: the release's binary started as the job's account below the job's
+# directory, a config update, and the node's NFS mount, /readyz and a tree read through the mount
+# checked (src/mac.rs), with the same provider and tree code.
 
 [[bin]]
 name = "tierstore-blackbox"
@@ -21,6 +25,10 @@ path = "src/main.rs"
 [[bin]]
 name = "fake-s3"
 path = "src/bin/fake-s3.rs"
+
+[[bin]]
+name = "tierstore-mac-check"
+path = "src/bin/mac-check.rs"
 
 [dependencies]
 bytes.workspace = true
@@ -34,8 +42,8 @@ hyper-util = { workspace = true, features = ["tokio"] }
 # `s3::fake`, the service `fake-s3` serves.
 objstore-s3 = { workspace = true, features = ["testkit"] }
 prost.workspace = true
-# SIGTERM to a process the rig started, and the size of a file system (`statvfs`).
-rustix = { workspace = true, features = ["fs", "process"] }
+# SIGTERM to a process the rig started, the size of a file system (`statvfs`), and the datagrams with descriptors (`SCM_RIGHTS`) of the notify socket the rig serves a unit.
+rustix = { workspace = true, features = ["fs", "net", "process"] }
 thiserror.workspace = true
 # The tree lists the trees are written as: the version 2 list and its key (no feature: the
 # format alone, no server).
@@ -44,11 +52,15 @@ tierstore.workspace = true
 tierstore-list.workspace = true
 # The provider's messages and the paths of its methods.
 tierstore-trees-api.workspace = true
+# The farm's Mac node file, read and written again below the check's directory (`tierstore-mac-check`).
+toml.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 # The `grpc-status` of an answer.
 tonic = { workspace = true, features = ["codegen"] }
 
 [dev-dependencies]
+# The body of the create-only PUT that names another digest (tests/tree_records.rs).
+futures.workspace = true
 # The provider's server trait, for the provider the tests serve on a socket of their own.
 tierstore-trees-api = { workspace = true, features = ["server"] }
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }

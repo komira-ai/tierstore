@@ -45,6 +45,7 @@ pub(super) fn settings() -> Settings {
         ttl: long,
         max_list_bytes: crate::MAX_TREE_LIST_BYTES,
         max_queued_bytes: super::sources::PREFETCH_QUEUE_BYTES,
+        most_missing: super::missing::MOST_MISSING,
     }
 }
 
@@ -342,6 +343,16 @@ pub(super) fn unavailable(error: ProviderError) -> String {
     }
 }
 
+/// Waits until the socket at `path` takes a connection. The file is there from the moment the
+/// socket is bound, a moment before it listens, and a call made in that moment finds the socket
+/// closed.
+pub(in crate::server) async fn listening(path: &Path) {
+    until("the socket takes a connection", || {
+        std::os::unix::net::UnixStream::connect(path).is_ok()
+    })
+    .await;
+}
+
 /// A gRPC client of the provider's socket.
 pub(in crate::server) struct Client {
     sender: SendRequest<Full<Bytes>>,
@@ -350,7 +361,7 @@ pub(in crate::server) struct Client {
 impl Client {
     /// Connects to the socket at `path`, waiting for it to be bound.
     pub(super) async fn connect(path: &Path) -> Self {
-        until("the socket is bound", || path.exists()).await;
+        listening(path).await;
         let stream = UnixStream::connect(path).await.expect("a connection");
         let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
             .await
@@ -359,6 +370,19 @@ impl Client {
             let _ = connection.await;
         });
         Self { sender }
+    }
+
+    /// Connects to the socket at `path` as soon as one listens on it. A socket file is there
+    /// from `bind(2)`, before `listen(2)`, so the file alone does not say a connect is taken; a
+    /// connect that succeeds is queued until the server accepts it, and the first call waits for
+    /// that. Bound it with `within`.
+    pub(in crate::server) async fn connected(path: &Path) -> Self {
+        loop {
+            if let Some(client) = Self::try_connect(path).await {
+                return client;
+            }
+            tokio::task::yield_now().await;
+        }
     }
 
     /// Connects to the socket at `path` once: none when no socket is there or none listens on it

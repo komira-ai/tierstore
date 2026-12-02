@@ -7,10 +7,10 @@
 //!   secrets on code from a fork), or any key or value names `self-hosted`;
 //! - a step's (or a job's) `uses:` is not an action pinned to a full 40-character commit SHA
 //!   followed on the same line by a version comment (`# v1.2.3`), or names a local path. In
-//!   [`farm_lane::FILE`] alone, farm-connect and buck2-farm are pinned by commit with no version
-//!   comment: komira tags no release of them; in `artifacts.yml` alone, the job
+//!   [`farm_lane::FILE`] and mac-check.yml alone, farm-connect and buck2-farm are pinned by commit
+//!   with no version comment: komira tags no release of them; in `artifacts.yml` alone, the job
 //!   [`macos_farm::CALLER`] calls [`macos_farm::CALL`], the workflow of the same commit, by its
-//!   path ([`macos_farm::local_call_allowed`]);
+//!   path, and in `release.yml` alone `check-mac` calls mac-check.yml ([`macos_farm::local_call_allowed`]);
 //! - a job's `permissions` is not a mapping, or grants `write` for a scope that is not in
 //!   [`WRITE_ALLOWED`] (or [`macos_farm::WRITE_ALLOWED`]) for that workflow file and job, or
 //!   grants it under another `if:` than
@@ -24,10 +24,10 @@
 //!   repository (the token the apt role admits), six for the suite `testing` and six for `stable`, and the same twelve for the rpm tree, and by the release's `deploy` and `deploy-mac`
 //!   jobs (the token the hostkeeper coordinator admits, as for `set-desired`), by the `build`
 //!   job of the farm lane's `farm.yml`, the one job a pull request starts that holds a write scope
-//!   (the token the farm's network trusts, for farm-connect's join), and by artifacts.yml's
-//!   [`macos_farm::CALLER`] and the one job of the workflow it calls, [`macos_farm::FILE`], on a
-//!   push to main (the same token, for the tailnet join; a token issued there names that file, so
-//!   it cannot sign as artifacts.yml); `contents: write`
+//!   (the token the farm's network trusts, for farm-connect's join), and for the same join by
+//!   artifacts.yml's [`macos_farm::CALLER`] and the job it calls ([`macos_farm::FILE`]), and by
+//!   release.yml's `check-mac` and the job it calls ([`super::mac_check::WRITE_ALLOWED`]); a token
+//!   issued in a called workflow names that file, so it cannot sign as artifacts.yml; `contents: write`
 //!   by the release's `publish` job alone; `issues` by `advisories.yml` and by the `red` job of
 //!   `release.yml` and of `beta.yml` (the issue `RELEASE-RED: tierstore <stage>`).
 //!
@@ -295,7 +295,7 @@ pub const WRITE_ALLOWED: &[Allowed] = &[
         file: "release.yml",
         job: "deploy-mac",
         scope: "id-token",
-        condition: super::desired::DEPLOY_IF,
+        condition: super::desired::DEPLOY_MAC_IF,
     },
     Allowed {
         file: "release.yml",
@@ -469,6 +469,7 @@ fn permission_problems(file: &str, name: &str, job: &Node) -> Vec<String> {
         let allowed = WRITE_ALLOWED
             .iter()
             .chain(macos_farm::WRITE_ALLOWED)
+            .chain(super::mac_check::WRITE_ALLOWED)
             .find(|a| a.file == file && a.job == name && a.scope == scope);
         match (level, allowed) {
             (Some("write"), Some(a)) if condition == Some(a.condition) => {}
@@ -527,8 +528,8 @@ pub fn names(node: Option<&Node>) -> Vec<String> {
 }
 
 /// One line per way the text of `release.yml` is not the automatic release chain: started by
-/// the completion of `ci` and `artifacts` on `main` and by hand and by nothing else, one run at
-/// a time and none cancelled, a read-only `plan` job that answers whether and as which tag,
+/// the completion of `ci`, `artifacts` and `beta` on `main` and by hand and by nothing else, one
+/// run at a time and none cancelled, a read-only `plan` job that answers whether and as which tag,
 /// `verify` and `publish` after it (the write scope in `publish` alone), the deploy as soon as
 /// the suite `testing` lists the release (`desired::deploy_problems`), a last job `red` that
 /// reports the run (`red::release_red_problems`), and no step that builds or signs.
@@ -547,7 +548,7 @@ pub fn release_problems(text: &str) -> Vec<String> {
     }
     let run = on.and_then(|o| entry(o, "workflow_run"));
     for (key, want) in [
-        ("workflows", vec!["artifacts", "ci"]),
+        ("workflows", vec!["artifacts", "beta", "ci"]),
         ("types", vec!["completed"]),
         ("branches", vec!["main"]),
     ] {
@@ -569,6 +570,7 @@ pub fn release_problems(text: &str) -> Vec<String> {
         "check-apt",
         "check-brew",
         "check-install-sh",
+        "check-mac",
         "check-rpm",
         "deploy",
         "deploy-check",
@@ -604,16 +606,14 @@ pub fn release_problems(text: &str) -> Vec<String> {
             let writes = level != "read" && level != "none";
             let scope = scope.as_str().unwrap_or_default();
             // `testing-upload` and `promote-latest` hold `id-token: write` for the release-files role, the apt
-            // jobs that read and write the repository for the apt role, and `farm`, `deploy` and
-            // `deploy-mac` for the hostkeeper coordinator, and none anything that writes to the
-            // repository; `red` holds `issues: write` for its issue and nothing else.
-            // `channels::channel_problems`, `apt::apt_problems`, `farm::farm_problems`,
-            // `desired::deploy_problems` and `red::red_problems` pin those jobs whole.
+            // jobs for the apt role, `farm`, `deploy` and `deploy-mac` for the hostkeeper coordinator,
+            // `check-mac` for the farm's network, none anything that writes to the repository; `red`
+            // `issues: write` alone. The channels, apt, farm, desired, mac_check and red checks pin them.
             let oidc = (name == "testing-upload"
                 || name == "promote-latest"
                 || name == "farm"
                 || name == "deploy"
-                || name == "deploy-mac"
+                || ["deploy-mac", super::mac_check::CALLER].contains(&name)
                 || super::apt::is_role_job(name))
                 && scope == "id-token"
                 && level == "write";

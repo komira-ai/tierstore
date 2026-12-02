@@ -4,7 +4,13 @@
 //! ```text
 //! tierstore update-hook prepare <staged release> --params <file>
 //! tierstore update-hook <cutover|verify|rollback|cleanup|uninstall|restore> --params <file>
+//! tierstore update-hook install-binary [--release <dir>] [--run-as <account> -- <program> <args>...]
 //! ```
+//!
+//! The last form is not a step: no params file, no record, no report on standard output. A start
+//! of the service runs it (the unit's `ExecStartPre`; the job of a Mac through `--run-as`) to put
+//! the binary of the release `current` names at [`SERVICE_BINARY`], so that a start the hook does
+//! not drive runs that binary too (`install_binary.rs`).
 //!
 //! hostkeeper runs one step per process, as root, and reads two things: the exit status and the
 //! last line of standard output, a JSON object ([`Report`]). Exit 0 is success, 1 failure and 75
@@ -49,6 +55,7 @@
 
 mod args;
 pub mod config_hook;
+mod install_binary;
 pub(super) mod launchd;
 mod look;
 pub mod machine;
@@ -71,8 +78,12 @@ use std::process::ExitCode;
 
 pub use args::{ArgsError, Invocation, Step};
 pub use look::{POLL_INTERVAL, PROBE_ATTEMPTS, PROBE_HITS, READY_ATTEMPTS};
+/// The mount check of `verify`, for the tests that run it against a node started from a file of
+/// the farm.
+#[cfg(test)]
+pub(in crate::server) use mount_check::check as check_provider;
 pub use params::{
-    CONFIG_FILE_KEY, FS_LAUNCHD_LABEL_KEY, LAUNCHD, LAUNCHD_LABEL_KEY, MODE_KEY,
+    AFTER_FORCE_KEY, CONFIG_FILE_KEY, FS_LAUNCHD_LABEL_KEY, LAUNCHD, LAUNCHD_LABEL_KEY, MODE_KEY,
     PREVIOUS_RELEASE_KEY, PREVIOUS_VERSION_KEY, PROMOTION_CEILING_KEY, Params, ParamsError,
     Previous, RESTART_MODE, SERVICE_MANAGER_KEY, STAGED_RELEASE_KEY, SYSTEMD, ServiceManager,
     TARGET_VERSION_KEY,
@@ -87,6 +98,9 @@ pub use record::{
     Invalid, Kind, ListCap, Marker, Mode, RECORD_MAX, Record, RecordError, Reload, SCHEMA,
 };
 pub use report::{Class, Done, MAX_REASON_LEN, Outcome, Reason, Report, is_reason_token};
+/// The provider entry the mount check is run against, for the same tests.
+#[cfg(test)]
+pub(in crate::server) use shape::ProviderShape;
 
 /// The first argument that selects the verb.
 pub const VERB: &str = "update-hook";
@@ -97,7 +111,8 @@ pub const PUBLIC_PORT: u16 = 9300;
 /// makes it when it is absent. hostkeeper does not remove it, and nor does `uninstall`.
 pub const STATE_DIR: &str = "/var/lib/tierstore-hook";
 /// The directory of the start markers of the systemd instances: the template's
-/// `StateDirectory=` (`/var/lib/tierstore`), which also holds the hand-over socket.
+/// `StateDirectory=` (`/var/lib/tierstore`), which also holds the hand-over socket. The markers
+/// are read by the template of an earlier release only.
 pub const MARKER_DIR: &str = "/var/lib/tierstore";
 /// The start marker of `instance`, in [`MARKER_DIR`]: the path the template's
 /// `ConditionPathExists=` names with `%i`.
@@ -263,18 +278,51 @@ fn run_verb(
     machine: &Machine<'_>,
     read: ReadParams,
 ) -> ExitCode {
-    let done = step_of(args, machine, read).unwrap_or_else(|refusal| {
-        let _ = writeln!(err, "tierstore {verb}: {refusal}");
-        refusal.done()
-    });
+    let done = match step_of(args, machine, read) {
+        Ok(done) => {
+            if let Some(words) = unsuccessful(verb, args, &done) {
+                let _ = writeln!(err, "{words}");
+            }
+            done
+        }
+        Err(refusal) => {
+            let _ = writeln!(err, "tierstore {verb}: {refusal}");
+            refusal.done()
+        }
+    };
     // A closed standard output cannot be reported anywhere; the status still is.
     let _ = done.report.write_to(out);
     done.outcome.into()
 }
 
-/// The verb as the binary runs it.
+/// The words a step that did not succeed writes to standard error, beside its last line on
+/// standard output: the step, the exit status, the reason and the detail, so that whoever keeps
+/// the hook's standard error (a journal) can read why without the updater's state. `None` for a
+/// success.
+fn unsuccessful(verb: &str, args: &[OsString], done: &Done) -> Option<String> {
+    if done.outcome == Outcome::Success {
+        return None;
+    }
+    let step = args
+        .get(2)
+        .map(|word| word.to_string_lossy())
+        .unwrap_or_default();
+    let report = &done.report;
+    let reason = report.reason.map_or("", Reason::as_str);
+    let detail = report.detail.as_deref().unwrap_or_default();
+    Some(format!(
+        "tierstore {verb} {step}: exit {} {reason}: {detail}",
+        done.outcome.code()
+    ))
+}
+
+/// The verb as the binary runs it: `install-binary` is answered by its own form, any other word
+/// is a step.
 #[must_use]
 pub fn main(args: &[OsString]) -> ExitCode {
+    if install_binary::selected(args) {
+        return install_binary::main(args, &mut std::io::stderr());
+    }
     run(
         args,
         &mut std::io::stdout(),

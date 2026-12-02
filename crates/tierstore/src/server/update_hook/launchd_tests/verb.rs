@@ -12,7 +12,6 @@ use tierstore_testkit::dir::TestDir;
 use super::fake::{
     CONFIG, FS_LABEL, FS_MOUNT, Fake, LABEL, NEW, NEW_VERSION, OLD, in_flight, path,
 };
-use crate::server::update_hook::launchd::{Package, run_step_with};
 use crate::server::update_hook::{
     Done, Invocation, Machine, Marker, Params, Record, ServiceManager, run,
 };
@@ -81,13 +80,7 @@ impl Host {
                     fs_label: self.fs.then(|| FS_LABEL.to_owned()),
                 }
             );
-            run_step_with(
-                invocation.step,
-                params,
-                LABEL,
-                &self.fake.ports(),
-                Package::Release,
-            )
+            self.fake.run_with(invocation.step, params, LABEL)
         };
         let machine = Machine { step: &step };
         let mut args: Vec<OsString> = ["tierstore", "update-hook"]

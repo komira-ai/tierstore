@@ -1,7 +1,7 @@
 //! `cargo xtask release`: a GitHub release of the exact files a push to `main` built and
 //! attested for one commit. Nothing is rebuilt; `.github/workflows/release.yml` runs these
-//! verbs, in this order. It starts when `ci.yml` and `artifacts.yml` have finished on a push to
-//! `main`, or by hand.
+//! verbs, in this order. It starts when `ci.yml`, `artifacts.yml` or `beta.yml` has finished on a
+//! push to `main`, or by hand.
 //!
 //! - `release plan` and `release manual` ([`plan()`]): which commit of `main` is released and as
 //!   which tag (the first job); see that module.
@@ -16,7 +16,8 @@
 //!   appends it to `--output` (on Actions, `GITHUB_OUTPUT`). So a commit that failed its tests
 //!   is never released, though the signing does not wait for them.
 //! - `release check <dir> --commit <sha>` ([`check`]): `<dir>` passes `verify-assets sums`,
-//!   `SHA256SUMS` lists exactly the assets of that commit ([`expected_assets`],
+//!   `SHA256SUMS` lists exactly the assets of that commit ([`expected_assets`], with the tarball of
+//!   the Mac check, [`mac_check_asset`],
 //!   [`hostkeeper_assets`] of the one version of its hostkeeper packages, and
 //!   [`distribution_assets`] of the release version that version names, and its
 //!   [`macos_pkg_name`]) and no other,
@@ -76,6 +77,7 @@ pub mod glibc;
 pub mod hostkeeper_index;
 pub mod hostkeeper_package;
 pub mod hostkeeper_verify;
+pub mod mac_check_args;
 pub mod macos_assets;
 pub mod macos_pkg;
 pub mod pkg_signature;
@@ -120,6 +122,11 @@ pub const BUILD_WORKFLOW: &str = "artifacts.yml";
 /// The workflow that lints and tests: a release needs a green run of it for the commit.
 pub const CI_WORKFLOW: &str = "ci.yml";
 
+/// The workflow that tests the workspace on linux-arm64 and macOS: `release plan` releases a
+/// commit only with a green push run of it, as of [`CI_WORKFLOW`]; a release by hand is not held
+/// by it.
+pub const BETA_WORKFLOW: &str = "beta.yml";
+
 /// The artifacts a push run of [`BUILD_WORKFLOW`] leaves, all of which a release needs: the
 /// files of each platform (`assets-<platform>`, one per [`Platform::ALL`]), the sums, and the
 /// provenance bundles of every platform's tarball and hostkeeper package.
@@ -132,10 +139,34 @@ pub const ARTIFACTS: [&str; 6] = [
     "bundles",
 ];
 
+/// The program the black-box test of a release runs on a farm Mac (`tierstore-blackbox`'s
+/// `tierstore-mac-check`): a test program, shipped as a release file of its own but to no host.
+pub const MAC_CHECK: &str = "tierstore-mac-check";
+
+/// The directory [`MAC_CHECK`]'s tarball holds its files in: the black-box runner unpacks it
+/// beside the tarball of [`BINARY`], which holds `tierstore` at its top, and refuses two packages
+/// that ship the same path.
+pub const MAC_CHECK_DIR: &str = MAC_CHECK;
+
+/// The tarball of [`MAC_CHECK`] for `commit`, `tierstore-mac-check-<commit>-macos-arm64.tar.gz`:
+/// macOS arm64 alone, and with no SBOM.
+pub fn mac_check_asset(commit: &str) -> String {
+    format!(
+        "{}.tar.gz",
+        asset_stem(MAC_CHECK, commit, Platform::MacosArm64)
+    )
+}
+
+/// Whether the release file `name` is a [`MAC_CHECK`] tarball (of any commit): the one tarball
+/// that has no SBOM and so no SBOM attestation.
+pub fn is_mac_check(name: &str) -> bool {
+    name.starts_with(&format!("{MAC_CHECK}-")) && name.ends_with(".tar.gz")
+}
+
 /// The files `SHA256SUMS` lists for `commit` besides its hostkeeper packages, sorted: for each
-/// platform the tarball and the SBOM of [`BINARY`].
+/// platform the tarball and the SBOM of [`BINARY`], and the tarball of [`MAC_CHECK`].
 pub fn expected_assets(commit: &str) -> Vec<String> {
-    let mut names = Vec::new();
+    let mut names = vec![mac_check_asset(commit)];
     for platform in Platform::ALL {
         let stem = asset_stem(BINARY, commit, platform);
         names.push(format!("{stem}.tar.gz"));

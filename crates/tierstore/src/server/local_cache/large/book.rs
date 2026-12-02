@@ -18,6 +18,9 @@ pub(in crate::server::local_cache) struct Known {
     pub generation: Generation,
     /// The size.
     pub size: u64,
+    /// The entity tag the front shows its clients, without quotes: the cold store's own, as a
+    /// HEAD of the key shows it.
+    pub tag: String,
     /// When the front learned it (milliseconds of the cache's clock), its `Last-Modified`: no
     /// location says when the object was written.
     pub modified: u64,

@@ -13,7 +13,7 @@ entries and lease, the drain, the metrics) are about the server, which both desi
 redirect, read the two instances `tierstore@a` and `tierstore@b` and the hand-over.
 Built on Linux since komira-ai/tierstore#571: the new instance of a node with a cache takes the cache lock with the sockets (`take 1`
 and `ready` on `server.handoff_socket`) and its cache is the writer at the old instance's `written`, and `verify` defers until the new
-instance is read-write. Built since komira-ai/tierstore#604 (komira-ai/tierstore#522): the start of a node with an `fs` interface takes the sockets, the mount, the control socket and the lock in one conversation (`take 1`, `ready`, `mount`), and the `take-fs 1` of the two-process layout is deleted by komira-ai/tierstore#524, which is built on Linux. The new cache's scan at `written` and the mount-provider socket that follows it are as long as before.
+instance is read-write. Built since komira-ai/tierstore#604 (komira-ai/tierstore#522): the start of a node with an `fs` interface takes the sockets, the mount, the control socket and the lock in one conversation (`take 1`, `ready`, `mount`), and the `take-fs 1` of the two-process layout is deleted by komira-ai/tierstore#524, which is built on Linux. The new cache's take of the write role at `written`, which the mount-provider socket follows, reads again only the directories of objects the old instance changed since the new one opened its cache, not the whole cache (section 5).
 Nothing on this page is decided against.
 
 tierstore ships its update as a subcommand of its own binary, `tierstore update-hook <step>`, run by hostkeeper: steps `prepare`,
@@ -104,7 +104,10 @@ have a third line, `mount`: an instance that holds the mount offers it after the
 taker goes before `ready`, and gives it up at `ready` (its store entry removed) before it says `bye`; an instance that holds
 none refuses the line (`this instance holds no mount`) and the taker asks again without it, and an instance that holds one
 refuses a taker that does not ask for it: at the request of one that asks `take 1` alone, and at the `ready` of one that
-asked for that step (`refused` in place of `bye`). The claim of the mount (`handoff/mount.rs`) keeps two sessions from taking it together. A cache instance offers its lock (`lock <path>`, a descriptor of `<cache>/.lock`) to a
+asked for that step (`refused` in place of `bye`). An instance that holds the lock of the mount (`<fs.runtime_dir>/mount.lock`,
+`treefs/mount_lock.rs`) offers a descriptor of it after the mount's two lines (`mount-lock <path>`), which the taker holds from
+before `ack` and the instance drops when it gives the mount up, so that the lock is held throughout; a taker of a release before
+it skips the line as one it does not know, and closes the descriptor. The claim of the mount (`handoff/mount.rs`) keeps two sessions from taking it together. A cache instance offers its lock (`lock <path>`, a descriptor of `<cache>/.lock`) to a
 taker that asked for `ready`, starts no cache write from `ready` on, and says `written` after `bye` once its writes in flight
 have ended; the taker takes the write role then, or when the connection ends (`handoff/written.rs`). Its cache tells
 the requests that wait for the write role that it is read-write only after its tree store has read the cache directory again
@@ -147,8 +150,7 @@ the params say `mode = "restart"` (`docs/design/one-service.md` section 3.6).
 The package ships one unit template, `tierstore@.service`, and the hook alternates between its two instances, `tierstore@a` and
 `tierstore@b`, both running `/usr/local/libexec/tierstore/tierstore` (the hook's copy of the binary of the release the link `current`
 names: hostkeeper keeps its packages closed to every user but root) and serving the public port 9300. hostkeeper switches the link
-`current` before `cutover` and back before `rollback`; the hook never does. An instance starts only when its marker file `/var/lib/tierstore/run-<i>`
-is there (`ConditionPathExists=`), so at boot only the recorded one runs.
+`current` before `cutover` and back before `rollback`; the hook never does. No marker file decides which instance starts: both are enabled and either may start at any time, and a start takes its turn (a lock beside the hand-over socket) and takes the sockets of the instance that serves, so of two starts at once the later one serves. The hook still writes `/var/lib/tierstore/run-<i>`, which no unit of this release reads.
 
 - `prepare` reads the node's configuration (`config_file`), requires `server.handoff_socket` for an update, asks both releases for
   `--capabilities`, and records the mode: a hand-over when both list `handoff-socket-v1` (and, for a configuration with a `[local_cache]` table, `handoff-cache-v1`), else a restart. `mode = "restart"` in the
@@ -360,7 +362,23 @@ reboot, or a restarted v-current, is read-write at once; a second instance can n
   waits on the lock inside a request, and a test counts retries and never sleeps.
 - **Taking it**: `layout::clear_stage`, `layout::scan` with deletes, replace the index, enable fills, keeps and eviction
   (a storage node: the reconciler), then publish `read-write`. v-current's last act is `flush_touches` at the end of
-  `maintain`, so the rescan sees its recency. Only the holder mutates the directory.
+  `maintain`, so a rescan of a directory sees its recency (the first take after a read-only open rescans only the
+  directories that changed, below). Only the holder mutates the directory.
+- **The first take after a read-only open reads only what changed** (`local_cache/rescan.rs`). The read-only open has
+  read every directory `obj/<aa>/<bb>` already, and notes the device, inode and time of last change of each one it found
+  whole, with no entry of an old fill key, and unchanged for 5 s before the cache's clock when it read it (more than the
+  granularity of any file system's times). The take lists the directories, reads again with deletes those whose stamp
+  is not the one noted (new, changed, or not noted), takes the objects of the others from the open's index (with the
+  times of their data files as the open read them, the seed of the order), removes the files of the names a delete
+  through the read-only cache noted, and reads `extents-v1/` whole as before. It holds because the holder changes a
+  name in a directory for each change of an object in it (a publish renames the sidecar in and links the data file; a
+  delete, an eviction or a scrub unlinks), and a directory's time of last change moves with each. The one change in
+  place is a data file's time, its recency: the uses v-current recorded after v-next's open are not seen, which leaves
+  the eviction's order less exact and nothing else. So the take of a large cache costs a listing of its directories and
+  the reading of what v-current changed between v-next's open and `written`, not a reading of every sidecar. A cache
+  that held the lock and lost it, or whose take failed, reads every directory at its next take. The open and the take
+  each say on stderr what they read and how long it took (`read read-only: N objects in D directories in T ms`, `took
+  the write role in T ms: N objects, R of them read from C of D directories`), so a rollout's log measures both.
 - **v-current crashes or hangs**: the kernel frees the lock; a hung one is killed by the unit's stop timeout, so v-next
   takes it after at most the drain deadline plus margin and serves read-only until then.
 - **A v-current that predates the lock** holds nothing, so v-next would get the lock at once while it still writes:

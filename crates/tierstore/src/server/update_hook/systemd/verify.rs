@@ -13,6 +13,10 @@ use super::super::record::{Marker, Record};
 use super::super::report::{Done, Reason};
 use super::{Ctx, next_of, unit_name};
 
+/// The `verify` step: before the commit, `next` must be active and serve the target version as the
+/// cache's writer (the step is deferred while it activates or its cache is read-only) and pass the
+/// mount check on a node with a mount provider, and `verified` is recorded; after the commit, the
+/// version alone is observed.
 pub(super) fn verify(c: &Ctx<'_, '_>, params: &Params, record: &Record) -> Result<Done, Done> {
     let target = &params.target_version;
     // After the commit, `verify` watches the promotion: the build, and nothing of the units. The

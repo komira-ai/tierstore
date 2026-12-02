@@ -506,6 +506,12 @@ pub fn verify_attestations(dir: &Path, a: &Attestations) -> Result<Vec<String>, 
         let file = dir.join(&l.name);
         if l.name.ends_with(".tar.gz") {
             a.require(&file, workflow, None)?;
+            if crate::release::is_mac_check(&l.name) {
+                // The Mac check is a test program, not shipped to hosts: it has no SBOM.
+                a.require_bundle(dir, &l.name, workflow)?;
+                printed.push(format!("verified: {} (provenance, bundle)", l.name));
+                continue;
+            }
             a.require(&file, workflow, Some(SBOM_PREDICATE))?;
             a.require_bundle(dir, &l.name, workflow)?;
             printed.push(format!("verified: {} (provenance, SBOM, bundle)", l.name));

@@ -23,6 +23,7 @@ use tokio::runtime::Handle;
 
 use crate::Error;
 use crate::clock::MachineClock;
+use crate::hotput::{self, HotPutArgs};
 use crate::http::HttpClient;
 use crate::load::{self, LoadPlan};
 use crate::manifest::walk;
@@ -73,6 +74,8 @@ enum Verb {
     Plan(PlanArgs),
     /// Lists the store's trees and prints a sample of them.
     SampleTrees(SampleTreesArgs),
+    /// Times small PUTs through the proxy over a directory hot tier, call by call.
+    HotPut(HotPutArgs),
 }
 
 #[derive(Args)]
@@ -652,6 +655,7 @@ async fn verb(verb: Verb, out: &mut dyn Write, err: &mut dyn Write) -> Result<()
             }
         }
         Verb::Plan(a) => plan(&a, err).await?,
+        Verb::HotPut(a) => hotput::run(&a, clock, out).await?,
         Verb::SampleTrees(a) => {
             let fetch = filer_of(&a.filer, &HttpClient::new(a.filer.timeout_ms));
             let query = Query {

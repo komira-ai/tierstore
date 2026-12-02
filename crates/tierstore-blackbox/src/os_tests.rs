@@ -3,6 +3,7 @@
 //! `tests/os_integration.rs`).
 
 use super::*;
+use crate::start_line::listen_of;
 
 /// Asserts that the address of a start line is the word after `listen=`, wherever the word is,
 /// for tierstore's line and fake-s3's, and that a line with no such word, or an empty one, names

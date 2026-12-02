@@ -15,6 +15,57 @@ use crate::metrics::Gauges;
 use crate::provider::Refusal;
 use crate::tree::{Tree, TreeFault};
 
+/// A way tierstore is switched from one process to another (the case `switch`): what the hosts'
+/// updates, restarts and crashes do to the two units `tierstore@a` and `tierstore@b`, whose
+/// descriptor stores keep the FUSE device for as long as systemd keeps them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    /// The update hook: the other instance is started while the live one runs; the live one
+    /// hands its sockets and mount over and exits by itself with status 0. Its store is dropped
+    /// with the unit's stop.
+    HandOver,
+    /// `systemctl restart`: SIGTERM, the wait for the exit, and the same instance started again
+    /// with the descriptors its store kept.
+    Restart,
+    /// A crash and the restart after it: SIGKILL, and the same instance started again with the
+    /// descriptors its store kept.
+    Crash,
+    /// hostkeeper's force: `systemctl stop` of each running instance, which drops its store, then
+    /// both instances started at once (no start marker holds either back).
+    Force,
+    /// As [`Switch::Force`], with only the live instance started again.
+    ForceOne,
+}
+
+impl Switch {
+    /// Every way, in the order the case runs them.
+    pub const ALL: [Switch; 5] = [
+        Switch::HandOver,
+        Switch::Restart,
+        Switch::Crash,
+        Switch::Force,
+        Switch::ForceOne,
+    ];
+
+    /// The way's name, as a report prints it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Switch::HandOver => "hand-over",
+            Switch::Restart => "restart",
+            Switch::Crash => "crash",
+            Switch::Force => "force",
+            Switch::ForceOne => "force-one",
+        }
+    }
+
+    /// Whether the way keeps the unit's descriptor store, and with it the mount a job holds.
+    #[must_use]
+    pub fn keeps_the_mount(self) -> bool {
+        !matches!(self, Switch::Force | Switch::ForceOne)
+    }
+}
+
 /// The rig of a case (module docs). Errors other than the provider's are text: they end the case.
 #[expect(
     async_fn_in_trait,
@@ -59,6 +110,17 @@ pub trait Rig {
 
     /// Kills the node (SIGKILL) and starts it again on the same files.
     async fn restart(&mut self) -> Result<(), String>;
+
+    /// Switches the node by `how` ([`Switch`]), the rig being of a case that runs two units: what
+    /// came of the start of each instance it started, in words. The instances that were started
+    /// need not all be running at its end ([`Rig::running`]).
+    ///
+    /// # Errors
+    /// Text: the switch could not be made, or no instance it started came up.
+    async fn switch(&mut self, how: Switch) -> Result<String, String>;
+
+    /// The letters of the instances that run (`a`, `b`), in order.
+    fn running(&mut self) -> Vec<char>;
 
     /// Whether the node still runs.
     fn alive(&mut self) -> bool;

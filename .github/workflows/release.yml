@@ -3,18 +3,21 @@
 # run, checked again, so a host can pin a release asset, which outlives the run's 90-day
 # workflow artifacts.
 #
-# Every push to main that changes code and passes ci.yml and artifacts.yml is released by itself.
-# There are two triggers and no others (the workflow lint, crates/xtask/tests/workflows, pins
-# them):
+# Every push to main that changes code and passes ci.yml, artifacts.yml and beta.yml is released
+# by itself. There are two triggers and no others (the workflow lint, crates/xtask/tests/workflows,
+# pins them):
 #
-# - `workflow_run`: the completion of a run of `ci` or of `artifacts` on main. Both workflows run
-#   on every push to main, side by side, so this starts once for each of them. Only a run that
-#   succeeded, for a push, to main of this repository, is acted on (the `if:` of `plan`). The plan
-#   does not plan the commit that run built: it walks the first-parent history of the tip of main
-#   (`github.sha`) down to the highest release tag, newest first, and releases the newest commit
-#   that is ready (`cargo xtask release plan`). So a run that a newer one replaced in the group
-#   below, or one that started before the other workflow finished, leaves nothing behind. No tag
-#   starts this workflow.
+# - `workflow_run`: the completion of a run of `ci`, of `artifacts` or of `beta` on main. The
+#   three workflows run on every push to main, side by side, so this starts once for each of
+#   them, and the plan that follows the last to finish is the one that finds the commit ready
+#   (beta is the tests of the workspace on linux-arm64 and macOS). Only a run that succeeded, for
+#   a push, to main of this repository, is acted on (the `if:` of `plan`): a run of beta started
+#   by hand (`workflow_dispatch`), on a branch or on main, is not a push and starts nothing. The
+#   plan does not plan the commit that run built: it walks the first-parent history of the tip of
+#   main (`github.sha`) down to the highest release tag, newest first, and releases the newest
+#   commit that is ready (`cargo xtask release plan`). So a run that a newer one replaced in the
+#   group below, or one that started before the other workflows finished, leaves nothing behind.
+#   No tag starts this workflow.
 # - `workflow_dispatch`: the manual override, from main, with the tag (`v<major>.<minor>.<patch>`)
 #   and the full SHA of the commit, as before. It is not held by the freeze.
 #
@@ -27,20 +30,21 @@
 #          (cargo xtask release plan; by hand, cargo xtask release manual). The tag is the patch
 #          after the highest v<major>.<minor>.<patch> tag, or the version in the VERSION file at
 #          the root when that is higher. The commit is the newest of main, down to the highest
-#          tag, that is ready: ci and artifacts each have a successful push run for it, and its
-#          artifacts run recorded that version (the `version-<X.Y.Z>` artifact), so its binary
-#          says the tag. A commit built under an older version (a release was published after its
-#          build) is passed over, not retried: a newer commit's release carries its changes. No
-#          release when the repository variable RELEASE_FREEZE is set to anything but empty or
-#          `false`; when an existing release already covers the tip; when no commit is ready; or
-#          when everything since the highest release tag is documentation (the paths are listed
-#          in docs/ci-and-release.md and held by a test). The change is measured from the highest
-#          tag, not from the push, so the code of a push whose run was replaced, failed or was
-#          passed over is in the next release. The note lists the titles of the commits since
-#          that tag.
+#          tag, that is ready: ci, artifacts and beta each have a successful push run for it, and
+#          its artifacts run recorded that version (the `version-<X.Y.Z>` artifact), so its binary
+#          says the tag. A commit whose beta failed or has not finished, or that was built under
+#          an older version (a release was published after its build), is passed over, not
+#          retried: a newer commit's release carries its changes. No release when the repository
+#          variable RELEASE_FREEZE is set to anything but empty or `false`; when an existing
+#          release already covers the tip; when no commit is ready; or when everything since the
+#          highest release tag is documentation (the paths are listed in docs/ci-and-release.md
+#          and held by a test). The change is measured from the highest tag, not from the push,
+#          so the code of a push whose run was replaced, failed or was passed over is in the next
+#          release. The note lists the titles of the commits since that tag.
 # verify   refuses a commit that is not on main, or that lacks a successful push run of
 #          artifacts.yml (the files and their signatures) or of ci.yml (the lint and the tests)
-#          (cargo xtask release locate), downloads the files of that run, makes the release index
+#          (cargo xtask release locate; beta.yml is read by the plan alone, so the manual
+#          override is not held by it), downloads the files of that run, makes the release index
 #          of the hostkeeper packages again, checks them against SHA256SUMS and against the assets
 #          of the commit (cargo xtask release check), verifies every attestation as a deployment
 #          does and every bundle offline as a host does, and takes each hostkeeper package from the
@@ -62,11 +66,15 @@
 # The DEPLOY is the fast lane beside that order: `deploy-check`, `deploy` and `deploy-mac` set the
 # release on the hostkeeper coordinator for the build nodes and the Macs as soon as the suite
 # `testing` lists its .debs (plan, verify, publish and the testing-apt jobs are all it waits
-# for), and the install checks, the lab and the promotion go on beside it and never hold it. A
+# for), and the install checks, the lab and the promotion go on beside it and never hold it. One
+# thing holds one part of it: `deploy-mac` also waits for `check-mac`, the black-box test of the
+# release's macOS build on a farm Mac (mac-check.yml), and sets the release on the Macs only when
+# that test passed; `deploy`, which sends the build nodes the release, does not wait for it. A
 # failure there does not undo the deploy; the last job, `red`, reports it in the issue
 # `RELEASE-RED: tierstore release` (cargo xtask release red), and it is fixed forward by the next
-# release. The slow suites (every test of the workspace on linux-arm64 and macOS) are beta.yml's,
-# after the push, and never hold a release either.
+# release. The slow suites (every test of the workspace on linux-arm64 and macOS) are beta.yml's:
+# a commit is released only after its push run of beta passed, as for ci and artifacts, and the
+# manual override is not held by it, so that a fix can go out while they are red.
 #
 # 1. testing    testing-pkg-upload (the signed macOS installer into pkg/tierstore/<version>/ of the
 #               package repository, write-once, no pointer), formula (renders Formula/tierstore.rb and keeps it as an artifact; no pull
@@ -153,7 +161,7 @@ name: release
 
 on:
   workflow_run:
-    workflows: [ci, artifacts]
+    workflows: [ci, artifacts, beta]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -188,8 +196,8 @@ defaults:
 
 jobs:
   plan:
-    # A manual run of main, or a finished run of ci or artifacts that succeeded, for a push to
-    # main of this repository (not a pull request, not a fork's branch named main).
+    # A manual run of main, or a finished run of ci, artifacts or beta that succeeded, for a push
+    # to main of this repository (not a pull request, not a fork's branch named main).
     if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1080,6 +1088,25 @@ jobs:
           APT_HOSTNAME: ${{ vars.APT_HOSTNAME }}
         run: cargo xtask channels apt write --suite testing --bucket "$APT_BUCKET" --distribution-id "$APT_DISTRIBUTION_ID" --hostname "$APT_HOSTNAME" --next "$RUNNER_TEMP/apt-next" --debs dist --version "${TAG#v}" --last --output "$GITHUB_OUTPUT"
 
+  # The black-box test of the release's macOS build, on a farm Mac (mac-check.yml, a call of the
+  # workflow of the same commit): the release's own tarballs of `tierstore` and of the Mac check,
+  # by their URLs on the release that `publish` made. It is the one thing `deploy-mac` waits for
+  # besides `deploy-check`: a Mac is sent the release only when this job passed, and a failed or
+  # skipped check sends no Mac anything (`red` reports it). Nothing else waits for it. It holds
+  # `id-token: write` for the tailnet join the called workflow makes, as `macos-arm64-farm` does
+  # in artifacts.yml, and the workflow lint holds the call and the called workflow to their shape
+  # (crates/xtask/tests/workflows/mac_check.rs).
+  check-mac:
+    needs: [plan, publish]
+    if: ${{ needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/mac-check.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      commit: ${{ needs.plan.outputs.commit }}
+
   # DEPLOY, the fast lane: the build nodes take the release as soon as the suite `testing` lists
   # its .debs, and not after the install checks, the lab or the promotion, which go on beside it
   # and never hold it. `deploy-check` decides what to set (`cargo xtask release desired`, the
@@ -1148,9 +1175,11 @@ jobs:
       tailnet_coordinator: ${{ vars.HOSTKEEPER_TAILNET_COORDINATOR }}
       tailnet_tag: ${{ vars.HOSTKEEPER_TAILNET_TAG }}
 
+  # The Macs: the same release as `deploy`, but only once `check-mac` passed (a failed or skipped
+  # check sends no Mac the release).
   deploy-mac:
-    needs: [deploy-check]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.deploy-check.outputs.set == 'true' }}
+    needs: [check-mac, deploy-check]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.deploy-check.outputs.set == 'true' && needs.check-mac.result == 'success' }}
     permissions:
       contents: read
       id-token: write

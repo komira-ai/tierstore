@@ -525,6 +525,7 @@ async fn a_taker_against_a_previous_release_offer_is_refused_the_mount_and_asks_
             control: &control,
             wait: WAIT,
             device: |_| Ok(()),
+            lock: std::path::Path::new("mount.lock"),
             prepare: Box::new(|_| panic!("no mount is offered")),
         }),
         lock: Some(&lock),

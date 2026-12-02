@@ -145,8 +145,8 @@ struct Handed {
 }
 
 /// Runs a hand-over of a node with an S3 and an OCI front, a cache and a hot-tier lock file, and
-/// records the events of both instances. The second instance starts when the first has bound;
-/// it is stopped once it holds the cache directory's lock and the lease.
+/// records the events of both instances. The second instance starts when the first has bound and
+/// taken its lease; it is stopped once it holds the cache directory's lock and the lease.
 async fn handed_over(name: &str) -> Handed {
     let events = Events::default();
     let _recording = set_default(LineLog::new(events.clone(), Level::DEBUG));
@@ -169,6 +169,13 @@ async fn handed_over(name: &str) -> Handed {
     let seen = events.clone();
     let driving = async move {
         let at = old_bound.await.unwrap();
+        // The first instance takes its lease in its first reconciler round, which may come
+        // after it says it serves: the hand-over starts once it holds the lease, so that both
+        // instances have one to give up.
+        seen.wait_for("the first took the lease", |lines| {
+            all(lines, |line| line.starts_with(LEASE_TAKEN)).len() == 1
+        })
+        .await;
         go.send(()).unwrap();
         let taken = new_bound.await.unwrap();
         assert_eq!(taken, at, "the second serves the very sockets");

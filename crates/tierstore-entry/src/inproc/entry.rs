@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
@@ -20,6 +22,7 @@ use tierstore_journal::{
     BootId, CellStates, DirFiles, EntryFiles, EntryJournal, FileKind, Recovery,
 };
 
+use super::cells::Cells;
 use super::{SEQ, lock};
 
 /// A holder's region of this entry and the counters it lives in.
@@ -31,13 +34,24 @@ pub(crate) type Files = Arc<DirFiles>;
 
 /// One cache entry in process: the sparse data file held under `flock(LOCK_EX)`, its journal and
 /// snapshot ([`EntryJournal`], shared with the Linux store's design: section 8), the cell bytes
-/// and touch epochs as atomics on the heap, a reader counter per 16-cell group, the counter
-/// regions of attached holders and the holds.
+/// and touch epochs, a reader counter per 16-cell group, the counter regions of attached holders
+/// and the holds.
 ///
-/// The NFS server of macOS runs in the tierstore process, so nothing is passed to another
-/// process: no state memfd, no counter memfd, no descriptor ([`Entry::fds`] is `None`). Its reads
-/// take this entry's own counters ([`ReaderCounters`]) under the reader protocol of 5.1
-/// ([`InProcEntry::read_at`]). Every transition is the same `SeqCst` CAS as the Linux store's.
+/// **On Linux** the cell bytes and touch epochs live in a sealed state memfd, as the Linux
+/// store's do (`MOUNT_SEALS`: a mount maps it read-only and can never write it), filled from the
+/// journal's recovery, and the entry passes it with a read-only descriptor of its data file
+/// ([`Entry::fds`] is `Some`): the daemon's in-process store can serve the tree mounts of its own
+/// process through the mount protocol (5.1, 5.4), and keeps the journal replay the Linux store
+/// lacks. A mount's counters are read through the holders' [`HolderCounters`] its server
+/// registered.
+///
+/// **On macOS** the cells and epochs are atomics on the heap: the NFS server runs in the
+/// tierstore process, so nothing is passed to another process (no state memfd, no counter memfd,
+/// no descriptor: [`Entry::fds`] is `None`).
+///
+/// The process's own reads take this entry's own counters ([`ReaderCounters`]) under the reader
+/// protocol of 5.1 ([`InProcEntry::read_at`]). Every transition is the same `SeqCst` CAS as the
+/// Linux store's.
 ///
 /// The process that opened the entry holds the lock for the entry's life (the lock is released
 /// when the last reference drops); another process cannot open the entry, so it reads and evicts
@@ -49,8 +63,12 @@ pub struct InProcEntry {
     layout: StatePageLayout,
     files: Files,
     journal: EntryJournal<Files>,
-    cells: Box<[AtomicU8]>,
-    epochs: Box<[AtomicU32]>,
+    /// The cell bytes and touch epochs: the state memfd's page on Linux, the heap elsewhere.
+    cells: Cells,
+    /// A read-only descriptor of the data file, the one [`Entry::fds`] passes (opened after the
+    /// lock, as the Linux store's is).
+    #[cfg(target_os = "linux")]
+    data_ro: std::fs::File,
     /// The readers of this process (the NFS server's reads, a re-hash), per 16-cell group.
     readers: Box<[AtomicU32]>,
     last_use: AtomicU64,
@@ -116,14 +134,20 @@ impl InProcEntry {
         }
         let (journal, recovery) = EntryJournal::open(files.clone(), spec, boot)?;
         let groups = layout.group_count();
+        let cells =
+            Cells::new(layout, &recovery.cells).map_err(io_err(pack, "create state memfd"))?;
+        #[cfg(target_os = "linux")]
+        let data_ro = std::fs::File::open(files.path(FileKind::Data))
+            .map_err(io_err(pack, "open data file read-only"))?;
         let entry = Self {
             pack: pack.clone(),
             size: spec.size,
             layout,
             files,
             journal,
-            cells: recovery.cells.iter().map(|b| AtomicU8::new(b.0)).collect(),
-            epochs: (0..groups).map(|_| AtomicU32::new(0)).collect(),
+            cells,
+            #[cfg(target_os = "linux")]
+            data_ro,
             readers: (0..groups).map(|_| AtomicU32::new(0)).collect(),
             last_use: AtomicU64::new(recovery.last_use),
             holders: Mutex::new(BTreeMap::new()),
@@ -187,7 +211,7 @@ impl InProcEntry {
 
     pub(crate) fn slot(&self, cell: u32) -> Result<&AtomicU8, EntryError> {
         self.cells
-            .get(cell as usize)
+            .cell(cell)
             .ok_or_else(|| EntryError::CellOutOfRange {
                 pack: self.pack.clone(),
                 cell,
@@ -198,7 +222,7 @@ impl InProcEntry {
     /// The CAS of `t` on `cell`, from the byte loaded (the `durable` bit included); whether it
     /// won. A cell outside the pack never wins.
     fn cas(&self, cell: u32, t: Transition) -> bool {
-        self.cells.get(cell as usize).is_some_and(|slot| {
+        self.cells.cell(cell).is_some_and(|slot| {
             slot.fetch_update(SEQ, SEQ, |b| t.apply(CellByte(b)).map(|n| n.0))
                 .is_ok()
         })
@@ -220,7 +244,7 @@ impl InProcEntry {
     /// makes in place (`recheck`, which a restart in another boot makes).
     #[cfg(test)]
     pub(crate) fn force(&self, cell: u32, byte: CellByte) {
-        self.cells[cell as usize].store(byte.0, SEQ);
+        self.slot(cell).unwrap().store(byte.0, SEQ);
     }
 }
 
@@ -244,7 +268,7 @@ impl StateView for InProcEntry {
     }
 
     fn load(&self, cell: u32) -> Option<CellByte> {
-        self.cells.get(cell as usize).map(|c| CellByte(c.load(SEQ)))
+        self.cells.cell(cell).map(|c| CellByte(c.load(SEQ)))
     }
 }
 
@@ -390,9 +414,9 @@ impl Entry for InProcEntry {
     fn counts(&self) -> CellCounts {
         // Indexed by the 3 state bits; 6 and 7 are no state and stay 0.
         let mut by_state = [0u32; 8];
-        for cell in &self.cells {
-            by_state[usize::from(cell.load(SEQ) & STATE_MASK)] += 1;
-        }
+        self.cells
+            .iter()
+            .for_each(|cell| by_state[usize::from(cell.load(SEQ) & STATE_MASK)] += 1);
         let n = |s: CellState| by_state[usize::from(s.bits())];
         CellCounts {
             absent: n(CellState::Absent),
@@ -410,13 +434,13 @@ impl Entry for InProcEntry {
 
     fn touch(&self, now_ms: u64, group: u32) {
         let last = self.last_use.fetch_max(now_ms, SEQ).max(now_ms);
-        if let Some(epoch) = self.epochs.get(group as usize) {
+        if let Some(epoch) = self.cells.epoch(group) {
             epoch.store(epoch_of(last), SEQ);
         }
     }
 
     fn touch_epoch(&self, group: u32) -> Option<u32> {
-        self.epochs.get(group as usize).map(|e| e.load(SEQ))
+        self.cells.epoch(group).map(|e| e.load(SEQ))
     }
 
     /// Reads under the reader protocol of 5.1, so the evictor cannot punch the cell mid-read: the
@@ -449,7 +473,18 @@ impl Entry for InProcEntry {
         read
     }
 
-    /// `None`: an in-process entry passes no descriptor.
+    /// On Linux the read-only descriptor of the data file and the sealed state memfd, for
+    /// `open-pack`.
+    #[cfg(target_os = "linux")]
+    fn fds(&self) -> Option<EntryFds<'_>> {
+        Some(EntryFds {
+            data: self.data_ro.as_fd(),
+            state: self.cells.fd(),
+        })
+    }
+
+    /// `None`: on macOS an in-process entry passes no descriptor.
+    #[cfg(not(target_os = "linux"))]
     fn fds(&self) -> Option<EntryFds<'_>> {
         None
     }

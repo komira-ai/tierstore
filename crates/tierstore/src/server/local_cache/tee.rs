@@ -34,6 +34,12 @@
 //!   goes away before the last byte drops the copy (counted in `fills_skipped_cut`); so does an
 //!   error of the upstream's body. Nothing of a copy that is not kept is left: its stage file is
 //!   removed and its permit, room and place in the table are given back.
+//!
+//!   The permit is the copy's while its reader reads, not while it is kept: it is given back when
+//!   the reader's body ends, before the front gives the reader its last chunk, or, if the writer
+//!   still has bytes queued then, once they are written. So a reader whose next request is a miss
+//!   finds the permit of its last one free, and the permits still bound the chunks the copies
+//!   hold.
 //! - **A ranged read that misses** is the GET of its range alone, given on as it arrives (a range
 //!   that is the whole object is copied as a whole read is). When the
 //!   upstream has given the last byte of the range, a fill of the whole object starts on its own
@@ -44,6 +50,12 @@
 //!   and keeps nothing.
 //! - A key the cache does not keep, and every read of a read-only cache, is the upstream's GET
 //!   given on as it is.
+//! - Every read that is all of a key named by its content is checked against its name, whether it
+//!   is copied or only given on (no permit, a fill running, a read-only cache, a key the cache does
+//!   not keep): its last piece is given only once the whole has hashed to the name, and a body that
+//!   does not ends with an error in its place, counted as a fill whose bytes do not hash
+//!   (`hash_mismatch`). A range that is not all of the object cannot be checked so, and is given on
+//!   as it comes.
 //!
 //! Every body is given in pieces of at most `fill_chunk` bytes, and a body whose first piece is an
 //! error is the error of the call (see `eager`).
@@ -61,10 +73,12 @@ use tokio::task::JoinHandle;
 
 use crate::{Error, Meta, Opened, ReadBody, Span, Window};
 
-use super::fill::{Class, Ended, Filled, Flight, Launch, Plan, Reserved, Staged, Stop, tagged};
+use super::fill::{
+    Class, Ended, Filled, Flight, Launch, Plan, Reserved, Staged, Stop, not_its_name, tagged,
+};
 use super::layout::{Name, Origin, Sidecar};
 use super::metrics::{add, bump};
-use super::stream::eager;
+use super::stream::{Verify, eager};
 use super::{Inner, LocalCache, locked, refuse_reserved};
 
 /// How the copy of a read ended, as the task that keeps it is told.
@@ -87,7 +101,27 @@ enum Then {
     Fill(String, Name),
     /// Gives back the place a read from the start of the object took in case it was all of it,
     /// and with `true` has the task fill the whole object once the place is free.
-    Release(oneshot::Sender<Outcome>, bool),
+    Release(End, bool),
+}
+
+/// The way to the task that keeps a copy, and the fill permit (`max_concurrent_fills`) the copy
+/// holds while its reader reads. The permit is given back when the outcome is sent, which for a
+/// whole copy is when the reader's body ends, before the front gives the reader its last chunk
+/// (the answer holds its last chunk until the body has ended): a lane whose next request is a
+/// miss finds the permit of its last one free. The keeping of the copy (the link, the index)
+/// holds none; only a copy whose writer still has bytes queued keeps the permit until they are
+/// written, so the permits still bound the chunks the copies hold in memory.
+struct End {
+    sender: oneshot::Sender<Outcome>,
+    permit: OwnedSemaphorePermit,
+}
+
+impl End {
+    /// Gives the permit back and sends `outcome`.
+    fn send(self, outcome: Outcome) {
+        drop(self.permit);
+        let _ = self.sender.send(outcome);
+    }
 }
 
 /// A whole, checked copy, handed to the task that keeps it.
@@ -96,6 +130,8 @@ struct Copied {
     reservation: Reserved,
     meta: Meta,
     generation: u64,
+    /// The fill permit, while the writer has bytes still to write (see [`End`]).
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 /// The copy of a read that is being made.
@@ -105,24 +141,28 @@ struct Copy {
     meta: Meta,
     generation: u64,
     /// The way to the task that keeps the copy. Dropped unsent (the reader went away), the task
-    /// takes the copy as cut.
-    end: oneshot::Sender<Outcome>,
+    /// takes the copy as cut, and the permit is given back with it.
+    end: End,
 }
 
 impl Copy {
     fn stop(self, stop: Stop) {
-        let _ = self.end.send(Outcome::Stopped(stop));
+        self.end.send(Outcome::Stopped(stop));
     }
 
-    /// Hands the whole copy on, to be checked and kept.
+    /// Hands the whole copy on, to be checked and kept. The fill permit is given back now, unless
+    /// the writer has bytes still queued: then once they are written (see [`End`]).
     fn complete(self) {
+        let End { sender, permit } = self.end;
+        let permit = self.writer.behind().then_some(permit);
         let copied = Copied {
             writer: self.writer,
             reservation: self.reservation,
             meta: self.meta,
             generation: self.generation,
+            permit,
         };
-        let _ = self.end.send(Outcome::Whole(Box::new(copied)));
+        let _ = sender.send(Outcome::Whole(Box::new(copied)));
     }
 }
 
@@ -205,6 +245,11 @@ impl Writer {
         })
     }
 
+    /// Whether bytes queued are not written yet.
+    fn behind(&self) -> bool {
+        self.queued.load(Ordering::SeqCst) != 0
+    }
+
     /// Waits for the task to write and hash what was queued.
     async fn finish(&mut self) -> io::Result<Written> {
         drop(self.pieces.take());
@@ -245,10 +290,8 @@ struct Read {
     left: u64,
     /// What is left of the last piece, given in pieces of at most `fill_chunk` bytes.
     rest: Bytes,
-    /// The SHA-256 of the bytes so far, for a key named by its content.
-    hasher: Option<Sha256>,
-    /// The SHA-256 the bytes must have, for a key named by its content.
-    wanted: Option<String>,
+    /// The check of the bytes against the name, for a read of all of a key named by its content.
+    verify: Option<Verify>,
     copy: Option<Copy>,
     /// What to do once the range has all arrived.
     then: Option<Then>,
@@ -262,8 +305,7 @@ impl Read {
             body,
             left,
             rest: Bytes::new(),
-            hasher: None,
-            wanted: None,
+            verify: None,
             copy: None,
             then: None,
             done: false,
@@ -285,8 +327,12 @@ impl Read {
         }
     }
 
-    /// Ends the body with `error`, dropping the copy for `stop`.
+    /// Ends the body with `error`, dropping the copy for `stop`. A body with no copy that does not
+    /// hash to its name is counted here: with one, the copy's end counts it.
     fn fail(&mut self, stop: Stop, error: Error) -> Option<Result<Bytes, Error>> {
+        if self.copy.is_none() && matches!(stop, Stop::Mismatch) {
+            self.inner.count(&stop);
+        }
         self.stop(stop);
         self.done = true;
         self.rest = Bytes::new();
@@ -344,8 +390,8 @@ impl Read {
             return Err((Stop::Short, Error::Unavailable(text.to_owned())));
         }
         self.left -= len;
-        if let Some(hasher) = &mut self.hasher {
-            hasher.update(piece);
+        if let Some(verify) = &mut self.verify {
+            verify.update(piece);
         }
         let refused = self.copy.as_ref().and_then(|copy| {
             let why = copy.writer.send(piece.clone()).err()?;
@@ -371,17 +417,12 @@ impl Read {
         match self.then.take() {
             Some(Then::Fill(key, name)) => self.inner.fill_whole(&key, &name),
             Some(Then::Release(end, fill)) => {
-                let _ = end.send(Outcome::Released(fill));
+                end.send(Outcome::Released(fill));
             }
             None => {}
         }
-        let Some(hasher) = self.hasher.take() else {
-            return Ok(());
-        };
-        let sha256 = hex::encode(hasher.finalize());
-        if self.wanted.as_ref().is_some_and(|wanted| *wanted != sha256) {
-            let text = "the upstream's bytes do not hash to the name of the object";
-            return Err((Stop::Mismatch, Error::Unavailable(text.to_owned())));
+        if self.verify.take().is_some_and(|verify| !verify.matches()) {
+            return Err((Stop::Mismatch, not_its_name()));
         }
         Ok(())
     }
@@ -438,17 +479,17 @@ impl Inner {
     ) -> Result<Opened, Error> {
         let from_start = matches!(span, Some(Span::From { first: 0, .. }));
         let claimed = match &then {
-            Some(name) if from_start => self.claim(key, name).map(|end| (name, end)),
+            Some(name) if from_start => self.claim(key, name),
             _ => None,
         };
-        let Some((name, end)) = claimed else {
+        let Some(end) = claimed else {
             let opened = self.upstream_open(key, span).await;
             let opened = opened.inspect_err(|error| denied(key, error))?;
             // A range from the start that could not take the place (no permit, a fill running)
             // fills nothing after it.
             let then = then.filter(|_| !from_start);
             let then = then.map(|name| Then::Fill(key.to_owned(), name));
-            return self.passed_on(opened, then).await;
+            return self.passed_on(key, opened, then).await;
         };
         let generation = self.generation();
         let (opened, staged) = tokio::join!(self.upstream_open(key, span), self.stage(generation));
@@ -456,31 +497,39 @@ impl Inner {
             Ok(opened) => opened,
             Err(error) => {
                 denied(key, &error);
-                let _ = end.send(Outcome::Stopped(Stop::Upstream(error.clone())));
+                end.send(Outcome::Stopped(Stop::Upstream(error.clone())));
                 return Err(error);
             }
         };
         let Opened { meta, window, .. } = &opened;
         let all = matches!(window, Window::Part(range) if range.size() == meta.size);
         if all {
-            return self
-                .copied(key, name, opened, (end, staged, generation))
-                .await;
+            return self.copied(key, opened, (end, staged, generation)).await;
         }
         drop(staged);
-        self.passed_on(opened, Some(Then::Release(end, false)))
+        self.passed_on(key, opened, Some(Then::Release(end, false)))
             .await
     }
 
-    /// `opened`, given on and keeping nothing; with `then`, what to do once a range has arrived
-    /// (a fill of the whole object only if it is at most `whole_limit` bytes).
+    /// `opened`, the answer of `key`, given on and keeping nothing; with `then`, what to do once a
+    /// range has arrived (a fill of the whole object only if it is at most `whole_limit` bytes).
+    /// All of a key named by its content is checked against its name.
     async fn passed_on(
         self: &Arc<Self>,
+        key: &str,
         opened: Opened,
         then: Option<Then>,
     ) -> Result<Opened, Error> {
         let Opened { meta, window, body } = opened;
         let mut read = Read::new(self, body, window.bytes(meta.size));
+        let all = match &window {
+            Window::Whole => true,
+            Window::Part(range) => range.offset() == 0 && range.size() == meta.size,
+            Window::Unsatisfiable => false,
+        };
+        if all {
+            read.verify = Verify::of(key);
+        }
         let fill = matches!(window, Window::Part(_)) && meta.size <= self.config.whole_limit;
         read.then = match then {
             Some(Then::Fill(key, name)) if fill => Some(Then::Fill(key, name)),
@@ -502,13 +551,10 @@ impl Inner {
         let generation = self.generation();
         let (opened, staged) = tokio::join!(self.upstream_open(key, None), self.stage(generation));
         match opened {
-            Ok(opened) => {
-                self.copied(key, name, opened, (end, staged, generation))
-                    .await
-            }
+            Ok(opened) => self.copied(key, opened, (end, staged, generation)).await,
             Err(error) => {
                 denied(key, &error);
-                let _ = end.send(Outcome::Stopped(Stop::Upstream(error.clone())));
+                end.send(Outcome::Stopped(Stop::Upstream(error.clone())));
                 Err(error)
             }
         }
@@ -528,25 +574,21 @@ impl Inner {
     async fn copied(
         self: &Arc<Self>,
         key: &str,
-        name: &Name,
         opened: Opened,
-        copy: (oneshot::Sender<Outcome>, Result<Staged, Stop>, u64),
+        copy: (End, Result<Staged, Stop>, u64),
     ) -> Result<Opened, Error> {
         let Opened { meta, window, body } = opened;
         let mut read = Read::new(self, body, window.bytes(meta.size));
-        read.wanted.clone_from(&name.content);
+        read.verify = Verify::of(key);
         read.copy = self.begin_copy(key, &meta, copy);
-        if read.wanted.is_some() {
-            read.hasher = Some(Sha256::new());
-        }
         let body = eager(read.into_body()).await?;
         Ok(Opened { meta, window, body })
     }
 
     /// Takes the place of the fill of `name` and a permit for it, and starts the task that keeps
     /// the copy it is then sent; none if the cache holds the object, a fill of it runs, or no
-    /// permit is free (counted).
-    fn claim(self: &Arc<Self>, key: &str, name: &Name) -> Option<oneshot::Sender<Outcome>> {
+    /// permit is free (counted). The permit goes with the way to that task (see [`End`]).
+    fn claim(self: &Arc<Self>, key: &str, name: &Name) -> Option<End> {
         let (launch, permit) = {
             let mut flights = locked(&self.flights);
             // An object put in the index since the reader missed is copied again: its link finds
@@ -560,20 +602,16 @@ impl Inner {
             let _ = flights.insert(name.hex.clone(), pending);
             (launch, permit)
         };
-        let (end, ended) = oneshot::channel();
-        self.keep_later(launch, permit, ended);
-        Some(end)
+        let (sender, ended) = oneshot::channel();
+        self.keep_later(launch, ended);
+        Some(End { sender, permit })
     }
 
     /// Runs the task that waits for the copy and keeps it: it holds the place in the table of the
-    /// fills and the permit until the copy is kept or dropped, and is what the readers that wait
-    /// for the fill (the core's requests) wait for.
-    fn keep_later(
-        self: &Arc<Self>,
-        launch: Launch,
-        permit: OwnedSemaphorePermit,
-        ended: oneshot::Receiver<Outcome>,
-    ) {
+    /// fills until the copy is kept or dropped, and is what the readers that wait for the fill
+    /// (the core's requests) wait for. The permit is not its own: it goes with the copy (see
+    /// [`End`]).
+    fn keep_later(self: &Arc<Self>, launch: Launch, ended: oneshot::Receiver<Outcome>) {
         // Nobody follows the progress of a copy: `live` is dropped.
         let Launch {
             key, name, sender, ..
@@ -590,8 +628,8 @@ impl Inner {
             if let Err(stop) = &kept {
                 inner.count(stop);
             }
-            // The place and the permit are given back first: the fill below takes its own.
-            drop((flight, permit));
+            // The place is given back first: the fill below takes its own, and a permit.
+            drop(flight);
             if refill {
                 inner.fill_whole(&key, &name);
             }
@@ -607,10 +645,10 @@ impl Inner {
         self: &Arc<Self>,
         key: &str,
         meta: &Meta,
-        (end, staged, generation): (oneshot::Sender<Outcome>, Result<Staged, Stop>, u64),
+        (end, staged, generation): (End, Result<Staged, Stop>, u64),
     ) -> Option<Copy> {
-        let refused = |end: oneshot::Sender<Outcome>, outcome| {
-            let _ = end.send(outcome);
+        let refused = |end: End, outcome| {
+            end.send(outcome);
             None
         };
         if tagged(key, meta).is_err() {
@@ -656,6 +694,7 @@ impl Inner {
             reservation,
             meta,
             generation,
+            permit,
         } = *copied;
         let lost = || {
             if self.owns(generation) {
@@ -664,11 +703,14 @@ impl Inner {
                 Stop::Lost
             }
         };
+        let written = writer.finish().await;
+        // The bytes are written (or the writer failed): the copy holds no chunk any more.
+        drop(permit);
         let Ok(Written {
             mut staged,
             sha256,
             md5,
-        }) = writer.finish().await
+        }) = written
         else {
             return (Err(lost()), false);
         };

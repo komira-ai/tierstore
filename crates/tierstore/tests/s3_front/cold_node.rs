@@ -70,9 +70,9 @@ async fn a_node_over_the_cold_tier_puts_reads_deletes_and_exits_0_on_sigterm() {
 }
 
 /// Asserts that `--check-config` of a good file prints nothing and exits 0, and that a file whose
-/// request timeout is zero is refused naming the key and not a flag, with nothing on stdout: with
-/// status 2 by `--check-config`, and with status 1 by a start, as a storage node's and a build
-/// node's start refuse it.
+/// request timeout is zero is refused naming the key and not a flag, with nothing on stdout and
+/// with status 2, by `--check-config` and by a start alike, as a storage node's and a build node's
+/// start refuse it.
 #[test]
 fn a_cold_file_that_cannot_run_exits_2_with_keys_not_flags() {
     let files = Files::new("bin-cold-refused");
@@ -82,7 +82,7 @@ fn a_cold_file_that_cannot_run_exits_2_with_keys_not_flags() {
 
     let zero = node_file(&files, "zero.toml", "s3_request_timeout = \"0s\"");
     let checking = ["--config", zero.as_str(), "--check-config"].map(str::to_owned);
-    for (given, status) in [(checking.to_vec(), 2), (args(&zero), 1)] {
+    for (given, status) in [(checking.to_vec(), 2), (args(&zero), 2)] {
         let (code, out, err) = run(&given);
         assert_eq!((code, out.as_str()), (status, ""), "{err}");
         assert!(

@@ -143,6 +143,10 @@ enum Handle {
     /// A blob the kernel reads itself, from the backing id an earlier release registered on this
     /// connection (`backing.rs`), of the file `ino`: reads never reach this process.
     Adopted { ino: u64 },
+    /// A file of a tree served from the read path (`core/served.rs`): the frontend reads it
+    /// through the tree's session, never through [`Core::read`].
+    #[cfg(target_os = "linux")]
+    Served(served::Served),
 }
 
 /// What an open is answered with.
@@ -779,6 +783,11 @@ impl Core {
             .adopted
             .get()
             .filter(|_| loaded.tree.location().is_none());
+        // A file of a tree served from the read path (`core/served.rs`).
+        #[cfg(target_os = "linux")]
+        if let Some(served) = self.served(&loaded, index, ino) {
+            return Ok(Opened::Cached(self.new_handle(Handle::Served(served))));
+        }
         let handle = match &entry.kind {
             EntryKind::Dir { .. } => return Err(Errno::IsDir),
             EntryKind::Symlink { .. } => return Err(Errno::Inval),
@@ -860,6 +869,11 @@ impl Core {
                 let why = "the kernel reads this file itself (a backing id of an earlier release)";
                 return Err(self.unreadable(*ino, offset, why));
             }
+            #[cfg(target_os = "linux")]
+            Handle::Served(served) => {
+                let why = "a file of a tree served from the read path is read through its session";
+                return Err(self.unreadable(served.ino, offset, why));
+            }
         };
         bytes
             .read(offset, size as usize)
@@ -904,6 +918,7 @@ mod requests;
 mod restore;
 mod runs;
 mod said;
+mod served;
 
 pub(super) use implicit::look_every;
 pub(super) use read::FileBytes;

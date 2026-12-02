@@ -10,6 +10,11 @@
 //!   the host ran before; neither on a first install;
 //! - `updater.promotion_ceiling_secs` (optional): read, and never a reason to fail, since
 //!   hostkeeper applies the ceiling itself;
+//! - `updater.after_force` (optional, a boolean, false when absent): hostkeeper sets it on the
+//!   boot step a force runs once it has switched `current`, and on every step of the next update
+//!   until the hook has run one of them to its exit. A force runs no step of an update, so an
+//!   update the record holds in flight is over: `prepare`, `rollback` and the boot step set such
+//!   a record at rest instead of refusing it (`Record::ended_by_force`);
 //! - `service_manager` (optional): `"systemd"` (the default) or `"launchd"`. Any other value is
 //!   kept as [`ServiceManager::Unknown`], which every step refuses with the reason
 //!   `service_manager_unknown`;
@@ -47,6 +52,9 @@ pub const PREVIOUS_RELEASE_KEY: &str = "updater.previous_release";
 pub const PREVIOUS_VERSION_KEY: &str = "updater.previous_version";
 /// The reserved key of hostkeeper's ceiling on a pending promotion.
 pub const PROMOTION_CEILING_KEY: &str = "updater.promotion_ceiling_secs";
+/// The reserved key that says a force of the service ran since the hook last ran a step of an
+/// update to its exit.
+pub const AFTER_FORCE_KEY: &str = "updater.after_force";
 /// The key that names the service manager.
 pub const SERVICE_MANAGER_KEY: &str = "service_manager";
 /// The key of the label of the launchd job.
@@ -94,6 +102,9 @@ pub enum ParamsError {
     /// A key that must be text is not.
     #[error("params key {0:?} must be a string")]
     NotText(&'static str),
+    /// A key that must be a boolean is not.
+    #[error("params key {0:?} must be a boolean")]
+    NotBool(&'static str),
     /// A path is not an absolute path of plain components.
     #[error("params key {0:?} must be an absolute path of plain components")]
     NotPlain(&'static str),
@@ -157,6 +168,9 @@ pub struct Params {
     pub declared_restart: bool,
     /// Seconds hostkeeper waits before a deferred `verify` runs again (`verify_retry_secs`).
     pub verify_retry_secs: u64,
+    /// Whether a force of the service ran since the hook last ran a step of an update to its exit
+    /// (`updater.after_force`); false when the key is absent.
+    pub after_force: bool,
 }
 
 impl Params {
@@ -242,6 +256,11 @@ impl Params {
             })
             .transpose()?
             .unwrap_or(DEFAULT_VERIFY_RETRY_SECS);
+        let after_force = match table.get(AFTER_FORCE_KEY) {
+            None => false,
+            Some(toml::Value::Boolean(set)) => *set,
+            Some(_) => return Err(ParamsError::NotBool(AFTER_FORCE_KEY)),
+        };
         Ok(Params {
             staged_release,
             target_version,
@@ -251,6 +270,7 @@ impl Params {
             config_file: path_of(&table, CONFIG_FILE_KEY)?,
             declared_restart,
             verify_retry_secs,
+            after_force,
         })
     }
 

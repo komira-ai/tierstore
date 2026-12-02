@@ -8,11 +8,13 @@
 //! tierstore entries (ls|show --key <key>) --hot <tier> [flags]
 //! tierstore attachments --config <node file>
 //! tierstore fs [...]
+//! tierstore gc legacy --config <file> [--apply]
+//! tierstore mcp stdio --socket <provider socket> [--allow-writes]
 //! ```
 //!
 //! `attachments` ([`attachments`]) lists the attachments of the virtual build file system, asking
 //! the control socket of the `fs` interface of the node's file; it serves nothing. `fs` ([`fs`]) is
-//! the verb of the two-process layout, gone: it exits 2 and names the interface. `update-hook` is [`update_hook`], and `config-hook`, the hook of a package of the node's configuration files, is [`update_hook::config_hook`]. `format-epoch` ([`format_epoch`]) and `entries`
+//! the verb of the two-process layout, gone: it exits 2 and names the interface. `mcp stdio` ([`mcp`]) is a Model Context Protocol server, on standard input and output, whose tools call the node's mount provider. `gc legacy` ([`gc_legacy`]) removes the `digest-v1` layout of a build node's cache directory and never `packs-v2/`; it is held too. `update-hook` is [`update_hook`], and `config-hook`, the hook of a package of the node's configuration files, is [`update_hook::config_hook`]. `format-epoch` ([`format_epoch`]) and `entries`
 //! ([`entries`]) are the operator's: they read and write only tierstore's own objects in the hot
 //! tier (`_tiering/format`, `_tiering/proxies/`, `_entries/`) and never ask a store how it behaves.
 //! Both take the hot tier by the flags of the server that name it (`--hot`, `--hot-endpoint`,
@@ -23,6 +25,9 @@ mod attachments;
 mod entries;
 mod format_epoch;
 mod fs;
+mod gc_legacy;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mcp;
 mod registrations;
 
 use std::ffi::OsString;
@@ -32,7 +37,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Args, Parser};
+use clap::{Args, CommandFactory, Parser};
 
 use super::cli::{S3Flags, open_tier, parse_duration};
 use super::config_tier::{SourceName, SourceSetting};
@@ -212,6 +217,22 @@ fn parsed<A: Parser>(
     })
 }
 
+/// The verbs that clap parses, in the order of the usage above, each with the program name it is
+/// parsed under (`tierstore <verb>`, as [`parsed`] gives it) as its bin name: what
+/// [`super::cli::commands`] lists after the flags of a start.
+pub(super) fn commands() -> Vec<clap::Command> {
+    [
+        (FORMAT_EPOCH, format_epoch::Cli::command()),
+        (ENTRIES, entries::Cli::command()),
+        (ATTACHMENTS, attachments::Args::command()),
+        (gc_legacy::VERB, gc_legacy::Args::command()),
+        (mcp::VERB, mcp::Args::command()),
+    ]
+    .into_iter()
+    .map(|(verb, command)| command.bin_name(format!("tierstore {verb}")))
+    .collect()
+}
+
 /// Runs `work` to its end on a runtime of its own.
 fn block_on(work: impl Future<Output = Result<(), VerbError>>) -> Result<(), VerbError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -251,6 +272,9 @@ pub(super) fn answer(args: &[OsString]) -> Option<ExitCode> {
         Some(ENTRIES) => Some(entries::run(args, &mut out, &mut err, &SystemClock)),
         Some(ATTACHMENTS) => Some(attachments::run(args, &mut out, &mut err)),
         Some(FS) => Some(fs::run(args, &mut out, &mut err)),
+        Some(gc_legacy::VERB) => Some(gc_legacy::run(args, &mut out, &mut err)),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Some(mcp::VERB) => Some(mcp::run(args, &mut out, &mut err)),
         _ => None,
     }
 }

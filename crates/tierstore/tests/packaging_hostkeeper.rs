@@ -1,12 +1,15 @@
 //! The files hostkeeper's package of tierstore installs (`packaging/hostkeeper/units`) against
-//! the binary and the update hook: the systemd template `tierstore@.service` runs the copy of the
-//! release's binary the hook puts in place (`SERVICE_BINARY`, outside hostkeeper's package
-//! directories, which only root may enter) with flags the binary parses, starts only under the
-//! marker file the hook writes (`marker_path`), is enabled at boot, and waits for the drain; the
-//! launchd plist `tierstore.plist` runs the same binary as `_tierstore`, is installed under the name the hook
-//! bootstraps (`LAUNCHD_PLIST`), and lets launchd wait for the drain. The template the deb and rpm
-//! packages install (`packaging/tierstore@.service`) is held to this one but for the binary, which
-//! is the package's, at the path the hook finds in a staged release of the package.
+//! the binary and the update hook: the systemd template `tierstore@.service` serves with the copy
+//! of the release's binary that every start puts in place (`SERVICE_BINARY`, outside hostkeeper's
+//! package directories, which only root may enter; the one `+` line of the unit, the first
+//! `ExecStartPre=`, which runs the install step as root), with flags the binary parses, checks the
+//! file before it serves, has no start condition, is enabled at boot, waits for the drain and
+//! restarts a failed start with a growing wait and no start limit; the launchd plist
+//! `tierstore.plist` puts the same copy in place as root and executes it as `_tierstore`, is
+//! installed under the name the hook bootstraps (`LAUNCHD_PLIST`), and lets launchd wait for the
+//! drain. The template the deb and rpm packages install (`packaging/tierstore@.service`) is held
+//! to this one but for the binary, which is the package's, at the path the hook finds in a staged
+//! release of the package, and for the install step, which it has none of.
 
 #![allow(
     clippy::unwrap_used,
@@ -25,21 +28,25 @@ use tierstore::server::cli::{Args, Cli};
 mod unit_checks;
 
 use unit_checks::{
-    MOUNT_NAMESPACE_OPTIONS, grants_cap_sys_admin_alone, mount_namespace_options, values,
-    with_service_line,
+    INSTALL_BINARY_LINE, MOUNT_NAMESPACE_OPTIONS, grants_cap_sys_admin_alone,
+    mount_namespace_options, values, with_service_line,
 };
 
 use tierstore::server::update_hook::{
-    Instance, LAUNCHD_PLIST, PACKAGE_RELEASE_BINARY, POLL_INTERVAL, PROBE_ATTEMPTS, READY_ATTEMPTS,
-    SERVICE_BINARY, marker_path,
+    LAUNCHD_PLIST, PACKAGE_RELEASE_BINARY, POLL_INTERVAL, PROBE_ATTEMPTS, READY_ATTEMPTS,
+    SERVICE_BINARY,
 };
 
 /// The words in the name of a flag that say it holds a secret.
 const SECRET_WORDS: [&str; 5] = ["key", "secret", "credential", "token", "password"];
 
-/// The directory hostkeeper keeps its packages in, which only root may enter: no unit runs a
-/// program under it, since every unit runs as an account of its own.
+/// The directory hostkeeper keeps its packages in, which only root may enter: no unit serves with
+/// a program under it, since every unit serves as an account of its own.
 const PACKAGES: &str = "/var/lib/hostkeeper/packages/";
+
+/// The link hostkeeper keeps to the release in use: the one place under [`PACKAGES`] that a unit
+/// names (hostkeeper's placed-path lint refuses any other).
+const CURRENT: &str = "/var/lib/hostkeeper/packages/tierstore/current";
 
 /// The drain of a process that is not on macOS and is given no part of it: the defaults of
 /// `server.drain_lb_wait` and `server.drain_deadline`, which the xtask test of the package holds
@@ -84,6 +91,23 @@ fn exec_start(unit: &str) -> Vec<String> {
         .split_whitespace()
         .map(str::to_owned)
         .collect()
+}
+
+/// The words of each `ExecStartPre=` of the template, in order, the prefix of the command kept on
+/// its first word.
+fn exec_start_pre(unit: &str) -> Vec<Vec<String>> {
+    values(unit, "ExecStartPre")
+        .iter()
+        .map(|line| line.split_whitespace().map(str::to_owned).collect())
+        .collect()
+}
+
+/// The words of a command that serves under the template's flags and runs the file check: those
+/// of `ExecStart=` and `--check-config`.
+fn checked(serving: &[String]) -> Vec<String> {
+    let mut words = serving.to_vec();
+    words.push("--check-config".to_owned());
+    words
 }
 
 /// A value of a property list.
@@ -158,7 +182,7 @@ fn text<'a>(dict: &'a BTreeMap<String, Plist>, key: &str) -> &'a str {
     }
 }
 
-/// The plist's `ProgramArguments`.
+/// The plist's whole `ProgramArguments`: the install step, `--`, and the command that serves.
 fn arguments() -> Vec<String> {
     match plist().get("ProgramArguments") {
         Some(Plist::Array(words)) => words
@@ -170,6 +194,14 @@ fn arguments() -> Vec<String> {
             .collect(),
         other => panic!("ProgramArguments is {other:?}"),
     }
+}
+
+/// The command the plist serves with: the words of `ProgramArguments` after `--`, the program
+/// first.
+fn serving_words() -> Vec<String> {
+    let words = arguments();
+    let at = words.iter().position(|word| word == "--").expect("a `--`");
+    words[at + 1..].to_vec()
 }
 
 /// Asserts that the template runs the copy the hook puts at `SERVICE_BINARY` (not the binary
@@ -228,7 +260,7 @@ fn example_file_in(scratch: &Path) -> PathBuf {
 /// files, and `--check-config` (which reads the file and the key files and binds nothing), it
 /// exits 0 and says nothing. And that a word of the command line the binary does not take fails
 /// the same run (status 2, naming it). It would catch a flag or a file the binary refuses, with
-/// which every start of an instance fails and the unit gives up after 5 starts in 60 s.
+/// which every start of an instance fails at the file check of its `ExecStartPre=`.
 #[test]
 fn the_binary_accepts_the_units_command_line_and_the_example_file() {
     let scratch = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "unit-check");
@@ -292,22 +324,68 @@ fn the_macos_defaults_are_the_drain_the_plist_waits_for() {
     assert_eq!((cli.drain_lb_wait, cli.drain_deadline), MACOS_DRAIN);
 }
 
-/// Asserts that an instance starts only under its marker file: the template's
-/// `ConditionPathExists=` is `/var/lib/tierstore/run-%i`, and with `%i` replaced by each
-/// instance's letter it is the path the hook writes (`marker_path`). It would catch a template
-/// and a hook that disagree about the marker, which would start the wrong instance at boot or
-/// none.
+/// Asserts that no marker or other condition decides whether an instance starts: neither
+/// template has a `Condition*=` or `Assert*=` line or names the hook's markers (`run-<letter>`),
+/// so both instances start at boot, after a crash and at a force of hostkeeper, whatever the hook
+/// wrote. It would catch a start condition put back, with which a restart that no hook step
+/// drives (a force, a reboot after a rollback to an older release) would leave the service
+/// without an instance.
 #[test]
-fn the_template_starts_only_under_the_marker_the_hook_writes() {
-    let unit = read(TEMPLATE);
-    let condition = value(&unit, "ConditionPathExists");
-    assert_eq!(condition, "/var/lib/tierstore/run-%i");
-    for instance in Instance::ALL {
-        assert_eq!(
-            PathBuf::from(condition.replace("%i", instance.letter())),
-            marker_path(instance)
-        );
+fn neither_template_has_a_start_condition_or_names_the_hooks_markers() {
+    for (name, unit) in [("archive", read(TEMPLATE)), ("package", package_template())] {
+        let lines = settings_of(&unit);
+        let conditions: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("Condition") || line.starts_with("Assert"))
+            .collect();
+        assert_eq!(conditions, Vec::<&String>::new(), "{name}");
+        let markers: Vec<&String> = lines.iter().filter(|line| line.contains("/run-")).collect();
+        assert_eq!(markers, Vec::<&String>::new(), "{name}");
+        assert_eq!(values(&unit, "ConditionPathExists"), Vec::<String>::new());
     }
+}
+
+/// Asserts the start steps of hostkeeper's template, exactly and in this order, both before
+/// `ExecStart=`: the install step run as root (`+`, through `current`, the line of
+/// `INSTALL_BINARY_LINE`), then the file check, the copy with the flags of `ExecStart=` and
+/// `--check-config`. It would catch an install step that is missing (a start the hook does not
+/// drive would then serve with the copy of an earlier release), one that runs after the check or
+/// after the process, and a check that names another file than the process serves.
+#[test]
+fn the_template_installs_the_binary_and_checks_the_file_before_it_serves() {
+    let unit = read(TEMPLATE);
+    let lines = settings_of(&unit);
+    let at = |prefix: &str| {
+        lines
+            .iter()
+            .position(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no {prefix}"))
+    };
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("ExecStartPre="))
+            .count(),
+        2
+    );
+    assert_eq!(lines[at("ExecStartPre=")], INSTALL_BINARY_LINE);
+    assert_eq!(
+        INSTALL_BINARY_LINE,
+        format!("ExecStartPre=+{CURRENT}/bin/tierstore update-hook install-binary")
+    );
+    assert!(at("ExecStartPre=+") < at("ExecStartPre=/"));
+    assert!(at("ExecStartPre=/") < at("ExecStart="));
+    let pre = exec_start_pre(&unit);
+    assert_eq!(
+        pre[0],
+        [
+            format!("+{CURRENT}/bin/tierstore"),
+            "update-hook".to_owned(),
+            "install-binary".to_owned()
+        ]
+    );
+    assert_eq!(pre[1], checked(&exec_start(&unit)));
+    assert_eq!(pre[1][0], SERVICE_BINARY);
 }
 
 /// Asserts that the template is enabled at boot (`WantedBy=multi-user.target`, the only
@@ -329,13 +407,13 @@ fn the_template_is_enabled_at_boot_with_a_private_state_directory() {
 
 /// Asserts that systemd stops an instance with SIGTERM after a timeout no shorter than the wait of
 /// the load balancers plus the deadline of the drain plus the 5 s the reconciler's lease release
-/// may take; that a failed start is tried again after 2 s, except for the exit statuses 2 and 3,
-/// which a restart cannot mend, and given up after 5 starts in 60 s (the file system's values: a
-/// mount whose server is down holds its jobs' requests, so it comes back fast, and one that cannot
-/// come back lets systemd drop the descriptor store); and that an exit 0, the end of a drain after
-/// a hand-over, is not a failure (`Restart=on-failure`). It would catch a SIGKILL of a drain in
-/// progress, a drained instance that systemd starts again, and the S3 unit's 30 s and 5 in an hour
-/// left in the one unit.
+/// may take; that a failed start is tried again after 2 s, with a wait that grows in ten steps to
+/// 60 s, and never given up (no start limit); that the exit statuses 3 and 4, which a restart
+/// cannot mend, are not restarted and 2, a file that may be mended, is; and that an exit 0, the
+/// end of a drain after a hand-over, is not a failure (`Restart=on-failure`). It would catch a
+/// SIGKILL of a drain in progress, a drained instance that systemd starts again, a unit left
+/// failed for good by a start limit, and the S3 unit's 30 s and 5 in an hour left in the one
+/// unit.
 #[test]
 fn the_template_waits_for_the_drain_and_does_not_restart_a_clean_exit() {
     let unit = read(TEMPLATE);
@@ -346,10 +424,12 @@ fn the_template_waits_for_the_drain_and_does_not_restart_a_clean_exit() {
     let timeout = Duration::from_secs(seconds);
     assert!(timeout >= drain, "{timeout:?} is less than {drain:?}");
     assert_eq!(value(&unit, "Restart"), "on-failure");
-    assert_eq!(value(&unit, "RestartPreventExitStatus"), "2 3");
+    assert_eq!(value(&unit, "RestartPreventExitStatus"), "3 4");
     assert_eq!(value(&unit, "RestartSec"), "2");
-    assert_eq!(value(&unit, "StartLimitIntervalSec"), "60");
-    assert_eq!(value(&unit, "StartLimitBurst"), "5");
+    assert_eq!(value(&unit, "RestartSteps"), "10");
+    assert_eq!(value(&unit, "RestartMaxDelaySec"), "60");
+    assert_eq!(value(&unit, "StartLimitIntervalSec"), "0");
+    assert_eq!(values(&unit, "StartLimitBurst"), Vec::<String>::new());
 }
 
 /// Asserts that no secret is on the command line of the template or in its environment: no flag's
@@ -401,22 +481,43 @@ fn the_template_is_hardened() {
 }
 
 /// Asserts that the plist is a LaunchDaemon of the one job the hook boots out and bootstraps: it
-/// is a file named as the hook's `LAUNCHD_PLIST` names it, its program is the copy the hook puts at
-/// `SERVICE_BINARY`, its flags parse as the binary parses them, it runs as `_tierstore`, and
-/// launchd starts it at load and keeps it alive. It would catch a plist the hook cannot find by
-/// name, one that runs a binary `_tierstore` cannot reach, and one that launchd does not restart.
+/// is a file named as the hook's `LAUNCHD_PLIST` names it, its program puts the copy at
+/// `SERVICE_BINARY` in place from the release `current` names and executes it as `_tierstore`
+/// (`ProgramArguments` exactly the install step, `--run-as _tierstore`, `--`, and the copy with
+/// the node's file), the serving command's flags parse as the binary parses them, the job has no
+/// `UserName` or `GroupName` (it would run the install step as an account that cannot enter the
+/// package directories), and launchd starts it at load and keeps it alive. It would catch a plist
+/// the hook cannot find by name, one that runs a binary `_tierstore` cannot reach, one that
+/// serves as root, and one that launchd does not restart.
 #[test]
-fn the_plist_runs_the_installed_binary_as_the_service_account_kept_alive() {
+fn the_plist_installs_the_binary_and_serves_it_as_the_service_account_kept_alive() {
     let installed = Path::new(LAUNCHD_PLIST).file_name().unwrap();
     assert_eq!(installed, "tierstore.plist");
     assert!(dir().join(installed).is_file());
     let dict = plist();
     assert_eq!(text(&dict, "Label"), "tierstore");
-    assert_eq!(text(&dict, "UserName"), "_tierstore");
-    assert_eq!(text(&dict, "GroupName"), "_tierstore");
+    for key in ["UserName", "GroupName"] {
+        assert_eq!(dict.get(key), None, "{key}");
+    }
     assert_eq!(dict.get("RunAtLoad"), Some(&Plist::Bool(true)));
     assert_eq!(dict.get("KeepAlive"), Some(&Plist::Bool(true)));
-    let words = arguments();
+    assert_eq!(
+        arguments(),
+        [
+            format!("{CURRENT}/bin/tierstore").as_str(),
+            "update-hook",
+            "install-binary",
+            "--release",
+            CURRENT,
+            "--run-as",
+            "_tierstore",
+            "--",
+            SERVICE_BINARY,
+            "--config",
+            "/usr/local/tierstore/etc/tierstore.toml",
+        ]
+    );
+    let words = serving_words();
     assert_eq!(words[0], SERVICE_BINARY);
     let args = Args::try_parse_from(&words).expect("the plist's flags");
     assert!(args.config.is_some_and(|file| file.is_absolute()));
@@ -430,7 +531,7 @@ fn the_plist_runs_the_installed_binary_as_the_service_account_kept_alive() {
 /// drain in progress.
 #[test]
 fn launchd_waits_for_the_drain() {
-    let args = Args::try_parse_from(arguments()).expect("the plist's flags");
+    let args = Args::try_parse_from(serving_words()).expect("the plist's flags");
     assert_eq!(args.drain_lb_wait, None, "the drain is the file's keys");
     assert_eq!(args.drain_deadline, None, "the drain is the file's keys");
     let Some(Plist::Integer(seconds)) = plist().get("ExitTimeOut").cloned() else {
@@ -486,9 +587,12 @@ fn the_unit_sets_no_option_that_makes_a_mount_namespace() {
 /// And that the check finds each way to grant more: a second capability on the line, a second
 /// line that adds one, a bounding set of every capability but some, an ambient set left empty or
 /// left out, a service run as root or that may gain privileges, and a command run with raised
-/// privileges (`+`, `!`, `!!`, alone or after other prefixes), but not a `+` in an argument. It
+/// privileges (`+`, `!`, `!!`, alone or after other prefixes), but not a `+` in an argument. The
+/// one command that runs with raised privileges is the install step of the archive template,
+/// `INSTALL_BINARY_LINE`, exactly: the same line with another word, another prefix, another key or
+/// another program after the `+` fails, and the package's template has no such line at all. It
 /// would catch a capability added to the template beyond the one the mount needs, and the
-/// capability dropped, with which the process cannot mount.
+/// capability dropped, with which the process cannot mount, and a second command run as root.
 #[test]
 fn the_unit_grants_cap_sys_admin_and_no_other() {
     for (name, unit) in mounting_units() {
@@ -543,6 +647,38 @@ fn the_unit_grants_cap_sys_admin_and_no_other() {
             "ExecStopPost= :!/usr/bin/true runs with raised privileges",
         ),
     ];
+    let install = INSTALL_BINARY_LINE;
+    let install_defects = [
+        format!("{install} --release /tmp"),
+        install.replace("ExecStartPre=+", "ExecStartPre=-+"),
+        install.replace("ExecStartPre=", "ExecStartPost="),
+        install.replace("install-binary", "cutover"),
+        install.replace("/current/bin/", "/0.4.0/bin/"),
+        install.replace("ExecStartPre=+", "ExecStartPre=!!"),
+    ];
+    for defect in install_defects {
+        let copy = with_service_line(&template, &defect);
+        assert_eq!(
+            grants_cap_sys_admin_alone(&copy),
+            Err(format!("{defect} runs with raised privileges")),
+            "{defect}"
+        );
+    }
+    assert_eq!(values(&package_template(), "ExecStartPre").len(), 1);
+    assert!(
+        settings_of(&package_template())
+            .iter()
+            .all(|line| !line.contains("=+") && !line.contains("=!")),
+        "the package's template runs nothing as root"
+    );
+    assert_eq!(
+        settings_of(&template)
+            .iter()
+            .filter(|line| line.contains("=+") || line.contains("=!"))
+            .collect::<Vec<_>>(),
+        [install],
+        "the one line that runs as root"
+    );
     for (unit, why) in defects {
         assert_ne!(unit, template);
         assert_eq!(grants_cap_sys_admin_alone(&unit), Err(why.to_owned()));
@@ -554,10 +690,10 @@ fn the_unit_grants_cap_sys_admin_and_no_other() {
 
 /// Asserts that the template has what the process needs to make and keep the node's FUSE mount
 /// (docs/design/one-service.md section 1.4), each with its value: the device and the system calls
-/// of the mount, the descriptor store that keeps it across a restart, the start limit and restart
-/// wait that let a mount without a server fail fast, the runtime directories of the file system's
-/// state and of the mount point's parent, and the account, privilege, memory, umask and file
-/// limits. It would catch one of them dropped or changed, with which the one process cannot make
+/// of the mount, the descriptor store that keeps it across a restart, the restart wait (2 s,
+/// growing to 60 s) and no start limit, so that a mount without a server comes back fast, the
+/// runtime directories of the file system's state and of the mount point's parent, and the
+/// account, privilege, memory, umask and file limits. It would catch one of them dropped or changed, with which the one process cannot make
 /// the mount or loses it at a restart.
 #[test]
 fn the_template_has_what_the_one_process_needs_to_make_and_keep_the_mount() {
@@ -572,9 +708,10 @@ fn the_template_has_what_the_one_process_needs_to_make_and_keep_the_mount() {
         ),
         ("FileDescriptorStoreMax", "1"),
         ("FileDescriptorStorePreserve", "restart"),
-        ("StartLimitIntervalSec", "60"),
-        ("StartLimitBurst", "5"),
+        ("StartLimitIntervalSec", "0"),
         ("RestartSec", "2"),
+        ("RestartSteps", "10"),
+        ("RestartMaxDelaySec", "60"),
         ("RuntimeDirectory", "tierstore-fs tierstore"),
         ("RuntimeDirectoryPreserve", "yes"),
         ("User", "tierstore"),
@@ -582,7 +719,7 @@ fn the_template_has_what_the_one_process_needs_to_make_and_keep_the_mount() {
         ("MemoryDenyWriteExecute", "yes"),
         ("UMask", "0077"),
         ("Restart", "on-failure"),
-        ("RestartPreventExitStatus", "2 3"),
+        ("RestartPreventExitStatus", "3 4"),
         ("KillSignal", "SIGTERM"),
         ("SystemCallArchitectures", "native"),
         ("LockPersonality", "yes"),
@@ -613,6 +750,24 @@ fn every_unit_and_job_allows_1048576_open_files() {
     }
 }
 
+/// The `CPUWeight=` and `IOWeight=` systemd gives a unit that sets neither (`man systemd.resource-control`).
+const SYSTEMD_DEFAULT_WEIGHT: u32 = 100;
+
+/// Asserts that both templates, hostkeeper's and the deb and rpm packages', set `CPUWeight=` and
+/// `IOWeight=` once each to 1000 (inside the 1 to 10000 systemd takes), ten times the weight of a
+/// unit at systemd's default, which is what the job agent's unit, and the jobs inside it, have. It
+/// would catch either line dropped or set back to the default, with which a node's jobs take the
+/// CPU and the disk from their own mounts and reads on a busy host.
+#[test]
+fn both_templates_weigh_the_process_ten_times_a_default_unit() {
+    for (name, unit) in [("archive", read(TEMPLATE)), ("package", package_template())] {
+        for key in ["CPUWeight", "IOWeight"] {
+            let weight: u32 = value(&unit, key).parse().expect("a weight");
+            assert_eq!(weight, 10 * SYSTEMD_DEFAULT_WEIGHT, "{name}: {key}");
+        }
+    }
+}
+
 /// The template the deb and rpm packages install.
 fn package_template() -> String {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/tierstore@.service");
@@ -628,13 +783,14 @@ fn settings_of(unit: &str) -> Vec<String> {
 }
 
 /// Asserts that the template of the deb and rpm packages says what the archive's template says,
-/// line for line, but for the binary of `ExecStart=`: the same marker condition, state directory,
-/// account, drain, restarts, hardening and `[Install]`. It would catch a package template that
-/// drifts from the one the update hook was written against (a condition the hook's markers do not
-/// meet, a state directory without the hand-over socket, a hardening the hook's hand-over cannot
-/// run under).
+/// line for line, but for the binary of `ExecStart=` and `ExecStartPre=` and the install step:
+/// the same state directory, account, file check, drain, restarts, hardening and `[Install]`, and
+/// no start condition in either. The package's binary is the package manager's to replace, so its
+/// template has no step that puts one in place. It would catch a package template that drifts from
+/// the one the update hook was written against (a restart wait that differs, a state directory
+/// without the hand-over socket, a hardening the hook's hand-over cannot run under).
 #[test]
-fn the_package_template_is_the_archive_template_but_for_the_binary() {
+fn the_package_template_is_the_archive_template_but_for_the_binary_and_its_install_step() {
     let archive = settings_of(&read(TEMPLATE));
     let package = settings_of(&package_template());
     let package_binary = format!("/{}", PACKAGE_RELEASE_BINARY.trim_start_matches("tree/"));
@@ -642,7 +798,13 @@ fn the_package_template_is_the_archive_template_but_for_the_binary() {
         .iter()
         .map(|line| line.replace(&package_binary, SERVICE_BINARY))
         .collect();
-    assert_eq!(as_archive, archive);
+    let archive_without_install: Vec<String> = archive
+        .iter()
+        .filter(|line| line.as_str() != INSTALL_BINARY_LINE)
+        .cloned()
+        .collect();
+    assert_eq!(archive.len(), archive_without_install.len() + 1);
+    assert_eq!(as_archive, archive_without_install);
     assert_ne!(
         package, archive,
         "the package's template runs its own binary"
@@ -672,9 +834,11 @@ fn both_templates_want_the_guard_and_start_after_it_without_requiring_it() {
 
 /// Asserts that the template of the packages runs the binary the hook asks in a staged release of
 /// the package (`PACKAGE_RELEASE_BINARY` below the version's `tree/`, which is the root of the
-/// package's files), on the host's `/etc/tierstore/config.toml`, with flags the binary parses.
-/// It would catch a template that runs another binary than the one the hook checked the
-/// configuration with, or that reads the example.
+/// package's files), on the host's `/etc/tierstore/config.toml`, with flags the binary parses, and
+/// checks the file with that binary before it serves (`ExecStartPre=` of the same words and
+/// `--check-config`). It would catch a template that runs another binary than the one the hook
+/// checked the configuration with, that reads the example, or whose check runs another binary
+/// than the process.
 #[test]
 fn the_package_template_runs_the_binary_the_hook_finds_in_a_release_of_the_package() {
     let unit = package_template();
@@ -688,13 +852,7 @@ fn the_package_template_runs_the_binary_the_hook_finds_in_a_release_of_the_packa
         args.config.as_deref(),
         Some(Path::new("/etc/tierstore/config.toml"))
     );
-    assert_eq!(
-        value(&unit, "ConditionPathExists"),
-        marker_path(Instance::A)
-            .to_str()
-            .expect("utf-8")
-            .replace("run-a", "run-%i")
-    );
+    assert_eq!(exec_start_pre(&unit), [checked(&words)]);
 }
 
 /// The `[hook.timeout_secs]` table of the package's manifest (`packaging/hostkeeper/manifest.toml.in`,
@@ -771,28 +929,62 @@ fn the_manifests_cutover_and_rollback_cover_the_bootout_and_the_looks() {
     assert_eq!(exit_timeout("tierstore.plist"), Duration::from_secs(210));
 }
 
-/// Asserts that no unit and no launchd job of hostkeeper's package names a path inside
-/// hostkeeper's package directories: each runs the copy at `SERVICE_BINARY`, as an account that
-/// is not root (the units' `tierstore` and the jobs' `_tierstore`). hostkeeper
-/// keeps its packages closed to every user but root, so it would catch a unit or a job that runs
-/// the binary through the release link `current`, which its account cannot reach.
+/// The words of `command` that name a path inside hostkeeper's package directories.
+fn package_words(command: &[String]) -> Vec<&str> {
+    command
+        .iter()
+        .flat_map(|word| {
+            word.trim_start_matches(['+', '-', '@', '!', ':'])
+                .split('=')
+        })
+        .filter(|word| word.starts_with(PACKAGES))
+        .collect()
+}
+
+/// Asserts that no unit and no launchd job of hostkeeper's package serves with a program inside
+/// hostkeeper's package directories, which `tierstore` and `_tierstore` cannot enter: the program
+/// the unit serves with (`ExecStart=`, and the check before it) and the program after the plist's
+/// `--` are the copy at `SERVICE_BINARY`, as an account that is not root. The only words that name
+/// the package directories are the install step's own, which runs from the release `current`
+/// names (the `+` line of the unit, and the first words of the plist), and every one goes through
+/// `current`, as hostkeeper's placed-path lint requires. It would catch a unit or a job that
+/// serves with the binary through the release link or a version directory, which its account
+/// cannot reach, and an install step through a version directory, which the lint refuses.
 #[test]
-fn no_unit_or_job_runs_a_program_inside_the_package_directories() {
+fn only_the_install_step_runs_a_program_inside_the_package_directories() {
     let unit = read(TEMPLATE);
     assert_eq!(exec_start(&unit)[0], SERVICE_BINARY);
     assert_eq!(value(&unit, "User"), "tierstore");
-    assert!(!unit.contains(PACKAGES));
+    let pre = exec_start_pre(&unit);
+    assert_eq!(pre[1][0], SERVICE_BINARY);
+    assert_eq!(
+        package_words(&pre[0]),
+        [format!("{CURRENT}/bin/tierstore").as_str()]
+    );
+    let named: Vec<String> = settings_of(&unit)
+        .into_iter()
+        .filter(|line| line.contains(PACKAGES))
+        .collect();
+    assert_eq!(named, [INSTALL_BINARY_LINE]);
+    let through_current = |word: &str| word == CURRENT || word.starts_with(&format!("{CURRENT}/"));
+    assert!(package_words(&pre[0]).into_iter().all(through_current));
     let job = plist();
     let Some(Plist::Array(words)) = job.get("ProgramArguments") else {
         panic!("tierstore.plist: ProgramArguments is an array");
     };
     assert_eq!(
         words.first(),
-        Some(&Plist::Text(SERVICE_BINARY.to_owned())),
+        Some(&Plist::Text(format!("{CURRENT}/bin/tierstore"))),
         "tierstore.plist"
     );
-    assert!(
-        !read("tierstore.plist").contains(PACKAGES),
-        "tierstore.plist"
+    let serving = serving_words();
+    assert_eq!(serving[0], SERVICE_BINARY);
+    assert_eq!(package_words(&serving), Vec::<&str>::new());
+    let all = arguments();
+    let named = package_words(&all);
+    assert_eq!(
+        named,
+        [format!("{CURRENT}/bin/tierstore").as_str(), CURRENT]
     );
+    assert!(named.into_iter().all(through_current));
 }

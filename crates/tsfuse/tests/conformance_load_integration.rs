@@ -35,6 +35,9 @@
 //! K-facts relied on: K1 (a reply is taken only on the clone that read the request), K5 (closing
 //! every descriptor ends a request still waiting with `ECONNABORTED`, which frees a caller that
 //! closes its file after the readers are gone), K8 (a buffered READ has no waiter and no INTERRUPT).
+//! The checks of this binary run one after another ([`one_check_at_a_time`]): a fork of one, while
+//! another has stopped its readers with a caller's file open in its mount, waits for that file's
+//! FLUSH, which no reader will take, and holds the descriptors that would end the connection.
 //! Every wait is on an event (a request parked, a caller's system call returning, a child ending),
 //! never on a timer. An integration target: it mounts through `mount(2)` as root (the farm) or
 //! `fusermount3` (CI), and says on stderr why it does not run where neither can.
@@ -59,8 +62,8 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use conformance::{
-    Done, Events, Mounted, Open, Opendir, Parked, ROOT, TreeSpec, child, memfd, park, pattern,
-    serve,
+    Done, Events, Mounted, Open, Opendir, Parked, ROOT, TreeSpec, child, memfd,
+    one_check_at_a_time, park, pattern, serve,
 };
 use tsfuse::abi::InitFlags;
 use tsfuse::{CancelToken, Completion, Handled, ReaderEnd};
@@ -114,6 +117,7 @@ impl Drop for Finished {
 fn eight_callers_making_sixteen_direct_reads_each_get_exactly_their_bytes_from_four_readers() {
     const CALLERS: usize = 8;
     const PER_CALLER: usize = 16;
+    let _one = one_check_at_a_time();
     let Some((mounted, session)) = Mounted::new("tsfuse-load-readers", READERS) else {
         return;
     };
@@ -237,6 +241,7 @@ fn eight_callers_making_sixteen_direct_reads_each_get_exactly_their_bytes_from_f
 
 #[test]
 fn stopping_ends_every_reader_and_leaves_parked_replies_answerable_on_their_own_device() {
+    let _one = one_check_at_a_time();
     let Some((mounted, session)) = Mounted::new("tsfuse-load-stop", READERS) else {
         return;
     };
@@ -310,6 +315,7 @@ fn stopping_ends_every_reader_and_leaves_parked_replies_answerable_on_their_own_
 
 #[test]
 fn a_stop_made_while_a_reader_is_blocked_inline_ends_it_once_its_handler_returns() {
+    let _one = one_check_at_a_time();
     let Some((mounted, session)) = Mounted::new("tsfuse-load-stop-inline", READERS) else {
         return;
     };
@@ -360,6 +366,7 @@ fn child_reads_one_buffered_range_of_the_file_named_on_stdin() {
 
 #[test]
 fn a_killed_reader_of_a_buffered_read_ends_with_no_interrupt_and_the_read_stays_parked() {
+    let _one = one_check_at_a_time();
     let Some((mounted, session)) = Mounted::new("tsfuse-load-buffered", READERS) else {
         return;
     };

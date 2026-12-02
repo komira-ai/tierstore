@@ -17,7 +17,8 @@ pub use prost;
 /// package `jobscheduler.provider.v1`, service `MountProvider` with `Prepare`, `Mount`, `Release`
 /// and `Sweep`. It is jobscheduler's contract, copied here; tierstore serves it. The copy here is
 /// ahead of jobscheduler's by the attempt of a source (`Source.attempt`,
-/// `SweepRequest.keep_attempts`), which jobscheduler takes from it.
+/// `SweepRequest.keep_attempts`) and by the times of a preparation in the answer to `Mount`
+/// (`MountResponse.prepare_ms`, `MountResponse.prepare_steps`), which jobscheduler takes from it.
 pub mod provider {
     /// The gRPC package of the protocol.
     pub const PACKAGE: &str = "jobscheduler.provider.v1";
@@ -27,6 +28,13 @@ pub mod provider {
 
     /// The methods of the service, in the order of the proto.
     pub const METHODS: [&str; 4] = ["Prepare", "Mount", "Release", "Sweep"];
+
+    /// The compiled `provider.proto`: one encoded `google.protobuf.FileDescriptorSet` with the
+    /// file's comments (its source code info) and its options, written by `build.rs` from the
+    /// same compile as the messages. A reader that derives what it offers from the proto (the
+    /// tools of `tierstore mcp stdio`) decodes it; nothing on the wire depends on it.
+    pub const DESCRIPTORS: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/provider_descriptors.bin"));
 
     /// The path of a call of `method` on the wire (`/jobscheduler.provider.v1.MountProvider/Mount`).
     #[must_use]

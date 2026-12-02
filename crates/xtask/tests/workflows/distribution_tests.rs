@@ -62,7 +62,9 @@ fn the_tap_debian_and_rpm_names_are_the_ones_the_tap_apt_and_dnf_take() {
             .any(|c| c.contains("deb") || c.contains("rpm"))
     );
     let attest = attest_commands(&platforms());
-    assert_eq!(attest.len(), 2 + 3 + 3 + 3 + 2 + 2 + 1);
+    // The two sums checks, a tarball's bundle per platform, the Mac check tarball's, a package's
+    // per platform, a tap tarball's per platform, the Debian and RPM packages', the installer's.
+    assert_eq!(attest.len(), 2 + 3 + 1 + 3 + 3 + 2 + 2 + 1);
     assert_eq!(
         attest[attest.len() - 5..attest.len() - 1],
         [

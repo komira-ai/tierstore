@@ -35,12 +35,13 @@
 //!   `bundles` with them; `attest` does not take the sums into `dist`;
 //! - a job is named `verify` (the checks of a deployment are `release.yml`'s `verify` job, before
 //!   anything is tagged), or any job has a step that runs `cargo test` (the tests of the workspace
-//!   are `beta.yml`'s and never hold a release);
+//!   are `beta.yml`'s);
 //! - `attest` lacks, for any platform, the SBOM attestation of its tarball, the provenance
 //!   attestation of its tarball alone, or the copy of that attestation's bundle under the
 //!   tarball's name, or the same two for its hostkeeper package (named by the sums job's
 //!   `package-version` output), for its tap tarball and, on Linux, for its Debian package (both
-//!   named by the `version` job's output); uses an action other than the download, the two attest actions and the
+//!   named by the `version` job's output), and on macOS the provenance of the Mac check's tarball
+//!   ([`super::mac_check`], which has no SBOM); uses an action other than the download, the two attest actions and the
 //!   upload; runs a command other than [`attest_commands`] (nothing built in this repository runs
 //!   while it holds `id-token: write`); runs on another runner than ubuntu; or does not upload the
 //!   bundles as `bundles`;
@@ -227,6 +228,7 @@ pub fn build_commands(b: &Build) -> Vec<String> {
     if b.platform == "macos-arm64" {
         commands.push(CODESIGN.to_owned());
         commands.extend(MACOS_PKG_COMMANDS.map(str::to_owned));
+        commands.extend(super::mac_check::COMMANDS.map(str::to_owned));
     }
     commands
 }
@@ -271,7 +273,8 @@ fn build_of(platform: &str) -> Option<&'static Build> {
 }
 
 /// The `run:` commands of `attest` for `platforms`, in order: the two checks of the sums, then
-/// the copy of each platform's bundle, then the copy of each platform's hostkeeper package's
+/// the copy of each platform's bundle, then (with macos-arm64) the copy of the bundle of the tarball
+/// of the Mac check, then the copy of each platform's hostkeeper package's
 /// bundle, then the copy of each platform's tap tarball's bundle, then the copy of each Linux
 /// platform's Debian package's bundle, then that of its RPM package's.
 pub fn attest_commands(platforms: &[&str]) -> Vec<String> {
@@ -283,6 +286,9 @@ pub fn attest_commands(platforms: &[&str]) -> Vec<String> {
         commands.push(format!(
             "cp \"$BUNDLE\" \"dist/tierstore-${{GITHUB_SHA}}-{platform}.tar.gz.sigstore.json\""
         ));
+    }
+    if platforms.contains(&"macos-arm64") {
+        commands.push(super::mac_check::mac_check_copy());
     }
     for platform in platforms {
         commands.push(package_copy(platform));
@@ -603,7 +609,7 @@ fn release_path_problems(jobs: &[(Node, Node)]) -> Vec<String> {
         }
         if runs(Some(body)).iter().any(|r| r.contains("cargo test")) {
             problems.push(format!(
-                "artifacts.yml: job {name} runs `cargo test`: the workspace tests are beta.yml's and never hold a release"
+                "artifacts.yml: job {name} runs `cargo test`: the workspace tests are beta.yml's, not a step of a build job"
             ));
         }
     }
@@ -815,6 +821,7 @@ fn attest_problems(attest: Option<&Node>, platforms: &[&str]) -> Vec<String> {
     }
     if platforms.contains(&"macos-arm64") {
         problems.extend(pkg_attest_problems(attest, &provenance_steps));
+        problems.extend(super::mac_check::attest_problems(attest, &provenance_steps));
     }
     problems.extend(action_problems(
         "attest",

@@ -14,7 +14,8 @@
 //!   `If-Match` on every part from the first: no part starts without it. An overwrite between two
 //!   reads is a `412` to the engine's parts: the fill fails and no byte of the other object is
 //!   served.
-//! - **Not routable**: a location without a size. The read takes the path of `obj/`, as before.
+//! - **Not routable**: a location without a size, or of a generation whose tag the upstream no
+//!   longer remembers. The read takes the path of `obj/`, as before.
 //!
 //! A ranged GET is served from the `present` cells of the pack's entry, which may be partial (a
 //! `Partial` entry of section 9). A cell that is present is read at once, and the engine is not
@@ -23,26 +24,43 @@
 //! (the reader protocol of 5.1), and the cells go out in order, one in memory at a time. A cell
 //! that went away between its look and its read is waited for again.
 //!
-//! What the client is told: the object's size and `ETag` (the generation, 32 lowercase hex
-//! digits) come from the same answer as the bytes, before the first byte. A definitive miss is a
-//! `404`, remembered for [`MISS_TTL`] (10.6 step 4). A miss that is not definitive, an error of
-//! the upstream, and a fill that fails or is lost are a `503`, and the book forgets the object, so
-//! the next read asks again. A write of the key through this cache (a put, a delete, a completed
-//! upload) forgets what the book knew of it too.
+//! What the client is told: the object's size and `ETag` come from the same answer as the bytes,
+//! before the first byte. The `ETag` is the one a HEAD of the key shows: the cold store's own
+//! entity tag without its quotes, as the upstream remembers it for the generation
+//! ([`LargeObjects::with_tags`]; a multipart upload's `<hex>-<parts>` too), so that a client's
+//! `If-Match` with the tag of a HEAD names the object a GET serves. A generation whose tag the
+//! upstream no longer remembers is not routed: its read takes the path of `obj/`. A path with no
+//! such lookup (the fakes of the tests) shows the generation's 32 lowercase hex digits.
+//!
+//! A definitive miss is a `404`, remembered for [`MISS_TTL`] (10.6 step 4). A miss that is not
+//! definitive, an error of the upstream, and a fill that fails or is lost are a `503`, and the
+//! book forgets the object, so the next read asks again. A write of the key through this cache (a
+//! put, a delete, a completed upload) forgets what the book knew of it too.
 
 mod book;
 mod cells;
+mod committed;
+pub(crate) mod stack;
+pub(crate) mod upstream;
 
 #[cfg(test)]
 mod book_tests;
 #[cfg(test)]
 mod cells_tests;
 #[cfg(test)]
+mod check_tests;
+#[cfg(test)]
+mod committed_tests;
+#[cfg(test)]
 mod front_tests;
 #[cfg(test)]
 mod routing_tests;
 #[cfg(test)]
-pub(super) mod testing;
+mod stack_tests;
+#[cfg(test)]
+pub(in crate::server) mod testing;
+#[cfg(test)]
+mod upstream_tests;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,6 +72,7 @@ use tierstore_fetch_api::entry::EntryStore;
 use tierstore_fetch_api::ids::{HolderId, JobId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::page::CELL_SHIFT;
 use tierstore_fetch_api::upstream::{Located, Upstream};
+use tierstore_format::ids::Generation;
 
 use super::stream::eager;
 use super::{Inner, LocalCache, locked};
@@ -94,6 +113,9 @@ pub struct LargeParts {
     /// The holder whose hold keeps an entry while the front reads it (7).
     pub holder: HolderId,
 }
+
+/// The entity tag the upstream gave the generation of a key, without quotes, if it remembers it.
+pub(crate) type TagOf = Arc<dyn Fn(&str, Generation) -> Option<String> + Send + Sync>;
 
 /// What the large-object path did, counted.
 #[derive(Default)]
@@ -160,6 +182,10 @@ pub struct LargeObjects {
     book: Mutex<Book>,
     jobs: AtomicU64,
     counters: LargeCounters,
+    /// The families of the read path it is served by, once [`stack`] built one.
+    exported: std::sync::OnceLock<Arc<stack::Exported>>,
+    /// The entity tags of the generations ([`Self::with_tags`]).
+    tags: Option<TagOf>,
 }
 
 impl LargeObjects {
@@ -179,7 +205,31 @@ impl LargeObjects {
             book: Mutex::new(Book::new(limit)),
             jobs: AtomicU64::new(0),
             counters: LargeCounters::default(),
+            exported: std::sync::OnceLock::new(),
+            tags: None,
         }
+    }
+
+    /// The same path, showing its clients the entity tag `tags` gives each generation (see the
+    /// module); with none, the generation's 32 hex digits.
+    #[must_use]
+    pub(crate) fn with_tags(mut self, tags: Option<TagOf>) -> Self {
+        self.tags = tags;
+        self
+    }
+
+    /// Shows the families of `exported` on `/metricz` after the cache's own counters (once).
+    pub(crate) fn export(&self, exported: Arc<stack::Exported>) {
+        let _ = self.exported.set(exported);
+    }
+
+    /// The text of the families of the read path, or none if no read path is exported.
+    #[must_use]
+    pub(crate) fn metrics(&self) -> String {
+        self.exported
+            .get()
+            .map(|exported| exported.render())
+            .unwrap_or_default()
     }
 
     /// What the path did.
@@ -200,7 +250,8 @@ impl LargeObjects {
     }
 
     /// What `key` is, at `now` (milliseconds of the cache's clock): `None` for a location without
-    /// a size, which is not for the engine.
+    /// a size, or of a generation whose tag the upstream does not remember, which is not for the
+    /// engine.
     /// Also the book's epoch before any call: what the call finds is put in the book only if no
     /// write forgot anything meanwhile.
     async fn identify(&self, key: &str, now: u64) -> Result<(Option<Known>, u64), Error> {
@@ -238,12 +289,23 @@ impl LargeObjects {
                 return Err(Error::Unavailable(format!("{key}: LOCATE failed: {error}")));
             }
         };
-        let known = location.size.map(|size| Known {
+        let Some(size) = location.size else {
+            return Ok((None, epoch));
+        };
+        let tag = match &self.tags {
+            None => location.generation.to_string(),
+            Some(tags) => match tags(key, location.generation) {
+                Some(tag) => tag,
+                None => return Ok((None, epoch)),
+            },
+        };
+        let known = Known {
             generation: location.generation,
             size,
+            tag,
             modified: now,
-        });
-        Ok((known, epoch))
+        };
+        Ok((Some(known), epoch))
     }
 
     /// The read of `span` of `key` through the engine, or `None` when the object is not one for
@@ -310,7 +372,7 @@ impl Known {
     fn meta(&self) -> Meta {
         Meta {
             size: self.size,
-            tag: self.generation.to_string(),
+            tag: self.tag.clone(),
             modified: self.modified,
         }
     }
@@ -321,6 +383,17 @@ impl LocalCache {
     /// `large`). Once only: whether this call attached it (`false` if one was attached already).
     pub fn route_large(&self, large: Arc<LargeObjects>) -> bool {
         self.inner.large.set(large).is_ok()
+    }
+
+    /// Serves the trees the mount provider prepares from an L2 sidecar from `served` (see the
+    /// module `served`). Once only: whether this call attached it.
+    pub(in crate::server) fn serve_trees(&self, served: Arc<super::served::ServedTrees>) -> bool {
+        self.inner.served.set(served).is_ok()
+    }
+
+    /// The trees served from the read path, if they are attached.
+    pub(in crate::server) fn served(&self) -> Option<&Arc<super::served::ServedTrees>> {
+        self.inner.served.get()
     }
 
     /// The large-object path, if one is attached.

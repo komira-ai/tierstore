@@ -29,6 +29,8 @@ mod entry_put;
 #[cfg(test)]
 mod entry_put_race_tests;
 #[cfg(test)]
+mod entry_put_stage_tests;
+#[cfg(test)]
 mod entry_put_tests;
 mod entry_retry;
 #[cfg(test)]
@@ -743,7 +745,8 @@ impl Backend for Proxy {
     /// [`put_stream_hot_only`](Backend::put_stream_hot_only) for `hot_only`) that gives the tag the
     /// hot tier's answer names, when the object was written to the hot tier and the tier says it
     /// (an S3 hot tier does, in the `ETag` of its answer to the PUT, which is the tag a HEAD of
-    /// the object gives while it is there). An object that went to the cold tier gives `None`:
+    /// the object gives while it is there; a directory hot tier answers the SHA-256 of the body,
+    /// which its HEAD reads from the file). An object that went to the cold tier gives `None`:
     /// the tag of a HEAD changes when the object is copied the other way.
     async fn put_stream_answered(
         &self,

@@ -13,6 +13,7 @@ use super::fakedev::{FakeDevice, outcome, pair};
 use super::handover::{self, check_device, offered};
 use super::init_record::{self, Record};
 use super::ino;
+use super::mount_lock::Held;
 use super::run::{Prepared, Running};
 use super::sd::{FUSE_NAME, Manager};
 use super::testing::{FakeManager, Rig, sample};
@@ -59,7 +60,7 @@ fn one(name: &str) -> One {
     let mount = offered(
         &running,
         &settings,
-        store,
+        (store, Held::default()),
         (Arc::new(|_| {}), Arc::default()),
     );
     let socket = rig.dir.path().join("handoff.sock");
@@ -97,6 +98,8 @@ async fn take_one(old: &One, prepare: Prepare<'_>) -> crate::server::handoff::In
             wait: WAIT,
             // The stand-in is a socket, not the FUSE device.
             device: |_| Ok(()),
+            // No lock of the mount is offered here.
+            lock: std::path::Path::new("mount.lock"),
             prepare,
         }),
         lock: None,
@@ -195,14 +198,22 @@ impl One {
     /// Waits for the hand-over socket, which the instance makes again after a taker that went away
     /// after `ack` (it removed the file then).
     async fn socket_again(&self) {
-        let socket = &self.socket;
-        within("the hand-over socket again", async {
-            while !socket.exists() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
+        listening(&self.socket).await;
     }
+}
+
+/// Waits until the socket at `path` takes a connection. The file is there from the instance's
+/// `bind` on, a moment before its `listen`, and a taker that connects between the two is refused
+/// and finds no instance: only a connection made says that the socket is there to be asked. The
+/// connection is dropped at once, before any request: the instance takes it for a taker that went
+/// away, and holds nothing for it.
+async fn listening(path: &std::path::Path) {
+    within("the hand-over socket again", async {
+        while tokio::net::UnixStream::connect(path).await.is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
 }
 
 /// Asserts that a taker gone after `ack` and before `ready` leaves the old instance reading the
@@ -272,6 +283,7 @@ async fn a_successor_killed_before_ready_leaves_the_old_serving() {
                 }
             })
             .await;
+            listening(&socket).await;
         }
     }
     assert!(!old.serving.is_finished());
@@ -405,7 +417,7 @@ async fn a_failed_resume_is_told_and_an_unreachable_store_does_not_stop_the_give
     let mount = offered(
         &running,
         &settings,
-        nobody,
+        (nobody, Held::default()),
         (Arc::new(note), Arc::default()),
     );
     (mount.quiesce)();
@@ -439,7 +451,7 @@ async fn a_mount_offered_after_its_service_ended_shares_nothing() {
     let mount = offered(
         &running,
         &settings,
-        nobody,
+        (nobody, Held::default()),
         (Arc::new(note), Arc::default()),
     );
     let alone = Arc::try_unwrap(running)

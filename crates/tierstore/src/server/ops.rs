@@ -581,6 +581,9 @@ impl Server {
         }
     }
 
+    /// HeadObject: the headers a GET of the object answers with (its metadata, its length and the
+    /// `response-*` overrides) and no body, after the conditions of the request, judged as a GET's
+    /// are. A key under a tree placement is answered from its tree.
     async fn head_object(
         &self,
         parts: &Parts,
@@ -688,6 +691,8 @@ impl Server {
         Ok(landed::answer_put(self.backend.as_ref(), key, answered).await)
     }
 
+    /// DeleteObject: the backend removes the key, and the answer is 204 No Content. The call is
+    /// carried to its end on a task of its own (see [`detached`]).
     async fn delete_object(&self, key: &str) -> Result<Answer, S3Error> {
         refuse_reserved(key)?;
         let slot = self.detached_slot()?;
@@ -887,6 +892,8 @@ impl Server {
         Ok(xml_answer(StatusCode::OK, listing.to_xml()))
     }
 
+    /// CreateMultipartUpload: the backend makes an upload of the key, and the answer gives its id
+    /// in the XML of the S3 API. A key the front does not store is refused before.
     async fn start_upload(&self, key: &str) -> Result<Answer, S3Error> {
         refuse_reserved(key)?;
         refuse_unstorable(key)?;
@@ -931,6 +938,8 @@ impl Server {
         Ok(answer(StatusCode::OK, &headers, Bytes::new()))
     }
 
+    /// AbortMultipartUpload: the backend drops the upload that `uploadId` names, and the answer is
+    /// 204 No Content.
     async fn abort_upload(&self, query: &Query, key: &str) -> Result<Answer, S3Error> {
         refuse_reserved(key)?;
         let id = query.get("uploadId").unwrap_or_default();

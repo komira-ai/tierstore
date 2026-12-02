@@ -25,8 +25,13 @@
 //!   resolves when it happens, for whoever reports the jobs that hold the tree as failed with the
 //!   retriable cause `tree-lost` (`tierstore_fetch_api::TREE_LOST_CAUSE`).
 //!
-//! No clock and no timer: nothing here measures time, and a parked read waits for the protocol's
-//! answer or the tree's loss. Linux only, as the mount protocol is.
+//! - First touches (6.1, 17.3): the tree counts the first read of each cell in its session as
+//!   `present` or not ([`TreeStats`]); a tree given [`TouchMetrics`]
+//!   ([`Tree::with_touch_metrics`]) counts them in `first_touch_total{ready}` too, and samples
+//!   `first_read_seconds` once, at its first served read, on the injected clock it was given.
+//!
+//! No timer: that one sample is the only time read here, and a parked read waits for the
+//! protocol's answer or the tree's loss. Linux only, as the mount protocol is.
 
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
@@ -42,4 +47,4 @@ mod tree;
 pub use error::TreeError;
 pub use image::{Advice, Image, ImageOptions, ImagePack, NAME_MAX, Node, NodeKind};
 pub use read::{ReadFailure, ReadStep, Stage, Staged, Wait, Waited};
-pub use tree::{Tree, TreeConfig, TreeStats};
+pub use tree::{TouchMetrics, Tree, TreeConfig, TreeStats};

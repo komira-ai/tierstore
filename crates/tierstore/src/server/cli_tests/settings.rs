@@ -84,10 +84,10 @@ fn a_file_with_a_probe_path_as_the_bucket_is_refused() {
 }
 
 /// Asserts that flags that do not fit together are refused with a message that names them: the
-/// water marks out of order, a usage staleness that is not longer than the lease, a bucket
-/// called like a probe path, an idle timeout of zero, a request timeout of zero for the S3
-/// tiers, a tier that cannot be opened, a lock file that is not an absolute path to a file, and a
-/// key file, of the full key or of a read-only one, that cannot be used. None of them is `InvalidFlags`, the refusal that exits with status 2.
+/// water marks out of order, a usage staleness that is not longer than the lease and a request
+/// timeout of zero for the S3 tiers, each `InvalidFlags` (the refusal that exits with status 2);
+/// and a bucket called like a probe path, an idle timeout of zero, a tier that cannot be opened, a lock file that is not an absolute path to a file, and a
+/// key file, of the full key or of a read-only one, that cannot be used, none of which is `InvalidFlags`.
 #[test]
 fn flags_that_do_not_fit_together_are_refused() {
     let dir = TestDir::under(std::env::temp_dir(), "tierstore-refused");
@@ -98,18 +98,25 @@ fn flags_that_do_not_fit_together_are_refused() {
         assert!(why.downcast_ref::<InvalidFlags>().is_none(), "{why}");
         why.to_string()
     };
-    assert!(refused(&|cli| cli.low_water = 80).contains("--low-water"));
-    assert!(refused(&|cli| cli.high_water = 96).contains("--high-water"));
-    let stale = refused(&|cli| cli.usage_stale_after = cli.lease_ttl);
+    let invalid = |change: &dyn Fn(&mut Cli)| {
+        let mut cli = cli(&dir);
+        change(&mut cli);
+        let why = build(&cli).err().expect("refused");
+        assert!(why.downcast_ref::<InvalidFlags>().is_some(), "{why}");
+        why.to_string()
+    };
+    assert!(invalid(&|cli| cli.low_water = 80).contains("--low-water"));
+    assert!(invalid(&|cli| cli.high_water = 96).contains("--high-water"));
+    let stale = invalid(&|cli| cli.usage_stale_after = cli.lease_ttl);
     assert!(stale.contains("--usage-stale-after"), "{stale}");
+    let wait = invalid(&|cli| cli.s3_request_timeout = Duration::ZERO);
+    assert!(wait.contains("--s3-request-timeout"), "{wait}");
     assert!(refused(&|cli| cli.bucket = "readyz".to_owned()).contains("probe path"));
     assert!(refused(&|cli| cli.bucket = "healthz".to_owned()).contains("probe path"));
     assert!(refused(&|cli| cli.bucket = "usagez".to_owned()).contains("probe path"));
     assert!(refused(&|cli| cli.bucket = "metricz".to_owned()).contains("probe path"));
     let idle = refused(&|cli| cli.body_idle_timeout = Duration::ZERO);
     assert!(idle.contains("--body-idle-timeout"), "{idle}");
-    let wait = refused(&|cli| cli.s3_request_timeout = Duration::ZERO);
-    assert!(wait.contains("--s3-request-timeout"), "{wait}");
     let hot = refused(&|cli| cli.hot = "s3://hot".to_owned());
     assert!(hot.contains("--hot"), "{hot}");
     let cold = refused(&|cli| cli.cold = "/var/cold".to_owned());

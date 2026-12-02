@@ -129,11 +129,12 @@ fn a_prepare_while_the_old_instance_drains_waits_and_then_proceeds() {
     assert_eq!(fake.record().live, Some(Instance::A));
 }
 
-/// Asserts that the boot step after a reboot in the drain window starts only the new letter (the
-/// old one has no marker), and that the boot step at a start of hostkeeper with no reboot leaves
-/// the draining old instance running, stops nothing, and keeps only the marker of b. Catches a
-/// boot step that stops an old instance in its drain, which cuts the open files of running jobs,
-/// and one that starts an old letter again.
+/// Asserts that after a reboot in the drain window the new letter serves (both instances start by
+/// themselves, and the later one takes the sockets of the earlier, which drains), that the boot
+/// step then stops nothing and leaves the record as it is, and that the boot step at a start of hostkeeper with no
+/// reboot leaves the draining old instance running, stops nothing, and keeps only the marker of
+/// b. Catches a boot step that stops an old instance in its drain, which cuts the open files of
+/// running jobs, and one that starts an old letter again.
 #[test]
 fn the_boot_step_in_the_drain_window_starts_only_the_new_letter() {
     let fake = drained_update();
@@ -151,9 +152,10 @@ fn the_boot_step_in_the_drain_window_starts_only_the_new_letter() {
     assert_eq!(fake.record(), at_rest);
 
     fake.reboot();
-    assert_eq!(fake.running(), [Instance::B]);
+    assert_eq!(fake.serving(), Some(Instance::B));
     assert_ok(&fake.run(Restore, &p));
-    assert_eq!(fake.running(), [Instance::B]);
+    assert!(!fake.actions().iter().any(|a| a.starts_with("units.stop")));
+    assert_eq!(fake.running(), [Instance::A, Instance::B]);
     assert_eq!(fake.record(), at_rest);
 }
 

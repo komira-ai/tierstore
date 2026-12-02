@@ -194,7 +194,7 @@ enum Recorded {
 }
 
 /// The device and inode of a file: which file a name is.
-fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
+pub(super) fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 

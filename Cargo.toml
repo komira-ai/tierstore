@@ -83,9 +83,15 @@ nix = { version = "0.31.4", default-features = false, features = ["mount"] }
 # hands it, built on ring by tierstore-testkit) and ring for its signing. MIT OR Apache-2.0.
 object_store = { version = "=0.14.2", default-features = false, features = ["aws-base", "reqwest", "ring"] }
 percent-encoding = "2.3.2"
+# The token trees of the macros whose calls the reference generator reads (tierstore-docgen), as
+# `syn` parses them. Already in the tree through every derive. MIT OR Apache-2.0.
+proc-macro2 = "1.0.107"
 # The protobuf runtime of the mount provider's wire contract (Apache-2.0), and its well-known
 # types (the `Any` of the farm tests).
 prost = "0.14.1"
+# The mount provider's descriptors read at run time, and the proto3 JSON form of its messages
+# (`serde`): the tools of `tierstore mcp stdio` (MIT or Apache-2.0).
+prost-reflect = { version = "0.16.5", default-features = false, features = ["serde"] }
 prost-types = "0.14.1"
 # The `.proto` compiler of the mount provider contract's build: pure Rust (MIT or Apache-2.0),
 # so no `protoc`.
@@ -114,6 +120,10 @@ rustix = "1.1.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
+# The Rust parser of the reference generator (tierstore-docgen): the items, doc comments and
+# calls of the files the generated pages cite. Already in the tree through every derive; `full` for
+# items and expressions, `visit` for the walk of a function's body. MIT OR Apache-2.0.
+syn = { version = "2.0.119", features = ["full", "visit"] }
 thiserror = "2.0.21"
 # gRPC (MIT): the generated service of the mount provider contract, with tonic's own transport and
 # TLS left off; `tierstore` serves it over its own hyper listener. `tonic-prost` is its prost codec
@@ -175,6 +185,8 @@ tierstore-journal = { path = "crates/tierstore-journal" }
 # The node cache's entry stores: on Linux (T1) and in process (T-M1); the mount client's tests
 # serve from it.
 tierstore-entry = { path = "crates/tierstore-entry" }
+# Eviction and admission of the node cache (section 7) and its evictor lock `packs-v2/.lock`.
+tierstore-evict = { path = "crates/tierstore-evict" }
 # The shared fakes and models of section 14 and the EntryStore conformance suite (tests only).
 tierstore-harness = { path = "crates/tierstore-harness" }
 # The server side of the mount protocol (T5); the mount client's tests run against it.

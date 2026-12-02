@@ -80,24 +80,29 @@
 //!   if the upstream still has the version the byte came from (a HEAD, and another before the
 //!   last chunk): it gets the error of the upstream (`NotFound` after a delete) or `Unavailable`
 //!   after a write, never a clean end. A reader given no byte is answered as if there had been no
-//!   fill. The bytes read this way are not hashed, as a pass-through never was.
+//!   fill. A whole read of a key named by its content is checked against its name (module `stream`).
 //! - A read of more than one chunk from the upstream (a key not kept, a range over 64 MiB, the
 //!   rest of a read) is held to the version it began with in the same way.
 //! - A client that stops reading keeps the unlinked file of an evicted object, and its blocks, on
 //!   the disk until the connection's idle time ends it: those blocks are outside the budget.
 //!
 //! A fill is skipped, and counted, when the object is larger than the budget or the cache, with the
-//! bytes of the fills that are running, would pass its critical mark; the reader is served from
-//! the upstream. A key that is not named by its content is read twice by HEAD, before the first
-//! chunk and after the last: if the upstream says the version changed (see [`Backend::same_version`]), the object was
-//! written over during the fill and is not kept, and the readers get an error. A key named by its content whose bytes
-//! do not hash to the name is the reader's error, not passed through. A hit is not hashed again:
-//! the scrub does that.
+//! bytes of the fills that are running, would pass its critical mark or leave the file system less
+//! free than `free_floor`; the reader is served from the upstream. A key that is not named by its
+//! content is read twice by HEAD, before the first chunk and after the last: if the upstream says
+//! the version changed (see [`Backend::same_version`]), the object was written over during the
+//! fill and is not kept, and the readers get an error. A key named by its content whose bytes do
+//! not hash to the name is the reader's error, not passed through, whether a fill runs or the read
+//! only passes the upstream's bytes on (a range excepted: see the module `stream`). A hit is not
+//! hashed again: the scrub does that.
 //!
 //! At most `max_concurrent_fills` fills run at once, each holding one chunk (`fill_chunk`, 8 MiB) in memory at a time,
 //! so the fills hold at most that many chunks. A miss of a key that has no fill running, when every permit is taken,
 //! does not wait for one: it is served from the upstream as a pass-through, keeps nothing and is counted in
-//! `fills_skipped` and `fills_skipped_busy`. The `get_stream` readers of a key that has a fill running share it, no permit.
+//! `fills_skipped` and `fills_skipped_busy`. The copy of a whole read of the S3 front gives its permit back when the
+//! reader's body ends (before the front gives the reader its last chunk), or once its last queued bytes are written, not when it is
+//! kept (module `tee`): a client that reads its objects one after the other on each of `max_concurrent_fills`
+//! connections finds a permit free for each miss. The `get_stream` readers of a key that has a fill running share it, no permit.
 //! A fill that panics or is cancelled frees its key and its permit, and the readers that waited for it get an error
 //! (`Unavailable`, counted as a failed fill with the reason `aborted`).
 //!
@@ -123,8 +128,8 @@
 //! read-only until the first exits: it serves the hits its scan found, sends every miss and every
 //! write to the upstream, and creates, changes and removes nothing in the directory (no clean-up
 //! at open, no probe, no fill, no eviction, no file time, no deletion on a read error). When the
-//! lock is free, [`LocalCache::tick`] takes it, cleans up, scans again and makes the cache
-//! read-write. The module `hold` has the rules.
+//! lock is free, [`LocalCache::tick`] takes it, cleans up, reads again what changed since the
+//! open and makes the cache read-write. The module `hold` has the rules.
 //!
 //! # Scrub
 //!
@@ -154,9 +159,11 @@ mod pin_set;
 mod pins;
 mod preparations;
 mod queued_reads;
+mod rescan;
 mod revalidate;
 mod scrub;
 mod selfcheck;
+pub(in crate::server) mod served;
 mod settle;
 mod source;
 mod stall;
@@ -198,6 +205,8 @@ mod limits_tests;
 #[cfg(test)]
 mod listing_tests;
 #[cfg(test)]
+mod lost_drop_tests;
+#[cfg(test)]
 mod lost_tests;
 #[cfg(test)]
 mod metrics_text_tests;
@@ -233,6 +242,8 @@ mod stall_tests;
 mod start_tests;
 #[cfg(test)]
 mod stream_tests;
+#[cfg(test)]
+mod stream_verify_tests;
 #[cfg(test)]
 mod swap_tests;
 #[cfg(test)]
@@ -280,12 +291,13 @@ use hold::{Hold, Standing};
 use index::Index;
 use keep::Sent;
 use layout::{Name, name_of};
-use metrics::{add, bump};
+use metrics::bump;
 pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
 pub(super) use queued_reads::QueuedReads;
 use revalidate::Verdict;
 pub(super) use source::{Blob, FillError};
 pub(super) use source::{TreeFilled, blob_path, is_list, manifest_path};
+pub(super) use starts::prepare_times::Step as PrepareStep;
 pub(super) use starts::provider_unavailable::Unavailable;
 use stream::eager;
 
@@ -462,7 +474,8 @@ pub(super) struct Inner {
     stage_prefix: String,
     /// The bytes of the fills that are running and have no object in the index yet.
     reserved: AtomicU64,
-    /// One permit for each fill that may run; a fill holds one until it ends.
+    /// One permit for each fill that may run; a fill holds one until it ends, and the copy of a
+    /// front GET until its body ends and its bytes are written (module `tee`).
     permits: Arc<Semaphore>,
     /// One permit for each fill of the core that may run; a request waits for one.
     source_permits: Arc<Semaphore>,
@@ -489,6 +502,8 @@ pub(super) struct Inner {
     hold: Hold,
     /// Where the S3 front's GETs of large objects that miss go, once attached (see `large`).
     large: std::sync::OnceLock<Arc<large::LargeObjects>>,
+    /// The trees the mount provider serves from the read path, once attached (see `served`).
+    served: std::sync::OnceLock<Arc<served::ServedTrees>>,
 }
 
 /// A read-through cache of an upstream, on a directory of the local file system.
@@ -573,17 +588,11 @@ impl LocalCache {
         observer: Option<KeepObserver>,
     ) -> io::Result<Self> {
         let counters = Counters::default();
-        let scanned = if matches!(standing, Standing::Waiting) {
-            layout::read_only_scan(&config.path)
-        } else {
-            let removed = layout::clear_stage(&config.path)?;
-            let scanned = layout::scan(&config.path)?;
-            add(&counters.discarded_at_start, scanned.discarded + removed);
-            scanned
-        };
         let writable = !matches!(standing, Standing::Waiting);
-        let partials = extents::scan(&config, &counters, &scanned.found, writable);
-        let mut index = extents::build_index(&config.path, scanned.found, partials, &|_| false);
+        let (scanned, snapshot) = rescan::open_scan(&config, &counters, &*clock, writable)?;
+        let found: Vec<layout::Whole> = scanned.found.into_iter().map(Into::into).collect();
+        let partials = extents::scan(&config, &counters, &found, writable);
+        let mut index = extents::build_index(&config.path, found, partials, &|_| false);
         if writable {
             pins::restore(&config, &mut index, &scanned.renamed);
         }
@@ -615,8 +624,9 @@ impl LocalCache {
             preparations: Arc::default(),
             ingest_gauges: Arc::default(),
             evicting: AtomicBool::new(false),
-            hold: Hold::new(standing),
+            hold: Hold::new(standing, snapshot),
             large: std::sync::OnceLock::new(),
+            served: std::sync::OnceLock::new(),
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -834,7 +844,7 @@ impl Backend for LocalCache {
         let inner = &self.inner;
         let passed = |range: Option<ByteRange>| {
             let offset = range.map_or(0, ByteRange::offset);
-            eager(inner.chunked(key, offset, range.map(ByteRange::size), None))
+            eager(inner.chunked(key, (offset, range.map(ByteRange::size)), None, None))
         };
         let Some(name) = inner.served_name(key) else {
             return passed(range).await;

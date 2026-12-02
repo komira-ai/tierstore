@@ -6,12 +6,12 @@
 //! | `fs.nfs.listen` | the loopback address and port the NFS and MOUNT protocols are served on | `127.0.0.1:12049` |
 //! | `fs.nfs.mount` | make the mount at `fs.mountpoint` (`false`: serve only, for a mount made by hand or by an earlier instance) | `true` |
 //! | `fs.nfs.mount_user` | the user the mount is made as, who must own `fs.mountpoint` | the user of the process |
-//! | `fs.nfs.mount_wait` | how long a mount that fails is tried again | `30s` |
+//! | `fs.nfs.mount_wait` | how long a mount that fails is tried again, at the start and at each look of the watch of the mount (a start whose mount still fails serves without it, not ready) | `30s` |
 //! | `fs.nfs.mount_retry` | the pause between two tries | `500ms` |
 //! | `fs.nfs.fd_cache_shards` | shards of the cache of open cache files | `64` |
 //! | `fs.nfs.fd_cache_per_shard` | open cache files kept in one shard | `64` |
 //! | `fs.nfs.drain_wait` | how long an instance that handed over waits for the clients to close their connections before it ends | `10s` |
-//! | `fs.nfs.jukebox_after` | how long a read waits for a fill before the client is told to ask again | `5s` |
+//! | `fs.nfs.jukebox_after` | how long a read waits for a fill before the client is told to ask again (macOS then sleeps 4 s or more before it asks) | `20s` |
 //! | `fs.nfs.dead_timeout` | how long the mount may be unresponsive before the kernel marks it dead and every call on it fails (`deadtimeout` of `mount_nfs`); more than `fs.fetch_timeout`, so that a fill the server still waits for never ends the mount, and more than `fs.nfs.drain_wait` and `fs.fetch_timeout` together, the longest a hand-over to the next image leaves the mount unanswered by what the file sets ([`check_handover`]) | `fs.fetch_timeout` and `fs.nfs.drain_wait` and `20s` |
 //! | `fs.nfs.unmount_wait` | the most time each command of the mount and the unmount (`mount_nfs`, `umount`, `diskutil`, `mount`, `id`) and the process's own `unmount(2)` may take; at most `25s`, so that the four steps of an unmount fit in the `ExitTimeOut` of the package's job | `20s` |
 //!
@@ -46,15 +46,24 @@ const DEFAULT_SHARDS: u32 = 64;
 const DEFAULT_PER_SHARD: u32 = 64;
 
 /// The wait for a fill when the file leaves out `fs.nfs.jukebox_after`.
-const DEFAULT_JUKEBOX_AFTER: Duration = Duration::from_secs(5);
+///
+/// macOS's client sleeps after each `NFS3ERR_JUKEBOX` before it asks again (4 s, then 8, 16 and at
+/// most 30 s), so a fill that ends while it sleeps is answered only at its next ask: with a wait of
+/// 5 s a fill of 15 s is answered at about 22 s. A fill of up to 20 s is now answered when it
+/// ends. The mount is `mutejukebox` (`mount.rs`), so the client does not count the JUKEBOX answers
+/// as unresponsiveness; a hold of more than about 5 s counts only while nothing else on the mount
+/// is answered, and the JUKEBOX that ends it is an answer. 20 s stays under the 30 s the update
+/// hook gives a read of its check trees.
+const DEFAULT_JUKEBOX_AFTER: Duration = Duration::from_secs(20);
 
 /// The wait for the clients when the file leaves out `fs.nfs.drain_wait`.
 const DEFAULT_DRAIN_WAIT: Duration = Duration::from_secs(10);
 
 /// How much longer than `fs.fetch_timeout` and `fs.nfs.drain_wait` together the mount may be
 /// unresponsive, when the file leaves out `fs.nfs.dead_timeout`: a fill that takes
-/// `fs.fetch_timeout` is answered with JUKEBOX until then, which the client counts as
-/// unresponsive, a hand-over to the next image may leave the mount unanswered for the two together
+/// `fs.fetch_timeout` is answered with JUKEBOX until then, which a client of a mount made without
+/// `mutejukebox` (by a release before it, kept across a hand-over) counts as unresponsive, a
+/// hand-over to the next image may leave the mount unanswered for the two together
 /// ([`check_handover`]), and the margin covers the answer after them. With the default drain of
 /// 10 s it is the 30 s above `fs.fetch_timeout` of the releases before the drain counted.
 const DEAD_TIMEOUT_MARGIN: Duration = Duration::from_secs(20);

@@ -103,6 +103,25 @@ impl Clock for ManualClock {
     }
 }
 
+/// A clock that reads ten microseconds later at every reading, for the tests of the modules
+/// that time what they call: the length of a span is ten times the readings made in it.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct SteppingClock {
+    reads: AtomicU64,
+}
+
+#[cfg(test)]
+impl Clock for SteppingClock {
+    fn now_us(&self) -> u64 {
+        10 * self.reads.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn wall_ms(&self) -> u64 {
+        0
+    }
+}
+
 #[cfg(test)]
 #[path = "clock_tests.rs"]
 mod tests;

@@ -24,13 +24,18 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 use rustix::process::{Pid, Signal, kill_process};
 use tierstore_testkit::dir::TestDir;
+
+/// A server that answers a read JUKEBOX for longer than the mount's dead timeout. A module of a
+/// crate root is looked for beside the root, so its path is given.
+#[path = "fs_interface_macos_integration/nfs_jukebox.rs"]
+mod nfs_jukebox;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tierstore");
 
@@ -214,6 +219,57 @@ impl Drop for Running {
             let _ = kill_process(self.pid(), Signal::TERM);
             let _ = self.child.wait();
         }
+    }
+}
+
+/// A client that holds a directory of the mount: a process whose working directory it is, which
+/// says on request whether the directory still answers as one. The directories of the namespace
+/// (`trees/` among them) are owned by root with mode 0711, so that anyone may pass through and
+/// nobody lists: a client cannot open one for reading (`open` is `EACCES`), and holds one as the
+/// working directory of a process, which the kernel keeps by the file handle the server gave it.
+struct Holder {
+    child: Child,
+    ask: ChildStdin,
+    answers: BufReader<ChildStdout>,
+}
+
+impl Holder {
+    /// Starts a shell whose working directory is `dir`, which answers `dir` or `gone` to each
+    /// line it is sent, by testing `.`, the directory the process holds.
+    fn start(dir: &Path) -> Self {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("while read -r line; do if [ -d . ]; then echo dir; else echo gone; fi; done")
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ask = child.stdin.take().unwrap();
+        let answers = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            ask,
+            answers,
+        }
+    }
+
+    /// Whether the directory the process holds still answers as a directory.
+    fn is_dir(&mut self) -> bool {
+        self.ask.write_all(b"?\n").unwrap();
+        let mut line = String::new();
+        let read = self.answers.read_line(&mut line).unwrap();
+        assert!(read > 0, "the process that holds the directory ended");
+        line == "dir\n"
+    }
+}
+
+impl Drop for Holder {
+    /// Ends the process, so that no client holds the mount when the node unmounts it.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -407,7 +463,8 @@ fn served_config(addr: SocketAddr) -> Option<String> {
 /// process names the digest of the file it read in `/metricz`; the file replaced and the process
 /// sent SIGUSR2, twice in a row, the next image serves on the same S3 address, keeps the mount
 /// (it says so, and makes none), names the digest of the new file, and a directory under the
-/// mount that a client held open from before the first update still answers through it, as does
+/// mount that a client held from before the first update (a process whose working directory it
+/// is: the namespace's directories cannot be opened for reading) still answers through it, as does
 /// a look-up of `trees`; a file the binary refuses is refused by `--check-config` (the hook's
 /// check before it signals), so the process that serves is never handed it. SIGTERM then
 /// unmounts and ends the process with status 0. Catches a next image that serves the file the
@@ -421,8 +478,8 @@ fn the_next_image_serves_a_new_file_with_the_mount_and_an_open_handle_kept() {
     let first = std::fs::read_to_string(&node.config).unwrap();
     let digest = tierstore::server::build_info::config_sha256;
     assert_eq!(served_config(addr), Some(digest(&first)));
-    let held = std::fs::File::open(node.mountpoint().join("trees")).unwrap();
-    assert!(held.metadata().unwrap().is_dir());
+    let mut held = Holder::start(&node.mountpoint().join("trees"));
+    assert!(held.is_dir());
 
     let refused = node.dir.path().join("refused.toml");
     std::fs::write(&refused, first.replace("kind = \"memory\"", "kind = 7")).unwrap();
@@ -447,10 +504,7 @@ fn the_next_image_serves_a_new_file_with_the_mount_and_an_open_handle_kept() {
         );
         assert_eq!(served_config(addr), Some(digest(&text)), "{budget}");
         assert!(node.mounted(), "{budget}");
-        assert!(
-            held.metadata().unwrap().is_dir(),
-            "{budget}: the held handle"
-        );
+        assert!(held.is_dir(), "{budget}: the held handle");
         let trees = std::fs::metadata(node.mountpoint().join("trees")).unwrap();
         assert!(trees.is_dir(), "{budget}");
     }
@@ -591,4 +645,116 @@ fn a_reader_sees_no_error_across_a_warm_hand_over() {
 #[test]
 fn a_reader_sees_no_error_across_a_cold_hand_over() {
     reader_sees_no_error_across_the_hand_over("fs-gap-cold", 10);
+}
+
+/// The status `/readyz` of the S3 front at `addr` answers with.
+fn readyz(addr: SocketAddr) -> u16 {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let ask = b"GET /readyz HTTP/1.1\r\nhost: tier.test\r\nconnection: close\r\n\r\n";
+    stream.write_all(ask).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or_else(|| panic!("an HTTP answer: {answer:?}"))
+}
+
+/// Asserts the watch of the mount on a real Mac: the mount of a serving node taken away by a
+/// forced unmount (`umount -f`) is noted gone, made again by the process itself from the address
+/// it serves on (it says `mounted at <mount point> again`), and then `/readyz` answers 200 and
+/// `trees` is looked up through the mount, with the process never restarted (the same child, still
+/// running). SIGTERM then unmounts it. Catches a node that answers `/readyz` with no mount, or
+/// that needs a restart to have its trees back.
+#[test]
+fn a_mount_forced_away_is_made_again_by_the_watch_and_readyz_answers_200() {
+    let node = Node::new("fs-interface-forced", true);
+    let mut running = Running::start(&node);
+    let s3 = listen_of(&running.start_line());
+    let _ = running.said_with("mounted at");
+    assert!(node.mounted(), "{:?}", running.said);
+    assert_eq!(readyz(s3), 200);
+
+    let forced = Command::new("/sbin/umount")
+        .arg("-f")
+        .arg(node.mountpoint())
+        .output()
+        .unwrap();
+    assert!(forced.status.success(), "umount -f: {forced:?}");
+    let _ = running.said_with("is not mounted any more");
+    let _ = running.said_with(&format!("mounted at {} again", node.mountpoint().display()));
+    assert!(node.mounted(), "{:?}", running.said);
+    assert!(listed(&node.mountpoint()));
+    assert_eq!(readyz(s3), 200);
+    let trees = std::fs::metadata(node.mountpoint().join("trees")).unwrap();
+    assert!(trees.is_dir());
+    assert!(
+        running.child.try_wait().unwrap().is_none(),
+        "the process did not exit"
+    );
+    running.stop();
+    assert!(!node.mounted(), "the stop unmounts");
+}
+
+/// The objects of the put-ingest burst, and the bytes of each.
+const PUTS: usize = 200;
+const PUT_BYTES: usize = 256 * 1024;
+
+/// Asserts that the NFS front of a node answers lookups through the mount while the node ingests
+/// a burst of objects the jobs commit into its put directory (`local_cache.put_ingest`), the load
+/// under which a farm Mac's mount was lost: a reader looks names up in `trees/` one after another,
+/// each a new one so that the client asks the server, while 200 objects of 256 KiB are committed
+/// at once; every object is stored (the node says so for each), no lookup failed (a mount the
+/// kernel marked dead, after the 5 s dead timeout of the node file, fails them), lookups were
+/// answered after the last object was stored, and the mount is still listed and the node's.
+#[test]
+fn lookups_through_the_mount_are_answered_while_the_put_ingest_takes_a_burst() {
+    use sha2::Digest as _;
+    let node = Node::new("fs-interface-ingest", true);
+    let put = node.dir.path().join("put");
+    std::fs::create_dir(&put).unwrap();
+    let text = std::fs::read_to_string(&node.config).unwrap().replace(
+        "budget = \"64MiB\"\n",
+        &format!("budget = \"64MiB\"\nwrite_through = true\nput_ingest = {put:?}\n"),
+    );
+    std::fs::write(&node.config, text).unwrap();
+    let mut running = Running::start(&node);
+    let _ = running.start_line();
+    let _ = running.said_with("mounted at");
+    let _ = running.said_with("the put ingest watches");
+    let reads = Arc::new(Reads::default());
+    let reader = read_until_stopped(node.mountpoint(), Arc::clone(&reads));
+    while reads.made.load(Ordering::SeqCst) < 10 && reader_alive(&reader) {
+        std::thread::yield_now();
+    }
+
+    for n in 0..PUTS {
+        let job = put.join(format!("cas/b/burst/{n:04}"));
+        std::fs::create_dir_all(&job).unwrap();
+        let bytes: Vec<u8> = (0..PUT_BYTES)
+            .map(|at| u8::try_from((at + n) % 251).unwrap())
+            .collect();
+        let declared = hex::encode(sha2::Sha256::digest(&bytes));
+        let part = job.join("pack.part");
+        std::fs::write(&part, &bytes).unwrap();
+        let staged = job.join(format!("pack.sha256-{declared}.part"));
+        std::fs::rename(&part, &staged).unwrap();
+        std::fs::rename(&staged, job.join("pack")).unwrap();
+    }
+    running.said_times("the put ingest stored cas/b/burst/", PUTS);
+    let after = reads.made.load(Ordering::SeqCst);
+    while reads.made.load(Ordering::SeqCst) < after + 10 && reader_alive(&reader) {
+        std::thread::yield_now();
+    }
+    reads.stop.store(true, Ordering::SeqCst);
+    reader.join().unwrap();
+    assert_eq!(*reads.failed.lock().unwrap(), None, "{:?}", running.said);
+    assert!(
+        reads.made.load(Ordering::SeqCst) >= after + 10,
+        "lookups were answered after the burst"
+    );
+    assert!(listed(&node.mountpoint()), "the mount is listed");
+    assert!(node.mounted());
+    running.stop();
 }

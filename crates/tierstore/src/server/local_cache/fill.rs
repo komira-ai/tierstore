@@ -161,6 +161,13 @@ impl Pending {
     }
 }
 
+/// The error that ends a body of a key named by its content whose bytes do not hash to its name:
+/// a fill's, a copy's or a pass-through's.
+pub(super) fn not_its_name() -> Error {
+    let text = "the upstream's bytes do not hash to the name of the object";
+    Error::Unavailable(text.to_owned())
+}
+
 /// What a fill that ended as `ended` says to a reader of the S3 front.
 pub(super) fn s3_answer(ended: Ended) -> Result<Filled, Error> {
     match ended {
@@ -173,11 +180,8 @@ pub(super) fn s3_answer(ended: Ended) -> Result<Filled, Error> {
         // Readers may have been given bytes of the first version already: each reader decides by
         // what it was given.
         Err(Stop::Changed) => Ok(Filled::Changed),
-        Err(Stop::Mismatch) => {
-            // The bytes are known to be wrong: they go to nobody.
-            let text = "the upstream's bytes do not hash to the name of the object";
-            Err(Error::Unavailable(text.to_owned()))
-        }
+        // The bytes are known to be wrong: they go to nobody.
+        Err(Stop::Mismatch) => Err(not_its_name()),
         Err(Stop::TooLarge) => {
             let text = "the object is larger than a whole-object fill may be";
             Err(Error::Unavailable(text.to_owned()))
@@ -406,6 +410,11 @@ pub(super) fn publish(
     if !owns() {
         return Ok(Published::Lost);
     }
+    // Neither the sidecar nor the directories and names made here are synced, as the data file
+    // is not: a power cut can lose any of them, and what it leaves is a miss or a discard, never
+    // a wrong answer. A data file with no sidecar, or a sidecar with no data file, is deleted by
+    // the scan at start; a data file cut short is found by the size check of every open
+    // (`open_whole`) and dropped.
     std::fs::rename(temporary, &meta)?;
     match disk.link(from, &data) {
         Ok(()) => Ok(Published::New),
@@ -458,10 +467,26 @@ impl Drop for Flight {
 }
 
 impl Inner {
-    /// Reserves room for an object of `size` bytes if it fits in the budget and the cache, with
-    /// the fills that are running, would not pass its critical mark.
+    /// Reserves room for an object of `size` bytes if it fits in the budget, the cache, with the
+    /// fills that are running, would not pass its critical mark, and the file system has room for
+    /// it (see [`on_disk`](Self::on_disk)).
     pub(super) fn reserve(self: &Arc<Self>, size: u64) -> Option<Reserved> {
         self.reserve_between(size, || {})
+    }
+
+    /// Whether the file system of the cache has room for `size` more bytes, with `running` bytes
+    /// reserved by the fills that run, and keeps its free-space floor: the free space it says
+    /// now (one `statvfs`), less those bytes, is at least `free_floor` percent of its size. What
+    /// other writers of the file system took is seen; the bytes a running fill has written
+    /// already are counted twice, which costs a skipped fill, never room. A file system that does
+    /// not answer is taken to have room, as before the check was made: a write of the fill that
+    /// finds it full then fails, and its readers go on from the upstream.
+    fn on_disk(&self, running: u64, size: u64) -> bool {
+        let Ok(space) = self.disk.space(&self.config.path) else {
+            return true;
+        };
+        let floor = percent_of(space.total, self.config.free_floor);
+        space.free >= running.saturating_add(size).saturating_add(floor)
     }
 
     /// [`reserve`](Self::reserve), running `between` after the bytes are reserved and before the
@@ -469,7 +494,8 @@ impl Inner {
     /// it drops its reservation, so an object is in the reserved bytes or in the index (possibly
     /// both, which only makes the count high), never in neither. A refused reservation
     /// is counted while it is held, so a reservation made at the same time can be refused for it:
-    /// that costs a skipped fill, never room.
+    /// that costs a skipped fill, never room. The file system is asked last, and only for a
+    /// reservation the budget allows.
     pub(super) fn reserve_between(
         self: &Arc<Self>,
         size: u64,
@@ -485,7 +511,8 @@ impl Inner {
         let held = locked(&self.index).bytes();
         let critical = percent_of(self.config.budget, self.config.critical);
         let total = held.saturating_add(before).saturating_add(size);
-        (size <= self.config.budget && total <= critical).then_some(reservation)
+        let budgeted = size <= self.config.budget && total <= critical;
+        (budgeted && self.on_disk(before, size)).then_some(reservation)
     }
 
     /// The fill of `key` to wait for (`Ok`), started if none is running; or (`Err`) the answer

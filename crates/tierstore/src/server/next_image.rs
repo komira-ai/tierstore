@@ -16,7 +16,7 @@
 //! The new image, started with `--handed 0`, opens its cache read-only (the lock is held by the
 //! description in the offer), takes the sockets and the lock from the offer, and serves on the
 //! sockets at once; it takes the write role with the handed lock ([`take_write_role`]: the stage
-//! emptied, the objects scanned again, the index replaced) before any write of its cache, as a
+//! emptied, the directories of objects that changed since its open read again, the index replaced) before any write of its cache, as a
 //! successor does on `written`. Until then its misses are served from the upstream without a fill.
 
 use std::future::Future;

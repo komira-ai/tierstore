@@ -212,11 +212,11 @@ fn a_first_install_of_a_node_with_a_mount_is_not_refused() {
 
 /// Asserts that a hand-over whose new image never serves the target fails `cutover` (`probe_failed`
 /// when it answers as another build, `not_ready` when it never answers), still reversible, and
-/// that `rollback` puts the previous binary in place and sends `SIGUSR2` again: the job runs the
-/// previous release, with no bootout, and the record is at rest. Catches a rollback that restarts
-/// the job, or one that leaves the new image.
+/// that `rollback` puts the previous binary in place and boots the job out and in: the job runs
+/// the previous release, with no second `SIGUSR2`, and the record is at rest. Catches a rollback
+/// that signals the job again, or one that leaves the new image.
 #[test]
-fn a_hand_over_whose_new_image_never_serves_is_handed_back_by_sigusr2() {
+fn a_hand_over_whose_new_image_never_serves_is_rolled_back_by_a_restart() {
     for (reason, break_new) in [(Reason::ProbeFailed, true), (Reason::NotReady, false)] {
         let fake = capable();
         fake.advance(&[Prepare]);
@@ -230,14 +230,20 @@ fn a_hand_over_whose_new_image_never_serves_is_handed_back_by_sigusr2() {
         assert!(done.report.reversible);
         let before = fake.launchd_calls().len();
         assert_ok(&fake.host_run(Rollback));
-        assert_eq!(fake.launchd_calls()[before..], [loaded(), kill()]);
+        assert_eq!(fake.launchd_calls()[before..], [bootout(), bootstrap()]);
+        let acts = fake.binary_acts();
         assert_eq!(
-            fake.binary_acts().last(),
-            Some(&format!("host.install_binary {OLD}"))
+            acts[acts.len() - 2..],
+            [format!("host.install_binary {OLD}"), bootstrap()]
         );
         assert_eq!(fake.snapshot().job, path(OLD));
         assert_eq!(fake.record(), Record::idle(None));
-        assert!(!fake.launchd_calls().contains(&bootout()));
+        let kills = fake
+            .launchd_calls()
+            .iter()
+            .filter(|c| **c == kill())
+            .count();
+        assert_eq!(kills, 1);
     }
 }
 
@@ -255,18 +261,15 @@ fn a_job_that_is_not_loaded_is_bootstrapped_by_a_hand_over() {
     fake.set_job(None);
     let before = fake.launchd_calls().len();
     assert_ok(&fake.host_run(Rollback));
-    assert_eq!(
-        fake.launchd_calls()[before..],
-        [loaded(), bootout(), bootstrap()]
-    );
+    assert_eq!(fake.launchd_calls()[before..], [bootout(), bootstrap()]);
     assert_eq!(fake.snapshot().job, path(OLD));
 }
 
 /// Asserts that a `launchctl kill` that launchctl refuses fails `cutover` with `unit_failed`
-/// before `swapped` is recorded; and that in `rollback` (a new image that failed can leave the job
-/// with no process to signal) it is followed by the restart of the job on the previous release,
-/// which then serves it, and the record is idle. Catches a hand-over that goes on after the signal
-/// was not delivered, and a rollback that can never complete while the new image fails.
+/// before `swapped` is recorded; and that `rollback` sends no signal at all but restarts the job
+/// on the previous release, which then serves it, and the record is idle. Catches a hand-over that
+/// goes on after the signal was not delivered, and a rollback that can never complete while the
+/// new image fails.
 #[test]
 fn a_kill_that_launchctl_refuses_fails_the_step() {
     let fake = capable();
@@ -276,13 +279,9 @@ fn a_kill_that_launchctl_refuses_fails_the_step() {
     assert!(!fake.record().has(Marker::Swapped));
     fake.heal();
     fake.advance(&[Cutover]);
-    fake.fail_nth("launchd.kill", 1);
     let before = fake.launchd_calls().len();
     assert_ok(&fake.host_run(Rollback));
-    assert_eq!(
-        fake.launchd_calls()[before..],
-        [loaded(), kill(), bootout(), bootstrap()]
-    );
+    assert_eq!(fake.launchd_calls()[before..], [bootout(), bootstrap()]);
     assert_eq!(fake.snapshot().job, path(OLD));
     assert_eq!(fake.record(), Record::idle(None));
 }
@@ -309,9 +308,9 @@ fn a_staged_release_that_refuses_the_file_fails_prepare() {
     assert_eq!(fake.record(), Record::idle(None));
 }
 
-/// Asserts that a release that cannot be asked for its capabilities fails `prepare`, `cutover`
-/// and `rollback` with `host_failed` and changes nothing. Catches a way that is guessed when the
-/// releases cannot be asked.
+/// Asserts that a release that cannot be asked for its capabilities fails `prepare` and `cutover`
+/// with `host_failed` and changes nothing, and that `rollback`, which decides no way, asks no
+/// release. Catches a way that is guessed when the releases cannot be asked.
 #[test]
 fn a_release_that_cannot_be_asked_fails_the_steps_that_decide_the_way() {
     let fake = capable();
@@ -326,8 +325,8 @@ fn a_release_that_cannot_be_asked_fails_the_steps_that_decide_the_way() {
     fake.heal();
     fake.advance(&[Cutover]);
     fake.fail_nth("host.capabilities", 1);
-    assert_failed(&fake.host_run(Rollback), Reason::HostFailed);
-    assert!(fake.record().updating);
+    assert_ok(&fake.host_run(Rollback));
+    assert_eq!(fake.record(), Record::idle(None));
 }
 
 /// Asserts that a staged binary's refusal of the node's file before a hand-over fails `prepare`

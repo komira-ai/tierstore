@@ -8,7 +8,8 @@
 // uses more is a build error and not a page that is quietly wrong. No dependency.
 //
 // Three more things come from the same Markdown. A ```diagram fence is drawn as an SVG (diagram.ts). docs/examples/*.md
-// are the pages under /docs/examples/. docs/index.md is the landing page, /docs/: the tables of every configuration
+// are the pages under /docs/examples/, and docs/reference/*.md, written from the code by crates/tierstore-docgen, those
+// under /docs/reference/. docs/index.md is the landing page, /docs/: the tables of every configuration
 // table are copied into it from configuration.md when the pages are loaded, so the list on the landing page cannot
 // differ from the reference. The Markdown each page is made from is also served as it is (rawMarkdown), for programs.
 
@@ -57,6 +58,8 @@ export function slug(heading: string): string {
 
 export const docRoute = (stem: string): string => (stem === LANDING ? '/docs/' : `/docs/${stem}/`);
 const isExample = (stem: string): boolean => stem.startsWith('examples/');
+/** A page of docs/reference/: written by crates/tierstore-docgen from the code, never by hand. */
+export const isGenerated = (stem: string): boolean => stem.startsWith('reference/');
 
 /** `text` with its inline markup made HTML: code spans, bold and links. `known` is the set of pages a link may name. */
 export function inline(text: string, known: ReadonlySet<string>): string {
@@ -236,19 +239,25 @@ export function landingMarkdown(indexMd: string, configMd: string): string {
   return `${indexMd.slice(0, at)}\n${configTables(configMd)}${indexMd.slice(at)}`;
 }
 
-/** The stems of the .md files under `dir` (and of dir/examples as 'examples/<name>'), in the order the site lists them. */
+/** The stems of the .md files of `dir/sub` as '<sub>/<name>', none when there is no such directory. */
+function stemsIn(dir: string, sub: string): string[] {
+  const at = join(dir, sub);
+  return existsSync(at) ? readdirSync(at).filter((f) => f.endsWith('.md')).map((f) => `${sub}/${f.replace(/\.md$/, '')}`) : [];
+}
+
+/** The stems of the .md files under `dir` (and of dir/examples and dir/reference as 'examples/<name>' and 'reference/<name>'), in the order the site lists them. */
 function stemsOf(dir: string): string[] {
   const top = readdirSync(dir).filter((f) => f.endsWith('.md')).map((f) => f.replace(/\.md$/, ''));
-  const exDir = join(dir, 'examples');
-  const examples = existsSync(exDir) ? readdirSync(exDir).filter((f) => f.endsWith('.md')).map((f) => `examples/${f.replace(/\.md$/, '')}`) : [];
+  const examples = stemsIn(dir, 'examples');
+  const generated = stemsIn(dir, 'reference').sort();
   const rank = (s: string, order: readonly string[]): number => (order.includes(s) ? order.indexOf(s) : order.length);
   const guide = top.filter((s) => s !== LANDING && s !== REFERENCE).sort((a, b) => rank(a, DOC_ORDER) - rank(b, DOC_ORDER) || a.localeCompare(b));
   examples.sort((a, b) => rank(a.slice('examples/'.length), EXAMPLE_ORDER) - rank(b.slice('examples/'.length), EXAMPLE_ORDER) || a.localeCompare(b));
   const lead = [LANDING, REFERENCE].filter((s) => top.includes(s));
-  return [...lead, ...examples, ...guide];
+  return [...lead, ...examples, ...guide, ...generated];
 }
 
-/** Every page of `dir` (docs/*.md and docs/examples/*.md): the landing page, the reference, the examples, then the rest of the guide. */
+/** Every page of `dir` (docs/*.md, docs/examples/*.md and docs/reference/*.md): the landing page, the reference, the examples, the rest of the guide, then the pages generated from the code. */
 export function loadDocs(dir: string): Doc[] {
   const stems = stemsOf(dir);
   const known = new Set(stems);
@@ -264,15 +273,18 @@ export function loadDocs(dir: string): Doc[] {
 const SIDEBAR_LABELS: Readonly<Record<string, string>> = { [LANDING]: 'Configure', [REFERENCE]: 'Configuration reference' };
 const label = (d: Doc): string => SIDEBAR_LABELS[d.stem] ?? d.title;
 
-/** The navigation of the guide in three groups (configure, examples, the rest of the guide), the current page marked. */
+/** The navigation of the guide in four groups (configure, examples, the rest of the guide, the pages generated from the code), the current page marked. */
 function docsNav(docs: readonly Doc[], current: string | null): string {
   const item = (d: Doc): string => `<li><a href="${docRoute(d.stem)}"${d.stem === current ? ' aria-current="page"' : ''}>${escapeText(label(d))}</a></li>`;
   const group = (title: string, list: readonly Doc[]): string => `<p class="docs-nav-title">${title}</p>\n<ul>\n${list.map(item).join('\n')}\n</ul>`;
   const lead = docs.filter((d) => d.stem === LANDING || d.stem === REFERENCE);
   const examples = docs.filter((d) => isExample(d.stem));
-  const guide = docs.filter((d) => !isExample(d.stem) && !lead.includes(d));
+  const generated = docs.filter((d) => isGenerated(d.stem));
+  const guide = docs.filter((d) => !isExample(d.stem) && !isGenerated(d.stem) && !lead.includes(d));
   // A <details> that is open: on a phone src/docs-menu.js closes it and the summary opens it; with no script, or on a wide screen, it is the open list.
-  return `<details class="docs-menu" open>\n<summary>Docs menu</summary>\n<nav class="docs-nav" aria-label="Guide">\n${group('Configure', lead)}\n${group('Examples', examples)}\n${group('More guides', guide)}\n</nav>\n</details>`;
+  const groups = [group('Configure', lead), group('Examples', examples), group('More guides', guide)];
+  if (generated.length > 0) groups.push(group('From the code', generated));
+  return `<details class="docs-menu" open>\n<summary>Docs menu</summary>\n<nav class="docs-nav" aria-label="Guide">\n${groups.join('\n')}\n</nav>\n</details>`;
 }
 
 /** The examples as cards, each with its picture small: for the docs landing page and the home page. */
@@ -319,11 +331,12 @@ export function docsPages(docs: readonly Doc[]): Page[] {
  * where the file is (an example is one directory down), and a diagram as the text of what it shows.
  */
 export function rawMarkdown(d: Doc): string {
-  const depth = isExample(d.stem) ? 1 : 0;
+  // The directory of a page one level down (an example, a generated page), with its '/'; '' for a page of docs/.
+  const sub = d.stem.includes('/') ? `${d.stem.split('/')[0]}/` : '';
   const md = d.md.replace(/```diagram\n([\s\S]*?)```/g, (_m, src: string) => describeDiagram(parseDiagram(src, d.stem)));
   return md.replace(/\]\(([a-z0-9_/-]+\.md)(#[a-z0-9_-]*)?\)/g, (_m, target: string, frag: string | undefined) => {
-    // A target is written from docs/ ('configuration.md', 'examples/cache-hot-cold.md'); from an example, one level up.
-    const t = depth === 1 ? (target.startsWith('examples/') ? target.slice('examples/'.length) : `../${target}`) : target;
+    // A target is written from docs/ ('configuration.md', 'examples/cache-hot-cold.md'); from a page one level down, one level up.
+    const t = sub === '' ? target : target.startsWith(sub) ? target.slice(sub.length) : `../${target}`;
     return `](${t}${frag ?? ''})`;
   });
 }

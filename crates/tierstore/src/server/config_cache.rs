@@ -264,6 +264,10 @@ pub(super) struct CacheSettings {
     pub fs: Option<FsSettings>,
     /// The root of the put ingest (`local_cache.put_ingest`), or none.
     pub put_ingest: Option<std::path::PathBuf>,
+    /// The read path of the new cache, which serves the S3 front's large objects: `[cache]`'s, or,
+    /// without it, the local cache's; none over a cold store not of kind `s3` (see
+    /// `config_read_path`).
+    pub read_path: Option<read_path::ReadPath>,
 }
 
 /// The percent in `value`, or `default`, from `low` to `high`.
@@ -473,6 +477,10 @@ impl CacheSettings {
             provider,
             fs,
             put_ingest,
+            read_path: None,
         })
     }
 }
+
+#[path = "config_read_path.rs"]
+pub(super) mod read_path;
