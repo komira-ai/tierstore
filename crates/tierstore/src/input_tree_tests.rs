@@ -557,7 +557,7 @@ async fn an_extra_blob_with_a_bad_path_or_source_is_refused() {
         extra("x", "e", Some(("packs/p", u64::MAX))),
     ];
     for blob in bad {
-        let got = make(&store, &tree, &[], &[blob.clone()]).await;
+        let got = make(&store, &tree, &[], std::slice::from_ref(&blob)).await;
         assert_eq!(
             got,
             Err(InputTreeError::BadSource("x".to_owned())),
