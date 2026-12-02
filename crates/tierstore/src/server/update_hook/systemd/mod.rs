@@ -1,14 +1,20 @@
 //! The steps of a host whose service runs as two instances of one systemd template,
 //! `tierstore@a.service` and `tierstore@b.service`, over the ports of [`SystemdPorts`].
 //!
-//! Both instances run [`SERVICE_BINARY`](super::SERVICE_BINARY) and serve port 9300; an instance
-//! starts only when its marker file is there (`ConditionPathExists=` of the template), so at boot
-//! only the recorded one does. The hook alternates: the instance that serves is `live`, the other
-//! is `next`, and an update starts `next`. hostkeeper moves the link `current` before `cutover`
-//! and back before `rollback`; the hook never moves it, and puts the binary of the release it
-//! names at `SERVICE_BINARY` before it starts an instance (in `cutover`, `rollback` and
-//! `restore`; [`Host::install_binary`](super::Host::install_binary)), so an instance that starts
-//! runs whichever release `current` names at that moment.
+//! Both instances run [`SERVICE_BINARY`](super::SERVICE_BINARY) and serve port 9300. Both are
+//! enabled and start by themselves at boot, whether or not a marker file exists (the template has
+//! no `ConditionPathExists=`): the instance that starts later takes the sockets of the one that
+//! started first, so one serves in the end. Every start of a unit first puts the binary of the
+//! release `current` names at `SERVICE_BINARY` (the template's `ExecStartPre=`, run as root) and
+//! has it check the node's file, so a restart, a crash or a reboot with no hook step runs the
+//! release `current` names. The hook alternates: the instance that serves is `live`, the other is
+//! `next`, and an update starts `next`. hostkeeper moves the link `current` before `cutover` and
+//! back before `rollback`; the hook never moves it, and puts the binary of the release it names at
+//! `SERVICE_BINARY` before it starts an instance (in `cutover`, `rollback` and `restore`;
+//! [`Host::install_binary`](super::Host::install_binary)), as the unit does at its start. The
+//! hook still writes the start markers `run-a` and `run-b` (the unit of an earlier release, which
+//! a rollback of the package brings back, starts only the instance that has its marker); no unit
+//! of this release reads them.
 //!
 //! - `prepare` checks that the node does not still run the two-process layout (below), and
 //!   that it can take the update (a configuration that names
@@ -30,8 +36,11 @@
 //!   for the old instance to end, which it does by itself, in a time the hook does not know.
 //! - `uninstall` stops both instances and removes both markers and the copy of the binary; the
 //!   data stays.
-//! - `restore`, the boot step, makes the markers say what the record says and starts that
-//!   instance; the old instance of a hand-over that still drains beside it is left to end.
+//! - `restore`, the boot step, makes the markers say what the record says and starts the instance
+//!   it names (a start of a unit that runs is no change); the old instance of a hand-over that
+//!   still drains beside it is left to end. It never stops the instance that serves: when the
+//!   record names an instance that does not run and the other one runs, with no update in
+//!   flight, the record is saved naming the one that runs.
 //!
 //! A record committed and still in flight (a `cleanup` that ended before it finished, or one of
 //! an earlier release that gave up while the old instance drained) is finished by the next

@@ -266,6 +266,42 @@ impl<'a> SystemHost<'a> {
         self
     }
 
+    /// The user the hook runs as ([`Self::with_hook_user`]).
+    #[must_use]
+    pub fn hook_user(&self) -> u32 {
+        self.hook_uid
+    }
+
+    /// The version directory the release path `release` (an absolute path on the host) names:
+    /// the directory a link at it points to, as hostkeeper's `current` points to the release it
+    /// has switched to (a relative target is read from the link's own directory), or `release`
+    /// itself when it is not a link. A path that is not there, or a link that cannot be read, is
+    /// an error naming it.
+    ///
+    /// # Errors
+    /// [`PortError`] of the host port when the link at `release` cannot be read.
+    pub fn version_dir(&self, release: &Path) -> Result<PathBuf, PortError> {
+        match fs::read_link(under(&self.root, release)) {
+            Ok(target) if target.is_absolute() => Ok(target),
+            Ok(target) => Ok(release.with_file_name(target)),
+            Err(error) if error.kind() == ErrorKind::InvalidInput => Ok(release.to_path_buf()),
+            Err(error) => Err(PortError::failed(
+                KIND,
+                format!("the release {} cannot be read: {error}", release.display()),
+            )),
+        }
+    }
+
+    /// The user and group ids of the account `name`, read from `etc/passwd` under the root, or
+    /// from the directory service of a Mac ([`Self::with_directory_service`]).
+    ///
+    /// # Errors
+    /// [`PortError`] of the host port when the account is not there or the place cannot be read.
+    pub fn account_ids(&self, name: &str) -> Result<(u32, u32), PortError> {
+        self.ids_in(name)
+            .map_err(|fault| PortError::failed(KIND, fault.0))
+    }
+
     /// Whether `path` is what may be run or run from: of the kind `want` (not a link), owned by
     /// the release owner and not writable by a group or others.
     fn check(&self, path: &Path, want: fn(&fs::FileType) -> bool, noun: &str) -> Result<(), Fault> {
@@ -387,37 +423,37 @@ impl<'a> SystemHost<'a> {
         if self.hook_uid != 0 {
             return Ok(None);
         }
+        self.ids_in(&self.account).map(Some)
+    }
+
+    /// The user and group ids of the account `name`, from the place the host keeps accounts
+    /// ([`Self::with_directory_service`]).
+    fn ids_in(&self, name: &str) -> Result<(u32, u32), Fault> {
         match self.accounts {
-            Accounts::PasswdFile => self.passwd_ids().map(Some),
-            Accounts::DirectoryService => self.directory_ids().map(Some),
+            Accounts::PasswdFile => self.passwd_ids(name),
+            Accounts::DirectoryService => self.directory_ids(name),
         }
     }
 
-    /// The ids of the service account in `etc/passwd` under the root.
-    fn passwd_ids(&self) -> Result<(u32, u32), Fault> {
+    /// The ids of the account `name` in `etc/passwd` under the root.
+    fn passwd_ids(&self, name: &str) -> Result<(u32, u32), Fault> {
         let path = self.root.join("etc/passwd");
         let text = self
             .read_config(&path)
             .map_err(|fault| Fault(format!("{}: {fault}", path.display())))?
             .unwrap_or_default();
-        account_ids(&text, &self.account).ok_or_else(|| {
-            Fault(format!(
-                "{} has no account {}",
-                path.display(),
-                self.account
-            ))
-        })
+        account_ids(&text, name)
+            .ok_or_else(|| Fault(format!("{} has no account {name}", path.display())))
     }
 
-    /// The ids of the service account in the local directory service, as `dscl` reads them.
-    fn directory_ids(&self) -> Result<(u32, u32), Fault> {
-        let args = dscl_args(&self.account);
+    /// The ids of the account `name` in the local directory service, as `dscl` reads them.
+    fn directory_ids(&self, name: &str) -> Result<(u32, u32), Fault> {
+        let args = dscl_args(name);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let call = Call::new(DSCL_PROGRAM, &args, self.timeout);
         let missing = |how: String| {
             Fault(format!(
-                "the directory service has no account {} ({}: {how})",
-                self.account,
+                "the directory service has no account {name} ({}: {how})",
                 call.describe()
             ))
         };
