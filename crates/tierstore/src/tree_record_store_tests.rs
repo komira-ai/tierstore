@@ -247,6 +247,11 @@ async fn shared_subtree_written_once() {
     let y_digest = child_dir(record_of(&first, shared_digest), "y");
     let second = build(vec![shared("shared", shared_digest), file("two", "2")]);
     assert_eq!(second.records.len(), 1, "the root alone");
+    let second_root = record_of(&second, second.root);
+    assert!(
+        children_in(&second, second_root).is_empty(),
+        "the shared directory's record is not among the second tree's"
+    );
 
     let store = LogStore::default();
     write_tree_records(&store, &first).await.unwrap();
@@ -472,5 +477,36 @@ async fn a_backend_refuses_a_body_that_is_not_the_digest_named() {
     assert_eq!(
         backend.get_content("trees/x").await,
         Err(Error::NotFound("trees/x".to_owned()))
+    );
+}
+
+/// Asserts that a key a backend holds with other bytes counts as written (the 412 of a
+/// create-only put), and that the read of it then refuses those bytes by their digest.
+/// Catches: a reader that trusts an object because the writer did not refuse its key.
+#[tokio::test]
+async fn an_existing_key_with_other_bytes_is_written_and_refused_on_read() {
+    let tree = deep();
+    let (digest, _) = &tree.records[0];
+    let (other, record) = &tree.records[1];
+    let backend = MemoryBackend::new();
+    crate::Backend::put(
+        &backend,
+        &tree_record_key(digest),
+        Bytes::from(record.encode()),
+    )
+    .await
+    .unwrap();
+    write_tree_records(&backend, &tree).await.unwrap();
+    assert_eq!(
+        read_folder_record(&backend, digest).await,
+        Err(TreeStoreError::WrongDigest {
+            key: tree_record_key(digest),
+            named: *digest,
+            actual: *other,
+        })
+    );
+    assert_eq!(
+        read_folder_record(&backend, &tree.root).await.unwrap(),
+        *record_of(&tree, tree.root)
     );
 }

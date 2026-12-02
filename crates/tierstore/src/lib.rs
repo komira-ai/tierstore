@@ -113,7 +113,8 @@
 //! - [`write_tree_records`] stores the tree records of a [`BuiltTree`] in a [`ContentStore`] (a
 //!   create-only put that names the SHA-256 of its body, and a whole get; every [`Backend`] is
 //!   one), each as the object `trees/<digest>` ([`tree_record_key`]), the children before the
-//!   directories that hold them and the root's last; a key that exists is written already.
+//!   directories that hold them and the root's last; a put refused for an existing key counts as
+//!   written.
 //!   [`read_folder_record`] reads one directory's record by its digest and refuses an object that
 //!   does not hash to it.
 //!

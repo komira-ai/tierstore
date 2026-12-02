@@ -118,9 +118,10 @@ pub enum TreeStoreError {
 }
 
 /// Writes every record of `tree` to `store`, each once, in the order of `tree.records`: the
-/// children before the directories that hold them and the root's last. A key that exists is
-/// written already (it is named by its content), so a write that is retried after one that failed
-/// part of the way puts only what is missing. The records of a `tree` child, which are not in
+/// children before the directories that hold them and the root's last. A put refused because the
+/// key exists ([`Error::AlreadyExists`], an S3 412) counts as written: the key is named by its
+/// content, so a write that is retried after one that failed part of the way succeeds. The object
+/// there is not read; if it is not the record, [`read_folder_record`] refuses it. The records of a `tree` child, which are not in
 /// `tree.records`, are neither written nor read.
 ///
 /// Before the first put every record is encoded and checked against its digest and its place, so a
