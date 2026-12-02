@@ -907,6 +907,7 @@ fn run(cli: Cli) -> Result<Vec<String>, Error> {
             gh,
         }) => release::publish(
             &release::RealGh(gh),
+            &std::thread::sleep,
             &dir,
             &repo,
             &tag,
