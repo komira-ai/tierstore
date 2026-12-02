@@ -131,20 +131,6 @@ Each case's directory keeps the node file and the logs of both programs (`logs/t
 `.err`, `logs/fake-s3.out`, `.err`); a program that ends before its start line is reported with the
 first line it wrote to its standard error, since a farm job leaves no log to read.
 
-## The check of the agent skill
-
-`//crates/tierstore-blackbox:skill` (`skill.bzl`) runs `.agents/skills/tierstore/verify.sh`, the
-check of the agent skill `.agents/skills/tierstore/SKILL.md`, against the `tierstore` of this tree
-(the unit of the binary with its `server` feature, which `skill.bzl` finds in the generated table),
-in a farm action like every other. The action has busybox, pinned as
-buildrules pins it, as the script's shell and its only utilities, and curl from a pinned static
-build as its S3 client; the script starts a storage node and a build node on loopback ports the
-system picks, and fails the action at the first answer that is not the skill's.
-
-```sh
-buck2 build //crates/tierstore-blackbox:skill
-```
-
 ## The Mac check
 
 `tierstore-mac-check` checks the release's macOS build on a farm Mac before any farm Mac is given the

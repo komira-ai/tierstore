@@ -7,7 +7,7 @@
 //! on Linux and be refused for the put directory elsewhere: see `docs_linux_only.rs`), a metric
 //! name must occur in the source, and a block marked `message` must quote text that the source
 //! holds. The other way round, every flag of the binary and every key of the table must be named
-//! by some page.
+//! by some page. A command a page names must be a verb of the binary (`docs_commands.rs`).
 //!
 //! A section titled exactly `Not in a release yet` (a heading of any level; it runs to the next
 //! heading of the same or a higher level) is skipped by the exists-in-code checks: it is where a
@@ -35,6 +35,8 @@ use super::config_unknown::fields_of;
 use super::treefs::FsTable;
 use linux_only::{LINUX_ONLY, judged};
 
+#[path = "docs_commands.rs"]
+mod commands;
 #[path = "docs_linux_only.rs"]
 mod linux_only;
 
@@ -43,10 +45,9 @@ const NOT_YET: &str = "Not in a release yet";
 
 /// Flags of other programs that a page may name (a podman or curl call, the `aws s3api` calls of
 /// the examples, the install guide's `sha256sum -c`, `gh attestation verify` online and with a
-/// bundle and a trusted root, and `cosign verify-blob-attestation`); the flags of the verbs
-/// (`update-hook`, `format-epoch`, `entries`, `mcp`), read before the server's flags and not among
-/// them (the hot tier by `--hot` and its companions; the socket and the writes of `mcp stdio`);
-/// and the flag of jobscheduler's agent that names the mount provider's socket.
+/// bundle and a trusted root, `cosign verify-blob-attestation`, and jobscheduler's agent's flag of
+/// the mount provider's socket); the flags of the verbs (`update-hook`, `format-epoch`, `entries`),
+/// read before the server's flags and not among them (the hot tier by `--hot` and its companions).
 const FOREIGN_FLAGS: &[&str] = &[
     "--mount-provider",
     "--tls-verify",
@@ -76,8 +77,6 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--marks-bucket",
     "--old-release-fenced",
     "--apply",
-    "--allow-writes",
-    "--socket",
     "--departed",
     "--beat",
     "--beats",
