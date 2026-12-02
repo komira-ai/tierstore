@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use base64::Engine as _;
@@ -9,6 +9,7 @@ use super::publish::{is_release_tag, notes};
 use super::*;
 use crate::testdir::TestDir;
 
+mod publish_readback;
 mod publish_retry;
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -36,12 +37,22 @@ struct FakeGh {
     /// What each `release create`, in turn, fails with: the message, and whether GitHub made
     /// the draft (with no asset) before it failed. A create past the last succeeds.
     create_fails: RefCell<Vec<(String, bool)>>,
+    /// How many reads of the release list, after each `release create` that succeeds, do not
+    /// show the draft it made yet: GitHub's list is eventually consistent.
+    lags: u32,
+    /// The reads of the release list that are still to leave out the draft made last.
+    hidden: Cell<u32>,
 }
 
 impl Gh for FakeGh {
     fn api(&self, path: &str) -> Result<Option<Value>, Error> {
         if path == format!("repos/{REPO}/releases?per_page=100") {
-            return Ok(Some(Value::Array(self.releases.borrow().clone())));
+            let mut listed = self.releases.borrow().clone();
+            if self.hidden.get() > 0 {
+                self.hidden.set(self.hidden.get() - 1);
+                listed.pop();
+            }
+            return Ok(Some(Value::Array(listed)));
         }
         Ok(self
             .api
@@ -82,6 +93,7 @@ impl Gh for FakeGh {
                 self.releases
                     .borrow_mut()
                     .push(json!({ "tag_name": tag, "draft": true, "assets": assets }));
+                self.hidden.set(self.lags);
             }
             ("release", "delete") => self
                 .releases
