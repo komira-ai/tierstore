@@ -323,9 +323,11 @@ async fn a_ranged_hit_across_pieces_gives_exactly_the_range() {
 }
 
 /// Asserts that a hit whose file is cut short while its body is read ends with an error, never
-/// cleanly, and that what it gave before the error is the start of the object: the piece read
-/// ahead may have been read before the cut, but the read of the piece after it begins only once
-/// that one is handed on, after the cut, and finds the file short.
+/// cleanly, and that what it gave before the error is the start of the object. The file is cut
+/// after the body is opened and before its first piece is asked for, when no read of it is in
+/// flight (a hit reads nothing until it is asked): a read racing the cut could see bytes the cut
+/// is taking away. The first piece is all before the cut; the read of the second, begun as the
+/// first is handed on, finds the file short.
 #[tokio::test]
 async fn a_hit_whose_file_is_cut_short_while_it_is_read_ends_with_an_error() {
     let rig = Rig::with("tscache-hit-cut", |config| config.budget = BIG_BUDGET);
@@ -334,8 +336,6 @@ async fn a_hit_whose_file_is_cut_short_while_it_is_read_ends_with_an_error() {
     rig.put("cas/b/big", &body).await;
     assert_eq!(rig.get("cas/b/big").await.unwrap(), body);
     let mut reader = rig.cache.open_read("cas/b/big", None).await.unwrap().body;
-    let first = reader.next().await.unwrap().unwrap();
-    assert_eq!(&first[..], &body[..mib]);
     let path = rig.file("cas/b/big");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     std::fs::OpenOptions::new()
@@ -344,7 +344,7 @@ async fn a_hit_whose_file_is_cut_short_while_it_is_read_ends_with_an_error() {
         .unwrap()
         .set_len(mib as u64)
         .unwrap();
-    let mut given = first.to_vec();
+    let mut given = Vec::new();
     let ended = loop {
         match reader.next().await {
             Some(Ok(piece)) => given.extend_from_slice(&piece),
@@ -357,6 +357,5 @@ async fn a_hit_whose_file_is_cut_short_while_it_is_read_ends_with_an_error() {
         error.to_string().contains("reading the cached object"),
         "{error}"
     );
-    assert!(given.len() < body.len());
-    assert_eq!(given, body[..given.len()].to_vec());
+    assert_eq!(given, body[..mib].to_vec());
 }
