@@ -53,6 +53,7 @@
 
 #[cfg(target_os = "linux")]
 mod connect;
+mod hand;
 #[cfg(any(target_os = "macos", test))]
 mod in_process;
 #[cfg(target_os = "linux")]
@@ -66,7 +67,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[cfg(target_os = "linux")]
 use rustix::fs::{MemfdFlags, SealFlags};
-#[cfg(any(target_os = "macos", test))]
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, Reservation, ReserveError};
 use tierstore_fetch_api::TREE_LOST_CAUSE;
@@ -80,6 +80,7 @@ use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, HolderId, JobId, PackI
 use tierstore_fetch_api::list::ListL2;
 #[cfg(any(target_os = "macos", test))]
 use tierstore_fetch_api::list::NodeIndex;
+use tierstore_journal::Committer;
 use tierstore_list::TreeListL2;
 use tierstore_metrics::Fetch;
 #[cfg(target_os = "linux")]
@@ -111,9 +112,13 @@ const TREE_JOB: u64 = 1 << 62;
 pub(in crate::server) struct ServedParts {
     /// The entry store of the read path, as the engine and the evictor see it.
     pub entries: Arc<dyn EntryStore>,
-    /// The same store, whose entries the reads in this process read ([`InProcTree`]).
-    #[cfg(any(target_os = "macos", test))]
+    /// The same store, whose entries the reads in this process read ([`InProcTree`]), and which
+    /// lets go of the entries nothing uses once the trees are handed over
+    /// ([`ServedTrees::hand_over`]).
     pub store: Arc<InProcStore>,
+    /// The committer of the store's published cells, whose pending cells are committed before
+    /// the store lets its entries go.
+    pub committer: Arc<Committer>,
     /// The fetch engine of the read path.
     pub engine: Arc<dyn Engine>,
     /// The admission of the read path's evictor, which a session reserves its bytes from.
@@ -155,6 +160,10 @@ pub(in crate::server) enum ServeError {
     /// The tree could not be opened: a pack could not be opened and held.
     #[error("the tree could not be opened: {0}")]
     Open(String),
+    /// This instance handed its trees over to the one an update started
+    /// ([`ServedTrees::hand_over`]): it opens none any more.
+    #[error("the trees are handed over to the instance that took over this one")]
+    Handed,
 }
 
 /// How the sessions hold and read their trees' packs: what the front of the node's mount needs.
@@ -177,6 +186,12 @@ enum Reads {
 pub(in crate::server) struct ServedTrees {
     reads: Reads,
     entries: Arc<dyn EntryStore>,
+    store: Arc<InProcStore>,
+    committer: Arc<Committer>,
+    /// Set once the trees are handed over ([`ServedTrees::hand_over`]).
+    handed: AtomicBool,
+    /// Set from the hand-over until its first let-go of the store's entries has ended.
+    letting_go: Arc<AtomicBool>,
     engine: Arc<dyn Engine>,
     admission: Admission,
     fetch: Arc<Fetch>,
@@ -455,6 +470,10 @@ impl ServedTrees {
         Self {
             reads,
             entries: parts.entries,
+            store: parts.store,
+            committer: parts.committer,
+            handed: AtomicBool::new(false),
+            letting_go: Arc::default(),
             engine: parts.engine,
             admission: parts.admission,
             fetch: parts.fetch,
@@ -525,11 +544,13 @@ impl ServedTrees {
     ///
     /// # Errors
     /// [`ServeError::Unknown`] for a tree no source holds; [`ServeError::Refused`] when the
-    /// admission refuses the tree's bytes; what opening the tree gives.
+    /// admission refuses the tree's bytes; [`ServeError::Handed`] once the trees are handed over,
+    /// with a session of this instance kept by none of them; what opening the tree gives.
     pub(in crate::server) async fn open(
         &self,
         digest: &TreeDigest,
     ) -> Result<Arc<Session>, ServeError> {
+        self.refuse_handed()?;
         let opening = {
             let state = lock(&self.state);
             let known = state
@@ -556,6 +577,10 @@ impl ServedTrees {
         };
         let session = Arc::new(self.session(digest, &list, prepared_ms).await?);
         let mut state = lock(&self.state);
+        // A hand-over while the session was opened found no session to end (it is set under this
+        // lock): the session ends with this drop (its client hangs up), and the entries it opened
+        // are let go by the next let-go.
+        self.refuse_handed()?;
         let known = state
             .trees
             .get_mut(digest)

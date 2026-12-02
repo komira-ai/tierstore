@@ -15,6 +15,12 @@
 //! is removed first, and the new one is made with `O_EXCL | O_NOFOLLOW`), given mode 0755, synced
 //! and renamed over the copy, and the directory is synced. A process that runs the old copy keeps
 //! it: the rename gives the path a new file, and the old one lives on until its last user is gone.
+//!
+//! An install holds an exclusive `flock` on the copy's directory from before the temporary file
+//! is removed and made until the rename and the sync are done, so that two installs at once (the
+//! `ExecStartPre` of both instances of the unit template, `tierstore update-hook install-binary`)
+//! take turns: the second waits, then writes its own temporary file and renames it over the
+//! first's copy. The lock goes when the directory's descriptor is closed.
 
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, ErrorKind};
@@ -22,7 +28,9 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, Mode, OFlags, fsync, open, openat, renameat, unlinkat};
+use rustix::fs::{
+    AtFlags, FlockOperation, Mode, OFlags, flock, fsync, open, openat, renameat, unlinkat,
+};
 use rustix::io::Errno;
 
 use super::super::{CHECK_BINARY, SERVICE_BINARY};
@@ -157,12 +165,16 @@ impl<'a> ServiceBinary<'a> {
         file.sync_all()
     }
 
-    /// Replaces the copy with the bytes of `source`, read from where it stands to its end.
+    /// Replaces the copy with the bytes of `source`, read from where it stands to its end, while
+    /// an exclusive lock is held on the copy's directory (one another install holds is waited
+    /// for).
     pub(super) fn install(&self, source: &mut File) -> Result<(), Fault> {
         let (_, name) = parts(self.at);
         let temp = self.temp();
         let dir = self.dir(true)?;
-        let replaced = ServiceBinary::write_temp(&dir, &temp, source)
+        let replaced = flock(&dir, FlockOperation::LockExclusive)
+            .map_err(io_error)
+            .and_then(|()| ServiceBinary::write_temp(&dir, &temp, source))
             .and_then(|()| renameat(&dir, temp.as_str(), &dir, name).map_err(io_error))
             .and_then(|()| fsync(&dir).map_err(io_error));
         replaced.map_err(|error| {

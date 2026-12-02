@@ -103,11 +103,13 @@ fn the_macos_manifest_differs_from_the_linux_one_only_in_platform_run_and_params
 
 #[test]
 fn the_plist_runs_the_installed_binary_as_tierstore_and_its_exit_timeout_covers_the_drain() {
-    // Catches: a program inside the package directories (`_tierstore` cannot reach them:
-    // hostkeeper keeps them root's alone) or at another path than the copy the update hook
-    // installs, another configuration file than the manifest's, a job that runs as
-    // root or is not started and kept alive, an ExitTimeOut shorter than the drain (launchd would
-    // kill a drain in progress), and cutover or rollback bounds shorter than ExitTimeOut.
+    // Catches: a program the job serves with inside the package directories (`_tierstore` cannot
+    // reach them: hostkeeper keeps them root's alone) or at another path than the copy the
+    // install step puts in place, another configuration file than the manifest's, a `UserName`
+    // or `GroupName` (the install step must run as root, and the copy as `_tierstore` through
+    // `--run-as`), a job that is not started and kept alive, an ExitTimeOut shorter than the
+    // drain (launchd would kill a drain in progress), and cutover or rollback bounds shorter than
+    // ExitTimeOut.
     let archive = mac();
     let job = plist(&text(&archive, PLIST));
     let Value::Array(arguments) = &job["ProgramArguments"] else {
@@ -116,10 +118,27 @@ fn the_plist_runs_the_installed_binary_as_tierstore_and_its_exit_timeout_covers_
     let words: Vec<&str> = arguments.iter().map(string).collect();
     let toml = manifest_toml(&archive);
     let config = toml["params"]["config_file"].as_str().expect("a string");
-    assert_eq!(words, [SERVICE_BINARY, "--config", config]);
+    let current = format!("{PACKAGES}/tierstore/current");
+    assert_eq!(
+        words,
+        [
+            format!("{current}/bin/tierstore").as_str(),
+            "update-hook",
+            "install-binary",
+            "--release",
+            current.as_str(),
+            "--run-as",
+            "_tierstore",
+            "--",
+            SERVICE_BINARY,
+            "--config",
+            config,
+        ]
+    );
     assert!(!SERVICE_BINARY.starts_with(PACKAGES));
-    assert_eq!(string(&job["UserName"]), "_tierstore");
-    assert_eq!(string(&job["GroupName"]), "_tierstore");
+    for key in ["UserName", "GroupName"] {
+        assert!(!job.contains_key(key), "{key}");
+    }
     assert_eq!(job["RunAtLoad"], Value::Bool(true));
     assert_eq!(job["KeepAlive"], Value::Bool(true));
     assert_eq!(integer(&job["ThrottleInterval"]), 10);
@@ -142,16 +161,22 @@ fn the_plist_runs_the_installed_binary_as_tierstore_and_its_exit_timeout_covers_
 
 #[test]
 fn the_plist_keeps_hostkeepers_rule_for_the_program_of_a_unit() {
-    // Catches: a plist whose program names a version directory, which hostkeeper's placed-path
-    // lint refuses for a plist as for ExecStart=. The edited plist (its program the package's
-    // binary through a version directory), refused, is the control.
+    // Catches: a plist whose program (the first of `ProgramArguments`, the install step) names a
+    // version directory, which hostkeeper's placed-path lint refuses for a plist as for
+    // ExecStart=. The edited plist (its program the package's binary through a version
+    // directory), refused, is the control.
     let plist = text(&mac(), PLIST);
     let packages = Path::new(PACKAGES);
     assert_eq!(
         check_unit_text(packages, "tierstore", "tierstore.plist", &plist),
         Ok(())
     );
-    let pinned = plist.replace(SERVICE_BINARY, &pinned_binary());
+    let through_current = format!("<string>{PACKAGES}/tierstore/current/bin/tierstore</string>");
+    assert_eq!(plist.matches(&through_current).count(), 1);
+    let pinned = plist.replace(
+        &through_current,
+        &format!("<string>{}</string>", pinned_binary()),
+    );
     let refused = check_unit_text(packages, "tierstore", "tierstore.plist", &pinned);
     assert!(
         matches!(&refused, Err(LintError::PackagePath { key, .. }) if key == "ProgramArguments"),

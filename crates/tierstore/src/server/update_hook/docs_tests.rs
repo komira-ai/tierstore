@@ -2,12 +2,13 @@
 
 use super::old_layout;
 use super::{
-    CACHE_HANDOFF_CAPABILITY, CHECK_BINARY, CONFIG_FILE_KEY, FS_CONFIG_FILE, FS_LAUNCHD_LABEL_KEY,
-    FS_LAUNCHD_PLIST, HANDOFF_CAPABILITY, HANDOFF_EXEC_CAPABILITY, HANDOFF_SERVICE_CAPABILITY,
-    HANDOFF_SOCKET_KEY, HANDOFF_STATE_DIR_CAPABILITY, LAUNCHD_LABEL_KEY, LAUNCHD_PLIST,
-    MACOS_PACKAGE_RELEASE_BINARY, MARKER_DIR, MODE_KEY, PACKAGE_RELEASE_BINARY,
-    PREVIOUS_RELEASE_KEY, PREVIOUS_VERSION_KEY, PROMOTION_CEILING_KEY, RESTART_MODE, Reason,
-    SERVICE_MANAGER_KEY, STAGED_RELEASE_KEY, STATE_DIR, Step, TARGET_VERSION_KEY,
+    AFTER_FORCE_KEY, CACHE_HANDOFF_CAPABILITY, CHECK_BINARY, CONFIG_FILE_KEY, FS_CONFIG_FILE,
+    FS_LAUNCHD_LABEL_KEY, FS_LAUNCHD_PLIST, HANDOFF_CAPABILITY, HANDOFF_EXEC_CAPABILITY,
+    HANDOFF_SERVICE_CAPABILITY, HANDOFF_SOCKET_KEY, HANDOFF_STATE_DIR_CAPABILITY,
+    LAUNCHD_LABEL_KEY, LAUNCHD_PLIST, MACOS_PACKAGE_RELEASE_BINARY, MARKER_DIR, MODE_KEY,
+    PACKAGE_RELEASE_BINARY, PREVIOUS_RELEASE_KEY, PREVIOUS_VERSION_KEY, PROMOTION_CEILING_KEY,
+    RESTART_MODE, Reason, SERVICE_MANAGER_KEY, STAGED_RELEASE_KEY, STATE_DIR, Step,
+    TARGET_VERSION_KEY,
 };
 use crate::server::build_info::CAPABILITIES;
 
@@ -37,6 +38,7 @@ fn the_page_names_every_params_key() {
         PREVIOUS_RELEASE_KEY,
         PREVIOUS_VERSION_KEY,
         PROMOTION_CEILING_KEY,
+        AFTER_FORCE_KEY,
         SERVICE_MANAGER_KEY,
         LAUNCHD_LABEL_KEY,
         FS_LAUNCHD_LABEL_KEY,
@@ -234,5 +236,32 @@ fn the_page_describes_the_second_unit_as_the_refusal() {
             !OPERATIONS.contains(stale),
             "operations.md still says {stale:?}"
         );
+    }
+}
+
+/// Asserts that the page says what the unit and the steps do about a node with no hook step:
+/// the template has no start condition and both instances start by themselves, `restore` never
+/// stops the instance that serves, in the words the code says. Catches a page that still tells an operator that a marker decides which instance
+/// starts.
+#[test]
+fn the_page_describes_a_node_that_needs_no_hook_step() {
+    for needle in [
+        "the template has no start condition",
+        "the first `ExecStartPre=` of the template",
+        "never stops the instance that serves",
+        "`<unit> serves and is kept: the record named <unit>, and now names <unit>`",
+    ] {
+        assert!(
+            PAGE.contains(needle),
+            "update-hook.md does not say {needle:?}"
+        );
+    }
+    for stale in [
+        "An instance starts only when its start marker exists",
+        "Either way only the one with a marker runs",
+        "it has no marker), so a Force reports a failure",
+        "starts only the new instance: the old one has no marker",
+    ] {
+        assert!(!PAGE.contains(stale), "update-hook.md still says {stale:?}");
     }
 }

@@ -569,3 +569,45 @@ async fn the_families_of_the_read_path_are_on_the_metrics_page() {
         }
     }
 }
+
+/// Asserts that once the trees of a stack are handed over to the instance an update started, an
+/// entry still in use at the hand-over stays locked, and the first pass after its use ended lets
+/// it go, so that a second stack over the same root opens it; a pass with nothing left to let go
+/// changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_the_hand_over_a_pass_lets_go_of_an_entry_once_it_is_not_in_use() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-hand");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let upstream = holding(&[]);
+    let first = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    let spec = EntrySpec {
+        pack: pack_id("k", generation(1)),
+        size: MIB,
+    };
+    let in_use = first.store().open(&spec).unwrap();
+    first.served().hand_over();
+    wait_until("the hand-over's let-go is done", || {
+        !first.served().letting_go()
+    })
+    .await;
+    assert_eq!(
+        first.store().packs(),
+        vec![spec.pack.clone()],
+        "kept while in use"
+    );
+    let second = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    let locked = second.store().open(&spec).err().unwrap();
+    assert!(
+        matches!(
+            locked,
+            tierstore_fetch_api::entry::EntryError::Io { op: "flock", .. }
+        ),
+        "{locked:?}"
+    );
+    drop(in_use);
+    assert!(first.pass().is_some());
+    assert!(first.store().packs().is_empty(), "let go by the pass");
+    second.store().open(&spec).unwrap();
+    assert!(first.pass().is_some());
+    assert!(first.store().packs().is_empty());
+}

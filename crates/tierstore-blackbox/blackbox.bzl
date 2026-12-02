@@ -3,7 +3,8 @@
 
 The rule runs its driver as one program with one argument, the root the packages were unpacked onto. This crate's drivers, `tierstore-blackbox`
 and `tierstore-bench`, take `fake-s3` from beside their own binary under a root (src/driver.rs, src/bench/args.rs), so the binaries are copied
-into one directory and the driver's path in it is the program: the fake goes with the driver, and needs no package of its own.
+into one directory and the driver's path in it is the program: the fake goes with the driver, and needs no package of its own. The `cases` of a
+`blackbox_driver` are the `--case` flags of its program: a driver of one case, which the runner calls with the root as the last argument.
 """
 
 load("@buildrules//rules/blackbox:checks.bzl", "candidate_keys", "check_candidate")
@@ -19,9 +20,12 @@ def _impl(ctx):
     if ctx.attrs.main not in ctx.attrs.programs:
         fail("{}: the program to run, {}, is not among the programs {}".format(ctx.label, ctx.attrs.main, ", ".join(ctx.attrs.programs)))
     bundle = ctx.actions.copied_dir(ctx.label.name, {name: exes[name] for name in ctx.attrs.programs})
+    flags = []
+    for case in ctx.attrs.cases:
+        flags += ["--case", case]
     return [
         DefaultInfo(default_output = bundle),
-        RunInfo(args = cmd_args(bundle.project(ctx.attrs.main), hidden = bundle)),
+        RunInfo(args = cmd_args([bundle.project(ctx.attrs.main)] + flags, hidden = bundle)),
     ]
 
 blackbox_driver = rule(
@@ -33,6 +37,8 @@ blackbox_driver = rule(
         "programs": attrs.list(attrs.string(), default = _PROGRAMS),
         # The program of them that is the driver.
         "main": attrs.string(default = "tierstore-blackbox"),
+        # The cases it runs (`--case <name>` for each, before the root the runner appends); none: the driver's own choice under a root, the cases that need no mount.
+        "cases": attrs.list(attrs.string(), default = []),
     },
 )
 

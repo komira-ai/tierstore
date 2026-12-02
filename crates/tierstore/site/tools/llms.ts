@@ -1,8 +1,8 @@
 // The files for programs that read the site: /llms.txt (the llmstxt.org format: a title, a summary, and links to the
 // pages as Markdown), /llms-full.txt (every page of the docs in one file), and the Markdown of each docs page at
-// /docs/<name>.md and /docs/examples/<name>.md (build.ts writes those from rawMarkdown).
+// /docs/<name>.md, /docs/examples/<name>.md and /docs/reference/<name>.md (build.ts writes those from rawMarkdown).
 
-import { type Doc, LANDING, rawMarkdown } from './docs';
+import { type Doc, isGenerated, LANDING, rawMarkdown } from './docs';
 import { DOMAIN, PACKAGING_URL, RELEASES_URL, REPO_URL, SITE_NAME, REPORT_URL } from './pages';
 
 const BASE = `https://${DOMAIN}`;
@@ -16,7 +16,8 @@ const line = (d: Doc): string => `- [${d.title}](${BASE}/${rawPath(d.stem)}): ${
 
 export function llmsTxt(docs: readonly Doc[]): string {
   const examples = docs.filter((d) => d.stem.startsWith('examples/'));
-  const guide = docs.filter((d) => !d.stem.startsWith('examples/'));
+  const generated = docs.filter((d) => isGenerated(d.stem));
+  const guide = docs.filter((d) => !d.stem.startsWith('examples/') && !isGenerated(d.stem));
   return [
     `# ${SITE_NAME}`,
     '',
@@ -31,6 +32,10 @@ export function llmsTxt(docs: readonly Doc[]): string {
     '## Examples',
     '',
     ...examples.map(line),
+    '',
+    '## Reference',
+    '',
+    ...generated.map(line),
     '',
     '## Optional',
     '',

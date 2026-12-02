@@ -20,6 +20,13 @@
 //! `/readyz` 503 `not mounted: <mount point>` until the mount is made again, and makes it again
 //! within one look. A listing that cannot be read changes nothing: the look after it decides.
 //!
+//! A mount whose tries for `fs.nfs.mount_wait` end with `mount_nfs` refusing it as busy while the
+//! listing has nothing at the mount point (the kernel holds the directory there: the forced
+//! unmount of a mount it marked dead has begun and not ended, `mount.rs`) is made on a new
+//! directory at the same path, the held one set aside beside it, so that the trees come back with
+//! no restart of the process, whether or not the kernel's unmount ever ends. Before this, every look tried `mount_nfs` again and was
+//! refused again, and the node stayed not ready.
+//!
 //! A look runs on a thread that may block, as every command of the mount does, and holds the turn
 //! of the watch while it runs: the leave and the hand-over to the next image end the watch
 //! ([`Watcher::end`]) and wait for a look in flight to end first, so that no look mounts again
@@ -207,19 +214,55 @@ impl Watch {
     }
 
     /// Mounts the export again and records its address: [`Looked::Mounted`], or
-    /// [`Looked::NotMounted`] with the reason in the state.
+    /// [`Looked::NotMounted`] with the reason in the state. A mount point the last try found
+    /// busy is set aside first if the kernel holds it ([`Watch::set_aside`]).
     fn mount(&self, point: &str) -> Looked {
         match self.mounter.mount(self.address.ip(), self.address.port()) {
-            Ok(()) => {
-                self.owns.store(true, Ordering::SeqCst);
-                if let Err(why) = Mounter::record(&self.runtime_dir, self.address) {
-                    tracing::warn!("tierstore fs: {why}");
-                }
-                self.state.set(None);
-                tracing::info!("tierstore fs: mounted at {point} again");
-                Looked::Mounted
-            }
+            Ok(()) => self.made(point),
+            Err(why) if why.mount_point_busy() => self.set_aside(point, &why.to_string()),
             Err(why) => self.failed(&why.to_string()),
+        }
+    }
+
+    /// The look whose mount was made: the mount is this process's, its address recorded, and
+    /// `/readyz` given no reason.
+    fn made(&self, point: &str) -> Looked {
+        self.owns.store(true, Ordering::SeqCst);
+        if let Err(why) = Mounter::record(&self.runtime_dir, self.address) {
+            tracing::warn!("tierstore fs: {why}");
+        }
+        self.state.set(None);
+        tracing::info!("tierstore fs: mounted at {point} again");
+        Looked::Mounted
+    }
+
+    /// The look whose mount `mount_nfs` refused as busy at its last try, for `busy`: if the listing
+    /// still has nothing at the mount point, the kernel holds the directory there (an unmount of
+    /// an earlier mount that has begun and not ended, `mount.rs`), which no unmount by path
+    /// reaches; the directory is set aside ([`Mounter::set_aside`]) and the export mounted on the
+    /// new one. Anything listed there now is left alone, and the look fails as any other.
+    fn set_aside(&self, point: &str, busy: &str) -> Looked {
+        if !matches!(
+            self.mounter.listed_at_point(self.address.ip()),
+            Ok(AtPoint::Nothing)
+        ) {
+            return self.failed(busy);
+        }
+        match self.mounter.set_aside() {
+            Ok(aside) => {
+                tracing::error!(
+                    "tierstore fs: {point} is held by the kernel: mount_nfs found it busy \
+                     to the end of the mount wait while nothing is listed there (an unmount of an earlier mount \
+                     there has not ended); it is set aside as {} and the export is mounted on a \
+                     new directory at {point}",
+                    aside.display()
+                );
+                match self.mounter.mount(self.address.ip(), self.address.port()) {
+                    Ok(()) => self.made(point),
+                    Err(why) => self.failed(&why.to_string()),
+                }
+            }
+            Err(why) => self.failed(&format!("{busy}; {why}")),
         }
     }
 

@@ -414,3 +414,157 @@ fn each_finding_of_a_look_is_said() {
 fn the_watch_of_a_process_looks_every_five_seconds() {
     assert_eq!(WATCH_EVERY, Duration::from_secs(5));
 }
+
+/// What `mount_nfs` says on a mount point the kernel holds, as the `Recorder` answers it.
+fn busy(settings: &FsSettings) -> String {
+    format!(
+        "mounting {point} did not succeed in 3 tries: mount_nfs: can't mount / from 127.0.0.1 \
+         onto {point}: Resource busy",
+        point = settings.mountpoint.display()
+    )
+}
+
+/// Asserts the case of a Mac whose kernel marked the mount dead and whose forced unmount of it
+/// has not ended: nothing is listed at the mount point, and `mount_nfs` is refused there with
+/// `Resource busy` to the end of the mount wait. The look sets the held directory aside as `<mount point>.held-1`
+/// (the same directory) and mounts the export on a new directory at the mount point, from the
+/// address the front serves on: `/readyz` is given no reason, the address is recorded, and the
+/// process goes on serving; the stop then unmounts the new mount. Before this, every look tried
+/// `mount_nfs` again on the held directory, and the node stayed not ready until it was restarted.
+#[tokio::test]
+async fn a_mount_point_the_kernel_holds_is_set_aside_and_the_export_mounted_again() {
+    use std::os::unix::fs::MetadataExt as _;
+    let runner = Recorder::new(true);
+    let (_rig, running, settings, watch) = started("nfs-watch-held", &runner).await;
+    let first = runner.calls()[1].clone();
+    runner.unmounted_by_hand();
+    let held = std::fs::metadata(&settings.mountpoint).unwrap();
+    runner.holds(&settings.mountpoint);
+    let before = runner.programs().len();
+
+    assert_eq!(watch.look(), Looked::Mounted);
+    assert_eq!(
+        runner.programs()[before..],
+        [
+            "/sbin/mount",
+            "/sbin/mount_nfs",
+            "/sbin/mount_nfs",
+            "/sbin/mount_nfs",
+            "/sbin/mount",
+            "/sbin/mount_nfs",
+        ]
+    );
+    assert_eq!(runner.calls().last().unwrap(), &first);
+    assert!(runner.has_mount());
+    assert_eq!(watch.state.problem(), None);
+    let mut aside = settings.mountpoint.clone().into_os_string();
+    aside.push(".held-1");
+    let moved = std::fs::metadata(&aside).unwrap();
+    assert_eq!((moved.dev(), moved.ino()), (held.dev(), held.ino()));
+    let made = std::fs::metadata(&settings.mountpoint).unwrap();
+    assert!(made.is_dir());
+    assert_ne!(made.ino(), held.ino());
+    assert_eq!(made.mode(), held.mode());
+    assert_eq!(
+        std::fs::read_to_string(settings.runtime_dir.join("nfs-mounted")).unwrap(),
+        running.address.to_string()
+    );
+    running.leave(Leaving::Signal).await.unwrap();
+    assert_eq!(runner.programs().last().unwrap(), "/sbin/umount");
+    assert!(!runner.has_mount());
+}
+
+/// Asserts that a mount point is set aside only when the last try found it busy and nothing is
+/// listed there still: a mount refused otherwise (`refused`) leaves the directory where it is, and
+/// a busy one where another file system was listed meanwhile is left alone, the look failing with
+/// what the mount said; in both the node stays not ready with that reason and no directory is set
+/// aside. Catches a set-aside that renames a mount point for any failed mount, and one that
+/// renames a directory another mount now covers (which would move that mount away from the path).
+#[tokio::test]
+async fn a_mount_point_is_set_aside_only_while_it_is_busy_and_nothing_is_listed() {
+    use std::os::unix::fs::MetadataExt as _;
+    let runner = Recorder::new(true);
+    let (_rig, running, settings, watch) = started("nfs-watch-held-guard", &runner).await;
+    let point = settings.mountpoint.display().to_string();
+    let inode = || std::fs::metadata(&settings.mountpoint).unwrap().ino();
+    let before = inode();
+    let mut aside = settings.mountpoint.clone().into_os_string();
+    aside.push(".held-1");
+
+    runner.unmounted_by_hand();
+    runner.mounts_work(false);
+    let refused = format!("mounting {point} did not succeed in 3 tries: refused");
+    assert_eq!(watch.look(), Looked::NotMounted(refused.clone()));
+    assert_eq!(
+        watch.state.problem(),
+        Some(not_mounted(&settings, &refused))
+    );
+    assert_eq!(inode(), before);
+    runner.mounts_work(true);
+
+    runner.holds(&settings.mountpoint);
+    let other = format!("/dev/disk9s1 on {point} (apfs, local, nodev, nosuid)\n");
+    runner.lists_once_busy(&other);
+    let calls = runner.programs().len();
+    assert_eq!(watch.look(), Looked::NotMounted(busy(&settings)));
+    assert_eq!(
+        runner.programs()[calls..],
+        [
+            "/sbin/mount",
+            "/sbin/mount_nfs",
+            "/sbin/mount_nfs",
+            "/sbin/mount_nfs",
+            "/sbin/mount",
+        ]
+    );
+    assert_eq!(
+        watch.state.problem(),
+        Some(not_mounted(&settings, &busy(&settings)))
+    );
+    assert_eq!(inode(), before);
+    assert!(std::fs::symlink_metadata(&aside).is_err());
+    running.leave(Leaving::Signal).await.unwrap();
+}
+
+/// Asserts the two ways a set-aside look can still fail, each leaving the node not ready with the
+/// whole reason: a held mount point that cannot be set aside (here a file, not a directory) says
+/// the busy mount and why the set-aside failed, and keeps the file; a mount point set aside whose
+/// new directory the mount still fails on says what that mount said. The look after that, whose
+/// mount works, mounts the export on the new directory and ends the reason.
+#[tokio::test]
+async fn a_set_aside_that_cannot_be_made_or_mounted_keeps_the_node_not_ready() {
+    let runner = Recorder::new(true);
+    let (_rig, running, settings, watch) = started("nfs-watch-held-fails", &runner).await;
+    let point = settings.mountpoint.display().to_string();
+    runner.unmounted_by_hand();
+
+    std::fs::remove_dir(&settings.mountpoint).unwrap();
+    std::fs::write(&settings.mountpoint, b"a file").unwrap();
+    runner.holds(&settings.mountpoint);
+    let why = format!(
+        "{}; setting {point} aside and making it again: not a directory",
+        busy(&settings)
+    );
+    assert_eq!(watch.look(), Looked::NotMounted(why.clone()));
+    assert_eq!(watch.state.problem(), Some(not_mounted(&settings, &why)));
+    assert_eq!(std::fs::read(&settings.mountpoint).unwrap(), b"a file");
+
+    std::fs::remove_file(&settings.mountpoint).unwrap();
+    std::fs::create_dir(&settings.mountpoint).unwrap();
+    runner.holds(&settings.mountpoint);
+    runner.mounts_work(false);
+    let refused = format!("mounting {point} did not succeed in 3 tries: refused");
+    assert_eq!(watch.look(), Looked::NotMounted(refused.clone()));
+    assert_eq!(
+        watch.state.problem(),
+        Some(not_mounted(&settings, &refused))
+    );
+    let mut aside = settings.mountpoint.clone().into_os_string();
+    aside.push(".held-1");
+    assert!(std::fs::metadata(&aside).unwrap().is_dir());
+
+    runner.mounts_work(true);
+    assert_eq!(watch.look(), Looked::Mounted);
+    assert_eq!(watch.state.problem(), None);
+    running.leave(Leaving::Signal).await.unwrap();
+}

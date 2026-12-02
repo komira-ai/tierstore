@@ -84,6 +84,8 @@ pub async fn run(
         answer_delay_ms: args.upstream_delay_ms(),
         fs: false,
         socket_wait: Duration::ZERO,
+        switching: false,
+        handover_wait: Duration::ZERO,
     };
     let live = Live::start(setup, node).await?;
     let ran = pass_through(&live, programs, args, plan, size, &cuts, out).await;

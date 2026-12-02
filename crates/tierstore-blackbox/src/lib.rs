@@ -35,6 +35,8 @@ mod http;
 pub mod live;
 mod mac;
 #[cfg(target_os = "linux")]
+mod manager;
+#[cfg(target_os = "linux")]
 pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod os;

@@ -4,8 +4,9 @@
 //! of every step, and the convergence of every step after a failure at each of its calls; and the
 //! volume of a Mac: the refusal of a node of the two-process layout, and the volume `verify` requires served; and every step of a Mac of the
 //! macOS installer package, over the machine's own host and the layout the release ships, and its
-//! mount check, read from the node's NFS front.
+//! mount check, read from the node's NFS front; and the record of an update a force ended.
 
+mod after_force;
 mod binary;
 mod crash;
 mod exec;

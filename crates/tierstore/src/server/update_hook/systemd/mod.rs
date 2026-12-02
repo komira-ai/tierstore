@@ -1,14 +1,20 @@
 //! The steps of a host whose service runs as two instances of one systemd template,
 //! `tierstore@a.service` and `tierstore@b.service`, over the ports of [`SystemdPorts`].
 //!
-//! Both instances run [`SERVICE_BINARY`](super::SERVICE_BINARY) and serve port 9300; an instance
-//! starts only when its marker file is there (`ConditionPathExists=` of the template), so at boot
-//! only the recorded one does. The hook alternates: the instance that serves is `live`, the other
-//! is `next`, and an update starts `next`. hostkeeper moves the link `current` before `cutover`
-//! and back before `rollback`; the hook never moves it, and puts the binary of the release it
-//! names at `SERVICE_BINARY` before it starts an instance (in `cutover`, `rollback` and
-//! `restore`; [`Host::install_binary`](super::Host::install_binary)), so an instance that starts
-//! runs whichever release `current` names at that moment.
+//! Both instances run [`SERVICE_BINARY`](super::SERVICE_BINARY) and serve port 9300. Both are
+//! enabled and start by themselves at boot, whether or not a marker file exists (the template has
+//! no `ConditionPathExists=`): the instance that starts later takes the sockets of the one that
+//! started first, so one serves in the end. Every start of a unit first puts the binary of the
+//! release `current` names at `SERVICE_BINARY` (the template's `ExecStartPre=`, run as root) and
+//! has it check the node's file, so a restart, a crash or a reboot with no hook step runs the
+//! release `current` names. The hook alternates: the instance that serves is `live`, the other is
+//! `next`, and an update starts `next`. hostkeeper moves the link `current` before `cutover` and
+//! back before `rollback`; the hook never moves it, and puts the binary of the release it names at
+//! `SERVICE_BINARY` before it starts an instance (in `cutover`, `rollback` and `restore`;
+//! [`Host::install_binary`](super::Host::install_binary)), as the unit does at its start. The
+//! hook still writes the start markers `run-a` and `run-b` (the unit of an earlier release, which
+//! a rollback of the package brings back, starts only the instance that has its marker); no unit
+//! of this release reads them.
 //!
 //! - `prepare` checks that the node does not still run the two-process layout (below), and
 //!   that it can take the update (a configuration that names
@@ -30,8 +36,11 @@
 //!   for the old instance to end, which it does by itself, in a time the hook does not know.
 //! - `uninstall` stops both instances and removes both markers and the copy of the binary; the
 //!   data stays.
-//! - `restore`, the boot step, makes the markers say what the record says and starts that
-//!   instance; the old instance of a hand-over that still drains beside it is left to end.
+//! - `restore`, the boot step, makes the markers say what the record says and starts the instance
+//!   it names (a start of a unit that runs is no change); the old instance of a hand-over that
+//!   still drains beside it is left to end. It never stops the instance that serves: when the
+//!   record names an instance that does not run and the other one runs, with no update in
+//!   flight, the record is saved naming the one that runs.
 //!
 //! A record committed and still in flight (a `cleanup` that ended before it finished, or one of
 //! an earlier release that gave up while the old instance drained) is finished by the next
@@ -39,6 +48,13 @@
 //! and not committed, that returns the host to the params' previous release is one whose updater
 //! is gone: a `prepare` that finds it past its cutover, and a `rollback`, roll it back first with
 //! the params it was written under, then do their own step (`Record::stale`).
+//!
+//! A force runs no step of an update. A `prepare`, `rollback` or `restore` whose params say
+//! `updater.after_force` (hostkeeper's mark of a force since the hook last ran a step of an update
+//! to its exit) and that finds another update in flight, not committed, not a first install and
+//! not one that moved the fs process, sets that record at rest on the instance that serves now,
+//! with no rollback, and then does its own step (`Record::ended_by_force`); its detail names the
+//! update it set aside.
 //!
 //! The earlier layout had a second unit, `tierstore-fs@a` and `tierstore-fs@b`, for the file system.
 //! This arm has no step for it: it only looks at it, and `prepare` refuses, before it saves
@@ -69,7 +85,7 @@ use super::look::Look;
 use super::old_layout;
 use super::params::Params;
 use super::ports::{Instance, Lock, SystemdPorts};
-use super::record::{Record, Stale};
+use super::record::{Marker, Record, Stale};
 use super::report::{Done, Reason};
 
 /// What a step works with.
@@ -216,6 +232,11 @@ fn dispatch(
     record: Option<&Record>,
 ) -> Result<Done, Done> {
     if let Some(record) = record
+        && let Some(ended) = record.ended_by_force(step, params)
+    {
+        return set_aside(c, step, params, record, &ended);
+    }
+    if let Some(record) = record
         && let Some(done) = past_a_stale(c, step, params, record)
     {
         return done;
@@ -318,6 +339,42 @@ fn roll_back_first(
     // `rollback` saved the record at rest.
     let at_rest = Record::decode(&c.ports.state.load()?.unwrap_or_default())?;
     dispatch(c, step, params, Some(&at_rest))
+        .map(|done| led_by(done, &note))
+        .map_err(|done| led_by(done, &note))
+}
+
+/// A `prepare`, `rollback` or boot step that finds an update a force ended
+/// ([`Record::ended_by_force`]; `ended` says which): the record is set at rest on the instance
+/// that serves now, the markers are made to say so, and `step` runs on the record at rest, its
+/// detail led by `ended`. Nothing is started or stopped here, and the update's rollback is not
+/// run: the force put the host on the release `current` names. The instance that serves is the
+/// one that runs; when none does (a force stops the units before its boot step) or both do, it
+/// is the one the boot step starts: `next` past the update's cutover, `live` before it.
+fn set_aside(
+    c: &Ctx<'_, '_>,
+    step: Step,
+    params: &Params,
+    record: &Record,
+    ended: &str,
+) -> Result<Done, Done> {
+    let next = next_of(record)?;
+    let a = c.ports.units.state(Instance::A)?.running();
+    let b = c.ports.units.state(Instance::B)?.running();
+    let live = match (a, b) {
+        (true, false) => Instance::A,
+        (false, true) => Instance::B,
+        _ if record.has(Marker::Swapped) => next,
+        _ => record.live.unwrap_or_else(|| next.other()),
+    };
+    c.ports.markers.clear(live.other())?;
+    c.ports.markers.set(live)?;
+    let mut idle = Record::idle(Some(live));
+    // Read, never set: a record that names an fs instance keeps naming it, so that `prepare` still
+    // refuses the node.
+    idle.fs_live = record.fs_live;
+    c.save(&idle)?;
+    let note = format!("{ended}, {} live", unit_name(live));
+    dispatch(c, step, params, Some(&idle))
         .map(|done| led_by(done, &note))
         .map_err(|done| led_by(done, &note))
 }

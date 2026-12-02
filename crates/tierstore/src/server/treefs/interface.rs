@@ -16,13 +16,22 @@
 //!    ([`Service::take`]), and the sockets are accepted once it is. Nothing is asked on `take-fs 1`,
 //!    which no release after this one answers. Sockets that cannot be accepted leave the mount to
 //!    the service manager's store ([`Taking::abandon`]).
-//! 2. Else **adopt** the descriptor the service manager kept under the name `fuse`.
+//! 2. Else **adopt** the descriptor the service manager kept under the name `fuse`, unless the
+//!    kernel aborted its connection.
 //! 3. Else **mount afresh**: a mount of this file system that the kernel's table of mounts shows
 //!    at the mount point has no server, and is aborted and detached, with no look at the mount
 //!    point.
 //!
+//! Steps 2 and 3 are taken only while the start holds the lock of the mount (`mount_lock.rs`),
+//! which the process that serves the mount holds and hands over with it in step 1: a start that
+//! finds it held asks the hand-over again (`cache_cli_mount.rs`).
+//!
 //! The mount is served, and the instance it was taken from told `ready`, before the start binds a
-//! socket of a front, and the service manager is told `READY=1` once the fronts serve too.
+//! socket of a front, and the service manager is told `READY=1` once the fronts serve too. The
+//! watch of the mount (`health.rs`) looks at it once before, and every few seconds while the
+//! process holds it: `/readyz` answers 503 with the reason while the mount point does not show the
+//! connection the process serves, and a connection the kernel aborted ends the process in
+//! failure, as a hung one does.
 //!
 //! While it serves, the process offers its mount in the one hand-over on `server.handoff_socket`
 //! ([`Served::offered`]); once it is given up there, the process serves S3 and OCI alone until a
@@ -42,6 +51,7 @@
 //! be answered on it; it stops the fronts as a signal does, and the process ends in failure, so
 //! that the unit starts again.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::runtime::Handle;
@@ -50,12 +60,15 @@ use tokio::sync::Notify;
 use crate::server::handoff::{self, Claim, MountWant, Predecessor, TakenMount};
 use crate::server::local_cache::LocalCache;
 use crate::server::local_cache::trees::TreeStore;
+use crate::server::ready::ReadyCheck;
 
 use super::config::FsSettings;
 use super::fills::Calls;
 use super::handover::{self, HandoverError};
+use super::health::{self, Health, Look, WATCH_EVERY};
 use super::launch::{self, End, Platform, Started, ended, hang, leave_to_kernel};
-use super::run::{Prepared, Running};
+use super::mount_lock::{self, Held, MountLock};
+use super::run::{Kernel, Prepared, Running};
 use super::sd::Manager;
 use super::start::StartError;
 use super::steps::Steps;
@@ -95,6 +108,7 @@ impl Service {
     pub(in crate::server) fn mounted(self) -> Result<Mounted, Box<Self>> {
         match self.fs {
             Some(settings) => Ok(Mounted {
+                lock_path: mount_lock::path_in(&settings.runtime_dir),
                 settings,
                 platform: self.platform,
             }),
@@ -103,20 +117,27 @@ impl Service {
     }
 
     /// Gets the mount of the `fs` interface, if the file has one: adopted or made (see the module),
-    /// with a core that calls `cache` and `trees`; [`Taking::serve`] then serves it. The mount of a
-    /// running instance is taken in the one hand-over instead ([`Mounted::take_handed`]).
+    /// with a core that calls `cache` and `trees`, holding `lock`, the lock of the mount, which the
+    /// start took before it ([`Mounted::try_lock`]; none for a file with no `fs` interface);
+    /// [`Taking::serve`] then serves it. The mount of a running instance is taken in the one
+    /// hand-over instead ([`Mounted::take_handed`]).
     ///
     /// # Errors
     /// [`StartError`]: why the mount is not got.
     pub(in crate::server) async fn take(
         self,
         (cache, trees): (LocalCache, Option<TreeStore>),
+        lock: Option<MountLock>,
     ) -> Result<Taking, StartError> {
         let Self { fs, platform } = self;
         let manager = platform.manager.clone();
+        let kernel = platform.kernel.clone();
+        let lock = Held::of(lock);
         let Some(settings) = fs else {
             return Ok(Taking {
                 manager,
+                kernel,
+                lock,
                 mount: None,
                 ready: None,
             });
@@ -143,6 +164,8 @@ impl Service {
         .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))?;
         Ok(Taking {
             manager,
+            kernel,
+            lock,
             mount: Some((settings, started)),
             ready: None,
         })
@@ -154,6 +177,8 @@ impl Service {
 pub(in crate::server) struct Mounted {
     settings: FsSettings,
     platform: Platform,
+    /// The lock of the mount (`mount_lock.rs`) in `settings.runtime_dir`.
+    lock_path: PathBuf,
 }
 
 impl Mounted {
@@ -169,8 +194,18 @@ impl Mounted {
             control: &settings.control_socket,
             wait: settings.handoff_wait,
             device: self.platform.kernel.device,
+            lock: &self.lock_path,
             prepare: Box::new(move |device| launch::prepare(settings, manager, device)),
         }
+    }
+
+    /// Takes the lock of the mount without waiting (`mount_lock.rs`): what a start holds before it
+    /// adopts or makes the mount; `None` while another process holds it.
+    ///
+    /// # Errors
+    /// [`StartError::Io`]: the runtime directory or the lock file cannot be made or opened.
+    pub(in crate::server) fn try_lock(&self) -> Result<Option<MountLock>, StartError> {
+        MountLock::try_take(&self.settings)
     }
 
     /// The service again, for a start that adopts or makes the mount ([`Service::take`]).
@@ -195,8 +230,13 @@ impl Mounted {
         mount: TakenMount,
         ready: handoff::Ready,
     ) -> Result<Taking, StartError> {
-        let Self { settings, platform } = self;
+        let Self {
+            settings,
+            platform,
+            lock_path,
+        } = self;
         let manager = platform.manager.clone();
+        let kernel = platform.kernel.clone();
         let runtime = Handle::current();
         let reach = Calls {
             cache,
@@ -204,7 +244,20 @@ impl Mounted {
             runtime: runtime.clone(),
         };
         let mine = settings.clone();
-        let TakenMount { device, control } = mount;
+        let TakenMount {
+            device,
+            control,
+            lock,
+        } = mount;
+        // The lock of the mount the running instance offered with it: held from here, as that
+        // instance holds it until it gives the mount up.
+        let lock = lock.and_then(|fd| match MountLock::received(fd, &lock_path) {
+            Ok(lock) => Some(lock),
+            Err(why) => {
+                tracing::warn!("tierstore fs: the offered lock of the mount is not taken: {why}");
+                None
+            }
+        });
         // The take-over waits for the cache's answers (the attachments are made again through it),
         // which are worked out on the runtime: it runs on a thread of its own.
         let running = tokio::task::spawn_blocking(move || {
@@ -216,13 +269,17 @@ impl Mounted {
         })
         .await
         .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))?;
+        let connection = kernel.tierstore_connection_of(&settings.mountpoint);
         Ok(Taking {
             manager,
+            kernel,
+            lock: Held::of(lock),
             mount: Some((
                 settings,
                 Started {
                     running: Arc::new(running),
                     hung: None,
+                    connection,
                 },
             )),
             ready: Some(ready),
@@ -233,6 +290,10 @@ impl Mounted {
 /// A mount got, and not yet read where it was taken ([`Service::take`], [`Mounted::take_handed`]).
 pub(in crate::server) struct Taking {
     manager: Manager,
+    /// Where the kernel shows the mounts, which the watch of the mount reads (`health.rs`).
+    kernel: Kernel,
+    /// The lock of the mount, held from before the mount was adopted, made or taken.
+    lock: Held,
     mount: Option<(FsSettings, Started)>,
     /// The connection of the one hand-over the mount was taken in, on which `ready` is said.
     ready: Option<handoff::Ready>,
@@ -250,6 +311,8 @@ impl Taking {
     pub(in crate::server) async fn serve(self) -> Result<Served, StartError> {
         let Self {
             manager,
+            kernel,
+            lock,
             mount,
             ready,
         } = self;
@@ -258,16 +321,34 @@ impl Taking {
         let Some((settings, started)) = mount else {
             return Ok(Served {
                 manager,
+                lock,
                 mount: None,
                 claim,
                 stuck,
                 predecessor: None,
             });
         };
-        let Started { running, hung } = started;
+        let Started {
+            running,
+            hung,
+            connection,
+        } = started;
         // A mount taken over is read only once the instance it came from has said `bye`; one
         // adopted or made has no instance to tell, and its readers run.
         let mut predecessor = None;
+        // A mount taken from an instance that offered no lock with it (a release before the lock)
+        // is taken with the lock before `ready`: that instance holds none, and one that another
+        // process holds means that process may serve a mount here too, which the taker does not
+        // take over.
+        if ready.is_some()
+            && !lock.holds()
+            && let Err(why) = take_lock_before(&settings, &lock)
+        {
+            // The instance it came from has not been told `ready`, and serves on.
+            running.give_up();
+            abandon(running).await;
+            return Err(why);
+        }
         let told = match ready {
             None => Ok(()),
             Some(ready) => match ready.send_keeping().await {
@@ -288,12 +369,34 @@ impl Taking {
             abandon(running).await;
             return Err(why);
         }
+        let health = Arc::new(Health::default());
+        let look = match running.device() {
+            Ok(device) => {
+                let look = Look {
+                    kernel,
+                    mountpoint: settings.mountpoint.clone(),
+                    connection,
+                    device,
+                };
+                // Looked at once before the service manager is told the unit is ready, so that
+                // `/readyz` says from its first answer what the watch would.
+                let _ = health.note(&look.look(), &settings.mountpoint);
+                Some(look)
+            }
+            Err(why) => {
+                tracing::warn!("tierstore fs: the mount is not watched: {why}");
+                None
+            }
+        };
         Ok(Served {
             manager,
+            lock,
             mount: Some(Mount {
                 settings,
                 running,
                 hung,
+                look,
+                health,
             }),
             claim,
             stuck,
@@ -327,18 +430,49 @@ async fn abandon(running: Arc<Running>) {
         .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()));
 }
 
+/// Takes the lock of the mount of `settings` into `lock`, where a mount is taken over from an
+/// instance that offered no lock with it (a release before the lock), before `ready`.
+///
+/// # Errors
+/// [`StartError::Io`]: another process holds the lock, or its file cannot be opened; the mount is
+/// not taken over, and the instance it came from serves on.
+fn take_lock_before(settings: &FsSettings, lock: &Held) -> Result<(), StartError> {
+    let path = mount_lock::path_in(&settings.runtime_dir);
+    match MountLock::try_take(settings)? {
+        Some(taken) => {
+            lock.hold(taken);
+            Ok(())
+        }
+        None => Err(StartError::Io {
+            what: format!(
+                "taking the mount over, the lock of the mount {}",
+                path.display()
+            ),
+            source: std::io::Error::new(std::io::ErrorKind::WouldBlock, "another process holds it"),
+        }),
+    }
+}
+
 /// The mount a start serves.
 struct Mount {
     settings: FsSettings,
     running: Arc<Running>,
     /// Receives when the watch of a restart has aborted the connection.
     hung: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// What the watch of the mount looks at (`health.rs`); none where the device could not be
+    /// copied for it.
+    look: Option<Look>,
+    /// What the last look found, which `/readyz` says.
+    health: Arc<Health>,
 }
 
 /// What a start of a build node got from the platform: the service manager, and the mount of the
 /// `fs` interface, if the file has one.
 pub(in crate::server) struct Served {
     manager: Manager,
+    /// The lock of the mount, which the one hand-over offers with the mount and drops at the
+    /// give-up.
+    lock: Held,
     mount: Option<Mount>,
     /// Whether the one hand-over has given the mount up.
     claim: Arc<Claim>,
@@ -394,6 +528,14 @@ impl Served {
         self.predecessor.take()
     }
 
+    /// What `/readyz` asks of the mount: the reason the last look of its watch found
+    /// (`health.rs`), `not mounted: <mount point>` and the like, while there is one; none without
+    /// a mount.
+    pub(in crate::server) fn ready_check(&self) -> Option<ReadyCheck> {
+        let health = Arc::clone(&self.mount.as_ref()?.health);
+        Some(Arc::new(move || health.problem()))
+    }
+
     /// The mount as the one hand-over offers it on `server.handoff_socket` (`Offer::with_mount`),
     /// sharing the claim [`Served::serve`] waits on; none without a mount.
     pub(in crate::server) fn offered(&self) -> Option<handoff::Mount> {
@@ -403,7 +545,7 @@ impl Served {
         Some(handover::offered(
             &mount.running,
             &mount.settings,
-            self.manager.clone(),
+            (self.manager.clone(), self.lock.clone()),
             (told, Arc::clone(&self.claim)),
         ))
     }
@@ -435,16 +577,32 @@ impl Served {
     ) -> Result<(), StartError> {
         let Self {
             manager,
+            lock,
             mount,
             claim,
             stuck,
             predecessor,
         } = self;
         // A connection the caller did not take is held while the mount is served: its end tells
-        // the instance the mount came from that this one is gone.
-        let _held = predecessor;
-        let Some(Mount { running, hung, .. }) = mount else {
+        // the instance the mount came from that this one is gone. The lock of the mount is held
+        // until the process ends, or until the one hand-over gives the mount up.
+        let _held = (predecessor, lock);
+        let Some(Mount {
+            settings,
+            running,
+            hung,
+            look,
+            health,
+        }) = mount
+        else {
             return Ok(());
+        };
+        let watched = Arc::clone(&claim);
+        let watching = async move {
+            match look {
+                Some(look) => health::watch(look, health, watched, WATCH_EVERY).await,
+                None => std::future::pending().await,
+            }
         };
         let end = tokio::select! {
             () = claim.given_up() => End::Handed,
@@ -454,6 +612,16 @@ impl Served {
                 return Err(HandoverError::Stuck(why).into());
             }
             () = hang(hung) => {
+                failed.notify_one();
+                End::Hung
+            }
+            () = watching => {
+                // No request on the connection can be answered again: the unit starts again, on
+                // a new mount.
+                tracing::error!(
+                    "tierstore fs: the connection of {} was aborted: ending",
+                    settings.mountpoint.display()
+                );
                 failed.notify_one();
                 End::Hung
             }

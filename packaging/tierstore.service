@@ -38,19 +38,22 @@ Documentation=https://github.com/komira-ai/tierstore/blob/main/packaging/README.
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/etc/tierstore/access.key
-# Restart=on-failure below tries a start that failed again after RestartSec=30. tierstore does not
-# test its stores when it starts, and a cold store that is down does not fail a start: it is the
-# error of the first request that meets it. A hot store that is down fails the start (opening the
-# proxy reads and writes the hot tier's own state), as does an address in use or a key file that
-# cannot be read: each exits 1. After 5 starts in an hour systemd stops trying
-# (`systemctl reset-failed tierstore` and a start try again), so that it does not loop for ever on
-# a start that needs fixing.
-StartLimitIntervalSec=1h
-StartLimitBurst=5
+# Restart=on-failure below tries a start that failed again. tierstore does not test its stores when
+# it starts, and a cold store that is down does not fail a start: it is the error of the first
+# request that meets it. A hot store that is down fails the start (opening the proxy reads and
+# writes the hot tier's own state), as does an address in use or a key file that cannot be read:
+# each exits 1 and is tried again. There is no start limit (StartLimitIntervalSec=0): a start that
+# keeps failing is tried again with a wait that grows, and is never left failed for good.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=tierstore
+# The check reads the file and the key files the process reads and binds nothing: a file the
+# process refuses fails the start before ExecStart= runs, and is tried again (a file that is mended
+# is picked up by the next start).
+ExecStartPre=/usr/libexec/tierstore/tierstore \
+  --config /etc/tierstore/config.toml --check-config
 ExecStart=/usr/libexec/tierstore/tierstore \
   --config /etc/tierstore/config.toml
 # On SIGTERM the process drains: /readyz says 503 and it serves for server.drain_lb_wait, then stops
@@ -60,16 +63,23 @@ ExecStart=/usr/libexec/tierstore/tierstore \
 # Raise it with server.drain_deadline.
 KillSignal=SIGTERM
 TimeoutStopSec=960
-# A start that fails (a store that cannot be reached yet, an address in use) is tried again.
+# A start that fails (a store that cannot be reached yet, an address in use, a file that does not
+# load) is tried again, after 2 s at first and after a wait that grows in ten steps to 60 s for a
+# start that keeps failing (RestartSec=, RestartSteps=, RestartMaxDelaySec=; the last two are
+# systemd 254's: an earlier systemd ignores them with a warning and waits 2 s each time): a mended file or a
+# store that is back is picked up by the next start, and nothing leaves the service down for good.
 # Exit 2 is a command line or a file the process refused (an unknown flag, a flag of the data path
-# that went, a file that does not load) or two keys with one access key id: a restart cannot mend
-# it. Other combinations of settings and key files refused after parsing exit 1 and are tried again
-# every 30 s. Exit 3 is a cache directory whose file system answered the check of the cache wrongly
-# (a node with a local cache): a restart would ask the same file system the same questions, so it
-# is not tried again.
+# that went, a file that does not load) or two keys with one access key id, and exit 1 is any other
+# combination of settings and key files refused after parsing: both are tried again. Exit 3 is a
+# cache directory whose file system answered the check of the cache wrongly (a node with a local
+# cache): a restart would ask the same file system the same questions, so it is not tried again.
+# Exit 4 is a directory hot tier that another instance holds, which serves, so it is not tried
+# again either.
 Restart=on-failure
-RestartSec=30
-RestartPreventExitStatus=2 3
+RestartSec=2
+RestartSteps=10
+RestartMaxDelaySec=60
+RestartPreventExitStatus=3 4
 # This process serves the node's cache and the mount, whose jobs keep files of it open as long as they run.
 LimitNOFILE=1048576
 UMask=0077

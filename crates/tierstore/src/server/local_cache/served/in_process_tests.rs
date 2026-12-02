@@ -1,6 +1,7 @@
 //! The trees served in this process (`InProcTree`, through `ServedTrees::in_process`): a session
 //! holds every pack of its tree until it goes, a tree whose bytes the admission refuses or whose
-//! pack cannot be opened is not served and holds nothing, and a read names what it cannot read.
+//! pack cannot be opened is not served and holds nothing, a read names what it cannot read, and
+//! the hand-over lets go of the packs.
 
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ use crate::TreeDigest;
 use crate::server::local_cache::pack_testing::Pack;
 use crate::server::local_cache::served::ServeError;
 use crate::server::local_cache::served::testing::Served;
+use crate::server::local_cache::testing::wait_until;
 use crate::server::provider::testing::{list_of, sidecar_of};
 use crate::{BlobSource, ListEntry, ListKind, Mode};
 
@@ -298,4 +300,27 @@ async fn each_session_is_read_only_through_its_own_reader() {
     assert!(matches!(refused, ReadFailure::Unreadable(n) if n == tool));
     let here = in_process.trees.open(&digest).await.unwrap();
     assert!(here.tree().is_none());
+}
+
+/// Asserts that trees read in this process (the NFS front) are handed over as those of the mount
+/// protocol are: once the hand-over has let go, the session is forgotten, the store holds no entry
+/// of the tree's packs, and an open of the tree is refused `Handed` and opens no pack. Catches an
+/// instance whose in-process reads keep their packs locked after it is taken over from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trees_read_in_this_process_let_go_of_their_packs_at_the_hand_over() {
+    let served = Served::in_process("served-inproc-handed", 1 << 30, 1 << 40);
+    let pack = pack();
+    let (digest, list) = list(&pack, &[]);
+    served.trees.known(digest, "jobs", list.clone());
+    drop(served.trees.open(&digest).await.unwrap());
+    assert_eq!(served.store.packs(), packs(&list));
+    served.trees.hand_over();
+    wait_until("the hand-over lets go", || !served.trees.letting_go()).await;
+    assert!(served.trees.at("jobs").is_none(), "no session is kept");
+    assert!(served.store.packs().is_empty(), "every pack is let go");
+    assert!(matches!(
+        served.trees.open(&digest).await,
+        Err(ServeError::Handed)
+    ));
+    assert!(served.store.packs().is_empty(), "nothing was opened again");
 }

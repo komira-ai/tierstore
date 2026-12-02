@@ -41,13 +41,11 @@ mod linux_only;
 /// The title of the sections that the exists-in-code checks leave out.
 const NOT_YET: &str = "Not in a release yet";
 
-/// Flags of other programs that a page may name (an example of a podman or curl call, and the
-/// `aws s3api` calls of the examples, and the
-/// verify commands of the install guide: `sha256sum -c`, `gh attestation verify` online and with
-/// a bundle and a trusted root, and `cosign verify-blob-attestation`), and the flags of the
-/// verbs (`update-hook`, `format-epoch`, `entries`), which are read before the server's flags and are not among them
-/// (the verbs take the hot tier by `--hot` and its companions, which the server reads from the file),
-/// and the flag of jobscheduler's agent that names the mount provider's socket.
+/// Flags of other programs that a page may name (podman, curl, the examples' `aws s3api`, the
+/// install guide's `sha256sum -c`, `gh attestation verify` online and with a bundle and a trusted
+/// root, `cosign verify-blob-attestation`); the verbs' flags (`update-hook`, its `install-binary`,
+/// `format-epoch`, `entries`, `mcp`), read before the server's and not among them (`--hot` and its
+/// companions; `mcp stdio`'s socket and writes); and the jobscheduler agent's provider socket.
 const FOREIGN_FLAGS: &[&str] = &[
     "--mount-provider",
     "--tls-verify",
@@ -67,6 +65,8 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--certificate-identity-regexp",
     "--certificate-oidc-issuer",
     "--params",
+    "--release",
+    "--run-as",
     "--pattern",
     "--check",
     "--drain",
@@ -77,11 +77,12 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--marks-bucket",
     "--old-release-fenced",
     "--apply",
+    "--allow-writes",
+    "--socket",
     "--departed",
     "--beat",
     "--beats",
     "--poll",
-    "--key",
     "--hot",
     "--hot-endpoint",
     "--hot-region",
@@ -654,8 +655,7 @@ fn code() -> Code {
 }
 
 /// The `table.key` of every key that the struct `T` of a table of the file takes, as the loader
-/// knows them (see `fields_of`): a field that is added to the struct is in the list without
-/// anyone writing it down.
+/// knows them (see `fields_of`): a field added to the struct is in the list unwritten.
 fn table_keys<T: serde::de::DeserializeOwned>(table: &str) -> BTreeSet<String> {
     fields_of::<T>()
         .iter()

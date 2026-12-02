@@ -150,6 +150,7 @@ pub(crate) fn fake_mount_at(
             let device = device.as_fd().try_clone_to_owned()?;
             Ok((device, control.as_fd().try_clone_to_owned()?))
         }),
+        lock: Arc::new(|| Ok(None)),
         quiesce: step("quiesce"),
         resume: step("resume"),
         give_up: step("give up"),

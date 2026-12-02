@@ -15,6 +15,8 @@ fn node(cache: &Path) -> Node {
         write_through: false,
         max_concurrent_fills: None,
         fs: true,
+        s3_port: 0,
+        handoff: false,
         uid: 1000,
         gid: 1001,
     }
@@ -189,4 +191,32 @@ fn a_bench_node_has_its_cache_tuning_in_the_local_cache_table() {
         node.text(&paths)
             .contains("budget = \"256MiB\"\nwrite_through = true\n\n[cold_store]\n")
     );
+}
+
+/// Asserts that a node of a switch listens on the port it is given and names the hand-over socket
+/// in `[server]`, and that a node of no switch has neither.
+#[test]
+fn a_node_of_a_switch_has_its_port_and_its_handover_socket() {
+    let paths = Paths::of(Path::new("/s/switch"));
+    let mut node = node(Path::new("/s/switch/cache"));
+    let plain = node.text(&paths);
+    assert!(!plain.contains("handoff_socket"));
+    node.s3_port = 41234;
+    node.handoff = true;
+    let text = node.text(&paths);
+    assert!(text.contains("params = { addresses = [\"127.0.0.1:41234\"] }\n"));
+    assert!(text.contains(
+        "drain_deadline  = \"10s\"\nhandoff_socket  = \"/s/switch/handoff.sock\"\n\n[local_cache]\n"
+    ));
+    assert_eq!(paths.handoff, Path::new("/s/switch/handoff.sock"));
+}
+
+/// Asserts that a free port is one the system chose for a loopback listener, never 0 (which a
+/// node file would read as "any port", so that two instances could not share it). The port is
+/// not bound again here: another test running beside this one may take it once it is freed.
+#[test]
+fn a_free_port_is_one_the_system_chose() {
+    for _ in 0..2 {
+        assert_ne!(free_port().unwrap(), 0);
+    }
 }
