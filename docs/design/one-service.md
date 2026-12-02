@@ -653,8 +653,9 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
   its start is done). The mount's `deadtimeout` (`fetch_timeout` plus `drain_wait` plus 20 s, 90 s by default) must stay above the pause:
   the load refuses a `params.nfs.dead_timeout` that is not more than `params.nfs.drain_wait` and `params.fetch_timeout`
   together (the drain, and the hold, which waits for an answer of the cache), and the margin above that sum is for what
-  nothing in the file bounds (the exec, the opening of the cache). Repeated `NFS3ERR_JUKEBOX` answers do not help: the
-  client counts them as unresponsive too (`mutejukebox` in `mount_nfs(8)`).
+  nothing in the file bounds (the exec, the opening of the cache). Repeated `NFS3ERR_JUKEBOX` answers did not help while
+  the mount was made without `mutejukebox` (`mount_nfs(8)`): the client counted them as unresponsive too. The mount
+  carries it now, so that reads that wait for fills do not make a served mount dead (operations.md, "The Mac's mount").
 - **Compared with today**, where every update boots the fs job out (which unmounts: `launchd/fs.rs`), and every job that
   holds a tree then fails, this is a pause instead of a loss.
 - **Compared with Linux**, it is weaker in two ways. There is a gap: nothing is accepted from step 2 to the end of step 4

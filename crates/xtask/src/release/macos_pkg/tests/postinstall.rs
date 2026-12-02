@@ -219,7 +219,7 @@ fn chown_calls_mounted(mac: &Mac, uid: &str, gid: &str) -> Vec<String> {
         format!("chown {uid}:{gid} {}", at("run")),
         format!("chown {uid}:{gid} {}", at("put")),
         format!("chown {uid}:{gid} {}", at("run/fs")),
-        format!("chown 0:0 {}", mac.fs_base("").display()),
+        format!("chown {uid}:{gid} {}", mac.fs_base("").display()),
     ]
 }
 
