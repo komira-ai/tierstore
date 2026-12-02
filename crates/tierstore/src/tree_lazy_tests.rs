@@ -315,14 +315,16 @@ async fn a_corrupt_record_fails_the_call_and_the_next_call_after_the_source_is_f
     let source = Records::of(&built);
     let tree = lazy(&source, built.root, 64);
     let root = tree.root();
-    let wrong = LazyError::Record(TreeStoreError::WrongDigest {
-        key: tree_record_key(&built.root),
-        named: built.root,
-        actual: TreeDigest::of(CORRUPT),
-    });
+    let wrong = || {
+        LazyError::Record(TreeStoreError::WrongDigest {
+            key: tree_record_key(&built.root),
+            named: built.root,
+            actual: TreeDigest::of(CORRUPT),
+        })
+    };
     source.set_fault(Some(Fault::Corrupt));
-    assert_eq!(tree.lookup(&root, "a").await, Err(wrong.clone()));
-    assert_eq!(tree.list(&root).await, Err(wrong));
+    assert_eq!(tree.lookup(&root, "a").await, Err(wrong()));
+    assert_eq!(tree.list(&root).await, Err(wrong()));
     assert_eq!(source.fetched(), [built.root, built.root]);
 
     source.set_fault(None);
@@ -443,11 +445,11 @@ async fn a_file_or_link_is_not_a_directory_and_its_stat_fetches_nothing() {
     let s = walk(&tree, "s").await;
     let fetched = source.fetched();
     let not = LazyError::NotADirectory(x.number().get());
-    assert_eq!(tree.lookup(&x, "y").await, Err(not.clone()));
     assert_eq!(
         not.to_string(),
         format!("node {:#018x} is not a directory", x.number().get())
     );
+    assert_eq!(tree.lookup(&x, "y").await, Err(not));
     assert_eq!(
         tree.list(&s).await,
         Err(LazyError::NotADirectory(s.number().get()))
