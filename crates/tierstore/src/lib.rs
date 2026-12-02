@@ -117,6 +117,12 @@
 //!   written.
 //!   [`read_folder_record`] reads one directory's record by its digest and refuses an object that
 //!   does not hash to it.
+//! - [`LazyTree`] reads such a tree one directory at a time from a [`FolderSource`] (every
+//!   [`ContentStore`] is one): a lookup, a listing or a stat fetches the record of the directory
+//!   it needs the first time, once for all its concurrent callers, into a cache of a bounded
+//!   number of records dropped least recently used first, and nothing else. An entry's
+//!   [`NodeNumber`] is a hash of its directory's number and its place among the sorted children,
+//!   so one path of one tree has one number whatever order it was reached in.
 //!
 //! The keys under `_journal/` (the per-node journals of the releases before the entries, which
 //! this release does not apply; their formats stay readable as bytes, see [`decode_journal`]), `_entries/` and `_tiering/` belong to the proxy and the
@@ -230,6 +236,7 @@ mod tiered;
 mod tree_image;
 #[cfg(feature = "server")]
 mod tree_image_list;
+mod tree_lazy;
 mod tree_list;
 #[cfg(test)]
 mod tree_list_tests;
@@ -295,6 +302,9 @@ pub use tiered::{
     StepRetry,
 };
 pub use tree_image::TreeImage;
+pub use tree_lazy::{
+    FileSpan, FolderSource, LazyError, LazyLimits, LazyNode, LazyStat, LazyTree, NodeNumber,
+};
 pub use tree_list::{
     LineFault, ListEntry, ListKind, MAX_NAME_BYTES, MAX_PATH_BYTES, MAX_TARGET_BYTES,
     MAX_TREE_LIST_BYTES, TREE_LIST_PREFIX, TreeList, TreeListError, parse_tree_list,
