@@ -32,7 +32,9 @@ use std::sync::mpsc::{Receiver, channel};
 use rustix::process::{Pid, Signal, kill_process};
 use tierstore_testkit::dir::TestDir;
 
-/// A server that answers a read JUKEBOX for longer than the mount's dead timeout.
+/// A server that answers a read JUKEBOX for longer than the mount's dead timeout. A module of a
+/// crate root is looked for beside the root, so its path is given.
+#[path = "fs_interface_macos_integration/nfs_jukebox.rs"]
 mod nfs_jukebox;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tierstore");
