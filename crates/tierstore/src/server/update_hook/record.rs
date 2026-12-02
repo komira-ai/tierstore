@@ -16,7 +16,8 @@
 //! - `kind`: always `single`, the tag the previous release gave this record.
 //! - `updating`: an update is in flight: `prepare` recorded it. `rollback` and the end of
 //!   `cleanup` clear it; so do `prepare` and the boot step, for an update that is committed
-//!   and that a `cleanup` did not finish.
+//!   and that a `cleanup` did not finish, and `prepare`, `rollback` and the boot step, for an
+//!   update not committed that a force ended (`updater.after_force`, `Record::ended_by_force`).
 //! - `from`: while an update is in flight, the release the host ran before
 //!   (`updater.previous_release`); absent on a first install.
 //! - `to` and `version`: the staged release and the version it must report. Every later step
@@ -73,7 +74,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::args::Step;
-use super::params::{Params, Previous};
+use super::params::{AFTER_FORCE_KEY, Params, Previous};
 use super::ports::Instance;
 
 /// The schema this hook writes and reads.
@@ -416,6 +417,49 @@ impl Record {
                 ),
             )),
         }
+    }
+
+    /// The update on record that a force ended, as a step of the update `params` name finds it,
+    /// with what the step says of it: `None` unless the params say `updater.after_force`.
+    ///
+    /// A force runs no step of an update: it moves `current` and starts the release it names, so
+    /// an update in flight and not committed that it found is over, and no updater runs its
+    /// rollback, which would stop the instance the force chose. Such a record is set at rest
+    /// rather than refused or rolled back, by `prepare` and `rollback` when it is of another
+    /// update than the params', and by the boot step, whose params name the release `current`
+    /// names and never an update, whatever it is of. Kept as before: a record at rest or
+    /// committed (a committed one is finished, never set aside), a record of the update a
+    /// `prepare` or `rollback` names (its own prepare wrote it since the force), every other step
+    /// (`cutover`, `verify` and `cleanup` follow a `prepare` of their own that ran to its exit, so
+    /// they never carry the key), a first install, whose instance only its own rollback stops,
+    /// and an update that moved the fs process (`fs_next`) or switched the node to one process
+    /// (`fs_switch`), whose way back goes through the fs process or job and is that update's
+    /// own.
+    pub(super) fn ended_by_force(&self, step: Step, params: &Params) -> Option<String> {
+        let asked = match step {
+            Step::Prepare | Step::Rollback => !self.is_of(params),
+            Step::Restore => true,
+            _ => false,
+        };
+        if !params.after_force
+            || !asked
+            || !self.updating
+            || self.committed()
+            || self.fs_next.is_some()
+            || self.fs_switch
+        {
+            return None;
+        }
+        let from = self.from.as_ref()?;
+        // `check` holds an update in flight to naming both.
+        let to = self.to.clone().unwrap_or_default();
+        let version = self.version.as_deref().unwrap_or_default();
+        Some(format!(
+            "a force ended the update to {} {version} from {} ({AFTER_FORCE_KEY}): its record is \
+             set at rest and its rollback is not run",
+            to.display(),
+            from.display(),
+        ))
     }
 
     /// Whether `marker` is set.
