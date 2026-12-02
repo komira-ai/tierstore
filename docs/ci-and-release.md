@@ -293,7 +293,8 @@ archive.
   time 2026-09-01, sorted entries, no gzip file name). It installs
   `/usr/libexec/tierstore/tierstore` (0755), `/usr/lib/systemd/system/tierstore@.service` (from
   `packaging/tierstore@.service`, the a/b slot template of the update hook: the instances
-  `tierstore@a` and `tierstore@b` start only under the marker `/var/lib/tierstore/run-%i`, and it
+  `tierstore@a` and `tierstore@b` have no start condition (a start's turn leaves one serving) and
+  check the configuration file with `--check-config` before they serve, and it
   has `StateDirectory=tierstore` and `[Install] WantedBy=multi-user.target`, and wants and starts
   after `tierstore-guard.service`), `/usr/lib/systemd/system/tierstore-guard.service` (from
   `packaging/tierstore-guard.service`: a oneshot that loads `/etc/tierstore/guard.nft`, which a
@@ -356,7 +357,9 @@ fake.
   `/usr/local/tierstore` (with `run/fs`) and the mount point `/private/var/tierstore/fs` (left as it
   is while it is mounted: an upgrade runs with the file service's read-only mount on it), and starts
   nothing: hostkeeper's hook (`tierstore update-hook`) bootstraps the jobs. The plist is the one of
-  `packaging/hostkeeper/units` (`tierstore.plist`) but for the program path, and
+  `packaging/hostkeeper/units` (`tierstore.plist`) but for how the program starts (the archive plist
+  puts the copy of the binary in place as root and executes it as `_tierstore`, with no `UserName`; this
+  one runs its own binary as `_tierstore`), and
   `crates/tierstore/tests/packaging_macos.rs` holds the pair together. The file system of a Mac is the
   `fs` interface of the one process, so the package ships no job for it. hostkeeper's activate of
   it on a Mac that has the earlier `tierstore-fs.plist` removes that file (activate deletes the files
