@@ -18,7 +18,7 @@ pub struct Stats {
     pub lifeline_hangups: u64,
     /// Holders ended by their lifeline's hangup.
     pub holders_hung_up: u64,
-    /// Holders ended by `release`.
+    /// Holders ended by `release`, or by [`crate::MountServer::end_all`].
     pub holders_released: u64,
     /// Requests answered (`HandshakeOk`, `PackOpened`, `Waited`, `Ensured`, `Released` or
     /// `Refused`).
