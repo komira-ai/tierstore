@@ -12,7 +12,7 @@
 //!   two steps with `updater.after_force` false refuse as before (`prepare` `out_of_order`, the
 //!   `rollback` `bad_params`), touching nothing.
 //!
-//! and the boot step and a first install beside them.
+//! and the boot step, a first install, the switch to one process and a failed save beside them.
 
 use super::fake::{
     Fake, LABEL, NEW, NEW_VERSION, OLD, assert_failed, assert_ok, params_with, path,
@@ -200,4 +200,43 @@ fn a_first_install_is_kept_with_the_key_on_a_mac() {
     let first = params_with(NEWER, NEWER_VERSION, None, AFTER_FORCE);
     assert_failed(&fake.run_with(Rollback, &first, LABEL), Reason::BadParams);
     assert_eq!(fake.snapshot(), before);
+}
+
+/// Asserts that the config hook's switch of a Mac to one process, in flight (`fs_switch`), is kept
+/// with the key and refused as before: its way back boots the fs job in again, which a set-aside
+/// would lose. Catches a set-aside that drops the switch's record.
+#[test]
+fn a_switch_to_one_process_is_kept_with_the_key_on_a_mac() {
+    let fake = left_by_a_force();
+    let switched = Record {
+        fs_switch: true,
+        ..fake.record()
+    };
+    fake.set_record(&switched);
+    let calls = fake.launchd_calls().len();
+    assert_failed(
+        &fake.run_with(Prepare, &next_order(true), LABEL),
+        Reason::OutOfOrder,
+    );
+    assert_failed(
+        &fake.run_with(Rollback, &next_order(true), LABEL),
+        Reason::BadParams,
+    );
+    assert_eq!(fake.record(), switched);
+    assert_eq!(fake.launchd_calls().len(), calls);
+}
+
+/// Asserts that a set-aside whose save fails fails the step and leaves the record as it was, and
+/// that the run again sets it aside. Catches a step that reports a set-aside it did not store.
+#[test]
+fn a_set_aside_whose_save_fails_keeps_the_record_on_a_mac() {
+    let fake = left_by_a_force();
+    let stale = fake.record();
+    fake.fail_nth("state.save", 1);
+    let done = fake.run_with(Rollback, &next_order(true), LABEL);
+    assert_failed(&done, Reason::StateIo);
+    assert_eq!(fake.record(), stale);
+    fake.heal();
+    assert_ok(&fake.run_with(Rollback, &next_order(true), LABEL));
+    assert_eq!(fake.record(), Record::idle(None));
 }

@@ -431,15 +431,23 @@ impl Record {
     /// committed (a committed one is finished, never set aside), a record of the update a
     /// `prepare` or `rollback` names (its own prepare wrote it since the force), every other step
     /// (`cutover`, `verify` and `cleanup` follow a `prepare` of their own that ran to its exit, so
-    /// they never carry the key), and a first install, whose instance only its own rollback
-    /// stops.
+    /// they never carry the key), a first install, whose instance only its own rollback stops,
+    /// and an update that moved the fs process (`fs_next`) or switched the node to one process
+    /// (`fs_switch`), whose way back goes through the fs process or job and is that update's
+    /// own.
     pub(super) fn ended_by_force(&self, step: Step, params: &Params) -> Option<String> {
         let asked = match step {
             Step::Prepare | Step::Rollback => !self.is_of(params),
             Step::Restore => true,
             _ => false,
         };
-        if !params.after_force || !asked || !self.updating || self.committed() {
+        if !params.after_force
+            || !asked
+            || !self.updating
+            || self.committed()
+            || self.fs_next.is_some()
+            || self.fs_switch
+        {
             return None;
         }
         let from = self.from.as_ref()?;

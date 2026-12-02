@@ -310,7 +310,8 @@ fn a_set_aside_while_both_instances_run_names_the_one_the_boot_step_starts() {
 /// (its rollback stops the only instance, which only its own params may do) is refused by
 /// `prepare` and `rollback` and left as it is by the boot step; a committed record is finished
 /// by `prepare`, not set aside; the update the params name is rolled back by its own `rollback`;
-/// and a record of an update that moved the fs process is refused (`mode_unsupported`). Catches a
+/// and a record of an update that moved the fs process is kept and refused as before
+/// (`bad_params`). Catches a
 /// key that widens the set-aside past an update a force ended.
 #[test]
 fn a_step_with_the_key_keeps_a_first_install_a_commit_and_its_own_update() {
@@ -364,10 +365,7 @@ fn a_step_with_the_key_keeps_a_first_install_a_commit_and_its_own_update() {
         ..stale
     };
     fake.set_record(&moved);
-    assert_failed(
-        &fake.run(Rollback, &next_order(true)),
-        Reason::ModeUnsupported,
-    );
+    assert_failed(&fake.run(Rollback, &next_order(true)), Reason::BadParams);
     assert_eq!(fake.record(), moved);
 }
 
@@ -383,4 +381,30 @@ fn a_set_aside_whose_save_fails_keeps_the_record() {
     fake.fail_on(None);
     assert_ok(&fake.run(Rollback, &next_order(true)));
     assert_eq!(fake.record(), Record::idle(Some(Instance::B)));
+}
+
+/// Asserts that when the next order's own `prepare` fails after the set-aside (the node's file is
+/// gone), the detail says both, the record stays at rest, and hostkeeper's `rollback` that follows
+/// has nothing to roll back. Catches a failure that hides the set-aside it follows, or one that
+/// puts the update a force ended back in flight.
+#[test]
+fn a_prepare_that_fails_after_the_set_aside_leaves_the_record_at_rest() {
+    let (fake, _) = left_by_a_force();
+    fake.set_config(None);
+    let done = fake.run(Prepare, &next_order(true));
+    assert_failed(&done, Reason::ConfigMissing);
+    assert_eq!(
+        detail(&done),
+        format!(
+            "{}; there is no configuration file at {CONFIG}",
+            set_aside("tierstore@b")
+        )
+    );
+    assert_eq!(fake.record(), Record::idle(Some(Instance::B)));
+    let back = fake.run(Rollback, &next_order(true));
+    assert_ok(&back);
+    assert_eq!(
+        detail(&back),
+        "nothing to roll back: no update is in flight"
+    );
 }

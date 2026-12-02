@@ -79,9 +79,10 @@
 //!
 //! A force runs no step of an update. A `prepare`, `rollback` or `restore` whose params say
 //! `updater.after_force` (hostkeeper's mark of a force since the hook last ran a step of an update
-//! to its exit) and that finds another update in flight, not committed and not a first install,
-//! sets that record at rest with no rollback, and then does its own step
-//! (`Record::ended_by_force`); its detail names the update it set aside.
+//! to its exit) and that finds another update in flight, not committed, not a first install and
+//! not one that moved the fs process or switched the node to one process, sets that record at rest
+//! with no rollback, and then does its own step (`Record::ended_by_force`); its detail names the
+//! update it set aside.
 
 mod exec;
 pub(in crate::server) mod fs;

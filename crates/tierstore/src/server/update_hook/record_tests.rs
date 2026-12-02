@@ -614,9 +614,11 @@ fn forced_params(staged: &str, previous: Option<&str>, after_force: bool) -> Par
 /// `prepare` and a `rollback` of another update (here to 0.6.0 from 0.4.7, the release a force
 /// chose) and by the boot step, whatever release its params name, that update's own included;
 /// and nothing is set aside without the key, by `cutover`, `verify`, `cleanup` or `uninstall`, by
-/// a `prepare` or `rollback` of the update on record, for a record at rest or committed, or for a
-/// first install. Catches a set-aside that reaches an update whose updater is alive, a commit, or
-/// the only instance of a first install, and a key that is read and never acted on.
+/// a `prepare` or `rollback` of the update on record, for a record at rest or committed, for a
+/// first install, or for an update that moved the fs process or switched the node to one process.
+/// Catches a set-aside that reaches an update whose updater is alive, a commit, the only instance
+/// of a first install or the way back to the fs process, and a key that is read and never acted
+/// on.
 #[test]
 fn a_record_a_force_ended_is_set_aside_by_prepare_rollback_and_the_boot_step_alone() {
     let other = forced_params("0.6.0", Some("0.4.7"), true);
@@ -666,7 +668,22 @@ fn a_record_a_force_ended_is_set_aside_by_prepare_rollback_and_the_boot_step_alo
         live: None,
         ..swapped.clone()
     };
-    for record in [Record::idle(Some(Instance::A)), committed, first_install] {
+    let moved_fs = Record {
+        fs_live: Some(Instance::A),
+        fs_next: Some(Instance::B),
+        ..swapped.clone()
+    };
+    let switched = Record {
+        fs_switch: true,
+        ..swapped.clone()
+    };
+    for record in [
+        Record::idle(Some(Instance::A)),
+        committed,
+        first_install,
+        moved_fs,
+        switched,
+    ] {
         for step in [Step::Prepare, Step::Rollback, Step::Restore] {
             assert_eq!(
                 record.ended_by_force(step, &other),

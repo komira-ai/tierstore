@@ -42,9 +42,10 @@
 //!
 //! A force runs no step of an update. A `prepare`, `rollback` or `restore` whose params say
 //! `updater.after_force` (hostkeeper's mark of a force since the hook last ran a step of an update
-//! to its exit) and that finds another update in flight, not committed and not a first install,
-//! sets that record at rest on the instance that serves now, with no rollback, and then does its
-//! own step (`Record::ended_by_force`); its detail names the update it set aside.
+//! to its exit) and that finds another update in flight, not committed, not a first install and
+//! not one that moved the fs process, sets that record at rest on the instance that serves now,
+//! with no rollback, and then does its own step (`Record::ended_by_force`); its detail names the
+//! update it set aside.
 //!
 //! The earlier layout had a second unit, `tierstore-fs@a` and `tierstore-fs@b`, for the file system.
 //! This arm has no step for it: it only looks at it, and `prepare` refuses, before it saves
@@ -339,8 +340,7 @@ fn roll_back_first(
 /// detail led by `ended`. Nothing is started or stopped here, and the update's rollback is not
 /// run: the force put the host on the release `current` names. The instance that serves is the
 /// one that runs; when none does (a force stops the units before its boot step) or both do, it
-/// is the one the boot step starts: `next` past the update's cutover, `live` before it. An
-/// update that moved the fs process is refused as before ([`old_layout::refuse_record`]).
+/// is the one the boot step starts: `next` past the update's cutover, `live` before it.
 fn set_aside(
     c: &Ctx<'_, '_>,
     step: Step,
@@ -348,7 +348,6 @@ fn set_aside(
     record: &Record,
     ended: &str,
 ) -> Result<Done, Done> {
-    old_layout::refuse_record(record)?;
     let next = next_of(record)?;
     let a = c.ports.units.state(Instance::A)?.running();
     let b = c.ports.units.state(Instance::B)?.running();
