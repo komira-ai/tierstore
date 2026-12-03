@@ -237,7 +237,9 @@
 //! front ([`oci`]) and the local cache ([`local_cache`]). A line says so when the process has
 //! none of them. Then come the gauges of the front's bounds and their limits (`bounds`), and, for
 //! the servers the binary makes, the figures of its process (`process`; [`Server::new`] shows
-//! none). It is not signed either, and a bucket cannot be called `metricz`. A cache node
+//! none), then the bytes the heap's allocator has committed ([`heap`]: mimalloc, which the
+//! node's binaries install as their global allocator). `/metricz` is not signed either, and a
+//! bucket cannot be called `metricz`. A cache node
 //! and a storage node are different processes; the README of the crate lists every name and
 //! label. A server that is the front of a local cache is a read cache: it answers GET and HEAD
 //! and refuses every other method, copies and multipart calls included, with 403
@@ -383,6 +385,7 @@ pub mod handoff;
 mod handover;
 #[cfg(test)]
 mod header_timeout_tests;
+pub mod heap;
 mod hosted;
 #[cfg(test)]
 mod hosted_tests;

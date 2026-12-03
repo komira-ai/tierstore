@@ -64,6 +64,12 @@ libc = "0.2.190"
 # protocol code in tierstore-evict (tests only). MIT.
 loom = "0.7.2"
 md-5 = "0.11.0"
+# The global allocator of a `tierstore` process (`server`, crates/tierstore/src/server/heap.rs):
+# mimalloc 3, which gives a page freed by any thread back to the kernel after its purge delay,
+# where glibc's malloc kept it in the arena of the thread that freed it. Its build compiles one C
+# file through the `cc` crate, as `ring` and `blake3` do. `extended` for the safe `stats_json`,
+# whose `commit_current` is `tierstore_heap_resident_bytes`. MIT.
+mimalloc = { version = "0.1.52", default-features = false, features = ["extended"] }
 # The NFSv3 and MOUNT protocol of `tierstore fs` on macOS (BSD-3-Clause), `nfsserve` 0.11.0 from
 # crates.io plus one commit on the branch `komira-0.11` of our fork: the transaction tracker
 # sweeps its map once a second and not on every request (the largest single factor of a cold walk
