@@ -7,8 +7,8 @@
 //! A put, in order:
 //!
 //! 1. The proxy must be live (`Proxy::is_live`) and the format must route it here
-//!    (`Inner::route_write`): the format is the cached one and is never read for this put alone
-//!    but as for any write, at most every `format_refresh`.
+//!    (`Inner::route_write`): the format is the cached one, which a task beside the heartbeat
+//!    reads every half of `format_refresh`; the put never reads it while that task runs.
 //! 2. **Wave 1**, in parallel: a hot HEAD, a cold HEAD and a GET of the marker. The key exists if
 //!    hot has it, or cold has it and the marker is not `gone` (a deleted key whose cold copy
 //!    remains is free to create). A cold tier that errs, with hot absent and no `gone` marker, is
