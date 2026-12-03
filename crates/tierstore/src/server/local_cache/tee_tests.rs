@@ -875,3 +875,6 @@ mod failures;
 
 #[path = "tee_verify_tests.rs"]
 mod verify;
+
+#[path = "tee_tags_tests.rs"]
+mod tags;
