@@ -13,9 +13,12 @@ three storage nodes of 15 drives).
 measurements ran (design 10.10), so there is no silo for the storage tier to be held against,
 and a baseline of a store that no longer runs decides nothing.
 
-The tables headed **C-6**, **C-7** and **C-10** are printed by the tool from the summaries
-committed beside it (`crates/storebench/data/`), and a test holds this document to them word for
-word (`cargo test -p storebench --test measurement_doc`). The other tables (the parked-cache
+The tables headed **C-6**, **C-7** and **C-10** were printed by the tool, `storebench`, from the
+summaries committed beside it (`crates/storebench/data/`), and a test held this document to them
+word for word. The tool, its summaries and that test have since been removed from the repository,
+because the tool read the build service's own store formats (its key layout and pack footers) and
+tierstore does not depend on the build system; they are in the repository's history, from
+komira-ai/tierstore#386 on. The other tables (the parked-cache
 sample, the constants) and the prose figures were written by hand: each says what it was read
 or derived from. **[M]** marks a measured figure, **[E]** one derived from measured
 figures by a rule this document states, **[I]** an inference.
@@ -50,10 +53,10 @@ the death times of C-10 are the design's synthetic ones. Two `du` walks of a sil
 finish (a drive holds tens of millions of files), so the gap is explained from `df`, the object
 model and a sampled listing.
 
-**Reproducing.** The tool is `crates/storebench`. Build it with
-`cargo build --release -p storebench`. The listing, footer and erasure files are not committed
+**Reproducing.** The tool was `crates/storebench`, now in the repository's history only (above),
+where `cargo build --release -p storebench` built it. The listing, footer and erasure files are not committed
 (the listing alone is 193 MB) and silo is gone, so the farm-side verbs cannot be run again
-against it; they run against any S3 store holding the CAS service's packs:
+against it; at a commit that has the tool, they run against any S3 store holding the CAS service's packs:
 
 | step | command |
 |---|---|

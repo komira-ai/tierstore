@@ -3,7 +3,9 @@
 //!
 //! - [`MemFs`]: an entry's files in memory with durable and volatile bytes kept apart, injected
 //!   failures, a crash point, and the file system a restart sees after a process crash or a
-//!   power loss ([`Crash`], [`Keep`]); it counts every operation ([`Op`]).
+//!   power loss ([`Crash`], [`Keep`]); it counts every operation ([`Op`]). Its files may be
+//!   named by another type than an entry's [`crate::FileKind`]: the outbox lanes of `tierstore`
+//!   (`docs/design/ack-levels.md`, 6.1) run their crash tests on it.
 //! - [`FsEntry`]: an `Entry` (the frozen trait) whose cells are atomics in memory and whose data
 //!   file, journal and snapshot are a [`MemFs`], journaled by [`crate::EntryJournal`]; it can be
 //!   reopened from a crashed file system.

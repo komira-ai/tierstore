@@ -640,6 +640,31 @@ rate(process_cpu_seconds_total{job="tierstore"}[5m])
 changes(process_start_time_seconds{job="tierstore"}[1h]) > 0
 ```
 
+### The heap
+
+The `tierstore` binary allocates its memory with mimalloc, which gives a page freed by any of
+the process's threads back to the kernel once it has stayed free for about a second. glibc's
+`malloc`, which earlier releases used, kept what a thread freed in that thread's arena: a node
+reads into fresh 1 MiB buffers on its many blocking threads, so its resident memory rose with
+its load and did not come back down after it. The heap has one gauge, after the process's
+figures and before `tierstore_build_info`, on every system the binary runs on:
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_heap_resident_bytes` | gauge | none | the bytes of memory the allocator has committed from the system now (mimalloc's `commit_current`, what `mi_process_info` gives as `current_commit`): the heap alone, without the process's mapped files and stacks, which `process_resident_memory_bytes` includes |
+
+There is no gauge of the bytes allocated: a release build of mimalloc keeps no count of them
+(its statistics build does, at a cost on every allocation). A gauge that cannot be read has no
+line. The heap's committed bytes follow what the node holds: they rise with a burst of reads
+and fall within seconds of its end.
+
+```promql
+# The heap of a node over an hour: a slope that does not level off is memory something holds.
+deriv(tierstore_heap_resident_bytes{job="tierstore"}[1h])
+# What the process holds beyond its heap: mapped files, stacks and the allocator's own pages.
+process_resident_memory_bytes{job="tierstore"} - tierstore_heap_resident_bytes{job="tierstore"}
+```
+
 ### Build node: the put ingest queue
 
 What the put ingest (`local_cache.put_ingest`) queues in memory is bounded, and the bound has its

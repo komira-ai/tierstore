@@ -173,6 +173,7 @@ fn a_stalled_copier_that_holds_nothing_blocks_no_client_unless_a_lock_is_its_own
         why: tierstore_model::marks::Why::Overwrite,
         owner: 8,
         ver: 1,
+        put: 0,
     });
     assert_eq!(m.terminal(&s), None);
     s.mk = None;
@@ -192,4 +193,27 @@ fn a_state_shows_the_proxies_mid_operation_and_the_ghosts_but_not_the_dead() {
     assert!(text.contains("proxy0:LkCreate"), "{text}");
     assert!(text.contains("ghost of proxy3"), "{text}");
     assert!(!text.contains("proxy1"), "{text}");
+}
+
+#[test]
+fn a_state_shows_a_stub_and_the_put_its_marker_names_and_neither_when_absent() {
+    let (m, mut s) = start(&[], &[]);
+    let marker = |put| tierstore_model::marks::Mk {
+        st: tierstore_model::marks::St::Dirty,
+        gone: true,
+        dirty: true,
+        why: tierstore_model::marks::Why::Overwrite,
+        owner: 8,
+        ver: 3,
+        put,
+    };
+    s.stub = true;
+    s.mk = Some(marker(2));
+    assert_eq!(
+        m.show_state(&s),
+        "hot=0(stub) cold=0 marker=[Dirty gone put=2 owner=8]"
+    );
+    s.stub = false;
+    s.mk = Some(marker(0));
+    assert_eq!(m.show_state(&s), "hot=0 cold=0 marker=[Dirty gone owner=8]");
 }
