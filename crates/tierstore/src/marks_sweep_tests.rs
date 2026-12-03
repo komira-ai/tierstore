@@ -15,6 +15,10 @@ use crate::{
     MemoryBackend, Meta, Op, StraySweep, SweepConfig, SweepTime,
 };
 
+#[cfg(feature = "s3")]
+#[path = "marks_sweep_tests/directory.rs"]
+mod directory;
+
 /// How a test changes a content tag.
 type Retagger = fn(String) -> String;
 

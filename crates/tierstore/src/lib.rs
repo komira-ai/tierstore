@@ -161,6 +161,8 @@ mod deadline;
 #[cfg(test)]
 mod deadline_tests;
 mod dir;
+#[cfg(all(test, feature = "s3"))]
+mod directory_bucket_testing;
 mod entry;
 #[cfg(test)]
 mod entry_body_tests;
