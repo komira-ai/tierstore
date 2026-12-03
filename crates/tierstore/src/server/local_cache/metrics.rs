@@ -80,10 +80,13 @@ pub(super) enum Evicted {
     Budget,
     /// The file system was below its free-space floor.
     Floor,
+    /// The cache held more objects than its bound on them (see `index_bounds`), the bytes being
+    /// within the marks.
+    Count,
 }
 
 /// The label of each [`Evicted`], in the order of the enum.
-const EVICTED: [&str; 2] = ["budget", "floor"];
+const EVICTED: [&str; 3] = ["budget", "floor", "count"];
 
 /// What the check of an old hit against the upstream found (see `revalidate`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -545,6 +548,7 @@ impl LocalCache {
         text.push_str(&inner.preparations.render());
         text.push_str(&pin_edges(locked(&inner.index).pins.edges() as u64));
         text.push_str(&inner.ingest_gauges.render());
+        text.push_str(&inner.index_bounds.render());
         if let Some(large) = inner.large.get() {
             text.push_str(&large.metrics());
         }

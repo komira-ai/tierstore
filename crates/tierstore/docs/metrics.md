@@ -74,7 +74,7 @@ What they do not count:
 | `tierstore_cache_fills_skipped_cut_total` | counter | none | of the skipped fills, the copies of an S3 GET that missed whose reader went away before the last byte |
 | `tierstore_cache_fills_skipped_slow_total` | counter | none | of the skipped fills, the copies of an S3 GET that missed that the disk fell behind (the read went on) |
 | `tierstore_cache_fill_failures_total` | counter | `reason`: `hash_mismatch`, `upstream_error`, `short_body`, `local_io`, `changed`, `aborted` | a fill ended without leaving an object in the cache |
-| `tierstore_cache_evictions_total` | counter | `reason`: `budget`, `floor` | an object was evicted |
+| `tierstore_cache_evictions_total` | counter | `reason`: `budget`, `floor`, `count` | an object was evicted: `count` is one removed for the bound on the number of objects (`tierstore_cache_objects_limit`) after the bytes and the floor were met |
 | `tierstore_cache_pinned_skips_total` | counter | none | an eviction pass passed over an object because it has more than one hard link |
 | `tierstore_cache_pin_skips_total` | counter | none | an eviction pass passed over an object because a tree pins it (see `local_cache.pin_limit`) |
 | `tierstore_cache_scrubbed_objects_total` | counter | none | the scrub hashed an object again |
@@ -105,12 +105,15 @@ the same for the rest of the process.
 
 ### Cache gauges
 
-These four are gauges, measured when `/metricz` is read.
+These are gauges, measured when `/metricz` is read.
 
 | name | type | what it is |
 |---|---|---|
 | `tierstore_cache_bytes` | gauge | bytes of objects in the cache |
 | `tierstore_cache_objects` | gauge | objects in the cache |
+| `tierstore_cache_objects_limit` | gauge | the bound on the objects and entries by extents the cache's index holds together, 16,777,216 (a constant of the release, not a key; about 6.7 GiB of index at 430 bytes each); above 90 percent of it (`high_water`) the eviction pass removes the least recently used objects down to 75 percent of it (`low_water`), as it does for bytes, and counts them in `tierstore_cache_evictions_total{reason="count"}` |
+| `tierstore_cache_evict_names_most` | gauge | the most names one batch of an eviction pass has held since the process started, at most 1024; a pass with nothing due holds none |
+| `tierstore_cache_scrub_names_most` | gauge | the most names one batch of the scrub has held since the process started, at most 4096 |
 | `tierstore_cache_fs_free_bytes` | gauge | free bytes of the file system of the cache directory |
 | `tierstore_cache_staging_files` | gauge | files in the stage directory now: fills that are running |
 
@@ -355,7 +358,7 @@ release counts into yet stays at 0.
 The series of "The build-node cache (v1)" above change as follows, and the cache gains the series
 of the sections after this one. They all start with `tierstore_cache_`.
 
-- Each family gets one `# TYPE` line, before its samples: a counter, or a gauge for `tierstore_cache_bytes`, `tierstore_cache_objects`, `tierstore_cache_fs_free_bytes`, `tierstore_cache_staging_files`, `tierstore_cache_pin_edges`, `tierstore_cache_fill_socket_waiting`, `tierstore_cache_fill_socket_running`, `tierstore_cache_upstream_reads_in_flight` and `tierstore_cache_mode`. `tierstore_cache_discarded_at_start_total` is declared a counter that is set once, when the cache is opened.
+- Each family gets one `# TYPE` line, before its samples: a counter, or a gauge for `tierstore_cache_bytes`, `tierstore_cache_objects`, `tierstore_cache_objects_limit`, `tierstore_cache_evict_names_most`, `tierstore_cache_scrub_names_most`, `tierstore_cache_fs_free_bytes`, `tierstore_cache_staging_files`, `tierstore_cache_pin_edges`, `tierstore_cache_fill_socket_waiting`, `tierstore_cache_fill_socket_running`, `tierstore_cache_upstream_reads_in_flight` and `tierstore_cache_mode`. `tierstore_cache_discarded_at_start_total` is declared a counter that is set once, when the cache is opened.
 - A read of a kept key that the cache does not serve is one miss on every path, counted right after the lookup and before any call the read itself makes to the upstream (only the HEAD that checks an old hit, with `local_cache.revalidate_after`, comes before the lookup): a ranged GET whose size HEAD to the upstream then fails, a ranged GET of an object over the whole-object limit, a fill that then fails, and every miss of a read-only cache. So a ranged GET whose HEAD fails now counts a miss. A range past the end of a held object is still neither a hit nor a miss.
 - The bytes the cache fetched from the upstream are `tierstore_cache_upstream_bytes_read_total`, in the next section.
 

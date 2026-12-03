@@ -115,7 +115,8 @@
 //!
 //! The cache keeps its objects under `budget` bytes. Above `high_water` percent of it, and whenever the file system's
 //! free space is under `free_floor` percent, a pass ([`LocalCache::evict`]) removes the least recently used objects
-//! until the cache is down to `low_water` percent and the free space is back at the floor. The order of use is in
+//! until the cache is down to `low_water` percent and the free space is back at the floor; the count of objects is
+//! bounded the same way (module `index_bounds`). The order of use is in
 //! memory, seeded at start from the files' times or loaded from the saved index (module `saved_index`), and written
 //! back to the files (`utimensat`, once per object per pass however often it was used) so that a restart keeps it. An
 //! object with more than one link is in use by another tree: it is skipped, counted, and stays charged to the budget.
@@ -150,6 +151,7 @@ pub(super) mod fs_bounds;
 pub(super) mod fs_holders;
 mod hold;
 mod index;
+mod index_bounds;
 mod ingest_gauges;
 mod keep;
 pub mod large;
@@ -196,6 +198,8 @@ mod front_tests;
 mod hit_tests;
 #[cfg(test)]
 mod hold_tests;
+#[cfg(test)]
+mod index_bounds_tests;
 #[cfg(test)]
 mod keep_head_tests;
 #[cfg(test)]
@@ -502,6 +506,8 @@ pub(super) struct Inner {
     preparations: Arc<preparations::Preparations>,
     /// The size of the put ingest's queue (`ingest_gauges`).
     ingest_gauges: Arc<ingest_gauges::IngestGauges>,
+    /// The bounds of the index and what its batches have held (`index_bounds`).
+    index_bounds: index_bounds::IndexBounds,
     /// Whether a pass of the eviction is running.
     evicting: AtomicBool,
     /// Whether this cache may write to its directory, and the lock that says so.
@@ -627,6 +633,7 @@ impl LocalCache {
             queued_reads: Arc::default(),
             preparations: Arc::default(),
             ingest_gauges: Arc::default(),
+            index_bounds: index_bounds::IndexBounds::default(),
             evicting: AtomicBool::new(false),
             hold: Hold::new(standing, opened.snapshot),
             large: std::sync::OnceLock::new(),

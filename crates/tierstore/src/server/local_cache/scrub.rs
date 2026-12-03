@@ -28,8 +28,9 @@
 //! is one object: inside one object the read is not paced (it runs at the speed of the disk), in
 //! chunks of 1 MiB, and the stop flag is looked at before each chunk, so a halt ends it at the
 //! next chunk and shutdown does not wait out a big object. The walk takes the names in the index
-//! at its start, in order, and starts over when it is done, so each object is visited once a round
-//! whatever eviction and fills do between. At least `min_round` ticks (an hour by default) lie
+//! in order, `SCRUB_BATCH` (4096) at a time after the last it took (`index_bounds`), and starts
+//! over when it is done, so each object is visited once a round whatever eviction and fills do
+//! between. At least `min_round` ticks (an hour by default) lie
 //! between the starts of two rounds, so a small cache is not read over and over at the rate.
 //!
 //! A cache that is read-only (a second process over the directory, see the module `hold`) runs no
@@ -125,8 +126,12 @@ const CHUNK: usize = 1 << 20;
 /// Where the walk is and what credit it has.
 pub struct Scrubber {
     per_tick: u64,
-    /// The names still to visit in this round, in order.
+    /// The names of the batch of this round that are still to visit, in order.
     queue: VecDeque<String>,
+    /// The last name taken into a batch of this round: the next batch is the names after it.
+    cursor: Option<String>,
+    /// Whether a round is running: the names after `cursor` are still to be taken.
+    round_open: bool,
     /// The bytes that may be read now; negative while an object bigger than a tick's worth is paid
     /// for.
     credit: i128,
@@ -146,6 +151,8 @@ impl Scrubber {
         Self {
             per_tick: per_tick.max(1),
             queue: VecDeque::new(),
+            cursor: None,
+            round_open: false,
             credit: 0,
             ticks: 0,
             round_at: None,
@@ -354,15 +361,27 @@ impl Inner {
         let mut started = false;
         while state.credit > 0 && !state.stop.load(Ordering::SeqCst) {
             let Some(hex) = state.queue.pop_front() else {
+                // The batch is done: the next of the round, if it has one, in the order of the
+                // names, `SCRUB_BATCH` at a time.
+                if state.round_open {
+                    let most = self.index_bounds.scrub_batch();
+                    let names = locked(&self.index).names_after(state.cursor.as_deref(), most);
+                    if !names.is_empty() {
+                        self.index_bounds.note_scrub_names(names.len());
+                        state.cursor = names.last().cloned();
+                        state.queue = names.into();
+                        continue;
+                    }
+                    state.round_open = false;
+                }
                 // One new round at most for a tick: an empty or all-skipped cache must end it.
                 if started || !state.may_start_round() {
                     break;
                 }
                 started = true;
                 state.round_at = Some(state.ticks);
-                let mut names = locked(&self.index).names();
-                names.sort();
-                state.queue = names.into();
+                state.round_open = true;
+                state.cursor = None;
                 continue;
             };
             // An object whose check panics is counted and skipped for this round, and the walk
