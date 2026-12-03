@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde::de::{self, DeserializeOwned, Deserializer, Error as _, Visitor};
 
 use super::config::{File, ServerTable, TierTable};
+use super::config_ack::OutboxTable;
 use super::config_cache::LocalCacheTable;
 use super::config_cache::read_path::CacheTable;
 use super::config_interface::OciTable;
@@ -92,7 +93,8 @@ fn unknown_in(path: &str, value: &toml::Value, known: &[&str], found: &mut BTree
 /// The warning for each key of `file` that this release does not know, once for each key and in
 /// the order of the names. A key is named by its table and its name (`server.new_knob`), a table
 /// of the file's top level by its name; a table that is not known is one key, and what is in it
-/// is not looked at. The text of a warning never holds a value.
+/// is not looked at. The keys of `[local_cache.outbox]` are named by that table
+/// (`local_cache.outbox.new_knob`). The text of a warning never holds a value.
 pub(super) fn unknown_key_warnings(file: &toml::Table) -> Vec<String> {
     let mut found = BTreeSet::new();
     let top = fields_of::<File>();
@@ -101,7 +103,14 @@ pub(super) fn unknown_key_warnings(file: &toml::Table) -> Vec<String> {
             "server" => fields_of::<ServerTable>(),
             "hot_store" | "cold_store" => fields_of::<TierTable>(),
             "oci" => fields_of::<OciTable>(),
-            "local_cache" => fields_of::<LocalCacheTable>(),
+            "local_cache" => {
+                // The one table inside a table whose keys are named too.
+                if let Some(outbox) = value.get("outbox") {
+                    let known = fields_of::<OutboxTable>();
+                    unknown_in("local_cache.outbox", outbox, known, &mut found);
+                }
+                fields_of::<LocalCacheTable>()
+            }
             "trees" => fields_of::<TreesTable>(),
             "cache" => fields_of::<CacheTable>(),
             "policy" => fields_of::<Policy>(),

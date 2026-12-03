@@ -1,0 +1,151 @@
+//! The keys of the configuration file for the levels of acknowledgement of a write (see
+//! [`ack`](super::ack) and `docs/design/ack-levels.md`, sections 4.4 and 14): `ack`, `writers` and
+//! `order` of a `[[policy]]`, `local_cache.upstream_level`, and the table `[local_cache.outbox]`.
+//!
+//! ```toml
+//! [local_cache]
+//! upstream_level = "cold"          # the upstream is the final store (left out: "hot")
+//!
+//! [local_cache.outbox]             # needs write_through = true; this release writes nothing behind
+//! path   = "/var/lib/tierstore-outbox"
+//! budget = "20GiB"
+//!
+//! [[policy]]
+//! prefix = "tables/"
+//! ack    = "cold"                  # a floor for the writes under the prefix
+//! order  = "tables"                # the policy's order group (left out: its own)
+//! ```
+//!
+//! What a policy may say is the table of legal combinations: `ack = "page"` or `"disk"` (a write
+//! answered before the upstream has it) needs `writers = "node"`, and `writers` has no other
+//! value. A prefix is open to write-behind only with `writers = "node"`, and in this release none
+//! is: `writers = "node"` is refused, so `page` and `disk` are refused as a policy's level, and a
+//! write that asks for them is answered at the node's own level. `ack = "cold"` is refused where
+//! the node's writes do not reach `cold` (every node but a build node with
+//! `upstream_level = "cold"`). `order` names a group and may not be empty; it changes nothing in
+//! this release, where no write waits for another.
+//!
+//! `upstream_level` is `"hot"` or `"cold"`, and `"cold"` is refused in a file with `[hot_store]`,
+//! whose cache's upstream is the node's own proxy, which answers when its hot tier has a write.
+//! `[local_cache.outbox]` needs `write_through = true` (left out or given, in a file with
+//! `[hot_store]`), an absolute `path` that is not the cache directory, inside it or around it,
+//! and a `budget` above zero. It is read and checked, and this release makes no directory of it.
+
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+use super::ack::AckLevel;
+use super::config::{ConfigError, invalid, require, within};
+use super::config_cache::LocalCacheTable;
+use super::config_combined::normalised;
+use super::config_policy::Policy;
+use super::config_units::Size;
+
+/// The one value of `policy.writers`.
+const NODE: &str = "node";
+
+/// The name of the outbox table, as its keys are named in a refusal.
+const OUTBOX: &str = "local_cache.outbox";
+
+/// `[local_cache.outbox]`: the directory and the budget of the outbox of a node that writes
+/// behind.
+#[derive(Debug, Deserialize)]
+pub(super) struct OutboxTable {
+    /// The directory of the outbox: absolute, apart from the cache directory.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// The bytes the outbox may hold.
+    #[serde(default)]
+    pub budget: Option<Size>,
+}
+
+/// Refuses the `ack`, `writers` and `order` of `policy`, whose keys are named `key.<name>`
+/// (`policy[3]`), where the table of legal combinations does not allow them, or this release
+/// cannot do them; `caching` says whether the node has a local cache (a node without one answers
+/// its writes at `hot`).
+pub(super) fn check_policy_levels(
+    policy: &Policy,
+    key: &str,
+    caching: bool,
+) -> Result<(), ConfigError> {
+    let writers = policy.writers.as_deref();
+    if writers.is_some_and(|writers| writers != NODE) {
+        let why = "the one value is \"node\": the prefix is this node's alone";
+        return Err(invalid(&format!("{key}.writers"), why));
+    }
+    if let Some(level) = policy.ack.filter(|level| *level < AckLevel::Hot)
+        && writers.is_none()
+    {
+        let why = format!(
+            "\"{}\" is answered before the upstream has the write, which only a prefix one node owns may be: it needs writers = \"node\"",
+            level.as_str()
+        );
+        return Err(invalid(&format!("{key}.ack"), why));
+    }
+    if writers.is_some() {
+        let why = "no prefix is open to write-behind in this release: every write is sent to the upstream before it is answered; leave it out";
+        return Err(invalid(&format!("{key}.writers"), why));
+    }
+    if policy.ack == Some(AckLevel::Cold) && !caching {
+        let why = "\"cold\" is more than a node without [local_cache] confirms: its writes are answered when its hot tier has them";
+        return Err(invalid(&format!("{key}.ack"), why));
+    }
+    if policy.order.as_deref() == Some("") {
+        return Err(invalid(
+            &format!("{key}.order"),
+            "it names an order group: give a name",
+        ));
+    }
+    Ok(())
+}
+
+/// The level a write of a cache reaches once its upstream has it (`local_cache.upstream_level` of
+/// `table`, `hot` if left out), with each policy of `policies` that sets a level above it refused.
+pub(super) fn upstream_level(
+    table: &LocalCacheTable,
+    policies: &[Policy],
+) -> Result<AckLevel, ConfigError> {
+    let level = table.upstream_level.unwrap_or(AckLevel::Hot);
+    if level < AckLevel::Hot {
+        let why = "the upstream is a store: \"hot\" or \"cold\"";
+        return Err(invalid("local_cache.upstream_level", why));
+    }
+    for (at, policy) in policies.iter().enumerate() {
+        if policy.ack.is_some_and(|ack| ack > level) {
+            let why = format!(
+                "\"cold\" is more than this node confirms: its writes are answered when its upstream has them, which counts as \"{}\"",
+                level.as_str()
+            );
+            return Err(invalid(&format!("policy[{at}].ack"), why));
+        }
+    }
+    Ok(level)
+}
+
+/// Refuses the `[local_cache.outbox]` of `table` if it cannot be the outbox of the cache.
+pub(super) fn check_outbox(table: &LocalCacheTable) -> Result<(), ConfigError> {
+    let Some(outbox) = &table.outbox else {
+        return Ok(());
+    };
+    if table.write_through != Some(true) {
+        let why = "a node writes behind only the writes it takes: it needs write_through = true";
+        return Err(invalid(OUTBOX, why));
+    }
+    let path = require(OUTBOX, "path", outbox.path.as_deref())?;
+    let budget = require(OUTBOX, "budget", outbox.budget)?.0;
+    within(OUTBOX, "budget", budget, 1, u64::MAX)?;
+    let Some(path) = normalised(path) else {
+        return Err(invalid(
+            &format!("{OUTBOX}.path"),
+            "must be an absolute path",
+        ));
+    };
+    if let Some(cache) = normalised(&table.path)
+        && (path.starts_with(&cache) || cache.starts_with(&path))
+    {
+        let why = "must not be the cache directory, inside it or around it: the outbox has a directory of its own";
+        return Err(invalid(&format!("{OUTBOX}.path"), why));
+    }
+    Ok(())
+}

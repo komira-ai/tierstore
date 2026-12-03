@@ -124,6 +124,9 @@
 //! any other condition is refused without being stored. [`ServerConfig::max_request_bytes`] is
 //! the most bytes a body may have, not a bound on memory.
 //!
+//! A `PUT` or `DELETE` of an object may ask for a level of acknowledgement, `x-tierstore-ack`;
+//! one that is not a level or is above the node's own is refused before its body (`ack.rs`).
+//!
 //! Before the first byte of a streamed body (a put, or a part of an upload) is read, the request
 //! is refused if it gives no `Content-Length` and the backend needs the length to stream
 //! ([`Backend::needs_length`](crate::Backend::needs_length): an S3 tier does, and would hold the
@@ -268,6 +271,7 @@
 //! of its own (`OciDrain`, which the binary begins with this one). Its late requests are counted in
 //! `tierstore_oci_drain_late_requests_total`.
 
+mod ack;
 #[cfg(test)]
 mod ack_tests;
 mod admission;
@@ -326,6 +330,7 @@ mod conditional_date_tests;
 #[cfg(test)]
 mod conditional_delete_tests;
 mod config;
+mod config_ack;
 #[cfg(test)]
 mod config_ack_tests;
 mod config_cache;
@@ -524,6 +529,7 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::Backend;
 
+pub use ack::AckLevel;
 pub use gc::GcKey;
 pub use keys::AccessKey;
 use keys::Role;
@@ -887,7 +893,8 @@ impl Server {
     /// The answer to a request: a probe (`/healthz`, `/readyz`, `/usagez`, `/metricz`) on a host
     /// that is not a bucket's, or else, once its signature or presigned grant and the role's
     /// permission are checked, the bucket and key resolved from the host or the path, and the
-    /// checks of the body's hashes and limits set up, what `dispatch` answers.
+    /// checks of the body's hashes and limits set up, what `dispatch` answers, naming the level
+    /// of acknowledgement a write reached when it asked for one or its policy sets one (`ack`).
     async fn respond<B>(&self, parts: &Parts, body: B) -> Result<Answer, S3Error>
     where
         B: hyper::body::Body + Send,
@@ -957,8 +964,10 @@ impl Server {
             (None, Role::Full) => ops::Writes::Full,
             (None, _) => ops::Writes::Creates,
         };
-        self.dispatch(parts, target, &query, reader, check, writes)
-            .await
+        let cache = self.config.cache.as_ref().map(LocalCache::config);
+        let acked = ack::level_of(cache, &parts.method, &target, &parts.headers)?;
+        let answer = self.dispatch(parts, target, &query, reader, check, writes);
+        Ok(ack::stamped(answer.await?, acked))
     }
 
     /// The answer to a health or readiness probe, which are not signed.

@@ -276,7 +276,7 @@ use bytes::Bytes;
 use tokio::sync::Semaphore;
 
 use crate::journal::is_reserved;
-use crate::server::lock;
+use crate::server::{AckLevel, lock};
 use crate::{
     Backend, BodyDigests, ByteRange, Clock, Error, Listed, Meta, OpenUpload, Opened, PartBody,
     PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, StoreCopy, TreeDigest, UploadedPart,
@@ -409,6 +409,14 @@ pub struct CacheConfig {
     /// `Unsupported`. The binary sets the front's `cache_writes` from the same setting, so that
     /// the front does not refuse the writes either.
     pub write_through: bool,
+    /// The level a write reaches once the upstream has acknowledged it
+    /// (`local_cache.upstream_level`): `Hot` unless the upstream is the final store. The S3 front
+    /// names it in the answer to a write that asks for a level, and refuses one that asks for more
+    /// (see `server::ack`).
+    pub upstream_level: AckLevel,
+    /// The prefix of each policy and the level of acknowledgement it sets (`policy.ack`), if it
+    /// sets one; the longest prefix that holds a key decides.
+    pub acks: Vec<(String, Option<AckLevel>)>,
     /// The most keys a read-only cache remembers it deleted or replaced through the upstream
     /// (see the module `hold`). Past it the cache is emptied when it takes the lock.
     pub forget_limit: usize,

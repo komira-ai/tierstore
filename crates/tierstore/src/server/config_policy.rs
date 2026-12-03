@@ -2,7 +2,9 @@
 
 use serde::Deserialize;
 
+use super::ack::AckLevel;
 use super::config::{ConfigError, invalid};
+use super::config_ack::check_policy_levels;
 use crate::journal::RESERVED_PREFIXES;
 
 /// `[[policy]]`: what is done with the keys under a prefix.
@@ -13,10 +15,22 @@ pub(super) struct Policy {
     /// Whether to keep the keys under the prefix in the local cache. Only a build node has one.
     #[serde(default)]
     pub cache: bool,
+    /// The level of acknowledgement of the writes under the prefix, a floor (see `config_ack`):
+    /// none, a write's answer is what it was before levels.
+    #[serde(default)]
+    pub ack: Option<AckLevel>,
+    /// Who writes the keys under the prefix: `"node"`, this node alone, which opens the prefix to
+    /// write-behind; none, any node.
+    #[serde(default)]
+    pub writers: Option<String>,
+    /// The order group of the policy: none, its own.
+    #[serde(default)]
+    pub order: Option<String>,
 }
 
-/// Refuses the policies that are duplicates, overlap or name a reserved prefix, and those that
-/// ask for a cache when the shape has none (`caching` says whether it has).
+/// Refuses the policies that are duplicates, overlap or name a reserved prefix, those that ask for
+/// a cache when the shape has none (`caching` says whether it has), and those whose levels of
+/// acknowledgement the table of legal combinations refuses (`check_policy_levels`).
 pub(super) fn check_policies(policies: &[Policy], caching: bool) -> Result<(), ConfigError> {
     for (at, policy) in policies.iter().enumerate() {
         let key = format!("policy[{at}]");
@@ -38,6 +52,7 @@ pub(super) fn check_policies(policies: &[Policy], caching: bool) -> Result<(), C
             let why = "a node without [local_cache] keeps no cache: give it [local_cache]";
             return Err(invalid(&format!("{key}.cache"), why));
         }
+        check_policy_levels(policy, &key, caching)?;
         for (before, other) in policies.iter().enumerate().take(at) {
             let (theirs, ours) = (other.prefix.as_str(), prefix);
             if theirs == ours {

@@ -308,8 +308,8 @@ async fn an_unknown_level_is_400() {
 
 /// Asserts that a write with no header, under no policy level, is today's write on a file with
 /// and without `[local_cache.outbox]`: the same status and the same answer headers, none of them
-/// `x-tierstore-ack`, the object at the upstream; the table changes nothing the start makes, and
-/// the start makes no directory of it.
+/// `x-tierstore-ack`, the object at the upstream; the table changes nothing in the settings the
+/// file makes, and neither loading the file nor opening the cache makes a directory of it.
 #[tokio::test]
 async fn a_put_with_no_level_is_exactly_todays_put() {
     let scratch = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "ack-outbox-dir");
