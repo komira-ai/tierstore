@@ -11,8 +11,6 @@ coverage_gate["coverage-gate"]
 fsbench["fsbench"]
 objstore_conformance["objstore-conformance"]
 objstore_s3["objstore-s3"]
-readbench["readbench"]
-storebench["storebench"]
 tierstore["tierstore"]
 tierstore_blackbox["tierstore-blackbox"]
 tierstore_budget["tierstore-budget"]
@@ -42,16 +40,6 @@ tsfuse["tsfuse"]
 xtask["xtask"]
 fsbench --> tsfuse
 objstore_conformance --> objstore_s3
-readbench --> tierstore
-readbench --> tierstore_budget
-readbench --> tierstore_entry
-readbench --> tierstore_fetch
-readbench --> tierstore_fetch_api
-readbench --> tierstore_format
-readbench --> tierstore_hashpool
-readbench --> tierstore_list
-readbench --> tierstore_plan
-storebench --> objstore_s3
 tierstore --> objstore_s3
 tierstore --> tierstore_budget
 tierstore --> tierstore_entry
@@ -164,27 +152,7 @@ A library in `crates/objstore-s3`.
 
 - Depends on: none
 - Its tests also depend on: `tierstore-testkit`
-- Used by: `objstore-conformance`, `storebench`, `tierstore`, `tierstore-blackbox`, `tierstore-measure`
-
-## readbench
-
-`readbench`: the farm validation of tierstore's read path (`docs/design/fetch-cache-serve.md`, row T10b of section 18; the results are in `docs/measurements/2026-11-t10b.md`).
-
-A library and binary in `crates/readbench`.
-
-- Depends on: `tierstore`, `tierstore-budget`, `tierstore-entry`, `tierstore-fetch`, `tierstore-fetch-api`, `tierstore-format`, `tierstore-hashpool`, `tierstore-list`, `tierstore-plan`
-- Its tests also depend on: `tierstore-testkit`
-- Used by: none
-
-## storebench
-
-`storebench`: the measurements of the storage-tier design that need no tier code (design `docs/design/fetch-cache-serve.md`, section 16 C, task T0-F-a).
-
-A library and binary in `crates/storebench`.
-
-- Depends on: `objstore-s3`
-- Its tests also depend on: `tierstore-testkit`
-- Used by: none
+- Used by: `objstore-conformance`, `tierstore`, `tierstore-blackbox`, `tierstore-measure`
 
 ## tierstore
 
@@ -194,7 +162,7 @@ A library and binary in `crates/tierstore`.
 
 - Depends on: `objstore-s3`, `tierstore-budget`, `tierstore-entry`, `tierstore-evict`, `tierstore-fetch`, `tierstore-fetch-api`, `tierstore-format`, `tierstore-hashpool`, `tierstore-journal`, `tierstore-list`, `tierstore-metrics`, `tierstore-mount-client`, `tierstore-mount-server`, `tierstore-plan`, `tierstore-tree`, `tierstore-trees-api`, `tsfuse`
 - Its tests also depend on: `objstore-conformance`, `tierstore-testkit`
-- Used by: `readbench`, `tierstore-blackbox`, `tierstore-docgen`, `tierstore-node`
+- Used by: `tierstore-blackbox`, `tierstore-docgen`, `tierstore-node`
 
 ## tierstore-blackbox
 
@@ -214,7 +182,7 @@ A library in `crates/tierstore-budget`.
 
 - Depends on: `tierstore-fetch`, `tierstore-fetch-api`, `tierstore-format`, `tierstore-metrics`
 - Its tests also depend on: none
-- Used by: `readbench`, `tierstore`
+- Used by: `tierstore`
 
 ## tierstore-docgen
 
@@ -234,7 +202,7 @@ A library in `crates/tierstore-entry`.
 
 - Depends on: `tierstore-fetch-api`, `tierstore-journal`
 - Its tests also depend on: `tierstore-format`, `tierstore-harness`, `tierstore-testkit`
-- Used by: `readbench`, `tierstore`, `tierstore-tree`
+- Used by: `tierstore`, `tierstore-tree`
 
 ## tierstore-evict
 
@@ -254,7 +222,7 @@ A library in `crates/tierstore-fetch`.
 
 - Depends on: `tierstore-fetch-api`, `tierstore-format`, `tierstore-metrics`
 - Its tests also depend on: none
-- Used by: `readbench`, `tierstore`, `tierstore-budget`
+- Used by: `tierstore`, `tierstore-budget`
 
 ## tierstore-fetch-api
 
@@ -264,7 +232,7 @@ A library in `crates/tierstore-fetch-api`.
 
 - Depends on: `tierstore-format`
 - Its tests also depend on: none
-- Used by: `readbench`, `tierstore`, `tierstore-budget`, `tierstore-entry`, `tierstore-evict`, `tierstore-fetch`, `tierstore-harness`, `tierstore-hashpool`, `tierstore-journal`, `tierstore-list`, `tierstore-metrics`, `tierstore-mount-client`, `tierstore-mount-server`, `tierstore-plan`, `tierstore-store-api`, `tierstore-tree`
+- Used by: `tierstore`, `tierstore-budget`, `tierstore-entry`, `tierstore-evict`, `tierstore-fetch`, `tierstore-harness`, `tierstore-hashpool`, `tierstore-journal`, `tierstore-list`, `tierstore-metrics`, `tierstore-mount-client`, `tierstore-mount-server`, `tierstore-plan`, `tierstore-store-api`, `tierstore-tree`
 
 ## tierstore-format
 
@@ -274,7 +242,7 @@ A library in `crates/tierstore-format`.
 
 - Depends on: none
 - Its tests also depend on: none
-- Used by: `readbench`, `tierstore`, `tierstore-budget`, `tierstore-fetch`, `tierstore-fetch-api`, `tierstore-harness`, `tierstore-index`, `tierstore-journal`, `tierstore-metrics`, `tierstore-store-api`
+- Used by: `tierstore`, `tierstore-budget`, `tierstore-fetch`, `tierstore-fetch-api`, `tierstore-harness`, `tierstore-index`, `tierstore-journal`, `tierstore-metrics`, `tierstore-store-api`
 
 ## tierstore-harness
 
@@ -294,7 +262,7 @@ A library in `crates/tierstore-hashpool`.
 
 - Depends on: `tierstore-fetch-api`
 - Its tests also depend on: none
-- Used by: `readbench`, `tierstore`
+- Used by: `tierstore`
 
 ## tierstore-index
 
@@ -324,7 +292,7 @@ A library in `crates/tierstore-list`.
 
 - Depends on: `tierstore-fetch-api`
 - Its tests also depend on: `tierstore`, `tierstore-testkit`
-- Used by: `readbench`, `tierstore`, `tierstore-blackbox`, `tierstore-tree`
+- Used by: `tierstore`, `tierstore-blackbox`, `tierstore-tree`
 
 ## tierstore-measure
 
@@ -394,7 +362,7 @@ A library in `crates/tierstore-plan`.
 
 - Depends on: `tierstore-fetch-api`
 - Its tests also depend on: `tierstore-format`
-- Used by: `readbench`, `tierstore`
+- Used by: `tierstore`
 
 ## tierstore-store-api
 
