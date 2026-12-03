@@ -445,3 +445,34 @@ async fn a_blob_a_fill_kept_is_pinned_by_the_sha256_of_its_bytes() {
     assert!(!super::blob_path(&rig.config.path, &pack.blobs[1].0).exists());
     assert_eq!(rig.cache.unpin(MOUNT, "tree-a"), Ok(1));
 }
+
+/// Asserts that a second tree that pins the blobs a first tree pins is pinned for them, not
+/// refused, and the gauge of the edges counts both: three blobs, two trees, 6 edges; when the first
+/// tree unpins, the blobs stay pinned by the second and the gauge reads 3. It would catch a pin
+/// refused for the number of edges, which lets a blob a running job needs be evicted once the other
+/// tree unpins.
+#[tokio::test]
+async fn a_second_tree_pins_the_blobs_of_the_first_and_keeps_them_when_the_first_unpins() {
+    let rig = small("tpins-edges", 1000);
+    let blobs = filled(&rig, 3, 10).await;
+    let all = PinAnswer {
+        pinned: 3,
+        refused: 0,
+        absent: 0,
+    };
+    assert_eq!(rig.cache.pin(MOUNT, "t1", &blobs).unwrap(), all);
+    assert_eq!(rig.cache.pin(MOUNT, "t2", &blobs).unwrap(), all);
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_pin_edges 6\n")
+    );
+
+    assert_eq!(rig.cache.unpin(MOUNT, "t1"), Ok(3));
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_pin_edges 3\n")
+    );
+    assert_eq!(rig.cache.pin(MOUNT, "t2", &blobs).unwrap(), all);
+}

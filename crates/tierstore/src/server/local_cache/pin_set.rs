@@ -61,6 +61,8 @@ struct Pin {
 pub(super) struct PinSet {
     by_blob: HashMap<String, Pin>,
     by_owner: BTreeMap<Arc<Owner>, BTreeSet<String>>,
+    /// The pairs of an owner and a blob it pins: the blobs of `by_owner` summed.
+    edges: usize,
     /// The bytes of the blobs that any owner pins.
     bytes: u64,
     /// Whether the set changed since [`PinSet::saved`].
@@ -91,6 +93,11 @@ impl PinSet {
         self.bytes
     }
 
+    /// The edges of the set: the pairs of an owner and a blob it pins.
+    pub(super) fn edges(&self) -> usize {
+        self.edges
+    }
+
     /// The owners that pin `hex`, for a caller that replaces the object and pins the new one for
     /// them (see [`PinSet::pin`]).
     pub(super) fn owners_of(&self, hex: &str) -> Vec<Owner> {
@@ -106,8 +113,10 @@ impl PinSet {
     }
 
     /// Pins `hex`, an object of `size` bytes (none if the cache does not hold it), for `owner`,
-    /// unless that takes the pinned bytes over `limit`. A blob that another tree pins already
-    /// costs nothing more.
+    /// unless that takes the pinned bytes over `limit`. A blob that another tree pins already costs
+    /// no bytes, and a blob the owner pins already costs nothing. The edges are counted, never
+    /// bounded: a pin refused for want of room could leave a blob a running job needs to be
+    /// evicted once the other owner unpins it.
     pub(super) fn pin(
         &mut self,
         owner: &Owner,
@@ -123,13 +132,16 @@ impl PinSet {
             .get_key_value(owner)
             .map_or_else(|| Arc::new(owner.clone()), |(known, _)| Arc::clone(known));
         if let Some(pin) = self.by_blob.get_mut(hex) {
-            if pin.owners.insert(Arc::clone(&shared)) {
-                self.dirty = true;
-                self.by_owner
-                    .entry(shared)
-                    .or_default()
-                    .insert(hex.to_owned());
+            if pin.owners.contains(&shared) {
+                return Pinned::Yes;
             }
+            let _ = pin.owners.insert(Arc::clone(&shared));
+            self.dirty = true;
+            self.edges += 1;
+            self.by_owner
+                .entry(shared)
+                .or_default()
+                .insert(hex.to_owned());
             return Pinned::Yes;
         }
         let Some(total) = self.bytes.checked_add(size).filter(|total| *total <= limit) else {
@@ -137,6 +149,7 @@ impl PinSet {
         };
         self.bytes = total;
         self.dirty = true;
+        self.edges += 1;
         let owners = BTreeSet::from([Arc::clone(&shared)]);
         self.by_blob.insert(hex.to_owned(), Pin { size, owners });
         self.by_owner
@@ -152,6 +165,7 @@ impl PinSet {
             return 0;
         };
         self.dirty = true;
+        self.edges -= blobs.len();
         for hex in &blobs {
             let emptied = self.by_blob.get_mut(hex).is_some_and(|pin| {
                 pin.owners.remove(owner);
@@ -189,7 +203,7 @@ impl PinSet {
         self.bytes -= pin.size;
         for owner in pin.owners {
             let emptied = self.by_owner.get_mut(&owner).is_some_and(|blobs| {
-                blobs.remove(hex);
+                self.edges -= usize::from(blobs.remove(hex));
                 blobs.is_empty()
             });
             if emptied {

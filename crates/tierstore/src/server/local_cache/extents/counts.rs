@@ -35,6 +35,8 @@ pub(in crate::server::local_cache) struct ExtentCounters {
     pub promotions: AtomicU64,
     /// Entries removed by the eviction pass.
     pub evictions: AtomicU64,
+    /// Requests refused with `busy` because the table held its most flights.
+    pub flights_refused: AtomicU64,
     /// Fills that left nothing, by reason.
     failures: [AtomicU64; LABELS.len()],
 }
@@ -65,11 +67,17 @@ impl ExtentCounters {
     }
 
     /// The text for `/metricz`, with the gauges measured now.
-    pub(in crate::server::local_cache) fn render(&self, entries: u64, bytes: u64) -> String {
+    pub(in crate::server::local_cache) fn render(
+        &self,
+        entries: u64,
+        bytes: u64,
+        flights: u64,
+    ) -> String {
         let mut text = String::new();
         let plain = [
             ("tierstore_cache_extent_entries", "gauge", entries),
             ("tierstore_cache_extent_bytes", "gauge", bytes),
+            ("tierstore_cache_extent_flights", "gauge", flights),
             (
                 "tierstore_cache_extent_fills_total",
                 "counter",
@@ -99,6 +107,11 @@ impl ExtentCounters {
                 "tierstore_cache_extent_evictions_total",
                 "counter",
                 read(&self.evictions),
+            ),
+            (
+                "tierstore_cache_extent_flights_refused_total",
+                "counter",
+                read(&self.flights_refused),
             ),
         ];
         for (name, kind, value) in plain {

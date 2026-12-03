@@ -106,6 +106,7 @@ use super::process::Source;
 use super::provider::check::CheckUpstream;
 use super::provider::{self, Provider, ProviderFlags};
 use super::put_ingest::PutIngest;
+use super::start_times::StartTimes;
 use super::stop_watcher::{oci_cut_note, serve_fronts, serve_oci, stop_watcher};
 #[cfg(any(target_os = "macos", test))]
 use super::treefs::{NfsServed, NfsService};
@@ -337,6 +338,7 @@ pub(super) async fn serve_cache_on(
     imaging: Imaging<'_>,
 ) -> Result<Drained, Error> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let times = StartTimes::new(Arc::clone(&clock));
     let mut config = server_config(&settings.front, Arc::clone(&clock), true)?;
     // The front's flags and files are checked before the cache is opened, as the storage node's.
     let oci = oci_setup_of(&settings.oci, &config, true)?;
@@ -350,8 +352,10 @@ pub(super) async fn serve_cache_on(
         |_| -> Arc<dyn Backend> { Arc::new(CheckUpstream::new(Arc::clone(&upstream))) },
     );
     let cache = open(&settings.cache, &upstream, &disk, &run).await?;
+    times.done("opening the local cache");
     // Kept until the fronts have drained: dropping it commits and folds the new cache's entries.
     let _read_path = for_build_node(settings, &cache, &disk)?;
+    times.done("starting the read path");
     if settings.cache.write_through {
         config.cache_writes = true;
     }
@@ -368,6 +372,7 @@ pub(super) async fn serve_cache_on(
         put_ingest: settings.put_ingest.as_deref(),
         system,
         imaging,
+        times,
     };
     // On the heap: the serving of a node is a large future, and a caller's stack is not.
     Box::pin(serve_front(
@@ -414,6 +419,8 @@ pub(super) struct Fronts<'a> {
     /// What the node gets from its system: the service manager, and the mount of the `fs`
     /// interface, which is got before the sockets of the fronts and left after they drain.
     pub(super) system: OnSystem,
+    /// The times of the steps of the start, said as each ends and at ready.
+    pub(super) times: StartTimes,
     /// The hand-over to the next image of the program, of a build node ([`next_image`]).
     pub(super) imaging: Imaging<'a>,
 }
@@ -497,6 +504,7 @@ pub(super) async fn serve_front(
             )
         })?;
     config.trees.clone_from(&trees);
+    fronts.times.done("reading the trees");
     let OnSystem {
         #[cfg(target_os = "linux")]
         service,
@@ -534,11 +542,13 @@ pub(super) async fn serve_front(
     // says why the node is not ready until the watch makes the mount.
     #[cfg(any(target_os = "macos", test))]
     let nfs_served: Option<NfsServed> = match nfs {
-        Some(service) => Some(
-            service
+        Some(service) => {
+            let started = service
                 .start((cache.clone(), trees.clone()), fs_handed)
-                .await?,
-        ),
+                .await?;
+            fronts.times.done("getting the mount");
+            Some(started)
+        }
         None => None,
     };
     #[cfg(not(any(target_os = "macos", test)))]
@@ -565,6 +575,7 @@ pub(super) async fn serve_front(
                 s3: &s3,
                 oci: &oci_listen,
                 lock: &lock_path,
+                times: &fronts.times,
             };
             let stores = (cache.clone(), trees.clone());
             let taken = Box::pin(take_mount_and_sockets(
@@ -579,6 +590,7 @@ pub(super) async fn serve_front(
             let Some((served, sockets)) = taken else {
                 return Ok(Drained { abandoned: 0 });
             };
+            fronts.times.done("getting the mount");
             (Some(served), sockets)
         }
         None => (None, None),
@@ -596,6 +608,7 @@ pub(super) async fn serve_front(
     let ready_check = nfs_check.or_else(|| served.as_ref().and_then(Served::ready_check));
     #[cfg(not(target_os = "linux"))]
     let ready_check = nfs_check;
+    config.blocking = Some(Arc::clone(crate::blocking::slots()));
     let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check, Source::own());
     let got = handed.map(|taken| Got::Taken(Box::new(taken))).or(sockets);
     let fronts_bound = async {
@@ -618,7 +631,10 @@ pub(super) async fn serve_front(
         lock,
         follow,
     } = match fronts_bound.await {
-        Ok(bound) => bound,
+        Ok(bound) => {
+            fronts.times.done("binding the fronts");
+            bound
+        }
         Err(why) => {
             // The mount was served: it is left, as at a stop, for the next start.
             #[cfg(target_os = "linux")]
@@ -668,6 +684,7 @@ pub(super) async fn serve_front(
         }
     };
     let stop = stopped_by(stop, offer);
+    let _ = fronts.times.ready();
     ready(addresses);
     #[cfg(target_os = "linux")]
     if let Some(served) = &served {

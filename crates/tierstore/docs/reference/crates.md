@@ -428,7 +428,7 @@ A library in `crates/tierstore-tree`.
 
 ## tierstore-trees-api
 
-The wire contract of the jobscheduler mount provider that tierstore serves on a Unix socket: `provider`, `proto/jobscheduler/provider/v1/provider.proto`, package `jobscheduler.provider.v1`.
+The wire contract of the mount provider that tierstore serves on a Unix socket: `provider`, `proto/tierstore/mount/v1/mount.proto`, package `tierstore.mount.v1`.
 
 A library in `crates/tierstore-trees-api`.
 

@@ -140,6 +140,26 @@ pub(in crate::server::local_cache) fn scan(root: &Path, whole: &HashSet<&str>) -
     scanned
 }
 
+/// The names of the data files of the entries under `root`, each in its own place, unchecked.
+pub(in crate::server::local_cache) fn names(root: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for first in children(&root.join(EXTENTS)) {
+        for second in children(&first) {
+            let found = children(&second).into_iter().filter_map(|path| {
+                let hex = data_name(&path)?;
+                (data_of(root, &hex) == path).then_some(hex)
+            });
+            names.extend(found);
+        }
+    }
+    names
+}
+
+/// The entry `hex` under `root` as the scan reads it, if it is usable.
+pub(in crate::server::local_cache) fn found_at(root: &Path, hex: &str) -> Option<Found> {
+    read(root, hex, false)
+}
+
 /// The paths in `dir`; none if it cannot be read.
 fn children(dir: &Path) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();

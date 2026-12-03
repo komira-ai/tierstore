@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read as _;
 use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
@@ -102,16 +102,44 @@ type Flight = Shared<BoxFuture<'static, Result<(), RangeError>>>;
 /// The pack, the first byte, the end and the digest of a flight.
 type FlightKey = (String, u64, u64, String);
 
+/// The most flights that run at once, over all packs. A flight is a task that waits for a permit of
+/// `fill_socket_concurrency` (16 by default) and then reads, so the flights past those that read
+/// are parked requests: the farm's few thousand store requests a minute, each a fill of a second
+/// or two, are a hundred flights at most, and while the upstream stalls each waits up to
+/// `fill_socket_wait` (60 s), so 80 new ranges a second park about 4,800. A flight holds about
+/// 1.5 KiB and the parts of a fill of parts, up to a couple of thousand of about 130 bytes, so
+/// 8,192 flights are 12 MiB of single-range flights and 2 GiB at the worst of a pack's groups of
+/// parts.
+pub(super) const FLIGHTS_MAX: usize = 8192;
+
 /// The flights, the counters and the lock of the writes of sidecars.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(in crate::server::local_cache) struct ExtentState {
     pub(super) flights: Mutex<HashMap<FlightKey, Flight>>,
+    /// The most flights the table holds: a request that would start another is refused.
+    pub(super) flights_max: AtomicUsize,
     pub counters: ExtentCounters,
     /// Held while a sidecar is written, so that the last to write has the latest ranges.
     writing: Mutex<()>,
 }
 
+impl Default for ExtentState {
+    fn default() -> Self {
+        Self {
+            flights: Mutex::new(HashMap::new()),
+            flights_max: AtomicUsize::new(FLIGHTS_MAX),
+            counters: ExtentCounters::default(),
+            writing: Mutex::new(()),
+        }
+    }
+}
+
 impl ExtentState {
+    /// The flights in the table now.
+    pub(in crate::server::local_cache) fn flights_running(&self) -> u64 {
+        locked(&self.flights).len() as u64
+    }
+
     /// Whether a fill of a range is running.
     pub(in crate::server::local_cache) fn filling(&self) -> bool {
         !locked(&self.flights).is_empty()
@@ -140,6 +168,8 @@ enum Entered {
     Behind(Flight),
     /// This request started the flight.
     Started(Flight),
+    /// The table holds [`FLIGHTS_MAX`] flights: nothing was started.
+    Refused,
 }
 
 /// A flight's place in the table, taken out when it is dropped (the fill ended, panicked or was
@@ -256,6 +286,9 @@ impl Inner {
 
     /// Fills what `wanted` names unless it is held: the flight of it, joined if one runs.
     async fn fill_wanted(self: &Arc<Self>, name: &Name, wanted: &Wanted) -> Result<(), RangeError> {
+        // An entry loaded from the saved index takes the ranges its manifest says before a fill
+        // adds to them and writes them (`loaded`).
+        let _ = self.check_loaded_name(name).await;
         loop {
             if self.wanted_held(name, wanted).await? {
                 bump(&self.extents.counters.held);
@@ -268,12 +301,20 @@ impl Inner {
                 }
                 Entered::Behind(running) => drop(running.await),
                 Entered::Started(started) => return started.await,
+                Entered::Refused => {
+                    bump(&self.extents.counters.flights_refused);
+                    return Err(RangeError::Busy);
+                }
             }
         }
     }
 
     /// Whether every part of `wanted` is in the cache, each counted as used.
-    async fn wanted_held(&self, name: &Name, wanted: &Wanted) -> Result<bool, RangeError> {
+    async fn wanted_held(
+        self: &Arc<Self>,
+        name: &Name,
+        wanted: &Wanted,
+    ) -> Result<bool, RangeError> {
         for (start, end, _) in &wanted.parts {
             if !self.range_held(name, *start, *end).await? {
                 return Ok(false);
@@ -284,7 +325,12 @@ impl Inner {
 
     /// Whether `[start, end)` of the pack `name` is in the cache, whole in `obj/` or in an entry
     /// by extents, counted as used.
-    async fn range_held(&self, name: &Name, start: u64, end: u64) -> Result<bool, RangeError> {
+    async fn range_held(
+        self: &Arc<Self>,
+        name: &Name,
+        start: u64,
+        end: u64,
+    ) -> Result<bool, RangeError> {
         let whole = locked(&self.index).get(&name.hex).map(|entry| entry.size);
         if let Some(size) = whole {
             if end > size {
@@ -308,7 +354,8 @@ impl Inner {
         Ok(covered)
     }
 
-    /// The flight of the range: the one that runs, or the one this request starts. The task is
+    /// The flight of the range: the one that runs, or the one this request starts, or none when
+    /// the table is full. The task is
     /// spawned after the table is unlocked, with the flight's place made before, so that a spawn
     /// that drops the task at once drops the place where it does not lock the table.
     fn range_flight(self: &Arc<Self>, name: &Name, wanted: &Wanted) -> Entered {
@@ -343,6 +390,9 @@ impl Inner {
             };
             if let Some((_, running)) = flights.iter().find(|(other, _)| overlaps(other)) {
                 return Entered::Behind(running.clone());
+            }
+            if flights.len() >= self.extents.flights_max.load(Ordering::Relaxed) {
+                return Entered::Refused;
             }
             let _ = flights.insert(key.clone(), done.clone());
         }
@@ -611,7 +661,7 @@ impl Inner {
             return;
         }
         let from = files::data_of(&self.config.path, hex);
-        let hashing = tokio::task::spawn_blocking({
+        let hashing = crate::blocking::work({
             let from = from.clone();
             move || hash_file(&from)
         });
@@ -660,7 +710,8 @@ impl Inner {
         }
     }
 
-    /// Links the file of the entry into `obj/` with its sidecar, on a thread that may block.
+    /// Links the file of the entry into `obj/` with its sidecar, on a thread of the blocking pool
+    /// (the work lane).
     async fn publish_whole(
         self: &Arc<Self>,
         hex: &str,
@@ -670,7 +721,7 @@ impl Inner {
     ) -> std::io::Result<Published> {
         let (inner, hex, from) = (Arc::clone(self), hex.to_owned(), from.to_owned());
         let text = serde_json::to_vec(sidecar)?;
-        let publishing = tokio::task::spawn_blocking(move || {
+        let publishing = crate::blocking::work(move || {
             // The mode of an object of `obj/`, set on the file before it has a second name.
             std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o444))?;
             let root = &inner.config.path;
@@ -730,11 +781,12 @@ impl Inner {
     }
 }
 
-/// Runs `job` on a thread that may block; a job that panicked is `aborted`.
+/// Runs `job` on a thread of the blocking pool, once it holds a slot of the work lane; a job that
+/// panicked is `aborted`.
 async fn blocking<T: Send + 'static>(
     job: impl FnOnce() -> std::io::Result<T> + Send + 'static,
 ) -> Result<T, RangeError> {
-    let done = tokio::task::spawn_blocking(job).await;
+    let done = crate::blocking::work(job).await;
     done.map_or(Err(RangeError::Aborted), |ended| Ok(ended?))
 }
 

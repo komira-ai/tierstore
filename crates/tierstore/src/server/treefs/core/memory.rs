@@ -44,6 +44,10 @@
 //! (`core/lists.rs`, [`Core::say_memory`]). A tree that is a list also leaves memory before it is
 //! idle when the cap needs its room (`Core::make_room`), with the steps of [`Core::drop_idle`].
 //!
+//! The idle trees together keep at most `MOST_IDLE_TREE_BYTES` of heap: after a read of a tree
+//! and at each sweep, the idle tree named longest ago leaves first until they fit, and an
+//! attached tree or one a request is on never leaves for it (`core/idle_cap.rs`).
+//!
 //! Every read of a tree after the first in this process is said on stderr at info, with its
 //! entries, its time, and the requests that waited for it. A read that took
 //! [`SLOW_READ_MS`] or more is said at warn, and so is a read that failed, the first too, once in
@@ -114,8 +118,9 @@ pub(in crate::server::treefs) struct Reads {
     running: Mutex<HashMap<u64, Arc<Flight>>>,
     /// The requests waiting now for a read another request is making.
     waiting: AtomicU64,
-    /// The tree numbers read in this process at least once, and how many times.
-    done: Mutex<HashMap<u64, u64>>,
+    /// The tree numbers read in this process at least once, and how many times, up to
+    /// [`MOST_READ_COUNTS`](super::bounded::MOST_READ_COUNTS) trees (`core/bounded.rs`).
+    pub(super) done: super::bounded::ReadCounts,
     /// Makes the next read that leads panic once it has read, before it ends: for the test of
     /// a read that stops.
     #[cfg(test)]
@@ -234,6 +239,8 @@ impl Core {
         let _ = locked(&self.reads.running).remove(&number);
         *locked(&ending.flight.ended) = Some(read.clone());
         ending.flight.changed.notify_all();
+        // The tree is held by `read` here, so it is not taken out for the bound it may pass.
+        let _ = self.try_trim_idle();
         let waited = ending.flight.waited.load(Ordering::Acquire);
         let line = said((&digest, number), &read, (times, took, waited));
         match line {
@@ -255,10 +262,7 @@ impl Core {
 
     /// Counts a read of the tree `number` in this process; how many there have been of it.
     pub(super) fn read_done(&self, number: u64) -> u64 {
-        let mut done = locked(&self.reads.done);
-        let times = done.entry(number).or_insert(0);
-        *times += 1;
-        *times
+        self.reads.done.add(number)
     }
 
     /// Waits for the read of `flight` and gives its end.
@@ -290,7 +294,7 @@ impl Core {
     /// The times the tree `number` was read in this process.
     #[cfg(test)]
     pub(super) fn times_read(&self, number: u64) -> u64 {
-        locked(&self.reads.done).get(&number).copied().unwrap_or(0)
+        self.reads.done.get(number)
     }
 
     /// Keeps the tree `digest`, numbered `number`, in memory, unless it is there already: the one
@@ -453,7 +457,8 @@ impl Core {
         self.lists.idle(gone.iter().map(|gone| &gone.loaded));
         let dropped = gone.len();
         gone.into_iter().for_each(|gone| self.free(gone));
-        dropped
+        // The idle trees that are left are kept under their byte bound (`core/idle_cap.rs`).
+        dropped + self.trim_idle()
     }
 }
 

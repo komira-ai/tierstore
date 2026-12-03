@@ -3,10 +3,14 @@
 //! the head of a request (`header_timeout`) or to finish the TLS handshake of the OCI front
 //! (`oci_handshake_timeout`), the listen backlog and the pauses of the accept loops and of the
 //! closing door, the pieces a streamed put holds, the most connections and reads of objects the
-//! front holds at once, the S3 multipart sizes and queue depth, and the sizes in which a `dir`
-//! tier copies and reads.
+//! front holds at once, the S3 multipart sizes and queue depth, the sizes in which a `dir`
+//! tier copies and reads, the longest blob the front reads to verify a pin index entry
+//! (`pin_verify_max_bytes`, `ops::pins`), and the most blocking threads the process runs
+//! (`max_blocking_threads`, `crate::blocking`).
 //!
-//! Each has the value that was a constant of the code before it was a key as its default, a range
+//! Each has the value that was a constant of the code before it was a key as its default (the pin
+//! check came with its key, whose default is `PIN_VERIFY_MAX_BYTES`; the cap of the blocking
+//! threads with its key, whose default is 64 where tokio's own is 512), a range
 //! that a value outside is refused with (naming the key), and, where two keys depend on each
 //! other, a check of the pair. They are in `[server]`, a table that the release before this one
 //! reads and warns of the keys it does not know (see `config_unknown`), so a file with these keys
@@ -14,6 +18,7 @@
 
 use std::time::Duration;
 
+use crate::blocking::BlockingThreads;
 use crate::dir::{COPY_CHUNK, READ_CHUNK};
 use crate::s3::CHUNKS_WAITING;
 
@@ -43,6 +48,12 @@ pub struct IoTuning {
     pub max_connections: usize,
     /// `server.max_concurrent_reads`: the most GETs of objects the S3 front streams at once.
     pub max_concurrent_reads: usize,
+    /// `server.pin_verify_max_bytes`: the longest blob the S3 front reads to verify a pin index
+    /// entry.
+    pub pin_verify_max_bytes: u64,
+    /// `server.max_blocking_threads`: the most blocking threads the runtime a start serves on
+    /// runs at once.
+    pub blocking_threads: BlockingThreads,
 }
 
 impl Default for IoTuning {
@@ -54,6 +65,8 @@ impl Default for IoTuning {
             oci_handshake_timeout: OCI_HANDSHAKE,
             max_connections: MAX_CONNECTIONS,
             max_concurrent_reads: MAX_CONCURRENT_READS,
+            pin_verify_max_bytes: PIN_VERIFY_MAX_BYTES,
+            blocking_threads: BlockingThreads::DEFAULT,
         }
     }
 }
@@ -67,6 +80,7 @@ impl IoTuning {
         server.oci_handshake_timeout = self.oci_handshake_timeout;
         server.max_connections = self.max_connections;
         server.max_concurrent_reads = self.max_concurrent_reads;
+        server.pin_verify_max_bytes = self.pin_verify_max_bytes;
     }
 }
 
@@ -74,6 +88,11 @@ const MS: Duration = Duration::from_millis(1);
 const HOUR: Duration = Duration::from_secs(3600);
 /// The most bytes of a chunk or a part buffer a key may ask for: 1 GiB.
 const MOST_BUFFER: u64 = 1 << 30;
+/// The default of `server.pin_verify_max_bytes`: 16 GiB, above the toolchain archives a build
+/// pins.
+pub(super) const PIN_VERIFY_MAX_BYTES: u64 = 16 << 30;
+/// The most `server.pin_verify_max_bytes` may be: 1 TiB.
+const MOST_PIN_VERIFY: u64 = 1 << 40;
 
 /// The size of `server.key`, or `default`, from `low` to `high`, both included.
 fn bytes(
@@ -166,6 +185,15 @@ pub(super) fn io_tuning(
         CHUNKS_WAITING,
         1024,
     )?;
+    let blocking = within(
+        "server",
+        "max_blocking_threads",
+        server
+            .max_blocking_threads
+            .map_or(old.blocking_threads.get(), |threads| threads as usize),
+        BlockingThreads::LEAST,
+        BlockingThreads::MOST,
+    )?;
     client.dir_copy_chunk = usize::try_from(copy).unwrap_or(usize::MAX);
     client.dir_read_chunk = read;
     Ok(IoTuning {
@@ -195,6 +223,14 @@ pub(super) fn io_tuning(
             old.max_concurrent_reads,
             1_000_000,
         )?,
+        pin_verify_max_bytes: bytes(
+            "pin_verify_max_bytes",
+            server.pin_verify_max_bytes,
+            old.pin_verify_max_bytes,
+            (1, MOST_PIN_VERIFY),
+        )?,
+        // `within` held it to the range `new` takes.
+        blocking_threads: BlockingThreads::new(blocking).unwrap_or_default(),
     })
 }
 

@@ -1,6 +1,5 @@
 //! The S3 operations: each is calls to the backend and the answer S3 gives.
 
-use std::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -9,7 +8,6 @@ use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::http::request::Parts;
 use hyper::{Method, StatusCode};
 use objstore_s3::key_rules;
-use tokio::task::JoinError;
 
 use crate::journal::is_reserved;
 use crate::{Error, Meta, Opened, PutAnswer, PutKind, ReadBody, Span, Window};
@@ -18,6 +16,7 @@ use super::Server;
 use super::bucket;
 use super::chunked::Framing;
 use super::delete_objects::DELETE_BODY_LIMIT;
+use super::detached::{detached, joined};
 use super::handover::hand_over;
 use super::list_token;
 use super::listing::{self, Start, UploadsNext};
@@ -43,6 +42,9 @@ mod copy_scoped_tests;
 #[cfg(test)]
 mod copy_tests;
 mod landed;
+mod pins;
+#[cfg(test)]
+mod pins_tests;
 pub(super) mod placed;
 #[cfg(test)]
 mod placed_tests;
@@ -369,29 +371,6 @@ fn conditional(parts: &Parts, key: &str, meta: &Meta) -> Result<Option<Answer>, 
     Ok(None)
 }
 
-/// Runs a call that changes the store to its end on a task of its own. The server drops the
-/// future of a request when the client goes away, and a delete dropped after it removed the
-/// object from one tier would leave it in the other. The completion of a multipart upload is
-/// carried to its end too, so that the parts it joins are not left half joined. (A put does
-/// the same on its own, see `put_streamed`.)
-pub(super) async fn detached<T, F>(call: F) -> Result<T, Error>
-where
-    T: Send + 'static,
-    F: Future<Output = Result<T, Error>> + Send + 'static,
-{
-    joined(tokio::spawn(call).await)
-}
-
-/// What a call run on a task of its own came to: its result, or, if the task panicked or was
-/// cancelled, a failure of the call.
-fn joined<T>(done: Result<Result<T, Error>, JoinError>) -> Result<T, Error> {
-    done.unwrap_or_else(|lost| {
-        Err(Error::Other(format!(
-            "a call to the backend did not finish: {lost}"
-        )))
-    })
-}
-
 /// Whether a put only creates: it has no `If-Match`, and its `If-None-Match` is absent or `*`
 /// (the rule of a scoped key). Which puts stream their body, and how, is decided by
 /// [`conditional::streamed`].
@@ -498,6 +477,14 @@ impl Server {
         let multipart = query.has_any(&MULTIPART);
         if let Some(id) = query.get("versionId") {
             named_version(method, &target, multipart, id)?;
+        }
+        if let ("PUT" | "POST", Target::Object(key)) = (method, &target)
+            && pins::claims(key)
+        {
+            let one_put = method == "PUT" && !multipart;
+            return self
+                .pin_write(parts, key, one_put, reader, check, writes)
+                .await;
         }
         if let ("PUT", Target::Object(key)) = (method, &target)
             && let Some(source) = header(&parts.headers, "x-amz-copy-source")
@@ -719,8 +706,9 @@ impl Server {
     /// carried to its end on a task of its own (see [`detached`]).
     async fn delete_object(&self, key: &str) -> Result<Answer, S3Error> {
         refuse_reserved(key)?;
+        let slot = self.detached_slot()?;
         let (backend, key) = (Arc::clone(&self.backend), key.to_owned());
-        let deleted = detached(async move { backend.delete(&key).await }).await;
+        let deleted = detached(slot, async move { backend.delete(&key).await }).await;
         deleted.map_err(S3Error::from)?;
         Ok(answer(StatusCode::NO_CONTENT, &[], Bytes::new()))
     }

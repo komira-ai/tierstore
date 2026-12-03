@@ -57,6 +57,8 @@ const SERIES: &[&str] = &[
     "tierstore_s3_connections_limit",
     "tierstore_s3_reads_limit",
     "tierstore_s3_bodies_limit",
+    "tierstore_s3_detached_in_flight",
+    "tierstore_s3_detached_refused_total",
 ];
 
 async fn metricz(rig: &Rig) -> Reply {
@@ -255,8 +257,10 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         .collect();
     let bounds = super::bounds::bound_families(0, 0, 0, (0, 0));
     let limits = super::bounds::limit_families(8192, 512, 32);
-    // The source line, two of the drain, nine of the failed puts, then the bounds and limits.
-    let own = 12 + bounds.lines().count() + limits.lines().count();
+    let detached = super::bounds::detached_families(0, 0);
+    // The source line, two of the drain, nine of the failed puts, then the bounds, the limits and
+    // the detached calls.
+    let own = 12 + bounds.lines().count() + limits.lines().count() + detached.lines().count();
     assert_eq!(lines.len(), own, "{}", reply.body);
     for name in ["proxy", "OCI read front", "local cache"] {
         assert!(
@@ -285,7 +289,7 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         let want = format!("tierstore_s3_put_failures_total{{reason=\"{reason}\"}} 0");
         assert_eq!(*line, want);
     }
-    assert_eq!(lines[12..].join("\n") + "\n", bounds + &limits);
+    assert_eq!(lines[12..].join("\n") + "\n", bounds + &limits + &detached);
 }
 
 /// Asserts that a server with a proxy and an OCI front shows both blocks, the proxy's first, each

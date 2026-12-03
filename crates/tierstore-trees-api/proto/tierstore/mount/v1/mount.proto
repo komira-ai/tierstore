@@ -1,17 +1,21 @@
-// The protocol a node-local mount provider serves to the jobscheduler agent of its host
-// (docs/design/mount-providers.md, section 3): gRPC over a Unix socket the provider owns
-// and the host's operator names to the agent (`--mount-provider NAME=SOCKET`). A job's
-// layer or mount names a provider and a ref only that provider reads; the agent asks the
-// provider to begin making the tree as soon as it has the job (Prepare), asks for its
-// directory while it readies the container (Mount), tells it when the job's file system
-// is taken apart (Release), and, once it has started, gives up every source of its own
-// that it did not take back from before (Sweep).
+// The protocol of tierstore's node-local mount provider, package tierstore.mount.v1: gRPC over
+// a Unix socket the provider owns and the host's operator names to its client, the job agent of
+// the host (jobscheduler's agent takes it as `--mount-provider NAME=SOCKET`). A job's layer or
+// mount names a provider and a ref only that provider reads; the agent asks the provider to begin
+// making the tree as soon as it has the job (Prepare), asks for its directory while it readies
+// the container (Mount), tells it when the job's file system is taken apart (Release), and, once
+// it has started, gives up every source of its own that it did not take back from before (Sweep).
 //
-// The file stands alone: it imports nothing, so a provider in another repository copies it
-// as it is. It grows only by additions: a field number is never reused or renumbered, a
-// shipped field is never removed or given another meaning, and a provider ignores a field
-// it does not know. It is compiled apart from package jobscheduler.v1 and is not in that
-// package's descriptor set.
+// The protocol was first written, and is still served, as jobscheduler.provider.v1
+// (komira-ai/jobscheduler, docs/design/mount-providers.md, section 3). tierstore answers the same
+// service on the same socket under that name too, for the agents that call it so: a call of
+// either name is answered by the same code, and the messages are the same bytes on the wire (a
+// message's bytes name no package). The old name is dropped one release after the agents have
+// moved to this one.
+//
+// The file stands alone: it imports nothing, so a client in another repository copies it as it
+// is. It grows only by additions: a field number is never reused or renumbered, a shipped field
+// is never removed or given another meaning, and a provider ignores a field it does not know.
 //
 // Every call is idempotent and names its source in full, so no call depends on the answer
 // to an earlier one:
@@ -32,7 +36,7 @@
 
 syntax = "proto3";
 
-package jobscheduler.provider.v1;
+package tierstore.mount.v1;
 
 // A node-local provider of the trees of jobs' layers and mounts.
 service MountProvider {

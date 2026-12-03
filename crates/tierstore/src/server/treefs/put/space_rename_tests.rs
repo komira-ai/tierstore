@@ -444,3 +444,56 @@ fn a_hold_ends_a_commit_that_waits_for_a_release_at_once() {
         Err(Errno::BUSY)
     );
 }
+
+/// With the most commits at two and both uploads held at the upstream, a third and a fourth
+/// rename are not refused: each runs on its calling thread (its upload held there too, so the
+/// held count reaches four while two commits are counted), and once the uploads are let go each
+/// is answered on that calling thread; the commits counted never pass two.
+#[test]
+fn commits_past_the_limit_run_on_the_calling_thread_and_none_is_refused() {
+    let rig = SpaceRig::new("put-rename-limit");
+    let puts = Arc::clone(&rig.puts);
+    let space = Arc::new(rig.space);
+    space.limit_commits(2);
+    let dir = nonce(&space);
+    for name in ["a", "b", "c", "d"] {
+        staged(&space, dir, &format!("{name}.part"), name.as_bytes());
+    }
+    puts.hold();
+    let admitted = [
+        rename(&space, dir, "a.part", "a"),
+        rename(&space, dir, "b.part", "b"),
+    ];
+    puts.wait_for_held(2);
+    assert_eq!(space.commits_running(), 2);
+    // Each caller's rename returns only when its commit, run on that caller's thread, has ended,
+    // so the answer is already there when the call returns.
+    let callers = ["c", "d"].map(|name| {
+        let space = Arc::clone(&space);
+        thread::spawn(move || {
+            let answer = rename(&space, dir, &format!("{name}.part"), name).try_recv();
+            (answer, thread::current().id())
+        })
+    });
+    puts.wait_for_held(4);
+    assert_eq!(space.commits_running(), 2);
+    puts.let_go();
+    for caller in callers {
+        let (answer, caller_id) = caller.join().unwrap();
+        let (result, on, _) = answer.unwrap();
+        assert_eq!(result, Ok(()));
+        assert_eq!(on, caller_id);
+    }
+    assert!(space.commits_running() <= 2);
+    for answers in admitted {
+        assert_eq!(answers.recv().unwrap().0, Ok(()));
+    }
+    space.drain_commits();
+    assert_eq!(space.commits_running(), 0);
+    for name in ["a", "b", "c", "d"] {
+        assert_eq!(
+            puts.object(&format!("{DIR}/{name}")).unwrap(),
+            name.as_bytes()
+        );
+    }
+}

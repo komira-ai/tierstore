@@ -505,7 +505,7 @@ impl Core {
             digest: digest.to_string(),
             reason,
         };
-        self.state().attachments.fail(number, &failure);
+        self.record_failure(number, &failure);
         failure
     }
 }

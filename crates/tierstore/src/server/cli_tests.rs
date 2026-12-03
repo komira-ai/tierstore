@@ -21,6 +21,8 @@ use super::{
     parse_duration, probe_run_id, read_key, share, tier,
 };
 
+#[path = "cli_tests/blocking.rs"]
+mod blocking;
 #[path = "cli_tests/settings.rs"]
 mod settings;
 #[path = "cli_tests/startup.rs"]

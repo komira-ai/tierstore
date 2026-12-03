@@ -40,6 +40,8 @@ impl Marks {
                         ns.cl[c].poss = 1 << ns.truth();
                         let old_closed = self.cfg.phase == Phase::ActiveMarks;
                         ns.cl[c].pc = match op {
+                            // 4.1 and 5 of hot-tier-at-store-speed.md: nothing is read first.
+                            Op::Put(_) | Op::PutCo(_) if self.cfg.one_wave => Pc::P2 { o: 0, m: 0 },
                             Op::Put(_) => Pc::P1 { h: 0, c: 1, m: 1 },
                             Op::PutCo(_) => Pc::P1 { h: 0, c: 0, m: 0 },
                             Op::PutIm(_) | Op::Get => Pc::G0,
@@ -51,6 +53,7 @@ impl Marks {
                                 }
                             }
                             Op::Delete => Pc::LkCreate,
+                            Op::List if self.cfg.list_hot_first => Pc::Lh,
                             Op::List => Pc::L1 { h: 0, m: 0 },
                             Op::OldPut | Op::OldDelete if old_closed => {
                                 return self.ack_end(ns, c, Resp::Fail503);
@@ -112,10 +115,20 @@ impl Marks {
                 self.ack_end(ns, c, r)
             }),
             Pc::P2 { o, m } => {
-                if o == 0 {
+                let plain = self.cfg.one_wave && matches!(self.op_of(cl), Op::Put(_));
+                if o == 0 && plain {
+                    // 4.1: the object with no condition; it replaces an object or a stub.
+                    self.emit(s, out, Marks::act(w, "one wave: write the object (no condition)"), false, |ns| {
+                        let v = self.value(&ns.cl[c]);
+                        self.hot_land(ns, v);
+                        ns.cl[c].pc = Pc::P2 { o: 1, m };
+                        self.p2_next(ns, c, (1, m))
+                    });
+                } else if o == 0 {
                     self.emit(s, out, Marks::act(w, "wave 2: create the object (create-only)"), false, |ns| {
                         let v = self.value(&ns.cl[c]);
-                        let r = if ns.hot == 0 {
+                        // The store refuses a create-only write over an object or a stub.
+                        let r = if ns.hot == 0 && !ns.stub {
                             self.hot_land(ns, v);
                             1
                         } else {
@@ -128,13 +141,15 @@ impl Marks {
                 if m == 0 {
                     self.emit(s, out, Marks::act(w, "wave 2: create the marker (create-only)"), false, |ns| {
                         let ver = ns.fresh();
+                        // 4.2: the marker sent beside its object names it.
+                        let put = if self.cfg.one_wave { self.value(&ns.cl[c]) } else { 0 };
                         let r = if ns.mk.is_none() {
-                            ns.mk = Some(Mk { st: St::Dirty, gone: false, dirty: true, why: Why::Overwrite, owner: ns.cl[c].id, ver });
+                            ns.mk = Some(Mk { st: St::Dirty, gone: false, dirty: true, why: Why::Overwrite, owner: ns.cl[c].id, ver, put });
                             1
                         } else if (self.cfg.flaw == Flaw::GoneClearedFirst) & ns.mk.is_some_and(|k| k.st == St::Dirty) {
                             // Bump the marker to gone=false before the object has landed.
                             let id = ns.cl[c].id;
-                            ns.mk_put(Mk { st: St::Dirty, gone: false, dirty: true, why: Why::Overwrite, owner: id, ver })?;
+                            ns.mk_put(Mk { st: St::Dirty, gone: false, dirty: true, why: Why::Overwrite, owner: id, ver, put })?;
                             1
                         } else {
                             2
@@ -167,7 +182,8 @@ impl Marks {
                     let ver = ns.fresh();
                     let id = ns.cl[c].id;
                     let gone = self.cfg.bump_keeps_gone && old.gone;
-                    ns.mk_put(Mk { st: St::Dirty, gone, dirty: true, why: Why::Overwrite, owner: id, ver })?;
+                    let put = if self.cfg.cas_keeps_put { old.put } else { 0 };
+                    ns.mk_put(Mk { st: St::Dirty, gone, dirty: true, why: Why::Overwrite, owner: id, ver, put })?;
                     self.ack_end(ns, c, Resp::Ok)
                 } else {
                     ns.cl[c].pc = Pc::Pm0;
@@ -178,7 +194,7 @@ impl Marks {
                 if ns.mk.is_none() {
                     let ver = ns.fresh();
                     let id = ns.cl[c].id;
-                    ns.mk = Some(Mk { st: St::Dirty, gone: false, dirty: true, why: Why::Overwrite, owner: id, ver });
+                    ns.mk = Some(Mk { st: St::Dirty, gone: false, dirty: true, why: Why::Overwrite, owner: id, ver, put: 0 });
                     self.ack_end(ns, c, Resp::Ok)
                 } else {
                     ns.cl[c].pc = Pc::Pm0;
@@ -288,7 +304,7 @@ impl Marks {
                 if ns.mk.is_none() {
                     let ver = ns.fresh();
                     let id = ns.cl[c].id;
-                    ns.mk = Some(Mk { st: St::Want, gone: false, dirty: false, why: Why::CopyBack, owner: id, ver });
+                    ns.mk = Some(Mk { st: St::Want, gone: false, dirty: false, why: Why::CopyBack, owner: id, ver, put: 0 });
                 }
                 self.end_op(ns, c);
                 Ok(())
@@ -334,33 +350,46 @@ impl Marks {
                 }
             }),
             Pc::DHead => self.emit(s, out, Marks::act(w, "HEAD hot under the lock"), false, |ns| {
-                ns.cl[c].pc = Pc::DGone { present: ns.hot != 0 };
+                ns.cl[c].pc = Pc::DGone { e: ns.hot, present: ns.hot != 0 || ns.stub };
                 Ok(())
             }),
-            Pc::DGone { present } => self.emit(s, out, Marks::act(w, "write gone=true into the lock (CAS)"), false, |ns| {
+            Pc::DGone { e, present } => self.emit(s, out, Marks::act(w, "write gone=true into the lock (CAS)"), false, |ns| {
                 let ln = ns.cl[c].ln;
                 let id = ns.cl[c].id;
                 match ns.mk {
                     Some(m) if m.ver == ln && self.cfg.flaw != Flaw::DeleteGoneLate => {
                         let ver = ns.fresh();
-                        ns.mk_put(Mk { gone: true, ver, owner: id, ..m })?;
+                        let put = if self.cfg.cas_keeps_put { m.put } else { 0 };
+                        ns.mk_put(Mk { gone: true, ver, owner: id, put, ..m })?;
                         ns.cl[c].ln = ver;
                         ns.cl[c].lg = true;
                     }
                     _ => {}
                 }
                 if present {
-                    ns.cl[c].pc = Pc::DDel;
+                    ns.cl[c].pc = Pc::DDel { e };
                 } else {
                     self.ack(ns, c, Resp::Ok)?;
                     ns.cl[c].pc = Pc::Rel { k: 1 + u8::from(self.cfg.flaw == Flaw::DeleteNoMarker) };
                 }
                 Ok(())
             }),
-            Pc::DDel => {
-                self.emit(s, out, Marks::act(w, "hot DELETE (plain) under the lock"), false, |ns| {
+            Pc::DDel { e } => {
+                let label = if self.cfg.cond_delete {
+                    "hot DELETE (If-Match what the HEAD found) under the lock"
+                } else {
+                    "hot DELETE (plain) under the lock"
+                };
+                self.emit(s, out, Marks::act(w, label), false, |ns| {
                     self.need_lock(ns, c, "hot DELETE")?;
-                    ns.hot = 0;
+                    // 4.3: the If-Match DELETE fails when a put landed since the HEAD (the HEAD's
+                    // version is gone, or the stub it found was replaced); the delete took effect
+                    // when it wrote gone, so it answers 204 all the same and its release keeps gone.
+                    let found = if e != 0 { ns.hot == e } else { ns.hot == 0 && ns.stub };
+                    if !self.cfg.cond_delete || found {
+                        ns.hot = 0;
+                        ns.stub = false;
+                    }
                     self.ack(ns, c, Resp::Ok)?;
                     ns.cl[c].pc = Pc::Rel { k: 1 + u8::from(self.cfg.flaw == Flaw::DeleteNoMarker) };
                     Ok(())
@@ -452,6 +481,31 @@ impl Marks {
                     }
                 }
             }),
+            Pc::Lh => self.emit(s, out, Marks::act(w, "LIST wave 1: hot page"), false, |ns| {
+                if ns.hot != 0 {
+                    let v = ns.hot;
+                    self.finish_read(ns, c, v, false)
+                } else {
+                    ns.cl[c].pc = Pc::Lw { m: 0, c: 0 };
+                    Ok(())
+                }
+            }),
+            Pc::Lw { m, c: cc } => {
+                if m == 0 {
+                    self.emit(s, out, Marks::act(w, "LIST wave 2: marker page (in parallel with cold)"), false, |ns| {
+                        let v = if ns.mk.is_some() { 2 } else { 1 };
+                        ns.cl[c].pc = Pc::Lw { m: v, c: cc };
+                        self.lw_next(ns, c, (v, cc))
+                    });
+                }
+                if cc == 0 {
+                    self.emit(s, out, Marks::act(w, "LIST wave 2: cold page (in parallel with the marker page)"), false, |ns| {
+                        let v = ns.cold + 1;
+                        ns.cl[c].pc = Pc::Lw { m, c: v };
+                        self.lw_next(ns, c, (m, v))
+                    });
+                }
+            }
             Pc::L4 => self.emit(s, out, Marks::act(w, "LIST: marker vanished, cold HEAD decides"), false, |ns| {
                 let v = ns.cold;
                 self.finish_read(ns, c, v, false)
@@ -468,13 +522,14 @@ impl Marks {
                             1 => true,
                             _ => lg,
                         };
+                        let put = if self.cfg.cas_keeps_put { m.put } else { 0 };
                         if k == 2 {
-                            ns.mk_put(Mk { st: St::Clearing, gone, dirty: false, why: m.why, owner: id, ver })?;
+                            ns.mk_put(Mk { st: St::Clearing, gone, dirty: false, why: m.why, owner: id, ver, put })?;
                             ns.cl[c].ln = ver;
                             ns.cl[c].pc = Pc::RelDel;
                             Ok(())
                         } else {
-                            ns.mk_put(Mk { st: St::Dirty, gone, dirty: true, why: m.why, owner: id, ver })?;
+                            ns.mk_put(Mk { st: St::Dirty, gone, dirty: true, why: m.why, owner: id, ver, put })?;
                             self.finish(ns, c)
                         }
                     }

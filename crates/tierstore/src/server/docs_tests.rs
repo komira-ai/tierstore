@@ -95,8 +95,7 @@ const FOREIGN_FLAGS: &[&str] = &[
 /// Flags of the binary the pages need not name.
 const UNDOCUMENTED_FLAGS: &[&str] = &[];
 
-/// The keys of `[server]` and `[hot_store]` that never had a flag, so are in no entry of `KEYS`:
-/// every page set must name each.
+/// `[server]` and `[hot_store]` keys that never had a flag (no entry of `KEYS`): pages name each.
 const FLAGLESS_KEYS: &[&str] = &[
     "server.s3_connect_timeout",
     "server.s3_min_bytes_per_sec",
@@ -111,8 +110,10 @@ const FLAGLESS_KEYS: &[&str] = &[
     "server.door_look",
     "server.put_pieces_queued",
     "server.oci_handshake_timeout",
+    "server.pin_verify_max_bytes",
     "server.max_connections",
     "server.max_concurrent_reads",
+    "server.max_blocking_threads",
     "server.s3_chunks_waiting",
     "server.dir_copy_chunk",
     "server.dir_read_chunk",
@@ -206,8 +207,7 @@ struct Doc {
 struct Code {
     flags: BTreeSet<String>,
     keys: BTreeSet<String>,
-    /// The keys of `[local_cache]`, which have no flag and so are not in `keys`: every page must
-    /// name each.
+    /// The keys of `[local_cache]`, which have no flag and so are not in `keys`: pages name each.
     cache_keys: BTreeSet<String>,
     /// The keys of `[[policy]]`, which a page may name.
     policy_keys: BTreeSet<String>,

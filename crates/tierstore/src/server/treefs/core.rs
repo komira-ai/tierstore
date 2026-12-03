@@ -232,7 +232,9 @@ pub(in crate::server) struct Core {
     /// The trees in memory, read with no lock (`core/loaded.rs`).
     trees: Trees,
     /// The path of each directory above the fs locations that a lookup found, by inode number.
-    dirs: Mutex<HashMap<u64, String>>,
+    dirs: bounded::KnownDirs,
+    /// The permits of the reads of trees of manifests (`core/bounded.rs`).
+    tree_reads: bounded::TreeReads,
     /// Held by an attach, a restore and a detach for the work that changes the table of tree
     /// numbers or the attachments (and their file), and by a lookup that attaches a tree: so that
     /// `Core::hold` waits for that work and none starts after it, and two of them never write the
@@ -263,6 +265,9 @@ pub(in crate::server) struct Core {
     /// with the token of its thread: a detach removes the entry, and a thread whose token is no
     /// longer the tree's has been replaced and stops.
     prefetching: Mutex<HashMap<u64, Arc<()>>>,
+    /// The prefetch threads that run, and the prefetches refused for want of a slot
+    /// (`core/prefetch.rs`).
+    prefetch_threads: prefetch::Threads,
     /// The reads of trees that run now, which every request for the same tree waits for
     /// (`core/memory.rs`).
     reads: Reads,
@@ -340,7 +345,8 @@ impl Core {
                 attachments: Attachments::new(runtime_dir),
             }),
             trees: Trees::default(),
-            dirs: Mutex::new(HashMap::new()),
+            dirs: bounded::KnownDirs::default(),
+            tree_reads: bounded::TreeReads::default(),
             lifecycle: Mutex::new(()),
             pins: PinLocks::new(),
             freeing: RwLock::new(()),
@@ -348,6 +354,7 @@ impl Core {
             restoring: restore::Restoring::default(),
             live: live::Announcement::default(),
             prefetching: Mutex::new(HashMap::new()),
+            prefetch_threads: prefetch::Threads::new(prefetch::MOST_PREFETCHES),
             reads: Reads::default(),
             sweeper: Mutex::new(None),
             #[cfg(any(target_os = "linux", test))]
@@ -889,9 +896,12 @@ impl Core {
 #[cfg(any(target_os = "linux", test))]
 mod adopt;
 mod blob;
+mod bounded;
 mod fetched;
 #[cfg(any(target_os = "linux", test))]
 mod handles;
+mod holders;
+mod idle_cap;
 mod implicit;
 mod lists;
 mod live;

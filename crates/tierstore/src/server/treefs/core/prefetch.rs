@@ -6,10 +6,19 @@
 //! a prefetch never takes more than the permits a job's own open would wait for. It stops at the
 //! next blob when the tree is no longer attached, and pins what it has filled in batches, so that
 //! a tree of many files is not many requests.
+//!
+//! At most [`MOST_PREFETCHES`] of these threads run at once: a slot is taken before the thread
+//! is made, and an attach that finds none is answered as ever and its tree is not prefetched (its
+//! opens fill on demand), counted in the refusals of the holder `prefetch_threads`
+//! (`local_cache/fs_holders.rs`). A thread remembers the blobs of its last [`BATCH`] only, so
+//! that it holds no set that grows with the tree; a blob repeated farther apart than that is asked
+//! again, which is idempotent.
 
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use crate::server::local_cache::fs_holders::Holder;
 use crate::server::local_cache::opens::Source;
 use crate::tree_manifest::{EntryKind, TreeDigest};
 
@@ -19,23 +28,107 @@ use super::{Core, Loaded, locked};
 /// pin).
 const BATCH: usize = 512;
 
+/// The most prefetch threads that run at once. Each holds a thread of about 80 KB resident and
+/// the blobs of its last batch; there is one for each attached tree that asked for `prefetch =
+/// "all"`, and a node has about 150 runs at a time, so 256 is one for every run and more, and
+/// about 20 MB of threads.
+pub(super) const MOST_PREFETCHES: usize = 256;
+
+/// The prefetch threads that run, and the prefetches not started for want of a slot.
+#[derive(Debug)]
+pub(super) struct Threads {
+    running: AtomicUsize,
+    limit: AtomicUsize,
+    refused: AtomicU64,
+}
+
+impl Threads {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            running: AtomicUsize::new(0),
+            limit: AtomicUsize::new(limit),
+            refused: AtomicU64::new(0),
+        }
+    }
+}
+
+/// A slot of a prefetch thread, given back when it is dropped.
+struct Slot(Arc<Core>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .prefetch_threads
+            .running
+            .fetch_sub(1, Ordering::AcqRel);
+        self.0.report_prefetch();
+    }
+}
+
 impl Core {
-    /// Starts the prefetch of the tree `number` on a thread of its own, unless one runs for it.
+    /// A slot for one more prefetch thread, or none (counted as refused) when the most are running.
+    fn take_prefetch_slot(self: &Arc<Self>) -> Option<Slot> {
+        let threads = &self.prefetch_threads;
+        let limit = threads.limit.load(Ordering::Acquire);
+        let taken = threads
+            .running
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+                (running < limit).then_some(running + 1)
+            });
+        if taken.is_err() {
+            let _ = threads.refused.fetch_add(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Slot(Arc::clone(self)))
+    }
+
+    /// Tells the node the prefetch threads that run, their limit and the prefetches refused.
+    fn report_prefetch(&self) {
+        let threads = &self.prefetch_threads;
+        self.report_holder(
+            Holder::PrefetchThreads,
+            (
+                threads.running.load(Ordering::Acquire),
+                threads.limit.load(Ordering::Acquire),
+            ),
+            threads.refused.load(Ordering::Acquire),
+        );
+    }
+}
+
+impl Core {
+    /// Starts the prefetch of the tree `number` on a thread of its own, unless one runs for it or
+    /// [`MOST_PREFETCHES`] threads run: then the tree is not prefetched, and the refusal counted.
     pub(super) fn start_prefetch(self: &Arc<Self>, number: u64) {
         let token = Arc::new(());
-        match locked(&self.prefetching).entry(number) {
-            Entry::Occupied(_) => return,
-            Entry::Vacant(vacant) => {
-                let _ = vacant.insert(Arc::clone(&token));
+        let slot = {
+            let mut marked = locked(&self.prefetching);
+            if marked.contains_key(&number) {
+                return;
             }
-        }
+            let slot = self.take_prefetch_slot();
+            if slot.is_some() {
+                let _ = marked.insert(number, Arc::clone(&token));
+            }
+            slot
+        };
+        self.report_prefetch();
+        let Some(slot) = slot else {
+            return;
+        };
         let core = Arc::clone(self);
+        let mine = Arc::clone(&token);
+        // A thread that cannot be made gives back its slot (dropped with the closure) and its
+        // marker, so that the next attach of the tree tries again.
         let _ = std::thread::Builder::new()
             .name("fs-prefetch".to_owned())
             .spawn(move || {
-                core.prefetch(number, &token);
-                core.finish_prefetch(number, &token);
-            });
+                let _slot = slot;
+                core.prefetch(number, &mine);
+                core.finish_prefetch(number, &mine);
+            })
+            .map_err(|_| self.finish_prefetch(number, &token));
     }
 
     /// Removes the marker of the tree `number` if it is the one of `token`: a thread that a detach
@@ -68,6 +161,10 @@ impl Core {
         let Ok(loaded) = self.tree(number) else {
             return;
         };
+        // The blobs seen since the set was last emptied, at most BATCH: a blob named again within
+        // them is filled once. A blob repeated farther apart than that is asked again, which is
+        // the cost of holding no set that grows with the tree; the repeat ask is idempotent (a
+        // blob already filled or pinned is answered at once).
         let mut seen = HashSet::new();
         let mut batch = Vec::new();
         let entries = (0..loaded.tree.len() as u32).filter_map(|index| loaded.tree.entry(index));
@@ -81,6 +178,9 @@ impl Core {
             else {
                 continue;
             };
+            if seen.len() >= BATCH {
+                seen.clear();
+            }
             if *size == 0 || !seen.insert(*digest) || loaded.pinned.contains(digest) {
                 continue;
             }
@@ -144,6 +244,12 @@ impl Core {
         let _ = locked(&self.prefetching).insert(number, Arc::clone(&token));
         self.prefetch(number, &token);
         self.finish_prefetch(number, &token);
+    }
+
+    /// Makes the most prefetch threads that run at once `limit`.
+    #[cfg(test)]
+    pub(in crate::server::treefs) fn limit_prefetches(&self, limit: usize) {
+        self.prefetch_threads.limit.store(limit, Ordering::Release);
     }
 
     /// The trees a prefetch thread is working on.

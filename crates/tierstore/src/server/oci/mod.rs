@@ -96,6 +96,7 @@
 
 mod auth;
 mod body;
+mod bounds;
 mod listener;
 mod manifest;
 mod metrics;
@@ -111,6 +112,8 @@ mod upstream;
 mod auth_tests;
 #[cfg(test)]
 mod body_tests;
+#[cfg(test)]
+mod bounds_tests;
 #[cfg(test)]
 mod create_only_tests;
 #[cfg(test)]

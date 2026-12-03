@@ -76,7 +76,8 @@ fn serve_put(
         put.commit_deadline,
         clock.clone(),
         Arc::new(std::thread::sleep),
-    );
+    )
+    .reporting_as(core.mount_id());
     let space = PutSpace::new(
         store,
         uploader,
@@ -437,11 +438,16 @@ impl Running {
     /// the readers stopped the mount would answer nothing for that long. A request that takes the lifecycle lock (a lookup that attaches a
     /// tree) can still wait for the unpins, as a detach decided in the meantime waits for them under
     /// that lock. What begins after this first wait is waited for after the stop, as before.
+    ///
+    /// Each step says on stderr how long it took: the successor's start waits for all of them.
     pub(super) fn quiesce(&self) {
+        let mut steps = Steps::new(Arc::new(MonotonicClock::new()));
         if let Some(put) = self.core.put() {
             put.drain_uploads();
         }
+        steps.done("the hand-over's wait for the uploads that run");
         self.core.wait_freeing();
+        steps.done("the hand-over's wait for the unpins");
         let mut parts = locked(&self.parts);
         parts.control.pause();
         parts.serving.stop_reading();
@@ -449,6 +455,7 @@ impl Running {
         // detached (an unpin of a tree the successor pinned again) until a resume.
         self.core.hold(true);
         hand_put(&self.core, &self.settings.runtime_dir, true);
+        steps.done("the hand-over's stop of the readers");
     }
 
     /// Answers again after [`Running::quiesce`]: a hand-over that did not complete.

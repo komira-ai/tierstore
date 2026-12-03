@@ -2,13 +2,20 @@
 //! over it, and the read of a tree through `std::fs`.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::stream;
+use http_body_util::{BodyExt as _, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::service::service_fn;
+use hyper::{HeaderMap, Request, Response};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tierstore_testkit::dir::TestDir;
 use tierstore_trees_api::provider::v1::MountResponse;
 use tokio::sync::Notify;
@@ -699,4 +706,91 @@ async fn a_node_whose_read_ahead_queue_is_full_passes_the_check() {
     let said = checked(&served).await.expect("the check passes");
     assert!(said.starts_with("the mount provider at "), "{said}");
     assert_eq!(served.rig.bench.store.sizes().0, 0);
+}
+
+/// Asserts that the hook's client names the service by tierstore's package, `tierstore.mount.v1`,
+/// in the path of every call of the mount check (`Prepare`, `Mount`, `Release`), as a provider that
+/// keeps the path of each call it is sent sees it. Catches a hook left on the package the service
+/// was first served under, which a provider answers only until that name is dropped.
+#[tokio::test]
+async fn the_hooks_calls_name_the_tierstore_package() {
+    let (_dir, socket, paths) = provider(framed(&MountResponse::default()).unwrap());
+    let answers = tokio::task::spawn_blocking(move || {
+        let client = ProviderSocket::new("/".into(), ProviderTimes::default());
+        (
+            client.prepare(&socket, 0, &TREES[0].key()),
+            client.mount(&socket, 0),
+            client.release(&socket, 0),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(answers, (Ok(()), Ok(PathBuf::new()), Ok(())));
+    let paths: Vec<String> = paths.lock().unwrap().clone();
+    assert_eq!(
+        paths,
+        [
+            "/tierstore.mount.v1.MountProvider/Prepare",
+            "/tierstore.mount.v1.MountProvider/Mount",
+            "/tierstore.mount.v1.MountProvider/Release",
+        ]
+    );
+}
+
+/// The paths of the calls a stand-in provider was sent, in the order they came.
+type Paths = Arc<Mutex<Vec<String>>>;
+
+/// A stand-in provider listening on `provider.sock` in a new directory, which answers every call
+/// with `answer` (a whole gRPC answer, frame and all) and status OK in the trailers: the directory
+/// (which removes the socket with it), the socket and the paths of the calls it is sent.
+fn provider(answer: Bytes) -> (TestDir, PathBuf, Paths) {
+    let (dir, socket) = TestDir::for_socket(
+        &[
+            &std::env::temp_dir(),
+            Path::new(tierstore_testkit::dir::SHORT_ROOT),
+        ],
+        "hook-provider",
+        "provider.sock",
+    );
+    let listener = tokio::net::UnixListener::bind(&socket).expect("the stand-in provider binds");
+    let paths = Paths::default();
+    let kept = Arc::clone(&paths);
+    drop(tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.expect("a connection");
+            let (answer, kept) = (answer.clone(), Arc::clone(&kept));
+            let service = service_fn(move |request: Request<Incoming>| {
+                answered(request, answer.clone(), Arc::clone(&kept))
+            });
+            drop(tokio::spawn(
+                hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service),
+            ));
+        }
+    }));
+    (dir, socket, paths)
+}
+
+/// The frames of an answer of the stand-in provider.
+type Frames = stream::Iter<std::vec::IntoIter<Result<Frame<Bytes>, Infallible>>>;
+
+/// The stand-in provider's answer to `request`, whose path it keeps in `paths`: `answer`, then
+/// status OK in the trailers.
+async fn answered(
+    request: Request<Incoming>,
+    answer: Bytes,
+    paths: Paths,
+) -> Result<Response<StreamBody<Frames>>, Infallible> {
+    let path = request.uri().path().to_owned();
+    let _ = request.into_body().collect().await.expect("a body");
+    paths.lock().expect("paths").push(path);
+    let mut trailers = HeaderMap::new();
+    let _ = trailers.insert("grpc-status", "0".parse().expect("a header"));
+    let frames = vec![Ok(Frame::data(answer)), Ok(Frame::trailers(trailers))];
+    let mut response = Response::new(StreamBody::new(stream::iter(frames)));
+    let _ = response.headers_mut().insert(
+        "content-type",
+        "application/grpc".parse().expect("a header"),
+    );
+    Ok(response)
 }

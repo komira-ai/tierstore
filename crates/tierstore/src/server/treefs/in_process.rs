@@ -23,11 +23,12 @@
 //! # Threads
 //!
 //! The core is called on blocking threads (the FUSE readers, the blocking tasks of the NFS
-//! frontend), never on a thread of the runtime. A request that awaits the cache (a fill, a span, a
-//! put) runs as a task on the runtime of the cache, and its caller waits for the answer on a
-//! channel, no longer than the wait above; the fill or the put is a task of its own, which goes on
-//! when its caller stops waiting. The other requests wait for the write role the same way and then call the
-//! cache or the tree store on the caller's thread.
+//! frontend, which run in the wait lane of `crate::blocking`), never on a thread of the runtime.
+//! A request that awaits the cache (a fill, a span, a put) runs as a task on the runtime of the
+//! cache, and its caller waits for the answer on a channel, no longer than the wait above; the
+//! fill or the put is a task of its own, which goes on when its caller stops waiting. The other
+//! requests wait for the write role the same way and then call the cache or the tree store on
+//! the caller's thread.
 //!
 //! # Checks
 //!
@@ -484,7 +485,9 @@ impl InProcess {
             Report::Attached(attach) => self.cache.tree_attached(attach),
             Report::Fetched(fetches) => self.cache.manifests_fetched(&fetches),
             Report::Levels(levels) => self.cache.tree_levels(levels),
+            Report::Bounds(bounds) => self.cache.fs_bounds_reported(bounds),
             Report::Descriptors(descriptors) => self.cache.descriptors_reported(descriptors),
+            Report::Holder(holder) => self.cache.holder_reported(holder),
             Report::Opens(opens) => self.cache.opens_reported(*opens),
             Report::TreeLists(lists) => self.cache.tree_lists_reported(lists),
             Report::Requests(requests) => self.cache.requests_reported(*requests),

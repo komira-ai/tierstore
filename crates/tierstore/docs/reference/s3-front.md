@@ -74,6 +74,16 @@ Stores the object from the body of the request as it arrives: create-only, or fo
 
 The backend's call runs on a task of its own, so that a client that goes away after the whole body was handed over leaves the put to be carried to its end, with its entry; a client that goes away before that ends the stream with an error, and nothing is stored.
 
+### PutObject of a pin index entry
+
+`PUT /{bucket}/{key} where the key is pins/{kind}/{hex}`, answered by `Server::pin_write` (`crates/tierstore/src/server/ops/pins.rs`).
+
+A `PUT` or `POST` of `key`, a key of the pin index (`claims`): the entry is stored, create-only, once the blob it names hashes to the pin (module docs). `one_put` is whether the request is a `PUT` that is not a part of a multipart upload.
+
+**Errors**
+
+The refusals of the module docs, the refusals of the body's own hashes and limits, the errors of the store's read of the blob and of its write of the entry.
+
 ### CopyObject and UploadPartCopy
 
 `PUT /{bucket}/{key} with x-amz-copy-source`, answered by `Server::copy` (`crates/tierstore/src/server/ops/copy.rs`).
