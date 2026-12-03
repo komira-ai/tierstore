@@ -122,7 +122,8 @@ async fn a_directory_bucket_whose_session_is_refused_fails_with_the_refusal_and_
 
 /// Asserts that a store of a directory bucket that is given no key pair to require signs its
 /// CreateSession for `s3express` (the service takes it by the scope alone), and that a request with
-/// a session the service has since taken for expired is refused `400 ExpiredToken`.
+/// a session the service has since taken for expired is refused `400 ExpiredToken`: a GET with
+/// the code in its body, a HEAD, whose answer has no body, with the status alone.
 #[tokio::test]
 async fn a_request_with_a_session_the_service_has_expired_is_refused() {
     let s3 = FakeS3::start().await;
@@ -131,10 +132,17 @@ async fn a_request_with_a_session_the_service_has_expired_is_refused() {
     let store = S3Store::new(config(&s3, DIRECTORY)).unwrap();
     round_trip(&store).await;
     s3.set_time(1_900_000_000 + 300);
-    let expired = store.len(&key("dir/object")).await.unwrap_err();
+    let object = key("dir/object");
+    let range = ByteRange::new(0, 1).unwrap();
+    let expired = store.get_range(&object, range).await.unwrap_err();
     assert_eq!(
         expired.to_string(),
         "store answered 400 ExpiredToken: ExpiredToken"
+    );
+    let expired = store.len(&object).await.unwrap_err();
+    assert_eq!(
+        expired.to_string(),
+        "store answered 400 with no S3 error code (no error body)"
     );
 }
 
