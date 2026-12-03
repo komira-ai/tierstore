@@ -39,7 +39,6 @@ fn every_case_has_its_name() {
         names,
         [
             "start-without-fs",
-            "pin-index",
             "t1-cycles",
             "t2-placements",
             "t3-stall",
@@ -63,7 +62,7 @@ fn every_case_has_its_name() {
 async fn every_case_passes_against_a_healthy_node() {
     for case in Case::ALL
         .into_iter()
-        .filter(|case| !matches!(case, Case::NoFs | Case::PinIndex | Case::Switch))
+        .filter(|case| !matches!(case, Case::NoFs | Case::Switch))
     {
         let mut model = Model::healthy();
         let out = against(case, &mut model).await;
@@ -143,7 +142,7 @@ async fn a_release_that_keeps_the_place_fails_t1_and_t2() {
 
     for case in Case::ALL
         .into_iter()
-        .filter(|case| !matches!(case, Case::NoFs | Case::PinIndex | Case::Switch))
+        .filter(|case| !matches!(case, Case::NoFs | Case::Switch))
     {
         let out = against(case, &mut keeps()).await;
         assert!(
@@ -598,8 +597,8 @@ async fn a_tree_that_comes_past_its_deadline_fails() {
     );
 }
 
-/// Asserts that a tree the cases cannot make (a shape out of bounds) fails each case that makes one
-/// as a failure of the rig, naming the shape, before anything is asked of the node.
+/// Asserts that a tree the cases cannot make (a shape out of bounds) fails each case as a
+/// failure of the rig, naming the shape, before anything is asked of the node.
 #[tokio::test]
 async fn a_tree_that_cannot_be_made_fails_the_case() {
     let params = Params {
@@ -608,8 +607,7 @@ async fn a_tree_that_cannot_be_made_fails_the_case() {
         disk_files: 0,
         ..Params::defaults()
     };
-    // The case of the pin index makes no tree.
-    for case in Case::ALL.into_iter().filter(|case| *case != Case::PinIndex) {
+    for case in Case::ALL {
         let mut model = Model::healthy();
         let out = with(case, &mut model, &params).await;
         assert_eq!(out.failures.len(), 1, "{}: {:?}", case.name(), out.failures);

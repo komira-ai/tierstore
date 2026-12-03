@@ -7,10 +7,10 @@
 use std::time::Duration;
 
 use super::{EntryReconciler, StepReport};
-use crate::Error;
 use crate::deadline::millis;
 use crate::entry::{Created, Take};
 use crate::journal::RESERVED_PREFIXES;
+use crate::{Error, ListCursor};
 
 impl EntryReconciler {
     /// Whether the sweep is due at `now` on the monotonic clock: a new leader sweeps at once, and
@@ -19,7 +19,9 @@ impl EntryReconciler {
         self.sweep_at.is_none_or(|at| now >= at)
     }
 
-    /// Lists the hot tier and adopts each object older than the grace (by the time the hot tier
+    /// Lists the hot tier, a page at a time in its own order, each page resumed by the cursor of
+    /// the one before (a directory bucket lists unsorted and refuses `start-after`), and adopts
+    /// each object older than the grace (by the time the hot tier
     /// gave it, against the wall clock of the settings) that has no cold object and no entry. The
     /// cold tier is asked about one object per `1 / stray_rate` seconds (rounded up to a whole
     /// microsecond), on the loop's own wait. A failed call ends the sweep, which is due again at
@@ -30,15 +32,14 @@ impl EntryReconciler {
         let oldest = self.config.base.clock.now().saturating_sub(grace);
         let rate = u64::from(self.config.stray_rate.max(1));
         let pause = Duration::from_micros(1_000_000_u64.div_ceil(rate));
-        let mut after: Option<String> = None;
+        let mut from: Option<ListCursor> = None;
         loop {
-            let listing = self.hot.list_page("", after.as_deref(), page_size);
+            let listing = self.hot.list_from("", from.as_ref(), page_size);
             let page = match listing.await {
                 Ok(page) => page,
                 Err(error) => return report.failed.push(error),
             };
-            let last = page.len() < page_size;
-            for object in &page {
+            for object in &page.objects {
                 let reserved = RESERVED_PREFIXES
                     .iter()
                     .any(|prefix| object.key.starts_with(prefix));
@@ -52,10 +53,10 @@ impl EntryReconciler {
                     Err(error) => return report.failed.push(error),
                 }
             }
-            if last {
-                break;
+            match page.next {
+                Some(next) => from = Some(next),
+                None => break,
             }
-            after = page.last().map(|object| object.key.clone());
         }
         if let Err(error) = self.abort_abandoned(report).await {
             return report.failed.push(error);

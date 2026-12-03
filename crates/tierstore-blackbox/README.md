@@ -17,7 +17,8 @@ Four programs:
 - `tierstore-mac-check`, the driver of the black-box test of the release's macOS build on a farm
   Mac ([The Mac check](#the-mac-check)).
 - `tierstore-bench`, the passthrough bench: one client through a node and the same client straight
-  to its upstream ([The passthrough bench](#the-passthrough-bench)).
+  to its upstream ([The passthrough bench](#the-passthrough-bench)); with `--pass heap`, the heap
+  bench ([The heap bench](#the-heap-bench)).
 
 ## The node
 
@@ -30,16 +31,15 @@ in `t3-stall` (above the Prepares that arrive, so that every one is placed).
 
 The mount is made with `allow_other`, which tierstore always asks for and which a user other than
 root gets only by `/etc/fuse.conf`, so a case that mounts needs `/dev/fuse` and a right to mount
-with it. `start-without-fs` and `pin-index` alone have no `fs` interface in their node files, and so no
-mount provider either (tierstore refuses a file with a provider and no `fs` interface), and need
-neither: they run as an ordinary user with no capabilities and no network.
+with it. `start-without-fs` alone has no `fs` interface in its node file, and so no mount provider
+either (tierstore refuses a file with a provider and no `fs` interface), and needs neither: it runs
+as an ordinary user with no capabilities and no network.
 
 What each case needs of the host it runs on:
 
 | case | mount (`/dev/fuse`, and `CAP_SYS_ADMIN` or a setuid `fusermount3` with `user_allow_other`) | more |
 |---|---|---|
 | `start-without-fs` | no | nothing: an ordinary user, the package unpacked |
-| `pin-index` | no | nothing: an ordinary user, the package unpacked; the node file says `local_cache.write_through = true` |
 | `t1-cycles`, `t2-placements` | yes | - |
 | `t3-stall`, `upstream-errors` | yes | the node's pid, for its resident memory |
 | `restart` | yes | to kill the node and start it again on the same files |
@@ -63,7 +63,6 @@ later, by a Prepare and a Mount again, for at most the agent's budget for a tree
 | case | what it does | passes when | the failure it is the test of |
 |---|---|---|---|
 | `start-without-fs` | a node with no `fs` interface and no mount provider, started first: its `/readyz`, a read through its S3 front of a pack in the upstream, then a Prepare | `/readyz` answers 200; the front serves the pack's bytes from the upstream; the Prepare has no answer | a package that cannot start, or serve its cache, as an ordinary user without its mount |
-| `pin-index` | a node with no `fs` interface whose cache writes through to the upstream: a blob put through its S3 front as `cas/l/<sha256>`, then pin index entries `pins/sha512/<hex>` whose body is that SHA-256: a wrong pin, an entry for a blob never stored, the right pin, and the right pin again | the wrong pin and the missing blob are each refused 409 `PinNotVerified` and leave no entry; the right pin is stored, again answered as stored, and reads back its value | a front that stores a pin index entry it did not verify by hashing the blob with the pin's algorithm (a release before the check) |
 | `t1-cycles` (T1) | 2,100 cycles, one after another, of Prepare, Mount, read, Release of a tree of 16 files of 4 KiB, at the node's defaults | every step of every cycle succeeds at its first ask; no placement is left 60 s after the last Release | placements that a Release does not free: the cycle after `trees.max_placements` (1,025) is refused |
 | `t2-placements` (T2) | 1,024 sources prepared, mounted and read (held, as running jobs hold their trees), then a burst of 64 more Prepares, a Mount of each, then the Releases of the held 1,024 | each Mount of the burst is "unavailable" for too many placements (none succeeds, none is a refusal that fails the job); within 60 s of the Releases every source of the burst has its tree; no placement is left 60 s after | a Release that leaves the place counted while the mount holds the tree (komira-ai/tierstore#619) |
 | `t3-stall` (T3) | the reads of every pack stalled for 300 s while 3,000 Prepares of new sources of one tree of 16,384 files arrive evenly over the first 60 s; the manifests are served, so the node places each tree and asks for its packs | the resident memory, read every 5 s, is under its idle size plus 1 GiB at every sample and grows by at most 32 MiB over the stall's last 60 s; the stall held requests of the node; the gauge of the preparations under way (`tierstore_provider_preparing`) is 0 within 120 s of the stall's end | memory that grows while the upstream stalls (komira-ai/tierstore#613) |
@@ -101,11 +100,10 @@ for every member.
 The released package is tested by `//crates/tierstore-blackbox:released`, a `blackbox_test` of
 buildrules (`rules/blackbox`): `buck2 test` of it, on the farm, unpacks the pinned `.deb` of a
 release onto the farm's base image, named by its digest, and runs `:driver` with that root as its
-one argument. `:driver` (`blackbox.bzl`) is the driver and `fake-s3` copied into one directory,
-with `--case start-without-fs`; given only a root, the driver takes the binary at
-`<root>/usr/libexec/tierstore/tierstore`, the `fake-s3` beside itself and the scratch directory
-`<root>/var/tmp/tierstore-blackbox`, and runs the cases named, or with none named the cases that
-need no mount. A cache in a case's directory gets half the scratch's file system, at
+one argument. `:driver` (`blackbox.bzl`) is the driver and `fake-s3` copied into one directory;
+given only a root, the driver takes the binary at `<root>/usr/libexec/tierstore/tierstore`, the
+`fake-s3` beside itself and the scratch directory `<root>/var/tmp/tierstore-blackbox`, and runs the
+cases that need no mount. A cache in a case's directory gets half the scratch's file system, at
 most 1,024 MiB: a farm job's is 1 GiB.
 
 ```sh
@@ -117,15 +115,6 @@ A release passes the package it is about to publish in place of the pin:
 ```sh
 buck2 test //crates/tierstore-blackbox:released \
     -c blackbox.tierstore_url=<url> -c blackbox.tierstore_sha256=<sha256> -c blackbox.tierstore_size=<bytes>
-```
-
-The node built from this commit is tested by `//crates/tierstore-blackbox:pin_index`: `buck2 test`
-of it unpacks `:tierstore_node_deb` (crates/tierstore-node's `tierstore-node` as a `.deb`, as the
-passthrough bench has it) the same way and runs the case `pin-index` alone (`:pin_index_driver`).
-The pinned release predates the pin check, so `:released` does not run that case.
-
-```sh
-buck2 test //crates/tierstore-blackbox:pin_index
 ```
 
 A farm job is an ordinary user with no capabilities, no `/dev/fuse` and no network but loopback, so
@@ -229,6 +218,94 @@ tierstore-bench --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> \
 The tests of the bench run against `objstore_s3::s3::fake` services on loopback ports of the
 kernel's choosing, with tiny sizes, and against this crate's own `fake-s3` as a node that forwards
 nothing (`tests/bench_integration.rs`).
+
+## The heap bench
+
+`tierstore-bench --pass heap` measures the node's anonymous memory (`RssAnon`) as the node is built:
+its global allocator is mimalloc, which gives freed memory back to the kernel. Before that, glibc's
+malloc kept the buffers that blocking threads freed in per-thread arenas, and `RssAnon` ratcheted
+from wave to wave. The node reads a cache hit a piece at a time, each piece into a fresh, zeroed
+1 MiB buffer on a blocking thread of its runtime, and frees the buffer when the piece is sent. A
+burst of readers makes the blocking pool grow, the pool's idle threads end after the runtime's
+keep-alive (10 s), and a later burst makes new threads. If the allocator holds what those threads
+freed, the node's `RssAnon` rises step by step with the bursts while the gauges of what the cache
+holds read about nothing. The pass replays such bursts over a warm cache for a long time and prints
+the node's memory as it goes, so that a person can read whether it climbs or stays level.
+
+It starts `fake-s3` and the node as the passthrough bench does (the same header, the same cache
+budget, the objects taking 80% of it at most, cut to fit with a `NOTE`), and then:
+
+1. **Seeds** `--objects` objects of `--object-mib` MiB (`cas/bench/heap/<i>`) straight into
+   `fake-s3`. No PUT or miss pass runs: these objects are all the cache is asked to hold.
+2. **Warms** the cache: every object is read whole through the node, one after another, and read
+   again until one whole read of all of them is hits and no misses, by the change of the node's
+   `tierstore_cache_hits_total` and `tierstore_cache_misses_total` (summed over their labels) in
+   `/metricz`, with 2 s between reads. After ten reads of every object it stops with a failure that
+   names what it waited for and what the last read had.
+3. **Samples the baseline** (`phase=warm`, `wave=0`, `t_s=0.0`).
+4. Until `--heap-minutes` have passed since the baseline (a wave is started only before they are
+   over), **replays a wave** and then **rests** `--heap-idle-secs`. A wave is `lanes` readers at
+   once; with `n` objects, the `l`th reader reads `ceil(n / lanes)` of them whole through the node,
+   one after the other, starting at object `l * ceil(n / lanes)` (the first again after the last),
+   so that every object is read and every reader reads at least one, and the reads in flight at
+   once are the readers. Every answer is checked as
+   the other passes check theirs (status, length, bytes). The waves take their `lanes` from the
+   cycle `--heap-readers` in turn, so the blocking pool grows and shrinks; the rest is longer than
+   the runtime's keep-alive by default, so the pool's threads end and the next wave makes new ones.
+5. Prints the summary and `DONE`.
+
+The memory is sampled from `/proc/<node pid>/status`, every `--sample-secs` while a wave runs and
+while the pass rests, and once when a wave ends. The pass reads its time from a clock it is given
+(the machine's, in a run), so a test of the pass moves that clock and waits for nothing. The lines:
+
+- `HEAP t_s=<seconds since the baseline> wave=<n> phase=<warm|wave|idle> rss_anon_kib=<n>
+  vm_rss_kib=<n> vm_hwm_kib=<n> threads=<n>`: `RssAnon`, `VmRSS` and `VmHWM` in KiB and the node's
+  thread count. `phase=wave` is a sample taken while wave `n` runs or when it has ended,
+  `phase=idle` one taken in the rest after it. Each number is `n/a` where the file cannot be read
+  (a node that is gone, a kernel before 4.5, which has no `RssAnon`).
+- `WAVE n=<n> lanes=<readers> reads=<whole reads made>`, when a wave has ended.
+- `HEAPSUM first_wave_end_kib=<n> last_idle_kib=<n> max_kib=<n> min_idle_kib_after_first=<n>
+  waves=<n>`: the `RssAnon` of the sample taken when the first wave ended, of the last sample of the
+  last rest, the most of any sample, and the least of any sample taken in a rest (every rest follows
+  the first wave), with `n/a` for a word that has no sample (no wave, or no rest).
+
+Reading the curve of `rss_anon_kib` over `t_s`: after each wave the node frees its read buffers, so
+a node whose allocator gives them back drops in the rests (`phase=idle`) to about where it was
+before the wave, and the curve stays level from wave to wave: `last_idle_kib` is near or below
+`first_wave_end_kib`. A node whose allocator keeps them shows steps: `rss_anon_kib` rises when a
+wave asks for more threads than any before it, does not fall in the rests, and the least of the
+rests (`min_idle_kib_after_first`) stays near `max_kib`. `threads` says whether the pool grew and
+shrank as the cycle asks (it falls in the rests, once the keep-alive has passed), and `vm_hwm_kib`
+is the node's high-water mark. The bench judges no number: it prints the curve, exits 0 when every
+request was answered right, 1 on a wrong answer, a failure or a cache that did not warm, and 2
+when its flags are refused.
+
+The flags, with the passthrough bench's `--objects` (32 by default), `--object-mib` and
+`--upstream-delay-ms`:
+
+| flag | default | meaning |
+|---|---|---|
+| `--pass <passthrough\|heap>` | `passthrough` | what the run does; the flags below `--pass` are read by `heap` alone |
+| `--heap-minutes <n>` | 24 | how long waves are started for, from the baseline; 0 prints the baseline and the summary only |
+| `--heap-idle-secs <n>` | 15 | the rest after each wave, 1 or more |
+| `--sample-secs <n>` | 5 | the time between samples, 1 or more |
+| `--heap-readers <n>,<n>,...` | `64,256,512,128` | the readers of the waves, in turn, each 1 or more |
+
+On the farm, by hand (it is not scheduled or in a workflow, and judges no number):
+
+```sh
+buck2 test //crates/tierstore-blackbox:heap_bench
+```
+
+`:heap_bench` is `:passthrough_bench` with `--pass heap` (`:heap_bench_driver`, a `blackbox_driver`
+with its `flags`), the same `:tierstore_node_deb` on the same base image. The runner appends the
+root after the flags. To run the pass with other flags, use the form that names its programs, as
+above, with `--pass heap`.
+
+The tests of the pass run against `objstore_s3::s3::fake` services and a `/metricz` that answers what
+the test scripts, with a clock of the test's own that moves only when the pass rests, and with tiny
+sizes (`src/bench/heap_tests.rs`); `tests/bench_integration.rs` runs the pass against a node that
+forwards nothing.
 
 ## The check of the agent skill
 

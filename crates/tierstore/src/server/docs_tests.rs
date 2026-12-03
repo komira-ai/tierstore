@@ -84,6 +84,7 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--beats",
     "--poll",
     "--hot",
+    "--hot-conditional-delete",
     "--hot-endpoint",
     "--hot-region",
     "--hot-credentials-file",
@@ -95,7 +96,8 @@ const FOREIGN_FLAGS: &[&str] = &[
 /// Flags of the binary the pages need not name.
 const UNDOCUMENTED_FLAGS: &[&str] = &[];
 
-/// `[server]` and `[hot_store]` keys that never had a flag (no entry of `KEYS`): pages name each.
+/// The keys of `[server]` and `[hot_store]` that never had a flag, so are in no entry of `KEYS`:
+/// every page set must name each.
 const FLAGLESS_KEYS: &[&str] = &[
     "server.s3_connect_timeout",
     "server.s3_min_bytes_per_sec",
@@ -110,7 +112,6 @@ const FLAGLESS_KEYS: &[&str] = &[
     "server.door_look",
     "server.put_pieces_queued",
     "server.oci_handshake_timeout",
-    "server.pin_verify_max_bytes",
     "server.max_connections",
     "server.max_concurrent_reads",
     "server.max_blocking_threads",
@@ -184,8 +185,7 @@ const UNDOCUMENTED_KEYS: &[&str] = &[];
 /// a name that no change adds, for the test of this rule to link to whatever pages land.
 const PENDING_PAGES: &[&str] = &["a-page-no-change-adds.md"];
 
-/// The tables of the file. The keys of `[[policy]]` and `[local_cache]`, which are not in the key
-/// table, are read from their structs (see `table_keys`).
+/// The tables of the file; `[[policy]]` and `[local_cache]` keys come from structs (`table_keys`).
 const SECTIONS: &[&str] = &[
     "server",
     "hot_store",

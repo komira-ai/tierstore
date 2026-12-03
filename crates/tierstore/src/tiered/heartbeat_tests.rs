@@ -939,7 +939,7 @@ mod in_flight {
         };
         rig.hot_mem.put("d", body("v")).await.unwrap();
 
-        let held = rig.hot.gate(Op::Delete, "d", Phase::Pre);
+        let held = rig.hot.gate(Op::DeleteIfMatch, "d", Phase::Pre);
         let proxy = rig.proxy.clone();
         let delete = tokio::spawn(async move { proxy.delete("d").await });
         held.parked().await;
