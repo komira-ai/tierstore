@@ -13,6 +13,7 @@ mod pages;
 #[path = "backend_staged.rs"]
 mod staged;
 
+use pages::is_after;
 pub(crate) use pages::{part_page, upload_page};
 pub use staged::Staged;
 
@@ -300,11 +301,6 @@ pub struct UploadedPart {
 /// Where a page of [`Backend::list_uploads`] starts: after this key and, if there is one, this
 /// upload id, which is the last upload of the page before.
 pub type UploadsAfter<'a> = (&'a str, Option<&'a str>);
-
-/// Whether `key` sorts after the key a listing is to start after, if there is one.
-fn is_after(key: &str, start_after: Option<&str>) -> bool {
-    start_after.is_none_or(|after| key > after)
-}
 
 /// An S3-compatible object store with the calls this crate needs, and no more.
 ///
@@ -692,6 +688,13 @@ pub trait Backend: Send + Sync {
     /// the call.
     fn same_version(&self, a: &Meta, b: &Meta) -> bool {
         a.same_content(b)
+    }
+
+    /// Whether a tag of 32 hex digits is the MD5 of the bytes, as S3 makes it of an object put in
+    /// one piece (`true`, the default); `false` where it is not (an S3 Express One Zone directory
+    /// bucket's tags are random), and a cache's copy of a read is then kept without that check.
+    fn tags_are_md5(&self) -> bool {
+        true
     }
 
     /// Opens a read in one call: the object's [`Meta`] and the bytes of `span` of it (all of it

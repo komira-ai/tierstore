@@ -1,7 +1,12 @@
-//! The pages of the listings of uploads and of their parts, for a backend that holds them all and
-//! cuts the page itself.
+//! The pages of the listings of objects, of uploads and of their parts, for a backend that holds
+//! them all and cuts the page itself.
 
 use super::{OpenUpload, UploadedPart, UploadsAfter};
+
+/// Whether `key` sorts after the key a listing is to start after, if there is one.
+pub(super) fn is_after(key: &str, start_after: Option<&str>) -> bool {
+    start_after.is_none_or(|after| key > after)
+}
 
 /// The parts of `parts` that a page of [`Backend::list_parts`] holds: those numbered above
 /// `after`, in ascending order of number, at most `max_parts`.

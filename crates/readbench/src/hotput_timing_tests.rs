@@ -148,6 +148,10 @@ async fn every_call_reaches_the_wrapped_backend() {
     calls += 10;
     let meta = hot.head("a").await.unwrap();
     assert!(hot.same_version(&meta, &meta));
+    assert!(hot.tags_are_md5());
+    let short = Arc::new(MemoryBackend::new().with_short_tags());
+    let unread = Recorder::new(Arc::new(SteppingClock::default()));
+    assert!(!TimingBackend::new(short, unread, Tier::Hot).tags_are_md5());
     calls += 1;
     let tag = mem.head("b").await.unwrap().tag;
     hot.put_if_match("b", body("vb2"), &tag).await.unwrap();

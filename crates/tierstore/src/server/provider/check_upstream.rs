@@ -233,6 +233,10 @@ impl Backend for CheckUpstream {
         self.inner.same_version(a, b)
     }
 
+    fn tags_are_md5(&self) -> bool {
+        self.inner.tags_are_md5()
+    }
+
     async fn open_read(&self, key: &str, span: Option<Span>) -> Result<Opened, Error> {
         match self.object(key) {
             Some(found) => {

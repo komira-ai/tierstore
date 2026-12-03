@@ -218,6 +218,10 @@ impl Backend for TimingBackend {
         self.inner.same_version(a, b)
     }
 
+    fn tags_are_md5(&self) -> bool {
+        self.inner.tags_are_md5()
+    }
+
     async fn put(&self, key: &str, body: Bytes) -> Result<(), Error> {
         let call = self.inner.put(key, body);
         self.through(Kind::Other, key, call).await
