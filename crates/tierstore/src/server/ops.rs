@@ -506,7 +506,9 @@ impl Server {
             && pins::claims(key)
         {
             let one_put = method == "PUT" && !multipart;
-            return self.pin_write(parts, key, one_put, reader, check, writes).await;
+            return self
+                .pin_write(parts, key, one_put, reader, check, writes)
+                .await;
         }
         if let ("PUT", Target::Object(key)) = (method, &target)
             && let Some(source) = header(&parts.headers, "x-amz-copy-source")

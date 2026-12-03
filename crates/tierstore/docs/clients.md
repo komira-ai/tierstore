@@ -112,7 +112,7 @@ entry of the pin index: the key `pins/<kind>/<hex>` (or the same under `ns/share
 `ns/private/<principal>/`), whose body is the 64 lower-case hex digits of the SHA-256 of the
 downloaded blob, which is stored as `cas/l/<those digits>`. Write the blob first, then the entry:
 
-```
+```sh
 aws s3api put-object --bucket tierstore --key cas/l/<sha256> --body archive.tar.gz
 aws s3api put-object --bucket tierstore --key pins/sha512/<sha512 hex> --body sha256.txt
 ```
@@ -120,12 +120,9 @@ aws s3api put-object --bucket tierstore --key pins/sha512/<sha512 hex> --body sh
 where `sha256.txt` holds the 64 digits and no newline. The front stores the entry only once it has
 read the blob and hashed it with the pin's own hash, whatever key signs the write:
 
-- a key under `pins/` that is not `pins/<sha1|sha256|sha512>/<lower-case hex of that hash>`, or a
-  body that is not 64 lower-case hex digits: 400 `InvalidArgument`;
-- a copy, a multipart upload or a `PUT` with `If-Match`: 400 `InvalidRequest`; an entry is written
-  by one `PUT` and never replaced;
-- a blob that is not in the store, that is longer than `server.pin_verify_max_bytes`, or whose hash
-  is not the pin: 409 `PinNotVerified`, and nothing is stored.
+- a key under `pins/` that is not `pins/<sha1|sha256|sha512>/<lower-case hex of that hash>`, or a body that is not 64 lower-case hex digits: 400 `InvalidArgument`;
+- a copy, a multipart upload or a `PUT` with `If-Match`: 400 `InvalidRequest`; an entry is written by one `PUT` and never replaced;
+- a blob that is not in the store, that is longer than `server.pin_verify_max_bytes`, or whose hash is not the pin: 409 `PinNotVerified`, and nothing is stored.
 
 An entry is create-only with or without `If-None-Match: *`. Writing the value the key holds again
 is answered 200 and changes nothing, so two fetchers of one download may both write it; another

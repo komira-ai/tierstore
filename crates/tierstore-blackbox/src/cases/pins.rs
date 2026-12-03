@@ -104,7 +104,6 @@ async fn refused<R: Rig>(
 /// model knows the one blob of the case and its two hashes, so only the entry of [`BLOB`]'s
 /// SHA-512, naming it, verifies, and only while the blob is held.
 #[cfg(test)]
-#[cfg(test)]
 pub(crate) fn verifies(
     key: &str,
     value: &[u8],
