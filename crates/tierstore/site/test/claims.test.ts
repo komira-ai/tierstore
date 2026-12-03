@@ -80,6 +80,7 @@ const EXPORTERS = new Set([
   'server/local_cache/requests.rs',
   'server/local_cache/runs.rs',
   'server/local_cache/starts.rs',
+  'server/local_cache/tree_fill.rs',
   'server/local_cache/tree_lists.rs',
   'server/local_cache/upstream_answers.rs',
   'server/metricz.rs',

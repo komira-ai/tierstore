@@ -2,7 +2,7 @@
 //! when the file is due. No disk, no cache.
 
 use super::index::Index;
-use super::pin_set::{Owner, PinSet, Pinned, PinsFile, SAVE_EVERY, TreePins};
+use super::pin_set::{MOST_PIN_EDGES, Owner, PinSet, Pinned, PinsFile, SAVE_EVERY, TreePins};
 
 fn owner(mount: &str, tree: &str) -> Owner {
     Owner {
@@ -178,4 +178,51 @@ fn the_edges_follow_every_way_they_change_and_never_refuse_a_pin() {
     assert_eq!(pins.edges(), 0);
     assert_eq!(pins.pin(&c, "y", Some(1), 1000), Pinned::Yes);
     assert_eq!(pins.edges(), 1);
+}
+
+/// Asserts the bound of the edges, which is 3 here: three edges are taken, whether of new blobs or
+/// of a blob another owner pins; a fourth new edge is refused as a pin past the byte limit is,
+/// whether its blob is new or pinned already, counted, and records nothing (no bytes, no blob, no
+/// edge); an edge held already is accepted again at the bound and counts no refusal; when an owner
+/// unpins, the room it held is taken again by a new edge.
+#[test]
+fn a_new_edge_past_the_bound_is_refused_like_a_pin_past_the_byte_limit_and_is_counted() {
+    let mut pins = PinSet::with_max_edges(3);
+    let (a, b, c) = (owner("m", "a"), owner("m", "b"), owner("m", "c"));
+    assert_eq!(pins.pin(&a, "x", Some(100), 1000), Pinned::Yes);
+    assert_eq!(pins.pin(&a, "y", Some(50), 1000), Pinned::Yes);
+    assert_eq!(pins.pin(&b, "x", Some(100), 1000), Pinned::Yes);
+    assert_eq!((pins.edges(), pins.edges_refused()), (3, 0));
+
+    assert_eq!(pins.pin(&c, "z", Some(1), 1000), Pinned::Refused);
+    assert_eq!(pins.pin(&c, "x", Some(100), 1000), Pinned::Refused);
+    assert_eq!((pins.edges(), pins.edges_refused()), (3, 2));
+    assert_eq!(pins.bytes(), 150);
+    assert!(!pins.is_pinned("z"));
+    assert_eq!(pins.owners_of("x"), [a.clone(), b.clone()]);
+
+    assert_eq!(pins.pin(&a, "x", Some(100), 1000), Pinned::Yes);
+    assert_eq!(pins.pin(&b, "x", Some(100), 1000), Pinned::Yes);
+    assert_eq!((pins.edges(), pins.edges_refused()), (3, 2));
+
+    assert_eq!(pins.unpin(&b), 1);
+    assert_eq!(pins.edges(), 2);
+    assert_eq!(pins.pin(&c, "z", Some(1), 1000), Pinned::Yes);
+    assert_eq!((pins.edges(), pins.edges_refused()), (3, 2));
+    assert_eq!(pins.pin(&c, "w", Some(1), 1000), Pinned::Refused);
+    pins.forget("z");
+    assert_eq!(pins.edges(), 2);
+    assert_eq!(pins.pin(&c, "w", Some(1), 1000), Pinned::Yes);
+    assert_eq!(pins.max_edges(), 3);
+}
+
+/// Asserts that the set a cache starts with holds [`MOST_PIN_EDGES`] edges at most, and that a
+/// blob the cache does not hold is `Absent` at the bound, not refused.
+#[test]
+fn the_default_set_holds_the_most_edges_and_an_absent_blob_is_absent_at_the_bound() {
+    assert_eq!(PinSet::default().max_edges(), MOST_PIN_EDGES);
+    assert_eq!(MOST_PIN_EDGES, 4_194_304);
+    let mut pins = PinSet::with_max_edges(0);
+    assert_eq!(pins.pin(&owner("m", "a"), "x", None, 1000), Pinned::Absent);
+    assert_eq!(pins.edges_refused(), 0);
 }

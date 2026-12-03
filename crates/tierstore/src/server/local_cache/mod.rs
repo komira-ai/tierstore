@@ -508,6 +508,8 @@ pub(super) struct Inner {
     ingest_gauges: Arc<ingest_gauges::IngestGauges>,
     /// The bounds of the index and what its batches have held (`index_bounds`).
     index_bounds: index_bounds::IndexBounds,
+    /// The slots of the descents of trees the node runs, and what they hold (`source/tree_fill`).
+    tree_fills: source::TreeFills,
     /// Whether a pass of the eviction is running.
     evicting: AtomicBool,
     /// Whether this cache may write to its directory, and the lock that says so.
@@ -634,6 +636,7 @@ impl LocalCache {
             preparations: Arc::default(),
             ingest_gauges: Arc::default(),
             index_bounds: index_bounds::IndexBounds::default(),
+            tree_fills: source::TreeFills::default(),
             evicting: AtomicBool::new(false),
             hold: Hold::new(standing, opened.snapshot),
             large: std::sync::OnceLock::new(),

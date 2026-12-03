@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use super::metrics::{Counters, LABELLED, PLAIN, queued_reads, short_objects};
+use super::metrics::{Counters, LABELLED, PLAIN, pin_edges, queued_reads, short_objects};
 use crate::ShortObjects;
 
 /// The families of `text` in the order they come, each with its kind and its samples, or a
@@ -153,4 +153,19 @@ fn the_failed_aborts_are_a_gauge_and_the_looks_count_their_skips() {
          tierstore_cache_upstream_short_objects_total{result=\"skipped\"} 4\n"
     );
     assert!(families(&short_objects(short)).is_ok());
+}
+
+/// Asserts the text of the families of the pins' edges, in full: the pairs held and the most they
+/// may be, gauges, and the pins refused for want of room among them, a counter, each with its type
+/// line.
+#[test]
+fn the_pin_edges_are_two_gauges_and_a_counter_of_the_refusals() {
+    let text = "# TYPE tierstore_cache_pin_edges gauge\n\
+                tierstore_cache_pin_edges 7\n\
+                # TYPE tierstore_cache_pin_edges_limit gauge\n\
+                tierstore_cache_pin_edges_limit 4194304\n\
+                # TYPE tierstore_cache_pin_edges_refused_total counter\n\
+                tierstore_cache_pin_edges_refused_total 2\n";
+    assert_eq!(pin_edges(7, 4_194_304, 2), text);
+    assert!(families(text).is_ok());
 }

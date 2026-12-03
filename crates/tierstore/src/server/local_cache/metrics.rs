@@ -199,6 +199,8 @@ const EVICTIONS: &str = "tierstore_cache_evictions_total";
 const REVALIDATIONS: &str = "tierstore_cache_revalidations_total";
 const MODE: &str = "tierstore_cache_mode";
 const PIN_EDGES: &str = "tierstore_cache_pin_edges";
+const PIN_EDGES_LIMIT: &str = "tierstore_cache_pin_edges_limit";
+const PIN_EDGES_REFUSED: &str = "tierstore_cache_pin_edges_refused_total";
 const FILL_JOINS: &str = "tierstore_cache_fill_joins_total";
 const FILL_SOCKET_WAITING: &str = "tierstore_cache_fill_socket_waiting";
 const FILL_SOCKET_RUNNING: &str = "tierstore_cache_fill_socket_running";
@@ -546,7 +548,15 @@ impl LocalCache {
             queued.limit(),
         ));
         text.push_str(&inner.preparations.render());
-        text.push_str(&pin_edges(locked(&inner.index).pins.edges() as u64));
+        {
+            let index = locked(&inner.index);
+            text.push_str(&pin_edges(
+                index.pins.edges() as u64,
+                index.pins.max_edges() as u64,
+                index.pins.edges_refused(),
+            ));
+        }
+        text.push_str(&inner.tree_fills.render());
         text.push_str(&inner.ingest_gauges.render());
         text.push_str(&inner.index_bounds.render());
         if let Some(large) = inner.large.get() {
@@ -573,9 +583,15 @@ pub(super) fn queued_reads(bytes: u64, skipped: u64, limit: Option<u64>) -> Stri
     text
 }
 
-/// The family of the pins' edges: the gauge of the (owner, blob) pairs the pins hold now.
-pub(super) fn pin_edges(edges: u64) -> String {
-    format!("# TYPE {PIN_EDGES} {GAUGE}\n{PIN_EDGES} {edges}\n")
+/// The families of the pins' edges: the gauge of the (owner, blob) pairs the pins hold now, the
+/// gauge of the most they may hold, and the counter of the pins refused for want of room among
+/// them.
+pub(super) fn pin_edges(edges: u64, limit: u64, refused: u64) -> String {
+    format!(
+        "# TYPE {PIN_EDGES} {GAUGE}\n{PIN_EDGES} {edges}\n\
+         # TYPE {PIN_EDGES_LIMIT} {GAUGE}\n{PIN_EDGES_LIMIT} {limit}\n\
+         # TYPE {PIN_EDGES_REFUSED} {COUNTER}\n{PIN_EDGES_REFUSED} {refused}\n"
+    )
 }
 
 /// The families of what the upstream did after its writes that failed
