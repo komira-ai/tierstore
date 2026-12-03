@@ -111,7 +111,10 @@ fn an_unknown_key_that_looks_like_a_secret_is_still_refused() {
 /// under the names the file gives them.
 #[test]
 fn the_keys_of_a_table_are_the_fields_of_its_struct() {
-    assert_eq!(fields_of::<Policy>(), ["prefix", "cache"]);
+    assert_eq!(
+        fields_of::<Policy>(),
+        ["prefix", "cache", "ack", "writers", "order"]
+    );
     assert!(fields_of::<TierTable>().contains(&"journal_retention"));
     assert!(fields_of::<TierTable>().contains(&"endpoints"));
     // A type that is not a struct has no fields.

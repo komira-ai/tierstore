@@ -268,6 +268,8 @@
 //! of its own (`OciDrain`, which the binary begins with this one). Its late requests are counted in
 //! `tierstore_oci_drain_late_requests_total`.
 
+#[cfg(test)]
+mod ack_tests;
 mod admission;
 #[cfg(test)]
 mod admission_server_tests;
@@ -324,6 +326,8 @@ mod conditional_date_tests;
 #[cfg(test)]
 mod conditional_delete_tests;
 mod config;
+#[cfg(test)]
+mod config_ack_tests;
 mod config_cache;
 #[cfg(test)]
 mod config_cache_tests;
