@@ -225,3 +225,15 @@ fn prefixes_without_a_root_are_refused() {
         "local_cache.put_ingest_prefixes: names the prefixes of a put ingest, and local_cache.put_ingest names no root"
     );
 }
+
+/// Asserts that a value of the prefixes that is not a list (one prefix as a string) is refused
+/// naming the key and the kind of value it takes, without the value.
+#[test]
+fn prefixes_that_are_not_a_list_are_refused_naming_the_key() {
+    let why = refusal("/var/lib/tierstore-cache", &prefixed("\"data/in/\""));
+    assert!(
+        why.contains("put_ingest_prefixes: not a value this key takes (it is not shown)"),
+        "{why}"
+    );
+    assert!(!why.contains("data/in/"), "{why}");
+}
