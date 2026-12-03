@@ -690,7 +690,8 @@ impl ServedTrees {
     }
 
     /// The tree of `list` with every pack's entry opened in the store and held by `holder`, read
-    /// for `job` at `clock`, and its bytes reserved. The entries are opened on a blocking thread.
+    /// for `job` at `clock`, and its bytes reserved. The entries are opened in the work lane of
+    /// the blocking calls.
     #[cfg(any(target_os = "macos", test))]
     async fn in_process_tree(
         &self,
@@ -711,7 +712,7 @@ impl ServedTrees {
             holder,
             job,
         };
-        let tree = tokio::task::spawn_blocking(move || InProcTree::open(parts))
+        let tree = crate::blocking::work(move || InProcTree::open(parts))
             .await
             .map_err(|error| ServeError::Open(error.to_string()))?
             .map_err(ServeError::Open)?;

@@ -6,9 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "The wire contract of the jobscheduler mount provider tierstore serves (provider.proto, package jobscheduler.provider.v1): its generated messages, client and server stubs."
+description = "The wire contract of the mount provider tierstore serves (mount.proto, package tierstore.mount.v1): its generated messages, client and server stubs."
 
-# The types are generated from `proto/jobscheduler/provider/v1/provider.proto` by `build.rs`, with the
+# The types are generated from `proto/tierstore/mount/v1/mount.proto` by `build.rs`, with the
 # pure-Rust protobuf compiler `protox`, so no build or CI host needs `protoc`. The crate holds no
 # logic: `tierstore` serves it behind its `server` feature, a client takes the `client` feature.
 

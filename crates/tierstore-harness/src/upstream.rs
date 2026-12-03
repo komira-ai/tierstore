@@ -237,6 +237,7 @@ impl CellUpstream {
 
     /// The cell size.
     #[must_use]
+    #[inline(never)]
     pub fn cell_size(&self) -> u64 {
         self.cell_size
     }

@@ -127,15 +127,16 @@ struct Ahead {
     end: u64,
     piece: u64,
     /// The read of the piece at `at`, once begun.
-    reading: Option<tokio::task::JoinHandle<io::Result<Bytes>>>,
+    reading: Option<crate::blocking::Spawned<io::Result<Bytes>>>,
 }
 
 impl Ahead {
-    /// The read of the piece at `offset`, begun on a thread that may block.
-    fn begin(&self, offset: u64) -> tokio::task::JoinHandle<io::Result<Bytes>> {
+    /// The read of the piece at `offset`, begun in the work lane of the blocking calls, on a
+    /// thread that may block.
+    fn begin(&self, offset: u64) -> crate::blocking::Spawned<io::Result<Bytes>> {
         let len = (self.end - offset).min(self.piece);
         let file = Arc::clone(&self.file);
-        tokio::task::spawn_blocking(move || read_at(&file, offset, len))
+        crate::blocking::spawn_work(move || read_at(&file, offset, len))
     }
 
     /// The next piece, `None` at the end of the window; the read of the one after it is begun
@@ -171,13 +172,14 @@ fn read_at(file: &File, offset: u64, len: u64) -> io::Result<Bytes> {
     Ok(Bytes::from(bytes))
 }
 
-/// `len` bytes of `file` from `offset`, read on a thread that may block.
+/// `len` bytes of `file` from `offset`, read on a thread that may block, in the work lane of the
+/// blocking calls.
 #[expect(
     clippy::expect_used,
     reason = "a blocking task's panic is a bug, passed on"
 )]
 pub(super) async fn read_piece(file: Arc<File>, offset: u64, len: u64) -> io::Result<Bytes> {
-    let reading = tokio::task::spawn_blocking(move || read_at(&file, offset, len));
+    let reading = crate::blocking::work(move || read_at(&file, offset, len));
     reading.await.expect("a read does not panic")
 }
 
@@ -308,8 +310,7 @@ impl Inner {
             tag: meta.tag.clone(),
         };
         let (root, hex) = (self.config.path.clone(), name.hex.clone());
-        let reading =
-            tokio::task::spawn_blocking(move || same_version_on_disk(&root, &hex, &believed));
+        let reading = crate::blocking::work(move || same_version_on_disk(&root, &hex, &believed));
         reading.await.unwrap_or(false)
     }
 
@@ -399,7 +400,7 @@ impl Inner {
         };
         let root = self.config.path.clone();
         let hex = name.hex.clone();
-        let opening = tokio::task::spawn_blocking(move || match believed {
+        let opening = crate::blocking::work(move || match believed {
             Some(believed) => open_believed(&root, &hex, &believed),
             None => open_whole(&data_path(&root, &hex), size),
         });
@@ -444,7 +445,7 @@ impl Inner {
             return Ok(None);
         };
         let path = self.extent_path(&name.hex);
-        let opening = tokio::task::spawn_blocking(move || open_whole(&path, size));
+        let opening = crate::blocking::work(move || open_whole(&path, size));
         match opening.await.expect("an open does not panic") {
             Ok(file) => {
                 bump(&self.counters.hits);
@@ -474,7 +475,8 @@ impl Inner {
     /// while the one before it is sent: the read of the next piece starts as a piece is handed
     /// on, so the disk and the client's socket work at once, and the first byte goes out after one
     /// piece, not after the whole object. No thread waits for the client: the read ahead is a
-    /// blocking task of its own, whose bytes wait in memory (one piece) until they are asked for.
+    /// blocking call of its own (in the work lane), whose bytes wait in memory (one piece) until
+    /// they are asked for.
     fn from_file(self: &Arc<Self>, file: Arc<File>, window: (u64, u64), from: Served) -> ReadBody {
         let (offset, len) = window;
         let piece = file_piece(self.chunk());
