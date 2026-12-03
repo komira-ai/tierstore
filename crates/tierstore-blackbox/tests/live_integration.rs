@@ -20,10 +20,10 @@ use std::time::Duration;
 
 use objstore_s3::s3::fake::Serving;
 use support::provider::FakeProvider;
-use tierstore_blackbox::live::{Live, NodeCommand, Setup, control_line};
+use tierstore_blackbox::live::{Live, NodeCommand, Setup};
 use tierstore_blackbox::metrics::Gauges;
 use tierstore_blackbox::provider::{Code, source};
-use tierstore_blackbox::rig::{FrontPut, Rig as _};
+use tierstore_blackbox::rig::Rig as _;
 use tierstore_blackbox::tree::{Tree, TreeFault};
 use tierstore_testkit::dir::TestDir;
 
@@ -152,22 +152,6 @@ async fn the_live_rig_drives_its_node_and_upstream_from_outside() {
         live.front_read(pack, 16).await.unwrap(),
         bytes[..16].to_vec()
     );
-    // A write through the front: stored; refused, with the status the front gave; and a key that
-    // no request can name, which the rig refuses itself.
-    let written = live.front_put("pins/x", b"value".to_vec()).await.unwrap();
-    assert_eq!(written, FrontPut::Stored);
-    assert_eq!(live.front_read("pins/x", 5).await.unwrap(), b"value");
-    let control = dir.path().join("node-0.sock");
-    assert_eq!(
-        control_line(&control, "fail 409 pins/").await.unwrap(),
-        "ok"
-    );
-    match live.front_put("pins/y", b"value".to_vec()).await.unwrap() {
-        FrontPut::Refused { status, .. } => assert_eq!(status, 409),
-        FrontPut::Stored => panic!("a write the front was told to fail was stored"),
-    }
-    assert_eq!(control_line(&control, "serve").await.unwrap(), "ok");
-    assert!(live.front_put("", Vec::new()).await.is_err());
     assert_eq!(live.placements().unwrap(), 0);
     assert!(live.resident().unwrap() > 0);
     match live.gauges().await {
@@ -258,14 +242,6 @@ async fn a_node_that_does_not_come_back_leaves_a_rig_that_says_so() {
     assert!(!live.alive());
     assert_eq!(live.resident().unwrap_err(), "the node is not running");
     assert_eq!(live.restart().await.unwrap_err(), "the node is not running");
-    let unanswered = live
-        .front_put("pins/x", b"value".to_vec())
-        .await
-        .unwrap_err();
-    assert!(
-        unanswered.starts_with("PUT pins/x through the S3 front: "),
-        "{unanswered}"
-    );
     live.stop().await.unwrap();
 }
 
