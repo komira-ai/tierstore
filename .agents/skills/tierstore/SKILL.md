@@ -179,10 +179,10 @@ Exit statuses: 0 clean, 2 a flag or a file it refuses; the others, and every mes
 
 ## Drive the mount provider from an MCP client
 
-A build node with an `[[interface]]` of `type = "mount-provider"` serves jobscheduler's mount provider on the Unix socket of its
+A build node with an `[[interface]]` of `type = "mount-provider"` serves the mount provider (`tierstore.mount.v1`) on the Unix socket of its
 `socket` param. `tierstore mcp stdio --socket <that socket>` is an MCP server on its stdin and stdout for that provider. Its tools are
 generated from the provider's `.proto`, one for each RPC, named by the RPC's full name. By default it offers only the read-only
-`jobscheduler.provider.v1.MountProvider.Mount`. With `--allow-writes` it also offers `Prepare`, `Release` and `Sweep`, which change
+`tierstore.mount.v1.MountProvider.Mount`. With `--allow-writes` it also offers `Prepare`, `Release` and `Sweep`, which change
 what the provider holds. An MCP client's server entry:
 
 ```json

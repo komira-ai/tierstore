@@ -258,7 +258,7 @@ impl Server {
         };
         format!(
             "The tools call the mount provider of a tierstore node, on its Unix socket {}: one \
-             tool for each method of jobscheduler.provider.v1.MountProvider (provider.proto), \
+             tool for each method of tierstore.mount.v1.MountProvider (mount.proto), \
              with the method's request as its arguments and its answer as its result, both in \
              protobuf's JSON form.{held}",
             self.socket.display()

@@ -16,7 +16,7 @@ use crate::server::build_info::VERSION;
 
 /// The full name of a method of the provider.
 fn method(name: &str) -> String {
-    format!("jobscheduler.provider.v1.MountProvider.{name}")
+    format!("tierstore.mount.v1.MountProvider.{name}")
 }
 
 /// A server of the provider's tools on `socket`, with the writes when `allow_writes`.
@@ -69,7 +69,7 @@ fn instructions(socket: &Path, writes: bool) -> String {
     };
     format!(
         "The tools call the mount provider of a tierstore node, on its Unix socket {}: one tool \
-         for each method of jobscheduler.provider.v1.MountProvider (provider.proto), with the \
+         for each method of tierstore.mount.v1.MountProvider (mount.proto), with the \
          method's request as its arguments and its answer as its result, both in protobuf's JSON \
          form.{held}",
         socket.display()
@@ -451,5 +451,5 @@ async fn allowing_writes_offers_every_method() {
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
-    assert_eq!(paths, ["/jobscheduler.provider.v1.MountProvider/Sweep"]);
+    assert_eq!(paths, ["/tierstore.mount.v1.MountProvider/Sweep"]);
 }
