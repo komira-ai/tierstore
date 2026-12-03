@@ -138,6 +138,7 @@ fn the_failed_aborts_are_a_gauge_and_the_looks_count_their_skips() {
         skipped: 4,
         failed_aborts: 5,
         aborts_dropped: 6,
+        ..ShortObjects::default()
     };
     assert_eq!(
         short_objects(short),

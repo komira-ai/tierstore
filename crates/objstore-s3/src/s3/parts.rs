@@ -43,7 +43,7 @@ use reqwest::header::CONTENT_LENGTH;
 use reqwest::{Method, Response, StatusCode};
 
 use super::sigv4::UNSIGNED_PAYLOAD;
-use super::{Conn, Failed, S3Store, Stalled, failure, multipart, transport, xml};
+use super::{AnswerKind, Conn, Failed, S3Store, Stalled, failure, multipart, transport, xml};
 use crate::body::{too_long, too_short};
 use crate::{BodyStream, KeyPrefix, ObjectKey, ObjectStoreError, PageSize};
 
@@ -126,7 +126,7 @@ impl S3Store {
         if resp.status() != StatusCode::OK {
             return Err(failure(resp).await);
         }
-        let body = resp.bytes().await.map_err(transport)?;
+        let body = self.conn.read_answer(resp, AnswerKind::Parts).await?;
         xml::parts_page(&body)
     }
 
@@ -165,7 +165,7 @@ impl S3Store {
         if resp.status() != StatusCode::OK {
             return Err(failure(resp).await);
         }
-        let body = resp.bytes().await.map_err(transport)?;
+        let body = self.conn.read_answer(resp, AnswerKind::Uploads).await?;
         xml::uploads_page(&body)
     }
 

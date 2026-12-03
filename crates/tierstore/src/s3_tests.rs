@@ -119,3 +119,50 @@ fn answers_of_the_client_are_the_errors_the_trait_documents() {
     let odd = map_error(ObjectStoreError::Protocol("odd".to_owned()), "k");
     assert!(odd.to_string().contains("odd"), "{odd}");
 }
+
+/// Asserts that an answer of the store past its cap is an unavailable upstream, with the kind and
+/// the cap in its text: a provider that asks for it is told to try again, as for any upstream
+/// answer it cannot use.
+#[test]
+fn an_answer_past_its_cap_is_an_unavailable_upstream() {
+    let over = ObjectStoreError::AnswerTooLarge {
+        kind: "list",
+        limit: 16 << 20,
+    };
+    let down = map_error(over, "k");
+    assert!(down.is_unavailable(), "{down}");
+    assert_eq!(
+        down.to_string(),
+        Error::Unavailable(
+            "the store's list answer is larger than the 16777216 bytes read of one".to_owned()
+        )
+        .to_string()
+    );
+}
+
+/// Asserts that a backend gives the cap of each kind of answer of the client, in the order of
+/// the labels the cache's metrics use, and no refusal for a store it has not asked.
+#[test]
+fn a_backend_gives_the_caps_of_its_clients_answers() {
+    let config = S3Config {
+        endpoint: "http://127.0.0.1:9".to_owned(),
+        region: "us-east-1".to_owned(),
+        bucket: "tierstore-test".to_owned(),
+        addressing: Addressing::Auto,
+        ca_pem: None,
+        credentials: Credentials::new("k", "s"),
+        capabilities: Capabilities::default(),
+        connect_timeout: std::time::Duration::from_secs(1),
+        request_timeout: std::time::Duration::from_secs(1),
+        min_body_rate: None,
+    };
+    let short = S3Backend::new(config).unwrap().short_objects();
+    let names = objstore_s3::s3::AnswerKind::ALL.map(objstore_s3::s3::AnswerKind::name);
+    assert_eq!(names, crate::ANSWER_KINDS);
+    let mib = 1u64 << 20;
+    assert_eq!(
+        short.answer_limits,
+        [16 * mib, 16 * mib, 16 * mib, mib, mib, mib, 256 * mib]
+    );
+    assert_eq!(short.answers_refused, [0; 7]);
+}

@@ -44,6 +44,9 @@
 //! A copy within the bucket is the store's own (`copy.rs`): [`S3Store::copy_object`] and
 //! [`S3Store::upload_part_copy`], with the source's conditions sent for the store to test.
 
+mod answer;
+#[cfg(test)]
+mod answer_tests;
 mod bound;
 mod checksum;
 mod cleanup;
@@ -66,6 +69,10 @@ mod times;
 mod tuning;
 mod xml;
 
+pub use answer::{
+    AnswerKind, ERROR_BODY_MAX, LIST_ANSWER_MAX, OBJECT_ANSWER_MAX, PARTS_ANSWER_MAX,
+    RefusedAnswers, SMALL_ANSWER_MAX, UPLOADS_ANSWER_MAX,
+};
 pub use checksum::StoredSha256;
 pub use cleanup::Cleanups;
 pub use copy::{CopyAnswer, CopyConditions, CopySource};
@@ -267,6 +274,8 @@ struct Conn {
     tuning: S3Tuning,
     /// What the looks after PUTs that got no answer did (`cut_put.rs`).
     cut: cut_put::CutCounts,
+    /// The caps of the answers read whole, and the answers refused for size (`answer.rs`).
+    answers: answer::Answers,
     /// The work after failed writes, in tasks of its own (`cleanup.rs`).
     cleaner: cleanup::Cleaner,
 }
@@ -385,6 +394,7 @@ impl S3Store {
             min_body_rate: config.min_body_rate,
             tuning,
             cut: cut_put::CutCounts::default(),
+            answers: answer::Answers::new(),
             cleaner: cleanup::Cleaner::new(weak.clone()),
         };
         Ok(Self {
@@ -902,7 +912,7 @@ impl S3Store {
         if resp.status() != StatusCode::OK {
             return Err(failure(resp).await);
         }
-        resp.bytes().await.map_err(transport)
+        self.conn.read_answer(resp, AnswerKind::List).await
     }
 }
 
@@ -913,10 +923,10 @@ fn transport(e: reqwest::Error) -> ObjectStoreError {
     ObjectStoreError::Transport(std::sync::Arc::new(e.without_url()))
 }
 
-/// The error a non-success answer carries.
+/// The error a non-success answer carries, made from at most [`ERROR_BODY_MAX`] bytes of its body.
 async fn failure(resp: Response) -> ObjectStoreError {
     let status = resp.status().as_u16();
-    let body = resp.bytes().await.unwrap_or_default();
+    let body = answer::error_body(resp).await;
     let (code, message) = xml::error_code_message(&body);
     ObjectStoreError::Service {
         status,

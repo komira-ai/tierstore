@@ -527,7 +527,9 @@ impl LocalCache {
             read_write,
             inner.socket_running(),
         );
-        text.push_str(&short_objects(inner.upstream.short_objects()));
+        let short = inner.upstream.short_objects();
+        text.push_str(&short_objects(short));
+        text.push_str(&super::upstream_answers::render(&short));
         text.push_str(&inner.extents.counters.render(
             entries,
             filled,

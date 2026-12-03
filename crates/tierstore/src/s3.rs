@@ -416,9 +416,10 @@ fn map_error(error: ObjectStoreError, key: &str) -> Error {
         ObjectStoreError::NotFound(_) => Error::NotFound(key),
         ObjectStoreError::AlreadyExists(_) => Error::AlreadyExists(key),
         ObjectStoreError::Transport(_) => Error::Unavailable(message),
-        // No credentials to sign with: the source could not be reached, refused, or is set up
-        // wrongly. Nothing was sent, and a later call may find the source answering again.
-        ObjectStoreError::Credentials(_) => Error::Unavailable(message),
+        // No credentials to sign with (nothing sent), or an answer past its cap (`s3/answer.rs`).
+        ObjectStoreError::Credentials(_) | ObjectStoreError::AnswerTooLarge { .. } => {
+            Error::Unavailable(message)
+        }
         // 409 `ConditionalRequestConflict`: another write of the key was in flight when this
         // conditional write arrived (S3 and MinIO both answer it for two writers racing a
         // create-only put). Neither the store's documentation nor its answer says which writer

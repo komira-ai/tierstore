@@ -25,7 +25,7 @@ use std::future::Future;
 use bytes::Bytes;
 use reqwest::{Method, Response, StatusCode};
 
-use super::{S3Store, S3Tuning, failure, is_retryable, times, transport, xml};
+use super::{AnswerKind, S3Store, S3Tuning, failure, is_retryable, times, xml};
 use crate::{KeyPrefix, ListToken, ObjectKey, ObjectStoreError, PageSize};
 
 /// What a HEAD says about an object.
@@ -279,10 +279,11 @@ impl S3Store {
         })
     }
 
-    /// The whole object.
+    /// The whole object, at most [`OBJECT_ANSWER_MAX`](super::OBJECT_ANSWER_MAX) bytes of it.
     ///
     /// # Errors
-    /// [`ObjectStoreError::NotFound`] if no object has the key.
+    /// [`ObjectStoreError::NotFound`] if no object has the key,
+    /// [`ObjectStoreError::AnswerTooLarge`] if the object is larger than that.
     pub async fn get_all(&self, key: &ObjectKey) -> Result<Bytes, ObjectStoreError> {
         let read = retrying(&self.conn.tuning, move || self.get_all_once(key)).await;
         read.map(|(bytes, _)| bytes)
@@ -312,7 +313,7 @@ impl S3Store {
         match resp.status() {
             StatusCode::OK => {
                 let etag = header(&resp, "etag").map(str::to_owned);
-                let bytes = resp.bytes().await.map_err(transport)?;
+                let bytes = self.conn.read_answer(resp, AnswerKind::Object).await?;
                 Ok((bytes, etag))
             }
             StatusCode::NOT_FOUND => Err(ObjectStoreError::NotFound(key.clone())),

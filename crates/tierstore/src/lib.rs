@@ -289,7 +289,7 @@ pub use marks_evict::{CopyRecord, CopyRecords, EvictConfig, EvictReport, Evicted
 pub use marks_leader::LeaderLease;
 pub use marks_sweep::{StraySweep, SweepConfig, SweepReport, SweepTime};
 pub use memory::{MemoryBackend, TestClock};
-pub use put_digests::{BodyDigests, PutKind, ShortObjects};
+pub use put_digests::{ANSWER_KINDS, BodyDigests, PutKind, ShortObjects};
 pub use put_sha256::{PutOutcome, Sha256Put};
 pub use reconciler::ReconcilerConfig;
 #[cfg(feature = "s3")]

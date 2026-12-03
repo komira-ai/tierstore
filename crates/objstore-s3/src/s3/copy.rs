@@ -18,7 +18,7 @@ use reqwest::{Method, Response, StatusCode};
 use roxmltree::Document;
 
 use super::sigv4::{EMPTY_SHA256, encode_key_path};
-use super::{Conn, S3Store, failed, failure, times, transport, xml};
+use super::{AnswerKind, Conn, S3Store, failed, failure, times, xml};
 use crate::{ByteRange, ObjectKey, ObjectStoreError};
 
 /// The conditions a copy sets on its source, each the text of its header as it is to be sent
@@ -77,7 +77,7 @@ impl S3Store {
     ) -> Result<CopyAnswer, ObjectStoreError> {
         let headers = copy_headers(&self.conn, source);
         let resp = send_copy(&self.conn, key, &[], headers, source.size).await?;
-        copied(resp, "CopyObjectResult", key).await
+        copied(&self.conn, resp, "CopyObjectResult", key).await
     }
 
     /// UploadPartCopy: stores the part `number` of the upload `upload_id` of `key` from the bytes
@@ -106,7 +106,7 @@ impl S3Store {
         ];
         let moved = range.map_or(source.size, ByteRange::size);
         let resp = send_copy(&self.conn, key, &query, headers, moved).await?;
-        copied(resp, "CopyPartResult", key).await
+        copied(&self.conn, resp, "CopyPartResult", key).await
     }
 }
 
@@ -164,6 +164,7 @@ async fn send_copy(
 /// What the answer to a copy says: the store's error for any status but 200, and for a 200 the
 /// document `root`, or the `<Error>` the store sent in its place.
 async fn copied(
+    conn: &Conn,
     resp: Response,
     root: &str,
     key: &ObjectKey,
@@ -171,7 +172,7 @@ async fn copied(
     if resp.status() != StatusCode::OK {
         return Err(failure(resp).await);
     }
-    let body: Bytes = resp.bytes().await.map_err(transport)?;
+    let body: Bytes = conn.read_answer(resp, AnswerKind::Copy).await?;
     copy_answer(&body, root, key)
 }
 
