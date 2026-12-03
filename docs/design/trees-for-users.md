@@ -1,6 +1,6 @@
 # Trees for users: put a folder, mount it by its id
 
-Status: **proposal, nothing built.** It builds on what main has: the version 2 tree list and its L2 list (the formats of [docs/stored-formats.md](../stored-formats.md)), the library `tierstore-list`, the S3 front, and the mount service that jobscheduler's agent calls today (`Prepare`, `Mount`, `Release`, `Sweep`). It adds no stored format. It assumes two changes that are open as this is written: komira-ai/tierstore#694, after which the mount service serves a tree only from its manifest (the L2 list), and komira-ai/tierstore#728, which names the mount service `tierstore.mount.v1`. Section 7 says which steps wait for them.
+Status: **proposal, nothing built.** It builds on what main has: the version 2 tree list and its L2 list (the formats of [docs/stored-formats.md](../stored-formats.md)), the library `tierstore-list`, the S3 front, and the mount service that jobscheduler's agent calls today (`Prepare`, `Mount`, `Release`, `Sweep`). It changes no stored format; it adds two kinds of key in the private folder, `roots/` and `locks/` (section 5), which no earlier release reads. It assumes two changes that are open as this is written: komira-ai/tierstore#694, after which the mount service serves a tree only from its manifest (the L2 list), and komira-ai/tierstore#728, which names the mount service `tierstore.mount.v1`. Section 7 says which steps wait for them.
 
 tierstore mounts object storage as a file system, with caching layers. It is not a build tool. Today only the build service writes trees and only jobscheduler's agent mounts them. This design lets a person do both: turn a folder into a tree with one command, and mount that tree anywhere by its id.
 
@@ -20,14 +20,14 @@ This document writes the setting as `private_folder`. The change that adds it pi
 
 Every store in use today keeps tierstore's objects under `cas/`, the farm's and others alike. A new default must not move them under a node that was only upgraded. So the change that adds the setting refuses to start a node file that does not name the folder while the store holds an object under `cas/l/` or `cas/l2/` (one listing of at most one key, at the start), and names the setting in the refusal. The operator writes `private_folder = "cas/"` once. A new store gets `.tierstore/` with nothing to write.
 
-**What the node needs.** `tree put` needs a node with an S3 interface. `tierstore mount` needs the node to serve trees: a build node (a file with `[local_cache]` and `[cold_store]` and no `[hot_store]`), with an `fs` and a `mount-provider` interface, over an `s3` cold store. A storage node with a hot store can take a put but cannot mount. The package's example file (`packaging/config.toml`) is a storage node, so a person who wants to mount writes a build node's file (configuration.md, "A file for a build node") and names it with `--config`.
+**What the node needs.** `tree put` needs a node with an S3 interface. `tierstore mount` needs the node to serve trees: a cache node (a file with a cache and `[cold_store]` and no `[hot_store]`), with an `fs` and a `mount-provider` interface, over an `s3` cold store. A storage node with a hot store can take a put but cannot mount. The package's example file (`packaging/config.toml`, placed as `/etc/tierstore/config.toml`) is a storage node today; this design makes it a cache node with those interfaces (section 7, step 10), so `tierstore mount` works with the default `--config`.
 
 ### 1.2 Put a folder
 
 ```console
 $ tierstore tree put ./llama-8b
 4c1f0a2e9b6d3c7e8f10a2b4c6d8e0f1a3b5c7d9e1f3a5b7c9d1e3f5a7b9c1d3
-files 9, folders 1, bytes 16069720064, packs 1, whole objects 5, uploaded 16070215168 bytes in 8 objects
+files 9, folders 1, bytes 16069720064, packs 1, whole objects 5, uploaded 16070215168 bytes in 8 objects, kept until deleted
 ```
 
 The first line, on standard output, is the tree's id and nothing else, so `id=$(tierstore tree put ./llama-8b)` works. The second line, on standard error, counts what the tree holds and what this run sent: `bytes` is the size of the files; `uploaded` counts every byte and every object this run wrote, packs, whole files, the list and the manifest together (here one pack, five whole files, the list and the manifest). The manifest holds 32 bytes for every MiB of the files, so here it is about half a megabyte.
@@ -37,10 +37,20 @@ The same folder put again prints the same id and sends nothing:
 ```console
 $ tierstore tree put ./llama-8b
 4c1f0a2e9b6d3c7e8f10a2b4c6d8e0f1a3b5c7d9e1f3a5b7c9d1e3f5a7b9c1d3
-files 9, folders 1, bytes 16069720064, packs 1, whole objects 5, uploaded 0 bytes in 0 objects
+files 9, folders 1, bytes 16069720064, packs 1, whole objects 5, uploaded 0 bytes in 0 objects, kept until deleted
 ```
 
 Change one file and put again: the id changes, and only the objects that hold the changed bytes are sent.
+
+A tree is kept until it is deleted (`tierstore tree delete <id>`). A put may give it a time to live instead:
+
+```console
+$ tierstore tree put --ttl 7d ./rollouts/run-42
+9a0b…77e1
+files 20480, folders 64, bytes 2147483648, packs 256, whole objects 0, uploaded 2149580800 bytes in 258 objects, kept until 2026-12-10T14:02:11Z
+```
+
+A tree with a time to live stays in use until it expires. Another put of the same folder, and a mount while it lasts, keep it longer (section 5). Once it has expired, `tierstore tree gc` deletes the objects that no tree in use needs. The second line of a put without `--ttl` ends `kept until deleted`.
 
 ### 1.3 Mount a tree
 
@@ -66,13 +76,15 @@ With the default folder, after the two puts above:
 
 | Store | Key | What it is |
 |---|---|---|
-| durable (the cold store; on a build node, the upstream) | `.tierstore/l/<sha256 of a file>` | a file of 4 MiB or more, whole |
+| durable (the cold store; on a cache node, the upstream) | `.tierstore/l/<sha256 of a file>` | a file of 4 MiB or more, whole |
 | durable | `.tierstore/l/<sha256 of a pack>` | the bytes of several smaller files, end to end |
 | durable | `.tierstore/l/<id>` | the tree's version 2 list (`TSTREE`); `<id>` is the SHA-256 of these bytes |
 | durable | `.tierstore/l2/<id>` | the tree's manifest: its L2 list (`TSL2TREE`), the list plus the SHA-256 of every 1 MiB of every pack |
+| durable | `.tierstore/roots/<id>/<expiry>` | an empty object saying the tree is in use until `<expiry>`, or `never` (section 5) |
+| durable | `.tierstore/locks/…` | while a put or a collection runs: its lock (section 5.4) |
 | hot (a storage node's; a node that mounts has none) | `.tierstore/marks/<key>` | the marks, once the parked hot and cold work moves them here (section 2.4); nothing in this design writes one |
 
-A put writes nothing else: no name, no index, no log object. Mounting writes nothing to any store.
+A put writes nothing else: no name, no index, no log object. A mount writes a root only for a tree with a time to live, to keep it while it is mounted (section 5.2).
 
 ## 2. The private folder
 
@@ -84,6 +96,8 @@ The folder is a setting; the names inside it are fixed. Every tierstore writer a
 |---|---|---|
 | `l/<64 hex>` | an object named by the SHA-256 of its bytes: a whole file, a pack written by `tree put`, a tree's version 2 list | its content |
 | `l2/<id>` | the manifest (L2 list) of the tree `<id>` | the tree it belongs to |
+| `roots/<id>/<expiry>` | a root: the tree `<id>` is in use until `<expiry>` (section 5) | the tree and the time |
+| `locks/<kind>-<expiry>-<random>` | the lock of a running put or collection (section 5.4) | its holder |
 | `marks/<key>` | in the hot store only: the mark of `<key>` (section 2.4) | the key it marks |
 
 Fixed names, not settings, because the farm then needs one setting and no more. Today's farm keys are exactly these names under `cas/`:
@@ -95,6 +109,7 @@ Fixed names, not settings, because the farm then needs one setting and no more. 
 | `cas/l2/<id>`, a tree's manifest | `<folder>l2/<id>` | no |
 | `cas/f/…`, `cas/d/…`, `cas/b/…`, the build service's packs | not tierstore's names: the build service names its packs inside the folder, and a list names each pack by its full key | no |
 | marks in the bucket `<hot bucket>-marks` (`hot_store.marks_bucket`) | unchanged while `hot_store.marks_bucket` is set (section 2.4) | no |
+| (none) | `cas/roots/`, `cas/locks/`: new names, written only by `tree put`, `tree delete`, `tree gc` and a mount of a tree with a time to live | nothing to move |
 
 So nothing on the farm moves. The farm writes `private_folder = "cas/"` in its node files and is done.
 
@@ -138,10 +153,10 @@ Today a mark is an object named exactly by the key it marks, in a bucket of its 
 
 End state: a hot store keeps its marks in its own private folder, at `<folder>marks/<key>`. Manifests and marks never share a store: manifests are permanent and sit with the bytes they describe in the durable store; marks are written with every write and must be in the fast store.
 
-A store whose `hot_store.marks_bucket` is set, or whose format object names a marks bucket, keeps that bucket. That covers every store with marks today, the farm's included, so no mark moves. When the parked work resumes, it must settle two things before marks move into the folder (both are open questions, section 9):
+A store whose `hot_store.marks_bucket` is set, or whose format object names a marks bucket, keeps that bucket. That covers every store with marks today, the farm's included, so no mark moves. For a store that keeps its marks in the folder, two rules:
 
-- A key near the S3 limit of 1024 bytes does not fit under `<folder>marks/`. A separate bucket has no such limit.
-- The front must not list `<folder>marks/` as data. That makes `marks/` the one name in the folder the front hides, which is a change of format of its own.
+- **A key too long to be marked is refused.** A mark's name is `<folder>marks/<key>`, and S3 names are at most 1024 bytes, so such a store takes keys of at most 1024 bytes less the folder and `marks/` (1007 bytes with `.tierstore/`). A put of a longer key is refused with `KeyTooLongError`, whose message names that limit and why. A store that must take every key S3 takes keeps a marks bucket.
+- **The front hides nothing.** The folder is visible, as section 2.3 says, and the marks in it are ordinary objects to the front: listed and read like any other. The proxy writes them with its own credentials; a client's key whose `write_prefixes` leave out the folder (2.3) cannot write one.
 
 ## 3. `tierstore tree put <dir>`
 
@@ -188,13 +203,14 @@ The numbers (4 MiB, 8 MiB, 32 MiB) and the cut on the path's hash are constants,
 A put reads the folder twice.
 
 1. **Read and hash.** Walk the folder. Hash every file with SHA-256 and, in the same pass, every pack and whole file in 1 MiB cells (`tierstore_list::CellHasher`). Build the list in memory (`TreeList`), encode it (`TreeList::encode_v2`), and take its SHA-256: that is the id. Build the manifest from the list and the cells (`tierstore_list::sidecar_from_v2`). Nothing is sent yet, and no file is held in memory whole.
-2. **Is the tree there already?** HEAD `<folder>l2/<id>`. If it is there, print the id and stop: the manifest is written last (step 4), so a manifest in the store means every object it names was written before it.
+2. **Is the tree there already?** Take the put's lock (section 5.4). HEAD `<folder>l2/<id>` and list `<folder>roots/<id>/`. If the manifest is there and the tree has not expired (it has a root in the future, a root `never`, or no root at all), skip to step 5: the manifest is written after every object it names, and no collection runs while the lock is held, so a manifest of a tree in use means a whole tree. A manifest of an expired tree proves nothing, because a collection may have deleted some of its objects already; that put goes on with step 3.
 3. **Send what is missing.** For each pack and each whole file, at most 16 at a time: HEAD its key. Present with the right length: skip it. Absent: read the files again and PUT them create-only (`If-None-Match: *`), naming the SHA-256 (`objstore-s3`'s create-only put with its SHA-256; a large object goes up in parts). `tree put` hashes the body as it reads it, and ends the body with an error when the hash is not the name, so nothing is stored under a name its bytes do not have. That check is the command's own: the store checks the named SHA-256 of a single PUT, but for an upload in parts it checks only each part's.
 4. **Write the list, then the manifest.** PUT `<folder>l/<id>`, then `<folder>l2/<id>`, both create-only.
+5. **Write the root, then let go of the lock.** PUT `<folder>roots/<id>/<expiry>` create-only: `never` without `--ttl`, else the time now plus the TTL (section 5.1). Then delete the lock, or leave it to expire when the key may not delete.
 
 So each read of a file in step 3 is checked against the hash of step 1. A file that changed between the two reads makes the put fail, naming the path: "changed while it was being put; put the folder again". No manifest is written for that tree.
 
-Why two reads and not one: an object's key is the hash of its bytes, so the hash must be known before the PUT starts. One read would mean holding every pack in memory, or writing to a temporary key and copying it, which a store may not do without reading the bytes again. A second read of the folder is cheaper and is checked. The rule that outputs are read once (B16) is about a job's outputs on the node; a put reads a person's folder on their own machine.
+Why two reads and not one: an object's key is the hash of its bytes, so the hash must be known before the PUT starts. One read would mean holding every pack in memory, or writing to a temporary key and copying it, which a store may not do without reading the bytes again. A second read of the folder is cheaper and is checked. The rule that outputs are read once (B16) is about a client's outputs on the node; a put reads a person's folder on their own machine.
 
 ### 3.4 Create-only writes, a second put, puts at the same time
 
@@ -210,7 +226,7 @@ Every key a put writes is named by content (`l/`) or by the id (`l2/`), so two w
 
 So:
 
-- **The second put of the same folder** reads and hashes the folder, finds the manifest at step 2, and sends nothing. It prints `uploaded 0 bytes in 0 objects`.
+- **The second put of the same folder** reads and hashes the folder, finds the manifest at step 2, and sends no file. It writes one root, which extends the tree's time to live when it has one, and prints `uploaded 0 bytes in 0 objects` (the root and the lock are empty objects, and are not counted).
 - **Two puts of the same folder at the same time** compute the same id and the same keys. Each object is written by whichever put gets there first; the other sees 412 or 409 and moves on. Both print the same id. The bytes they sent add up to the tree's bytes, with a little more if both raced on one object.
 - **A put of a folder that shares files with a tree already in the store** sends only the packs and whole files it does not find. Whole files are shared between trees often; packs only when the same files were packed the same way.
 
@@ -221,7 +237,7 @@ A put can stop for any reason: Ctrl-C, a network error, a full disk on the node.
 - **What is left in the bucket:** some packs and whole files under `<folder>l/`; perhaps the list; never the manifest of an unfinished tree, because it is written last. No reader serves the tree, because the mount service needs the manifest. That holds once komira-ai/tierstore#694 lands: main still places a tree that has no manifest from its list, so on main a list without its packs could be mounted and fail at the first read. Step 5 waits for it.
 - **How a rerun finishes it:** run the same command again. It hashes the folder, finds no manifest, HEADs each object, sends only the ones that are missing, then writes the list and the manifest.
 - **A cut object:** an object whose length is not the length the put expects at its key (a store that kept part of a body after a stalled upload). The put DELETEs it and writes it again, as the build service's tree writer does. A key without the right to delete under the folder gets 403, and the put fails, naming the key.
-- **Objects left by a put that is never run again** stay in the bucket. Nobody deletes them yet (section 5).
+- **Objects left by a put that is never run again** stay in the bucket. The collector of section 5 deletes only what the manifest of an expired tree names, and an unfinished put wrote no manifest, so they stay until a put of the same folder uses them (section 9).
 
 ### 3.6 Where a put sends, and with which key
 
@@ -235,7 +251,7 @@ Exit codes: 0 when the tree is in the store; 2 for a command line it cannot read
 
 ### 4.1 Through the mount service, as the agent
 
-`tierstore mount` talks to the running tierstore through its mount service: the gRPC service on the provider's Unix socket (the `mount-provider` interface of the node file) that jobscheduler's agent calls. It uses the same calls, so the node serves a person's tree and a job's tree with the same code, the same cache and the same checks. It reads the socket's path from the node file. Main serves it only as `jobscheduler.provider.v1`; komira-ai/tierstore#728 adds the name `tierstore.mount.v1` beside it, and the command uses the new name.
+`tierstore mount` talks to the running tierstore through its mount service: the gRPC service on the provider's Unix socket (the `mount-provider` interface of the node file) that jobscheduler's agent calls. It uses the same calls, so the node serves a person's tree and the tree of a client the agent runs with the same code, the same cache and the same checks. It reads the socket's path from the node file. Main serves it only as `jobscheduler.provider.v1`; komira-ai/tierstore#728 adds the name `tierstore.mount.v1` beside it, and the command uses the new name.
 
 1. `Prepare` with the ref `<folder>l/<id>`, mode `READ_ONLY`, and the source below.
 2. `Mount` with the same source, again while it answers `UNAVAILABLE` (the agent does the same), until it answers with the directory of the tree under the node's file system mount.
@@ -243,26 +259,26 @@ Exit codes: 0 when the tree is in the store; 2 for a command line it cannot read
 4. While the command runs: `Mount` again every third of `trees.ttl_max` (read from the same node file), which renews the placement's lease (section 7, step 3). If that `Mount` does not answer with the directory (the lease ended anyway, after a suspend or a stall, and the tree is placed again), the command removes the mount at `<path>`, goes back to step 2, makes it again, and says so on standard error. A mount is never left pointing at a placement that is gone while the command says it is mounted.
 5. On Ctrl-C, SIGTERM or `tierstore unmount <path>`: remove the mount at `<path>`, then `Release` the source.
 
-**How a person's command is told apart from the agent.** Every call names a source: `agent`, `run`, `index`, `attempt`. The agent sends its host id as `agent` and `js.<job id>` as `run`, and its `Sweep` releases only the sources of its own `agent`. The command sends:
+**How a person's command is told apart from the agent.** Every call names a source: `agent`, `run`, `index`, `attempt`. The agent sends its host id as `agent` and `js.<id>` as `run`, and its `Sweep` releases only the sources of its own `agent`. The command sends:
 
 - `agent`: `tierstore-mount`. An agent sends its host id here, and jobscheduler does not reserve this name, so a host must not be called `tierstore-mount`; the docs of the verb say so;
 - `run`: `path.` and the first 32 hex digits of the SHA-256 of the absolute path of `<path>`;
 - `index` 0, `attempt` 0.
 
-So an agent's sweep never releases a person's mount, and a person's mount at one path never touches another path's. The source is a function of the path, so `tierstore unmount <path>` finds it again with no state on disk. No user, group, token or isolation is added: the mount service tells sources apart by name today, and this uses that.
+So an agent's sweep never releases a person's mount, and a person's mount at one path never touches another path's. The source is a function of the path, so `tierstore unmount <path>` finds it again with no state on disk. No user, token or isolation is added: the mount service tells sources apart by name today, and this uses that. (Who may open the socket at all is 4.2.)
 
 A second `tierstore mount` at a path that has a tree mounted is refused. With another id, the mount service refuses it anyway (`Prepare` of another ref for the same source is `FAILED_PRECONDITION`); the command says "<path> has tree <id> mounted; unmount it first".
 
 ### 4.2 Linux and macOS
 
-**Linux.** The tree's directory is in the node's FUSE mount (`fs.mountpoint`, by default `/run/tierstore/fs`). The command bind-mounts it at `<path>`, read-only, `nosuid` and `nodev`. `<path>` must be an existing empty directory, as for `mount`. Unmount is `umount` of `<path>`.
+**Linux.** The tree's directory is in the node's FUSE mount (`fs.mountpoint`, by default `/run/tierstore/fs`). The command bind-mounts it at `<path>`, read-only, `nosuid` and `nodev`. `<path>` must be an existing empty directory, as for `mount` (for a link, below, it must not exist). Unmount is `umount` of `<path>`.
 
 Who may run it:
 
-- The bind mount needs `CAP_SYS_ADMIN` in the mount namespace: root, or a person inside a user and mount namespace of their own (`unshare --user --map-root-user --mount`), where the mount is seen only by processes in that namespace.
-- The mount service's socket is mode 0600, owned by the service user. So in practice the command runs as root (`sudo`), or as the service user. Opening the socket to more people is an access change this design does not make (section 9).
+- Anyone who may open the mount service's socket. Today it is mode 0600, owned by the service user. This design adds a setting to the `mount-provider` interface, `params.client_group` (as the `fs` interface has), which makes the socket mode 0660 and of that group. A person in the group runs `tierstore mount` without root. jobscheduler's agent takes a socket its group may write, so the agent is not affected.
+- A bind mount needs `CAP_SYS_ADMIN` in the mount namespace, which a person in the group does not have. So with `CAP_SYS_ADMIN` (root) the command bind-mounts; without it, it makes `<path>` a symbolic link to the tree's directory, as on macOS, and says so. A mount made inside a user namespace of the person's own would be seen only by that namespace's processes, so the command does not try one.
 
-**macOS.** The tree's directory is in the node's loopback NFS mount (`fs.mountpoint`, for example `/private/var/tierstore/fs`). macOS has no bind mounts. The command makes `<path>` a symbolic link to the tree's directory, which is what jobscheduler's agent does for a job on macOS. `<path>` must not exist. Unmount removes the link. Running it needs the socket (root or the service user) and the right to write in `<path>`'s parent.
+**macOS.** The tree's directory is in the node's loopback NFS mount (`fs.mountpoint`, for example `/private/var/tierstore/fs`). macOS has no bind mounts. The command makes `<path>` a symbolic link to the tree's directory, which is what jobscheduler's agent does on macOS for the clients it runs. `<path>` must not exist. Unmount removes the link. Running it needs the socket (root, the service user, or the socket's group) and the right to write in `<path>`'s parent.
 
 On both, the tree is read-only: the FUSE and NFS mounts refuse every write.
 
@@ -280,25 +296,87 @@ On both, the tree is read-only: the FUSE and NFS mounts refuse every write.
 |---|---|
 | not 64 lower-case hex digits | `not a tree id: <text>` (exit 2: a bad command line) |
 | no manifest at `<folder>l2/<id>` (the mount service refuses it as `missing_sidecar`, with komira-ai/tierstore#694) | `no tree <id> in this store` |
+| a tree with a time to live that is past its expiry (section 5.2) | `tree <id> has expired` |
 | any other refusal of the tree: a manifest that does not hash back to the id, or a tree over the node's `[trees]` limits | `tree <id> is refused: <the mount service's reason>` |
 | the mount service is not there (no socket, or the node has no `mount-provider` interface) | `no mount service at <socket>: <cause>` |
-| the socket cannot be opened (not root, not the service user) | `cannot open <socket>: permission denied; run as root` |
-| the bind mount is refused (no `CAP_SYS_ADMIN`) | `cannot mount at <path>: <errno>`; the source is released |
-| `<path>` is not an empty directory (Linux) or exists (macOS) | `<path> …` naming which |
+| the socket cannot be opened (not root, not the service user, not in the socket's group) | `cannot open <socket>: permission denied; ask to be added to the mount service's group` |
+| the bind mount is refused although the command has `CAP_SYS_ADMIN` | `cannot mount at <path>: <errno>`; the source is released |
+| `<path>` is not an empty directory (for a bind mount) or exists (for a link) | `<path> …` naming which |
 
 Each refusal is `FAILED_PRECONDITION` from `Mount`, after `Prepare` was taken. The command tells the two rows apart by the reason `missing_sidecar`, prints its own line, releases the source and leaves nothing at `<path>`.
 
 A tree that the build service wrote can be mounted the same way, by the id in its ref.
 
-## 5. Garbage
+## 5. Time to live, and who deletes
 
-**Nobody deletes a tree's objects yet.** A pack or a whole file may belong to many trees, and nothing records which trees are still wanted. Deleting a tree by hand is unsafe: its packs and files may be in other trees, and a put running at the same time may have found an object present (and skipped it) a moment before it was deleted, leaving a manifest that names a missing object.
+A tree put with no TTL is kept until it is deleted. A tree put with `--ttl <duration>` (for example `30m`, `12h`, `7d`) is in use until it expires, and then its objects may be deleted. Packs and whole files are shared by content between trees, so an S3 lifecycle rule on each object cannot do this: an object is deleted only when no tree in use names it. This section says what "in use" means, where it is stored, and who deletes.
 
-What exists: the build service's sweep deletes its own unfinished packs under `cas/b/`, and the GC key role deletes under a prefix it is given. Neither touches `l/` or `l2/`.
+### 5.1 Where the expiry is stored: roots
 
-A collector would need roots (which trees are wanted), a mark of what they reach, and a grace time longer than any put. Names (section 6) would be the natural roots. This design does not build one; it is an open question (section 9).
+A tree's expiry is stored in **roots**: empty objects at `<folder>roots/<id>/<expiry>`, written create-only. `<expiry>` is a time in milliseconds since 1970 (UTC), in 20 digits, or the word `never`. The tree's expiry is the largest of its roots, with `never` larger than any time. Since `never` sorts after every digit, it is also the last name in a listing of the tree's roots.
 
-## 6. Optional names (not decided)
+- A put without `--ttl` writes the root `never`.
+- A put with `--ttl d` writes the root `now + d`.
+- A second put of the same folder writes another root. It never reads or changes one that is there.
+
+**Two puts with different TTLs combine with no lost update**, because nothing is ever overwritten. Each put adds its own root, and the expiry is the largest root, so the later expiry wins whatever the order of the writes. Two puts that name the very same millisecond write the same key, and the second one's 412 means it is written. Create-only writes are all a scoped key may make, so a person with a scoped key can put trees with a time to live.
+
+The collector (5.3) deletes the roots that a larger one makes useless, so a tree that is put every hour does not pile up roots.
+
+### 5.2 What keeps a tree in use
+
+A tree is **in use** when any of these holds:
+
+- it has a root in the future, or a root `never`;
+- it has a manifest and no root at all. That is every tree the build service writes, and every tree written before this design: they are kept, as today;
+- it is mounted. While the mount service holds a placement of a tree that has roots, and none of them is `never`, the node writes the root `<lease end>` at `Prepare`, before it answers, and at each renewal of the lease (section 4.1, step 4). This root is written with the node's own key, by the node, not by the person's command, so a person in the socket's group needs no key. A tree with no root or with `never` gets no root from a mount: it is kept anyway, and a mount must not give it a time to live.
+
+A node writes a mount root only while the tree's expiry is not yet past on its own clock, however short the time to live: a tree put with `--ttl 30m` and mounted at once gets the root `<lease end>` at once, and keeps it while the mount renews. A tree already past its expiry is refused at `Prepare` (`tree <id> has expired`): a node never brings an expired tree back, because a collection may already have read the roots and be deleting it. A failed write of the root at `Prepare` fails the `Prepare`, so a tree with a time to live is never mounted without a root that covers the lease. A failed write at a renewal is tried again and logged; the root of the previous renewal still covers two thirds of a lease.
+
+A tree has **expired** when every root it has is more than one hour in the past. The S3 front takes a signed request from a clock up to 15 minutes off its own, so two writers' clocks are at most 30 minutes apart; the hour is longer than that. So a node that writes a root just before the tree's expiry on its clock still writes it before the tree is collectable on the collector's.
+
+### 5.3 The collector: `tierstore tree gc`
+
+Deletion is a command, `tierstore tree gc`, that an operator runs, by hand or from a timer. The node does not delete by itself. Like `tierstore gc legacy`, it is held: without `--apply` it prints what it would delete and deletes nothing. It reads the node file named by `--config`, and signs with a key that may list, read and delete in the folder (by default the node's own key).
+
+One collection:
+
+1. **Take the collection's lock** (5.4). Wait while a put holds its lock.
+2. **Read the roots.** List `<folder>roots/`. Per tree, take the largest root.
+3. **Read the trees.** List `<folder>l2/`: every manifest is a tree. Each tree is in use or expired by the rules of 5.2.
+4. **Find what to delete.** Read the manifest of every tree. The objects to delete are the keys named by the manifests of expired trees (their packs and whole files), less every key named by the manifest of a tree in use.
+5. **Delete, in this order:** those objects; then, for each expired tree, its list `<folder>l/<id>`, its manifest `<folder>l2/<id>`, and last its roots. Also delete the roots that a larger root of the same tree makes useless, and the locks that have expired.
+6. **Let go of the lock.**
+
+**A collection fails closed.** A listing of `roots/`, `l2/` or `locks/` that fails or is not read to its end (every page of it), or a manifest it cannot read whole or whose list does not hash to its id, ends the collection before its first delete, naming the prefix or the id and the cause, with exit 1. Skipping an unreadable manifest of a tree in use would drop its objects from what is kept.
+
+The order makes a collection that stops halfway safe to run again. A tree whose objects are gone but whose manifest and roots are left is still expired, and the next collection finishes it. A tree whose manifest is gone but whose roots are left has only its roots deleted.
+
+A collection reads every manifest in the store at each run. That is the cost of having no index of what names what; a store of a few thousand trees reads a few gigabytes. An index is not designed here (section 9).
+
+### 5.4 Locks: a collection never runs beside a put
+
+The danger is a put that finds an object present, skips it, and writes a manifest naming it, while a collection that read the trees a moment earlier deletes that object. Locks keep a put and the delete step of a collection apart.
+
+- A lock is an empty object `<folder>locks/<kind>-<expiry>-<random>`: `<kind>` is `put` or `gc`, `<expiry>` the time (as in roots) 30 minutes ahead on the holder's clock, and `<random>` 16 hex digits. The holder writes a new lock every 5 minutes while it runs, deletes its older ones when its key may, and deletes the last one when it ends. A holder whose key may not delete (a scoped key without `delete_prefixes`) leaves its locks to lapse.
+- **When a lock counts.** A reader counts a lock until 30 minutes after its expiry, on the reader's clock: two clocks may be 30 minutes apart (5.2), so a lock just written counts for at least 30 minutes of real time to every reader. A lock whose expiry is more than an hour ahead of the reader's clock counts for nothing: no holder writes one, and counting it would let one key stop every collection for ever. The collector deletes the locks that count for nothing.
+- **A put** writes its lock before step 2 of section 3.3, then lists the `gc` locks. While one counts, it deletes its own lock (or lets it lapse), waits a random 30 to 90 seconds, and starts again, saying "waiting for a collection" on standard error.
+- **A collection** writes its lock before it reads anything, then lists the `put` locks. While one counts, it deletes its own lock, waits a random 2 to 5 minutes, and starts again. It waits longer than a put, so a put and a collection that keep meeting end with the put going first, and the collection runs once puts stop.
+- Each writes its own lock first and then lists the other kind. S3 lists what was written before the listing began, so of a put and a collection that start together, at least one sees the other's lock and waits. Locks are create-only, so a scoped key can hold one.
+- **A holder that was stopped** (a suspended laptop, a stalled network) may find that its lock has lapsed: its last good write of a lock is more than 15 minutes old, by a clock that runs through a suspend (the wall clock, not a monotonic one that stops), so a collection may have run meanwhile. A put that finds this before it writes its list, manifest or root takes the lock again and goes back to step 3: it checks every object again and sends what is missing. A collection that finds it stops deleting and starts again from step 1. So a put writes its manifest only under a lock that has counted all the time since it last checked its objects.
+
+The node's mount roots (5.2) take no lock: a node writes one only for a tree not yet past its expiry, which no collection deletes for another hour at least.
+
+### 5.5 Deleting a tree
+
+`tierstore tree delete <id>` first writes the root `00000000000000000000` (the time 0), then deletes every other root of the tree, so the tree is expired and the next collection deletes it. The order matters: a tree with no roots counts as kept (5.2), so a delete never passes through that state. A delete stopped after its first write leaves the tree in use under its other roots; it says so, and run again it finishes. A put of the same folder after the delete writes a new root and keeps the tree: the later wish wins. The key must be allowed to delete under the folder.
+
+### 5.6 What is not collected
+
+- **Objects that no manifest names:** what a put left when it stopped and was never run again, and the build service's own objects that its trees do not name. The collector deletes only what an expired tree's manifest names. This is deliberate: in the farm's folder, `cas/`, many objects are named only by the build service's pack index, which tierstore does not read.
+- **Trees with a list and no manifest.** The build service writes a tree's list before its manifest, and may leave the manifest for later. Until it writes it, the collector does not see the tree, and could delete a whole file that tree shares with an expired tree. So `tree gc` must not run on a store where another writer leaves trees without a manifest: on the farm's store, not until the build service writes the manifest before the list (section 9). On a store where only `tree put` writes trees, every tree has its manifest before its root.
+
+## 6. Optional names (not planned)
 
 A person may want a name for a tree, like a git branch:
 
@@ -307,13 +385,13 @@ $ tierstore tree put ./repo --name repos/main
 $ sudo tierstore mount repos/main /mnt/repo
 ```
 
-**Not decided by the owner; not in the order of work.** The cost, so it can be decided:
+**Not planned: trees are named by their ids only.** This section is kept as the record of what names would cost:
 
 - A name is the first object in the folder that changes. Everything else in the folder is named by its content and written once. A name object (`<folder>names/<name>`, holding an id) is overwritten by each put, needs a compare-and-swap (`If-Match`, which the front has) and a rule for two puts that race.
 - A node's cache must not keep a name, or a mount on another node sees an old id. That means a policy for `<folder>names/` with no caching, in every node file, or a read path that skips the cache for it.
 - A mount by name resolves the name once, at the mount. A later put does not change a mounted tree. That must be said, or people will expect it.
 - Rules for names (characters, length, `/`), and commands to list and delete them.
-- Names become the roots of garbage collection (section 5), and a deleted name makes trees collectable.
+- Names would be roots of their own (section 5): a tree named would be in use, and deleting a name would make trees collectable.
 
 ## 7. Order of work
 
@@ -352,10 +430,14 @@ Each step is one pull request. The tests named in each are written first and fai
 - a store that fails every PUT after the third leaves no manifest, and a rerun on a working store sends only the objects that are missing and then the list and the manifest;
 - a file changed between the two reads fails the put, naming the path, and no manifest is written: a small file in a pack, and a file large enough to go up in parts;
 - a tree over the default `[trees]` limits is put, with a warning naming the limit;
-- two puts of the same folder at once both print the same id, and each key is written once;
+- two puts of the same folder against an in-memory store that holds both after their HEADs miss and then lets them go: each key gets one 200 and one 412 (or a 409 and a retry), and both print the same id;
+- with an injected clock, a store that answers 503 every time fails the put once the 60 s budget is spent, naming the key; the waits are the clock's, not sleeps;
 - an object of the wrong length at a key is deleted and written again; with a key that may not delete there, the put fails naming the key;
 - a scoped key without write on the folder fails with 403 naming the key;
-- after a put, a listing of the bucket by a key that may read the folder shows `.tierstore/l/` and `.tierstore/l2/` objects (the rule of 2.3).
+- after a put, a listing of the bucket by a key that may read the folder shows `.tierstore/l/` and `.tierstore/l2/` objects (the rule of 2.3);
+- a put without `--ttl` writes the root `never` and prints `kept until deleted`; with `--ttl 7d` it writes the root `now + 7d` (an injected clock) and prints that time; a second put of the same folder writes a second root and no other object. (A put of this step takes no lock; step 9 adds it.)
+
+This step adds the row of `roots/<id>/<expiry>` to docs/stored-formats.md: its name, the empty body, `never`, and that the largest root wins. No earlier release reads the folder's `roots/`, so it needs no reader of the previous release.
 
 **Step 5: `tierstore mount` and `tierstore unmount` on Linux.** The verbs, over the mount service and a bind mount. The mount call itself sits behind a small mounter so the unit tests use a fake one; the real bind mount runs in an integration target on the farm. Tests that fail first:
 
@@ -369,36 +451,71 @@ Each step is one pull request. The tests named in each are written first and fai
 
 **Step 6: `tierstore mount` on macOS.** The same verbs, with a link instead of a bind mount. The link code is ordinary file code and its tests run on Linux too; the macOS jobs of `beta.yml` run them on a Mac. Tests that fail first: the link points at the directory the mount service answered; an existing `<path>` is refused; `unmount` removes the link and releases.
 
-**Step 7: the user docs.** A page in `crates/tierstore/docs` with sections 1.1 to 1.3, and the example pages use `tree put` and `mount`. Its test runs the page's `tree put` commands as written against a local node and checks what they print; the mount commands need root and run in step 5's integration target.
+**Step 7: a person who is not root mounts.** The `mount-provider` interface takes `params.client_group`: the socket is then mode 0660 and of that group. On Linux, `tierstore mount` without `CAP_SYS_ADMIN` makes a link, as on macOS. Tests that fail first:
 
-Steps 2 and 3 can land in either order. Step 4 needs steps 1 and 2. Step 5 needs steps 1, 3 and 4, and komira-ai/tierstore#694 and komira-ai/tierstore#728 merged, and the re-registration of placed trees after a hand-over (komira-ai/tierstore#719). Step 6 needs step 5.
+- with `client_group` set, the socket is mode 0660 and of that group; without it, 0600 as today;
+- a `client_group` that names no group is refused at the start, naming the key;
+- jobscheduler's agent's check of the socket (owner, not writable by others, group may write) takes the 0660 socket: a test with the agent's rule as written in its repository;
+- without `CAP_SYS_ADMIN` (the fake mounter refuses the bind), the command makes a link, says so, and `unmount` removes it.
+
+**Step 8: a mount keeps a tree with a time to live.** In the mount service: at `Prepare` and at each renewal of a placement, the node writes the root `<lease end>` of a tree whose roots are all times. Tests that fail first, with an injected clock and an in-memory store:
+
+- a tree with the root `now + 30m`, prepared and renewed for 3 hours, gets a root at `Prepare` and at each renewal, and a collection at `now + 3h` keeps every object of it;
+- a tree with the root `never`, and a tree with no root, get none;
+- a tree past its expiry is refused at `Prepare` with `tree <id> has expired`, and gets no root;
+- a failed root write at `Prepare` fails the `Prepare`; a failed write at a renewal is tried again, and the mount still answers.
+
+**Step 9: `tierstore tree gc`, `tierstore tree delete`, and the locks of a put.** The collector of section 5, and the lock in `tree put`. It adds the row of `locks/<kind>-<expiry>-<random>` to docs/stored-formats.md. Tests that fail first, with an injected clock and an in-memory store, each against the store's objects after the run:
+
+- without `--apply`, a collection lists what it would delete and deletes nothing;
+- an expired tree's packs, whole files, list, manifest and roots are deleted; a pack it shares with a tree in use is kept;
+- a tree with a root in the future, with `never`, with no root, or expired for less than one hour, keeps every object;
+- two roots of a tree, `now + 1h` then `now + 2d`, in either order of writing: the tree is in use until `now + 2d`; the smaller root is deleted;
+- a collection stopped after each of its deletes, then run again, ends with the same objects as one run that was not stopped;
+- a live `put` lock makes a collection wait and delete nothing; a live `gc` lock makes a put wait; a lock past its expiry is ignored and deleted;
+- a put and a collection that write their locks at the same time, in every order of the four steps (write, list, write, list): at least one of them waits; with the random waits of a fake source made equal, one of them finishes within a few retries;
+- with the put's and the collection's injected clocks 30 minutes apart, in both directions, a live lock still makes the other wait;
+- a `put` lock and a `gc` lock with an expiry a year ahead make nobody wait, and the collection deletes them;
+- a put whose key may not delete leaves its locks, which count until 30 minutes after their expiry and then not;
+- a put running 12 minutes on the injected clock writes locks at 0, 5 and 10 minutes, and deletes the older ones when its key may;
+- a manifest that answers 500, is cut short, or names a list that does not hash to its id, and a listing that fails on its second page: the collection deletes nothing, exits 1 and names the id or prefix; a store of more roots and manifests than one listing page is read whole;
+- a put whose lock lapsed before it wrote its manifest checks every object again and sends one a collection deleted, and the tree reads back whole;
+- an object an unfinished put left, named by no manifest, is kept;
+- `tree delete` of a tree with the root `never` makes it expired, and the next collection deletes it; a delete stopped after each of its writes never leaves the tree with no root, and run again it finishes; a put's root written before or after the delete's ends with the later wish;
+- a put of an expired tree whose manifest is still there checks every object again instead of trusting its manifest.
+
+**Step 10: the packaged example file is a cache node.** `packaging/config.toml` becomes a cache node's file, with `s3`, `fs` and `mount-provider` interfaces, so `tierstore mount` works with the default `--config`. Tests that fail first: the example file loads (the existing check of the packaged file), and it has a `mount-provider` interface whose socket path is the one `tierstore mount` reads by default.
+
+**Step 11: the user docs.** A page in `crates/tierstore/docs` with sections 1.1 to 1.3, and the example pages use `tree put` and `mount`. Its test runs the page's `tree put` commands as written against a local node and checks what they print; the mount commands run in step 5's integration target.
+
+Steps 2 and 3 can land in either order. Step 4 needs steps 1 and 2. Step 5 needs steps 1, 3 and 4, and komira-ai/tierstore#694 and komira-ai/tierstore#728 merged, and the re-registration of placed trees after a hand-over (komira-ai/tierstore#719). Steps 6 and 7 need step 5. Step 8 needs steps 3 and 4. Step 9 needs steps 4 and 8, so a collection never runs where a mount does not yet keep a tree with a time to live. Step 10 needs step 5. Step 11 needs steps 4, 5, 9 and 10, because its page shows `tree put`, `--ttl`, `tree delete`, `tree gc` and `mount` with the default `--config`.
 
 ## 8. Decisions taken here
 
-These are choices this design makes that the owner has not ruled on.
+Ruled on in review: names are not planned (ids only); a tree may have a time to live, and its objects are deleted when no tree in use names them; a person in the mount service's group mounts without root; `tierstore mount` stays in the foreground, with no form that returns at once; modes are 0755 and 0644 only; `tree put` sends to the local node only; the packaged example file is a cache node; marks too long for the folder are refused, and the front hides nothing.
+
+The other choices this design makes:
 
 - **Fixed names `l/`, `l2/`, `marks/` inside the folder**, the farm's names, so one setting keeps the farm where it is.
 - **Packs named by their SHA-256, in `l/`**, so a second put finds them with no index and two puts write the same keys.
 - **Files of 4 MiB or more stay whole; smaller ones go into packs of about 8 MiB, at most 32 MiB, ended by each file's own path hash and size**, so a changed file changes its pack and at most the next one, and a large file is shared between trees.
 - **Modes reduced to 0755 and 0644**, as git does, so the id does not depend on a machine's umask.
-- **Two reads of the folder, the second checked by the store**, instead of holding packs in memory.
-- **The list, then the manifest, written last**, so a manifest in the store means a whole tree.
+- **Two reads of the folder, the second hashed by `tree put` as it is sent**, instead of holding packs in memory.
+- **The list, then the manifest, then the root, written last**, so a manifest in the store means a whole tree while the tree is in use.
 - **`tree put` sends through the local node's S3 front**, the path the build service already uses.
 - **`tierstore mount` stays in the foreground and renews its placement every third of the lease**; it does not leave a mount that nothing looks after.
 - **A node file with no folder setting over a store with `cas/l/` objects is refused at the start**, so an upgrade never moves a store off `cas/` silently.
 - **`tree put` hashes every body it sends**, because a store does not check an upload in parts as a whole.
 - **A person's source is `agent = tierstore-mount`, `run = path.<hash>`**, so it is told apart from the agent with the names the service already has.
-- **macOS uses a link, as the agent does there**, because macOS has no bind mount.
+- **macOS uses a link, as the agent does there**, because macOS has no bind mount; so does Linux for a person without `CAP_SYS_ADMIN`.
+- **The expiry is stored as create-only roots, one per put or mount, and is the largest of them**, so two puts never lose each other's expiry and a scoped key can write one.
+- **Deletion is a held command an operator runs, `tierstore tree gc`, not the node**, and it deletes only what an expired tree's manifest names.
+- **A put and a collection exclude each other with lock objects**, written first and then checked, so a collection never deletes an object a running put has found.
+- **A tree with no root is kept**, so every tree written today, and every tree the build service writes, is never collected.
 - **The S3 front shows the folder**, for the reasons of 2.3.
 
 ## 9. Open questions
 
-- Names for trees (section 6): wanted, and if so, with what rules?
-- Garbage (section 5): who deletes the objects of trees no one needs, and what are the roots?
-- Marks in `<folder>marks/`: what happens to a key too long to fit under the folder?
-- Marks in `<folder>marks/`: may the front hide that one name in the folder from listings?
-- Should a person who is not root be able to mount, by a group on the mount service's socket?
-- Should `tierstore mount` also have a form that returns at once and leaves the mount to the node?
-- Should `tree put` keep full modes (setuid, group and other bits) when asked, at the cost of ids that depend on the umask?
-- Should `tree put` be able to send to a node other than the local one?
-- Should the packaged example node file be a build node, so that `tierstore mount` works with the default `--config`?
+- Objects that no manifest names (a put never finished): may a collection delete them, and after how long?
+- `tree gc` on the farm's store: once the build service writes each manifest before its list, may it run there?
+- A collection reads every manifest at each run: is an index of what names what wanted, and when?
