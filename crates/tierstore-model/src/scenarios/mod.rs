@@ -104,7 +104,7 @@ fn base(init: Init, p0: &[Op], p1: &[Op]) -> Cfg {
 /// A named correction: it sets one switch of the configuration.
 pub type Fix = (&'static str, fn(&mut Cfg));
 
-pub const FIXES: [Fix; 11] = [
+pub const FIXES: &[Fix] = &[
     ("bump_keeps_gone (5.1 row 2, 5.3 release)", |c| {
         c.bump_keeps_gone = true
     }),
@@ -132,7 +132,59 @@ pub const FIXES: [Fix; 11] = [
     ("timeout_keeps_lock (5.2, 5.6)", |c| {
         c.timeout_keeps_lock = true
     }),
+    ("list_hot_first (5.8)", |c| c.list_hot_first = true),
 ];
+
+/// The switches of the one-wave put of `docs/design/hot-tier-at-store-speed.md` (section 4.4),
+/// by name. Each one is needed: a `negative/` scenario turns it off alone and is rejected.
+pub const NEWPUT: &[Fix] = &[
+    ("one_wave (4.1, 5)", |c| c.one_wave = true),
+    ("pending_check (4.2)", |c| c.pending_check = true),
+    ("cas_keeps_put (4.2)", |c| c.cas_keeps_put = true),
+    ("cond_delete (4.3)", |c| c.cond_delete = true),
+    ("cond_evict (4.3)", |c| c.cond_evict = true),
+    ("stubs (5)", |c| c.stubs = true),
+];
+
+/// The configuration `newput`: the corrected protocol with every switch of [`NEWPUT`] on.
+pub fn newput(c: Cfg) -> Cfg {
+    newput_without(c, "")
+}
+
+/// `newput` with the switch named `skip` (the name before its section, as in [`NEWPUT`]) off.
+pub fn newput_without(c: Cfg, skip: &str) -> Cfg {
+    let mut c = fixed(c);
+    for (name, f) in NEWPUT {
+        if name.split(' ').next() != Some(skip) {
+            f(&mut c);
+        }
+    }
+    c
+}
+
+/// The verb `newput-sweep`: every marker scenario that must pass, but those of a put at hot
+/// `Full` (a cold landing), of the previous release's operations and the `one-wave/` ones (which
+/// run under `newput` already), run again under `newput`; each must still pass.
+pub fn newput_sweep() -> Vec<Scenario> {
+    all()
+        .into_iter()
+        .filter(|s| s.expect == Expect::Pass && !s.id.starts_with("one-wave/"))
+        .filter_map(|s| match s.sys {
+            Sys::Marks(c) if !c.scripts.iter().flatten().any(|op| old_or_cold_land(*op)) => {
+                Some(Scenario {
+                    sys: Sys::Marks(newput(c)),
+                    ..s
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// An operation the one-wave put does not cover: the cold landing and the previous release's.
+fn old_or_cold_land(op: Op) -> bool {
+    matches!(op, Op::PutCold | Op::OldPut | Op::OldGet | Op::OldDelete)
+}
 
 /// The document's protocol with every correction applied.
 pub fn fixed(mut c: Cfg) -> Cfg {
@@ -170,12 +222,14 @@ mod first_start;
 mod heavy;
 mod marks_core;
 mod negatives;
+mod one_wave;
 
 /// Every run of the check.
 pub fn all() -> Vec<Scenario> {
     let mut v: Vec<Scenario> = Vec::new();
     marks_core::core(&mut v);
     negatives::negatives(&mut v);
+    one_wave::one_wave(&mut v);
     heavy::heavy(&mut v);
     baseline::baseline(&mut v);
     first_start::first_start(&mut v);
@@ -222,6 +276,7 @@ fn unfix(mut c: Cfg) -> Cfg {
     c.coldland_503_on_gone = off.coldland_503_on_gone;
     c.put_reasserts_marker = off.put_reasserts_marker;
     c.timeout_keeps_lock = off.timeout_keeps_lock;
+    c.list_hot_first = off.list_hot_first;
     c
 }
 
@@ -294,6 +349,7 @@ pub fn matrix_of(literal: bool, only: Option<&[&str]>) -> Vec<Row> {
                 && !s.heavy
                 && !s.id.starts_with("ghost/")
                 && !s.id.starts_with("lit/")
+                && !(literal && s.id.starts_with("one-wave/"))
         })
         .filter_map(|s| match s.sys {
             Sys::Marks(c) => Some((s.id, if literal { unfix(c) } else { c })),

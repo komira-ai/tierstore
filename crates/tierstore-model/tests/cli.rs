@@ -2,7 +2,7 @@
 
 use tierstore_model::cli::{run_cli, wanted, write_ablation, write_row, write_verdict};
 use tierstore_model::marks::Op;
-use tierstore_model::scenarios::{Expect, Row, Sys, all};
+use tierstore_model::scenarios::{Expect, FIXES, Row, Sys, all};
 
 fn run(args: &[&str]) -> (bool, String) {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
@@ -54,7 +54,7 @@ fn every_correction_is_needed_by_some_scenario() {
         text.lines()
             .filter(|l| l.contains("needed: without it"))
             .count(),
-        11,
+        FIXES.len(),
         "{text}"
     );
 }
@@ -114,9 +114,11 @@ fn swept() -> Vec<&'static str> {
         .into_iter()
         .filter(|s| s.expect == Expect::Pass && !s.id.starts_with("one-wave/"))
         .filter(|s| match &s.sys {
-            Sys::Marks(c) => !c.scripts.iter().flatten().any(|op| {
-                matches!(op, Op::PutCold | Op::OldPut | Op::OldGet | Op::OldDelete)
-            }),
+            Sys::Marks(c) => !c
+                .scripts
+                .iter()
+                .flatten()
+                .any(|op| matches!(op, Op::PutCold | Op::OldPut | Op::OldGet | Op::OldDelete)),
             _ => false,
         })
         .map(|s| s.id)
@@ -133,7 +135,9 @@ fn the_newput_sweep_passes_every_passing_marker_scenario_under_newput() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), ids.len(), "{text}");
     for (line, id) in lines.iter().zip(&ids) {
-        let rest = line.strip_prefix("newput ").unwrap_or_else(|| panic!("{line}"));
+        let rest = line
+            .strip_prefix("newput ")
+            .unwrap_or_else(|| panic!("{line}"));
         assert!(rest.starts_with(&format!("{id} ")), "{line}");
         assert!(line.ends_with("PASS"), "{line}");
     }

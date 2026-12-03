@@ -173,6 +173,7 @@ fn a_stalled_copier_that_holds_nothing_blocks_no_client_unless_a_lock_is_its_own
         why: tierstore_model::marks::Why::Overwrite,
         owner: 8,
         ver: 1,
+        put: 0,
     });
     assert_eq!(m.terminal(&s), None);
     s.mk = None;

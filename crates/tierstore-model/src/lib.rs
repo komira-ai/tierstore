@@ -9,7 +9,8 @@
 //! re-stated as small state machines whose every step is one atomic store call (or one local
 //! decision), explored in every interleaving by the breadth-first explorer of [`explore`] with
 //! 128-bit state fingerprints (the shortest counterexample comes out first). Run it with
-//! `cargo run --release -p tierstore-model -- [all|list|literal|corrected|ablation|<id>...] [-v]`.
+//! `cargo run --release -p tierstore-model -- [all|list|literal|corrected|ablation|<id>...] [-v]`,
+//! or with `newput-sweep` (below).
 //!
 //! # What is modelled
 //!
@@ -63,13 +64,18 @@
 //! # Not modelled
 //!
 //! A second key (listing is a one-key list; a `DeleteObjects` is n independent deletes, 5.15;
-//! the page boundaries of 5.8 are not modelled). The same-bytes shortcut (5.4a) and the
-//! speculative one-wave put (5.1). A replayable body skipping the HEAD under the lock (the
+//! the page boundaries of 5.8 are not modelled). The same-bytes shortcut (5.4a). A replayable
+//! body skipping the HEAD under the lock (the
 //! model always HEADs). The wave-1 HEADs of a put at `Full` (the cold tag is read under the
 //! lock). Multipart parts and presigned puts (they take the put paths). Lost answers of any
 //! write but the lock create and the lock CAS. A proxy starts its next operation after the
 //! release of the previous one; releases overlap with the other proxy's operations. Ghosts: one
 //! pending call per crashed proxy and one for the leader. Multi-operation failures of the stores.
+//! Under `newput`: the cold landing and the previous release's operations, the `If-Match` put of
+//! section 6 of `hot-tier-at-store-speed.md` (it runs as before, and writes over a stub under its
+//! lock), the HEAD before a large create-only put, and a stub's own tag (a stub is a flag: under a
+//! lock only a put can replace it, so an `If-Match` on the stub read under the lock is "hot holds
+//! nothing").
 //!
 //! # Corrections
 //!
@@ -80,6 +86,25 @@
 //! the emergency landing, when the hot store itself answers `Full`, stays, with this residual,
 //! section 5.5). The scenarios `doc/...` are the counterexamples of the first draft.
 //! [`scenarios::ablation`] shows each correction is needed.
+//!
+//! The LIST of [`scenarios::FIXES`]' `list_hot_first` reads the hot page before the marker page
+//! (counterexample 3 of `docs/design/hot-tier-at-store-speed.md` 4.4; scenarios
+//! `list/overwritten-before-it-began` and `lit/list-marker-page-first`).
+//!
+//! # The one-wave put
+//!
+//! The switches of [`scenarios::NEWPUT`], all off by default and all on in the configuration
+//! [`scenarios::newput`], model the put of `docs/design/hot-tier-at-store-speed.md` (section 4.4):
+//! a plain put writes its object with no condition beside a create-only marker that names it
+//! (`one_wave`, the marker field `put`), the copier does not clear a marker whose object hot does
+//! not show (`pending_check`), every CAS but the copier's to `CLEARING` keeps that name
+//! (`cas_keeps_put`), a client delete's and an eviction's hot write is `If-Match` on what they read
+//! (`cond_delete`, `cond_evict`), and an eviction leaves a stub that refuses a create-only write
+//! (`stubs`). The scenarios `one-wave/*` run under it, a `negative/` scenario per switch turns that
+//! switch off, and the verb `newput-sweep` runs every other passing marker scenario under it (not
+//! those of a cold landing or of the previous release). A stub is a flag of the hot store beside
+//! an absent `hot`; reads, lists, the sweep and the evictor see it as nothing, a create-only write
+//! as something.
 //!
 //! The delete of the revised document is the model's: `delete_decides_gone` is the protocol (a
 //! lock written with the `gone` it found, a HEAD under the lock, one CAS that writes `gone`, the

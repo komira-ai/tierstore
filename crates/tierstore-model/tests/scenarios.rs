@@ -633,6 +633,13 @@ fn holds_in_one_wave_heavy_mix() {
     check("one-wave/heavy-mix");
 }
 
+/// A delete of an evicted key that crashes after it wrote `gone` leaves the stub, which refuses a
+/// create-only put of the then absent key (A5): a case section 5 of the design does not cover.
+#[test]
+fn rejects_a5_in_one_wave_crashed_delete_leaves_stub() {
+    check("one-wave/crashed-delete-leaves-stub");
+}
+
 /// A stalled delete's hot DELETE lands after a newer one-wave put (A8, as `ghost/hot-delete`).
 #[test]
 fn rejects_a8_in_one_wave_ghost_hot_delete() {
