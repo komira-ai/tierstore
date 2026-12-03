@@ -157,7 +157,10 @@ fn every_node_with_a_cache_takes_the_folder_of_its_file_and_the_others_accept_it
     let plain = settings_of(&format!("{MINIMAL}{cache}"))
         .into_combined()
         .expect("a storage node with a cache");
-    assert_eq!(plain.cache.config.content_addressed, ContentAddressed::default());
+    assert_eq!(
+        plain.cache.config.content_addressed,
+        ContentAddressed::default()
+    );
 
     let storage = settings_of(&format!("{MINIMAL}{OBJS_TABLE}")).into_storage();
     assert!(storage.is_some(), "a storage node");
