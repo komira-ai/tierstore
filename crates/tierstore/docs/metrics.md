@@ -624,6 +624,32 @@ control socket (see [limits](limits.md)).
 increase(tierstore_put_ingest_queue_full_total[5m]) > 0
 ```
 
+### Build node: the trees of records of the tree store
+
+What the tree store (`[trees]`) keeps in memory for each placed tree of records (a version 1 tree: where
+each of its records is and where each file's bytes are fetched from; a version 2 tree is an image
+and keeps none of it) is bounded in bytes, not only in placements (`trees.max_placements`). The
+bytes are an estimate made when a tree is made or read, 64 per record, 96 per distinct file and 128
+per pack, and the bound is 4 GiB, a constant of the release. A placement of a tree of records the
+store does not hold yet that would take the sum past the bound is refused and counted: a `Prepare`
+of such a tree is answered as one past `trees.max_placements`, `UNAVAILABLE`. A tree the store holds
+already (another location, a refreshed lease) and every image is taken at the bound. The bytes of a
+tree are freed when the last placement that reaches it ends. Every process with a local cache has
+the series; they read 0 on a node with no tree store.
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_trees_record_bytes` | gauge | none | the estimated bytes the trees of records the store holds keep in memory |
+| `tierstore_trees_record_bytes_limit` | gauge | none | the most it holds, 4294967296 |
+| `tierstore_trees_record_refused_total` | counter | none | the placements of a new tree of records refused because the bound would be passed |
+
+```promql
+# The store near its budget of trees of records.
+tierstore_trees_record_bytes > 0.8 * tierstore_trees_record_bytes_limit
+# Placements refused for it.
+increase(tierstore_trees_record_refused_total[5m]) > 0
+```
+
 ### Build node: request to start
 
 A build node whose cache has a tree store and serves jobscheduler's mount provider (the
@@ -962,8 +988,8 @@ at most 64 mounts. A report that was lost makes a gauge up to a minute old.
 | `tierstore_fs_known_dirs_cleared_total` | counter | `mount` | the times the map of directories was cleared at its bound; a path is found again from the locations there are |
 | `tierstore_fs_tree_read_counts` | gauge | `mount` | the trees the core counts the reads of, at most 65536 |
 | `tierstore_fs_tree_read_counts_cleared_total` | counter | `mount` | the times the map of read counts was cleared at its bound; a tree whose count was cleared is said to be read for the first time |
-| `tierstore_fs_tree_reads_running` | gauge | `mount` | the reads of trees of manifests that run now, at most 32 |
-| `tierstore_fs_tree_reads_waiting` | gauge | `mount` | the reads of trees of manifests waiting now for one of the 32 permits; a read that finds none free waits for one and is never refused |
+| `tierstore_fs_tree_reads_running` | gauge | `mount` | the reads of trees of manifests, and of placed trees of records (version 1) that the node flattens and the core copies, that run now, at most 32 |
+| `tierstore_fs_tree_reads_waiting` | gauge | `mount` | the reads of those kinds waiting now for one of the 32 permits; a read that finds none free waits for one and is never refused; a read of a placed image takes none |
 
 A mount whose reads of trees of manifests have been at the 32 permits for ten minutes:
 

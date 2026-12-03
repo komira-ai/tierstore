@@ -366,6 +366,7 @@ impl Shared {
             discard(state.owned, &tree_dir(&self.root, &root));
             self.unpin(&root);
         }
+        self.account(state);
     }
 }
 

@@ -31,8 +31,9 @@ pub(super) const MOST_READ_COUNTS: usize = 65_536;
 /// entries, about 40 MB for one of 250 000, so 32 reads are about 48 MB for the first and 1.3 GB
 /// for the second; each read has up to 16 helper threads, so at most 512. It is twice the
 /// default of `fs.reattach_concurrency` (16), so a start that makes the attachments again never
-/// waits for a permit, and above the few trees of manifests a node reads at once (placed trees
-/// are lists, which this permit does not count).
+/// waits for a permit, and above the few trees of manifests a node reads at once. A placed tree of
+/// records (version 1), which the node's tree store flattens and the core copies, takes a permit
+/// too, for both; a placed tree that is a list (version 2) takes none.
 pub(super) const MOST_TREE_READS: usize = 32;
 
 /// The directories above the fs locations, by inode number, that lookups found: a path is found

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::super::layout::name_of;
 use super::super::pin_set::{Owner, TREE_MOUNT};
 use super::super::{LocalCache, PinAnswer, locked};
+use super::budget::records_heap;
 use super::config::TreesConfig;
 use super::files::{Place, Sources};
 use super::location::{Location, PlacementId, Table};
@@ -43,6 +44,17 @@ pub(super) enum Content {
     /// A version 2 tree list, read in place from its mapped image file (shared with the mount of
     /// this process, `mapped.rs`): entries by index, each file at its own span.
     Image(Arc<ListImage>),
+}
+
+impl Content {
+    /// The bytes the records and sources of the tree are estimated to hold in memory (`budget.rs`);
+    /// none for an image.
+    pub(super) fn records_bytes(&self) -> u64 {
+        match self {
+            Self::Records { records, sources } => records_heap(records.len(), sources),
+            Self::Image(_) => 0,
+        }
+    }
 }
 
 impl TreeInfo {

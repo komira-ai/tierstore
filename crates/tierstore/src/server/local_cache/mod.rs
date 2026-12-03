@@ -506,6 +506,8 @@ pub(super) struct Inner {
     preparations: Arc<preparations::Preparations>,
     /// The size of the put ingest's queue (`ingest_gauges`).
     ingest_gauges: Arc<ingest_gauges::IngestGauges>,
+    /// The bytes the tree store's trees of records hold (`trees::budget`).
+    record_budget: trees::RecordBudget,
     /// The bounds of the index and what its batches have held (`index_bounds`).
     index_bounds: index_bounds::IndexBounds,
     /// The slots of the descents of trees the node runs, and what they hold (`source/tree_fill`).
@@ -635,6 +637,7 @@ impl LocalCache {
             queued_reads: Arc::default(),
             preparations: Arc::default(),
             ingest_gauges: Arc::default(),
+            record_budget: trees::RecordBudget::default(),
             index_bounds: index_bounds::IndexBounds::default(),
             tree_fills: source::TreeFills::default(),
             evicting: AtomicBool::new(false),

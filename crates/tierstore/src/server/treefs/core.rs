@@ -323,7 +323,8 @@ pub(super) struct Hooks {
     /// After a tree is marked as removed and before it is taken out of the map.
     pub(super) marked: Mutex<Option<Hook>>,
     /// In a read of a tree from its manifests, after its entries are made of them and before the
-    /// read ends (`core/placed.rs`).
+    /// read ends, and in a read of a placed tree of records, after the node flattened it and before
+    /// the core copies it, the read's permit held in both (`core/placed.rs`).
     pub(super) flattened: Mutex<Option<Hook>>,
 }
 
