@@ -109,8 +109,8 @@ pub(crate) struct Model {
     pub front_fails: bool,
     /// The front stores a pin index entry without hashing its blob: the release before the check.
     pub pins_unchecked: bool,
-    /// The front refuses every write of a key under this prefix, 403 `AccessDenied`.
-    pub front_refuses: Option<&'static str>,
+    /// The front refuses every write of a key under the prefix, with the status and the code.
+    pub front_refuses: Option<(&'static str, u16, &'static str)>,
     /// The next answers of a call, by its name and the run of its source ("" for any), before
     /// the model's own.
     pub next: VecDeque<(&'static str, &'static str, Refusal)>,
@@ -373,11 +373,10 @@ impl Rig for Model {
             status,
             code: code.to_owned(),
         };
-        if self
-            .front_refuses
-            .is_some_and(|prefix| key.starts_with(prefix))
+        if let Some((prefix, status, code)) = self.front_refuses
+            && key.starts_with(prefix)
         {
-            return Ok(refused(403, "AccessDenied"));
+            return Ok(refused(status, code));
         }
         if key.starts_with("pins/")
             && !self.pins_unchecked

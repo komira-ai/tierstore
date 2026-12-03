@@ -70,6 +70,30 @@ A multipart upload is made in the hot tier whenever it has room, like a put, and
 - **ListMultipartUploads** lists the uploads of both tiers, the cold tier's uploads of a key before the hot tier's. A janitor with a GC key lists and aborts them by the ids it is given.
 - **During an update** a client that began an upload on a node of this release and sends a part to a node that still runs the release before is answered `NoSuchUpload` (that release does not know the prefix), and starts the upload again. An upload that began on the release before goes on on this one.
 
+## Pin index entries
+
+A download pinned by a hash other than SHA-256 (a `sha512` or `sha1` pin) is found through an
+entry of the pin index: the key `pins/<kind>/<hex>` (or the same under `ns/shared/` or
+`ns/private/<principal>/`), whose body is the 64 lower-case hex digits of the SHA-256 of the
+downloaded blob, which is stored as `cas/l/<those digits>`. Write the blob first, then the entry:
+
+```sh
+aws s3api put-object --bucket tierstore --key cas/l/<sha256> --body archive.tar.gz
+aws s3api put-object --bucket tierstore --key pins/sha512/<sha512 hex> --body sha256.txt
+```
+
+where `sha256.txt` holds the 64 digits and no newline. The front stores the entry only once it has
+read the blob and hashed it with the pin's own hash, whatever key signs the write:
+
+- a key under `pins/` that is not `pins/<sha1|sha256|sha512>/<lower-case hex of that hash>`, or a body that is not 64 lower-case hex digits: 400 `InvalidArgument`;
+- a copy, a multipart upload or a `PUT` with `If-Match`: 400 `InvalidRequest`; an entry is written by one `PUT` and never replaced;
+- a blob that is not in the store, that is longer than `server.pin_verify_max_bytes`, or whose hash is not the pin: 409 `PinNotVerified`, and nothing is stored.
+
+An entry is create-only with or without `If-None-Match: *`. Writing the value the key holds again
+is answered 200 and changes nothing, so two fetchers of one download may both write it; another
+value is 412 `PreconditionFailed`. A `sha256` pin is its own blob's key and needs no entry; one is
+taken all the same when the blob hashes to it.
+
 ## What a full disk does
 
 A `dir` hot tier whose disk is out of space, or an `s3` hot tier that answers 507, is a full hot tier: the put that met it goes to the cold tier where nothing of its body was taken yet, and the tier is taken to be full for a moment. A put that had already streamed some of its body into the hot tier fails, and the client's retry goes to the cold tier. Reads use both tiers throughout. The hot tier is used again once the usage falls. An object written straight to the cold tier has its entry like any other, and the reconciler finds it in the cold tier and has nothing to copy.
