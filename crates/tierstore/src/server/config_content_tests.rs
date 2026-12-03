@@ -13,7 +13,7 @@ use crate::server::build_info::stderr_log::LineLog;
 use crate::server::config::{PerRun, Settings, settings_from_text};
 use crate::server::config_cache::CacheSettings;
 use crate::server::config_load::content::{
-    DEFAULT_NOTE, content_addressed_of, has_table, hold_default_note, say_default_note,
+    DEFAULT_NOTE, DefaultNote, content_addressed_of, has_table,
 };
 use crate::server::config_testing::live_configs::{self, HOST};
 use crate::server::config_testing::{DEFAULTS, MINIMAL};
@@ -243,21 +243,22 @@ fn a_file_without_the_table_is_said_once_and_a_file_with_it_is_not() {
          under \"cas/l/\" and the hash is sha256, the defaults"
     );
 
+    let note = DefaultNote::default();
     let held = Stderr::default();
     with_default(LineLog::new(held.clone(), Level::INFO), || {
-        hold_default_note(false);
+        note.hold(false);
     });
     assert_eq!(held.text(), "");
     let without = Stderr::default();
     with_default(LineLog::new(without.clone(), Level::INFO), || {
-        say_default_note();
-        say_default_note();
+        note.say();
+        note.say();
     });
     assert_eq!(without.text(), format!("{DEFAULT_NOTE}\n"));
     let with = Stderr::default();
     with_default(LineLog::new(with.clone(), Level::INFO), || {
-        hold_default_note(true);
-        say_default_note();
+        note.hold(true);
+        note.say();
     });
     assert_eq!(with.text(), "");
 }

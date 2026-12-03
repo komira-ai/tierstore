@@ -87,24 +87,39 @@ pub(in crate::server) fn has_table(text: &str) -> bool {
     toml::from_str::<toml::Table>(text).is_ok_and(|table| table.contains_key(TABLE))
 }
 
-/// Whether this process started from a file without the table and has not said so yet: set by
-/// the start's reading of the file ([`hold_default_note`]), taken by its first start line
-/// ([`say_default_note`]).
-static DEFAULT_UNSAID: AtomicBool = AtomicBool::new(false);
+/// Whether a start from a file without the table has not said so yet: held when the start reads
+/// the file ([`DefaultNote::hold`]), said by its first start line ([`DefaultNote::say`]).
+#[derive(Debug, Default)]
+pub(in crate::server) struct DefaultNote(AtomicBool);
 
-/// Keeps, for the start line, that the file of this start has no table (`has_table` false). A
-/// start that is refused, or waits, before it serves says nothing of it: its stderr is the
-/// refusal alone, as `--check-config` says it.
-pub(in crate::server) fn hold_default_note(has_table: bool) {
-    DEFAULT_UNSAID.store(!has_table, Ordering::SeqCst);
+impl DefaultNote {
+    /// Keeps, for the start line, that the file of this start has no table (`has_table` false).
+    /// A start that is refused, or waits, before it serves says nothing of it: its stderr is the
+    /// refusal alone, as `--check-config` says it.
+    pub(in crate::server) fn hold(&self, has_table: bool) {
+        self.0.store(!has_table, Ordering::SeqCst);
+    }
+
+    /// Says on stderr, once, after the start line of a start from a file without the table, that
+    /// the defaults are taken; nothing for a file with it, and nothing the second time.
+    pub(in crate::server) fn say(&self) {
+        if self.0.swap(false, Ordering::SeqCst) {
+            tracing::warn!("{DEFAULT_NOTE}");
+        }
+    }
 }
 
-/// Says on stderr, once, after the start line of a start from a file without the table, that the
-/// defaults are taken; nothing for a file with it, and nothing the second time.
+/// The note of this process: one start a process.
+static PROCESS_NOTE: DefaultNote = DefaultNote(AtomicBool::new(false));
+
+/// [`DefaultNote::hold`] of this process's start.
+pub(in crate::server) fn hold_default_note(has_table: bool) {
+    PROCESS_NOTE.hold(has_table);
+}
+
+/// [`DefaultNote::say`] of this process's start, at its start line.
 pub(in crate::server) fn say_default_note() {
-    if DEFAULT_UNSAID.swap(false, Ordering::SeqCst) {
-        tracing::warn!("{DEFAULT_NOTE}");
-    }
+    PROCESS_NOTE.say();
 }
 
 impl Settings {
