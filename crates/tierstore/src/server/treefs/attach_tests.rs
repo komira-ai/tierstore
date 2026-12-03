@@ -2,7 +2,7 @@
 
 use tierstore_testkit::dir::TestDir;
 
-use super::{Attachments, FILE, Failure, MAX_RUN, is_run};
+use super::{Attachments, FILE, Failure, MAX_RUN, MOST_FAILURES, is_run};
 use crate::tree_manifest::TreeDigest;
 
 fn tree(seed: &[u8]) -> TreeDigest {
@@ -189,4 +189,41 @@ fn an_implicit_attach_again_keeps_the_failures_and_an_unattached_tree_records_no
     assert!(attachments.remove_implicit(2).is_empty());
     attachments.add_implicit(1, tree(b"a"));
     assert!(attachments.remove_implicit(1).is_empty());
+}
+
+/// Asserts that each attachment of a tree (three runs and a lookup) keeps the first `MOST_FAILURES`
+/// failures by path and no more, that every failure of a new path past that is counted once for
+/// each attachment that did not keep it, that a path kept is still replaced, and that what a
+/// run's removal gives is at most `MOST_FAILURES`.
+#[test]
+fn an_attachment_keeps_the_first_failures_and_counts_the_rest() {
+    let dir = TestDir::under(std::env::temp_dir(), "tfs-attach-cap");
+    let mut attachments = Attachments::new(dir.path());
+    for run in ["one", "two", "three"] {
+        attachments.add(run, 1, tree(b"a"));
+    }
+    attachments.add_implicit(1, tree(b"a"));
+    let extra = 5;
+    let mut omitted = 0;
+    for at in 0..MOST_FAILURES + extra {
+        omitted += attachments.fail(1, &failure(&format!("/f/{at:05}")));
+        assert_eq!(
+            attachments.most_failures_held(),
+            (at + 1).min(MOST_FAILURES)
+        );
+    }
+    assert_eq!(omitted, 4 * extra as u64);
+    assert_eq!(attachments.omitted(), 4 * extra as u64);
+    let mut again = failure("/f/00000");
+    again.reason = "later".to_owned();
+    assert_eq!(attachments.fail(1, &again), 0);
+    assert_eq!(attachments.omitted(), 4 * extra as u64);
+    let one = attachments.remove("one").unwrap();
+    assert_eq!(one[0].2.len(), MOST_FAILURES);
+    assert_eq!(one[0].2[0].reason, "later");
+    assert_eq!(
+        one[0].2.last().unwrap().path,
+        format!("/f/{:05}", MOST_FAILURES - 1)
+    );
+    assert_eq!(attachments.remove_implicit(1).len(), MOST_FAILURES);
 }

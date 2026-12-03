@@ -56,8 +56,36 @@ export function code(text: string): string {
   return out.join('\n');
 }
 
-/** The files that export metrics: the OCI front's, the cache's (and its entries by extents', its runs' request to start, its mounts' tree attaches, its mounts' descriptors, its mounts' opens, its mounts' tree lists, its mounts' requests, its mounts' attaches and detaches of runs, its provider's refused tree lists, its provider's sources and preparations, and the read path of `[cache]`), the tiers', the S3 front's bounds, the text of /metricz (the drain's late requests) and the process's own figures. */
-const EXPORTERS = new Set(['server/oci/metrics.rs', 'server/local_cache/metrics.rs', 'server/local_cache/large/stack.rs', 'server/local_cache/extents/counts.rs', 'server/local_cache/starts.rs', 'server/local_cache/attaches.rs', 'server/local_cache/commits.rs', 'server/local_cache/descriptors.rs', 'server/local_cache/opens.rs', 'server/local_cache/tree_lists.rs', 'server/local_cache/requests.rs', 'server/local_cache/runs.rs', 'server/local_cache/list_refusals.rs', 'server/local_cache/prepare_times.rs', 'server/local_cache/provider_unavailable.rs', 'metrics.rs', 'server/build_info.rs', 'server/mod.rs', 'server/front_counts.rs', 'server/bounds.rs', 'server/local_cache/preparations.rs', 'server/metricz.rs', 'server/process.rs']);
+/** The files that export metrics, one a line, in the order of their paths. */
+const EXPORTERS = new Set([
+  'metrics.rs',
+  'server/bounds.rs',
+  'server/build_info.rs',
+  'server/front_counts.rs',
+  'server/local_cache/attaches.rs',
+  'server/local_cache/commits.rs',
+  'server/local_cache/descriptors.rs',
+  'server/local_cache/extents/counts.rs',
+  'server/local_cache/fs_bounds.rs',
+  'server/local_cache/fs_holders.rs',
+  'server/local_cache/ingest_gauges.rs',
+  'server/local_cache/large/stack.rs',
+  'server/local_cache/list_refusals.rs',
+  'server/local_cache/metrics.rs',
+  'server/local_cache/opens.rs',
+  'server/local_cache/preparations.rs',
+  'server/local_cache/prepare_times.rs',
+  'server/local_cache/provider_unavailable.rs',
+  'server/local_cache/requests.rs',
+  'server/local_cache/runs.rs',
+  'server/local_cache/starts.rs',
+  'server/local_cache/tree_lists.rs',
+  'server/metricz.rs',
+  'server/mod.rs',
+  'server/oci/bounds.rs',
+  'server/oci/metrics.rs',
+  'server/process.rs',
+]);
 
 /** What in the source no longer matches the pages. Each problem names the pages to change. */
 export function staleClaims(src: ReadonlyMap<string, string>): string[] {

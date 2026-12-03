@@ -399,6 +399,45 @@ fn a_tree_list_at_trees_digest_is_attached_from_one_fill() {
     assert_eq!(said(&log), [line]);
 }
 
+/// Asserts that a tree list whose fill of the tree fails is still read as the list: the upstream
+/// refuses the object (a 503) to the fill of the tree, so the cache holds no root when the read
+/// looks for a list before it takes a permit; the read's own fill of the root then brings the list,
+/// which the read stops at and maps, as when the fill of the tree had brought it. Two fills of the
+/// object are asked, and the tree attached is the list with the entries of its image.
+#[test]
+fn a_tree_list_the_fill_of_the_tree_failed_at_is_read_as_the_list() {
+    let rig = Rig::new("tfs-tree-list-refilled", Built::of(Vec::new()));
+    let (bytes, list) = list_in(&rig);
+    let _ = rig
+        .upstream
+        .failing
+        .lock()
+        .unwrap()
+        .insert(list.clone(), "upstream 503".to_owned());
+    rig.upstream.gate_verb("fill");
+    let found = std::thread::scope(|scope| {
+        let (upstream, refused) = (Arc::clone(&rig.upstream), list.clone());
+        let _driver = scope.spawn(move || {
+            let permitted = Permitted(upstream);
+            let up = &permitted.0;
+            // The fill of the tree, which fails; the next fill is the read's own, which goes on
+            // once the failure is taken away, when `permitted` is dropped.
+            up.permit_verb("fill", 1);
+            up.wait_for_verb("fill", 2);
+            let _ = up.failing.lock().unwrap().remove(&refused);
+        });
+        rig.core.lookup(ino::TREES, &list)
+    });
+    assert!(matches!(found, Ok(Looked::Found(_))), "{found:?}");
+    assert_eq!(
+        manifest_fills(&rig),
+        [format!("fill {list}"), format!("fill {list}")]
+    );
+    assert_eq!(read(&rig.core, 1), of_the_image(&bytes));
+    assert!(rig.core.tree(1).unwrap().tree.list().is_some());
+    assert_eq!(rig.core.lists.mapped.mapped().lists, 1);
+}
+
 /// Asserts that the new reader takes a manifest root at `trees/<digest>` on the manifest path, as
 /// before (B8, the reader of this release on the data of the release before): a tree of manifests
 /// is flattened from its manifests, is no list, maps nothing, and its root's manifest is counted.

@@ -76,7 +76,8 @@ fn serve_put(
         put.commit_deadline,
         clock.clone(),
         Arc::new(std::thread::sleep),
-    );
+    )
+    .reporting_as(core.mount_id());
     let space = PutSpace::new(
         store,
         uploader,

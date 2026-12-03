@@ -195,6 +195,7 @@ const WRITE_KEEP_SKIPPED: &str = "tierstore_cache_write_keep_skipped_total";
 const EVICTIONS: &str = "tierstore_cache_evictions_total";
 const REVALIDATIONS: &str = "tierstore_cache_revalidations_total";
 const MODE: &str = "tierstore_cache_mode";
+const PIN_EDGES: &str = "tierstore_cache_pin_edges";
 const FILL_JOINS: &str = "tierstore_cache_fill_joins_total";
 const FILL_SOCKET_WAITING: &str = "tierstore_cache_fill_socket_waiting";
 const FILL_SOCKET_RUNNING: &str = "tierstore_cache_fill_socket_running";
@@ -527,7 +528,11 @@ impl LocalCache {
             inner.socket_running(),
         );
         text.push_str(&short_objects(inner.upstream.short_objects()));
-        text.push_str(&inner.extents.counters.render(entries, filled));
+        text.push_str(&inner.extents.counters.render(
+            entries,
+            filled,
+            inner.extents.flights_running(),
+        ));
         text.push_str(&inner.starts.render());
         let queued = &inner.queued_reads;
         text.push_str(&queued_reads(
@@ -536,6 +541,8 @@ impl LocalCache {
             queued.limit(),
         ));
         text.push_str(&inner.preparations.render());
+        text.push_str(&pin_edges(locked(&inner.index).pins.edges() as u64));
+        text.push_str(&inner.ingest_gauges.render());
         if let Some(large) = inner.large.get() {
             text.push_str(&large.metrics());
         }
@@ -558,6 +565,11 @@ pub(super) fn queued_reads(bytes: u64, skipped: u64, limit: Option<u64>) -> Stri
         );
     }
     text
+}
+
+/// The family of the pins' edges: the gauge of the (owner, blob) pairs the pins hold now.
+pub(super) fn pin_edges(edges: u64) -> String {
+    format!("# TYPE {PIN_EDGES} {GAUGE}\n{PIN_EDGES} {edges}\n")
 }
 
 /// The families of what the upstream did after its writes that failed

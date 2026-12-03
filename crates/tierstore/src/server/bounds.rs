@@ -27,6 +27,12 @@
 //!   `tierstore_s3_bodies_in_flight`, the streamed and the whole bodies that hold a permit, and
 //!   `tierstore_s3_bodies_waiting`, those that wait for one (a refused put is counted in
 //!   `tierstore_s3_put_failures_total{reason="busy"}`).
+//! - **Detached calls.** A DeleteObject, a DeleteObjects, a completion of an upload and a copy run
+//!   on a task of their own that a client's leaving does not end. A request takes one of
+//!   [`MAX_DETACHED`](super::detached::MAX_DETACHED) slots before the task is spawned, and the
+//!   task holds it until the call ends. A request that finds every slot taken is answered 503
+//!   `SlowDown` with `Retry-After`, before anything is called, and is counted. Gauges:
+//!   `tierstore_s3_detached_in_flight`, and the counter `tierstore_s3_detached_refused_total`.
 //!
 //! Each bound's limit, as the server was started with it, is a gauge beside the one of what is
 //! held now, so that a use near its limit shows before a refusal: `tierstore_s3_connections_limit`
@@ -82,6 +88,12 @@ const READS_LIMIT: &str = "tierstore_s3_reads_limit";
 
 /// The gauge of the most bodies that hold a permit at once.
 const BODIES_LIMIT: &str = "tierstore_s3_bodies_limit";
+
+/// The gauge of the detached calls running.
+const DETACHED_IN_FLIGHT: &str = "tierstore_s3_detached_in_flight";
+
+/// The counter of the requests refused for want of a slot of the detached calls.
+const DETACHED_REFUSED: &str = "tierstore_s3_detached_refused_total";
 
 impl Server {
     /// Resolves once fewer than [`ServerConfig::max_connections`] connections are open, so that
@@ -155,6 +167,8 @@ impl Server {
             self.config.max_concurrent_reads,
             self.config.max_concurrent_puts,
         ));
+        let (running, turned_away) = self.detached_counts();
+        text.push_str(&detached_families(running, turned_away));
         text
     }
 }
@@ -184,6 +198,15 @@ pub(super) fn limit_families(connections: usize, reads: usize, bodies: usize) ->
         "# TYPE {CONNECTIONS_LIMIT} gauge\n{CONNECTIONS_LIMIT} {connections}\n\
          # TYPE {READS_LIMIT} gauge\n{READS_LIMIT} {reads}\n\
          # TYPE {BODIES_LIMIT} gauge\n{BODIES_LIMIT} {bodies}\n"
+    )
+}
+
+/// The text of the families of the detached calls: the calls `running`, a gauge, and the requests
+/// `refused` for want of a slot, a counter.
+pub(super) fn detached_families(running: usize, refused: u64) -> String {
+    format!(
+        "# TYPE {DETACHED_IN_FLIGHT} gauge\n{DETACHED_IN_FLIGHT} {running}\n\
+         # TYPE {DETACHED_REFUSED} counter\n{DETACHED_REFUSED} {refused}\n"
     )
 }
 

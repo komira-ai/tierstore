@@ -31,6 +31,13 @@ pub(super) const FILE: &str = "attachments";
 /// The longest name of a run, in bytes.
 pub(super) const MAX_RUN: usize = 128;
 
+/// The most failures one attachment keeps, by path: the first ones. A failure of another path
+/// past it is counted ([`Attachments::omitted`]) and not kept. A failure is about 550 bytes (a path
+/// of about 100, a digest of 64, a reason of about 200 and the map's node), so an attachment holds
+/// at most about 550 KB; a run of a thousand distinct files that failed is far more than a job
+/// reads of a detach answer.
+pub(super) const MOST_FAILURES: usize = 1000;
+
 /// An open that failed, as the run's `detach` answers it (`docs/design/virtual-build-fs.md`
 /// section 7.4).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -91,6 +98,9 @@ pub(super) struct Attachments {
     kept: BTreeMap<(String, String), u64>,
     /// The trees a lookup attached with no run, by tree number.
     implicit: BTreeMap<u64, Attached>,
+    /// The failures not kept because an attachment held [`MOST_FAILURES`] already, since the
+    /// start, each counted once for each attachment that did not keep it.
+    omitted: u64,
 }
 
 impl Attachments {
@@ -101,6 +111,7 @@ impl Attachments {
             runs: BTreeMap::new(),
             kept: BTreeMap::new(),
             implicit: BTreeMap::new(),
+            omitted: 0,
         }
     }
 
@@ -301,15 +312,38 @@ impl Attachments {
     }
 
     /// Records `failure` in every attachment of the tree `number`: that of every run that has it,
-    /// and that of the lookup that attached it.
-    pub(super) fn fail(&mut self, number: u64, failure: &Failure) {
+    /// and that of the lookup that attached it. An attachment that holds [`MOST_FAILURES`] failures
+    /// keeps those and not this one, unless it holds the failure of this path already, which is
+    /// replaced; each attachment that did not keep it is counted. How many did not.
+    pub(super) fn fail(&mut self, number: u64, failure: &Failure) -> u64 {
         let runs = self
             .runs
             .values_mut()
             .filter_map(|trees| trees.get_mut(&number));
+        let mut omitted = 0_u64;
         for got in runs.chain(self.implicit.get_mut(&number)) {
+            if got.failures.len() >= MOST_FAILURES && !got.failures.contains_key(&failure.path) {
+                omitted += 1;
+                continue;
+            }
             let _ = got.failures.insert(failure.path.clone(), failure.clone());
         }
+        self.omitted = self.omitted.saturating_add(omitted);
+        omitted
+    }
+
+    /// The most failures any one attachment, of a run or of a lookup, holds now.
+    pub(super) fn most_failures_held(&self) -> usize {
+        let runs = self.runs.values().flat_map(BTreeMap::values);
+        runs.chain(self.implicit.values())
+            .map(|got| got.failures.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The failures not kept since the start, because an attachment held [`MOST_FAILURES`].
+    pub(super) fn omitted(&self) -> u64 {
+        self.omitted
     }
 
     /// The text of the file, and where it goes, as the attachments are now: for a write that does

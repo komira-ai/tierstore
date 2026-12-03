@@ -10,6 +10,9 @@
 //! with an `fs` interface) share one registry; a mount of its own process (`tierstore fs`) has its
 //! own, and the two map the same files.
 //!
+//! The registry is bounded by construction: a list that is kept first forgets every list no one
+//! holds any longer, so the registry holds the lists some holder has, and the one being kept.
+//!
 //! The lock of the registry is a leaf: nothing else is taken under it, and no file is read or
 //! mapped while it is held, so a slow disk holds up no other list.
 
@@ -43,12 +46,14 @@ impl MappedLists {
     }
 
     /// Keeps `image` as the list `tree`, unless a holder has the list already: the list that is
-    /// shared from now on. An `image` that is not kept is dropped, with its mapping, with no lock
-    /// held.
+    /// shared from now on. The lists no one holds any longer are forgotten first, so the registry
+    /// never holds more entries than the lists some holder has, plus this one. An `image` that is
+    /// not kept is dropped, with its mapping, with no lock held.
     pub(in crate::server) fn keep(&self, tree: TreeDigest, image: ListImage) -> Arc<ListImage> {
         let fresh = Arc::new(image);
         let kept = {
             let mut lists = locked(&self.lists);
+            lists.retain(|_, list| list.strong_count() > 0);
             match lists.get(&tree).and_then(Weak::upgrade) {
                 Some(there) => there,
                 None => {
@@ -76,6 +81,12 @@ impl MappedLists {
         }
         let image = ListImage::open_file(path)?;
         Ok(self.keep(*tree, image))
+    }
+
+    /// The entries of the registry, held lists and not yet forgotten ones alike.
+    #[cfg(test)]
+    pub(in crate::server) fn entries(&self) -> usize {
+        locked(&self.lists).len()
     }
 
     /// The bytes a mapping of the list `tree` would add, in whole pages: none if it is in memory,

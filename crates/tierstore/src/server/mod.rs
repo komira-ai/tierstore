@@ -354,6 +354,7 @@ mod delete_objects_marks_tests;
 #[cfg(test)]
 mod delete_objects_tests;
 mod deprecated;
+mod detached;
 mod digests;
 #[cfg(test)]
 mod digests_tests;
@@ -606,6 +607,9 @@ pub struct Server {
     puts: Arc<admission::Slots>,
     /// One permit for each GET of an object that may be read at once (`bounds`).
     reads: Arc<Semaphore>,
+    /// One slot for each call that runs on a task of its own after its request may have gone
+    /// (`detached`).
+    detached: detached::DetachedSlots,
     /// The front's own counts (`front_counts.rs`).
     counts: front_counts::FrontCounts,
     /// Where `/metricz` reads the figures of the process from (`process.rs`).
@@ -642,6 +646,7 @@ impl Server {
         Self {
             puts: admission::Slots::new(config.max_concurrent_puts),
             reads: Arc::new(Semaphore::new(config.max_concurrent_reads)),
+            detached: detached::DetachedSlots::default(),
             drain: Arc::new(Drain::new(config.header_timeout, Arc::default())),
             backend,
             started: config.clock.now(),

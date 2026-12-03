@@ -70,6 +70,30 @@ const SERVER_ID: [u8; 8] = *b"tierstfs";
 /// The block a file's `used` bytes are counted in.
 const BLOCK: u64 = 512;
 
+/// The most bytes one READ is answered with, the `rtmax` of FSINFO: the kernel client never asks
+/// for more, and a client that does gets a short read (legal in NFS3: the reply's count says how
+/// many bytes came and `eof` whether more remain), so that a request's buffer is at most 1 MiB
+/// however large its `count` and the file are.
+const RTMAX: u32 = 1024 * 1024;
+
+/// The most entries one READDIR or READDIRPLUS answers with: 4096 entries of about 180 bytes
+/// (attributes, handle and name) are about 0.7 MiB. A client that asks for more is answered a page
+/// that is not the end, and asks again from the last file id of it, as it does for any page.
+const READDIR_PAGE: usize = 4096;
+
+/// How many bytes a READ of `count` at `offset` of a file of `size` bytes is answered with.
+fn read_len(size: u64, offset: u64, count: u32) -> u64 {
+    size.saturating_sub(offset)
+        .min(u64::from(count))
+        .min(u64::from(RTMAX))
+}
+
+/// How many entries a listing that asked for `max_entries` is answered with at most: at least
+/// one, so that a listing always goes on, and at most [`READDIR_PAGE`].
+fn page_len(max_entries: usize) -> usize {
+    max_entries.clamp(1, READDIR_PAGE)
+}
+
 /// The NFS status for a failure of the core.
 fn status(errno: Errno) -> nfsstat3 {
     match errno {
@@ -285,7 +309,7 @@ impl TreeNfs {
             Kind::Symlink => return Err(nfsstat3::NFS3ERR_INVAL),
             Kind::File => {}
         }
-        let wanted = attr.size.saturating_sub(offset).min(u64::from(count));
+        let wanted = read_len(attr.size, offset, count);
         if wanted == 0 {
             return Ok((Vec::new(), offset >= attr.size));
         }
@@ -296,7 +320,7 @@ impl TreeNfs {
                 .await;
         }
         let file = self.file(id).await?;
-        // `wanted` is at most `count`, a `u32`.
+        // `wanted` is at most `RTMAX`.
         let data = file
             .read(offset, wanted as usize)
             .map_err(|error| status(self.core.unreadable(id, offset, &error.to_string())))?;
@@ -504,7 +528,7 @@ impl NFSFileSystem for TreeNfs {
                 let mut end = true;
                 self.core
                     .readdir_after(dirid, start_after, &mut |item| {
-                        if entries.len() >= max_entries.max(1) {
+                        if entries.len() >= page_len(max_entries) {
                             end = false;
                             return false;
                         }
@@ -550,8 +574,8 @@ impl NFSFileSystem for TreeNfs {
                 });
             Ok(fsinfo3 {
                 obj_attributes: root,
-                rtmax: 1024 * 1024,
-                rtpref: 1024 * 1024,
+                rtmax: RTMAX,
+                rtpref: RTMAX,
                 rtmult: 4096,
                 wtmax: 0,
                 wtpref: 0,

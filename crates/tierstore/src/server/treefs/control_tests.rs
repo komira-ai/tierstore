@@ -722,6 +722,64 @@ fn a_hold_that_cannot_write_the_stall_says_so_and_holds() {
     );
 }
 
+/// The value of the gauge or counter `family` of the control connections of `rig`'s mount.
+fn holder(rig: &Rig, family: &str) -> u64 {
+    metric(
+        rig,
+        &format!(
+            "tierstore_fs_holder_{family}{{mount=\"{}\",holder=\"control_connections\"}}",
+            rig.core.mount_id()
+        ),
+    )
+}
+
+/// Asserts that a socket serving at most two connections serves two and shows two held of a limit
+/// of two on `/metricz`; that a third and a fourth connection, which wait in the backlog with their
+/// request sent, are each answered (none is answered busy or closed) once a place has freed; that
+/// the connections served never pass two and none is counted refused; and that dropping the socket
+/// while a connection waits for a place ends it.
+#[test]
+fn connections_past_the_limit_wait_for_a_place_and_are_then_answered() {
+    let rig = Rig::new("tfs-control-limit", sample());
+    let path = rig.dir.path().join("control.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let served = Control::serve_bounded(rig.core.clone(), listener, &path, 2).unwrap();
+    let (first, mut second) = (Client::connect(&path), Client::connect(&path));
+    let mut first = first;
+    let empty = json!({"ok": true, "attachments": []});
+    for client in [&mut first, &mut second] {
+        assert_eq!(client.ask("attachments"), empty);
+    }
+    assert_eq!(holder(&rig, "held"), 2);
+    assert_eq!(holder(&rig, "limit"), 2);
+    let send = |client: &mut Client| {
+        client.read.get_mut().write_all(b"attachments\n").unwrap();
+    };
+    let mut third = Client::connect(&path);
+    send(&mut third);
+    drop(first);
+    let mut line = String::new();
+    assert!(third.read.read_line(&mut line).unwrap() > 0);
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), empty);
+    let mut fourth = Client::connect(&path);
+    send(&mut fourth);
+    drop(second);
+    line.clear();
+    assert!(fourth.read.read_line(&mut line).unwrap() > 0);
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), empty);
+    assert_eq!(holder(&rig, "refused_total"), 0);
+    let mut fifth = Client::connect(&path);
+    send(&mut fifth);
+    // `third` and `fourth` hold the two places; the fifth waits, and the stop ends the wait.
+    let most = served
+        .sessions
+        .most
+        .load(std::sync::atomic::Ordering::Acquire);
+    drop(served);
+    assert_eq!(most, 2);
+    drop((third, fourth, fifth));
+}
+
 /// Lets every held fill of manifests go when dropped, so that a test that fails while the gate of
 /// the upstream is closed ends instead of waiting for it.
 struct Opens<'a>(&'a Rig);

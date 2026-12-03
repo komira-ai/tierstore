@@ -127,6 +127,7 @@ The fills that the file system and the S3 front share, and the entries by extent
 | `tierstore_cache_fill_socket_busy_total` | counter | none | fills the file system asked of the cache answered `busy` because no permit of `fill_socket_concurrency` came free within `fill_socket_wait` |
 | `tierstore_cache_extent_entries` | gauge | none | the packs the cache holds only some ranges of (entries by extents, in `extents-v1/` beside `obj/`); `tierstore_cache_objects` does not count them |
 | `tierstore_cache_extent_bytes` | gauge | none | the bytes those entries have filled, each counted once; they are in `tierstore_cache_bytes`, in the budget and in the marks |
+| `tierstore_cache_extent_flights` | gauge | none | fills of ranges running now (each a task, whether it waits for a permit of `fill_socket_concurrency` or reads), at most 8,192 |
 | `tierstore_cache_extent_fills_total` | counter | none | ranges filled from the upstream and hashed against the digest the caller gave |
 | `tierstore_cache_extent_fill_bytes_total` | counter | none | the bytes those fills added to the cache (a byte a held range has is not added again) |
 | `tierstore_cache_extent_fill_failures_total` | counter | `reason`: `upstream`, `mismatch`, `short`, `no_space`, `busy`, `read_only`, `io`, `changed`, `aborted` | a fill of a range left nothing: the upstream failed or has no such pack, the bytes did not hash to the digest, the upstream gave another length, the range does not fit the budget or the critical mark, no permit of the file system's fill pool came free in `fill_socket_wait`, this process does not hold the lock of the cache directory, the directory could not be written, the entry was removed or replaced while it was read, or the task did not end |
@@ -134,6 +135,8 @@ The fills that the file system and the S3 front share, and the entries by extent
 | `tierstore_cache_extent_held_total` | counter | none | a request for a range found it in the cache (an entry by extents or the whole pack) and asked the upstream nothing |
 | `tierstore_cache_extent_promotions_total` | counter | none | an entry filled to the whole pack and was moved into `obj/` as an ordinary object |
 | `tierstore_cache_extent_evictions_total` | counter | none | an entry was removed by the eviction pass (`tierstore_cache_evictions_total` counts objects only) |
+| `tierstore_cache_extent_flights_refused_total` | counter | none | a request for a range was answered `busy` because 8,192 fills of ranges were running already; a request for a range that is being filled joins that fill and is never refused |
+| `tierstore_cache_pin_edges` | gauge | none | pairs of an owner (a tree of a mount) and a blob it pins, now; not bounded, since a pin refused for the count could leave a blob that a running job needs to be evicted once another owner unpins it |
 
 ### The cache mode
 
@@ -291,6 +294,10 @@ these series:
 | `tierstore_oci_digest_mismatches_total` | counter | none | objects whose bytes were not the digest they are named by |
 | `tierstore_oci_tag_recheck_failures_total` | counter | none | a pull of a stored tag whose re-check against the upstream registry failed or took longer than `recheck_timeout`, so the stored tag was served (see [configuration](configuration.md#paramsupstream)); 0 on a front with no `upstream` |
 | `tierstore_oci_front_info` | gauge | `mode`: `https`, `http` | always 1; the label is the mode the front runs in |
+| `tierstore_oci_detached_in_flight` | gauge | none | the calls of the OCI front's pushes and pulls that run on a task of their own and hold one of its 1024 slots now (a chunk, the end of an upload, a manifest, a blob filled from the upstream); a task holds its slot until its call ends, even if its client has left |
+| `tierstore_oci_detached_refused_total` | counter | none | requests answered 503 `UNAVAILABLE` with `Retry-After: 1` because every slot of the detached calls was taken; nothing was stored |
+| `tierstore_oci_upload_chunks_most` | gauge | none | the most chunks an upload has been seen to hold, at a `PATCH` or at its end; at 50000 a further `PATCH` is refused |
+| `tierstore_oci_upload_chunks_refused_total` | counter | none | `PATCH` requests answered 400 `BLOB_UPLOAD_INVALID` because their upload held 50000 chunks; the chunk was not stored and the upload can be ended with a `PUT` |
 
 ### The drain
 
@@ -348,7 +355,7 @@ release counts into yet stays at 0.
 The series of "The build-node cache (v1)" above change as follows, and the cache gains the series
 of the sections after this one. They all start with `tierstore_cache_`.
 
-- Each family gets one `# TYPE` line, before its samples: a counter, or a gauge for `tierstore_cache_bytes`, `tierstore_cache_objects`, `tierstore_cache_fs_free_bytes`, `tierstore_cache_staging_files`, `tierstore_cache_fill_socket_waiting`, `tierstore_cache_fill_socket_running`, `tierstore_cache_upstream_reads_in_flight` and `tierstore_cache_mode`. `tierstore_cache_discarded_at_start_total` is declared a counter that is set once, when the cache is opened.
+- Each family gets one `# TYPE` line, before its samples: a counter, or a gauge for `tierstore_cache_bytes`, `tierstore_cache_objects`, `tierstore_cache_fs_free_bytes`, `tierstore_cache_staging_files`, `tierstore_cache_pin_edges`, `tierstore_cache_fill_socket_waiting`, `tierstore_cache_fill_socket_running`, `tierstore_cache_upstream_reads_in_flight` and `tierstore_cache_mode`. `tierstore_cache_discarded_at_start_total` is declared a counter that is set once, when the cache is opened.
 - A read of a kept key that the cache does not serve is one miss on every path, counted right after the lookup and before any call the read itself makes to the upstream (only the HEAD that checks an old hit, with `local_cache.revalidate_after`, comes before the lookup): a ranged GET whose size HEAD to the upstream then fails, a ranged GET of an object over the whole-object limit, a fill that then fails, and every miss of a read-only cache. So a ranged GET whose HEAD fails now counts a miss. A range past the end of a held object is still neither a hit nor a miss.
 - The bytes the cache fetched from the upstream are `tierstore_cache_upstream_bytes_read_total`, in the next section.
 
@@ -510,6 +517,8 @@ at once, streamed or read whole (past it, a body waits for a slot, and is answer
 | `tierstore_s3_bodies_in_flight` | gauge | none | the request bodies, streamed or read whole, that hold a permit now |
 | `tierstore_s3_bodies_waiting` | gauge | none | the request bodies that wait for a permit now, with no byte of them read (a refused put is counted in `tierstore_s3_put_failures_total{reason="busy"}`) |
 | `tierstore_s3_bodies_limit` | gauge | none | the most that may hold one, `server.max_concurrent_puts` as the process started with it |
+| `tierstore_s3_detached_in_flight` | gauge | none | the calls (DeleteObject, DeleteObjects, CompleteMultipartUpload, copy) that run on a task of their own and hold one of the 1024 slots now; a task holds its slot until its call ends, even if its client has left |
+| `tierstore_s3_detached_refused_total` | counter | none | requests answered 503 `SlowDown` with `Retry-After: 1` because every slot of the detached calls was taken; nothing was called |
 
 ```promql
 # Reads refused for want of a permit: raise server.max_concurrent_reads, or add nodes.
@@ -572,6 +581,25 @@ deriv(process_resident_memory_bytes{job="tierstore"}[1h])
 rate(process_cpu_seconds_total{job="tierstore"}[5m])
 # A restart in the last hour.
 changes(process_start_time_seconds{job="tierstore"}[1h]) > 0
+```
+
+### Build node: the put ingest queue
+
+What the put ingest (`local_cache.put_ingest`) queues in memory is bounded, and the bound has its
+series. Every process with a local cache has them; they read 0 on a node with no put ingest. The
+queue of files waiting for one of the 8 puts holds at most 4096. A file past it is not queued and
+is counted; it stays on disk, and the next whole scan (every 30 seconds) finds it again and puts
+it once a put is free. The ledger and a whole scan are not bounded, and nor is the hand-over's
+control socket (see [limits](limits.md)).
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_put_ingest_queue_full_total` | counter | none | the files not queued for a put, because the queue was at its bound |
+| `tierstore_put_ingest_queued` | gauge | none | the files waiting for one of the puts to end |
+
+```promql
+# Files past the bound of the queue: an upstream that does not drain.
+increase(tierstore_put_ingest_queue_full_total[5m]) > 0
 ```
 
 ### Build node: request to start
@@ -895,6 +923,82 @@ A mount whose held lists alone pass its cap, over the last hour:
 
 ```promql
 increase(tierstore_fs_tree_list_over_cap_total[1h]) > 0
+```
+
+### Build node: the maps and permits of the file system core
+
+`tierstore fs` bounds three more of what it keeps by construction: the directories above the fs
+locations that lookups found, the counts of the reads of each tree that its log line says, and the
+reads of trees of manifests that run at once. The mount reports them at each look for idle trees,
+with a `# TYPE` line on every process with a cache and no series until a mount reports; the node
+adds what each process's totals grew by since its previous report, as for the tree lists, and keeps
+at most 64 mounts. A report that was lost makes a gauge up to a minute old.
+
+| name | type | labels | what it says |
+|---|---|---|---|
+| `tierstore_fs_known_dirs` | gauge | `mount`: the mount's id | the directories above the fs locations the core holds the paths of, at most 65536 |
+| `tierstore_fs_known_dirs_cleared_total` | counter | `mount` | the times the map of directories was cleared at its bound; a path is found again from the locations there are |
+| `tierstore_fs_tree_read_counts` | gauge | `mount` | the trees the core counts the reads of, at most 65536 |
+| `tierstore_fs_tree_read_counts_cleared_total` | counter | `mount` | the times the map of read counts was cleared at its bound; a tree whose count was cleared is said to be read for the first time |
+| `tierstore_fs_tree_reads_running` | gauge | `mount` | the reads of trees of manifests that run now, at most 32 |
+| `tierstore_fs_tree_reads_waiting` | gauge | `mount` | the reads of trees of manifests waiting now for one of the 32 permits; a read that finds none free waits for one and is never refused |
+
+A mount whose reads of trees of manifests have been at the 32 permits for ten minutes:
+
+```promql
+min_over_time(tierstore_fs_tree_reads_running[10m]) >= 32
+```
+
+The registry of the tree lists in memory (`tierstore_fs_tree_lists_mapped` above) forgets a list that
+no holder has each time another is kept, so it holds no more entries than the lists held, and has no
+gauge of its own.
+
+### Build node: the trees in memory
+
+`tierstore fs` keeps the trees it has read in memory, and bounds three of what they hold: the
+heap bytes of the trees that nothing holds, the spans a tree keeps of the files it opened, and the
+blobs it records as pinned. The mount reports them at each look for idle trees, in the three
+families it reports every holder it bounds by a count in, `tierstore_fs_holder_held` and
+`tierstore_fs_holder_limit` (gauges) and `tierstore_fs_holder_refused_total` (a counter, grown by
+what each process's total grew by), each with the labels `mount`, the mount's id, and `holder`. The
+node keeps at most 64 mounts.
+
+| `holder` | `held` | `limit` | `refused_total` |
+|---|---|---|---|
+| `idle_tree_bytes` | the heap bytes of the trees in memory that no run or lookup has attached and no request is on | the bound of the idle trees, 4 GiB | the trees taken out of memory for the bound, the one named longest ago first |
+| `tree_pins` | the most blobs recorded as pinned by one tree in memory | 262144 | the pins not recorded because a tree's set was full (the pin is asked again at the next open of the blob) |
+| `tree_spans` | the most spans kept by one tree in memory | 65536 | the spans not kept because a tree's map was full (the next open of the file asks the node for the span again) |
+
+A tree taken out for the bound is read again by the next request that names it, as after the
+sweep. An attached tree, or one a request is on, is never taken out for it, so `held` of
+`idle_tree_bytes` is at or under `limit` after a sweep, while what the attachments hold is not
+counted in it. A report that was lost makes a gauge up to a minute old.
+
+A mount that takes trees out of memory for the bound, over the last hour:
+
+```promql
+increase(tierstore_fs_holder_refused_total{holder="idle_tree_bytes"}[1h]) > 0
+```
+
+### Build node: the connections, threads, failures and commits of the mount
+
+`tierstore fs` bounds four more holders by a count, and reports each to the node's cache whenever
+its count or its refusals change (`attach_failures`, whose count falls at a detach, at a look for idle trees and when a failure is not kept), in the families of
+[the trees in memory](metrics.md#build-node-the-trees-in-memory): `tierstore_fs_holder_held`,
+`tierstore_fs_holder_limit` and `tierstore_fs_holder_refused_total`, with the labels `mount` and
+`holder`.
+
+| `holder` | `held` | `limit` | `refused_total` |
+|---|---|---|---|
+| `attach_failures` | the most failures any one attachment, of a run or of a lookup, holds | 1000 | the failures not kept because an attachment held the limit already, once for each attachment that did not keep it (a failure of a path it holds is replaced, not counted) |
+| `control_connections` | the connections of the control socket served now, a thread each | 256 | always 0: at the limit the socket accepts no more until a connection closes, and the next waits in the backlog |
+| `prefetch_threads` | the prefetch threads that run now | 256 | the attaches with `prefetch all` whose tree was not prefetched because the limit ran (the attach was answered) |
+| `put_commits` | the commits of renames counted now, which run on a thread of their own | 256 | always 0: a rename past the limit runs on the thread of its request |
+
+A mount whose control socket has been at its limit for ten minutes:
+
+```promql
+min_over_time(tierstore_fs_holder_held{holder="control_connections"}[10m]) >= 256
 ```
 
 ### Build node: the requests of the mount
