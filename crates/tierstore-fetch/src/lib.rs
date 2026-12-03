@@ -14,6 +14,7 @@
 //!   verification failure with failover (4.6).
 //! - `pool` and `gate` (private): the pool of 1 MiB cell buffers parts are received into, and the
 //!   dirty-byte cap a cell waits on before its publish, both taken `demand` first (4.8).
+//! - `wants` (private): the count of wanted cells and its bound, [`MOST_WANTS`].
 //! - [`timer`]: the injected clock the engine sleeps on.
 //! - [`stats`]: what it counts, and the progress events tests wait on.
 //!
@@ -41,7 +42,9 @@ pub mod route;
 mod settle;
 pub mod stats;
 pub mod timer;
+mod wants;
 
 pub use config::EngineConfig;
 pub use engine::{EngineParts, FetchEngine};
 pub use stats::{GetKind, Stats, TimerKind};
+pub use wants::MOST_WANTS;

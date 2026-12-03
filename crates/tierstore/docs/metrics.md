@@ -358,6 +358,18 @@ another generation, and the budget's ceiling, parts in flight and reason are cop
 the page is read; the evictor counts into its families as it runs. A family no part of this
 release counts into yet stays at 0.
 
+The cells the engine's fills want are bounded at 4,194,304 (about 170 MB; [limits](limits.md)), and
+the engine shows them beside those families. A mount's `Prepare` wants every cell of its plan; at
+the bound, a want of a cell nothing wants yet is declined and counted, and the file is read when a
+job first opens it. A read's own want is never declined.
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_fetch_fills` | gauge | none | the fills the engine holds now: the packs with a want, a wait or a part in progress |
+| `tierstore_fetch_wants` | gauge | none | the cells the fills want now, from the `ensure` that wanted them until their cell is published or the fill fails or is lost; reads past the bound are counted here too, so it may pass the limit |
+| `tierstore_fetch_wants_declined_total` | counter | none | the wants of a cell, other than a read's, that were declined because `tierstore_fetch_wants` was at its limit |
+| `tierstore_fetch_wants_limit` | gauge | none | the bound of the wants, 4194304 |
+
 ### v1: changes in the next release
 
 The series of "The build-node cache (v1)" above change as follows, and the cache gains the series

@@ -50,6 +50,7 @@ mod cells;
 mod committed;
 pub(crate) mod stack;
 pub(crate) mod upstream;
+mod wants_text;
 
 #[cfg(test)]
 mod book_tests;

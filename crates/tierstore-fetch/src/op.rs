@@ -110,7 +110,7 @@ fn published(inner: &Arc<Inner>, fill: &Arc<Fill>, cell: u32, len: u64, ok: bool
         for fs in st.fills.get_mut(&fill.seq).into_iter() {
             fs.owner.remove(&cell);
             fs.mismatches.remove(&cell);
-            fs.wants.remove(&cell);
+            fs.drop_want(cell);
             fs.unavailable_since = None;
             // A cell whose publish failed fails for its waiters (EIO); a later wait sees a
             // claimed cell no op owns and fails too, until the entry settles it.

@@ -36,6 +36,7 @@ use crate::queue::{ClassQueue, Queued};
 use crate::route::{DeviceBook, Routing};
 use crate::stats::{GetKind, Stats, TimerKind};
 use crate::timer::Timer;
+use crate::wants::WantBook;
 
 /// What the engine is built from.
 #[derive(Clone)]
@@ -88,6 +89,8 @@ pub(crate) struct State {
     pub acquiring: [usize; 3],
     pub next_seq: u64,
     pub jitter: u64,
+    /// The count of the cells the fills want, and its bound.
+    pub wants: Arc<WantBook>,
 }
 
 pub(crate) struct Inner {
@@ -155,11 +158,10 @@ impl State {
         let next = self.next_seq + 1;
         let seq = *self.by_pack.entry(spec.id.clone()).or_insert(next);
         self.next_seq = self.next_seq.max(seq);
-        Some(
-            self.fills
-                .entry(seq)
-                .or_insert_with(|| FillSched::new(Arc::new(Fill::new(seq, spec.clone(), cells)))),
-        )
+        let book = &self.wants;
+        Some(self.fills.entry(seq).or_insert_with(|| {
+            FillSched::new(Arc::new(Fill::new(seq, spec.clone(), cells)), book.clone())
+        }))
     }
 
     /// Requeues the items of fill `seq` (none once it is forgotten); the classes that gained
@@ -234,6 +236,7 @@ impl FetchEngine {
     pub fn new(parts: EngineParts, config: EngineConfig, rt: &Handle) -> Self {
         let jitter = config.jitter_seed;
         let window = config.window_packs;
+        let most_wants = config.most_wants;
         let progress = Arc::new(watch::Sender::new(0));
         let pool = CellPool::new(config.buffer_bytes, Box::new(bumps(&progress)));
         let dirty_bytes = parts.cache_metrics.clone();
@@ -270,6 +273,7 @@ impl FetchEngine {
                 acquiring: [0; 3],
                 next_seq: 0,
                 jitter,
+                wants: Arc::new(WantBook::new(most_wants)),
             }),
             wake: [Notify::new(), Notify::new(), Notify::new()],
             progress,
@@ -286,7 +290,12 @@ impl FetchEngine {
     /// The counters now.
     #[must_use]
     pub fn stats(&self) -> Stats {
-        let mut s = self.inner.lock().stats.clone();
+        let mut s = {
+            let st = self.inner.lock();
+            let mut s = st.stats.clone();
+            s.wants(&st.wants, st.fills.len());
+            s
+        };
         s.memory(&self.inner.pool.level(), &self.inner.dirty.level());
         s
     }
@@ -336,6 +345,8 @@ impl Engine for FetchEngine {
     fn ensure(&self, pack: &PackSpec, runs: &[CellRun], class: Class, job: JobId, rank: Rank) {
         let inner = &self.inner;
         let mut st = inner.lock();
+        let book = st.wants.clone();
+        let declined_before = book.declined();
         let Some(fs) = st.attach(pack) else {
             return;
         };
@@ -354,7 +365,10 @@ impl Engine for FetchEngine {
                 let s = scan(fs, e.state(), runs.iter().flat_map(|r| r.cells()));
                 nudge(inner, fs, e, &s);
             }
-            fs.phase == Phase::Idle
+            // A hint the bound declined whole leaves nothing to look up: the fill is forgotten
+            // below and its cells are read when first opened.
+            let all_declined = book.declined() > declined_before && fs.wants.is_empty();
+            fs.phase == Phase::Idle && !all_declined
         };
         let mask = if start {
             crate::resolve::start(inner, &mut st, seq);

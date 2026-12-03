@@ -71,6 +71,7 @@ const EXPORTERS = new Set([
   'server/local_cache/index_bounds.rs',
   'server/local_cache/ingest_gauges.rs',
   'server/local_cache/large/stack.rs',
+  'server/local_cache/large/wants_text.rs',
   'server/local_cache/list_refusals.rs',
   'server/local_cache/metrics.rs',
   'server/local_cache/opens.rs',
