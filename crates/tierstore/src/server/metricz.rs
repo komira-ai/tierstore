@@ -7,9 +7,10 @@ impl Server {
     /// proxy's, the OCI front's, the local cache's), one after the other, each ending in a
     /// newline, or one line that names them all when there is none; then the late requests of a
     /// drain (`tierstore_drain_late_requests_total`), the families of the front (`bounds.rs`),
-    /// the figures of the process (`process.rs`, none unless the server was given a source of
-    /// them), then, always, `tierstore_build_info` ([`build_info::gauge`]), and last
-    /// `tierstore_config_info` for a process started from a file. Every block that exists
+    /// the gauges of the blocking calls (`crate::blocking`, none unless the server was given the
+    /// lanes of its process), the figures of the process (`process.rs`, none unless the server
+    /// was given a source of them), then, always, `tierstore_build_info` ([`build_info::gauge`]),
+    /// and last `tierstore_config_info` for a process started from a file. Every block that exists
     /// renders, never one of them; a storage node has the proxy's, a cache node the cache's, and
     /// either may have the OCI front's.
     pub(super) fn metrics_probe(&self) -> String {
@@ -32,6 +33,8 @@ impl Server {
         text.push_str("# TYPE tierstore_drain_late_requests_total counter\n");
         text.push_str(&format!("tierstore_drain_late_requests_total {late}\n"));
         text.push_str(&self.front_families());
+        let blocking = self.config.blocking.as_ref();
+        text.push_str(&blocking.map_or_else(String::new, |slots| slots.render()));
         text.push_str(&self.process.read().render());
         let (version, commit) = (build_info::VERSION, build_info::COMMIT);
         text.push_str(&build_info::gauge(version, commit, self.config.slot));

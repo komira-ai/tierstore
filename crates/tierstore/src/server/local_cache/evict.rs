@@ -163,7 +163,7 @@ impl LocalCache {
                 () = tokio::time::sleep(interval) => {}
             }
             let inner = Arc::clone(&self.inner);
-            let pass = tokio::task::spawn_blocking(move || inner.evict_pass());
+            let pass = crate::blocking::work(move || inner.evict_pass());
             // A pass that panicked or was cancelled is said on stderr; the loop goes on to the next.
             let _ = joined(pass.await, "an eviction pass");
         }
