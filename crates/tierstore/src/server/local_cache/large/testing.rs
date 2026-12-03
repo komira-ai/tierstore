@@ -157,6 +157,12 @@ impl Upstream for Gated {
     }
 }
 
+/// The cache of a [`LargeRig`] named `name`, its path of large objects attached (the cache holds
+/// it), for a test outside the cache that looks at what such a cache shows.
+pub(in crate::server) fn cache_with_large(name: &str) -> Rig {
+    LargeRig::new(name).rig
+}
+
 /// A cache with the large-object path attached.
 pub(in crate::server::local_cache) struct LargeRig {
     /// The cache, its memory upstream (for the small objects of `obj/`) and its clock.

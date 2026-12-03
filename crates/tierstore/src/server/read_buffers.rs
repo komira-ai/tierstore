@@ -9,13 +9,22 @@
 //! `tokio` semaphore). [`ReadBuffers::waits`] counts the readers that had to wait and
 //! [`ReadBuffers::in_use`] the buffers held now; the fronts show both on `/metricz`.
 //!
-//! **Lanes, so a reader never waits holding a buffer.** A reader takes all the buffers it may hold
-//! at once in one step, a [`Lane`] of them, and then takes its buffers from its lane. A reader that
-//! held one buffer of the pool and waited on the pool for a second could wait for ever once every
-//! buffer were held by such readers; a lane is all or nothing, so no reader holds part of the pool
-//! while it waits on the pool. The S3 front's body holds back the piece it was given last until
-//! the next one comes (`server/reply.rs`), so a read of the S3 front holds two buffers at once: its
-//! lane is two. A FUSE READ holds one, from its `pread` to its reply.
+//! **Lanes, so a streaming reader never waits holding a buffer.** A reader takes the buffers it
+//! holds while its bytes stream in one step, a [`Lane`] of them, and then takes its buffers from
+//! its lane. A reader that held one buffer of the pool and waited on the pool for a second could
+//! wait for ever once every buffer were held by such readers; a lane is all or nothing, so a
+//! reader whose consumer gives each piece back before it asks for the one after next holds no part
+//! of the pool while it waits on the pool. The S3 front's body holds back the piece it was given
+//! last until the next one comes (`server/reply.rs`), so a read of the S3 front holds two buffers
+//! at once: its lane is two. A FUSE READ holds one, from its `pread` to its reply.
+//!
+//! **A consumer that keeps more pieces.** A consumer may keep more pieces of a read than its lane
+//! has (one that collects a body before it looks at it). Its reader, every buffer of its lane
+//! held, then takes the first buffer that comes free, of its lane or of the pool: the reader
+//! never waits on its own consumer alone, which would wait on the reader for ever. The buffers
+//! such reads hold are still the pool's, so the bound holds; such reads wait for one another
+//! only when they hold the whole pool, and a body kept whole that is larger than the pool waits
+//! until another read gives a buffer back.
 //!
 //! **Sizes.** A buffer keeps the allocation it grew to: a read asks for the length it may fill
 //! ([`ReadBuffer::fill`]), and a buffer that held a cell of 1 MiB holds the next one with no
@@ -27,6 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
+use futures::future::{self, Either};
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 /// The pool.
@@ -37,7 +47,7 @@ pub(crate) struct ReadBuffers {
     size: usize,
     /// The buffers given back, ready to be used again.
     free: Mutex<Vec<Vec<u8>>>,
-    /// The lanes that had to wait for their buffers.
+    /// The lanes that had to wait for their buffers, and the takes that had to wait for one.
     waits: AtomicU64,
 }
 
@@ -58,7 +68,8 @@ impl ReadBuffers {
         self.size.saturating_sub(self.slots.available_permits())
     }
 
-    /// The lanes that had to wait for their buffers, since the pool was made.
+    /// The lanes that had to wait for their buffers, and the takes that had to wait for one, since
+    /// the pool was made.
     pub(crate) fn waits(&self) -> u64 {
         self.waits.load(Ordering::Relaxed)
     }
@@ -133,13 +144,30 @@ pub(crate) struct Lane {
 }
 
 impl Lane {
-    /// A buffer of the lane: waits while the reader holds all of them.
+    /// A buffer of the lane, or, while the reader holds all of them, of the pool past the lane
+    /// (see the module): the first that is free. A take that finds none free waits and is
+    /// counted.
     pub(crate) async fn take(&self) -> ReadBuffer {
-        let own = acquired(Arc::clone(&self.inner.own).acquire_owned().await).await;
+        let pool = &self.inner.pool;
+        let held = match Arc::clone(&self.inner.own).try_acquire_owned() {
+            Ok(held) => held,
+            Err(_) => match Arc::clone(&pool.slots).try_acquire_owned() {
+                Ok(held) => held,
+                Err(_) => {
+                    pool.waits.fetch_add(1, Ordering::Relaxed);
+                    let own = std::pin::pin!(Arc::clone(&self.inner.own).acquire_owned());
+                    let past = std::pin::pin!(Arc::clone(&pool.slots).acquire_owned());
+                    // The lane's own first, when both are free.
+                    match future::select(own, past).await {
+                        Either::Left((held, _)) | Either::Right((held, _)) => acquired(held).await,
+                    }
+                }
+            },
+        };
         ReadBuffer {
-            buf: self.inner.pool.reuse(),
+            buf: pool.reuse(),
             len: 0,
-            _own: own,
+            _held: held,
             lane: Arc::clone(&self.inner),
         }
     }
@@ -151,9 +179,9 @@ pub(crate) struct ReadBuffer {
     buf: Vec<u8>,
     /// The bytes of `buf` read: its first `len`.
     len: usize,
-    /// Its place in its lane. Dropped after the buffer is given back, so the reader that takes the
-    /// place finds the buffer free.
-    _own: OwnedSemaphorePermit,
+    /// Its place in its lane, or in the pool past the lane. Dropped after the buffer is given
+    /// back, so the reader that takes the place finds the buffer free.
+    _held: OwnedSemaphorePermit,
     lane: Arc<LaneInner>,
 }
 

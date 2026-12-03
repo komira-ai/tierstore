@@ -66,20 +66,68 @@ async fn a_lane_holds_at_least_one_buffer_and_at_most_the_pool() {
     assert_eq!(least.in_use(), 1);
 }
 
-/// Asserts that a reader whose lane's buffers are all taken waits for one of them, not for the
-/// pool, and takes the one given back.
+/// Asserts that a reader whose lane's buffers are all taken, the pool holding none past them,
+/// waits, counted, and takes the buffer of its lane given back.
 #[tokio::test]
-async fn a_take_from_a_full_lane_waits_for_its_own_buffer() {
+async fn a_take_from_a_full_lane_of_a_full_pool_waits_for_its_own_buffer() {
+    let pool = ReadBuffers::new(2);
+    let lane = pool.lane(2).await;
+    let (mut a, b) = (lane.take().await, lane.take().await);
+    a.fill(8);
+    let mut third = Box::pin(lane.take());
+    assert!((&mut third).now_or_never().is_none());
+    assert_eq!((pool.in_use(), pool.waits()), (2, 1));
+    let at = a.as_ptr();
+    drop(a);
+    let mut c = third.now_or_never().unwrap();
+    assert_eq!(c.fill(8).as_ptr(), at);
+    drop((b, c));
+    drop(lane);
+    assert_eq!((pool.in_use(), pool.waits()), (0, 1));
+}
+
+/// Asserts that a reader whose consumer keeps every buffer of its lane takes a buffer of the pool
+/// past its lane at once while the pool has one free, with no wait: a consumer that keeps the
+/// pieces of a body until its end does not wait on its own reader. The buffer past the lane goes
+/// back to the pool, not to the lane.
+#[tokio::test]
+async fn a_take_past_a_full_lane_takes_a_free_buffer_of_the_pool() {
     let pool = ReadBuffers::new(4);
     let lane = pool.lane(2).await;
-    let (a, b) = (lane.take().await, lane.take().await);
-    assert!(lane.take().now_or_never().is_none());
+    let kept: Vec<_> = vec![
+        lane.take().await,
+        lane.take().await,
+        lane.take().await,
+        lane.take().await,
+    ];
+    assert_eq!((pool.in_use(), pool.waits()), (4, 0));
+    let mut fifth = Box::pin(lane.take());
+    assert!((&mut fifth).now_or_never().is_none());
+    drop(kept);
+    let fifth = fifth.now_or_never().unwrap();
+    // The lane's two: the buffer of the pool the wait was given too goes back.
     assert_eq!(pool.in_use(), 2);
-    drop(a);
-    let c = lane.take().now_or_never();
-    assert!(c.is_some());
-    drop((b, c));
-    assert_eq!(pool.waits(), 0);
+    drop(fifth);
+    drop(lane);
+    assert_eq!((pool.in_use(), pool.waits()), (0, 1));
+}
+
+/// Asserts that a reader waiting past its full lane takes the buffer another reader gives back to
+/// the pool, when that comes first.
+#[tokio::test]
+async fn a_take_past_a_full_lane_takes_a_buffer_another_reader_gives_back() {
+    let pool = ReadBuffers::new(3);
+    let other = pool.lane(1).await;
+    let lane = pool.lane(2).await;
+    let kept = (lane.take().await, lane.take().await);
+    let mut third = Box::pin(lane.take());
+    assert!((&mut third).now_or_never().is_none());
+    drop(other);
+    let past = third.now_or_never().unwrap();
+    assert_eq!((pool.in_use(), pool.waits()), (3, 1));
+    drop((kept, past));
+    drop(lane);
+    assert_eq!(pool.in_use(), 0);
 }
 
 /// Asserts that eight readers of a pool of two all finish, the six that found no buffer free

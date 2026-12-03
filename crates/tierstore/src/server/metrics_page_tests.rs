@@ -13,7 +13,7 @@ use hyper::{Request, StatusCode};
 
 use super::docs_tests::metrics_in;
 use super::local_cache::ProviderLimits;
-use super::local_cache::testing::Rig as CacheRig;
+use super::local_cache::large::testing::cache_with_large;
 use super::oci::OciMetrics;
 use super::process::Figures;
 use super::testing::Rig;
@@ -53,10 +53,11 @@ fn drift(page: &str, metricz: &str) -> Vec<String> {
     unshown.chain(unnamed).collect()
 }
 
-/// The `/metricz` of a server with a proxy, the OCI front and a local cache whose mount provider
-/// has said its bounds, started from a file (so it shows the file's digest).
+/// The `/metricz` of a server with a proxy, the OCI front and a local cache with its path of large
+/// objects, whose mount provider has said its bounds, started from a file (so it shows the file's
+/// digest).
 async fn every_block() -> String {
-    let cache = CacheRig::new("tscache-metrics-page");
+    let cache = cache_with_large("tscache-metrics-page");
     cache.cache.queued_reads().set_limit(256 << 20);
     cache.cache.preparations().set_limits(ProviderLimits {
         sources: 16_384,

@@ -174,7 +174,8 @@ fn group_readers_count_the_entrys_own_readers_and_ignore_groups_outside_the_pack
 /// whatever the buffer held: a whole cell, then a short last cell into the same buffer; that a
 /// buffer shorter than the cell is refused as an `InvalidInput` of the read, with nothing read
 /// into it, and one of the cell's length is not; and that a cell that is not readable is refused
-/// with its byte, as `read_cell` refuses it, the group's reader count back at zero after each.
+/// with its byte, as `read_cell` refuses it, and a cell outside the pack as out of range, the
+/// group's reader count back at zero after each.
 #[test]
 fn a_read_into_a_buffer_gives_each_cells_bytes_and_refuses_a_buffer_too_short() {
     let dir = scratch("inproc-read-into");
@@ -205,6 +206,11 @@ fn a_read_into_a_buffer_gives_each_cells_bytes_and_refuses_a_buffer_too_short() 
     assert!(
         matches!(refused, EntryError::NotReadable { cell: 1, state, .. } if state.state() == Some(CellState::Absent)),
         "{refused:?}"
+    );
+    let out = e.read_cell_into(99, &mut buf).unwrap_err();
+    assert!(
+        matches!(out, EntryError::CellOutOfRange { cell: 99, .. }),
+        "{out:?}"
     );
     assert_eq!(e.group_readers(0), 0);
 }

@@ -99,7 +99,8 @@ fn drive(store: &dyn EntryStore) -> Vec<String> {
 }
 
 /// Asserts that the same calls on the store and on a bare in-memory store give the same answers
-/// one by one: open, get, packs, claim, publish, abandon, the state, a read, mark bad, settle,
+/// one by one: open, get, packs, claim, publish, abandon, the state, a read, a read into a
+/// buffer, mark bad, settle,
 /// the evictor's steps and its punch, the readers, touch, the descriptors, holds, a commit,
 /// the entries, the holders' calls and a removal.
 #[test]
@@ -108,7 +109,7 @@ fn every_call_is_passed_to_what_it_wraps_and_gives_what_it_gives() {
     let (store, _, _) = committed();
     let wrapped = drive(&store);
     assert_eq!(wrapped, drive(&bare));
-    assert_eq!(wrapped.len(), 23);
+    assert_eq!(wrapped.len(), 24);
 }
 
 /// Asserts that a publish is told to the committer, and that one that fails (bytes of another
