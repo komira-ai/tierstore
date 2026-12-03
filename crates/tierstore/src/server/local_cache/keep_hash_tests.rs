@@ -107,7 +107,10 @@ fn a_known_digest_is_taken_unless_the_key_is_named_by_other_content() {
     assert_eq!(same.digest, hex);
 
     let other = keeping(Some(digest(b"other"))).known(sha256);
-    assert!(other.hasher.is_some(), "a body named by other content is not checked");
+    assert!(
+        other.hasher.is_some(),
+        "a body named by other content is not checked"
+    );
     assert_eq!(other.digest, "");
     assert_eq!(other.wanted, Some(digest(b"other")));
 }
