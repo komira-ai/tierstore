@@ -494,7 +494,7 @@ The ghost (frozen-actor) runs of the decided rule find only the shapes of R1 to 
 
 ## 9. What tierstore assumes of a store
 
-Both tiers are used through the `Backend` trait. The contract: `put` and `put_stream` are create-only (`AlreadyExists`, `Full`); `put_if_match(key, body, tag)` replaces only if the tag matches and fails on a missing key; `head` returns size, tag and modified time; `delete` of a missing key succeeds; `delete_if_match` is optional and used only as a fence; `list_page` is ordered and honours `start_after`; multipart calls are optional, and `complete_upload` is create-only. A network backend bounds each call with its own timeout. What a store must give for the metadata and checksum features (headers returned as sent, the tagging calls, per-part checksums) is in section 16.9.
+Both tiers are used through the `Backend` trait. The contract: `put` and `put_stream` are create-only (`AlreadyExists`, `Full`); `put_if_match(key, body, tag)` replaces only if the tag matches and fails on a missing key; `head` returns size, tag and modified time; `delete` of a missing key succeeds; `delete_if_match` is optional and used only as a fence; `list_page` is ordered and honours `start_after`, and `list_from` pages by an opaque cursor, which on S3 is the store's continuation token and assumes no order (the leader's listings use it, so a directory bucket that lists unsorted and refuses `start-after` serves them); multipart calls are optional, and `complete_upload` is create-only. A network backend bounds each call with its own timeout. What a store must give for the metadata and checksum features (headers returned as sent, the tagging calls, per-part checksums) is in section 16.9.
 
 tierstore is a proxy. It cannot make a store atomic, and it does not probe or self-test a store: nothing runs against a tier at start-up, and no probe key is written. The requirement below is **documented, and the operator is responsible for choosing a store that meets it** (section 15, decision 9). A store that does not meet it breaks the entry and the lease (for example, two writers may both win a create-only put), and tierstore does not detect that.
 
@@ -509,7 +509,7 @@ tierstore is a proxy. It cannot make a store atomic, and it does not probe or se
 | `If-Match` refuses a wrong tag and accepts the right one | Entry CAS, lease take-over and renewal |
 | `If-Match` put on a missing key fails | A late CAS on a deleted entry must not recreate it |
 | Ranged read returns the exact bytes | Ranged gets |
-| Listing is ordered, paged, honours `start_after` | Reading the entries. A listing may lag a recent write (the trait allows it); this is tolerated, because the reconciler loops and finds the entry on a later pass |
+| Listing is paged by a cursor, each object once; `list_page` is ordered and honours `start_after` | Reading the entries; the leader's listings assume no order. A listing may lag a recent write (the trait allows it); this is tolerated, because the reconciler loops and finds the entry on a later pass |
 | Delete of a missing key succeeds | Repeated and re-applied deletes, eviction, roll-forward |
 | Multipart completion is create-only (cold tier) | A completion is a landing under the entry |
 | Create-only and `If-Match` are atomic under concurrent writers, across processes | One winner per entry; one lease holder |

@@ -1,19 +1,8 @@
-//! The entries of the client's listings (objects, uploads, parts) as this crate's.
-
-use objstore_s3::s3::StampedObject;
+//! The entries of the client's listings of uploads and parts as this crate's (those of objects
+//! are in `list.rs`).
 
 use super::unquoted;
-use crate::{Listed, OpenUpload, UploadedPart};
-
-/// An object of a listing of the client as one of this crate.
-pub(super) fn listed_of(object: StampedObject) -> Listed {
-    Listed {
-        key: object.key.as_str().to_owned(),
-        size: object.size,
-        modified: object.modified_millis,
-        tag: unquoted(&object.etag),
-    }
-}
+use crate::{OpenUpload, UploadedPart};
 
 /// An upload of a listing of the client as one of this crate.
 pub(super) fn open_of(upload: objstore_s3::s3::OpenUpload) -> OpenUpload {

@@ -233,6 +233,24 @@ pub(super) fn core(v: &mut Vec<Scenario>) {
         Pass,
         false,
     );
+    // Counterexample 3 of hot-tier-at-store-speed.md 4.4: the list reads its hot page first.
+    let list = || base(Init::ColdOnly, &[Op::Put(Replay), Op::Delete], &[Op::List]);
+    add(
+        "list/overwritten-before-it-began",
+        "A2",
+        "a list racing a put and a delete of an evicted key never lists a version overwritten before it began",
+        list(),
+        Pass,
+        false,
+    );
+    add(
+        "lit/list-marker-page-first",
+        "A2",
+        "the same list reading its marker page beside its hot page, as 5.8 has it",
+        with(fixed(list()), |c| c.list_hot_first = false),
+        Fail("A2"),
+        false,
+    );
     add(
         "cold-land",
         "A15",

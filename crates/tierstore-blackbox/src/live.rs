@@ -21,7 +21,7 @@ use std::time::Duration;
 use hyper::Method;
 use objstore_s3::s3::fake::Serving;
 use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store};
-use objstore_s3::{ByteRange, Capabilities, ObjectKey, ObjectStore as _, ObjectStoreError};
+use objstore_s3::{ByteRange, Capabilities, ObjectKey, ObjectStore as _};
 use tierstore_trees_api::provider::v1::Source;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
@@ -32,7 +32,7 @@ use crate::manager::{self, Manager};
 use crate::metrics::Gauges;
 use crate::os::{self, OsError, Process};
 use crate::provider::{Bounds, Provider, Refusal};
-use crate::rig::{FrontPut, Rig, Switch};
+use crate::rig::{Rig, Switch};
 use crate::tree::{Tree, TreeFault};
 
 /// How often a start looks at the provider's socket.
@@ -613,18 +613,6 @@ impl Rig for Live {
             .await
             .map_err(|e| e.to_string())?;
         Ok(bytes.to_vec())
-    }
-
-    async fn front_put(&mut self, key: &str, body: Vec<u8>) -> Result<FrontPut, String> {
-        let front = front_store(&self.metrics).map_err(|e| e.to_string())?;
-        let key = ObjectKey::new(key).map_err(|e| e.to_string())?;
-        match front.put_new(&key, body.into(), None).await {
-            Ok(()) => Ok(FrontPut::Stored),
-            Err(ObjectStoreError::Service { status, code, .. }) => {
-                Ok(FrontPut::Refused { status, code })
-            }
-            Err(other) => Err(format!("PUT {key} through the S3 front: {other}")),
-        }
     }
 
     async fn gauges(&mut self) -> Result<Gauges, String> {

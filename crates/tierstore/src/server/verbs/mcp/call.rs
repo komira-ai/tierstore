@@ -5,7 +5,7 @@
 //! The answer writes every field, those at their default too, a 64-bit number as a JSON integer
 //! and an enum by its name, so an answer has the shape its tool's output schema says. A call is
 //! bounded by [`CALL_BOUND`], longer than the provider takes to answer any of its methods
-//! (`provider.proto`: `Mount` within 30 s).
+//! (`mount.proto`: `Mount` within 30 s).
 
 use std::path::Path;
 use std::time::Duration;

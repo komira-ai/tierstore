@@ -1,6 +1,7 @@
 //! An S3 service on loopback, for tests (feature `testkit`): PUT, GET (whole or one range, with
 //! `If-Match` refused as for a write, and kept: [`FakeS3::reads`]),
-//! HEAD, ListObjectsV2 (prefix, `max-keys`, `continuation-token`, `start-after`), and
+//! HEAD, ListObjectsV2 (prefix, `max-keys`, `continuation-token`, `start-after`; or as a directory
+//! bucket lists, unsorted and refusing `start-after`: `fake/list.rs`), and
 //! multipart upload (create, parts, complete, abort, and ListMultipartUploads with `prefix`,
 //! `max-uploads`, `key-marker` and `upload-id-marker`, in the order of key and id; and ListParts
 //! with `max-parts` and `part-number-marker`), with S3's rules on
@@ -78,6 +79,7 @@ mod dates;
 mod escape;
 mod held;
 mod kept;
+mod list;
 mod read;
 mod tls;
 mod uploads;
@@ -87,6 +89,7 @@ use self::dates::{http_date, iso_date, system_seconds};
 use self::escape::{unescape, xml_text};
 pub use self::held::Serving;
 use self::kept::Kept;
+use self::list::list;
 pub use self::read::FakeRead;
 use self::uploads::{list_parts, list_uploads};
 use super::{Addressing, Credentials, S3Config, S3Store, S3Tuning};
@@ -279,6 +282,8 @@ struct State {
     unsent: Option<(Kept, u64, u64)>,
     /// How long each answer is held before it is written ([`FakeS3::delay_answers`]).
     answer_delay: Duration,
+    /// Listings are a directory bucket's ([`FakeS3::list_as_directory_bucket`]).
+    directory: bool,
 }
 
 /// An S3 service on loopback (module docs). It serves until the runtime it was
@@ -892,50 +897,6 @@ fn head(state: &State, key: &str, request: &Request) -> Vec<u8> {
     ];
     headers.extend(checksums::head_headers(&stored.sums, request));
     answer_sized("200 OK", stored.kept.len, &headers, b"")
-}
-
-/// A ListObjectsV2: at most `max-keys` of the keys under `prefix` that sort after the
-/// continuation token (the last key of the page before) or, without one, after
-/// `start-after`.
-fn list(state: &State, request: &Request) -> Vec<u8> {
-    let query = |name: &str| request.query.get(name).map(|value| unescape(value));
-    let prefix = query("prefix").unwrap_or_default();
-    let max_keys: usize = query("max-keys")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1000);
-    let token = query("continuation-token");
-    let after = token.or_else(|| query("start-after"));
-    let after = after.as_deref().unwrap_or("");
-    let matching: Vec<(&String, &Stored)> = state
-        .objects
-        .iter()
-        .filter(|(key, _)| key.starts_with(&prefix))
-        .filter(|(key, _)| key.as_str() > after)
-        .collect();
-    let page = &matching[..matching.len().min(max_keys)];
-    let mut body = String::from("<ListBucketResult>");
-    for (key, stored) in page {
-        body.push_str(&format!(
-            "<Contents><Key>{}</Key><Size>{}</Size>\
-             <LastModified>{}</LastModified><ETag>{}</ETag></Contents>",
-            xml_text(key),
-            stored.kept.len,
-            iso_date(stored.modified),
-            stored.etag()
-        ));
-    }
-    let more = page.last().filter(|_| matching.len() > page.len());
-    let tail = match more {
-        Some((last, _)) => format!(
-            "<IsTruncated>true</IsTruncated>\
-             <NextContinuationToken>{}</NextContinuationToken>",
-            xml_text(last)
-        ),
-        None => "<IsTruncated>false</IsTruncated>".to_owned(),
-    };
-    body.push_str(&tail);
-    body.push_str("</ListBucketResult>");
-    answer("200 OK", &[], body.as_bytes())
 }
 
 #[cfg(test)]

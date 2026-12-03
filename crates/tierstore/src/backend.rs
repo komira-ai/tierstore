@@ -10,6 +10,8 @@ use objstore_s3::s3::{OpTimes, RequestOp};
 use crate::{BodyDigests, Error, PutClaim, PutKind, Sha256Put, ShortObjects};
 use crate::{StoreCopy, TreeDigest};
 
+#[path = "backend_list.rs"]
+mod list;
 #[path = "backend_open.rs"]
 mod open;
 #[path = "backend_pages.rs"]
@@ -17,6 +19,9 @@ mod pages;
 #[path = "backend_staged.rs"]
 mod staged;
 
+#[cfg(feature = "s3")]
+pub(crate) use list::Cursor;
+pub use list::{ListCursor, Listed, ListedPage};
 pub(crate) use open::open_by_head;
 pub(crate) use pages::{part_page, upload_page};
 pub use staged::Staged;
@@ -242,20 +247,6 @@ impl Meta {
     }
 }
 
-/// One object in a listing.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Listed {
-    /// The object's key.
-    pub key: String,
-    /// The object's size in bytes.
-    pub size: u64,
-    /// When the object was last written, as in [`Meta::modified`].
-    pub modified: u64,
-    /// The object's content tag, as [`Backend::head`] gives it in [`Meta::tag`] (the tier that
-    /// answers the HEAD is the one whose listing entry is kept; see each backend).
-    pub tag: String,
-}
-
 /// A multipart upload that was started and is neither completed nor aborted, as
 /// [`Backend::list_uploads`] lists it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -288,11 +279,6 @@ pub struct UploadedPart {
 /// Where a page of [`Backend::list_uploads`] starts: after this key and, if there is one, this
 /// upload id, which is the last upload of the page before.
 pub type UploadsAfter<'a> = (&'a str, Option<&'a str>);
-
-/// Whether `key` sorts after the key a listing is to start after, if there is one.
-fn is_after(key: &str, start_after: Option<&str>) -> bool {
-    start_after.is_none_or(|after| key > after)
-}
 
 /// An S3-compatible object store with the calls this crate needs, and no more.
 ///
@@ -771,7 +757,8 @@ pub trait Backend: Send + Sync {
         ))
     }
 
-    /// Every object whose key starts with `prefix`, in ascending key order. The listing need
+    /// Every object whose key starts with `prefix`, in ascending key order, except over a store
+    /// that lists in an order of its own (a directory bucket, `backend_list.rs`). The listing need
     /// not be consistent with recent writes.
     async fn list(&self, prefix: &str) -> Result<Vec<Listed>, Error>;
 
@@ -782,20 +769,35 @@ pub trait Backend: Send + Sync {
     /// than `max_keys` objects is the last. The provided implementation cuts the whole
     /// listing; a backend over a network lists a page at a time instead, and one whose store
     /// caps a page (S3 gives at most 1000 keys) reads further pages until it has `max_keys`
-    /// objects or the listing ends, because a caller takes a short page for the last.
+    /// objects or the listing ends, because a caller takes a short page for the last. A store
+    /// that refuses `start-after` (a directory bucket) answers only the first page; a caller that
+    /// may list one reads its pages with [`Backend::list_from`].
     async fn list_page(
         &self,
         prefix: &str,
         start_after: Option<&str>,
         max_keys: usize,
     ) -> Result<Vec<Listed>, Error> {
-        let all = self.list(prefix).await?;
-        let page: Vec<Listed> = all
-            .into_iter()
-            .filter(|object| is_after(&object.key, start_after))
-            .take(max_keys)
-            .collect();
-        Ok(page)
+        list::cut_page(self, prefix, start_after, max_keys).await
+    }
+
+    /// A page of at most `max_keys` (at least 1) of the objects [`Backend::list`] gives, in the
+    /// store's order, from where `from`, the cursor of the page before, says (the start for
+    /// `None`), with the cursor of the next: every object held all through the listing is on one
+    /// page, once. Only a page whose cursor is `None` is the last; a short page need not be. The
+    /// provided one is [`Backend::list_page`] after the last key of the page before (as is a
+    /// wrapper's that does not forward it); S3 resumes by the store's token (`backend_list.rs`).
+    ///
+    /// # Errors
+    /// The backend's error for a failed listing, and [`Error::Other`] for a cursor of another
+    /// store.
+    async fn list_from(
+        &self,
+        prefix: &str,
+        from: Option<&ListCursor>,
+        max_keys: usize,
+    ) -> Result<ListedPage, Error> {
+        list::page_by_key(self, prefix, from, max_keys).await
     }
 
     /// Starts a multipart upload of an object `key`, and gives the id of the upload.
