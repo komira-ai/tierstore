@@ -679,7 +679,7 @@ impl Inner {
             .await
     }
 
-    /// Links the staged file into the cache, on a thread that may block.
+    /// Links the staged file into the cache, on a thread of the blocking pool (the work lane).
     #[expect(
         clippy::expect_used,
         reason = "a blocking task's panic is a bug, passed on"
@@ -714,24 +714,25 @@ impl Inner {
         let _ = std::fs::remove_file(meta_path(root, hex));
     }
 
-    /// Starts the link of the staged file into the cache on a thread that may block, and gives
-    /// the handle of the job, which goes on when the handle is dropped. The job publishes only
-    /// while the cache still owns the directory as of `generation` (see `Inner::owns`): fills
-    /// and keeps both run it, and both give up when it says [`Published::Lost`].
+    /// Starts the link of the staged file into the cache on a thread of the blocking pool, once
+    /// it holds a slot of the work lane, and gives the handle of the job, which goes on when the
+    /// handle is dropped. The job publishes only while the cache still owns the directory as of
+    /// `generation` (see `Inner::owns`): fills and keeps both run it, and both give up when it
+    /// says [`Published::Lost`].
     pub(super) fn begin_commit(
         self: &Arc<Self>,
         staged: &Staged,
         name: &Name,
         sidecar: &Sidecar,
         generation: u64,
-    ) -> JoinHandle<io::Result<Published>> {
+    ) -> crate::blocking::Spawned<io::Result<Published>> {
         let disk = Arc::clone(&self.disk);
         let root = self.config.path.clone();
         let hex = name.hex.clone();
         let (from, temporary) = (staged.path.clone(), staged.sidecar.clone());
         let text = serde_json::to_vec(sidecar).unwrap_or_default();
         let inner = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::spawn_work(move || {
             let owns = || inner.owns(generation);
             publish(&*disk, &root, &hex, (&from, &temporary), &text, &owns)
         })
@@ -746,7 +747,7 @@ impl Inner {
         let held = locked(&self.index).bytes();
         if held > percent_of(self.config.budget, self.config.high_water) {
             let inner = Arc::clone(self);
-            let pass = tokio::task::spawn_blocking(move || inner.evict_pass());
+            let pass = crate::blocking::work(move || inner.evict_pass());
             pass.await.expect("a pass does not panic");
         }
     }

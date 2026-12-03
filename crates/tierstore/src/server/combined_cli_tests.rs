@@ -179,7 +179,7 @@ where
 
 /// Asserts that a node with a cache takes a put through the front and answers the reads of it
 /// from the cache: the put is in the hot directory, the object reads back (twice, as hits), `/readyz` says `ready read-write`, `/usagez` is the proxy's, and
-/// `/metricz` has the proxy's block and the cache's. The start succeeding also shows that the
+/// `/metricz` has the proxy's block, the cache's and the gauges of the blocking calls. The start succeeding also shows that the
 /// cache's write probe of an upstream is not made against the proxy, which would refuse it.
 #[tokio::test]
 async fn a_combined_node_serves_a_put_and_answers_the_next_read_from_its_cache() {
@@ -210,6 +210,10 @@ async fn a_combined_node_serves_a_put_and_answers_the_next_read_from_its_cache()
         assert_eq!(status, 200);
         assert!(text.contains("tierstore_reads_total"), "{text}");
         assert!(text.contains("tierstore_cache_hits_total 2\n"), "{text}");
+        assert!(
+            text.contains("\n# TYPE tierstore_blocking_threads_limit gauge\n"),
+            "{text}"
+        );
     };
     let drained = serving(&settings, disk, work).await.unwrap();
     assert_eq!(drained, Drained { abandoned: 0 });

@@ -674,9 +674,9 @@ impl LocalCache {
     }
 
     /// Calls [`tick`](Self::tick) every `interval` until `halt` is notified, which is the cache
-    /// giving up the lock. A tick runs on a thread that may block, so nothing waits on the lock
-    /// inside a request or on the runtime. What a tick changed, and what went wrong, is said on
-    /// stderr.
+    /// giving up the lock. A tick runs on a thread of the blocking pool (the work lane), so
+    /// nothing waits on the lock inside a request or on the runtime. What a tick changed, and what
+    /// went wrong, is said on stderr.
     pub async fn hold(&self, interval: Duration, halt: Arc<Notify>) {
         loop {
             tokio::select! {
@@ -685,7 +685,7 @@ impl LocalCache {
                 () = tokio::time::sleep(interval) => {}
             }
             let inner = Arc::clone(&self.inner);
-            let ticking = tokio::task::spawn_blocking(move || {
+            let ticking = crate::blocking::work(move || {
                 let outcome = inner.tick();
                 inner.describe(&outcome)
             });
@@ -694,10 +694,11 @@ impl LocalCache {
                 tracing::info!("tierstore: {line}");
             }
             // After a load of the saved index, the check of the directory runs behind the
-            // serving, on a thread of its own: the ticks go on meanwhile.
+            // serving, on a thread of the blocking pool (the work lane): the ticks go on
+            // meanwhile.
             if self.inner.read_write() && self.inner.reconcile_due.swap(false, Ordering::SeqCst) {
                 let inner = Arc::clone(&self.inner);
-                drop(tokio::task::spawn_blocking(move || inner.reconcile()));
+                drop(crate::blocking::spawn_work(move || inner.reconcile()));
             }
             #[cfg(test)]
             self.inner.trace_after_tick();

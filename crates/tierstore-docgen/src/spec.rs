@@ -87,6 +87,12 @@ pub(crate) const FRONT: Front = Front {
         ),
         op("PutObject", "PUT /{bucket}/{key}", "put_streamed", "ops.rs"),
         op(
+            "PutObject of a pin index entry",
+            "PUT /{bucket}/{key} where the key is pins/{kind}/{hex}",
+            "pin_write",
+            "ops/pins.rs",
+        ),
+        op(
             "CopyObject and UploadPartCopy",
             "PUT /{bucket}/{key} with x-amz-copy-source",
             "copy",

@@ -152,7 +152,7 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
         shared.store.clone(),
         shared.cache.clone(),
     );
-    let made = tokio::task::spawn_blocking(move || -> Result<Placed, Stage> {
+    let made = crate::blocking::work(move || -> Result<Placed, Stage> {
         let limits = store.config().limits();
         let (list, l2) = projection(&cache, fetched, &digest)?;
         let (image, staged) = image_v2(&store, list.into(), &limits)?;

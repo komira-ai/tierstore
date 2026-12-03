@@ -45,13 +45,14 @@ impl Inner {
     }
 
     /// Checks the entry of `name` loaded from the saved index, if there are any, on a thread
-    /// that may block: see the module docs. A use that finds an entry [`Checked::Bad`] is a miss.
+    /// that may block, in the work lane of the blocking calls: see the module docs. A use that
+    /// finds an entry [`Checked::Bad`] is a miss.
     pub(super) async fn check_loaded_name(self: &Arc<Self>, name: &Name) -> Checked {
         if !self.unverified(&name.hex) {
             return Checked::Nothing;
         }
         let (inner, hex) = (Arc::clone(self), name.hex.clone());
-        let checking = tokio::task::spawn_blocking(move || inner.check_loaded(&hex));
+        let checking = crate::blocking::work(move || inner.check_loaded(&hex));
         // A check that panicked or was cancelled leaves the entry unchecked: the use is a miss.
         checking.await.unwrap_or(Checked::Bad)
     }

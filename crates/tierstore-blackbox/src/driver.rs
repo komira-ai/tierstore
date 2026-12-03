@@ -285,7 +285,9 @@ impl Rigs for Nodes<'_> {
             small_disk,
             budget_mib,
             max_placements,
-            write_through: false,
+            // The case of the pin index writes through the S3 front, which a cache that does not
+            // write through refuses.
+            write_through: case == Case::PinIndex,
             max_concurrent_fills: None,
             answer_delay_ms: 0,
             fs: case.mounts(),

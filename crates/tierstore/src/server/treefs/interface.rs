@@ -150,8 +150,9 @@ impl Service {
         };
         let mine = settings.clone();
         // The start blocks (the mount, the files of the runtime directory) and calls the cache,
-        // whose answers are worked out on the runtime: it runs on a thread of its own.
-        let started = tokio::task::spawn_blocking(move || {
+        // whose answers are worked out on the runtime: it runs on a thread of its own, not one of
+        // the blocking pool.
+        let started = crate::blocking::own_thread("ts-fs-start", move || {
             let mut steps = Steps::new(Arc::clone(&platform.clock));
             let started = runtime.block_on(launch::start((&mine, &reach), &platform, &mut steps));
             tracing::info!(
@@ -161,7 +162,7 @@ impl Service {
             started
         })
         .await
-        .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))?;
+        .unwrap_or_else(|gave_none| gave_none.resume())?;
         Ok(Taking {
             manager,
             kernel,
@@ -259,8 +260,9 @@ impl Mounted {
             }
         });
         // The take-over blocks (the files of the runtime directory) and calls the cache, whose
-        // answers are worked out on the runtime: it runs on a thread of its own.
-        let running = tokio::task::spawn_blocking(move || {
+        // answers are worked out on the runtime: it runs on a thread of its own, not one of the
+        // blocking pool.
+        let running = crate::blocking::own_thread("ts-fs-take", move || {
             let mut steps = Steps::new(Arc::clone(&platform.clock));
             let prepared = Prepared::load(&mine)?;
             let running = Running::take_over((&mine, &reach), prepared, device, control)?;
@@ -268,7 +270,7 @@ impl Mounted {
             Ok::<_, StartError>(running)
         })
         .await
-        .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))?;
+        .unwrap_or_else(|gave_none| gave_none.resume())?;
         let connection = kernel.tierstore_connection_of(&settings.mountpoint);
         Ok(Taking {
             manager,
@@ -415,19 +417,18 @@ impl Taking {
     }
 }
 
-/// Stops reading the connection of `running`, off the runtime's threads, and leaves the mount
+/// Stops reading the connection of `running`, on a thread of its own, and leaves the mount
 /// where it is: to the service manager's store, which holds the descriptor, or, without a
 /// manager, to the next start, which aborts and detaches a mount no one serves. It is never
 /// unmounted: the instance it was taken from may serve it again (a taker gone before `ready`
 /// leaves that instance serving). What a start does with a mount it served and cannot go on with.
 async fn abandon(running: Arc<Running>) {
-    let leaving = tokio::task::spawn_blocking(move || match Arc::try_unwrap(running) {
-        Ok(alone) => alone.leave(),
-        Err(_shared) => tracing::warn!("tierstore fs: the mount is still being handed over"),
-    });
-    leaving
-        .await
-        .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()));
+    let leaving =
+        crate::blocking::own_thread("ts-fs-leave", move || match Arc::try_unwrap(running) {
+            Ok(alone) => alone.leave(),
+            Err(_shared) => tracing::warn!("tierstore fs: the mount is still being handed over"),
+        });
+    leaving.await.unwrap_or_else(|gave_none| gave_none.resume());
 }
 
 /// Takes the lock of the mount of `settings` into `lock`, where a mount is taken over from an
@@ -632,10 +633,9 @@ impl Served {
                 "tierstore fs: a successor serves the mount; S3 and OCI are served until it takes them"
             );
         }
-        let leaving = tokio::task::spawn_blocking(move || ended(end, running, &manager));
-        leaving
-            .await
-            .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))
+        let leaving =
+            crate::blocking::own_thread("ts-fs-end", move || ended(end, running, &manager));
+        leaving.await.unwrap_or_else(|gave_none| gave_none.resume())
     }
 }
 

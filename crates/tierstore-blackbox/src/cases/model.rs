@@ -18,9 +18,10 @@ use std::time::Duration;
 use objstore_s3::s3::fake::Serving;
 use tierstore_trees_api::provider::v1::Source;
 
+use super::pins;
 use crate::metrics::Gauges;
 use crate::provider::{Code, Refusal};
-use crate::rig::{Rig, Switch};
+use crate::rig::{FrontPut, Rig, Switch};
 use crate::tree::{Tree, TreeFault};
 
 /// What a Prepare or a Mount of a node with no mount provider has for an answer.
@@ -99,6 +100,10 @@ pub(crate) struct Model {
     objects: BTreeMap<String, Vec<u8>>,
     pub front_wrong: bool,
     pub front_fails: bool,
+    /// The front stores a pin index entry without hashing its blob: the release before the check.
+    pub pins_unchecked: bool,
+    /// The front refuses every write of a key under the prefix, with the status and the code.
+    pub front_refuses: Option<(&'static str, u16, &'static str)>,
     /// The next answers of a call, by its name and the run of its source ("" for any), before
     /// the model's own.
     pub next: VecDeque<(&'static str, &'static str, Refusal)>,
@@ -155,6 +160,8 @@ impl Model {
             objects: BTreeMap::new(),
             front_wrong: false,
             front_fails: false,
+            pins_unchecked: false,
+            front_refuses: None,
             next: VecDeque::new(),
             rig_fails: None,
             running: vec!['a'],
@@ -336,12 +343,41 @@ impl Rig for Model {
         if self.front_fails {
             return Err("403 SignatureDoesNotMatch".to_owned());
         }
-        let mut bytes = self.objects.get(key).cloned().unwrap_or_default();
+        let Some(mut bytes) = self.objects.get(key).cloned() else {
+            return Err(format!("404 NoSuchKey: {key}"));
+        };
         bytes.truncate(usize::try_from(len).unwrap_or(usize::MAX));
         if self.front_wrong {
             bytes[0] ^= 1;
         }
         Ok(bytes)
+    }
+
+    async fn front_put(&mut self, key: &str, body: Vec<u8>) -> Result<FrontPut, String> {
+        self.rig("front_put")?;
+        let refused = |status: u16, code: &str| FrontPut::Refused {
+            status,
+            code: code.to_owned(),
+        };
+        if let Some((prefix, status, code)) = self.front_refuses
+            && key.starts_with(prefix)
+        {
+            return Ok(refused(status, code));
+        }
+        if key.starts_with("pins/")
+            && !self.pins_unchecked
+            && !pins::verifies(key, &body, &self.objects)
+        {
+            return Ok(refused(409, pins::NOT_VERIFIED));
+        }
+        match self.objects.get(key) {
+            Some(held) if key.starts_with("pins/") && *held == body => Ok(FrontPut::Stored),
+            Some(_) => Ok(refused(412, "PreconditionFailed")),
+            None => {
+                self.objects.insert(key.to_owned(), body);
+                Ok(FrontPut::Stored)
+            }
+        }
     }
 
     async fn serve_as(&mut self, serving: Serving) -> Result<(), String> {

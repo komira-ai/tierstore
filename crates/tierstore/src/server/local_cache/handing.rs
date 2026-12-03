@@ -120,7 +120,7 @@ impl LocalCache {
         // Nothing changes the directory from here: the index the successor loads at its take of
         // the write role is written now, before `written` is said.
         let inner = Arc::clone(&self.inner);
-        let saving = tokio::task::spawn_blocking(move || inner.save_index_handed());
+        let saving = crate::blocking::work(move || inner.save_index_handed());
         let _ = joined(saving.await, "the write of the saved index");
     }
 

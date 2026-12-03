@@ -17,6 +17,7 @@ use super::local_cache::testing::Rig as CacheRig;
 use super::oci::OciMetrics;
 use super::process::Figures;
 use super::testing::Rig;
+use crate::blocking::{BlockingThreads, Slots};
 
 /// The page, as the crate ships it.
 const PAGE: &str = include_str!("../../docs/metrics.md");
@@ -54,7 +55,8 @@ fn drift(page: &str, metricz: &str) -> Vec<String> {
 }
 
 /// The `/metricz` of a server with a proxy, the OCI front and a local cache whose mount provider
-/// has said its bounds, started from a file (so it shows the file's digest).
+/// has said its bounds, started from a file (so it shows the file's digest), with the lanes of the
+/// blocking calls of a process.
 async fn every_block() -> String {
     let cache = CacheRig::new("tscache-metrics-page");
     cache.cache.preparations().set_limits(ProviderLimits {
@@ -65,6 +67,7 @@ async fn every_block() -> String {
         config.oci_metrics = Some(Arc::new(OciMetrics::default()));
         config.cache = Some(cache.cache.clone());
         config.config_sha256 = Some(super::build_info::config_sha256("[server]\n"));
+        config.blocking = Some(Slots::new(BlockingThreads::DEFAULT));
     })
     .await;
     let request = Request::builder()
@@ -88,6 +91,7 @@ async fn the_metrics_page_names_exactly_the_families_of_metricz() {
         "tierstore_hits_total",
         "tierstore_oci_front_info",
         "tierstore_cache_hits_total",
+        "tierstore_blocking_threads",
     ] {
         assert!(families(&metricz).contains(block), "{metricz}");
     }
