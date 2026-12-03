@@ -23,8 +23,7 @@
 //!   build node serves the registry from its cache.
 //!   The keys of the release before, `server.listen` and the `[oci]` table, are still read and
 //!   make an `s3` and an `oci` interface (see [`config_interface`](super::config_interface)).
-//! - `[server]`: the id, the bucket and region, the key files, the limits on requests and
-//!   bodies.
+//! - `[server]`: the id, the bucket and region, the key files, the limits on requests and bodies.
 //! - `[hot_store]`: the hot tier and what only it has: its budget and water marks, the
 //!   reconciler and its lease, and the heartbeat of the proxy.
 //! - `[cold_store]`: the cold tier.
@@ -388,6 +387,7 @@ pub(super) struct ServerTable {
     pub oci_handshake_timeout: Option<Dur>,
     pub max_connections: Option<u32>,
     pub max_concurrent_reads: Option<u32>,
+    pub max_blocking_threads: Option<u32>,
     pub s3_chunks_waiting: Option<u32>,
     pub dir_copy_chunk: Option<Size>,
     pub dir_read_chunk: Option<Size>,

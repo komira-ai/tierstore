@@ -113,6 +113,7 @@ const FLAGLESS_KEYS: &[&str] = &[
     "server.oci_handshake_timeout",
     "server.max_connections",
     "server.max_concurrent_reads",
+    "server.max_blocking_threads",
     "server.s3_chunks_waiting",
     "server.dir_copy_chunk",
     "server.dir_read_chunk",
@@ -206,8 +207,7 @@ struct Doc {
 struct Code {
     flags: BTreeSet<String>,
     keys: BTreeSet<String>,
-    /// The keys of `[local_cache]`, which have no flag and so are not in `keys`: every page must
-    /// name each.
+    /// The keys of `[local_cache]`, which have no flag and so are not in `keys`: pages name each.
     cache_keys: BTreeSet<String>,
     /// The keys of `[[policy]]`, which a page may name.
     policy_keys: BTreeSet<String>,

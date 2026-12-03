@@ -87,7 +87,7 @@ impl Gate {
 }
 
 /// Tries the lock every `retry` until it is taken (`Some`) or `halt` is notified (`None`). A try
-/// that fails is said on stderr and tried again. It runs on a thread that may block, so nothing
+/// that fails is said on stderr and tried again. It runs in the work lane, so nothing
 /// waits on the lock on the runtime.
 #[expect(clippy::expect_used, reason = "a task panic is passed on")]
 async fn wait_for_lock(path: &Path, retry: Duration, halt: &Notify) -> Option<LockFile> {
@@ -98,7 +98,7 @@ async fn wait_for_lock(path: &Path, retry: Duration, halt: &Notify) -> Option<Lo
             () = tokio::time::sleep(retry) => {}
         }
         let owned = path.to_owned();
-        let trying = tokio::task::spawn_blocking(move || lock::try_take(&owned));
+        let trying = crate::blocking::work(move || lock::try_take(&owned));
         match trying.await.expect("a try of the lock does not panic") {
             Ok(Some(file)) => {
                 tracing::debug!(
