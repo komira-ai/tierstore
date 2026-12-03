@@ -31,7 +31,8 @@
 //!   entry is older than it: then one HEAD checks the entry first (module `revalidate`).
 //! - A miss of the S3 front's GET ([`Backend::open_read`]) is one GET of the upstream, given to
 //!   the reader as it arrives; a whole read copies the bytes into the cache as they pass, a ranged
-//!   one fills the whole object (at most 64 MiB) once its range has arrived (module `tee`). A miss
+//!   one into a partial entry of the object, whose cells around the range (all of an object of at
+//!   most 64 MiB) are filled after the answer, each byte once (modules `tee`, `extents`). A miss
 //!   of [`Backend::get_stream`] fills the object, whole (a range: if at most 64 MiB), first. A HEAD
 //!   that misses goes to the upstream and fills nothing. With [`LocalCache::route_large`] (module
 //!   [`large`]), a front GET of an object over `whole_fill_limit` that misses is the engine's.
@@ -378,7 +379,8 @@ pub struct CacheConfig {
     pub policies: Vec<(String, bool)>,
     /// The bytes a fill reads at a time.
     pub fill_chunk: u64,
-    /// The most an object may be for a ranged read of it to fill it.
+    /// The most an object may be for a ranged read of it to fill it whole; of a larger one the
+    /// read fills the cells around its range (`extents::front`).
     pub whole_limit: u64,
     /// The most fills that run at once. A miss that finds all of them running is served from
     /// the upstream and keeps nothing. At least one (0 is read as 1).

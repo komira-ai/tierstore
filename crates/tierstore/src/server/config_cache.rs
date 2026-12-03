@@ -165,7 +165,8 @@ pub(super) struct LocalCacheTable {
     #[serde(default)]
     pub write_through: Option<bool>,
     /// The most an object may be for a ranged read of it to fill the whole of it (1 byte up to
-    /// the budget, default 64 MiB). A larger object is passed through and kept nowhere.
+    /// the budget, default 64 MiB). Of a larger object, a ranged read keeps the 1 MiB cells it
+    /// touches and the four after them.
     #[serde(default)]
     pub whole_fill_limit: Option<Size>,
     /// Whether the cache is on: `true`, the default. `false` is refused.

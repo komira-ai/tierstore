@@ -435,7 +435,7 @@ impl Inner {
         clippy::expect_used,
         reason = "a blocking task's panic is a bug, passed on"
     )]
-    async fn open_extent(
+    pub(super) async fn open_extent(
         self: &Arc<Self>,
         name: &Name,
         range: Option<ByteRange>,

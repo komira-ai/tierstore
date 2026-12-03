@@ -3,8 +3,7 @@
 //!
 //! The upstream here ([`Paced`]) gives a body in pieces of 100 bytes, each let through by a permit
 //! of a gate the test opens, so a test sees what the reader has, and what the cache has kept, at
-//! any piece of the read without a clock. Its `get` (the call of a fill of `fill.rs`) waits at a
-//! gate of its own.
+//! any piece of the read without a clock.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -35,9 +34,10 @@ struct Paced {
     memory: MemoryBackend,
     /// Lets each piece of a body through, when set.
     pieces: Mutex<Option<Arc<Semaphore>>>,
-    /// Lets each `get` through, when set; `waiting` counts the ones that wait.
-    gets: Mutex<Option<Arc<Semaphore>>>,
-    waiting: Arc<AtomicU64>,
+    /// Holds every `open_read` after the first, when set; `waiting` counts the ones that wait.
+    later_opens: Mutex<Option<Arc<Semaphore>>>,
+    opens: AtomicU64,
+    waiting: AtomicU64,
     /// The tag every answer says, when set.
     tag: Mutex<Option<String>>,
     /// A body one byte short of the size its answer says.
@@ -66,10 +66,12 @@ impl Paced {
         gate
     }
 
-    /// Holds every `get` from now on; a permit lets one through.
-    fn hold_gets(&self) -> Arc<Semaphore> {
+    /// Holds every `open_read` after the first from now on (the fill after a range); a permit
+    /// lets one through.
+    fn hold_later_opens(&self) -> Arc<Semaphore> {
         let gate = Arc::new(Semaphore::new(0));
-        set(&self.gets, Arc::clone(&gate));
+        self.opens.store(0, Ordering::SeqCst);
+        set(&self.later_opens, Arc::clone(&gate));
         gate
     }
 
@@ -92,14 +94,15 @@ impl Backend for Paced {
     }
 
     async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes, Error> {
-        if let Some(gate) = held(&self.gets) {
-            let _ = self.waiting.fetch_add(1, Ordering::SeqCst);
-            gate.acquire().await.expect("the gate stays open").forget();
-        }
         self.memory.get(key, range).await
     }
 
     async fn open_read(&self, key: &str, span: Option<Span>) -> Result<Opened, Error> {
+        let later = self.opens.fetch_add(1, Ordering::SeqCst) > 0;
+        if let Some(gate) = held(&self.later_opens).filter(|_| later) {
+            let _ = self.waiting.fetch_add(1, Ordering::SeqCst);
+            gate.acquire().await.expect("the gate stays open").forget();
+        }
         let Opened { meta, window, body } = self.memory.open_read(key, span).await?;
         let mut bytes = whole(body).await?.to_vec();
         if self.short.load(Ordering::SeqCst) {
@@ -264,8 +267,6 @@ async fn a_miss_gives_its_first_byte_before_the_copy_is_kept() {
     let bytes = pattern(1000);
     tee.put("cas/b/obj", &bytes).await;
     let gate = tee.paced.hold_pieces();
-    // A fill that reads with `get` is held by the same gate: one permit is one piece or one get.
-    set(&tee.paced.gets, Arc::clone(&gate));
     gate.add_permits(1);
     let cache = tee.cache.clone();
     let reading = tokio::spawn(async move {
@@ -302,7 +303,7 @@ async fn a_ranged_miss_reads_only_its_range_before_answering() {
     let tee = Tee::new("tee-range");
     let bytes = pattern(8000);
     tee.put("cas/b/segment", &bytes).await;
-    let gets = tee.paced.hold_gets();
+    let opens = tee.paced.hold_later_opens();
     let span = Span::From {
         first: 4096,
         last: Some(4096 + 255),
@@ -320,16 +321,19 @@ async fn a_ranged_miss_reads_only_its_range_before_answering() {
     // The upstream gave the range and no more before the reader had all of it.
     assert_eq!(tee.paced.given.load(Ordering::SeqCst), 256);
     assert_eq!(read(&tee.counters().upstream_bytes_read), 256);
-    // Then the whole object is filled, off the reader's way: the range's GET and the fill's.
+    // Then the rest of the object is filled, off the reader's way: the bytes before the range
+    // and the bytes after it, each by a GET of its own, and the object kept whole.
     until("the fill reached its read", || {
         tee.paced.waiting.load(Ordering::SeqCst) == 1
     })
     .await;
-    assert_eq!(read(&tee.counters().upstream_bytes_read), 256);
-    assert_eq!(tee.upstream.calls(Op::Get), 2);
-    gets.add_permits(1000);
-    until("the object was kept", || read(&tee.counters().fills) == 1).await;
-    assert_eq!(tee.cache.held(), (8000, 1));
+    assert_eq!(tee.paced.given.load(Ordering::SeqCst), 256);
+    opens.add_permits(1000);
+    until("the object was kept", || tee.cache.held() == (8000, 1)).await;
+    assert_eq!(tee.paced.given.load(Ordering::SeqCst), 8000);
+    assert_eq!(read(&tee.counters().upstream_bytes_read), 8000);
+    assert_eq!(tee.upstream.calls(Op::Get), 3);
+    assert_eq!(tee.upstream.calls(Op::Head), 0);
     let calls = tee.upstream.calls(Op::Get);
     let again = tee
         .cache
@@ -758,7 +762,7 @@ async fn a_range_from_the_start_is_answered_then_its_object_filled() {
     let opened = tee.cache.open_read("cas/b/obj", Some(span)).await.unwrap();
     assert_eq!(drain(opened.body).await.unwrap().concat(), &bytes[..100]);
     until("the whole object was filled", || {
-        read(&tee.counters().fills) == 1
+        tee.cache.held() == (1000, 1) && tee.cache.extents_held() == (0, 0)
     })
     .await;
     tee.settled().await;
@@ -767,9 +771,10 @@ async fn a_range_from_the_start_is_answered_then_its_object_filled() {
     assert_eq!(read(&tee.counters().hits), 1);
 }
 
-// Catches: a ranged miss of an object larger than a whole fill may be starting one.
+// Catches: a ranged miss of an object over `whole_limit` that keeps nothing, or that reads past
+// the end of the object for the cell its range touches.
 #[tokio::test]
-async fn a_ranged_miss_of_a_large_object_fills_nothing() {
+async fn a_ranged_miss_of_a_large_object_fills_the_cells_it_touches() {
     let tee = Tee::with("tee-range-large", |config| config.whole_limit = 1000);
     tee.put("cas/b/large", &pattern(2000)).await;
     let span = Span::From {
@@ -786,9 +791,14 @@ async fn a_ranged_miss_of_a_large_object_fills_nothing() {
         &pattern(2000)[..100]
     );
     // The read took the key's place in case the range was all of the object, and gives it back.
+    // The one cell the range touches is all of the object: the rest of it is filled, once.
+    until("the cell was filled", || {
+        tee.cache.held() == (2000, 1) && tee.cache.extents_held() == (0, 0)
+    })
+    .await;
     tee.settled().await;
-    assert_eq!(tee.upstream.calls(Op::Get), 1);
-    assert_eq!(tee.cache.held(), (0, 0));
+    assert_eq!(tee.upstream.calls(Op::Get), 2);
+    assert_eq!(tee.paced.given.load(Ordering::SeqCst), 2000);
 }
 
 // Catches: a copy kept although the object was deleted through the cache while it was read.

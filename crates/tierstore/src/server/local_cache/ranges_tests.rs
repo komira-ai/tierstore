@@ -5,21 +5,25 @@
 //! a read of a range the entry holds is a hit.
 //!
 //! The upstream here ([`Logged`]) logs the bytes of every read it answers, so a test says which
-//! bytes were fetched and how often, and holds the reads past the first few at a gate the test
-//! opens, so a test can change the object between the answer and the fill.
+//! bytes were fetched and how often, and holds one read, by its number, at a gate the test opens,
+//! so a test can change the object between the answer and the fill.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::StreamExt as _;
 use tokio::sync::Semaphore;
 
+use crate::server::local_cache::layout::name_of;
 use crate::server::local_cache::metrics::read;
 use crate::server::local_cache::stream::whole;
 use crate::server::local_cache::testing::{Rig, pattern, wait_until};
 use crate::server::local_cache::{CacheConfig, LocalCache};
-use crate::{Backend, ByteRange, Error, Listed, MemoryBackend, Meta, Opened, Span, Window};
+use crate::{
+    Backend, ByteRange, Error, Listed, MemoryBackend, Meta, Opened, ReadBody, Span, Window,
+};
 
 /// A mebibyte: the cell of the fills of a partial entry.
 const MIB: u64 = 1 << 20;
@@ -33,24 +37,28 @@ struct Logged {
     heads: AtomicU64,
     /// The reads asked so far.
     reads: AtomicU64,
-    /// While set, holds every read past the first `.0`; a permit lets one through.
+    /// While set, holds the read of the number `.0` (the first is 0) until a permit lets it on.
     gate: Mutex<Option<(u64, Arc<Semaphore>)>>,
     /// The reads that waited at the gate.
     parked: AtomicU64,
+    /// Answers whose body is one byte short of the length they say.
+    short: AtomicBool,
+    /// Answers with no tag.
+    untagged: AtomicBool,
 }
 
 impl Logged {
-    /// Holds every read after the first `free` from now on.
-    fn hold_reads_after(&self, free: u64) -> Arc<Semaphore> {
+    /// Holds the read of the number `nth` (the first is 0).
+    fn hold_read(&self, nth: u64) -> Arc<Semaphore> {
         let gate = Arc::new(Semaphore::new(0));
-        *lock(&self.gate) = Some((free, Arc::clone(&gate)));
+        *lock(&self.gate) = Some((nth, Arc::clone(&gate)));
         gate
     }
 
     async fn enter(&self) {
         let nth = self.reads.fetch_add(1, Ordering::SeqCst);
         let gate = lock(&self.gate).clone();
-        if let Some((_, gate)) = gate.filter(|(free, _)| nth >= *free) {
+        if let Some((_, gate)) = gate.filter(|(held, _)| nth == *held) {
             let _ = self.parked.fetch_add(1, Ordering::SeqCst);
             gate.acquire().await.expect("the gate stays open").forget();
         }
@@ -101,13 +109,25 @@ impl Backend for Logged {
 
     async fn open_read(&self, key: &str, span: Option<Span>) -> Result<Opened, Error> {
         self.enter().await;
-        let opened = self.memory.open_read(key, span).await?;
-        match opened.window {
-            Window::Whole => self.log(0, opened.meta.size),
+        let Opened {
+            mut meta,
+            window,
+            body,
+        } = self.memory.open_read(key, span).await?;
+        match window {
+            Window::Whole => self.log(0, meta.size),
             Window::Part(range) => self.log(range.offset(), range.size()),
             Window::Unsatisfiable => {}
         }
-        Ok(opened)
+        let mut bytes = whole(body).await?.to_vec();
+        if self.short.load(Ordering::SeqCst) {
+            let _ = bytes.pop();
+        }
+        if self.untagged.load(Ordering::SeqCst) {
+            meta.tag = String::new();
+        }
+        let body = futures::stream::once(std::future::ready(Ok(Bytes::from(bytes)))).boxed();
+        Ok(Opened { meta, window, body })
     }
 
     async fn head(&self, key: &str) -> Result<Meta, Error> {
@@ -171,12 +191,38 @@ impl Front {
         Ok((meta, whole(body).await?.to_vec()))
     }
 
+    /// The read of `span` of `key` through the front's call, opened.
+    async fn open(&self, key: &str, first: u64, len: u64) -> Opened {
+        let span = Span::From {
+            first,
+            last: Some(first + len - 1),
+        };
+        self.cache.open_read(key, Some(span)).await.unwrap()
+    }
+
     /// Whether the partial entries hold `bytes` bytes and no fill of them runs.
     fn holds_partial(&self, bytes: u64) -> bool {
         let (entries, held) = self.cache.extents_held();
         let filling = self.cache.inner.extents.filling();
         !filling && entries == usize::from(bytes > 0) && held == bytes
     }
+}
+
+/// The pieces of `body` to its end, and the error that ended it, if one did.
+async fn drain_all(mut body: ReadBody) -> (Vec<u8>, Option<Error>) {
+    let mut bytes = Vec::new();
+    while let Some(piece) = body.next().await {
+        match piece {
+            Ok(piece) => bytes.extend_from_slice(&piece),
+            Err(error) => return (bytes, Some(error)),
+        }
+    }
+    (bytes, None)
+}
+
+/// `[offset, offset + len)` of `bytes`.
+fn slice(bytes: &[u8], offset: u64, len: u64) -> &[u8] {
+    &bytes[usize::try_from(offset).unwrap()..usize::try_from(offset + len).unwrap()]
 }
 
 /// Whether `fetched`, sorted, covers `[0, size)` with no byte fetched twice.
@@ -264,8 +310,8 @@ async fn a_fill_that_meets_an_overwrite_drops_its_entry_and_never_mixes_versions
     // The same size, other bytes: only the tag tells the versions apart.
     let new: Vec<u8> = old.iter().map(|byte| byte.wrapping_add(1)).collect();
     front.put("cas/b/obj", &old).await;
-    // The range's own read goes through; the fill's wait.
-    let gate = front.logged.hold_reads_after(1);
+    // The range's own read goes through; the fill's first waits.
+    let gate = front.logged.hold_read(1);
     let (offset, len) = (512 << 10, 100 << 10);
     let (_, got) = front.range("cas/b/obj", offset, len).await.unwrap();
     assert_eq!(got, &old[offset as usize..(offset + len) as usize]);
@@ -287,4 +333,297 @@ async fn a_fill_that_meets_an_overwrite_drops_its_entry_and_never_mixes_versions
     assert_eq!(again, &new[offset as usize..(offset + len) as usize]);
     let read = front.cache.open_read("cas/b/obj", None).await.unwrap();
     assert_eq!(whole(read.body).await.unwrap(), new);
+}
+
+/// A cache over an object of 16 MiB and 77 bytes, over `whole_fill_limit`, whose cells 5 to 9
+/// a range read has filled.
+async fn five_cells(name: &str, change: impl FnOnce(&mut CacheConfig)) -> (Front, Vec<u8>) {
+    let front = Front::with(name, |config| {
+        config.whole_limit = MIB;
+        change(config);
+    });
+    let bytes = pattern(usize::try_from(16 * MIB + 77).unwrap());
+    front.put("cas/b/large", &bytes).await;
+    let (_, got) = front
+        .range("cas/b/large", 5 * MIB + 300, 1000)
+        .await
+        .unwrap();
+    assert_eq!(got, slice(&bytes, 5 * MIB + 300, 1000));
+    wait_until("the cells were filled", || front.holds_partial(5 * MIB)).await;
+    (front, bytes)
+}
+
+// Catches: a read the entry holds in part that asks the upstream for all of it, or for the part
+// held, or that keeps nothing of what it fetched.
+#[tokio::test]
+async fn a_read_held_in_part_gives_the_held_part_then_the_rest_from_one_get_and_keeps_it() {
+    let (front, bytes) = five_cells("ranges-part", |_| {}).await;
+    let hits = read(&front.cache.counters().hits);
+    let (offset, len) = (9 * MIB + 10, 2 * MIB + 10);
+    let (_, got) = front.range("cas/b/large", offset, len).await.unwrap();
+    assert_eq!(got, slice(&bytes, offset, len));
+    assert_eq!(read(&front.cache.counters().hits), hits + 1);
+    // One GET, of the bytes past the held cells.
+    assert_eq!(front.logged.fetched().last(), Some(&(10 * MIB, MIB + 20)));
+    // The rest was teed into the entry and the cells around it filled: those it touched (10 and
+    // 11) and the four after them, each byte once.
+    wait_until("the cells were filled", || front.holds_partial(11 * MIB)).await;
+    assert_eq!(front.logged.fetched_bytes(), 11 * MIB);
+    let fetched = front.logged.fetched();
+    let (_, again) = front.range("cas/b/large", offset, len).await.unwrap();
+    assert_eq!(again, slice(&bytes, offset, len));
+    assert_eq!(front.logged.fetched(), fetched);
+}
+
+// Catches: a read held in part whose rest comes from another object than the entry's: a body
+// that mixes two versions, or an entry that keeps the old one.
+#[tokio::test]
+async fn a_read_held_in_part_of_an_overwritten_object_ends_with_an_error_and_drops_the_entry() {
+    let (front, old) = five_cells("ranges-part-overwrite", |_| {}).await;
+    let new: Vec<u8> = old.iter().map(|byte| byte.wrapping_add(1)).collect();
+    front.logged.replace("cas/b/large", &new).await;
+    let (offset, len) = (9 * MIB + 10, 2 * MIB + 10);
+    let opened = front.open("cas/b/large", offset, len).await;
+    let (got, error) = drain_all(opened.body).await;
+    // The part held, of the old object the answer's tag names, and then an error.
+    assert_eq!(got, slice(&old, offset, 10 * MIB - offset));
+    assert_eq!(
+        error,
+        Some(Error::Unavailable(
+            "cas/b/large changed while it was read".to_owned()
+        ))
+    );
+    assert_eq!(front.cache.extents_held(), (0, 0));
+    let (_, again) = front.range("cas/b/large", offset, len).await.unwrap();
+    assert_eq!(again, slice(&new, offset, len));
+}
+
+// Catches: a range kept although its reader went away before its body ended.
+#[tokio::test]
+async fn a_range_whose_reader_goes_away_keeps_nothing() {
+    let front = Front::with("ranges-cut", |config| config.fill_chunk = 64 << 10);
+    let bytes = pattern(usize::try_from(3 * MIB).unwrap());
+    front.put("cas/b/obj", &bytes).await;
+    let mut opened = front.open("cas/b/obj", MIB + 100, 256 << 10).await;
+    // The entry is made with the answer, and holds nothing yet.
+    assert_eq!(front.cache.extents_held(), (1, 0));
+    let first = opened.body.next().await.unwrap().unwrap();
+    assert_eq!(&first[..], slice(&bytes, MIB + 100, 64 << 10));
+    drop(opened);
+    wait_until("the entry went", || front.holds_partial(0)).await;
+    assert_eq!(front.logged.fetched(), [(MIB + 100, 256 << 10)]);
+}
+
+// Catches: a range kept from a body that ended short of the length its answer said.
+#[tokio::test]
+async fn a_range_whose_body_ends_short_keeps_nothing() {
+    let front = Front::with("ranges-short", |_| {});
+    front.put("cas/b/obj", &pattern(4000)).await;
+    front.logged.short.store(true, Ordering::SeqCst);
+    let opened = front.open("cas/b/obj", 1000, 500).await;
+    let (got, error) = drain_all(opened.body).await;
+    assert_eq!(got, slice(&pattern(4000), 1000, 499));
+    assert!(error.is_some());
+    wait_until("the entry went", || front.holds_partial(0)).await;
+    assert_eq!(front.logged.fetched(), [(1000, 500)]);
+}
+
+// Catches: a range kept with no room for it, or of an object with no tag to tell its versions
+// apart; the reader is given its bytes either way.
+#[tokio::test]
+async fn a_range_with_no_room_or_no_tag_is_given_on_and_keeps_nothing() {
+    let front = Front::with("ranges-no-room", |config| config.budget = 100 << 10);
+    let bytes = pattern(usize::try_from(MIB).unwrap());
+    front.put("cas/b/obj", &bytes).await;
+    let skipped = read(&front.cache.counters().fills_skipped);
+    let (_, got) = front.range("cas/b/obj", 1000, 200 << 10).await.unwrap();
+    assert_eq!(got, slice(&bytes, 1000, 200 << 10));
+    assert_eq!(front.cache.extents_held(), (0, 0));
+    assert_eq!(read(&front.cache.counters().fills_skipped), skipped + 1);
+    front.logged.untagged.store(true, Ordering::SeqCst);
+    let (_, got) = front.range("cas/b/obj", 5000, 100).await.unwrap();
+    assert_eq!(got, slice(&bytes, 5000, 100));
+    assert_eq!(front.cache.extents_held(), (0, 0));
+    assert_eq!(front.logged.fetched().len(), 2);
+}
+
+// Catches: an entry of the old object kept, and ranges of the new one written into it, when a
+// range of a key that was overwritten misses.
+#[tokio::test]
+async fn a_range_of_a_new_version_replaces_the_entry_of_the_old() {
+    let (front, _) = five_cells("ranges-new-version", |_| {}).await;
+    let new: Vec<u8> = pattern(usize::try_from(16 * MIB + 78).unwrap())
+        .iter()
+        .map(|byte| byte.wrapping_add(1))
+        .collect();
+    front.logged.replace("cas/b/large", &new).await;
+    let (meta, got) = front.range("cas/b/large", 12 * MIB, 1000).await.unwrap();
+    assert_eq!(meta.size, 16 * MIB + 78);
+    assert_eq!(got, slice(&new, 12 * MIB, 1000));
+    // Cell 12 to the end of the object, of the new one; nothing of the old.
+    wait_until("the cells were filled", || {
+        front.holds_partial(4 * MIB + 78)
+    })
+    .await;
+    let (_, again) = front
+        .range("cas/b/large", 5 * MIB + 300, 1000)
+        .await
+        .unwrap();
+    assert_eq!(again, slice(&new, 5 * MIB + 300, 1000));
+}
+
+// Catches: a range of a new version written into the entry of the old one while a fill of the
+// old one writes to it.
+#[tokio::test]
+async fn a_range_of_a_new_version_while_the_old_is_filled_is_given_on_and_keeps_nothing() {
+    let front = Front::with("ranges-new-while-filled", |config| config.whole_limit = MIB);
+    let old = pattern(usize::try_from(16 * MIB).unwrap());
+    let new: Vec<u8> = old.iter().map(|byte| byte.wrapping_add(1)).collect();
+    front.put("cas/b/large", &old).await;
+    let gate = front.logged.hold_read(1);
+    let _ = front.range("cas/b/large", 100, 1000).await.unwrap();
+    wait_until("the fill asked for its cells", || {
+        front.logged.parked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    front.logged.replace("cas/b/large", &new).await;
+    let (_, got) = front.range("cas/b/large", 12 * MIB, 1000).await.unwrap();
+    assert_eq!(got, slice(&new, 12 * MIB, 1000));
+    // The entry is still the old object's, holding the first range alone.
+    assert_eq!(front.cache.extents_held(), (1, 1000));
+    gate.add_permits(1);
+    wait_until("the entry was dropped", || front.holds_partial(0)).await;
+    assert_eq!(front.cache.held(), (0, 0));
+}
+
+// Catches: a second fill of cells that a running fill reads, which fetches their bytes again.
+#[tokio::test]
+async fn a_range_whose_cells_a_fill_reads_starts_no_other_fill() {
+    let front = Front::with("ranges-one-fill", |_| {});
+    let size = 3 * MIB;
+    let bytes = pattern(usize::try_from(size).unwrap());
+    front.put("cas/b/obj", &bytes).await;
+    let gate = front.logged.hold_read(1);
+    let _ = front.range("cas/b/obj", MIB + 100, 1000).await.unwrap();
+    wait_until("the fill asked for the rest", || {
+        front.logged.parked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let (_, got) = front.range("cas/b/obj", 2 * MIB, 1000).await.unwrap();
+    assert_eq!(got, slice(&bytes, 2 * MIB, 1000));
+    wait_until("the second range was held", || {
+        front.cache.extents_held() == (1, 2000)
+    })
+    .await;
+    gate.add_permits(1);
+    wait_until("the object was kept whole", || {
+        front.cache.held() == (size, 1) && front.holds_partial(0)
+    })
+    .await;
+    // The first fill read the rest as it was when it started, the second range in it: those
+    // bytes twice, and nothing a third time.
+    assert_eq!(front.logged.fetched_bytes(), size + 1000);
+    let read = front.cache.open_read("cas/b/obj", None).await.unwrap();
+    assert_eq!(whole(read.body).await.unwrap(), bytes);
+}
+
+// Catches: a fill that writes into an entry a delete through the cache removed while it read.
+#[tokio::test]
+async fn a_delete_through_the_cache_while_the_cells_are_filled_leaves_no_entry() {
+    let front = Front::with("ranges-delete", |config| config.write_through = true);
+    front.put("cas/b/obj", &pattern(3000)).await;
+    let gate = front.logged.hold_read(1);
+    let _ = front.range("cas/b/obj", 1000, 100).await.unwrap();
+    wait_until("the fill asked for the rest", || {
+        front.logged.parked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    front.cache.delete("cas/b/obj").await.unwrap();
+    assert_eq!(front.cache.extents_held(), (0, 0));
+    gate.add_permits(1);
+    wait_until("the fill ended", || front.holds_partial(0)).await;
+    assert_eq!(front.cache.held(), (0, 0));
+}
+
+// Catches: a range answered by the version a write through the cache replaced while the GET was
+// on its way, kept after the write dropped the key's entries, and then served as a hit.
+#[tokio::test]
+async fn a_range_whose_key_is_written_through_the_cache_while_it_is_read_keeps_nothing() {
+    let front = Front::with("ranges-forgotten", |_| {});
+    let bytes = pattern(3000);
+    front.put("cas/b/obj", &bytes).await;
+    let gate = front.logged.hold_read(0);
+    let cache = front.cache.clone();
+    let reading = tokio::spawn(async move {
+        let span = Span::From {
+            first: 1000,
+            last: Some(1099),
+        };
+        let opened = cache.open_read("cas/b/obj", Some(span)).await.unwrap();
+        whole(opened.body).await.unwrap()
+    });
+    wait_until("the range's GET was sent", || {
+        front.logged.parked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    front.cache.inner.forget("cas/b/obj");
+    gate.add_permits(1);
+    assert_eq!(reading.await.unwrap(), slice(&bytes, 1000, 100));
+    assert!(front.holds_partial(0));
+    assert_eq!(front.cache.held(), (0, 0));
+    assert_eq!(front.logged.fetched(), vec![(1000, 100)]);
+}
+
+// Catches: a fill that records its bytes into an entry dropped while it read, as an entry made
+// after it under the same name would be.
+#[tokio::test]
+async fn a_fill_whose_entry_is_dropped_while_it_reads_records_nothing() {
+    let front = Front::with("ranges-dropped", |_| {});
+    front.put("cas/b/obj", &pattern(3000)).await;
+    let gate = front.logged.hold_read(1);
+    let _ = front.range("cas/b/obj", 1000, 100).await.unwrap();
+    wait_until("the fill asked for the rest", || {
+        front.logged.parked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    front.cache.inner.drop_partial(&name_of("cas/b/obj").hex);
+    gate.add_permits(1);
+    wait_until("the fill ended", || front.holds_partial(0)).await;
+    assert_eq!(front.cache.held(), (0, 0));
+}
+
+// Catches: a held range served without the check of old hits `revalidate_after` asks for, and a
+// fill that takes a region with no gap for a whole object.
+#[tokio::test]
+async fn with_revalidate_after_a_held_range_is_read_from_the_upstream_again() {
+    let (front, bytes) = five_cells("ranges-revalidate", |config| {
+        config.revalidate_after = Some(std::time::Duration::from_secs(60));
+    })
+    .await;
+    let fetched = front.logged.fetched_bytes();
+    let (_, got) = front
+        .range("cas/b/large", 5 * MIB + 300, 1000)
+        .await
+        .unwrap();
+    assert_eq!(got, slice(&bytes, 5 * MIB + 300, 1000));
+    assert_eq!(front.logged.fetched_bytes(), fetched + 1000);
+    wait_until("the fill ended", || front.holds_partial(5 * MIB)).await;
+    assert_eq!(front.cache.held(), (5 * MIB, 0));
+}
+
+// Catches: a range past the end of an object that has an entry answered from the entry.
+#[tokio::test]
+async fn a_range_past_the_end_of_an_object_with_an_entry_is_the_upstreams_answer() {
+    let (front, _) = five_cells("ranges-past-end", |_| {}).await;
+    let span = Span::From {
+        first: 17 * MIB,
+        last: None,
+    };
+    let opened = front
+        .cache
+        .open_read("cas/b/large", Some(span))
+        .await
+        .unwrap();
+    assert_eq!(opened.window, Window::Unsatisfiable);
+    assert_eq!(front.cache.extents_held(), (1, 5 * MIB));
 }
