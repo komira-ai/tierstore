@@ -85,12 +85,14 @@ impl Queue {
         }
         if record.action == Action::Delete {
             let chain = self.keys.get(&record.key).into_iter().flatten();
-            let waiting: Vec<Seq> = chain
-                .copied()
-                .filter(|seq| self.is_waiting(*seq))
+            let waiting: Vec<Seq> = chain.copied().filter(|seq| self.is_waiting(*seq)).collect();
+            let records = &mut self.records;
+            let waiting: Vec<(Seq, Entry)> = waiting
+                .iter()
+                .filter_map(|seq| records.remove_entry(seq))
                 .collect();
-            for seq in waiting {
-                self.cancel(seq);
+            for (seq, entry) in waiting {
+                self.cancel(seq, entry);
             }
         }
         let seq = record.seq;
@@ -122,17 +124,18 @@ impl Queue {
             self.delayed.remove(&(due, seq));
             self.ready.insert(seq);
         }
-        let mut started = Vec::new();
-        while self.in_flight < parallel {
-            let Some(seq) = self.ready.pop_first() else {
-                break;
-            };
-            if let Some(entry) = self.records.get_mut(&seq) {
+        let free = parallel.saturating_sub(self.in_flight);
+        let ready = &mut self.ready;
+        let records = &mut self.records;
+        let started: Vec<Record> = (0..free)
+            .map_while(|_| ready.pop_first())
+            .filter_map(|seq| {
+                let entry = records.get_mut(&seq)?;
                 entry.state = State::InFlight;
-                self.in_flight += 1;
-                started.push(entry.record.clone());
-            }
-        }
+                Some(entry.record.clone())
+            })
+            .collect();
+        self.in_flight += started.len();
         started
     }
 
@@ -152,29 +155,33 @@ impl Queue {
         retry_min: Duration,
         retry_max: Duration,
     ) {
-        let Some(entry) = self.records.get_mut(&seq) else {
+        let Some(mut entry) = self.records.remove(&seq) else {
             return;
         };
         if entry.state != State::InFlight {
+            self.records.insert(seq, entry);
             return;
         }
         self.in_flight -= 1;
         match attempt {
-            Attempt::Passed(how) => self.pass(seq, how),
-            Attempt::Kept(why) => entry.state = State::Kept(why),
+            Attempt::Passed(how) => self.pass(seq, entry.record, how),
+            Attempt::Kept(why) => {
+                entry.state = State::Kept(why);
+                self.records.insert(seq, entry);
+            }
             Attempt::Retry(_) => {
                 self.counts.failed_attempts += 1;
+                if self.deleted_later(&entry.record.key, seq) {
+                    self.pass(seq, entry.record, Passed::Cancelled);
+                    return;
+                }
                 entry.failures = entry.failures.saturating_add(1);
                 let wait = retry_delay(retry_min, retry_max, entry.failures);
                 let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
                 let due = now.saturating_add(wait);
                 entry.state = State::Waiting { due: Some(due) };
-                let key = entry.record.key.clone();
-                if self.deleted_later(&key, seq) {
-                    self.pass(seq, Passed::Cancelled);
-                } else {
-                    self.delayed.insert((due, seq));
-                }
+                self.delayed.insert((due, seq));
+                self.records.insert(seq, entry);
             }
         }
     }
@@ -186,7 +193,8 @@ impl Queue {
     }
 
     pub(super) fn kept(&self) -> Vec<KeptRecord> {
-        let kept = self.records.iter().filter_map(|(&seq, entry)| match &entry.state {
+        let records = self.records.iter();
+        let kept = records.filter_map(|(&seq, entry)| match &entry.state {
             State::Kept(why) => Some(KeptRecord {
                 seq,
                 key: entry.record.key.clone(),
@@ -219,18 +227,18 @@ impl Queue {
         })
     }
 
-    /// Passes a waiting record as cancelled.
-    fn cancel(&mut self, seq: Seq) {
+    /// Passes record `seq`, taken out of `records` while it was waiting, as cancelled.
+    fn cancel(&mut self, seq: Seq, entry: Entry) {
         self.ready.remove(&seq);
-        self.delayed.retain(|&(_, other)| other != seq);
-        self.pass(seq, Passed::Cancelled);
+        if let State::Waiting { due: Some(due) } = entry.state {
+            self.delayed.remove(&(due, seq));
+        }
+        self.pass(seq, entry.record, Passed::Cancelled);
     }
 
-    /// Forgets record `seq`, which passed as `how`, and lets the next record of its key start.
-    fn pass(&mut self, seq: Seq, how: Passed) {
-        let Some(entry) = self.records.remove(&seq) else {
-            return;
-        };
+    /// Forgets record `seq`, already taken out of `records`, which passed as `how`, and lets the
+    /// next record of its key start.
+    fn pass(&mut self, seq: Seq, record: Record, how: Passed) {
         let count = match how {
             Passed::Created => &mut self.counts.created,
             Passed::Same => &mut self.counts.same,
@@ -238,25 +246,24 @@ impl Queue {
             Passed::Deleted => &mut self.counts.deleted,
         };
         *count += 1;
-        let Record { key, group, .. } = entry.record;
-        if let Some(seqs) = self.groups.get_mut(&group) {
-            seqs.remove(&seq);
-            if seqs.is_empty() {
-                self.groups.remove(&group);
-            }
+        let Record { key, group, .. } = record;
+        // Every record is in its group's set and its key's chain, so neither entry is made here.
+        let seqs = self.groups.entry(group.clone()).or_default();
+        seqs.remove(&seq);
+        if seqs.is_empty() {
+            self.groups.remove(&group);
         }
-        if let Some(chain) = self.keys.get_mut(&key) {
-            let was_first = chain.front() == Some(&seq);
-            chain.retain(|&other| other != seq);
-            match chain.front() {
-                None => {
-                    self.keys.remove(&key);
-                }
-                Some(&next) if was_first => {
-                    self.ready.insert(next);
-                }
-                Some(_) => {}
+        let chain = self.keys.entry(key.clone()).or_default();
+        let was_first = chain.front() == Some(&seq);
+        chain.retain(|&other| other != seq);
+        match chain.front() {
+            None => {
+                self.keys.remove(&key);
             }
+            Some(&next) if was_first => {
+                self.ready.insert(next);
+            }
+            Some(_) => {}
         }
     }
 }

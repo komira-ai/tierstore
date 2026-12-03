@@ -647,3 +647,14 @@ async fn a_put_that_fails_with_a_delete_behind_it_is_cancelled() {
     assert_eq!(rig.calls_on("x/k"), vec![Op::Delete]);
     assert_eq!(rig.timer.asked(), Vec::<Duration>::new());
 }
+
+/// Section 14: the copier's settings default to 16 copies in flight, retries from 1 s doubling to
+/// 60 s, and 1,000,000 records held.
+#[test]
+fn the_default_settings_are_those_of_the_design() {
+    let config = CopierConfig::default();
+    assert_eq!(config.copy_parallel.get(), 16);
+    assert_eq!(config.retry_min, Duration::from_secs(1));
+    assert_eq!(config.retry_max, Duration::from_secs(60));
+    assert_eq!(config.max_records.get(), 1_000_000);
+}
