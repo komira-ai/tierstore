@@ -54,7 +54,8 @@ const COUNT: u64 = UNCOUNTED - 1;
 const PIN_SHARDS: usize = 16;
 
 /// The most heap bytes (`Tree::heap_bytes`, with the spans and pins of the trees) the trees that no
-/// run holds (those that only a lookup attached included) keep in memory between them. A tree of 10,000 entries is about 1.5 MiB, so 4 GiB keeps some 2,700 of them: the farm's
+/// run holds (those that only a lookup attached included) keep in memory between them. A tree of
+/// 10,000 entries is about 1.5 MiB, so 4 GiB keeps some 2,700 of them: the farm's
 /// trees of a placement are lists, which hold tens of KiB each on the heap, and a node starts
 /// about 300 jobs a minute, so a flattened tree of every start of the last nine minutes fits
 /// before the first is taken out.

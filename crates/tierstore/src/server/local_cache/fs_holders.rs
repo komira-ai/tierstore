@@ -11,9 +11,9 @@
 //! - `holder`: which holder;
 //! - `held`: how many it holds now, and `limit`: the most it holds;
 //! - `refused`: since that process started, how many it did not take (a prefetch not started, a
-//!   failure counted and not kept, an attach refused; the control connections and the commits of renames wait at
-//!   their bound instead, so theirs stays 0): a running total, so that a report that was lost
-//!   loses nothing the next one carries.
+//!   failure counted and not kept, an attach refused; the control connections and the commits of
+//!   renames wait at their bound instead, so theirs stays 0): a running total, so that a report that
+//!   was lost loses nothing the next one carries.
 //!
 //! The node keeps, for each mount and holder, the gauges of the last report and a counter grown by
 //! what the process's total grew by since its report before, and by the whole total of a process
