@@ -62,6 +62,8 @@ mod committed_tests;
 #[cfg(test)]
 mod front_tests;
 #[cfg(test)]
+mod pooled_tests;
+#[cfg(test)]
 mod routing_tests;
 #[cfg(test)]
 mod stack_tests;

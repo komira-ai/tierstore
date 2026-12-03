@@ -253,6 +253,8 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 # SIGTERM to the binary.
 rustix = { workspace = true, features = ["process"] }
+# Counts the heap allocations of the tests of the pooled read buffers (`server::allocations_testing`).
+stats_alloc.workspace = true
 # Turns the `server` feature on for this crate's own tests, and for the clippy and coverage
 # runs over the workspace that build them.
 tierstore = { workspace = true, features = ["server"] }

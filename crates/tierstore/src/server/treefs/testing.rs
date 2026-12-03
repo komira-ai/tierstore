@@ -335,6 +335,9 @@ pub(in crate::server) const TREE_IDLE: Duration = Duration::from_secs(60);
 /// The bytes of tree lists a rig keeps mapped, but where a test sets its own (`Rig::capped`).
 pub(in crate::server) const TREE_LIST_RAM: u64 = 512 << 20;
 
+/// The buffers of the pool the rig's FUSE reads take (`fs.read_buffers`).
+pub(in crate::server) const READ_BUFFERS: usize = 4;
+
 /// The owner every entry of the rigs reports.
 pub(in crate::server) const OWNER: (u32, u32) = (1234, 5678);
 

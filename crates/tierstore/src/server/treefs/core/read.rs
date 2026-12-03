@@ -216,5 +216,8 @@ impl Core {
 }
 
 #[cfg(test)]
+#[path = "pooled_tests.rs"]
+mod pooled_tests;
+#[cfg(test)]
 #[path = "read_tests.rs"]
 mod tests;

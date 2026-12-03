@@ -271,6 +271,8 @@
 mod admission;
 #[cfg(test)]
 mod admission_server_tests;
+#[cfg(test)]
+mod allocations_testing;
 mod auth;
 #[cfg(test)]
 mod auth_tests;

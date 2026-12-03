@@ -29,8 +29,10 @@ use tierstore_fetch_api::upstream::{
     DeviceRef, GetRequest, Located, Location, PartResponse, Report, Source, SourceKind, Upstream,
     UpstreamError,
 };
+use tierstore_entry::inproc::InProcStore;
 use tierstore_format::ids::{Generation, NodeId};
 use tierstore_hashpool::HashPool;
+use tierstore_journal::BootId;
 use tokio::sync::{Notify, Semaphore};
 
 use super::super::CacheConfig;
@@ -47,6 +49,9 @@ pub(in crate::server) const MIB: u64 = 1 << 20;
 
 /// The `whole_fill_limit` of the rig's cache: an object of more than one cell is large.
 pub(in crate::server::local_cache) const LIMIT: u64 = MIB;
+
+/// The buffers of the pool the front's reads of present cells take, in the rigs.
+pub(in crate::server) const READ_BUFFERS: usize = 4;
 
 /// The holder of the front's reads.
 pub(in crate::server::local_cache) const HOLDER: HolderId = HolderId(7);
@@ -195,11 +200,36 @@ impl LargeRig {
             cache.whole_limit = LIMIT;
             change(cache);
         });
-        let clock = ManualClock::new();
         let upstream = Arc::new(Gated::new());
         let store = Arc::new(MemEntryStore::new());
+        let engine_store: Arc<dyn EntryStore> = store.clone();
+        Self::assemble(rig, (upstream, engine_store, store), (limit, config), front)
+    }
+
+    /// A rig whose engine fills, and whose front reads, the store of the cache directory `dir`
+    /// on disk (`tierstore-entry`'s in-process store, the one of production). The in-memory store
+    /// of [`Self::store`] is there but unused.
+    pub(in crate::server::local_cache) fn on_disk(name: &str, dir: &Path) -> Self {
+        let rig = Rig::with(name, |cache| cache.whole_limit = LIMIT);
+        let disk = InProcStore::new(dir, Some(BootId([7; 16]))).unwrap();
+        let upstream = Arc::new(Gated::new());
+        let store = Arc::new(MemEntryStore::new());
+        let engine_store: Arc<dyn EntryStore> = Arc::new(disk);
+        let settings = (usize::MAX, EngineConfig::default());
+        Self::assemble(rig, (upstream, engine_store, store), settings, |store| store)
+    }
+
+    /// The engine over `engine_store` and the path attached to the cache of `rig`; `mem` is
+    /// [`Self::store`].
+    fn assemble(
+        rig: Rig,
+        (upstream, engine_store, mem): (Arc<Gated>, Arc<dyn EntryStore>, Arc<MemEntryStore>),
+        (limit, config): (usize, EngineConfig),
+        front: impl FnOnce(Arc<dyn EntryStore>) -> Arc<dyn EntryStore>,
+    ) -> Self {
+        let clock = ManualClock::new();
         let parts = EngineParts {
-            store: store.clone(),
+            store: engine_store.clone(),
             upstream: upstream.clone(),
             budget: Arc::new(Unlimited),
             // An object of the S3 front has no cell digests: the engine never asks the pool.
@@ -219,7 +249,7 @@ impl LargeRig {
             LargeParts {
                 engine: engine.clone(),
                 upstream: upstream.clone(),
-                store: front(store.clone() as Arc<dyn EntryStore>),
+                store: front(engine_store),
                 holder: HOLDER,
             },
             limit,
@@ -228,7 +258,7 @@ impl LargeRig {
         Self {
             rig,
             upstream,
-            store,
+            store: mem,
             engine,
             large,
         }
