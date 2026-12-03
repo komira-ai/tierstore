@@ -76,8 +76,9 @@ fn programs(dir: &Path) -> Programs {
     }
 }
 
-/// Asserts the exit statuses of the program: 2 for flags that are refused and for none, 0 for
-/// `--help`, and 1 for a root whose scratch directory cannot be made, naming it.
+/// Asserts the exit statuses of the program: 2 for flags that are refused (a `--node-env` that is
+/// no `KEY=VALUE` and a pass that is not one included) and for none, 0 for `--help`, which names
+/// the heap pass's flags, and 1 for a root whose scratch directory cannot be made, naming it.
 #[test]
 fn the_program_refuses_flags_with_status_2_and_a_bad_root_with_1() {
     let none = Command::new(BENCH).output().unwrap();
@@ -87,13 +88,28 @@ fn the_program_refuses_flags_with_status_2_and_a_bad_root_with_1() {
         .output()
         .unwrap();
     assert_eq!(wrong.status.code(), Some(2));
+    for flags in [["--node-env", "no-equals"], ["--pass", "other"]] {
+        let refused = Command::new(BENCH)
+            .args(flags)
+            .arg("/root")
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(2), "{flags:?}");
+    }
     let help = Command::new(BENCH).arg("--help").output().unwrap();
     assert_eq!(help.status.code(), Some(0));
-    assert!(
-        String::from_utf8(help.stdout)
-            .unwrap()
-            .contains("--upstream-delay-ms <UPSTREAM_DELAY_MS>")
-    );
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("--upstream-delay-ms <UPSTREAM_DELAY_MS>"));
+    for flag in [
+        "--pass <PASS>",
+        "--heap-minutes <HEAP_MINUTES>",
+        "--heap-idle-secs <HEAP_IDLE_SECS>",
+        "--sample-secs <SAMPLE_SECS>",
+        "--heap-readers <HEAP_READERS>",
+        "--node-env <KEY=VALUE>",
+    ] {
+        assert!(help.contains(flag), "{flag}: {help}");
+    }
 
     let (dir, _) = scratch("bench-root");
     let file = dir.path().join("a-file");
@@ -185,6 +201,43 @@ async fn a_run_against_a_node_that_forwards_nothing_says_which_answer_is_wrong()
             "{printed}"
         );
     }
+}
+
+/// Asserts that the heap pass against a node that forwards nothing prints its header (the heap
+/// plan line from the flags, the node's variable as `NODE_ENV`) and ends at the wait for a warm
+/// cache with the first read the node cannot answer, naming the request and the pass, before any
+/// sample.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_heap_run_against_a_node_that_forwards_nothing_fails_at_the_warm_up() {
+    let (dir, _) = scratch("bench-heap");
+    let mut out = Vec::new();
+    let refused = run(
+        &programs(dir.path()),
+        &args(&[
+            "--pass",
+            "heap",
+            "--heap-minutes",
+            "0",
+            "--node-env",
+            "GLIBC_TUNABLES=glibc.malloc.arena_max=2",
+        ]),
+        stand_in(dir.path()),
+        &mut out,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused.starts_with("heap: warm-up: GET cas/bench/heap/0: "),
+        "{refused}"
+    );
+    let printed = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(
+        lines[4],
+        "PLAN pass=heap objects=2 object_mib=1 heap_minutes=0 heap_idle_secs=15 sample_secs=5 heap_readers=64,256,512,128"
+    );
+    assert_eq!(lines[5], "NODE_ENV GLIBC_TUNABLES=glibc.malloc.arena_max=2");
+    assert_eq!(lines.len(), 6, "{printed}");
 }
 
 /// Asserts that a run that cannot start says why: an upstream program that is not there, and a

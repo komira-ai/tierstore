@@ -1,4 +1,7 @@
-//! The program's exit status and report, the runtime it runs on and the header's scratch words.
+//! The program's exit status and report, the runtime it runs on, the node's command and the
+//! header's scratch words.
+
+use std::ffi::OsStr;
 
 use super::*;
 
@@ -46,5 +49,37 @@ fn the_scratch_words_name_the_device_and_free_bytes_or_say_unavailable() {
     assert_eq!(
         scratch_words(None, Some(7)),
         ("unavailable".to_owned(), "7".to_owned())
+    );
+}
+
+/// Asserts the node's command: the binary with `--config` and the file, and the variables given
+/// set in its environment alone (the command's own record of them); and that
+/// with none given it sets none.
+#[test]
+fn the_node_command_has_the_config_and_the_variables_of_the_node_alone() {
+    let plain = node_command(PathBuf::from("/usr/bin/node"), Vec::new())(Path::new("/x/node.toml"));
+    assert_eq!(plain.get_program(), "/usr/bin/node");
+    assert_eq!(
+        plain.get_args().collect::<Vec<_>>(),
+        [OsStr::new("--config"), OsStr::new("/x/node.toml")]
+    );
+    assert_eq!(plain.get_envs().count(), 0);
+    let env = vec![
+        ("A".to_owned(), "1".to_owned()),
+        (
+            "GLIBC_TUNABLES".to_owned(),
+            "glibc.malloc.arena_max=2".to_owned(),
+        ),
+    ];
+    let set = node_command(PathBuf::from("/usr/bin/node"), env)(Path::new("/y/node.toml"));
+    assert_eq!(
+        set.get_envs().collect::<Vec<_>>(),
+        [
+            (OsStr::new("A"), Some(OsStr::new("1"))),
+            (
+                OsStr::new("GLIBC_TUNABLES"),
+                Some(OsStr::new("glibc.malloc.arena_max=2"))
+            ),
+        ]
     );
 }

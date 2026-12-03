@@ -17,7 +17,8 @@ Four programs:
 - `tierstore-mac-check`, the driver of the black-box test of the release's macOS build on a farm
   Mac ([The Mac check](#the-mac-check)).
 - `tierstore-bench`, the passthrough bench: one client through a node and the same client straight
-  to its upstream ([The passthrough bench](#the-passthrough-bench)).
+  to its upstream ([The passthrough bench](#the-passthrough-bench)); with `--pass heap`, the heap
+  bench ([The heap bench](#the-heap-bench)).
 
 ## The node
 
@@ -229,6 +230,98 @@ tierstore-bench --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> \
 The tests of the bench run against `objstore_s3::s3::fake` services on loopback ports of the
 kernel's choosing, with tiny sizes, and against this crate's own `fake-s3` as a node that forwards
 nothing (`tests/bench_integration.rs`).
+
+## The heap bench
+
+`tierstore-bench --pass heap` asks whether the node's anonymous memory (`RssAnon`) ratchets up
+because the allocator keeps what the node's reads freed. The node reads a cache hit a piece at a
+time, each piece into a fresh, zeroed 1 MiB buffer on a blocking thread of its runtime, and frees
+the buffer when the piece is sent. A burst of readers makes the blocking pool grow (each new thread
+may get an arena of glibc's malloc), the pool's idle threads end after the runtime's keep-alive
+(10 s), and a later burst makes new threads. If the allocator holds what those threads freed, the
+node's `RssAnon` rises step by step with the bursts while the gauges of what the cache holds read
+about nothing. The pass replays such bursts over a warm cache for a long time and prints the node's
+memory as it goes, so that a person can read whether it climbs or stays level.
+
+It starts `fake-s3` and the node as the passthrough bench does (the same header, the same cache
+budget, the objects taking 80% of it at most, cut to fit with a `NOTE`), and then:
+
+1. **Seeds** `--objects` objects of `--object-mib` MiB (`cas/bench/heap/<i>`) straight into
+   `fake-s3`. No PUT or miss pass runs: these objects are all the cache is asked to hold.
+2. **Warms** the cache: every object is read whole through the node, one after another, and read
+   again until one whole read of all of them is hits and no misses, by the change of the node's
+   `tierstore_cache_hits_total` and `tierstore_cache_misses_total` (summed over their labels) in
+   `/metricz`, with 2 s between reads. After ten reads of every object it stops with a failure that
+   names what it waited for and what the last read had.
+3. **Samples the baseline** (`phase=warm`, `wave=0`, `t_s=0.0`).
+4. Until `--heap-minutes` have passed since the baseline (a wave is started only before they are
+   over), **replays a wave** and then **rests** `--heap-idle-secs`. A wave is `lanes` readers at
+   once; with `n` objects, the `l`th reader reads `ceil(n / lanes)` of them whole through the node,
+   one after the other, starting at object `l * ceil(n / lanes)` (the first again after the last),
+   so that every object is read and every reader reads at least one, and the reads in flight at
+   once are the readers. Every answer is checked as
+   the other passes check theirs (status, length, bytes). The waves take their `lanes` from the
+   cycle `--heap-readers` in turn, so the blocking pool grows and shrinks; the rest is longer than
+   the runtime's keep-alive by default, so the pool's threads end and the next wave makes new ones.
+5. Prints the summary and `DONE`.
+
+The memory is sampled from `/proc/<node pid>/status`, every `--sample-secs` while a wave runs and
+while the pass rests, and once when a wave ends. The pass reads its time from a clock it is given
+(the machine's, in a run), so a test of the pass moves that clock and waits for nothing. The lines:
+
+- `HEAP t_s=<seconds since the baseline> wave=<n> phase=<warm|wave|idle> rss_anon_kib=<n>
+  vm_rss_kib=<n> vm_hwm_kib=<n> threads=<n>`: `RssAnon`, `VmRSS` and `VmHWM` in KiB and the node's
+  thread count. `phase=wave` is a sample taken while wave `n` runs or when it has ended,
+  `phase=idle` one taken in the rest after it. Each number is `n/a` where the file cannot be read
+  (a node that is gone, a kernel before 4.5, which has no `RssAnon`).
+- `WAVE n=<n> lanes=<readers> reads=<whole reads made>`, when a wave has ended.
+- `HEAPSUM first_wave_end_kib=<n> last_idle_kib=<n> max_kib=<n> min_idle_kib_after_first=<n>
+  waves=<n>`: the `RssAnon` of the sample taken when the first wave ended, of the last sample of the
+  last rest, the most of any sample, and the least of any sample taken in a rest (every rest follows
+  the first wave), with `n/a` for a word that has no sample (no wave, or no rest).
+
+Reading the curve of `rss_anon_kib` over `t_s`: after each wave the node frees its read buffers, so
+a node whose allocator gives them back drops in the rests (`phase=idle`) to about where it was
+before the wave, and the curve stays level from wave to wave: `last_idle_kib` is near or below
+`first_wave_end_kib`. A node whose allocator keeps them shows steps: `rss_anon_kib` rises when a
+wave asks for more threads than any before it, does not fall in the rests, and the least of the
+rests (`min_idle_kib_after_first`) stays near `max_kib`. `threads` says whether the pool grew and
+shrank as the cycle asks (it falls in the rests, once the keep-alive has passed), and `vm_hwm_kib`
+is the node's high-water mark. The bench judges no number: it prints the curve, exits 0 when every
+request was answered right, 1 on a wrong answer, a failure or a cache that did not warm, and 2
+when its flags are refused.
+
+The flags, with the passthrough bench's `--objects` (32 by default), `--object-mib` and
+`--upstream-delay-ms`:
+
+| flag | default | meaning |
+|---|---|---|
+| `--pass <passthrough\|heap>` | `passthrough` | what the run does; the flags below `--pass` are read by `heap` alone, except `--node-env` |
+| `--heap-minutes <n>` | 24 | how long waves are started for, from the baseline; 0 prints the baseline and the summary only |
+| `--heap-idle-secs <n>` | 15 | the rest after each wave, 1 or more |
+| `--sample-secs <n>` | 5 | the time between samples, 1 or more |
+| `--heap-readers <n>,<n>,...` | `64,256,512,128` | the readers of the waves, in turn, each 1 or more |
+| `--node-env <KEY=VALUE>` | none | a variable set in the environment of the node process alone, repeatable; refused (status 2) with no `=` or an empty key. Each is printed in the header as `NODE_ENV KEY=VALUE`; the passthrough passes take it too |
+
+On the farm, by hand (neither is scheduled or in a workflow, and neither judges a number):
+
+```sh
+buck2 test //crates/tierstore-blackbox:heap_bench
+buck2 test //crates/tierstore-blackbox:heap_bench_arena2
+```
+
+`:heap_bench` is `:passthrough_bench` with `--pass heap` (`:heap_bench_driver`, a `blackbox_driver`
+with its `flags`), the same `:tierstore_node_deb` on the same base image. `:heap_bench_arena2` adds
+`--node-env GLIBC_TUNABLES=glibc.malloc.arena_max=2` (`:heap_bench_arena2_driver`), which starts the
+node with glibc's malloc held to two arenas: read its curve beside the first one's, since a node
+whose steps come from arenas of its blocking threads is level, or much flatter, under it, and a
+node whose steps stay has another cause. The runner appends the root after the flags. To run the
+pass with other flags, use the form that names its programs, as above, with `--pass heap`.
+
+The tests of the pass run against `objstore_s3::s3::fake` services and a `/metricz` that answers what
+the test scripts, with a clock of the test's own that moves only when the pass rests, and with tiny
+sizes (`src/bench/heap_tests.rs`); `tests/bench_integration.rs` runs the pass against a node that
+forwards nothing.
 
 ## The check of the agent skill
 
