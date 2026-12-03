@@ -2,7 +2,9 @@
 //! `docs/design/put-without-lock.md` and back (8.1 and 8.2 there):
 //!
 //! - `--activate-marks` writes `{"epoch":3,"marks_bucket":"<name>","phase":"active-marks"}` over
-//!   `drained`, once everything the markers need is in place;
+//!   `drained`, once everything the markers need is in place, and, over a hot tier that deletes
+//!   conditionally (a `memory` tier, or an `s3:<bucket>` one with `--hot-conditional-delete true`),
+//!   once it has checked that the store refuses a DELETE whose `If-Match` names another tag;
 //! - `--drain` over `active-marks` is the way back: it writes `drain` with the marks bucket still
 //!   named, waits for every proxy to be at rest and for the leader to finish the markers, and
 //!   writes `drained`;
@@ -10,10 +12,13 @@
 //!   write a marker and the marks bucket is empty.
 //!
 //! None of them writes anything but the format object (and the rollback deletes the `WANT` markers
-//! that ask for a copy-back, which owe nothing). Each checks all it needs before it writes, as
-//! the verbs of the module above do, and without `--apply` it only reports.
+//! that ask for a copy-back, which owe nothing; the check of the conditional delete puts one probe
+//! object in the marks bucket and deletes it, in the dry run too). Each checks all it needs before
+//! it writes, as the verbs of the module above do, and without `--apply` it only reports.
 
 use std::io::Write;
+
+use bytes::Bytes;
 
 use super::super::VerbError;
 use super::super::registrations::{
@@ -96,6 +101,98 @@ async fn require_no_entries(work: &Work<'_>, then: &str) -> Result<(), VerbError
     Ok(())
 }
 
+/// The key of the object that the check of the conditional delete puts in the marks bucket and
+/// deletes. It is under `_tiering/`, which no client's key can name, so it is no object's marker.
+const PROBE: &str = "_tiering/probe/conditional-delete";
+
+/// A content tag that is not `tag`: the one the probe's first DELETE names, to be refused.
+fn other_tag(tag: &str) -> &'static str {
+    const ZEROS: &str = "00000000000000000000000000000000";
+    const ONES: &str = "11111111111111111111111111111111";
+    if tag == ZEROS { ONES } else { ZEROS }
+}
+
+/// Refuses a hot store that does not judge `If-Match` on a DELETE, over a hot tier that
+/// `deletes_conditionally` (`Hot::deletes_conditionally`): an eviction and a client delete there
+/// trust the store to refuse a DELETE of an object that was replaced after they read its tag. A
+/// probe object is put in the marks bucket (a bucket of the hot store); a DELETE of it whose
+/// `If-Match` names another tag must be refused and leave it, and one that names its tag must remove
+/// it. The marks bucket is empty before (`require_empty`) and after: a probe left by a failure is
+/// deleted. Over a hot tier that reads the tag before a plain DELETE nothing is asked.
+async fn require_conditional_delete(
+    marks: &Marks<'_>,
+    deletes_conditionally: bool,
+    out: &mut dyn Write,
+) -> Result<(), VerbError> {
+    if !deletes_conditionally {
+        writeln!(
+            out,
+            "conditional delete: off for this hot tier (--hot-conditional-delete); the store was \
+             not probed, and an eviction or a delete reads the tag before a plain DELETE"
+        )?;
+        return Ok(());
+    }
+    let probed = probe(marks).await;
+    if probed.is_err() {
+        // A probe object left behind is one the next activation would refuse the bucket for.
+        let _ = marks.store.delete(PROBE).await;
+    }
+    probed?;
+    writeln!(
+        out,
+        "conditional delete: the marks bucket {:?} refused a DELETE whose If-Match named another \
+         tag and took one that named the object's tag",
+        marks.name
+    )?;
+    Ok(())
+}
+
+/// The probe of [`require_conditional_delete`]; it leaves the probe object behind when it fails.
+async fn probe(marks: &Marks<'_>) -> Result<(), VerbError> {
+    let (store, name) = (marks.store, marks.name);
+    let tag = store
+        .put_tagged(PROBE, Bytes::from_static(b"probe"))
+        .await?;
+    match store.delete_if_match(PROBE, other_tag(&tag)).await {
+        Err(Error::PreconditionFailed(_)) => {}
+        Ok(()) => {
+            return Err(refused(format!(
+                "refusing to activate marks: the marks bucket {name:?} took a DELETE of the probe \
+                 object {PROBE:?} whose If-Match named another tag, and removed it: the hot store \
+                 ignores If-Match on a DELETE, so hot_store.conditional_delete must be false for \
+                 it (an eviction or a delete then reads the tag before a plain DELETE)"
+            )));
+        }
+        Err(error) => {
+            return Err(refused(format!(
+                "refusing to activate marks: the marks bucket {name:?} answered a DELETE of the \
+                 probe object {PROBE:?} whose If-Match named another tag with {error}, where a \
+                 store that enforces If-Match on a DELETE refuses it (412); the probe was not \
+                 judged"
+            )));
+        }
+    }
+    match store.head(PROBE).await {
+        Ok(_) => {}
+        Err(Error::NotFound(_)) => {
+            return Err(refused(format!(
+                "refusing to activate marks: the marks bucket {name:?} refused a DELETE of the \
+                 probe object {PROBE:?} whose If-Match named another tag, and removed the object \
+                 all the same: the hot store ignores If-Match on a DELETE, so \
+                 hot_store.conditional_delete must be false for it"
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    store.delete_if_match(PROBE, &tag).await.map_err(|error| {
+        refused(format!(
+            "refusing to activate marks: the marks bucket {name:?} refused a DELETE of the probe \
+             object {PROBE:?} whose If-Match named its own tag ({error}), so an eviction or a \
+             delete there would never remove an object"
+        ))
+    })
+}
+
 /// The text of the rotation the activation takes for done when `--old-release-fenced` is passed.
 const FENCE: &str = "an old release that starts after the activation does not read markers on a hot \
                      miss, so it serves the cold copy of a key that was deleted; rotate the \
@@ -162,6 +259,9 @@ pub(super) async fn activate(work: &Work<'_>, out: &mut dyn Write) -> Result<(),
         "marks bucket: {:?} exists and is empty (it is not the hot bucket)",
         marks.name
     )?;
+    let cli = work.cli;
+    let conditional = cli.hot.deletes_conditionally(cli.hot_conditional_delete);
+    require_conditional_delete(marks, conditional, out).await?;
     if !work.cli.old_release_fenced {
         return Err(refused(format!(
             "refusing to activate marks: the old release is not fenced: {FENCE}"

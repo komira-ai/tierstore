@@ -9,8 +9,8 @@ use bytes::Bytes;
 use tokio::sync::{oneshot, watch};
 
 use crate::{
-    Backend, BodyDigests, ByteRange, Error, Listed, Meta, Op, OpenUpload, PartBody, PutAnswer,
-    PutClaim, PutKind, ReadBody, UploadedPart, UploadsAfter,
+    Backend, BodyDigests, ByteRange, Error, ListCursor, Listed, ListedPage, Meta, Op, OpenUpload,
+    PartBody, PutAnswer, PutClaim, PutKind, ReadBody, UploadedPart, UploadsAfter,
 };
 
 /// Where in a call a [`Gate`] parks it.
@@ -338,6 +338,18 @@ impl Backend for GateBackend {
         max_keys: usize,
     ) -> Result<Vec<Listed>, Error> {
         let call = self.inner.list_page(prefix, start_after, max_keys);
+        self.through(Op::List, prefix, call).await
+    }
+
+    /// A page is a call of kind [`Op::List`], and is the wrapped backend's own page, resumed by
+    /// its own cursor.
+    async fn list_from(
+        &self,
+        prefix: &str,
+        from: Option<&ListCursor>,
+        max_keys: usize,
+    ) -> Result<ListedPage, Error> {
+        let call = self.inner.list_from(prefix, from, max_keys);
         self.through(Op::List, prefix, call).await
     }
 

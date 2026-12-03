@@ -21,6 +21,9 @@ use crate::{
     ReconcilerConfig, RecordingSleeper, Sleeper, TestClock, decode_marker, encode_marker,
 };
 
+#[cfg(feature = "s3")]
+#[path = "entry_reconciler_marks_tests/directory.rs"]
+mod directory;
 #[path = "entry_reconciler_marks_tests/pages.rs"]
 mod pages;
 #[path = "entry_reconciler_marks_tests/passes.rs"]

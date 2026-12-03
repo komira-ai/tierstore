@@ -24,6 +24,9 @@ use crate::{
 mod copy;
 #[path = "entry_reconciler_tests/copy_back.rs"]
 mod copy_back;
+#[cfg(feature = "s3")]
+#[path = "entry_reconciler_tests/directory.rs"]
+mod directory;
 #[path = "entry_reconciler_tests/drain.rs"]
 mod drain;
 #[path = "entry_reconciler_tests/evict.rs"]

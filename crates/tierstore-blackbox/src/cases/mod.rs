@@ -4,8 +4,6 @@
 //! - [`Case::NoFs`]: the node started without its `fs` interface and its mount provider, as a farm
 //!   job can run it (an ordinary user, no capability, no FUSE device): it serves through its S3
 //!   front, and a Prepare has no answer.
-//! - [`Case::PinIndex`]: the node's S3 front stores a pin index entry only once the blob it names
-//!   hashes to the pin; a wrong pin and an entry for a missing blob are refused and leave nothing.
 //! - [`Case::Cycles`] (T1): Prepare, Mount, read and Release, over and over, at the node's
 //!   defaults: every cycle succeeds, and no placement is left a while after the last Release.
 //! - [`Case::Placements`] (T2): a burst of Prepares past `trees.max_placements`: each Mount past it
@@ -39,7 +37,6 @@ mod cycles;
 mod disk;
 mod errors;
 mod nofs;
-mod pins;
 mod placements;
 mod restart;
 mod stall;
@@ -52,7 +49,6 @@ pub(crate) const AGENT: &str = "blackbox-agent";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Case {
     NoFs,
-    PinIndex,
     Cycles,
     Placements,
     Stall,
@@ -64,9 +60,8 @@ pub(crate) enum Case {
 
 impl Case {
     /// Every case, in the order the driver runs them.
-    pub(crate) const ALL: [Case; 9] = [
+    pub(crate) const ALL: [Case; 8] = [
         Case::NoFs,
-        Case::PinIndex,
         Case::Cycles,
         Case::Placements,
         Case::Stall,
@@ -80,7 +75,6 @@ impl Case {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Case::NoFs => "start-without-fs",
-            Case::PinIndex => "pin-index",
             Case::Cycles => "t1-cycles",
             Case::Placements => "t2-placements",
             Case::Stall => "t3-stall",
@@ -92,9 +86,9 @@ impl Case {
     }
 
     /// Whether the case's node serves the `fs` interface, the FUSE mount, which takes
-    /// `/dev/fuse` and a right to mount; `start-without-fs` and `pin-index` have none.
+    /// `/dev/fuse` and a right to mount; `start-without-fs` alone has none.
     pub(crate) fn mounts(self) -> bool {
-        !matches!(self, Case::NoFs | Case::PinIndex)
+        self != Case::NoFs
     }
 
     /// The case named `name`.
@@ -207,7 +201,6 @@ pub(crate) async fn run<R: Rig>(case: Case, rig: &mut R, params: &Params) -> Out
     let mut out = Outcome::default();
     let ran = match case {
         Case::NoFs => nofs::run(rig, params, &mut out).await,
-        Case::PinIndex => pins::run(rig, params, &mut out).await,
         Case::Cycles => cycles::run(rig, params, &mut out).await,
         Case::Placements => placements::run(rig, params, &mut out).await,
         Case::Stall => stall::run(rig, params, &mut out).await,

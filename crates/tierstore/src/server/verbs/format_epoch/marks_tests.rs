@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use clap::Parser;
+use objstore_s3::s3::fake::FakeS3;
 
 use super::super::super::testing::{
     register, register_old, register_reporting, set_format, status, stored_format, tier,
@@ -15,9 +16,10 @@ use super::Marks;
 use crate::faulty::{FaultyBackend, Op};
 use crate::format::{Format, FormatPhase};
 use crate::journal::FORMAT_KEY;
+use crate::s3::Capabilities;
 use crate::{
-    Backend, Error, MARKER_VERSION, Marker, MarkerState, MemoryBackend, RecordingSleeper, Sleeper,
-    TestClock, encode_marker,
+    Backend, Error, MARKER_VERSION, Marker, MarkerState, MemoryBackend, RecordingSleeper,
+    S3Backend, Sleeper, TestClock, encode_marker,
 };
 
 pub(super) const NAME: &str = "tier-marks";
@@ -36,10 +38,21 @@ pub(super) async fn acted(
     sleeper: &dyn Sleeper,
     flags: &[&str],
 ) -> (Result<(), String>, String) {
-    let cli = cli(flags);
+    acted_by(&cli(flags), hot, marks, clock, sleeper).await
+}
+
+/// As [`acted`], for the flags `cli` holds, whatever hot tier they name: the stores are `hot` and
+/// `marks` all the same.
+async fn acted_by(
+    cli: &Cli,
+    hot: &dyn Backend,
+    marks: Option<&dyn Backend>,
+    clock: &TestClock,
+    sleeper: &dyn Sleeper,
+) -> (Result<(), String>, String) {
     let mut out = Vec::new();
     let work = Work {
-        cli: &cli,
+        cli,
         hot,
         clock,
         sleeper,
@@ -126,6 +139,8 @@ async fn activate_marks_reports_each_check_and_writes_the_record_only_with_apply
          flight\n\
          no entry and no journal object is held\n\
          marks bucket: \"tier-marks\" exists and is empty (it is not the hot bucket)\n\
+         conditional delete: the marks bucket \"tier-marks\" refused a DELETE whose If-Match \
+         named another tag and took one that named the object's tag\n\
          the old release is fenced (asserted by --old-release-fenced)\n\
          dry run: would write the format \
          {\"phase\":\"active-marks\",\"epoch\":3,\"marks_bucket\":\"tier-marks\"}; nothing was \
@@ -338,6 +353,228 @@ async fn activate_marks_refuses_a_marks_bucket_that_is_missing_or_not_empty() {
         )
     );
     assert_eq!(stored_format(&*hot).await, Some(drained()));
+}
+
+/// What the activation says of a hot store that ignores `If-Match` on a DELETE.
+const IGNORES_IF_MATCH: &str = "refusing to activate marks: the marks bucket \"tier-marks\" took \
+     a DELETE of the probe object \"_tiering/probe/conditional-delete\" whose If-Match named \
+     another tag, and removed it: the hot store ignores If-Match on a DELETE, so \
+     hot_store.conditional_delete must be false for it (an eviction or a delete then reads the \
+     tag before a plain DELETE)";
+
+/// Asserts that the activation refuses a hot store that takes `If-Match` on a DELETE and ignores
+/// it, when the hot tier says it deletes conditionally: a DELETE of a probe object in the marks
+/// bucket that named another tag removed the object. Nothing is written, the format stays
+/// `drained`, and the marks bucket holds nothing afterwards. Catches an activation that trusts the
+/// setting, under which an eviction or a delete removes an object put after it read the tag.
+#[tokio::test]
+async fn activation_refuses_a_hot_store_that_ignores_if_match_on_delete() {
+    let (hot, _, clock) = ready().await;
+    let s3 = FakeS3::start().await;
+    s3.ignore_delete_condition();
+    let marks = S3Backend::new(s3.config(Capabilities::default()))
+        .unwrap()
+        .with_conditional_delete(true);
+    let sleeper = RecordingSleeper::new();
+    let (refused, out) = acted(&*hot, Some(&marks), &clock, &sleeper, &FENCED).await;
+    assert_eq!(refused, Err(IGNORES_IF_MATCH.to_owned()));
+    assert!(!out.contains("wrote the format"), "{out}");
+    assert_eq!(stored_format(&*hot).await, Some(drained()));
+    assert_eq!(s3.keys(), Vec::<String>::new());
+}
+
+/// What the activation says of a hot store whose probe went as it should.
+const PROBED: &str = "conditional delete: the marks bucket \"tier-marks\" refused a DELETE whose \
+     If-Match named another tag and took one that named the object's tag\n";
+
+/// The methods of the requests `s3` took for the probe object, in order.
+fn probe_requests(s3: &FakeS3) -> Vec<String> {
+    let lines = s3.requests();
+    let probe = lines
+        .iter()
+        .filter(|line| line.contains("conditional-delete"));
+    probe
+        .map(|line| line.split(' ').next().unwrap_or("").to_owned())
+        .collect()
+}
+
+/// Asserts that over a hot store that enforces `If-Match` on a DELETE the activation probes the
+/// marks bucket once (the probe object put, a DELETE naming another tag refused, a HEAD that finds
+/// it still there, a DELETE naming its tag), says so, writes the format, and leaves the marks
+/// bucket empty.
+#[tokio::test]
+async fn activation_probes_a_store_that_enforces_if_match_on_delete_and_leaves_no_probe() {
+    let (hot, _, clock) = ready().await;
+    let s3 = FakeS3::start().await;
+    let marks = S3Backend::new(s3.config(Capabilities::default()))
+        .unwrap()
+        .with_conditional_delete(true);
+    let sleeper = RecordingSleeper::new();
+    let (done, out) = acted(&*hot, Some(&marks), &clock, &sleeper, &FENCED).await;
+    assert_eq!(done, Ok(()));
+    assert!(out.contains(PROBED), "{out}");
+    assert_eq!(probe_requests(&s3), ["PUT", "DELETE", "HEAD", "DELETE"]);
+    assert_eq!(s3.keys(), Vec::<String>::new());
+    assert_eq!(stored_format(&*hot).await, Some(active_marks()));
+}
+
+/// Asserts that over an `s3:<bucket>` hot tier whose conditional delete is not on (the flag left
+/// out, or `false`) the activation asks the store nothing about it: it says the setting is off and
+/// goes on, and the marks bucket is listed and nothing else.
+#[tokio::test]
+async fn activation_over_an_s3_hot_tier_without_conditional_delete_sends_no_probe() {
+    for setting in [&[][..], &["--hot-conditional-delete", "false"][..]] {
+        let (hot, marks, clock) = ready().await;
+        let faulty = FaultyBackend::new(marks.clone());
+        let sleeper = RecordingSleeper::new();
+        let base = ["tierstore format-epoch", "--hot", "s3:data"];
+        let flags = base
+            .into_iter()
+            .chain(setting.iter().copied())
+            .chain(FENCED);
+        let cli = Cli::try_parse_from(flags).unwrap();
+        let (done, out) = acted_by(&cli, &*hot, Some(&faulty), &clock, &sleeper).await;
+        assert_eq!(done, Ok(()), "{setting:?}");
+        assert!(
+            out.contains(
+                "conditional delete: off for this hot tier (--hot-conditional-delete); the store \
+                 was not probed, and an eviction or a delete reads the tag before a plain DELETE\n"
+            ),
+            "{out}"
+        );
+        let calls = faulty.call_log();
+        assert_eq!(calls, [(Op::List, String::new())], "{setting:?}");
+        assert_eq!(stored_format(&*hot).await, Some(active_marks()));
+    }
+}
+
+/// Asserts that a probe the marks bucket does not answer as a store that enforces `If-Match` on a
+/// DELETE refuses the activation with what went wrong, writes no format, and leaves no probe in
+/// the marks bucket: the put of the probe object fails; the DELETE that names another tag fails;
+/// it is refused but the object is gone all the same; the HEAD after it fails; the DELETE that
+/// names the object's own tag fails.
+#[tokio::test]
+async fn activation_refuses_a_probe_the_store_does_not_answer_as_it_should() {
+    let probe = "_tiering/probe/conditional-delete";
+    let refused = Error::PreconditionFailed(probe.to_owned());
+    let lost = Error::NotFound(probe.to_owned());
+    let down = Error::Unavailable("down".to_owned());
+    let named = "refusing to activate marks: the marks bucket \"tier-marks\"";
+    let cases: [(&[(Op, Error)], String); 5] = [
+        (
+            &[(Op::Put, down.clone())],
+            "the hot tier: backend unavailable: down".to_owned(),
+        ),
+        (
+            &[(Op::DeleteIfMatch, down.clone())],
+            format!(
+                "{named} answered a DELETE of the probe object \"{probe}\" whose If-Match named \
+                 another tag with backend unavailable: down, where a store that enforces \
+                 If-Match on a DELETE refuses it (412); the probe was not judged"
+            ),
+        ),
+        (
+            &[(Op::DeleteIfMatch, refused.clone()), (Op::Head, lost)],
+            format!(
+                "{named} refused a DELETE of the probe object \"{probe}\" whose If-Match named \
+                 another tag, and removed the object all the same: the hot store ignores \
+                 If-Match on a DELETE, so hot_store.conditional_delete must be false for it"
+            ),
+        ),
+        (
+            &[
+                (Op::DeleteIfMatch, refused.clone()),
+                (Op::Head, down.clone()),
+            ],
+            "the hot tier: backend unavailable: down".to_owned(),
+        ),
+        (
+            &[(Op::DeleteIfMatch, refused), (Op::DeleteIfMatch, down)],
+            format!(
+                "{named} refused a DELETE of the probe object \"{probe}\" whose If-Match named \
+                 its own tag (backend unavailable: down), so an eviction or a delete there would \
+                 never remove an object"
+            ),
+        ),
+    ];
+    for (faults, why) in cases {
+        let (hot, marks, clock) = ready().await;
+        let faulty = FaultyBackend::new(marks.clone());
+        for (op, error) in faults {
+            faulty.fail_next_with(*op, error.clone());
+        }
+        let sleeper = RecordingSleeper::new();
+        let (result, _) = acted(&*hot, Some(&faulty), &clock, &sleeper, &FENCED).await;
+        assert_eq!(result, Err(why), "{faults:?}");
+        assert!(marks.list("").await.unwrap().is_empty(), "{faults:?}");
+        assert_eq!(stored_format(&*hot).await, Some(drained()), "{faults:?}");
+    }
+}
+
+/// Asserts that the DELETE that is to be refused names a tag that is not the probe object's,
+/// whatever tag the store gave it.
+#[test]
+fn the_probe_names_a_tag_that_is_not_the_objects() {
+    let zeros = "0".repeat(32);
+    assert_eq!(super::other_tag("5d41402abc4b2a76b9719d911017c592"), zeros);
+    assert_eq!(super::other_tag(&zeros), "1".repeat(32));
+}
+
+/// Asserts which hot tiers delete conditionally in one request the store judges: `memory` and
+/// `dir:<path>` whatever the flag, `s3:<bucket>` only with `--hot-conditional-delete true`.
+#[test]
+fn a_hot_tier_deletes_conditionally_by_its_kind_and_its_setting() {
+    let judged = |flags: &[&str]| {
+        let base = ["tierstore format-epoch", "--check"];
+        let cli = Cli::try_parse_from(base.into_iter().chain(flags.iter().copied())).unwrap();
+        cli.hot.deletes_conditionally(cli.hot_conditional_delete)
+    };
+    let cases: [(&[&str], bool); 6] = [
+        (&["--hot", "memory"], true),
+        (&["--hot", "dir:tier"], true),
+        (
+            &["--hot", "memory", "--hot-conditional-delete", "true"],
+            true,
+        ),
+        (&["--hot", "s3:data"], false),
+        (
+            &["--hot", "s3:data", "--hot-conditional-delete", "false"],
+            false,
+        ),
+        (
+            &["--hot", "s3:data", "--hot-conditional-delete", "true"],
+            true,
+        ),
+    ];
+    for (flags, deletes) in cases {
+        assert_eq!(judged(flags), deletes, "{flags:?}");
+    }
+}
+
+/// Asserts that `--hot-conditional-delete false` for a `memory` or a `dir:<path>` hot tier, which
+/// delete conditionally in one atomic step, is refused with status 1 before the tier is opened.
+#[test]
+fn a_conditional_delete_set_false_for_a_memory_or_dir_hot_tier_is_refused() {
+    for tier in ["memory", "dir:tier"] {
+        let flags = [
+            "format-epoch",
+            "--check",
+            "--hot",
+            tier,
+            "--hot-conditional-delete",
+            "false",
+        ];
+        let (code, out, err) = ran(&flags);
+        assert_eq!((code, out.as_str()), (status(1), ""));
+        assert_eq!(
+            err,
+            format!(
+                "tierstore format-epoch: --hot {tier:?}: --hot-conditional-delete false is only \
+                 for an `s3:<bucket>` tier: a `memory` or `dir:<path>` tier deletes conditionally \
+                 in one atomic step\n"
+            )
+        );
+    }
 }
 
 /// Asserts that the activation does not go on without `--old-release-fenced`, in the dry run too,
@@ -631,7 +868,7 @@ fn the_marks_bucket_of_an_s3_hot_tier_is_the_named_one_or_the_default_and_never_
         let mut all = vec!["--hot-credentials-file", credentials.as_str()];
         all.extend_from_slice(flags);
         let cli = cli(&all);
-        cli.hot.open_marks(None, cli.marks_bucket.as_deref())
+        cli.hot.open_marks(None, cli.marks_bucket.as_deref(), None)
     };
     assert_eq!(
         with(&[]).unwrap().map(|(name, _)| name),
