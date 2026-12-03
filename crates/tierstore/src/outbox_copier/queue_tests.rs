@@ -1,0 +1,200 @@
+//! The copier's queue on its own: what it refuses, what a delete cancels, and when a retry may
+//! start, with the time given by the test.
+
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
+use super::copy::Attempt;
+use super::queue::Queue;
+use super::{
+    Action, CommitError, Group, Kept, KeptRecord, Passed, PutRecord, Record, Seq, WriteMode,
+};
+use crate::{Error, TreeDigest};
+
+const MIN: Duration = Duration::from_secs(1);
+const MAX: Duration = Duration::from_secs(60);
+
+fn queue(max_records: usize) -> Queue {
+    Queue::new(NonZeroUsize::new(max_records).unwrap())
+}
+
+fn record(seq: u64, key: &str, action: Action) -> Record {
+    Record {
+        seq: Seq(seq),
+        key: key.to_owned(),
+        group: Group("g".to_owned()),
+        action,
+    }
+}
+
+fn put(seq: u64, key: &str) -> Record {
+    let body = PutRecord {
+        mode: WriteMode::Create,
+        len: 1,
+        sha256: TreeDigest::of(b"x"),
+    };
+    record(seq, key, Action::Put(body))
+}
+
+fn delete(seq: u64, key: &str) -> Record {
+    record(seq, key, Action::Delete)
+}
+
+fn seqs(records: &[Record]) -> Vec<u64> {
+    records.iter().map(|record| record.seq.0).collect()
+}
+
+fn retry() -> Attempt {
+    Attempt::Retry(Error::Unavailable("down".to_owned()))
+}
+
+/// A record whose number is not after the last one taken is refused, and named in the error.
+#[test]
+fn a_record_not_after_the_last_is_refused() {
+    let mut queue = queue(10);
+    let error = queue.commit(put(0, "k")).unwrap_err();
+    let expected = CommitError::OutOfOrder {
+        seq: Seq(0),
+        key: "k".to_owned(),
+        last: Seq(0),
+    };
+    assert_eq!(error, expected);
+    assert_eq!(
+        error.to_string(),
+        "record Seq(0) of k is not after the last record committed, Seq(0)"
+    );
+    queue.commit(put(2, "k")).unwrap();
+    for seq in [1, 2] {
+        let error = queue.commit(put(seq, "j")).unwrap_err();
+        assert!(matches!(
+            error,
+            CommitError::OutOfOrder { last: Seq(2), .. }
+        ));
+    }
+    assert_eq!(queue.unpassed(), 1);
+}
+
+/// The queue holds at most `max_records` records, kept ones included; a record that passes makes
+/// room.
+#[test]
+fn a_record_past_max_records_is_refused_until_one_passes() {
+    let mut queue = queue(2);
+    queue.commit(put(1, "a")).unwrap();
+    queue.commit(put(2, "b")).unwrap();
+    let error = queue.commit(put(3, "c")).unwrap_err();
+    let expected = CommitError::Full {
+        seq: Seq(3),
+        key: "c".to_owned(),
+        max: 2,
+    };
+    assert_eq!(error, expected);
+    assert_eq!(
+        error.to_string(),
+        "the copier holds 2 records that have not passed; record Seq(3) of c is refused"
+    );
+    assert_eq!(seqs(&queue.start(0, 16)), [1, 2]);
+    queue.finish(Seq(1), Attempt::Kept(Kept::Conflict), 0, MIN, MAX);
+    assert!(queue.commit(put(3, "c")).is_err());
+    queue.finish(Seq(2), Attempt::Passed(Passed::Created), 0, MIN, MAX);
+    queue.commit(put(3, "c")).unwrap();
+    assert_eq!(queue.unpassed(), 2);
+}
+
+/// A delete cancels its key's waiting records, but not one in flight or kept: it waits behind
+/// those, and a later delete of the key cancels it in turn.
+#[test]
+fn a_delete_does_not_cancel_a_record_in_flight_or_kept() {
+    let mut queue = queue(10);
+    queue.commit(put(1, "k")).unwrap();
+    assert_eq!(seqs(&queue.start(0, 16)), [1]);
+    queue.commit(put(2, "k")).unwrap();
+    queue.commit(delete(3, "k")).unwrap();
+    assert_eq!(queue.counts().cancelled, 1);
+    assert_eq!(queue.start(0, 16), Vec::new());
+
+    queue.finish(Seq(1), Attempt::Kept(Kept::Conflict), 0, MIN, MAX);
+    assert_eq!(queue.start(0, 16), Vec::new());
+    queue.commit(delete(4, "k")).unwrap();
+    assert_eq!(queue.counts().cancelled, 2);
+    let kept = KeptRecord {
+        seq: Seq(1),
+        key: "k".to_owned(),
+        why: Kept::Conflict,
+    };
+    assert_eq!(queue.kept(), vec![kept]);
+    assert_eq!(queue.unpassed(), 2);
+    assert_eq!(queue.watermark(&Group("g".to_owned())), Seq(0));
+}
+
+/// A record whose attempt failed waits `retry_min`, then twice that, up to `retry_max`; a delete of
+/// its key cancels it while it waits, and the delete starts at once.
+#[test]
+fn a_retry_waits_its_time_and_a_delete_cancels_it_while_it_waits() {
+    let mut queue = queue(10);
+    queue.commit(put(1, "k")).unwrap();
+    assert_eq!(seqs(&queue.start(0, 16)), [1]);
+    queue.finish(Seq(1), retry(), 0, MIN, MAX);
+    assert_eq!(queue.next_due(), Some(1000));
+    assert_eq!(queue.start(999, 16), Vec::new());
+    assert_eq!(seqs(&queue.start(1000, 16)), [1]);
+    queue.finish(Seq(1), retry(), 1000, MIN, MAX);
+    assert_eq!(queue.next_due(), Some(3000));
+    assert_eq!(queue.counts().failed_attempts, 2);
+
+    queue.commit(delete(2, "k")).unwrap();
+    assert_eq!(queue.next_due(), None);
+    assert_eq!(seqs(&queue.start(0, 16)), [2]);
+    assert_eq!(queue.counts().cancelled, 1);
+}
+
+/// The end of an attempt for a record that is not in flight (unknown, or not started) changes
+/// nothing.
+#[test]
+fn the_end_of_an_attempt_not_in_flight_changes_nothing() {
+    let mut queue = queue(10);
+    queue.finish(Seq(7), Attempt::Passed(Passed::Created), 0, MIN, MAX);
+    queue.commit(put(1, "k")).unwrap();
+    queue.finish(Seq(1), Attempt::Passed(Passed::Created), 0, MIN, MAX);
+    assert_eq!(queue.unpassed(), 1);
+    assert_eq!(seqs(&queue.start(0, 1)), [1]);
+}
+
+/// At most `parallel` records are in flight, the lowest numbers first; a key's second record
+/// starts only after its first has passed.
+#[test]
+fn records_start_in_sequence_order_one_per_key_up_to_the_parallel_limit() {
+    let mut queue = queue(10);
+    queue.commit(put(1, "a")).unwrap();
+    queue.commit(put(2, "a")).unwrap();
+    queue.commit(put(3, "b")).unwrap();
+    queue.commit(put(4, "c")).unwrap();
+    assert_eq!(seqs(&queue.start(0, 2)), [1, 3]);
+    assert_eq!(queue.start(0, 2), Vec::new());
+    queue.finish(Seq(1), Attempt::Passed(Passed::Same), 0, MIN, MAX);
+    assert_eq!(seqs(&queue.start(0, 2)), [2]);
+    queue.finish(Seq(3), Attempt::Passed(Passed::Created), 0, MIN, MAX);
+    assert_eq!(seqs(&queue.start(0, 2)), [4]);
+}
+
+/// The watermark of a group is the number before its first record that has not passed, or the
+/// last number committed when none is left.
+#[test]
+fn the_watermark_of_a_group_is_before_its_first_unpassed_record() {
+    let mut queue = queue(10);
+    let (g, h) = (Group("g".to_owned()), Group("h".to_owned()));
+    assert_eq!(queue.watermark(&g), Seq::ZERO);
+    queue.commit(put(1, "a")).unwrap();
+    let mut other = put(2, "b");
+    other.group = h.clone();
+    queue.commit(other).unwrap();
+    queue.commit(put(3, "c")).unwrap();
+    assert_eq!((queue.watermark(&g), queue.watermark(&h)), (Seq(0), Seq(1)));
+    assert_eq!(seqs(&queue.start(0, 16)), [1, 2, 3]);
+    queue.finish(Seq(3), Attempt::Passed(Passed::Created), 0, MIN, MAX);
+    assert_eq!(queue.watermark(&g), Seq(0));
+    queue.finish(Seq(1), Attempt::Passed(Passed::Created), 0, MIN, MAX);
+    assert_eq!((queue.watermark(&g), queue.watermark(&h)), (Seq(3), Seq(1)));
+    queue.finish(Seq(2), Attempt::Passed(Passed::Deleted), 0, MIN, MAX);
+    assert_eq!(queue.watermark(&h), Seq(3));
+    assert_eq!(queue.counts().deleted, 1);
+}
