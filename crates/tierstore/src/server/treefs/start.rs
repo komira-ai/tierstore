@@ -196,6 +196,7 @@ pub(super) fn core_of(
             count_lookups,
             tree_idle: settings.tree_idle,
             tree_list_ram_bytes: settings.tree_list_ram_bytes,
+            read_buffers: settings.read_buffers,
             clock,
         },
         fills,

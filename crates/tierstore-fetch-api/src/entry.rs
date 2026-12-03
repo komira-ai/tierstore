@@ -427,6 +427,33 @@ pub trait Entry: Send + Sync {
     /// pack is [`EntryError::CellOutOfRange`].
     fn read_cell(&self, cell: u32) -> Result<Vec<u8>, EntryError>;
 
+    /// Reads the bytes of `cell` into the start of `buf` under the rules of `read_cell`, and
+    /// gives their number, the cell's length. A reader that reads into the same buffers again
+    /// allocates nothing for a read. This default reads the cell with [`Entry::read_cell`] and
+    /// copies it; a store whose reads must not allocate overrides it.
+    ///
+    /// # Errors
+    /// As [`Entry::read_cell`]; and [`EntryError::Io`] of kind `InvalidInput` when `buf` is
+    /// shorter than the cell, with nothing read into it.
+    fn read_cell_into(&self, cell: u32, buf: &mut [u8]) -> Result<usize, EntryError> {
+        let bytes = self.read_cell(cell)?;
+        let Some(into) = buf.get_mut(..bytes.len()) else {
+            return Err(EntryError::Io {
+                pack: self.pack().clone(),
+                op: "read a cell into a buffer",
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "the buffer is shorter than the cell's {} bytes",
+                        bytes.len()
+                    ),
+                ),
+            });
+        };
+        into.copy_from_slice(&bytes);
+        Ok(bytes.len())
+    }
+
     /// The descriptors `open-pack` sends: the data file and the sealed state memfd. `Some` on the
     /// Linux implementation, which T5 passes in `PackOpened` with `SCM_RIGHTS`; `None` in
     /// process (macOS, the fake), which has neither.

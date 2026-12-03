@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
+use tierstore_entry::inproc::InProcStore;
 use tierstore_fetch::timer::ManualTimer;
 use tierstore_fetch::{EngineConfig, EngineParts, FetchEngine};
 use tierstore_fetch_api::budget::{Budget, Charge, Observation, Permit};
@@ -29,7 +30,6 @@ use tierstore_fetch_api::upstream::{
     DeviceRef, GetRequest, Located, Location, PartResponse, Report, Source, SourceKind, Upstream,
     UpstreamError,
 };
-use tierstore_entry::inproc::InProcStore;
 use tierstore_format::ids::{Generation, NodeId};
 use tierstore_hashpool::HashPool;
 use tierstore_journal::BootId;
@@ -216,7 +216,9 @@ impl LargeRig {
         let store = Arc::new(MemEntryStore::new());
         let engine_store: Arc<dyn EntryStore> = Arc::new(disk);
         let settings = (usize::MAX, EngineConfig::default());
-        Self::assemble(rig, (upstream, engine_store, store), settings, |store| store)
+        Self::assemble(rig, (upstream, engine_store, store), settings, |store| {
+            store
+        })
     }
 
     /// The engine over `engine_store` and the path attached to the cache of `rig`; `mem` is
@@ -245,7 +247,7 @@ impl LargeRig {
             config,
             &tokio::runtime::Handle::current(),
         ));
-        let large = Arc::new(LargeObjects::with_limit(
+        let large = LargeObjects::with_limit(
             LargeParts {
                 engine: engine.clone(),
                 upstream: upstream.clone(),
@@ -253,7 +255,8 @@ impl LargeRig {
                 holder: HOLDER,
             },
             limit,
-        ));
+        );
+        let large = Arc::new(large.with_read_buffers(READ_BUFFERS));
         assert!(rig.cache.route_large(large.clone()));
         Self {
             rig,

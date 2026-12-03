@@ -56,6 +56,9 @@ fn drive(store: &dyn EntryStore) -> Vec<String> {
         entry.state().load(1)
     ));
     seen.push(format!("{:?}", entry.read_cell(0).map(|bytes| bytes.len())));
+    let mut buf = vec![1; MIB];
+    let read = entry.read_cell_into(0, &mut buf);
+    seen.push(format!("{read:?} {:?}", buf.last()));
     let again = entry.claim(CellRun { first: 1, count: 1 }).pop().unwrap();
     entry.mark_bad(again);
     seen.push(format!("{:?}", entry.counts()));

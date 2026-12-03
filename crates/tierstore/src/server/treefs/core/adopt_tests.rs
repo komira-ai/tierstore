@@ -298,7 +298,10 @@ async fn a_file_opened_before_the_hand_over_under_a_newer_placement_is_read_by_t
     let read = tokio::task::spawn_blocking(move || next.read_open(ino, fh, 0, u32::MAX))
         .await
         .unwrap();
-    assert_eq!(read, Ok(live.bench.pack.content(1).to_vec()));
+    assert_eq!(
+        read.map(|bytes| bytes.to_vec()),
+        Ok(live.bench.pack.content(1).to_vec())
+    );
 }
 
 /// Asserts that the handles of the other kinds of member of a placed tree that an earlier process
@@ -326,7 +329,7 @@ async fn a_foreign_handle_of_a_placed_empty_file_or_link_is_as_for_a_manifest_tr
     })
     .await
     .unwrap();
-    assert_eq!(empty, Ok(Vec::new()));
+    assert_eq!(empty.map(|bytes| bytes.to_vec()), Ok(Vec::new()));
     assert_eq!(linked, Err(Errno::Inval));
 }
 
