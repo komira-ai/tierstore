@@ -429,3 +429,30 @@ fn a_tree_a_lookup_attached_with_a_failure_leaves_with_its_failure() {
         1
     );
 }
+
+/// Asserts that a tree a lookup alone attached, which another sweep marked meanwhile, is left to
+/// that sweep: the trim checks it again under the state lock, keeps its attachment and does not
+/// take it out, and takes out the next tree over the bound instead.
+#[test]
+fn a_tree_a_lookup_attached_that_another_sweep_marked_is_left_to_it() {
+    let (rig, _) = looked_up("tfs-idle-cap-implicit-raced", 2);
+    let core = &rig.core;
+    let all = core.trees.all();
+    let of = |wanted: u64| &all.iter().find(|(number, _)| *number == wanted).unwrap().1;
+    assert!(of(1).lookups.remove());
+    let trimmed = {
+        let lifecycle = super::locked(&core.lifecycle);
+        core.trim_under(&lifecycle, &all, 0, Some(core.freeing()))
+    };
+    assert_eq!(trimmed.ended.len(), 1);
+    assert_eq!(trimmed.ended[0].0, 2);
+    assert_eq!(trimmed.gone.len(), 1);
+    assert_eq!(in_memory(core), [1]);
+    assert_eq!(core.implicit(), [1]);
+    drop(all);
+    assert_eq!(core.finish_trim(trimmed), 1);
+    assert_eq!(
+        core.trees.counts.implicit_evicted.load(Ordering::Acquire),
+        1
+    );
+}
