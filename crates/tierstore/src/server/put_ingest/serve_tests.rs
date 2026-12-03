@@ -239,7 +239,8 @@ async fn a_failed_put_is_left_and_tried_again() {
 }
 
 /// Asserts that a job's directory unchanged for a day is removed with what it holds, and a build's
-/// directory left empty for as long with it, while a younger one is kept.
+/// directory left empty for as long with it, while a younger one is kept, and the prefix's own
+/// directory, as old, is kept.
 #[tokio::test]
 async fn an_abandoned_directory_is_removed() {
     let mut bench = Bench::new("ingest-abandoned");
@@ -254,6 +255,10 @@ async fn an_abandoned_directory_is_removed() {
     bench.start().await;
     assert!(!dir.exists());
     assert!(!bench.root.join("cas/b/b1").exists());
+    assert!(
+        bench.root.join("cas/b").is_dir(),
+        "the prefix's directory is kept"
+    );
     bench.clock.set(0);
     let young = bench.job("b2", "n2");
     bench.wait(|report| *report == Report::Scanned).await;

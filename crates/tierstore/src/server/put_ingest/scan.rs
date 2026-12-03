@@ -1,29 +1,27 @@
-//! A whole look at the put root: every build's directory `cas/b/<build>` and every job's directory
-//! `cas/b/<build>/<nonce>`, with the time each was last changed, and the committed files of a job's
-//! directory and the digests its `.part` names declare. Only directories are walked, never a link
-//! to one, and only the files directly in a job's directory are looked at. It reads the disk: it
-//! runs on a blocking thread.
+//! A whole look at the put root: every put directory under it ([`Layout`]), with the time each was
+//! last changed, the committed files directly in it and the digests its `.part` names declare. Only
+//! the directories that lead to a prefix and the put directories are walked, never a link to one,
+//! and only the files directly in a put directory are looked at. It reads the disk: it runs on a
+//! blocking thread.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use super::names::{JobDir, Name, PREFIX, is_component, name_of};
+use super::names::{Layout, Name, is_component, name_of};
 use crate::TreeDigest;
+use crate::server::treefs::PutDir;
 
-/// What a whole scan found.
+/// What a whole scan found: every put directory, and what it holds.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Found {
-    /// Every job's directory, and what it holds.
-    pub(super) jobs: BTreeMap<JobDir, Job>,
-    /// Every build's directory, relative to the root, and when it was last changed.
-    pub(super) builds: Vec<(PathBuf, u64)>,
+    pub(super) dirs: BTreeMap<PutDir, Listed>,
 }
 
-/// What a job's directory holds.
+/// What a put directory holds.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Job {
+pub(super) struct Listed {
     /// When the directory was last changed, in milliseconds since the epoch.
     pub(super) changed: u64,
     /// Its committed files, by name.
@@ -32,20 +30,33 @@ pub(super) struct Job {
     pub(super) declared: Vec<(String, TreeDigest)>,
 }
 
-/// The names of the directories in `dir` that may be components, sorted; none if it cannot be
-/// read.
-fn dirs_in(dir: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| is_component(name))
-        .collect();
-    names.sort();
-    names
+/// The entries of a directory whose names may be components: its directories and its regular
+/// files, each sorted.
+#[derive(Default)]
+struct Entries {
+    dirs: Vec<String>,
+    files: Vec<String>,
+}
+
+/// The entries of `dir`; none if it cannot be read.
+fn entries(dir: &Path) -> Option<Entries> {
+    let mut found = Entries::default();
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_component(&name) {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => found.dirs.push(name),
+            Ok(kind) if kind.is_file() => found.files.push(name),
+            _ => {}
+        }
+    }
+    found.dirs.sort();
+    found.files.sort();
+    Some(found)
 }
 
 /// The milliseconds since the epoch of `time`, zero before it.
@@ -60,49 +71,49 @@ fn changed(dir: &Path) -> Option<u64> {
     Some(millis(meta.modified().ok()?))
 }
 
-/// What the job's directory at `dir` holds; none if it cannot be read.
-fn job_at(dir: &Path) -> Option<Job> {
-    let mut job = Job {
-        changed: changed(dir)?,
-        ..Job::default()
+/// What the files `files` of a put directory changed at `changed` say.
+fn listed(changed: u64, files: Vec<String>) -> Listed {
+    let mut listed = Listed {
+        changed,
+        ..Listed::default()
     };
-    for entry in fs::read_dir(dir).ok()?.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !is_component(&name) || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            continue;
-        }
+    for name in files {
         match name_of(&name) {
             Name::Part => {}
-            Name::Declares { name, sha256 } => job.declared.push((name, sha256)),
-            Name::Committed => job.committed.push(name),
+            Name::Declares { name, sha256 } => listed.declared.push((name, sha256)),
+            Name::Committed => listed.committed.push(name),
         }
     }
-    job.committed.sort();
-    job.declared.sort_by(|a, b| a.0.cmp(&b.0));
-    Some(job)
+    listed.declared.sort_by(|a, b| a.0.cmp(&b.0));
+    listed
 }
 
-/// Every build's and job's directory under `root`, and what each job's holds.
-pub(super) fn scan(root: &Path) -> Found {
-    let [cas, b] = PREFIX;
-    let rel = Path::new(cas).join(b);
-    let mut found = Found::default();
-    for build in dirs_in(&root.join(&rel)) {
-        let build_rel = rel.join(&build);
-        let job_names = dirs_in(&root.join(&build_rel));
-        for dir in job_names
-            .iter()
-            .filter_map(|job_name| JobDir::new(&build, job_name))
-        {
-            if let Some(job) = job_at(&root.join(dir.rel())) {
-                let _ = found.jobs.insert(dir, job);
-            }
-        }
-        // None when the directory went since it was listed.
-        let when = changed(&root.join(&build_rel));
-        found.builds.extend(when.map(|when| (build_rel, when)));
+/// Walks the directory `rel` under `root` (one that is watched), adding the put directories in and
+/// under it to `found`.
+fn walk(root: &Path, rel: &Path, layout: &Layout, found: &mut Found) {
+    let path = root.join(rel);
+    // Taken before the listing: a name made in the directory while it is listed makes it newer.
+    // None when the directory went since it was listed.
+    let Some(when) = changed(&path) else {
+        return;
+    };
+    let Some(entries) = entries(&path) else {
+        return;
+    };
+    if let Some(dir) = layout.dir(rel) {
+        let _ = found.dirs.insert(dir, listed(when, entries.files));
     }
+    for name in entries.dirs {
+        let child = rel.join(name);
+        if layout.watched(&child) {
+            walk(root, &child, layout, found);
+        }
+    }
+}
+
+/// Every put directory under `root` that `layout` makes, and what each holds.
+pub(super) fn scan(root: &Path, layout: &Layout) -> Found {
+    let mut found = Found::default();
+    walk(root, Path::new(""), layout, &mut found);
     found
 }

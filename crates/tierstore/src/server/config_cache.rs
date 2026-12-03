@@ -24,6 +24,7 @@
 //! # fill_socket_concurrency = 16
 //! # fill_socket_wait        = "60s"
 //! # put_ingest              = "/usr/local/tierstore/put"   # a Mac's: needs write_through = true
+//! # put_ingest_prefixes     = ["cas/b/"]                   # the default
 //!
 //! [cold_store]                  # the upstream: an S3 endpoint
 //! kind             = "s3"
@@ -84,7 +85,7 @@ use super::local_cache::trees::TreesConfig;
 use super::local_cache::{CacheConfig, SCRUB_MIN_ROUND, SCRUB_RATE};
 use super::provider::ProviderFlags;
 use super::provider::config::check_provider_socket;
-use super::put_ingest::config::put_ingest_of;
+use super::put_ingest::config::{PutIngestConfig, put_ingest_of};
 use super::treefs::FsSettings;
 
 /// The only layout of the cache directory.
@@ -226,9 +227,13 @@ pub(super) struct LocalCacheTable {
     #[serde(default)]
     pub fill_socket_wait: Option<Dur>,
     /// The root of the put ingest: an absolute path, under which the jobs' put directories are
-    /// plain directories `cas/b/<build>/<nonce>` (a Mac's). Left out, nothing is ingested.
+    /// plain directories under `put_ingest_prefixes` (a Mac's). Left out, nothing is ingested.
     #[serde(default)]
     pub put_ingest: Option<std::path::PathBuf>,
+    /// The key prefixes of the put ingest's directories, each ending in `/`, as `fs.put.prefixes`;
+    /// left out, `["cas/b/"]`.
+    #[serde(default)]
+    pub put_ingest_prefixes: Option<Vec<String>>,
 }
 
 /// What a build-node file stands for.
@@ -262,8 +267,8 @@ pub(super) struct CacheSettings {
     /// The file system, as the `fs` interface makes it; none without one. This process serves it
     /// (on Linux and macOS), its core calling the cache in the process.
     pub fs: Option<FsSettings>,
-    /// The root of the put ingest (`local_cache.put_ingest`), or none.
-    pub put_ingest: Option<std::path::PathBuf>,
+    /// The put ingest (`local_cache.put_ingest` and `local_cache.put_ingest_prefixes`), or none.
+    pub put_ingest: Option<PutIngestConfig>,
     /// The read path of the new cache, which serves the S3 front's large objects: `[cache]`'s, or,
     /// without it, the local cache's; none over a cold store not of kind `s3` (see
     /// `config_read_path`).

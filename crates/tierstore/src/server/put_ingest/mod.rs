@@ -1,14 +1,18 @@
 //! The put ingest of a Mac (`local_cache.put_ingest`): the put directory of a job made of a plain
-//! local directory, with no file system of tierstore's under it. A job's put directory is
-//! `<root>/cas/b/<build>/<nonce>`; the job's task program commits its object there as it does into
-//! the put directory of Linux, `pack.part` renamed to `pack.sha256-<hex>.part` (which declares the
-//! SHA-256 the object's bytes must have), and that renamed to `pack`. The ingest watches the root,
-//! and for each committed name whose digest was declared it puts the file's bytes, read once and
-//! hashed as they pass, as the create-only object `cas/b/<build>/<nonce>/<name>` that names that
-//! digest (the put the Linux put directory's commit makes, through the cache), then removes the
-//! file and, when it is empty, the job's directory. What an operator sets, and what the job runtime
-//! must do, is in the operations document (`crates/tierstore/docs/operations.md`, "The put
-//! ingest").
+//! local directory, with no file system of tierstore's under it. A put directory is a directory
+//! under the root whose path is at or under one of the prefixes the file names
+//! (`local_cache.put_ingest_prefixes`), at any depth the put directory of Linux takes, by the same
+//! rule ([`names`]); the client chooses the layout under the prefixes (jobscheduler's agent makes
+//! `cas/b/<build>/<nonce>` under the prefix `cas/b/`). The job's task program commits its object
+//! there as it does into the put directory of Linux, `pack.part` renamed to `pack.sha256-<hex>.part`
+//! (which declares the SHA-256 the object's bytes must have), and that renamed to `pack`. The
+//! ingest watches the root, and for each committed name whose digest was declared it puts the
+//! file's bytes, read once and hashed as they pass, as the create-only object whose key is the
+//! file's path under the root (`<dir>/<name>`) and that names that digest (the put the Linux put
+//! directory's commit makes, through the cache), then removes the file and, when it is empty, its
+//! directory, unless that is the directory of a prefix or leads to one. What an operator sets, and
+//! what the job runtime must do, is in the operations document
+//! (`crates/tierstore/docs/operations.md`, "The put ingest").
 //!
 //! # What is seen, and when
 //!
@@ -22,18 +26,21 @@
 //!
 //! # What is stored, and what is refused
 //!
-//! - Only a regular file with one link directly in a job's directory, under a name without `.part`,
-//!   whose digest was declared, is put ([`store`]); its key is its path under the root.
+//! - Only a regular file with one link directly in a put directory, under a name without `.part`,
+//!   whose digest was declared, is put ([`store`]); its key is its path under the root. A file
+//!   anywhere else under the root is left alone.
 //! - Bytes that are not the declared digest (truncated, longer or changed), a key that holds other
 //!   bytes, a size the upstream refuses, a link and a hard link are refused: nothing is stored, and
 //!   the file is removed. So is a committed file whose digest was not declared within [`GRACE_MS`]
 //!   of its first finding (one committed while no instance watched, or whose events were lost).
 //! - A file that cannot be opened or read, and a put the upstream did not take, are left as they
 //!   are and tried again at the next scan.
-//! - `.part` names are never stored. A job's directory that has not changed for a day
+//! - `.part` names are never stored. A put directory that has not changed for a day
 //!   ([`ABANDONED_MS`]: no name made, renamed or removed in it; a write into a file it holds does
-//!   not change it) is taken for a job that ended without a commit and removed with what it holds,
-//!   and a build's directory left empty for as long.
+//!   not change it) is taken for a job that ended without a commit: what it holds is removed but
+//!   the put directories under it, which are judged each on its own, deepest first, and then the
+//!   directory itself if that left it empty. The directory of a prefix, and a directory that leads
+//!   to one, is never removed.
 //!
 //! Only the instance that holds the lock of the cache directory ingests, as only it binds the fill
 //! socket: one that loses the lock stops (its running puts are dropped, their files left) and keeps
@@ -70,6 +77,8 @@ mod scan_tests;
 #[cfg(test)]
 mod serve_edge_tests;
 #[cfg(test)]
+mod serve_layout_tests;
+#[cfg(test)]
 mod serve_tests;
 #[cfg(test)]
 mod store_tests;
@@ -91,10 +100,11 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::{self, JoinSet};
 
 use super::local_cache::{LocalCache, Mode};
+use crate::server::treefs::PutDir;
 use crate::{Clock, Error, PutOutcome, SystemClock, TreeDigest};
 use bounds::Bounds;
 use ledger::{FileId, Ledger, Verdict};
-use names::{JobDir, Name, Place, name_of, place};
+use names::{Layout, Name, key_of, name_of};
 pub(in crate::server) use store::Refusal;
 use store::{Identity, Outcome, identity_of, put_file};
 #[cfg(target_os = "linux")]
@@ -109,7 +119,7 @@ pub(super) const GRACE_MS: u64 = 60_000;
 /// The time between two whole scans of the root.
 const SCAN_EVERY: Duration = Duration::from_secs(30);
 
-/// How long a job's directory, and a build's, stays unchanged before it is removed.
+/// How long a put directory stays unchanged before it is removed.
 const ABANDONED_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The most puts that run at once.
@@ -151,6 +161,8 @@ pub(in crate::server) enum Report {
 pub(in crate::server) struct PutIngest {
     cache: LocalCache,
     root: PathBuf,
+    /// Which directories under the root are put directories.
+    layout: Layout,
     clock: Arc<dyn Clock>,
     reports: Option<mpsc::UnboundedSender<Report>>,
     /// What the queue holds at most (`bounds`).
@@ -158,11 +170,13 @@ pub(in crate::server) struct PutIngest {
 }
 
 impl PutIngest {
-    /// The ingest of the root `root` into `cache`, on the clock of the machine.
-    pub(in crate::server) fn new(cache: LocalCache, root: PathBuf) -> Self {
+    /// The ingest of the put directories under `prefixes` of the root `root` into `cache`, on the
+    /// clock of the machine.
+    pub(in crate::server) fn new(cache: LocalCache, root: PathBuf, prefixes: &[String]) -> Self {
         Self {
             cache,
             root,
+            layout: Layout::new(prefixes),
             clock: Arc::new(SystemClock),
             reports: None,
             bounds: Bounds::default(),
@@ -236,17 +250,17 @@ struct Run<'a> {
     watcher: Option<Watcher>,
 }
 
-/// The watcher of `root`. On macOS it is made on a blocking thread: it waits for its stream to
-/// tell a probe.
-async fn make_watcher(root: PathBuf) -> io::Result<Watcher> {
+/// The watcher of `root`, whose directories `layout` places. On macOS it is made on a blocking
+/// thread: it waits for its stream to tell a probe.
+async fn make_watcher(root: PathBuf, layout: Layout) -> io::Result<Watcher> {
     #[cfg(target_os = "macos")]
     {
-        let made = tokio::task::spawn_blocking(move || Watcher::new(&root)).await;
+        let made = tokio::task::spawn_blocking(move || Watcher::new(&root, layout)).await;
         made.map_err(io::Error::other)?
     }
     #[cfg(target_os = "linux")]
     {
-        Watcher::new(&root)
+        Watcher::new(&root, layout)
     }
 }
 
@@ -314,7 +328,7 @@ impl<'a> Run<'a> {
     /// The watcher of the root, or none, said, when it cannot be made.
     async fn watch(&self) -> Option<Watcher> {
         let root = &self.ingest.root;
-        match make_watcher(root.clone()).await {
+        match make_watcher(root.clone(), self.ingest.layout.clone()).await {
             Ok(watcher) => Some(watcher),
             Err(why) => {
                 let shown = root.display();
@@ -335,7 +349,7 @@ impl<'a> Run<'a> {
                 }
                 Seen::Path(rel) => rel,
             };
-            let Place::File(dir, name) = place(&rel) else {
+            let Some((dir, name)) = self.ingest.layout.file(&rel) else {
                 continue;
             };
             match name_of(&name) {
@@ -351,7 +365,7 @@ impl<'a> Run<'a> {
     }
 
     /// Records a declaration, and puts the file it is for if it was found waiting for it.
-    fn declare(&mut self, dir: &JobDir, name: &str, sha256: TreeDigest) {
+    fn declare(&mut self, dir: &PutDir, name: &str, sha256: TreeDigest) {
         if self.ledger.declare(dir, name, sha256) {
             self.consider((dir.clone(), name.to_owned()));
         }
@@ -359,7 +373,12 @@ impl<'a> Run<'a> {
 
     /// The path of `id`.
     fn path_of(&self, id: &FileId) -> PathBuf {
-        self.ingest.root.join(id.0.rel()).join(&id.1)
+        self.dir_path(&id.0).join(&id.1)
+    }
+
+    /// The path of the put directory `dir`.
+    fn dir_path(&self, dir: &PutDir) -> PathBuf {
+        self.ingest.root.join(dir.as_str())
     }
 
     /// Looks at the committed file `id`: puts it, refuses it, or leaves it for later.
@@ -375,7 +394,7 @@ impl<'a> Run<'a> {
         match self.ledger.verdict(&id, self.ingest.clock.now()) {
             Verdict::Store(sha256) => self.start(id, sha256),
             Verdict::Refuse => {
-                let key = id.0.key(&id.1);
+                let key = key_of(&id);
                 self.refused(&id, &key, &Refusal::NoDigest, None);
             }
             Verdict::Running | Verdict::Wait => {}
@@ -405,7 +424,7 @@ impl<'a> Run<'a> {
 
     /// Starts the put of `id`.
     fn start(&mut self, id: FileId, sha256: TreeDigest) {
-        let key = id.0.key(&id.1);
+        let key = key_of(&id);
         self.ingest.report(Report::Putting { key: key.clone() });
         let cache = self.ingest.cache.clone();
         let path = self.path_of(&id);
@@ -479,62 +498,89 @@ impl<'a> Run<'a> {
     }
 
     /// Removes the file `id` (if `identity` is given, only while the path leads to that file: one
-    /// the job put there since is left for the next scan), and its directory if that is empty now.
+    /// the job put there since is left for the next scan), and its directory if that is empty now
+    /// and is not the directory of a prefix or one that leads to one.
     fn remove(&self, id: &FileId, identity: Option<Identity>) {
         let path = self.path_of(id);
         if identity.is_none_or(|identity| identity_of(&path) == Some(identity)) {
             let _ = std::fs::remove_file(&path);
         }
-        if !self.ledger.busy(&id.0) {
-            let _ = std::fs::remove_dir(self.ingest.root.join(id.0.rel()));
+        if !self.ledger.busy(&id.0) && !self.ingest.layout.holds_prefix(&id.0) {
+            let _ = std::fs::remove_dir(self.dir_path(&id.0));
         }
     }
 
     /// A whole scan of the root (see the module docs).
     async fn scan(&mut self) {
         let root = self.ingest.root.clone();
-        let found = tokio::task::spawn_blocking(move || scan::scan(&root)).await;
+        let layout = self.ingest.layout.clone();
+        let found = tokio::task::spawn_blocking(move || scan::scan(&root, &layout)).await;
         let found = found.unwrap_or_default();
         let now = self.ingest.clock.now();
         let old = |changed: u64| now.saturating_sub(changed) >= ABANDONED_MS;
-        let live = found.jobs.keys().cloned().collect();
+        let live = found.dirs.keys().cloned().collect();
         self.ledger.keep_only(&live);
-        for (dir, job) in found.jobs {
-            for (name, sha256) in job.declared {
+        let mut abandoned = Vec::new();
+        for (dir, listed) in found.dirs {
+            for (name, sha256) in listed.declared {
                 let _ = self.ledger.declare(&dir, &name, sha256);
             }
-            if old(job.changed) && !self.ledger.busy(&dir) {
-                self.abandon(&dir.rel());
+            let kept = self.ledger.busy(&dir) || self.ingest.layout.holds_prefix(&dir);
+            if old(listed.changed) && !kept {
+                abandoned.push(dir);
                 continue;
             }
-            for name in job.committed {
+            for name in listed.committed {
                 self.consider((dir.clone(), name));
             }
         }
-        for (build, changed) in found.builds {
-            if old(changed) && std::fs::remove_dir(self.ingest.root.join(&build)).is_ok() {
-                self.ingest.report(Report::Abandoned { dir: build });
-            }
+        // Deepest first: a directory's put directories sort after it.
+        for dir in abandoned.iter().rev() {
+            self.abandon(dir);
         }
         self.publish();
         self.ingest.report(Report::Scanned);
     }
 
-    /// Removes the abandoned directory `rel` and what it holds.
-    fn abandon(&self, rel: &Path) {
-        let path = self.ingest.root.join(rel);
-        match std::fs::remove_dir_all(&path) {
+    /// Removes the abandoned put directory `dir`: what it holds but the put directories under it,
+    /// and then the directory itself, unless a put directory under it is left.
+    fn abandon(&self, dir: &PutDir) {
+        let path = self.dir_path(dir);
+        let shown = path.display();
+        let rel = Path::new(dir.as_str());
+        // A directory that cannot be read (gone already) lists nothing, and its removal says why.
+        let entries = std::fs::read_dir(&path).into_iter().flatten();
+        for entry in entries.flatten() {
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            let removed = if !is_dir {
+                std::fs::remove_file(entry.path())
+            } else if self
+                .ingest
+                .layout
+                .dir(&rel.join(entry.file_name()))
+                .is_none()
+            {
+                std::fs::remove_dir_all(entry.path())
+            } else {
+                // A put directory under it: judged on its own.
+                continue;
+            };
+            if let Err(why) = removed {
+                let entry = entry.path();
+                let entry = entry.display();
+                tracing::warn!("tierstore: the put ingest cannot remove {entry}: {why}");
+            }
+        }
+        match std::fs::remove_dir(&path) {
             Ok(()) => {
-                let shown = path.display();
                 tracing::info!("tierstore: the put ingest removed the abandoned {shown}");
                 self.ingest.report(Report::Abandoned {
                     dir: rel.to_owned(),
                 });
             }
-            Err(why) => {
-                let shown = path.display();
-                tracing::warn!("tierstore: the put ingest cannot remove {shown}: {why}");
-            }
+            // A put directory under it is left, and it with it.
+            Err(why) if why.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            Err(why) => tracing::warn!("tierstore: the put ingest cannot remove {shown}: {why}"),
         }
     }
 }

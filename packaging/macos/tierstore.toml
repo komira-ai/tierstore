@@ -68,9 +68,11 @@ path             = "/usr/local/tierstore/cache"
 budget           = "200GiB"
 whole_fill_limit = "128MiB"
 write_through    = true
-# The root of the jobs' put directories, made by the installer package (_tierstore, 0755);
-# jobscheduler's agent makes each job's cas/b/<build>/<nonce> under it.
-put_ingest       = "/usr/local/tierstore/put"
+# The root of the jobs' put directories, made by the installer package (_tierstore, 0755), and the
+# key prefixes they are under (any depth below a prefix is a put directory, as `fs.put.prefixes` on
+# Linux): jobscheduler's agent makes each job's cas/b/<build>/<nonce> under it.
+put_ingest          = "/usr/local/tierstore/put"
+put_ingest_prefixes = ["cas/b/"]
 
 [cold_store]
 kind             = "s3"
