@@ -1,23 +1,30 @@
-//! The pause of writes: the proxy reads `_tiering/format` (at most once for each
-//! [`ProxyConfig::format_refresh`](super::ProxyConfig::format_refresh)) before each write and
-//! answers it with [`Error::Unavailable`] while the format pauses writes, and until it says
+//! The pause of writes: the proxy keeps what it last read of `_tiering/format` and answers a write
+//! with [`Error::Unavailable`] while the format pauses writes, and until it says
 //! `{"epoch": 2, "phase": "active"}`, from when a write is made on the entry of its key, or
 //! `{"phase": "active-marks", "marks_bucket": ...}`, from when a put is made on the marker of its
 //! key (`marked_put.rs`). Reads are never paused; a read that misses the hot tier reads the phase
 //! from the same kept answer (`mark_reads.rs`). Which of the two a put takes is decided here, once
-//! for the put, from the one read of the format object: [`WriteRoute`].
+//! for the put, from the one kept answer: [`WriteRoute`].
+//!
+//! Who reads the object: while the heartbeat runs, a task of its own ([`Refresher`]) reads it every
+//! half of [`ProxyConfig::format_refresh`](super::ProxyConfig::format_refresh), and a request uses
+//! what was kept and never reads the object on its own path (`docs/design/put-without-lock.md`,
+//! 5.1 step 1). A request reads it itself only when no task keeps it fresh (the heartbeat was not
+//! started or has stopped, or `format_refresh` is zero) and what was kept is `format_refresh` old,
+//! and, with the task running, while no read of the object has succeeded yet.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::Mutex as AsyncMutex;
+use futures::future::{Either, select};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::time::Instant;
 
 use super::{Inner, Proxy, locked, refuse_reserved};
 use crate::format::{Format, FormatPhase, read_format};
 use crate::marks::Markers;
-use crate::{Backend, Error};
+use crate::{Backend, Clock, Error, Sleeper};
 
 /// What the proxy knows of the phase of the format object.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,6 +53,8 @@ pub(super) struct Pause {
     /// made on markers (`active-marks` at epoch 3 or later, with the bucket named). Kept when a
     /// read fails.
     marks: Option<String>,
+    /// Whether a [`Refresher`] runs, so that a request uses what was kept whatever its age.
+    pub(super) kept_fresh: bool,
 }
 
 impl Pause {
@@ -76,7 +85,7 @@ impl Pause {
     }
 }
 
-/// What a read of the format object, kept for up to `format_refresh`, says to a proxy.
+/// What the kept read of the format object says to a proxy.
 #[derive(Clone, Debug)]
 pub(super) struct FormatState {
     /// Writes are paused (`drain` or `drained`).
@@ -170,6 +179,46 @@ pub(super) async fn refresh(
     let _ = tokio::time::timeout(limit, read).await;
 }
 
+/// The task that keeps the format object fresh for the requests from the start of the heartbeat
+/// to its stop (`Proxy::start_heartbeat`).
+pub(super) struct Refresher {
+    /// What the proxy keeps of the format object.
+    pub(super) pause: Arc<Mutex<Pause>>,
+    /// The gate every read of the format goes through.
+    pub(super) gate: Arc<AsyncMutex<()>>,
+    /// The hot tier, which holds the object.
+    pub(super) hot: Arc<dyn Backend>,
+    /// The monotonic clock of the proxy, which says how long a read took.
+    pub(super) mono: Arc<dyn Clock>,
+    /// What the task waits on.
+    pub(super) sleeper: Arc<dyn Sleeper>,
+    /// `format_refresh`, which is not zero.
+    pub(super) every: Duration,
+}
+
+impl Refresher {
+    /// Waits half of `every` (less what the last read took), reads the object within that half as
+    /// [`refresh`] does, and again, so that a read that succeeds is kept before the answer it
+    /// replaces is `every` old; a read that fails keeps what was kept, as every read does. Ends
+    /// when `stop` changes or its sender is dropped, and then tells the requests that nothing keeps
+    /// the answer fresh any more, so that they read the object again once it is `every` old.
+    pub(super) async fn run(self, mut stop: watch::Receiver<bool>) {
+        let half = self.every / 2;
+        let mut took = Duration::ZERO;
+        loop {
+            let stopped = Box::pin(stop.changed());
+            let waited = Box::pin(self.sleeper.sleep(half.saturating_sub(took)));
+            if matches!(select(stopped, waited).await, Either::Left(_)) {
+                break;
+            }
+            let started = self.mono.now();
+            refresh(&self.pause, &self.gate, self.hot.as_ref(), half).await;
+            took = Duration::from_millis(self.mono.now().saturating_sub(started));
+        }
+        locked(&self.pause).kept_fresh = false;
+    }
+}
+
 impl Proxy {
     /// Reads the format object now, within `limit`, and keeps what it says, so that a format
     /// object the start has just written (or lost the race to write) is followed at once and not
@@ -239,7 +288,9 @@ impl Inner {
         self.format_state().await.entries
     }
 
-    /// What the format object says, as of a read of it that is at most `format_refresh` old.
+    /// What the format object says: what was kept, while a [`Refresher`] keeps it fresh and a read
+    /// has succeeded; else as of a read of it that is at most `format_refresh` old, made now if the
+    /// kept one is older.
     pub(super) async fn format_state(&self) -> FormatState {
         if let Some(state) = self.fresh_format_state() {
             return state;
@@ -260,11 +311,14 @@ impl Inner {
         seen.state()
     }
 
-    /// What the last read of the format object says, if it is at most `format_refresh` old.
+    /// What was kept of the format object, if a [`Refresher`] keeps it and a read of it has
+    /// succeeded, or if the last read is at most `format_refresh` old.
     fn fresh_format_state(&self) -> Option<FormatState> {
         let seen = locked(&self.pause);
-        seen.read
-            .is_some_and(|at| Instant::now().duration_since(at) < self.config.format_refresh)
-            .then(|| seen.state())
+        let kept = seen.kept_fresh && seen.phase != Known::Unread;
+        let young = seen
+            .read
+            .is_some_and(|at| Instant::now().duration_since(at) < self.config.format_refresh);
+        (kept || young).then(|| seen.state())
     }
 }
