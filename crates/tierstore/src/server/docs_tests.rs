@@ -95,8 +95,7 @@ const FOREIGN_FLAGS: &[&str] = &[
 /// Flags of the binary the pages need not name.
 const UNDOCUMENTED_FLAGS: &[&str] = &[];
 
-/// The keys of `[server]` and `[hot_store]` that never had a flag, so are in no entry of `KEYS`:
-/// every page set must name each.
+/// `[server]` and `[hot_store]` keys that never had a flag (no entry of `KEYS`): pages name each.
 const FLAGLESS_KEYS: &[&str] = &[
     "server.s3_connect_timeout",
     "server.s3_min_bytes_per_sec",

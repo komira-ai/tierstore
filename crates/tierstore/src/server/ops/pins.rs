@@ -33,7 +33,7 @@ use crate::{BodyDigests, Error, Opened, PutKind};
 use super::super::Server;
 use super::super::reply::{Answer, S3Error};
 use super::super::request::{BoxError, Check, Reader, header};
-use super::{Writes, body_len, conditional, landed};
+use super::{Writes, body_len, conditional, landed, refuse_reserved, refuse_unstorable};
 
 /// The code of the refusal of an entry whose blob the front could not hash to the pin.
 const NOT_VERIFIED: &str = "PinNotVerified";
@@ -192,6 +192,8 @@ impl Server {
         B::Error: Into<BoxError>,
     {
         let entry = Entry::parse(key)?;
+        refuse_reserved(key)?;
+        refuse_unstorable(key)?;
         if !one_put {
             return Err(not_one_put("this is a multipart upload"));
         }

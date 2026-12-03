@@ -600,8 +600,8 @@ async fn a_tree_that_comes_past_its_deadline_fails() {
     );
 }
 
-/// Asserts that a tree the cases cannot make (a shape out of bounds) fails each case as a
-/// failure of the rig, naming the shape, before anything is asked of the node.
+/// Asserts that a tree the cases cannot make (a shape out of bounds) fails each case that makes one
+/// as a failure of the rig, naming the shape, before anything is asked of the node.
 #[tokio::test]
 async fn a_tree_that_cannot_be_made_fails_the_case() {
     let params = Params {
@@ -610,7 +610,8 @@ async fn a_tree_that_cannot_be_made_fails_the_case() {
         disk_files: 0,
         ..Params::defaults()
     };
-    for case in Case::ALL {
+    // The case of the pin index makes no tree.
+    for case in Case::ALL.into_iter().filter(|case| *case != Case::PinIndex) {
         let mut model = Model::healthy();
         let out = with(case, &mut model, &params).await;
         assert_eq!(out.failures.len(), 1, "{}: {:?}", case.name(), out.failures);

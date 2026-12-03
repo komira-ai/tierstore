@@ -11,7 +11,7 @@ use crate::server::presign::presign_url;
 use crate::server::presign::tests::{SECRET as PRESIGN_SECRET, access, request};
 use crate::server::testing::{BUCKET, Reply, Rig};
 use crate::server::{Prefixes, PresignKey, ScopedKey, ServerConfig};
-use crate::{Error, Op};
+use crate::{Backend as _, Error, Op};
 
 const MEBIBYTE: u64 = 1 << 20;
 
@@ -286,6 +286,19 @@ async fn a_key_under_pins_that_is_not_an_entry_is_refused() {
         assert_eq!(outcome(&reply), invalid_argument(), "{key}: {}", reply.body);
         assert_eq!(read(&rig, &key).await, None, "{key}");
     }
+    // A principal is a key segment like any other: one a listing cannot carry, or one that makes
+    // the key longer than S3 takes, is refused as the key of any put is.
+    let control = format!("ns/private/a%01b/pins/sha512/{pin}");
+    let reply = write(&rig, &control, &value).await;
+    assert_eq!(outcome(&reply), invalid_argument(), "{}", reply.body);
+    let long = format!("ns/private/{}/pins/sha512/{pin}", "p".repeat(1000));
+    let reply = write(&rig, &long, &value).await;
+    assert_eq!(
+        outcome(&reply),
+        (400, "KeyTooLongError".to_owned()),
+        "{}",
+        reply.body
+    );
     for key in [
         "data/pins/sha512/x",
         "ns/other/pins/sha512/x",
