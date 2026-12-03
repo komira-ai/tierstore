@@ -140,7 +140,7 @@ Body (JSON, `v: 1`; **a reader keeps the fields and the `st` and `why` values it
 
 ### 4.3 Transitions
 
-Write modes: *create* = create-only PUT; *CAS* = PUT with `If-Match` on the marker's ETag as read; *delete* = plain DELETE (not conditional on MinIO, C-2).
+Write modes: *create* = create-only PUT; *CAS* = PUT with `If-Match` on the marker's ETag as read; *delete* = plain DELETE (not conditional on MinIO, C-2); the client delete's hot DELETE of the object is the one that is conditional on its tag (5.6).
 
 | # | Actor | From → To | Mode | Used by |
 |---|---|---|---|---|
@@ -333,6 +333,7 @@ A crash after step 3 before step 4: unacknowledged; the leader reaps the lock to
 - *The release is a change by tag to `DIRTY` keeping the lock's `gone` (M5), tried again up to `hot_store.step_attempts` times when it fails ambiguously, and again only while the marker is still the one the lock wrote. A delete that failed before `gone` was written therefore leaves `DIRTY` with the `gone` it found (the model's release always writes `gone = true`; the two differ only for a delete that is not acknowledged).*
 - *The lock is not refreshed (M14): the `gone` write is its refresh, and a delete whose last write of the lock is older than `lock_lease - queued_call_margin` at the DELETE makes no DELETE (`Markers::may_destroy`) and is `SlowDown`.*
 - *A hot DELETE whose outcome is unknown (cut at the margin of the registration, or failed ambiguously) is answered `SlowDown`; one the store refused outright is the store's error and releases the lock at once. Both HEAD and DELETE are cut at the margin of the registration like the entry delete's calls.*
+- *The hot DELETE is `Backend::delete_if_match` on the tag of the HEAD under the lock (step 4), since a plain put now replaces hot without the lock: a put that replaced the object after the HEAD keeps it (412), and the delete is ordered before that put. On an `s3:<bucket>` hot tier the condition is a DELETE with `If-Match` when `hot_store.conditional_delete` is `true` and a HEAD, a comparison and a plain DELETE when it is `false` (operations.md, Conditional delete); `format-epoch --activate-marks` checks the first once with a probe object in the marks bucket. A later put of the same bytes on a store whose tags name content has the same tag and is removed.*
 - *The times are `ProxyConfig::markers` (the `MarkersConfig` defaults of section 9); the TOML keys of section 9 are not read yet.*
 
 ```mermaid
@@ -366,7 +367,7 @@ sequenceDiagram
 1. **Wave 1: GET marker.** None → create-only `LOCK(DELETE, owner=me, dirty=true, gone=false)` (M3); `DIRTY` or `WANT` (version `a`) → CAS from `a` to `LOCK(DELETE)` keeping the **`gone` it found** (M4); `LOCK` or `CLEARING` → wait (5.2). A create or CAS that fails: GET again.
 2. **HEAD K under the lock.** Hot cannot change now except by a put that creates K where it is absent, which cannot be acknowledged while we hold the lock (its marker create meets our lock, 5.1).
 3. **Decide `gone`: CAS the lock to `gone=true`** (M4'). Written here, not at step 1: a lock that says `gone` while hot is absent takes effect at once for a key that only cold holds, so a put that lands between the lock and the DELETE is deleted by it (truth 2, 0, 3, 0 with two operations; model `doc/cold-only-delete-create`).
-4. **Hot DELETE K** (plain, Hd), only if the HEAD found an object. The marker says `gone` before the delete, so from the delete on, a reader that misses hot finds `gone`, HEADs hot once more and answers 404; a reader before it finds the hot object (the delete is not acknowledged). An unknown outcome keeps the lock (5.2).
+4. **Hot DELETE K** (`If-Match` on the tag the HEAD found, Hd), only if the HEAD found an object; a DELETE refused for its tag, or of an object already gone, is a delete like any other. The marker says `gone` before the delete, so from the delete on, a reader that misses hot finds `gone`, HEADs hot once more and answers 404; a reader before it finds the hot object (the delete is not acknowledged). An unknown outcome keeps the lock (5.2).
 5. **204.** No cold request. A put that landed its object between steps 2 and 3 stays visible (hot wins): the delete is ordered before it.
 6. **Release in background** (M5): CAS to `DIRTY(gone=true)`.
 7. **Leader, later (5.9):** hot absent → cold DELETE → `tombstone_hold` → marker and hot read again → cold HEAD absent → clear (M7, M8).

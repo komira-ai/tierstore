@@ -337,8 +337,9 @@ fn refuse_reserved(key: &str) -> Result<(), Error> {
 ///   reconciler holds or has sealed) waits for the reconciler's release ([`DeleteWait`]) and is
 ///   answered 503 at the request deadline. Under the format phase `active-marks` (and only
 ///   there) a delete is made on the marker of the key instead (`marks_delete.rs`): a lock on the
-///   marker, a hot HEAD, `gone` written into the lock, a plain hot DELETE, and the answer, with no
-///   request to the cold tier, which the leader deletes from later.
+///   marker, a hot HEAD, `gone` written into the lock, a hot DELETE on the tag the HEAD found
+///   ([`Backend::delete_if_match`]), and the answer, with no request to the cold tier, which the
+///   leader deletes from later.
 /// - **List** is the union of both tiers without duplicates (the hot tier's entry where both
 ///   hold the key), in key order, without the keys under the reserved prefixes `_journal/`,
 ///   `_tiering/` and `_entries/` (whichever tier holds them). [`Backend::list_page`] pages through
