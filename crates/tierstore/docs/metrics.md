@@ -582,8 +582,6 @@ histogram_quantile(0.5, sum by (le) (rate(tierstore_store_request_seconds_bucket
 histogram_quantile(0.99, sum by (le) (rate(tierstore_store_request_seconds_bucket{tier="hot",op="get"}[5m])))
 ```
 
-||||||| dc088be1
-
 ### The process
 
 The `/metricz` of the `tierstore` binary has the process's own figures, after the families of
