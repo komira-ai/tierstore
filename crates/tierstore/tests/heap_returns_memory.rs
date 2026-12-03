@@ -55,14 +55,14 @@ fn rss_anon_kib() -> u64 {
 /// One thread's work: `WAVES` times, `BUFFERS` buffers of 1 MiB written whole (so each page is
 /// resident), and one small allocation made after each that outlives the wave, then the buffers
 /// freed. Returns the small allocations, which the caller keeps until it has measured.
-fn waves(start: &Barrier) -> Vec<Box<[u8; 64]>> {
+fn waves(start: &Barrier) -> Vec<Vec<u8>> {
     start.wait();
     let mut kept = Vec::with_capacity(WAVES * BUFFERS);
     for wave in 0..WAVES {
         let mut buffers = Vec::with_capacity(BUFFERS);
         for _ in 0..BUFFERS {
             buffers.push(vec![u8::try_from(wave + 1).unwrap(); MIB]);
-            kept.push(Box::new([0u8; 64]));
+            kept.push(vec![0u8; 64]);
         }
         let sum: usize = buffers.iter().map(|b| usize::from(b[MIB - 1])).sum();
         assert_eq!(std::hint::black_box(sum), BUFFERS * (wave + 1));
@@ -81,7 +81,10 @@ fn buffers_freed_by_many_threads_go_back_to_the_kernel() {
         })
         .collect();
     let kept: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
-    assert_eq!(kept.iter().map(Vec::len).sum::<usize>(), THREADS * WAVES * BUFFERS);
+    assert_eq!(
+        kept.iter().map(Vec::len).sum::<usize>(),
+        THREADS * WAVES * BUFFERS
+    );
 
     let after = rss_anon_kib();
     let mut last = after;
