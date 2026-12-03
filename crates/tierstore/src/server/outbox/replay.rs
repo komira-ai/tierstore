@@ -83,19 +83,7 @@ pub(crate) fn replay<F: LaneFiles>(files: &F) -> Result<Replay, LaneError> {
     Ok(out)
 }
 
-fn replay_file<F: LaneFiles>(
-    _files: &F,
-    _file: LaneName,
-    _out: &mut Replay,
-) -> Result<(), LaneError> {
-    Ok(())
-}
-
-fn replay_file_whole<F: LaneFiles>(
-    files: &F,
-    file: LaneName,
-    out: &mut Replay,
-) -> Result<(), LaneError> {
+fn replay_file<F: LaneFiles>(files: &F, file: LaneName, out: &mut Replay) -> Result<(), LaneError> {
     let len = files
         .len(file)
         .map_err(|source| LaneError::file("read", file, source))?;

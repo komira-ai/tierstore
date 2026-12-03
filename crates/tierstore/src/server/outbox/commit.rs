@@ -97,11 +97,7 @@ impl GroupCommit {
 
     /// Returns once `round` has made its files durable, running rounds while none runs; `Err`
     /// when `round`, or one before it, failed.
-    pub(crate) fn wait<F: LaneFiles>(&self, _files: &F, _round: Round) -> Result<(), LaneError> {
-        Ok(())
-    }
-
-    fn wait_rounds<F: LaneFiles>(&self, files: &F, round: Round) -> Result<(), LaneError> {
+    pub(crate) fn wait<F: LaneFiles>(&self, files: &F, round: Round) -> Result<(), LaneError> {
         let mut r = lock(&self.rounds);
         loop {
             if let Some(f) = r.failed.as_ref().filter(|f| round.0 >= f.round) {

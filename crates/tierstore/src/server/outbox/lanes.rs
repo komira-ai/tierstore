@@ -399,16 +399,6 @@ impl<F: LaneFiles> RecordWriter<F> {
         let Some(mut lane) = self.lane.take() else {
             return Ok(());
         };
-        lane.broken = self.failed;
-        lane.end += self.flushed;
-        self.lanes.give_back(lane);
-        Ok(())
-    }
-
-    fn give_up_void(&mut self) -> Result<(), LaneError> {
-        let Some(mut lane) = self.lane.take() else {
-            return Ok(());
-        };
         let result = if self.failed {
             Ok(())
         } else {
