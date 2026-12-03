@@ -3,15 +3,23 @@
 //! of the two instances of a hand-over the one that serves the cache is the one that answers,
 //! replacing the file the instance before it left, and removing its own file when it goes if the
 //! name still leads to it. The agent asks again when it finds the socket closed.
+//!
+//! The service answers under both of its package names: a call whose path names
+//! [`LEGACY_PACKAGE`] (`/jobscheduler.provider.v1.MountProvider/<method>`) is given the path of
+//! the same method under [`PACKAGE`](tierstore_trees_api::provider::PACKAGE)
+//! (`/tierstore.mount.v1.MountProvider/<method>`) before the service reads it, so the one service
+//! answers both, byte for byte; any other path is the service's to answer (`UNIMPLEMENTED`).
 
 use std::path::Path;
 use std::sync::Arc;
 
 use hyper::body::Incoming;
+use hyper::http::uri::{PathAndQuery, Uri};
 use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tierstore_trees_api::provider::v1::mount_provider_server::MountProviderServer;
+use tierstore_trees_api::provider::{LEGACY_PACKAGE, SERVICE, path as current_path};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -51,7 +59,10 @@ impl Listening {
 
 /// One connection, served until it closes.
 async fn connection(stream: UnixStream, service: MountProviderServer<ProviderFront>) {
-    let service = service_fn(move |request: hyper::Request<Incoming>| {
+    let service = service_fn(move |mut request: hyper::Request<Incoming>| {
+        if let Some(renamed) = renamed(request.uri()) {
+            *request.uri_mut() = renamed;
+        }
         let mut service = service.clone();
         async move { service.call(request).await }
     });
@@ -59,6 +70,17 @@ async fn connection(stream: UnixStream, service: MountProviderServer<ProviderFro
         .timer(TokioTimer::new())
         .serve_connection(TokioIo::new(stream), service)
         .await;
+}
+
+/// The URI of a call that names the service under [`LEGACY_PACKAGE`], naming it under the current
+/// package instead; none for a call of any other path. Only a path that begins with the whole
+/// service name and its `/` is renamed, so a service whose name merely begins the same is not.
+pub(super) fn renamed(uri: &Uri) -> Option<Uri> {
+    let legacy = format!("/{LEGACY_PACKAGE}.{SERVICE}/");
+    let method = uri.path_and_query()?.as_str().strip_prefix(&legacy)?;
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(PathAndQuery::try_from(current_path(method)).ok()?);
+    Uri::from_parts(parts).ok()
 }
 
 /// One step of `socket`, or never when there is none.

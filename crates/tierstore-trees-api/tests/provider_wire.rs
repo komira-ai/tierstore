@@ -1,5 +1,5 @@
-//! The vendored protocol of a mount provider: the names the crate exports are the proto's, and a
-//! request's bytes on the wire are the ones jobscheduler's agent sends for the same fields.
+//! The protocol of tierstore's mount provider: the names the crate exports are the proto's, and a
+//! request's bytes on the wire are the ones a job agent sends for the same fields.
 
 use prost::Message as _;
 use protox::prost_reflect::prost_types::FileDescriptorSet;
@@ -8,14 +8,15 @@ use tierstore_trees_api::provider::v1::{
     KeptAttempt, MountMode, MountResponse, PrepareRequest, PrepareStep, ReleaseRequest, Source,
     SweepRequest,
 };
-use tierstore_trees_api::provider::{DESCRIPTORS, METHODS, PACKAGE, SERVICE, path};
+use tierstore_trees_api::provider::{DESCRIPTORS, LEGACY_PACKAGE, METHODS, PACKAGE, SERVICE, path};
 
-/// Asserts the consts are what `provider.proto` declares, so that a path built from them is the
-/// path the generated server serves.
+/// Asserts the consts are what `mount.proto` declares, so that a path built from them is the path
+/// the generated server serves, and that the package is tierstore's own, `tierstore.mount.v1`,
+/// with the name the provider also answers, `jobscheduler.provider.v1`, beside it.
 #[test]
 fn names_are_the_ones_of_the_provider_proto() {
     let set = protox::compile(
-        ["jobscheduler/provider/v1/provider.proto"],
+        ["tierstore/mount/v1/mount.proto"],
         [concat!(env!("CARGO_MANIFEST_DIR"), "/proto")],
     )
     .expect("the proto compiles");
@@ -26,13 +27,12 @@ fn names_are_the_ones_of_the_provider_proto() {
     assert_eq!(service.name(), SERVICE);
     let methods: Vec<&str> = service.method.iter().map(|m| m.name()).collect();
     assert_eq!(methods, METHODS);
-    assert_eq!(
-        path("Prepare"),
-        "/jobscheduler.provider.v1.MountProvider/Prepare"
-    );
+    assert_eq!(PACKAGE, "tierstore.mount.v1");
+    assert_eq!(LEGACY_PACKAGE, "jobscheduler.provider.v1");
+    assert_eq!(path("Prepare"), "/tierstore.mount.v1.MountProvider/Prepare");
 }
 
-/// Asserts the exported descriptors are the compile of `provider.proto` itself, comments
+/// Asserts the exported descriptors are the compile of `mount.proto` itself, comments
 /// included, and that each method's `idempotency_level` says what it does to the provider: `Mount`
 /// changes nothing and the other three are idempotent. Catches a descriptor set left behind by an
 /// edit of the proto, and a method whose option is lost (a reader that offers only the methods
@@ -40,7 +40,7 @@ fn names_are_the_ones_of_the_provider_proto() {
 #[test]
 fn the_descriptors_are_the_proto_with_each_methods_side_effects() {
     let compiled = protox::compile(
-        ["jobscheduler/provider/v1/provider.proto"],
+        ["tierstore/mount/v1/mount.proto"],
         [concat!(env!("CARGO_MANIFEST_DIR"), "/proto")],
     )
     .expect("the proto compiles");
