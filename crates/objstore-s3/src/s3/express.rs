@@ -212,8 +212,34 @@ where
     C: FnMut() -> Option<F>,
     F: Future<Output = Result<Created, ObjectStoreError>>,
 {
-    // Not yet: no session is asked for, and the sender is dropped.
-    drop((current, clock, &mut create));
+    let mut retry = RETRY_FIRST;
+    while let Some(creating) = create() {
+        let created = creating.await;
+        let now = Instant::now();
+        let wait = match created.and_then(|created| session_of(created, clock(), now)) {
+            Ok((session, renew_in)) => {
+                retry = RETRY_FIRST;
+                let session = Some(session);
+                current.send_replace(Current {
+                    session,
+                    failed: None,
+                });
+                renew_in
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    again_in = ?retry,
+                    "S3 Express CreateSession failed; requests sign with the session kept while it lasts"
+                );
+                current.send_modify(|current| current.failed = Some(error));
+                let wait = retry;
+                retry = retry.saturating_mul(2).min(RETRY_CAP);
+                wait
+            }
+        };
+        tokio::time::sleep(wait).await;
+    }
 }
 
 /// The session `created` gives, as of the wall time `wall` and tokio's `now`, and how long after

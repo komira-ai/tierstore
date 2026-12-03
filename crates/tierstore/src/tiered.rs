@@ -505,6 +505,8 @@ impl Proxy {
     #[must_use]
     pub fn metrics(&self) -> String {
         let text = self.inner.counters.render();
+        #[cfg(feature = "s3")]
+        let text = text + &store_requests::render(&self.inner.stores());
         text
     }
 }

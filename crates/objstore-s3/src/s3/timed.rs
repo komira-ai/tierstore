@@ -134,8 +134,13 @@ pub(super) struct Times {
 impl Times {
     /// A request of `op` took `took`.
     pub(super) fn record(&self, op: RequestOp, took: Duration) {
-        // Not yet: nothing is recorded.
-        drop((op, took));
+        let bucket = REQUEST_BOUNDS
+            .iter()
+            .take_while(|bound| took > **bound)
+            .count();
+        let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        let _ = self.buckets[op as usize][bucket].fetch_add(1, Ordering::Relaxed);
+        let _ = self.nanos[op as usize].fetch_add(nanos, Ordering::Relaxed);
     }
 
     /// The times of the requests of `op` so far.
