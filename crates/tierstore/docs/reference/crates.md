@@ -32,6 +32,7 @@ tierstore_metrics["tierstore-metrics"]
 tierstore_model["tierstore-model"]
 tierstore_mount_client["tierstore-mount-client"]
 tierstore_mount_server["tierstore-mount-server"]
+tierstore_node["tierstore-node"]
 tierstore_plan["tierstore-plan"]
 tierstore_store_api["tierstore-store-api"]
 tierstore_testkit["tierstore-testkit"]
@@ -102,6 +103,7 @@ tierstore_metrics --> tierstore_store_api
 tierstore_metrics --> tsfuse
 tierstore_mount_client --> tierstore_fetch_api
 tierstore_mount_server --> tierstore_fetch_api
+tierstore_node --> tierstore
 tierstore_plan --> tierstore_fetch_api
 tierstore_store_api --> tierstore_fetch_api
 tierstore_store_api --> tierstore_format
@@ -192,7 +194,7 @@ A library and binary in `crates/tierstore`.
 
 - Depends on: `objstore-s3`, `tierstore-budget`, `tierstore-entry`, `tierstore-evict`, `tierstore-fetch`, `tierstore-fetch-api`, `tierstore-format`, `tierstore-hashpool`, `tierstore-journal`, `tierstore-list`, `tierstore-metrics`, `tierstore-mount-client`, `tierstore-mount-server`, `tierstore-plan`, `tierstore-tree`, `tierstore-trees-api`, `tsfuse`
 - Its tests also depend on: `objstore-conformance`, `tierstore-testkit`
-- Used by: `readbench`, `tierstore-blackbox`, `tierstore-docgen`
+- Used by: `readbench`, `tierstore-blackbox`, `tierstore-docgen`, `tierstore-node`
 
 ## tierstore-blackbox
 
@@ -373,6 +375,16 @@ A library in `crates/tierstore-mount-server`.
 - Depends on: `tierstore-fetch-api`
 - Its tests also depend on: `tierstore-testkit`
 - Used by: `tierstore`, `tierstore-tree`
+
+## tierstore-node
+
+The `tierstore` node with the `server` feature on (Cargo.toml says why this crate exists): forwards to the entry point of `crates/tierstore`.
+
+A binary in `crates/tierstore-node`.
+
+- Depends on: `tierstore`
+- Its tests also depend on: none
+- Used by: none
 
 ## tierstore-plan
 

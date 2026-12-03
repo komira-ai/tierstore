@@ -13,7 +13,8 @@ use crate::{BlobSource, NewEntry, NewKind, Op, TreeDigest, TreeLimits, build_tre
 
 /// Asserts that a GET of a file of a pack too large for `obj/` is served through the engine: the
 /// whole file and a range across a cell's edge are its bytes of the pack with the headers of the
-/// file, the engine fetched the pack, and the cache's own upstream was never asked for it.
+/// file, the engine fetched the pack, and the cache's own upstream was asked for it once, by the
+/// first read, whose GET learns the pack is large and is dropped for the engine.
 #[tokio::test]
 async fn a_get_of_a_file_of_a_large_pack_is_served_through_the_engine() {
     let large = LargeRig::new("placed-large");
@@ -66,7 +67,9 @@ async fn a_get_of_a_file_of_a_large_pack_is_served_through_the_engine() {
         part.header("content-range"),
         format!("bytes {from}-{to}/{size}")
     );
-    assert_eq!(large.rig.calls_on(Op::Get, "cas/big"), 0);
+    // The first GET's own GET of the pack, whose answer said the pack is large and was dropped for
+    // the engine; the ranged GET finds the pack in the front's book and asks the upstream nothing.
+    assert_eq!(large.rig.calls_on(Op::Get, "cas/big"), 1);
 }
 
 /// Asserts that every byte of a link's target that is not printable ASCII (a tab, a newline,

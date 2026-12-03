@@ -59,3 +59,28 @@ fn a_line_that_is_no_command_is_refused_with_its_reason() {
     );
     assert_eq!(parse("stats x"), Err("\"x\" after the command".to_owned()));
 }
+
+/// Asserts that the counts of `stats` are by the method of each request line, a method of none of
+/// the five counted as other, and that none make zeros.
+#[test]
+fn the_requests_are_counted_by_method() {
+    let lines: Vec<String> = [
+        "GET /cas/a?",
+        "GET /cas/b?",
+        "HEAD /cas/a?",
+        "PUT /cas/c?",
+        "POST /cas/d?uploads=",
+        "DELETE /cas/c?",
+        "OPTIONS /cas/c?",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    assert_eq!(
+        counts(&lines),
+        " requests_get=2 requests_head=1 requests_put=1 requests_post=1 requests_delete=1 requests_other=1"
+    );
+    assert_eq!(
+        counts(&[]),
+        " requests_get=0 requests_head=0 requests_put=0 requests_post=0 requests_delete=0 requests_other=0"
+    );
+}

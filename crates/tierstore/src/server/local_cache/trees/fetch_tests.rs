@@ -346,7 +346,9 @@ fn big_file(
 
 /// Asserts that a file of a pack too large for `obj/` is read through the engine: the whole file
 /// and windows of it (one across a cell boundary, the last byte) are its bytes of the pack, the
-/// upstream of `obj/` is not asked for the pack, and the engine fetched it.
+/// upstream of `obj/` is asked for the pack once (the first read's GET, whose answer says the pack
+/// is large and is dropped for the engine; the front's book knows the pack after it), and the
+/// engine fetched it.
 #[tokio::test]
 async fn a_file_of_a_large_pack_is_read_through_the_engine() {
     let rig = LargeRig::new("trees-body-large");
@@ -363,7 +365,7 @@ async fn a_file_of_a_large_pack_is_read_through_the_engine() {
     let from = usize::try_from(across).unwrap();
     assert_eq!(read(open(), across, 100).await, &file[from..from + 100]);
     assert_eq!(read(open(), size - 1, 1).await, &file[file.len() - 1..]);
-    assert_eq!(rig.rig.calls_on(Op::Get, "cas/big"), 0);
+    assert_eq!(rig.rig.calls_on(Op::Get, "cas/big"), 1);
 }
 
 /// Asserts that a file of a large pack whose digest the pack's bytes do not have ends the body

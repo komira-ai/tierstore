@@ -3,9 +3,13 @@
 //!
 //! A cache serves its objects from `obj/`, filled whole. With a [`LargeObjects`] attached
 //! ([`LocalCache::route_large`]), a GET through the S3 front ([`Backend::open_read`]) of a key the
-//! cache keeps, which `obj/` does not hold, asks first what the object
-//! is. The answer comes from the front's book of the objects it has met, else from `LOCATE` (one
-//! call of the engine's [`Upstream`]):
+//! cache keeps, which `obj/` does not hold, asks first the front's book of the objects it has met
+//! what the object is. An object the book does not know is not asked of
+//! the upstream before the read: the read sends its own GET, as the path of `obj/` does, and the
+//! answer says the object's size. Only an answer over `whole_fill_limit` is followed by `LOCATE`
+//! (one call of the engine's [`Upstream`]); the GET is then dropped and the read is the engine's.
+//! So a small object that misses costs its GET alone, with no round trip before it, and a large
+//! one a GET's first answer and a `LOCATE`, once: the book knows it after that.
 //! - **Small** (at most `whole_fill_limit`, [`CacheConfig::whole_limit`]): nothing changes; the
 //!   read takes the path of `obj/`.
 //! - **Large**: the object is the pack `PackId = (key, ETag)` with no cell digests, `ETag` being
@@ -15,7 +19,8 @@
 //!   reads is a `412` to the engine's parts: the fill fails and no byte of the other object is
 //!   served.
 //! - **Not routable**: a location without a size, or of a generation whose tag the upstream no
-//!   longer remembers. The read takes the path of `obj/`, as before.
+//!   longer remembers, and a `LOCATE` that fails or finds no object after the GET was answered.
+//!   The read takes the path of `obj/`, with the GET's answer it holds.
 //!
 //! A ranged GET is served from the `present` cells of the pack's entry, which may be partial (a
 //! `Partial` entry of section 9). A cell that is present is read at once, and the engine is not
@@ -32,9 +37,12 @@
 //! upstream no longer remembers is not routed: its read takes the path of `obj/`. A path with no
 //! such lookup (the fakes of the tests) shows the generation's 32 lowercase hex digits.
 //!
-//! A definitive miss is a `404`, remembered for [`MISS_TTL`] (10.6 step 4). A miss that is not
-//! definitive, an error of the upstream, and a fill that fails or is lost are a `503`, and the
-//! book forgets the object, so the next read asks again. A write of the key through this cache (a
+//! A key that is not in the upstream is the `404` of the read's own GET. A `LOCATE` asked after the
+//! GET found the object large that misses definitively (the object went away meanwhile) is
+//! remembered for [`MISS_TTL`] (10.6 step 4), so a `LOCATE` of the key within it is not asked
+//! again; that miss, a miss that is not definitive and an error of `LOCATE` leave the read with the
+//! GET's answer it holds. A fill of the engine that fails or is lost is a `503`, and the book
+//! forgets the object, so the next read asks again. A write of the key through this cache (a
 //! put, a delete, a completed upload) forgets what the book knew of it too.
 
 mod book;
@@ -116,6 +124,15 @@ pub struct LargeParts {
 
 /// The entity tag the upstream gave the generation of a key, without quotes, if it remembers it.
 pub(crate) type TagOf = Arc<dyn Fn(&str, Generation) -> Option<String> + Send + Sync>;
+
+/// Whether a read asks the upstream (`LOCATE`) what an object is that the book does not know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// The book alone, before the read's GET: an object it does not know is not routed.
+    Book,
+    /// The book, else `LOCATE`: once the read's GET said the object is large.
+    Upstream,
+}
 
 /// What the large-object path did, counted.
 #[derive(Default)]
@@ -249,25 +266,34 @@ impl LargeObjects {
         locked(&self.book).forget(key);
     }
 
+    /// What the book says of `key` at `now`, and its epoch: the object, if it knows it, else
+    /// `None`. With [`Ask::Upstream`] a miss it remembers is `NotFound`; with [`Ask::Book`] it is
+    /// `None`, since the read's own GET says whether the object is there. Nothing is asked of the
+    /// upstream.
+    fn booked(&self, key: &str, now: u64, ask: Ask) -> Result<(Option<Known>, u64), Error> {
+        let mut book = locked(&self.book);
+        let epoch = book.epoch();
+        if let Some(known) = book.known(key) {
+            bump(&self.counters.known);
+            return Ok((Some(known), epoch));
+        }
+        if ask == Ask::Upstream && book.missed(key, now) {
+            bump(&self.counters.misses);
+            return Err(Error::NotFound(key.to_owned()));
+        }
+        Ok((None, epoch))
+    }
+
     /// What `key` is, at `now` (milliseconds of the cache's clock): `None` for a location without
     /// a size, or of a generation whose tag the upstream does not remember, which is not for the
     /// engine.
     /// Also the book's epoch before any call: what the call finds is put in the book only if no
     /// write forgot anything meanwhile.
     async fn identify(&self, key: &str, now: u64) -> Result<(Option<Known>, u64), Error> {
-        let epoch = {
-            let mut book = locked(&self.book);
-            let epoch = book.epoch();
-            if let Some(known) = book.known(key) {
-                bump(&self.counters.known);
-                return Ok((Some(known), epoch));
-            }
-            if book.missed(key, now) {
-                bump(&self.counters.misses);
-                return Err(Error::NotFound(key.to_owned()));
-            }
-            epoch
-        };
+        let (known, epoch) = self.booked(key, now, Ask::Upstream)?;
+        if known.is_some() {
+            return Ok((known, epoch));
+        }
         bump(&self.counters.locates);
         let answer = self.parts.upstream.locate(&PackKey(key.to_owned())).await;
         let location = match answer {
@@ -310,6 +336,8 @@ impl LargeObjects {
 
     /// The read of `span` of `key` through the engine, or `None` when the object is not one for
     /// it (small, or not routable). `limit` is the cache's `whole_fill_limit`, `now` its clock.
+    /// The tests' way in; the cache's reads go through [`Self::open_as`].
+    #[cfg(test)]
     async fn open(
         self: &Arc<Self>,
         key: &str,
@@ -317,9 +345,41 @@ impl LargeObjects {
         limit: u64,
         now: u64,
     ) -> Result<Option<Opened>, Error> {
-        let (known, epoch) = self.identify(key, now).await?;
+        self.open_as(key, span, (limit, now), Ask::Upstream).await
+    }
+
+    /// The read of `span` of `key` through the engine, or `None` when the object is not one for
+    /// it (small, not routable, or with [`Ask::Book`] not known to the book, which is counted
+    /// nowhere). `limit` is the cache's `whole_fill_limit`, `now` its clock; `LOCATE` is asked
+    /// of an object the book does not know only with [`Ask::Upstream`].
+    async fn open_as(
+        self: &Arc<Self>,
+        key: &str,
+        span: Option<Span>,
+        (limit, now): (u64, u64),
+        ask: Ask,
+    ) -> Result<Option<Opened>, Error> {
+        let found = match ask {
+            Ask::Book => self.booked(key, now, Ask::Book)?,
+            Ask::Upstream => self.identify(key, now).await?,
+        };
+        self.route(key, span, (limit, ask), found).await
+    }
+
+    /// The read of `span` of `key` through the engine, given what the book or `LOCATE` found of it
+    /// (`found`, with the book's epoch before the call), or `None` when the object is not one for
+    /// it (see [`Self::open_as`]). An error is the engine's: its first cell could not be served.
+    async fn route(
+        self: &Arc<Self>,
+        key: &str,
+        span: Option<Span>,
+        (limit, ask): (u64, Ask),
+        (known, epoch): (Option<Known>, u64),
+    ) -> Result<Option<Opened>, Error> {
         let Some(known) = known else {
-            bump(&self.counters.unroutable);
+            if ask == Ask::Upstream {
+                bump(&self.counters.unroutable);
+            }
             return Ok(None);
         };
         let size = known.size;
@@ -406,8 +466,9 @@ impl LocalCache {
 
 impl Inner {
     /// The read of `span` of `key` through the engine, if a large-object path is attached, the
-    /// cache keeps the key and holds none of it, and the object is large; else `None`, and the
-    /// read takes the path of `obj/`.
+    /// cache keeps the key and holds none of it, and the book knows the object as large (or a
+    /// miss); else `None`, and the read takes the path of `obj/`, whose GET may still find the
+    /// object large ([`Self::open_large_answered`]). Nothing is asked of the upstream here.
     pub(super) async fn open_large(
         &self,
         key: &str,
@@ -425,7 +486,38 @@ impl Inner {
             }
         }
         let now = self.clock.now();
-        large.open(key, span, self.config.whole_limit, now).await
+        let limits = (self.config.whole_limit, now);
+        large.open_as(key, span, limits, Ask::Book).await
+    }
+
+    /// The read of `span` of a key the cache holds none of through the engine, once the answer
+    /// to the read's own GET says the object has `size` bytes, over `whole_fill_limit`: `LOCATE`,
+    /// then the engine, as for an object the book knows. `None` (the read goes on with the GET's
+    /// answer) without a large-object path, for a small object or a key the cache does not keep,
+    /// and when `LOCATE` does not route the object: small or gone by then, not routable, or failed.
+    /// An error is the engine's, once the object is routed: its first cell could not be served.
+    pub(super) async fn open_large_answered(
+        &self,
+        key: &str,
+        span: Option<Span>,
+        size: u64,
+    ) -> Result<Option<Opened>, Error> {
+        let Some(large) = self.large.get() else {
+            return Ok(None);
+        };
+        if self.cacheable(key).is_none() {
+            return Ok(None);
+        }
+        if size <= self.config.whole_limit {
+            bump(&large.counters.small);
+            return Ok(None);
+        }
+        let limit = self.config.whole_limit;
+        // What `LOCATE` could not say leaves the read with the GET's answer it holds.
+        let Ok(found) = large.identify(key, self.clock.now()).await else {
+            return Ok(None);
+        };
+        large.route(key, span, (limit, Ask::Upstream), found).await
     }
 
     /// Forgets what the large-object path knows of `key`, if one is attached.

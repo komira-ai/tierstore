@@ -4,7 +4,10 @@
 //!
 //! What happens before the reader's first byte is the upstream's GET and nothing else: no HEAD
 //! (the answer has the size, the tag and the time), no fill to wait for, no write, sync, link or
-//! lock of the directory. The front's headers are made from the answer's meta.
+//! lock of the directory. The front's headers are made from the answer's meta. With the read path's
+//! large objects attached (module `large`), the GET is sent without asking the upstream first too:
+//! only an answer over `whole_fill_limit`, of an object the cache keeps, is dropped for the
+//! engine's read (after a `LOCATE`), and gives its place and permit back unused.
 //!
 //! - **A hit** is read as before: the index's meta, then the file (`open_kept`).
 //! - **A whole read that misses** takes a permit of `max_concurrent_fills` (not waited for: with
@@ -482,6 +485,12 @@ impl Inner {
         let Some(end) = claimed else {
             let opened = self.upstream_open(key, span).await;
             let opened = opened.inspect_err(|error| denied(key, error))?;
+            if let Some(routed) = self
+                .open_large_answered(key, span, opened.meta.size)
+                .await?
+            {
+                return Ok(routed);
+            }
             // A range from the start that could not take the place (no permit, a fill running)
             // fills nothing after it.
             let then = then.filter(|_| !from_start);
@@ -498,6 +507,14 @@ impl Inner {
                 return Err(error);
             }
         };
+        if let Some(routed) = self
+            .open_large_answered(key, span, opened.meta.size)
+            .await
+            .transpose()
+        {
+            end.send(Outcome::Released(false));
+            return routed;
+        }
         let Opened { meta, window, .. } = &opened;
         let all = matches!(window, Window::Part(range) if range.size() == meta.size);
         if all {
@@ -548,7 +565,18 @@ impl Inner {
         let generation = self.generation();
         let (opened, staged) = tokio::join!(self.upstream_open(key, None), self.stage(generation));
         match opened {
-            Ok(opened) => self.copied(key, opened, (end, staged, generation)).await,
+            Ok(opened) => {
+                let large = self.open_large_answered(key, None, opened.meta.size).await;
+                match large.transpose() {
+                    None => self.copied(key, opened, (end, staged, generation)).await,
+                    // The answer says the object is large: the engine's read (or its error), and
+                    // no copy here.
+                    Some(routed) => {
+                        end.send(Outcome::Released(false));
+                        routed
+                    }
+                }
+            }
             Err(error) => {
                 denied(key, &error);
                 end.send(Outcome::Stopped(Stop::Upstream(error.clone())));

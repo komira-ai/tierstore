@@ -3,6 +3,11 @@
 //! `tierstore-fetch-api`, on an injected clock that no test moves. The fake upstream holds every
 //! object, with a location that names its generation and a hot copy. Its `get` answers `412` to
 //! an `If-Match` other than the object's generation.
+//!
+//! The rig has two upstreams, as the cache has two clients of one store: the engine's (that fake,
+//! which `LOCATE` and the engine's parts read) and the cache's own (the memory upstream of
+//! `Rig`, which the read's GET reads). In production both are the same S3 bucket, so
+//! [`LargeRig::stored`] and [`LargeRig::insert`] put an object in both.
 
 use std::num::NonZeroUsize;
 use std::os::unix::fs::PermissionsExt as _;
@@ -241,7 +246,8 @@ impl LargeRig {
         self.insert(key, bytes, generation, location);
     }
 
-    /// Puts `key` in the fake upstream with `location`.
+    /// Puts `key` in the fake upstream with `location`, and its bytes in the cache's own upstream
+    /// (replacing what that holds of the key), as the one store of production holds both.
     pub(in crate::server::local_cache) fn insert(
         &self,
         key: &str,
@@ -255,6 +261,21 @@ impl LargeRig {
             location,
         };
         self.upstream.fake.insert(PackKey(key.to_owned()), object);
+        self.keep_cold(key, bytes);
+    }
+
+    /// Puts `bytes` as `key` in the cache's own upstream, under whatever it held of the key. Not
+    /// counted as a call of that upstream (the memory store is written, not the cache's client).
+    fn keep_cold(&self, key: &str, bytes: &Bytes) {
+        let memory = &self.rig.tamper.memory;
+        futures::executor::block_on(async {
+            // A key it does not hold is no error here.
+            let _ = memory.delete(key).await;
+            memory
+                .put(key, bytes.clone())
+                .await
+                .expect("a put in the cache's own upstream");
+        });
     }
 
     /// The GETs the upstream answered or holds, in order.
