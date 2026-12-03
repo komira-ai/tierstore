@@ -92,7 +92,7 @@ async fn each_failure_of_a_put_or_a_delete_is_retried_or_kept() {
         let (_, store) = faulty_store();
         store.fail_next_with(Op::Delete, error.clone());
         let got = attempt(&store, &Same, &record(Action::Delete)).await;
-        let expected = match error {
+        let expected = match error.clone() {
             Error::NotFound(_) => Attempt::Passed(Passed::Deleted),
             other => judged(other, retried),
         };
