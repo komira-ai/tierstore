@@ -1,5 +1,8 @@
 use super::{commit_current, gauge, render};
 
+// The allocator of the node's binaries, installed in this test binary as they install it.
+crate::global_allocator!();
+
 /// The committed bytes mimalloc reports now, read through the gauge's own path.
 fn committed_now() -> u64 {
     let text = gauge();
@@ -40,7 +43,7 @@ fn the_gauge_is_its_type_line_and_its_sample_or_nothing() {
     assert_eq!(render(None), "");
 }
 
-/// Asserts that mimalloc is the global allocator of this crate's binaries: the bytes it reports
+/// Asserts that `global_allocator!` makes mimalloc the global allocator: the bytes it reports
 /// committed rise by at least most of a 64 MiB buffer while the buffer is allocated and written.
 /// Under any other global allocator mimalloc would commit nothing for it, and the gauge would
 /// not move.

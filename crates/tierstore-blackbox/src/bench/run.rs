@@ -2,7 +2,7 @@
 //! both stopped.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,7 +38,12 @@ pub fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let command = node_command(programs.tierstore.clone(), args.node_env().to_vec());
+    let tierstore = programs.tierstore.clone();
+    let command: NodeCommand = Box::new(move |file: &Path| {
+        let mut command = Command::new(&tierstore);
+        command.arg("--config").arg(file);
+        command
+    });
     let mut out = std::io::stdout();
     let ran = in_runtime(
         tokio::runtime::Builder::new_multi_thread()
@@ -47,19 +52,6 @@ pub fn main() -> ExitCode {
         run(&programs, &args, command, &mut out),
     );
     ExitCode::from(finish(ran, &mut out))
-}
-
-/// The command that runs the node binary `tierstore` with the node file at a path, with the
-/// variables `env` in the environment of the node alone.
-fn node_command(tierstore: PathBuf, env: Vec<(String, String)>) -> NodeCommand {
-    Box::new(move |file: &Path| {
-        let mut command = Command::new(&tierstore);
-        command.arg("--config").arg(file);
-        for (key, value) in &env {
-            command.env(key, value);
-        }
-        command
-    })
 }
 
 /// Runs `work` to its end on `runtime`, or says the runtime could not be built.
@@ -173,11 +165,6 @@ async fn pass_through(
             |heap| heap.plan_line(&plan),
         ),
     ];
-    header.extend(
-        args.node_env()
-            .iter()
-            .map(|(key, value)| format!("NODE_ENV {key}={value}")),
-    );
     header.extend(cuts.iter().map(|cut| format!("NOTE {cut}")));
     for line in header {
         writeln!(out, "{line}").map_err(|why| format!("the report: {why}"))?;

@@ -82,17 +82,6 @@ pub struct Args {
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     heap_readers: Vec<u32>,
-    /// An environment variable of the node process alone, `KEY=VALUE`; repeatable.
-    #[arg(long = "node-env", value_name = "KEY=VALUE", value_parser = parse_node_env)]
-    node_env: Vec<(String, String)>,
-}
-
-/// The variable and value of a `--node-env`: split at the first `=`, which a key must precede.
-fn parse_node_env(text: &str) -> Result<(String, String), String> {
-    match text.split_once('=') {
-        Some((key, value)) if !key.is_empty() => Ok((key.to_owned(), value.to_owned())),
-        _ => Err(format!("{text:?} is not KEY=VALUE with a key")),
-    }
 }
 
 /// The programs a run starts and its directory.
@@ -139,11 +128,6 @@ impl Args {
             sample: Duration::from_secs(u64::from(self.sample_secs)),
             readers: self.heap_readers.clone(),
         })
-    }
-
-    /// The variables the node process alone is started with.
-    pub(super) fn node_env(&self) -> &[(String, String)] {
-        &self.node_env
     }
 
     /// The milliseconds `fake-s3` holds each answer.

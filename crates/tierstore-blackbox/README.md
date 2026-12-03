@@ -233,15 +233,16 @@ nothing (`tests/bench_integration.rs`).
 
 ## The heap bench
 
-`tierstore-bench --pass heap` asks whether the node's anonymous memory (`RssAnon`) ratchets up
-because the allocator keeps what the node's reads freed. The node reads a cache hit a piece at a
-time, each piece into a fresh, zeroed 1 MiB buffer on a blocking thread of its runtime, and frees
-the buffer when the piece is sent. A burst of readers makes the blocking pool grow (each new thread
-may get an arena of glibc's malloc), the pool's idle threads end after the runtime's keep-alive
-(10 s), and a later burst makes new threads. If the allocator holds what those threads freed, the
-node's `RssAnon` rises step by step with the bursts while the gauges of what the cache holds read
-about nothing. The pass replays such bursts over a warm cache for a long time and prints the node's
-memory as it goes, so that a person can read whether it climbs or stays level.
+`tierstore-bench --pass heap` measures the node's anonymous memory (`RssAnon`) as the node is built:
+its global allocator is mimalloc, which gives freed memory back to the kernel. Before that, glibc's
+malloc kept the buffers that blocking threads freed in per-thread arenas, and `RssAnon` ratcheted
+from wave to wave. The node reads a cache hit a piece at a time, each piece into a fresh, zeroed
+1 MiB buffer on a blocking thread of its runtime, and frees the buffer when the piece is sent. A
+burst of readers makes the blocking pool grow, the pool's idle threads end after the runtime's
+keep-alive (10 s), and a later burst makes new threads. If the allocator holds what those threads
+freed, the node's `RssAnon` rises step by step with the bursts while the gauges of what the cache
+holds read about nothing. The pass replays such bursts over a warm cache for a long time and prints
+the node's memory as it goes, so that a person can read whether it climbs or stays level.
 
 It starts `fake-s3` and the node as the passthrough bench does (the same header, the same cache
 budget, the objects taking 80% of it at most, cut to fit with a `NOTE`), and then:
@@ -296,27 +297,22 @@ The flags, with the passthrough bench's `--objects` (32 by default), `--object-m
 
 | flag | default | meaning |
 |---|---|---|
-| `--pass <passthrough\|heap>` | `passthrough` | what the run does; the flags below `--pass` are read by `heap` alone, except `--node-env` |
+| `--pass <passthrough\|heap>` | `passthrough` | what the run does; the flags below `--pass` are read by `heap` alone |
 | `--heap-minutes <n>` | 24 | how long waves are started for, from the baseline; 0 prints the baseline and the summary only |
 | `--heap-idle-secs <n>` | 15 | the rest after each wave, 1 or more |
 | `--sample-secs <n>` | 5 | the time between samples, 1 or more |
 | `--heap-readers <n>,<n>,...` | `64,256,512,128` | the readers of the waves, in turn, each 1 or more |
-| `--node-env <KEY=VALUE>` | none | a variable set in the environment of the node process alone, repeatable; refused (status 2) with no `=` or an empty key. Each is printed in the header as `NODE_ENV KEY=VALUE`; the passthrough passes take it too |
 
-On the farm, by hand (neither is scheduled or in a workflow, and neither judges a number):
+On the farm, by hand (it is not scheduled or in a workflow, and judges no number):
 
 ```sh
 buck2 test //crates/tierstore-blackbox:heap_bench
-buck2 test //crates/tierstore-blackbox:heap_bench_arena2
 ```
 
 `:heap_bench` is `:passthrough_bench` with `--pass heap` (`:heap_bench_driver`, a `blackbox_driver`
-with its `flags`), the same `:tierstore_node_deb` on the same base image. `:heap_bench_arena2` adds
-`--node-env GLIBC_TUNABLES=glibc.malloc.arena_max=2` (`:heap_bench_arena2_driver`), which starts the
-node with glibc's malloc held to two arenas: read its curve beside the first one's, since a node
-whose steps come from arenas of its blocking threads is level, or much flatter, under it, and a
-node whose steps stay has another cause. The runner appends the root after the flags. To run the
-pass with other flags, use the form that names its programs, as above, with `--pass heap`.
+with its `flags`), the same `:tierstore_node_deb` on the same base image. The runner appends the
+root after the flags. To run the pass with other flags, use the form that names its programs, as
+above, with `--pass heap`.
 
 The tests of the pass run against `objstore_s3::s3::fake` services and a `/metricz` that answers what
 the test scripts, with a clock of the test's own that moves only when the pass rests, and with tiny

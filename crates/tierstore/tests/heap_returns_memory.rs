@@ -9,9 +9,8 @@
 //! the process, and the resident memory of a node ratchets up with its load.
 //!
 //! The test is its own binary, so no other test allocates in the process while it measures,
-//! and it links the `tierstore` library, so that it measures the global allocator that library
-//! gives the node's binary (the system's, when it gives none). It reads `/proc/self/status`, so
-//! it is for Linux.
+//! and it installs the global allocator the node's binaries install, `tierstore::global_allocator!`.
+//! It reads `/proc/self/status`, so it is for Linux.
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -20,8 +19,8 @@
     reason = "an integration test: a failed unwrap or expect is the failure it reports"
 )]
 
-// The node's global allocator is the library's: link it, though nothing of it is called.
-extern crate tierstore;
+// The global allocator of the node's binaries, installed as they install it.
+tierstore::global_allocator!();
 
 use std::sync::{Arc, Barrier};
 use std::time::Duration;

@@ -8,7 +8,7 @@
 //! tierstore-bench [flags] <root>
 //! tierstore-bench --tierstore <binary> --fake-s3 <binary> --scratch <dir> [flags]
 //! flags: [--put-count <n>] [--miss-count <n>] [--objects <n>] [--readers <n>] [--hit-rounds <n>]
-//!     [--object-mib <n>] [--upstream-delay-ms <n>] [--node-env <KEY=VALUE>]...
+//!     [--object-mib <n>] [--upstream-delay-ms <n>]
 //!     [--pass <passthrough|heap>] [--heap-minutes <n>] [--heap-idle-secs <n>]
 //!     [--sample-secs <n>] [--heap-readers <n>,<n>,...]
 //! ```

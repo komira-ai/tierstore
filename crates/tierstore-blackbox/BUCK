@@ -87,24 +87,6 @@ blackbox_test(
     driver = ":heap_bench_driver",
 )
 
-# The driver of `:heap_bench_arena2`: `:heap_bench_driver` with the node started with `GLIBC_TUNABLES=glibc.malloc.arena_max=2` in its environment alone.
-blackbox_driver(
-    name = "heap_bench_arena2_driver",
-    bins = ":release",
-    programs = ["tierstore-bench", "fake-s3"],
-    main = "tierstore-bench",
-    flags = ["--pass", "heap", "--node-env", "GLIBC_TUNABLES=glibc.malloc.arena_max=2"],
-)
-
-# The heap bench with glibc's malloc held to two arenas (README.md, "The heap bench"): the same pass as `:heap_bench`, to be read beside its curve. Run by hand
-# with `buck2 test //crates/tierstore-blackbox:heap_bench_arena2`; not scheduled and in no workflow (it has no labels), and it judges no number.
-blackbox_test(
-    name = "heap_bench_arena2",
-    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
-    packages = [":tierstore_node_deb"],
-    driver = ":heap_bench_arena2_driver",
-)
-
 # The driver of `:pin_index`: the same two programs, the one case `pin-index` (`--case pin-index`, then the root the runner appends).
 blackbox_driver(
     name = "pin_index_driver",

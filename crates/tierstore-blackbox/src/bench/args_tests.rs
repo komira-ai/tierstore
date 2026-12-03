@@ -145,41 +145,10 @@ fn the_heap_pass_has_its_defaults_and_its_flags() {
     assert_eq!(passes.plan().put_count, 30);
 }
 
-/// Asserts that `--node-env` is repeatable, keeps each value whole (it may hold `=` or be empty),
-/// is none by default, and that a value with no `=` or with an empty key is refused, as are the
-/// heap pass's flags that are 0 where they must not be, a list of readers with a zero or a word in
-/// it, and a pass that is not one.
+/// Asserts that the heap pass's flags that are 0 where they must not be, a list of readers with a
+/// zero or a word in it, and a pass that is not one are refused.
 #[test]
-fn the_node_env_is_pairs_and_the_heap_flags_are_refused_when_they_do_not_fit() {
-    assert!(parse(&["/root"]).unwrap().node_env().is_empty());
-    let args = parse(&[
-        "--node-env",
-        "A=b",
-        "--node-env",
-        "GLIBC_TUNABLES=glibc.malloc.arena_max=2",
-        "--node-env",
-        "EMPTY=",
-        "/root",
-    ])
-    .unwrap();
-    assert_eq!(
-        args.node_env(),
-        [
-            ("A".to_owned(), "b".to_owned()),
-            (
-                "GLIBC_TUNABLES".to_owned(),
-                "glibc.malloc.arena_max=2".to_owned()
-            ),
-            ("EMPTY".to_owned(), String::new()),
-        ]
-    );
-    for bad in ["novalue", "=value", ""] {
-        let refused = parse(&["/root", "--node-env", bad]).unwrap_err();
-        assert!(
-            refused.to_string().contains("is not KEY=VALUE with a key"),
-            "{bad:?}: {refused}"
-        );
-    }
+fn the_heap_flags_are_refused_when_they_do_not_fit() {
     for flags in [
         ["--heap-idle-secs", "0"],
         ["--sample-secs", "0"],
