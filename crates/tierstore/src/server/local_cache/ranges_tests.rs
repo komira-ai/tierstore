@@ -356,6 +356,11 @@ async fn five_cells(name: &str, change: impl FnOnce(&mut CacheConfig)) -> (Front
         config.whole_limit = MIB;
         change(config);
     });
+    five_cells_of(front).await
+}
+
+/// The same over `front`, whose `whole_limit` is a MiB.
+async fn five_cells_of(front: Front) -> (Front, Vec<u8>) {
     let bytes = pattern(usize::try_from(16 * MIB + 77).unwrap());
     front.put("cas/b/large", &bytes).await;
     let (_, got) = front
@@ -387,6 +392,27 @@ async fn a_read_held_in_part_gives_the_held_part_then_the_rest_from_one_get_and_
     let (_, again) = front.range("cas/b/large", offset, len).await.unwrap();
     assert_eq!(again, slice(&bytes, offset, len));
     assert_eq!(front.logged.fetched(), fetched);
+}
+
+// Catches: a read-only cache that writes the rest of a range held in part into its entry, or
+// starts a fill, or answers with the held part alone.
+#[tokio::test]
+async fn a_read_only_cache_gives_a_range_held_in_part_then_the_rest_and_keeps_nothing() {
+    let front = Front::locked("ranges-part-read-only", |config| config.whole_limit = MIB);
+    let (front, bytes) = five_cells_of(front).await;
+    std::fs::remove_file(front.cache.inner.config.path.join(".lock")).unwrap();
+    assert_eq!(front.cache.tick().unwrap(), Tick::Lost);
+    assert_eq!(front.logged.fetched_bytes(), 5 * MIB);
+    let hits = read(&front.cache.counters().hits);
+    let (offset, len) = (9 * MIB + 10, 2 * MIB + 10);
+    let (_, got) = front.range("cas/b/large", offset, len).await.unwrap();
+    assert_eq!(got, slice(&bytes, offset, len));
+    assert_eq!(read(&front.cache.counters().hits), hits + 1);
+    // One GET, of the bytes past the held cells, and nothing more: the entry holds its five
+    // cells as before and no fill runs.
+    assert_eq!(front.logged.fetched().last(), Some(&(10 * MIB, MIB + 20)));
+    assert_eq!(front.logged.fetched_bytes(), 6 * MIB + 20);
+    assert!(front.holds_partial(5 * MIB));
 }
 
 // Catches: a read held in part whose rest comes from another object than the entry's: a body
@@ -603,9 +629,10 @@ async fn a_fill_whose_cache_loses_its_lock_while_it_reads_writes_nothing() {
     assert_eq!(front.cache.tick().unwrap(), Tick::Lost);
     gate.add_permits(1);
     wait_until("the fill ended", || !front.cache.inner.extents.filling()).await;
-    // The range recorded before is held; the bytes the fill read after are not.
+    // The range recorded before is held; the bytes the fill read after are not, and no object is
+    // whole.
     assert_eq!(front.cache.extents_held(), (1, 100));
-    assert_eq!(front.cache.held(), (0, 0));
+    assert_eq!(front.cache.held(), (100, 0));
 }
 
 // Catches: a fill that waits on, or reads without, a permit of `fill_socket_concurrency`.
@@ -662,7 +689,7 @@ async fn a_fill_whose_answer_ends_short_records_nothing() {
     gate.add_permits(1);
     wait_until("the fill ended", || !front.cache.inner.extents.filling()).await;
     assert_eq!(front.cache.extents_held(), (1, 100));
-    assert_eq!(front.cache.held(), (0, 0));
+    assert_eq!(front.cache.held(), (100, 0));
 }
 
 // Catches: a fill that records its bytes into an entry dropped while it read, as an entry made
