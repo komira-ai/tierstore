@@ -16,8 +16,9 @@ use objstore_s3::s3::{OpTimes, REQUEST_BOUNDS, RequestOp};
 
 use crate::Backend;
 
-/// The full name of the family and of its series, written out in the source; a test holds
-/// `docs/metrics.md` to them.
+/// The full name of the family and of its series, written out in the source, where the docs test
+/// (`server/docs_tests.rs`) finds the names `docs/metrics.md` gives; the metrics page test
+/// (`server/metrics_page_tests.rs`) holds the page to what `/metricz` renders.
 pub(crate) const REQUEST_SECONDS: &str = "tierstore_store_request_seconds";
 const REQUEST_SECONDS_BUCKET: &str = "tierstore_store_request_seconds_bucket";
 const REQUEST_SECONDS_SUM: &str = "tierstore_store_request_seconds_sum";

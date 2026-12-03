@@ -150,7 +150,9 @@ impl Sessions {
     }
 
     /// The keys of the session to sign a request with (module docs). The first call starts the
-    /// task that asks for the sessions, on the runtime of the request.
+    /// task that asks for the sessions, on the runtime of the request, and it is never started
+    /// again: a store is to be used on the runtime it first sent a request on, since when that
+    /// runtime shuts down the task ends with it, and every request after its session fails.
     ///
     /// # Errors
     /// The error of the CreateSession that failed last, when there is no session to sign with.

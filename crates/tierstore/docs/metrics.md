@@ -539,7 +539,7 @@ A storage node (one with a proxy) times every request its S3 client sends to eac
 from just before the request is signed until its answer's headers arrive, by store and operation:
 a request sent again after a failed one, a refused one and a CreateSession of a directory bucket
 of S3 Express One Zone each count once. A store that is not over S3 shows every series at zero.
-The family is on every process with a proxy, with a `# TYPE` line. It does not count the requests
+The family is on every process with a proxy (every `tierstore` binary is built with S3 stores), with a `# TYPE` line. It does not count the requests
 of a build node's cache to its upstream, nor those of a process with no proxy.
 
 | name | type | labels | what it says |
