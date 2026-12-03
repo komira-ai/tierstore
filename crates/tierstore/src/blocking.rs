@@ -351,13 +351,6 @@ pub(crate) fn spawn_work<T: Send + 'static>(
     slots().spawn(Lane::Work, work)
 }
 
-/// [`Slots::spawn`] with the lanes of this process, in the wait lane.
-pub(crate) fn spawn_wait<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Spawned<T> {
-    slots().spawn(Lane::Wait, work)
-}
-
 /// Why a call on a thread of its own gave no answer: the thread could not be started, or `work`
 /// panicked.
 #[derive(Debug, thiserror::Error)]

@@ -276,7 +276,6 @@ async fn the_process_has_one_set_of_lanes_and_its_calls_run_on_them() {
     assert_eq!(super::work(|| 1).await.unwrap(), 1);
     assert_eq!(super::wait(|| 2).await.unwrap(), 2);
     assert_eq!(super::spawn_work(|| 3).await.unwrap(), 3);
-    assert_eq!(super::spawn_wait(|| 4).await.unwrap(), 4);
 }
 
 /// Asserts that a call on a thread of its own runs on a thread of that name, in the caller's
