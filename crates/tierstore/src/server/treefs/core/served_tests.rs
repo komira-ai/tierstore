@@ -1,8 +1,8 @@
 //! The files of a tree the read path knows whose session is not open (a tree a process before
 //! this one placed, `core/served.rs`): the first open of one of its files opens the session, an
 //! open answered with no request of the cache is parked for it instead, a handle the process
-//! before gave out is made again as an open of the session, and a session that cannot be opened
-//! leaves the file to the path of a tree with no L2 sidecar.
+//! before gave out is made again as an open of the session, and an open of a file whose session
+//! cannot be opened fails with `EIO`, the read path keeping the source.
 
 use std::sync::Arc;
 
