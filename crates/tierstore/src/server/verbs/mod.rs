@@ -27,7 +27,7 @@ mod format_epoch;
 mod fs;
 mod gc_legacy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod mcp;
+pub(in crate::server) mod mcp;
 mod registrations;
 
 use std::ffi::OsString;

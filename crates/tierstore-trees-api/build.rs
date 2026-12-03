@@ -1,5 +1,5 @@
-//! Generates the messages, and the client and server stubs, of jobscheduler's `MountProvider`, which
-//! tierstore serves, from `proto/jobscheduler/provider/v1/provider.proto`.
+//! Generates the messages, and the client and server stubs, of the `MountProvider` tierstore serves,
+//! from `proto/tierstore/mount/v1/mount.proto`.
 //!
 //! The `.proto` is compiled by `protox`, a Rust implementation of `protoc`, so the build needs no
 //! `protoc` binary and downloads nothing. The client stub is generated with the `client` feature
@@ -33,7 +33,7 @@ fn out_dir() -> Result<PathBuf, &'static str> {
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=proto");
-    let protos = ["jobscheduler/provider/v1/provider.proto"];
+    let protos = ["tierstore/mount/v1/mount.proto"];
     let descriptors = protox::compile(protos, ["proto"])?;
     std::fs::write(
         out_dir()?.join("provider_descriptors.bin"),

@@ -92,10 +92,7 @@ async fn each_line_is_answered_in_order_until_the_input_ends() {
         .iter()
         .map(|tool| &tool["name"])
         .collect();
-    assert_eq!(
-        names,
-        [&json!("jobscheduler.provider.v1.MountProvider.Mount")]
-    );
+    assert_eq!(names, [&json!("tierstore.mount.v1.MountProvider.Mount")]);
     assert_eq!(answers[2]["error"]["code"], json!(-32_700));
     assert_eq!(answers[3]["result"], json!({}));
     assert!(served("").await.is_empty());
