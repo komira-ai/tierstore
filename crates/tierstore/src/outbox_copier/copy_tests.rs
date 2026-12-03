@@ -41,7 +41,7 @@ fn put(mode: WriteMode) -> Record {
     }))
 }
 
-fn store() -> (Arc<MemoryBackend>, FaultyBackend) {
+fn faulty_store() -> (Arc<MemoryBackend>, FaultyBackend) {
     let memory = Arc::new(MemoryBackend::new());
     let store = FaultyBackend::new(memory.clone());
     (memory, store)
@@ -84,12 +84,12 @@ fn judged(error: Error, retried: bool) -> Attempt {
 #[tokio::test]
 async fn each_failure_of_a_put_or_a_delete_is_retried_or_kept() {
     for (error, retried) in every_error() {
-        let (_, store) = store();
+        let (_, store) = faulty_store();
         store.fail_next_with(Op::Put, error.clone());
         let got = attempt(&store, &Same, &put(WriteMode::Replace)).await;
         assert_eq!(got, judged(error.clone(), retried), "put: {error:?}");
 
-        let (_, store) = store();
+        let (_, store) = faulty_store();
         store.fail_next_with(Op::Delete, error.clone());
         let got = attempt(&store, &Same, &record(Action::Delete)).await;
         let expected = match error {
@@ -106,7 +106,7 @@ async fn each_failure_of_a_put_or_a_delete_is_retried_or_kept() {
 async fn a_failed_head_or_read_back_of_a_key_found_upstream_is_retried() {
     let denied = Error::Denied("AccessDenied".to_owned());
     for op in [Op::Head, Op::Get] {
-        let (memory, store) = store();
+        let (memory, store) = faulty_store();
         let theirs = Bytes::from_static(b"theirs");
         crate::Backend::put(&*memory, "k", theirs).await.unwrap();
         store.fail_next_with(op, denied.clone());
@@ -118,7 +118,7 @@ async fn a_failed_head_or_read_back_of_a_key_found_upstream_is_retried() {
 /// A copy that is acknowledged passes as created, a put as a put and a delete as a delete.
 #[tokio::test]
 async fn an_acknowledged_copy_passes() {
-    let (memory, store) = store();
+    let (memory, store) = faulty_store();
     let got = attempt(&store, &Same, &put(WriteMode::Create)).await;
     assert_eq!(got, Attempt::Passed(Passed::Created));
     let stored = crate::Backend::get(&*memory, "k", None).await.unwrap();
