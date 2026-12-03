@@ -24,8 +24,9 @@ komira does not have a thing, the search is named.
   the same wire formats. It exports the same metric names. Section 5.1 lists them.
 - It serves the new names first and still accepts the old ones. It never ports a build-specific name as the primary
   name.
-- It shares the host with the jobs: a configured number of reactor workers, a CPU weight (reserved cores only if the
-  farm measurement of section 3.5 asks for them), and fixed memory pools that fit beside the jobs' memory.
+- It shares the host with the jobs: its workers run on komira's work-stealing runtime, never pinned; it keeps a CPU
+  weight (reserved cores only if the farm measurement of section 3.5 asks for them); and its fixed memory pools fit
+  beside the jobs' memory.
 - The reusable parts are komira packages: 24 reused as they are, 15 extended, 6 new (section 2.1).
 - tierstore keeps only tierstore logic, in about nine Mojo packages under `src/` (section 2.3).
 - The Rust workspace is deleted after the last node has run the Mojo binary for a set time (step T24).
@@ -130,7 +131,7 @@ Each row has one of five letters:
 | Package | What is added | Who else in komira gains |
 |---|---|---|
 | `libc` | New calls: `fdatasync`; `fallocate` with keep-size and punch-hole; `flock` with "held by another" as its own answer; `statvfs`; `sendmsg` and `recvmsg` with `SCM_RIGHTS`; `splice` and `F_SETPIPE_SZ`; an anonymous `mmap` (today `libc` maps files read-only, `komira_mmap_ro`). No komira library has these (`grep` of `src/` outside tests). Calls that exist only as private copies move here: `lstat` and the directory walk of `fs`'s private shim (`fs/_fs_shim.c`, which gives no modes and no symlink targets), `readlink` (`runtime_paths/paths.mojo`), the create-only `link` (`objectstore`'s shim), and the `AF_UNIX` socket and `socketpair` code that a `libc` test declares for itself. | the packages that hold those private copies; `udf_python`, which has its own `SCM_RIGHTS` code (`udf_python/wire.c`) |
-| `async_rt` | `UnixListener` and `UnixStream` with descriptor passing. A way to size the I/O lane by a configured count: `attach_io_workers(n)` takes any `n`, and each I/O worker has a bounded queue of 1024 tasks, but `engine_runtime_build` sizes the lane from the SMT sibling CPUs behind an opt-in flag, so the lane is empty on a small host without SMT. A submit call for blocking file work that returns the result, or "full" when the queue is full (today the spill prefetcher only posts and forgets). A `Sleeper` conformer that parks the task on the timer wheel. A sizing mode for a service (section 3.5): the worker count is a configured number or a share of the CPUs that `host_probe` reports (`CpuTopology`, which follows the cpuset and `cpu.max`), with pinning off. Today the caller passes `num_workers`, and the engine takes it from `HardwareTopology`, which counts the host's physical cores and ignores the cgroup. | every komira service that does blocking file work beside a reactor; any komira program that runs as a long-lived service on a shared host (`job_supervisor`, a future server) |
+| `async_rt` | `UnixListener` and `UnixStream` with descriptor passing. A way to size the I/O lane by a configured count: `attach_io_workers(n)` takes any `n`, and each I/O worker has a bounded queue of 1024 tasks, but `engine_runtime_build` sizes the lane from the SMT sibling CPUs behind an opt-in flag, so the lane is empty on a small host without SMT. A submit call for blocking file work that returns the result, or "full" when the queue is full (today the spill prefetcher only posts and forgets). A `Sleeper` conformer that parks the task on the timer wheel. The work-stealing runtime (section 3.5, step K24): a new runtime model, the `MODEL_WORK_STEALING` slot that `runtime/runtime_trait.mojo` reserves, designed in komira's `docs/design/work_stealing_runtime.md` (planned, not yet written). It is a separate runtime; the engine keeps `PerCoreAsyncRuntime`. | every komira service that does blocking file work beside a reactor; the work-stealing runtime: any komira program that runs as a long-lived service on a shared host (`job_supervisor`, a future server) |
 | `byte_buffer` | `BufferPool`: a fixed number of fixed-size `OwnedAlignedBuffer`s in one anonymous mapping, held in a `Slab` (rule M14). `lease()` returns `Optional` (empty means wait). A `PooledRegion` conformer of `MemoryRegion`, so a leased buffer can be shared as `SharedAlignedBuffer[PooledRegion]`; the last share returns it. `memory_region.mojo` lists a pinned page pool (`DmaMappedRegion`) as a future plug-point, and `shared_aligned_buffer.mojo` describes the same return: "the pool returns the page when the last shared buffer's Arc decrements to 0". `PooledRegion` follows that shape. | S3 and HTTP range reads, which use one `HeapRegion` per response today |
 | `containers` | `LruIndex`: a recency order with a byte budget and a count budget. | komira has five private LRU caches (`authz_live/decision_cache.mojo`, `dispatch_scan/scan_dedup_cache.mojo`, `http_client/session_cache.mojo`, `sdk_exec/plan_compile_cache.mojo`, `parquet/page_index_cache.mojo`) |
 | `hashing` | CRC-32C, one copy. | komira has four private copies (`parquet_codec`, `objectstore_gcs`, `kafka_server`, `gcp_secret_store`); each can move to it in its own komira pull request |
@@ -303,8 +304,8 @@ Every thread belongs to one lane. Each lane has a fixed size, set at start from 
 
 | Lane | Size | Runs | Never does |
 |---|---|---|---|
-| Reactor workers (`async_rt` `PerCoreAsyncRuntime`) | from tierstore's load, not from the core count: a new optional key, default 4 (section 3.5) | the S3 front, the mount provider, the NFS connections, upstream HTTP, the fetch engine, timers | a blocking system call on a file |
-| I/O lane (`async_rt`, extended) | fixed; a new optional key, default 16 | `pread`, `pwrite`, `fdatasync`, `fallocate`, `open`, `link`, `rename`, `unlink`, `statvfs`, directory scans, `resolve_host` | wait on the network |
+| Workers (`async_rt`, the work-stealing runtime of step K24) | the CPUs the process may use, from `host_probe`; never pinned; an idle worker parks (section 3.5) | the S3 front, the mount provider, the NFS connections, upstream HTTP, the fetch engine, timers | a blocking system call on a file |
+| I/O lane | the work-stealing runtime's fixed blocking pool, if its design provides one; else tierstore's fixed lane as now (`async_rt`, extended). Fixed either way; a new optional key, default 16 (open question 13) | `pread`, `pwrite`, `fdatasync`, `fallocate`, `open`, `link`, `rename`, `unlink`, `statvfs`, directory scans, `resolve_host` | wait on the network |
 | FUSE readers (`fuse`) | `fs.threads` (default 16, at most 252), as today | a blocking `read` of one cloned `/dev/fuse` descriptor; an answer from memory or from a present cell | wait on a fill, the network or a hash |
 | Hash lane | the Rust rule: `ceil(1.2 × target rate / core rate)`, from 1 to `min(cpus, 32)` | SHA-256 of 1 MiB cells | anything else |
 | Background | 2 | the journal committer, the evictor | |
@@ -319,13 +320,15 @@ A new configuration key is additive. The Rust release ignores it with its unknow
   and reads the next request. When the cells are present, an I/O worker reads them into a pooled buffer. It writes the
   reply to the descriptor that read the request (reply affinity, `tsfuse-kernel-findings.md` K1), and returns the
   buffer.
-- **An NFS request.** The connection lives on one reactor worker. A READ (at most 1 MiB, the `rtmax` of today) goes to the
-  I/O lane. A pending fill answers `NFS3ERR_JUKEBOX`, as today.
+- **An NFS request.** A connection is one task on the runtime. The task owns the socket and the connection's state, so
+  its replies go out in order. It is not fixed to a worker: when the socket is ready, any idle worker may resume it, so a
+  core that a job takes does not stall the connection. A READ (at most 1 MiB, the `rtmax` of today) goes to the I/O
+  lane. A pending fill answers `NFS3ERR_JUKEBOX`, as today.
 - **An S3 GET.** The front streams the object in 1 MiB pieces with one piece of read-ahead, as today
-  (`local_cache/stream.rs`). Each piece is a pooled buffer, read on the I/O lane and sent on the reactor.
+  (`local_cache/stream.rs`). Each piece is a pooled buffer, read on the I/O lane and sent by a worker.
 - **An S3 PUT.** The streamed request body (the `http_server` extension) is read into pooled buffers. Each piece is
   hashed and written once (rule B16).
-- **A full queue** is back-pressure, not a new thread. A reactor task waits. A request that can be refused gets the
+- **A full queue** is back-pressure, not a new thread. A task waits. A request that can be refused gets the
   answer it gets today: 503 `SlowDown` on the S3 front, `EAGAIN` or a wait on FUSE.
 
 ### 3.4 Buffers: pooled by construction
@@ -347,10 +350,14 @@ like that. tierstore shares every CPU with the jobs, and the jobs' slice may tak
 `jobscheduler.slice`; jobscheduler books at most `memory_schedulable_percent`, default 90%, of that). No komira program
 has yet run as a long-lived service beside many other processes. So the Mojo tierstore sizes itself as a service.
 
-**How many reactor workers.** tierstore mostly waits on disk and on the network. Its CPU work on the reactor is HTTP and
-SigV4 parsing, CRC-32C and copies into pooled buffers. SHA-256 runs on the hash lane, and file calls run on the I/O lane.
-So the reactor count comes from the load, not from the cores: a new optional key, default 4, and the measurement below
-checks it. The Rust release uses one tokio worker per core today (`server/cli.rs`), so this is fewer threads, not more.
+**Which runtime, and how many workers.** komira's `PerCoreAsyncRuntime` fixes each task to the worker that started it.
+On a shared host that fails: when a job takes one worker's core, every connection of that worker stalls, while other
+workers sit idle. A small fixed count makes it worse, not better: with 4 workers, a quarter of the connections stall
+each time one core goes to a job. So tierstore runs on a different runtime: komira's work-stealing runtime, in the
+style of tokio, where an idle worker takes ready tasks from a busy one. Its workers are as many as the CPUs the process
+may use (`host_probe`), are never pinned, and park when idle, so an idle tierstore costs no CPU. The engine keeps
+`PerCoreAsyncRuntime`. tierstore mostly waits on disk and on the network; its CPU work on the workers is HTTP and SigV4
+parsing, CRC-32C and copies into pooled buffers, while SHA-256 runs on the hash lane and file calls on the I/O lane.
 
 **The options for its CPU share.**
 
@@ -360,20 +367,23 @@ checks it. The Rust release uses one tokio worker per core today (`server/cli.rs
    turn, and its latency grows with the number of runnable job threads.
 2. **Reserved cores.** `AllowedCPUs=` on `jobscheduler.slice` leaves some cores out of the jobs, and tierstore's unit
    runs on those cores. The jobscheduler agent counts the CPUs its own process may use (`Cpus_allowed_list` and
-   `cpu.max`, in komira-ai/jobscheduler `crates/js-agent/src/container.rs`), so the host offers the smaller count, and placement books less.
-   jobscheduler has no setting for this today; it is a unit setting of hostkeeper's host package.
-3. **Both.** Reserved cores for the reactor, and the weight for the rest of the lanes.
+   `cpu.max`, in komira-ai/jobscheduler `crates/js-agent/src/container.rs`), so the host offers the smaller count, and
+   placement books less. jobscheduler has no setting for this today; it is a unit setting of hostkeeper's host package.
+3. **Both.** Reserved cores for the workers, and the weight for the rest of the lanes.
 
 **Recommendation.** Keep option 1 for the first switch: it costs the jobs no core, and it is what the Rust release runs
-with. Move to option 3 only if the measurement fails. The measurement is a Buck2 target that runs on the farm: on one
-cache node, every core busy with jobs, it reads trees through the mount and objects through the S3 front, and it
-reports tierstore's p99 read latency with the weight only, and with two reserved cores. The bound is open question 11.
+with. Move to option 3 only if the measurement fails. The measurement is a Buck2 target that runs on the farm, against
+the Mojo tierstore on the work-stealing runtime: on one cache node, every core busy with jobs, it reads trees through
+the mount and objects through the S3 front, and it reports tierstore's p99 read latency with the weight only, and with
+two reserved cores. The bound is open question 11.
 
-**The mechanism is komira's, not tierstore's.** The sizing mode is an `async_rt` extension (section 2.1, step K6b): a
-service passes either a worker count or a CPU share. The runtime reads the CPUs the process may use through
-`host_probe` (`CpuTopology`, which already follows the cpuset and the `cpu.max` quota) and leaves pinning off (the
-default of `EnginePlacement`). If option 2 is chosen, the cpuset of the unit is the only change; the runtime sees fewer
-CPUs and needs no code. tierstore only sets the numbers in its node file.
+**The runtime is komira's, not tierstore's.** The owner decided that komira's runtime, as built, owns a whole host or
+a whole VM and is not cooperative. A long-lived service beside other processes needs a work-stealing runtime instead
+of pinned cores. That runtime is komira work, designed in komira's `docs/design/work_stealing_runtime.md` (planned, not
+yet written). It fills the `MODEL_WORK_STEALING` slot that `async_rt/runtime/runtime_trait.mojo` reserves. This page does not design it. tierstore only needs what is above: as
+many workers as the CPUs the process may use, read through `host_probe` (`CpuTopology`, which already follows the
+cpuset and the `cpu.max` quota), no pinning, and parking when idle. If option 2 is chosen, the cpuset of the unit is
+the only change: the runtime sees fewer CPUs and needs no code.
 
 **Memory.** The fixed pools of 3.4 are tierstore's memory, and they live outside the jobs' 85%. That 15% also holds
 the other storage services and the kernel. jobscheduler's host runbook (komira-ai/jobscheduler,
@@ -531,6 +541,10 @@ Some checks cannot run in a pull request: the black-box cases need `/dev/fuse` (
 `tierstore-mac-check` needs a Mac (rule B9). These checks are marked "beta" below. They run on the merged commit, beside
 `beta.yml`, and they are the gate of section 5.3. They do not replace the unit tests of the step.
 
+Step K24, the work-stealing runtime, is a need of T4 and of every server step after it. The komira package steps,
+`tierstore tree put` (T1, a client tool), the configuration (T2), the upstream (T3) and the cache stores (T6 to T9) do
+not wait for it.
+
 A komira test that reads a tierstore fixture uses a copy of it, checked in to the komira package. The copy names its
 origin path in this repository and its SHA-256. komira never reads this repository at build time.
 
@@ -551,7 +565,6 @@ up measures both forms against the same directory bucket.
 | K4 | `libc`: `fdatasync`, `fallocate`, `flock`, `statvfs`, create-only `link`, `lstat`, `readlink`, the directory walk, anonymous `mmap` | — | on scratch files: a punched hole reads zeros and keeps the size; a second `flock` answers "held"; `link` over a name answers "exists" |
 | K5 | `libc`: Unix sockets, `SCM_RIGHTS`, `socketpair`, `splice`, pipe size | — | a descriptor sent over a socketpair reads the same file; a frame with no descriptor gets none |
 | K6 | `async_rt`: `UnixListener` and `UnixStream`; the fixed I/O lane with a bounded queue; the parking `Sleeper` | K3, K5 | the lane has exactly N threads after M submissions; a full queue answers "full"; the sleeper wakes on the manual clock |
-| K6b | `async_rt`: the sizing mode for a service: a configured worker count or a CPU share, read through `host_probe`, pinning off | K6 | on a fake topology: a share of 0.5 of 8 allowed CPUs gives 4 workers; a count above the allowed CPUs is refused at start; a share of 2 allowed CPUs gives at most 2 workers and at least 1; no worker is pinned |
 | K7 | `byte_buffer`: `BufferPool` and `PooledRegion` | K4 | `lease()` on an empty pool answers none; the last share returns the buffer; the pool never maps more than its size |
 | K8 | `containers`: `LruIndex` | — | eviction order; the byte budget and the count budget each hold |
 | K9 | `toml`: new package | — | TOML conformance vectors, checked in to the package; a duplicate key and a bad escape are refused with the line number |
@@ -572,6 +585,7 @@ up measures both forms against the same directory bucket.
 | K21c | `fuse`: the read path and the takeover of a live descriptor | K6, K21b | on a socketpair: a reply goes to the descriptor that read the request; a request past the pool waits and is not dropped |
 | K22 | `nfs3_server`: new package | K6 | RPC frames captured from tierstore's NFS wire client; a READ past the end answers EOF |
 | K23 | `supervisor`: `run_with_timeout` | — | a command past its limit is killed with its group; output past the cap is cut and the cut is reported |
+| K24 | `async_rt`: the work-stealing runtime, per komira's `docs/design/work_stealing_runtime.md` (planned, not yet written) | — | the tests that design names |
 
 ### 6.2 tierstore
 
@@ -581,29 +595,29 @@ up measures both forms against the same directory bucket.
 | T1 | `tierstore tree put <dir>` in Mojo: walk the folder, write the records and lists to the folder that `[content_addressed]` names (default `.tierstore/`), print the tree id | K1, K4, K9, K13, K15a, K16, K17, T0 | the tree id of a fixture folder equals the Rust encoder's; a second put writes nothing; modes and symlinks survive; a bad name is refused |
 | T2 | `tierstore_config` and `--check-config` | K9 | the `--check-config` runs of 5.3 item 4; the unknown-key warning, word for word; a secret-like key is refused; `[hot_store]` is refused by name; an old name and its new name load to the same settings; pools that add up past the memory limit of 3.5 are refused |
 | T3 | `tierstore_upstream` | K8, K11, K15b | the `objstore-s3` behaviour tests, ported: cut-put repair, abort retry, failover |
-| T4 | `tierstore_service`: start, the listeners, drain, and the lane and pool sizes of section 3 | K6, K6b, K7, T2 | a full I/O lane answers "busy" and does not grow; drain finishes the running requests and refuses new ones; a pool larger than the node's limit is refused at start |
-| T5 | The S3 front with no cache (pass-through) | K7, K20, T2, T3, T4 | reserved prefixes; a key under `pins/` is an ordinary object; beta: the Rust `objstore-conformance` runner against the Mojo front |
+| T4 | `tierstore_service`: start, the listeners, drain, and the lane and pool sizes of section 3 | K6, K7, K24, T2 | a full I/O lane answers "busy" and does not grow; drain finishes the running requests and refuses new ones; a pool larger than the node's limit is refused at start |
+| T5 | The S3 front with no cache (pass-through) | K7, K20, K24, T2, T3, T4 | reserved prefixes; a key under `pins/` is an ordinary object; beta: the Rust `objstore-conformance` runner against the Mojo front |
 | T6 | `tierstore_cache`: the entry store | K1, K3, K4, K7 | the `packs-v2` paths of a hash; a short `.pack` is refused; the `packs-v2` row in `docs/stored-formats.md` |
 | T7 | `tierstore_cache`: the journal | T6 | the journal's golden bytes; a crash at every step of the fake file system |
 | T8 | `tierstore_cache`: the evictor and admission | K8, T7 | the byte and count budgets hold; a held entry is not evicted; the `obj/` saved index fixtures load |
 | T9 | `tierstore_cache`: the hash lane and the tree store | K6, T8 | the lane hashes with a fixed thread count; the tree-store files, read by the Rust release |
-| T10 | `tierstore_fetch` | K3, K7, K17, T3, T9 | the engine's tests on the manual clock: single flight, hedges, the dirty-byte gate, the lost path |
-| T11 | The mount provider | K6, K17, K19, T1, T4, T10 | the provider's Prepare, Mount and Release, under `tierstore.mount.v1` and under `jobscheduler.provider.v1` |
-| T12 | `tierstore_trees`: the tree core | T2, T4, T11 | lookup, readdir and read on a fixture tree; a version 1 manifest attaches |
-| T13 | `tierstore_fs`: the FUSE adapter | K21a, K21b, K21c, T12 | the adapter's replies on a fake channel; beta: black-box `start-without-fs`, `t1-cycles`, `t2-placements`, `t3-stall`, `restart` against the Mojo binary |
-| T14 | The put directory and the put ingest | T13 | the put journal fixtures; a put survives a restart |
-| T15 | The NFS front (macOS) | K22, K23, T13 | the front's replies to the captured frames; beta: `tierstore-mac-check` against the Mojo binary |
-| T16 | The metric families and `/metricz` | K10, T4, T5 | the families of `/metricz` equal those of `docs/metrics.md` |
+| T10 | `tierstore_fetch` | K3, K7, K17, K24, T3, T9 | the engine's tests on the manual clock: single flight, hedges, the dirty-byte gate, the lost path |
+| T11 | The mount provider | K6, K17, K19, K24, T1, T4, T10 | the provider's Prepare, Mount and Release, under `tierstore.mount.v1` and under `jobscheduler.provider.v1` |
+| T12 | `tierstore_trees`: the tree core | K24, T2, T4, T11 | lookup, readdir and read on a fixture tree; a version 1 manifest attaches |
+| T13 | `tierstore_fs`: the FUSE adapter | K21a, K21b, K21c, K24, T12 | the adapter's replies on a fake channel; beta: black-box `start-without-fs`, `t1-cycles`, `t2-placements`, `t3-stall`, `restart` against the Mojo binary |
+| T14 | The put directory and the put ingest | K24, T13 | the put journal fixtures; a put survives a restart |
+| T15 | The NFS front (macOS) | K22, K23, K24, T13 | the front's replies to the captured frames; beta: `tierstore-mac-check` against the Mojo binary |
+| T16 | The metric families and `/metricz` | K10, K24, T4, T5 | the families of `/metricz` equal those of `docs/metrics.md` |
 | T17 | The black-box driver: `--tierstore-from` and `--tierstore-to` (Rust) | — | the `switch` case with both flags on the Rust binary passes; a missing binary is refused by name |
-| T18 | `update-hook` and `config-hook` in Mojo | K23, T2, T5, T14 | the hook-record fixtures; `prepare` on an `fs` node with no hand-over words refuses with `mode_unsupported` |
-| T19 | Packaging and the capability words (restart mode) | T13, T16, T18 | the units' command line parses; `--capabilities` lists no hand-over word; beta: the switch case Rust to Mojo and back by restart |
-| T20 | The hand-over: offer and take, and adoption from the descriptor store | K5, T19 | the `take 1` fixtures; beta: the switch case in hand-over mode, both ways |
+| T18 | `update-hook` and `config-hook` in Mojo | K23, K24, T2, T5, T14 | the hook-record fixtures; `prepare` on an `fs` node with no hand-over words refuses with `mode_unsupported` |
+| T19 | Packaging and the capability words (restart mode) | K24, T13, T16, T18 | the units' command line parses; `--capabilities` lists no hand-over word; beta: the switch case Rust to Mojo and back by restart |
+| T20 | The hand-over: offer and take, and adoption from the descriptor store | K5, K24, T19 | the `take 1` fixtures; beta: the switch case in hand-over mode, both ways |
 | T21 | The first switch of a drained node: an operator step, not a pull request | T19, T26, komira-ai/tierstore#493 | the gate of 5.3 on that release |
-| T22 | Write-behind: the outbox's lane files, index and copier, and the ack levels, after the Rust slices merge | T3, T8, T10 | the lane-file fixtures of the Rust slices; a prefix that no node owns is refused for write-behind |
-| T23 | The rest of the verbs (`mount <id> <path>`, `mcp stdio`, `attachments`, `gc`) | T2, T8, T11, T13 | each verb's reference page holds; `mount` of an unknown id is refused |
+| T22 | Write-behind: the outbox's lane files, index and copier, and the ack levels, after the Rust slices merge | K24, T3, T8, T10 | the lane-file fixtures of the Rust slices; a prefix that no node owns is refused for write-behind |
+| T23 | The rest of the verbs (`mount <id> <path>`, `mcp stdio`, `attachments`, `gc`) | K24, T2, T8, T11, T13 | each verb's reference page holds; `mount` of an unknown id is refused |
 | T24 | Delete the Rust crates, after every node has run the Mojo binary for a set time | all | a deletion with no test of its own: the gate of 5.3 passes with no Rust crate left except the black-box driver and `xtask`, and the supersession check (rule B22) |
-| T25 | The reworked hot tier: waits on its design | T3, T8, T22, that design | the tests that design names |
-| T26 | The farm measurement of 3.5: p99 read latency with every core busy, weight only and with reserved cores (a Buck2 target on the farm) | T5, T13 | a measurement, not a test (rule T10): the target reports both latencies, and the owner compares them with the bound of open question 11; its own unit tests check the report format on a fake run |
+| T25 | The reworked hot tier: waits on its design | K24, T3, T8, T22, that design | the tests that design names |
+| T26 | The farm measurement of 3.5: p99 read latency with every core busy, weight only and with reserved cores (a Buck2 target on the farm) | K24, T5, T13 | a measurement, not a test (rule T10): the target reports both latencies, and the owner compares them with the bound of open question 11; its own unit tests check the report format on a fake run |
 
 The OCI front and the `dir` tier come after T24, each one only if it is wanted. T26 runs before step T21 switches the
 first node.
@@ -632,8 +646,9 @@ first node.
   clean-up, write-behind, the read-buffer fixes) is ported with that step.
 - **D13.** The Mojo binary serves the new names (`tierstore.mount.v1`, cache node, client) and accepts the old ones. It
   never ports a build-specific name as the primary one.
-- **D14.** tierstore sizes itself as a service on a shared host: reactor workers from its load (default 4), today's
-  CPU weight, and pools that fit outside the jobs' memory. The sizing mode is komira's (`async_rt`, step K6b).
+- **D14.** tierstore runs as a service on a shared host: on komira's work-stealing runtime (step K24), with as many
+  unpinned workers as the CPUs it may use, today's CPU weight, and pools that fit outside the jobs' memory. The engine
+  keeps `PerCoreAsyncRuntime`.
 
 ## 8. Open questions
 
@@ -649,6 +664,7 @@ first node.
 10. Does the first Mojo Mac release switch by restart, which drops the NFS mount, or wait for the exec hand-over?
 11. What p99 read latency, with every core busy, is good enough to keep the weight only and reserve no cores (3.5)?
 12. Does the hand-over (step T20) land before the first switch, or do the first switches stay restarts of drained nodes?
+13. Do the I/O lane and the FUSE readers become the work-stealing runtime's blocking pool? komira's design answers it.
 
 ## Appendix: how the numbers were measured
 
