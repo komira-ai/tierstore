@@ -171,6 +171,7 @@ pub async fn run_handing(
     built.server.proxy = Some(Arc::clone(&proxy));
     let oci_backend: Arc<dyn Backend> = proxy.clone();
     let listen = built.server.listen;
+    built.server.blocking = Some(Arc::clone(crate::blocking::slots()));
     let server = Server::with_process(proxy, built.server, Source::own());
     let Bound {
         s3: listeners,

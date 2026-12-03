@@ -195,10 +195,10 @@ pub(super) async fn run(shared: Arc<Shared>, job: Job) {
     let queued = if lazy {
         None
     } else {
-        // Grouping sorts every span of the tree: on a blocking thread, as the walk was. A grouping
+        // Grouping sorts every span of the tree: in the work lane, as the walk was. A grouping
         // that panicked queues nothing, as a tree whose reads do not fit.
         let reads = made.reads;
-        let grouped = tokio::task::spawn_blocking(move || reads.groups()).await;
+        let grouped = crate::blocking::work(move || reads.groups()).await;
         let room = shared.settings.max_queued_bytes;
         grouped
             .ok()
@@ -269,11 +269,11 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
         shared.store.clone(),
         shared.cache.clone(),
     );
-    // What the blocking thread made, what to read of it, and when the parse ended, on the cache's
+    // What the work-lane call made, what to read of it, and when the parse ended, on the cache's
     // clock.
     // The L2 list of a tree read from its sidecar comes last.
     type Placed = (Created, Reads, u64, Option<Arc<TreeListL2<Vec<u8>>>>);
-    let made = tokio::task::spawn_blocking(move || -> Result<Placed, Stage> {
+    let made = crate::blocking::work(move || -> Result<Placed, Stage> {
         let limits = store.config().limits();
         let (list, l2) = match read {
             Read::Sidecar(fetched) => {

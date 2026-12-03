@@ -70,6 +70,30 @@ A multipart upload is made in the hot tier whenever it has room, like a put, and
 - **ListMultipartUploads** lists the uploads of both tiers, the cold tier's uploads of a key before the hot tier's. A janitor with a GC key lists and aborts them by the ids it is given.
 - **During an update** a client that began an upload on a node of this release and sends a part to a node that still runs the release before is answered `NoSuchUpload` (that release does not know the prefix), and starts the upload again. An upload that began on the release before goes on on this one.
 
+## Pin index entries
+
+A download pinned by a hash other than SHA-256 (a `sha512` or `sha1` pin) is found through an
+entry of the pin index: the key `pins/<kind>/<hex>` (or the same under `ns/shared/` or
+`ns/private/<principal>/`), whose body is the 64 lower-case hex digits of the SHA-256 of the
+downloaded blob, which is stored as `cas/l/<those digits>`. Write the blob first, then the entry:
+
+```sh
+aws s3api put-object --bucket tierstore --key cas/l/<sha256> --body archive.tar.gz
+aws s3api put-object --bucket tierstore --key pins/sha512/<sha512 hex> --body sha256.txt
+```
+
+where `sha256.txt` holds the 64 digits and no newline. The front stores the entry only once it has
+read the blob and hashed it with the pin's own hash, whatever key signs the write:
+
+- a key under `pins/` that is not `pins/<sha1|sha256|sha512>/<lower-case hex of that hash>`, or a body that is not 64 lower-case hex digits: 400 `InvalidArgument`;
+- a copy, a multipart upload or a `PUT` with `If-Match`: 400 `InvalidRequest`; an entry is written by one `PUT` and never replaced;
+- a blob that is not in the store, that is longer than `server.pin_verify_max_bytes`, or whose hash is not the pin: 409 `PinNotVerified`, and nothing is stored.
+
+An entry is create-only with or without `If-None-Match: *`. Writing the value the key holds again
+is answered 200 and changes nothing, so two fetchers of one download may both write it; another
+value is 412 `PreconditionFailed`. A `sha256` pin is its own blob's key and needs no entry; one is
+taken all the same when the blob hashes to it.
+
 ## What a full disk does
 
 A `dir` hot tier whose disk is out of space, or an `s3` hot tier that answers 507, is a full hot tier: the put that met it goes to the cold tier where nothing of its body was taken yet, and the tier is taken to be full for a moment. A put that had already streamed some of its body into the hot tier fails, and the client's retry goes to the cold tier. Reads use both tiers throughout. The hot tier is used again once the usage falls. An object written straight to the cold tier has its entry like any other, and the reconciler finds it in the cold tier and has nothing to copy.
@@ -525,6 +549,8 @@ After that the hot bucket and the marks bucket are read by nothing; delete them 
 ## Metrics
 
 `GET /metricz` on the S3 listener (unsigned) answers 200 in the Prometheus text format. It has the hit, miss, byte and cold-read counters of the hot and cold tiers, the counters of the OCI read front, such as `tierstore_oci_requests_total`, and the counters of the cache of a build node with, on a node that serves jobscheduler's mount provider, the histogram of each job's time from its request to its start (`tierstore_request_to_start_seconds`, not in a release yet) and the time of each attach of a tree on a lookup of `tierstore fs`, where its manifests came from and the levels and rounds of fills of each read (`tierstore_fs_tree_attach_seconds`, `tierstore_fs_manifest_fetch_total`, `tierstore_fs_manifest_fill_seconds`, `tierstore_fs_tree_levels_total` and `tierstore_fs_tree_fill_rounds_total`, which the mount reports to the node) and the node's own time for each fill of a manifest (`tierstore_cache_manifest_fill_seconds`) and the cache files each mount holds open and its opens that failed for lack of descriptors (`tierstore_fs_cache_descriptors` and `tierstore_fs_open_descriptor_failures_total`, which the mount reports too) and the time of each open of a file of a tree, from its request to its answer, by `outcome` (`ok`, `error`) and `source` (`cached`, or `filled` when the open waited for the node to fill the file), and the opens waiting for an answer (`tierstore_fs_open_seconds`, a histogram, and `tierstore_fs_opens_waiting`, a gauge, reported the same way) and the tree lists each mount holds mapped, their bytes and its cap, and the lists it released and mapped past the cap (`tierstore_fs_tree_lists_mapped`, `tierstore_fs_tree_list_mapped_bytes`, `tierstore_fs_tree_list_ram_bytes`, `tierstore_fs_tree_list_releases_total` and `tierstore_fs_tree_list_over_cap_total`, reported the same way) and the time of each request of the mount's frontend by its kind (`tierstore_fs_request_seconds`, reported the same way) and the time of each attach of a tree for a run with its fetch, flatten and append, and of each detach of a run (`tierstore_fs_run_attach_seconds`, `tierstore_fs_run_attach_part_seconds` and `tierstore_fs_run_detach_seconds`, reported the same way), and the time of each commit of the put directory with its wait, hash, upload and record (`tierstore_fs_put_commit_seconds` and `tierstore_fs_put_commit_part_seconds`, which the file system reports, not in a release yet), and the puts of an object on the S3 listener that failed, by reason, and the objects of the wrong length the cache's S3 upstream was left with by its puts that got no answer (`tierstore_s3_put_failures_total` and `tierstore_cache_upstream_short_objects_total`, not in a release yet) and the aborts of the upstream's multipart uploads that failed and are kept to be sent again, and those dropped (`tierstore_cache_upstream_failed_aborts` and `tierstore_cache_upstream_failed_aborts_dropped_total`, not in a release yet) and, on a node that serves the mount provider, the trees it refused as not mountable through tierstore, by reason, the preparations that found no L2 sidecar and the trees it placed from their list for want of one (`tierstore_list_refused_total`, `tierstore_l2_sidecar_missing_total` and `tierstore_l2_sidecar_fallback_total`, not in a release yet), and its answers `UNAVAILABLE` by reason (`tierstore_provider_unavailable_total`, not in a release yet) and the sources it holds, its preparations that hold a turn and the `Prepare` calls it refused at the bound of its sources (`tierstore_provider_sources`, `tierstore_provider_preparing` and `tierstore_provider_prepare_refused_total`, not in a release yet), and the S3 front's connections open, reads and bodies in flight and reads refused (`tierstore_s3_connections_open`, `tierstore_s3_reads_in_flight`, `tierstore_s3_bodies_in_flight` and `tierstore_s3_reads_refused_total`, not in a release yet), all named `tierstore_` and a word; on a build node with a read path (over an `s3` cold store, with `[cache]` or without it), the families of its read path follow the cache's counters; without an `oci` interface it says the front is not enabled, and a node with no cache says so on a line of its own. The full list of metric names, their labels and queries to alert on is in [metrics](metrics.md).
+
+The blocking calls of the process have their own gauges on every node: the blocking threads that run and their limit, `server.max_blocking_threads` (`tierstore_blocking_threads`, `tierstore_blocking_threads_limit`), and the calls of each lane that run, wait and may run at once (`tierstore_blocking_calls_running`, `tierstore_blocking_calls_waiting` and `tierstore_blocking_calls_limit`), not in a release yet.
 
 ## Handing out read URLs
 

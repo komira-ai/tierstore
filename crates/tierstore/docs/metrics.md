@@ -564,6 +564,32 @@ The control socket of the hand-off (`server.handoff_socket`) bounds its open con
 | `tierstore_handoff_sessions_full_total` | counter | none | the times the control socket stopped accepting because 16 were open; a connection that comes meanwhile waits in its listen queue and is served when one ends |
 | `tierstore_handoff_sessions_expired_total` | counter | none | the conversations closed because the peer was silent: 30 seconds with no request, or 5 minutes with no answer to the offer |
 
+### The blocking calls of the process
+
+The process runs at most `server.max_blocking_threads` (64) blocking threads, the threads that
+read, write, hash and sync files, where tokio's default is 512. Each blocking call of tierstore
+first takes a slot of a lane: `work`, half the threads, for a call that does its own work and
+waits for nothing else; `wait`, a quarter, for a call that waits for other work of the process
+while it holds its thread (a fill or a lookup of the NFS frontend, a write of a `dir` tier that
+waits for the lock of its entry). The rest are for the calls of `tokio::fs` and a few calls made
+once at a start or a hand-over. A call past the slots of its lane waits for one, holding no
+thread; none is refused. Every process with an S3 front has these series.
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_blocking_threads` | gauge | none | the blocking threads of the process that run now, busy or idle (an idle one ends after 10 seconds); never more than the limit |
+| `tierstore_blocking_threads_limit` | gauge | none | the most that may run, `server.max_blocking_threads` as the process started with it |
+| `tierstore_blocking_calls_running` | gauge | `lane` (`work`, `wait`) | the blocking calls that hold a slot of the lane now |
+| `tierstore_blocking_calls_waiting` | gauge | `lane` (`work`, `wait`) | the blocking calls that wait for a slot of the lane now |
+| `tierstore_blocking_calls_limit` | gauge | `lane` (`work`, `wait`) | the slots of the lane: half `server.max_blocking_threads` for `work`, a quarter for `wait` |
+
+```promql
+# Blocking calls queue for a slot: the disk, or a fill the calls wait for, is the limit.
+tierstore_blocking_calls_waiting > 0
+# A lane in full use: its next calls wait.
+tierstore_blocking_calls_running >= tierstore_blocking_calls_limit
+```
+
 ### The process
 
 The `/metricz` of the `tierstore` binary has the process's own figures, after the families of
