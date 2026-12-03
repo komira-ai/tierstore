@@ -781,14 +781,12 @@ impl Inner {
     }
 
     /// Starts the fill of the whole object of `key` on a task of its own, after a copy whose MD5
-    /// is not its tag, unless the cache holds it or a fill of it runs (a busy pool is counted,
-    /// see `join_or_start`).
+    /// is not its tag, unless the cache holds it (a busy pool is counted, see `join_or_start`).
     fn fill_whole(self: &Arc<Self>, key: &str, name: &Name) {
-        // A fill that runs is not joined (the join would be counted); one in the index is not
-        // started again (`join_or_start`).
-        if self.read_write() && !locked(&self.flights).contains_key(&name.hex) {
-            drop(self.join_or_start(key, name, Plan::Object, Class::S3));
-        }
+        // The copy's place was given back just before: a fill that took it since is joined, and
+        // one in the index is not started again (`join_or_start`). The copy was kept only while
+        // the cache owned its directory, and a fill that finds the lock lost makes no file.
+        drop(self.join_or_start(key, name, Plan::Object, Class::S3));
     }
 }
 

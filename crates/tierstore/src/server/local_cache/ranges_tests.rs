@@ -10,6 +10,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -20,7 +21,7 @@ use crate::server::local_cache::layout::name_of;
 use crate::server::local_cache::metrics::read;
 use crate::server::local_cache::stream::whole;
 use crate::server::local_cache::testing::{Rig, pattern, wait_until};
-use crate::server::local_cache::{CacheConfig, LocalCache};
+use crate::server::local_cache::{CacheConfig, LocalCache, Tick};
 use crate::{
     Backend, ByteRange, Error, Listed, MemoryBackend, Meta, Opened, ReadBody, Span, Window,
 };
@@ -153,6 +154,15 @@ struct Front {
 
 impl Front {
     fn with(name: &str, change: impl FnOnce(&mut CacheConfig)) -> Self {
+        Self::on(name, change, false)
+    }
+
+    /// The same over a cache that holds the lock of its directory, which a test can take away.
+    fn locked(name: &str, change: impl FnOnce(&mut CacheConfig)) -> Self {
+        Self::on(name, change, true)
+    }
+
+    fn on(name: &str, change: impl FnOnce(&mut CacheConfig), locked: bool) -> Self {
         let rig = Rig::new(name);
         let mut config = CacheConfig::new(
             rig.dir.path().join("front"),
@@ -162,8 +172,12 @@ impl Front {
         change(&mut config);
         let logged = Arc::new(Logged::default());
         let upstream: Arc<dyn Backend> = logged.clone();
-        let cache = LocalCache::open(config, upstream, rig.disk.clone(), rig.clock.clone())
-            .expect("a cache");
+        let open = if locked {
+            LocalCache::open_locked
+        } else {
+            LocalCache::open
+        };
+        let cache = open(config, upstream, rig.disk.clone(), rig.clock.clone()).expect("a cache");
         Self {
             _rig: rig,
             logged,
@@ -572,6 +586,83 @@ async fn a_range_whose_key_is_written_through_the_cache_while_it_is_read_keeps_n
     assert!(front.holds_partial(0));
     assert_eq!(front.cache.held(), (0, 0));
     assert_eq!(front.logged.fetched(), vec![(1000, 100)]);
+}
+
+// Catches: a fill that writes into the directory after the cache lost its lock to another.
+#[tokio::test]
+async fn a_fill_whose_cache_loses_its_lock_while_it_reads_writes_nothing() {
+    let front = Front::locked("ranges-lost", |_| {});
+    front.put("cas/b/obj", &pattern(3000)).await;
+    let gate = front.logged.hold_read(1);
+    let _ = front.range("cas/b/obj", 1000, 100).await.unwrap();
+    wait_until("the fill asked for the rest", || {
+        front.logged.parked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    std::fs::remove_file(front.cache.inner.config.path.join(".lock")).unwrap();
+    assert_eq!(front.cache.tick().unwrap(), Tick::Lost);
+    gate.add_permits(1);
+    wait_until("the fill ended", || !front.cache.inner.extents.filling()).await;
+    // The range recorded before is held; the bytes the fill read after are not.
+    assert_eq!(front.cache.extents_held(), (1, 100));
+    assert_eq!(front.cache.held(), (0, 0));
+}
+
+// Catches: a fill that waits on, or reads without, a permit of `fill_socket_concurrency`.
+#[tokio::test]
+async fn a_fill_with_no_socket_free_reads_nothing_and_keeps_the_range() {
+    let front = Front::with("ranges-busy", |config| {
+        config.fill_socket_concurrency = 1;
+        config.fill_socket_wait = Duration::ZERO;
+    });
+    let bytes = pattern(3000);
+    front.put("cas/b/obj", &bytes).await;
+    let permits = Arc::clone(&front.cache.inner.source_permits);
+    let _taken = permits.try_acquire_owned().unwrap();
+    let (_, got) = front.range("cas/b/obj", 1000, 100).await.unwrap();
+    assert_eq!(got, slice(&bytes, 1000, 100));
+    wait_until("the fill gave up", || {
+        read(&front.cache.inner.counters.socket_busy) == 1 && !front.cache.inner.extents.filling()
+    })
+    .await;
+    assert_eq!(front.cache.extents_held(), (1, 100));
+    assert_eq!(front.logged.fetched(), vec![(1000, 100)]);
+}
+
+// Catches: a fill that reads the cells around a range with no room for them.
+#[tokio::test]
+async fn a_fill_with_no_room_for_its_cells_reads_nothing_and_keeps_the_range() {
+    let front = Front::with("ranges-full", |config| config.budget = 2000);
+    let bytes = pattern(3000);
+    front.put("cas/b/obj", &bytes).await;
+    let skipped = read(&front.cache.counters().fills_skipped);
+    let (_, got) = front.range("cas/b/obj", 1000, 1000).await.unwrap();
+    assert_eq!(got, slice(&bytes, 1000, 1000));
+    wait_until("the fill gave up", || {
+        read(&front.cache.counters().fills_skipped) == skipped + 1
+            && !front.cache.inner.extents.filling()
+    })
+    .await;
+    assert_eq!(front.cache.extents_held(), (1, 1000));
+    assert_eq!(front.logged.fetched(), vec![(1000, 1000)]);
+}
+
+// Catches: a fill that records the bytes of an answer that ended short of its range.
+#[tokio::test]
+async fn a_fill_whose_answer_ends_short_records_nothing() {
+    let front = Front::with("ranges-short-fill", |_| {});
+    front.put("cas/b/obj", &pattern(3000)).await;
+    let gate = front.logged.hold_read(1);
+    let _ = front.range("cas/b/obj", 1000, 100).await.unwrap();
+    wait_until("the fill asked for the rest", || {
+        front.logged.parked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    front.logged.short.store(true, Ordering::SeqCst);
+    gate.add_permits(1);
+    wait_until("the fill ended", || !front.cache.inner.extents.filling()).await;
+    assert_eq!(front.cache.extents_held(), (1, 100));
+    assert_eq!(front.cache.held(), (0, 0));
 }
 
 // Catches: a fill that records its bytes into an entry dropped while it read, as an entry made

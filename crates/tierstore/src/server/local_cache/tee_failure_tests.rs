@@ -70,7 +70,7 @@ fn breaking(name: &str) -> (Tee, Arc<Breaking>) {
         writes: AtomicBool::new(false),
         ends: AtomicBool::new(false),
     });
-    let tee = Tee::on(name, |_| {}, Some(disk.clone()));
+    let tee = Tee::on(name, |_| {}, Some(disk.clone()), false);
     (tee, disk)
 }
 

@@ -86,7 +86,7 @@ impl RangeTee {
     pub(in crate::server::local_cache) fn send(&self, piece: Bytes) -> bool {
         let size = piece.len() as u64;
         let before = self.queued.fetch_add(size, Ordering::SeqCst);
-        if before != 0 && before + size > self.limit {
+        if (before != 0) & (before + size > self.limit) {
             return false;
         }
         self.pieces.send(Piece::Bytes(piece)).is_ok()
@@ -139,8 +139,9 @@ impl Inner {
         let (serial, gaps) = {
             let mut index = locked(&self.index);
             // Checked under the lock: a write counts before it drops the entry, which it does
-            // under the lock, so an entry made here before it counts is dropped by it.
-            if self.forgets() != seen || !self.owns(generation) {
+            // under the lock, so an entry made here before it counts is dropped by it. A cache
+            // that lost its lock makes no entry.
+            if (self.forgets() != seen) | !self.owns(generation) {
                 return None;
             }
             let other = (index.partials.get(&name.hex))
@@ -157,11 +158,13 @@ impl Inner {
                 None => {}
             }
             // The data file of a new entry is made with it, under the lock, so that a fill of an
-            // entry dropped before never makes or sizes the file of the one after it.
-            if index.partials.get(&name.hex).is_none() && index.get(&name.hex).is_none() {
-                make_data(&self.config.path, &name.hex, meta.size).ok()?;
-            }
+            // entry dropped before never makes or sizes the file of the one after it. A file that
+            // could not be made is found missing by the task, which then keeps nothing.
+            let fresh = index.partials.get(&name.hex).is_none();
             let serial = index.extent_hold(&name.hex, &object)?;
+            if fresh {
+                let _ = make_data(&self.config.path, &name.hex, meta.size);
+            }
             let gaps = (index.partials.get(&name.hex)).map(|entry| entry.map.missing(start, end));
             (serial, gaps.unwrap_or_default())
         };
@@ -196,23 +199,26 @@ impl Inner {
             let mut at = start;
             // The queue has its `End` only if the body ended where its answer said with every
             // piece queued: a tee dropped before (a piece refused, a body cut or too long) closes
-            // it without one, and nothing is recorded.
+            // it without one, and nothing is recorded. A piece is written only while the cache
+            // owns its directory: one that is not (the lock was lost, or the write failed) ends
+            // the task, and the tee then gives up.
             while let Piece::Bytes(piece) = queue.recv().await? {
                 let len = piece.len() as u64;
-                if !inner.owns(generation) {
-                    return None;
-                }
+                let owned = inner.owns(generation);
                 let job = (Arc::clone(&file), gaps.clone(), at, piece);
-                blocking(move || write_gaps(&job.0, &job.1, job.2, &job.3))
-                    .await
-                    .ok()?;
+                blocking(move || {
+                    if owned {
+                        write_gaps(&job.0, &job.1, job.2, &job.3)
+                    } else {
+                        Err(std::io::Error::other("the lock was lost"))
+                    }
+                })
+                .await
+                .ok()?;
                 let _ = queued.fetch_sub(len, Ordering::SeqCst);
                 at += len;
             }
             let hex = &region.name.hex;
-            if !inner.owns(generation) {
-                return None;
-            }
             let (added, _) = locked(&inner.index).extent_add(hex, serial, (start, end))?;
             drop(reservation);
             bump(&inner.extents.counters.fills);
@@ -230,15 +236,13 @@ impl Inner {
     async fn entry_file(&self, region: &Region) -> Option<Arc<File>> {
         let hex = &region.name.hex;
         let path = data_of(&self.config.path, hex);
-        let file = blocking(move || File::options().read(true).write(true).open(path))
-            .await
-            .ok()?;
-        let file = Arc::new(file);
+        let opened = blocking(move || File::options().read(true).write(true).open(path)).await;
         let index = locked(&self.index);
-        let current = index.partials.get(hex);
-        current
-            .is_some_and(|entry| entry.serial == region.serial)
-            .then_some(file)
+        let current = index.partials.get(hex).map(|entry| entry.serial);
+        opened
+            .ok()
+            .filter(|_| current == Some(region.serial))
+            .map(Arc::new)
     }
 
     /// Starts the fill of the cells of the range `[region.start, region.end)` of the entry (see
@@ -265,10 +269,10 @@ impl Inner {
         {
             let mut flights = locked(&self.extents.flights);
             let overlaps = |(hex, start, end, _): &(String, u64, u64, String)| {
-                *hex == region.name.hex && *start < region.end && region.start < *end
+                (*hex == region.name.hex) & (*start < region.end) & (region.start < *end)
             };
             let full = flights.len() >= self.extents.flights_max.load(Ordering::Relaxed);
-            if full || flights.keys().any(overlaps) {
+            if full | flights.keys().any(overlaps) {
                 return;
             }
             let _ = flights.insert(key.clone(), flight.shared());
@@ -298,9 +302,6 @@ impl Inner {
         };
         let hex = &region.name.hex;
         let generation = region.generation;
-        if !self.owns(generation) {
-            return Err(RangeError::ReadOnly);
-        }
         // Whether the entry is whole is its map's to say: a region with no gap may be the cells
         // of a large object, not all of it.
         let (gaps, mut whole) = (locked(&self.index).partials.get(hex))
@@ -380,12 +381,12 @@ impl Inner {
         name: &Name,
         span: Span,
     ) -> Result<Option<Opened>, Error> {
-        if self.check_loaded_name(name).await == Checked::Bad {
-            return Ok(None);
-        }
+        // An entry loaded from disk whose files do not match its sidecar is no hit.
+        let checked = self.check_loaded_name(name).await;
         let found = locked(&self.index)
             .partials
             .get(&name.hex)
+            .filter(|_| checked != Checked::Bad)
             .and_then(|entry| {
                 let meta = meta_of(&entry.object);
                 let Window::Part(range) = Window::of(Some(span), meta.size) else {
@@ -400,24 +401,20 @@ impl Inner {
             return Ok(None);
         };
         let start = range.offset();
-        // A read-only cache serves what an entry holds, and writes nothing into it: a read that
-        // the entry holds in part is the upstream's.
-        if held == start || (held < start + range.size() && !self.read_write()) {
+        if held == start {
             return Ok(None);
         }
         let first = ByteRange::new(start, held - start);
-        let Some(body) = self.open_extent(name, Some(first)).await? else {
-            return Ok(None);
-        };
+        let opened = self.open_extent(name, Some(first)).await?;
         // The file opened is the entry's if the entry is still the one of its serial: one made
         // after it has a serial of its own.
         let current = locked(&self.index)
             .partials
             .get(&name.hex)
             .map(|entry| entry.serial);
-        if current != Some(serial) {
+        let Some(body) = opened.filter(|_| current == Some(serial)) else {
             return Ok(None);
-        }
+        };
         let end = start + range.size();
         let body = if held == end {
             body
@@ -453,9 +450,9 @@ impl Inner {
                 let text = format!("{key} changed while it was read");
                 return Err(Error::Unavailable(text));
             }
-            let opened = inner
-                .passed_on(&key, opened, None, Some((name, seen)))
-                .await?;
+            // A read-only cache gives the rest on and keeps nothing.
+            let partial = Some((name, seen)).filter(|_| inner.read_write());
+            let opened = inner.passed_on(&key, opened, None, partial).await?;
             Ok(opened.body)
         };
         stream::once(rest).try_flatten().boxed()

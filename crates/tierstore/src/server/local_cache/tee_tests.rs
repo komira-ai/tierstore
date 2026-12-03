@@ -19,7 +19,7 @@ use crate::server::local_cache::metrics::{FailedFill, read};
 use crate::server::local_cache::source::Blob;
 use crate::server::local_cache::stream::whole;
 use crate::server::local_cache::testing::{BlockingGate, Rig, digest, pattern, until};
-use crate::server::local_cache::{CacheConfig, Counters, LocalCache, locked};
+use crate::server::local_cache::{CacheConfig, Counters, LocalCache, Tick, locked};
 use crate::{
     Backend, ByteRange, Error, FaultyBackend, Listed, MemoryBackend, Meta, Op, Opened, ReadBody,
     Span, Window,
@@ -162,14 +162,21 @@ impl Tee {
     }
 
     fn with(name: &str, change: impl FnOnce(&mut CacheConfig)) -> Self {
-        Self::on(name, change, None)
+        Self::on(name, change, None, false)
     }
 
-    /// The same, on `disk` if given, else the rig's.
+    /// The same over a cache that holds the lock of its directory, which a test can take away.
+    fn locked(name: &str, change: impl FnOnce(&mut CacheConfig)) -> Self {
+        Self::on(name, change, None, true)
+    }
+
+    /// The same, on `disk` if given, else the rig's; holding the lock of the directory if
+    /// `locked`.
     fn on(
         name: &str,
         change: impl FnOnce(&mut CacheConfig),
         disk: Option<Arc<dyn super::super::Disk>>,
+        locked: bool,
     ) -> Self {
         let rig = Rig::new(name);
         let mut config = rig.config.clone();
@@ -180,7 +187,12 @@ impl Tee {
         change(&mut config);
         let paced = Arc::new(Paced::default());
         let upstream = Arc::new(FaultyBackend::new(paced.clone()));
-        let cache = LocalCache::open(
+        let open = if locked {
+            LocalCache::open_locked
+        } else {
+            LocalCache::open
+        };
+        let cache = open(
             config,
             upstream.clone(),
             disk.unwrap_or_else(|| rig.disk.clone()),
@@ -522,6 +534,38 @@ async fn a_disk_that_falls_behind_drops_the_copy_and_not_the_reader() {
     assert_eq!(read(&tee.counters().fills_skipped), 1);
     assert_eq!(tee.cache.held(), (0, 0));
     assert_eq!(read(&tee.counters().fills), 0);
+}
+
+// Catches: a range that goes on writing into its partial entry after the cache lost its lock,
+// or whose copy, once refused, holds the reader back.
+#[tokio::test]
+async fn a_range_whose_cache_loses_its_lock_as_it_passes_keeps_nothing_and_is_given_whole() {
+    // A queue of one piece: the task writes none once the lock is lost, so the second is refused.
+    let tee = Tee::locked("tee-range-lost", |config| config.fill_chunk = PIECE as u64);
+    let bytes = pattern(1000);
+    tee.put("cas/b/obj", &bytes).await;
+    let gate = tee.paced.hold_pieces();
+    let span = Span::From {
+        first: 100,
+        last: Some(899),
+    };
+    let cache = tee.cache.clone();
+    let reading = tokio::spawn(async move {
+        let Opened { body, .. } = cache.open_read("cas/b/obj", Some(span)).await?;
+        Ok::<_, Error>(drain(body).await?.concat())
+    });
+    until("the range has its entry", || {
+        tee.cache.extents_held().0 == 1
+    })
+    .await;
+    std::fs::remove_file(tee.cache.inner.config.path.join(".lock")).unwrap();
+    assert_eq!(tee.cache.tick().unwrap(), Tick::Lost);
+    gate.add_permits(1000);
+    assert_eq!(reading.await.unwrap().unwrap(), &bytes[100..900]);
+    until("the entry is gone", || tee.cache.extents_held() == (0, 0)).await;
+    assert_eq!(read(&tee.counters().fills_skipped_slow), 1);
+    assert_eq!(tee.upstream.calls(Op::Get), 1);
+    assert_eq!(tee.cache.held(), (0, 0));
 }
 
 // Catches: a read that waits for a fill of the key another read is making.
