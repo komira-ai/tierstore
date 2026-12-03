@@ -156,7 +156,7 @@ objstore-conformance = { path = "crates/objstore-conformance" }
 # The hot/cold object store library; it depends on no other workspace crate unless its `s3`
 # feature is on.
 tierstore = { path = "crates/tierstore" }
-# The wire contract of the mount provider (`provider.proto`) and its generated stubs.
+# The wire contract of the mount provider (`mount.proto`, package `tierstore.mount.v1`) and its generated stubs.
 tierstore-trees-api = { path = "crates/tierstore-trees-api" }
 # Scratch directories, loopback ports and child processes for tests.
 tierstore-testkit = { path = "crates/tierstore-testkit" }

@@ -204,10 +204,10 @@ fn the_providers_proto_is_four_tools_and_only_mount_reads() {
     assert_eq!(
         names,
         [
-            "jobscheduler.provider.v1.MountProvider.Prepare",
-            "jobscheduler.provider.v1.MountProvider.Mount",
-            "jobscheduler.provider.v1.MountProvider.Release",
-            "jobscheduler.provider.v1.MountProvider.Sweep",
+            "tierstore.mount.v1.MountProvider.Prepare",
+            "tierstore.mount.v1.MountProvider.Mount",
+            "tierstore.mount.v1.MountProvider.Release",
+            "tierstore.mount.v1.MountProvider.Sweep",
         ]
     );
     let read_only: Vec<bool> = tools.iter().map(|tool| tool.read_only).collect();
@@ -227,7 +227,7 @@ fn the_providers_proto_is_four_tools_and_only_mount_reads() {
         mount["description"],
         json!(
             "Answers the directory of a prepared source once it can be opened.\n\nCalls \
-             jobscheduler.provider.v1.MountProvider/Mount on the mount provider's socket and \
+             tierstore.mount.v1.MountProvider/Mount on the mount provider's socket and \
              answers with its reply."
         )
     );
