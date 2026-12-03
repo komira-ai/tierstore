@@ -1,10 +1,11 @@
 //! The listings of a proxy where markers may be in force: the keys the cold tier lists that a
-//! marker says are deleted, the page of marker names that covers the merged page, the rounds that
-//! fill a page, the window of the reads after the cold page, and the failures.
+//! marker says are deleted, the order of the pages (the hot page, then the marker page beside the
+//! cold page), the page of marker names that covers the merged page, the rounds that fill a page,
+//! the window of the marker reads that go with the cold page, and the failures.
 //!
 //! The tiers are memory backends behind fault injectors and gates (`mark_rig.rs`); a test holds
-//! the cold tier's page to change the stores between the page and the reads that follow it, and
-//! moves the monotonic clock by hand. Nothing here sleeps.
+//! a tier's page to change the stores between that page and the reads that follow it, and moves
+//! the monotonic clock by hand. Nothing here sleeps.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,6 +78,57 @@ async fn a_listing_reads_no_marker_of_a_key_the_hot_page_lists() {
     assert_eq!(names(&listed), ["k"]);
     assert_eq!(listed[0].size, 4);
     assert_eq!(rig.marks_faults.calls(Op::Get), 0);
+}
+
+/// Asserts that a listing never lists the cold copy of an object that a put overwrote before the
+/// listing began, when the put's marker lands and a delete takes effect while the listing waits on
+/// its hot page. The put's object has landed in the hot tier and a read serves it; its marker,
+/// written beside the object, has not landed yet. The listing begins; while its hot page is held,
+/// the put's marker lands and a delete removes the hot object and leaves the marker `gone`. A
+/// listing that read the marker page beside the hot page found no marker, then an empty hot page,
+/// and listed the cold copy, which no read could have served since before the listing began; one
+/// that reads the marker page only after the hot page finds the `gone` marker and lists nothing.
+/// It also asserts that the marker page is not asked for while the hot page is held.
+#[tokio::test]
+async fn a_list_that_races_a_put_and_a_delete_never_shows_the_overwritten_object() {
+    let rig = MarkRig::new(ACTIVE_MARKS).await;
+    rig.put_cold("k", "old").await;
+    rig.put_hot("k", "new!").await;
+    let read = rig.proxy.get("k", None).await.unwrap();
+    assert_eq!(&read[..], b"new!");
+
+    let gate = rig.hot.gate(Op::List, "", Phase::Pre);
+    let proxy = Arc::clone(&rig.proxy);
+    let task = tokio::spawn(async move { proxy.list_page("", None, 10).await });
+    gate.parked().await;
+    let marker_pages_while_hot_held = rig.marks_faults.calls_on(Op::List, "");
+    // The put's marker lands (the put is answered), then the delete takes effect: its marker says
+    // `gone` and the hot object is removed; the cold copy waits for the copier.
+    rig.mark("k", MarkerState::Dirty, true).await;
+    rig.hot_mem.delete("k").await.unwrap();
+    assert!(gate.release());
+    let listed = task.await.unwrap().unwrap();
+    assert_eq!(names(&listed), Vec::<&str>::new());
+    assert_eq!(marker_pages_while_hot_held, 0);
+    assert_eq!(rig.marks_faults.calls_on(Op::List, ""), 1);
+}
+
+/// Asserts that a listing asks for the marker page beside the cold page, after the hot page: while
+/// the cold page is held, the hot page and the marker page have each been asked for once, so the
+/// common path stays two waves.
+#[tokio::test]
+async fn a_listing_reads_the_marker_page_beside_the_cold_page_after_the_hot_page() {
+    let rig = MarkRig::new(ACTIVE_MARKS).await;
+    cold_keys(&rig, &["k"]).await;
+    let gate = rig.cold.gate(Op::List, "", Phase::Pre);
+    let proxy = Arc::clone(&rig.proxy);
+    let task = tokio::spawn(async move { proxy.list_page("", None, 10).await });
+    gate.parked().await;
+    let asked = [&rig.hot_faults, &rig.marks_faults].map(|tier| tier.calls_on(Op::List, ""));
+    assert_eq!(asked, [1, 1]);
+    assert!(gate.release());
+    assert_eq!(names(&task.await.unwrap().unwrap()), ["k"]);
+    assert_eq!(rig.cold_faults.calls_on(Op::List, ""), 1);
 }
 
 /// Asserts that a key the marker says is deleted is listed, from the hot tier, when a put landed in
@@ -264,12 +316,21 @@ async fn a_listing_whose_markers_are_read_too_long_after_the_cold_page_is_read_a
     assert_eq!(rig.cold_faults.calls_on(Op::List, ""), 1);
 }
 
-/// Asserts that a listing with no read after the cold page (no marker names the cold-only key) is
-/// not read again however long the page took: the marker page was read before the cold page.
+/// Asserts that a slow cold page is read again when the round keeps a key that only the cold page
+/// lists, though no marker names it and no read follows the cold page (the marker page that said
+/// so was read beside the cold page, and may be as far from it as the page took), and that it is
+/// not read again however long it took when every key of the round is listed from the hot tier.
 #[tokio::test]
-async fn a_slow_cold_page_with_no_marker_read_after_it_is_not_read_again() {
+async fn a_slow_cold_page_is_read_again_only_when_the_round_keeps_a_key_only_cold_lists() {
     let rig = MarkRig::new(ACTIVE_MARKS).await;
     cold_keys(&rig, &["k"]).await;
+    let listed = late_listing(&rig, 1, Duration::from_secs(60)).await;
+    assert_eq!(names(&listed.unwrap()), ["k"]);
+    assert_eq!(rig.cold_faults.calls_on(Op::List, ""), 2);
+
+    let rig = MarkRig::new(ACTIVE_MARKS).await;
+    rig.put_hot("k", "hot").await;
+    rig.put_cold("k", "cold").await;
     let listed = late_listing(&rig, 1, Duration::from_secs(60)).await;
     assert_eq!(names(&listed.unwrap()), ["k"]);
     assert_eq!(rig.cold_faults.calls_on(Op::List, ""), 1);
