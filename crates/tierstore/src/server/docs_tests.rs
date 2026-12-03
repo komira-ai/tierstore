@@ -194,7 +194,6 @@ const SECTIONS: &[&str] = &[
     "params",
     "policy",
     "local_cache",
-    "content_addressed",
     "fs",
 ];
 

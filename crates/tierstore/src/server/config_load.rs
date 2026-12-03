@@ -107,7 +107,6 @@ pub(super) fn removed(flag: &str) -> Option<String> {
 ///
 /// # Errors
 /// A [`ConfigError`] that names the file: it cannot be read, or is not a file of this format.
-#[cfg(test)]
 pub(super) fn load(path: &Path, per_run: PerRun) -> Result<Settings, ConfigError> {
     load_noting(path, per_run).map(|(settings, _)| settings)
 }

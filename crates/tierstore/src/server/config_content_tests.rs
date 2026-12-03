@@ -17,6 +17,7 @@ use crate::server::config_load::content::{
 };
 use crate::server::config_testing::live_configs::{self, HOST};
 use crate::server::config_testing::{DEFAULTS, MINIMAL};
+use crate::server::config_unknown::unknown_key_warnings;
 use crate::{ContentAddressed, ContentHash};
 
 /// The knobs of a run on the farm's accounts.
@@ -251,4 +252,22 @@ fn a_file_without_the_table_is_said_once_and_a_file_with_it_is_not() {
         note_default(true);
     });
     assert_eq!(with.text(), "");
+}
+
+/// Asserts that this release warns of no key of the table it reads, and does warn of a key of the
+/// table it does not have, as of any unknown key. Catches a table the loader reads while the start
+/// says its keys are ignored.
+#[test]
+fn the_keys_of_the_table_are_known_and_another_key_of_it_is_not() {
+    let file: toml::Table = toml::from_str(&build_node(
+        "\n[content_addressed]\nprefix = \"objs/\"\nhash = \"sha256\"\nfolder = \"x/\"\n",
+    ))
+    .expect("TOML");
+    assert_eq!(
+        unknown_key_warnings(&file),
+        [
+            "tierstore: config key content_addressed.folder is not known to this release and is \
+          ignored"
+        ]
+    );
 }
