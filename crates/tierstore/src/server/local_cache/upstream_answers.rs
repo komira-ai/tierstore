@@ -12,12 +12,9 @@ use crate::{ANSWER_KINDS, ShortObjects};
 const LIMIT: &str = "tierstore_upstream_answer_limit_bytes";
 const REFUSED: &str = "tierstore_upstream_answers_refused_total";
 
-/// The two families of `short`, one series for each kind of answer, or nothing for an upstream
-/// with no caps.
+/// The two families of `short`, one series for each kind of answer: an upstream that is not an S3
+/// store has no caps, and its limits read 0.
 pub(super) fn render(short: &ShortObjects) -> String {
-    if short.answer_limits.iter().all(|limit| *limit == 0) {
-        return String::new();
-    }
     let mut text = format!("# TYPE {LIMIT} gauge\n");
     for (kind, limit) in ANSWER_KINDS.iter().zip(short.answer_limits) {
         let _ = writeln!(text, "{LIMIT}{{kind=\"{kind}\"}} {limit}");
@@ -63,9 +60,17 @@ mod tests {
         assert_eq!(want.lines().count(), 2 + 2 * ANSWER_KINDS.len());
     }
 
-    /// Asserts that an upstream with no caps (not an S3 store) shows neither family.
+    /// Asserts that an upstream with no caps (not an S3 store) shows both families, every limit
+    /// and every count 0.
     #[test]
-    fn an_upstream_with_no_caps_shows_nothing() {
-        assert_eq!(render(&ShortObjects::default()), "");
+    fn an_upstream_with_no_caps_shows_its_limits_as_0() {
+        let text = render(&ShortObjects::default());
+        assert_eq!(text.lines().count(), 2 + 2 * ANSWER_KINDS.len(), "{text}");
+        assert!(
+            text.lines()
+                .filter(|line| !line.starts_with('#'))
+                .all(|line| line.ends_with(" 0")),
+            "{text}"
+        );
     }
 }

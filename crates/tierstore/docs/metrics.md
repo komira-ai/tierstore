@@ -359,7 +359,7 @@ the page is read; the evictor counts into its families as it runs. A family no p
 release counts into yet stays at 0.
 
 The cells the engine's fills want are bounded at 4,194,304 (about 170 MB; [limits](limits.md)), and
-the engine shows them beside those families. A mount's `Prepare` wants every cell of its plan; at
+the engine shows them beside those families; a cache with no engine shows them at 0, with the limit. A mount's `Prepare` wants every cell of its plan; at
 the bound, a want of a cell nothing wants yet is declined and counted, and the file is read when a
 job first opens it. A read's own want is never declined.
 
@@ -387,7 +387,7 @@ of the sections after this one. They all start with `tierstore_cache_`.
 | `tierstore_cache_upstream_bytes_read_total` | counter | none | bytes that the cache's upstream GETs brought back |
 | `tierstore_cache_head_hits_total` | counter | none | a HEAD the cache is asked for is answered from its index: a client's HEAD, or the S3 front's HEAD before a GET |
 | `tierstore_cache_head_misses_total` | counter | none | the same HEADs, answered by the upstream |
-| `tierstore_upstream_answer_limit_bytes` | gauge | `kind`: `list`, `parts`, `uploads`, `create`, `complete`, `copy`, `object` | always, for an S3 upstream (none for another): the most bytes the S3 client reads of one answer of that kind (16 MiB, 16 MiB, 16 MiB, 1 MiB, 1 MiB, 1 MiB, 256 MiB) |
+| `tierstore_upstream_answer_limit_bytes` | gauge | `kind`: `list`, `parts`, `uploads`, `create`, `complete`, `copy`, `object` | always: 0 for an upstream that is not an S3 store, else the most bytes the S3 client reads of one answer of that kind (16 MiB, 16 MiB, 16 MiB, 1 MiB, 1 MiB, 1 MiB, 256 MiB) |
 | `tierstore_upstream_answers_refused_total` | counter | `kind`: the same | the upstream's answer of that kind was larger than its limit and was refused (the call fails as an unavailable upstream; the rest of the answer is not read) |
 
 What they do not count:

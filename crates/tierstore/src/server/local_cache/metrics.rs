@@ -560,8 +560,9 @@ impl LocalCache {
         text.push_str(&inner.ingest_gauges.render());
         text.push_str(&inner.record_budget.render());
         text.push_str(&inner.index_bounds.render());
-        if let Some(large) = inner.large.get() {
-            text.push_str(&large.metrics());
+        match inner.large.get() {
+            Some(large) => text.push_str(&large.metrics()),
+            None => text.push_str(&super::large::no_engine_wants()),
         }
         text
     }

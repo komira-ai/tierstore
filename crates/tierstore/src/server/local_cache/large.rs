@@ -91,6 +91,15 @@ pub(crate) use book::KNOWN_LIMIT;
 use book::{Book, Known};
 use cells::Cells;
 
+/// The families of the fetch engine's wants on a cache that runs no engine: none wanted, none
+/// held, none declined, and the bound the engine would have (`wants_text`).
+pub(super) fn no_engine_wants() -> String {
+    wants_text::render(&tierstore_fetch::Stats {
+        wants_limit: tierstore_fetch::MOST_WANTS,
+        ..tierstore_fetch::Stats::default()
+    })
+}
+
 /// The bytes of a cell (1 MiB).
 const CELL: u64 = 1 << CELL_SHIFT;
 

@@ -89,7 +89,7 @@ impl Sessions {
     }
 
     /// Makes `/metricz` show the families: an offer reports here.
-    pub(super) fn show(&self) {
+    pub(crate) fn show(&self) {
         self.shown.store(true, Ordering::Relaxed);
     }
 
