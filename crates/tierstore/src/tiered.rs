@@ -35,6 +35,8 @@ mod entry_put_tests;
 mod entry_retry;
 #[cfg(test)]
 mod entry_retry_tests;
+#[cfg(test)]
+mod format_refresh_tests;
 mod heartbeat;
 mod heartbeat_log;
 #[cfg(test)]
@@ -122,9 +124,12 @@ pub struct ProxyConfig {
     /// filter of reserved keys cut short.
     pub upload_listing_calls: u32,
     /// The refresh interval: how long the format object (`_tiering/format`) that was read is used
-    /// before it is read again. Under successful reads a proxy reads a pause at the next write
-    /// after this interval; it is not a bound on how long a pause takes to reach a proxy, nor an
-    /// acknowledgement of it, because a read that fails keeps the last answer and writes go on.
+    /// before it is read again. While the heartbeat runs, a task of the proxy reads the object every
+    /// half of it and no request reads it on its path, so under successful reads a pause reaches the
+    /// proxy before this interval has passed; without the heartbeat (or when it is zero), a request
+    /// that finds the kept answer older than this reads the object itself. It is not a bound on how
+    /// long a pause takes to reach a proxy, nor an acknowledgement of it, because a read that fails
+    /// keeps the last answer and writes go on.
     pub format_refresh: Duration,
     /// The time, for the entries.
     pub clock: Arc<dyn Clock>,
@@ -278,8 +283,9 @@ fn refuse_reserved(key: &str) -> Result<(), Error> {
 /// (`_tiering/format`) says `{"epoch": 2, "phase": "active"}`. Until it does, and while it says
 /// `drain` or `drained`, a put, a delete, and the create, part upload and completion of a
 /// multipart upload are answered with [`Error::Unavailable`] (a 503 at the S3 front), and reads
-/// are served. The format is read at most every [`ProxyConfig::format_refresh`], and at each
-/// heartbeat. Under `{"epoch": 3, "phase": "active-marks", "marks_bucket": ..}`, with the bucket
+/// are served. The format is read at each heartbeat and, while the heartbeat runs, by a task of
+/// its own every half of [`ProxyConfig::format_refresh`]; a request uses what was kept. Under
+/// `{"epoch": 3, "phase": "active-marks", "marks_bucket": ..}`, with the bucket
 /// of [`ProxyConfig::marks_bucket`], a delete is made on markers and every other write is still
 /// answered with [`Error::Unavailable`] (the puts of that protocol are not built yet).
 ///
