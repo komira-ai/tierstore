@@ -2,12 +2,12 @@
 
 Status: **proposal, for review. Nothing on this page is built.** No komira package work and no port work starts before the
 owner approves this page. The Rust tierstore keeps running every node until that node switches. Until then the Rust tree
-gets bug fixes, the build-agnostic clean-up and write-behind, and nothing else.
+gets bug fixes, the build-agnostic clean-up, write-behind and the other changes of section 1.1, and nothing else.
 
 This page says where every part of tierstore goes when tierstore is written in Mojo on top of komira. The rule is simple.
 A part that another komira module would plausibly use goes to komira. A part that only tierstore needs stays in this
 repository. Section 1 is the end state. Section 2 is the package map. Sections 3 to 5 say how it works: threads and
-buffers, the build, and the switch. Section 6 is the order of work, one pull request per step, with the tests that fail
+buffers (with how tierstore shares a host with the jobs), the build, and the switch. Section 6 is the order of work, one pull request per step, with the tests that fail
 first. Section 7 lists the decisions this page makes. Section 8 lists the open questions.
 
 How the facts were found. Every claim names a file. Line counts are production lines: `wc -l` of the `*.rs` files
@@ -19,15 +19,21 @@ komira does not have a thing, the search is named.
 ## 1. The end state
 
 - One `tierstore` binary, written in Mojo, built in this repository against komira packages.
-- The binary does what the Rust binary does on the farm today. It reads the same configuration file. It writes the same
-  files on disk. It speaks the same wire formats. It exports the same metric names. Section 5.1 lists them.
+- The binary does what the Rust binary does on the farm, in the cleaned-up shape that the Rust tree is moving to now
+  (section 1.1), not in today's names. It reads the same configuration file. It writes the same files on disk. It speaks
+  the same wire formats. It exports the same metric names. Section 5.1 lists them.
+- It serves the new names first and still accepts the old ones. It never ports a build-specific name as the primary
+  name.
+- It shares the host with the jobs: a configured number of reactor workers, a CPU weight (reserved cores only if the
+  farm measurement of section 3.5 asks for them), and fixed memory pools that fit beside the jobs' memory.
 - The reusable parts are komira packages: 24 reused as they are, 15 extended, 6 new (section 2.1).
 - tierstore keeps only tierstore logic, in about nine Mojo packages under `src/` (section 2.3).
 - The Rust workspace is deleted after the last node has run the Mojo binary for a set time (step T24).
 
 ### 1.1 What the first Mojo release serves
 
-The first Mojo release serves what the farm runs now, and no more. The farm's Linux node file is
+The first Mojo release serves what the farm runs, and no more, with the changes that are under way in the Rust tree.
+The farm's Linux node file is
 `crates/tierstore/tests/live_configs/linux-build-node.toml`. It uses these parts:
 
 - the `s3` interface (the S3 front), with the access key, scoped keys and read-only keys (the file lists no presign
@@ -40,12 +46,31 @@ The first Mojo release serves what the farm runs now, and no more. The farm's Li
 
 The Mac node file (`mac-build-node.toml`) adds the loopback NFS front and the put ingest.
 
+The end state includes these changes to the Rust tree. Each Mojo step ports the shape that main has when the step
+starts (Decision D12):
+
+- **Write-behind.** The acknowledgement levels and the outbox of `ack-levels.md` (komira-ai/tierstore#601), with
+  write-behind only under a prefix that one node owns (komira-ai/tierstore#723). The Rust slices are
+  komira-ai/tierstore#736 (lane files), #732 (outbox index), #735 (copier) and #734 (the keys and the ack header). The
+  outbox is part of the end state (step T22).
+- **Trees for users** (komira-ai/tierstore#731): `tierstore tree put <dir>` and `tierstore mount <id> <path>`, with a
+  private `.tierstore/` folder as the default, which a setting can change.
+- **A content-addressed setting** (komira-ai/tierstore#729): `[content_addressed]` names the folder and the hash.
+  Nothing is hard-coded to `cas/`.
+- **No pin index** (komira-ai/tierstore#724): keys under `pins/` are ordinary objects.
+- **New names.** The mount protocol is served as `tierstore.mount.v1` beside `jobscheduler.provider.v1`
+  (komira-ai/tierstore#728). "Build node" becomes "cache node", and "job" becomes "client". The old words are still
+  accepted.
+- **The hot tier, reworked.** The two-tier store comes back in a new form: a put is answered once the object and its
+  marker are in the hot store (S3 Express), and the cold store is S3 Standard. Its design is not written yet. The map
+  places it (section 2.2), and its step waits on that design (step T25).
+
 These parts are not in the first release:
 
 - **The storage tier** (`fetch-cache-serve.md` sections 10 and 24). The owner decided not to build it (`status.md`,
   Decisions, item 1). Its crates are dropped: `tierstore-index`, `tierstore-store-api` and most of `tierstore-format`.
-- **The two-tier hot and cold store** (the proxy, the entries, the marks, the reconciler and the lease). This work is
-  parked (`status.md`, Decisions, item 5). It is tierstore-only code. It is ported only if it comes back.
+- **Today's two-tier hot and cold store** (the proxy, the entries, the marks, the reconciler and the lease). The
+  reworked hot tier above replaces it. Its Mojo form follows the new design, not today's Rust code.
 - **The OCI front** and the `dir` tier kind. No farm node file uses them. They are tierstore-only code, ported only on
   demand.
 
@@ -95,7 +120,7 @@ Each row has one of five letters:
 | `mcp_server` | `tierstore mcp stdio` |
 | `awslc` | through `crypto` |
 | `komira_error` | the error type komira packages raise |
-| `host_probe` | cgroup-aware CPU count and RAM, to size the thread lanes and the pools |
+| `host_probe` | the CPUs the process may use (`CpuTopology`: the cpuset and the `cpu.max` quota) and the memory (`proc_probe`), to size the thread lanes and to check the pools (section 3.5) |
 | `runtime_paths` | `test_tmpdir()` in tests, in place of `tierstore-testkit`'s `TestDir` |
 | `net` | `resolve_host` for upstream endpoint names (called on the I/O lane, never on a reactor) |
 | `fs` | `write_file_atomic` (temp file, fsync, rename, directory fsync) |
@@ -105,7 +130,7 @@ Each row has one of five letters:
 | Package | What is added | Who else in komira gains |
 |---|---|---|
 | `libc` | New calls: `fdatasync`; `fallocate` with keep-size and punch-hole; `flock` with "held by another" as its own answer; `statvfs`; `sendmsg` and `recvmsg` with `SCM_RIGHTS`; `splice` and `F_SETPIPE_SZ`; an anonymous `mmap` (today `libc` maps files read-only, `komira_mmap_ro`). No komira library has these (`grep` of `src/` outside tests). Calls that exist only as private copies move here: `lstat` and the directory walk of `fs`'s private shim (`fs/_fs_shim.c`, which gives no modes and no symlink targets), `readlink` (`runtime_paths/paths.mojo`), the create-only `link` (`objectstore`'s shim), and the `AF_UNIX` socket and `socketpair` code that a `libc` test declares for itself. | the packages that hold those private copies; `udf_python`, which has its own `SCM_RIGHTS` code (`udf_python/wire.c`) |
-| `async_rt` | `UnixListener` and `UnixStream` with descriptor passing. A way to size the I/O lane by a configured count: `attach_io_workers(n)` takes any `n`, and each I/O worker has a bounded queue of 1024 tasks, but `engine_runtime_build` sizes the lane from the SMT sibling CPUs behind an opt-in flag, so the lane is empty on a small host without SMT. A submit call for blocking file work that returns the result, or "full" when the queue is full (today the spill prefetcher only posts and forgets). A `Sleeper` conformer that parks the task on the timer wheel. | every komira service that does blocking file work beside a reactor |
+| `async_rt` | `UnixListener` and `UnixStream` with descriptor passing. A way to size the I/O lane by a configured count: `attach_io_workers(n)` takes any `n`, and each I/O worker has a bounded queue of 1024 tasks, but `engine_runtime_build` sizes the lane from the SMT sibling CPUs behind an opt-in flag, so the lane is empty on a small host without SMT. A submit call for blocking file work that returns the result, or "full" when the queue is full (today the spill prefetcher only posts and forgets). A `Sleeper` conformer that parks the task on the timer wheel. A sizing mode for a service (section 3.5): the worker count is a configured number or a share of the CPUs that `host_probe` reports (`CpuTopology`, which follows the cpuset and `cpu.max`), with pinning off. Today the caller passes `num_workers`, and the engine takes it from `HardwareTopology`, which counts the host's physical cores and ignores the cgroup. | every komira service that does blocking file work beside a reactor; any komira program that runs as a long-lived service on a shared host (`job_supervisor`, a future server) |
 | `byte_buffer` | `BufferPool`: a fixed number of fixed-size `OwnedAlignedBuffer`s in one anonymous mapping, held in a `Slab` (rule M14). `lease()` returns `Optional` (empty means wait). A `PooledRegion` conformer of `MemoryRegion`, so a leased buffer can be shared as `SharedAlignedBuffer[PooledRegion]`; the last share returns it. `memory_region.mojo` lists a pinned page pool (`DmaMappedRegion`) as a future plug-point, and `shared_aligned_buffer.mojo` describes the same return: "the pool returns the page when the last shared buffer's Arc decrements to 0". `PooledRegion` follows that shape. | S3 and HTTP range reads, which use one `HeapRegion` per response today |
 | `containers` | `LruIndex`: a recency order with a byte budget and a count budget. | komira has five private LRU caches (`authz_live/decision_cache.mojo`, `dispatch_scan/scan_dedup_cache.mojo`, `http_client/session_cache.mojo`, `sdk_exec/plan_compile_cache.mojo`, `parquet/page_index_cache.mojo`) |
 | `hashing` | CRC-32C, one copy. | komira has four private copies (`parquet_codec`, `objectstore_gcs`, `kafka_server`, `gcp_secret_store`); each can move to it in its own komira pull request |
@@ -161,7 +186,7 @@ tierstore packages (from 2.3).
 | `tierstore-hashpool` | 584 | d | `tierstore_cache`; `crypto`, `async_rt` | The sizing rule stays; SHA-256 is `crypto`. |
 | `tierstore-list` | 1,929 | c | `tstree_codec` | The L2 list. The `ListL2` binding stays in `tierstore_fetch`. |
 | `tierstore-tree` | 946 | d | `tierstore_fs`; `tstree_codec`, `byte_buffer` | `Image` (363) is the in-place reader of `tstree_codec`; the reader protocol goes to `tierstore_fs`. |
-| `tierstore-trees-api` | 104 | a | `protobuf`, `proto_codec`, `connect` | The `.proto` file stays: it is jobscheduler's contract. |
+| `tierstore-trees-api` | 104 | a | `protobuf`, `proto_codec`, `connect` | The `.proto` files stay: `tierstore.mount.v1` and, beside it, `jobscheduler.provider.v1`, which jobscheduler calls today (komira-ai/tierstore#728). |
 | `tierstore-format` | 3,881 | e | `tierstore_cache` for the ids | The storage-tier formats are dropped. The cache ids and the CRC-32C use move to `tierstore_cache` and `hashing`. blake3 is used only by the storage tier (`grep -l blake3`). |
 | `tierstore-index` | 6,432 | e | — | Storage tier, not planned. |
 | `tierstore-store-api` | 3,183 | e | — | Storage tier, not planned. |
@@ -169,7 +194,7 @@ tierstore packages (from 2.3).
 | `tierstore-node` | 6 | e | — | A Mojo binary needs no wrapper crate. |
 | `tierstore-testkit` | 1,264 | a | `runtime_paths`, `supervisor` | Scratch directories and reaped children. |
 | `tierstore-harness` | 6,324 | d | tests of `tierstore_cache` and `tierstore_fetch` | `FakeDisk`, `CellUpstream`, progress gates, the `EntryStore` suite. The `seal` and `locate` models are storage tier and are dropped. The `loom` model has no Mojo form; stress tests replace it. |
-| `tierstore-model` | 7,381 | d | tests, with the two-tier store | It models the marks protocol (parked). Ported only with the two-tier store (open question 9). |
+| `tierstore-model` | 7,381 | d | tests, with the hot tier (waits on its design) | It models today's marks protocol (open question 9). |
 | `tierstore-blackbox` | 8,679 | d | stays Rust until the switch ends | The switch gate (section 5.3). Ported to Mojo after the last switch, or kept as Rust test tooling (open question 8). |
 | `tierstore-docgen` | 2,897 | e | — | A Rust AST tool. komira README examples run as tests; a small table generator replaces the rest if wanted. |
 | `tierstore-measure` | 8,951 | e | — | One-time farm measurements. The results stay in `docs/measurements/`. |
@@ -180,35 +205,37 @@ tierstore packages (from 2.3).
 | `xtask` | 20,919 | e | — | Not written in Mojo. It stays as Rust tooling while it holds the workflow lint, the `AGENTS.md` check and the release packaging (open question 7). |
 | `nfsserve` (external crate) | about 4,900 | c | `nfs3_server` | Counted from its sources, not in this repository. |
 | `tierstore`: S3 front, generic part | 4,234 | c | `s3_server`; `aws_core`, `xml` | The file list is in the `s3_server` row of 2.1. |
-| `tierstore`: S3 front, dispatch and ops (`server/mod.rs`, `front*.rs`, `ops.rs`, `ops/`) | 3,700 | d | `tierstore_front` | Reserved prefixes, create-only and immutable puts, pins, placed trees. `CopyObject` goes to `s3_server`. |
+| `tierstore`: S3 front, dispatch and ops (`server/mod.rs`, `front*.rs`, `ops.rs`, `ops/`) | 3,700 | d | `tierstore_front` | Reserved prefixes, create-only and immutable puts, placed trees. The pin index is not ported: komira-ai/tierstore#724 removes it. `CopyObject` goes to `s3_server`. |
 | `tierstore`: server plumbing (`listen.rs`, `door.rs`, `drain.rs`, `linger.rs`, `s3_tls.rs`, `admission.rs`, `bounds.rs`, `handover.rs`, `launch.rs`, `process.rs`, `metricz.rs`, `detached.rs`, `idle.rs`, `instance_lock.rs`, `lock.rs`, `ready.rs`, `stop_watcher.rs`, `pipes.rs`, `rounds.rs`, `time.rs`, `counted.rs`) | 4,053 | d | `tierstore_service`; `http_server`, `async_rt` | The fair PUT admission and the bounds stay; the listeners use `async_rt`. |
 | `tierstore`: `server/config*.rs` | 5,913 | d | `tierstore_config`; `toml` | |
 | `tierstore`: CLI (`cli*.rs`, `cache_cli*.rs`, `combined_cli.rs`, `cold_cli.rs`) | 3,587 | d | `tierstore` binary | |
+| `tierstore`: write-behind outbox (komira-ai/tierstore#736, #732, #735, #734; open pull requests) | not merged | d | `tierstore_cache` | The lane files, the outbox index and the copier (step T22). |
 | `tierstore`: `server/local_cache` | 23,187 | d | `tierstore_cache` | The `obj/` layout of the S3 front's local cache with its saved index and sidecars, and `packs-v2/`. Not the per-blob path, pinning, prefetch and extents, which komira-ai/tierstore#493 deletes (Decision D6). |
 | `tierstore`: `server/treefs/core` | 6,492 | d | `tierstore_fs` | Inode numbers, the trees table, tree reads, attach, prefetch. |
 | `tierstore`: `server/treefs/nfs` | 3,678 | d | `tierstore_fs`; `nfs3_server`, `supervisor` | Handles, the uid fence, `mount_nfs`, the remount watch. |
 | `tierstore`: `server/treefs/put` | 4,371 | d | `tierstore_fs` | The put directory. |
 | `tierstore`: rest of `server/treefs` | about 9,100 | d | `tierstore_fs`; `fuse` | The FUSE adapter, serving, the mount lock. This count includes some test-support files. |
-| `tierstore`: `server/provider` | 3,165 | d | `tierstore_trees`; `connect`, `proto_codec` | The mount provider. |
+| `tierstore`: `server/provider` | 3,165 | d | `tierstore_trees`; `connect`, `proto_codec` | The mount provider. One socket answers both service names. |
 | `tierstore`: `server/put_ingest` | 1,521 | d | `tierstore_fs` | |
 | `tierstore`: `server/handoff` | 2,635 | d | `tierstore_service`; `libc`, `async_rt` | The `take 1` conversation. |
 | `tierstore`: `server/update_hook` | 11,581 | d | `tierstore_service`; `supervisor`, `toml`, `fs` | hostkeeper's hook contract: `update-hook` and `config-hook` (the hook of config packages). No komira package installs host services, and no second user exists. |
-| `tierstore`: `server/verbs` | 2,939 | d | `tierstore` binary; `mcp_server` | `format-epoch` and `entries` go with the two-tier store. |
+| `tierstore`: `server/verbs` | 2,939 | d | `tierstore` binary; `mcp_server` | `format-epoch` and `entries` go with the hot tier. |
 | `tierstore`: `server/oci` | 5,001 | d | `tierstore_front` (deferred) | No farm node uses it. |
 | `tierstore`: `server/build_info.rs`, `server/build_info/` | 288 | d | `tierstore_service` | The capability words (section 5.4) and the start line. |
 | `tierstore`: tree formats (`tree_record*`, `tree_list*`, `tree_image*`, `tree_manifest*`, `input_tree.rs`) | 4,484 | c | `tstree_codec`, `tstr_codec` | The fs core still reads version 1 manifests when it attaches a tree (`server/treefs/core/attach.rs`), so the manifest reader goes to `tstree_codec`. `input_tree.rs` goes to `tierstore_trees`. |
 | `tierstore`: store contract and wrappers (`backend*.rs`, `error.rs`, `bounded.rs`, `memory.rs`, `faulty.rs`, `gate.rs`, `cache.rs`, `clock.rs`, `sleeper.rs`) | 3,204 | b | `objectstore`, `clock`, `retry`; rest to `tierstore_upstream` | The `Backend` trait becomes the extended `objectstore` traits. `memory.rs`, `faulty.rs` and `gate.rs` become komira test stores. `cache.rs` (the RAM cache) stays, on `LruIndex`. |
 | `tierstore`: S3 binding (`s3.rs`, `s3/`, `store_copy.rs`, `put_sha256.rs`, `put_digests.rs`) | 1,566 | d | `tierstore_upstream`; `objectstore_s3`, `crypto` | |
-| `tierstore`: two-tier proxy (`tiered.rs`, `tiered/`) | 5,753 | d | deferred | Parked. |
-| `tierstore`: reconciler (`entry_reconciler*`, `reconciler.rs`) | 3,266 | d | deferred | Parked. |
-| `tierstore`: marks (`marks*.rs`, `marker.rs`) | 2,238 | d | deferred | Parked. |
-| `tierstore`: entries, lease, format, registrations, deadline | 1,616 | d | deferred | Parked. A lease package for komira is a question for when it returns: `kg_enrich/drain_lease.mojo` is komira's only object-store lease, with other rules. |
+| `tierstore`: two-tier proxy (`tiered.rs`, `tiered/`) | 5,753 | d | `tierstore_upstream` (waits on the hot-tier design) | The reworked hot tier replaces it; the design decides what is kept. |
+| `tierstore`: reconciler (`entry_reconciler*`, `reconciler.rs`) | 3,266 | d | `tierstore_upstream` (waits on the hot-tier design) | The reworked hot tier replaces it; the design decides what is kept. |
+| `tierstore`: marks (`marks*.rs`, `marker.rs`) | 2,238 | d | `tierstore_upstream` (waits on the hot-tier design) | The reworked hot tier replaces it; the design decides what is kept. |
+| `tierstore`: entries, lease, format, registrations, deadline | 1,616 | d | `tierstore_upstream` (waits on the hot-tier design) | A lease package for komira is a question for when it returns: `kg_enrich/drain_lease.mojo` is komira's only object-store lease, with other rules. |
 | `tierstore`: `dir*.rs` | 1,852 | d | deferred | Its file layout is a stored format, so it stays tierstore code if it is kept. |
 | `tierstore`: `lib.rs`, `main.rs`, `metrics.rs`, `build_commit.rs`, `build_version.rs` | 630 | e | — | `build_version.rs` is dead code. The counters of `metrics.rs` go to `tierstore_service`. |
 
-**Counts of the rows above (main letter):** (a) 2, (b) 2, (c) 6, (d) 35, (e) 15. That is 60 rows: the 33 Rust crates
-other than `tierstore`, the external crate `nfsserve`, and 26 rows for the modules of `crates/tierstore`. Seven rows of
-(d) are deferred: the four two-tier rows, `dir*.rs`, `server/oci` and `tierstore-model`.
+**Counts of the rows above (main letter):** (a) 2, (b) 2, (c) 6, (d) 36, (e) 15. That is 61 rows: the 33 Rust crates
+other than `tierstore`, the external crate `nfsserve`, and 27 rows for the modules of `crates/tierstore` (one of them,
+the outbox, is in open pull requests). Five rows of (d) wait on the hot-tier design: the four two-tier rows and
+`tierstore-model`. Two rows of (d) are deferred: `dir*.rs` and `server/oci`.
 
 ### 2.3 The tierstore Mojo packages
 
@@ -217,14 +244,14 @@ run as tests, a BUCK file, and its own coverage floor. This is a starting list; 
 
 | Package | What it holds | Depends on (komira) |
 |---|---|---|
-| `tierstore_config` | the node file's schema, the loader, the unknown-key rule, the secret-name refusal, `--check-config` | `toml` |
-| `tierstore_upstream` | the store contract over the `objectstore` traits; the S3 binding; cut-put repair, abort clean-up, endpoint failover and health; the RAM cache | `objectstore`, `objectstore_s3`, `crypto`, `containers`, `retry` |
-| `tierstore_cache` | the `packs-v2` entry store, the journal, the evictor, admission, the hash lane, the tree store and placements | `libc`, `hashing`, `crypto`, `byte_buffer`, `containers`, `async_rt` |
+| `tierstore_config` | the node file's schema (with `[content_addressed]` and the `.tierstore/` default), the loader, the unknown-key rule, the secret-name refusal, the old names accepted beside the new, `--check-config` | `toml`, `host_probe` |
+| `tierstore_upstream` | the store contract over the `objectstore` traits; the S3 binding; cut-put repair, abort clean-up, endpoint failover and health; the RAM cache; later the reworked hot tier | `objectstore`, `objectstore_s3`, `crypto`, `containers`, `retry` |
+| `tierstore_cache` | the `obj/` and `packs-v2` stores, the journal, the evictor, admission, the hash lane, the tree store and placements, the write-behind outbox | `libc`, `hashing`, `crypto`, `byte_buffer`, `containers`, `async_rt` |
 | `tierstore_fetch` | the fetch traits, the planner, the engine, the budget | `async_rt`, `byte_buffer`, `retry`, `clock` |
-| `tierstore_trees` | `tree put`, the input tree, the mount provider service | `tstr_codec`, `tstree_codec`, `connect`, `proto_codec` |
+| `tierstore_trees` | `tree put`, `mount <id> <path>`, the input tree, the mount provider service under both names | `tstr_codec`, `tstree_codec`, `connect`, `proto_codec` |
 | `tierstore_fs` | the tree file system core, the FUSE adapter, the NFS adapter, the put directory, the put ingest | `fuse`, `nfs3_server`, `byte_buffer`, `supervisor` |
 | `tierstore_front` | the S3 front's tierstore rules over `s3_server`; later the OCI front | `s3_server`, `http_server` |
-| `tierstore_service` | launch, drain, the hand-over, the update hook, the metric families, the capability words | `metrics`, `log`, `supervisor`, `async_rt`, `libc` |
+| `tierstore_service` | launch, the lane and pool sizes (section 3), drain, the hand-over, the update hook, the metric families, the capability words | `metrics`, `log`, `supervisor`, `async_rt`, `host_probe`, `libc` |
 | `tierstore` | the binary: `main` forwards to `tierstore_service` (rule T4) | |
 
 The Mojo rules of komira apply to all of this code and to every komira package above:
@@ -271,12 +298,12 @@ fixes this in its own work; the Mojo design must not have the problem at all.
 
 ### 3.2 In Mojo: fixed lanes, sized at start
 
-Every thread belongs to one lane. Each lane has a fixed size, set at start from the configuration and `host_probe`, and
-written to the log at start. No lane grows. There is no pool that adds a thread for a blocking call.
+Every thread belongs to one lane. Each lane has a fixed size, set at start from the configuration, checked against
+`host_probe`, and written to the log at start. No lane grows. There is no pool that adds a thread for a blocking call.
 
 | Lane | Size | Runs | Never does |
 |---|---|---|---|
-| Reactor workers (`async_rt` `PerCoreAsyncRuntime`) | one per core, from `host_probe` | the S3 front, the mount provider, the NFS connections, upstream HTTP, the fetch engine, timers | a blocking system call on a file |
+| Reactor workers (`async_rt` `PerCoreAsyncRuntime`) | from tierstore's load, not from the core count: a new optional key, default 4 (section 3.5) | the S3 front, the mount provider, the NFS connections, upstream HTTP, the fetch engine, timers | a blocking system call on a file |
 | I/O lane (`async_rt`, extended) | fixed; a new optional key, default 16 | `pread`, `pwrite`, `fdatasync`, `fallocate`, `open`, `link`, `rename`, `unlink`, `statvfs`, directory scans, `resolve_host` | wait on the network |
 | FUSE readers (`fuse`) | `fs.threads` (default 16, at most 252), as today | a blocking `read` of one cloned `/dev/fuse` descriptor; an answer from memory or from a present cell | wait on a fill, the network or a hash |
 | Hash lane | the Rust rule: `ceil(1.2 × target rate / core rate)`, from 1 to `min(cpus, 32)` | SHA-256 of 1 MiB cells | anything else |
@@ -313,7 +340,50 @@ A new configuration key is additive. The Rust release ignores it with its unknow
 - The memory of the process is the sum of the pools, the per-connection state (bounded by the connection limit) and the
   tree-list budget (`fs.tree_list_ram_bytes`). Each bound is a value at start. No watchdog is needed.
 
-### 3.5 Not in this design
+### 3.5 Sharing the host with the jobs
+
+komira's runtime assumes that it owns the machine: a program asks for one reactor worker per core. A cache node is not
+like that. tierstore shares every CPU with the jobs, and the jobs' slice may take 85% of the memory (`MemoryMax=85%` on
+`jobscheduler.slice`; jobscheduler books at most `memory_schedulable_percent`, default 90%, of that). No komira program
+has yet run as a long-lived service beside many other processes. So the Mojo tierstore sizes itself as a service.
+
+**How many reactor workers.** tierstore mostly waits on disk and on the network. Its CPU work on the reactor is HTTP and
+SigV4 parsing, CRC-32C and copies into pooled buffers. SHA-256 runs on the hash lane, and file calls run on the I/O lane.
+So the reactor count comes from the load, not from the cores: a new optional key, default 4, and the measurement below
+checks it. The Rust release uses one tokio worker per core today (`server/cli.rs`), so this is fewer threads, not more.
+
+**The options for its CPU share.**
+
+1. **A higher weight on all cores.** This is today's setting: `CPUWeight=1000` on `tierstore@.service` (ten times the
+   default), a sibling of `jobscheduler.slice`. The jobs keep every core. Under contention tierstore gets ten times
+   the share of a default unit. A weight is a share, not a reserve: on a core where jobs run, tierstore waits for its
+   turn, and its latency grows with the number of runnable job threads.
+2. **Reserved cores.** `AllowedCPUs=` on `jobscheduler.slice` leaves some cores out of the jobs, and tierstore's unit
+   runs on those cores. The jobscheduler agent counts the CPUs its own process may use (`Cpus_allowed_list` and
+   `cpu.max`, in komira-ai/jobscheduler `crates/js-agent/src/container.rs`), so the host offers the smaller count, and placement books less.
+   jobscheduler has no setting for this today; it is a unit setting of hostkeeper's host package.
+3. **Both.** Reserved cores for the reactor, and the weight for the rest of the lanes.
+
+**Recommendation.** Keep option 1 for the first switch: it costs the jobs no core, and it is what the Rust release runs
+with. Move to option 3 only if the measurement fails. The measurement is a Buck2 target that runs on the farm: on one
+cache node, every core busy with jobs, it reads trees through the mount and objects through the S3 front, and it
+reports tierstore's p99 read latency with the weight only, and with two reserved cores. The bound is open question 11.
+
+**The mechanism is komira's, not tierstore's.** The sizing mode is an `async_rt` extension (section 2.1, step K6b): a
+service passes either a worker count or a CPU share. The runtime reads the CPUs the process may use through
+`host_probe` (`CpuTopology`, which already follows the cpuset and the `cpu.max` quota) and leaves pinning off (the
+default of `EnginePlacement`). If option 2 is chosen, the cpuset of the unit is the only change; the runtime sees fewer
+CPUs and needs no code. tierstore only sets the numbers in its node file.
+
+**Memory.** The fixed pools of 3.4 are tierstore's memory, and they live outside the jobs' 85%. That 15% also holds
+the other storage services and the kernel. jobscheduler's host runbook (komira-ai/jobscheduler,
+`docs/runbooks/crun-host-setup.md`) measured tierstore at 8.4 GiB beside them, and at 10.1 GiB with two instances during
+a switch. So the pools are sized for the host, not grown with it. `--check-config` adds up the pools, the connection
+state and the tree-list budget. It refuses a sum above a configured limit, which leaves room for a second instance
+during a hand-over, and above the memory that `host_probe` reports. This is one check at deploy
+time, not a runtime gate (rule B20).
+
+### 3.6 Not in this design
 
 io_uring. komira's reactor names it but has no code for it. If a komira `io_uring` back end comes later, the I/O lane
 can use it, and nothing above the lane changes.
@@ -376,7 +446,6 @@ same fixture files (rule B8).
 | Format | Defined in | Fixtures |
 |---|---|---|
 | Tree record `TSTR`; tree lists version 2 and version 1; L2 list `TSL2TREE`; tree manifest version 1 | `tree_record.rs`, `tree_list*.rs`, `tierstore-list`, `tree_manifest.rs` | `crates/tierstore/tests/stored_formats/fixtures/`, `crates/tierstore-list/tests/fixtures/` |
-| Pin index entry `pins/<kind>/<hex>` | `server/ops/pins.rs` | behaviour tests and the black-box case `pin-index` |
 | The S3 front's local cache: `obj/aa/bb/<hex>` with its `.meta` sidecar, and the saved `index` | `server/local_cache/` | `cache_sidecar*.json`, `cache_index*.jsonl` |
 | Cache entry `packs-v2/aa/bb/<hash>.pack`, `.jnl`, `.meta` | `tierstore-journal`, `tierstore-entry` | golden bytes in `tierstore-journal/tests/format.rs`. Step T6 adds its row to `docs/stored-formats.md`. |
 | Tree store files (`trees/<T>/…`, `placements/`) | `server/local_cache/trees/` | none yet; step T9 adds them |
@@ -386,14 +455,15 @@ same fixture files (rule B8).
 | Write-behind lane files and outbox index (when built) | the write-behind slices | fixtures land with each slice |
 | The node file (TOML): keys, the unknown-key warning, the secret-name refusal, `--check-config` exit codes | `server/config*.rs` | `tests/live_configs/*.toml`, `docs_examples_tests.rs` |
 | The S3 API (the operations of `docs/reference/s3-front.md`), `/healthz`, `/readyz`, `/usagez`, `/metricz` | `server/` | `tests/s3_front/`, `objstore-conformance` |
-| The mount-provider service (`provider.proto`) | `tierstore-trees-api` | the black-box driver |
+| The mount-provider service (`tierstore.mount.v1` and `jobscheduler.provider.v1`: the same messages under two names) | `tierstore-trees-api` | the black-box driver |
 | The tree namespace and inode numbers under the mount; NFS handles | `server/treefs/` | black-box cases |
 | CLI verbs and flags, the start line, the capability words | `server/cli*.rs`, `server/build_info.rs` | `docs/reference/cli.md`, `tests/packaging.rs` |
 | Metric names | `tierstore-metrics`, `server/metricz.rs` | `crates/tierstore/docs/metrics.md` and its test |
 | The update-hook protocol: steps, exit codes 0, 1 and 75, the JSON last line | `server/update_hook/` | `update-hook.md`, `packaging_hostkeeper.rs` |
 
-Not shared: `extents-v1/` and the per-blob fill path, which komira-ai/tierstore#493 deletes; the two-tier objects (entries, marks, lease, `_tiering/format`), the OCI sessions and the `dir` tier files, until those
-parts are ported; the storage-tier formats; the mount-protocol frames (Decision D5).
+Not shared: `extents-v1/` and the per-blob fill path, which komira-ai/tierstore#493 deletes; today's two-tier objects (entries, marks, lease, `_tiering/format`), which the reworked hot-tier design replaces or keeps;
+the OCI sessions and the `dir` tier files, until those parts are ported; the pin index entries, which
+komira-ai/tierstore#724 removes; the storage-tier formats; the mount-protocol frames (Decision D5).
 
 ### 5.2 Refusals, not silence
 
@@ -465,7 +535,8 @@ A komira test that reads a tierstore fixture uses a copy of it, checked in to th
 origin path in this repository and its SHA-256. komira never reads this repository at build time.
 
 S3 Express needs no step of its own. A directory bucket accepts plain SigV4 requests on its zonal endpoint: the Rust
-tierstore, which has no `CreateSession` code, writes objects to one and reads them back. Session signing
+tierstore, which has no `CreateSession` code, wrote 2,020 objects to one through its zonal endpoint with no failure and
+read them back. Session signing
 (`CreateSession`) in `aws_core` and `objectstore_s3` may be faster, but that is not measured. It is a speed question,
 and separate komira work: komira's `docs/design/object_store_urls.md` lists it out of its scope today. Whoever takes it
 up measures both forms against the same directory bucket.
@@ -480,6 +551,7 @@ up measures both forms against the same directory bucket.
 | K4 | `libc`: `fdatasync`, `fallocate`, `flock`, `statvfs`, create-only `link`, `lstat`, `readlink`, the directory walk, anonymous `mmap` | — | on scratch files: a punched hole reads zeros and keeps the size; a second `flock` answers "held"; `link` over a name answers "exists" |
 | K5 | `libc`: Unix sockets, `SCM_RIGHTS`, `socketpair`, `splice`, pipe size | — | a descriptor sent over a socketpair reads the same file; a frame with no descriptor gets none |
 | K6 | `async_rt`: `UnixListener` and `UnixStream`; the fixed I/O lane with a bounded queue; the parking `Sleeper` | K3, K5 | the lane has exactly N threads after M submissions; a full queue answers "full"; the sleeper wakes on the manual clock |
+| K6b | `async_rt`: the sizing mode for a service: a configured worker count or a CPU share, read through `host_probe`, pinning off | K6 | on a fake topology: a share of 0.5 of 8 allowed CPUs gives 4 workers; a count above the allowed CPUs is refused at start; a share of 2 allowed CPUs gives at most 2 workers and at least 1; no worker is pinned |
 | K7 | `byte_buffer`: `BufferPool` and `PooledRegion` | K4 | `lease()` on an empty pool answers none; the last share returns the buffer; the pool never maps more than its size |
 | K8 | `containers`: `LruIndex` | — | eviction order; the byte budget and the count budget each hold |
 | K9 | `toml`: new package | — | TOML conformance vectors, checked in to the package; a duplicate key and a bad escape are refused with the line number |
@@ -506,17 +578,17 @@ up measures both forms against the same directory bucket.
 | Step | Change | Needs | Tests written first |
 |---|---|---|---|
 | T0 | The komira cell; one package that depends on `komira//src/json:json` | — | that package's test, built in CI on Linux x86_64 |
-| T1 | `tierstore tree put <dir>` in Mojo: walk the folder, write the records and lists to the configured content-addressed folder, print the tree id | K1, K4, K9, K13, K15a, K16, K17, T0 | the tree id of a fixture folder equals the Rust encoder's; a second put writes nothing; modes and symlinks survive; a bad name is refused |
-| T2 | `tierstore_config` and `--check-config` | K9 | the `--check-config` runs of 5.3 item 4; the unknown-key warning, word for word; a secret-like key is refused; `[hot_store]` is refused by name |
+| T1 | `tierstore tree put <dir>` in Mojo: walk the folder, write the records and lists to the folder that `[content_addressed]` names (default `.tierstore/`), print the tree id | K1, K4, K9, K13, K15a, K16, K17, T0 | the tree id of a fixture folder equals the Rust encoder's; a second put writes nothing; modes and symlinks survive; a bad name is refused |
+| T2 | `tierstore_config` and `--check-config` | K9 | the `--check-config` runs of 5.3 item 4; the unknown-key warning, word for word; a secret-like key is refused; `[hot_store]` is refused by name; an old name and its new name load to the same settings; pools that add up past the memory limit of 3.5 are refused |
 | T3 | `tierstore_upstream` | K8, K11, K15b | the `objstore-s3` behaviour tests, ported: cut-put repair, abort retry, failover |
-| T4 | `tierstore_service`: start, the listeners, drain, and the lane and pool sizes of section 3 | K6, K7, T2 | a full I/O lane answers "busy" and does not grow; drain finishes the running requests and refuses new ones; a pool larger than the node's limit is refused at start |
-| T5 | The S3 front with no cache (pass-through) | K7, K20, T2, T3, T4 | reserved prefixes; the pin entries, if open question 11 keeps them; beta: the Rust `objstore-conformance` runner against the Mojo front |
+| T4 | `tierstore_service`: start, the listeners, drain, and the lane and pool sizes of section 3 | K6, K6b, K7, T2 | a full I/O lane answers "busy" and does not grow; drain finishes the running requests and refuses new ones; a pool larger than the node's limit is refused at start |
+| T5 | The S3 front with no cache (pass-through) | K7, K20, T2, T3, T4 | reserved prefixes; a key under `pins/` is an ordinary object; beta: the Rust `objstore-conformance` runner against the Mojo front |
 | T6 | `tierstore_cache`: the entry store | K1, K3, K4, K7 | the `packs-v2` paths of a hash; a short `.pack` is refused; the `packs-v2` row in `docs/stored-formats.md` |
 | T7 | `tierstore_cache`: the journal | T6 | the journal's golden bytes; a crash at every step of the fake file system |
 | T8 | `tierstore_cache`: the evictor and admission | K8, T7 | the byte and count budgets hold; a held entry is not evicted; the `obj/` saved index fixtures load |
 | T9 | `tierstore_cache`: the hash lane and the tree store | K6, T8 | the lane hashes with a fixed thread count; the tree-store files, read by the Rust release |
 | T10 | `tierstore_fetch` | K3, K7, K17, T3, T9 | the engine's tests on the manual clock: single flight, hedges, the dirty-byte gate, the lost path |
-| T11 | The mount provider | K6, K17, K19, T1, T4, T10 | the provider's Prepare, Mount and Release |
+| T11 | The mount provider | K6, K17, K19, T1, T4, T10 | the provider's Prepare, Mount and Release, under `tierstore.mount.v1` and under `jobscheduler.provider.v1` |
 | T12 | `tierstore_trees`: the tree core | T2, T4, T11 | lookup, readdir and read on a fixture tree; a version 1 manifest attaches |
 | T13 | `tierstore_fs`: the FUSE adapter | K21a, K21b, K21c, T12 | the adapter's replies on a fake channel; beta: black-box `start-without-fs`, `t1-cycles`, `t2-placements`, `t3-stall`, `restart` against the Mojo binary |
 | T14 | The put directory and the put ingest | T13 | the put journal fixtures; a put survives a restart |
@@ -526,16 +598,20 @@ up measures both forms against the same directory bucket.
 | T18 | `update-hook` and `config-hook` in Mojo | K23, T2, T5, T14 | the hook-record fixtures; `prepare` on an `fs` node with no hand-over words refuses with `mode_unsupported` |
 | T19 | Packaging and the capability words (restart mode) | T13, T16, T18 | the units' command line parses; `--capabilities` lists no hand-over word; beta: the switch case Rust to Mojo and back by restart |
 | T20 | The hand-over: offer and take, and adoption from the descriptor store | K5, T19 | the `take 1` fixtures; beta: the switch case in hand-over mode, both ways |
-| T21 | The first switch of a drained node: an operator step, not a pull request | T19, komira-ai/tierstore#493 | the gate of 5.3 on that release |
-| T22 | Write-behind: lane files, index, copier, after the Rust slices merge | T3, T8, T10 | the lane-file fixtures of the Rust slices |
-| T23 | The rest of the verbs (`mcp stdio`, `attachments`, `gc`) | T2, T8, T11 | each verb's reference page holds |
+| T21 | The first switch of a drained node: an operator step, not a pull request | T19, T26, komira-ai/tierstore#493 | the gate of 5.3 on that release |
+| T22 | Write-behind: the outbox's lane files, index and copier, and the ack levels, after the Rust slices merge | T3, T8, T10 | the lane-file fixtures of the Rust slices; a prefix that no node owns is refused for write-behind |
+| T23 | The rest of the verbs (`mount <id> <path>`, `mcp stdio`, `attachments`, `gc`) | T2, T8, T11, T13 | each verb's reference page holds; `mount` of an unknown id is refused |
 | T24 | Delete the Rust crates, after every node has run the Mojo binary for a set time | all | a deletion with no test of its own: the gate of 5.3 passes with no Rust crate left except the black-box driver and `xtask`, and the supersession check (rule B22) |
+| T25 | The reworked hot tier: waits on its design | T3, T8, T22, that design | the tests that design names |
+| T26 | The farm measurement of 3.5: p99 read latency with every core busy, weight only and with reserved cores (a Buck2 target on the farm) | T5, T13 | a measurement, not a test (rule T10): the target reports both latencies, and the owner compares them with the bound of open question 11; its own unit tests check the report format on a fake run |
 
-The two-tier store, the OCI front and the `dir` tier come after T24, each one only if it is wanted.
+The OCI front and the `dir` tier come after T24, each one only if it is wanted. T26 runs before step T21 switches the
+first node.
 
 ## 7. Decisions this page makes
 
-- **D1.** The first Mojo release serves what the farm's node files use (1.1). The rest is deferred or dropped.
+- **D1.** The first Mojo release serves what the farm's node files use, in the cleaned-up shape of 1.1. The rest is
+  deferred or dropped.
 - **D2.** The storage tier crates are not ported: the owner decided not to build that tier.
 - **D3.** Proposed, for the owner to confirm (open question 3): `fuse` and `nfs3_server` go to komira, on the owner's
   rule "anything we would eventually want to reuse". No komira package needs them today.
@@ -554,10 +630,14 @@ The two-tier store, the OCI front and the `dir` tier come after T24, each one on
 - **D11.** The black-box suite stays Rust until the last switch. It is the one oracle that both binaries face.
 - **D12.** The Mojo version ports main as it is at each step. Work that lands in Rust before a step (the build-agnostic
   clean-up, write-behind, the read-buffer fixes) is ported with that step.
+- **D13.** The Mojo binary serves the new names (`tierstore.mount.v1`, cache node, client) and accepts the old ones. It
+  never ports a build-specific name as the primary one.
+- **D14.** tierstore sizes itself as a service on a shared host: reactor workers from its load (default 4), today's
+  CPU weight, and pools that fit outside the jobs' memory. The sizing mode is komira's (`async_rt`, step K6b).
 
 ## 8. Open questions
 
-1. Are the two-tier store, the OCI front and the `dir` tier kind ever ported, or dropped with the Rust tree?
+1. Are the OCI front and the `dir` tier kind ever ported, or dropped with the Rust tree?
 2. Which second user moves the local record log (the journal and the write-behind lane files) into a komira package?
 3. Does the owner confirm D3: `fuse` and `nfs3_server` start in komira with no second user?
 4. When does the farm pass `/dev/fuse` to a job, so that the mount cases of the gate run in CI?
@@ -565,9 +645,9 @@ The two-tier store, the OCI front and the `dir` tier come after T24, each one on
 6. Does `tierstore tree put` ship first in Rust (komira-ai/tierstore#731) or first in Mojo (step T1)?
 7. Does `xtask`'s release packaging move to buildrules before the Rust tree is deleted?
 8. After the last switch, is the black-box driver ported to Mojo or kept as Rust test tooling?
-9. Is the marks model of `tierstore-model` ported with the two-tier store, or kept as a Rust tool?
+9. Does the reworked hot tier keep today's marks model (`tierstore-model`), or does its design replace it?
 10. Does the first Mojo Mac release switch by restart, which drops the NFS mount, or wait for the exec hand-over?
-11. The pin index: komira-ai/tierstore#724 removes it and komira-ai/tierstore#720 hardened it. Which does the Mojo front carry?
+11. What p99 read latency, with every core busy, is good enough to keep the weight only and reserve no cores (3.5)?
 12. Does the hand-over (step T20) land before the first switch, or do the first switches stay restarts of drained nodes?
 
 ## Appendix: how the numbers were measured
