@@ -139,37 +139,31 @@ fn settings_of(text: &str) -> Settings {
     settings_from_text(text, DEFAULTS).expect("a file that loads")
 }
 
-/// Asserts that every shape of node hands the folder of its file to each part that reads or checks
-/// objects named by their hash: a storage node's S3 front, a build node's cache and front, a
-/// storage node with a cache's cache and front, and a node over the cold tier's front; and the S3
-/// front built of each. Catches a shape whose front or cache keeps the default folder.
+/// Asserts that every node with a cache hands the folder of its file to its cache, the part that
+/// reads and checks objects named by their hash: a build node's and a storage node with a cache's,
+/// and the default folder to the latter when its file has no table; and that a storage node and a
+/// node over the cold tier, which have no such part, load a file with the table. Catches a shape
+/// whose cache keeps the default folder, and a shape that refuses the table.
 #[test]
-fn every_shape_of_node_takes_the_folder_of_its_file() {
-    let storage = settings_of(&format!("{MINIMAL}{OBJS_TABLE}"))
-        .into_storage()
-        .expect("a storage node");
-    assert_eq!(storage.content_addressed, objs());
-    assert_eq!(storage.front().content_addressed, objs());
-
+fn every_node_with_a_cache_takes_the_folder_of_its_file_and_the_others_accept_it() {
     let build = cache_of(&build_node(OBJS_TABLE), DEFAULTS);
     assert_eq!(build.cache.content_addressed, objs());
-    assert_eq!(build.front.content_addressed, objs());
 
     let cache = "\n[local_cache]\npath = \"/c\"\nbudget = 1000\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n";
     let combined = settings_of(&format!("{MINIMAL}{cache}{OBJS_TABLE}"))
         .into_combined()
         .expect("a storage node with a cache");
     assert_eq!(combined.cache.config.content_addressed, objs());
-    assert_eq!(combined.node.content_addressed, objs());
+    let plain = settings_of(&format!("{MINIMAL}{cache}"))
+        .into_combined()
+        .expect("a storage node with a cache");
+    assert_eq!(plain.cache.config.content_addressed, ContentAddressed::default());
 
+    let storage = settings_of(&format!("{MINIMAL}{OBJS_TABLE}")).into_storage();
+    assert!(storage.is_some(), "a storage node");
     let cold_only = MINIMAL.replacen("[hot_store]\nkind   = \"memory\"\nbudget = 1000\n", "", 1);
-    let cold = settings_of(&format!("{cold_only}{OBJS_TABLE}"))
-        .into_cold()
-        .expect("a node over the cold tier");
-    assert_eq!(cold.front.content_addressed, objs());
-
-    let plain = settings_of(MINIMAL).into_storage().expect("a storage node");
-    assert_eq!(plain.front().content_addressed, ContentAddressed::default());
+    let cold = settings_of(&format!("{cold_only}{OBJS_TABLE}")).into_cold();
+    assert!(cold.is_some(), "a node over the cold tier");
 }
 
 /// Asserts what the update hook reads of a node's file: the folder of its table, the default for a

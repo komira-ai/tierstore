@@ -1,7 +1,7 @@
 //! `[content_addressed]`: the folder of the objects tierstore names by the hash of their bytes, and
-//! the hash (`crate::ContentAddressed`). Every shape of node takes the table: the S3 front checks a
-//! pin index entry against the object `<prefix>l/<hex>`, and a build node's cache, mount provider
-//! and file system read manifests and files from the folder.
+//! the hash (`crate::ContentAddressed`). Every shape of node takes the table and refuses a bad one;
+//! the nodes with a cache (a build node, a storage node with a cache) use it: their cache, mount
+//! provider and file system read manifests and files from the folder.
 //!
 //! ```toml
 //! [content_addressed]
@@ -124,19 +124,13 @@ pub(in crate::server) fn say_default_note() {
 
 impl Settings {
     /// These settings with `content` as the folder and hash of every part that reads or checks
-    /// objects named by their hash: the S3 front, and a build node's cache.
+    /// objects named by their hash: the cache of a node that has one. A node without a cache has
+    /// no such part.
     pub(in crate::server) fn with_content_addressed(mut self, content: ContentAddressed) -> Self {
         match &mut self {
-            Settings::Storage(cli) => cli.content_addressed = content,
-            Settings::Cache(cache) => {
-                cache.cache.content_addressed = content.clone();
-                cache.front.content_addressed = content;
-            }
-            Settings::Combined(node) => {
-                node.cache.config.content_addressed = content.clone();
-                node.node.content_addressed = content;
-            }
-            Settings::Cold(cold) => cold.front.content_addressed = content,
+            Settings::Cache(cache) => cache.cache.content_addressed = content,
+            Settings::Combined(node) => node.cache.config.content_addressed = content,
+            Settings::Storage(_) | Settings::Cold(_) => {}
         }
         self
     }

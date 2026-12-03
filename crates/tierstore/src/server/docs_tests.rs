@@ -88,6 +88,7 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--beats",
     "--poll",
     "--hot",
+    "--hot-conditional-delete",
     "--hot-endpoint",
     "--hot-region",
     "--hot-credentials-file",
@@ -106,8 +107,7 @@ const UNDOCUMENTED_KEYS: &[&str] = &[];
 /// a name that no change adds, for the test of this rule to link to whatever pages land.
 const PENDING_PAGES: &[&str] = &["a-page-no-change-adds.md"];
 
-/// The tables of the file. The keys of `[[policy]]` and `[local_cache]`, which are not in the key
-/// table, are read from their structs (see `table_keys`).
+/// The tables of the file; `[[policy]]` and `[local_cache]` keys come from structs (`table_keys`).
 const SECTIONS: &[&str] = &[
     "server",
     "hot_store",

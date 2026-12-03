@@ -49,8 +49,6 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::ContentAddressed;
-
 use super::cli::{
     Cli, DEFAULT_AWS_CHUNKED_MAX_LINE_BYTES, DEFAULT_DELETE_CONCURRENCY,
     DEFAULT_MAX_CONCURRENT_PUTS, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_PUT_MIN_BYTES_PER_SEC,
@@ -391,7 +389,6 @@ pub(super) struct ServerTable {
     pub door_look: Option<Dur>,
     pub put_pieces_queued: Option<u32>,
     pub oci_handshake_timeout: Option<Dur>,
-    pub pin_verify_max_bytes: Option<Size>,
     pub max_connections: Option<u32>,
     pub max_concurrent_reads: Option<u32>,
     pub max_blocking_threads: Option<u32>,
@@ -798,7 +795,6 @@ pub(super) fn storage(
         aws_chunked_max_line_bytes: front.aws_chunked_max_line_bytes,
         min_secret_bytes: front.min_secret_bytes,
         io_tuning: front.io,
-        content_addressed: front.content_addressed,
         skip_backend_check: cold.skip_checks.unwrap_or_default(),
         backend_check_wait: shared.backend_check_wait,
         oci_listen: oci.listen,
@@ -935,7 +931,6 @@ pub(super) fn front_of(
             DEFAULT_DRAIN_DEADLINE,
         )?,
         io,
-        content_addressed: ContentAddressed::default(),
     };
     Ok(Shared {
         front,
