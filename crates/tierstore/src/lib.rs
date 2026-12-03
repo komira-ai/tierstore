@@ -161,7 +161,7 @@ mod deadline;
 #[cfg(test)]
 mod deadline_tests;
 mod dir;
-#[cfg(all(test, feature = "s3"))]
+#[cfg(test)]
 mod directory_bucket_testing;
 mod entry;
 #[cfg(test)]
@@ -258,8 +258,8 @@ mod tree_record_store_tests;
 mod tree_record_tests;
 
 pub use backend::{
-    Backend, ByteRange, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer, ReadBody, Span,
-    Staged, UploadedPart, UploadsAfter, Window,
+    Backend, ByteRange, ListCursor, Listed, ListedPage, Meta, OpenUpload, Opened, PartBody,
+    PutAnswer, ReadBody, Span, Staged, UploadedPart, UploadsAfter, Window,
 };
 pub use bounded::Bounded;
 pub use cache::CachedStore;

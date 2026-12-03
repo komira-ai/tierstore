@@ -1,4 +1,4 @@
-//! The stray sweep over markers: which hot objects get a marker, how the two listings are joined,
+//! The stray sweep over markers: which hot objects get a marker, how each one's marker is looked up,
 //! how often it runs, and how it ends when a call fails. Time is the wall clock and the monotonic
 //! clock of the rig; the pause between lookups is a recording sleeper.
 
@@ -296,11 +296,12 @@ async fn an_object_landed_without_its_marker_is_adopted_by_the_sweep_and_never_e
     assert_eq!(rig.hot_mem.get("k", None).await.unwrap(), bytes("new!"));
 }
 
-/// Asserts the merge-join over pages of two objects: hot objects and markers interleaved, a marker
-/// before the first object, markers between, a marker of a key hot does not have, and markers
-/// after the last object, so that each unmarked object is found and each marked one is not.
+/// Asserts the lookup of each object's marker over pages of two objects: hot objects and markers
+/// interleaved, a marker before the first object, markers between, a marker of a key hot does not
+/// have, and markers after the last object, so that each unmarked object is found and each marked
+/// one is not; the marks bucket is asked about each hot object once, by a HEAD, and never listed.
 #[tokio::test]
-async fn the_join_of_the_two_listings_finds_each_unmarked_object_over_pages() {
+async fn the_sweep_finds_each_unmarked_object_over_pages() {
     let rig = Rig::new();
     rig.activate().await;
     let keys = ["a", "b", "c", "d", "e", "f", "g"];
@@ -327,6 +328,8 @@ async fn the_join_of_the_two_listings_finds_each_unmarked_object_over_pages() {
         assert_eq!(shape_of(&rig, key).await, Some(left_dirty()), "{key}");
     }
     assert_eq!(rig.cold.calls(Op::Head), 4);
+    assert_eq!(rig.marks.calls(Op::Head), 7);
+    assert_eq!(rig.marks.calls(Op::List), 0);
 }
 
 /// Asserts the rate: the sweep waits `1 / stray_rate` seconds (rounded up to a microsecond) before
@@ -451,12 +454,12 @@ async fn the_sweep_does_nothing_unless_the_format_says_active_marks() {
     assert_eq!(report.failed, [down]);
 }
 
-/// Asserts how a failure ends the sweep: a failed listing of the hot tier, of the markers, a failed
-/// cold lookup, and a failed listing of uploads each end it with the error and leave it due; a
-/// failed create of a marker is noted and the sweep goes on with the next object.
+/// Asserts how a failure ends the sweep: a failed listing of the hot tier, a failed lookup of a
+/// marker, a failed cold lookup, and a failed listing of uploads each end it with the error and
+/// leave it due; a failed create of a marker is noted and the sweep goes on with the next object.
 #[tokio::test]
 async fn a_failed_call_ends_the_sweep_and_a_failed_marker_create_does_not() {
-    for failing in ["hot list", "marks list", "cold head", "uploads"] {
+    for failing in ["hot list", "marks head", "cold head", "uploads"] {
         let rig = Rig::new();
         rig.activate().await;
         rig.hot_mem.put("a", bytes("v")).await.unwrap();
@@ -464,7 +467,7 @@ async fn a_failed_call_ends_the_sweep_and_a_failed_marker_create_does_not() {
         let down = Error::Unavailable(failing.to_owned());
         match failing {
             "hot list" => rig.hot.fail_next_with(Op::List, down.clone()),
-            "marks list" => rig.marks.fail_next_with(Op::List, down.clone()),
+            "marks head" => rig.marks.fail_next_with(Op::Head, down.clone()),
             "cold head" => rig.cold.fail_next_with(Op::Head, down.clone()),
             _ => rig.hot.fail_next_with(Op::ListUploads, down.clone()),
         }

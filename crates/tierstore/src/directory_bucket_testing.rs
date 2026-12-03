@@ -6,6 +6,8 @@
 //! The service stamps what it holds with the second 1 of the Unix epoch, so every object is older
 //! than the stray grace by the clocks of the rigs (which start at 6,000 seconds).
 
+#![cfg(feature = "s3")]
+
 use std::sync::Arc;
 
 use objstore_s3::Capabilities;
