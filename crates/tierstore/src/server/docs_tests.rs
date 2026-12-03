@@ -111,6 +111,7 @@ const FLAGLESS_KEYS: &[&str] = &[
     "server.door_look",
     "server.put_pieces_queued",
     "server.oci_handshake_timeout",
+    "server.pin_verify_max_bytes",
     "server.max_connections",
     "server.max_concurrent_reads",
     "server.s3_chunks_waiting",

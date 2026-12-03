@@ -43,6 +43,9 @@ mod copy_scoped_tests;
 #[cfg(test)]
 mod copy_tests;
 mod landed;
+mod pins;
+#[cfg(test)]
+mod pins_tests;
 pub(super) mod placed;
 #[cfg(test)]
 mod placed_tests;
@@ -498,6 +501,12 @@ impl Server {
         let multipart = query.has_any(&MULTIPART);
         if let Some(id) = query.get("versionId") {
             named_version(method, &target, multipart, id)?;
+        }
+        if let ("PUT" | "POST", Target::Object(key)) = (method, &target)
+            && pins::claims(key)
+        {
+            let one_put = method == "PUT" && !multipart;
+            return self.pin_write(parts, key, one_put, reader, check, writes).await;
         }
         if let ("PUT", Target::Object(key)) = (method, &target)
             && let Some(source) = header(&parts.headers, "x-amz-copy-source")
