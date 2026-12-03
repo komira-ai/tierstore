@@ -46,7 +46,6 @@ fn without_the_keys_the_settings_are_the_values_the_code_had() {
         oci_handshake_timeout: Duration::from_secs(10),
         max_connections: 8192,
         max_concurrent_reads: 512,
-        pin_verify_max_bytes: 16 << 30,
         blocking_threads: BlockingThreads::new(64).unwrap(),
     };
     assert_eq!(cli.io_tuning, want);
@@ -67,7 +66,6 @@ door_grace             = "5s"
 door_look              = "20ms"
 put_pieces_queued      = 9
 oci_handshake_timeout  = "15s"
-pin_verify_max_bytes   = "3GiB"
 max_connections        = 300
 max_concurrent_reads   = 40
 max_blocking_threads   = 128
@@ -84,7 +82,6 @@ dir_read_chunk         = "128KiB"
     assert_eq!(io.put_pieces_queued, 9);
     assert_eq!(io.oci_handshake_timeout, Duration::from_secs(15));
     assert_eq!((io.max_connections, io.max_concurrent_reads), (300, 40));
-    assert_eq!(io.pin_verify_max_bytes, 3 << 30);
     assert_eq!(io.blocking_threads.get(), 128);
     let client = cli.s3_client;
     assert_eq!(client.chunks_waiting, 3);
@@ -106,8 +103,6 @@ fn a_value_outside_its_range_is_refused_naming_the_key() {
         ("door_look", "\"10ms\""),
         ("put_pieces_queued", "4096"),
         ("oci_handshake_timeout", "\"1h\""),
-        ("pin_verify_max_bytes", "1"),
-        ("pin_verify_max_bytes", "\"1TiB\""),
         ("max_connections", "1"),
         ("max_connections", "1000000"),
         ("max_concurrent_reads", "1"),
@@ -141,8 +136,6 @@ fn a_value_outside_its_range_is_refused_naming_the_key() {
         ("put_pieces_queued", "4097"),
         ("oci_handshake_timeout", "\"0s\""),
         ("oci_handshake_timeout", "\"2h\""),
-        ("pin_verify_max_bytes", "0"),
-        ("pin_verify_max_bytes", "1099511627777"),
         ("max_connections", "0"),
         ("max_connections", "1000001"),
         ("max_concurrent_reads", "0"),
