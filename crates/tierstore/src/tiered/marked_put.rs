@@ -221,6 +221,18 @@ impl Inner {
         self.land_marked(markers, key, naming, land, true).await
     }
 
+    /// The token a put that names its object as `naming` says writes its object with, and the
+    /// creation of its marker: with [`Naming::Token`] over a hot tier that keeps write tokens, a
+    /// drawn token and the `DIRTY` marker naming it; otherwise none and a plain `DIRTY`. Apart
+    /// from `land_marked`, which is generic over its landing, so that every put takes this
+    /// choice in one place.
+    fn naming(&self, naming: Naming) -> (Option<[u8; 16]>, MarkBirth) {
+        let named = naming == Naming::Token && self.hot.keeps_write_tokens();
+        let token = named.then(crate::lease::new_bits);
+        let birth = token.map_or(MarkBirth::Dirty, |token| MarkBirth::Put(hex::encode(token)));
+        (token, birth)
+    }
+
     /// Wave 2 of 5.1 and what follows it: the object `land` writes create-only and the marker,
     /// together. A refused creation is answered by the re-check of step 2 for a create-only put
     /// (`create_only`), and as [`Error::AlreadyExists`] for a plain put, which goes on as an
@@ -241,9 +253,7 @@ impl Inner {
         F: FnOnce(Option<[u8; 16]>) -> Fut,
         Fut: Future<Output = Result<T, Failed>>,
     {
-        let named = naming == Naming::Token && self.hot.keeps_write_tokens();
-        let token = named.then(crate::lease::new_bits);
-        let birth = token.map_or(MarkBirth::Dirty, |token| MarkBirth::Put(hex::encode(token)));
+        let (token, birth) = self.naming(naming);
         let (object, marker) = futures::join!(land(token), markers.create(key, birth));
         match object {
             Ok(value) => {

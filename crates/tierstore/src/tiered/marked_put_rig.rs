@@ -158,12 +158,7 @@ impl MarkRig {
         if !format.is_empty() {
             hot_mem.put(FORMAT_KEY, body(format)).await.unwrap();
         }
-        let hot_faults = FaultyBackend::new(hot_mem.clone());
-        let hot_faults = Arc::new(if tokenless {
-            hot_faults.without_write_tokens()
-        } else {
-            hot_faults
-        });
+        let hot_faults = hot_faults(hot_mem.clone(), tokenless);
         let hot = Arc::new(GateBackend::new(hot_faults.clone()));
         let cold_faults = Arc::new(FaultyBackend::new(cold_mem.clone()));
         let cold = Arc::new(GateBackend::new(cold_faults.clone()));
@@ -271,6 +266,18 @@ fn ops(faults: &FaultyBackend, key: &str) -> Vec<Op> {
         .filter(|(_, called)| called == key)
         .map(|(op, _)| op)
         .collect()
+}
+
+/// The faults of the hot tier over `hot`, keeping no write tokens if `tokenless`: apart from
+/// [`MarkRig`]'s constructor, which is generic over its settings, so that the choice is made in
+/// one place.
+fn hot_faults(hot: Arc<MemoryBackend>, tokenless: bool) -> Arc<FaultyBackend> {
+    let faults = FaultyBackend::new(hot);
+    Arc::new(if tokenless {
+        faults.without_write_tokens()
+    } else {
+        faults
+    })
 }
 
 /// A marker as another actor leaves it.
