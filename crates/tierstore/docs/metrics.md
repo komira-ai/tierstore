@@ -1040,6 +1040,7 @@ increase(tierstore_fs_holder_refused_total{holder="idle_tree_bytes"}[1h]) > 0
 
 ### Build node: the connections, threads, failures and commits of the mount
 
+`tierstore fs` bounds these holders by a count, and reports each to the node's cache whenever
 `tierstore fs` bounds five more holders by a count, and reports each to the node's cache whenever
 its count or its refusals change (`attach_failures`, whose count falls at a detach, at a look for idle trees and when a failure is not kept; `attachments`, when an attach is refused), in the families of
 [the trees in memory](metrics.md#build-node-the-trees-in-memory): `tierstore_fs_holder_held`,
@@ -1053,6 +1054,18 @@ its count or its refusals change (`attach_failures`, whose count falls at a deta
 | `control_connections` | the connections of the control socket served now, a thread each | 256 | always 0: at the limit the socket accepts no more until a connection closes, and the next waits in the backlog |
 | `prefetch_threads` | the prefetch threads that run now | 256 | the attaches with `prefetch all` whose tree was not prefetched because the limit ran (the attach was answered) |
 | `put_commits` | the commits of renames counted now, which run on a thread of their own | 256 | always 0: a rename past the limit runs on the thread of its request |
+| `put_committed` | the committed names the put directory's store shows until their TTL | 262144 | the committed names evicted, oldest first, because the store held the limit (a commit is never refused; an evicted name is answered as an expired one) |
+| `put_dirs` | the directories the put directory has told the kernel of and the kernel has not forgotten | 65536 | the lookups of a new directory answered "not there" (`ENOENT`) and the `mkdir`s answered `EDQUOT` because the limit was told of already |
+| `put_readdir_items` | the most entries one listing call of a put directory has given since the start (`.` and `..` included) | 4096 | the listing calls that gave the limit and stopped there, a short page that is not the end (the kernel asks again from the last position) |
+| `put_staged` | the staged files of the put directory's store, an open descriptor each | 131072 | the creates refused with `EDQUOT` because the store held the limit, before any file or journal line was written |
+
+The put directory's holders (`put_committed`, `put_dirs`, `put_readdir_items` and `put_staged`) are told to the node when a
+table refuses or evicts, when a listing sets a new most, after each commit and at each 60-second sweep, so a gauge may be up to a minute old. A mount whose
+put directory refused creates over the last hour:
+
+```promql
+increase(tierstore_fs_holder_refused_total{holder="put_staged"}[1h]) > 0
+```
 
 A mount whose control socket has been at its limit for ten minutes:
 

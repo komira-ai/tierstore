@@ -1,5 +1,7 @@
 //! What the file system's core tells the cache of the holders it bounds by a count, for the cache's
 //! `/metricz`: the threads of the control socket's connections, of the prefetches and of the
+//! commits of renames, the failures an attachment keeps (`server/treefs/core/holders.rs`), and the
+//! tables of the put directory (`server/treefs/put/bounds.rs`).
 //! commits of renames, the failures a tree keeps for its attachments, the attachments of runs, the
 //! trees in memory and the tree numbers given (`server/treefs/core/holders.rs`,
 //! `server/treefs/core/idle_cap.rs`).
@@ -55,6 +57,18 @@ pub(in crate::server) enum Holder {
     PrefetchThreads,
     /// The commits of renames that run, a thread each (`server/treefs/put/space_rename.rs`).
     PutCommits,
+    /// The committed names the put directory's store shows, `refused` counting those evicted for
+    /// the bound (`server/treefs/put/bounds.rs`).
+    PutCommitted,
+    /// The directories the put directory told the kernel of, `refused` counting the new ones it
+    /// did not tell of (`server/treefs/put/bounds.rs`).
+    PutDirs,
+    /// The most entries one listing call of the put directory gave, `refused` counting the calls
+    /// that stopped at the limit (`server/treefs/put/bounds.rs`).
+    PutReaddirItems,
+    /// The staged files of the put directory's store, `refused` counting the creates it refused
+    /// (`server/treefs/put/bounds.rs`).
+    PutStaged,
     /// The bytes of every tree in memory, which no limit holds (`limit` 0): what a run attaches is
     /// bounded by its attachments (`server/treefs/core/idle_cap.rs`).
     TreeHeapBytes,
@@ -83,6 +97,10 @@ impl Holder {
             Self::ImplicitTreeBytes => "implicit_tree_bytes",
             Self::PrefetchThreads => "prefetch_threads",
             Self::PutCommits => "put_commits",
+            Self::PutCommitted => "put_committed",
+            Self::PutDirs => "put_dirs",
+            Self::PutReaddirItems => "put_readdir_items",
+            Self::PutStaged => "put_staged",
             Self::TreeHeapBytes => "tree_heap_bytes",
             Self::TreeNumbers => "tree_numbers",
             Self::TreePins => "tree_pins",
