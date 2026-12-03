@@ -1,7 +1,7 @@
 //! The node's mount provider, asked over its Unix socket as jobscheduler's agent asks it: one gRPC
-//! call per connection, over HTTP/2, framed by hand (`tierstore_trees_api::provider`), on a
-//! runtime of the call's own (the hook has no other); and the read of a tree it placed, through
-//! the mount, with `std::fs`.
+//! call per connection, over HTTP/2, framed by hand (`tierstore_trees_api::provider`, under its
+//! package `tierstore.mount.v1`), on a runtime of the call's own (the hook has no other); and the
+//! read of a tree it placed, through the mount, with `std::fs`.
 //!
 //! Each call has the bound jobscheduler's agent gives it (`Prepare` 10 s, `Mount` 30 s, `Release`
 //! 5 s), the connection included; a call that passes it, a socket nobody listens on, and an answer

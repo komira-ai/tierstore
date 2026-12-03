@@ -37,7 +37,7 @@ pub(super) fn compiled(source: &'static str, comments: bool) -> Vec<u8> {
 
 /// How the fake provider answers a call.
 #[derive(Clone)]
-pub(super) enum Reply {
+pub(in crate::server) enum Reply {
     /// Status OK in the trailers, after the data `body` (a whole gRPC answer, frame and all).
     Ok(Vec<u8>),
     /// The status `code` with `message`, in the trailers after no data.
@@ -49,11 +49,11 @@ pub(super) enum Reply {
 }
 
 /// What the fake provider was sent: the path of each call and the bytes of its body.
-pub(super) type Calls = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+pub(in crate::server) type Calls = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
 /// A fake provider listening on `provider.sock` in a new directory, answering every call with
 /// `reply`: the directory (which removes the socket with it), the socket and the calls it gets.
-pub(super) fn provider(reply: Reply) -> (TestDir, PathBuf, Calls) {
+pub(in crate::server) fn provider(reply: Reply) -> (TestDir, PathBuf, Calls) {
     let (dir, socket) = TestDir::for_socket(
         &[
             &std::env::temp_dir(),
@@ -130,7 +130,7 @@ async fn answered(
 }
 
 /// `message` as one uncompressed gRPC frame.
-pub(super) fn frame(message: &[u8]) -> Vec<u8> {
+pub(in crate::server) fn frame(message: &[u8]) -> Vec<u8> {
     let mut framed = vec![0];
     framed.extend_from_slice(&u32::try_from(message.len()).expect("small").to_be_bytes());
     framed.extend_from_slice(message);

@@ -1,6 +1,7 @@
-//! The mount provider of a build node: jobscheduler's `MountProvider` protocol
-//! (`jobscheduler.provider.v1`, vendored in `tierstore-trees-api`) on a Unix socket, the
-//! `mount-provider` interface. The design is jobscheduler's `docs/design/mount-providers.md`
+//! The mount provider of a build node: the `MountProvider` protocol (`tierstore.mount.v1`, in
+//! `tierstore-trees-api`, also answered under the name it was first served under,
+//! `jobscheduler.provider.v1`, see `listener.rs`) on a Unix socket, the `mount-provider` interface.
+//! The design is jobscheduler's `docs/design/mount-providers.md`
 //! (komira-ai/jobscheduler#896) for the contract and `docs/design/node-local-trees.md` for the
 //! trees it makes.
 //!
@@ -114,6 +115,8 @@ mod content_addressed_tests;
 mod groups_tests;
 #[cfg(test)]
 mod handed_tests;
+#[cfg(test)]
+mod listener_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod lost_tests;
 #[cfg(test)]

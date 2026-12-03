@@ -1,8 +1,8 @@
 //! The tools of `tierstore mcp stdio`, made from the descriptors of the mount provider's proto
 //! (`tierstore_trees_api::provider::DESCRIPTORS`): one tool for each method of each service, so a
-//! method added to `provider.proto` is a tool with no change here.
+//! method added to `mount.proto` is a tool with no change here.
 //!
-//! - The name is the method's full name, `jobscheduler.provider.v1.MountProvider.Mount`: unique,
+//! - The name is the method's full name, `tierstore.mount.v1.MountProvider.Mount`: unique,
 //!   and only letters, digits and dots, as MCP asks of a tool's name.
 //! - The description is the method's comment in the proto, the input schema is the request
 //!   message and the output schema the answer message, each field described by its own comment.

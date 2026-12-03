@@ -1055,6 +1055,11 @@ The crate is `crates/tierstore-model` (no dependencies; a hand-written breadth-f
 | `coldland_503_on_gone` | 5.5 | `cold-land` |
 | `put_reasserts_marker` | 5.1 step 5 | `slow-put/orphan` |
 | `timeout_keeps_lock` | 5.2, 5.6 | `timeout/delete-keeps-lock` |
+| `list_hot_first` | 5.8 | `list/overwritten-before-it-began` |
+
+`list_hot_first` is counterexample 3 of [hot-tier-at-store-speed.md](hot-tier-at-store-speed.md) 4.4 (komira-ai/tierstore#738): a LIST that reads the marker page beside the hot page, before it, can list the cold copy of an object overwritten and deleted before the LIST began (`lit/list-marker-page-first`, A2). The LIST of 5.8 reads the hot page first and then the marker page beside the cold page, the order a GET uses; 5.8 itself is rewritten by the pull request that builds that order.
+
+**The one-wave put** of [hot-tier-at-store-speed.md](hot-tier-at-store-speed.md) is modelled by six switches, off by default and all on in the configuration `newput` (`scenarios::NEWPUT`): `one_wave`, `pending_check`, `cas_keeps_put`, `cond_delete`, `cond_evict` and `stubs` (its section 4.4). The scenarios `one-wave/*` and `heavy/one-wave-mix` run under `newput`; `negative/no-pending-check`, `negative/bump-drops-put`, `negative/plain-delete`, `negative/plain-evict` and `negative/no-stubs` each turn one switch off and are rejected; `newput-sweep` runs every other passing marker scenario (not those of a cold landing or of the previous release) under `newput`.
 
 **The one counterexample with no correction (A15)** is not corrected but removed at its cause: a put at level `Full` no longer lands in cold (5.5). The scenarios `residual/cold-land-vs-create-only`, `-vs-plain-put` and `-vs-stale-list` keep the counterexample for the opt-in landing (R6').
 
