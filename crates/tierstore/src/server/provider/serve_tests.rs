@@ -360,9 +360,9 @@ async fn under_both<A: Message + Default + PartialEq + Debug>(
 
 /// Asserts that the two names answer the same for the same call, a success or a refusal, for
 /// every method: a `Prepare` of a source, again (idempotent), with another ref, with a ref that is
-/// no tree list's key, with a mode the provider refuses and with no source; a `Mount` of a prepared source and of one never
-/// prepared; a `Sweep` that keeps the run; a `Release` and a second `Release`. Each refusal's
-/// code and reason are the provider's own. Catches a second service under the new name that
+/// no tree list's key, with a mode the provider refuses and with no source; a `Mount` of a
+/// prepared source and of one never prepared; a `Sweep` that keeps the run; a `Release` and a
+/// second `Release`. Each refusal's code and reason are the provider's own. Catches a second service under the new name that
 /// drifts from the first, or a refusal that one name gives and the other does not.
 #[tokio::test]
 async fn the_two_names_answer_the_same_for_the_same_call() {

@@ -9,7 +9,7 @@
 //! `stdio` is MCP's stdio transport: the client starts the process and writes one JSON-RPC
 //! message per line to its standard input; the server writes its answers, one per line, to its
 //! standard output, and nothing else there; it ends, status 0, when its input ends. The tools are
-//! made from `provider.proto` ([`tools`]): one for each method, its schemas from the request and
+//! made from `mount.proto` ([`tools`]): one for each method, its schemas from the request and
 //! answer messages. Only the methods the proto marks as changing nothing (`Mount`) are offered,
 //! unless `--allow-writes` is given; then `Prepare`, `Release` and `Sweep` are too. The protocol,
 //! in both eras of the specification, is [`protocol`].
