@@ -19,9 +19,11 @@
 //! What the trees in memory may hold is bounded three ways. The trees that nothing holds
 //! (no run or lookup has them attached, no request is in flight on them) keep at most
 //! [`MOST_IDLE_TREE_BYTES`] of heap between them: when a tree is read, or at the sweep for idle
-//! trees, the one named longest ago leaves first until they fit (`core/idle_cap.rs`). A tree that
-//! is attached or in use is never taken out for the cap, so a read is always admitted and the
-//! attached trees are bounded by the attachments themselves. A tree's map of spans
+//! trees, the one named longest ago leaves first until they fit (`core/idle_cap.rs`); a tree that
+//! only a lookup attached counts in them, and leaves with the end of that attachment. A tree that
+//! a run has attached or a request is on is never taken out for the cap, so a read is always
+//! admitted and the trees of runs are bounded by the attachments themselves
+//! (`MOST_ATTACHMENTS`). A tree's map of spans
 //! ([`Loaded::keep_span`]) holds at most [`MOST_SPANS`] entries, and its set of pinned blobs
 //! [`MOST_PINNED`]; an entry past the bound is not kept and is counted ([`Counts`]).
 
@@ -51,8 +53,8 @@ const COUNT: u64 = UNCOUNTED - 1;
 /// How many sets the blobs of a tree that are pinned are split in.
 const PIN_SHARDS: usize = 16;
 
-/// The most heap bytes (`Tree::heap_bytes`) the trees that nothing holds keep in memory between
-/// them. A tree of 10,000 entries is about 1.5 MiB, so 4 GiB keeps some 2,700 of them: the farm's
+/// The most heap bytes (`Tree::heap_bytes`, with the spans and pins of the trees) the trees that no
+/// run holds (those that only a lookup attached included) keep in memory between them. A tree of 10,000 entries is about 1.5 MiB, so 4 GiB keeps some 2,700 of them: the farm's
 /// trees of a placement are lists, which hold tens of KiB each on the heap, and a node starts
 /// about 300 jobs a minute, so a flattened tree of every start of the last nine minutes fits
 /// before the first is taken out.
@@ -67,12 +69,21 @@ pub(super) const MOST_SPANS: usize = 65_536;
 /// entries are about 12 MiB; a tree of manifests holds some 100,000 blobs at the most.
 pub(super) const MOST_PINNED: usize = 262_144;
 
+/// What an entry of a tree's map of spans is counted as in the bytes the bound of the idle trees
+/// sums (see [`MOST_SPANS`]).
+const SPAN_BYTES: u64 = 80;
+
+/// What an entry of a tree's set of pinned blobs is counted as in those bytes (see [`MOST_PINNED`]).
+const PIN_BYTES: u64 = 48;
+
 /// What the bounds of this module counted, since the process started: shared by every tree of a
 /// [`Trees`], so that a tree that leaves memory takes none of it away.
 #[derive(Debug, Default)]
 pub(super) struct Counts {
     /// The trees taken out of memory for [`MOST_IDLE_TREE_BYTES`].
     pub(super) evicted: AtomicU64,
+    /// Those of them whose only attachment was a lookup's, which the bound ended.
+    pub(super) implicit_evicted: AtomicU64,
     /// The spans not kept because a tree's map was full.
     pub(super) spans_skipped: AtomicU64,
     /// The pins not recorded because a tree's set was full.
@@ -312,6 +323,18 @@ impl Loaded {
             }
         }
         let _ = spans.insert(*digest, (bytes.base, Arc::downgrade(&bytes.file)));
+    }
+
+    /// The bytes the tree holds on the heap, as the bound of the idle trees counts them: the
+    /// tree's own ([`Tree::heap_bytes`]) and its spans and pinned blobs, each at the size its bound
+    /// is worked out with, which are at most about 17 MiB together.
+    pub(super) fn held_bytes(&self) -> u64 {
+        let spans = u64::try_from(self.span_count()).unwrap_or(u64::MAX);
+        let pins = u64::try_from(self.pinned.len()).unwrap_or(u64::MAX);
+        self.tree
+            .heap_bytes()
+            .saturating_add(spans.saturating_mul(SPAN_BYTES))
+            .saturating_add(pins.saturating_mul(PIN_BYTES))
     }
 
     /// The entries of the map of spans.

@@ -1004,8 +1004,10 @@ gauge of its own.
 ### Build node: the trees in memory
 
 `tierstore fs` keeps the trees it has read in memory, and bounds three of what they hold: the
-heap bytes of the trees that nothing holds, the spans a tree keeps of the files it opened, and the
-blobs it records as pinned. The mount reports them at each look for idle trees, in the three
+heap bytes of the trees that no run holds (those only a lookup attached included), the spans a tree
+keeps of the files it opened, and the blobs it records as pinned. It also reports the trees in
+memory, their bytes and the tree numbers given, which are not bounded. The mount reports them at
+each look for idle trees, in the three
 families it reports every holder it bounds by a count in, `tierstore_fs_holder_held` and
 `tierstore_fs_holder_limit` (gauges) and `tierstore_fs_holder_refused_total` (a counter, grown by
 what each process's total grew by), each with the labels `mount`, the mount's id, and `holder`. The
@@ -1013,14 +1015,22 @@ node keeps at most 64 mounts.
 
 | `holder` | `held` | `limit` | `refused_total` |
 |---|---|---|---|
-| `idle_tree_bytes` | the heap bytes of the trees in memory that no run or lookup has attached and no request is on | the bound of the idle trees, 4 GiB | the trees taken out of memory for the bound, the one named longest ago first |
+| `idle_tree_bytes` | the bytes of the trees in memory that no run has attached and no request is on, with the spans and pins they record (those only a lookup attached included) | the bound of the idle trees, 4 GiB | the trees taken out of memory for the bound, the one named longest ago first |
+| `implicit_tree_bytes` | the part of `idle_tree_bytes` held by trees that only a lookup attached | the bound of the idle trees, 4 GiB | the trees only a lookup attached that were taken out of memory for the bound, their attachment ended (a subset of `idle_tree_bytes`' count) |
+| `tree_heap_bytes` | the bytes of every tree in memory, a run's included, as `idle_tree_bytes` counts them | 0: no limit, what runs attach is bounded by the `attachments` limit | always 0 |
+| `tree_numbers` | the tree numbers the table has given (an attach or a lookup of a tree new to the mount gives one) | 549755813887 (2^39 - 1), the numbers there are | always 0: no number is taken back |
 | `tree_pins` | the most blobs recorded as pinned by one tree in memory | 262144 | the pins not recorded because a tree's set was full (the pin is asked again at the next open of the blob) |
 | `tree_spans` | the most spans kept by one tree in memory | 65536 | the spans not kept because a tree's map was full (the next open of the file asks the node for the span again) |
+| `trees_in_memory` | the trees in memory | 0: no limit | always 0 |
 
 A tree taken out for the bound is read again by the next request that names it, as after the
-sweep. An attached tree, or one a request is on, is never taken out for it, so `held` of
-`idle_tree_bytes` is at or under `limit` after a sweep, while what the attachments hold is not
-counted in it. A report that was lost makes a gauge up to a minute old.
+sweep; one that only a lookup attached has that attachment ended, as at the sweep, and is attached
+again by the next lookup. A tree a run has attached, one a request is on, or one a request named
+within the last 60 seconds is never taken out for it, so `held` of `idle_tree_bytes` is at or under
+`limit` after a sweep, but for the trees of that window, while what runs attach is not counted in
+it. The numbers of `tree_numbers` are inode numbers the kernel and NFS clients may hold as long as
+the mount lives, so none is taken back and the table is not bounded; the gauge shows how far it is
+from its end. A report that was lost makes a gauge up to a minute old.
 
 A mount that takes trees out of memory for the bound, over the last hour:
 
@@ -1030,15 +1040,16 @@ increase(tierstore_fs_holder_refused_total{holder="idle_tree_bytes"}[1h]) > 0
 
 ### Build node: the connections, threads, failures and commits of the mount
 
-`tierstore fs` bounds four more holders by a count, and reports each to the node's cache whenever
-its count or its refusals change (`attach_failures`, whose count falls at a detach, at a look for idle trees and when a failure is not kept), in the families of
+`tierstore fs` bounds five more holders by a count, and reports each to the node's cache whenever
+its count or its refusals change (`attach_failures`, whose count falls at a detach, at a look for idle trees and when a failure is not kept; `attachments`, when an attach is refused), in the families of
 [the trees in memory](metrics.md#build-node-the-trees-in-memory): `tierstore_fs_holder_held`,
 `tierstore_fs_holder_limit` and `tierstore_fs_holder_refused_total`, with the labels `mount` and
 `holder`.
 
 | `holder` | `held` | `limit` | `refused_total` |
 |---|---|---|---|
-| `attach_failures` | the most failures any one attachment, of a run or of a lookup, holds | 1000 | the failures not kept because an attachment held the limit already, once for each attachment that did not keep it (a failure of a path it holds is replaced, not counted) |
+| `attach_failures` | the most failures any one tree holds for its attachments, of runs and of a lookup, which keep them once between them | 1000 | the failures not kept because the tree held the limit already, once for each attachment of the tree (a failure of a path it holds is replaced, not counted) |
+| `attachments` | the attachments of runs, a tree each | 65536 | the attaches refused because the limit was reached (the control socket answers `ok: false` with the reason; an attach of a tree the run has is never refused) |
 | `control_connections` | the connections of the control socket served now, a thread each | 256 | always 0: at the limit the socket accepts no more until a connection closes, and the next waits in the backlog |
 | `prefetch_threads` | the prefetch threads that run now | 256 | the attaches with `prefetch all` whose tree was not prefetched because the limit ran (the attach was answered) |
 | `put_commits` | the commits of renames counted now, which run on a thread of their own | 256 | always 0: a rename past the limit runs on the thread of its request |

@@ -1,15 +1,17 @@
-//! The bound on the trees in memory that nothing holds, end to end through the core: the idle trees
-//! leave oldest first when they hold more heap bytes than the bound, at the sweep and after a read,
-//! an attached tree or one a request holds never leaves for it, and the node is told the idle
-//! bytes and the trees taken out. The use stamps are set by the tests, so that they never tie.
+//! The bound on the trees in memory that no run holds, end to end through the core: the idle trees,
+//! those that only a lookup attached included, leave oldest first when they hold more heap bytes
+//! than the bound, at the sweep and after a read, a tree a run has attached or one a request holds
+//! never leaves for it, and the node is told the idle bytes and the trees taken out. The use stamps
+//! are set by the tests, so that they never tie.
 
 use std::sync::atomic::Ordering;
 
 use std::time::Duration;
 
+use super::super::Looked;
 use super::{Core, RECENT_MS};
 use crate::server::treefs::ino;
-use crate::server::treefs::testing::{Rig, file, sample};
+use crate::server::treefs::testing::{Rig, file, open_cached, sample};
 
 /// The run that has the tree numbered `number`.
 fn run_of(number: u64) -> String {
@@ -47,9 +49,9 @@ fn stamp(core: &Core, number: u64, used: u64) {
         .store(used, Ordering::Release);
 }
 
-/// The heap bytes of the tree `number`, which must be in memory.
+/// The bytes of the tree `number` the bound counts, which must be in memory.
 fn heap_of(core: &Core, number: u64) -> u64 {
-    core.trees.get(number).unwrap().tree.heap_bytes()
+    core.trees.get(number).unwrap().held_bytes()
 }
 
 /// The numbers of the trees in memory, in order.
@@ -75,7 +77,7 @@ fn the_sweep_takes_the_idle_trees_named_longest_ago_until_the_rest_fit() {
     assert_eq!(core.drop_idle(u64::MAX), 3);
     assert_eq!(in_memory(core), [4, 5, 6]);
     assert_eq!(core.trees.counts.evicted.load(Ordering::Acquire), 3);
-    assert!(core.tree_memory().0 <= newest);
+    assert!(core.tree_memory().idle <= newest);
     assert_eq!(core.drop_idle(u64::MAX), 0);
     assert_eq!(in_memory(core), [4, 5, 6]);
 }
@@ -196,9 +198,207 @@ fn a_tree_another_sweep_marked_or_took_out_meanwhile_is_left_to_it() {
     of(2).lookups.raise_and_keep();
     let gone = {
         let lifecycle = super::locked(&core.lifecycle);
-        core.trim_under(&lifecycle, &all, 0)
+        core.trim_under(&lifecycle, &all, 0, None)
     };
-    assert_eq!(gone.len(), 1);
+    assert_eq!(gone.gone.len(), 1);
     assert_eq!(in_memory(core), [1]);
     assert_eq!(core.finish_trim(gone), 1);
+}
+
+/// The digest of a tree of one file, new to the rig's upstream.
+fn new_tree(rig: &Rig, content: &str) -> String {
+    let mut built = rig.upstream.built.lock().unwrap();
+    built.add_tree(vec![("f", file(content.as_bytes()))])
+}
+
+/// The inode number a lookup of `trees/<digest>` answers: the lookup attaches the tree with no run.
+fn looked_up_ino(core: &Core, digest: &str) -> u64 {
+    match core.lookup(ino::TREES, digest).unwrap() {
+        Looked::Found(entry) => entry.attr.ino,
+        other => panic!("{digest}: {other:?}"),
+    }
+}
+
+/// A rig with `count` trees, numbered from 1, each looked up by its digest, so that a lookup alone
+/// attaches it, and named at `n * 10` for the tree numbered `n`; their digests. The window in which
+/// a tree just named is kept has passed for every tree.
+fn looked_up(name: &str, count: u64) -> (Rig, Vec<String>) {
+    let rig = Rig::new(name, sample());
+    let digests: Vec<String> = (1..=count)
+        .map(|number| {
+            let digest = new_tree(&rig, &format!("tree {number}"));
+            assert_eq!(looked_up_ino(&rig.core, &digest), ino::of(number, 0));
+            stamp(&rig.core, number, number * 10);
+            digest
+        })
+        .collect();
+    assert_eq!(rig.core.implicit(), (1..=count).collect::<Vec<u64>>());
+    rig.clock.advance(Duration::from_millis(RECENT_MS + 1_000));
+    (rig, digests)
+}
+
+/// The value of the holder family `name` of `holder` on the node's `/metricz`.
+fn holder_line(rig: &Rig, name: &str, holder: &str) -> String {
+    let want = format!("{name}{{mount=\"mount-1\",holder=\"{holder}\"}} ");
+    rig.node
+        .metrics()
+        .lines()
+        .find_map(|line| line.strip_prefix(&want).map(str::to_owned))
+        .unwrap_or_else(|| panic!("no line {want}"))
+}
+
+/// Asserts that trees only lookups attached count in the bound and leave oldest first: six looked
+/// up, a bound that holds the newest three, the three named longest ago leave with their implicit
+/// attachments and are counted, the newest three keep theirs, and a lookup of a tree that left
+/// reads and attaches it again under its number.
+#[test]
+fn the_trees_a_lookup_attached_leave_oldest_first_under_the_bound() {
+    let (rig, digests) = looked_up("tfs-idle-cap-implicit", 6);
+    let core = &rig.core;
+    let newest: u64 = (4..=6).map(|number| heap_of(core, number)).sum();
+    let all: u64 = (1..=6).map(|number| heap_of(core, number)).sum();
+    assert_eq!(core.tree_memory().implicit, all);
+    assert_eq!(core.tree_memory().idle, all);
+    core.trees.set_idle_cap(newest);
+    assert_eq!(core.drop_idle(u64::MAX), 3);
+    assert_eq!(in_memory(core), [4, 5, 6]);
+    assert_eq!(core.implicit(), [4, 5, 6]);
+    assert_eq!(core.trees.counts.evicted.load(Ordering::Acquire), 3);
+    assert_eq!(
+        core.trees.counts.implicit_evicted.load(Ordering::Acquire),
+        3
+    );
+    assert_eq!(core.tree_memory().idle, newest);
+    assert_eq!(core.tree_memory().implicit, newest);
+    assert_eq!(core.drop_idle(u64::MAX), 0);
+    // The tree numbered 1 is read and attached again, and is kept: it was just named.
+    assert_eq!(looked_up_ino(core, &digests[0]), ino::of(1, 0));
+    assert_eq!(in_memory(core), [1, 4, 5, 6]);
+    assert_eq!(core.implicit(), [1, 4, 5, 6]);
+    // Over the bound by that tree, the trim takes the older ones and leaves it, which is recent.
+    let _ = core.trim_idle();
+    assert!(in_memory(core).contains(&1));
+    assert!(core.implicit().contains(&1));
+}
+
+/// Asserts that, at a bound of zero, a tree a run has attached, a tree a request holds and a tree
+/// named within the recent window keep their place (and their implicit attachment), and that the
+/// others leave; and that each leaves once the run is detached, the request is done and the window
+/// has passed.
+#[test]
+fn a_run_attached_tree_a_held_one_and_a_recent_one_stay_among_the_trees_a_lookup_attached() {
+    let (rig, digests) = looked_up("tfs-idle-cap-implicit-stay", 5);
+    let core = &rig.core;
+    let _ = core.attach(&digests[0], "run-1").unwrap();
+    stamp(core, 1, 10);
+    stamp(core, 2, core.now());
+    let held = core.tree(3).unwrap();
+    stamp(core, 3, 30);
+    core.trees.set_idle_cap(0);
+    assert_eq!(core.trim_idle(), 2);
+    assert_eq!(in_memory(core), [1, 2, 3]);
+    assert_eq!(core.implicit(), [1, 2, 3]);
+    drop(held);
+    rig.clock.advance(Duration::from_millis(RECENT_MS + 1_000));
+    assert_eq!(core.trim_idle(), 2);
+    assert_eq!(in_memory(core), [1]);
+    assert_eq!(core.implicit(), [1]);
+    assert!(core.detach("run-1").is_some());
+    assert_eq!(core.trim_idle(), 1);
+    assert_eq!(in_memory(core), Vec::<u64>::new());
+    assert!(core.implicit().is_empty());
+}
+
+/// Asserts that the tree a trim ends the attachment of is unpinned: a blob opened under a tree a
+/// lookup attached is pinned for it, and the pin is gone when the bound takes the tree out.
+#[test]
+fn a_tree_the_bound_takes_out_is_unpinned() {
+    let rig = Rig::new("tfs-idle-cap-implicit-pin", sample());
+    let core = &rig.core;
+    let root = rig.upstream.built.lock().unwrap().root.clone();
+    let top = looked_up_ino(core, &root);
+    let big = match core.lookup(top, "big.bin").unwrap() {
+        Looked::Found(entry) => entry.attr.ino,
+        other => panic!("big.bin: {other:?}"),
+    };
+    core.release(open_cached(core, big, false).unwrap());
+    assert_eq!(rig.node.pinned_bytes(), 300_000);
+    rig.clock.advance(Duration::from_millis(RECENT_MS + 1_000));
+    core.trees.set_idle_cap(0);
+    assert_eq!(core.trim_idle(), 1);
+    assert_eq!(rig.node.pinned_bytes(), 0);
+    assert!(core.implicit().is_empty());
+    assert_eq!(in_memory(core), Vec::<u64>::new());
+}
+
+/// Asserts that a read of a tree takes out the trees a lookup attached when they are over the
+/// bound, and keeps the tree it read.
+#[test]
+fn a_read_takes_out_the_trees_a_lookup_attached_over_the_bound() {
+    let (rig, _) = looked_up("tfs-idle-cap-implicit-read", 4);
+    let core = &rig.core;
+    let digest = new_tree(&rig, "tree 5");
+    let _ = core.attach(&digest, "run-5").unwrap();
+    core.count(ino::of(5, 0));
+    assert!(core.detach("run-5").is_some());
+    core.forget(ino::of(5, 0), 1);
+    assert_eq!(in_memory(core), [1, 2, 3, 4]);
+    core.trees.set_idle_cap(0);
+    let read = core.tree(5).unwrap();
+    assert_eq!(in_memory(core), [5]);
+    assert!(core.implicit().is_empty());
+    assert_eq!(core.trees.counts.evicted.load(Ordering::Acquire), 4);
+    assert_eq!(
+        core.trees.counts.implicit_evicted.load(Ordering::Acquire),
+        4
+    );
+    drop(read);
+}
+
+/// Asserts that no tree a lookup attached is taken out while a successor takes over (its attachments
+/// are the successor's to end), and that the trees are taken out once the hand-over is off.
+#[test]
+fn no_tree_a_lookup_attached_is_taken_out_while_a_successor_takes_over() {
+    let (rig, _) = looked_up("tfs-idle-cap-implicit-held", 3);
+    let core = &rig.core;
+    core.trees.set_idle_cap(0);
+    core.hold(true);
+    assert_eq!(core.trim_idle(), 0);
+    assert_eq!(in_memory(core), [1, 2, 3]);
+    assert_eq!(core.implicit(), [1, 2, 3]);
+    core.hold(false);
+    assert_eq!(core.trim_idle(), 3);
+    assert!(core.implicit().is_empty());
+}
+
+/// Asserts that the spans and pins a tree records count in the bytes of the bound, and that the node
+/// is told the bytes only lookups attached, the trees taken out of them, the trees in memory and
+/// their bytes.
+#[test]
+fn the_node_is_told_the_bytes_of_the_trees_a_lookup_attached_and_the_trees_in_memory() {
+    let (rig, _) = looked_up("tfs-idle-cap-implicit-gauge", 3);
+    let core = &rig.core;
+    let bare = heap_of(core, 3);
+    let loaded = core.trees.get(3).unwrap();
+    assert_eq!(loaded.held_bytes(), loaded.tree.heap_bytes());
+    loaded
+        .pinned
+        .insert(crate::tree_manifest::TreeDigest::of(b"pinned"));
+    assert_eq!(heap_of(core, 3), bare + 48);
+    drop(loaded);
+    core.trees.set_idle_cap(heap_of(core, 3));
+    assert_eq!(core.trim_idle(), 2);
+    core.report_tree_memory();
+    let newest = heap_of(core, 3).to_string();
+    let family = "tierstore_fs_holder_held";
+    assert_eq!(holder_line(&rig, family, "implicit_tree_bytes"), newest);
+    assert_eq!(holder_line(&rig, family, "idle_tree_bytes"), newest);
+    assert_eq!(holder_line(&rig, family, "tree_heap_bytes"), newest);
+    assert_eq!(holder_line(&rig, family, "trees_in_memory"), "1");
+    let limit = "tierstore_fs_holder_limit";
+    assert_eq!(holder_line(&rig, limit, "implicit_tree_bytes"), newest);
+    assert_eq!(holder_line(&rig, limit, "trees_in_memory"), "0");
+    let refused = "tierstore_fs_holder_refused_total";
+    assert_eq!(holder_line(&rig, refused, "implicit_tree_bytes"), "2");
+    assert_eq!(holder_line(&rig, refused, "idle_tree_bytes"), "2");
 }
