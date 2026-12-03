@@ -349,7 +349,7 @@ Each failure of section 6 (kill, power loss, torn and void records, failed sync,
 
 ## 13. Not in this design: S3 Express One Zone as a tier
 
-Whether and how Express One Zone becomes a tier (its `CreateSession` authentication, its zonal endpoints, its listings that are not in key order) is a separate decision. tierstore has none of it today: the S3 client signs with the service name `s3` (`crates/objstore-s3/src/s3/sigv4.rs`) and has no `CreateSession` flow, sending only the session token of ordinary temporary credentials (`crates/objstore-s3/src/s3/mod.rs`), and its listing refuses a page that is not in key order (`crates/objstore-s3/src/listing.rs`). This design works without it: layout 2, and layout 1 with Standard alone behind the NVMe, need no fast tier.
+Whether and how Express One Zone becomes a tier (its `CreateSession` authentication, its zonal endpoints, its listings that are not in key order) is a separate decision. tierstore has none of it today: the S3 client signs with the service name `s3` (`crates/objstore-s3/src/s3/sigv4.rs`) and has no `CreateSession` flow, sending only the session token of ordinary temporary credentials (`crates/objstore-s3/src/s3/mod.rs`), and its listing refuses a page that is not in key order (`crates/objstore-s3/src/listing.rs`). This design works without it: layout 2, and layout 1 with Standard alone behind the NVMe, need no fast tier. The puts and reads of the `hot` level over an Express hot tier, and what they need from it, are proposed in [hot-tier-at-store-speed.md](hot-tier-at-store-speed.md).
 
 What this design needs from any fast tier (the hot tier of configuration C, or the one upstream of configuration A):
 
