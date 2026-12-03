@@ -46,8 +46,8 @@ impl Drop for Cleared {
 impl ServedTrees {
     /// Hands the trees over (see the module): no session is opened from now on, the sessions are
     /// forgotten and every holder of the mount protocol server ended, then the store lets go of
-    /// the entries nothing uses, on a blocking thread. It does not wait: [`Self::letting_go`] is
-    /// true until that is done. A second call does nothing.
+    /// the entries nothing uses, in the work lane of the blocking calls. It does not wait:
+    /// [`Self::letting_go`] is true until that is done. A second call does nothing.
     pub(in crate::server) fn hand_over(self: &Arc<Self>) {
         let sessions = {
             let mut state = lock(&self.state);
@@ -79,7 +79,7 @@ impl ServedTrees {
             }
             let letting = trees.clone();
             // Only a let-go that panicked is an error here: what it left is let go by the next.
-            let _ = tokio::task::spawn_blocking(move || letting.let_go()).await;
+            let _ = crate::blocking::work(move || letting.let_go()).await;
         }));
     }
 

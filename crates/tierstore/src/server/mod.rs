@@ -463,6 +463,7 @@ mod retired_paths_tests;
 #[cfg(test)]
 mod role_tests;
 mod rounds;
+mod runtime;
 mod s3_tls;
 pub mod scoped;
 #[cfg(test)]

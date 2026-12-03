@@ -19,6 +19,7 @@ pub(super) const FLAGLESS_KEYS: &[&str] = &[
     "server.pin_verify_max_bytes",
     "server.max_connections",
     "server.max_concurrent_reads",
+    "server.max_blocking_threads",
     "server.s3_chunks_waiting",
     "server.dir_copy_chunk",
     "server.dir_read_chunk",

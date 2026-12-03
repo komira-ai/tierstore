@@ -147,6 +147,8 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+#[cfg(feature = "server")]
+mod blocking;
 mod bounded;
 #[cfg(test)]
 mod bounded_tests;

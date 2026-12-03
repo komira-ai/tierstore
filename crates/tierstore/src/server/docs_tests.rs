@@ -130,8 +130,7 @@ struct Doc {
 struct Code {
     flags: BTreeSet<String>,
     keys: BTreeSet<String>,
-    /// The keys of `[local_cache]`, which have no flag and so are not in `keys`: every page must
-    /// name each.
+    /// The keys of `[local_cache]`, which have no flag and so are not in `keys`: pages name each.
     cache_keys: BTreeSet<String>,
     /// The keys of `[[policy]]`, which a page may name.
     policy_keys: BTreeSet<String>,

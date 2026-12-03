@@ -185,7 +185,7 @@ async fn link_stage(inner: &Arc<Inner>, file: StagedFile<'_>) -> io::Result<Stag
         path.clone(),
         file.id,
     );
-    let linked = tokio::task::spawn_blocking(move || {
+    let linked = crate::blocking::work(move || {
         disk.link(&from, &to)?;
         let opened = std::fs::File::open(&to).and_then(|opened| {
             let meta = opened.metadata()?;

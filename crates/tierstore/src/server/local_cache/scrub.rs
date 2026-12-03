@@ -440,7 +440,7 @@ impl LocalCache {
             let stop = Arc::clone(&state.stop);
             let (per_tick, min_round) = (state.per_tick, state.min_round);
             let chunk = Arc::clone(&chunk);
-            let mut running = tokio::task::spawn_blocking(move || {
+            let mut running = crate::blocking::spawn_work(move || {
                 let pass = inner.scrub_tick(&mut state, &*chunk);
                 (state, pass)
             });

@@ -198,7 +198,8 @@ where
 }
 
 /// Asserts that a build node serves what its upstream holds and reads it from the upstream once;
-/// refuses a write with the upstream untouched; shows its counters on `/metricz`, and `/readyz`;
+/// refuses a write with the upstream untouched; shows its counters and the gauges of its blocking
+/// calls on `/metricz`, and `/readyz`;
 /// keeps the object in its directory; and drains with nothing cut.
 #[tokio::test]
 async fn a_build_node_serves_the_upstream_through_its_cache() {
@@ -240,6 +241,10 @@ async fn a_build_node_serves_the_upstream_through_its_cache() {
         assert!(text.contains(other), "{text}");
         assert!(text.contains("tierstore_cache_hits_total 1\n"), "{text}");
         assert!(text.contains("tierstore_cache_fills_total 1\n"), "{text}");
+        assert!(
+            text.contains("\n# TYPE tierstore_blocking_threads_limit gauge\n"),
+            "{text}"
+        );
     };
     let drained = serving(&settings, upstream, disk, work).await.unwrap();
     assert_eq!(drained, Drained { abandoned: 0 });
