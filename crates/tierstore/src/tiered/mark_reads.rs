@@ -42,7 +42,7 @@ use crate::{Error, MarkBirth, Markers};
 /// The settings of the reads and listings that read markers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarkReads {
-    /// `read_window`: the longest a hot-miss pair, or the cold-then-marker reads of a listing page,
+    /// `read_window`: the longest a hot-miss pair, or the cold-and-marker reads of a listing page,
     /// may take before it is read again (5 s). Below `tombstone_hold`.
     pub read_window: Duration,
     /// `read_retries`: how many times such a read is read again before it is answered

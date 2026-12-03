@@ -344,7 +344,7 @@ async fn a_listing_whose_every_round_is_late_is_503_after_read_retries() {
     let rig = MarkRig::tuned(ACTIVE_MARKS, tune).await;
     cold_keys(&rig, &["k"]).await;
     rig.mark("k", MarkerState::Want, false).await;
-    let why = "the cold page of a listing of \"\" and the markers read after it were further apart \
+    let why = "the cold page of a listing of \"\" and the markers read with it were further apart \
                than read_window (5000 ms), 2 times";
     let listed = late_listing(&rig, 2, Duration::from_secs(6)).await;
     assert_eq!(listed, Err(Error::Unavailable(why.to_owned())));
