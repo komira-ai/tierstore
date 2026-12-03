@@ -58,10 +58,10 @@ async fn a_loaded_entry_whose_files_are_good_is_a_hit() {
 }
 
 /// Asserts that a HEAD of a loaded entry whose files are good is answered by the index after the
-/// check, with no call upstream; and that the core's look at a loaded object whose data file is
-/// gone (`present`) is no, and drops the entry.
+/// check, with no call upstream; and that a HEAD of a loaded entry whose data file is gone drops
+/// the entry and is answered by the upstream.
 #[tokio::test]
-async fn a_head_and_the_cores_look_check_a_loaded_entry_first() {
+async fn a_head_checks_a_loaded_entry_first() {
     let (rig, again) = kept().await;
     let heads = rig.calls(Op::Head);
     assert_eq!(again.head(KEY).await.unwrap().size, 40);
@@ -70,7 +70,9 @@ async fn a_head_and_the_cores_look_check_a_loaded_entry_first() {
 
     let (rig, again) = kept().await;
     std::fs::remove_file(rig.file(KEY)).unwrap();
-    assert!(!again.inner.present(&name_of(KEY)).await);
+    let heads = rig.calls(Op::Head);
+    assert_eq!(again.head(KEY).await.unwrap().size, 40);
+    assert_eq!(rig.calls(Op::Head), heads + 1);
     assert_eq!(again.held().1, 0);
 }
 

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Error, ShortObjects};
 
-use super::LocalCache;
+use super::{LocalCache, locked};
 
 /// Why a fill did not leave an object in the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

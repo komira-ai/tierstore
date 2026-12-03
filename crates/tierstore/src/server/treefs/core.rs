@@ -26,7 +26,6 @@
 //! session, and a frontend reads through it; a file of a tree with no session is `EIO` to open
 //! (and to read, on a frontend that opens nothing), said on stderr.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;

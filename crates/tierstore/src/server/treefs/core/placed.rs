@@ -41,8 +41,10 @@ use super::super::fills::{AskError, Place, PlacedTree, Report};
 use super::super::ino;
 use super::super::tree::Tree;
 use super::loaded::Loaded;
+#[cfg(test)]
+use super::locked;
 use super::said::Failing;
-use super::{Core, Errno, Looked, locked};
+use super::{Core, Errno, Looked};
 use crate::tree_image_list::ImageFileError;
 
 /// The bytes 16 to 24 of the key a placement's tree at a location is numbered under; the first

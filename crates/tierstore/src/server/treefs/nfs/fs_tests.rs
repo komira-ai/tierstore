@@ -717,7 +717,7 @@ fn a_read_is_clamped_to_the_advertised_rtmax() {
 #[tokio::test]
 async fn fsinfo_advertises_the_read_ceiling() {
     let (rig, _) = attached("nfs-fs-rtmax");
-    let fs = fs_of(&rig, &NfsSettings::default(), endless());
+    let fs = fs_of(&rig, endless());
     let info = fs.fsinfo(ino::ROOT).await.unwrap();
     assert_eq!((info.rtmax, info.rtpref), (RTMAX, RTMAX));
 }
