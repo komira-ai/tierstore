@@ -13,8 +13,8 @@
 //! owner        = "1000:1000"
 //! [interface.params.put]
 //! enabled   = true
-//! prefixes  = ["cas/b/"]
-//! stage_dir = "/var/lib/tierstore-cache/cas/put-stage"
+//! prefixes  = ["data/outputs/"]
+//! stage_dir = "/var/lib/tierstore-cache/put-stage"
 //! ```
 //!
 //! The params are the keys of [`FsTable`] (`treefs/config.rs`), with their names, defaults and

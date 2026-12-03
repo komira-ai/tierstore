@@ -211,9 +211,9 @@ A scoped key never replaces (`If-Match`). It copies (`x-amz-copy-source`, CopyOb
 and UploadPartCopy) only from a key a `read_prefixes` entry covers into one a `write_prefixes` entry
 covers. Everything else is `403 AccessDenied`. Two uses:
 
-- the frontend's pack store: `read_prefixes: ["cas/"]`, `write_prefixes: ["cas/f/<writer>/"]`,
-  `delete_prefixes: []` (add the writer prefix to the delete list to let the frontend remove its
-  self-test object and the object of a failed write);
+- a client that writes only its own objects, a pack store for example: `read_prefixes: ["data/"]`,
+  `write_prefixes: ["data/writers/<writer>/"]`, `delete_prefixes: []` (add the writer prefix to the
+  delete list to let the client remove its self-test object and the object of a failed write);
 - an append-only history store, `--history-objects 's3://<bucket>/history?endpoint=...&conditional-put=true'`
   (without the last parameter a retried chunk gets `412` for good): `read_prefixes`
   and `write_prefixes` of `["history/"]`, `delete_prefixes: []`.

@@ -1,6 +1,6 @@
 ---
 name: tierstore
-description: Run and use tierstore, an S3-compatible object store with a small fast hot tier in front of a large cold tier, or a build node's disk cache in front of one upstream store. Use it to install the `tierstore` binary, write and check its configuration file, start a node, put and get objects through its S3 front, read its metrics, explain the errors it answers with, or drive its mount provider from an MCP client.
+description: Run and use tierstore, an S3-compatible object store with a small fast hot tier in front of a large cold tier, or a node's disk cache in front of one upstream store. Use it to install the `tierstore` binary, write and check its configuration file, start a node, put and get objects through its S3 front, read its metrics, explain the errors it answers with, or drive its mount provider from an MCP client.
 ---
 
 # tierstore
@@ -12,7 +12,7 @@ A build node keeps a disk cache in front of one upstream store and reads through
 ## When to use it
 
 - You need an S3 endpoint on one machine whose data lives on two tiers (an SSD directory or bucket in front of a disk directory or bucket).
-- You need a read cache of an S3 store on a build machine, for content-addressed keys (keys that are their digest and never change).
+- You need a read cache of an S3 store on a machine that reads it, for content-addressed keys (keys that are their digest and never change).
 
 Not for: several buckets (a node serves one), or a key that is rewritten under a cached prefix (a cache serves the copy it keeps;
 see "What to cache" in [configure.md](../../../crates/tierstore/docs/configure.md)).
@@ -88,7 +88,7 @@ endpoint         = "http://127.0.0.1:9000"
 credentials_file = "/abs/path/upstream.key"
 
 [[policy]]
-prefix = "cas/"
+prefix = "data/"
 cache  = true
 ```
 
@@ -129,8 +129,8 @@ send the payload hash header too, `UNSIGNED-PAYLOAD` being one of the values the
 ```sh
 S3='--aws-sigv4 aws:amz:us-east-1:s3 --user AKIDEXAMPLE:example-secret-change-me -H x-amz-content-sha256:UNSIGNED-PAYLOAD'
 echo hello > hello.txt
-curl -s $S3 -T hello.txt http://127.0.0.1:<port>/tierstore/cas/hello.txt     # PUT: 200
-curl -s $S3 -o out.txt   http://127.0.0.1:<port>/tierstore/cas/hello.txt     # GET: 200, the same bytes
+curl -s $S3 -T hello.txt http://127.0.0.1:<port>/tierstore/data/hello.txt    # PUT: 200
+curl -s $S3 -o out.txt   http://127.0.0.1:<port>/tierstore/data/hello.txt    # GET: 200, the same bytes
 ```
 
 SDKs and the aws CLI: see [clients.md](../../../crates/tierstore/docs/clients.md) for the settings each needs.

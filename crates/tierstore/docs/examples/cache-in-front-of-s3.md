@@ -1,15 +1,15 @@
 # A cache in front of a remote S3-compatible store
 
-Keep a disk cache on a build machine in front of a MinIO or RustFS bucket that is far away or slow.
+Keep a disk cache on a machine in front of a MinIO or RustFS bucket that is far away or slow.
 
 ## What it is for
 
-Build machines that read the same files again and again from a shared store. The store keeps the data; the cache holds what was used lately under a byte budget and evicts the least recently used objects first. This node takes no writes: it is a read cache.
+Machines that read the same files again and again from a shared store: the nodes of a compute or render cluster, the workers of a data pipeline, the machines of a build farm. The store keeps the data; the cache holds what was used lately under a byte budget and evicts the least recently used objects first. This node takes no writes: it is a read cache.
 
 ```diagram
-alt: Clients read from tierstore on the build machine. A read the local cache holds is answered from its disk. On a miss tierstore reads the remote S3-compatible store and the cache keeps a copy. When the cache fills it evicts the least recently used objects.
-node clients 0 1 "Clients" "build jobs"
-node tierstore 1 1 "tierstore" "build node" main
+alt: Clients read from tierstore on the machine. A read the local cache holds is answered from its disk. On a miss tierstore reads the remote S3-compatible store and the cache keeps a copy. When the cache fills it evicts the least recently used objects.
+node clients 0 1 "Clients" "programs"
+node tierstore 1 1 "tierstore" "cache node" main
 node cache 2 0.5 "local cache" "disk, LRU" hot
 node store 2 1.5 "S3 store" "MinIO, RustFS" remote
 edge clients tierstore "read"
@@ -41,11 +41,11 @@ endpoint         = "http://minio.example:9000"
 credentials_file = "/etc/tierstore-cache/upstream-read.key"
 
 [[policy]]
-prefix = "cas/b/"
+prefix = "data/"
 cache  = true
 ```
 
-`[local_cache]` is the directory and the byte budget of the cache. `[cold_store]` is the remote store, reached over `http://` or `https://`; give it a key that can only read (on Amazon S3, in place of the key file, `credential_source = "auto"` takes the credentials of an IAM role that can only read: see [AWS credentials](configuration.md#aws-credentials)). The store is an S3-compatible store (MinIO, RustFS, or Amazon S3 at `s3.<region>.amazonaws.com` over `https://`, which takes the bucket in the host name; any other store takes it in the path); an `https://` store's certificate is verified against the system's CA certificates. `[[policy]]` names which keys are cached: here those under `cas/b/`, and at least one policy must say `cache = true`.
+`[local_cache]` is the directory and the byte budget of the cache. `[cold_store]` is the remote store, reached over `http://` or `https://`; give it a key that can only read (on Amazon S3, in place of the key file, `credential_source = "auto"` takes the credentials of an IAM role that can only read: see [AWS credentials](configuration.md#aws-credentials)). The store is an S3-compatible store (MinIO, RustFS, or Amazon S3 at `s3.<region>.amazonaws.com` over `https://`, which takes the bucket in the host name; any other store takes it in the path); an `https://` store's certificate is verified against the system's CA certificates. `[[policy]]` names which keys are cached: here those under `data/`, and at least one policy must say `cache = true`.
 
 ## Commands
 
@@ -58,13 +58,13 @@ tierstore --config /etc/tierstore-cache/tierstore.toml
 Read through the cache on loopback:
 
 ```sh
-aws --endpoint-url http://127.0.0.1:9400 s3api get-object --bucket tierstore --key cas/b/example out
-aws --endpoint-url http://127.0.0.1:9400 s3api head-object --bucket tierstore --key cas/b/example
+aws --endpoint-url http://127.0.0.1:9400 s3api get-object --bucket tierstore --key data/example out
+aws --endpoint-url http://127.0.0.1:9400 s3api head-object --bucket tierstore --key data/example
 ```
 
 ## What to expect
 
-- The first get of a key under `cas/b/` goes to the remote store and fills the cache; the next one is answered from the disk.
+- The first get of a key under `data/` goes to the remote store and fills the cache; the next one is answered from the disk.
 - When the cache passes `local_cache.high_water` (90 percent of the budget by default) a pass evicts the least recently used objects down to `local_cache.low_water` (75 percent). Reading an object keeps it.
 - A key outside every policy that says `cache = true` is not kept in the cache.
 - A write is refused with 403: the node is a read cache.

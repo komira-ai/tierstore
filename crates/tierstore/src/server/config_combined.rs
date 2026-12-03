@@ -17,7 +17,7 @@
 //! budget = "40GiB"
 //!
 //! [[policy]]
-//! prefix = "cas/b/"
+//! prefix = "data/"
 //! cache  = true
 //! ```
 //!

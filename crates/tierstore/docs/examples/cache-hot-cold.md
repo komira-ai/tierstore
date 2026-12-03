@@ -47,7 +47,7 @@ path   = "/var/lib/tierstore-cache"
 budget = "40GiB"
 
 [[policy]]
-prefix = "cas/b/"
+prefix = "data/"
 cache  = true
 ```
 
@@ -64,14 +64,14 @@ tierstore --config /etc/tierstore/config.toml
 The first start of a new hot tier writes its format object itself, so writes work at once.
 
 ```sh
-aws --endpoint-url http://127.0.0.1:9300 s3api put-object --bucket tierstore --key cas/b/example --body example
-aws --endpoint-url http://127.0.0.1:9300 s3api get-object --bucket tierstore --key cas/b/example out
+aws --endpoint-url http://127.0.0.1:9300 s3api put-object --bucket tierstore --key data/example --body example
+aws --endpoint-url http://127.0.0.1:9300 s3api get-object --bucket tierstore --key data/example out
 ```
 
 ## What to expect
 
 - A put is acknowledged when the hot tier has the object; the copy to the cold store follows in the background.
-- A get under `cas/b/` is answered from the cache when it holds the object, and fills the cache from the proxy on a miss. The cache is a true LRU under its byte budget.
+- A get under `data/` is answered from the cache when it holds the object, and fills the cache from the proxy on a miss. The cache is a true LRU under its byte budget.
 - The hot tier evicts the objects written (or copied back) longest ago, and only those that the cold store already holds. It is not an LRU.
 - The node also listens on `127.0.0.1` at the port of each `s3` address, so processes on it reach the cache at `http://127.0.0.1:9300`.
 

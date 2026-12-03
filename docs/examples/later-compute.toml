@@ -1,4 +1,4 @@
-# docs/examples/later-build.toml: one of the 31 build nodes of LATER; they differ only in addresses.
+# docs/examples/later-compute.toml: one of the 31 compute nodes of LATER (the nodes that read the store and run the jobs); they differ only in addresses.
 # Components: node cache, fetch engine, FUSE front, S3 front (caching proxy), Prepare provider.
 # No [node] section: a node that runs no store component has no node id.
 [client]                              # how tierstore-client finds the storage nodes (10.8)
@@ -18,5 +18,5 @@ shared_socket = "/run/tierstore/cache.sock"   # the default; FUSE mount processe
 listen = "127.0.0.1:7481"
 backend = "cache"                     # a caching proxy of the storage cluster (section 9)
 
-[prepare]                             # the jobscheduler mount provider (section 6)
+[prepare]                             # the mount provider a job scheduler calls (section 6)
 socket = "/run/tierstore/provider.sock"
