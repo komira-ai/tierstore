@@ -180,7 +180,7 @@ impl Cells {
             None => self.large.buffers.lane(LANE).await,
         };
         let mut buffer = self.lane.insert(lane).take().await;
-        let reading = tokio::task::spawn_blocking(move || {
+        let reading = crate::blocking::work(move || {
             let read = entry
                 .read_cell_into(cell, buffer.fill(1 << CELL_SHIFT))
                 .ok()?;
