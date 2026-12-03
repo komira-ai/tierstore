@@ -29,8 +29,7 @@ tierstore = { workspace = true, features = ["s3", "server"] }
 # The previous release, pinned in the root `[workspace.dependencies]`.
 tierstore_prev = { workspace = true, features = ["s3", "server"] }
 # The previous release of the tree store's directories, pinned in the root `[workspace.dependencies]`
-# (`tests/trees.rs`); other tests run it too, as a release later than `tierstore_prev`
-# (`tests/ack_levels.rs`, `tests/cache_index.rs`).
+# (`tests/trees.rs`).
 tierstore_trees_prev = { workspace = true, features = ["server"] }
 tierstore-testkit.workspace = true
 # This branch's new cache (`[cache]`): its entry store, the types of its entries and the boot id

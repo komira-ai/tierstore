@@ -267,11 +267,15 @@ async fn a_cold_request_the_node_cannot_confirm_is_501_before_the_body() {
     assert!(front.upstream_holds("cas/kept").await);
 
     let storage = StorageRig::new(1 << 20).await;
+    let puts = storage.hot.calls(Op::Put) + storage.cold.calls(Op::Put);
     let request = request(&storage.config, ("PUT", "k"), &extra, &[], b"never read");
     let (reply, read) = sent(&storage.server, request).await;
     assert_eq!(refusal(&reply), wanted);
     assert!(!read, "the body was read");
-    assert_eq!(storage.hot.calls(Op::Put) + storage.cold.calls(Op::Put), 0);
+    assert_eq!(
+        storage.hot.calls(Op::Put) + storage.cold.calls(Op::Put),
+        puts
+    );
 }
 
 /// Asserts that a header that is not one of the four levels, in any case or spacing, with
@@ -287,7 +291,7 @@ async fn an_unknown_level_is_400() {
         let header = HeaderValue::from_str(value).unwrap();
         for method in ["PUT", "DELETE"] {
             let (reply, read) = front
-                .send_unsigned(method, "cas/a", &[header.clone()])
+                .send_unsigned(method, "cas/a", std::slice::from_ref(&header))
                 .await;
             assert_eq!(refusal(&reply), wanted, "{method} {value:?}");
             assert!(!read, "{method} {value:?}: the body was read");
