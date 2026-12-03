@@ -157,6 +157,11 @@ impl Registry {
         lock(&self.holders).get(&id).cloned()
     }
 
+    /// Every live holder.
+    pub(crate) fn all(&self) -> Vec<Arc<Holder>> {
+        lock(&self.holders).values().cloned().collect()
+    }
+
     /// Registers `holder` (the caller has checked that none of its id is live).
     pub(crate) fn insert(&self, holder: Arc<Holder>) {
         lock(&self.holders).insert(holder.id, holder);

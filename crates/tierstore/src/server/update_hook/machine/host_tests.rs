@@ -665,25 +665,29 @@ fn a_check_by_a_root_mac_hook_without_the_account_is_an_error() {
     }
 }
 
-/// Asserts that the account a Mac's check runs as is the `UserName` and `GroupName` of the
-/// launchd plist the package ships. Catches a plist whose account is renamed and a hook that
-/// still looks up the old one.
+/// Asserts that the account a Mac's check runs as is the account the launchd plist the package
+/// ships runs the service as: the value of the `--run-as` argument of its install step, which
+/// drops to that account's user and group before it executes the program. The plist has no
+/// `UserName` and no `GroupName`, which would run the install step, which must read the package
+/// directories, as that account. Catches a plist whose account is renamed and a hook that still
+/// looks up the old one.
 #[test]
-fn the_mac_service_account_is_the_user_of_the_plist() {
+fn the_mac_service_account_is_the_account_the_plist_runs_as() {
     const PLIST: &str =
         include_str!("../../../../../../packaging/hostkeeper/units/tierstore.plist");
     for key in ["UserName", "GroupName"] {
-        let after = PLIST
-            .split_once(&format!("<key>{key}</key>"))
-            .map(|(_, after)| after.trim_start())
-            .expect("the plist has the key");
-        let value = after
-            .strip_prefix("<string>")
-            .and_then(|rest| rest.split_once("</string>"))
-            .map(|(value, _)| value)
-            .expect("a string value");
-        assert_eq!(value, super::super::MACOS_SERVICE_ACCOUNT, "{key}");
+        assert!(!PLIST.contains(&format!("<key>{key}</key>")), "{key}");
     }
+    let after = PLIST
+        .split_once("<string>--run-as</string>")
+        .map(|(_, after)| after.trim_start())
+        .expect("the plist has the argument");
+    let value = after
+        .strip_prefix("<string>")
+        .and_then(|rest| rest.split_once("</string>"))
+        .map(|(value, _)| value)
+        .expect("a string value");
+    assert_eq!(value, super::super::MACOS_SERVICE_ACCOUNT);
 }
 
 /// A release under `root` laid out as hostkeeper stages the Debian or RPM package: the package's

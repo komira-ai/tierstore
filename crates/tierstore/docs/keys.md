@@ -79,6 +79,8 @@ The three rights, each on the prefixes of its list:
 
 The lists are not interchangeable: a write prefix does not let the key read what it wrote, and a read prefix does not let it write. A put by a scoped key is create-only (no `If-Match`, no copy), and a delete needs a delete prefix. A call outside the prefixes of the right it needs is 403 `AccessDenied`.
 
+A client that stores the tree records of the trees it builds (`write_tree_records`, `docs/stored-formats.md`, "Tree record") writes the objects `trees/<digest>`, so its key needs `trees/` among its write prefixes, and a client that reads them (`read_folder_record`) needs `trees/` among its read prefixes. A record is written once and never replaced or deleted by its writer, so the create-only put of a scoped key is all it needs, and no delete prefix.
+
 ## Rotation
 
 The server reads its key files once, at start. To rotate a key, write the new file, then restart the unit: it drains first (see [operations](operations.md)). There is no reload.

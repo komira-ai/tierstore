@@ -1,5 +1,6 @@
 //! The in-process store: layout, `flock`, restart in the same and in another boot (section 8
-//! through `tierstore-journal`), close, removal and the failures of an open.
+//! through `tierstore-journal`), close, removal, the let-go of the entries nothing uses and the
+//! failures of an open.
 //!
 //! Section 14 rows: "Process crash, same boot: restored cells `present`, no recheck; different
 //! boot or no boot_id: every restored cell `recheck`" (on the in-process store); "No eviction
@@ -10,7 +11,8 @@
 //! lock; a restart that loses committed cells, restores uncommitted ones, or trusts cells of
 //! another boot (or of an unknown boot) without a recheck; a close that leaves the journal to
 //! replay; a removal that leaves a file behind, removes a held entry, or drops an entry whose
-//! files could not all be unlinked; an open failure that does not name its step.
+//! files could not all be unlinked; a let-go that keeps an unused entry locked, unlocks one still
+//! in use, or keeps one whose close failed; an open failure that does not name its step.
 
 use std::sync::Arc;
 
@@ -351,4 +353,64 @@ fn a_close_that_fails_on_one_entry_still_closes_the_others_and_returns_the_error
     // `b` was closed after `a` failed: only a fold records its last use.
     let s = store(&dir, Some(BOOT));
     assert_eq!(open(&s, "b", MIB).last_use(), 77_000);
+}
+
+#[test]
+fn letting_go_unlocks_the_entries_nothing_uses_and_keeps_those_in_use_until_they_are_not() {
+    let dir = scratch("inproc-let-go");
+    let first = store(&dir, Some(BOOT));
+    let unused = open(&first, "unused", MIB);
+    publish(&unused, 0, 5);
+    unused.commit_batch().unwrap();
+    drop(unused);
+    let in_use = open(&first, "in-use", MIB);
+    let held = open(&first, "held", MIB);
+    held.hold(HolderId(1));
+    drop(held);
+    assert_eq!(first.let_go_unused().unwrap(), 1);
+    assert_eq!(first.packs(), vec![pack("held"), pack("in-use")]);
+    assert!(first.get(&pack("unused")).is_none());
+    let second = store(&dir, Some(BOOT));
+    let opened = open(&second, "unused", MIB);
+    assert_eq!(
+        state(&opened, 0),
+        CellState::Present,
+        "the cell committed before the let-go comes back in the next opener"
+    );
+    assert_eq!(opened.read_cell(0).unwrap(), cell_bytes(&opened, 0, 5));
+    for name in ["in-use", "held"] {
+        let err = second.open(&spec(name, MIB)).err().unwrap();
+        assert!(
+            matches!(err, EntryError::Io { op: "flock", .. }),
+            "{name} stays locked by the first: {err:?}"
+        );
+    }
+    // Nothing changed: a second call lets nothing go.
+    assert_eq!(first.let_go_unused().unwrap(), 0);
+    drop(in_use);
+    assert!(first.entry(&pack("held")).unwrap().release(HolderId(1)));
+    assert_eq!(first.let_go_unused().unwrap(), 2);
+    assert!(first.packs().is_empty());
+    open(&second, "in-use", MIB);
+    open(&second, "held", MIB);
+}
+
+#[test]
+fn a_close_that_fails_at_the_let_go_still_lets_every_entry_go_and_returns_the_error() {
+    let dir = scratch("inproc-let-go-fails");
+    let first = store(&dir, Some(BOOT));
+    let a = open(&first, "a", MIB);
+    let b = open(&first, "b", MIB);
+    // A non-empty directory where `a`'s new snapshot would be written: its fold fails.
+    let blocker = a.path(FileKind::SnapshotTemp);
+    std::fs::create_dir(&blocker).unwrap();
+    std::fs::write(blocker.join("x"), b"x").unwrap();
+    drop((a, b));
+    let err = first.let_go_unused().err().unwrap();
+    assert!(matches!(err, EntryError::Io { .. }), "{err:?}");
+    assert!(first.packs().is_empty(), "both entries were let go");
+    std::fs::remove_dir_all(&blocker).unwrap();
+    let second = store(&dir, Some(BOOT));
+    open(&second, "a", MIB);
+    open(&second, "b", MIB);
 }

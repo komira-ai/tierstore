@@ -1,5 +1,6 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -9,6 +10,7 @@ use super::publish::{is_release_tag, notes};
 use super::*;
 use crate::testdir::TestDir;
 
+mod publish_readback;
 mod publish_retry;
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -36,12 +38,26 @@ struct FakeGh {
     /// What each `release create`, in turn, fails with: the message, and whether GitHub made
     /// the draft (with no asset) before it failed. A create past the last succeeds.
     create_fails: RefCell<Vec<(String, bool)>>,
+    /// How many reads of the release list, after each `release create` that succeeds, do not
+    /// show the draft it made yet: GitHub's list is eventually consistent.
+    lags: u32,
+    /// The reads of the release list that are still to leave out the draft made last.
+    hidden: Cell<u32>,
+    /// Releases GitHub holds that the list does not show until a `release create` succeeds.
+    unseen: RefCell<Vec<Value>>,
+    /// Each pause `release publish` asked for, in turn.
+    paused: RefCell<Vec<Duration>>,
 }
 
 impl Gh for FakeGh {
     fn api(&self, path: &str) -> Result<Option<Value>, Error> {
         if path == format!("repos/{REPO}/releases?per_page=100") {
-            return Ok(Some(Value::Array(self.releases.borrow().clone())));
+            let mut listed = self.releases.borrow().clone();
+            if self.hidden.get() > 0 {
+                self.hidden.set(self.hidden.get() - 1);
+                listed.pop();
+            }
+            return Ok(Some(Value::Array(listed)));
         }
         Ok(self
             .api
@@ -82,6 +98,9 @@ impl Gh for FakeGh {
                 self.releases
                     .borrow_mut()
                     .push(json!({ "tag_name": tag, "draft": true, "assets": assets }));
+                self.hidden.set(self.lags);
+                let caught_up: Vec<Value> = self.unseen.borrow_mut().drain(..).collect();
+                self.releases.borrow_mut().splice(0..0, caught_up);
             }
             ("release", "delete") => self
                 .releases
@@ -708,7 +727,8 @@ fn the_notes_name_the_commit_the_run_the_signer_and_the_extra_paragraphs() {
 fn publish_in(gh: &FakeGh, dir: &Path, tag: &str) -> Result<Vec<String>, Error> {
     // A file beside the directory, named after it: not one of the files the directory holds.
     let notes_file = dir.with_extension("notes.md");
-    publish(gh, dir, REPO, tag, COMMIT, 11, &notes_file, &[])
+    let pause = |d| gh.paused.borrow_mut().push(d);
+    publish(gh, &pause, dir, REPO, tag, COMMIT, 11, &notes_file, &[])
 }
 
 #[test]

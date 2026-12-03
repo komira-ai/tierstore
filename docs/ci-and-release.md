@@ -293,7 +293,8 @@ archive.
   time 2026-09-01, sorted entries, no gzip file name). It installs
   `/usr/libexec/tierstore/tierstore` (0755), `/usr/lib/systemd/system/tierstore@.service` (from
   `packaging/tierstore@.service`, the a/b slot template of the update hook: the instances
-  `tierstore@a` and `tierstore@b` start only under the marker `/var/lib/tierstore/run-%i`, and it
+  `tierstore@a` and `tierstore@b` have no start condition (a start's turn leaves one serving) and
+  check the configuration file with `--check-config` before they serve, and it
   has `StateDirectory=tierstore` and `[Install] WantedBy=multi-user.target`, and wants and starts
   after `tierstore-guard.service`), `/usr/lib/systemd/system/tierstore-guard.service` (from
   `packaging/tierstore-guard.service`: a oneshot that loads `/etc/tierstore/guard.nft`, which a
@@ -356,7 +357,9 @@ fake.
   `/usr/local/tierstore` (with `run/fs`) and the mount point `/private/var/tierstore/fs` (left as it
   is while it is mounted: an upgrade runs with the file service's read-only mount on it), and starts
   nothing: hostkeeper's hook (`tierstore update-hook`) bootstraps the jobs. The plist is the one of
-  `packaging/hostkeeper/units` (`tierstore.plist`) but for the program path, and
+  `packaging/hostkeeper/units` (`tierstore.plist`) but for how the program starts (the archive plist
+  puts the copy of the binary in place as root and executes it as `_tierstore`, with no `UserName`; this
+  one runs its own binary as `_tierstore`), and
   `crates/tierstore/tests/packaging_macos.rs` holds the pair together. The file system of a Mac is the
   `fs` interface of the one process, so the package ships no job for it. hostkeeper's activate of
   it on a Mac that has the earlier `tierstore-fs.plist` removes that file (activate deletes the files
@@ -630,6 +633,10 @@ job refuses a commit that is not on `main`, that lacks a successful push run of 
 and of `ci.yml`, or whose files or attestations do not check. It does not ask for `beta.yml`, which
 holds the automatic release only: a person can release a fix while the slow tests are red. The `publish` job creates the
 release as a draft at the commit, reads its assets back and publishes it, which creates the tag.
+GitHub's release list may not show a draft made a moment ago: the read-back lists the releases
+again, up to twelve reads 10 s apart, until it shows a draft of the tag, and judges that draft's
+assets then; a draft that never shows up, or holds other files, is deleted and the job fails, and
+so is every draft of the tag when the list shows more than one.
 A create that GitHub answers with a server error (HTTP 5xx) is tried again, up to three times in
 all, after removing any draft it left; a client error (HTTP 4xx) fails the job at once. A tag
 or release that exists is refused, and so is a commit that the highest release tag already
@@ -720,12 +727,14 @@ lowercase hex digits: an empty property fails the job, and Buck2 never skips the
 incompatible. buck2-farm then runs the test and fails the step unless every summary line says
 `local: 0`; `buck2 kill` stops the daemon under `always()`.
 
-The three property sets are repository variables the farm's owner sets: `FARM_DARWIN_ARM64_PROPERTIES`
-(the Mac workers, as `macos-farm.yml` also reads it), `FARM_MACOS_LOOPBACK_PROPERTIES` (a Mac whose
-sandbox lets an action bind loopback sockets) and `FARM_MACOS_MOUNT_PROPERTIES` (a Mac that lets an
-action mount a file system), each `key=value` pairs, comma separated. Until the two new ones are set
-`check-mac` fails and holds `deploy-mac`, by design; `deploy`, the build nodes' call, never waits for it,
-and `red` reports the failure in the issue `RELEASE-RED: tierstore release`. A failed or skipped
+The three property sets are organisation variables the farm's owner sets, beside the farm's other
+`FARM_*` variables: `FARM_DARWIN_ARM64_PROPERTIES` (the Mac workers, as `macos-farm.yml` also reads
+it), `FARM_MACOS_LOOPBACK_PROPERTIES` (the properties that let a Mac job bind and connect Unix
+sockets below its directory) and `FARM_MACOS_MOUNT_PROPERTIES` (the properties that let it mount a
+file system below its directory), each `key=value` pairs, comma separated (docs/mac-farm.md, "The
+check before the Macs are sent a release", says where their words come from). Until
+`FARM_MACOS_LOOPBACK_PROPERTIES` and `FARM_MACOS_MOUNT_PROPERTIES` are set `check-mac` fails and
+holds `deploy-mac`, by design; `deploy`, the build nodes' call, never waits for it, and `red` reports the failure in the issue `RELEASE-RED: tierstore release`. A failed or skipped
 `check-mac` sends no Mac the release (`deploy-mac` runs only when `needs.check-mac.result` is
 `success`).
 
@@ -789,6 +798,25 @@ ends red with `reason` `not_converged`, not green with `not_waited`; a roll stil
 an hour, a halt (`halted`) and a newer version set meanwhile (`superseded`) end it red too. The
 roll goes on whatever the job says: `hkctl releases status --service tierstore` shows each host and
 why it is not ordered.
+
+A halt stands on the coordinator until an operator lifts it. When a host reports a halt of a
+version (its update hook halted, or its rollback failed), the coordinator halts the service in the
+host's group. Setting a newer version does not clear that halt; it narrows it: every other host is
+ordered the new version, the host that reported it stays held, and the convergence stays `halted`
+(komira-ai/hostkeeper, `docs/operations/holds-and-force.md`). So the release that carries the fix
+for that halt is set, but its `deploy` and `deploy-mac` jobs end red within a second of the set
+with `the version X.Y.Z of tierstore is set; the wait ended with halted`. This is not a fault of
+the release, and no change in this repository mends it. A re-run before the halt is lifted ends
+red the same way. The operator steps, once the fixed version is set:
+
+1. `hk releases status --service tierstore` shows the halt, the version it was reported at, and
+   the host that holds it.
+2. `hk releases clear-halt --service tierstore --reason <why>` lifts the halt in every group that
+   has one, and the halts hosts hold of their own.
+3. A host whose report is the hook's own halt is still not ordered:
+   `hk hosts retry --node-id <the host> --service tierstore` orders it again.
+4. Re-run the failed jobs of the release run. The set is taken again (same version, same
+   targets), and the wait follows the roll to `converged`.
 
 The deploy and the workflow are off until a maintainer sets them up once:
 

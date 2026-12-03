@@ -110,6 +110,17 @@
 //!   the tree, which the server reads in place, on the heap or mapped from the list's file: an
 //!   entry's number is its index, and nothing is made per entry or per directory. The same page is
 //!   the reference.
+//! - [`write_tree_records`] stores the tree records of a [`BuiltTree`] in a [`ContentStore`] (a
+//!   create-only put that names the SHA-256 of its body, and a whole get; every [`Backend`] is
+//!   one), each as the object `trees/<digest>` ([`tree_record_key`]), the children before the
+//!   directories that hold them and the root's last; a put refused for an existing key counts as
+//!   written.
+//!   [`read_folder_record`] reads one directory's record by its digest and refuses an object that
+//!   does not hash to it.
+//! - [`input_tree`] makes the input tree of a job from a tree of those records: the version 2
+//!   list of the paths asked for, the directories above them and the [`ExtraBlob`]s, reading the
+//!   record of each directory on a path (and below a path that is a directory) and no other. It
+//!   writes nothing: the caller stores the bytes create-only under [`InputTree::key`].
 //!
 //! The keys under `_journal/` (the per-node journals of the releases before the entries, which
 //! this release does not apply; their formats stay readable as bytes, see [`decode_journal`]), `_entries/` and `_tiering/` belong to the proxy and the
@@ -166,6 +177,7 @@ mod format_tests;
 mod gate;
 #[cfg(test)]
 mod gate_tests;
+mod input_tree;
 mod journal;
 mod lease;
 #[cfg(test)]
@@ -237,6 +249,9 @@ mod tree_manifest;
 #[cfg(test)]
 mod tree_manifest_tests;
 mod tree_record;
+mod tree_record_store;
+#[cfg(test)]
+mod tree_record_store_tests;
 #[cfg(test)]
 mod tree_record_tests;
 
@@ -257,6 +272,7 @@ pub use entry_reconciler::{EntryReconciler, EntryReconcilerConfig, StepReport};
 pub use error::Error;
 pub use faulty::{FaultyBackend, Op};
 pub use gate::{Gate, GateBackend, Phase};
+pub use input_tree::{ExtraBlob, InputTree, InputTreeError, input_tree};
 pub use journal::{
     Checkpoint, JournalEntry, JournalOp, decode_checkpoint, decode_journal, encode_checkpoint,
     encode_journal,
@@ -301,4 +317,8 @@ pub use tree_manifest::{
 pub use tree_record::{
     BuiltFile, BuiltTree, Mode, NewEntry, NewKind, RecordChild, RecordError, TreeLimits,
     TreeRecord, build_tree,
+};
+pub use tree_record_store::{
+    ContentStore, TREE_RECORD_PREFIX, TreeStoreError, read_folder_record, tree_record_key,
+    write_tree_records,
 };

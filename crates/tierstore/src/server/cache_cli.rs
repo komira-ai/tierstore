@@ -108,10 +108,10 @@ use super::provider::{self, Provider, ProviderFlags};
 use super::put_ingest::PutIngest;
 use super::start_times::StartTimes;
 use super::stop_watcher::{oci_cut_note, serve_fronts, serve_oci, stop_watcher};
-#[cfg(target_os = "linux")]
-use super::treefs::Service;
 #[cfg(any(target_os = "macos", test))]
 use super::treefs::{NfsServed, NfsService};
+#[cfg(target_os = "linux")]
+use super::treefs::{Served, Service};
 use super::{Drained, Server, ServerConfig};
 #[cfg(target_os = "linux")]
 use mount::{Own as Asked, take_mount_and_sockets, with_mount};
@@ -490,6 +490,9 @@ pub(super) async fn serve_front(
     beside: impl Future<Output = ()>,
 ) -> Result<Drained, Error> {
     config.cache = Some(cache.clone());
+    // Polled by a start that waits for the lock of its mount, and by the fronts once they serve.
+    #[cfg(target_os = "linux")]
+    let mut stop: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(stop);
     let trees = fronts
         .trees
         .map(|trees| TreeStore::open(cache.clone(), trees))
@@ -575,8 +578,18 @@ pub(super) async fn serve_front(
                 times: &fronts.times,
             };
             let stores = (cache.clone(), trees.clone());
-            let (served, sockets) =
-                Box::pin(take_mount_and_sockets(service, stores, handoff, &own)).await?;
+            let taken = Box::pin(take_mount_and_sockets(
+                service,
+                stores,
+                handoff,
+                &own,
+                stop.as_mut(),
+            ))
+            .await?;
+            // Stopped while it waited for the lock of the mount: nothing was served.
+            let Some((served, sockets)) = taken else {
+                return Ok(Drained { abandoned: 0 });
+            };
             fronts.times.done("getting the mount");
             (Some(served), sockets)
         }
@@ -585,11 +598,16 @@ pub(super) async fn serve_front(
     let listen = config.listen;
     // The registry front reads what the S3 front reads: through the cache.
     let backend: Arc<dyn Backend> = Arc::new(cache.clone());
-    // `/readyz` of a Mac whose NFS front watches its mount says 503 while the mount is gone.
+    // `/readyz` of a Mac whose NFS front watches its mount says 503 while the mount is gone, and
+    // so does that of a Linux node whose mount the watch finds aborted or not its own.
     #[cfg(any(target_os = "macos", test))]
-    let ready_check = nfs_served.as_ref().and_then(NfsServed::ready_check);
+    let nfs_check = nfs_served.as_ref().and_then(NfsServed::ready_check);
     #[cfg(not(any(target_os = "macos", test)))]
-    let ready_check = None;
+    let nfs_check: Option<super::ready::ReadyCheck> = None;
+    #[cfg(target_os = "linux")]
+    let ready_check = nfs_check.or_else(|| served.as_ref().and_then(Served::ready_check));
+    #[cfg(not(target_os = "linux"))]
+    let ready_check = nfs_check;
     let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check, Source::own());
     let got = handed.map(|taken| Got::Taken(Box::new(taken))).or(sockets);
     let fronts_bound = async {

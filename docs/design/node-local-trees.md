@@ -157,6 +157,8 @@ child*  : kind u8 (1 file, 2 dir, 3 symlink; others refused)
 
 Children are strictly sorted by name (bytewise); a record that is not, or that has trailing bytes, or a varint that is not the shortest form, is refused. The digest is of exactly these bytes, so one tree has one encoding by construction: no normalisation step is needed to compare two records.
 
+A client that builds a tree may also store its records as objects of the store, one per directory: `trees/<digest>`, written create-only by the library's `write_tree_records`, the records of a directory's children before its own, and read one directory at a time by `read_folder_record`, which refuses an object that does not hash to its key's digest. These are the client's objects, written through the S3 front like any other; the records and placements of a node's own tree store (D8, section 7) stay in its cache directory.
+
 ### 4.3 Binary or canonical JSON (recommend binary for identity)
 
 | | Canonical binary (recommended) | Canonical JSON |

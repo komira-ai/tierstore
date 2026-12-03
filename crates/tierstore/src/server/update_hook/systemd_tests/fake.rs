@@ -1,21 +1,27 @@
 //! The fake machine of the systemd arm: both instances, their start markers, the copy of a
-//! release's binary the units run, the node's configuration, the releases' capabilities, the
-//! record and the clock, in one world in memory. hostkeeper's link `current` is not in it: the
-//! hook never reads the link, only the releases the params name.
+//! release's binary the units run, hostkeeper's link `current`, the node's configuration, the
+//! releases' capabilities, the record and the clock, in one world in memory.
 //!
-//! `start(x)` models systemd and the binary: without the marker the template's
-//! `ConditionPathExists=` names (read from the packaged unit file) the unit stays inactive;
-//! otherwise the instance runs the program of the template's `ExecStart=` as its `User=`. When
-//! that program is [`SERVICE_BINARY`], it runs the release whose binary the hook put there
-//! (`install_binary`); with none there, or with any other program (the binary inside a release,
-//! which hostkeeper keeps closed to every user but root), the unit fails. When the other instance serves, a
-//! hand-over (the configuration names `server.handoff_socket` and both releases have the
-//! capabilities, and for a `[local_cache]` table the cache one too) makes the new one serve and the old one drain, which is running without
-//! serving for a chosen number of `state` looks and then inactive (exit 0, not restarted); with
-//! no hand-over the new instance cannot bind and fails. `set_takeover_looks(n)` makes a hand-over
-//! slow: the new instance runs without serving, the old one answering, for `n` looks at `/readyz`
-//! (a stop of either during them is not modelled). The instances answer `/readyz` and
-//! `/metricz` of port 9300 from the serving one. The clock is a number that `pause` moves on.
+//! The hook never reads the link, only the releases the params name; the link is in the world
+//! because the unit's root `ExecStartPre=` installs the binary of the release it names at every
+//! start. [`SystemdFake::run`] moves it as hostkeeper does around each step, and
+//! [`SystemdFake::set_current`] moves it with no step of the hook, as a force does.
+//!
+//! `start(x)` models systemd and the binary ([`fake_unit`]): the template has no condition, so
+//! the unit starts whether or not a marker is there; its `ExecStartPre=` commands run, then the
+//! program of its `ExecStart=` as its `User=`. That program, [`SERVICE_BINARY`](
+//! crate::server::update_hook::SERVICE_BINARY), runs the release whose binary is installed there
+//! (by the unit's own `ExecStartPre=` or by the hook's `install_binary`); with none, or with any
+//! other program (the binary inside a release, which hostkeeper keeps closed to every user but
+//! root), the unit fails. When the other instance serves, a hand-over makes the new one serve and
+//! the old one drain, which is running without serving for a chosen number of `state` looks and
+//! then inactive (exit 0, not restarted); with no hand-over the new instance cannot bind and
+//! fails. `set_takeover_looks(n)` makes a hand-over slow: the new instance runs without serving,
+//! the old one answering, for `n` looks at `/readyz` (a stop of either during them is not
+//! modelled). `reboot` starts both instances, one after the other, so the later one serves in the
+//! end; `restart` ends one instance and starts it again, as systemd does after a crash. The
+//! instances answer `/readyz` and `/metricz` of port 9300 from the serving one. The clock is a
+//! number that `pause` moves on.
 //!
 //! Every call of a port except the clock and `Markers::present` is counted and logged.
 //! `halt_at(n)` makes that call and every later one fail without effect (a crash);
@@ -31,9 +37,8 @@ use std::time::Duration;
 use crate::server::build_info::gauge;
 use crate::server::update_hook::{
     CACHE_HANDOFF_CAPABILITY, Clock, Done, HANDOFF_CAPABILITY, HANDOFF_STATE_DIR_CAPABILITY, Host,
-    Instance, Instances, LOCAL_CACHE_TABLE, Lock, Markers, Outcome, Params, PortError, PortKind,
-    Reason, Record, Reply, SERVICE_BINARY, StateDir, Step, SystemdPorts, UnitState, Units,
-    marker_path,
+    Instance, Instances, Lock, Markers, Outcome, Params, PortError, PortKind, Reason, Record,
+    Reply, StateDir, Step, SystemdPorts, UnitState, Units, marker_path,
 };
 use crate::server::update_hook::{provider_fake::FakeProvider, systemd::run_step};
 
@@ -43,6 +48,8 @@ pub const OLD: &str = "/var/lib/hostkeeper/packages/tierstore/0.3.0";
 pub const NEW: &str = "/var/lib/hostkeeper/packages/tierstore/0.4.0";
 /// The release a second update installs.
 pub const NEWER: &str = "/var/lib/hostkeeper/packages/tierstore/0.5.0";
+/// The release a third update installs.
+pub const NEWEST: &str = "/var/lib/hostkeeper/packages/tierstore/0.6.0";
 /// The node's configuration file.
 pub const CONFIG: &str = "/etc/tierstore/config.toml";
 /// A configuration that names the hand-over socket.
@@ -56,27 +63,6 @@ pub const WITHOUT_SOCKET: &str = "[server]\nproxy_id = \"p1\"\n";
 pub const DIR_HOT: &str = "[server]\nhandoff_socket = \"/var/lib/tierstore/handoff.sock\"\n\n[hot_store]\nkind = \"dir\"\npath = \"/var/lib/tierstore/hot\"\n";
 /// The commit of every release's build.
 const COMMIT: &str = "0123456789ab";
-/// The unit file the package ships.
-const TEMPLATE: &str =
-    include_str!("../../../../../../packaging/hostkeeper/units/tierstore@.service");
-
-/// The path the unit file's `ConditionPathExists=` names, with `%i` as the file spells it.
-pub fn unit_condition() -> &'static str {
-    TEMPLATE
-        .lines()
-        .find_map(|line| line.strip_prefix("ConditionPathExists="))
-        .expect("the unit file has a ConditionPathExists")
-}
-
-/// The program of the unit file's `ExecStart=`.
-pub fn unit_program() -> &'static str {
-    TEMPLATE
-        .lines()
-        .find_map(|line| line.strip_prefix("ExecStart="))
-        .and_then(|command| command.split_whitespace().next())
-        .expect("the unit file has an ExecStart")
-}
-
 /// The version of a release: its directory is named after the crate version.
 pub fn version_of(release: &str) -> String {
     let name = release.rsplit('/').next().expect("a release has a name");
@@ -143,12 +129,19 @@ pub struct Snapshot {
     /// The units and markers of `tierstore-fs`.
     pub fs_units: Vec<(Instance, UnitState)>,
     pub fs_markers: Vec<Instance>,
-    /// The release whose binary is at [`SERVICE_BINARY`].
+    /// The release whose binary is at `SERVICE_BINARY`.
     pub installed: Option<PathBuf>,
 }
 
+#[path = "fake_cache.rs"]
+mod fake_cache;
 #[path = "fake_fs.rs"]
 mod fake_fs;
+#[path = "fake_unit.rs"]
+mod fake_unit;
+
+use fake_cache::CacheLock;
+pub use fake_unit::{unit_conditions, unit_pre, unit_program};
 
 #[derive(Clone)]
 struct Unit {
@@ -173,8 +166,13 @@ impl Unit {
 struct World {
     units: BTreeMap<Instance, Unit>,
     markers: BTreeSet<PathBuf>,
-    /// The release whose binary the hook put at [`SERVICE_BINARY`].
+    /// The release whose binary is at `SERVICE_BINARY`: the hook put it there, or the unit's
+    /// `ExecStartPre=` did.
     installed: Option<PathBuf>,
+    /// The release hostkeeper's link `current` names: what the root `ExecStartPre=` of the unit
+    /// installs. Every step moves it as hostkeeper does ([`SystemdFake::run`]); a force or a
+    /// person moves it with [`SystemdFake::set_current`].
+    current: Option<PathBuf>,
     config: Option<String>,
     capabilities: BTreeMap<PathBuf, Vec<String>>,
     refusals: BTreeMap<PathBuf, String>,
@@ -206,19 +204,6 @@ struct World {
     fs: fake_fs::FsWorld,
 }
 
-/// The lock of the local cache, as the server takes it: one instance holds it until its process
-/// ends, and an instance that serves without it is read-only. It is free once the holder's unit
-/// runs no more, and the instance that serves then takes it after `promote_secs` seconds of the
-/// clock (its next tick and a scan of the cache; at the first second for 0). The clock alone moves it: a pause of a second also
-/// counts down the drain of each old instance, as the `state` looks do.
-#[derive(Clone, Copy)]
-struct CacheLock {
-    holder: Option<Instance>,
-    promote_secs: u32,
-    /// The seconds still to go of the scan of an instance that found the lock free.
-    promoting: Option<u32>,
-}
-
 impl World {
     /// The instance that answers on the public port.
     fn serving(&self) -> Option<Instance> {
@@ -226,175 +211,6 @@ impl World {
             let unit = &self.units[i];
             unit.serving && unit.state == UnitState::Active
         })
-    }
-
-    /// Whether the store that answers says `ready read-only`.
-    pub(super) fn store_read_only(&self) -> bool {
-        match self.cache_lock {
-            Some(lock) => lock.holder.is_none() || lock.holder != self.serving(),
-            None => self.read_only,
-        }
-    }
-
-    /// A second of the clock under the cache lock: the old instances drain on, a holder whose
-    /// unit runs no more lets the lock go, and the instance that serves scans its cache and takes
-    /// it.
-    fn tick_second(&mut self) {
-        let Some(mut lock) = self.cache_lock else {
-            return;
-        };
-        for unit in self.units.values_mut() {
-            if unit.state == UnitState::Deactivating {
-                if unit.left == 0 {
-                    *unit = Unit::off();
-                } else {
-                    unit.left -= 1;
-                }
-            }
-        }
-        if lock.holder.is_some_and(|h| !self.units[&h].state.running()) {
-            lock.holder = None;
-        }
-        if lock.holder.is_none() {
-            let left = lock
-                .promoting
-                .unwrap_or(lock.promote_secs)
-                .saturating_sub(1);
-            lock.promoting = None;
-            if let Some(taker) = self.serving() {
-                if left == 0 {
-                    lock.holder = Some(taker);
-                } else {
-                    lock.promoting = Some(left);
-                }
-            }
-        }
-        self.cache_lock = Some(lock);
-    }
-
-    /// The path of the marker the unit file's condition names for `instance`.
-    fn condition_path(instance: Instance) -> PathBuf {
-        PathBuf::from(unit_condition().replace("%i", instance.letter()))
-    }
-
-    /// Whether the hand-over works between the releases of the two instances.
-    fn can_hand_over(&self, old: Option<&Path>, new: &Path) -> bool {
-        // A configuration with a `[local_cache]` table is a cache shape, which hands over only
-        // between releases that list the cache word too.
-        let with_cache = self
-            .config
-            .as_deref()
-            .and_then(|text| text.parse::<toml::Table>().ok())
-            .is_some_and(|table| table.contains_key(LOCAL_CACHE_TABLE));
-        let capable = |release: &Path| {
-            self.capabilities.get(release).is_some_and(|list| {
-                let has = |need: &str| list.iter().any(|word| word == need);
-                has(HANDOFF_CAPABILITY) && (!with_cache || has(CACHE_HANDOFF_CAPABILITY))
-            })
-        };
-        // A node with no configuration cannot start a successor that takes the sockets. The
-        // socket key may be left out: the process defaults it (`prepare` judged the releases).
-        // Both releases, checked together: an instance serving is always one that was started
-        // from a release.
-        self.config.is_some() && [old, Some(new)].into_iter().all(|r| r.is_some_and(capable))
-    }
-
-    /// `old` gives its sockets away and drains.
-    fn hand_over(&mut self, old: Instance) {
-        let drain = self.drain_looks;
-        let old_release = self.units[&old].release.clone();
-        self.units.insert(
-            old,
-            Unit {
-                state: UnitState::Deactivating,
-                release: old_release,
-                serving: false,
-                left: drain,
-            },
-        );
-    }
-
-    /// One look at `/readyz` during a hand-over under way: the old instance answers the looks
-    /// left, and the first look after them finds the new instance holding the sockets.
-    fn tick_takeover(&mut self) {
-        let Some((new, old, left)) = self.taking else {
-            return;
-        };
-        if left > 0 {
-            self.taking = Some((new, old, left - 1));
-            return;
-        }
-        self.taking = None;
-        self.units.get_mut(&new).expect("both instances").serving = true;
-        self.hand_over(old);
-    }
-
-    /// systemd starting `instance`.
-    fn start_unit(&mut self, instance: Instance) {
-        if !self.markers.contains(&World::condition_path(instance)) {
-            self.log.push(format!("skipped {instance}: no marker"));
-            return;
-        }
-        if self.units[&instance].state == UnitState::Active {
-            return;
-        }
-        // The service account runs the program; only the copy at `SERVICE_BINARY` is one it can
-        // reach.
-        let reached = (unit_program() == SERVICE_BINARY)
-            .then(|| self.installed.clone())
-            .flatten();
-        let Some(release) = reached else {
-            self.log
-                .push(format!("failed {instance}: {} not run", unit_program()));
-            self.units.insert(
-                instance,
-                Unit {
-                    state: UnitState::Failed,
-                    ..Unit::off()
-                },
-            );
-            return;
-        };
-        let serving = Instance::ALL.into_iter().find(|other| {
-            *other != instance
-                && self.units[other].serving
-                && self.units[other].state == UnitState::Active
-        });
-        let started = Unit {
-            state: UnitState::Active,
-            release: Some(release.clone()),
-            serving: true,
-            left: 0,
-        };
-        let Some(old) = serving else {
-            self.units.insert(instance, started);
-            return;
-        };
-        let old_release = self.units[&old].release.clone();
-        if self.can_hand_over(old_release.as_deref(), &release) {
-            if self.takeover_looks > 0 {
-                // Still opening its cache: running, not serving; the old instance answers.
-                self.units.insert(
-                    instance,
-                    Unit {
-                        serving: false,
-                        ..started
-                    },
-                );
-                self.taking = Some((instance, old, self.takeover_looks));
-            } else {
-                self.units.insert(instance, started);
-                self.hand_over(old);
-            }
-        } else {
-            self.units.insert(
-                instance,
-                Unit {
-                    state: UnitState::Failed,
-                    ..Unit::off()
-                },
-            );
-        }
     }
 }
 
@@ -420,8 +236,9 @@ impl SystemdFake {
                 .collect(),
             markers: BTreeSet::new(),
             installed: None,
+            current: None,
             config: Some(WITH_SOCKET.to_owned()),
-            capabilities: [OLD, NEW, NEWER]
+            capabilities: [OLD, NEW, NEWER, NEWEST]
                 .into_iter()
                 .map(|release| (PathBuf::from(release), capable.clone()))
                 .collect(),
@@ -461,8 +278,8 @@ impl SystemdFake {
         let fake = SystemdFake::world();
         {
             let mut w = fake.w.borrow_mut();
-            w.installed = Some(PathBuf::from(OLD));
-            w.markers.insert(World::condition_path(Instance::A));
+            w.current = Some(PathBuf::from(OLD));
+            w.markers.insert(marker_path(Instance::A));
             w.start_unit(Instance::A);
             w.record = Some(Record::idle(Some(Instance::A)).encode());
             w.log.clear();
@@ -486,8 +303,55 @@ impl SystemdFake {
     }
 
     /// Runs `step` with `params`.
+    ///
+    /// hostkeeper moves the link `current` around each step, and so does this: `prepare` finds it
+    /// on the previous release (a first install has none yet); `cutover`, `verify` and `cleanup`
+    /// on the staged one; `rollback` on the previous one (none on a first install, whose package
+    /// is taken off the host); the boot step on the release the params name as the one in use.
     pub fn run(&self, step: Step, params: &Params) -> Done {
+        let previous = params.previous.as_ref().map(|p| p.release.clone());
+        {
+            let mut w = self.w.borrow_mut();
+            match step {
+                Step::Prepare => {
+                    if previous.is_some() {
+                        w.current = previous;
+                    }
+                }
+                Step::Cutover | Step::Verify | Step::Cleanup | Step::Restore => {
+                    w.current = Some(params.staged_release.clone());
+                }
+                Step::Rollback => w.current = previous,
+                Step::Uninstall => w.current = None,
+            }
+        }
         run_step(step, params, &self.ports())
+    }
+
+    /// The link `current` names `release` (`None`: no release), with no step of the hook: what
+    /// hostkeeper's force does.
+    pub fn set_current(&self, release: Option<&str>) {
+        self.w.borrow_mut().current = release.map(PathBuf::from);
+    }
+
+    /// systemd ends the unit of `instance` and starts it again by itself (a crash, or
+    /// `systemctl restart`), with no step of the hook.
+    pub fn restart(&self, instance: Instance) {
+        let mut w = self.w.borrow_mut();
+        w.units.insert(instance, Unit::off());
+        w.start_unit(instance);
+    }
+
+    /// The instance that answers on the public port, if one does.
+    pub fn serving(&self) -> Option<Instance> {
+        self.w.borrow().serving()
+    }
+
+    /// The version the instance that answers on the public port reports, if one does.
+    pub fn serving_version(&self) -> Option<String> {
+        let w = self.w.borrow();
+        let release = w.units[&w.serving()?].release.clone()?;
+        Some(version_of(&release.to_string_lossy()))
     }
 
     /// Runs `steps` in order as hostkeeper does. Each must succeed.
@@ -614,6 +478,18 @@ impl SystemdFake {
         });
     }
 
+    /// Sets `instance` deactivating, running `release`, for `looks` asks of its state: the old
+    /// instance of a hand-over that drains and then ends by itself.
+    pub fn set_draining(&self, instance: Instance, release: &str, looks: u32) {
+        self.set_unit(instance, UnitState::Deactivating, Some(release), false);
+        self.w
+            .borrow_mut()
+            .units
+            .get_mut(&instance)
+            .expect("both instances")
+            .left = looks;
+    }
+
     /// Puts `instance` in a state, running `release` and serving or not; a hand-over under way ends
     /// there.
     pub fn set_unit(
@@ -648,8 +524,8 @@ impl SystemdFake {
         }
     }
 
-    /// The host boots: no instance runs, and systemd starts every instance whose unit file's
-    /// condition holds.
+    /// The host boots: no instance runs, and systemd starts both instances, `a` first. The later
+    /// one takes the sockets of the earlier one, which then drains.
     pub fn reboot(&self) {
         let mut w = self.w.borrow_mut();
         for instance in Instance::ALL {

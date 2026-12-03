@@ -1,7 +1,8 @@
 // Builds dist/: the prerendered pages and the hashed assets, then checks the result (check-dist.ts).
 //
 //   dist/index.html, 404.html, <route>/index.html   the pages (pages.ts), around the copy in content/ (layout.ts)
-//   dist/docs/<name>.md, docs/examples/<name>.md    the Markdown each docs page is made from (llms.ts), for programs
+//   dist/docs/<name>.md, docs/<dir>/<name>.md       the Markdown each docs page is made from (llms.ts), for programs
+//                                                   (<dir> is examples or reference)
 //   dist/llms.txt, llms-full.txt                    the docs as a list of links and as one file (llms.ts)
 //   dist/install.sh                                 the install script, static/install.sh byte for byte (INSTALL_SCRIPT)
 //   dist/assets/<id>/                               the browser modules (build/browser, from tsc), the recorded data

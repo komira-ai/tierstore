@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use super::{
-    Instance, Invalid, Kind, ListCap, Marker, Mode, RECORD_MAX, Record, RecordError, Reload, SCHEMA,
+    Instance, Invalid, Kind, ListCap, Marker, Mode, Params, RECORD_MAX, Record, RecordError,
+    Reload, SCHEMA, Step,
 };
 
 fn release(name: &str) -> PathBuf {
@@ -588,4 +589,107 @@ fn reload_holds_to_its_rules() {
         Invalid::ReloadStarts.to_string(),
         "reload is set with next, mode, fs_next or fs_switch: a reload starts no instance"
     );
+}
+
+/// The params of a step for the update to `staged` from `previous` (`None`: a boot step, or a
+/// first install), with `updater.after_force` set or not.
+fn forced_params(staged: &str, previous: Option<&str>, after_force: bool) -> Params {
+    let mut text = format!(
+        "\"updater.staged_release\" = \"{}\"\n\"updater.target_version\" = \"{staged}+0123456789ab\"\n\
+         \"updater.after_force\" = {after_force}\n",
+        release(staged).display()
+    );
+    if let Some(previous) = previous {
+        text.push_str(&format!(
+            "\"updater.previous_release\" = \"{}\"\n\
+             \"updater.previous_version\" = \"{previous}+0123456789ab\"\n",
+            release(previous).display()
+        ));
+    }
+    Params::parse(&text).expect("params")
+}
+
+/// Asserts which record a step with `updater.after_force` sets aside, and the words it says: the
+/// update to 0.5.0 from 0.4.0, in flight and not committed (swapped or not), is set aside by a
+/// `prepare` and a `rollback` of another update (here to 0.6.0 from 0.4.7, the release a force
+/// chose) and by the boot step, whatever release its params name, that update's own included;
+/// and nothing is set aside without the key, by `cutover`, `verify`, `cleanup` or `uninstall`, by
+/// a `prepare` or `rollback` of the update on record, for a record at rest or committed, for a
+/// first install, or for an update that moved the fs process or switched the node to one process.
+/// Catches a set-aside that reaches an update whose updater is alive, a commit, the only instance
+/// of a first install or the way back to the fs process, and a key that is read and never acted
+/// on.
+#[test]
+fn a_record_a_force_ended_is_set_aside_by_prepare_rollback_and_the_boot_step_alone() {
+    let other = forced_params("0.6.0", Some("0.4.7"), true);
+    let own = forced_params("0.5.0", Some("0.4.0"), true);
+    let boot = forced_params("0.4.7", None, true);
+    let said = format!(
+        "a force ended the update to {} 0.5.0+0123456789ab from {} (updater.after_force): its \
+         record is set at rest and its rollback is not run",
+        release("0.5.0").display(),
+        release("0.4.0").display()
+    );
+    let swapped = with_markers(updating(), &[Marker::Swapped]);
+    for record in [updating(), swapped.clone()] {
+        for step in [Step::Prepare, Step::Rollback, Step::Restore] {
+            assert_eq!(
+                record.ended_by_force(step, &other),
+                Some(said.clone()),
+                "{step}"
+            );
+        }
+        assert_eq!(
+            record.ended_by_force(Step::Restore, &boot),
+            Some(said.clone())
+        );
+        assert_eq!(
+            record.ended_by_force(Step::Restore, &own),
+            Some(said.clone())
+        );
+    }
+
+    let unset = forced_params("0.6.0", Some("0.4.7"), false);
+    for step in Step::ALL {
+        assert_eq!(swapped.ended_by_force(step, &unset), None, "{step}");
+    }
+    for step in [Step::Cutover, Step::Verify, Step::Cleanup, Step::Uninstall] {
+        assert_eq!(swapped.ended_by_force(step, &other), None, "{step}");
+    }
+    for step in [Step::Prepare, Step::Rollback] {
+        assert_eq!(swapped.ended_by_force(step, &own), None, "{step}");
+    }
+    let committed = with_markers(
+        updating(),
+        &[Marker::Swapped, Marker::Verified, Marker::Stopping],
+    );
+    let first_install = Record {
+        from: None,
+        live: None,
+        ..swapped.clone()
+    };
+    let moved_fs = Record {
+        fs_live: Some(Instance::A),
+        fs_next: Some(Instance::B),
+        ..swapped.clone()
+    };
+    let switched = Record {
+        fs_switch: true,
+        ..swapped.clone()
+    };
+    for record in [
+        Record::idle(Some(Instance::A)),
+        committed,
+        first_install,
+        moved_fs,
+        switched,
+    ] {
+        for step in [Step::Prepare, Step::Rollback, Step::Restore] {
+            assert_eq!(
+                record.ended_by_force(step, &other),
+                None,
+                "{step}: {record:?}"
+            );
+        }
+    }
 }

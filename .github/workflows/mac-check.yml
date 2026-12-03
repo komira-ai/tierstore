@@ -10,9 +10,10 @@
 # assert_remote sources, the same komira commit for farm-connect and buck2-farm, and the farm's
 # address and tailnet identity from the organisation's variables. farm-connect is given farm.yml's
 # inputs and no Mac properties: the Mac workers' property sets are given to the test by `-c` keys
-# (the target is incompatible without them), from the repository variables FARM_DARWIN_ARM64_PROPERTIES
-# (the Mac workers), FARM_MACOS_LOOPBACK_PROPERTIES (a Mac that lets an action bind loopback sockets)
-# and FARM_MACOS_MOUNT_PROPERTIES (a Mac that lets an action mount a file system).
+# (the target is incompatible without them), from the organisation variables FARM_DARWIN_ARM64_PROPERTIES
+# (the Mac workers), FARM_MACOS_LOOPBACK_PROPERTIES (the properties that give a Mac job Unix sockets
+# below its directory) and FARM_MACOS_MOUNT_PROPERTIES (the properties that give it a mount below its
+# directory), which sit beside the farm's other FARM_* variables (docs/mac-farm.md).
 #
 # The arguments of the test are made by one xtask step (`cargo xtask release mac-check-args`) from
 # the run's `release-assets` artifact, the files `verify` checked and `publish` published: it finds
@@ -51,8 +52,8 @@ jobs:
       # For farm-connect's tailnet join alone: the OIDC token the farm's network trusts.
       id-token: write
     env:
-      BUCK2_VERSION: 2026-09-15
-      BUCK2_SHA256: 1268fce33fb61273091dd5dd8c60b65de1521a3caa36b88983813e882b7ffd89
+      BUCK2_VERSION: 2026-11-15
+      BUCK2_SHA256: 51d209f834c3509bc83024bf4ede62cd907135e7b289b29ed69d763dcde67b04
       # The Zig komira builds assert_remote with (its toolchain `zig_next`).
       ZIG_VERSION: 0.15.2
       ZIG_SHA256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
