@@ -101,8 +101,9 @@
 //! (`cas_keeps_put`), a client delete's and an eviction's hot write is `If-Match` on what they read
 //! (`cond_delete`, `cond_evict`), and an eviction leaves a stub that refuses a create-only write
 //! (`stubs`). The scenarios `one-wave/*` and `heavy/one-wave-mix` run under it, a `negative/`
-//! scenario per switch turns that switch off, and the verb `newput-sweep` runs every other passing
-//! marker scenario under it (not those of a cold landing or of the previous release). A stub is a
+//! scenario per switch but `one_wave` (the put itself) turns that switch off, and the verb
+//! `newput-sweep` runs every other passing marker scenario under it (not those of a cold landing or
+//! of the previous release). A stub is a
 //! flag of the hot store beside an absent `hot`; reads, lists, the sweep and the evictor see it as
 //! nothing, a create-only write as something.
 //!

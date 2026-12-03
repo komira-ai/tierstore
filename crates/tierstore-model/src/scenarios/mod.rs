@@ -136,7 +136,9 @@ pub const FIXES: &[Fix] = &[
 ];
 
 /// The switches of the one-wave put of `docs/design/hot-tier-at-store-speed.md` (section 4.4),
-/// by name. Each one is needed: a `negative/` scenario turns it off alone and is rejected.
+/// by name. `one_wave` is the put itself (off, the put is today's, which every other scenario
+/// checks); each of the others is needed: a `negative/` scenario turns it off alone and is
+/// rejected.
 pub const NEWPUT: &[Fix] = &[
     ("one_wave (4.1, 5)", |c| c.one_wave = true),
     ("pending_check (4.2)", |c| c.pending_check = true),

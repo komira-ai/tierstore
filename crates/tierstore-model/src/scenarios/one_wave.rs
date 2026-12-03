@@ -1,6 +1,7 @@
 //! The one-wave put of `docs/design/hot-tier-at-store-speed.md` (section 4.4): its scenarios under
 //! the configuration `newput`, the late landings of a crashed request's write (as `ghost/*`), and
-//! one wrong variant per switch of [`NEWPUT`], with that switch off.
+//! one wrong variant per switch of [`NEWPUT`] but `one_wave` (the put itself), with that switch
+//! off.
 
 use super::*;
 use crate::marks::{Body, Cfg, GhostKind, Init, Op};
@@ -260,7 +261,8 @@ pub(super) fn one_wave(v: &mut Vec<Scenario>) {
         Fail("A7"),
         false,
     );
-    // Each switch of `newput` is needed: off alone, a run is rejected.
+    // Each switch of `newput` but `one_wave` (the put itself) is needed: off alone, a run is
+    // rejected.
     let without =
         |skip: &str, init: Init, p0: &[Op], p1: &[Op]| newput_without(base(init, p0, p1), skip);
     add(
