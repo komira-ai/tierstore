@@ -1,7 +1,8 @@
 //! The pin index: an entry `pins/<kind>/<hex>` says which blob of the store a download pinned by
 //! the `<kind>` hash `<hex>` is. Its value is the SHA-256 of that blob, in lower-case hex, and the
-//! blob is `cas/l/<that SHA-256>`. The front takes an entry only once it has hashed the blob
-//! itself: whoever signs the write, the hash is the gate.
+//! blob is `<prefix>l/<that SHA-256>` under the folder of the objects named by their hash
+//! (`[content_addressed] prefix`, `cas/` by default: `cas/l/<that SHA-256>`). The front takes an
+//! entry only once it has hashed the blob itself: whoever signs the write, the hash is the gate.
 //!
 //! An entry is a key of one of three forms: `pins/<kind>/<hex>`, `ns/shared/pins/<kind>/<hex>` and
 //! `ns/private/<principal>/pins/<kind>/<hex>`. `<kind>` is `sha1`, `sha256` or `sha512`, and
@@ -216,8 +217,8 @@ impl Server {
         self.counted_put(put.await)
     }
 
-    /// Reads `cas/l/<blob>` once, as a stream, hashing it with the pin's kind, and holds the hash
-    /// to the pin.
+    /// Reads `<prefix>l/<blob>` once (`cas/l/<blob>` by default), as a stream, hashing it with the
+    /// pin's kind, and holds the hash to the pin.
     ///
     /// # Errors
     /// 409 `PinNotVerified` if the blob is not in the store, is longer than
@@ -225,7 +226,7 @@ impl Server {
     /// permit is taken; the errors of the read.
     pub(super) async fn verify_pin(&self, entry: &Entry, blob: &str) -> Result<(), S3Error> {
         let _permit = self.read_permit()?;
-        let blob_key = format!("cas/l/{blob}");
+        let blob_key = self.config.content_addressed.object_key(blob);
         let cap = self.config.pin_verify_max_bytes;
         let Opened { meta, mut body, .. } = match self.backend.open_read(&blob_key, None).await {
             Ok(opened) => opened,

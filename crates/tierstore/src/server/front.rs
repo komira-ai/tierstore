@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::Clock;
+use crate::{Clock, ContentAddressed};
 
 use super::ServerConfig;
 use super::cli::{Cli, Error};
@@ -118,6 +118,8 @@ pub(super) struct FrontSettings {
     pub tls: S3Tls,
     /// The sockets, the pauses and the piece queue that `[server]` tunes.
     pub io: IoTuning,
+    /// The folder and hash of the objects named by their hash (`[content_addressed]`).
+    pub content_addressed: ContentAddressed,
 }
 
 impl Cli {
@@ -152,6 +154,7 @@ impl Cli {
             drain_deadline: self.drain_deadline,
             tls: self.tls.clone(),
             io: self.io_tuning,
+            content_addressed: self.content_addressed.clone(),
         }
     }
 }
@@ -255,6 +258,7 @@ pub(super) fn server_config(
     server.drain_lb_wait = front.drain_lb_wait;
     server.drain_deadline = front.drain_deadline;
     front.io.apply(&mut server);
+    server.content_addressed = front.content_addressed.clone();
     Ok(server)
 }
 

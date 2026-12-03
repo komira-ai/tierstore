@@ -2,12 +2,21 @@
 //! other than `sha256` is refused at load, and the build farm's files, which have no such table,
 //! keep the folder `cas/` and SHA-256.
 
-use tierstore_testkit::dir::TestDir;
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
 
-use crate::server::config::{PerRun, settings_from_text};
+use tierstore_testkit::dir::TestDir;
+use tracing::Level;
+use tracing::subscriber::with_default;
+
+use crate::server::build_info::stderr_log::LineLog;
+use crate::server::config::{PerRun, Settings, settings_from_text};
 use crate::server::config_cache::CacheSettings;
-use crate::server::config_testing::DEFAULTS;
+use crate::server::config_load::content::{
+    DEFAULT_NOTE, content_addressed_of, has_table, note_default,
+};
 use crate::server::config_testing::live_configs::{self, HOST};
+use crate::server::config_testing::{DEFAULTS, MINIMAL};
 use crate::{ContentAddressed, ContentHash};
 
 /// The knobs of a run on the farm's accounts.
@@ -114,4 +123,132 @@ fn the_linux_farm_file_without_the_table_keeps_the_folder_cas_and_sha256() {
     live_configs::write_keys(dir.path(), &live_configs::LINUX_KEYS);
     let node = cache_of(&live_configs::linux_on(dir.path()), RUN);
     assert_eq!(node.cache.content_addressed, ContentAddressed::default());
+}
+
+/// The folder `objs/`.
+fn objs() -> ContentAddressed {
+    ContentAddressed::new("objs/", ContentHash::Sha256).expect("a folder")
+}
+
+/// The table that names the folder `objs/`.
+const OBJS_TABLE: &str = "\n[content_addressed]\nprefix = \"objs/\"\n";
+
+/// The settings of `text`.
+fn settings_of(text: &str) -> Settings {
+    settings_from_text(text, DEFAULTS).expect("a file that loads")
+}
+
+/// Asserts that every shape of node hands the folder of its file to each part that reads or checks
+/// objects named by their hash: a storage node's S3 front, a build node's cache and front, a
+/// storage node with a cache's cache and front, and a node over the cold tier's front; and the S3
+/// front built of each. Catches a shape whose front or cache keeps the default folder.
+#[test]
+fn every_shape_of_node_takes_the_folder_of_its_file() {
+    let storage = settings_of(&format!("{MINIMAL}{OBJS_TABLE}"))
+        .into_storage()
+        .expect("a storage node");
+    assert_eq!(storage.content_addressed, objs());
+    assert_eq!(storage.front().content_addressed, objs());
+
+    let build = cache_of(&build_node(OBJS_TABLE), DEFAULTS);
+    assert_eq!(build.cache.content_addressed, objs());
+    assert_eq!(build.front.content_addressed, objs());
+
+    let cache = "\n[local_cache]\npath = \"/c\"\nbudget = 1000\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n";
+    let combined = settings_of(&format!("{MINIMAL}{cache}{OBJS_TABLE}"))
+        .into_combined()
+        .expect("a storage node with a cache");
+    assert_eq!(combined.cache.config.content_addressed, objs());
+    assert_eq!(combined.node.content_addressed, objs());
+
+    let cold_only = MINIMAL.replacen("[hot_store]\nkind   = \"memory\"\nbudget = 1000\n", "", 1);
+    let cold = settings_of(&format!("{cold_only}{OBJS_TABLE}"))
+        .into_cold()
+        .expect("a node over the cold tier");
+    assert_eq!(cold.front.content_addressed, objs());
+
+    let plain = settings_of(MINIMAL).into_storage().expect("a storage node");
+    assert_eq!(plain.front().content_addressed, ContentAddressed::default());
+}
+
+/// Asserts what the update hook reads of a node's file: the folder of its table, the default for a
+/// file without it, and for a hash other than `sha256`, a table of the wrong type or text that is
+/// not TOML, a refusal naming the table.
+#[test]
+fn the_hook_reads_the_folder_of_a_file_and_refuses_what_a_start_refuses() {
+    assert_eq!(content_addressed_of(&build_node(OBJS_TABLE)), Ok(objs()));
+    assert_eq!(
+        content_addressed_of(&build_node("")),
+        Ok(ContentAddressed::default())
+    );
+    assert_eq!(
+        content_addressed_of("[content_addressed]\nhash = \"md5\"\n"),
+        Err(
+            "content_addressed.hash: not a value this key takes (it is not shown); expected \
+             \"sha256\""
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        content_addressed_of("[content_addressed]\nprefix = \"/\"\n"),
+        Err(
+            "content_addressed.prefix: the prefix \"/\" has an empty name: it starts with \"/\" \
+             or has \"//\""
+                .to_owned()
+        )
+    );
+    let wrong = content_addressed_of("content_addressed = 3\n").expect_err("a refusal");
+    assert!(wrong.starts_with("content_addressed: "), "{wrong}");
+    let broken = content_addressed_of("[content_addressed\n").expect_err("a refusal");
+    assert!(broken.starts_with("content_addressed: "), "{broken}");
+}
+
+/// A writer whose bytes the test reads back: the operator's stderr.
+#[derive(Clone, Default)]
+struct Stderr(Arc<Mutex<Vec<u8>>>);
+
+impl Stderr {
+    fn text(&self) -> String {
+        let bytes = self.0.lock().expect("the buffer is not poisoned").clone();
+        String::from_utf8(bytes).expect("the lines are text")
+    }
+}
+
+impl Write for Stderr {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut held = self.0.lock().expect("the buffer is not poisoned");
+        held.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Asserts that a start from a file without the table says, in one line, that the defaults are
+/// taken, word for word, and a start from a file with it says nothing; and that only a file with
+/// the table, as TOML, counts as having it.
+#[test]
+fn a_file_without_the_table_is_said_once_and_a_file_with_it_is_not() {
+    assert!(has_table(&build_node(OBJS_TABLE)));
+    assert!(has_table("[content_addressed]\n"));
+    assert!(!has_table(&build_node("")));
+    assert!(!has_table("[content_addressed\n"));
+    assert_eq!(
+        DEFAULT_NOTE,
+        "tierstore: the file has no [content_addressed] table: the objects named by their hash are \
+         under \"cas/l/\" and the hash is sha256, the defaults"
+    );
+
+    let without = Stderr::default();
+    with_default(LineLog::new(without.clone(), Level::INFO), || {
+        note_default(false);
+    });
+    assert_eq!(without.text(), format!("{DEFAULT_NOTE}\n"));
+    let with = Stderr::default();
+    with_default(LineLog::new(with.clone(), Level::INFO), || {
+        note_default(true);
+    });
+    assert_eq!(with.text(), "");
 }

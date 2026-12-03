@@ -11,7 +11,7 @@ use super::local_cache::trees::TreeStore;
 use super::{
     AccessKey, GcKey, ListenTuning, LocalCache, OCI_HANDSHAKE, PresignKey, ScopedKey, oci,
 };
-use crate::{Clock, MonotonicClock, Proxy};
+use crate::{Clock, ContentAddressed, MonotonicClock, Proxy};
 
 /// The settings of a [`Server`].
 #[derive(Clone)]
@@ -110,6 +110,9 @@ pub struct ServerConfig {
     /// The longest blob, in bytes, that the front reads to verify a pin index entry
     /// (`server.pin_verify_max_bytes`, `ops::pins`): an entry whose blob is longer is refused.
     pub pin_verify_max_bytes: u64,
+    /// The folder and hash of the objects named by their hash (`[content_addressed]`): a pin
+    /// index entry is checked against the object `<prefix>l/<blob>` (`ops::pins`).
+    pub content_addressed: ContentAddressed,
     /// How long a client has to finish the TLS handshake with the OCI front.
     pub oci_handshake_timeout: Duration,
     /// The settle: how long the server goes on accepting and serving after the drain began and
@@ -204,6 +207,7 @@ impl ServerConfig {
             listen: ListenTuning::default(),
             put_pieces_queued: PIECES_QUEUED,
             pin_verify_max_bytes: PIN_VERIFY_MAX_BYTES,
+            content_addressed: ContentAddressed::default(),
             oci_handshake_timeout: OCI_HANDSHAKE,
             drain_lb_wait: Duration::from_secs(10),
             drain_deadline: Duration::from_secs(900),

@@ -2,7 +2,7 @@
 //! the tree built from it and placed at the source's path, and the bytes of its files read into
 //! the cache.
 //!
-//! The object of the tree read first is its L2 sidecar, `cas/l2/<id>`
+//! The object of the tree read first is its L2 sidecar, `<prefix>l2/<id>`
 //! (`docs/design/fetch-cache-serve.md`, 3.5). The sidecar is opened by the reader of
 //! `tierstore-list` ([`TreeListL2::open_sidecar`]), which refuses it whole unless its header names
 //! the tree and its version 2 projection (its entries, digests, keys, names and ranges) hashes to
@@ -20,8 +20,8 @@
 //! the same one GET with no copy kept.
 //!
 //! A tree whose sidecar is not there (the store answers it has no such object) is placed from the
-//! list `cas/l/<id>` the ref names, as the release before the sidecar placed every tree: the list
-//! is read through the cache within the same bounds, and a version 1 list
+//! list `<prefix>l/<id>` the ref names, as the release before the sidecar placed every tree: the
+//! list is read through the cache within the same bounds, and a version 1 list
 //! ([`parse_tree_list`], which checks that its bytes hash to the id) is built into records and
 //! placed with [`TreeStore::create`], its spans read each alone; a
 //! version 2 list is placed as the projection of a sidecar is, once its bytes hash to the id. Each
@@ -86,7 +86,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::{Stream, StreamExt as _, stream};
-use tierstore_list::{OpenError, TreeListL2, sidecar_key};
+use tierstore_list::{OpenError, TreeListL2};
 use tokio::sync::{SemaphorePermit, watch};
 
 use super::groups::{Group, alone, groups};
@@ -400,13 +400,13 @@ fn projection(
         }
         Err(OpenError::Malformed(why)) => Err(Stage::Refused(format!(
             "the L2 sidecar {} is refused: {why}",
-            sidecar_key(digest.as_bytes())
+            cache.config().content_addressed.cell_index_key(digest)
         ))),
     }
 }
 
 /// What a preparation read of its tree: the L2 sidecar, or, when the store has none, the list
-/// `cas/l/<id>` the ref names.
+/// `<prefix>l/<id>` the ref names.
 enum Read {
     Sidecar(Vec<u8>),
     List(Vec<u8>),
@@ -442,8 +442,8 @@ fn built_v1(bytes: &[u8], digest: &TreeDigest, limits: &TreeLimits) -> Result<Bu
 
 /// The version 2 list in `bytes`, read at the ref for want of a sidecar, once it hashes to
 /// `digest`, the tree id; a list that does not is refused, and nothing of it is walked or read.
-/// The cache fails a read of `cas/l/` bytes that do not hash to their key before this sees them,
-/// so this repeats that check here, where the tree is made, as `parse_tree_list` does.
+/// The cache fails a read of `<prefix>l/` bytes that do not hash to their key before this sees
+/// them, so this repeats that check here, where the tree is made, as `parse_tree_list` does.
 pub(super) fn list_v2(bytes: Vec<u8>, digest: &TreeDigest) -> Result<Vec<u8>, Stage> {
     let actual = TreeDigest::of(&bytes);
     if actual != *digest {
@@ -494,7 +494,11 @@ fn stage_of(why: CreateError) -> Stage {
 /// The bytes of the L2 sidecar of tree `digest`, read through the cache within the list's bound,
 /// or none if the store has no such object.
 async fn read_sidecar(shared: &Shared, digest: &TreeDigest) -> Result<Option<Vec<u8>>, Stage> {
-    let key = sidecar_key(digest.as_bytes());
+    let key = shared
+        .cache
+        .config()
+        .content_addressed
+        .cell_index_key(digest);
     read_bounded(shared, &key, &format!("the L2 sidecar {key}")).await
 }
 

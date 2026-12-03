@@ -452,7 +452,7 @@ impl Inner {
             Err(why) => {
                 let mut listing = match &snapshot {
                     Some(snapshot) => self.list_changed(snapshot)?,
-                    None => Listing::of(layout::scan(root)?),
+                    None => Listing::of(layout::scan(root, &self.config.content_addressed)?),
                 };
                 let found = std::mem::take(&mut listing.listed);
                 let partials = extents::scan(&self.config, &self.counters, &found, true);

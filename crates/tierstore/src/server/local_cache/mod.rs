@@ -43,7 +43,7 @@
 //! The object is read from the upstream in chunks (ranged reads of `fill_chunk` bytes, so that a
 //! fill holds one chunk in memory whatever the object's size), each chunk written to a file in
 //! `<path>/.stage/` and hashed as it passes. The file is kept only if it is whole: the upstream
-//! gave every byte of the size it said, and a key named by its content (`cas/l/<sha256>`) has
+//! gave every byte of the size it said, and a key named by its content (`<prefix>l/<sha256>`) has
 //! bytes that hash to the name. Then the sidecar is renamed into place and the file is linked
 //! into `obj/` with a create-only link, so a name appears whole or not at all (layout:
 //! [`layout`]). A fill that fails is counted by reason and removed.
@@ -53,12 +53,12 @@
 //! The file system's core asks for blobs by calling the cache in this process
 //! (`treefs/in_process.rs`): `source` fills a blob that lies inside a larger
 //! upstream object, ranged, as the entry named by `<sha256>` (the entry of the object
-//! `cas/l/<sha256>`, of origin `span`), and a whole `cas/l/<sha256>`, with the same fetch as every
-//! fill. Those fills have their own permits (`fill_socket_concurrency`) and wait for one up to
-//! `fill_socket_wait`; they never take one of `max_concurrent_fills`, and the S3 path never takes
-//! theirs. There is one table of running fills for both paths: a request for a digest that has a
-//! fill running, whichever path started it, joins it and takes no permit. A cache that does not
-//! hold the lock fills nothing for the core.
+//! `<prefix>l/<sha256>`, of origin `span`), and a whole `<prefix>l/<sha256>`, with the same fetch
+//! as every fill. Those fills have their own permits (`fill_socket_concurrency`) and wait for one
+//! up to `fill_socket_wait`; they never take one of `max_concurrent_fills`, and the S3 path never
+//! takes theirs. There is one table of running fills for both paths: a request for a digest that
+//! has a fill running, whichever path started it, joins it and takes no permit. A cache that does
+//! not hold the lock fills nothing for the core.
 //!
 //! # A read of `get_stream`
 //!
@@ -297,7 +297,7 @@ use fill::Pending;
 use hold::{Hold, Standing};
 use index::Index;
 use keep::Sent;
-use layout::{Name, name_of};
+use layout::{Name, name_in};
 use metrics::bump;
 pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
 pub(super) use queued_reads::QueuedReads;
@@ -681,7 +681,9 @@ impl Inner {
             .iter()
             .filter(|(prefix, _)| key.starts_with(prefix.as_str()));
         let longest = holding.max_by_key(|(prefix, _)| prefix.len());
-        longest.is_some_and(|(_, keep)| *keep).then(|| name_of(key))
+        longest
+            .is_some_and(|(_, keep)| *keep)
+            .then(|| name_in(&self.config.content_addressed, key))
     }
 
     /// What the cache says of the object, if it holds it.

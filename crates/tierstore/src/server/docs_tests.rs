@@ -29,6 +29,7 @@ use super::cli::Args;
 use super::config::{KEYS, keys_for_flags};
 use super::config_cache::LocalCacheTable;
 use super::config_interface::Params;
+use super::config_load::content::ContentAddressedTable;
 use super::config_policy::Policy;
 use super::config_testing::{DEFAULTS, loads};
 use super::config_unknown::fields_of;
@@ -193,6 +194,7 @@ const SECTIONS: &[&str] = &[
     "params",
     "policy",
     "local_cache",
+    "content_addressed",
     "fs",
 ];
 
@@ -633,6 +635,7 @@ fn code() -> Code {
         .chain(FLAGLESS_KEYS.iter().copied())
         .map(str::to_owned)
         .chain(table_keys::<Params>("params"))
+        .chain(table_keys::<ContentAddressedTable>("content_addressed"))
         .collect();
     let mut source = String::new();
     source_of(

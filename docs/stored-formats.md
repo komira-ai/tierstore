@@ -2,6 +2,8 @@
 
 tierstore keeps a few small objects and files of its own. A new release reads what an older one wrote, and an older release must still read what a newer one writes while the two share a tier during an update. So these formats change only by adding.
 
+The content-addressed objects below (the keys `cas/l/<hex>` and `cas/l2/<hex>`) are under the default folder `cas/`. A node whose file names another folder (`[content_addressed] prefix`, see the configuration guide, `crates/tierstore/docs/configuration.md`) reads and checks them under `<prefix>l/` and `<prefix>l2/` instead, with the same formats; a key under `cas/l/` is then an ordinary object to it.
+
 ## What is stored
 
 | What | Where | Format |

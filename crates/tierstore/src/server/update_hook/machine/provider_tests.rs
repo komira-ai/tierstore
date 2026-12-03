@@ -76,6 +76,7 @@ impl Served {
             socket: self.socket.clone(),
             mountpoint: PathBuf::from(MOUNT),
             nfs: None,
+            content: crate::ContentAddressed::default(),
         }
     }
 }

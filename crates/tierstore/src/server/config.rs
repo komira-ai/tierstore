@@ -50,6 +50,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::ContentAddressed;
+
 use super::cli::{
     Cli, DEFAULT_AWS_CHUNKED_MAX_LINE_BYTES, DEFAULT_DELETE_CONCURRENCY,
     DEFAULT_MAX_CONCURRENT_PUTS, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_PUT_MIN_BYTES_PER_SEC,
@@ -72,6 +74,7 @@ use super::config_interface::{
     InterfaceTable, Interfaces, OciTable, interfaces, no_tree_store, with_legacy,
 };
 use super::config_io::io_tuning;
+use super::config_load::content::{ContentAddressedTable, check_content_addressed};
 use super::config_load::facts::FactsId;
 use super::config_load::facts::proxy_id_of;
 use super::config_policy::{Policy, check_policies};
@@ -315,6 +318,9 @@ pub(super) struct File {
     /// The new cache of a build node (see `config_read_path`).
     #[serde(default)]
     pub cache: Option<CacheTable>,
+    /// The folder of the objects named by their hash (see `config_content`).
+    #[serde(default)]
+    pub content_addressed: Option<ContentAddressedTable>,
 }
 
 /// `[server]`: what the process is, its limits, and two retired no-op `grant_*` keys. A key that
@@ -631,41 +637,6 @@ pub(super) enum Settings {
     Cold(Box<ColdSettings>),
 }
 
-#[cfg(test)]
-impl Settings {
-    /// The settings of a storage node, if that is what these are.
-    pub(super) fn into_storage(self) -> Option<Cli> {
-        match self {
-            Settings::Storage(cli) => Some(*cli),
-            Settings::Cache(_) | Settings::Combined(_) | Settings::Cold(_) => None,
-        }
-    }
-
-    /// The settings of a build node, if that is what these are.
-    pub(super) fn into_cache(self) -> Option<CacheSettings> {
-        match self {
-            Settings::Storage(_) | Settings::Combined(_) | Settings::Cold(_) => None,
-            Settings::Cache(cache) => Some(*cache),
-        }
-    }
-
-    /// The settings of a storage node with a local cache, if that is what these are.
-    pub(super) fn into_combined(self) -> Option<CombinedSettings> {
-        match self {
-            Settings::Combined(combined) => Some(*combined),
-            Settings::Storage(_) | Settings::Cache(_) | Settings::Cold(_) => None,
-        }
-    }
-
-    /// The settings of a node over the cold tier alone, if that is what these are.
-    pub(super) fn into_cold(self) -> Option<ColdSettings> {
-        match self {
-            Settings::Cold(cold) => Some(*cold),
-            Settings::Storage(_) | Settings::Cache(_) | Settings::Combined(_) => None,
-        }
-    }
-}
-
 /// The settings a file stands for, with the knobs of this run, by the shape its tables make.
 ///
 /// `host` is the host id of the facts file when `server.proxy_id_from_facts` is given and the
@@ -685,7 +656,9 @@ pub(super) fn settings(
         policy,
         trees,
         cache: read_table,
+        content_addressed,
     } = file;
+    let content = check_content_addressed(content_addressed.as_ref())?;
     server.id = proxy_id_of(
         server.proxy_id.as_deref(),
         server.proxy_id_from_facts.as_ref(),
@@ -701,7 +674,7 @@ pub(super) fn settings(
     let listed = with_legacy(interface, server.listen.take(), oci)?;
     let fronts = interfaces(&listed)?;
     let read_path = read_path_of(read_table, hot_store.is_none() && local_cache.is_some())?;
-    match (hot_store, cold_store, local_cache) {
+    let shaped = match (hot_store, cold_store, local_cache) {
         (Some(hot), Some(cold), None) => {
             check_policies(&policy, false)?;
             no_tree_store(&fronts, "a storage node")?;
@@ -726,7 +699,8 @@ pub(super) fn settings(
             let why = "the file needs [cold_store]: with [hot_store] (the storage-node shape), with [local_cache] (the build-node shape), with both, or alone (a node over the cold tier)";
             Err(invalid("hot_store, cold_store, local_cache", why))
         }
-    }
+    };
+    Ok(shaped?.with_content_addressed(content))
 }
 
 /// The settings of a storage-node file (and of the node of a file that also has `[local_cache]`).
@@ -824,6 +798,7 @@ pub(super) fn storage(
         aws_chunked_max_line_bytes: front.aws_chunked_max_line_bytes,
         min_secret_bytes: front.min_secret_bytes,
         io_tuning: front.io,
+        content_addressed: front.content_addressed,
         skip_backend_check: cold.skip_checks.unwrap_or_default(),
         backend_check_wait: shared.backend_check_wait,
         oci_listen: oci.listen,
@@ -960,6 +935,7 @@ pub(super) fn front_of(
             DEFAULT_DRAIN_DEADLINE,
         )?,
         io,
+        content_addressed: ContentAddressed::default(),
     };
     Ok(Shared {
         front,
@@ -992,8 +968,8 @@ fn drain_part(
 }
 
 #[cfg(test)]
-pub(super) use super::config_load::{from_text, settings_from_text};
-pub(super) use super::config_load::{keys_for_flags, load, removed};
+pub(super) use super::config_load::{from_text, load, settings_from_text};
+pub(super) use super::config_load::{keys_for_flags, load_noting, removed};
 
 #[cfg(test)]
 #[path = "config_tests.rs"]

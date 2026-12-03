@@ -228,7 +228,7 @@ pub(super) enum Read<'a> {
 pub(super) enum Plan {
     /// The object of the key, whole, whose size the fill asks the upstream for.
     Object,
-    /// The object `cas/l/<sha256>`, whole, up to [`WHOLE_FILL_LIMIT`](super::WHOLE_FILL_LIMIT):
+    /// The object `<prefix>l/<sha256>`, whole, up to [`WHOLE_FILL_LIMIT`](super::WHOLE_FILL_LIMIT):
     /// the file a tree's manifest is, which the caller knows by its hash and not its size.
     Manifest,
     /// A blob inside another object: `size` bytes from `offset` of the upstream object `from`.

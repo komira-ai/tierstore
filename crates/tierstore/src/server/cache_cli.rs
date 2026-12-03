@@ -349,7 +349,10 @@ pub(super) async fn serve_cache_on(
     // neither read from the network nor written to the store (`provider/check.rs`).
     let upstream = settings.provider.as_ref().map_or_else(
         || Arc::clone(&upstream),
-        |_| -> Arc<dyn Backend> { Arc::new(CheckUpstream::new(Arc::clone(&upstream))) },
+        |_| -> Arc<dyn Backend> {
+            let content = &settings.cache.content_addressed;
+            Arc::new(CheckUpstream::new(Arc::clone(&upstream), content))
+        },
     );
     let cache = open(&settings.cache, &upstream, &disk, &run).await?;
     times.done("opening the local cache");

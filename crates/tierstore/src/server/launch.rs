@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use clap::Parser;
 
 use super::cli::Args;
-use super::config::{ConfigError, Host, PerRun, Settings, load, removed};
+use super::config::{ConfigError, Host, PerRun, Settings, load_noting, removed};
+use super::config_load::content::note_default;
 
 /// What the command line made.
 #[derive(Debug)]
@@ -88,7 +89,10 @@ pub(super) fn resolve(args: Vec<OsString>) -> Result<Launch, Refused> {
         state_dir: state_dir(),
         host: Host::SYSTEM,
     };
-    let settings = load(&path, per_run).map_err(Refused::Config)?;
+    let (settings, has_content_table) = load_noting(&path, per_run).map_err(Refused::Config)?;
+    if !args.check_config {
+        note_default(has_content_table);
+    }
     Ok(Launch {
         settings,
         check_only: args.check_config,

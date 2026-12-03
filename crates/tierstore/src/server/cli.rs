@@ -297,6 +297,8 @@ pub struct Cli {
     pub hot_tuning: HotTuning,
     /// The sockets, the pauses and the piece queue that `[server]` tunes.
     pub io_tuning: IoTuning,
+    /// The folder and hash of the objects named by their hash (`[content_addressed]`).
+    pub content_addressed: crate::ContentAddressed,
     /// The waits, delays and limits of the entry protocol that `[hot_store]` sets.
     pub entry_tuning: EntryTuning,
     /// The bytes the hot tier is meant to hold; the water marks are shares of it.
