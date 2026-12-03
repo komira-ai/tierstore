@@ -493,7 +493,10 @@ fn stage_of(why: CreateError) -> Stage {
 
 /// The bytes of the L2 sidecar of tree `digest`, read through the cache within the list's bound,
 /// or none if the store has no such object.
-async fn read_sidecar(shared: &Shared, digest: &TreeDigest) -> Result<Option<Vec<u8>>, Stage> {
+pub(super) async fn read_sidecar(
+    shared: &Shared,
+    digest: &TreeDigest,
+) -> Result<Option<Vec<u8>>, Stage> {
     let key = sidecar_key(digest.as_bytes());
     read_bounded(shared, &key, &format!("the L2 sidecar {key}")).await
 }

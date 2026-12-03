@@ -22,16 +22,30 @@
 //!
 //! The tree store's placement is made as before for every tree, so the node's mount finds the
 //! tree's directory at the source's path; the read path serves the reads of its files.
+//!
+//! The read path's record of which source holds which tree lives in this process alone. A process
+//! that took the node over from another (a hand-over, `docs/design/one-service.md`) finds the
+//! placements its predecessor made in the tree store, and [`resume`] tells the read path of each:
+//! when the provider starts, and again each time the cache takes the write role, after the tree
+//! store has read its directory again. For each placed source the read path does not know, it
+//! reads the tree's L2 sidecar `cas/l2/<id>` through the cache, checks it whole against the
+//! placed tree's id, and records the source as holding it. It opens no session and asks no
+//! ensure: the first `Mount` of such a source opens the session, or the first open of one of its
+//! files in the node's mount does (`treefs/core/served.rs`); as for any served tree, a session that
+//! cannot be opened is never left to the path with no session. A tree with no sidecar (one placed
+//! from its list) is not a tree the read path serves: it is read as before, and remembered as one
+//! with no sidecar (module `missing`). A sidecar that is refused or could not be read is not
+//! recorded either; the next pass, or the next `Mount` of the source, reads it again.
 
 use std::sync::Arc;
 
 use tierstore_list::TreeListL2;
 
 use super::names::SourceId;
-use super::prepare::Job;
-use super::sources::{LOST, Shared, Stage};
+use super::prepare::{Job, read_sidecar};
+use super::sources::{Shared, Stage};
 use crate::server::local_cache::Unavailable;
-use crate::server::local_cache::served::ServeError;
+use crate::server::local_cache::served::{ServeError, ServedTrees};
 
 /// What a `Mount` of a served source finds.
 #[derive(Debug, PartialEq, Eq)]
@@ -118,20 +132,21 @@ pub(super) async fn serve(
     }
 }
 
-/// What a `Mount` of the source `id` of the tree `digest` finds of the read path: its failure, or
-/// its session opened (the first `Mount` of a tree prepared with `none` opens it).
-pub(super) async fn mounted(shared: &Shared, id: &SourceId, digest: &crate::TreeDigest) -> Mounted {
+/// What a `Mount` of the source `id` finds of the read path: its failure (that its tree is lost
+/// said with `lost` after the cause), or its session opened (the first `Mount` of a tree prepared
+/// with `none`, or of a tree a process before this one placed, opens it).
+pub(super) async fn mounted(shared: &Shared, id: &SourceId, lost: &str) -> Mounted {
     let Some(served) = shared.cache.served() else {
         return Mounted::Ready;
     };
     let path = id.path();
     if let Some(cause) = served.failed(&path) {
-        return Mounted::Again(Unavailable::TreeGone, format!("{cause}: {LOST}"));
+        return Mounted::Again(Unavailable::TreeGone, format!("{cause}: {lost}"));
     }
-    if !served.holds(&path) {
+    let Some(digest) = served.tree_at(&path) else {
         return Mounted::Ready;
-    }
-    match served.open(digest).await {
+    };
+    match served.open(&digest).await {
         Ok(_) => Mounted::Ready,
         Err(why) => mounted_unopened(&why),
     }
@@ -143,6 +158,93 @@ pub(super) fn released(shared: &Shared, id: &SourceId) {
     if let Some(served) = shared.cache.served() {
         served.release(&id.path());
     }
+}
+
+/// Tells the read path of every source placed in the tree store that it does not know: the
+/// sources a process before this one prepared (module docs). One pass at a time; a pass that
+/// waited for another finds what it recorded.
+pub(super) async fn resume(shared: &Shared) {
+    let Some(served) = shared.cache.served() else {
+        return;
+    };
+    let _one = shared.resuming.lock().await;
+    let mut resumed = 0_usize;
+    for path in &shared.store.mount_paths() {
+        resumed += usize::from(resume_path(shared, served, path).await);
+    }
+    if resumed > 0 {
+        tracing::info!(
+            "tierstore: mount provider: {resumed} trees placed before this process are served \
+             from the read path"
+        );
+    }
+}
+
+/// [`resume`] of the source `id` alone: a `Mount` of a source this process did not prepare, which
+/// may come before the pass that would have found it.
+pub(super) async fn resume_one(shared: &Shared, id: &SourceId) {
+    if let Some(served) = shared.cache.served() {
+        let _ = resume_path(shared, served, &id.path()).await;
+    }
+}
+
+/// Records the tree placed at `path` in `served`, from its L2 sidecar, unless `served` knows the
+/// source, nothing is placed there, the tree has no sidecar, or the sidecar is refused or could
+/// not be read; whether it recorded it.
+pub(super) async fn resume_path(shared: &Shared, served: &ServedTrees, path: &str) -> bool {
+    let Some(digest) = placed_tree(shared, path) else {
+        return false;
+    };
+    if served.holds(path) || shared.missing.knows(&digest) {
+        return false;
+    }
+    let bytes = match read_sidecar(shared, &digest).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            shared.missing.remember(&digest);
+            return false;
+        }
+        Err(stage) => {
+            tracing::warn!(
+                "tierstore: mount provider: {path}: not served from the read path for now, the \
+                 L2 sidecar of {digest}: {stage:?}"
+            );
+            return false;
+        }
+    };
+    match TreeListL2::open_sidecar(Some(bytes), digest.as_bytes()) {
+        Ok(list) => record(shared, served, path, (digest, Arc::new(list))),
+        Err(why) => {
+            tracing::warn!(
+                "tierstore: mount provider: {path}: not served from the read path, the L2 \
+                 sidecar of {digest} is refused: {why}"
+            );
+            false
+        }
+    }
+}
+
+/// Records that the source at `path` holds the tree `digest` of L2 list `list`, if that tree is
+/// still the one placed there (the source may have been released, or prepared again with another
+/// tree, while the sidecar was read) and the read path does not know the source; whether it did.
+pub(super) fn record(
+    shared: &Shared,
+    served: &ServedTrees,
+    path: &str,
+    (digest, list): (crate::TreeDigest, Arc<TreeListL2<Vec<u8>>>),
+) -> bool {
+    served.inherited((digest, path), list, || {
+        placed_tree(shared, path) == Some(digest)
+    })
+}
+
+/// The tree of the placement at exactly `path` in the tree store, if one is alive there.
+fn placed_tree(shared: &Shared, path: &str) -> Option<crate::TreeDigest> {
+    let located = shared.store.locate_fs(path).filter(|l| l.path.is_empty())?;
+    shared
+        .store
+        .placement(&located.placement)
+        .map(|placement| placement.tree)
 }
 
 #[cfg(test)]

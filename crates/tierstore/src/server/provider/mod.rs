@@ -113,6 +113,8 @@ mod groups_tests;
 #[cfg(test)]
 mod handed_tests;
 #[cfg(all(test, target_os = "linux"))]
+mod inherited_tests;
+#[cfg(all(test, target_os = "linux"))]
 mod lost_tests;
 #[cfg(test)]
 mod missing_tests;

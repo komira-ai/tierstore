@@ -13,6 +13,8 @@
 //!   only where the cache holds it: the whole pack of a job's output on the node that wrote it, or the ranges
 //!   a node filled before) and the pack's file opens; the span is then kept with the tree;
 //! - for an empty file, always;
+//! - for a file of a tree served from the read path, once the tree's session is open: the open that
+//!   opens it is parked (`core/served.rs`);
 //! - for a blob an earlier release registered a backing id for, when no pin is asked, as for a
 //!   blob of the cache: the open is answered with that id.
 //!
@@ -22,6 +24,8 @@ use crate::server::local_cache::blob_path;
 use crate::tree_manifest::{BlobSource, EntryKind, TreeDigest};
 
 use super::read::FileBytes;
+#[cfg(target_os = "linux")]
+use super::served::Found;
 use super::{Core, Errno, Handle, Loaded, Opened, ino};
 
 impl Core {
@@ -60,12 +64,17 @@ impl Core {
             } => (digest, *size, source.as_ref()),
         };
         let placed = loaded.tree.location().is_some();
-        // A file of a tree served from the read path is opened with no request of the cache.
+        // A file of a tree served from the read path is opened with no request of the cache, once
+        // its session is open; the open that opens it is parked (`core/served.rs`).
         #[cfg(target_os = "linux")]
-        if let Some(served) = self.served(&loaded, index, ino) {
-            #[cfg(test)]
-            self.note("open");
-            return Some(Ok(Opened::Cached(self.new_handle(Handle::Served(served)))));
+        match self.served_now(&loaded, index, ino) {
+            Found::Open(served) => {
+                #[cfg(test)]
+                self.note("open");
+                return Some(Ok(Opened::Cached(self.new_handle(Handle::Served(served)))));
+            }
+            Found::Unopened => return None,
+            Found::Not => {}
         }
         // A pin to ask first: the first open of a blob of an attached tree.
         let pins = !placed && !loaded.pinned.contains(digest) && self.attached(number);
