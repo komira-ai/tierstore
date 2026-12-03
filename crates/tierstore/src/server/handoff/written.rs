@@ -96,7 +96,7 @@ impl Predecessor {
 pub(crate) async fn follow(predecessor: Predecessor, received: Received, cache: LocalCache) {
     let wrote = predecessor.written().await;
     let taking = cache.clone();
-    let took = tokio::task::spawn_blocking(move || taking.take_handed(received)).await;
+    let took = crate::blocking::work(move || taking.take_handed(received)).await;
     match took.map_err(std::io::Error::other).and_then(|took| took) {
         Ok(tick) => tracing::info!("tierstore: hand-off: the cache lock: {tick:?}"),
         Err(why) => tracing::warn!(

@@ -252,7 +252,7 @@ impl LocalCache {
                 .map_err(|error| TreeFillError::Fill { digest, error })?;
         }
         let path = data_path(&self.inner.config.path, &hex);
-        let read = tokio::task::spawn_blocking(move || met(&path, &digest, root)).await;
+        let read = crate::blocking::work(move || met(&path, &digest, root)).await;
         let read = read.unwrap_or_else(|why| Err(why.to_string()));
         read.map(|met| Some((met, !held)))
             .map_err(|why| TreeFillError::Read { digest, why })

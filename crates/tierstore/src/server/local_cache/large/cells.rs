@@ -165,7 +165,7 @@ impl Cells {
     )]
     async fn read(&mut self, cell: u32, len: u64) -> Option<Bytes> {
         let entry = self.entry()?;
-        let reading = tokio::task::spawn_blocking(move || {
+        let reading = crate::blocking::work(move || {
             let bytes = entry.read_cell(cell).ok()?;
             let still = entry.state().load(cell).is_some_and(CellByte::servable);
             (still && bytes.len() as u64 == len).then_some(bytes)

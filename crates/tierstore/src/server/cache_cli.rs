@@ -610,6 +610,7 @@ pub(super) async fn serve_front(
     let ready_check = nfs_check.or_else(|| served.as_ref().and_then(Served::ready_check));
     #[cfg(not(target_os = "linux"))]
     let ready_check = nfs_check;
+    config.blocking = Some(Arc::clone(crate::blocking::slots()));
     let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check, Source::own());
     let got = handed.map(|taken| Got::Taken(Box::new(taken))).or(sockets);
     let fronts_bound = async {
