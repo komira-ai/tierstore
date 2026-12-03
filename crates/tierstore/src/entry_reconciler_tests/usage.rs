@@ -2,27 +2,32 @@
 //! copied it, a copy tried again adds nothing, and an eviction during a listing is not undone by
 //! the end of the listing. The monotonic clock is moved by hand; no test reads a clock or waits.
 
+use std::collections::BTreeSet;
+
 use super::evict::published;
 use super::*;
 use crate::entry_reconciler::usage::Tally;
 use crate::journal::{USAGE_KEY, Usage};
 
-/// Asserts the rules of the count on the tally alone: before the listing reaches a key, or when
-/// the listing read it at the size of the copy, or when it was written before the listing started,
-/// a copy adds nothing; otherwise it adds its bytes once, however often it is tried, a larger body
-/// adds the difference and a smaller one takes it off, and a copy of an object that replaced one
-/// the listing read adds only the difference of the sizes; an eviction behind the listing takes
-/// off what the listing and the copies counted, and one ahead of it, or of an object neither
-/// counted, takes off nothing.
+/// Asserts the rules of the count on the tally alone, which compares no key with how far the
+/// listing has read: a copy adds its bytes once however often it is tried, a larger body adds the
+/// difference and a smaller one takes it off, a copy of an object written before the listing
+/// started adds nothing, and a copy of an object that replaced one the listing read adds only the
+/// difference of the sizes; a listing that reads a key after a copy counted it takes the copy's
+/// bytes off again, so the object counts once; an eviction takes off what the listing and the
+/// copies counted, and for an object written before the listing its size if the listing read it
+/// and nothing if it was offered for eviction and not read yet; a delete takes off what was
+/// counted, and nothing is taken off the end of a listing when none runs.
 #[test]
 fn the_tally_counts_each_object_once() {
     let tally = Tally::default();
-    tally.start(100);
-    tally.copied("ahead", 10, 150);
-    assert_eq!(tally.finish(), (0, 0));
+    tally.start(100, BTreeSet::new());
+    tally.copied("x", 10, 150);
+    tally.listed("x", 10, 150);
+    tally.copied("x", 10, 150);
+    assert_eq!(tally.finish(), (10, 10));
 
-    tally.start(100);
-    tally.reach(Some("m"));
+    tally.start(100, BTreeSet::new());
     tally.copied("a", 10, 150);
     tally.copied("a", 10, 150);
     tally.copied("a", 25, 160);
@@ -31,10 +36,9 @@ fn the_tally_counts_each_object_once() {
     tally.listed("old", 50, 50);
     tally.copied("c", 7, 150);
     tally.copied("z", 9, 150);
-    assert_eq!(tally.finish(), (25, 0));
+    assert_eq!(tally.finish(), (34, 0));
 
-    tally.start(100);
-    tally.reach(Some("t"));
+    tally.start(100, BTreeSet::new());
     tally.listed("r", 10, 150);
     tally.copied("r", 100, 160);
     tally.copied("r", 100, 160);
@@ -42,19 +46,29 @@ fn the_tally_counts_each_object_once() {
     tally.copied("s", 5, 160);
     assert_eq!(tally.finish(), (90, 15));
 
-    tally.start(100);
-    tally.reach(Some("m"));
+    let offered = ["d", "u"].map(str::to_owned);
+    tally.start(100, BTreeSet::from(offered));
     tally.copied("a", 10, 150);
     tally.evicted("a", 10, 150);
     tally.listed("c", 30, 150);
     tally.evicted("c", 30, 150);
+    tally.listed("d", 20, 50);
     tally.evicted("d", 20, 50);
     tally.evicted("e", 5, 200);
-    tally.evicted("z", 9, 50);
+    tally.evicted("u", 9, 50);
     assert_eq!(tally.finish(), (10, 60));
 
     tally.evicted("old", 20, 50);
     assert_eq!(tally.take_landed(), (0, 0));
+
+    tally.start(100, BTreeSet::new());
+    tally.copied("p", 4, 150);
+    tally.deleted("p");
+    tally.deleted("never");
+    assert_eq!(tally.finish(), (4, 4));
+    tally.copied("q", 6, 150);
+    tally.deleted("q");
+    assert_eq!(tally.take_landed(), (6, 6));
     tally.clear();
 }
 

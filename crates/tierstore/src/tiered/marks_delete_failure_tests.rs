@@ -30,7 +30,7 @@ fn is_slow_down<T: std::fmt::Debug>(answer: &Result<T, Error>) -> bool {
 async fn a_delete_whose_hot_delete_times_out_keeps_its_lock_until_the_queued_call_is_gone() {
     let rig = Rig::new().await;
     rig.seed_both("k").await;
-    rig.hot_faults.set_delay(Op::Delete, Some(secs(30)));
+    rig.hot_faults.set_delay(Op::DeleteIfMatch, Some(secs(30)));
     rig.sleeper.stop_at(secs(60));
     let (task, answer) = rig.start("k");
 
@@ -57,7 +57,7 @@ async fn a_delete_whose_hot_delete_times_out_keeps_its_lock_until_the_queued_cal
 async fn a_delete_whose_hot_delete_fails_unavailable_keeps_its_lock_for_the_margin_too() {
     let rig = Rig::new().await;
     rig.seed_both("k").await;
-    rig.hot_faults.fail_next(Op::Delete, 1);
+    rig.hot_faults.fail_next(Op::DeleteIfMatch, 1);
     rig.sleeper.stop_at(secs(60));
     let (task, answer) = rig.start("k");
     let answer = answer.await.unwrap();
@@ -80,7 +80,8 @@ async fn a_delete_whose_hot_delete_is_refused_releases_its_lock_at_once() {
     let rig = Rig::new().await;
     rig.seed_both("k").await;
     let refusal = Error::Unsupported("no deletes".to_owned());
-    rig.hot_faults.fail_next_with(Op::Delete, refusal.clone());
+    rig.hot_faults
+        .fail_next_with(Op::DeleteIfMatch, refusal.clone());
     assert_eq!(rig.delete("k").await, Err(refusal));
 
     assert!(rig.sleeper.asked().is_empty());
@@ -95,7 +96,7 @@ async fn a_hot_delete_that_finds_the_object_gone_is_answered_and_releases_its_lo
     let rig = Rig::new().await;
     rig.seed_both("k").await;
     let gone = Error::NotFound("k".to_owned());
-    rig.hot_faults.fail_next_with(Op::Delete, gone);
+    rig.hot_faults.fail_next_with(Op::DeleteIfMatch, gone);
     assert_eq!(rig.delete("k").await, Ok(()));
 
     assert!(rig.sleeper.asked().is_empty());
@@ -206,7 +207,7 @@ async fn a_delete_whose_lock_is_older_than_the_destroy_window_does_not_delete() 
 async fn a_delete_acknowledged_after_the_registration_lapsed_is_unavailable_and_its_retry_is_204() {
     let rig = Rig::new().await;
     rig.seed_both("k").await;
-    let gate = rig.hot.gate(Op::Delete, "k", Phase::Post);
+    let gate = rig.hot.gate(Op::DeleteIfMatch, "k", Phase::Post);
     let (task, answer) = rig.start("k");
     gate.parked().await;
     rig.stop_being_live();
@@ -267,8 +268,8 @@ async fn a_delete_fails_closed_while_the_marks_bucket_is_down_and_ignores_a_cold
 async fn a_delete_that_dies_at_each_step_leaves_a_lock_that_blocks_the_key_until_it_is_reaped() {
     let places = [
         (Op::Head, Phase::Pre, false, true),
-        (Op::Delete, Phase::Pre, true, true),
-        (Op::Delete, Phase::Post, true, false),
+        (Op::DeleteIfMatch, Phase::Pre, true, true),
+        (Op::DeleteIfMatch, Phase::Post, true, false),
     ];
     for (op, phase, gone, hot_stays) in places {
         let rig = Rig::new().await;
@@ -328,7 +329,7 @@ async fn a_client_that_disconnects_after_the_lock_was_taken_does_not_leak_it() {
 async fn a_delete_whose_client_is_gone_is_counted_as_a_write_until_its_lock_is_let_go() {
     let rig = Rig::new().await;
     rig.seed_both("k").await;
-    let gate = rig.hot.gate(Op::Delete, "k", Phase::Pre);
+    let gate = rig.hot.gate(Op::DeleteIfMatch, "k", Phase::Pre);
     let proxy = Arc::clone(&rig.proxy);
     let client = tokio::spawn(async move { proxy.delete("k").await });
     gate.parked().await;
@@ -393,7 +394,7 @@ async fn a_delete_whose_task_panics_holding_the_lock_is_unavailable_and_releases
 /// before the DELETE releases it at once.
 #[tokio::test]
 async fn an_aborted_delete_releases_its_lock_and_waits_the_margin_only_if_a_delete_was_in_flight() {
-    for (op, queued) in [(Op::Head, false), (Op::Delete, true)] {
+    for (op, queued) in [(Op::Head, false), (Op::DeleteIfMatch, true)] {
         let rig = Rig::new().await;
         rig.seed_both("k").await;
         let gate = rig.hot.gate(op, "k", Phase::Pre);

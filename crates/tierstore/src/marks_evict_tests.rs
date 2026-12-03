@@ -302,6 +302,55 @@ async fn an_eviction_never_deletes_a_version_that_replaced_the_one_it_checked() 
     }
 }
 
+/// Asserts that over an S3 hot tier whose `conditional_delete` setting is on
+/// (`hot_store.conditional_delete = true`), an eviction never deletes an object put after its
+/// compare: a put that lands once the compare found the two copies equal makes the eviction's one
+/// DELETE fail, since it names the tag the eviction read and the store judges it (`If-Match`). The
+/// key is left `DIRTY` for the copier with the later object in hot, and the eviction sent the store
+/// nothing after that put but the one DELETE: no read of the tag that a later put could follow.
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn an_eviction_never_deletes_an_object_put_after_its_compare() {
+    let s3 = objstore_s3::s3::fake::FakeS3::start().await;
+    let config = s3.config(crate::s3::Capabilities::default());
+    let s3_hot = crate::S3Backend::new(config).unwrap();
+    let hot: Arc<dyn Backend> = Arc::new(s3_hot.with_conditional_delete(true));
+    let rig = Rig::new();
+    hot.put(KEY, bytes("old bytes")).await.unwrap();
+    rig.cold_mem.put(KEY, bytes("old bytes")).await.unwrap();
+    let records = Arc::new(CopyRecords::default());
+    let lease = rig.lease(LEADER).await;
+    let marks = Arc::new(GateBackend::new(rig.marks.clone()));
+    let create = marks.gate(Op::Put, KEY, Phase::Post);
+    let ev = evictor_over(
+        &rig,
+        hot.clone(),
+        rig.markers_over(marks, LEADER),
+        lease,
+        &records,
+        |_| {},
+    );
+    rig.mono.advance(secs(600));
+    let mut evicting = Box::pin(ev.evict_one(KEY));
+    until_parked(&create, &mut evicting).await;
+    let read = hot.head(KEY).await.unwrap().tag;
+    hot.put_if_match(KEY, bytes("new bytes"), &read)
+        .await
+        .unwrap();
+    let after_put = s3.requests().len();
+    create.release();
+
+    assert_eq!(evicting.await, Ok(Evicted::Dirtied));
+    let sent: Vec<String> = s3.requests()[after_put..]
+        .iter()
+        .map(|line| line.split(' ').next().unwrap_or("").to_owned())
+        .collect();
+    assert_eq!(sent, ["DELETE"]);
+    assert_eq!(hot.get(KEY, None).await.ok(), Some(bytes("new bytes")));
+    assert_eq!(shape_of(&rig, KEY).await, Some(left_dirty()));
+    assert!(rig.cold_has(KEY).await);
+}
+
 /// Asserts that a key with a marker of any state is left: the create-only lock is refused (412),
 /// nothing is deleted, and the marker is as it was.
 #[tokio::test]

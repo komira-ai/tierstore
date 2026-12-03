@@ -70,30 +70,6 @@ A multipart upload is made in the hot tier whenever it has room, like a put, and
 - **ListMultipartUploads** lists the uploads of both tiers, the cold tier's uploads of a key before the hot tier's. A janitor with a GC key lists and aborts them by the ids it is given.
 - **During an update** a client that began an upload on a node of this release and sends a part to a node that still runs the release before is answered `NoSuchUpload` (that release does not know the prefix), and starts the upload again. An upload that began on the release before goes on on this one.
 
-## Pin index entries
-
-A download pinned by a hash other than SHA-256 (a `sha512` or `sha1` pin) is found through an
-entry of the pin index: the key `pins/<kind>/<hex>` (or the same under `ns/shared/` or
-`ns/private/<principal>/`), whose body is the 64 lower-case hex digits of the SHA-256 of the
-downloaded blob, which is stored as `cas/l/<those digits>`. Write the blob first, then the entry:
-
-```sh
-aws s3api put-object --bucket tierstore --key cas/l/<sha256> --body archive.tar.gz
-aws s3api put-object --bucket tierstore --key pins/sha512/<sha512 hex> --body sha256.txt
-```
-
-where `sha256.txt` holds the 64 digits and no newline. The front stores the entry only once it has
-read the blob and hashed it with the pin's own hash, whatever key signs the write:
-
-- a key under `pins/` that is not `pins/<sha1|sha256|sha512>/<lower-case hex of that hash>`, or a body that is not 64 lower-case hex digits: 400 `InvalidArgument`;
-- a copy, a multipart upload or a `PUT` with `If-Match`: 400 `InvalidRequest`; an entry is written by one `PUT` and never replaced;
-- a blob that is not in the store, that is longer than `server.pin_verify_max_bytes`, or whose hash is not the pin: 409 `PinNotVerified`, and nothing is stored.
-
-An entry is create-only with or without `If-None-Match: *`. Writing the value the key holds again
-is answered 200 and changes nothing, so two fetchers of one download may both write it; another
-value is 412 `PreconditionFailed`. A `sha256` pin is its own blob's key and needs no entry; one is
-taken all the same when the blob hashes to it.
-
 ## What a full disk does
 
 A `dir` hot tier whose disk is out of space, or an `s3` hot tier that answers 507, is a full hot tier: the put that met it goes to the cold tier where nothing of its body was taken yet, and the tier is taken to be full for a moment. A put that had already streamed some of its body into the hot tier fails, and the client's retry goes to the cold tier. Reads use both tiers throughout. The hot tier is used again once the usage falls. An object written straight to the cold tier has its entry like any other, and the reconciler finds it in the cold tier and has nothing to copy.
@@ -174,7 +150,7 @@ Two verbs of the binary run the one planned pause of writes and look at the jour
 - `--cancel` resumes writes: it deletes the format object, or, if the format says an epoch (a `drain` or `drained` over the entry protocol), writes `active` with that epoch back, also after the leader has written `drained`. It refuses when the format is not `drain` or `drained`.
 - `--activate` writes `{"epoch":2,"phase":"active"}` over `drained`, after the checks below. On a store that has no format object it creates the object instead, and refuses if the store has a `_journal/` object of a release before the entries: such a store is drained by the bridge release first. (A new hot tier does not need it: the first start writes the format, above.) It does not rotate the write credential; it prints that the operator does, and that processes of the new release get the new credential first.
 
-- `--activate-marks` writes `{"phase":"active-marks","epoch":3,"marks_bucket":"<name>"}` over `drained`, after the checks of [Rolling out the markers](operations.md#rolling-out-the-markers-and-going-back): the format is `drained`; every live registration is protocol 3 or later, reports that it acts on `drained` and reports no write in flight (a write admitted before its proxy saw `drained` would make its entry after the format says `active-marks`, with no marker); no entry under `_entries/` and no `_journal/` object exists; the marks bucket (`--marks-bucket`, `<hot bucket>-marks` unless named) can be listed and holds no object; and the operator has passed `--old-release-fenced`. It refuses in the dry run too when the flag is missing, and says what the rotation is for. A hot tier that is not `s3:<bucket>` has no marks bucket in this release, and the verb refuses it.
+- `--activate-marks` writes `{"phase":"active-marks","epoch":3,"marks_bucket":"<name>"}` over `drained`, after the checks of [Rolling out the markers](operations.md#rolling-out-the-markers-and-going-back): the format is `drained`; every live registration is protocol 3 or later, reports that it acts on `drained` and reports no write in flight (a write admitted before its proxy saw `drained` would make its entry after the format says `active-marks`, with no marker); no entry under `_entries/` and no `_journal/` object exists; the marks bucket (`--marks-bucket`, `<hot bucket>-marks` unless named) can be listed and holds no object; the store refuses a DELETE whose `If-Match` names another tag, when the hot tier deletes with `If-Match` ([Conditional delete](operations.md#conditional-delete)); and the operator has passed `--old-release-fenced`. It refuses in the dry run too when the flag is missing, and says what the rotation is for. A hot tier that is not `s3:<bucket>` has no marks bucket in this release, and the verb refuses it.
 - `--restore-entries` writes `{"phase":"active","epoch":2}` over `drained`, once no proxy can write a marker: every live registration of protocol 3 or later reports a phase of `drain` or `drained` and no write in flight, no entry exists, and the marks bucket holds no object.
 - `--drain` over `active-marks` is the way back, and needs `--marks-bucket` to name the recorded bucket. It writes `drain` keeping the epoch and the bucket, and then waits, with no time limit, for every live registration of protocol 3 or later to report a phase of `drain` or `drained` with no write in flight; only then does it look at the marks bucket, deleting the `WANT` markers it finds (a request for a copy-back owes nothing) and waiting until the leader has run every other marker to its end; it writes `drained` once the bucket is listed empty. A registration that goes silent while it waits stops it with the ids to name on `--departed`; run it again. `--cancel` of this pause writes `active-marks` back.
 
@@ -231,7 +207,7 @@ The order:
 1. `tierstore format-epoch --drain --apply` with the release that has the entry protocol running, over `{"epoch":2,"phase":"active"}`. Writes answer 503; the leader finishes every open entry, and writes `drained` once `_entries/` is empty and every registration reports a pause and no write in flight (the verb prints what it still waits for at each poll). No one writes `drained` by hand.
 2. Roll the release that knows markers over every node (the hand-over of the sockets, as for any update). A node of it reads the marker on every hot miss from `drained` on, answers writes 503, and registers protocol 3 with the `phase` it acts on and its `writes_in_flight`.
 3. Fence the old release: rotate the credential it uses on the hot and the cold store, giving the new credential to the processes of this release first. An old process that starts after the activation does not read markers, and so serves the cold copy of a key that was deleted. The verb cannot see the credential, so it asks you to say it is done.
-4. `tierstore format-epoch --activate-marks --marks-bucket <name> --old-release-fenced`, a dry run: it prints each check that holds and the record it would write. Read it. The refusals are the point of the dry run; each names what to change: the format is not `drained`; a registration is below protocol 3, or has not yet reported `drained`, or still reports a write in flight or no count of them (wait for its next beat, 10 seconds by default); a registration is silent and not named on `--departed`; an entry or a journal object exists; the marks bucket cannot be listed or holds an object; the old release is not fenced.
+4. `tierstore format-epoch --activate-marks --marks-bucket <name> --old-release-fenced`, a dry run: it prints each check that holds and the record it would write. Read it. The refusals are the point of the dry run; each names what to change: the format is not `drained`; a registration is below protocol 3, or has not yet reported `drained`, or still reports a write in flight or no count of them (wait for its next beat, 10 seconds by default); a registration is silent and not named on `--departed`; an entry or a journal object exists; the marks bucket cannot be listed or holds an object; the store took a DELETE whose `If-Match` named another tag (set `--hot-conditional-delete false`, and `hot_store.conditional_delete = false`, for it); the old release is not fenced.
 5. The same with `--apply`. Within `hot_store.format_refresh` (5 seconds) every proxy writes on markers; a proxy configured with another `hot_store.marks_bucket` answers writes 503 and logs the recorded name until its configuration matches.
 6. Watch `/metricz` and the hot bucket's request rates as for any change of protocol. A put of a new key makes one request more to the marks bucket than before to the hot bucket (see the design, section 6).
 
@@ -262,12 +238,14 @@ tierstore does not verify any of this. Run a store you have not seen meet them t
 
 ### Conditional delete
 
-The proxy and the reconciler delete an object only if it still has the content tag they read (`Backend::delete_if_match`). How that is sent to an `s3:<bucket>` tier is the tier's `conditional_delete` setting (`hot_store.conditional_delete`, `cold_store.conditional_delete`), which tierstore trusts and does not ask the store about:
+The proxy and the reconciler delete an object only if it still has the content tag they read (`Backend::delete_if_match`). How that is sent to an `s3:<bucket>` tier is the tier's `conditional_delete` setting (`hot_store.conditional_delete`, `cold_store.conditional_delete`), which tierstore trusts; the one check of it is the probe of `format-epoch --activate-marks` for the hot tier (below):
 
 - `true`: a DELETE with `If-Match: "<tag>"`. A store that enforces the header refuses a wrong tag with 412 and removes the object only on the right one. Set it for a store that enforces `If-Match` on a DELETE, such as Amazon S3. A store that takes the header and deletes anyway (some S3-compatible stores do) must not have it set: the fence is then no fence.
 - `false`: a HEAD, a comparison of the content tags and a plain DELETE. It is right on every store and leaves a window in which another writer's replacement of the key between the two requests is deleted.
 
 The default for an S3 tier is `false`: tierstore does not detect Amazon S3 from its endpoint (an S3-compatible store is reached at any address), so the default is the one that is right on every store, and `conditional_delete = true` is for the operator to set. A `memory` tier and a `dir` tier compare the tag and remove the object in one atomic step: their setting is `true`, and `false` is refused when the file is loaded. A guarantee that rests on conditional deletes holds only once every process over the tiers runs a version that makes them; during a rolling upgrade a process of an older version deletes without a tag. The key is new in this release, and the release before refuses a file that has it (it refuses every key it does not know, status 2): leave `conditional_delete` out of a file until no process that may be started from it runs the release before. A file without the key loads in both releases (`crates/compat/tests/config.rs`).
+
+On the markers (`active-marks`) a client delete takes the lock, reads the hot object's tag, writes `gone` and deletes the hot object on that tag, so a plain put that replaced the object after the read keeps it, and an eviction deletes on the tag it compared. `format-epoch --activate-marks` is told the hot tier's setting by `--hot-conditional-delete` (left out, `false` for an `s3:<bucket>` tier). When the hot tier deletes with `If-Match` (`true`, or a `memory` tier) it checks once that the store refuses a DELETE whose `If-Match` names another tag: it puts the probe object `_tiering/probe/conditional-delete` in the marks bucket, sends a DELETE of it with another tag, which must be refused with 412 and leave the object, and then deletes it on its own tag. A store that removes it, or answers otherwise, is refused by name, with the probe object removed. The probe is sent in the dry run too.
 
 ### What earlier releases did at start
 
