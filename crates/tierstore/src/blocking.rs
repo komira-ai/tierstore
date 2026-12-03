@@ -233,14 +233,24 @@ impl Slots {
         .await
     }
 
-    /// [`Slots::run`] as a task of its own, which goes on when its handle is dropped.
+    /// [`Slots::run`] as a task of its own, which goes on when its handle is dropped. A call that
+    /// finds a free slot is handed to a blocking thread here, before its caller next yields, as
+    /// `spawn_blocking` hands it; one that finds none waits for a slot in a task of its own.
     pub(crate) fn spawn<T: Send + 'static>(
         self: &Arc<Self>,
         lane: Lane,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Spawned<T> {
-        let slots = Arc::clone(self);
-        Spawned(tokio::spawn(async move { slots.run(lane, work).await }))
+        match Arc::clone(&self.lane(lane).permits).try_acquire_owned() {
+            Ok(held) => Spawned(tokio::task::spawn_blocking(move || {
+                let _held = held;
+                Ok(work())
+            })),
+            Err(_) => {
+                let slots = Arc::clone(self);
+                Spawned(tokio::spawn(async move { slots.run(lane, work).await }))
+            }
+        }
     }
 
     /// The lines of `/metricz`: the cap and the threads that run, and the slots, the running
@@ -258,7 +268,7 @@ impl Slots {
             "# TYPE {THREADS} gauge\n{THREADS} {}\n",
             self.blocking_threads()
         );
-        let families: [(&str, fn(&Self, Lane) -> usize); 3] = [
+        let families: [(&str, Gauge); 3] = [
             (CALLS_LIMIT, |slots, lane| slots.lane(lane).limit),
             (CALLS_RUNNING, Self::running),
             (CALLS_WAITING, Self::waiting),
@@ -272,6 +282,9 @@ impl Slots {
         text
     }
 }
+
+/// A gauge of one lane of a set of lanes.
+type Gauge = fn(&Slots, Lane) -> usize;
 
 /// One call counted as waiting for a slot while this lives.
 struct Waiting<'a>(&'a AtomicUsize);

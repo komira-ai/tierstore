@@ -74,7 +74,7 @@ fn server(threads: u32) -> String {
     )
 }
 
-const HOT: &str = "\n[hot_store]\nkind = \"memory\"\n";
+const HOT: &str = "\n[hot_store]\nkind = \"memory\"\nbudget = 1000\n";
 const COLD: &str = "\n[cold_store]\nkind = \"memory\"\n";
 const CACHE: &str = "\n[local_cache]\npath = \"/c\"\nbudget = 1000\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n";
 

@@ -181,6 +181,28 @@ async fn a_spawned_call_runs_when_its_handle_is_dropped() {
     assert_eq!(held.peak(), 1);
 }
 
+/// Asserts that a call spawned on a lane with a free slot starts on a blocking thread while its
+/// caller holds the only thread of a current-thread runtime and never yields, as a call of
+/// `spawn_blocking` does: a caller may wait for it without yielding (the NFS front's tests wait
+/// for a fill so). Catches a spawned call that takes its slot only once its caller yields.
+#[tokio::test]
+async fn a_spawned_call_with_a_free_slot_starts_before_its_caller_yields() {
+    let slots = sixteen();
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let starting = Arc::clone(&started);
+    let spawned = slots.spawn(Lane::Wait, move || {
+        starting.store(true, std::sync::atomic::Ordering::SeqCst);
+        5
+    });
+    let looks = (0..50_000_000u32).find(|_| {
+        std::thread::yield_now();
+        started.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    assert!(looks.is_some(), "the call never started");
+    assert_eq!(spawned.await.unwrap(), 5);
+    assert_eq!(slots.running(Lane::Wait), 0);
+}
+
 /// Asserts the bounds of `server.max_blocking_threads` (16 to 4096), the default of 64, and the
 /// slots of each lane: half and a quarter of the threads.
 #[test]
