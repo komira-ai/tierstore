@@ -541,10 +541,6 @@ at once, streamed or read whole (past it, a body waits for a slot, and is answer
 | `tierstore_s3_bodies_limit` | gauge | none | the most that may hold one, `server.max_concurrent_puts` as the process started with it |
 | `tierstore_s3_detached_in_flight` | gauge | none | the calls (DeleteObject, DeleteObjects, CompleteMultipartUpload, copy) that run on a task of their own and hold one of the 1024 slots now; a task holds its slot until its call ends, even if its client has left |
 | `tierstore_s3_detached_refused_total` | counter | none | requests answered 503 `SlowDown` with `Retry-After: 1` because every slot of the detached calls was taken; nothing was called |
-| `tierstore_handoff_sessions_open` | gauge | none | the conversations of the hand-off's control socket open now (`server.handoff_socket`); only a process with a hand-off has it |
-| `tierstore_handoff_sessions_limit` | gauge | none | the most that may be open, 16, a constant of the release |
-| `tierstore_handoff_sessions_full_total` | counter | none | the times the control socket stopped accepting because 16 were open; a connection that comes meanwhile waits in its listen queue and is served when one ends |
-| `tierstore_handoff_sessions_expired_total` | counter | none | the conversations closed because the peer was silent: 30 seconds with no request, or 5 minutes with no answer to the offer |
 
 ```promql
 # Reads refused for want of a permit: raise server.max_concurrent_reads, or add nodes.
@@ -558,6 +554,15 @@ tierstore_s3_bodies_in_flight > 0.9 * tierstore_s3_bodies_limit
 # Bodies queued for a permit: puts take longer; they are refused only if none ends for the wait.
 tierstore_s3_bodies_waiting > 0
 ```
+
+The control socket of the hand-off (`server.handoff_socket`) bounds its open conversations and its silent peers; only a process with a hand-off has these series (`handoff/sessions.rs`).
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_handoff_sessions_open` | gauge | none | the conversations of the hand-off's control socket open now (`server.handoff_socket`); only a process with a hand-off has it |
+| `tierstore_handoff_sessions_limit` | gauge | none | the most that may be open, 16, a constant of the release |
+| `tierstore_handoff_sessions_full_total` | counter | none | the times the control socket stopped accepting because 16 were open; a connection that comes meanwhile waits in its listen queue and is served when one ends |
+| `tierstore_handoff_sessions_expired_total` | counter | none | the conversations closed because the peer was silent: 30 seconds with no request, or 5 minutes with no answer to the offer |
 
 ### The process
 
