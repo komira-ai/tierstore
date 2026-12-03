@@ -347,7 +347,7 @@ A library in `crates/tierstore-mount-server`.
 
 ## tierstore-node
 
-The `tierstore` node with the `server` feature on (Cargo.toml says why this crate exists): forwards to the entry point of `crates/tierstore`.
+The `tierstore` node with the `server` feature on (Cargo.toml says why this crate exists): forwards to the entry point of `crates/tierstore`, with its global allocator (`tierstore::server::heap`).
 
 A binary in `crates/tierstore-node`.
 

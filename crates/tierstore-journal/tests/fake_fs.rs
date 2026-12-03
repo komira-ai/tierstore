@@ -296,3 +296,44 @@ fn a_torn_empty_write_keeps_nothing_and_breaks_nothing() {
         );
     }
 }
+
+#[test]
+fn files_of_any_name_follow_the_rules_of_an_entrys_files() {
+    let fs: MemFs<u64> = MemFs::default();
+    assert!(fs.names().is_empty());
+    fs.resize_file(7, 0).unwrap();
+    fs.write_file(3, 1, b"ab").unwrap();
+    assert_eq!(fs.names(), [3, 7], "in order of name");
+    assert_eq!(fs.current(3).unwrap(), b"\0ab");
+    assert_eq!(fs.read_range(3, 1, 4).unwrap(), b"ab\0\0");
+    fs.sync_file(3).unwrap();
+    assert_eq!(fs.durable(3), None, "the name waits for the directory");
+    fs.sync_names().unwrap();
+    assert_eq!(fs.durable(3).unwrap(), b"\0ab");
+    assert_eq!(
+        fs.durable(7).unwrap(),
+        b"",
+        "a synced name of an empty file"
+    );
+    fs.write_file(3, 3, b"c").unwrap();
+    fs.write_file(9, 0, b"new").unwrap();
+    assert_eq!(fs.count(Op::WriteAt, Some(3)), 2);
+    assert_eq!(fs.count(Op::SyncDir, None), 1);
+    assert_eq!(
+        fs.sync_file(4).unwrap_err().kind(),
+        ErrorKind::NotFound,
+        "no such file"
+    );
+    fs.fail(Op::SyncData, Some(3), 0, ErrorKind::Other);
+    assert_eq!(fs.sync_file(3).unwrap_err().kind(), ErrorKind::Other);
+    let after = fs.crash(Crash::Power(Keep::Nothing));
+    assert_eq!(after.names(), [3, 7], "the unsynced name is gone");
+    assert_eq!(
+        after.current(3).unwrap(),
+        b"\0ab",
+        "the unsynced write is gone"
+    );
+    let kept = fs.crash(Crash::Process);
+    assert_eq!(kept.names(), [3, 7, 9]);
+    assert_eq!(kept.current(3).unwrap(), b"\0abc");
+}

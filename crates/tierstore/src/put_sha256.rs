@@ -159,7 +159,7 @@ pub(crate) async fn put<B: Backend + ?Sized>(
 /// # Errors
 /// [`Error::Conflict`] if the object is gone by the time it is read (a delete came between the
 /// two calls; a retry gets the true answer), and the error of the read.
-async fn read_and_compare<B: Backend + ?Sized>(
+pub(crate) async fn read_and_compare<B: Backend + ?Sized>(
     backend: &B,
     key: &str,
     len: u64,

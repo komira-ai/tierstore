@@ -40,6 +40,28 @@ fn an_unknown_key_is_one_warning_naming_it_and_the_node_starts() {
     }
 }
 
+/// Asserts that `server.pin_verify_max_bytes`, the key of the release whose S3 front checked
+/// entries under `pins/` (komira-ai/tierstore#720), is a key this release does not know: a file
+/// written for that release loads, with one warning naming it, to the settings of the file without
+/// it, whatever size it gives.
+#[test]
+fn a_file_with_the_removed_pin_check_size_loads_with_one_warning() {
+    let plain = from_text(GOLDEN, DEFAULTS).unwrap();
+    for size in ["\"3GiB\"", "1", "\"16GiB\""] {
+        let text = GOLDEN.replacen(
+            "[server]",
+            &format!("[server]\npin_verify_max_bytes = {size}"),
+            1,
+        );
+        assert_eq!(
+            warnings(&text),
+            [warning("server.pin_verify_max_bytes")],
+            "{size}"
+        );
+        assert_eq!(from_text(&text, DEFAULTS).unwrap(), plain, "{size}");
+    }
+}
+
 /// Asserts that the `[oci]` table of the release before, which is still read, warns about a key it
 /// does not have, and that an `[[interface]]` entry is not walked: it refuses such a key on its own
 /// (see `config_interface`), so a warning for it would be a second word for the same fault.

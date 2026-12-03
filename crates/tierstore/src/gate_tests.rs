@@ -427,6 +427,24 @@ impl Backend for Overrides {
         };
         Ok(vec![page])
     }
+    async fn list_from(
+        &self,
+        _: &str,
+        _: Option<&crate::ListCursor>,
+        _: usize,
+    ) -> Result<crate::ListedPage, Error> {
+        let object = crate::Listed {
+            key: "from-list-from".to_owned(),
+            size: 0,
+            modified: 0,
+            tag: String::new(),
+        };
+        let next = Some(crate::ListCursor::after("own".to_owned()));
+        Ok(crate::ListedPage {
+            objects: vec![object],
+            next,
+        })
+    }
 }
 
 /// The wrapper says what the wrapped backend says about the length of a streamed body.
@@ -453,4 +471,16 @@ async fn list_page_is_held_under_the_list_kind() {
     let gated = GateBackend::new(Arc::new(Overrides));
     let page = held(&gated, Op::List, gated.list_page("p/", Some("a"), 5)).await;
     assert_eq!(page[0].key, "from-list-page");
+}
+
+/// A page from a cursor is held at a gate of the list kind, ahead of the wrapped backend, and is
+/// then the wrapped backend's own page with its own cursor (the provided one would cut the whole
+/// listing, which is empty here, and give no cursor).
+#[tokio::test]
+async fn list_from_is_held_under_the_list_kind_and_is_the_wrapped_backends_own_page() {
+    let gated = GateBackend::new(Arc::new(Overrides));
+    let from = crate::ListCursor::after("a".to_owned());
+    let page = held(&gated, Op::List, gated.list_from("p/", Some(&from), 5)).await;
+    assert_eq!(page.objects[0].key, "from-list-from");
+    assert_eq!(page.next, Some(crate::ListCursor::after("own".to_owned())));
 }
