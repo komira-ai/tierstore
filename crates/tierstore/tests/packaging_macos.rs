@@ -299,6 +299,21 @@ fn the_mac_ingests_its_jobs_put_directories() {
     assert_eq!(cache["write_through"].as_bool(), Some(true));
 }
 
+/// Asserts that the Mac's file names the put ingest's prefixes, `cas/b/` alone: the node ingests
+/// the put directories under the prefixes its file names, and jobscheduler's agent makes each job's
+/// put directory `cas/b/<build>/<nonce>` under the root. It would catch a Mac whose jobs' outputs
+/// under `cas/b/` are never stored.
+#[test]
+fn the_mac_ingests_put_directories_under_cas_b() {
+    let file = config();
+    let cache = table(&file, "local_cache");
+    let prefixes = cache
+        .get("put_ingest_prefixes")
+        .and_then(toml::Value::as_array)
+        .map(|prefixes| prefixes.iter().map(toml::Value::as_str).collect::<Vec<_>>());
+    assert_eq!(prefixes, Some(vec![Some("cas/b/")]));
+}
+
 /// Whether any table of `value`, at any depth, has the key `key`.
 fn has_key(value: &toml::Value, key: &str) -> bool {
     match value {
