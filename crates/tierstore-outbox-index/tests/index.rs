@@ -413,9 +413,13 @@ fn a_record_that_passed_or_started_copying_during_compaction_stays_where_it_was(
         (Seq(1), at(3, 10, 10)),
         (Seq(2), at(3, 20, 10)),
         (Seq(3), at(3, 30, 10)),
+        // A record of another lane, and a second move of one already moved: neither moves.
+        (Seq(4), at(3, 40, 10)),
+        (Seq(3), at(3, 50, 10)),
     ];
     // Lane 1 still holds the record being copied: not freed.
     assert_eq!(ix.finish_compaction(moves), Ok(None));
+    assert_eq!(ix.get(Seq(4)).map(|r| r.location), Some(at(3, 0, 10)));
     assert_eq!(ix.get(Seq(1)), None);
     assert_eq!(ix.get(Seq(2)).map(|r| r.location), Some(at(1, 20, 10)));
     assert_eq!(ix.get(Seq(3)).map(|r| r.location), Some(at(3, 30, 10)));
@@ -425,7 +429,7 @@ fn a_record_that_passed_or_started_copying_during_compaction_stays_where_it_was(
     // The moved record lives in lane 3 and frees it with the lane's own record.
     assert_eq!(ix.pass(Seq(3)), Ok(None));
     assert_eq!(ix.pass(Seq(4)), Ok(None));
-    assert_eq!(ix.seal(LaneId(3), 40), Ok(Some(LaneId(3))));
+    assert_eq!(ix.seal(LaneId(3), 60), Ok(Some(LaneId(3))));
 }
 
 #[test]
