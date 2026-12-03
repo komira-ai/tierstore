@@ -13,7 +13,9 @@
 //! 1. no session is opened again ([`ServeError::Handed`]), and the sessions are forgotten;
 //! 2. every holder of the mount protocol server is ended (`MountServer::end_all`): the sessions'
 //!    clients, and with them the open packs and the holds they had on the entries, whoever still
-//!    keeps a session (a file the node's mount had open before the hand-over);
+//!    keeps a session (a file the node's mount had open before the hand-over). The sessions
+//!    dropped in 1 hang their clients up, and a hangup ends its holder at the same time: the call
+//!    returns only once that end has dropped the holds too;
 //! 3. the cells published so far are committed, and the store lets go of every entry nothing uses
 //!    any more ([`InProcStore::let_go_unused`]), which unlocks its data file.
 //!
