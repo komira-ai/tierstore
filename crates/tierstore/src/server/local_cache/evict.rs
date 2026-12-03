@@ -104,7 +104,8 @@ impl Inner {
                     break;
                 }
                 let needs = (budget_need, need);
-                gone += usize::from(self.evict_victim(&mut pass, (hex.as_str(), size, partial), needs));
+                gone +=
+                    usize::from(self.evict_victim(&mut pass, (hex.as_str(), size, partial), needs));
             }
         }
         pass
