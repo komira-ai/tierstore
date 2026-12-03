@@ -190,7 +190,7 @@ pub(super) fn one_wave(v: &mut Vec<Scenario>) {
         false,
     );
     add(
-        "one-wave/heavy-mix",
+        "heavy/one-wave-mix",
         "A1 A2 A5 A7 A8 A16 A17",
         "plain and create-only puts, a delete and reads against the copier, an eviction and the copy-back",
         evicting(nw(

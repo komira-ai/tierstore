@@ -107,18 +107,19 @@ fn the_name_heavy_runs_only_the_heavy_scenarios() {
 }
 
 /// The marker scenarios the verb `newput-sweep` runs again under `newput`: every one that must
-/// pass, but those of a put at hot `Full` (a cold landing), of the previous release and the
-/// `one-wave/` ones, which run under `newput` already.
+/// pass, but those of a put at hot `Full` (a cold landing), of the previous release and those
+/// whose configuration has `one_wave` on, which run under `newput` already.
 fn swept() -> Vec<&'static str> {
     all()
         .into_iter()
-        .filter(|s| s.expect == Expect::Pass && !s.id.starts_with("one-wave/"))
+        .filter(|s| s.expect == Expect::Pass)
         .filter(|s| match &s.sys {
-            Sys::Marks(c) => !c
-                .scripts
-                .iter()
-                .flatten()
-                .any(|op| matches!(op, Op::PutCold | Op::OldPut | Op::OldGet | Op::OldDelete)),
+            Sys::Marks(c) => {
+                !c.one_wave
+                    && !c.scripts.iter().flatten().any(|op| {
+                        matches!(op, Op::PutCold | Op::OldPut | Op::OldGet | Op::OldDelete)
+                    })
+            }
             _ => false,
         })
         .map(|s| s.id)
@@ -132,6 +133,7 @@ fn the_newput_sweep_passes_every_passing_marker_scenario_under_newput() {
     let ids = swept();
     assert!(ids.contains(&"heavy/two-crashes"), "{ids:?}");
     assert!(!ids.contains(&"cold-land"), "{ids:?}");
+    assert!(!ids.contains(&"heavy/one-wave-mix"), "{ids:?}");
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), ids.len(), "{text}");
     for (line, id) in lines.iter().zip(&ids) {

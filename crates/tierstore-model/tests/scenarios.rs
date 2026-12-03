@@ -629,8 +629,8 @@ fn holds_in_one_wave_copy_back_vs_put() {
 /// Plain and create-only puts, a delete, reads, the copier, an eviction and the copy-back together
 /// (A1 A2 A5 A7 A8 A16 A17).
 #[test]
-fn holds_in_one_wave_heavy_mix() {
-    check("one-wave/heavy-mix");
+fn holds_in_heavy_one_wave_mix() {
+    check("heavy/one-wave-mix");
 }
 
 /// A delete of an evicted key that crashes after it wrote `gone` leaves the stub, which refuses a

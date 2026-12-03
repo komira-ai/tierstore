@@ -163,14 +163,16 @@ pub fn newput_without(c: Cfg, skip: &str) -> Cfg {
 }
 
 /// The verb `newput-sweep`: every marker scenario that must pass, but those of a put at hot
-/// `Full` (a cold landing), of the previous release's operations and the `one-wave/` ones (which
-/// run under `newput` already), run again under `newput`; each must still pass.
+/// `Full` (a cold landing), of the previous release's operations and those whose configuration has
+/// `one_wave` on (they run under `newput` already), run again under `newput`; each must still pass.
 pub fn newput_sweep() -> Vec<Scenario> {
     all()
         .into_iter()
-        .filter(|s| s.expect == Expect::Pass && !s.id.starts_with("one-wave/"))
+        .filter(|s| s.expect == Expect::Pass)
         .filter_map(|s| match s.sys {
-            Sys::Marks(c) if !c.scripts.iter().flatten().any(|op| old_or_cold_land(*op)) => {
+            Sys::Marks(c)
+                if !c.one_wave && !c.scripts.iter().flatten().any(|op| old_or_cold_land(*op)) =>
+            {
                 Some(Scenario {
                     sys: Sys::Marks(newput(c)),
                     ..s
