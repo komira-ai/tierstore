@@ -402,3 +402,30 @@ fn the_node_is_told_the_bytes_of_the_trees_a_lookup_attached_and_the_trees_in_me
     assert_eq!(holder_line(&rig, refused, "implicit_tree_bytes"), "2");
     assert_eq!(holder_line(&rig, refused, "idle_tree_bytes"), "2");
 }
+
+/// Asserts that a tree a lookup alone attached, under which an open failed, leaves for the bound
+/// as one with no failure does: its attachment ends, the failure kept for it goes with it (it is
+/// said on stderr, as the idle sweep says it), and the newer tree stays with its attachment.
+#[test]
+fn a_tree_a_lookup_attached_with_a_failure_leaves_with_its_failure() {
+    let (rig, _) = looked_up("tfs-idle-cap-implicit-failed", 2);
+    let core = &rig.core;
+    core.record_failure(
+        1,
+        &crate::server::treefs::attach::Failure {
+            path: "/f/one".to_owned(),
+            digest: "ab".repeat(32),
+            reason: "upstream 503".to_owned(),
+        },
+    );
+    assert_eq!(core.state().attachments.failures_kept(), 1);
+    core.trees.set_idle_cap(heap_of(core, 2));
+    assert_eq!(core.trim_idle(), 1);
+    assert_eq!(in_memory(core), [2]);
+    assert_eq!(core.implicit(), [2]);
+    assert_eq!(core.state().attachments.failures_kept(), 0);
+    assert_eq!(
+        core.trees.counts.implicit_evicted.load(Ordering::Acquire),
+        1
+    );
+}
