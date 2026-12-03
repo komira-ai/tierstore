@@ -442,12 +442,21 @@ impl S3Store {
 /// included, and keeps nothing of it. Amazon S3, MinIO and SeaweedFS check both. Each is the
 /// digest of the whole body, known before it is sent; a body whose digests are not known is sent
 /// with none ([`PutChecksums::default`]).
+///
+/// It also carries the name the caller gives the object it writes, `write_token`, which is not a
+/// digest but is, like them, known before the body.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PutChecksums {
     /// The MD5 of the body, sent as `Content-MD5`.
     pub md5: Option<[u8; 16]>,
     /// The SHA-256 of the body, sent as `x-amz-checksum-sha256`.
     pub sha256: Option<[u8; 32]>,
+    /// The write token of the object, which the write sends as the metadata
+    /// `x-amz-meta-write-token` (32 lower-case hex digits), on the single PUT or on the
+    /// CreateMultipartUpload, and which a HEAD gives back ([`ObjectHead::write_token`](super::ObjectHead::write_token)).
+    /// None: a single PUT draws a token of its own, as every single PUT does, and a multipart
+    /// upload carries none.
+    pub write_token: Option<[u8; 16]>,
 }
 
 impl PutChecksums {

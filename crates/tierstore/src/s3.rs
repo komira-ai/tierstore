@@ -791,6 +791,7 @@ impl Backend for S3Backend {
             size,
             tag: answered_tag(read.etag, key)?,
             modified,
+            write_token: None,
         };
         let name = key.to_owned();
         let body = read
@@ -817,6 +818,7 @@ impl Backend for S3Backend {
             size: head.size,
             tag: unquoted(&head.etag),
             modified: head.modified_millis,
+            write_token: None,
         })
     }
 

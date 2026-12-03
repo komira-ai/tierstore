@@ -46,6 +46,7 @@ impl Rig {
             why: None,
             owner: None,
             nonce: "planted".to_owned(),
+            put: None,
             extra: serde_json::Map::new(),
         };
         rig.marks.put("k", encode_marker(&marker)).await.unwrap();

@@ -233,6 +233,10 @@ pub struct Meta {
     /// backend's clock counts them (a backend with a coarser clock, whole seconds as S3 has,
     /// gives equal times to objects written close together).
     pub modified: u64,
+    /// The write token the object was written with ([`BodyDigests::write_token`], 32 lower-case
+    /// hex digits), if the backend keeps one ([`Backend::keeps_write_tokens`]) and the object has
+    /// one. It names the write, not the content: it is no part of [`Meta::same_content`].
+    pub write_token: Option<String>,
 }
 
 /// What a backend's answer to a create-only put says of the object it made, so that a caller that
@@ -326,6 +330,15 @@ pub trait Backend: Send + Sync {
     /// request without a `Content-Length` (411) before reading its body when this is `true`.
     /// The default is `false`.
     fn needs_length(&self) -> bool {
+        false
+    }
+
+    /// Whether the backend writes the object of [`Backend::put_stream_digested`] with the write
+    /// token its [`BodyDigests::write_token`] names, and gives it back in [`Meta::write_token`]
+    /// (S3 keeps it as the object's metadata `x-amz-meta-write-token`). The proxy names the object
+    /// of a put in its marker (the marker's `put`) only over a hot tier that says `true`. The
+    /// default is `false`: the token is not kept.
+    fn keeps_write_tokens(&self) -> bool {
         false
     }
 

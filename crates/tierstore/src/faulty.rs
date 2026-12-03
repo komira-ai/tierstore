@@ -103,6 +103,9 @@ pub struct FaultyBackend {
     /// Whether an answer to a streamed write is passed on without the tag the backend gave: a
     /// store whose answer to a write has none.
     untagged: bool,
+    /// Whether this wrapper says its backend keeps no write tokens
+    /// ([`Backend::keeps_write_tokens`]), whatever the backend says.
+    tokenless: bool,
 }
 
 impl FaultyBackend {
@@ -114,6 +117,7 @@ impl FaultyBackend {
             plan: Mutex::new(Plan::default()),
             single_put_max: None,
             untagged: false,
+            tokenless: false,
         }
     }
 
@@ -130,6 +134,14 @@ impl FaultyBackend {
     #[must_use]
     pub fn without_answers(mut self) -> Self {
         self.untagged = true;
+        self
+    }
+
+    /// This wrapper saying that its backend keeps no write tokens
+    /// ([`Backend::keeps_write_tokens`]), as a store does that keeps no metadata.
+    #[must_use]
+    pub fn without_write_tokens(mut self) -> Self {
+        self.tokenless = true;
         self
     }
 
@@ -271,6 +283,10 @@ impl Backend for FaultyBackend {
 
     fn needs_length(&self) -> bool {
         self.inner.needs_length()
+    }
+
+    fn keeps_write_tokens(&self) -> bool {
+        !self.tokenless && self.inner.keeps_write_tokens()
     }
 
     fn refuses_held_key_after_body(&self) -> bool {

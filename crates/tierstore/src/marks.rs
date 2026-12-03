@@ -364,6 +364,11 @@ impl MarkMove {
 
 /// How a [`Markers::create`] ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a creation's answer is matched once by its caller and dropped; boxing the marker \
+              written would add an allocation to every create for no saving"
+)]
 pub enum Creation {
     /// The caller made the marker.
     Made(Written),
@@ -470,6 +475,7 @@ impl Markers {
             why: next.why,
             owner: next.owner,
             nonce: self.nonce(),
+            put: None,
             extra,
         }
     }

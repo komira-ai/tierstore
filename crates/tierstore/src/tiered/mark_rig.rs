@@ -132,6 +132,7 @@ impl MarkRig {
             why: None,
             owner: None,
             nonce: "seed".to_owned(),
+            put: None,
             extra: serde_json::Map::new(),
         };
         let put = self.marks_mem.put(key, encode_marker(&marker));
@@ -149,6 +150,7 @@ impl MarkRig {
             why: Some(why),
             owner: Some("p2".to_owned()),
             nonce: "seed".to_owned(),
+            put: None,
             extra: serde_json::Map::new(),
         };
         let put = self.marks_mem.put(key, encode_marker(&marker));

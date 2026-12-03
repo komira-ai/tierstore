@@ -42,6 +42,7 @@ impl Entry {
             size: self.size,
             tag: self.tag.clone(),
             modified: self.modified,
+            write_token: None,
         }
     }
 }

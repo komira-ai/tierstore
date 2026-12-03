@@ -25,6 +25,8 @@ use crate::{
 mod pages;
 #[path = "entry_reconciler_marks_tests/passes.rs"]
 mod passes;
+#[path = "entry_reconciler_marks_tests/put.rs"]
+mod put;
 #[path = "entry_reconciler_marks_tests/reap.rs"]
 mod reap;
 #[path = "entry_reconciler_marks_tests/rollback.rs"]
@@ -275,6 +277,7 @@ fn marker(key: &str, st: MarkerState, gone: bool, dirty: bool) -> Marker {
         why: None,
         owner: None,
         nonce: String::new(),
+        put: None,
         extra: serde_json::Map::new(),
     }
 }

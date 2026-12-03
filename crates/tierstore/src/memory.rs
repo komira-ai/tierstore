@@ -304,6 +304,7 @@ impl Backend for MemoryBackend {
             size: body.len() as u64,
             tag: tag_of(&body, self.short_tags),
             modified,
+            write_token: None,
         };
         let window = Window::of(span, meta.size);
         let read = window.slice(&body);
@@ -317,6 +318,7 @@ impl Backend for MemoryBackend {
             size: body.len() as u64,
             tag: tag_of(&body, self.short_tags),
             modified,
+            write_token: None,
         })
     }
 

@@ -75,6 +75,7 @@ fn meta_of(body: &Bytes) -> Meta {
         size: body.len() as u64,
         tag: hex::encode(Sha256::digest(body)),
         modified: 0,
+        write_token: None,
     }
 }
 

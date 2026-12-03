@@ -798,6 +798,7 @@ impl Inner {
                     size: *size,
                     tag: (*sha256).to_owned(),
                     modified: self.clock.now(),
+                    write_token: None,
                 };
                 (*from, *offset, meta, Some(*sha256))
             }

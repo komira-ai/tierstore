@@ -39,6 +39,9 @@ pub struct ObjectHead {
     /// When the object was last written, in milliseconds since the Unix epoch. S3 keeps
     /// whole seconds, so the last three digits are zero.
     pub modified_millis: u64,
+    /// The write token the object was written with (its metadata `x-amz-meta-write-token`), as
+    /// the store gives it; none for an object written without one.
+    pub write_token: Option<String>,
 }
 
 /// One object of [`S3Store::list_stamped`].
@@ -276,6 +279,7 @@ impl S3Store {
             size,
             etag: etag.to_owned(),
             modified_millis,
+            write_token: None,
         })
     }
 
