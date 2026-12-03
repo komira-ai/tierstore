@@ -236,12 +236,12 @@ struct Run<'a> {
     watcher: Option<Watcher>,
 }
 
-/// The watcher of `root`. On macOS it is made on a blocking thread: it waits for its stream to
+/// The watcher of `root`. On macOS it is made in the work lane: it waits for its stream to
 /// tell a probe.
 async fn make_watcher(root: PathBuf) -> io::Result<Watcher> {
     #[cfg(target_os = "macos")]
     {
-        let made = tokio::task::spawn_blocking(move || Watcher::new(&root)).await;
+        let made = crate::blocking::work(move || Watcher::new(&root)).await;
         made.map_err(io::Error::other)?
     }
     #[cfg(target_os = "linux")]
@@ -493,7 +493,7 @@ impl<'a> Run<'a> {
     /// A whole scan of the root (see the module docs).
     async fn scan(&mut self) {
         let root = self.ingest.root.clone();
-        let found = tokio::task::spawn_blocking(move || scan::scan(&root)).await;
+        let found = crate::blocking::work(move || scan::scan(&root)).await;
         let found = found.unwrap_or_default();
         let now = self.ingest.clock.now();
         let old = |changed: u64| now.saturating_sub(changed) >= ABANDONED_MS;

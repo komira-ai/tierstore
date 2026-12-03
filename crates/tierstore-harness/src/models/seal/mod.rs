@@ -161,6 +161,7 @@ pub struct Config {
 impl Default for Config {
     /// Three copies, `min_acks = 3`, two records, no faults, the writer and node 2 may each
     /// seal once.
+    #[inline(never)]
     fn default() -> Self {
         Self {
             replicas: 3,

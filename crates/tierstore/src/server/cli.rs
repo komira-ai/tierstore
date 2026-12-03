@@ -802,9 +802,7 @@ async fn serve_until_signalled(cli: Cli) -> Result<(), Error> {
 }
 
 fn blocking<T>(start: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let runtime = super::runtime::serving(crate::blocking::slots())?;
     runtime.block_on(start)
 }
 
@@ -881,6 +879,8 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
         Ok(handed) => handed,
         Err(status) => return status,
     };
+    // The lanes of the blocking calls, before the runtime and any call (`crate::blocking`).
+    crate::blocking::install(settings.blocking_threads());
     let started = match settings {
         Settings::Storage(cli) => blocking(serve_until_signalled(*cli)),
         Settings::Cache(c) => blocking(serve_cache_until_signalled(*c, handed)).and_then(exec_next),

@@ -323,9 +323,10 @@ async fn watching(watch: Watch, every: Duration, turn: Arc<tokio::sync::Mutex<()
         tokio::time::sleep(every).await;
         let held = Arc::clone(&turn).lock_owned().await;
         let watch = watch.clone();
-        // The turn is let go only once the look has ended, on its thread, even if this task is
-        // aborted while it waits. A look that panicked has been said by the panic's own line.
-        let looked = tokio::task::spawn_blocking(move || {
+        // The turn is let go only once the look has ended, on its thread (a slot of the work
+        // lane), even if this task is aborted while it waits. A look that panicked has been said
+        // by the panic's own line.
+        let looked = crate::blocking::work(move || {
             let _held = held;
             watch.look()
         })

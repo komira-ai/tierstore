@@ -30,12 +30,30 @@ use super::{
 };
 use crate::{Error, PartBody};
 
-/// Runs `work` on a thread of the blocking pool and gives its answer.
+/// Runs `work` on a thread of the blocking pool and gives its answer. In the binary the call
+/// takes a slot of the work lane of the process's blocking calls first (`crate::blocking`); a
+/// library user's runtime is its own, and the call goes to its pool as it is.
 pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Error> {
-    let task = tokio::task::spawn_blocking(work);
-    task.await.map_err(|why| Error::Other(why.to_string()))
+    #[cfg(feature = "server")]
+    let task = crate::blocking::work(work).await;
+    #[cfg(not(feature = "server"))]
+    let task = tokio::task::spawn_blocking(work).await;
+    task.map_err(|why| Error::Other(why.to_string()))
+}
+
+/// [`blocking`] for a call that may wait for the lock between processes, which another call of
+/// this process may hold while it waits for a call of the work lane: in the binary it takes a slot
+/// of the wait lane, so that the calls that wait for the lock never hold every thread.
+pub(super) async fn blocking_locked<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Error> {
+    #[cfg(feature = "server")]
+    let task = crate::blocking::wait(work).await;
+    #[cfg(not(feature = "server"))]
+    let task = tokio::task::spawn_blocking(work).await;
+    task.map_err(|why| Error::Other(why.to_string()))
 }
 
 /// What a write needs of its backend on the blocking thread.
@@ -306,7 +324,7 @@ impl DirBackend {
     pub(super) async fn publish(&self, temp: Scratch, path: &Path, key: &str) -> Result<(), Error> {
         let disk = self.disk();
         let link = self.link(temp, path, key);
-        let (_entry, linked) = blocking(move || link_name(&disk, link)).await?;
+        let (_entry, linked) = blocking_locked(move || link_name(&disk, link)).await?;
         match linked? {
             Linked::Durable => Ok(()),
             Linked::Unsynced(synced) => self.unlink_unsynced(path, synced).await,
@@ -357,7 +375,7 @@ impl DirBackend {
         let temp = Scratch(self.temp(&self.root));
         let (disk, link) = (self.disk(), self.link(temp, &path, key));
         let head = header(key);
-        let made = blocking(move || {
+        let made = blocking_locked(move || {
             match write_new(&link.temp.0, &[tag.as_slice(), head.as_slice(), &body]) {
                 Ok(()) => link_name(&disk, link),
                 Err(error) => (None, Err(error)),
@@ -380,7 +398,7 @@ impl DirBackend {
         let tag = sha256(&body);
         let temp = Scratch(self.temp(&self.root));
         let (disk, locked, head) = (self.disk(), self.locks(key), header(key));
-        let written = blocking(move || {
+        let written = blocking_locked(move || {
             write_new(&temp.0, &[tag.as_slice(), head.as_slice(), &body])?;
             let lock = disk.lock(locked)?;
             Ok((temp, tag, lock))

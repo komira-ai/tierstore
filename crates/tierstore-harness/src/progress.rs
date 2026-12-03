@@ -201,6 +201,7 @@ impl Gate {
     }
 
     /// A future that completes once the gate is open.
+    #[inline(never)]
     pub fn opened(&self) -> Reached {
         self.counter.reached(1)
     }

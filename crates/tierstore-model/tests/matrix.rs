@@ -47,3 +47,12 @@ fn the_corrected_protocol_on_a_small_set_breaks_no_rule() {
         "{rows:?}"
     );
 }
+
+#[test]
+fn the_protocol_as_written_is_not_judged_on_the_one_wave_scenarios() {
+    let ids = ["one-wave/puts-get-both", "fixed/recreate-read"];
+    let literal = matrix_of(true, Some(&ids));
+    assert!(literal.iter().all(|r| r.scenarios == 1), "{literal:?}");
+    let corrected = matrix_of(false, Some(&ids));
+    assert!(corrected.iter().all(|r| r.scenarios == 2), "{corrected:?}");
+}

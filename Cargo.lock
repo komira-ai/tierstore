@@ -2657,37 +2657,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "readbench"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "clap",
- "futures",
- "hex",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "ring",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "thiserror",
- "tierstore 0.3.0",
- "tierstore-budget",
- "tierstore-entry",
- "tierstore-fetch",
- "tierstore-fetch-api 0.1.0",
- "tierstore-format 0.1.0",
- "tierstore-hashpool",
- "tierstore-list 0.1.0",
- "tierstore-plan",
- "tierstore-testkit",
- "tokio",
-]
-
-[[package]]
 name = "redb"
 version = "4.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3270,25 +3239,6 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
-
-[[package]]
-name = "storebench"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "bytes",
- "clap",
- "crc32c",
- "futures",
- "hex",
- "objstore-s3 0.1.0",
- "rustix",
- "serde",
- "serde_json",
- "thiserror",
- "tierstore-testkit",
- "tokio",
-]
 
 [[package]]
 name = "strsim"

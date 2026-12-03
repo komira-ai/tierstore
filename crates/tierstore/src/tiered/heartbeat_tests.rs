@@ -45,6 +45,15 @@ impl Stepped {
         self.reached.acquire().await.unwrap().forget();
     }
 
+    /// Whether the loop has reached a wait since the last one this or `beat_done` took, without
+    /// waiting for it: true takes that one.
+    pub(super) fn try_reached(&self) -> bool {
+        self.reached
+            .try_acquire()
+            .map(|permit| permit.forget())
+            .is_ok()
+    }
+
     /// Lets the loop leave its wait.
     pub(super) fn next(&self) {
         self.go.add_permits(1);
