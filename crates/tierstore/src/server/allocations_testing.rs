@@ -2,17 +2,50 @@
 //! system's behind `stats_alloc`'s counters, so that a test can tell how many of a run of reads
 //! allocated a buffer of their size.
 //!
-//! The counters are the process's: a count is exact only for a test that is alone in its process,
-//! as every test is under nextest, the runner of the workspace (one process per test). A read
+//! The counters are the process's: a count is exact only for a test that is alone in its process.
+//! So a test that counts is a body marked `#[ignore]`, run by a test of its own with [`alone`] in a
+//! child process of the test binary that runs nothing else, whatever runs the tests (nextest, one
+//! process per test, or `cargo test`, every test of the binary as threads of one process). A read
 //! that allocates [`LARGE`] bytes or more is one that took a buffer of its own, not one of a pool:
 //! the reads the tests count are 1 MiB, and everything else a read allocates is far smaller.
 
 use std::alloc::System;
+use std::process::Command;
 
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
 static COUNTED: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+
+/// The marker [`alone`] sets for the child it starts.
+const ALONE: &str = "TIERSTORE_TEST_ALLOCATIONS_ALONE";
+
+/// Runs the ignored test `body` of the module `module` (the caller's `module_path!()`) alone in a
+/// child process of this test binary, and asserts that it ran and passed. The coverage counts of
+/// the child are kept by the profile file it inherits.
+pub(in crate::server) fn alone(module: &str, body: &str) {
+    // The name libtest knows the test by: the module path without the name of the crate.
+    let here = module.split_once("::").unwrap().1;
+    let name = format!("{here}::{body}");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &name,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(output.status.success(), "{out}\n{err}");
+    // The child ran the body, and did not find nothing to run.
+    assert!(out.contains("1 passed"), "{out}\n{err}");
+}
 
 /// The bytes at which a read is said to have allocated a buffer: 512 KiB.
 pub(in crate::server) const LARGE: usize = 512 << 10;
@@ -21,8 +54,16 @@ pub(in crate::server) const LARGE: usize = 512 << 10;
 pub(in crate::server) struct Allocated(Region<'static, System>);
 
 impl Allocated {
-    /// Begins to count.
+    /// Begins to count, in a child that [`alone`] started; it refuses to count anywhere else.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the marker the parent test sets for the child it starts: a test's own plumbing, not configuration"
+    )]
     pub(in crate::server) fn now() -> Self {
+        assert!(
+            std::env::var_os(ALONE).is_some(),
+            "a count of the process's allocations runs only alone, in a child process of a test"
+        );
         Self(Region::new(COUNTED))
     }
 

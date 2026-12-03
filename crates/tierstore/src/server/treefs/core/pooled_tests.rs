@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use crate::server::allocations_testing::Allocated;
+use crate::server::allocations_testing::{Allocated, alone};
 use crate::server::treefs::ino;
 use crate::server::treefs::testing::{Built, READ_BUFFERS, Rig, file, open_cached};
 
@@ -34,8 +34,17 @@ fn four_mib() -> Vec<u8> {
 /// Asserts that 1,000 READs of 1 MiB of an open file of the cache give its bytes, and that at
 /// most [`READ_BUFFERS`] of them, the size of the pool, allocate 512 KiB or more on the heap: the
 /// others reply from a buffer the pool already has.
+/// The READs run alone in a child process ([`counted_fuse_reads`]), so that no other test's
+/// allocations are counted.
 #[test]
 fn fuse_reads_allocate_at_most_the_pools_buffers() {
+    alone(module_path!(), "counted_fuse_reads");
+}
+
+/// The body of [`fuse_reads_allocate_at_most_the_pools_buffers`].
+#[test]
+#[ignore = "it counts the process's allocations, so it runs alone in a process of its own, started by fuse_reads_allocate_at_most_the_pools_buffers"]
+fn counted_fuse_reads() {
     let bytes = four_mib();
     let rig = holding("tfs-pooled", &bytes);
     let fh = open_cached(&rig.core, ino::of(1, 1), false).unwrap();

@@ -7,7 +7,7 @@ use tierstore_testkit::dir::TestDir;
 
 use super::cells::LANE;
 use super::testing::{LargeRig, MIB, READ_BUFFERS, generation, object, span};
-use crate::server::allocations_testing::Allocated;
+use crate::server::allocations_testing::{Allocated, alone};
 
 /// The reads of the run.
 const READS: u64 = 1000;
@@ -15,8 +15,17 @@ const READS: u64 = 1000;
 /// Asserts that 1,000 reads of 1 MiB (one whole cell each) of an object whose cells are all on
 /// disk give the object's bytes, and that at most [`READ_BUFFERS`] of them, the size of the
 /// pool, allocate 512 KiB or more on the heap: the others take a buffer the pool already has.
+/// The reads run alone in a child process ([`counted_reads_of_cells_on_disk`]), so that no other
+/// test's allocations are counted.
+#[test]
+fn reads_of_cells_on_disk_allocate_at_most_the_pools_buffers() {
+    alone(module_path!(), "counted_reads_of_cells_on_disk");
+}
+
+/// The body of [`reads_of_cells_on_disk_allocate_at_most_the_pools_buffers`].
 #[tokio::test]
-async fn reads_of_cells_on_disk_allocate_at_most_the_pools_buffers() {
+#[ignore = "it counts the process's allocations, so it runs alone in a process of its own, started by reads_of_cells_on_disk_allocate_at_most_the_pools_buffers"]
+async fn counted_reads_of_cells_on_disk() {
     let dir = TestDir::under(std::env::temp_dir(), "cells-pooled");
     let rig = LargeRig::on_disk("cells-pooled", dir.path());
     let (g, bytes) = (generation(5), object(4 * MIB, 3));

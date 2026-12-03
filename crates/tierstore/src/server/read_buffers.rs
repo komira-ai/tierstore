@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 /// The pool.
 pub(crate) struct ReadBuffers {
@@ -88,6 +88,7 @@ impl ReadBuffers {
     /// A buffer for one FUSE READ, a lane of one: blocks the calling thread while the pool has
     /// none free. Called on the threads that serve the kernel's requests and on the blocking
     /// threads of the opens that wait, never on a thread of a runtime.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn take_blocking(self: &Arc<Self>) -> ReadBuffer {
         futures::executor::block_on(async { self.lane(1).await.take().await })
     }
@@ -109,7 +110,7 @@ impl ReadBuffers {
 
 /// The permits of a semaphore the pool never closes. Were it closed, there would be no buffer to
 /// give: the reader would wait for ever, as it waits for a buffer that does not come back.
-async fn acquired<E>(acquired: Result<OwnedSemaphorePermit, E>) -> OwnedSemaphorePermit {
+async fn acquired(acquired: Result<OwnedSemaphorePermit, AcquireError>) -> OwnedSemaphorePermit {
     match acquired {
         Ok(held) => held,
         Err(_) => std::future::pending().await,

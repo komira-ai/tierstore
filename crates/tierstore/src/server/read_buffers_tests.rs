@@ -188,9 +188,13 @@ fn a_blocking_take_waits_on_its_thread_for_a_buffer() {
 
 /// Asserts that the permits of a closed semaphore, which the pool never closes, are waited for
 /// and never given: a reader is never handed a buffer the pool does not have.
-#[test]
-fn a_closed_semaphore_gives_no_permit() {
-    assert!(acquired(Err(())).now_or_never().is_none());
+#[tokio::test]
+async fn a_closed_semaphore_gives_no_permit() {
+    let closed = Arc::new(tokio::sync::Semaphore::new(1));
+    closed.close();
+    let refused = closed.acquire_owned().await;
+    assert!(refused.is_err());
+    assert!(acquired(refused).now_or_never().is_none());
 }
 
 /// Asserts the two families exactly, under the names the front gives them.
