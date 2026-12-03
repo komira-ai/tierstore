@@ -40,6 +40,7 @@ server = [
     "dep:hyper",
     "dep:hyper-util",
     "dep:md-5",
+    "dep:mimalloc",
     "dep:nfsserve",
     "dep:nix",
     "dep:percent-encoding",
@@ -109,6 +110,9 @@ hyper = { workspace = true, features = ["client", "http1", "http2", "server"], o
 hyper-util = { workspace = true, features = ["tokio"], optional = true }
 # The MD5 a client may send as the `Content-MD5` of a body (`server`).
 md-5 = { workspace = true, optional = true }
+# The global allocator of the process, and the bytes it has committed on `/metricz` (`server`,
+# src/server/heap.rs).
+mimalloc = { workspace = true, optional = true }
 # The NFSv3 and MOUNT protocol of the NFS frontend of `tierstore fs` (`server`): the frontend is
 # built, and tested, on every target, and is what `tierstore fs` serves on macOS.
 nfsserve = { workspace = true, optional = true }

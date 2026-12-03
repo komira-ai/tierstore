@@ -11,12 +11,10 @@ cargo_package(
     ],
 )
 
-# The driver and fake-s3 in one directory, the driver the program (blackbox.bzl), with the one case `:released` runs (`--case start-without-fs`):
-# `pin-index` needs no mount either, but a release before the pin check fails it, so it has a target of its own (`:pin_index`).
+# The driver and fake-s3 in one directory, the driver the program (blackbox.bzl).
 blackbox_driver(
     name = "driver",
     bins = ":bin",
-    cases = ["start-without-fs"],
 )
 
 # The passthrough bench (README.md, "The passthrough bench"): `tierstore-bench` and `fake-s3`, the optimized units of this member, in one directory,
@@ -65,23 +63,24 @@ blackbox_test(
     driver = ":bench_driver",
 )
 
-# The driver of `:pin_index`: the same two programs, the one case `pin-index` (`--case pin-index`, then the root the runner appends).
+# The driver of `:heap_bench`: the bench's two programs, run with `--pass heap` (the root the runner appends comes after the flags).
 blackbox_driver(
-    name = "pin_index_driver",
-    bins = ":bin",
-    cases = ["pin-index"],
+    name = "heap_bench_driver",
+    bins = ":release",
+    programs = ["tierstore-bench", "fake-s3"],
+    main = "tierstore-bench",
+    flags = ["--pass", "heap"],
 )
 
-# The pin index through the S3 front of the node built from this commit (`pin-index`, README.md): `:tierstore_node_deb` unpacked onto the farm's
-# base image and the driver run with that root, as `:released` runs, with no mount. The node writes through to its upstream; the case stores a
-# blob, has a wrong pin and an entry for a missing blob refused 409 `PinNotVerified` with nothing stored, and the right pin stored and read back.
-# Run with `buck2 test //crates/tierstore-blackbox:pin_index`.
+# The heap bench on the farm (README.md, "The heap bench"): the node built from this commit, a warm cache read again and again in waves of readers (24 minutes
+# by default) with the node's `RssAnon` printed as `HEAP` lines, to see whether it ratchets from wave to wave as the allocator keeps what the reads freed.
+# Run by hand with `buck2 test //crates/tierstore-blackbox:heap_bench`; not scheduled and in no workflow (it has no labels), and it judges no number: it passes
+# when every request was answered right.
 blackbox_test(
-    name = "pin_index",
-    # The farm's one base image, as `released` has it.
+    name = "heap_bench",
     image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
     packages = [":tierstore_node_deb"],
-    driver = ":pin_index_driver",
+    driver = ":heap_bench_driver",
 )
 
 # The driver of `:switch`: the same two programs, the one case `switch` (`--case switch`, then the root the runner appends).
