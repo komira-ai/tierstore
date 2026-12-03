@@ -1,5 +1,6 @@
 //! The pause of writes: the proxy answers writes with 503 while `_tiering/format` says `drain` or
-//! `drained`, serves reads, and reads the object again after `format_refresh`.
+//! `drained`, serves reads, and, while the heartbeat runs, takes up a change of the object by a
+//! background read every half of `format_refresh`, never by a read of its own on a write's path.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -108,22 +109,39 @@ async fn writes_resume_when_the_format_is_active_again_and_not_when_it_is_delete
     proxy.delete("k").await.unwrap();
 }
 
-/// Asserts that the format object is read again only after `format_refresh` of the proxy's
-/// monotonic clock: a put right after the object turned to `drain` still goes, and one after the
-/// clock moved by the refresh is answered 503.
+/// Asserts that, once the heartbeat runs, a put never reads the format object and the proxy's
+/// background task reads it every half of `format_refresh`: a put right after the object turned to
+/// `drain` still goes and reads nothing, so does one just before half the refresh has passed, and
+/// one after it is answered 503 on what the background read kept, again without a read of its own.
 #[tokio::test(start_paused = true)]
-async fn the_format_is_read_again_after_the_refresh_and_not_before() {
+async fn a_put_reads_no_format_and_the_background_read_takes_up_a_pause_within_the_refresh() {
     let rig = Rig::new();
     let mut config = rig.config("p1", 1000);
     config.format_refresh = Duration::from_secs(5);
     let proxy = rig.open(config).await.unwrap();
+    settle().await;
     proxy.put("a", body("v")).await.unwrap();
 
     set_format(&rig, r#"{"phase":"drain"}"#).await;
-    tokio::time::advance(Duration::from_secs(4)).await;
+    let reads = rig.hot.calls_on(Op::Get, FORMAT);
     proxy.put("b", body("v")).await.unwrap();
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert_eq!(proxy.put("c", body("v")).await, Err(paused()));
+    tokio::time::advance(Duration::from_millis(2_499)).await;
+    settle().await;
+    proxy.put("c", body("v")).await.unwrap();
+    assert_eq!(rig.hot.calls_on(Op::Get, FORMAT), reads);
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    settle().await;
+    assert_eq!(rig.hot.calls_on(Op::Get, FORMAT), reads + 1);
+    assert_eq!(proxy.put("d", body("v")).await, Err(paused()));
+    assert_eq!(rig.hot.calls_on(Op::Get, FORMAT), reads + 1);
+}
+
+/// Lets the tasks that are ready run: the proxy's heartbeat and its background read of the format.
+async fn settle() {
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
 }
 
 /// Asserts that a format object that cannot be read (the hot tier fails the read, or the body is

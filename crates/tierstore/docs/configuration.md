@@ -395,7 +395,7 @@ Only `[hot_store]` has these, since only a process with a hot tier has them:
 | `hot_store.candidate_limit` | count, 10000 (1 to 10000000) | the most eviction candidates kept from one listing, the oldest |
 | `hot_store.tag_record_limit` | count, 100000 (1 to 100000000) | the most keys whose copy tags are remembered, so that the eviction can skip the compare |
 | `hot_store.proxy_usage_stale_after` | duration, `30s` (1ms to 1h) | how long a proxy lets the usage object stand unchanged before it ignores it; longer than `usage_interval`. Not `usage_stale_after`, which is the limit of `/usagez` |
-| `hot_store.format_refresh` | duration, `5s` (1ms to 1h) | how long a proxy uses the format object it read before it reads it again, so how soon a pause reaches a proxy that writes |
+| `hot_store.format_refresh` | duration, `5s` (1ms to 1h) | how long a proxy uses the format object it read: a running proxy reads it in the background every half of this, never on a request's path, so a pause reaches a proxy that writes within it |
 | `hot_store.entry_rounds` | count, 3 (1 to 100) | how many times a put or a delete looks again at an entry that vanished between its create and its read, before it answers 503 |
 | `hot_store.delete_wait` | duration, `30s` (1ms to 1h) | the most time a delete waits for the reconciler to release an entry, as the sum of its sleeps; keep it under the S3 request timeout of the clients |
 | `hot_store.delete_poll_min` | duration, `1s` (1ms to 1h) | the first sleep of that wait; each sleep after it is twice the one before; not above `delete_poll_max` or `delete_wait` |

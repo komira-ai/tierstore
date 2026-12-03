@@ -12,7 +12,7 @@ use std::time::Duration;
 use super::heartbeat_tests::Stepped;
 use super::plain_put_tests::{MARKS_FORMAT, Rig, body, is_busy};
 use crate::journal::FORMAT_KEY;
-use crate::{Backend, Error, Op};
+use crate::{Backend, Error, Op, Phase};
 
 const REFRESH: Duration = Duration::from_secs(5);
 
@@ -125,6 +125,29 @@ async fn a_failed_background_read_keeps_the_last_answer_and_a_put_still_reads_no
     reach(&waits).await;
     tokio::time::advance(REFRESH * 3).await;
 
+    let from = rig.hot_faults.call_log().len();
+    rig.put("k", "v").await.unwrap();
+    assert_eq!(hot_calls_from(&rig, from), put_of("k"));
+    rig.proxy.stop_heartbeat().await;
+}
+
+/// Asserts that a background read the hot tier holds is cut once half of `format_refresh` has
+/// passed (the task then waits again, and its next read follows that wait), and that a put made
+/// while nothing newer was kept still reads no format and is admitted on the last answer.
+#[tokio::test(start_paused = true)]
+async fn a_background_read_the_store_holds_is_cut_at_half_the_refresh_and_a_put_reads_no_format() {
+    let waits = Stepped::new();
+    let (rig, _beats) = beating(REFRESH, &waits).await;
+    reach(&waits).await;
+
+    let held = rig.hot.gate(Op::Get, FORMAT_KEY, Phase::Pre);
+    waits.next();
+    held.parked().await;
+    tokio::time::advance(REFRESH / 2).await;
+    reach(&waits).await;
+    assert_eq!(waits.asked(), [REFRESH / 2, REFRESH / 2]);
+
+    tokio::time::advance(REFRESH).await;
     let from = rig.hot_faults.call_log().len();
     rig.put("k", "v").await.unwrap();
     assert_eq!(hot_calls_from(&rig, from), put_of("k"));

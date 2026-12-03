@@ -11,7 +11,9 @@
 //! After each beat the task reads the format object (`_tiering/format`) too, within the heartbeat
 //! period, and keeps what it says as a write does (see `pause`): a proxy takes up the epoch of the
 //! entry protocol within one beat of its being written, and one that starts after it, at its first
-//! beat, whether or not a request comes. A read that fails changes nothing.
+//! beat, whether or not a request comes. A read that fails changes nothing. Beside it, from the
+//! start to the stop, a second task reads the object every half of
+//! [`ProxyConfig::format_refresh`] (`pause::Refresher`), so that no request reads it on its path.
 //!
 //! Each beat reports two things beside the protocol: `phase`, the phase of the format object the
 //! proxy acts on, and `writes_in_flight`, the number of writes it has begun and not ended
@@ -257,7 +259,11 @@ async fn run(
 impl Proxy {
     /// Starts the heartbeat: a task that rewrites this proxy's registration now and then every
     /// [`ProxyConfig::heartbeat`], waiting through `sleeper`. Gives whether it started: a
-    /// heartbeat that is running, or was stopped, is not started again.
+    /// heartbeat that is running, or was stopped, is not started again. Unless
+    /// [`ProxyConfig::format_refresh`] is zero it starts a second task too, which reads the format
+    /// object every half of that, waiting through [`ProxyConfig::sleeper`], so that from then on a
+    /// request uses what was kept and does not read the object on its path; it ends with the
+    /// heartbeat.
     ///
     /// Call it inside a Tokio runtime, and call [`Proxy::stop_heartbeat`] when the drain is over.
     /// A proxy that is dropped ends its heartbeat too.
@@ -287,6 +293,24 @@ impl Proxy {
         };
         let (stop, stopped) = watch::channel(false);
         let (over, ended) = watch::channel(());
+        // Each task holds the end until it is over: the stop waits for both.
+        let over = Arc::new(over);
+        if !config.format_refresh.is_zero() {
+            locked(&inner.pause).kept_fresh = true;
+            let refresher = pause::Refresher {
+                pause: Arc::clone(&inner.pause),
+                gate: Arc::clone(&inner.format_gate),
+                hot: Arc::clone(&inner.hot),
+                mono: Arc::clone(&config.mono),
+                sleeper: Arc::clone(&config.sleeper),
+                every: config.format_refresh,
+            };
+            let (stopped, over) = (stopped.clone(), Arc::clone(&over));
+            tokio::spawn(async move {
+                refresher.run(stopped).await;
+                drop(over);
+            });
+        }
         let period = config.heartbeat;
         let log = BeatLog::new(&config.hot_endpoint);
         tokio::spawn(async move {
@@ -297,7 +321,7 @@ impl Proxy {
         true
     }
 
-    /// Stops the heartbeat and waits until the task has ended, so that no beat follows; a second
+    /// Stops the heartbeat and waits until its tasks have ended, so that no beat follows; a second
     /// caller, at the same time or later, waits for the same end. The
     /// registration is left as it is: it stops changing, and the reconciler counts its owner as
     /// departed after the departure time. Afterwards the heartbeat cannot be started again,
