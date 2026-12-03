@@ -44,6 +44,8 @@ mod copy_tests;
 mod landed;
 mod pins;
 #[cfg(test)]
+mod pins_keys_tests;
+#[cfg(test)]
 mod pins_tests;
 pub(super) mod placed;
 #[cfg(test)]
