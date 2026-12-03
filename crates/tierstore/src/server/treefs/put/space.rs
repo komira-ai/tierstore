@@ -503,8 +503,13 @@ impl PutSpace {
         let room = self.listings.limit.saturating_sub(given);
         let mut cut = false;
         if open {
-            let page = self.store.list_numbered_page(&dir, (skip, room));
-            cut = page.len() == room;
+            // One past the room, so that a page cut at the room is told from a page that ends
+            // the directory there.
+            let mut page = self
+                .store
+                .list_numbered_page(&dir, (skip, room.saturating_add(1)));
+            cut = page.len() > room;
+            page.truncate(room);
             for (index, (name, id, attr)) in page.into_iter().enumerate() {
                 let item = PutItem {
                     name,

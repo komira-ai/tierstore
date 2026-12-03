@@ -147,6 +147,9 @@ impl Core {
             } else if !loaded.lookups.remove() {
                 continue;
             }
+            // A lookup's attachment ended above stays ended if the tree is not taken out here
+            // (another change of the map came first): the tree is then an idle one with no
+            // attachment, as after the sweep's `detach_idle`, and its next lookup attaches it again.
             if let Some(taken) = self.unmap(number, Arc::clone(loaded)) {
                 bytes = bytes.saturating_sub(loaded.held_bytes());
                 trimmed.implicit += usize::from(implicit);

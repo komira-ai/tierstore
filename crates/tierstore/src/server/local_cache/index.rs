@@ -4,7 +4,7 @@
 //! oldest use is the lowest. The files' times are only the seed of the order at start and a
 //! record kept for the next one (see [`Index::take_touched`]).
 
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 
 use crate::Meta;
@@ -50,7 +50,9 @@ impl Entry {
 /// The objects of the cache, by name, and in the order of their last use.
 #[derive(Debug, Default)]
 pub(super) struct Index {
-    entries: HashMap<String, Entry>,
+    /// By name, in the order of the names, so that a batch of the scrub is a walk of a range
+    /// ([`Index::names_after`]), not a look at every name.
+    entries: BTreeMap<String, Entry>,
     order: BTreeMap<u64, String>,
     pub(super) next: u64,
     bytes: u64,
@@ -305,28 +307,17 @@ impl Index {
     }
 
     /// The least `most` names of the objects that come after `after` in the order of the names
-    /// (all of them if `after` is none), in that order. Holds at most `most` names at once, however
+    /// (all of them if `after` is none), in that order. Walks only the names it gives, however
     /// many objects there are.
     pub(super) fn names_after(&self, after: Option<&str>, most: usize) -> Vec<String> {
-        let mut least: BinaryHeap<&str> = BinaryHeap::new();
-        let later = self
-            .entries
-            .keys()
-            .map(String::as_str)
-            .filter(|hex| after.is_none_or(|after| *hex > after));
-        for hex in later {
-            if least.len() < most {
-                least.push(hex);
-            } else if let Some(mut greatest) = least.peek_mut()
-                && hex < *greatest
-            {
-                *greatest = hex;
-            }
-        }
-        least
-            .into_sorted_vec()
-            .into_iter()
-            .map(str::to_owned)
+        let start = match after {
+            Some(after) => Bound::Excluded(after),
+            None => Bound::Unbounded,
+        };
+        self.entries
+            .range::<str, _>((start, Bound::Unbounded))
+            .take(most)
+            .map(|(hex, _)| hex.clone())
             .collect()
     }
 

@@ -140,6 +140,16 @@ fn an_answer_past_its_cap_is_an_unavailable_upstream() {
     );
 }
 
+/// Asserts that the labels of the cache's metrics name the client's kinds of answer, in the order
+/// the client counts them, so a kind added to one and not the other is caught.
+#[test]
+fn the_labels_of_the_answers_are_the_kinds_of_the_client_in_order() {
+    assert_eq!(
+        crate::ANSWER_KINDS,
+        objstore_s3::s3::AnswerKind::ALL.map(objstore_s3::s3::AnswerKind::name)
+    );
+}
+
 /// Asserts that a backend gives the cap of each kind of answer of the client, in the order of
 /// the labels the cache's metrics use, and no refusal for a store it has not asked.
 #[test]

@@ -620,8 +620,7 @@ What the put ingest (`local_cache.put_ingest`) queues in memory is bounded, and 
 series. Every process with a local cache has them; they read 0 on a node with no put ingest. The
 queue of files waiting for one of the 8 puts holds at most 4096. A file past it is not queued and
 is counted; it stays on disk, and the next whole scan (every 30 seconds) finds it again and puts
-it once a put is free. The ledger and a whole scan are not bounded, and nor is the hand-over's
-control socket (see [limits](limits.md)).
+it once a put is free. The ledger and a whole scan are not bounded (see [limits](limits.md)).
 
 | name | type | labels | value |
 |---|---|---|---|

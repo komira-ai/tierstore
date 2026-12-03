@@ -141,7 +141,9 @@ fn a_listing_gives_at_most_the_limit_a_call_and_every_name_once_across_calls() {
             .collect::<Vec<_>>(),
         [13, 14]
     );
-    assert_eq!(shown(&rig, "put_readdir_items"), (5, 5, 4));
+    // Cut at the limit: the first page of 4 names and the first two of 12. The page of 3 names
+    // ends the directory exactly at the limit and is not counted as cut.
+    assert_eq!(shown(&rig, "put_readdir_items"), (5, 5, 3));
 }
 
 /// Asserts that the kernel is told of at most the limit of directories: a lookup of a new one past

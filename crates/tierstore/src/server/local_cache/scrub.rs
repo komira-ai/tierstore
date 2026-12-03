@@ -29,8 +29,8 @@
 //! chunks of 1 MiB, and the stop flag is looked at before each chunk, so a halt ends it at the
 //! next chunk and shutdown does not wait out a big object. The walk takes the names in the index
 //! in order, `SCRUB_BATCH` (4096) at a time after the last it took (`index_bounds`), and starts
-//! over when it is done, so each object is visited once a round whatever eviction and fills do
-//! between. At least `min_round` ticks (an hour by default) lie
+//! over when it is done, so each object the round started with and still holds is visited once a
+//! round (one filled meanwhile under a name before the cursor is visited the next round). At least `min_round` ticks (an hour by default) lie
 //! between the starts of two rounds, so a small cache is not read over and over at the rate.
 //!
 //! A cache that is read-only (a second process over the directory, see the module `hold`) runs no
