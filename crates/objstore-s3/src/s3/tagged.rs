@@ -25,7 +25,7 @@ use std::future::Future;
 use bytes::Bytes;
 use reqwest::{Method, Response, StatusCode};
 
-use super::{S3Store, S3Tuning, failure, is_retryable, times, transport, xml};
+use super::{S3Store, S3Tuning, cut_put, failure, is_retryable, times, transport, xml};
 use crate::{KeyPrefix, ListToken, ObjectKey, ObjectStoreError, PageSize};
 
 /// What a HEAD says about an object.
@@ -279,7 +279,7 @@ impl S3Store {
             size,
             etag: etag.to_owned(),
             modified_millis,
-            write_token: None,
+            write_token: header(&resp, cut_put::TOKEN_META).map(str::to_owned),
         })
     }
 

@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::{
-    Backend, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer, PutClaim,
-    ReadBody, Span, UploadedPart, UploadsAfter,
+    Backend, BodyDigests, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer,
+    PutClaim, PutKind, ReadBody, Span, UploadedPart, UploadsAfter,
 };
 
 /// The kinds of call a [`FaultyBackend`] tells apart.
@@ -335,6 +335,24 @@ impl Backend for FaultyBackend {
         let answer = self
             .inner
             .put_stream_answered(key, len, body, hot_only)
+            .await?;
+        Ok(answer.filter(|_| !self.untagged))
+    }
+
+    /// As `put_stream`, a call of kind [`Op::Put`], the digests (and the write token they name)
+    /// passed on.
+    async fn put_stream_digested(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        kind: PutKind<'_>,
+        digests: BodyDigests,
+    ) -> Result<Option<PutAnswer>, Error> {
+        self.enter(Op::Put, key).await?;
+        let answer = self
+            .inner
+            .put_stream_digested(key, len, body, kind, digests)
             .await?;
         Ok(answer.filter(|_| !self.untagged))
     }

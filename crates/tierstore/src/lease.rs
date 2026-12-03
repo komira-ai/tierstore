@@ -22,12 +22,21 @@ use crate::{Backend, Clock, Error, Sleeper};
 /// from the operating system's randomness, so that no crate is needed for it. It only has to
 /// differ between two leases, and a guess of it gains nothing: the content tag is not a secret.
 pub(crate) fn new_nonce() -> String {
+    hex::encode(new_bits())
+}
+
+/// The 128 random bits of [`new_nonce`], as bytes: also the write token a put names its object by
+/// (`tiered/marked_put.rs`), which no other put draws.
+pub(crate) fn new_bits() -> [u8; 16] {
     let bits = |salt: u8| {
         let mut hasher = RandomState::new().build_hasher();
         hasher.write_u8(salt);
         hasher.finish()
     };
-    format!("{:016x}{:016x}", bits(0), bits(1))
+    let mut drawn = [0; 16];
+    drawn[..8].copy_from_slice(&bits(0).to_be_bytes());
+    drawn[8..].copy_from_slice(&bits(1).to_be_bytes());
+    drawn
 }
 
 /// A lease on the object `_tiering/lease` of the hot tier. Its body is the holder's name, the

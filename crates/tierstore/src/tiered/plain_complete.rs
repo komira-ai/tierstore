@@ -20,7 +20,7 @@
 
 use super::Inner;
 use super::entry_put::{landing, retry};
-use super::marked_put::cold_upload;
+use super::marked_put::{Naming, cold_upload};
 use super::pause::WriteRoute;
 use super::uploads::{Route as UploadRoute, route};
 use crate::{Error, MarkMove, MarkerWhy};
@@ -48,7 +48,8 @@ impl Inner {
                     .land_marked(
                         markers,
                         key,
-                        || async {
+                        Naming::None,
+                        |_| async {
                             let made = self.hot.complete_upload(key, upload, parts).await;
                             made.map_err(landing)
                         },
