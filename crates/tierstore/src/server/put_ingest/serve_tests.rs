@@ -373,14 +373,14 @@ const PREFIXED: &[u8] = b"committed under a configured prefix";
 /// `local_cache.put_ingest_prefixes = [<prefixes>]`; makes, under the root, a job's directory
 /// `data/in/old` last changed at the epoch (the first scan removes it, which says the watcher is in
 /// place) and whatever `before` makes; then commits [`PREFIXED`] as `pack` in the directory `dir`
-/// under the root, waits for its file to be removed, and stops the node. The node's upstream and
-/// the root are given back.
+/// under the root, waits for its file to be removed, and stops the node. The node's upstream, the
+/// root and the node (whose scratch directory, the root's, goes when it is dropped) are given back.
 async fn serve_prefixed(
     name: &str,
     prefixes: &str,
     dir: &str,
     before: impl FnOnce(&std::path::Path),
-) -> (Arc<MemoryBackend>, std::path::PathBuf) {
+) -> (Arc<MemoryBackend>, std::path::PathBuf, Node) {
     let node = Node::new(name);
     let root = node.cache_dir().with_file_name("put");
     let local = format!(
@@ -407,7 +407,7 @@ async fn serve_prefixed(
     };
     let drained = serving(&settings, upstream, disk, work).await.unwrap();
     assert_eq!(drained, Drained { abandoned: 0 });
-    (memory, root)
+    (memory, root, node)
 }
 
 /// Sets the time the directory `dir` was last changed to the epoch.
@@ -425,7 +425,7 @@ fn set_epoch(dir: &std::path::Path) {
 /// bytes, and its file is removed.
 #[tokio::test]
 async fn a_put_directory_three_below_a_configured_prefix_is_ingested() {
-    let (memory, _) = serve_prefixed(
+    let (memory, _, _node) = serve_prefixed(
         "ingest-prefix-deep",
         "\"data/in/\"",
         "data/in/x/y/z",
@@ -445,7 +445,7 @@ async fn a_put_directory_three_below_a_configured_prefix_is_ingested() {
 async fn a_put_directory_outside_every_configured_prefix_is_left_alone() {
     let bytes = b"outside the prefixes".to_vec();
     let outside = |root: &std::path::Path| root.join("cas/b/b1/n1");
-    let (memory, root) = serve_prefixed(
+    let (memory, root, _node) = serve_prefixed(
         "ingest-prefix-outside",
         "\"data/in/\"",
         "data/in/j1",
