@@ -21,7 +21,7 @@
 mod call;
 mod protocol;
 #[cfg(test)]
-mod testing;
+pub(in crate::server) mod testing;
 mod tools;
 
 use std::ffi::OsString;
