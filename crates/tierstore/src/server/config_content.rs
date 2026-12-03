@@ -10,10 +10,13 @@
 //! ```
 //!
 //! Both keys may be left out, and the table too: a file without it means `cas/` and `sha256`, what
-//! every release before the table did, and a start from such a file says so once on stderr
-//! ([`note_default`]); `--check-config` does not, since it says nothing of a file that is fine. A
+//! every release before the table did, and a start from such a file says so once on stderr, after
+//! its start line ([`say_default_note`]); `--check-config` and a start refused before it serves do
+//! not, since they say nothing of a file that is fine. A
 //! release before the table warns of it as a table it does not know and ignores it, so a file
 //! that gives the default starts there as here.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Deserialize;
 
@@ -79,14 +82,27 @@ pub(in crate::server) fn content_addressed_of(text: &str) -> Result<ContentAddre
 }
 
 /// Whether the text of a file has the table: a start from a file without it says so once
-/// ([`note_default`]).
+/// ([`hold_default_note`]).
 pub(in crate::server) fn has_table(text: &str) -> bool {
     toml::from_str::<toml::Table>(text).is_ok_and(|table| table.contains_key(TABLE))
 }
 
-/// Says on stderr, once, at a start from a file without the table, that the defaults are taken.
-pub(in crate::server) fn note_default(has_table: bool) {
-    if !has_table {
+/// Whether this process started from a file without the table and has not said so yet: set by
+/// the start's reading of the file ([`hold_default_note`]), taken by its first start line
+/// ([`say_default_note`]).
+static DEFAULT_UNSAID: AtomicBool = AtomicBool::new(false);
+
+/// Keeps, for the start line, that the file of this start has no table (`has_table` false). A
+/// start that is refused, or waits, before it serves says nothing of it: its stderr is the
+/// refusal alone, as `--check-config` says it.
+pub(in crate::server) fn hold_default_note(has_table: bool) {
+    DEFAULT_UNSAID.store(!has_table, Ordering::SeqCst);
+}
+
+/// Says on stderr, once, after the start line of a start from a file without the table, that the
+/// defaults are taken; nothing for a file with it, and nothing the second time.
+pub(in crate::server) fn say_default_note() {
+    if DEFAULT_UNSAID.swap(false, Ordering::SeqCst) {
         tracing::warn!("{DEFAULT_NOTE}");
     }
 }

@@ -903,6 +903,7 @@ pub(super) async fn serve_cache_until_signalled(
             line.push_str(&format!(" oci-listen={} ({how})", joined(&bound.oci_all)));
         }
         super::build_info::stderr_log::answer(&format!("{line} commit={COMMIT}\n"));
+        super::config_load::content::say_default_note();
     };
     let imaging = Imaging {
         // Elsewhere no copy of the sockets is kept: a drain closes them, as it did.

@@ -11,7 +11,7 @@ use clap::Parser;
 
 use super::cli::Args;
 use super::config::{ConfigError, Host, PerRun, Settings, load_noting, removed};
-use super::config_load::content::note_default;
+use super::config_load::content::hold_default_note;
 
 /// What the command line made.
 #[derive(Debug)]
@@ -91,7 +91,7 @@ pub(super) fn resolve(args: Vec<OsString>) -> Result<Launch, Refused> {
     };
     let (settings, has_content_table) = load_noting(&path, per_run).map_err(Refused::Config)?;
     if !args.check_config {
-        note_default(has_content_table);
+        hold_default_note(has_content_table);
     }
     Ok(Launch {
         settings,

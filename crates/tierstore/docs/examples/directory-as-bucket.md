@@ -40,6 +40,10 @@ budget = "200GiB"
 [cold_store]
 kind = "dir"
 path = "/srv/big/tierstore"
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
 ```
 
 The two paths are two different directories, one on each disk. Tiers today are directories or self-hosted S3-compatible stores (MinIO, RustFS); this example needs neither. `hot_store.budget` is the bytes the hot directory may hold; past `hot_store.high_water` (80 percent by default) tierstore removes objects until usage is down to `hot_store.low_water` (70 percent).

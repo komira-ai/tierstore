@@ -112,7 +112,7 @@ pub(super) fn load(path: &Path, per_run: PerRun) -> Result<Settings, ConfigError
 }
 
 /// What [`load`] gives, and whether the file has the `[content_addressed]` table, which a start
-/// from a file without it says on stderr (`content::note_default`).
+/// from a file without it says on stderr (`content::hold_default_note`).
 ///
 /// # Errors
 /// What [`load`] refuses.

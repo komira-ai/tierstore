@@ -13,7 +13,7 @@ use crate::server::build_info::stderr_log::LineLog;
 use crate::server::config::{PerRun, Settings, settings_from_text};
 use crate::server::config_cache::CacheSettings;
 use crate::server::config_load::content::{
-    DEFAULT_NOTE, content_addressed_of, has_table, note_default,
+    DEFAULT_NOTE, content_addressed_of, has_table, hold_default_note, say_default_note,
 };
 use crate::server::config_testing::live_configs::{self, HOST};
 use crate::server::config_testing::{DEFAULTS, MINIMAL};
@@ -227,9 +227,10 @@ impl Write for Stderr {
     }
 }
 
-/// Asserts that a start from a file without the table says, in one line, that the defaults are
-/// taken, word for word, and a start from a file with it says nothing; and that only a file with
-/// the table, as TOML, counts as having it.
+/// Asserts that a start from a file without the table says, in one line, at its start line, that
+/// the defaults are taken, word for word, and only once; that nothing is said before the start
+/// line, nor by a start from a file with the table; and that only a file with the table, as TOML,
+/// counts as having it.
 #[test]
 fn a_file_without_the_table_is_said_once_and_a_file_with_it_is_not() {
     assert!(has_table(&build_node(OBJS_TABLE)));
@@ -242,14 +243,21 @@ fn a_file_without_the_table_is_said_once_and_a_file_with_it_is_not() {
          under \"cas/l/\" and the hash is sha256, the defaults"
     );
 
+    let held = Stderr::default();
+    with_default(LineLog::new(held.clone(), Level::INFO), || {
+        hold_default_note(false);
+    });
+    assert_eq!(held.text(), "");
     let without = Stderr::default();
     with_default(LineLog::new(without.clone(), Level::INFO), || {
-        note_default(false);
+        say_default_note();
+        say_default_note();
     });
     assert_eq!(without.text(), format!("{DEFAULT_NOTE}\n"));
     let with = Stderr::default();
     with_default(LineLog::new(with.clone(), Level::INFO), || {
-        note_default(true);
+        hold_default_note(true);
+        say_default_note();
     });
     assert_eq!(with.text(), "");
 }

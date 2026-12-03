@@ -32,6 +32,10 @@ budget = "800GiB"
 [cold_store]
 kind = "dir"
 path = "/srv/tierstore/cold"
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
 ```
 
 The same with S3 buckets for the tiers, and every other key left at its default spelled out:
@@ -71,6 +75,10 @@ kind             = "s3"
 bucket           = "tierstore-cold"
 endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore/cold.credentials"
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
 ```
 
 `presign_key_files` and `gc_key_files` hold scoped keys: one signs presigned PUT URLs, the other lists and deletes under one prefix for garbage collection (see [keys](keys.md)). Leave both out if you do not use them. Start it with the file and nothing else:
@@ -112,6 +120,14 @@ credentials_file = "/etc/tierstore-cache/upstream-read.key"
 [[policy]]
 prefix = "cas/b/"
 cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
+cache  = true
 ```
 
 How the cache behaves is in [operations](operations.md#a-build-node). The file is started as a storage node's is, with `--config` and the flags of the run.
@@ -147,6 +163,14 @@ budget = "40GiB"
 
 [[policy]]
 prefix = "cas/b/"
+cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
 cache  = true
 ```
 
@@ -672,26 +696,28 @@ The start refuses an `upstream` table whose password file others can read, that 
 
 tierstore stores its trees by the content hash of their bytes: a tree's manifest, and a file a manifest names by its hash and no pack, is the object `<prefix>l/<hex of the hash>`, and a tree's index of cells is `<prefix>l2/<hex>`. `[content_addressed]` names that folder and the hash. Clients may use this tree store: an object under `<prefix>l/` whose bytes do not hash to its name is never served from the cache as that name.
 
+A new install names a private folder, `.tierstore/`, as the example files at the top of this page, those of the configuring guide and of the examples, and the example files of the packages do; give a node that has a cache a `[[policy]]` with `cache = true` for that folder too, so that its trees are kept:
+
 ```toml fragment
 [content_addressed]
-prefix = "cas/"
+prefix = ".tierstore/"
 hash   = "sha256"
 ```
 
 | Key | Type, default | What |
 |---|---|---|
-| `content_addressed.prefix` | string, `"cas/"` | the folder: one or more names, each ending in `/`; not under `_journal/`, `_tiering/` or `_entries/` |
+| `content_addressed.prefix` | string, `".tierstore/"` in a new file; `"cas/"` when left out | the folder: one or more names, each ending in `/`; not under `_journal/`, `_tiering/` or `_entries/` |
 | `content_addressed.hash` | string, `"sha256"` | the hash that names the objects; `sha256` is the only value taken |
 
 Every shape of node reads the table. On a build node (and a storage node with a cache) a key `<prefix>l/` and 64 lowercase hex digits is named by its bytes: the cache checks its bytes against the name when it fills it, keeps it under the name, and does not look at it upstream again after the fill (the check of an old hit, `local_cache.revalidate_after`, still does); the mount provider takes only such a key as the ref of a tree, and reads the tree's index of cells from `<prefix>l2/`. Every other key, `cas/l/<hex>` too when the folder is another, is an ordinary object: its bytes are not checked against its name, and it is looked at upstream again as any key that can change is. On every node the S3 front checks a pin index entry against the object `<prefix>l/<hex>`.
 
-A file without the table means `prefix = "cas/"` and `hash = "sha256"`, what every release before the table did, and a start from it says once on stderr:
+A file without the table means `prefix = "cas/"` and `hash = "sha256"`, the folder of the nodes installed before the table and what every release before it did, and a start from it says so once on stderr, after its start line:
 
 ```message
 tierstore: the file has no [content_addressed] table: the objects named by their hash are under "cas/l/" and the hash is sha256, the defaults
 ```
 
-`--check-config` does not print that line. A release before the table warns of it as a key it does not know and ignores it, so a file whose table gives the defaults starts on that release as on this one. Changing the folder of a build node that has a cache leaves the entries the cache kept under the old folder's names; they are not served under the new folder's keys and are evicted as space is needed. The update hook reads the folder from the node's file for its check of the mount.
+`--check-config` does not print that line, and nor does a start refused before it serves. A release before the table warns of it as a key it does not know and ignores it, so a file whose table gives the defaults starts on that release as on this one. Changing the folder of a build node that has a cache leaves the entries the cache kept under the old folder's names; they are not served under the new folder's keys and are evicted as space is needed. The update hook reads the folder from the node's file for its check of the mount.
 
 ## `[[policy]]`
 

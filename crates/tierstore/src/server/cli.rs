@@ -798,6 +798,7 @@ async fn serve_until_signalled(cli: Cli) -> Result<(), Error> {
             line.push_str(&format!(" oci-listen={} ({mode})", joined(&bound.oci_all)));
         }
         super::build_info::stderr_log::answer(&format!("{line} commit={COMMIT}\n"));
+        super::config_load::content::say_default_note();
     };
     run_serving(&cli, stop, announce).await?;
     Ok(())
