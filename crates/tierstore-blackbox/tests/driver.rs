@@ -167,9 +167,9 @@ fn bundled(dir: &Path, bin: &str, fake: bool) -> std::path::PathBuf {
     bin.join("tierstore-blackbox")
 }
 
-/// Asserts that a driver given only a root runs the case with no mount, `start-without-fs`, with
-/// the package's binary under the root (here `fake-s3`, which refuses `--config`, so the case
-/// fails with that reason and the driver exits 1), the `fake-s3` beside the driver as the
+/// Asserts that a driver given only a root runs the cases with no mount, `start-without-fs` and
+/// `pin-index`, with the package's binary under the root (here `fake-s3`, which refuses `--config`,
+/// so each case fails with that reason and the driver exits 1), the `fake-s3` beside the driver as the
 /// upstream (its log is in the case's directory under the root's scratch directory); that a
 /// driver with no `fake-s3` beside it fails the case naming that; and that a root where the
 /// scratch directory cannot be made exits 1, naming it. Each driver is a copy at a path of its
@@ -190,7 +190,8 @@ fn a_root_runs_the_case_with_no_mount_with_the_programs_it_finds() {
     assert_eq!(ran.status.code(), Some(1));
     assert_eq!(
         String::from_utf8(ran.stdout).unwrap(),
-        "FAIL start-without-fs: the rig did not start: tierstore ended before it printed its start line (exit status: 2); see tierstore.err: error: unexpected argument '--config' found (saw: )\n"
+        "FAIL start-without-fs: the rig did not start: tierstore ended before it printed its start line (exit status: 2); see tierstore.err: error: unexpected argument '--config' found (saw: )\n\
+         FAIL pin-index: the rig did not start: tierstore ended before it printed its start line (exit status: 2); see tierstore.err: error: unexpected argument '--config' found (saw: )\n"
     );
     let case = dir
         .path()
@@ -201,6 +202,7 @@ fn a_root_runs_the_case_with_no_mount_with_the_programs_it_finds() {
         "{upstream}"
     );
     std::fs::remove_dir_all(&case).unwrap();
+    std::fs::remove_dir_all(dir.path().join("var/tmp/tierstore-blackbox/pin-index")).unwrap();
 
     let lone = run(Command::new(bundled(dir.path(), "lone", false)).arg(dir.path()));
     assert_eq!(lone.status.code(), Some(1));
