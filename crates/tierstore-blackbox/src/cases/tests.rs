@@ -39,6 +39,7 @@ fn every_case_has_its_name() {
         names,
         [
             "start-without-fs",
+            "pin-index",
             "t1-cycles",
             "t2-placements",
             "t3-stall",
@@ -61,7 +62,7 @@ fn every_case_has_its_name() {
 async fn every_case_passes_against_a_healthy_node() {
     for case in Case::ALL
         .into_iter()
-        .filter(|case| !matches!(case, Case::NoFs | Case::Switch))
+        .filter(|case| !matches!(case, Case::NoFs | Case::PinIndex | Case::Switch))
     {
         let mut model = Model::healthy();
         let out = against(case, &mut model).await;
@@ -141,7 +142,7 @@ async fn a_release_that_keeps_the_place_fails_t1_and_t2() {
 
     for case in Case::ALL
         .into_iter()
-        .filter(|case| !matches!(case, Case::NoFs | Case::Switch))
+        .filter(|case| !matches!(case, Case::NoFs | Case::PinIndex | Case::Switch))
     {
         let out = against(case, &mut keeps()).await;
         assert!(

@@ -1,5 +1,5 @@
 //! What a case asks of the node under test and of its upstream: the agent's three calls, a read of
-//! a tree through the mount, what the node shows from outside (its placements on disk, its
+//! a tree through the mount, a read and a write through its S3 front, what the node shows from outside (its placements on disk, its
 //! resident memory, its queue gauges, whether it runs), and what the rig does to it (writes trees
 //! into the upstream, stalls or fails the upstream, kills and starts the node again, fills its
 //! disk), with the rig's clock. [`Live`](crate::live::Live) is the rig of a running node; the
@@ -66,6 +66,15 @@ impl Switch {
     }
 }
 
+/// What came of a write through the node's S3 front.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrontPut {
+    /// The front answered 200.
+    Stored,
+    /// The front refused the write with this status and S3 error code.
+    Refused { status: u16, code: String },
+}
+
 /// The rig of a case (module docs). Errors other than the provider's are text: they end the case.
 #[expect(
     async_fn_in_trait,
@@ -95,6 +104,10 @@ pub trait Rig {
 
     /// The `len` bytes of the object `key` of the upstream, read through the node's S3 front.
     async fn front_read(&mut self, key: &str, len: u64) -> Result<Vec<u8>, String>;
+
+    /// Writes `body` as the object `key` through the node's S3 front, signed with the node's key:
+    /// what the front answered. An answer that is no S3 answer is an error.
+    async fn front_put(&mut self, key: &str, body: Vec<u8>) -> Result<FrontPut, String>;
 
     /// The node's queue gauges.
     async fn gauges(&mut self) -> Result<Gauges, String>;

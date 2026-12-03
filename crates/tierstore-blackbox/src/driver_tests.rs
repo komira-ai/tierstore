@@ -137,7 +137,7 @@ fn a_root_stands_for_the_packages_binary_the_fake_beside_the_driver_and_its_scra
         assert_eq!(rooted.programs(Ok(PathBuf::from("/b/d"))), Ok(want.clone()));
         assert!(want.scratch.is_dir());
     }
-    assert_eq!(rooted.cases(), Ok(vec![Case::NoFs]));
+    assert_eq!(rooted.cases(), Ok(vec![Case::NoFs, Case::PinIndex]));
     let named = Args::try_parse_from(["tierstore-blackbox", root, "--case", "t1-cycles"]).unwrap();
     assert_eq!(named.cases(), Ok(vec![Case::Cycles]));
 
