@@ -279,7 +279,8 @@ async fn metricz_names_the_digest_of_the_file_the_server_read_only_when_there_is
 /// line that names the sources, and then the server's own series, the late requests of the drain,
 /// the failed puts of each reason and the gauges and counter of its bounds (`bounds`), at zero,
 /// then the gauges of their limits at the defaults of their settings, and
-/// (left out here) the build gauge, and nothing else. It would catch a probe that fails or says
+/// (left out here, the heap's checked on its own) the heap's committed bytes and the build gauge,
+/// and nothing else. It would catch a probe that fails or says
 /// nothing when there is nothing to count, and a server whose own series is shown only with a
 /// source.
 #[tokio::test]
@@ -291,7 +292,23 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         .body
         .lines()
         .filter(|line| !line.contains("tierstore_build_info"))
+        .filter(|line| !line.contains("tierstore_heap_resident_bytes"))
         .collect();
+    let heap: Vec<&str> = reply
+        .body
+        .lines()
+        .filter(|line| line.contains("tierstore_heap_resident_bytes"))
+        .collect();
+    assert_eq!(heap.len(), 2, "{}", reply.body);
+    assert_eq!(heap[0], "# TYPE tierstore_heap_resident_bytes gauge");
+    let committed = heap[1].strip_prefix("tierstore_heap_resident_bytes ");
+    assert!(
+        committed
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|bytes| bytes > 0),
+        "{}",
+        reply.body
+    );
     let bounds = super::bounds::bound_families(0, 0, 0, (0, 0));
     let limits = super::bounds::limit_families(8192, 512, 32);
     let detached = super::bounds::detached_families(0, 0);
@@ -585,7 +602,8 @@ async fn a_get_whose_cold_read_finds_nothing_counts_a_cold_get_miss() {
 
 /// Asserts that no series of `/metricz` is named twice, whatever its value, and that every line
 /// is a comment or `name value` or `name{labels} value`, and that the only series beyond
-/// `SERIES` and the request histogram of the stores is `tierstore_build_info`. It would catch two code paths that emit the same series,
+/// `SERIES` and the request histogram of the stores are `tierstore_build_info` and
+/// `tierstore_heap_resident_bytes`. It would catch two code paths that emit the same series,
 /// which a scraper takes as a duplicate and drops, and an unlisted series in place of the gauge.
 #[tokio::test]
 async fn no_series_is_emitted_twice() {
@@ -598,22 +616,25 @@ async fn no_series_is_emitted_twice() {
         assert!(number.parse::<u64>().is_ok(), "{line}");
         assert!(seen.insert(name.to_owned()), "{name} twice in:\n{text}");
     }
-    // Every series of SERIES and of the request histogram, and one more: the build gauge, whose
-    // labels name the build and so are not in the list. Any other extra series fails here.
+    // Every series of SERIES and of the request histogram, and two more: the build gauge, whose
+    // labels name the build and so are not in the list, and the heap's committed bytes, which
+    // are never 0 as the series of the list are before any read. Any other extra series fails
+    // here.
     let requests = request_series();
     let extra: Vec<&String> = seen
         .iter()
         .filter(|name| !SERIES.contains(&name.as_str()) && !requests.contains(name))
         .collect();
-    assert_eq!(extra.len(), 1, "series beyond SERIES: {extra:?}");
+    assert_eq!(extra.len(), 2, "series beyond SERIES: {extra:?}");
     assert!(
         extra[0].starts_with("tierstore_build_info{"),
-        "the series beyond SERIES is {}, not tierstore_build_info",
+        "the first series beyond SERIES is {}, not tierstore_build_info",
         extra[0]
     );
+    assert_eq!(extra[1], "tierstore_heap_resident_bytes");
     assert_eq!(
         seen.len(),
-        SERIES.len() + requests.len() + 1,
+        SERIES.len() + requests.len() + 2,
         "a series of SERIES or of the request histogram is missing"
     );
 }

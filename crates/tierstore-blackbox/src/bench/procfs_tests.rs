@@ -54,6 +54,42 @@ fn the_diskstats_of_a_device_are_found_by_its_numbers() {
     assert_eq!(parse_diskstats("8 0 sda 1 2\n", 8, 0), None);
 }
 
+const STATUS: &str = "Name:\ttierstore\nVmPeak:\t  900000 kB\nVmHWM:\t  300000 kB\nVmRSS:\t  250000 kB\nRssAnon:\t  200000 kB\nRssFile:\t   50000 kB\nThreads:\t642\n";
+
+/// Asserts the memory and threads of a status text: `RssAnon`, `VmRSS` and `VmHWM` in KiB and
+/// `Threads`; and none for a text that lacks any of the four lines, for a number that is no number
+/// and for a size in another unit than kB.
+#[test]
+fn a_status_text_gives_its_memory_and_threads() {
+    assert_eq!(
+        parse_status(STATUS),
+        Some(Status {
+            rss_anon_kib: 200_000,
+            vm_rss_kib: 250_000,
+            vm_hwm_kib: 300_000,
+            threads: 642,
+        })
+    );
+    for name in ["RssAnon:", "VmRSS:", "VmHWM:", "Threads:"] {
+        let without: String = STATUS
+            .lines()
+            .filter(|line| !line.starts_with(name))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(parse_status(&without), None, "{name}");
+    }
+    for bad in [
+        STATUS.replace("200000 kB", "many kB"),
+        STATUS.replace("200000 kB", "200000 MB"),
+        STATUS.replace("200000 kB", "200000"),
+        STATUS.replace("642", "lots"),
+        STATUS.replace("642", ""),
+        String::new(),
+    ] {
+        assert_eq!(parse_status(&bad), None, "{bad:?}");
+    }
+}
+
 /// Asserts `MemTotal` in KiB, and none for a text without it or with another unit's garbage.
 #[test]
 fn the_memory_total_is_read_in_kib() {
@@ -182,6 +218,39 @@ fn the_disk_bytes_of_a_process_are_read_from_its_io_file() {
     );
     put(proc, "7/io", "read_bytes: 4096\nwrite_bytes: 8192\n");
     assert_eq!(read_io_in(proc, 7), Ok((4096, 8192)));
+}
+
+/// Asserts that the memory of a process is read from its status file, and that a missing file, an
+/// unreadable one (a directory) and one without the lines are each an error naming the file, in
+/// full; and that this process's own status can be read.
+#[test]
+fn the_memory_of_a_process_is_read_from_its_status_file() {
+    let dir = TestDir::under(std::env::temp_dir(), "procfs-status");
+    let proc = dir.path();
+    let shown = proc.display();
+    assert_eq!(
+        read_status_in(proc, 7).unwrap_err(),
+        format!("{shown}/7/status: {NO_SUCH}")
+    );
+    put(proc, "7/status", "Name:\ttierstore\n");
+    assert_eq!(
+        read_status_in(proc, 7).unwrap_err(),
+        format!("{shown}/7/status has no RssAnon, VmRSS, VmHWM and Threads")
+    );
+    put(proc, "7/status", STATUS);
+    assert_eq!(read_status_in(proc, 7).unwrap().threads, 642);
+    std::fs::create_dir_all(proc.join("8/status")).unwrap();
+    assert!(
+        read_status_in(proc, 8)
+            .unwrap_err()
+            .starts_with(&format!("{shown}/8/status: "))
+    );
+    assert!(read_status(std::process::id()).unwrap().threads >= 1);
+    assert!(
+        read_status(u32::MAX)
+            .unwrap_err()
+            .starts_with("/proc/4294967295/status: ")
+    );
 }
 
 /// Asserts that the counters of a device are read from the diskstats file, and that a file that
