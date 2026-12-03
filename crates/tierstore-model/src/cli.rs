@@ -1,10 +1,13 @@
 //! The command line of `tierstore-model`: run named scenarios and print the verdicts.
 
-use crate::scenarios::{Expect, Row, Scenario, ablation, all, matrix, run, trace_of, verdict};
+use crate::scenarios::{
+    Expect, Row, Scenario, ablation, all, matrix, newput_sweep, run, trace_of, verdict,
+};
 use std::io::Write;
 
 /// Run the scenarios named in `args` (`all`, `heavy`, or ids; `-v` prints every trace;
-/// `list`, `literal`, `corrected`, `ablation`; `trace <id> <literal|corrected> <rule>`).
+/// `list`, `literal`, `corrected`, `ablation`, `newput-sweep`; `trace <id> <literal|corrected>
+/// <rule>`).
 /// Returns false if any verdict is not the required one.
 pub fn run_cli(args: &[String], out: &mut dyn Write) -> std::io::Result<bool> {
     let verbose = args.iter().any(|a| a == "-v");
@@ -49,6 +52,13 @@ pub fn run_cli(args: &[String], out: &mut dyn Write) -> std::io::Result<bool> {
     }
     if names.iter().any(|n| *n == "ablation") {
         return write_ablation(out, &ablation());
+    }
+    if names.iter().any(|n| *n == "newput-sweep") {
+        for sc in newput_sweep() {
+            write!(out, "newput ")?;
+            ok &= write_verdict(out, &sc, verbose)?;
+        }
+        return Ok(ok);
     }
     for sc in all() {
         if wanted(&names, &sc) {

@@ -71,7 +71,7 @@ async fn a_call_sends_the_request_and_answers_with_the_reply() {
     assert_eq!(
         sent,
         [(
-            "/jobscheduler.provider.v1.MountProvider/Mount".to_owned(),
+            "/tierstore.mount.v1.MountProvider/Mount".to_owned(),
             frame(&request.encode_to_vec())
         )]
     );
@@ -86,7 +86,7 @@ async fn arguments_that_are_not_the_request_are_refused_before_a_call() {
         .await
         .unwrap_err();
     assert!(
-        refused.starts_with("the arguments are not a jobscheduler.provider.v1.MountRequest: "),
+        refused.starts_with("the arguments are not a tierstore.mount.v1.MountRequest: "),
         "{refused}"
     );
     assert!(calls.lock().unwrap().is_empty());
@@ -129,7 +129,7 @@ async fn an_answer_that_is_not_the_protocols_is_named() {
     let (_dir, socket, _) = provider(Reply::Ok(frame(&[0xff])));
     let refused = call(&mount(), source(), &socket, BOUND).await.unwrap_err();
     assert!(
-        refused.starts_with("an answer that is not a jobscheduler.provider.v1.MountResponse: "),
+        refused.starts_with("an answer that is not a tierstore.mount.v1.MountResponse: "),
         "{refused}"
     );
 }

@@ -10,10 +10,11 @@ use crate::explore::Succ;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Cop {
     Idle,
-    /// Hot HEAD for a `DIRTY` marker; `g` is its `gone`.
+    /// Hot HEAD for a `DIRTY` marker; `g` is its `gone`, `p` the put it names (0: none).
     Head {
         a: u8,
         g: bool,
+        p: u8,
     },
     Cold {
         a: u8,
@@ -91,10 +92,22 @@ pub enum Cop {
 pub enum Ev {
     Idle,
     Lock,
-    Head { n: u8 },
-    Cold { n: u8, h: u8 },
-    Del { n: u8 },
-    Rel { n: u8, k: u8 },
+    Head {
+        n: u8,
+    },
+    Cold {
+        n: u8,
+        h: u8,
+    },
+    /// The hot DELETE (or stub write) of the object `h` the compare found.
+    Del {
+        n: u8,
+        h: u8,
+    },
+    Rel {
+        n: u8,
+        k: u8,
+    },
     RelDel,
 }
 
@@ -147,7 +160,7 @@ impl Ld {
             Cop::Idle | Cop::Del | Cop::Fin => {}
         }
         match &mut self.ev {
-            Ev::Head { n } | Ev::Cold { n, .. } | Ev::Del { n } | Ev::Rel { n, .. } => f(n),
+            Ev::Head { n } | Ev::Cold { n, .. } | Ev::Del { n, .. } | Ev::Rel { n, .. } => f(n),
             Ev::Idle | Ev::Lock | Ev::RelDel => {}
         }
     }
@@ -167,6 +180,8 @@ impl Marks {
                     Pc::G1 { m, c: cc } => m != 0 || cc != 0,
                     // The cold page was read, the marker of the cold-only key is read next.
                     Pc::L3 { .. } => true,
+                    // The marker page and the cold page of a list that missed hot.
+                    Pc::Lw { m, c: cc } => m != 0 || cc != 0,
                     // A create-only put re-checking before its 412 or 409.
                     Pc::Rc | Pc::RcH => true,
                     // Its object write was refused: the re-check follows the marker write.
@@ -243,7 +258,10 @@ impl Marks {
             };
             match x.to {
                 Ok(mut ns) => {
-                    let changed = (ns.hot != s.hot) | (ns.cold != s.cold) | (ns.mk != s.mk);
+                    let changed = (ns.hot != s.hot)
+                        | (ns.stub != s.stub)
+                        | (ns.cold != s.cold)
+                        | (ns.mk != s.mk);
                     if !changed {
                         continue;
                     }
@@ -308,14 +326,25 @@ impl Marks {
         }
     }
 
-    fn mk(&self, st: St, gone: bool, dirty: bool, why: Why, owner: u8, ver: u8) -> Mk {
+    /// A marker the leader writes; it owes cold a copy only as `DIRTY`. `prev` is the marker a
+    /// CAS replaces: its `put` is kept with `cas_keeps_put` (4.2); a create (`None`) names none.
+    fn mk(&self, st: St, gone: bool, why: Why, owner: u8, ver: u8, prev: Option<Mk>) -> Mk {
         Mk {
             st,
             gone,
-            dirty,
+            dirty: st == St::Dirty,
             why,
             owner,
             ver,
+            put: self.kept_put(prev),
+        }
+    }
+
+    /// The `put` a CAS over `prev` writes: kept with `cas_keeps_put`, else dropped.
+    fn kept_put(&self, prev: Option<Mk>) -> u8 {
+        match prev {
+            Some(m) if self.cfg.cas_keeps_put => m.put,
+            _ => 0,
         }
     }
 
@@ -330,6 +359,7 @@ impl Marks {
                     St::Dirty => Some(Cop::Head {
                         a: m.ver,
                         g: m.gone,
+                        p: m.put,
                     }),
                     St::Want => Some(Cop::CbLock { a: m.ver }),
                     St::Lock if self.owner_dead(s, m.owner) && self.cfg.flaw != Flaw::NoReap => {
@@ -372,8 +402,17 @@ impl Marks {
                     );
                 }
             }
-            Cop::Head { a, g } => self.emit(s, out, Marks::act(w, "hot HEAD"), true, |ns| {
-                ns.ld.cop = if ns.hot != 0 {
+            Cop::Head { a, g, p } => self.emit(s, out, Marks::act(w, "hot HEAD"), true, |ns| {
+                // 4.2: a marker naming a put whose object hot does not show is held as an orphan
+                // until orphan_after (no put's object write can still land), then copied.
+                let waits = self.cfg.pending_check
+                    && p != 0
+                    && ns.hot != p
+                    && !self.cfg.puts_unbounded
+                    && self.put_object_pending(ns);
+                ns.ld.cop = if ns.hot != 0 && waits {
+                    Cop::Idle
+                } else if ns.hot != 0 {
                     Cop::Cold { a, h: ns.hot, g }
                 } else if g {
                     Cop::GDel { a }
@@ -461,6 +500,7 @@ impl Marks {
                             why: m.why,
                             owner: me,
                             ver,
+                            put: 0,
                         })?;
                         ns.ld.cop = Cop::Del;
                     } else {
@@ -586,6 +626,7 @@ impl Marks {
                             why: m.why,
                             owner: me,
                             ver,
+                            put: 0,
                         })?;
                         ns.ld.cop = Cop::Del;
                     } else {
@@ -602,6 +643,7 @@ impl Marks {
                 |ns| {
                     if let Some(m) = ns.mk.filter(|m| m.ver == a) {
                         let ver = ns.fresh();
+                        let put = self.kept_put(Some(m));
                         let (st, gone) = match k {
                             0 => (St::Dirty, false),
                             1 => (St::Dirty, true),
@@ -615,6 +657,7 @@ impl Marks {
                             why: m.why,
                             owner: me,
                             ver,
+                            put,
                         })?;
                         if st == St::Clearing {
                             ns.ld.cop = Cop::Del;
@@ -645,9 +688,9 @@ impl Marks {
                 |ns| {
                     if self.cfg.flaw == Flaw::CopyBackNoLock {
                         ns.ld.cop = Cop::CbHead { n: 0 };
-                    } else if ns.mk.is_some_and(|m| m.ver == a) {
+                    } else if let Some(m) = ns.mk.filter(|m| m.ver == a) {
                         let ver = ns.fresh();
-                        ns.mk_put(self.mk(St::Lock, false, false, Why::CopyBack, me, ver))?;
+                        ns.mk_put(self.mk(St::Lock, false, Why::CopyBack, me, ver, Some(m)))?;
                         ns.ld.cop = Cop::CbHead { n: ver };
                     } else {
                         ns.ld.cop = Cop::Idle;
@@ -696,13 +739,14 @@ impl Marks {
                 Marks::act(w, "copy-back: release the lock (CAS)"),
                 true,
                 |ns| {
-                    if ns.mk.is_some_and(|m| m.ver == n) {
+                    if let Some(m) = ns.mk.filter(|m| m.ver == n) {
                         let ver = ns.fresh();
+                        let prev = Some(m);
                         if k == 2 {
-                            ns.mk_put(self.mk(St::Clearing, false, false, Why::CopyBack, me, ver))?;
+                            ns.mk_put(self.mk(St::Clearing, false, Why::CopyBack, me, ver, prev))?;
                             ns.ld.cop = Cop::Del;
                         } else {
-                            ns.mk_put(self.mk(St::Dirty, false, true, Why::CopyBack, me, ver))?;
+                            ns.mk_put(self.mk(St::Dirty, false, Why::CopyBack, me, ver, prev))?;
                             ns.ld.cop = Cop::Idle;
                         }
                     } else {
@@ -745,7 +789,7 @@ impl Marks {
                 |ns| {
                     if ns.mk.is_none() {
                         let ver = ns.fresh();
-                        ns.mk_put(self.mk(St::Lock, false, false, Why::Evict, me, ver))?;
+                        ns.mk_put(self.mk(St::Lock, false, Why::Evict, me, ver, None))?;
                         ns.ld.ev = Ev::Head { n: ver };
                     } else {
                         ns.ld.ev = Ev::Idle;
@@ -762,7 +806,7 @@ impl Marks {
                     ns.ld.ev = if h == 0 {
                         Ev::Rel { n, k: 2 }
                     } else if ns.cold == h {
-                        Ev::Del { n }
+                        Ev::Del { n, h }
                     } else {
                         Ev::Rel { n, k: 0 }
                     };
@@ -770,14 +814,24 @@ impl Marks {
                 })
             }
             // evict_min_age: the object (and its cold copy) are old enough that no request that
-            // started before them is still running.
+            // started before them is still running. With stubs no create-only put reads cold (the
+            // stub answers for it: A21 has nothing left to guard), and with `cond_evict` a put that
+            // lands after the compare makes the If-Match write fail.
             Ev::Del { .. }
                 if self.cfg.flaw != Flaw::NoEvictMinAge
-                    && (s.young != 0 || self.put_object_pending(s)) => {}
-            Ev::Del { n } => self.emit(
+                    && ((s.young != 0 && !self.cfg.stubs)
+                        || (self.put_object_pending(s) && !self.cfg.cond_evict)) => {}
+            Ev::Del { n, h } => self.emit(
                 s,
                 out,
-                Marks::act(w, "hot DELETE (plain) under the lock"),
+                Marks::act(
+                    w,
+                    if self.cfg.stubs {
+                        "write the stub over the compared object (If-Match its tag with cond_evict) under the lock"
+                    } else {
+                        "hot DELETE (plain, or If-Match the compared tag with cond_evict) under the lock"
+                    },
+                ),
                 true,
                 |ns| {
                     if self.cfg.a8
@@ -789,7 +843,13 @@ impl Marks {
                             "A8 hot DELETE by the evictor without a live lock on the key".into(),
                         );
                     }
+                    if self.cfg.cond_evict && ns.hot != h {
+                        // A put landed after the compare: hot is not a copy of cold any more.
+                        ns.ld.ev = Ev::Rel { n, k: 0 };
+                        return Ok(());
+                    }
                     ns.hot = 0;
+                    ns.stub = self.cfg.stubs;
                     ns.ld.ev = if n == 0 {
                         Ev::Idle
                     } else {
@@ -804,13 +864,14 @@ impl Marks {
                 Marks::act(w, "release the lock (CAS)"),
                 true,
                 |ns| {
-                    if ns.mk.is_some_and(|m| m.ver == n) {
+                    if let Some(m) = ns.mk.filter(|m| m.ver == n) {
                         let ver = ns.fresh();
+                        let prev = Some(m);
                         if k == 2 {
-                            ns.mk_put(self.mk(St::Clearing, false, false, Why::Evict, me, ver))?;
+                            ns.mk_put(self.mk(St::Clearing, false, Why::Evict, me, ver, prev))?;
                             ns.ld.ev = Ev::RelDel;
                         } else {
-                            ns.mk_put(self.mk(St::Dirty, false, true, Why::Evict, me, ver))?;
+                            ns.mk_put(self.mk(St::Dirty, false, Why::Evict, me, ver, prev))?;
                             ns.ld.ev = Ev::Idle;
                         }
                     } else {
@@ -856,10 +917,10 @@ impl Marks {
                         ns.mk_put(self.mk(
                             St::Dirty,
                             false,
-                            true,
                             Why::Overwrite,
                             s.ld.owner(),
                             ver,
+                            None,
                         ))?;
                     }
                     ns.ld.sw = Sw::Idle;

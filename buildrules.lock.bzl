@@ -6,7 +6,7 @@ RUSTC = "1.95.0"
 TARGET = "x86_64-unknown-linux-gnu"
 CARGO_LOCK_SHA256 = "4862e1fd9d8ee82814dbd24256050e9c4fefc223e17ca171d567b5cd062de8a4"
 MANIFEST_SHA256 = {
-    "Cargo.toml": "972d93037b19d2e3da85ecc10bb4e57d34923250c18c3f4a36432e5da7870ba5",
+    "Cargo.toml": "72deb7cd31fcbae7f23e6641afdde5db03fe64ae9bf62057be7fac63e4408fd5",
     "crates/compat/Cargo.toml": "27608ece8658afbf5b8363535e31f84663767b21fd54ac9afc1fc171627f39ec",
     "crates/coverage-gate/Cargo.toml": "bb00915e8794b425cba2f2a40d749eecc891c65939d260904969d052ac138b95",
     "crates/fsbench/Cargo.toml": "e6b927e5ad2d2127014fb0e339f0eeb4c854ff4a846ab16680cdca255aeba75e",
@@ -37,7 +37,7 @@ MANIFEST_SHA256 = {
     "crates/tierstore-store-api/Cargo.toml": "d188e26ffcd4ab55f2d4375eeceebf0a42b1845968fe04e6dcdf738ce39123cd",
     "crates/tierstore-testkit/Cargo.toml": "2c053e92698f7d164e9e8d4b79b0cc410a0c1f57d4755f2b9a32245d249d2301",
     "crates/tierstore-tree/Cargo.toml": "a8fa7ac10ffa39cf3c75d4119c93756831be3171408c0196dc3a78ef67f181bc",
-    "crates/tierstore-trees-api/Cargo.toml": "4b8990bf0ca4b6ed4733ef744206d7a87dcec968d66706b09c4f14c26b4c6a76",
+    "crates/tierstore-trees-api/Cargo.toml": "a5271d00053bcaffe7f990d4e0c13539e3b9b115618869866270c4d938d7a7d6",
     "crates/tierstore/Cargo.toml": "4522b0831debcc7cca5787bdbc0a792174b8f433c4f2c547e300bad18e5962d2",
     "crates/tsfuse/Cargo.toml": "14e6506fc7c08fe6821f97d381f45b78987ba43c73452bf4992226097c73ebf3",
     "crates/xtask/Cargo.toml": "c41955a9c927ade049d51e3ae8f6a6e4ed2329fefded0c73ec4c541e35499685",

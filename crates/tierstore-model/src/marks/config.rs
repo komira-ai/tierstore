@@ -225,6 +225,32 @@ pub struct Cfg {
     /// Fix, 5.2: a holder whose hot DELETE ended unknown keeps its lock until the call can no
     /// longer land (a margin longer than the store's request lifetime), then releases.
     pub timeout_keeps_lock: bool,
+    /// Fix, 5.8 (counterexample 3 of `docs/design/hot-tier-at-store-speed.md` 4.4): a LIST reads
+    /// the hot page first and only then the marker page beside the cold page, the order a GET
+    /// reads in. Off, the marker page is read beside the hot page, before it.
+    pub list_hot_first: bool,
+    /// `hot-tier-at-store-speed.md` 4.1 and 5: a plain put writes its object with no condition
+    /// beside a create-only marker that names it (`put`), with nothing read before; a create-only
+    /// put writes its object create-only beside the same marker, and the hot store's answer alone
+    /// decides whether the key exists.
+    pub one_wave: bool,
+    /// 4.2: the copier does not clear a `DIRTY` marker that names a put whose object hot does not
+    /// show; it waits as for an orphan (`orphan_after`), then copies what hot holds.
+    pub pending_check: bool,
+    /// 4.2: every CAS of the marker but the copier's to `CLEARING` keeps the `put` it names (the
+    /// bump, a lock taken by CAS, a release, a reap).
+    pub cas_keeps_put: bool,
+    /// 4.3: a client delete's hot DELETE is `If-Match` on what its HEAD under the lock found (the
+    /// object, or the stub): a put that landed since makes it fail, and the delete still answers
+    /// 204 and releases `DIRTY` with `gone`.
+    pub cond_delete: bool,
+    /// 4.3: the eviction's hot DELETE (or stub write) is `If-Match` on the tag it compared: a put
+    /// that landed since makes it fail, and the evictor releases `DIRTY`.
+    pub cond_evict: bool,
+    /// 5: the eviction replaces the hot object with a stub instead of deleting it, so every key
+    /// only cold holds has one; a create-only write is refused by a stub as by an object, reads
+    /// and lists take a stub for a hot miss, and a delete removes it.
+    pub stubs: bool,
     /// Assertion A8 on or off (off: the run shows the damage rather than the call).
     pub a8: bool,
     pub max_states: usize,
@@ -261,6 +287,13 @@ impl Cfg {
             put_reasserts_marker: false,
             timeouts: false,
             timeout_keeps_lock: false,
+            list_hot_first: false,
+            one_wave: false,
+            pending_check: false,
+            cas_keeps_put: false,
+            cond_delete: false,
+            cond_evict: false,
+            stubs: false,
             a8: true,
             max_states: 30_000_000,
         }
