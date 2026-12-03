@@ -4,6 +4,7 @@
 //! <path>/obj/<aa>/<bb>/<hex>        the raw bytes of an object, mode 0444
 //! <path>/obj/<aa>/<bb>/<hex>.meta   JSON: the key, the size, the SHA-256 of the bytes, the tag
 //! <path>/.stage/                    fills in progress; emptied at start, never served
+//! <path>/index                      the saved index, which a start loads in place of the scan
 //! ```
 //!
 //! The sidecar's `origin` says whether the bytes are the upstream object of the key (the default,
@@ -315,6 +316,22 @@ fn whole(root: &Path, path: &Path) -> Option<Found> {
         sidecar,
         used,
     })
+}
+
+/// The object `hex` under `root` as the scan reads it, if it is whole: its data file and its
+/// manifest are there, and the manifest reads and says the size the file has.
+pub(super) fn found_at(root: &Path, hex: &str) -> Option<Found> {
+    whole(root, &data_path(root, hex))
+}
+
+/// The names of the data files in the directory of objects `leaf`, unchecked; none if it cannot
+/// be read.
+pub(super) fn data_names(leaf: &Path) -> Vec<String> {
+    let names = children(leaf, |_| true)
+        .into_iter()
+        .filter(|path| !is_sidecar(path));
+    let names = names.filter_map(|path| Some(path.file_name()?.to_str()?.to_owned()));
+    names.filter(|name| is_digest(name)).collect()
 }
 
 /// Whether `path` is the name of a sidecar.

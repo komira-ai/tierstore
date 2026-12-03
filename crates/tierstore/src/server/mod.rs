@@ -473,6 +473,7 @@ mod server_config;
 mod server_tests;
 #[cfg(test)]
 mod slow_reader_tests;
+mod start_times;
 mod stop_watcher;
 #[cfg(test)]
 mod stream_put_tests;

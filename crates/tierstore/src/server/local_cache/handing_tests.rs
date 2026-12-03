@@ -62,6 +62,8 @@ async fn the_old_starts_no_cache_write_after_ready() {
     assert_eq!(old.mode(), Mode::ReadOnly);
     assert!(modes.has_changed().unwrap());
     assert_eq!(*modes.borrow_and_update(), Mode::ReadOnly);
+    // The end of the writes writes the saved index for the successor, once: before the miss.
+    old.writes_ended().await;
     age(&rig.config.path);
     let before = tree(&rig.config.path);
     assert_eq!(old.get("cas/a", None).await.unwrap().as_ref(), b"a miss");
