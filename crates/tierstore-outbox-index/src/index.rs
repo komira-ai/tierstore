@@ -331,10 +331,9 @@ impl OutboxIndex {
     /// [`IndexError::MoveIntoCompactedLane`] for a move into the compacted lane itself.
     pub fn finish_compaction(
         &mut self,
-        moves: impl IntoIterator<Item = (Seq, Location)>,
+        moves: Vec<(Seq, Location)>,
     ) -> Result<Option<LaneId>, IndexError> {
         let lane = self.compacting.ok_or(IndexError::NoCompaction)?;
-        let moves: Vec<(Seq, Location)> = moves.into_iter().collect();
         if let Some((seq, _)) = moves.iter().find(|(_, to)| to.lane == lane) {
             return Err(IndexError::MoveIntoCompactedLane { seq: *seq, lane });
         }

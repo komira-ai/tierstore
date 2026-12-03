@@ -76,7 +76,7 @@ fn a_lane_file_is_freed_when_its_records_pass_and_compacted_when_few_remain() {
         }
     );
     assert_eq!(
-        ix.finish_compaction([(Seq(4), at(3, 100, 4_000))]),
+        ix.finish_compaction(vec![(Seq(4), at(3, 100, 4_000))]),
         Ok(Some(LaneId(2)))
     );
     assert_eq!(
@@ -388,7 +388,7 @@ fn one_lane_is_compacted_at_a_time_and_is_not_freed_before_its_compaction_ends()
     assert_eq!(ix.pass(Seq(1)), Ok(None));
     // The compaction ends with its write forward of the record dead: the lane is freed now.
     assert_eq!(
-        ix.finish_compaction([(Seq(1), at(3, 0, 10))]),
+        ix.finish_compaction(vec![(Seq(1), at(3, 0, 10))]),
         Ok(Some(LaneId(1)))
     );
     assert_eq!(ix.get(Seq(1)), None);
@@ -409,7 +409,7 @@ fn a_record_that_passed_or_started_copying_during_compaction_stays_where_it_was(
 
     assert_eq!(ix.pass(Seq(1)), Ok(None));
     assert_eq!(ix.start_copy(Seq(2)), Ok(at(1, 20, 10)));
-    let moves = [
+    let moves = vec![
         (Seq(1), at(3, 10, 10)),
         (Seq(2), at(3, 20, 10)),
         (Seq(3), at(3, 30, 10)),
@@ -435,13 +435,16 @@ fn a_record_that_passed_or_started_copying_during_compaction_stays_where_it_was(
 #[test]
 fn a_compaction_not_planned_or_moving_into_its_own_lane_is_refused_and_moves_nothing() {
     let mut ix = index();
-    assert_eq!(ix.finish_compaction([]), Err(IndexError::NoCompaction));
+    assert_eq!(
+        ix.finish_compaction(Vec::new()),
+        Err(IndexError::NoCompaction)
+    );
     ix.insert(put("a", 1, at(1, 0, 10))).unwrap();
     ix.insert(put("b", 2, at(1, 10, 10))).unwrap();
     ix.seal(LaneId(1), 1_600).unwrap();
     assert_eq!(ix.plan_compaction().map(|c| c.lane), Some(LaneId(1)));
     assert_eq!(
-        ix.finish_compaction([(Seq(1), at(2, 0, 10)), (Seq(2), at(1, 20, 10))]),
+        ix.finish_compaction(vec![(Seq(1), at(2, 0, 10)), (Seq(2), at(1, 20, 10))]),
         Err(IndexError::MoveIntoCompactedLane {
             seq: Seq(2),
             lane: LaneId(1),
@@ -452,7 +455,7 @@ fn a_compaction_not_planned_or_moving_into_its_own_lane_is_refused_and_moves_not
     // The compaction is still planned; ended with nothing moved, the lane stays and is planned
     // again.
     assert_eq!(ix.plan_compaction(), None);
-    assert_eq!(ix.finish_compaction([]), Ok(None));
+    assert_eq!(ix.finish_compaction(Vec::new()), Ok(None));
     assert_eq!(ix.plan_compaction().map(|c| c.lane), Some(LaneId(1)));
 }
 
