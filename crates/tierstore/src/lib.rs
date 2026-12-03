@@ -210,6 +210,9 @@ mod memory;
 mod metrics;
 #[cfg(test)]
 mod metrics_names_tests;
+mod outbox_copier;
+#[cfg(test)]
+mod outbox_copier_tests;
 mod put_digests;
 mod put_sha256;
 #[cfg(test)]
