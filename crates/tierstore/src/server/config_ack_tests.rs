@@ -242,7 +242,9 @@ fn an_order_names_a_group_and_may_not_be_empty() {
 /// Asserts what `[local_cache.outbox]` needs: `write_through = true` (a build node that does not
 /// take writes is refused naming the table; a storage node with a cache takes writes whether or
 /// not it says so), a `path` and a `budget`, a budget above zero, and an absolute path that is not
-/// the cache directory, inside it or around it; and that a table with all of them loads.
+/// the cache directory, inside it or around it; and that a table with all of them loads, as it
+/// does beside a cache directory given relative to where the node starts, which it cannot be
+/// compared with.
 #[test]
 fn an_outbox_needs_write_through_a_path_apart_from_the_cache_and_a_budget() {
     let good = "path = \"/o\"\nbudget = \"1GiB\"";
@@ -286,6 +288,14 @@ fn an_outbox_needs_write_through_a_path_apart_from_the_cache_and_a_budget() {
     }
     let beside = "path = \"/cache-outbox\"\nbudget = 10";
     assert_eq!(loads(&with_outbox(BUILD, beside)), Ok(()));
+    // A build node may name its cache directory relative to where it starts, which no absolute
+    // outbox path can be compared with: the table is taken, even with the path the cache would
+    // have from the root.
+    let relative = BUILD.replacen("path          = \"/c\"", "path          = \"c\"", 1);
+    assert_ne!(relative, BUILD);
+    for outbox in [good, "path = \"/c\"\nbudget = 10"] {
+        assert_eq!(loads(&with_outbox(&relative, outbox)), Ok(()), "{outbox}");
+    }
 }
 
 /// Asserts the warnings of a file with the new keys: this release knows `ack`, `writers` and
