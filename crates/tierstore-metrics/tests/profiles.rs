@@ -4,10 +4,10 @@
 //!
 //! Examples: a LATER storage node (hot store on an NVMe device, cold store on 15 hard drives,
 //! peer service, S3 front; two peers, `hot.replicas = 3`, `4+4`); a LATER build node (node
-//! cache, fetch engine over the cluster's 48 drives, FUSE front, Prepare provider); a NOW
-//! combined node (every component but the NFS front: two SMR drives and a hot SSD partition,
-//! five peers, `hot.replicas = 2`, `replicas = 2` before the conversion and `4+2` after); a macOS
-//! build node (node cache, fetch engine, NFS front, Prepare provider).
+//! cache, fetch engine over the cluster's 48 drives, FUSE front, Prepare provider and the first
+//! touches of its trees); a NOW combined node (every component but the NFS front: two SMR drives
+//! and a hot SSD partition, five peers, `hot.replicas = 2`, `replicas = 2` before the conversion
+//! and `4+2` after); a macOS build node (node cache, fetch engine, NFS front, Prepare provider).
 //!
 //! Catches: a family registered by a component that was not enabled, or missing when its
 //! component is; a family shared by two components registered twice; a drive family seeded with
@@ -63,6 +63,7 @@ fn read_path(m: &Metrics, cluster: Vec<DriveId>) {
     let _ = m.fetch_engine(&FetchEngineConfig { drives: cluster });
     let _ = m.fuse_front();
     let _ = m.prepare_provider();
+    let _ = m.first_touch();
 }
 
 fn later_storage() -> Metrics {
@@ -156,6 +157,9 @@ fn each_process_has_the_families_of_the_components_it_enabled() {
         !s.contains("tierstore_fuse_requests_total") && !s.contains("tierstore_part_net_seconds")
     );
     assert!(b.contains("tierstore_fuse_requests_total") && b.contains("tierstore_verify_seconds"));
+    assert!(
+        b.contains("tierstore_first_touch_total") && !s.contains("tierstore_first_touch_total")
+    );
     assert!(!b.contains("tierstore_cold_stripes") && !b.contains("tierstore_store_puts_total"));
     for m in [&bare, &storage, &build, &combined] {
         let families = m.families();

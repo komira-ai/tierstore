@@ -1,15 +1,18 @@
 //! The binary the units run, on a host where hostkeeper keeps every package closed to every user
 //! but root: the template runs the copy at `SERVICE_BINARY`, which `cutover`, `rollback` and
-//! `restore` make the binary of the release `current` names before they start an instance, and
-//! which a first install's rollback and `uninstall` remove. The fake's instance runs the
-//! template's program as the service account, which reaches only that copy.
+//! `restore` make the binary of the release `current` names before they start an instance, which
+//! the unit's own root `ExecStartPre=` makes it at every start (a restart, a crash or a reboot
+//! with no hook step runs the release `current` names), and which a first install's rollback and
+//! `uninstall` remove. The fake's instance runs the template's program as the service account,
+//! which reaches only that copy.
 
 use std::path::PathBuf;
 
 use crate::server::update_hook::{Instance, Params, Reason, SERVICE_BINARY, Step, UnitState};
 
 use super::fake::{
-    CONFIG, NEW, OLD, SystemdFake, assert_failed, assert_ok, params, params_with, unit_program,
+    CONFIG, NEW, NEWER, OLD, SystemdFake, assert_failed, assert_ok, params, params_with,
+    unit_program, version_of,
 };
 
 use Step::{Cutover, Prepare, Restore, Rollback, Uninstall, Verify};
@@ -27,17 +30,72 @@ fn release(path: &str) -> Option<PathBuf> {
 }
 
 /// Asserts that the template the package ships runs the copy at `SERVICE_BINARY`, and that an
-/// instance whose copy is not there does not start, as on a host whose packages only root may
-/// enter. Catches a template that runs the binary inside the package, which the service account
-/// cannot reach.
+/// instance whose copy is gone starts all the same, on the binary of the release `current`
+/// names, which the unit's own `ExecStartPre=` puts there; with `current` naming no release the
+/// instance does not start. Catches a template that runs the binary inside the package, which the
+/// service account cannot reach, and a unit that starts only on a copy the hook put there.
 #[test]
-fn the_template_runs_the_copy_and_an_instance_without_it_does_not_start() {
+fn the_template_runs_the_copy_and_puts_currents_binary_there_at_each_start() {
     assert_eq!(unit_program(), SERVICE_BINARY);
     let fake = SystemdFake::installed();
     fake.set_installed(None);
     fake.reboot();
+    assert_eq!(fake.serving(), Some(Instance::B));
+    assert_eq!(fake.snapshot().installed, release(OLD));
+    assert!(fake.binary_acts().is_empty());
+
+    let fake = SystemdFake::installed();
+    fake.set_installed(None);
+    fake.set_current(None);
+    fake.reboot();
     assert_eq!(fake.peek(Instance::A), UnitState::Failed);
+    assert_eq!(fake.peek(Instance::B), UnitState::Failed);
     assert!(fake.running().is_empty());
+}
+
+/// Asserts that a restart of either unit with no hook step, after hostkeeper's link `current`
+/// moved to another release (a force), runs the release `current` names, and that the instance
+/// that serves in the end is the one restarted. Catches a unit that runs the copy the last hook
+/// step left, which is the release before the force.
+#[test]
+fn a_hookless_restart_of_either_unit_runs_the_release_current_names() {
+    for instance in Instance::ALL {
+        let fake = SystemdFake::installed();
+        fake.set_current(Some(NEWER));
+        fake.restart(instance);
+        assert_eq!(fake.serving(), Some(instance));
+        assert_eq!(fake.snapshot().installed, release(NEWER));
+        let end = fake.snapshot();
+        let unit = end.units.iter().find(|(i, ..)| *i == instance).unwrap();
+        assert_eq!((unit.1, &unit.2), (UnitState::Active, &release(NEWER)));
+        // No step of the hook ran: the unit did it all.
+        assert!(fake.binary_acts().is_empty(), "{:?}", fake.binary_acts());
+        assert!(fake.actions().is_empty());
+    }
+}
+
+/// Asserts that a start whose file the release `current` names refuses does not run, and leaves
+/// the instance that serves alone: the second `ExecStartPre=` fails before the program starts, so
+/// the other instance is never asked for its sockets. Catches a start that stops the serving
+/// instance, or takes its sockets, before the file is checked.
+#[test]
+fn a_start_whose_file_the_current_release_refuses_leaves_the_serving_instance_alone() {
+    let fake = SystemdFake::installed();
+    fake.set_current(Some(NEWER));
+    fake.set_refusal(NEWER, "unknown key");
+    fake.restart(Instance::B);
+    assert_eq!(fake.peek(Instance::B), UnitState::Failed);
+    assert_eq!(fake.serving(), Some(Instance::A));
+    assert_eq!(fake.snapshot().units[0].2, release(OLD));
+    assert!(
+        fake.log()
+            .iter()
+            .any(|line| line.starts_with("failed b:") && line.contains("unknown key")),
+        "{:?}",
+        fake.log()
+    );
+    // The gauge of the serving instance still names the release before the force.
+    assert_eq!(fake.serving_version(), Some(version_of(OLD)));
 }
 
 /// Asserts that a hand-over puts the staged release's binary in place before it starts the new
@@ -170,15 +228,16 @@ fn a_first_install_rollback_removes_the_binary() {
 }
 
 /// Asserts that the boot step puts the binary of the release its params name (the current one)
-/// in place before it starts the recorded instance, whatever copy was there, and that a host with
-/// nothing recorded gets no binary. Catches a reboot that starts the instance on a stale copy.
+/// in place before it starts the recorded instance, whatever copy was there (the hook's own put,
+/// beside the one the unit's `ExecStartPre=` makes at each start), and that a host with nothing
+/// recorded gets no binary. Catches a boot step that leaves the instance on a stale copy.
 #[test]
 fn restore_puts_the_current_binary_in_place_before_it_starts_the_instance() {
     let fake = SystemdFake::installed();
     let p = params(NEW, Some(OLD));
     fake.complete(&p);
-    fake.set_installed(Some(OLD));
     fake.reboot();
+    fake.set_installed(Some(OLD));
     let before = fake.binary_acts().len();
     assert_ok(&fake.run(Restore, &p));
     assert_eq!(

@@ -66,6 +66,7 @@ pub(super) struct EntryLock {
 /// there. The caller syncs the root, which a made directory is an entry of. `reached` is called
 /// once, on the blocking thread, just before the wait for the lock begins. The wait is on a
 /// thread of the blocking pool, so that it holds up no task.
+#[cfg(test)]
 pub(super) async fn take(
     dir: PathBuf,
     reached: impl FnOnce() + Send + 'static,
@@ -74,8 +75,9 @@ pub(super) async fn take(
     waiting.await.map_err(|why| Error::Other(why.to_string()))?
 }
 
-/// Makes `dir` if it is not there, opens its lock file and waits for the lock on it.
-fn lock(dir: &Path, reached: impl FnOnce()) -> Result<EntryLock, Error> {
+/// Makes `dir` if it is not there, opens its lock file and waits for the lock on it. It blocks:
+/// the caller is on a thread of the blocking pool.
+pub(super) fn lock(dir: &Path, reached: impl FnOnce()) -> Result<EntryLock, Error> {
     match std::fs::create_dir(dir) {
         Ok(()) => {}
         Err(why) if why.kind() == ErrorKind::AlreadyExists => {}

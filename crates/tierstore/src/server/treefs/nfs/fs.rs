@@ -7,17 +7,18 @@
 //! A file's bytes are read one of two ways:
 //!
 //! - **A file of a tree served from the read path** (`local_cache::served`; a tree placed from its
-//!   L2 sidecar on a node whose cache has `[cache]`; `docs/design/fetch-cache-serve.md` 5.6): read
-//!   through the tree's session in this process, from the entry of its pack in the in-process
-//!   entry store, by the reader protocol of 5.1 with its post-read recheck. A read whose cells are
-//!   not present awaits the engine for them, as a parked FUSE read does, and reads again when they
-//!   land; a cell evicted between the wait and the read is waited for again. A `bad` cell, a wait
-//!   answered `eio`, and a lost fill answer `NFS3ERR_IO`; a lost fill also marks the whole tree
-//!   lost, so that every later read of it answers `NFS3ERR_IO` and the sources that hold it are
-//!   failed (`tree-lost`). LOOKUP, GETATTR, ACCESS, READLINK and READDIR of such a tree answer
-//!   from the placed tree, the version 2 projection of the same L2 list, lost or not. The READ
-//!   of a file of such a tree whose session is not open yet (a tree placed before a hand-over)
-//!   opens it first, on a blocking thread.
+//!   L2 sidecar on a node with a read path, `[cache]`'s or its local cache's;
+//!   `docs/design/fetch-cache-serve.md` 5.6): read through the tree's session in this process, from
+//!   the entry of its pack in the in-process entry store, by the reader protocol of 5.1 with its
+//!   post-read recheck. A read whose cells are not present awaits the engine for them, as a parked
+//!   FUSE read does, and reads again when they land; a cell evicted between the wait and the read
+//!   is waited for again. A `bad` cell, a wait answered `eio`, and a lost fill answer `NFS3ERR_IO`;
+//!   a lost fill also marks the whole tree lost, so that every later read of it answers
+//!   `NFS3ERR_IO` and the sources that hold it are failed (`tree-lost`). LOOKUP, GETATTR, ACCESS,
+//!   READLINK and READDIR of such a tree answer from the placed tree, the version 2 projection of
+//!   the same L2 list, lost or not. The READ of a file of such a tree whose session is not open
+//!   yet (a tree placed before a hand-over) opens it first, on a blocking thread, and is answered
+//!   `NFS3ERR_IO` if it cannot be opened.
 //! - **Any other file**: from the cache file of its blob, which the core fills on the first read;
 //!   the open cache files are kept in a sharded cache.
 //!
@@ -293,7 +294,7 @@ impl TreeNfs {
             return Ok((Vec::new(), offset >= attr.size));
         }
         #[cfg(any(target_os = "macos", test))]
-        if let Some((session, node)) = self.served(id).await {
+        if let Some((session, node)) = self.served(id).await? {
             return self
                 .read_served(id, (&session, node), offset, wanted, attr.size)
                 .await;
@@ -309,18 +310,21 @@ impl TreeNfs {
 
     /// The session and the index of the file `id` if its tree is served from the read path: a
     /// session not open yet is opened on a blocking thread (`Core::served_file`), as a fill is.
+    ///
+    /// # Errors
+    /// `NFS3ERR_IO` when the session could not be opened.
     #[cfg(any(target_os = "macos", test))]
-    async fn served(&self, id: fileid3) -> Option<(Arc<Session>, NodeIndex)> {
+    async fn served(&self, id: fileid3) -> Result<Option<(Arc<Session>, NodeIndex)>, nfsstat3> {
         match self.core.served_file_now(id) {
-            Found::Open(served) => Some(served),
+            Found::Open(served) => Ok(Some(served)),
             Found::Unopened => {
                 let core = Arc::clone(&self.core);
                 tokio::task::spawn_blocking(move || core.served_file(id))
                     .await
-                    .ok()
-                    .flatten()
+                    .unwrap_or(Err(Errno::Io))
+                    .map_err(status)
             }
-            Found::Not => None,
+            Found::Not => Ok(None),
         }
     }
 

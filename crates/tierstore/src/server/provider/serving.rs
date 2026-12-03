@@ -1,16 +1,21 @@
-//! The provider's side of the trees served from the read path of `[cache]`
-//! (`local_cache::served`; `docs/design/fetch-cache-serve.md`, 4.6, 5.3, 5.6, 6 and 7), on Linux
-//! and macOS alike.
+//! The provider's side of the trees served from the read path of a build node over an S3 cold store
+//! (`[cache]`'s or its local cache's; `local_cache::served`; `docs/design/fetch-cache-serve.md`,
+//! 4.6, 5.3, 5.6, 6 and 7), on Linux and macOS alike.
 //!
 //! A tree placed from its L2 sidecar on a node whose cache has the read path is served from it:
 //! the provider tells the read path which source holds the tree, at the source's path. Unless
 //! `trees.prepare_prefetch` is `none`, the preparation then opens the tree's session (every pack
 //! held, the tree's bytes reserved from the evictor's admission) and asks the planner's ensures at
 //! class `prepare`, before the `Mount` is answered; with `none`, the first `Mount` of the tree
-//! opens the session, and nothing is ensured. A refusal of the admission is the preparation's
-//! (`Unmade`: the next `Mount` begins it again); a session that could not be opened otherwise
-//! leaves the tree to the path that serves it with no session (Prepare's reads of its files, or
-//! each file filled when first opened with `none`), said in the log.
+//! opens the session, and nothing is ensured.
+//!
+//! A tree the read path serves is read only through its session: one that could not be opened is
+//! never left to a path that serves it with no session. A `Mount` of its source is answered
+//! `UNAVAILABLE`, and the next `Mount` tries again. A list that is not an image of its tree is
+//! `read_failed`, and its sidecar is read again by a new preparation; any other failure (the
+//! admission refused the tree's bytes, a pack could not be opened, the image's file could not be
+//! made) may pass, and is `store_failed`: the preparation is begun again by the next `Mount`
+//! (`Unmade`), or, with `none`, the source stays held and the next `Mount` opens the session again.
 //!
 //! A `Mount` of a source whose tree was lost is answered `UNAVAILABLE` with a reason that begins
 //! with the cause `tree-lost`, counted as `tree_gone`, and the source is prepared again.
@@ -26,9 +31,11 @@
 //! reads the tree's L2 sidecar `cas/l2/<id>` through the cache, checks it whole against the
 //! placed tree's id, and records the source as holding it. It opens no session and asks no
 //! ensure: the first `Mount` of such a source opens the session, or the first open of one of its
-//! files in the node's mount does (`treefs/core/served.rs`). A tree with no sidecar (one placed
-//! from its list) is left to the path that serves it with no session, and remembered as one
-//! (module `missing`).
+//! files in the node's mount does (`treefs/core/served.rs`); as for any served tree, a session that
+//! cannot be opened is never left to the path with no session. A tree with no sidecar (one placed
+//! from its list) is not a tree the read path serves: it is read as before, and remembered as one
+//! with no sidecar (module `missing`). A sidecar that is refused or could not be read is not
+//! recorded either; the next pass, or the next `Mount` of the source, reads it again.
 
 use std::sync::Arc;
 
@@ -37,17 +44,54 @@ use tierstore_list::TreeListL2;
 use super::names::SourceId;
 use super::prepare::{Job, read_sidecar};
 use super::sources::{Shared, Stage};
-use crate::server::local_cache::served::ServedTrees;
+use crate::server::local_cache::Unavailable;
+use crate::server::local_cache::served::{ServeError, ServedTrees};
 
 /// What a `Mount` of a served source finds.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Mounted {
     /// The source is served from its session, or not served from the read path.
     Ready,
-    /// The source was failed with this cause: its tree is lost.
-    Failed(&'static str),
-    /// The tree's session could not be opened now: why.
+    /// The source is prepared again, and the `Mount` answered `UNAVAILABLE` with this reason and
+    /// these words: its tree is lost, or its list is not an image of the tree.
+    Again(Unavailable, String),
+    /// The tree's session could not be opened now: why. The source stays held, and the next
+    /// `Mount` opens the session again.
     Unmade(String),
+}
+
+/// Whether the session of a tree that could not be opened for `why` needs its sidecar read again:
+/// its list is not an image of the tree. Any other cause may pass.
+#[cfg(target_os = "linux")]
+fn list_refused(why: &ServeError) -> bool {
+    matches!(why, ServeError::List(_))
+}
+
+/// Whether the session of a tree that could not be opened needs its sidecar read again: never
+/// where the read path maps no image of a list (macOS).
+#[cfg(not(target_os = "linux"))]
+fn list_refused(_: &ServeError) -> bool {
+    false
+}
+
+/// The stage of a preparation whose tree's session could not be opened for `why`: `Failed` if its
+/// sidecar is read again, `Unmade` otherwise. The next `Mount` begins it again either way.
+fn unopened(why: &ServeError) -> Stage {
+    if list_refused(why) {
+        Stage::Failed(why.to_string())
+    } else {
+        Stage::Unmade(why.to_string())
+    }
+}
+
+/// What a `Mount` finds of a source whose tree's session could not be opened for `why`: prepared
+/// again (`read_failed`) if its sidecar is read again, `Unmade` otherwise.
+fn mounted_unopened(why: &ServeError) -> Mounted {
+    if list_refused(why) {
+        Mounted::Again(Unavailable::ReadFailed, why.to_string())
+    } else {
+        Mounted::Unmade(why.to_string())
+    }
 }
 
 /// Serves the tree of `job`, placed from its sidecar whose L2 list is `list`, from the read path:
@@ -55,15 +99,14 @@ pub(super) enum Mounted {
 /// is opened and nothing is ensured.
 ///
 /// # Errors
-/// `Unmade` when the admission refuses the tree's bytes.
+/// `Failed` when the tree's list is not an image of the tree; `Unmade` when the session could not
+/// be opened otherwise (module docs). The read path then forgets the source.
 pub(super) async fn serve(
     shared: &Shared,
     job: &Job,
     list: Option<Arc<TreeListL2<Vec<u8>>>>,
     lazy: bool,
 ) -> Result<Option<Arc<TreeListL2<Vec<u8>>>>, Stage> {
-    use crate::server::local_cache::served::ServeError;
-
     let (Some(served), Some(list)) = (shared.cache.served(), list) else {
         return Ok(None);
     };
@@ -82,50 +125,30 @@ pub(super) async fn serve(
             );
             Ok(Some(list))
         }
-        Err(why @ ServeError::Refused(_)) => {
-            served.release(&path);
-            Err(Stage::Unmade(why.to_string()))
-        }
         Err(why) => {
             served.release(&path);
-            tracing::warn!(
-                "tierstore: mount provider: {path} of {}: not served from the read path, its \
-                 files are read as a tree's with no L2 sidecar: {why}",
-                job.key
-            );
-            Ok(None)
+            Err(unopened(&why))
         }
     }
 }
 
-/// What a `Mount` of the source `id` finds of the read path: its failure, or its session opened
-/// (the first `Mount` of a tree prepared with `none`, or of a tree a process before this one
-/// placed, opens it).
-pub(super) async fn mounted(shared: &Shared, id: &SourceId) -> Mounted {
+/// What a `Mount` of the source `id` finds of the read path: its failure (that its tree is lost
+/// said with `lost` after the cause), or its session opened (the first `Mount` of a tree prepared
+/// with `none`, or of a tree a process before this one placed, opens it).
+pub(super) async fn mounted(shared: &Shared, id: &SourceId, lost: &str) -> Mounted {
     let Some(served) = shared.cache.served() else {
         return Mounted::Ready;
     };
     let path = id.path();
     if let Some(cause) = served.failed(&path) {
-        return Mounted::Failed(cause);
+        return Mounted::Again(Unavailable::TreeGone, format!("{cause}: {lost}"));
     }
     let Some(digest) = served.tree_at(&path) else {
         return Mounted::Ready;
     };
     match served.open(&digest).await {
         Ok(_) => Mounted::Ready,
-        Err(why @ crate::server::local_cache::served::ServeError::Refused(_)) => {
-            Mounted::Unmade(why.to_string())
-        }
-        // As a preparation does: the tree is left to the path with no session.
-        Err(why) => {
-            served.release(&path);
-            tracing::warn!(
-                "tierstore: mount provider: {path}: not served from the read path, its files \
-                 are read as a tree's with no L2 sidecar: {why}"
-            );
-            Mounted::Ready
-        }
+        Err(why) => mounted_unopened(&why),
     }
 }
 
@@ -223,3 +246,7 @@ fn placed_tree(shared: &Shared, path: &str) -> Option<crate::TreeDigest> {
         .placement(&located.placement)
         .map(|placement| placement.tree)
 }
+
+#[cfg(test)]
+#[path = "serving_tests.rs"]
+mod tests;

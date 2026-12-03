@@ -60,9 +60,16 @@
 //! it serves for `--drain-lb-wait`, stops accepting and closes idle connections, waits for the
 //! requests in flight, the answers it is sending and the connections it closes for at most
 //! `--drain-deadline`, gives the reconciler's lease up and
-//! exits with status 0. A start that fails exits with status 1. Arguments that are not valid exit
+//! exits with status 0. A start that fails exits with status 1, or with 3 for a cache file system
+//! that fails its check, or with 4 when the `dir` hot tier is held by another instance (see
+//! `instance_lock.rs`). Arguments that are not valid exit
 //! with status 2: those the parser refuses, a flag that went, two keys that have one id, and a
 //! config file that is refused.
+//!
+//! A start that has a hand-off socket first takes its turn (`handoff/turn.rs`): of two starts at
+//! the same time one waits until the other has bound its control socket, and then takes the
+//! sockets over. A `dir` hot tier is locked for the life of the process, so that a second
+//! instance over it is refused.
 //!
 //! tierstore does not test or probe the tiers it is given: no probe key is written and no check of
 //! what a store answers is made. It opens the proxy and binds the address. Opening the proxy reads
@@ -115,6 +122,7 @@ use super::deprecated;
 use super::front::read_key;
 use super::front::{InvalidFlags, S3Tls, server_config};
 use super::handoff::Handoff;
+use super::instance_lock::{InstanceLockError, before_opening};
 use super::launch::{Launch, Refused, resolve};
 use super::listen::joined;
 use super::local_cache::large::stack as read_path;
@@ -139,7 +147,7 @@ pub(super) const DEFAULT_MAX_CONCURRENT_PUTS: u32 = 32;
 /// The keys of one DeleteObjects call deleted at once (`server.delete_concurrency`'s default).
 pub(super) const DEFAULT_DELETE_CONCURRENCY: u32 = 16;
 
-/// How long a put that finds all the slots taken waits for one before it is answered 503
+/// How long a put that finds all the slots taken waits with none freed before it is answered 503
 /// (`server.put_permit_wait`'s default, `15s`).
 pub(super) const DEFAULT_PUT_PERMIT_WAIT: Duration = Duration::from_secs(15);
 
@@ -391,8 +399,9 @@ pub struct Cli {
     pub max_request_bytes: u64,
     /// The most request bodies taken at once: put bodies and upload parts, and the bodies read
     /// whole (at most 8 MiB each, which take their slot at their first byte). One more waits for a
-    /// slot, at most `server.put_permit_wait`, and is then answered 503 `SlowDown` with
-    /// `Retry-After: 1`; a put body is not read, while it waits or after. A body in flight holds a
+    /// slot, shared fairly between the clients that wait, and is answered 503 `SlowDown` with
+    /// `Retry-After: 1` once `server.put_permit_wait` passes with no slot freed; a put body is not
+    /// read, while it waits or after. A body in flight holds a
     /// few pieces of at most the size the connection delivers (tens of KiB), and an S3 tier up to
     /// 16 MiB more, so 32 bodies hold about half a GiB at most, with S3 tiers, and a few MiB with
     /// directory tiers.
@@ -412,10 +421,11 @@ pub struct Cli {
     /// one that throttles. At least 1.
     pub delete_concurrency: u32,
     /// How long a request body that arrives when `server.max_concurrent_puts` bodies are already
-    /// being taken waits for one of them to end: a number and `ms`, `s`, `m` or `h`. If a
-    /// slot is free in that time the body is taken; if not, it is answered 503 `SlowDown` with
-    /// `Retry-After: 1`. The request's body is not read while it waits, so a slow tier makes
-    /// clients queue here, up to this long, instead of retrying at once. 0 answers 503 at once.
+    /// being taken waits with no slot freed: a number and `ms`, `s`, `m` or `h`. While slots are
+    /// freed the body waits for its turn; once this long passes with none freed (counted from
+    /// when it began to wait or from the last slot freed, whichever is later), it is answered 503
+    /// `SlowDown` with `Retry-After: 1`. The request's body is not read while it waits, so a slow
+    /// tier makes clients queue here instead of retrying at once. 0 answers 503 at once.
     pub put_permit_wait: Duration,
     /// The least average rate, in bytes a second, at which a request body may come in, counted
     /// over the time the server spends waiting for the client to send the next piece, once that
@@ -815,6 +825,19 @@ fn capabilities(args: &[OsString]) -> ExitCode {
     }
 }
 
+/// The command line of the binary as clap describes it, for a reference made from it: the flags
+/// of a start ([`Args`]), then each verb that clap parses (`format-epoch`, `entries`, `attachments`,
+/// `gc` and `mcp`), each with the program name it is parsed under as its bin name
+/// (`Command::get_bin_name`). The verbs read by hand (`update-hook`, `config-hook` and `fs`) are
+/// not among them.
+#[must_use]
+pub fn commands() -> Vec<clap::Command> {
+    let start = <Args as clap::CommandFactory>::command().bin_name("tierstore");
+    std::iter::once(start)
+        .chain(super::verbs::commands())
+        .collect()
+}
+
 /// The binary: flags in, exit status out.
 #[must_use]
 pub fn main(args: Vec<OsString>) -> ExitCode {
@@ -848,6 +871,12 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
     if check_only {
         return check_config(&settings);
     }
+    // The start's turn and a `dir` hot tier's instance lock, held to the end of the process (the
+    // turn until the control socket is bound): before anything is opened.
+    let _held = match before_opening(&settings, handed) {
+        Ok(held) => held,
+        Err(why) => return failed(&why),
+    };
     let handed = match handed_offer(handed, &settings) {
         Ok(handed) => handed,
         Err(status) => return status,
@@ -860,12 +889,15 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
     };
     match started {
         Ok(()) => ExitCode::SUCCESS,
-        Err(why) => {
-            // The messages of the checks name flags; the operator wrote keys.
-            tracing::error!("tierstore: {}", keys_for_flags(&why.to_string()));
-            ExitCode::from(exit_status(&why))
-        }
+        Err(why) => failed(&why),
     }
+}
+
+/// Says why a start failed on stderr, and the exit status for it.
+fn failed(why: &Error) -> ExitCode {
+    // The messages of the checks name flags; the operator wrote keys.
+    tracing::error!("tierstore: {}", keys_for_flags(&why.to_string()));
+    ExitCode::from(exit_status(why))
 }
 
 /// `--check-config`: what a start refuses before it opens anything, asked of the settings of a
@@ -906,7 +938,8 @@ pub(super) fn checked(settings: &Settings) -> Result<(), Error> {
             let server = server_config(&cache.front, clock, false)?;
             // The `[oci]` table, with the checks a start makes of it.
             oci_setup_of(&cache.oci, &server, false)?;
-            // `[cache]`: its root and its budgets on their file system, as a start checks them.
+            // The read path (`[cache]`'s, or the local cache's): its root, and the budgets of
+            // `[cache]` on their file system, as a start checks them.
             Ok(read_path::check(cache, &SystemDisk)?)
         }
         Settings::Combined(combined) => {
@@ -923,11 +956,15 @@ pub(super) fn checked(settings: &Settings) -> Result<(), Error> {
 }
 
 /// The exit status of a start that failed: 2 for flags that cannot go together, 3 for a cache
-/// directory whose file system answered the check of the cache wrongly, 1 for anything else (a
+/// directory whose file system answered the check of the cache wrongly, 4 for a `dir` hot tier
+/// that another instance holds (the instance lock, `instance_lock.rs`), 1 for anything else (a
 /// hot tier that could not be reached when the proxy was opened among it: a restart may mend that).
 pub(super) fn exit_status(why: &Error) -> u8 {
     if why.downcast_ref::<InvalidFlags>().is_some() {
         return 2;
+    }
+    if let Some(InstanceLockError::Held { .. }) = why.downcast_ref() {
+        return 4;
     }
     if why.downcast_ref::<LocalTierFailure>().is_some() {
         return 3;

@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::super::boot::BootSource;
 use super::super::error::NfsError;
 use super::super::fixtures::{EPOCH, attached, handle_of, loopback, settings};
 use super::super::fs::TreeNfs;
 use super::super::mount::{Ran, Runner};
 use super::super::wire_client::{Client, Cred, Dec, Enc, GETATTR, NFS};
 use super::{Leaving, Running, Serve, serve_with, timer};
+use crate::server::boot_source::BootSource;
 use crate::server::treefs::config::{FsSettings, builders, from_params};
 use crate::server::treefs::ino;
 use crate::server::treefs::locked;
@@ -53,6 +53,11 @@ pub(super) struct Recorder {
     /// What `umount` checks before it runs, and what the check found.
     check: Mutex<Option<Check>>,
     checked: Mutex<Option<bool>>,
+    /// The directory (its device and inode) the kernel holds: `mount_nfs` on it says
+    /// `Resource busy`, as `mount(2)` does on a directory an unfinished unmount still covers.
+    held: Mutex<Option<(u64, u64)>>,
+    /// What the listing says once `mount_nfs` was refused as busy, as a mount made meanwhile.
+    busy_lists: Mutex<Option<String>>,
 }
 
 impl Recorder {
@@ -76,6 +81,8 @@ impl Recorder {
             listing: Mutex::new(listing),
             check: Mutex::new(None),
             checked: Mutex::new(None),
+            held: Mutex::new(None),
+            busy_lists: Mutex::new(None),
         })
     }
 
@@ -164,6 +171,26 @@ impl Recorder {
         *locked(&self.listing) = text.to_owned();
     }
 
+    /// Makes the directory at `path` now the one the kernel holds: every `mount_nfs` on it is
+    /// refused as busy, and one on another directory at that path works as before.
+    pub(super) fn holds(&self, path: &std::path::Path) {
+        use std::os::unix::fs::MetadataExt as _;
+        let held = std::fs::metadata(path).unwrap();
+        *locked(&self.held) = Some((held.dev(), held.ino()));
+    }
+
+    /// Makes the listing say `text` once a `mount_nfs` was refused as busy.
+    pub(super) fn lists_once_busy(&self, text: &str) {
+        *locked(&self.busy_lists) = Some(text.to_owned());
+    }
+
+    /// Whether `path` is the directory the kernel holds.
+    fn held_here(&self, path: &str) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let here = std::fs::metadata(path).map(|meta| (meta.dev(), meta.ino()));
+        locked(&self.held).is_some_and(|held| here.is_ok_and(|here| here == held))
+    }
+
     /// Empties the listing of the mounts, as an unmount by hand does.
     pub(super) fn unmounted_by_hand(&self) {
         locked(&self.listing).clear();
@@ -226,6 +253,20 @@ impl Runner for Recorder {
                 stdout: String::new(),
                 stderr: String::new(),
                 timed_out: true,
+            });
+        }
+        if argv[0] == "/sbin/mount_nfs" && self.held_here(&argv[4]) {
+            if let Some(text) = locked(&self.busy_lists).take() {
+                *locked(&self.listing) = text;
+            }
+            return Ok(Ran {
+                success: false,
+                stdout: String::new(),
+                stderr: format!(
+                    "mount_nfs: can't mount / from 127.0.0.1 onto {}: Resource busy",
+                    argv[4]
+                ),
+                timed_out: false,
             });
         }
         let (success, stderr) = match argv[0].as_str() {
@@ -322,8 +363,8 @@ async fn a_start_serves_mounts_and_a_stop_unmounts() {
     assert_eq!(
         runner.calls()[1][2],
         format!(
-            "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,deadtimeout=90,port={port},\
-             mountport={port}"
+            "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,mutejukebox,deadtimeout=90,\
+             port={port},mountport={port}"
         )
     );
 
@@ -530,14 +571,16 @@ async fn a_start_on_params_that_list_no_users_serves_every_user() {
     assert!(runner.calls().is_empty());
 }
 
-/// Asserts that a mount that fails every try fails the start with what the command said, and leaves
-/// no server behind; and that an address that is taken is an error naming it.
+/// Asserts that a mount that fails every try does not fail the start: the front serves, its watch
+/// holds `not mounted: <mount point> (<what the command said>)` for `/readyz`, and its leave
+/// unmounts nothing, since nothing is mounted; and that an address that is taken is an error naming
+/// it.
 #[tokio::test]
-async fn a_start_whose_mount_fails_or_whose_address_is_taken_is_refused() {
+async fn a_start_whose_mount_fails_serves_not_ready_and_one_whose_address_is_taken_is_refused() {
     let (rig, _) = attached("nfs-run-refused");
     let settings = settings(&rig, loopback());
     let runner = Recorder::new(false);
-    let why = Running::start(
+    let mut running = Running::start(
         (&settings, &rig.calls()),
         runner.clone(),
         euid(),
@@ -545,15 +588,20 @@ async fn a_start_whose_mount_fails_or_whose_address_is_taken_is_refused() {
         EPOCH,
     )
     .await
-    .err()
     .unwrap();
-    assert!(
-        why.to_string()
-            .contains("did not succeed in 3 tries: refused"),
-        "{why}"
+    let point = settings.mountpoint.display();
+    let watch = running.take_watch().unwrap();
+    assert_eq!(
+        watch.state.problem(),
+        Some(format!(
+            "not mounted: {point} (mounting {point} did not succeed in 3 tries: refused)"
+        ))
     );
-    assert!(matches!(why, NfsError::Mount { .. }), "{why}");
-    let port = runner.mounted_port().unwrap();
+    assert!(!runner.has_mount());
+    let port = running.address.port();
+    assert_eq!(runner.mounted_port(), Some(port));
+    running.leave(Leaving::Signal).await.unwrap();
+    assert!(!runner.programs().contains(&"/sbin/umount".to_owned()));
     closed(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await;
 
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

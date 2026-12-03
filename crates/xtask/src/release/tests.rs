@@ -1,5 +1,6 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -9,6 +10,7 @@ use super::publish::{is_release_tag, notes};
 use super::*;
 use crate::testdir::TestDir;
 
+mod publish_readback;
 mod publish_retry;
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -36,12 +38,26 @@ struct FakeGh {
     /// What each `release create`, in turn, fails with: the message, and whether GitHub made
     /// the draft (with no asset) before it failed. A create past the last succeeds.
     create_fails: RefCell<Vec<(String, bool)>>,
+    /// How many reads of the release list, after each `release create` that succeeds, do not
+    /// show the draft it made yet: GitHub's list is eventually consistent.
+    lags: u32,
+    /// The reads of the release list that are still to leave out the draft made last.
+    hidden: Cell<u32>,
+    /// Releases GitHub holds that the list does not show until a `release create` succeeds.
+    unseen: RefCell<Vec<Value>>,
+    /// Each pause `release publish` asked for, in turn.
+    paused: RefCell<Vec<Duration>>,
 }
 
 impl Gh for FakeGh {
     fn api(&self, path: &str) -> Result<Option<Value>, Error> {
         if path == format!("repos/{REPO}/releases?per_page=100") {
-            return Ok(Some(Value::Array(self.releases.borrow().clone())));
+            let mut listed = self.releases.borrow().clone();
+            if self.hidden.get() > 0 {
+                self.hidden.set(self.hidden.get() - 1);
+                listed.pop();
+            }
+            return Ok(Some(Value::Array(listed)));
         }
         Ok(self
             .api
@@ -82,6 +98,9 @@ impl Gh for FakeGh {
                 self.releases
                     .borrow_mut()
                     .push(json!({ "tag_name": tag, "draft": true, "assets": assets }));
+                self.hidden.set(self.lags);
+                let caught_up: Vec<Value> = self.unseen.borrow_mut().drain(..).collect();
+                self.releases.borrow_mut().splice(0..0, caught_up);
             }
             ("release", "delete") => self
                 .releases
@@ -166,9 +185,10 @@ fn refused(result: Result<Vec<String>, Error>) -> Vec<String> {
 }
 
 #[test]
-fn the_assets_of_a_commit_are_a_tarball_and_an_sbom_per_platform() {
+fn the_assets_of_a_commit_are_a_tarball_and_an_sbom_per_platform_and_the_mac_check_tarball() {
     // Catches: an asset name that drifts from `<binary>-<commit>-<platform>`, which the host
-    // installer pins, or a platform left out.
+    // installer pins, a platform left out, and the Mac check's tarball left out of the set or
+    // given an SBOM.
     assert_eq!(
         expected_assets(COMMIT),
         [
@@ -178,7 +198,61 @@ fn the_assets_of_a_commit_are_a_tarball_and_an_sbom_per_platform() {
             format!("tierstore-{COMMIT}-linux-x86_64.tar.gz"),
             format!("tierstore-{COMMIT}-macos-arm64.cdx.json"),
             format!("tierstore-{COMMIT}-macos-arm64.tar.gz"),
+            format!("tierstore-mac-check-{COMMIT}-macos-arm64.tar.gz"),
         ]
+    );
+}
+
+#[test]
+fn the_mac_check_tarball_is_named_by_commit_and_is_the_one_tarball_without_an_sbom() {
+    // Asserts the file's name, that `is_mac_check` takes it (of any commit) and no other
+    // release file, and that a release without it, or without its bundle, or with an SBOM for
+    // it, is refused by name.
+    let name = mac_check_asset(COMMIT);
+    assert_eq!(
+        name,
+        format!("tierstore-mac-check-{COMMIT}-macos-arm64.tar.gz")
+    );
+    assert!(is_mac_check(&name));
+    assert!(is_mac_check(&mac_check_asset(
+        "fedcba9876543210fedcba9876543210fedcba98"
+    )));
+    for other in [
+        format!("tierstore-{COMMIT}-macos-arm64.tar.gz"),
+        format!("tierstore-mac-check-{COMMIT}-macos-arm64.tar.gz.sigstore.json"),
+        format!("tierstore-mac-check-{COMMIT}-macos-arm64.cdx.json"),
+        "tierstore-0.4.0-macos-arm64.tar.gz".to_owned(),
+    ] {
+        assert!(!is_mac_check(&other), "{other}");
+    }
+
+    let all = all_assets();
+    let dir = scratch("check-no-mac-check");
+    let rest: Vec<String> = all.iter().filter(|n| **n != name).cloned().collect();
+    assets_of(&dir, &rest);
+    assert_eq!(
+        refused(check(&dir, COMMIT)),
+        [format!("{SUMS} does not list {name}")]
+    );
+
+    let dir = scratch("check-no-mac-check-bundle");
+    assets(&dir);
+    std::fs::remove_file(dir.join(bundles::name_of(&name))).expect("rm");
+    assert_eq!(
+        refused(check(&dir, COMMIT)),
+        [format!("{name}: no provenance bundle {name}.sigstore.json")]
+    );
+
+    let sbom = format!("tierstore-mac-check-{COMMIT}-macos-arm64.cdx.json");
+    let dir = scratch("check-mac-check-sbom");
+    let mut more = all;
+    more.push(sbom.clone());
+    assets_of(&dir, &more);
+    assert_eq!(
+        refused(check(&dir, COMMIT)),
+        [format!(
+            "{SUMS} lists {sbom}, which is not an asset of {COMMIT}"
+        )]
     );
 }
 
@@ -432,7 +506,7 @@ fn a_complete_directory_passes_the_check() {
     assets(&dir);
     let printed = check(&dir, COMMIT).expect("check");
     assert!(
-        printed.last().is_some_and(|l| l.contains("18 files")),
+        printed.last().is_some_and(|l| l.contains("19 files")),
         "{printed:?}"
     );
 }
@@ -653,7 +727,8 @@ fn the_notes_name_the_commit_the_run_the_signer_and_the_extra_paragraphs() {
 fn publish_in(gh: &FakeGh, dir: &Path, tag: &str) -> Result<Vec<String>, Error> {
     // A file beside the directory, named after it: not one of the files the directory holds.
     let notes_file = dir.with_extension("notes.md");
-    publish(gh, dir, REPO, tag, COMMIT, 11, &notes_file, &[])
+    let pause = |d| gh.paused.borrow_mut().push(d);
+    publish(gh, &pause, dir, REPO, tag, COMMIT, 11, &notes_file, &[])
 }
 
 #[test]
@@ -681,13 +756,14 @@ fn publish_creates_a_draft_with_every_file_reads_it_back_and_publishes_it() {
     // 6 assets (a tarball and an SBOM per platform) + 4 (a package per platform and the index)
     // + 7 (a tap tarball per platform, a Debian and an RPM package per Linux platform) + 13
     // bundles (a tarball, a hostkeeper package and a tap tarball per platform, and the Debian
-    // and RPM packages) + the signed macOS installer and its bundle + the sums.
+    // and RPM packages) + the signed macOS installer and its bundle + the Mac check's tarball
+    // and its bundle + the sums.
     assert_eq!(
         create
             .iter()
             .filter(|a| Path::new(a).starts_with(&*dir))
             .count(),
-        33
+        35
     );
     assert_eq!(ran[1][..3], ["release", "edit", "v0.3.0"]);
     assert!(ran[1].contains(&"--draft=false".to_owned()));

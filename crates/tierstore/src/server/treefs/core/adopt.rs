@@ -99,7 +99,7 @@ impl Core {
         let loaded = self.tree(number)?;
         let entry = loaded.tree.entry(index).ok_or(Errno::NoEnt)?;
         #[cfg(target_os = "linux")]
-        if let Some(served) = self.served(&loaded, index, ino) {
+        if let Some(served) = self.served(&loaded, index, ino)? {
             return Ok(Handle::Served(served));
         }
         match &entry.kind {

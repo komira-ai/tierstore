@@ -446,15 +446,16 @@ impl Provider {
                     "the tree is gone: it is being prepared again".to_owned(),
                 ))
             }
-            Stage::Preparing | Stage::Placed => match mounted(&self.shared, &id).await {
+            Stage::Preparing | Stage::Placed => match mounted(&self.shared, &id, LOST).await {
                 Mounted::Ready => Ok((path, kept(&timings))),
-                // The tree is lost (4.6): the source is prepared again, and the agent asks again.
-                Mounted::Failed(cause) => {
+                // The tree is lost (4.6), or its list is not its image: the source is prepared
+                // again, and the agent asks again.
+                Mounted::Again(reason, why) => {
                     forget_served(&self.shared, &id);
                     if let Some(held) = self.lock().get(&id) {
                         self.start(&id, held);
                     }
-                    Err(self.unavailable(Unavailable::TreeGone, format!("{cause}: {LOST}")))
+                    Err(self.unavailable(reason, why))
                 }
                 Mounted::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),
             },
@@ -471,22 +472,24 @@ impl Provider {
     /// not have told the read path of it yet.
     ///
     /// # Errors
-    /// [`ProviderError::Unavailable`] if the source has no placement (`NOT_PREPARED_HERE`), its
-    /// tree is lost ([`LOST_INHERITED`]: the read path forgets the source, and the next `Mount`
-    /// records it again and opens a new session), or the read path cannot hold the tree now, each
-    /// counted under its reason.
+    /// [`ProviderError::Unavailable`] if the source has no placement (`NOT_PREPARED_HERE`); if its
+    /// tree is lost ([`LOST_INHERITED`]) or its list is not an image of the tree (the read path
+    /// forgets the source, and the next `Mount` reads its sidecar again and opens a new session);
+    /// or if the tree's session cannot be opened now (the next `Mount` tries again); each counted
+    /// under its reason.
     async fn mount_inherited(&self, id: &SourceId) -> Result<PathBuf, ProviderError> {
         let Some(placed) = self.placed(id) else {
             let why = NOT_PREPARED_HERE.to_owned();
             return Err(self.unavailable(Unavailable::NotPreparedHere, why));
         };
         resume_one(&self.shared, &placed).await;
-        match mounted(&self.shared, &placed).await {
+        match mounted(&self.shared, &placed, LOST_INHERITED).await {
             Mounted::Ready => Ok(self.shared.settings.mountpoint.join(placed.path())),
-            Mounted::Failed(cause) => {
+            // Lost, or its list is not its image: the read path forgets the source, and the next
+            // `Mount` reads its sidecar again and opens a new session.
+            Mounted::Again(reason, why) => {
                 forget_served(&self.shared, &placed);
-                let why = format!("{cause}: {LOST_INHERITED}");
-                Err(self.unavailable(Unavailable::TreeGone, why))
+                Err(self.unavailable(reason, why))
             }
             Mounted::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),
         }

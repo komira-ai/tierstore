@@ -31,13 +31,15 @@ use tierstore_testkit::dir::TestDir;
 /// The packaged unit whose service options the test runs the process with.
 const UNIT: &str = "tierstore@.service";
 
-/// The options of [`UNIT`] the transient unit does not take: the command, the
-/// account (the test's own user runs it, so that it can read the scratch directory), the runtime
-/// directories under `/run` and the state directory under `/var/lib` (the test's paths are in its
-/// scratch directory), the restarts (one start is the test), and the type, which the test sets
-/// itself.
-const LEFT_OUT: [&str; 10] = [
+/// The options of [`UNIT`] the transient unit does not take: the commands (`ExecStartPre=` runs
+/// the install step as root from hostkeeper's package directories, which a test host has none of,
+/// and the file check; the test runs the binary itself), the account (the test's own user runs it,
+/// so that it can read the scratch directory), the runtime directories under `/run` and the state
+/// directory under `/var/lib` (the test's paths are in its scratch directory), the restarts (one
+/// start is the test), and the type, which the test sets itself.
+const LEFT_OUT: [&str; 13] = [
     "ExecStart",
+    "ExecStartPre",
     "Type",
     "StateDirectory",
     "StateDirectoryMode",
@@ -46,6 +48,8 @@ const LEFT_OUT: [&str; 10] = [
     "RuntimeDirectoryPreserve",
     "Restart",
     "RestartSec",
+    "RestartSteps",
+    "RestartMaxDelaySec",
     "RestartPreventExitStatus",
 ];
 

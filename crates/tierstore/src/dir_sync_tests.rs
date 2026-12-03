@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, stream};
 use tierstore_testkit::dir::TestDir;
@@ -35,9 +34,8 @@ struct Recorder {
     lock: Option<PathBuf>,
 }
 
-#[async_trait]
 impl SyncDir for Recorder {
-    async fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
         let mut names: Vec<String> = std::fs::read_dir(dir)?
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
@@ -325,9 +323,9 @@ async fn a_name_that_cannot_be_removed_after_a_failed_sync_is_reported() {
 #[tokio::test]
 async fn the_real_sync_of_a_directory_succeeds_and_of_a_missing_one_fails() {
     let dir = TestDir::under(std::env::temp_dir(), "tierstore-fsync");
-    super::FsyncDir.sync_dir(dir.path()).await.unwrap();
+    super::FsyncDir.sync_dir(dir.path()).unwrap();
     let missing = dir.path().join("absent");
-    assert!(super::FsyncDir.sync_dir(&missing).await.is_err());
+    assert!(super::FsyncDir.sync_dir(&missing).is_err());
 }
 
 /// The directories that were synced, in order.

@@ -12,7 +12,7 @@
 //! Everything else is the driver's own.
 //!
 //! A third program forwards here too: `tierstore-mac-check` ([`mac_check_main`], `src/mac.rs`), the
-//! release's macOS package installed and run on a Mac as hostkeeper runs it on a farm Mac. It
+//! release's macOS build started and checked on a farm Mac, as the driver of its black-box test. It
 //! drives the node with the same clients ([`provider`], [`tree`]), so they and the check build on
 //! every system; the driver and its rig are Linux only (the mount is FUSE, the memory is read from
 //! /proc), and their modules say so.
@@ -31,12 +31,15 @@ mod http;
 pub mod live;
 mod mac;
 #[cfg(target_os = "linux")]
+mod manager;
+#[cfg(target_os = "linux")]
 pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod os;
 pub mod provider;
 #[cfg(target_os = "linux")]
 pub mod rig;
+mod start_line;
 pub mod tree;
 
 #[cfg(target_os = "linux")]

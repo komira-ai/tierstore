@@ -4,8 +4,9 @@
 //! There is no role here. A process makes one [`Metrics`] and each component it enables
 //! registers its families with its own configuration: the hot store, the cold store, the peer
 //! service, the S3 front, the node cache, the fetch engine, the FUSE front, the NFS front, the
-//! Prepare provider. A deployment profile of section 21 is only a set of enabled components and
-//! their configurations (the tests check the output of the NOW and LATER examples). A family
+//! Prepare provider, the first touches of the trees it serves. A deployment profile of section 21
+//! is only a set of enabled components and their configurations (the tests check the output of
+//! the NOW and LATER examples). A family
 //! more than one component uses (`fdatasync_seconds`, the per-disk and per-drive families, the
 //! read-reply bytes, the copy-generation mismatches) is in a shared group that is made once;
 //! each component adds its own series to it.
@@ -18,8 +19,8 @@ use tierstore_format::ids::{DriveId, NodeId};
 use crate::family::seal::Seed;
 use crate::family::{FamilyInfo, Registered};
 use crate::groups::{
-    Cache, Cold, CopyGeneration, Disks, Drives, Durability, Fetch, Fuse, Hot, Movement, Peer,
-    Prepare, Process, ReadReply, S3Front,
+    Cache, Cold, CopyGeneration, Disks, Drives, Durability, Fetch, FirstTouch, Fuse, Hot, Movement,
+    Peer, Prepare, Process, ReadReply, S3Front,
 };
 use crate::labels::Disk;
 
@@ -128,6 +129,7 @@ pub struct Metrics {
     process: Arc<Process>,
     fetch: Slot<Fetch>,
     prepare: Slot<Prepare>,
+    first_touch: Slot<FirstTouch>,
     cache: Slot<Cache>,
     fuse: Slot<Fuse>,
     read_reply: Slot<ReadReply>,
@@ -181,6 +183,7 @@ impl Metrics {
             process,
             fetch: OnceLock::new(),
             prepare: OnceLock::new(),
+            first_touch: OnceLock::new(),
             cache: OnceLock::new(),
             fuse: OnceLock::new(),
             read_reply: OnceLock::new(),
@@ -337,6 +340,18 @@ impl Metrics {
         register(&self.prepare, Prepare::new, &self.closed(), Prepare::seed)
     }
 
+    /// Registers the first-touch families of the trees the Prepare provider serves to jobs (6.1,
+    /// 17.3): `first_touch_total{ready}` and `first_read_seconds`. A group of its own, as the
+    /// process that serves the trees may count the provider's other families itself.
+    pub fn first_touch(&self) -> Arc<FirstTouch> {
+        register(
+            &self.first_touch,
+            FirstTouch::new,
+            &self.closed(),
+            FirstTouch::seed,
+        )
+    }
+
     /// Every registered family, in the order [`Metrics::render`] writes them.
     #[must_use]
     pub fn families(&self) -> Vec<FamilyInfo> {
@@ -372,6 +387,7 @@ impl Metrics {
         }
         visit(&self.fetch, Fetch::families, f);
         visit(&self.prepare, Prepare::families, f);
+        visit(&self.first_touch, FirstTouch::families, f);
         visit(&self.cache, Cache::families, f);
         visit(&self.fuse, Fuse::families, f);
         visit(&self.read_reply, ReadReply::families, f);

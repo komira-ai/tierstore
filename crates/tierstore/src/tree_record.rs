@@ -18,7 +18,8 @@
 //! so it is not part of any digest.
 //!
 //! Nothing here reads or writes anything: [`build_tree`] turns entries into records and digests,
-//! and [`TreeRecord::parse`] reads one record.
+//! and [`TreeRecord::parse`] reads one record. `tree_record_store` stores the records of a built
+//! tree as objects and reads them back.
 
 use std::collections::{BTreeMap, HashSet};
 

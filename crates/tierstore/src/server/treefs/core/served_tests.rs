@@ -15,7 +15,7 @@ use super::Found;
 use crate::server::local_cache::served::testing::Served;
 use crate::server::local_cache::trees::testing::fs_at;
 use crate::server::provider::testing::sidecar_of;
-use crate::server::treefs::core::Opened;
+use crate::server::treefs::core::{Errno, Opened};
 use crate::server::treefs::handle;
 use crate::server::treefs::ino;
 use crate::server::treefs::live_testing::{Live, walk};
@@ -82,34 +82,31 @@ async fn the_first_open_of_a_file_of_a_tree_with_no_session_is_parked_and_opens_
     assert!(served.engine.ensures().is_empty());
 }
 
-/// Asserts that a file of a tree whose session the admission refuses is opened as one of a tree
-/// with no L2 sidecar, and that the read path keeps the tree, so a later open asks again.
+/// Asserts that an open of a file of a tree whose session the admission refuses fails with `EIO`,
+/// rather than reading the file through the cache, and that the read path keeps the source, so a
+/// later open asks again.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_tree_the_admission_refuses_is_opened_through_the_cache_and_stays_known() {
+async fn an_open_of_a_tree_the_admission_refuses_is_eio_and_the_tree_stays_known() {
     let (live, served, _) = known("core-served-refused", Served::new, 0).await;
     let core = Arc::clone(&live.core);
-    let served_handle = live
+    let opened = live
         .on_core(move |core_ref| {
             let tool = walk(&core, &[AT, "bin", "tool"]);
-            let Ok(Opened::Cached(fh)) = core_ref.open(tool, false) else {
-                panic!("an open of the file");
-            };
-            core_ref.served_open(fh).is_some()
+            core_ref.open(tool, false).err()
         })
         .await;
-    assert!(!served_handle);
+    assert_eq!(opened, Some(Errno::Io));
     assert!(served.trees.at(AT).is_none());
-    assert!(served.trees.holds(AT));
     assert!(served.trees.unopened(AT));
 }
 
-/// Asserts that a tree whose session cannot be opened for another reason than the admission (an
-/// entry of its pack open with another size) is opened through the cache, and is left to that
-/// path: the read path no longer knows it.
+/// Asserts that an open of a file of a tree whose session cannot be opened for another reason
+/// than the admission (an entry of its pack open with another size) fails with `EIO` too, and
+/// that the read path keeps the source.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_tree_whose_session_cannot_be_opened_is_left_to_the_path_with_no_session() {
+async fn an_open_of_a_tree_whose_session_cannot_be_opened_is_eio() {
     let (live, served, list) = known("core-served-unopened", Served::in_process, 1 << 40).await;
     let size = list.pack_record(0).unwrap().pack_size;
     let _ = served
@@ -120,36 +117,34 @@ async fn a_tree_whose_session_cannot_be_opened_is_left_to_the_path_with_no_sessi
         })
         .unwrap();
     let core = Arc::clone(&live.core);
-    let served_handle = live
+    let opened = live
         .on_core(move |core_ref| {
             let tool = walk(&core, &[AT, "bin", "tool"]);
-            let Ok(Opened::Cached(fh)) = core_ref.open(tool, false) else {
-                panic!("an open of the file");
-            };
-            core_ref.served_open(fh).is_some()
+            core_ref.open(tool, false).err()
         })
         .await;
-    assert!(!served_handle);
-    assert!(!served.trees.holds(AT));
+    assert_eq!(opened, Some(Errno::Io));
+    assert!(served.trees.unopened(AT));
 }
 
-/// Asserts the edges of opening a session by a source's path: a path the read path does not know
-/// opens nothing, and a failed open forgets the source only while it still holds the same tree.
+/// Asserts the edges of opening a session by a source's path and of recording an inherited
+/// tree: a path the read path does not know opens nothing, and a source it knows is not recorded
+/// again with another tree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_session_is_opened_only_for_a_known_source_and_forgotten_only_for_its_own_tree() {
+async fn a_session_is_opened_only_for_a_known_source_which_is_not_recorded_again() {
     let (live, served, list) = known("core-served-edges", Served::in_process, 1 << 40).await;
     let core = Arc::clone(&live.core);
     let unknown = live
-        .on_core(move |_| core.fills.open_served("nowhere").is_none())
+        .on_core(move |_| core.fills.open_served("nowhere").err())
         .await;
-    assert!(unknown);
-    let other = crate::TreeDigest::from_bytes([7; 32]);
-    assert!(!served.trees.release_tree(AT, &other));
-    assert!(served.trees.holds(AT));
+    assert_eq!(
+        unknown.as_deref(),
+        Some("the tree at nowhere is not served from the read path")
+    );
     let digest = served.trees.tree_at(AT).expect("known");
+    let other = crate::TreeDigest::from_bytes([7; 32]);
     assert!(!served.trees.inherited((other, AT), list, || true));
-    assert!(served.trees.release_tree(AT, &digest));
-    assert!(!served.trees.holds(AT));
+    assert_eq!(served.trees.tree_at(AT), Some(digest));
 }
 
 /// Asserts what the NFS front finds of a file, with no request of the cache: a file of a tree
@@ -162,7 +157,7 @@ async fn the_nfs_front_finds_a_file_unopened_until_its_session_is_opened() {
     live.on_core(move |core_ref| {
         let tool = walk(&core, &[AT, "bin", "tool"]);
         assert!(matches!(core_ref.served_file_now(tool), Found::Unopened));
-        assert!(core_ref.served_file(tool).is_some());
+        assert!(matches!(core_ref.served_file(tool), Ok(Some(_))));
         assert!(matches!(core_ref.served_file_now(tool), Found::Open(_)));
         let zero = walk(&core, &[AT, "zero"]);
         let bin = walk(&core, &[AT, "bin"]);
@@ -174,7 +169,7 @@ async fn the_nfs_front_finds_a_file_unopened_until_its_session_is_opened() {
                 matches!(core_ref.served_file_now(ino), Found::Not),
                 "{ino:#x}"
             );
-            assert!(core_ref.served_file(ino).is_none(), "{ino:#x}");
+            assert!(matches!(core_ref.served_file(ino), Ok(None)), "{ino:#x}");
         }
     })
     .await;

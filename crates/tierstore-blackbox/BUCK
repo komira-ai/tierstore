@@ -1,6 +1,8 @@
 load("@buildrules//rules/blackbox:defs.bzl", "blackbox_test")
 load("//:buildrules.bzl", "cargo_package")
-load(":blackbox.bzl", "blackbox_driver")
+load("@buildrules//rules/core:pinned_file.bzl", "pinned_file")
+load(":blackbox.bzl", "blackbox_driver", "release_file")
+load(":skill.bzl", "skill_check", "tierstore_bin")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
 # declared: the farm's Mac node file, which the tests of `tierstore-mac-check` (src/mac) install.
@@ -35,3 +37,117 @@ blackbox_test(
     ],
     driver = ":driver",
 )
+
+# The driver of `:switch`: the same two programs, the one case `switch` (`--case switch`, then the root the runner appends).
+blackbox_driver(
+    name = "switch_driver",
+    bins = ":bin",
+    cases = ["switch"],
+)
+
+# A job reading through the mount while tierstore is switched by each way a host switches it (`switch`, README.md): the update hook's hand-over,
+# `systemctl restart`, a crash and its restart, and hostkeeper's force with both units started or only the live one. The driver runs the node as the
+# two units `tierstore@a` and `tierstore@b`, each with a notify socket and a descriptor store of one, and fails a way when a read through the mount
+# fails while /readyz answers 200 (a dead mount behind a ready node), or when no tree is read within the agent's budget. The node opens /dev/fuse and
+# mounts in a user and a mount namespace the driver makes for it (`unshare --user --map-root-user --mount`), so the job is an ordinary user with
+# `devices = ["fuse"]` and nothing else. The farm does not yet pass /dev/fuse to a job (buildrules' rules/blackbox README, "A FUSE mount"; the farm's
+# `fuse-jobs`), so until it does this target is red on the farm for that reason, and it is in no workflow. Its pin is the latest release's .deb
+# (v0.3.231), which fails the `force` way (the second instance started at once aborts and detaches the first one's mount, which goes on to answer
+# /readyz 200); a release passes its own package with `-c blackbox.tierstore_url=... -c blackbox.tierstore_sha256=... -c blackbox.tierstore_size=...`.
+blackbox_test(
+    name = "switch",
+    # The farm's one base image, as `released` has it.
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [
+        {
+            "url": "https://github.com/komira-ai/tierstore/releases/download/v0.3.231/tierstore_0.3.231_amd64.deb",
+            "sha256": "9021671ae5bebbbaf77e5b95d27685f10b3ea01e7826eadf49148dad44d562bf",
+            "size": 8559034,
+            "candidate": "tierstore",
+        },
+    ],
+    devices = ["fuse"],
+    driver = ":switch_driver",
+)
+
+# The release's macOS build as a black-box test on a farm Mac (`buck2 test`; README.md, "The Mac check"): the release's macOS tarball (`tierstore`)
+# and the archive of the check (`tierstore-mac-check/tierstore-mac-check`) put onto a fresh root in the job's directory, and the check run from
+# it with that root, as the job's account (not root), with Unix sockets and mounts below the job's directory. release.yml's `check-mac` runs it
+# with the two files the release published, and `deploy-mac` gives the farm's Macs the release only when it passed:
+# `-c blackbox.tierstore_macos_url=... -c blackbox.tierstore_macos_sha256=... -c blackbox.tierstore_macos_size=...` and the same three of
+# `tierstore_mac_check_macos`. Without them the two files are no targets anyone can build (`release_file`), so this test is incompatible: it runs
+# a release's own files or nothing. It is incompatible too while `[buildrules_re] macos_aarch64_properties` is not set (buildrules' rule).
+blackbox_test(
+    name = "released_macos_arm64",
+    platform = "macos-arm64",
+    access = ["loopback", "mount"],
+    packages = [
+        ":tierstore_macos",
+        ":tierstore_mac_check_macos",
+    ],
+    driver_in_package = "tierstore-mac-check/tierstore-mac-check",
+)
+
+# The release's `tierstore-<commit>-macos-arm64.tar.gz`: `tierstore` and `THIRD-PARTY-LICENSES.txt` at its top.
+release_file(
+    name = "tierstore_macos",
+    candidate = "tierstore_macos",
+    waiting = ":waiting_on_release_keys",
+)
+
+# The release's `tierstore-mac-check-<commit>-macos-arm64.tar.gz`: the check and its licence notice in `tierstore-mac-check/`.
+release_file(
+    name = "tierstore_mac_check_macos",
+    candidate = "tierstore_mac_check_macos",
+    waiting = ":waiting_on_release_keys",
+)
+
+# The constraint no platform has, which a `release_file` without its keys requires.
+constraint_setting(name = "release_keys")
+
+constraint_value(
+    name = "waiting_on_release_keys",
+    constraint_setting = ":release_keys",
+)
+
+# The check of the agent skill (`.agents/skills/tierstore/SKILL.md`): its script, verify.sh, run with busybox against the `tierstore` this tree
+# builds, on the farm like every action (skill.bzl). It starts a storage node and a build node on loopback ports the system picks, puts and gets
+# through the S3 front with curl, reads `/metricz`, checks the refusals the skill lists and asks `tierstore mcp stdio` for its tools; it fails at
+# the first answer that is not the skill's. Run it with `buck2 build //crates/tierstore-blackbox:skill`.
+skill_check(
+    name = "skill",
+    script = "//:skill_verify",
+    tierstore = tierstore_bin(),
+    busybox = ":busybox",
+    curl_archive = ":curl_archive",
+)
+
+# busybox 1.35.0, static musl, the file buildrules pins for its own actions (the same URL, sha256 and size).
+pinned_file(
+    name = "busybox",
+    url = "https://github.com/komira-ai/buildrules/releases/download/mirror-busybox-1.35.0/busybox",
+    sha256 = "6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348",
+    size_bytes = 1131168,
+    executable = True,
+)
+
+# curl 8.23.0 built as one static musl binary (the curl licence), from the releases of the static-curl project.
+pinned_file(
+    name = "curl_archive",
+    url = "https://github.com/stunnel/static-curl/releases/download/8.23.0-1/curl-linux-x86_64-musl-8.23.0-1.tar.xz",
+    sha256 = "2e0c54ba696afd0df1e899e4344fa63d53d73107f9ac08173314d9be85bc76fd",
+    size_bytes = 4209788,
+)
+
+# Read by the tests of tierstore-docgen, which make the generated reference (the crate graph from the
+# manifest, the crate root's doc comment); exported by reference, so each stays at its path (the
+# manifest under another name: `cargo_package` exports a copy of it as `Cargo.toml`).
+[
+    export_file(
+        name = name,
+        src = src,
+        mode = "reference",
+        visibility = ["PUBLIC"],
+    )
+    for name, src in [("manifest", "Cargo.toml"), ("src", "src")]
+]

@@ -1,29 +1,49 @@
 # tierstore (crates/tierstore) as one of the two instances of the update hook on Linux: the
 # template of tierstore@a.service and tierstore@b.service, installed by hostkeeper's package of
-# tierstore. %i is the instance's letter. Both run /usr/local/libexec/tierstore/tierstore, both
-# serve port 9300, and the update hook (`tierstore update-hook`, crates/tierstore/docs/update-hook.md)
-# alternates between them: an update starts the idle one, which takes the listening sockets of the
-# live one over the hand-over socket, and the live one drains and exits 0, which this unit does
-# not restart (Restart=on-failure).
+# tierstore. %i is the instance's letter. Both serve port 9300, and the update hook
+# (`tierstore update-hook`, crates/tierstore/docs/update-hook.md) alternates between them: an
+# update starts the idle one, which takes the listening sockets of the live one over the hand-over
+# socket, and the live one drains and exits 0, which this unit does not restart (Restart=on-failure).
+#
+# No marker decides which instance starts. Both are enabled (WantedBy= below) and either may be
+# started at any time, by the hook, by systemd after a crash or at boot, or by hostkeeper's Force,
+# which starts every `run` unit: a start takes its turn (a lock beside the hand-over socket, which
+# a start holds until it has bound its control socket), then takes the sockets of the instance that
+# is serving, if there is one, over the hand-over socket, which drains and exits 0. Of two starts at
+# once, the later one serves and the earlier one exits 0, and that exit is not a failure. The
+# hook's marker files, /var/lib/tierstore/run-a and run-b, are written as before and read by no
+# line of this unit.
 #
 # The binary is not run from the package: hostkeeper keeps the package directories, and with them
 # the release link `current`, closed to every user but root, and the instance runs as the account
-# tierstore. The update hook, which runs as root, copies the binary of the release `current` names
-# to /usr/local/libexec/tierstore/tierstore (root's, mode 0755, in directories that are root's and
-# that no other user can write) before it starts an instance: in cutover the staged
-# release's, in rollback the previous release's, at boot (restore) the current release's. The copy
-# replaces the old one by a rename, so an instance that runs the old copy keeps it until it exits.
+# tierstore. So the instance runs the copy at /usr/local/libexec/tierstore/tierstore (root's, mode
+# 0755, in directories that are root's and that no other user can write), and every start puts the
+# copy in place first: the first ExecStartPre= runs `tierstore update-hook install-binary` from the
+# release `current` names, which copies that release's binary over the old copy by a rename, so
+# that an instance that runs the old copy keeps it until it exits. A start that no hook step drives
+# (a restart after a crash, a boot, a Force of hostkeeper) thereby runs the binary of the release
+# `current` names, and so does a start of the hook, whose cutover and rollback start the unit in
+# the same way. The `+` in front of that command is needed: it runs with the privileges of root,
+# which the unit's User=tierstore and its one capability do not give, and only root can enter the
+# package directories and write the copy. It is the one command of the unit that runs as root;
+# it takes no file of the host's configuration, writes only the copy (holding a lock of its
+# directory), and a test (crates/tierstore/tests/packaging_hostkeeper.rs) refuses a `+` or a `!` on
+# any other line of the unit. The release `current` names is the one the verb is run from (`bin/tierstore` of it), so
+# the line names the package only through `current`, which hostkeeper's placed-path lint allows.
 #
-# An instance starts only when its marker file, /var/lib/tierstore/run-%i, exists
-# (ConditionPathExists= below). The hook writes the marker before it starts the instance and
-# removes it when it retires the instance, so at boot, when both units are enabled, only the one
-# the hook's record names starts. A skipped condition is not a failure: the unit stays inactive.
+# The second ExecStartPre= runs the copy with `--check-config`, as User=tierstore: it reads the
+# file and the key files the instance reads and binds nothing. A file the process refuses fails the
+# start before ExecStart= runs, so a start beside a serving instance (the start of a hand-over)
+# never gets to touch it, and the serving instance runs on. A unit with a failed start is tried
+# again (Restart=on-failure below).
 #
 # The hand-over socket lives in the StateDirectory: systemd sets STATE_DIRECTORY for it, and a
 # process that has it and a configuration without `server.handoff_socket` uses
 # /var/lib/tierstore/handoff.sock, so the file need not name it. With `mode = "restart"` in the
 # package's params, or with a directory as the hot tier, an update stops the live instance before
-# it starts the other, with a gap in serving.
+# it starts the other, with a gap in serving. A directory hot tier is held by one process at a
+# time: a second instance started beside a serving one is refused with exit status 4 and does not
+# disturb it.
 #
 # The unit is the one unit of docs/design/one-service.md (section 1.4): what the file system needs
 # to make and keep a FUSE mount is given to it, and every option that gives a service a mount
@@ -39,7 +59,7 @@
 # taken as an owned duplicate, with no unsafe code); a descriptor store of one, kept across a
 # restart (FileDescriptorStoreMax=1, FileDescriptorStorePreserve=restart); the runtime
 # directories /run/tierstore-fs and /run/tierstore, kept across restarts; and the file system's
-# restart values, 2 s and a start limit of 5 in 60 s, after which the unit is left failed.
+# restart values, below.
 # RestrictNamespaces=yes stays: it is a system-call filter, not a namespace, and the process makes
 # no namespace. The unit is Type=simple: a start is done when the process runs, and the
 # READY=1 the process sends where a service manager listens is not waited for. There is no second
@@ -49,8 +69,21 @@
 # The drain is the defaults of `server.drain_lb_wait` (10 s) and `server.drain_deadline` (15 m),
 # which TimeoutStopSec= is above; the unit passes no flag for it.
 #
-# hostkeeper's own Force, which starts every `run` unit and waits for all of them, finds the
-# standby instance inactive by design and reports it; the service is up all the same.
+# Restarts: Restart=on-failure starts an instance again when its process fails or a start step
+# fails, and not when it exits 0 (the end of a drain). The wait before a start again is 2 s and
+# grows in ten steps to 60 s for a start that keeps failing (RestartSec=, RestartSteps=,
+# RestartMaxDelaySec=; both are systemd 254's: an earlier systemd ignores them with a warning
+# and waits 2 s each time), and there is no start limit (StartLimitIntervalSec=0): a failure that
+# repeats must never leave the unit failed for good. The exit statuses of the process are 2, a
+# command line or a file it refused, which is tried again (a file that is mended is picked up by the
+# next start); 3, a cache directory whose file system answered the check of the cache wrongly, and
+# 4, a directory hot tier held by another instance, which are not (RestartPreventExitStatus=): a
+# restart would ask the same file system the same questions, and the other instance serves.
+#
+# Because both instances start by themselves, hostkeeper's own Force, which starts every `run`
+# unit and waits for all of them, ends with the later start serving and the earlier one inactive
+# (on a directory hot tier: the earlier one serving and the later one failed with status 4): the
+# service is up all the same.
 #
 # /etc/tierstore/config.toml (the example is packaging/config.toml) is edited before use; its key
 # files are owned by the account of User=, mode 0600, and the keys of the file that name them are
@@ -69,9 +102,7 @@ After=network-online.target
 Wants=network-online.target
 After=tierstore-guard.service
 Wants=tierstore-guard.service
-ConditionPathExists=/var/lib/tierstore/run-%i
-StartLimitIntervalSec=60
-StartLimitBurst=5
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -80,15 +111,28 @@ StateDirectory=tierstore
 StateDirectoryMode=0700
 RuntimeDirectory=tierstore-fs tierstore
 RuntimeDirectoryPreserve=yes
+ExecStartPre=+/var/lib/hostkeeper/packages/tierstore/current/bin/tierstore update-hook install-binary
+ExecStartPre=/usr/local/libexec/tierstore/tierstore \
+  --config /etc/tierstore/config.toml --check-config
 ExecStart=/usr/local/libexec/tierstore/tierstore \
   --config /etc/tierstore/config.toml
 KillSignal=SIGTERM
 TimeoutStopSec=960
 Restart=on-failure
 RestartSec=2
-RestartPreventExitStatus=2 3
+RestartSteps=10
+RestartMaxDelaySec=60
+RestartPreventExitStatus=3 4
 # This process serves the node's cache and the mount, whose jobs keep files of it open as long as they run.
 LimitNOFILE=1048576
+# A node's jobs read their trees through this process (the mount, the cache's fills), so on a busy
+# build node it is given ten times the CPU and IO share of a unit at systemd's default of 100, the
+# job agent's unit and the jobs in it among them: under contention the jobs wait, not their mounts
+# and reads. Weights are shares, not limits or reservations: an idle host gives the jobs every
+# cycle this process does not use. IOWeight= takes effect where the device's IO controller honours
+# io.weight (the BFQ scheduler or io.cost), and is a no-op elsewhere.
+CPUWeight=1000
+IOWeight=1000
 UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_SYS_ADMIN

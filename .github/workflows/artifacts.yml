@@ -41,6 +41,15 @@
 # assemble` lists each `.pkg` of the directory), the attestation (`<file>.sigstore.json` beside
 # it) and the release name the signed bytes. A run by hand signs nothing: it has no pkg in its sums.
 #
+# And the program of the black-box test of the macOS release, `tierstore-mac-check`
+# (`tierstore-blackbox`), as `tierstore-mac-check-<commit>-macos-arm64.tar.gz`: macOS arm64 alone, with
+# `tierstore-mac-check/tierstore-mac-check` and `tierstore-mac-check/THIRD-PARTY-LICENSES.txt` in it (a
+# directory of its own, so that it unpacks beside the tierstore tarball, which holds `tierstore` at its
+# top) and no SBOM: it is a test program that no host installs. The macOS job builds it from the release's
+# tree, after the files above; `release.yml` runs it on a farm Mac (mac-check.yml) before the Macs are
+# sent the release. It is listed in SHA256SUMS and signed by `attest` as a subject of its own, with its
+# `<file>.sigstore.json`.
+#
 # And the files the distribution channels download. Each platform's tarball is also written as
 # `tierstore-<version>-<target>.tar.gz`, where `<version>` is the release's `X.Y.Z` (the `version`
 # job's output) and `<target>` is `linux-x86_64`, `linux-aarch64` or `macos-arm64`, the names the
@@ -573,6 +582,17 @@ jobs:
         run: pkgutil --expand "pkg/tierstore-$RELEASE_VERSION-macos-arm64.pkg" "$RUNNER_TEMP/pkg-expanded"
       - name: The pkg installs exactly what its builder writes
         run: cargo xtask release check-macos-pkg "$RUNNER_TEMP/pkg-expanded" --version "$RELEASE_VERSION" --binary "target/$TARGET/release/tierstore"
+      # The program of the black-box test of this release (tierstore-mac-check-<commit>-macos-arm64.tar.gz,
+      # no SBOM), built from the tree the release's version was written into: its own build, the
+      # notice of the crates it links, and a tarball that holds both below tierstore-mac-check/.
+      - name: Build the Mac check
+        run: cargo build --locked --release --target "$TARGET" -p tierstore-blackbox --bin tierstore-mac-check
+      - name: Resolve the crates of the Mac check
+        run: cargo metadata --locked --format-version 1 --manifest-path crates/tierstore-blackbox/Cargo.toml --filter-platform "$TARGET" > "$RUNNER_TEMP/mac-check-metadata.json"
+      - name: Third-party licence notice of the Mac check
+        run: cargo xtask licenses --metadata "$RUNNER_TEMP/mac-check-metadata.json" --package tierstore-blackbox --out "$RUNNER_TEMP/mac-check-licenses.txt"
+      - name: Package the Mac check
+        run: cargo xtask package --binary "target/$TARGET/release/tierstore-mac-check" --licenses "$RUNNER_TEMP/mac-check-licenses.txt" --dir tierstore-mac-check --platform macos-arm64 --commit "$GITHUB_SHA" --out dist
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: pkg-unsigned-macos-arm64
@@ -850,6 +870,16 @@ jobs:
         env:
           BUNDLE: ${{ steps.provenance-tierstore-macos-arm64.outputs.bundle-path }}
         run: cp "$BUNDLE" "dist/tierstore-${GITHUB_SHA}-macos-arm64.tar.gz.sigstore.json"
+      # The tarball of the Mac check is a subject of its own too, with its bundle beside it; it has
+      # no SBOM, so no SBOM attestation (the sums' provenance attestation above covers it).
+      - id: provenance-mac-check-macos-arm64
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/tierstore-mac-check-${{ github.sha }}-macos-arm64.tar.gz
+      - name: Name the bundle of the Mac check
+        env:
+          BUNDLE: ${{ steps.provenance-mac-check-macos-arm64.outputs.bundle-path }}
+        run: cp "$BUNDLE" "dist/tierstore-mac-check-${GITHUB_SHA}-macos-arm64.tar.gz.sigstore.json"
       # Each hostkeeper package too, as its own subject, its bundle beside it as
       # `<package>.sigstore.json`: the file hostkeeper verifies a package with, offline.
       - id: provenance-hostkeeper-linux-x86_64

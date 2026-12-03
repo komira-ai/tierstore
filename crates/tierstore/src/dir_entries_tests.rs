@@ -8,7 +8,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, stream};
 use tierstore_testkit::dir::TestDir;
@@ -500,10 +499,9 @@ async fn the_lock_is_exclusive_between_open_files_and_released_on_drop() {
 /// Reports each wait for the lock on a channel, and syncs directories for real.
 struct Reached(UnboundedSender<()>);
 
-#[async_trait]
 impl SyncDir for Reached {
-    async fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
-        tokio::fs::File::open(dir).await?.sync_all().await
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::File::open(dir)?.sync_all()
     }
 
     fn lock_reached(&self) {

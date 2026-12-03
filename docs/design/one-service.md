@@ -236,17 +236,16 @@ left to compare: the mount-provider socket and the mountpoint against the job ag
 ### 1.4 Units and jobs
 
 **Linux.** One template, `tierstore@.service` (`packaging/hostkeeper/units/`, and its copy `packaging/tierstore@.service`
-for the Debian and RPM packages, which differs only in the binary), instances `a` and `b` with the markers `run-a` and `run-b` as
-today. It gains what the file system needs from `tierstore-fs@.service`, and loses what the host mount namespace rules out
+for the Debian and RPM packages, which differs only in the binary and in the step that puts the archive's binary in place),
+instances `a` and `b`. No marker decides which starts: both are enabled and a start's turn leaves one serving (the hook still
+writes the markers `run-a` and `run-b`, which no unit of this release reads). It gains what the file system needs from `tierstore-fs@.service`, and loses what the host mount namespace rules out
 (section 2.2 has every option with its reason):
 
 ```ini
 [Unit]
 After=network-online.target tierstore-guard.service
 Wants=network-online.target tierstore-guard.service
-ConditionPathExists=/var/lib/tierstore/run-%i
-StartLimitIntervalSec=60
-StartLimitBurst=5
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
@@ -256,14 +255,20 @@ StateDirectory=tierstore
 StateDirectoryMode=0700
 RuntimeDirectory=tierstore-fs tierstore
 RuntimeDirectoryPreserve=yes
+ExecStartPre=+/var/lib/hostkeeper/packages/tierstore/current/bin/tierstore update-hook install-binary
+ExecStartPre=/usr/local/libexec/tierstore/tierstore --config /etc/tierstore/config.toml --check-config
 ExecStart=/usr/local/libexec/tierstore/tierstore --config /etc/tierstore/config.toml
 KillSignal=SIGTERM
 TimeoutStartSec=300
 TimeoutStopSec=960
 Restart=on-failure
 RestartSec=2
-RestartPreventExitStatus=2 3
+RestartSteps=10
+RestartMaxDelaySec=60
+RestartPreventExitStatus=3 4
 LimitNOFILE=1048576
+CPUWeight=1000
+IOWeight=1000
 UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_SYS_ADMIN
@@ -283,16 +288,30 @@ FileDescriptorStorePreserve=restart
 
 - `Type=notify`: `READY=1` once the process serves its mount and its fronts (a successor: once the old instance has said
   `bye`, section 3.1). The cache may still be opening then; `/readyz` says so, as today.
-- `RestartSec=2`, `StartLimitIntervalSec=60`, `StartLimitBurst=5`: the file system's values. While the process is down,
-  jobs' requests queue in the kernel, so it comes back fast; a process that cannot come back makes the unit fail, systemd
-  drops the descriptor store, the kernel aborts the connection, and jobs fail instead of hanging (virtual-build-fs.md 7.2).
-  The S3 unit's values today are 30 s and 5 in an hour.
+- `RestartSec=2`, and no start limit (`StartLimitIntervalSec=0`): while the process is down, jobs' requests queue in the
+  kernel, so it comes back fast, and a failure that repeats must never leave the unit failed for good. `RestartSteps=10`
+  and `RestartMaxDelaySec=60` grow the wait from 2 s to 60 s for a start that keeps failing (a file that does not load), so
+  the unit does not spin. The earlier values were `StartLimitIntervalSec=60` and `StartLimitBurst=5`, after which the unit
+  was left failed, systemd dropped the descriptor store, the kernel aborted the connection and jobs failed instead of hanging
+  (virtual-build-fs.md 7.2). The S3 unit's values were 30 s and 5 in an hour. `RestartPreventExitStatus=3 4`: exit 3 (the cache file system answered wrongly)
+  and exit 4 (a directory hot tier is held by another instance, which serves) are not mended by a restart; exit 2 (a file or
+  flags refused) is retried, so a mended file is picked up.
+- `ExecStartPre=+...install-binary`: the copy the unit serves with, `/usr/local/libexec/tierstore/tierstore`, is made by
+  every start from the binary of the release hostkeeper's `current` names, so a start no hook step drives (a crash, a boot,
+  hostkeeper's force) serves with the right binary. It runs as root (`+`), the one command of the unit that does: the
+  package directories are root's alone and the copy is root's. The second `ExecStartPre=` is the file check, as `tierstore`:
+  a file the process refuses fails the start before it touches anything, so a start beside a serving instance leaves that
+  instance running.
 - `TimeoutStopSec=960`: the S3 drain (10 s settle, 15 minutes deadline). `TimeoutStartSec=300`: above `params.handoff_wait`
   plus the attachments made again.
+- `CPUWeight=1000`, `IOWeight=1000`: ten times the share of a unit at systemd's default of 100, the job agent's unit
+  (and the jobs in it) among them, so that on a busy build node the jobs wait and not their mounts and reads. Shares, not
+  limits: an idle host gives the jobs every cycle the process does not use. `IOWeight=` acts where the device's IO
+  controller honours `io.weight` (BFQ or io.cost).
 - The runtime directory keeps the name `/run/tierstore-fs`, so a process of the new layout reads the state a `tierstore fs`
   process left there (section 4.2), and `/run/tierstore` is the mount point's parent, as today.
 - The job runtime's unit orders itself after the mount by `After=` and `Wants=` on `tierstore@a.service tierstore@b.service`
-  (only the instance whose marker exists starts), instead of on `tierstore-fs@a.service`.
+  (both start, and one is left serving), instead of on `tierstore-fs@a.service`.
 
 A node with no `fs` interface runs the same template. `packaging/tierstore.service`, the example unit for a host placed
 by hand, is not a copy of the template: it has no instances, no marker and no hand-over (`packaging/README.md`). It keeps
@@ -300,13 +319,19 @@ its options and gains none, and its header says that a node with an `fs` interfa
 store and hand-over the file system needs.
 
 **macOS.** One job, `tierstore` (`/Library/LaunchDaemons/tierstore.plist`, the installer package's and the archive package's
-copies as today), `--config /usr/local/tierstore/etc/tierstore.toml`, as `_tierstore`. It takes from `tierstore-fs.plist`
+copies as today), `--config /usr/local/tierstore/etc/tierstore.toml`, as `_tierstore`. The archive package's job runs
+`tierstore update-hook install-binary --release <current> --run-as _tierstore -- <copy> --config ...` as root, which puts the
+copy of the release's binary in place and executes it as `_tierstore` in the same process (a job has no step before its
+program, and `UserName` would run the install as `_tierstore`); the installer package's runs its own binary as `_tierstore`.
+It takes from `tierstore-fs.plist`
 what the file system needs:
 
 - `ExitTimeOut` 210 s: on bootout the process drains S3 (1 s and 60 s on a Mac) while the mount is still served, then
   unmounts while it still serves NFS (at most four steps of 25 s and 5 s to collect a killed command, 120 s), and exits; 210
   s is the sum with a margin, so launchd never kills it in the middle of an unmount. Today: 90 s and 150 s for the two jobs.
 - `ThrottleInterval` 10 s (today 30 s and 10 s): a hard mount waits for its server, so the server comes back fast.
+- `ProcessType` `Interactive` and `Nice` -10 (today `Standard` and no `Nice`): launchd does not throttle the job, and it is
+  scheduled ahead of the jobs, at the default 0, when the CPUs are contended; the Mac's counterpart of the Linux weights.
 - `NumberOfFiles` 1048576, `Umask` 63, no environment, `AbandonProcessGroup` not set: as both plists have today.
 
 The installer package's postinstall keeps making `/usr/local/tierstore/run/fs` and the mount point.
@@ -395,6 +420,15 @@ start runs it, and that the take is the one hand-over of 3.1:
       `discard_dead_mount` does a `stat` and acts only on `ENOTCONN`). Such a mount has no server: nothing answered the
       hand-over and the store had nothing. Abort its connection and detach it, make the mount point, open `/dev/fuse`,
       `mount(2)`, and put the descriptor in the store (`FDSTORE=1`, `FDNAME=fuse`, and wait for the barrier, as today).
+
+   Steps ii and iii are taken only while the start holds the lock of the mount, `<fs.runtime_dir>/mount.lock`
+   (`server/treefs/mount_lock.rs`), which the process that serves the mount holds from before it adopts or makes it, and
+   hands over with the mount in 3.1 (the `mount-lock <path>` line): nothing answering the hand-over and an empty store do
+   not prove that no process serves the mount, since an instance started at the same time binds its hand-over socket only
+   after it has its mount. A start that finds the lock held asks the hand-over again, every second, until the holder hands
+   the mount over or ends. Every mount of this file system stacked at the mount point is aborted and detached in step iii,
+   the table read again after each, down to a mount of another file system. A kept descriptor whose connection the kernel
+   aborted (its device says so to `poll(2)`) is not adopted in step ii: it is taken out of the store, and step iii follows.
 3. Open the cache (read-only until it holds the lock), take or bind the S3 and OCI sockets (in the same conversation, for a take), make the file system's state ready (the tree
    table, the attachments made again from their manifests, the control socket or, for a take, the one received, the put
    directory's stage and journal), start the session (the `INIT` handshake of a fresh mount, or the recorded `INIT` reply
@@ -524,6 +558,13 @@ long. So the lock passes in the hand-over:
   sockets close) and lets the writes in
   flight end; when none is left it sends `written`. The new process becomes the writer on `written`, or when the connection
   ends (the old exited or crashed, so it writes nothing more).
+- **The packs of the read path.** Each process has its own entry store over the node's one `packs-v2/`, and a store
+  holds the `flock` of each entry it opened as long as it has it. At `ready` the old process also hands its served trees
+  over (`local_cache/served/hand.rs`): it opens no tree's session again, forgets its sessions, ends every holder of its
+  mount protocol server, commits the cells published so far and lets go of every entry nothing uses (the lock goes with
+  it), and `written` waits for that let-go; an entry still in use then (a fill, a drained GET's read) is let go by the
+  evictor's next pass once it is not. So the successor, which serves the mount provider from `written`, opens the packs
+  of the trees the old one served rather than having its `open-pack` refused until the old process exits.
 - **A successor that dies after `ready`.** Its descriptor of the lock closes with it, and the old process, which writes
   nothing new any more, is the lock's only holder. The old keeps the connection open until it exits; when it ends early,
   the old lets its cache writes in flight end (as before `written`) and then unlocks (the only `flock(LOCK_UN)` of the
@@ -617,8 +658,9 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
   its start is done). The mount's `deadtimeout` (`fetch_timeout` plus `drain_wait` plus 20 s, 90 s by default) must stay above the pause:
   the load refuses a `params.nfs.dead_timeout` that is not more than `params.nfs.drain_wait` and `params.fetch_timeout`
   together (the drain, and the hold, which waits for an answer of the cache), and the margin above that sum is for what
-  nothing in the file bounds (the exec, the opening of the cache). Repeated `NFS3ERR_JUKEBOX` answers do not help: the
-  client counts them as unresponsive too (`mutejukebox` in `mount_nfs(8)`).
+  nothing in the file bounds (the exec, the opening of the cache). Repeated `NFS3ERR_JUKEBOX` answers did not help while
+  the mount was made without `mutejukebox` (`mount_nfs(8)`): the client counted them as unresponsive too. The mount
+  carries it now, so that reads that wait for fills do not make a served mount dead (operations.md, "The Mac's mount").
 - **Compared with today**, where every update boots the fs job out (which unmounts: `launchd/fs.rs`), and every job that
   holds a tree then fails, this is a pause instead of a loss.
 - **Compared with Linux**, it is weaker in two ways. There is a gap: nothing is accepted from step 2 to the end of step 4
@@ -650,7 +692,10 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
   the S3 unit has today. The cache lock is freed with the process unless an old instance of a hand-over still holds it, in
   which case that one unlocks when its connection to the crashed process ends (3.2); the new one takes it at its next tick.
 - **A crash** (macOS): launchd starts the job again after its throttle; the new start binds its sockets on the same
-  addresses, finds its mount and reopens the table for the boot epoch (today's NFS restart arm).
+  addresses, finds its mount and reopens the table for the boot epoch (today's NFS restart arm). A start (after a crash or
+  not) whose mount cannot be made serves all the same, and `/readyz` answers 503 `not mounted: <mount point> (<why>)`
+  until the watch of the mount (`nfs/watch.rs`) makes it: a start that ended instead would be started again by launchd
+  and fail the same way, about once a minute, with nothing answering `/readyz`.
 - **A fresh start that finds a mount at the mount point** (Linux): it gets there only when no process answered on the
   hand-over socket (nor, in release M, on the old layout's fs socket) and the store was empty, so no process serves the
   mount. The hook starts one instance at a time, as today. A running instance that accepts on the hand-over socket and
@@ -658,9 +703,19 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
   mount: the start aborts its connection, detaches it (`MNT_DETACH`), and mounts afresh, with
   a new mount id and an empty table of tree numbers. Jobs that held clones of the dead mount see `ENOTCONN`, which the job
   agent records as an unreadable input (`crun/fs/kernel.rs`: `unreadable`) and fails as an infrastructure failure; that
-  happens only after the unit gave up or the node lost every holder, as today.
-- **If the unit gives up** (5 starts in 60 s): systemd drops the store, the kernel aborts the connection, jobs fail fast,
-  and the next start mounts afresh.
+  happens only after the node lost every holder, as today.
+- **If the process keeps failing to start**: the unit has no start limit, so it is never left failed and systemd does not drop the store; it is started again after a wait that grows from 2 s to 60 s, the connection stays open while it is down, and the start that comes back mounts afresh only when no holder of the store is left.
+- **Two instances started at once** (a host updater's force starts every unit it lists, and a boot starts both instances,
+  which no marker holds back): the start's turn (a lock beside the hand-over socket, held until the start has bound its
+  control socket) makes the second wait for the first, which then takes the mount from it as an update does. Where both
+  find no one on the hand-over socket and an empty store all the same, the lock of the mount (2.3) decides it: the first
+  to take it adopts or makes the mount, and the other asks the hand-over again until the first binds its socket. Before
+  the lock, the second aborted the mount the first served.
+- **A dead mount is never behind a ready process.** The watch of the mount (`server/treefs/health.rs`) looks every 5 s, and
+  once before `READY=1`, at the device (`poll(2)` says when the kernel aborted the connection) and at the table of mounts
+  (the connection the start found at the mount point must be the one shown there): an aborted connection ends the process
+  with status 1 (the unit mounts afresh), and a mount point that does not show the connection makes `/readyz` answer 503
+  with the reason until it does. The look never goes through the mount point (decision 2).
 
 ### 3.6 What the hook does
 
@@ -908,8 +963,8 @@ The design documents follow the code: each pull request rewrites the sections of
    files to keep loading.
 10. **`owner` from subordinate ids** (1.2): without it the one file is per node on Linux.
 11. **The fill-socket permit keys keep their names** (1.2): they still bound the file system's fills.
-12. **The unit takes the file system's restart values** (`RestartSec=2`, 5 in 60 s) (1.4): a hard-waiting mount needs a fast
-    return, and a process that cannot return must let the kernel abort.
+12. **The unit takes the file system's restart value** (`RestartSec=2`, growing to 60 s, no start limit) (1.4): a
+    hard-waiting mount needs a fast return, and a failure that repeats must never leave the unit failed for good.
 13. **`RestrictNamespaces=yes` is kept** (2.2): it is a system-call filter, and the process makes no namespace.
 14. **`DevicePolicy=closed`** replaces `PrivateDevices` (2.2): the same device fence without a namespace.
 15. **An update that cannot hand the mount over is refused, not restarted**, unless `mode = "restart"` (3.6): a restart drops

@@ -215,7 +215,7 @@ pub(crate) fn generation_of(etag: &str) -> Generation {
 }
 
 /// The one source of an object of `size` bytes: the store's copy of the whole of it.
-fn whole(size: u64) -> Source {
+pub(crate) fn whole(size: u64) -> Source {
     Source {
         device: STORE,
         kind: SourceKind::Hot {

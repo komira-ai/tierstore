@@ -303,8 +303,8 @@ fn a_package_missing_its_unit_template_sysusers_entry_or_example_is_named() {
 #[test]
 fn an_install_that_writes_the_live_configuration_or_a_start_marker_is_named() {
     // Catches: a package that writes /etc/tierstore/config.toml (the example as the live file, so
-    // an instance would serve the example's tiers) or a start marker (an instance would start at
-    // the next boot with no configuration of the host's).
+    // an instance would serve the example's tiers) or a start marker (the hook's file, which the
+    // package does not write).
     let dir = scratch("apt-stray");
     let mut machine = Machine::new(&dir);
     machine.stray = vec![CONFIG, "var/lib/tierstore/run-a"];

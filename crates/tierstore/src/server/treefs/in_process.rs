@@ -141,44 +141,29 @@ impl InProcess {
 
     /// The session of the tree placed at `location` that the cache serves from its read path, the
     /// one open or a new one ([`ServedTrees::open`]): opened on the runtime of the cache, waited for
-    /// at most `fs.fetch_timeout`. None if the tree is not served from the read path, or its
-    /// session could not be opened now, which is said on stderr: the file is then read as one of
-    /// a tree with no L2 sidecar. A tree whose session could not be opened for another reason
-    /// than the admission's refusal is left to that path for good, as the provider leaves it.
+    /// at most `fs.fetch_timeout`. The source stays known whatever the open answers: the next open
+    /// of one of its files, or the next `Mount`, opens it again.
+    ///
+    /// # Errors
+    /// Why the session could not be opened now, or that the tree is not served from the read path.
     ///
     /// [`ServedTrees::open`]: crate::server::local_cache::served::ServedTrees::open
     pub(super) fn open_served(
         &self,
         location: &str,
-    ) -> Option<Arc<crate::server::local_cache::served::Session>> {
-        use crate::server::local_cache::served::ServeError;
-
-        let served = Arc::clone(self.cache.served()?);
-        let digest = served.tree_at(location)?;
+    ) -> Result<Arc<crate::server::local_cache::served::Session>, String> {
+        let unknown = || format!("the tree at {location} is not served from the read path");
+        let served = Arc::clone(self.cache.served().ok_or_else(unknown)?);
+        let digest = served.tree_at(location).ok_or_else(unknown)?;
         let (answer, answered) = sync_channel(1);
-        let at = location.to_owned();
         drop(self.runtime.spawn(async move {
-            let opened = match served.open(&digest).await {
-                Err(why @ ServeError::Refused(_)) => Err(why.to_string()),
-                Err(why) => {
-                    served.release_tree(&at, &digest);
-                    Err(format!(
-                        "{why}; its files are read as a tree's with no L2 sidecar"
-                    ))
-                }
-                Ok(session) => Ok(session),
-            };
+            let opened = served.open(&digest).await.map_err(|why| why.to_string());
             let _ = answer.send(opened);
         }));
-        let why = match answered.recv_timeout(self.fetch_timeout) {
-            Ok(Ok(session)) => return Some(session),
-            Ok(Err(why)) => why,
-            Err(_) => format!("no answer of its open in {:?}", self.fetch_timeout),
-        };
-        tracing::warn!(
-            "tierstore: fs: the tree at {location} is not read from the read path now: {why}"
-        );
-        None
+        answered
+            .recv_timeout(self.fetch_timeout)
+            .unwrap_or_else(|_| Err(format!("no answer of its open in {:?}", self.fetch_timeout)))
+            .map_err(|why| format!("the session of the tree at {location} was not opened: {why}"))
     }
 
     /// The runtime the cache's work runs on, which the reads of a served tree park on, and how

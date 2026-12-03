@@ -8,8 +8,8 @@
 //! no stored secret). [`super::lint::WRITE_ALLOWED`] allows that scope to this job alone, under its
 //! exact `if:` ([`JOB_IF`]: a push to main, or a pull request from a branch of this repository that
 //! is not Dependabot's; a fork's pull request gets no token and is skipped), and
-//! [`unversioned_pin_allowed`] lets this file, and no other, pin farm-connect and buck2-farm
-//! ([`BUCK2_FARM`]) by commit with no version comment (komira tags no release of them). Every other
+//! [`unversioned_pin_allowed`] lets this file and mac-check.yml, and no other, pin farm-connect and
+//! buck2-farm ([`BUCK2_FARM`]) by commit with no version comment (komira tags no release of them). Every other
 //! rule of [`super::lint`] holds for the file as for any workflow, [`super::farm_steps`]' among
 //! them: no step runs buck2's build itself, and every step has a time limit under the job's.
 //!
@@ -133,10 +133,11 @@ pub const OFFER_ORDER_PROBLEM: &str = "job build: the steps that offer the sync 
 pub const ON_PROBLEM: &str =
     "farm.yml: on must be pull_request with no filter and push to branches [main] alone";
 
-/// Whether the `uses:` value `value` in `file` is farm-connect pinned where it may go without a
-/// version comment (the pin itself is still held to a 40-digit commit).
+/// Whether the `uses:` value `value` in `file` is farm-connect or buck2-farm pinned where it may go
+/// without a version comment (the pin itself is still held to a 40-digit commit): in farm.yml and in
+/// mac-check.yml, which shares its komira commit.
 pub fn unversioned_pin_allowed(file: &str, value: &str) -> bool {
-    file == FILE && commit_of(value).is_some()
+    (file == FILE || file == super::mac_check::FILE) && commit_of(value).is_some()
 }
 
 /// The ref `value`, a `uses:` value, pins farm-connect or buck2-farm to; `None` for another action.

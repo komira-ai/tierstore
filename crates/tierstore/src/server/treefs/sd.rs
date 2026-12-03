@@ -167,11 +167,15 @@ impl Manager {
         self.send("READY=1", &[])
     }
 
-    /// Gives the manager `fd` to keep for the unit under `name`, replacing one stored under it.
+    /// Gives the manager `fd` to keep for the unit under `name`, replacing one stored under it:
+    /// the descriptors stored under `name` are taken out first, since a manager whose store is
+    /// full (`FileDescriptorStoreMax=1`, the unit's) refuses another descriptor and keeps the one
+    /// it has, and says so only in its own log.
     ///
     /// # Errors
     /// As [`Manager::send`].
     pub(super) fn store(&self, name: &str, fd: BorrowedFd<'_>) -> io::Result<()> {
+        self.unstore(name)?;
         self.send(&format!("FDSTORE=1\nFDNAME={name}"), &[fd])
     }
 

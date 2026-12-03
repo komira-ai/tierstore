@@ -19,7 +19,8 @@
 //! `provider/serving.rs`), or one prepared with `trees.prepare_prefetch = "none"` that no `Mount`
 //! has opened yet. The first open of one of its files opens the session ([`Core::served`]); an
 //! open that is answered with no request of the cache (`core/now.rs`) is parked for it instead,
-//! and so is a READ of the NFS front. A handle the process before this one gave out for a file of
+//! and so is a READ of the NFS front. A session that cannot be opened fails the open (or the
+//! READ) with `EIO`: a file of a tree the read path serves is never read through the cache. A handle the process before this one gave out for a file of
 //! such a tree is made again as a handle of its session (`core/adopt.rs`).
 
 use std::sync::Arc;
@@ -33,7 +34,7 @@ use crate::tree_manifest::EntryKind;
 
 #[cfg(target_os = "linux")]
 use super::Handle;
-use super::{Core, Loaded};
+use super::{Core, Errno, Loaded};
 
 /// An open file of a tree served from the read path.
 pub(in crate::server::treefs) struct Served {
@@ -89,21 +90,29 @@ impl Core {
     }
 
     /// [`Core::served_now`], with the session of a tree whose session is not open opened
-    /// (`InProcess::open_served`, which may wait for it): none if it could not be opened now, and
-    /// the file is read as one of a tree with no L2 sidecar.
-    pub(super) fn served(&self, loaded: &Loaded, index: u32, ino: u64) -> Option<Served> {
+    /// (`InProcess::open_served`, which may wait for it).
+    ///
+    /// # Errors
+    /// [`Errno::Io`], said on stderr, for a session that could not be opened now: a file of a
+    /// tree the read path serves is never read through the cache.
+    pub(super) fn served(
+        &self,
+        loaded: &Loaded,
+        index: u32,
+        ino: u64,
+    ) -> Result<Option<Served>, Errno> {
         match self.served_now(loaded, index, ino) {
-            Found::Open(served) => Some(served),
-            Found::Unopened => loaded
-                .tree
-                .location()
-                .and_then(|location| self.fills.open_served(location))
-                .map(|session| Served {
-                    session,
-                    node: NodeIndex(u64::from(index)),
-                    ino,
-                }),
-            Found::Not => None,
+            Found::Open(served) => Ok(Some(served)),
+            Found::Unopened => {
+                let location = loaded.tree.location().unwrap_or_default();
+                let session = self
+                    .fills
+                    .open_served(location)
+                    .map_err(|why| self.unreadable(ino, 0, &why))?;
+                let node = NodeIndex(u64::from(index));
+                Ok(Some(Served { session, node, ino }))
+            }
+            Found::Not => Ok(None),
         }
     }
 
@@ -128,15 +137,20 @@ impl Core {
     }
 
     /// The same, with the session opened if it is not ([`Core::served`]): it may wait.
+    ///
+    /// # Errors
+    /// As [`Core::served`].
     #[cfg(any(target_os = "macos", test))]
     pub(in crate::server::treefs) fn served_file(
         &self,
         ino: u64,
-    ) -> Option<(Arc<Session>, NodeIndex)> {
+    ) -> Result<Option<(Arc<Session>, NodeIndex)>, Errno> {
         let (number, index) = ino::split(ino);
-        let loaded = self.tree(number).ok()?;
+        let Ok(loaded) = self.tree(number) else {
+            return Ok(None);
+        };
         let served = self.served(&loaded, index, ino)?;
-        Some((served.session, served.node))
+        Ok(served.map(|served| (served.session, served.node)))
     }
 
     /// The runtime the READs of a served tree park on, and the longest one waits

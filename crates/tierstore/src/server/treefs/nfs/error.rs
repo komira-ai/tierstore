@@ -71,6 +71,14 @@ pub(in crate::server) enum NfsError {
         /// What the last try said.
         said: String,
     },
+    /// The mount point the kernel holds could not be set aside and made again.
+    #[error("setting {path} aside and making it again: {source}")]
+    SetAside {
+        /// The mount point.
+        path: PathBuf,
+        /// What the system said.
+        source: std::io::Error,
+    },
     /// The hand-off of the listening socket failed.
     #[error("{0}")]
     Handoff(#[from] crate::server::handoff::HandoffError),
@@ -90,4 +98,15 @@ pub(in crate::server) enum NfsError {
         /// What it said.
         said: String,
     },
+}
+
+/// What `mount_nfs` says (`strerror` of `EBUSY`) when `mount(2)` refuses the mount point.
+const BUSY: &str = "Resource busy";
+
+impl NfsError {
+    /// Whether this is a mount whose last try was refused because the mount point was busy: the
+    /// kernel holds it (`mount.rs`), when the listing has nothing there.
+    pub(super) fn mount_point_busy(&self) -> bool {
+        matches!(self, Self::Mount { said, .. } if said.contains(BUSY))
+    }
 }

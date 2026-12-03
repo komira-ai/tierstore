@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
@@ -18,6 +19,7 @@ use tierstore_fetch_api::upstream::{
     Source, SourceKind, Upstream, UpstreamError,
 };
 use tierstore_format::ids::{BlockId, COUNTER_BITS, Generation};
+use tokio::sync::Notify;
 
 use crate::Error;
 use crate::clock::Clock;
@@ -47,6 +49,10 @@ pub struct PartTiming {
 pub struct Recorder {
     parts: Mutex<Vec<PartTiming>>,
     reports: Mutex<BTreeMap<String, u64>>,
+    /// The parts asked for whose timer is not dropped yet: their part may be still to be written.
+    open: AtomicU64,
+    /// Woken each time a part's timer is dropped.
+    closed: Notify,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,6 +83,22 @@ impl Recorder {
     #[must_use]
     pub fn reports(&self) -> BTreeMap<String, u64> {
         lock(&self.reports).clone()
+    }
+
+    /// Returns once every part asked for so far is written down or was given up before its
+    /// answer. A part's last bytes are handed on before its body is polled to its end, which is
+    /// when the part is written down: a caller that has its data back may not have its part yet.
+    /// A part given up (its task aborted, its body dropped) is closed when it is dropped.
+    pub async fn settled(&self) {
+        loop {
+            let closed = self.closed.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if self.open.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            closed.await;
+        }
     }
 
     fn push(&self, part: PartTiming) {
@@ -229,13 +251,12 @@ impl Upstream for SwfsUpstream {
             reason,
         };
         let (url, (start, end)) = self.target(&req).map_err(transport)?;
-        let timer = PartTimer {
-            started: self.clock.now_us(),
-            clock: self.clock.clone(),
-            recorder: self.recorder.clone(),
-            device: device_label(device),
-            class: req.class.header().to_owned(),
-        };
+        let timer = PartTimer::start(
+            self.clock.clone(),
+            self.recorder.clone(),
+            device_label(device),
+            req.class.header().to_owned(),
+        );
         let answer = match self.http.get(&url, Some((start, end)), false).await {
             Ok(answer) if answer.status != 404 => answer,
             Ok(_) => {
@@ -290,6 +311,24 @@ struct PartTimer {
 }
 
 impl PartTimer {
+    /// The timer of a part asked for now: the part is open in `recorder` until the timer is
+    /// dropped, which is after it is written down.
+    fn start(
+        clock: Arc<dyn Clock>,
+        recorder: Arc<Recorder>,
+        device: String,
+        class: String,
+    ) -> Self {
+        recorder.open.fetch_add(1, Ordering::SeqCst);
+        Self {
+            started: clock.now_us(),
+            clock,
+            recorder,
+            device,
+            class,
+        }
+    }
+
     /// Records the part as it is now.
     fn record(&self, len: u64, first: Option<u64>, ok: bool) {
         let total_us = self.clock.now_us().saturating_sub(self.started);
@@ -357,6 +396,13 @@ impl Stream for PartBody {
                 Poll::Ready(self.failure(reason))
             }
         }
+    }
+}
+
+impl Drop for PartTimer {
+    fn drop(&mut self) {
+        self.recorder.open.fetch_sub(1, Ordering::SeqCst);
+        self.recorder.closed.notify_waiters();
     }
 }
 

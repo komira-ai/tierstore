@@ -30,7 +30,7 @@ const NO_FS_INTERFACE: &str = "the file has no [[interface]] with type = \"fs\":
 /// The arguments of the verb.
 #[derive(Debug, Parser)]
 #[command(about = "The attachments of the virtual build file system of a node; it serves nothing")]
-struct Args {
+pub(super) struct Args {
     /// The node's configuration file, which has an `[[interface]]` with `type = "fs"` (needed).
     #[arg(long)]
     config: Option<PathBuf>,

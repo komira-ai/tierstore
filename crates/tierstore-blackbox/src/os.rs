@@ -9,15 +9,16 @@
 //! and `fake-s3 listen=<address> ...`. A program that ends first is an error naming its exit.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process};
 
 use crate::clock::Stopwatch;
+use crate::start_line::copy;
 
 /// The bytes a [`fill`] writes at a time.
 const FILL_CHUNK: usize = 1 << 20;
@@ -102,10 +103,25 @@ impl Process {
     /// [`OsError`]: a log file that cannot be opened, a program that cannot be started, one that
     /// ends before its start line, or one that has not printed it within `wait` (it is killed).
     pub fn start(
+        command: Command,
+        name: &str,
+        logs: &Path,
+        wait: Duration,
+    ) -> Result<Self, OsError> {
+        Self::start_with_stdin(command, name, logs, wait, Stdio::null())
+    }
+
+    /// As [`Process::start`], with `stdin` as the program's standard input (the null device for
+    /// [`Process::start`]).
+    ///
+    /// # Errors
+    /// As [`Process::start`].
+    pub fn start_with_stdin(
         mut command: Command,
         name: &str,
         logs: &Path,
         wait: Duration,
+        stdin: Stdio,
     ) -> Result<Self, OsError> {
         let log = |end: &str| {
             let path = logs.join(format!("{name}.{end}"));
@@ -121,7 +137,7 @@ impl Process {
         let (out, err) = (log("out")?, log("err")?);
         let err_from = err.metadata().map_or(0, |meta| meta.len());
         let spawned = command
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(err)
             .spawn();
@@ -184,6 +200,12 @@ impl Process {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    /// How it ended, once it has ended by itself; none while it runs. It is not signalled, and a
+    /// look the system refuses is taken as one that found it running.
+    pub fn ended(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+
     /// Its resident memory, in bytes.
     ///
     /// # Errors
@@ -243,31 +265,6 @@ impl Drop for Process {
             let _ = self.child.wait();
         }
     }
-}
-
-/// Copies `stdout` line by line to `log`, sending the first line with a `listen=` word and the
-/// address it names.
-fn copy(stdout: Option<ChildStdout>, mut log: File, sent: &mpsc::Sender<(String, String)>) {
-    let mut first = true;
-    let lines = stdout
-        .map(BufReader::new)
-        .into_iter()
-        .flat_map(BufRead::lines);
-    for line in lines.map_while(Result::ok) {
-        let _ = writeln!(log, "{line}");
-        if let Some(listen) = listen_of(&line).filter(|_| first) {
-            first = false;
-            let listen = listen.to_owned();
-            let _ = sent.send((line, listen));
-        }
-    }
-}
-
-/// The address of the word `listen=<address>` of `line`.
-fn listen_of(line: &str) -> Option<&str> {
-    line.split_whitespace()
-        .find_map(|word| word.strip_prefix("listen="))
-        .filter(|address| !address.is_empty())
 }
 
 /// The resident memory a `/proc/<pid>/status` text names, in bytes.

@@ -1,20 +1,22 @@
-//! What the read path of `[cache]` needs of the file system before it starts
+//! What the read path of a build node needs of the file system before it starts
 //! ([`stack::check`]), which `--check-config` checks too: `packs-v2/` can be made and written
-//! under `cache.root`, and the budgets fit the file system, summed when `local_cache.path` shares
-//! it. Each refusal is asserted by its whole message.
+//! under `cache.root` (or `local_cache.path` without `[cache]`), and the budgets fit the file
+//! system, summed when `local_cache.path` shares it with a `[cache]` budget, and not judged again
+//! when the read path shares the local cache's one budget. Each refusal is asserted by its whole
+//! message.
 
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use tierstore_journal::BootId;
 use tierstore_testkit::dir::TestDir;
 use tracing::Level;
 use tracing::subscriber::with_default;
 
 use super::stack::{self, budgets};
 use super::testing::{build_node_file, cache_settings};
+use crate::server::boot_source::BootSource;
 use crate::server::build_info::stderr_log::LineLog;
 use crate::server::cli::checked;
 use crate::server::config::Settings;
@@ -78,7 +80,8 @@ fn read_path(budget: u64) -> ReadPath {
     ReadPath {
         root: PathBuf::from("/srv/cache"),
         budget,
-        boot_id_file: PathBuf::from(BootId::LINUX_PATH),
+        shared: false,
+        boot: BootSource::system(),
     }
 }
 
@@ -155,6 +158,47 @@ fn budgets_on_one_file_system_that_do_not_fit_it_are_refused() {
     let mut fits = node(&dir, &root, "90GiB");
     fits.cache.budget = 90 * GIB;
     stack::check(&fits, &farm).unwrap();
+}
+
+/// Asserts that a build node without `[cache]` has one budget, which its read path shares with the
+/// local cache: with the farm's 185 GiB of `local_cache.budget` on one file system of 210 GiB
+/// (where a `[cache]` of 185 GiB beside it is refused, above), the check passes and says nothing,
+/// for the local cache's start judges that one budget against the file system; and that
+/// `packs-v2/` under `local_cache.path` is still checked, a path this user may not write in
+/// refused naming `local_cache.path`.
+#[test]
+fn one_budget_shared_with_the_local_cache_is_not_summed() {
+    let dir = TestDir::under(std::env::temp_dir(), "tscheck-shared");
+    let mut settings = cache_settings(&build_node_file(dir.path(), "http://192.0.2.1:9000", ""));
+    settings.cache.budget = 185 * GIB;
+    let read = settings.read_path.clone().unwrap();
+    assert!(read.shared);
+    assert_eq!(read.root, settings.cache.path);
+    let farm = disk(210 * GIB, 200 * GIB);
+    let stderr = Stderr::default();
+    with_default(LineLog::new(stderr.clone(), Level::INFO), || {
+        stack::check(&settings, &farm).unwrap();
+        stack::check(&settings, &disk(0, 0)).unwrap();
+    });
+    assert_eq!(stderr.text(), "");
+    let above = dir.path().join("above");
+    std::fs::create_dir(&above).unwrap();
+    let mut closed = settings;
+    closed.read_path.as_mut().unwrap().root = above.join("cache");
+    std::fs::set_permissions(&above, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let why = stack::check(&closed, &farm)
+        .err()
+        .map(|why| why.to_string());
+    std::fs::set_permissions(&above, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        why,
+        Some(format!(
+            "local_cache.path: {}/cache/packs-v2 cannot be made or written: this user may not \
+             write in {} (Permission denied (os error 13))",
+            above.display(),
+            above.display()
+        ))
+    );
 }
 
 /// Asserts that `cache.budget` alone is judged when `local_cache.path` is on another file system:

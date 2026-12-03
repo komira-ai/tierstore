@@ -130,9 +130,10 @@
 //! body whole otherwise) with 411 `MissingContentLength`; if its `Content-Length` is over
 //! [`ServerConfig::max_request_bytes`], with 413 `EntityTooLarge`, so that nothing is stored and
 //! no upload is begun; and if [`ServerConfig::max_concurrent_puts`] bodies (streamed, or read
-//! whole: see `bounds`) are already being taken, the request waits for one of them to end, at most [`ServerConfig::put_permit_wait`],
-//! without reading its body, and is answered 503 `SlowDown` and `Retry-After` only when no slot
-//! was free in that time. A body that then comes in at an average rate
+//! whole: see `bounds`) are already being taken, the request waits for one of them to end, in the
+//! queue of its client (`admission`), without reading its body, and is answered 503 `SlowDown`
+//! and `Retry-After` only once [`ServerConfig::put_permit_wait`] has passed with no slot freed.
+//! A body that then comes in at an average rate
 //! under [`ServerConfig::put_min_bytes_per_sec`], once [`ServerConfig::put_rate_grace`] has
 //! passed, is cut with 400 `RequestTimeout`, which ends the stream with an error, so nothing is
 //! stored and an upload at an S3 tier is aborted.
@@ -267,11 +268,15 @@
 //! of its own (`OciDrain`, which the binary begins with this one). Its late requests are counted in
 //! `tierstore_oci_drain_late_requests_total`.
 
+mod admission;
+#[cfg(test)]
+mod admission_server_tests;
 mod auth;
 #[cfg(test)]
 mod auth_tests;
 #[cfg(test)]
 mod body_stall_tests;
+mod boot_source;
 mod bounds;
 mod bucket;
 #[cfg(test)]
@@ -383,6 +388,7 @@ mod hosted_tests;
 mod idle;
 #[cfg(test)]
 mod idle_tests;
+mod instance_lock;
 #[cfg(test)]
 mod key_rules_tests;
 mod keys;
@@ -596,7 +602,7 @@ pub struct Server {
     open: AtomicUsize,
     next_request: AtomicU64,
     /// One permit for each body, streamed or held whole, that may be taken at once.
-    puts: Arc<Semaphore>,
+    puts: Arc<admission::Slots>,
     /// One permit for each GET of an object that may be read at once (`bounds`).
     reads: Arc<Semaphore>,
     /// The front's own counts (`front_counts.rs`).
@@ -633,7 +639,7 @@ impl Server {
         process: process::Source,
     ) -> Self {
         Self {
-            puts: Arc::new(Semaphore::new(config.max_concurrent_puts)),
+            puts: admission::Slots::new(config.max_concurrent_puts),
             reads: Arc::new(Semaphore::new(config.max_concurrent_reads)),
             drain: Arc::new(Drain::new(config.header_timeout, Arc::default())),
             backend,
@@ -770,7 +776,8 @@ impl Server {
         let on_wire = Arc::clone(&wire);
         let service = service_fn(move |request| {
             let (server, wire) = (Arc::clone(&server), Arc::clone(&on_wire));
-            async move { Ok::<_, Infallible>(server.handle_on(request, Some(&wire)).await) }
+            let client = admission::Client::at(peer.ip());
+            async move { Ok::<_, Infallible>(server.handle_on(request, Some(&wire), client).await) }
         });
         let grace = self.config.listen.door_grace;
         let serving = http1::Builder::new()
@@ -802,12 +809,14 @@ impl Server {
         B::Data: Send,
         B::Error: Into<BoxError>,
     {
-        self.handle_on(request, None).await
+        self.handle_on(request, None, admission::Client::default())
+            .await
     }
 
-    /// [`Server::handle`] for a request that came on a connection with this `wire`: a streamed
-    /// answer holds the wire until its body is over, so that the drain does not close the
-    /// connection in the middle of it.
+    /// [`Server::handle`] for a request that came on a connection with this `wire`, from
+    /// `client`: a streamed answer holds the wire until its body is over, so that the drain does
+    /// not close the connection in the middle of it, and every slot of the bodies the request
+    /// takes is taken in the client's name (`admission`).
     #[expect(
         clippy::expect_used,
         reason = "a request id is hex digits, which a header value holds"
@@ -816,6 +825,7 @@ impl Server {
         &self,
         request: Request<B>,
         wire: Option<&Arc<linger::Wire>>,
+        client: admission::Client,
     ) -> Response<AnswerBody>
     where
         B: hyper::body::Body + Send,
@@ -826,7 +836,7 @@ impl Server {
         let number = self.next_request.fetch_add(1, Ordering::SeqCst);
         let id = format!("{number:016X}");
         let (parts, body) = request.into_parts();
-        let outcome = self.respond(&parts, body).await;
+        let outcome = client.scope(self.respond(&parts, body)).await;
         let path = parts.uri.path();
         let mut response = outcome.unwrap_or_else(|error| {
             if error.is_timeout() {
@@ -864,6 +874,10 @@ impl Server {
         tracing::warn!("tierstore: request {id} ({method} {path}): {why} Closed.");
     }
 
+    /// The answer to a request: a probe (`/healthz`, `/readyz`, `/usagez`, `/metricz`) on a host
+    /// that is not a bucket's, or else, once its signature or presigned grant and the role's
+    /// permission are checked, the bucket and key resolved from the host or the path, and the
+    /// checks of the body's hashes and limits set up, what `dispatch` answers.
     async fn respond<B>(&self, parts: &Parts, body: B) -> Result<Answer, S3Error>
     where
         B: hyper::body::Body + Send,

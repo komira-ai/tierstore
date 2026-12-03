@@ -413,8 +413,8 @@ macOS.
   `LockPersonality`, `UMask=0077`, the system-call filter (with `@mount`, `pidfd_open` and `pidfd_getfd` added),
   `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`. Added: the descriptor store of 7.2 (`FileDescriptorStoreMax=1`,
   `FileDescriptorStorePreserve=restart`), `Type=notify`, the runtime directories (`/run/tierstore-fs` for the state of 7.1,
-  `/run/tierstore` for the mount point's parent) kept across restarts, and the restart values of 7.2 (`RestartSec=2`,
-  `StartLimitBurst=5` within `StartLimitIntervalSec=60`). One-service.md section 2.2 has the table.
+  `/run/tierstore` for the mount point's parent) kept across restarts, and the restart values of 7.2 (`RestartSec=2`
+  growing to 60 s, and no start limit). One-service.md section 2.2 has the table.
 
 **Why one process.** A file system that is a second process is a second unit, a second configuration file whose keys must
 agree with the first by hand, a socket between the two, a second hand-over and a hook that stops one before the other. The
@@ -984,11 +984,11 @@ affected runs as infrastructure failures (7.4); nothing is lost that a retry doe
 The stall is the restart time (unmeasured; `RestartSec` plus a start that reads a few small files and flattens trees on
 demand). On a kernel that offers `FUSE_HAS_RESEND` in `INIT` (7.0 does; Measured: linux E7), `tierstore fs` sends it; on one that does not (6.8) it runs in the mode above, and C8 decides whether the lab
 stays there.
-**If it does not come back**: when the unit gives up restarting (`StartLimitBurst` restarts within
-`StartLimitIntervalSec`) and is left failed, systemd drops its descriptor store, the last device file of the connection is
-released, the kernel aborts it, and every blocked and later request fails with an error. Jobs fail fast instead of
-hanging; the next start mounts afresh. The bound is the unit's start limit (`StartLimitBurst=5` within
-`StartLimitIntervalSec=60`, set in the unit, 6.2 [S11]), not a separate watchdog, so no extra machinery is added (B20). A job that fails this way fails with an I/O error from a tool,
+**If it does not come back**: the unit now has no start limit and is never left failed, so systemd does not drop its
+descriptor store; it starts the process again after a wait that grows from 2 s to 60 s, and requests stay blocked until a
+start takes the connection over. (The first design bounded this by a start limit of `StartLimitBurst=5` within
+`StartLimitIntervalSec=60`, after which the unit was left failed, the last device file of the connection was released, the kernel
+aborted it and requests failed with an error [S11]; the unit no longer gives up.) A job that fails this way fails with an I/O error from a tool,
 which looks like a build failure; 7.4 says how the runtime tells it apart.
 
 ### 7.3 A live update of `tierstore fs` (Linux)
@@ -1124,9 +1124,10 @@ So the server must come back on the same endpoint, quickly, and answer the handl
 - **A slow fill** is answered `NFS3ERR_JUKEBOX` or `NFS4ERR_DELAY` after `fs.nfs.jukebox_after` (20 s), and the client retries,
   so one slow upstream does not hold an RPC for the whole fetch. The wait is not shorter because macOS's client sleeps 4, 8, 16
   and then 30 s after each JUKEBOX before it asks again, and a fill that ends while it sleeps waits for the next ask: with a wait
-  of 5 s a fill of 15 s is answered at about 22 s (komira-ai/tierstore#474). Either way the client counts the mount
-  unresponsive while it waits (during a hold of more than about 5 s, or from the second JUKEBOX) until the answer comes, and the
-  mount's dead timeout, more than `fs.fetch_timeout`, bounds that (MP3).
+  of 5 s a fill of 15 s is answered at about 22 s (komira-ai/tierstore#474). The mount is `mutejukebox`, so the client
+  does not count the JUKEBOX answers as the mount unresponsive (without it, it does from the second JUKEBOX until the read is
+  answered otherwise, and a Mac lost its mount so); a hold of more than about 5 s counts only while nothing else on the mount is
+  answered, and the mount's dead timeout, more than `fs.fetch_timeout`, bounds that (MP3).
 
 ## 8. macOS
 
@@ -1184,7 +1185,7 @@ So the core's views (6.6) move out of the Linux design altogether and stay on ma
   was owned by that user (the mount shows `nodev, nosuid, mounted by <user>`) and failed `Operation not permitted` on a root-owned one; a root mount has no `nodev,nosuid`, so a root-run mount gives setuid binaries a chance (Measured: macos E14, where the unprivileged test was run as the admin user `adi` only). Per-user mounts get `nosuid`, which suits a build tree.
   **Who mounts at boot is a config key.** A boot mount made by root loses `nosuid`, so the mount is made by the user the launchd job of `tierstore fs` runs as, which owns the mount point. That user is `fs.nfs.mount_user` (default: the user of the process; a name or a number); the job runs as
   `_tierstore`, the store's account (the fill socket of the earlier layout answered only its own user), and its file leaves the key out, so the
-  mount user is `_tierstore`. The mount point must be owned by it, which the process checks at start and refuses with the owner it found. A root-run process mounts as that user, not as root. The mount helper runs `mount_nfs -o vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,deadtimeout=<fs.nfs.dead_timeout>,port=<fs.nfs.port>,mountport=<fs.nfs.port>` (`deadtimeout`, more than `fs.fetch_timeout`, so that a mount whose server is gone ends instead of making everything that touches it wait; operations.md, "The Mac's mount")
+  mount user is `_tierstore`. The mount point must be owned by it, which the process checks at start and refuses with the owner it found. A root-run process mounts as that user, not as root. The mount helper runs `mount_nfs -o vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,mutejukebox,deadtimeout=<fs.nfs.dead_timeout>,port=<fs.nfs.port>,mountport=<fs.nfs.port>` (`deadtimeout`, more than `fs.fetch_timeout`, so that a mount whose server is gone ends instead of making everything that touches it wait; `mutejukebox`, so that the JUKEBOX answers of reads that wait for fills do not count as a server that is gone; operations.md, "The Mac's mount")
   against `127.0.0.1` once the server listens, and is a retry loop bounded by `fs.nfs.mount_wait`; the key names, defaults and the mount at login-less boot are settled by the pull request that builds them and the farm Mac smoke test (Unmeasured: a boot mount without a login session).
 - **Attribute caching.** The macOS client does not take cache times from replies (Buildbarn's mount code notes that NFSv4
   has no per-reply way to give them [S5]). Within the mount's minimum and maximum, it caches a node's attributes for one
@@ -1635,7 +1636,7 @@ owner has not confirmed it, and on 2026-11-23 the owner reversed C5 (one process
 | Pins as hard links made by `tierstore fs` in the cache directory | A second writer in a single-writer directory, and the cache's non-eviction removals would leave the linked copy outside the budget (6.5). |
 | Pins by an in-memory count only | Lost on the cache's restart and update; the pins file keeps them. |
 | A whole-store namespace (`/tierstore/blobs/<digest>`) | Exposes every blob to every reader; the CEO's framing excludes it. |
-| An abort of the FUSE connection from `ExecStopPost` after a wait | `ExecStopPost` runs at every stop, including a restart and the old instance's exit at hand-over, before the restart it would wait for [S11]; the unit's start limit gives the same bound with no extra unit. |
+| An abort of the FUSE connection from `ExecStopPost` after a wait | `ExecStopPost` runs at every stop, including a restart and the old instance's exit at hand-over, before the restart it would wait for [S11]; the unit's start limit (since removed) gave the same bound with no extra unit. |
 | macOS union mounts, `nullfs`, APFS snapshots, library interposition, Endpoint Security redirects | Unsupported, absent, read-only, stripped from hardened binaries, or allow/deny only (4.2, [S30]). |
 | FUSE-T or macFUSE on macOS | Licence (FUSE-T [S14]); a user-enabled extension or a kext, licence unchecked (macFUSE [S19]). |
 | EROFS over fscache (L5) | Deprecated in the farm's kernel [S16]; read-only, an image format per tree, a privileged daemon. |

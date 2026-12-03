@@ -6,6 +6,7 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -23,7 +24,7 @@ use tierstore_journal::{BootId, FileKind};
 use tierstore_testkit::dir::TestDir;
 
 use super::super::testing::{FakeDisk, Quirk, Rig, wait_until};
-use super::stack::{self, Stack, StackParts, overlap_budget};
+use super::stack::{self, Held, Stack, StackParts, overlap_budget};
 use super::testing::{
     LIMIT, MIB, build_node_file, cache_settings, generation, hot, object, pack_id,
 };
@@ -106,6 +107,7 @@ fn parts(root: &Path, budget: u64, legacy: &Path, upstream: &Arc<FakeUpstream>) 
     StackParts {
         root: root.to_owned(),
         budget,
+        beside: None,
         legacy: legacy.to_owned(),
         upstream: upstream.clone(),
         boot: Some(BOOT),
@@ -239,6 +241,53 @@ async fn the_first_pass_evicts_down_to_the_halved_budget() {
         assert_eq!(report.used_before, 6 * MIB);
         assert_eq!((report.entries_removed, report.used_after), (removed, left));
     }
+}
+
+/// Asserts that a read path that shares the local cache's budget (a file without `[cache]`) keeps
+/// `packs-v2/` and the local cache together within it: the budget is not halved although `obj/`
+/// holds a file (it is the local cache's own layout, not a release before's); the target of a
+/// pass is the budget less what the local cache holds at that pass, so with 3 MiB held of 8 MiB a
+/// pass over two entries of 3 MiB removes one and leaves 3 MiB; with the floor of the file system
+/// short too, the target is the lower of the two; and with the local cache holding the whole
+/// budget or more, the target is 0.
+#[tokio::test]
+async fn a_shared_budget_leaves_packs_v2_what_the_local_cache_does_not_hold() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-shared");
+    let root = dir.path().join("cache");
+    std::fs::create_dir_all(root.join("obj/aa/bb")).unwrap();
+    std::fs::write(root.join("obj/aa/bb/small"), b"small").unwrap();
+    let (a, b) = (object(3 * MIB, 7), object(3 * MIB, 8));
+    let upstream = holding(&[("cas/a", &a, generation(7)), ("cas/b", &b, generation(8))]);
+    let held = Arc::new(AtomicU64::new(0));
+    let beside: Held = {
+        let held = held.clone();
+        Arc::new(move || held.load(Ordering::SeqCst))
+    };
+    let space = disk(1 << 40, 1 << 39);
+    let mut stack_parts = parts(&root, 8 * MIB, &root, &upstream);
+    stack_parts.beside = Some(beside);
+    stack_parts.disk = space.clone();
+    let stack = stack::start(stack_parts).unwrap();
+    assert_eq!(stack.budget(), 8 * MIB);
+    assert_eq!(stack.target(), 8 * MIB);
+    let front = Front::over("tsstack-shared-front", &stack);
+    assert_eq!(front.get("cas/a").await, (StatusCode::OK, a.to_vec()));
+    assert_eq!(front.get("cas/b").await, (StatusCode::OK, b.to_vec()));
+    settled(&stack).await;
+    held.store(3 * MIB, Ordering::SeqCst);
+    assert_eq!(stack.target(), 5 * MIB);
+    let report = stack.pass().unwrap();
+    assert_eq!(report.used_before, 6 * MIB);
+    assert_eq!((report.entries_removed, report.used_after), (1, 3 * MIB));
+    held.store(MIB, Ordering::SeqCst);
+    space.set_space(100 * MIB, 8 * MIB);
+    assert_eq!(stack.target(), MIB);
+    space.set_space(100 * MIB, 50 * MIB);
+    assert_eq!(stack.target(), 7 * MIB);
+    held.store(8 * MIB, Ordering::SeqCst);
+    assert_eq!(stack.target(), 0);
+    held.store(9 * MIB, Ordering::SeqCst);
+    assert_eq!(stack.target(), 0);
 }
 
 /// Asserts that the stack ignores the layout of the release before: with `cache.root` the
@@ -460,8 +509,8 @@ async fn entries_left_by_an_earlier_process_are_removed_oldest_first_past_the_bu
 
 /// Asserts that `/metricz` shows, after the cache's own counters, the families of the read path
 /// with the engine's counts: the bytes the engine fetched for one read of 3 MiB, the same when the
-/// page is shown again (the counts are copied once), the budget's ceiling, and no second
-/// `tierstore_build_info`.
+/// page is shown again (the counts are copied once), the budget's ceiling, on Linux the
+/// first-touch families of the served trees, and no second `tierstore_build_info`.
 #[tokio::test]
 async fn the_families_of_the_read_path_are_on_the_metrics_page() {
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-metrics");
@@ -488,5 +537,56 @@ async fn the_families_of_the_read_path_are_on_the_metrics_page() {
             "{page}"
         );
         assert!(!page.contains("tierstore_build_info"), "{page}");
+        if cfg!(target_os = "linux") {
+            for line in [
+                "# TYPE tierstore_first_touch_total counter\n",
+                "tierstore_first_touch_total{ready=\"yes\"} 0\n",
+                "# TYPE tierstore_first_read_seconds histogram\n",
+            ] {
+                assert!(page.contains(line), "{line} in {page}");
+            }
+        }
     }
+}
+
+/// Asserts that once the trees of a stack are handed over to the instance an update started, an
+/// entry still in use at the hand-over stays locked, and the first pass after its use ended lets
+/// it go, so that a second stack over the same root opens it; a pass with nothing left to let go
+/// changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_the_hand_over_a_pass_lets_go_of_an_entry_once_it_is_not_in_use() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-hand");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let upstream = holding(&[]);
+    let first = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    let spec = EntrySpec {
+        pack: pack_id("k", generation(1)),
+        size: MIB,
+    };
+    let in_use = first.store().open(&spec).unwrap();
+    first.served().hand_over();
+    wait_until("the hand-over's let-go is done", || {
+        !first.served().letting_go()
+    })
+    .await;
+    assert_eq!(
+        first.store().packs(),
+        vec![spec.pack.clone()],
+        "kept while in use"
+    );
+    let second = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    let locked = second.store().open(&spec).err().unwrap();
+    assert!(
+        matches!(
+            locked,
+            tierstore_fetch_api::entry::EntryError::Io { op: "flock", .. }
+        ),
+        "{locked:?}"
+    );
+    drop(in_use);
+    assert!(first.pass().is_some());
+    assert!(first.store().packs().is_empty(), "let go by the pass");
+    second.store().open(&spec).unwrap();
+    assert!(first.pass().is_some());
+    assert!(first.store().packs().is_empty());
 }

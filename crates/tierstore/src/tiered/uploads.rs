@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use super::entry_put::landing;
+use super::entry_put::{Checked, landing};
 use super::marked_put::cold_upload;
 use super::pause::WriteRoute;
 use super::{Inner, Level, refuse_reserved};
@@ -134,7 +134,8 @@ impl Inner {
             Route::Hot(inner) => (&self.hot, inner, true),
             Route::Cold(id) => (&self.cold, id, false),
         };
-        let done = || async move {
+        let done = |checked: Checked| async move {
+            checked.passed().await?;
             let made = tier.complete_upload(key, id, parts).await;
             let made = if hot { self.note_full(made) } else { made };
             made.map_err(landing)

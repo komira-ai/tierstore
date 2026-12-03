@@ -131,6 +131,24 @@ impl Committer {
             s.last_round_ms = now_ms;
             std::mem::take(&mut s.dirty)
         };
+        Some(Self::round(dirty))
+    }
+
+    /// Runs a round now, whatever is due: `Entry::commit_batch` once on every dirty entry, in pack
+    /// order (an empty round when none is dirty). Unlike [`Committer::commit_due`] it leaves the
+    /// clock of the last round as it was, so the rounds the clock makes due come as before: for a
+    /// commit that cannot wait for one (before an eviction, at a stop, before entries are let go).
+    pub fn commit_now(&self) -> CommitRound {
+        let dirty = {
+            let mut s = self.lock();
+            s.pending = 0;
+            std::mem::take(&mut s.dirty)
+        };
+        Self::round(dirty)
+    }
+
+    /// `Entry::commit_batch` once on every entry of `dirty`, in pack order.
+    fn round(dirty: BTreeMap<PackId, Arc<dyn Entry>>) -> CommitRound {
         let mut round = CommitRound::default();
         for (pack, entry) in dirty {
             round.entries += 1;
@@ -143,7 +161,7 @@ impl Committer {
                 Err(e) => round.failed.push((pack, e)),
             }
         }
-        Some(round)
+        round
     }
 
     /// The entries with cells published since the last round.

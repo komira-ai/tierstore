@@ -9,7 +9,8 @@
 //! are then applied under the lifecycle lock in the order of the file, one thread, so the outcome
 //! does not depend on which read finished first; a restore that ends after a successor began to
 //! take over (`Core::hold`) makes them in memory only and leaves the file as it is, for the
-//! successor. The
+//! successor, and one that numbers its trees after the hold gives no tree a number (the table is
+//! the successor's too): a tree with none is kept, not served. The
 //! stall each attachment had in the file is given back to it (`attach.rs`).
 //!
 //! The FUSE frontend restores before it serves (its kernel keeps the requests of a restart and has
@@ -135,7 +136,7 @@ impl Core {
     /// end. A pair that cannot be attached now is kept in the file, not served, until its run
     /// attaches again or is detached. At most `concurrency` trees are read at once (at least one).
     /// The trees are read with no lock of the core held; a restore that ends while a successor
-    /// takes over writes no file (module docs).
+    /// takes over writes no file, and one that begins while it does numbers no tree (module docs).
     pub(in crate::server::treefs) fn restore(
         &self,
         saved: Vec<(TreeDigest, String)>,
@@ -143,13 +144,21 @@ impl Core {
     ) {
         let numbered: Vec<(TreeDigest, String, Result<u64, String>)> = {
             let _lifecycle = locked(&self.lifecycle);
+            // Under a hold the table is the successor's: a tree with no number yet is not given
+            // one here, and is kept, not served, as one that cannot be read is.
+            let held = self.is_held();
             saved
                 .into_iter()
                 .map(|(digest, run)| {
-                    let number = self
-                        .table
-                        .number_of(&digest)
-                        .map_err(|error| error.to_string());
+                    let number = if held {
+                        self.table.find(&digest).ok_or_else(|| {
+                            "a successor is taking over, and only it may number a tree".to_owned()
+                        })
+                    } else {
+                        self.table
+                            .number_of(&digest)
+                            .map_err(|error| error.to_string())
+                    };
                     (digest, run, number)
                 })
                 .collect()
