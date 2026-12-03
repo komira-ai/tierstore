@@ -32,8 +32,14 @@ fn read_path(name: &str, free: u64) -> Served {
 
 /// The tree placed at `path` in `bench`'s store.
 fn placed_tree(bench: &Bench, path: &str) -> TreeDigest {
-    let located = bench.store.locate_fs(path).expect("a placement");
-    bench.store.placement(&located.placement).unwrap().tree
+    let Some(placement) = bench
+        .store
+        .locate_fs(path)
+        .and_then(|located| bench.store.placement(&located.placement))
+    else {
+        panic!("no placement at {path}");
+    };
+    placement.tree
 }
 
 /// A rig whose provider (the process before) prepared and mounted the source `js.1` from the
