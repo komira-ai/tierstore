@@ -49,7 +49,9 @@
 //! Bytes are kept compactly: a run of zeros is counted, not stored, so an object of
 //! many GiB of zeros costs the test nothing to hold. It checks no signature unless a test
 //! asks ([`FakeS3::require_credentials`]): then a request not signed with that key pair
-//! is refused 403, as a real store refuses a wrong key.
+//! is refused 403, as a real store refuses a wrong key. A test can make it a directory bucket
+//! of S3 Express One Zone ([`FakeS3::require_sessions`], `fake/auth.rs`): it answers
+//! CreateSession and refuses every other request not signed with a session it gave.
 //!
 //! It serves plain HTTP ([`FakeS3::start`]) or HTTPS with a certificate a test makes
 //! ([`FakeS3::start_tls`]), and takes a request in path style or, through a store that reaches
@@ -68,6 +70,7 @@ use md5::{Digest, Md5};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
 
+mod auth;
 mod checksums;
 mod copy;
 mod cut;
@@ -86,7 +89,6 @@ pub use self::held::Serving;
 use self::kept::Kept;
 pub use self::read::FakeRead;
 use self::uploads::{list_parts, list_uploads};
-use super::sigv4::{Request as Signed, Signer};
 use super::{Addressing, Credentials, S3Config, S3Store, S3Tuning};
 use crate::{Capabilities, ObjectKey};
 
@@ -241,6 +243,8 @@ struct State {
     reads: Vec<FakeRead>,
     /// The only key pair a request may be signed with, when a test set one.
     credentials: Option<(String, String)>,
+    /// The sessions of a directory bucket, when a test asks for them ([`FakeS3::require_sessions`]).
+    sessions: auth::Sessions,
     /// The host name under which a request is virtual-hosted style ([`FakeS3::store_resolving`]).
     hosted_under: Option<String>,
     /// The signing regions of the requests so far.
@@ -632,7 +636,7 @@ fn handle(state: &mut State, request: &Request) -> Vec<u8> {
     let signed_region = request
         .headers
         .get("authorization")
-        .and_then(|authorization| credential_region(authorization));
+        .and_then(|authorization| auth::credential_region(authorization));
     if let Some(region) = signed_region {
         state.regions.insert(region.to_owned());
     }
@@ -645,10 +649,8 @@ fn handle(state: &mut State, request: &Request) -> Vec<u8> {
     let q = |name: &str| request.query.get(name).cloned();
     let conditional = request.headers.get("if-none-match").map(String::as_str) == Some("*");
     let method = request.method.as_str();
-    if let Some((id, secret)) = &state.credentials
-        && !signed_with(request, id, secret)
-    {
-        return error("403 Forbidden", "SignatureDoesNotMatch");
+    if let Some(answer) = auth::checked(state, request, &key) {
+        return answer;
     }
     if let ("PUT", Some(source)) = (method, request.headers.get("x-amz-copy-source")) {
         let upload = q("uploadId").zip(q("partNumber"));
@@ -797,65 +799,6 @@ fn delete_object(state: &mut State, key: &str, request: &Request) -> Vec<u8> {
     }
     state.objects.remove(key);
     answer("204 No Content", &[], b"")
-}
-
-/// The region in `AWS4-HMAC-SHA256 Credential=<id>/<date>/<region>/s3/aws4_request, ..`.
-fn credential_region(authorization: &str) -> Option<&str> {
-    let scope = authorization.split("Credential=").nth(1)?;
-    scope.split('/').nth(2)
-}
-
-/// Whether `request` carries the `Authorization` that `access_key_id` and
-/// `secret_access_key` make for it: the signature is computed again from the request as
-/// received, with the signer the store signs with.
-fn signed_with(request: &Request, access_key_id: &str, secret_access_key: &str) -> bool {
-    let header = |name: &str| request.headers.get(name).map(String::as_str);
-    let Some(authorization) = header("authorization") else {
-        return false;
-    };
-    let region = credential_region(authorization);
-    let signed_names = authorization
-        .split("SignedHeaders=")
-        .nth(1)
-        .and_then(|rest| rest.split(',').next());
-    let (Some(region), Some(names), Some(host), Some(date), Some(payload)) = (
-        region,
-        signed_names,
-        header("host"),
-        header("x-amz-date"),
-        header("x-amz-content-sha256"),
-    ) else {
-        return false;
-    };
-    let headers: Vec<(&str, String)> = names
-        .split(';')
-        .filter(|name| *name != "host")
-        .filter_map(|name| Some((name, header(name)?.to_owned())))
-        .collect();
-    // The signer encodes; what arrived is encoded already.
-    let query: Vec<(String, String)> = request
-        .query
-        .iter()
-        .map(|(k, v)| (unescape(k), unescape(v)))
-        .collect();
-    let query: Vec<(&str, String)> = query.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    let expected = Signer {
-        access_key_id,
-        secret_access_key,
-        region,
-    }
-    .authorization(
-        &Signed {
-            method: &request.method,
-            host,
-            path: &request.path,
-            query: &query,
-            headers: &headers,
-            payload_sha256: payload,
-        },
-        date,
-    );
-    expected == authorization
 }
 
 /// The object an upload's completion names, and its entity tag: its parts, in the order the

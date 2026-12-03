@@ -231,6 +231,8 @@ mod sleeper_tests;
 mod store_copy;
 #[cfg(test)]
 mod store_copy_tests;
+#[cfg(feature = "s3")]
+mod store_requests;
 mod tiered;
 mod tree_image;
 #[cfg(feature = "server")]

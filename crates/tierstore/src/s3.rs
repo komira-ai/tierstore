@@ -149,7 +149,7 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::future;
 use futures::stream;
-use objstore_s3::s3::{S3Store, StampedObject};
+use objstore_s3::s3::{OpTimes, RequestOp, S3Store};
 use objstore_s3::{
     BodyStream, KeyError, KeyPrefix, ListToken, ObjectKey, ObjectStore, ObjectStoreError, PageSize,
 };
@@ -164,7 +164,10 @@ use crate::{
 
 mod copy;
 mod digested;
+mod listed;
 mod sha256;
+
+use listed::{listed_of, open_of, part_of};
 
 pub use objstore_s3::Capabilities;
 pub use objstore_s3::s3::{
@@ -378,36 +381,6 @@ fn object_key(key: &str) -> Result<ObjectKey, Error> {
     })
 }
 
-/// An object of a listing of the client as one of this crate.
-fn listed_of(object: StampedObject) -> Listed {
-    Listed {
-        key: object.key.as_str().to_owned(),
-        size: object.size,
-        modified: object.modified_millis,
-        tag: unquoted(&object.etag),
-    }
-}
-
-/// An upload of a listing of the client as one of this crate.
-fn open_of(upload: objstore_s3::s3::OpenUpload) -> OpenUpload {
-    OpenUpload {
-        key: upload.key.as_str().to_owned(),
-        id: upload.upload_id,
-        initiated: upload.initiated_millis,
-    }
-}
-
-/// A part of a listing of the client as one of this crate: its tag is the `ETag` without quotes,
-/// as [`Backend::upload_part`] gives it.
-fn part_of(part: objstore_s3::s3::StoredPart) -> UploadedPart {
-    UploadedPart {
-        number: part.number,
-        tag: unquoted(&part.etag),
-        size: part.size,
-        modified: part.modified_millis,
-    }
-}
-
 /// What a failed call of the client means in the terms of this crate, for the call on `key`.
 fn map_error(error: ObjectStoreError, key: &str) -> Error {
     let key = key.to_owned();
@@ -589,6 +562,11 @@ impl Backend for S3Backend {
     /// The `server.s3_single_put_max` of the store, kept to S3's limit for one PUT.
     fn single_put_max(&self) -> Option<u64> {
         Some(self.store.single_put_max())
+    }
+
+    /// The times of the requests of `op` the client has sent ([`S3Store::request_times`]).
+    fn request_times(&self, op: RequestOp) -> OpTimes {
+        self.store.request_times(op)
     }
 
     async fn put(&self, key: &str, body: Bytes) -> Result<(), Error> {

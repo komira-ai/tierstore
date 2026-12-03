@@ -1,4 +1,5 @@
 use super::*;
+use crate::s3::sigv4::{Request, Signer};
 
 /// The TLS of a client of `http://` endpoints alone: no CA, not even the system's.
 fn plain() -> rustls::ClientConfig {
@@ -480,6 +481,7 @@ fn each_style_signs_the_host_and_path_it_sends_to() {
             access_key_id: "a",
             secret_access_key: "s",
             region: "eu-west-1",
+            service: "s3",
         }
         .authorization(
             &Request {
