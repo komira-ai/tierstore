@@ -1,6 +1,8 @@
 //! The heap allocations of this crate's tests, counted: the test binary's global allocator is the
-//! system's behind `stats_alloc`'s counters, so that a test can tell how many of a run of reads
-//! allocated a buffer of their size.
+//! node's, mimalloc ([`Allocator`]), behind `stats_alloc`'s counters, so that a test can tell how
+//! many of a run of reads allocated a buffer of their size. A program has one global allocator
+//! only, so this is the one of the crate's unit tests, and the tests of the heap
+//! (`server::heap`) see mimalloc through it.
 //!
 //! The counters are the process's: a count is exact only for a test that is alone in its process.
 //! So a test that counts is a body marked `#[ignore]`, run by a test of its own with [`alone`] in a
@@ -9,13 +11,14 @@
 //! that allocates [`LARGE`] bytes or more is one that took a buffer of its own, not one of a pool:
 //! the reads the tests count are 1 MiB, and everything else a read allocates is far smaller.
 
-use std::alloc::System;
 use std::process::Command;
 
-use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
+use stats_alloc::{Region, StatsAlloc};
+
+use super::heap::Allocator;
 
 #[global_allocator]
-static COUNTED: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+static COUNTED: StatsAlloc<Allocator> = StatsAlloc::new(Allocator);
 
 /// The marker [`alone`] sets for the child it starts.
 const ALONE: &str = "TIERSTORE_TEST_ALLOCATIONS_ALONE";
@@ -51,7 +54,7 @@ pub(in crate::server) fn alone(module: &str, body: &str) {
 pub(in crate::server) const LARGE: usize = 512 << 10;
 
 /// The heap bytes allocated by the whole process, from now on.
-pub(in crate::server) struct Allocated(Region<'static, System>);
+pub(in crate::server) struct Allocated(Region<'static, Allocator>);
 
 impl Allocated {
     /// Begins to count, in a child that [`alone`] started; it refuses to count anywhere else.
@@ -64,7 +67,7 @@ impl Allocated {
             std::env::var_os(ALONE).is_some(),
             "a count of the process's allocations runs only alone, in a child process of a test"
         );
-        Self(Region::new(COUNTED))
+        Self(Region::new(&COUNTED))
     }
 
     /// Whether at least [`LARGE`] bytes were allocated (or grown by `realloc`) since the count

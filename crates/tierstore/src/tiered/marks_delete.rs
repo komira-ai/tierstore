@@ -1,8 +1,8 @@
 //! The delete of a key under the format phase `active-marks` (`docs/design/put-without-lock.md`,
 //! 5.6): the lock on the marker of the key, a HEAD of the hot object under it, the marker's `gone`,
-//! a plain hot DELETE, the answer, and the release of the lock after it. The hot store is the only
-//! store a delete asks: the cold object is deleted later by the leader, off the acknowledgement
-//! path, and the marker is what keeps a read from serving it meanwhile.
+//! a hot DELETE on the tag the HEAD found, the answer, and the release of the lock after it. The
+//! hot store is the only store a delete asks: the cold object is deleted later by the leader, off
+//! the acknowledgement path, and the marker is what keeps a read from serving it meanwhile.
 //!
 //! A delete, in order:
 //!
@@ -16,18 +16,28 @@
 //!    still there, or a second lock after the first wait, is [`Error::SlowDown`]. A create or a
 //!    change that loses a race reads the marker again, up to `entry_rounds` times in all, and then
 //!    is [`Error::Unavailable`].
-//! 3. **HEAD of the hot object under the lock.** It cannot change now except by a put that creates
-//!    the key where it is absent, and such a put is not acknowledged while the lock is held.
+//! 3. **HEAD of the hot object under the lock**, which gives its content tag. Under the protocol
+//!    of `put-without-lock.md` it cannot change now except by a put that creates the key where it
+//!    is absent, and such a put is not acknowledged while the lock is held; a put that writes its
+//!    object without the lock (a write whose request landed late, or a put that does not wait for
+//!    a lock) can, and step 5 is what keeps such an object.
 //! 4. **`gone`: a change of the lock by tag to `LOCK(DELETE, gone = true)` (M4')**, whatever the
 //!    HEAD found: a delete of a key that exists nowhere writes the marker as well (S3 answers 204
 //!    for it too). It is written here and not with the lock, so that it takes effect on a key only
 //!    cold holds only after hot was seen absent under the lock. If the change is lost the lock was
 //!    reaped (or the write did not land): nothing was destroyed and the answer is
 //!    [`Error::SlowDown`].
-//! 5. **The hot DELETE**, plain (MinIO ignores `If-Match` on a DELETE), only if the HEAD found the
-//!    object, started only while `Markers::may_destroy` says the last write of the lock is younger
-//!    than `lock_lease - queued_call_margin`, and cut at the margin of the registration like every
-//!    call that destroys (`Inner::bounded`).
+//! 5. **The hot DELETE, on the tag the HEAD found** (`Backend::delete_if_match`), only if the HEAD
+//!    found the object, started only while `Markers::may_destroy` says the last write of the lock
+//!    is younger than `lock_lease - queued_call_margin`, and cut at the margin of the registration
+//!    like every call that destroys (`Inner::bounded`). On an `s3:<bucket>` hot tier with
+//!    `hot_store.conditional_delete = true` it is one DELETE with `If-Match`, which the store
+//!    judges; with the setting `false` it is the backend's HEAD, comparison and plain DELETE; on a
+//!    `memory` or `dir:<path>` tier one atomic step. A DELETE refused because the hot object has
+//!    another tag (or is gone) is a delete like any other: `gone` was written before it, so the
+//!    delete took effect first, and an object put after that is a later write, which stays in hot
+//!    for the copier to copy. The tag names the content: a later put of the same bytes, on a store
+//!    whose tags are digests of the bytes, is taken for the object the HEAD found and removed.
 //! 6. **204**, if the proxy is still live (`Inner::acknowledge`). No request to the cold tier.
 //! 7. **The release**, after the answer: the lock is changed by tag to `DIRTY`, keeping `gone`
 //!    (M5), tried again up to `hot_store.step_attempts` times while it fails ambiguously.
@@ -139,10 +149,10 @@ impl MarkedDelete {
     /// Steps 2 to 6. An error leaves the lock in `held` if it is taken, and `finish` releases it.
     async fn work(&mut self) -> Result<(), Error> {
         let lock = self.take_lock().await?;
-        let present = self.head().await?;
+        let found = self.head().await?;
         let lock = self.decide_gone(lock).await?;
-        if present {
-            self.delete_hot(&lock).await?;
+        if let Some(tag) = found {
+            self.delete_hot(&lock, &tag).await?;
         }
         self.inner.acknowledge(&self.key)
     }
@@ -196,12 +206,12 @@ impl MarkedDelete {
         }
     }
 
-    /// Step 3: whether the hot tier holds the object.
-    async fn head(&self) -> Result<bool, Error> {
+    /// Step 3: the content tag of the hot object, if the hot tier holds one.
+    async fn head(&self) -> Result<Option<String>, Error> {
         let key = self.key.as_str();
         match self.inner.bounded(key, self.inner.hot.head(key)).await {
-            Ok(_) => Ok(true),
-            Err(Error::NotFound(_)) => Ok(false),
+            Ok(meta) => Ok(Some(meta.tag)),
+            Err(Error::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -217,15 +227,18 @@ impl MarkedDelete {
         }
     }
 
-    /// Step 5: the hot DELETE.
-    async fn delete_hot(&mut self, lock: &Written) -> Result<(), Error> {
+    /// Step 5: the hot DELETE of the object whose content tag the HEAD found, `tag`.
+    async fn delete_hot(&mut self, lock: &Written, tag: &str) -> Result<(), Error> {
         let key = self.key.as_str();
         if !self.markers.may_destroy(lock) {
             return Err(busy(key, "the lock is too old to delete under"));
         }
         self.in_flight = true;
-        match self.inner.bounded(key, self.inner.hot.delete(key)).await {
-            Ok(()) | Err(Error::NotFound(_)) => {
+        let delete = self.inner.hot.delete_if_match(key, tag);
+        match self.inner.bounded(key, delete).await {
+            // Gone, or replaced by a put that came after `gone` was written: that put is the later
+            // write, and its object stays.
+            Ok(()) | Err(Error::NotFound(_) | Error::PreconditionFailed(_)) => {
                 self.in_flight = false;
                 Ok(())
             }

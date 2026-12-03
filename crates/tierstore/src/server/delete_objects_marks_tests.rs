@@ -56,7 +56,7 @@ async fn delete_objects_answers_only_after_every_key_has_finished() {
     rig.seed_both("a").await;
     rig.seed_both("b").await;
     let (server, config) = server_over(&rig);
-    let gate = rig.hot.gate(Op::Delete, "", Phase::Pre);
+    let gate = rig.hot.gate(Op::DeleteIfMatch, "", Phase::Pre);
     let request = tokio::spawn(async move { send(&server, &config, &["a", "b"], None).await });
     gate.parked().await;
     let_the_others_run().await;
@@ -130,7 +130,7 @@ async fn delete_objects_finishes_its_keys_after_the_client_disconnects() {
     rig.seed_both("a").await;
     rig.seed_both("b").await;
     let (server, config) = server_over(&rig);
-    let gate = rig.hot.gate(Op::Delete, "", Phase::Pre);
+    let gate = rig.hot.gate(Op::DeleteIfMatch, "", Phase::Pre);
     let request = tokio::spawn(async move { send(&server, &config, &["a", "b"], None).await });
     gate.parked().await;
     request.abort();
