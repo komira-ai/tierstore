@@ -14,7 +14,8 @@ use futures::StreamExt;
 use super::overwrite::PutClaim;
 use super::plain_put_tests::{Rig, chunks, settle, until_parked};
 use crate::{
-    Backend, ByteRange, Error, GateBackend, Listed, Meta, Op, PartBody, Phase, ProxyConfig,
+    Backend, BodyDigests, ByteRange, Error, GateBackend, Listed, Meta, Op, PartBody, Phase,
+    ProxyConfig, PutAnswer, PutKind,
 };
 
 /// The format object of a store whose writes are made on entries.
@@ -29,6 +30,16 @@ fn landing(config: &mut ProxyConfig) {
 /// byte (a store that has no room to begin with).
 struct Takes(Arc<dyn Backend>, bool);
 
+impl Takes {
+    /// Takes the first piece of `body` if the flag says so, and gives `Full`.
+    async fn refuse(&self, key: &str, mut body: PartBody<'_>) -> Error {
+        if self.1 {
+            let _ = body.next().await;
+        }
+        Error::Full(key.to_owned())
+    }
+}
+
 #[async_trait]
 impl Backend for Takes {
     async fn put(&self, key: &str, body: Bytes) -> Result<(), Error> {
@@ -39,12 +50,21 @@ impl Backend for Takes {
         &self,
         key: &str,
         _len: Option<u64>,
-        mut body: PartBody<'_>,
+        body: PartBody<'_>,
     ) -> Result<String, Error> {
-        if self.1 {
-            let _ = body.next().await;
-        }
-        Err(Error::Full(key.to_owned()))
+        Err(self.refuse(key, body).await)
+    }
+
+    /// The write a streamed put of a new key makes, named or not: refused as the tagged one is.
+    async fn put_stream_digested(
+        &self,
+        key: &str,
+        _len: Option<u64>,
+        body: PartBody<'_>,
+        _kind: PutKind<'_>,
+        _digests: BodyDigests,
+    ) -> Result<Option<PutAnswer>, Error> {
+        Err(self.refuse(key, body).await)
     }
 
     async fn put_if_match(&self, key: &str, body: Bytes, etag: &str) -> Result<String, Error> {

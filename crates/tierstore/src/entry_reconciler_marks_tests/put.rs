@@ -53,6 +53,7 @@ async fn a_copier_does_not_clear_a_marker_whose_object_has_not_landed() {
     assert_eq!(leader.step().await, report(0, 1));
     assert_eq!(rig.seen("k").await.map(|seen| seen.tag), Some(a.tag));
     assert_eq!(rig.cold_calls.calls(Op::Put), 0);
+    assert_eq!(rig.cold_calls.calls(Op::PutIfMatch), 0);
 
     land(&rig, "k", "the put's object").await;
     assert_eq!(leader.step().await, report(1, 0));
@@ -106,6 +107,7 @@ async fn a_marker_whose_put_never_lands_is_copied_and_cleared_after_orphan_after
     rig.pass(ORPHAN_AFTER - Duration::from_millis(1));
     assert_eq!(leader.step().await, report(0, 1));
     assert_eq!(rig.cold_calls.calls(Op::Put), 0);
+    assert_eq!(rig.cold_calls.calls(Op::PutIfMatch), 0);
     assert_eq!(rig.cold_body("k").await, Some(bytes("old")));
 
     rig.pass(Duration::from_millis(1));
@@ -148,4 +150,5 @@ async fn a_marker_naming_a_put_with_no_hot_object_waits_as_an_orphan() {
     assert_eq!(rig.shape("k").await, None);
     assert_eq!(rig.cold_body("k").await, Some(bytes("old")));
     assert_eq!(rig.cold_calls.calls(Op::Put), 0);
+    assert_eq!(rig.cold_calls.calls(Op::PutIfMatch), 0);
 }
