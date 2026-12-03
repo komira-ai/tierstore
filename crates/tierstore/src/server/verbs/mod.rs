@@ -16,9 +16,12 @@
 //! the control socket of the `fs` interface of the node's file; it serves nothing. `fs` ([`fs`]) is
 //! the verb of the two-process layout, gone: it exits 2 and names the interface. `mcp stdio` ([`mcp`]) is a Model Context Protocol server, on standard input and output, whose tools call the node's mount provider. `gc legacy` ([`gc_legacy`]) removes the `digest-v1` layout of a build node's cache directory and never `packs-v2/`; it is held too. `update-hook` is [`update_hook`], and `config-hook`, the hook of a package of the node's configuration files, is [`update_hook::config_hook`]. `format-epoch` ([`format_epoch`]) and `entries`
 //! ([`entries`]) are the operator's: they read and write only tierstore's own objects in the hot
-//! tier (`_tiering/format`, `_tiering/proxies/`, `_entries/`) and never ask a store how it behaves.
-//! Both take the hot tier by the flags of the server that name it (`--hot`, `--hot-endpoint`,
-//! `--hot-region`, `--hot-credentials-file`, `--s3-request-timeout`). The verbs that write are held:
+//! tier (`_tiering/format`, `_tiering/proxies/`, `_entries/`), and ask a store how it behaves at
+//! one place only: `format-epoch --activate-marks`, over a hot tier that deletes conditionally,
+//! checks with a probe object in the marks bucket that the store refuses a DELETE whose `If-Match`
+//! names another tag. Both take the hot tier by the flags of the server that name it (`--hot`,
+//! `--hot-endpoint`, `--hot-region`, `--hot-credentials-file`, `--s3-request-timeout`, and for
+//! `format-epoch` `--hot-conditional-delete`). The verbs that write are held:
 //! without `--apply` they check and print what they would write, and write nothing.
 
 mod attachments;
@@ -39,7 +42,7 @@ use std::time::Duration;
 
 use clap::{Args, CommandFactory, Parser};
 
-use super::cli::{S3Flags, open_tier, parse_duration};
+use super::cli::{S3Flags, check_conditional_delete, open_tier, parse_duration};
 use super::config_tier::{SourceName, SourceSetting};
 use super::config_tuning::S3Client;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -113,16 +116,34 @@ impl Hot {
             .map_err(|why| VerbError::Refused(format!("--hot-credential-profile: {why}")))
     }
 
+    /// Whether a conditional delete of the hot tier is judged by the store in one request, with
+    /// `conditional_delete` its setting (`hot_store.conditional_delete`, `None` for the default of
+    /// the kind): a `memory` or `dir:<path>` tier deletes conditionally in one atomic step, and an
+    /// `s3:<bucket>` tier sends `If-Match` with the DELETE when the setting is `true`.
+    fn deletes_conditionally(&self, conditional_delete: Option<bool>) -> bool {
+        !self.hot.starts_with("s3:") || conditional_delete == Some(true)
+    }
+
     /// The hot tier the flags name, with the credentials of `source` for an `s3:<bucket>` tier
-    /// (or of the key file, for none).
-    fn open(&self, source: Option<&SourceSetting>) -> Result<Arc<dyn Backend>, VerbError> {
+    /// (or of the key file, for none), and its `conditional_delete` setting.
+    ///
+    /// # Errors
+    /// [`VerbError::Refused`] for a tier the flags do not open, and for `conditional_delete` set
+    /// to `false` for a `memory` or `dir:<path>` tier.
+    fn open(
+        &self,
+        source: Option<&SourceSetting>,
+        conditional_delete: Option<bool>,
+    ) -> Result<Arc<dyn Backend>, VerbError> {
+        check_conditional_delete("--hot", &self.hot, conditional_delete)
+            .map_err(|why| VerbError::Refused(why.0))?;
         let s3 = S3Flags {
             endpoint: self.hot_endpoint.as_deref(),
             more_endpoints: &[],
             region: self.hot_region.as_deref(),
             credentials: self.hot_credentials_file.as_deref(),
             source,
-            conditional_delete: None,
+            conditional_delete,
         };
         // The verbs take no configuration file, so the S3 client has its defaults.
         open_tier(
@@ -141,8 +162,9 @@ type MarksTier = (String, Arc<dyn Backend>);
 
 impl Hot {
     /// The marks bucket of the hot store, with the name the format record gives it: for an
-    /// `s3:<bucket>` hot tier the bucket `named` or `<bucket>-marks`, with the endpoint, region and
-    /// credentials of the hot tier (those of `source`, as for [`Hot::open`]); for `memory` a map of its own. A `dir:<path>` tier has none
+    /// `s3:<bucket>` hot tier the bucket `named` or `<bucket>-marks`, with the endpoint, region,
+    /// credentials (those of `source`, as for [`Hot::open`]) and `conditional_delete` setting of
+    /// the hot tier, whose store it is; for `memory` a map of its own. A `dir:<path>` tier has none
     /// (`None`) in this release.
     ///
     /// # Errors
@@ -152,6 +174,7 @@ impl Hot {
         &self,
         source: Option<&SourceSetting>,
         named: Option<&str>,
+        conditional_delete: Option<bool>,
     ) -> Result<Option<MarksTier>, VerbError> {
         let (name, spec) = match (self.hot.strip_prefix("s3:"), named) {
             (Some(bucket), named) => {
@@ -179,7 +202,7 @@ impl Hot {
             region: self.hot_region.as_deref(),
             credentials: self.hot_credentials_file.as_deref(),
             source,
-            conditional_delete: None,
+            conditional_delete,
         };
         let tier = open_tier(
             "--hot",

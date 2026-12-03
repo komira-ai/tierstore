@@ -364,7 +364,7 @@ pub(crate) async fn let_the_others_run() {
 async fn a_delete_takes_a_lock_heads_decides_gone_deletes_hot_answers_204_and_asks_cold_nothing() {
     let rig = Rig::new().await;
     rig.seed_both("k").await;
-    let gate = rig.hot.gate(Op::Delete, "k", crate::Phase::Pre);
+    let gate = rig.hot.gate(Op::DeleteIfMatch, "k", crate::Phase::Pre);
     let (task, answer) = rig.start("k");
     gate.parked().await;
 
@@ -379,7 +379,7 @@ async fn a_delete_takes_a_lock_heads_decides_gone_deletes_hot_answers_204_and_as
     task.await.unwrap();
 
     assert!(!rig.hot_has("k").await);
-    assert_eq!(rig.hot_log("k"), [Op::Head, Op::Delete]);
+    assert_eq!(rig.hot_log("k"), [Op::Head, Op::DeleteIfMatch]);
     assert_eq!(rig.shape("k").await, dirty_shape(true));
     assert_eq!(
         rig.marks_log("k"),
