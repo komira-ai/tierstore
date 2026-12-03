@@ -224,6 +224,8 @@ mod pin_set_tests;
 #[cfg(test)]
 mod pins_tests;
 #[cfg(test)]
+mod ranges_tests;
+#[cfg(test)]
 mod read_only_tasks_tests;
 #[cfg(test)]
 mod read_only_tests;
