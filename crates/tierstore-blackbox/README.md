@@ -30,16 +30,15 @@ in `t3-stall` (above the Prepares that arrive, so that every one is placed).
 
 The mount is made with `allow_other`, which tierstore always asks for and which a user other than
 root gets only by `/etc/fuse.conf`, so a case that mounts needs `/dev/fuse` and a right to mount
-with it. `start-without-fs` and `pin-index` alone have no `fs` interface in their node files, and so no
-mount provider either (tierstore refuses a file with a provider and no `fs` interface), and need
-neither: they run as an ordinary user with no capabilities and no network.
+with it. `start-without-fs` alone has no `fs` interface in its node file, and so no mount provider
+either (tierstore refuses a file with a provider and no `fs` interface), and needs neither: it runs
+as an ordinary user with no capabilities and no network.
 
 What each case needs of the host it runs on:
 
 | case | mount (`/dev/fuse`, and `CAP_SYS_ADMIN` or a setuid `fusermount3` with `user_allow_other`) | more |
 |---|---|---|
 | `start-without-fs` | no | nothing: an ordinary user, the package unpacked |
-| `pin-index` | no | nothing: an ordinary user, the package unpacked; the node file says `local_cache.write_through = true` |
 | `t1-cycles`, `t2-placements` | yes | - |
 | `t3-stall`, `upstream-errors` | yes | the node's pid, for its resident memory |
 | `restart` | yes | to kill the node and start it again on the same files |
@@ -63,7 +62,6 @@ later, by a Prepare and a Mount again, for at most the agent's budget for a tree
 | case | what it does | passes when | the failure it is the test of |
 |---|---|---|---|
 | `start-without-fs` | a node with no `fs` interface and no mount provider, started first: its `/readyz`, a read through its S3 front of a pack in the upstream, then a Prepare | `/readyz` answers 200; the front serves the pack's bytes from the upstream; the Prepare has no answer | a package that cannot start, or serve its cache, as an ordinary user without its mount |
-| `pin-index` | a node with no `fs` interface whose cache writes through to the upstream: a blob put through its S3 front as `cas/l/<sha256>`, then pin index entries `pins/sha512/<hex>` whose body is that SHA-256: a wrong pin, an entry for a blob never stored, the right pin, and the right pin again | the wrong pin and the missing blob are each refused 409 `PinNotVerified` and leave no entry; the right pin is stored, again answered as stored, and reads back its value | a front that stores a pin index entry it did not verify by hashing the blob with the pin's algorithm (a release before the check) |
 | `t1-cycles` (T1) | 2,100 cycles, one after another, of Prepare, Mount, read, Release of a tree of 16 files of 4 KiB, at the node's defaults | every step of every cycle succeeds at its first ask; no placement is left 60 s after the last Release | placements that a Release does not free: the cycle after `trees.max_placements` (1,025) is refused |
 | `t2-placements` (T2) | 1,024 sources prepared, mounted and read (held, as running jobs hold their trees), then a burst of 64 more Prepares, a Mount of each, then the Releases of the held 1,024 | each Mount of the burst is "unavailable" for too many placements (none succeeds, none is a refusal that fails the job); within 60 s of the Releases every source of the burst has its tree; no placement is left 60 s after | a Release that leaves the place counted while the mount holds the tree (komira-ai/tierstore#619) |
 | `t3-stall` (T3) | the reads of every pack stalled for 300 s while 3,000 Prepares of new sources of one tree of 16,384 files arrive evenly over the first 60 s; the lists and sidecars are served, so the node places each tree and queues its reads | the resident memory, read every 5 s, is under its idle size plus 1 GiB at every sample and grows by at most 32 MiB over the stall's last 60 s; the stall held requests of the node; the queue gauges (`tierstore_provider_prefetch_queued_bytes`, `tierstore_provider_preparing`) are 0 within 120 s of the stall's end | no bound on the heap of the reads queued while the upstream stalls (komira-ai/tierstore#613) |
@@ -101,11 +99,10 @@ for every member.
 The released package is tested by `//crates/tierstore-blackbox:released`, a `blackbox_test` of
 buildrules (`rules/blackbox`): `buck2 test` of it, on the farm, unpacks the pinned `.deb` of a
 release onto the farm's base image, named by its digest, and runs `:driver` with that root as its
-one argument. `:driver` (`blackbox.bzl`) is the driver and `fake-s3` copied into one directory,
-with `--case start-without-fs`; given only a root, the driver takes the binary at
-`<root>/usr/libexec/tierstore/tierstore`, the `fake-s3` beside itself and the scratch directory
-`<root>/var/tmp/tierstore-blackbox`, and runs the cases named, or with none named the cases that
-need no mount. A cache in a case's directory gets half the scratch's file system, at
+one argument. `:driver` (`blackbox.bzl`) is the driver and `fake-s3` copied into one directory;
+given only a root, the driver takes the binary at `<root>/usr/libexec/tierstore/tierstore`, the
+`fake-s3` beside itself and the scratch directory `<root>/var/tmp/tierstore-blackbox`, and runs the
+cases that need no mount. A cache in a case's directory gets half the scratch's file system, at
 most 1,024 MiB: a farm job's is 1 GiB.
 
 ```sh
@@ -117,15 +114,6 @@ A release passes the package it is about to publish in place of the pin:
 ```sh
 buck2 test //crates/tierstore-blackbox:released \
     -c blackbox.tierstore_url=<url> -c blackbox.tierstore_sha256=<sha256> -c blackbox.tierstore_size=<bytes>
-```
-
-The node built from this commit is tested by `//crates/tierstore-blackbox:pin_index`: `buck2 test`
-of it unpacks `:tierstore_node_deb` (crates/tierstore-node's `tierstore-node` as a `.deb`, as the
-passthrough bench has it) the same way and runs the case `pin-index` alone (`:pin_index_driver`).
-The pinned release predates the pin check, so `:released` does not run that case.
-
-```sh
-buck2 test //crates/tierstore-blackbox:pin_index
 ```
 
 A farm job is an ordinary user with no capabilities, no `/dev/fuse` and no network but loopback, so

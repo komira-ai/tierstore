@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::bounds::{MAX_CONCURRENT_READS, MAX_CONNECTIONS};
-use super::config_io::PIN_VERIFY_MAX_BYTES;
 use super::handover::PIECES_QUEUED;
 use super::local_cache::trees::TreeStore;
 use super::{
@@ -107,9 +106,6 @@ pub struct ServerConfig {
     pub listen: ListenTuning,
     /// How many pieces of a streamed put's body wait for the backend to take them.
     pub put_pieces_queued: usize,
-    /// The longest blob, in bytes, that the front reads to verify a pin index entry
-    /// (`server.pin_verify_max_bytes`, `ops::pins`): an entry whose blob is longer is refused.
-    pub pin_verify_max_bytes: u64,
     /// How long a client has to finish the TLS handshake with the OCI front.
     pub oci_handshake_timeout: Duration,
     /// The settle: how long the server goes on accepting and serving after the drain began and
@@ -203,7 +199,6 @@ impl ServerConfig {
             header_timeout: Duration::from_secs(60),
             listen: ListenTuning::default(),
             put_pieces_queued: PIECES_QUEUED,
-            pin_verify_max_bytes: PIN_VERIFY_MAX_BYTES,
             oci_handshake_timeout: OCI_HANDSHAKE,
             drain_lb_wait: Duration::from_secs(10),
             drain_deadline: Duration::from_secs(900),
