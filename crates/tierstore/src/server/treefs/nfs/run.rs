@@ -292,7 +292,7 @@ impl Running {
         if nfs.mount {
             let task = mounter.clone();
             let runtime_dir = settings.runtime_dir.clone();
-            let joined = tokio::task::spawn_blocking(move || -> Result<bool, NfsError> {
+            let joined = crate::blocking::work(move || -> Result<bool, NfsError> {
                 if task.is_mounted()? {
                     match Mounter::made_from(&runtime_dir) {
                         // A hard mount of an address no one serves: everything that touches it
@@ -415,8 +415,9 @@ impl Running {
         tracing::info!("tierstore fs: the NFS front is left to the next image ({ended})");
         let core = Arc::clone(&self._setup.core);
         // Every request read is answered: the node is told of the opens, the requests and the tree
-        // lists of this image.
-        let held = tokio::task::spawn_blocking(move || {
+        // lists of this image. The hold waits for the requests in flight, which run on threads of
+        // the wait lane, so it runs on a thread of its own.
+        let held = crate::blocking::own_thread("ts-nfs-hold", move || {
             core.hold(true);
             core.report_opens();
             core.report_requests();
@@ -470,7 +471,13 @@ impl Running {
                     "tierstore fs: unmounting {} before the serving ends",
                     mounter.mountpoint().display()
                 );
-                match tokio::task::spawn_blocking(move || mounter.unmount_or_retry()).await {
+                // On a thread of its own: it retries until the mount is gone, while this server
+                // must go on answering, and it holds no thread of the blocking pool meanwhile.
+                match crate::blocking::own_thread("ts-nfs-unmount", move || {
+                    mounter.unmount_or_retry();
+                })
+                .await
+                {
                     Ok(()) => Ok(()),
                     Err(why) => Err(io("waiting for the unmount")(std::io::Error::other(
                         why.to_string(),

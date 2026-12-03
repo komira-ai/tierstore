@@ -143,7 +143,7 @@ async fn half_written(at: SocketAddr) -> TcpStream {
 
 /// Asserts what a node over the cold tier serves: `/readyz` says `ready` (there is no cache, so
 /// no mode), `/usagez` says the usage is not watched, `/metricz` has the OCI front's block and
-/// neither a proxy's nor a cache's; a put is in the cold directory when it is acknowledged and
+/// the gauges of the blocking calls and neither a proxy's nor a cache's; a put is in the cold directory when it is acknowledged and
 /// reads back, a delete removes it there, the OCI front answers, and nothing is made beside the
 /// cold directory (no hot directory). Both fronts end with nothing cut.
 #[tokio::test]
@@ -165,6 +165,10 @@ async fn a_node_over_the_cold_tier_serves_the_cold_store_and_keeps_nothing_else(
         let (status, said) = probe(at.s3, "/metricz").await;
         assert_eq!(status, 200);
         assert!(said.contains("tierstore_oci_"), "{said}");
+        assert!(
+            said.contains("\n# TYPE tierstore_blocking_threads_limit gauge\n"),
+            "{said}"
+        );
         assert!(!said.contains("tierstore_reads_total"), "{said}");
         assert!(!said.contains("tierstore_cache_"), "{said}");
 
