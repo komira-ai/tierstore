@@ -707,3 +707,35 @@ async fn a_large_answer_gives_its_copy_place_and_permit_back() {
     assert_eq!(counter(&counters.fills_skipped_busy), 0);
     assert_eq!(counter(&counters.fills_skipped), 0);
 }
+
+/// Asserts that an object the book already knows is not located again by a later read, and that
+/// the read is then judged by the limit it is given: opened above its size the first time it is
+/// routed to the engine (one `LOCATE`), opened at its own size the second time it is `small`, left
+/// to the path of `obj/` with no body and no second `LOCATE`, and the book's answer is counted
+/// `known` once.
+#[tokio::test]
+async fn a_known_large_object_is_not_located_again_and_is_small_under_a_larger_limit() {
+    let rig = LargeRig::new("routing-known-small");
+    let bytes = object(2 * MIB, 26);
+    rig.stored("cas/known", &bytes, generation(26));
+    let parts = LargeParts {
+        engine: rig.engine.clone(),
+        upstream: rig.upstream.clone(),
+        store: rig.store.clone(),
+        holder: HOLDER,
+    };
+    let large = Arc::new(LargeObjects::new(parts));
+    let first = large.open("cas/known", None, LIMIT, 0).await.unwrap();
+    let first = first.unwrap();
+    assert_eq!(collect(first.body).await.unwrap(), bytes.to_vec());
+    let located = large.counters().counts();
+    assert_eq!((located.locates, located.routed, located.known), (1, 1, 0));
+
+    let second = large.open("cas/known", None, 2 * MIB, 0).await.unwrap();
+    assert!(second.is_none());
+    let counts = large.counters().counts();
+    assert_eq!(
+        (counts.locates, counts.routed, counts.small, counts.known),
+        (1, 1, 1, 1)
+    );
+}

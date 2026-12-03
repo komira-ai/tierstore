@@ -1,5 +1,7 @@
 //! The parsers of `/proc` text, and the reads of this process's own files.
 
+use tierstore_testkit::dir::TestDir;
+
 use super::*;
 
 /// Asserts that a thread's CPU is its user and system ticks (the 14th and 15th fields), whatever
@@ -104,6 +106,130 @@ fn the_files_of_this_process_are_read() {
     assert!(facts.starts_with("available_parallelism="), "{facts}");
     assert!(
         facts.contains(" kernel=") && facts.contains(" mem_total_kib="),
+        "{facts}"
+    );
+}
+
+const MAIN_STAT: &str = "7 (main) S 1 7 7 0 -1 4194368 100 0 0 0 7 5 0 0 20 0 3 0 1000";
+const WORKER_STAT: &str = "100 (worker) S 1 7 7 0 -1 4194368 100 0 0 0 2 1 0 0 20 0 3 0 1000";
+const NO_SUCH: &str = "No such file or directory (os error 2)";
+
+/// Writes `text` to `path` under `root`, with the directories above it.
+fn put(root: &Path, path: &str, text: &str) {
+    let file = root.join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+/// Asserts that the threads of a process are those of its task directory that are numbered and
+/// have a stat that parses: an entry whose name is no number, a thread without a stat and a
+/// thread whose stat is not a stat are left out, and the total is the process's own.
+#[test]
+fn the_threads_of_a_process_are_those_of_its_task_directory_that_can_be_read() {
+    let dir = TestDir::under(std::env::temp_dir(), "procfs-threads");
+    let proc = dir.path();
+    put(proc, "7/stat", MAIN_STAT);
+    put(proc, "7/task/100/stat", WORKER_STAT);
+    put(proc, "7/task/101/stat", "garbage");
+    std::fs::create_dir_all(proc.join("7/task/102")).unwrap();
+    put(proc, "7/task/not-a-thread/stat", WORKER_STAT);
+    let cpu = read_cpu_in(proc, 7).unwrap();
+    assert_eq!(cpu.total, 12);
+    assert_eq!(
+        cpu.threads,
+        Threads::from([(100, ("worker".to_owned(), 3))])
+    );
+}
+
+/// Asserts that a process whose stat is missing or has no CPU times, or that has no task
+/// directory, is an error naming the file read, in full.
+#[test]
+fn a_process_whose_cpu_cannot_be_read_is_an_error_naming_the_file() {
+    let dir = TestDir::under(std::env::temp_dir(), "procfs-cpu-errors");
+    let proc = dir.path();
+    let shown = proc.display();
+    assert_eq!(
+        read_cpu_in(proc, 7).unwrap_err(),
+        format!("{shown}/7/stat: {NO_SUCH}")
+    );
+    put(proc, "7/stat", "7 (main) S 1");
+    assert_eq!(
+        read_cpu_in(proc, 7).unwrap_err(),
+        format!("{shown}/7/stat has no CPU times")
+    );
+    put(proc, "7/stat", MAIN_STAT);
+    assert_eq!(
+        read_cpu_in(proc, 7).unwrap_err(),
+        format!("{shown}/7/task: {NO_SUCH}")
+    );
+}
+
+/// Asserts that the disk bytes of a process are read from its `io` file, and that a missing file
+/// or one without the counters is an error naming the file, in full.
+#[test]
+fn the_disk_bytes_of_a_process_are_read_from_its_io_file() {
+    let dir = TestDir::under(std::env::temp_dir(), "procfs-io");
+    let proc = dir.path();
+    let shown = proc.display();
+    assert_eq!(
+        read_io_in(proc, 7).unwrap_err(),
+        format!("{shown}/7/io: {NO_SUCH}")
+    );
+    put(proc, "7/io", "rchar: 1\n");
+    assert_eq!(
+        read_io_in(proc, 7).unwrap_err(),
+        format!("{shown}/7/io has no read_bytes and write_bytes")
+    );
+    put(proc, "7/io", "read_bytes: 4096\nwrite_bytes: 8192\n");
+    assert_eq!(read_io_in(proc, 7), Ok((4096, 8192)));
+}
+
+/// Asserts that the counters of a device are read from the diskstats file, and that a file that
+/// cannot be read and a device that is not in it are each an error naming the file, in full.
+#[test]
+fn the_counters_of_a_device_are_read_from_the_diskstats_file() {
+    let dir = TestDir::under(std::env::temp_dir(), "procfs-diskstats");
+    let stats = dir.path().join("diskstats");
+    let shown = stats.display();
+    assert_eq!(
+        read_disk_in(&stats, 8, 0).unwrap_err(),
+        format!("{shown}: {NO_SUCH}")
+    );
+    put(
+        dir.path(),
+        "diskstats",
+        "   8       0 sda 100 5 2000 300 50 6 900 400 0 1234 700\n",
+    );
+    assert_eq!(
+        read_disk_in(&stats, 8, 0),
+        Ok(Disk {
+            sectors_read: 2000,
+            sectors_written: 900,
+            io_ms: 1234
+        })
+    );
+    assert_eq!(
+        read_disk_in(&stats, 9, 1).unwrap_err(),
+        format!("{shown} has no device 9:1")
+    );
+}
+
+/// Asserts that the facts of a machine are its kernel and its memory as the files give them, and
+/// `unknown` for each file that is not there.
+#[test]
+fn the_machine_facts_are_read_from_the_files_and_unknown_without_them() {
+    let dir = TestDir::under(std::env::temp_dir(), "procfs-machine");
+    let proc = dir.path();
+    let bare = machine_in(proc);
+    assert!(
+        bare.ends_with(" kernel=unknown mem_total_kib=unknown"),
+        "{bare}"
+    );
+    put(proc, "sys/kernel/osrelease", "6.1.0-test\n");
+    put(proc, "meminfo", "MemTotal:       2048 kB\n");
+    let facts = machine_in(proc);
+    assert!(
+        facts.ends_with(" kernel=6.1.0-test mem_total_kib=2048"),
         "{facts}"
     );
 }

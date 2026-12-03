@@ -162,3 +162,69 @@ fn a_report_with_no_sample_says_unavailable() {
     let lines = report("x", &idle, &idle, &probes(), Duration::from_secs(1));
     assert_eq!(lines[3], "THREADS x node idle");
 }
+
+/// Asserts that the upstream's counts are named in the order of the known methods first and any
+/// other method after them by name, each as its change.
+#[test]
+fn the_upstream_counts_name_other_methods_after_the_known_ones() {
+    let before = Requests::new();
+    let after: Requests = [
+        ("zeta".to_owned(), 1),
+        ("put".to_owned(), 2),
+        ("alpha".to_owned(), 3),
+        ("get".to_owned(), 4),
+    ]
+    .into();
+    assert_eq!(
+        upstream_words(&before, &after),
+        "get=4 put=2 alpha=3 zeta=1"
+    );
+}
+
+/// Asserts that a sample takes the node's counters from its `/metricz`, leaves the upstream's
+/// request counts out when its control socket cannot be reached, and takes no CPU or disk of a
+/// process or device no probe names; and that counters of an address nobody serves are none.
+#[tokio::test]
+async fn a_sample_takes_what_can_be_read_and_leaves_out_the_rest() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let body = "tierstore_cache_hits_total 6\n";
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let served = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut asked = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !asked.ends_with(b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "the request ended before its head did");
+            asked.extend_from_slice(&chunk[..n]);
+        }
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    });
+    let dir = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "bench-sample");
+    let probes = Probes {
+        control: Some(dir.path().join("no-such.sock")),
+        metrics: address,
+        ..probes()
+    };
+    let sample = Sample::take(&probes).await;
+    served.await.unwrap();
+    assert_eq!(sample.counters.unwrap()["tierstore_cache_hits_total"], 6.0);
+    assert_eq!(sample.requests, None);
+    assert!(sample.node.is_none());
+    assert!(sample.io.is_none());
+    assert!(sample.fake.is_none());
+    assert!(sample.disk.is_none());
+
+    let bare = Sample::take(&Probes {
+        metrics: "127.0.0.1:1".to_owned(),
+        ..probes
+    })
+    .await;
+    assert!(bare.counters.is_none());
+}

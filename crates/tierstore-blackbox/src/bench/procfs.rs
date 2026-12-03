@@ -81,12 +81,18 @@ pub(super) struct Cpu {
 /// # Errors
 /// The process has no `/proc/<pid>/stat` or `/proc/<pid>/task`.
 pub(super) fn read_cpu(pid: u32) -> Result<Cpu, String> {
-    let path = format!("/proc/{pid}/stat");
-    let text = std::fs::read_to_string(&path).map_err(|why| format!("{path}: {why}"))?;
-    let (_, total) = parse_stat(&text).ok_or_else(|| format!("{path} has no CPU times"))?;
+    read_cpu_in(Path::new("/proc"), pid)
+}
+
+/// [`read_cpu`] of the process files under `proc`, which is `/proc` on a machine.
+fn read_cpu_in(proc: &Path, pid: u32) -> Result<Cpu, String> {
+    let path = proc.join(pid.to_string()).join("stat");
+    let shown = path.display();
+    let text = std::fs::read_to_string(&path).map_err(|why| format!("{shown}: {why}"))?;
+    let (_, total) = parse_stat(&text).ok_or_else(|| format!("{shown} has no CPU times"))?;
     Ok(Cpu {
         total,
-        threads: read_threads(pid)?,
+        threads: read_threads(proc, pid)?,
     })
 }
 
@@ -95,9 +101,9 @@ pub(super) fn read_cpu(pid: u32) -> Result<Cpu, String> {
 ///
 /// # Errors
 /// The process has no `/proc/<pid>/task`.
-fn read_threads(pid: u32) -> Result<Threads, String> {
-    let dir = format!("/proc/{pid}/task");
-    let entries = std::fs::read_dir(&dir).map_err(|why| format!("{dir}: {why}"))?;
+fn read_threads(proc: &Path, pid: u32) -> Result<Threads, String> {
+    let dir = proc.join(pid.to_string()).join("task");
+    let entries = std::fs::read_dir(&dir).map_err(|why| format!("{}: {why}", dir.display()))?;
     let mut threads = Threads::new();
     for entry in entries.filter_map(Result::ok) {
         let Some(tid) = entry
@@ -120,9 +126,15 @@ fn read_threads(pid: u32) -> Result<Threads, String> {
 /// # Errors
 /// `/proc/<pid>/io` cannot be read or has no such counters.
 pub(super) fn read_io(pid: u32) -> Result<(u64, u64), String> {
-    let path = format!("/proc/{pid}/io");
-    let text = std::fs::read_to_string(&path).map_err(|why| format!("{path}: {why}"))?;
-    parse_io(&text).ok_or_else(|| format!("{path} has no read_bytes and write_bytes"))
+    read_io_in(Path::new("/proc"), pid)
+}
+
+/// [`read_io`] of the process files under `proc`, which is `/proc` on a machine.
+fn read_io_in(proc: &Path, pid: u32) -> Result<(u64, u64), String> {
+    let path = proc.join(pid.to_string()).join("io");
+    let shown = path.display();
+    let text = std::fs::read_to_string(&path).map_err(|why| format!("{shown}: {why}"))?;
+    parse_io(&text).ok_or_else(|| format!("{shown} has no read_bytes and write_bytes"))
 }
 
 /// The counters of the block device `major:minor`.
@@ -130,10 +142,15 @@ pub(super) fn read_io(pid: u32) -> Result<(u64, u64), String> {
 /// # Errors
 /// `/proc/diskstats` cannot be read or has no such device.
 pub(super) fn read_disk(major: u32, minor: u32) -> Result<Disk, String> {
-    let text = std::fs::read_to_string("/proc/diskstats")
-        .map_err(|why| format!("/proc/diskstats: {why}"))?;
+    read_disk_in(Path::new("/proc/diskstats"), major, minor)
+}
+
+/// [`read_disk`] of the counters in the file `stats`, which is `/proc/diskstats` on a machine.
+fn read_disk_in(stats: &Path, major: u32, minor: u32) -> Result<Disk, String> {
+    let shown = stats.display();
+    let text = std::fs::read_to_string(stats).map_err(|why| format!("{shown}: {why}"))?;
     parse_diskstats(&text, major, minor)
-        .ok_or_else(|| format!("/proc/diskstats has no device {major}:{minor}"))
+        .ok_or_else(|| format!("{shown} has no device {major}:{minor}"))
 }
 
 /// The major and minor number of the device that holds `path`.
@@ -159,10 +176,15 @@ pub(super) fn free_bytes(path: &Path) -> Result<u64, String> {
 
 /// The machine's facts a report starts with: processors, kernel, memory.
 pub(super) fn machine() -> String {
+    machine_in(Path::new("/proc"))
+}
+
+/// [`machine`] of the files under `proc`, which is `/proc` on a machine.
+fn machine_in(proc: &Path) -> String {
     let cpus = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);
-    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+    let kernel = std::fs::read_to_string(proc.join("sys/kernel/osrelease"))
         .map_or_else(|_| "unknown".to_owned(), |text| text.trim().to_owned());
-    let memory = std::fs::read_to_string("/proc/meminfo")
+    let memory = std::fs::read_to_string(proc.join("meminfo"))
         .ok()
         .and_then(|text| parse_mem_total(&text))
         .map_or_else(|| "unknown".to_owned(), |kib| kib.to_string());

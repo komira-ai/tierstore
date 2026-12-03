@@ -132,3 +132,26 @@ fn the_programs_are_the_flags_or_those_under_a_root() {
         "{refused}"
     );
 }
+
+/// Asserts that without a root, a program or directory flag that is missing (which the flag parser
+/// itself refuses, so the arguments are taken apart after parsing) is reported by name and
+/// the three flags together, for each of the three left out.
+#[test]
+fn the_programs_without_a_root_need_all_three_flags() {
+    let whole = parse(&["--tierstore", "t", "--fake-s3", "f", "--scratch", "s"]).unwrap();
+    let mut no_tierstore = whole.clone();
+    no_tierstore.tierstore = None;
+    let mut no_fake = whole.clone();
+    no_fake.fake_s3 = None;
+    let mut no_scratch = whole;
+    no_scratch.scratch = None;
+    for args in [no_tierstore, no_fake, no_scratch] {
+        let refused = args
+            .programs(Err(std::io::Error::other("unused")))
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            "--tierstore, --fake-s3 and --scratch are needed without a root"
+        );
+    }
+}

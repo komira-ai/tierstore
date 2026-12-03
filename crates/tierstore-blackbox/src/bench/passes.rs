@@ -192,14 +192,22 @@ async fn round(
     let mut times = Vec::new();
     let mut failed = None;
     for task in tasks {
-        match task.await {
-            Ok(Ok(lane)) => times.extend(lane),
-            Ok(Err(why)) => failed = failed.or(Some(why)),
-            Err(why) => failed = failed.or(Some(format!("a reader ended: {why}"))),
+        match joined(task, "a reader").await {
+            Ok(lane) => times.extend(lane),
+            Err(why) => failed = failed.or(Some(why)),
         }
     }
     let wall = clock.elapsed();
     failed.map_or(Ok((times, wall)), Err)
+}
+
+/// The outcome of the task or thread `work`, or that it `what` ended without one (it panicked or
+/// was cancelled).
+async fn joined<T>(
+    work: tokio::task::JoinHandle<Result<T, String>>,
+    what: &str,
+) -> Result<T, String> {
+    work.await.map_err(|why| format!("{what} ended: {why}"))?
 }
 
 /// A 16-reader pass: `rounds` rounds against `arm`, the cache's files evicted from the page cache
@@ -260,21 +268,35 @@ fn files_under(dir: &Path) -> Result<Vec<(PathBuf, u64)>, String> {
 fn evict_files(dir: &Path) -> Result<(usize, u64), String> {
     let files = files_under(dir)?;
     for (path, _) in &files {
-        let said = |why: &dyn std::fmt::Display| format!("evicting {}: {why}", path.display());
-        let file = std::fs::File::open(path).map_err(|why| said(&why))?;
-        file.sync_all().map_err(|why| said(&why))?;
-        rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed)
-            .map_err(|why| said(&why))?;
+        evict_file(path, drop_pages)?;
     }
     Ok((files.len(), files.iter().map(|(_, len)| len).sum()))
+}
+
+/// Tells the kernel it may drop the cached pages of `file`.
+fn drop_pages(file: &std::fs::File) -> rustix::io::Result<()> {
+    rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)
+}
+
+/// Writes the file `path` to the disk and then has `advise` drop its pages from the page cache.
+fn evict_file(
+    path: &Path,
+    advise: fn(&std::fs::File) -> rustix::io::Result<()>,
+) -> Result<(), String> {
+    let said = |why: &dyn std::fmt::Display| format!("evicting {}: {why}", path.display());
+    let file = std::fs::File::open(path).map_err(|why| said(&why))?;
+    file.sync_all().map_err(|why| said(&why))?;
+    advise(&file).map_err(|why| said(&why))
 }
 
 /// [`evict_files`] on a thread of its own.
 async fn evict(dir: &Path) -> Result<(usize, u64), String> {
     let dir = dir.to_owned();
-    tokio::task::spawn_blocking(move || evict_files(&dir))
-        .await
-        .map_err(|why| format!("the eviction ended: {why}"))?
+    joined(
+        tokio::task::spawn_blocking(move || evict_files(&dir)),
+        "the eviction",
+    )
+    .await
 }
 
 /// Reads the whole of `path` with reads of [`DISK_READ`] bytes at a given offset: its length.
@@ -323,9 +345,7 @@ async fn disk_pass(t: &Targets) -> Result<Vec<String>, String> {
     }
     let (mut times, mut bytes) = (Vec::new(), 0);
     for thread in threads {
-        let (lane, read) = thread
-            .await
-            .map_err(|why| format!("a reader ended: {why}"))??;
+        let (lane, read) = joined(thread, "a reader").await?;
         times.extend(lane);
         bytes += read;
     }

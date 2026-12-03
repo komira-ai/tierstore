@@ -68,3 +68,26 @@ async fn a_put_that_is_refused_and_a_bad_key_are_named() {
     let bad = key("").unwrap_err();
     assert!(bad.starts_with("the key : "), "{bad}");
 }
+
+/// Asserts the check of a read's size: it passes when the answer said the object's length or said
+/// none and as many bytes came, and fails naming the key, the count that came, what the answer
+/// said and the length when the answer said another size, or when other bytes than the object's
+/// length came whatever the answer said.
+#[test]
+fn a_read_whose_size_or_bytes_differ_from_the_object_is_named() {
+    let key = key("cas/bench/z").unwrap();
+    check_size(&key, Some(10), 10, 10).unwrap();
+    check_size(&key, None, 10, 10).unwrap();
+    assert_eq!(
+        check_size(&key, Some(11), 10, 10).unwrap_err(),
+        "GET cas/bench/z: 10 bytes came, the answer said Some(11), the object has 10"
+    );
+    assert_eq!(
+        check_size(&key, Some(10), 9, 10).unwrap_err(),
+        "GET cas/bench/z: 9 bytes came, the answer said Some(10), the object has 10"
+    );
+    assert_eq!(
+        check_size(&key, None, 12, 10).unwrap_err(),
+        "GET cas/bench/z: 12 bytes came, the answer said None, the object has 10"
+    );
+}

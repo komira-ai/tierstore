@@ -42,18 +42,37 @@ pub fn main() -> ExitCode {
         command.arg("--config").arg(file);
         command
     });
-    let ran = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
+    let mut out = std::io::stdout();
+    let ran = in_runtime(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build(),
+        run(&programs, &args, command, &mut out),
+    );
+    ExitCode::from(finish(ran, &mut out))
+}
+
+/// Runs `work` to its end on `runtime`, or says the runtime could not be built.
+///
+/// # Errors
+/// The runtime is not there, as text, or what `work` failed with.
+fn in_runtime(
+    runtime: std::io::Result<tokio::runtime::Runtime>,
+    work: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    runtime
         .map_err(|why| format!("the runtime: {why}"))
-        .and_then(|runtime| {
-            runtime.block_on(run(&programs, &args, command, &mut std::io::stdout()))
-        });
+        .and_then(|runtime| runtime.block_on(work))
+}
+
+/// The exit status of a run that ended as `ran`: 0 when it passed, else 1 after a `FAIL` line with
+/// the reason on `out`.
+fn finish(ran: Result<(), String>, out: &mut impl Write) -> u8 {
     match ran {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => 0,
         Err(why) => {
-            let _ = writeln!(std::io::stdout(), "FAIL {why}");
-            ExitCode::from(1)
+            let _ = writeln!(out, "FAIL {why}");
+            1
         }
     }
 }
@@ -93,6 +112,17 @@ pub async fn run(
     ran.and(stopped)
 }
 
+/// The device (`major:minor`) and the free bytes of the scratch directory as the header says them,
+/// `unavailable` for one that could not be read.
+fn scratch_words(device: Option<(u32, u32)>, free: Option<u64>) -> (String, String) {
+    let device_text = device.map_or_else(
+        || "unavailable".to_owned(),
+        |(major, minor)| format!("{major}:{minor}"),
+    );
+    let free_text = free.map_or_else(|| "unavailable".to_owned(), |free| free.to_string());
+    (device_text, free_text)
+}
+
 /// The header and the passes against the running `live`.
 async fn pass_through(
     live: &Live,
@@ -105,11 +135,7 @@ async fn pass_through(
 ) -> Result<(), String> {
     let device = procfs::device_of(&programs.scratch).ok();
     let free = procfs::free_bytes(&programs.scratch).ok();
-    let device_text = device.map_or_else(
-        || "unavailable".to_owned(),
-        |(major, minor)| format!("{major}:{minor}"),
-    );
-    let free_text = free.map_or_else(|| "unavailable".to_owned(), |free| free.to_string());
+    let (device_text, free_text) = scratch_words(device, free);
     let (node_pid, fake_pid) = live.pids();
     let mut header = vec![
         format!("HOST {}", procfs::machine()),
@@ -152,3 +178,7 @@ async fn pass_through(
     };
     run_all(&targets, &probes, out).await
 }
+
+#[cfg(test)]
+#[path = "run_tests.rs"]
+mod tests;

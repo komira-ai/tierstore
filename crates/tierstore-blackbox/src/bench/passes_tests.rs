@@ -306,3 +306,73 @@ fn a_report_that_cannot_be_written_is_an_error() {
         "the report: stuck"
     );
 }
+
+/// Asserts that a cache directory's symlinks are not counted as files, only the regular files
+/// under it and its directories, each with its size.
+#[test]
+fn a_symlink_in_the_cache_directory_is_not_a_file() {
+    let dir = TestDir::under(std::env::temp_dir(), "bench-symlink");
+    let cache = cache(&dir);
+    std::os::unix::fs::symlink(cache.join("a"), cache.join("link")).unwrap();
+    std::os::unix::fs::symlink(cache.join("sub"), cache.join("sub-link")).unwrap();
+    let files = files_under(&cache).unwrap();
+    assert_eq!(
+        files,
+        [
+            (cache.join("a"), 20_000),
+            (cache.join("b"), 30_000),
+            (cache.join("sub/c"), 1)
+        ]
+    );
+}
+
+/// Asserts that a file is dropped from the page cache by the advice given, that a file that is
+/// not there is an error naming it, and that advice the kernel refuses is an error naming the
+/// file and the reason, in full.
+#[test]
+fn a_file_is_evicted_with_the_advice_and_its_failures_are_named() {
+    let dir = TestDir::under(std::env::temp_dir(), "bench-evict-file");
+    let path = dir.path().join("data");
+    std::fs::write(&path, b"bytes").unwrap();
+    evict_file(&path, drop_pages).unwrap();
+    let none = dir.path().join("none");
+    assert_eq!(
+        evict_file(&none, drop_pages).unwrap_err(),
+        format!(
+            "evicting {}: No such file or directory (os error 2)",
+            none.display()
+        )
+    );
+    assert_eq!(
+        evict_file(&path, |_| Err(rustix::io::Errno::INVAL)).unwrap_err(),
+        format!(
+            "evicting {}: Invalid argument (os error 22)",
+            path.display()
+        )
+    );
+}
+
+/// Asserts that work that ended without an outcome (a task that was cancelled, a thread that
+/// panicked) is an error saying what ended, and that the outcome of work that finished, its
+/// value or its own error, is passed on.
+#[tokio::test]
+async fn work_that_ended_without_an_outcome_is_an_error_naming_it() {
+    let cancelled = tokio::spawn(std::future::pending::<Result<u32, String>>());
+    cancelled.abort();
+    let why = joined(cancelled, "a reader").await.unwrap_err();
+    assert!(
+        why.starts_with("a reader ended: task ") && why.ends_with(" was cancelled"),
+        "{why}"
+    );
+    let panicked =
+        tokio::task::spawn_blocking(|| -> Result<u32, String> { panic!("the thread failed") });
+    let why = joined(panicked, "the eviction").await.unwrap_err();
+    assert!(
+        why.starts_with("the eviction ended: task ") && why.contains(" panicked"),
+        "{why}"
+    );
+    let done = tokio::spawn(async { Ok::<_, String>(5u32) });
+    assert_eq!(joined(done, "a reader").await, Ok(5));
+    let failed = tokio::spawn(async { Err::<u32, _>("no".to_owned()) });
+    assert_eq!(joined(failed, "a reader").await, Err("no".to_owned()));
+}

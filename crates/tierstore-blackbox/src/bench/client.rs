@@ -47,6 +47,20 @@ pub(super) async fn put(
     Ok(clock.elapsed())
 }
 
+/// Whether the `got` bytes that came and the `size` the answer said (if it said) are the `len` of
+/// the object.
+///
+/// # Errors
+/// The answer said another size than `len`, or another count of bytes than `len` came.
+fn check_size(key: &ObjectKey, size: Option<u64>, got: u64, len: u64) -> Result<(), String> {
+    if size.is_some_and(|size| size != len) || got != len {
+        return Err(format!(
+            "GET {key}: {got} bytes came, the answer said {size:?}, the object has {len}"
+        ));
+    }
+    Ok(())
+}
+
 /// Reads the whole object under `key`, which is the `len` bytes of `seed`, as one GET drained to
 /// its end: the time it took. The bytes are checked after the clock stopped.
 ///
@@ -70,12 +84,7 @@ pub(super) async fn get(
     }
     let took = clock.elapsed();
     let got: u64 = pieces.iter().map(|piece| piece.len() as u64).sum();
-    if read.size.is_some_and(|size| size != len) || got != len {
-        return Err(format!(
-            "GET {key}: {got} bytes came, the answer said {:?}, the object has {len}",
-            read.size
-        ));
-    }
+    check_size(key, read.size, got, len)?;
     let mut offset = 0;
     for piece in &pieces {
         if let Some(at) = data::first_wrong(seed, offset, piece) {
