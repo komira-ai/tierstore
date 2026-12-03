@@ -245,3 +245,117 @@ async fn a_file_that_vanished_or_was_cut_short_is_a_miss() {
     assert_eq!(rig.cache.held(), (300, 1));
     assert_eq!(read(&rig.cache.counters().hits), 0);
 }
+
+/// The budget of a rig whose objects are several MiB: the rig's own budget of one MiB keeps
+/// none of them, so every read of one would go to the upstream.
+const BIG_BUDGET: u64 = 64 << 20;
+
+/// The pieces of `body`, each as it came, or the first error.
+async fn pieces(mut body: crate::ReadBody) -> Result<Vec<Bytes>, Error> {
+    let mut pieces = Vec::new();
+    while let Some(piece) = body.next().await {
+        pieces.push(piece?);
+    }
+    Ok(pieces)
+}
+
+/// Asserts that a hit of an object of several MiB is handed on a MiB at a time (the last piece the
+/// rest), with every byte the upstream's, while `fill_chunk` is its default of 8 MiB: the first
+/// byte of a hit goes out after one MiB is read, not after the whole object. A hit read whole
+/// before its first byte (one piece of the object's size) fails the sizes.
+#[tokio::test]
+async fn a_hit_of_an_object_of_several_mib_is_handed_on_a_mib_at_a_time() {
+    let rig = Rig::with("tscache-hit-pieces", |config| config.budget = BIG_BUDGET);
+    let mib = 1 << 20;
+    let body = pattern(3 * mib + 5);
+    rig.put("cas/b/big", &body).await;
+    assert_eq!(rig.get("cas/b/big").await.unwrap(), body);
+    let hits = read(&rig.cache.counters().hits);
+    let served = read(&rig.cache.counters().bytes_served_local);
+    let opened = rig.cache.open_read("cas/b/big", None).await.unwrap();
+    let got = pieces(opened.body).await.unwrap();
+    let sizes: Vec<usize> = got.iter().map(Bytes::len).collect();
+    assert_eq!(sizes, [mib, mib, mib, 5]);
+    assert_eq!(got.concat(), body);
+    let counters = rig.cache.counters();
+    assert_eq!(read(&counters.hits), hits + 1);
+    assert_eq!(
+        read(&counters.bytes_served_local),
+        served + body.len() as u64
+    );
+}
+
+/// Asserts that a hit whose `fill_chunk` is under a MiB is handed on a chunk at a time: a read
+/// never holds more than a chunk in a piece, whatever the size of a piece of a larger chunk.
+#[tokio::test]
+async fn a_hit_with_a_chunk_under_a_mib_is_handed_on_a_chunk_at_a_time() {
+    let rig = Rig::with("tscache-hit-small-chunk", |config| config.fill_chunk = 100);
+    let body = pattern(250);
+    rig.put("cas/b/obj", &body).await;
+    assert_eq!(rig.get("cas/b/obj").await.unwrap(), body);
+    let opened = rig.cache.open_read("cas/b/obj", None).await.unwrap();
+    let got = pieces(opened.body).await.unwrap();
+    let sizes: Vec<usize> = got.iter().map(Bytes::len).collect();
+    assert_eq!(sizes, [100, 100, 50]);
+    assert_eq!(got.concat(), body);
+}
+
+/// Asserts that a ranged hit that spans pieces starts and ends where the range does: the window
+/// is read piece by piece from its first byte, not from the start of the object.
+#[tokio::test]
+async fn a_ranged_hit_across_pieces_gives_exactly_the_range() {
+    let rig = Rig::with("tscache-hit-range-pieces", |config| {
+        config.budget = BIG_BUDGET
+    });
+    let mib = 1 << 20;
+    let body = pattern(3 * mib);
+    rig.put("cas/b/big", &body).await;
+    assert_eq!(rig.get("cas/b/big").await.unwrap(), body);
+    let span = crate::Span::From {
+        first: mib as u64 - 7,
+        last: Some(2 * mib as u64 + 6),
+    };
+    let opened = rig.cache.open_read("cas/b/big", Some(span)).await;
+    let got = pieces(opened.unwrap().body).await.unwrap();
+    let sizes: Vec<usize> = got.iter().map(Bytes::len).collect();
+    assert_eq!(sizes, [mib, 14]);
+    assert_eq!(got.concat(), body[mib - 7..2 * mib + 7].to_vec());
+}
+
+/// Asserts that a hit whose file is cut short while its body is read ends with an error, never
+/// cleanly, and that what it gave before the error is the start of the object. The file is cut
+/// after the body is opened and before its first piece is asked for, when no read of it is in
+/// flight (a hit reads nothing until it is asked): a read racing the cut could see bytes the cut
+/// is taking away. The first piece is all before the cut; the read of the second, begun as the
+/// first is handed on, finds the file short.
+#[tokio::test]
+async fn a_hit_whose_file_is_cut_short_while_it_is_read_ends_with_an_error() {
+    let rig = Rig::with("tscache-hit-cut", |config| config.budget = BIG_BUDGET);
+    let mib = 1 << 20;
+    let body = pattern(4 * mib);
+    rig.put("cas/b/big", &body).await;
+    assert_eq!(rig.get("cas/b/big").await.unwrap(), body);
+    let mut reader = rig.cache.open_read("cas/b/big", None).await.unwrap().body;
+    let path = rig.file("cas/b/big");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(mib as u64)
+        .unwrap();
+    let mut given = Vec::new();
+    let ended = loop {
+        match reader.next().await {
+            Some(Ok(piece)) => given.extend_from_slice(&piece),
+            Some(Err(error)) => break Some(error),
+            None => break None,
+        }
+    };
+    let error = ended.expect("a body cut short must end with an error, not cleanly");
+    assert!(
+        error.to_string().contains("reading the cached object"),
+        "{error}"
+    );
+    assert_eq!(given, body[..mib].to_vec());
+}

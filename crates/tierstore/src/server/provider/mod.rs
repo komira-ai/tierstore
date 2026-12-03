@@ -141,6 +141,8 @@ mod release_tests;
 #[cfg(test)]
 mod serve_tests;
 #[cfg(all(test, target_os = "linux"))]
+mod served_handover_tests;
+#[cfg(all(test, target_os = "linux"))]
 mod served_tests;
 #[cfg(test)]
 mod service_tests;

@@ -35,6 +35,10 @@ fn passing() -> Vec<(ServeError, String)> {
             ServeError::Open("pack 0: gone".to_owned()),
             "the tree could not be opened: pack 0: gone".to_owned(),
         ),
+        (
+            ServeError::Handed,
+            "the trees are handed over to the instance that took over this one".to_owned(),
+        ),
     ];
     #[cfg(target_os = "linux")]
     causes.extend([

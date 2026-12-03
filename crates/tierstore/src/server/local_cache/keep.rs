@@ -223,7 +223,12 @@ impl<'a> Sent<'a> {
     }
 }
 
-/// The task that writes the chunks of a body to the stage file, and the way to it.
+/// The stage file a writer wrote, and the hex SHA-256 of what it wrote if it hashed it.
+type Wrote = (Staged, Option<String>);
+
+/// The task that writes the chunks of a body to the stage file, hashing them as it writes them when
+/// it was started to (the put then does no hashing of its own on the way to the upstream), and the
+/// way to it.
 pub(super) struct Writer {
     /// The way to the task; none once the body has ended.
     chunks: Option<mpsc::Sender<Bytes>>,
@@ -231,15 +236,17 @@ pub(super) struct Writer {
     queued: Arc<AtomicU64>,
     /// The most bytes that may be queued (`keep_queue_bytes`).
     limit: u64,
-    /// The task, which ends with the stage file when the way to it is closed. Aborted if the
-    /// copy is dropped before that, which removes the stage file with it.
-    task: Option<JoinHandle<io::Result<Staged>>>,
+    /// The task, which ends with the stage file, and the hex SHA-256 of what it wrote if it hashed,
+    /// when the way to it is closed. Aborted if the copy is dropped before that, which removes the
+    /// stage file with it.
+    task: Option<JoinHandle<io::Result<Wrote>>>,
 }
 
 impl Writer {
-    /// Starts the task that makes a stage file and writes what it is sent to it. A stage file that
-    /// cannot be made ends the task with the error, as a write that fails does.
-    pub(super) fn start(inner: &Arc<Inner>) -> Self {
+    /// Starts the task that makes a stage file and writes what it is sent to it, and with `hashing`
+    /// works out the SHA-256 of it. A stage file that cannot be made ends the task with the error,
+    /// as a write that fails does.
+    pub(super) fn start(inner: &Arc<Inner>, hashing: bool) -> Self {
         let (chunks, queue) = mpsc::channel(KEEP_QUEUE);
         let queued = Arc::new(AtomicU64::new(0));
         let (owner, counted, generation) =
@@ -252,7 +259,8 @@ impl Writer {
                 async move { Staged::create(&owner).await }
             });
             let staged = making.await.map_err(io::Error::other)??;
-            write_chunks(owner, staged, queue, counted, generation).await
+            let hasher = hashing.then(Sha256::new);
+            write_chunks(owner, (staged, hasher), queue, counted, generation).await
         });
         Self {
             chunks: Some(chunks),
@@ -268,7 +276,7 @@ impl Writer {
             chunks: None,
             queued: Arc::new(AtomicU64::new(0)),
             limit: 0,
-            task: Some(tokio::spawn(async move { Ok(staged) })),
+            task: Some(tokio::spawn(async move { Ok((staged, None)) })),
         }
     }
 
@@ -292,9 +300,10 @@ impl Writer {
         })
     }
 
-    /// Waits for the task to write what was queued, and gives the stage file. If this future is
-    /// dropped before it ends, the task is still the writer's and is aborted with it.
-    pub(super) async fn finish(&mut self) -> io::Result<Staged> {
+    /// Waits for the task to write what was queued, and gives the stage file and the hex SHA-256
+    /// of its bytes if the writer hashed them. If this future is dropped before it ends, the task
+    /// is still the writer's and is aborted with it.
+    pub(super) async fn finish(&mut self) -> io::Result<Wrote> {
         drop(self.chunks.take());
         let Some(task) = self.task.as_mut() else {
             return Err(io::Error::other("the writer was finished already"));
@@ -313,17 +322,17 @@ impl Drop for Writer {
     }
 }
 
-/// Writes the chunks of `queue` to `staged` until the queue is closed. A write that fails ends
-/// the task with its error, and the stage file with it. So does a cache that does not own its
-/// directory any more (`generation` is the one the writer started under, see `Inner::owns`): it
-/// writes no chunk more.
+/// Writes the chunks of `queue` to `staged` until the queue is closed, each to the hasher too if
+/// there is one. A write that fails ends the task with its error, and the stage file with it. So
+/// does a cache that does not own its directory any more (`generation` is the one the writer
+/// started under, see `Inner::owns`): it writes no chunk more.
 async fn write_chunks(
     inner: Arc<Inner>,
-    mut staged: Staged,
+    (mut staged, mut hasher): (Staged, Option<Sha256>),
     mut queue: mpsc::Receiver<Bytes>,
     queued: Arc<AtomicU64>,
     generation: u64,
-) -> io::Result<Staged> {
+) -> io::Result<Wrote> {
     while let Some(chunk) = queue.recv().await {
         if !inner.owns(generation) {
             return Err(io::Error::other("the cache lost the lock of its directory"));
@@ -331,8 +340,11 @@ async fn write_chunks(
         let written = inner.disk.write_stage(&mut staged.file, &chunk).await;
         let _ = queued.fetch_sub(chunk.len() as u64, Ordering::SeqCst);
         written?;
+        if let Some(hasher) = &mut hasher {
+            hasher.update(&chunk);
+        }
     }
-    Ok(staged)
+    Ok((staged, hasher.map(|hasher| hex::encode(hasher.finalize()))))
 }
 
 /// The copy of a body that is being made: the writer of the stage file, the room reserved for
@@ -352,7 +364,10 @@ pub(super) struct Keeping {
     stage: Option<Stage>,
     /// Why there is no copy, if there is none.
     lost: Option<SkippedKeep>,
-    /// The hash of the bytes so far; none if nothing needs it, or once it is worked out.
+    /// The hash of the bytes so far, worked out as they pass only for a key named by its content,
+    /// whose bytes are checked before the upstream has the last of them; none for any other key
+    /// (the copy's writer hashes what it writes, off the way to the upstream), or once it is
+    /// worked out.
     hasher: Option<Sha256>,
     /// The SHA-256 the bytes must have, for a key named by its content.
     wanted: Option<String>,
@@ -362,8 +377,9 @@ pub(super) struct Keeping {
     len: Option<u64>,
     /// Whether the body has been read to its end and checked.
     finished: bool,
-    /// The hex SHA-256 of the whole body, once it is finished (or from the start, when it is
-    /// [`known`](Self::known)).
+    /// The hex SHA-256 of the whole body, once it is finished, for a key named by its content (or
+    /// from the start, when it is [`known`](Self::known)); empty when the copy's writer works it
+    /// out.
     digest: String,
     /// What the upstream's answer to the put said of the object, and the time of the cache's
     /// clock when it arrived; none if the answer gave no tag.
@@ -383,11 +399,10 @@ impl Keeping {
             Ok(stage) => (Some(stage), None),
             Err(why) => (None, Some(why)),
         };
-        let hashing = stage.is_some() || wanted.is_some();
         Self {
             stage,
             lost,
-            hasher: hashing.then(Sha256::new),
+            hasher: wanted.is_some().then(Sha256::new),
             wanted,
             seen: 0,
             len,
@@ -411,7 +426,8 @@ impl Keeping {
         self
     }
 
-    /// Takes a chunk of the body: hashes it and queues it for the stage file, without waiting.
+    /// Takes a chunk of the body: hashes it if the key is named by its content, and queues it for
+    /// the stage file without waiting.
     /// A copy that cannot be queued is dropped, not the put. The chunk that completes the
     /// declared length finishes the body (see [`finish`](Self::finish)), so that the check
     /// is made before the upstream has the last byte.
@@ -602,9 +618,12 @@ impl Inner {
         let mut keeping = match &name {
             Some(name) => {
                 // A staged file is linked once the upstream has it (below): nothing is copied.
+                // The writer hashes the copy unless the bytes are hashed on the way (a key named
+                // by its content) or their digest is known (a checked put).
+                let hashing = name.content.is_none() && !checked;
                 let stage = match linked {
                     Some(_) => Err(SkippedKeep::Io),
-                    None => self.open_stage(len),
+                    None => self.open_stage(len, hashing),
                 };
                 let keeping = Keeping::new(name.content.clone(), len, stage);
                 Some(match sent {
@@ -715,11 +734,12 @@ impl Inner {
     }
 
     /// The copy for a body of `len` bytes: a keep permit, room for the bytes and the writer, which
-    /// makes the stage file on its own task, so that the put does not wait for the disk to begin.
-    fn open_stage(self: &Arc<Self>, len: Option<u64>) -> Result<Stage, SkippedKeep> {
+    /// makes the stage file on its own task, so that the put does not wait for the disk to begin,
+    /// and with `hashing` works out the SHA-256 of what it writes.
+    fn open_stage(self: &Arc<Self>, len: Option<u64>, hashing: bool) -> Result<Stage, SkippedKeep> {
         let (permit, reservation, generation) = self.admit(len)?;
         Ok(Stage {
-            writer: Writer::start(self),
+            writer: Writer::start(self, hashing),
             _reservation: reservation,
             _permit: permit,
             generation,
@@ -858,7 +878,8 @@ impl Inner {
         if !self.owns(generation) {
             return Err(SkippedKeep::ReadOnly);
         }
-        let mut staged = ended.map_err(|_| SkippedKeep::Io)?;
+        let (mut staged, hashed) = ended.map_err(|_| SkippedKeep::Io)?;
+        let digest = hashed.unwrap_or(digest);
         let synced = Self::before(deadline, staged.finish()).await?;
         synced.map_err(|_| SkippedKeep::Io)?;
         // An entry for the key is of an object that is gone: it must not keep the new file's
@@ -951,3 +972,7 @@ impl Inner {
 #[cfg(test)]
 #[path = "keep_answer_tests.rs"]
 mod answer_tests;
+
+#[cfg(test)]
+#[path = "keep_hash_tests.rs"]
+mod hash_tests;

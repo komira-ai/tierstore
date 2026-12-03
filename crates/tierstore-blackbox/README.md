@@ -6,16 +6,18 @@ provider. None of the node's runtime is linked in (the driver links the tree-lis
 trees, and the provider's messages): it sees the node's provider socket, its mount, the `/metricz`
 of its S3 front, its process (`/proc/<pid>/status`, signals) and the files of its cache directory.
 
-Three programs:
+Four programs:
 
 - `tierstore-blackbox`, the driver. It runs the cases below, each against a node of its own in
   `<scratch>/<case>`, prints `PASS <case>: ...` or `FAIL <case>: ...` for each, and exits 0 when
   every case passed, 1 when one failed, 2 when its flags are refused.
 - `fake-s3`, the node's upstream: the loopback S3 service of `objstore_s3::s3::fake` as a program
   of its own, with a control socket that stalls or fails every request under a key prefix
-  (`src/fake.rs` has its commands). It serves on `--listen <address>`, or a free loopback port. The node is pointed at it by its file (`[cold_store] endpoint`).
+  (`src/fake.rs` has its commands; `stats` also counts the requests it has handled by method). It serves on `--listen <address>`, or a free loopback port, and holds every answer `--answer-delay-ms <n>` milliseconds when asked (0 otherwise). The node is pointed at it by its file (`[cold_store] endpoint`).
 - `tierstore-mac-check`, the driver of the black-box test of the release's macOS build on a farm
   Mac ([The Mac check](#the-mac-check)).
+- `tierstore-bench`, the passthrough bench: one client through a node and the same client straight
+  to its upstream ([The passthrough bench](#the-passthrough-bench)).
 
 ## The node
 
@@ -130,6 +132,91 @@ tierstore-blackbox --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> [--s
 Each case's directory keeps the node file and the logs of both programs (`logs/tierstore.out`,
 `.err`, `logs/fake-s3.out`, `.err`); a program that ends before its start line is reported with the
 first line it wrote to its standard error, since a farm job leaves no log to read.
+
+## The passthrough bench
+
+`tierstore-bench` measures what a tierstore node adds to a read or a write that goes through it. It
+runs one client, `objstore_s3::s3::S3Store` with the node's access key, against two ways to the same
+bytes on one machine: the S3 front of a node (the node arm), and `fake-s3`, the node's own upstream
+(the direct arm). It starts both: `fake-s3` with `--answer-delay-ms` (`--upstream-delay-ms`, 10 by
+default, a stand-in for a real upstream's first-byte time, so that one more round trip to the
+upstream costs what it would), and the node as the black-box cases start it, without `fs`, with
+`write_through = true` and `max_concurrent_fills = 16` in `[local_cache]`. The keys are
+`cas/bench/...`, under the policy prefix that caches. The objects are pseudo-random bytes of their
+key (8 MiB by default); the upstream's objects are written straight into `fake-s3`, never through
+the node. Every PUT is one streamed PUT with an unsigned payload, every read one whole GET drained
+to its end, and every answer is checked for its status, its length and its bytes.
+
+The passes, each printed as `ROW <pass> arm=<node|direct|disk> n=<requests> p50_ms=... p90_ms=...
+p99_ms=... max_ms=... wall_ms=... mib_s=...`:
+
+| pass | what it does |
+|---|---|
+| `put-8m` | `--put-count` PUTs of one object each to fresh keys, the two arms alternating, which goes first alternating too; then the PUTs through the node are read back from the upstream (`CHECK`) |
+| `miss-8m` | `--miss-count` objects written into the upstream, each read whole through the node (a miss) and straight from `fake-s3`, alternating as above |
+| `c16-miss` | `--objects` objects written into the upstream and read by `--readers` lanes at once, each lane taking its share whole: through the node first (the misses fill the cache), then straight from `fake-s3` |
+| `c16-hit-warm` | the same objects through the node again, `--hit-rounds` rounds, the page cache as it is |
+| `c16-hit-cold` | as `c16-hit-warm`, with every regular file under the node's cache directory taken out of the page cache (written to the disk, then `posix_fadvise` `DONTNEED`) before each round, so that the hits read the disk |
+| `disk-c16` | the disk's own rate for the same bytes: after the same eviction, `--readers` threads each read their share of the cache's files whole with `pread`, 8 MiB at a time, with no tierstore involved |
+| `c16-direct` | the lanes against `fake-s3` for the same objects, `--hit-rounds` rounds |
+
+The paired passes (`put-8m`, `miss-8m`) also print `PAIR <pass> n=<pairs>
+node_minus_direct_p50_ms=<ms>`: the p50 of the node's time less the direct arm's, over the pairs.
+
+Each pass is sampled before and after, and prints, after its rows:
+
+- `COUNTERS <pass> name{labels}=change ...`: the change of every `tierstore_cache_*`,
+  `tierstore_s3_*` and upstream series of the node's `/metricz` that moved (histogram buckets left
+  out), so that hits, misses, fills and fills skipped for want of a slot show;
+- `UPSTREAM <pass> get=<n> head=<n> put=<n> ...`: the requests `fake-s3` handled in the pass, by
+  method, from its control socket's `stats`. A HEAD the node sends of its own (the `LOCATE` of an
+  object whose GET answered over `whole_fill_limit`) is in no counter of the node's, so this is where
+  it shows;
+- `CPU <pass> wall_s=... node_cpu_s=... node_cores=... fake_cpu_s=... bench_cpu_s=...`: the user
+  and system time of the node, of `fake-s3` and of the bench itself, from `/proc/<pid>/stat`, and the
+  cores they make over the pass's wall time;
+- `THREADS <pass> node name/tid=seconds ...`: the eight threads of the node that used the most CPU in
+  the pass;
+- `DISK <pass> node_read_bytes=... node_write_bytes=... dev_sectors_read=... dev_sectors_written=...
+  dev_io_ms=...`: the node's `read_bytes` and `write_bytes` from `/proc/<pid>/io`, and the counters
+  of the block device that holds the scratch directory from `/proc/diskstats`, found by the
+  scratch's `st_dev`. Each is `n/a` where it cannot be read, as on a file system with no block device
+  of its own (an overlay or a tmpfs has none).
+
+A run begins with `HOST` (processors, kernel release, memory), `SCRATCH` (its size and free bytes
+and its device), `NODE` (the node's start line, its version), `UPSTREAM` (the delay) and `PLAN`
+(what will run), and a `NOTE` for each count cut to fit the cache: the cache's budget is half the
+scratch's file system, 1,024 MiB at most, the objects of the run take 80% of it at most, so that
+nothing is evicted during a run, and the PUTs and the misses are cut first (to 8 each), then the
+objects of the 16-reader passes (to one for each reader); a scratch that cannot hold even that is
+refused.
+
+It exits 0 when every request was answered right and prints `DONE`, 1 when one was not or a program
+failed (a `FAIL <reason>` line), 2 when its flags are refused. It never judges a time: no row is
+compared with another, and no number fails a run; the rows are for a person to read.
+
+On the farm, as a black-box test, by hand (it is not scheduled and is in no workflow):
+
+```sh
+buck2 test //crates/tierstore-blackbox:passthrough_bench
+```
+
+`:passthrough_bench` puts `:tierstore_node_deb` onto the farm's base image, a `.deb` of the optimized
+`tierstore-node` of `crates/tierstore-node` built from the commit, at the path of the package's
+`tierstore` (the release graph of
+`crates/tierstore` alone has no optimized node, since its binary needs the `server` feature), and
+runs `:bench_driver`, the optimized `tierstore-bench` and `fake-s3` in one directory, with the root.
+The other form names its programs and its scratch:
+
+```sh
+tierstore-bench --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> \
+    [--put-count <n>] [--miss-count <n>] [--objects <n>] [--readers <n>] [--hit-rounds <n>] \
+    [--object-mib <n>] [--upstream-delay-ms <n>]
+```
+
+The tests of the bench run against `objstore_s3::s3::fake` services on loopback ports of the
+kernel's choosing, with tiny sizes, and against this crate's own `fake-s3` as a node that forwards
+nothing (`tests/bench_integration.rs`).
 
 ## The Mac check
 

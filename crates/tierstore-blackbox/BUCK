@@ -1,6 +1,6 @@
 load("@buildrules//rules/blackbox:defs.bzl", "blackbox_test")
 load("//:buildrules.bzl", "cargo_package")
-load(":blackbox.bzl", "blackbox_driver", "release_file")
+load(":blackbox.bzl", "bench_deb", "blackbox_driver", "release_file")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
 # declared: the farm's Mac node file, which the tests of `tierstore-mac-check` (src/mac) install.
@@ -15,6 +15,23 @@ cargo_package(
 blackbox_driver(
     name = "driver",
     bins = ":bin",
+)
+
+# The passthrough bench (README.md, "The passthrough bench"): `tierstore-bench` and `fake-s3`, the optimized units of this member, in one directory,
+# the bench the program; and the node it measures, `crates/tierstore-node`'s optimized `tierstore-node` built from this commit, as a .deb that puts it
+# where the driver looks for the package's binary.
+blackbox_driver(
+    name = "bench_driver",
+    bins = ":release",
+    programs = ["tierstore-bench", "fake-s3"],
+    main = "tierstore-bench",
+)
+
+bench_deb(
+    name = "tierstore_node_deb",
+    bins = "//crates/tierstore-node:release",
+    binary = "tierstore-node",
+    dest = "usr/libexec/tierstore/tierstore",
 )
 
 # The released package as a black-box test on the farm (`buck2 test`, never `buck2 build`, which runs nothing): its .deb unpacked onto the farm's
@@ -34,6 +51,16 @@ blackbox_test(
         },
     ],
     driver = ":driver",
+)
+
+# The passthrough bench on the farm: the node built from this commit and the bench driver, which runs a client through the node and the same client
+# straight to `fake-s3` and prints what each took (README.md). Run by hand with `buck2 test //crates/tierstore-blackbox:passthrough_bench`; not
+# scheduled and in no workflow (it has no labels), and it judges no time: it passes when every request was answered right.
+blackbox_test(
+    name = "passthrough_bench",
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [":tierstore_node_deb"],
+    driver = ":bench_driver",
 )
 
 # The driver of `:switch`: the same two programs, the one case `switch` (`--case switch`, then the root the runner appends).

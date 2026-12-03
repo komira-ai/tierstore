@@ -66,6 +66,12 @@ pub struct Setup {
     pub budget_mib: u64,
     /// `trees.max_placements`, when the case sets it.
     pub max_placements: Option<u32>,
+    /// `local_cache.write_through = true` in the node's file: it takes PUTs (a bench's).
+    pub write_through: bool,
+    /// `local_cache.max_concurrent_fills` in the node's file, when set.
+    pub max_concurrent_fills: Option<u32>,
+    /// The milliseconds `fake-s3` holds each answer (`--answer-delay-ms`); 0 holds none.
+    pub answer_delay_ms: u64,
     /// Whether the node has its `fs` interface (the FUSE mount, which needs `/dev/fuse` and root)
     /// and the mount provider under it.
     pub fs: bool,
@@ -157,6 +163,10 @@ impl Live {
         let control = setup.dir.join("upstream.sock");
         let mut fake = Command::new(&setup.fake_s3);
         fake.arg("--control").arg(&control);
+        if setup.answer_delay_ms > 0 {
+            fake.arg("--answer-delay-ms")
+                .arg(setup.answer_delay_ms.to_string());
+        }
         let upstream =
             Process::start(fake, "fake-s3", &paths.logs, START_WAIT).map_err(|e| e.to_string())?;
         let upstream_address = upstream.listen().to_owned();
@@ -170,6 +180,8 @@ impl Live {
             budget_mib: setup.budget_mib,
             upstream: upstream_address.clone(),
             max_placements: setup.max_placements,
+            write_through: setup.write_through,
+            max_concurrent_fills: setup.max_concurrent_fills,
             fs: setup.fs,
             s3_port,
             handoff: setup.switching,
@@ -422,19 +434,70 @@ impl Live {
 
     /// Sends `line` to the upstream's control socket: its answer.
     async fn control(&self, line: &str) -> Result<String, String> {
-        let said = |why: std::io::Error| format!("fake-s3's control socket, {line:?}: {why}");
-        let mut stream = UnixStream::connect(&self.control).await.map_err(said)?;
-        stream
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .map_err(said)?;
-        let mut answer = String::new();
-        BufReader::new(stream)
-            .read_line(&mut answer)
-            .await
-            .map_err(said)?;
-        Ok(answer.trim_end().to_owned())
+        control_line(&self.control, line).await
     }
+
+    /// The address of the node's S3 front (and of its `/metricz`), from its start line.
+    #[must_use]
+    pub fn node_address(&self) -> &str {
+        &self.metrics
+    }
+
+    /// The upstream's loopback address, from its start line.
+    #[must_use]
+    pub fn upstream_address(&self) -> &str {
+        &self.upstream_address
+    }
+
+    /// The upstream's control socket.
+    #[must_use]
+    pub fn upstream_control(&self) -> &Path {
+        &self.control
+    }
+
+    /// The directory of the node's cache.
+    #[must_use]
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache
+    }
+
+    /// The process ids of the node (none while it is not running) and of the upstream.
+    #[must_use]
+    pub fn pids(&self) -> (Option<u32>, u32) {
+        (
+            self.units[self.current].process.as_ref().map(Process::pid),
+            self.upstream.pid(),
+        )
+    }
+
+    /// The first line of the node's start (its version and addresses), empty while it is not
+    /// running.
+    #[must_use]
+    pub fn node_line(&self) -> &str {
+        self.units[self.current]
+            .process
+            .as_ref()
+            .map_or("", Process::line)
+    }
+}
+
+/// Sends `line` to the control socket of `fake-s3` at `socket`: its answer.
+///
+/// # Errors
+/// The socket cannot be reached, written or read, as text naming the command.
+pub async fn control_line(socket: &Path, line: &str) -> Result<String, String> {
+    let said = |why: std::io::Error| format!("fake-s3's control socket, {line:?}: {why}");
+    let mut stream = UnixStream::connect(socket).await.map_err(said)?;
+    stream
+        .write_all(format!("{line}\n").as_bytes())
+        .await
+        .map_err(said)?;
+    let mut answer = String::new();
+    BufReader::new(stream)
+        .read_line(&mut answer)
+        .await
+        .map_err(said)?;
+    Ok(answer.trim_end().to_owned())
 }
 
 /// Whether a node that ended with `status` when asked to stop ended as asked: with status 0, or by
@@ -449,7 +512,7 @@ fn ended_as_asked(status: Option<std::process::ExitStatus>) -> Result<(), String
 }
 
 /// A client of the S3 front of the node at `address`, with the node's access key.
-fn front_store(address: &str) -> Result<S3Store, objstore_s3::s3::S3ConfigError> {
+pub(crate) fn front_store(address: &str) -> Result<S3Store, objstore_s3::s3::S3ConfigError> {
     let (id, secret) = FRONT_KEY;
     S3Store::new(S3Config {
         endpoint: format!("http://{address}"),

@@ -217,9 +217,11 @@ pub(in crate::server) fn for_build_node(
 
 /// The upstream of the read path over the cold store's client `s3`: with the update check's
 /// objects in front of it on a node with a mount provider (`provider`), as the node has them in
-/// front of its own upstream (`provider/check.rs`). The cache locates a key it does not hold here
-/// first, and the tree of the check placed from its manifest is served from the read path, so
-/// both find the check's objects in memory and in no store; every other key is the cold store's.
+/// front of its own upstream (`provider/check.rs`). The cache locates here a key it holds none of
+/// whose GET found it large (a small one is the node's upstream's answer, where the check's
+/// objects are in front too), and the tree of the check placed from its manifest is served from the
+/// read path, so both find the check's objects in memory and in no store; every other key is the
+/// cold store's.
 pub(super) fn read_upstream(s3: Arc<S3Upstream>, provider: bool) -> Arc<dyn Upstream> {
     if provider {
         Arc::new(CheckObjects::new(s3))
@@ -391,8 +393,8 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });
     let served_parts = ServedParts {
         entries: entries.clone(),
-        #[cfg(any(target_os = "macos", test))]
         store: store.clone(),
+        committer: committer.clone(),
         engine: engine.clone(),
         admission: Admission::new(
             entries.clone(),
@@ -442,6 +444,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         committer: committer.clone(),
         cache,
         evictor: Mutex::new(None),
+        served: served.clone(),
     });
     let is_evictor = evicting.take_lock();
     tracing::info!(
@@ -493,11 +496,11 @@ fn commit_loop(committer: &Committer, wake: &Wake, clock: &dyn Clock) {
             .stop;
         say_round(committer.commit_due(clock.now_ms()));
     }
-    say_round(committer.commit_due(u64::MAX));
+    say_round(Some(committer.commit_now()));
 }
 
 /// Says on stderr which entries a round could not commit (the next round tries them again).
-fn say_round(round: Option<tierstore_journal::CommitRound>) {
+pub(in crate::server) fn say_round(round: Option<tierstore_journal::CommitRound>) {
     for (pack, error) in round.map(|round| round.failed).unwrap_or_default() {
         tracing::warn!("tierstore: new cache: committing {pack:?}: {error}");
     }
@@ -586,6 +589,9 @@ struct Evicting {
     committer: Arc<Committer>,
     cache: Arc<Cache>,
     evictor: Mutex<Option<Evictor>>,
+    /// The trees served over the store: once they are handed over, each pass lets go of the
+    /// entries nothing uses any more (`served/hand.rs`).
+    served: Arc<ServedTrees>,
 }
 
 impl Evicting {
@@ -650,14 +656,20 @@ impl Evicting {
         true
     }
 
-    /// One pass: the lock if it is not held yet, then the cells published so far committed, then
-    /// the eviction down to the target. The commit comes first so that no round of the committer
-    /// writes the journal of an entry the pass removed, which would be left without its data.
+    /// One pass: once the served trees are handed over, the let-go of the entries nothing uses
+    /// any more (an entry a fill or a read still used at the hand-over is let go by the first pass
+    /// after); then the lock if it is not held yet, then the cells published so far committed,
+    /// then the eviction down to the target. The commit comes first so that no round of the
+    /// committer writes the journal of an entry the pass removed, which would be left without its
+    /// data.
     fn pass(&self) -> Option<EvictReport> {
+        if self.served.is_handed() {
+            self.served.let_go();
+        }
         if !self.take_lock() {
             return None;
         }
-        say_round(self.committer.commit_due(u64::MAX));
+        say_round(Some(self.committer.commit_now()));
         let target = self.target();
         let evictor = locked(&self.evictor);
         evictor.as_ref()?.evict(target).ok()
