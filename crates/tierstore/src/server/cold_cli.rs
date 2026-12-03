@@ -70,7 +70,10 @@ pub(in crate::server) async fn serve_cold(
     )
     .await
     .map_err(HandingError::into_boxed)?;
-    let offer = offer.map(|offer| offer.with_accept_pause(listen.accept_pause));
+    let offer = offer.map(|offer| {
+        let offer = offer.with_accept_pause(listen.accept_pause);
+        offer.with_sessions(server.handoff_sessions())
+    });
     let stop = stopped_by(stop, offer);
     ready(addresses);
     let oci_drain = oci.as_ref().map(OciListener::drain);

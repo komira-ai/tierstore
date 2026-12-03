@@ -1,5 +1,8 @@
 //! The text of `/metricz` (the module docs of `server` say what it holds).
 
+use std::sync::Arc;
+
+use super::handoff::Sessions;
 use super::{Server, build_info};
 
 impl Server {
@@ -7,6 +10,7 @@ impl Server {
     /// proxy's, the OCI front's, the local cache's), one after the other, each ending in a
     /// newline, or one line that names them all when there is none; then the late requests of a
     /// drain (`tierstore_drain_late_requests_total`), the families of the front (`bounds.rs`),
+    /// the hand-off's conversations (`handoff/sessions.rs`; none where no offer reports to them),
     /// the figures of the process (`process.rs`, none unless the server was given a source of
     /// them), then, always, `tierstore_build_info` ([`build_info::gauge`]), and last
     /// `tierstore_config_info` for a process started from a file. Every block that exists
@@ -32,11 +36,20 @@ impl Server {
         text.push_str("# TYPE tierstore_drain_late_requests_total counter\n");
         text.push_str(&format!("tierstore_drain_late_requests_total {late}\n"));
         text.push_str(&self.front_families());
+        text.push_str(&self.config.handoff_sessions.render());
         text.push_str(&self.process.read().render());
         let (version, commit) = (build_info::VERSION, build_info::COMMIT);
         text.push_str(&build_info::gauge(version, commit, self.config.slot));
         let file = self.config.config_sha256.as_deref();
         text.push_str(&file.map_or_else(String::new, build_info::config_gauge));
         text
+    }
+}
+
+impl Server {
+    /// The count the hand-off's control socket reports its conversations to, which `/metricz`
+    /// shows once an offer reports to it.
+    pub(super) fn handoff_sessions(&self) -> Arc<Sessions> {
+        Arc::clone(&self.config.handoff_sessions)
     }
 }

@@ -18,6 +18,7 @@ use crate::server::local_cache::LocalCache;
 use crate::server::{ACCEPT_PAUSE, pause_after};
 
 use super::mount::{self, Holding, Mount};
+use super::sessions::{ACK_WAIT, FIRST_FRAME_WAIT, MOST_SESSIONS, Sessions};
 use super::wire::{self, MAX_FDS};
 use super::written::after_ready;
 use super::{Front, HandoffError, line};
@@ -103,6 +104,12 @@ pub(crate) struct Offer {
     /// The cache whose lock is offered, where it holds one, to a taker that asks for the `ready`
     /// step.
     cache: Option<LocalCache>,
+    /// The conversations open, their limit, and what the deadlines did (`sessions.rs`).
+    sessions: Arc<Sessions>,
+    /// How long a connection may be silent before its request.
+    first_wait: Duration,
+    /// How long a taker may take to answer the offer.
+    ack_wait: Duration,
 }
 
 /// What a request asks for.
@@ -147,7 +154,38 @@ impl Offer {
             ready_wait: None,
             mount: None,
             cache: None,
+            sessions: Arc::new(Sessions::new(MOST_SESSIONS)),
+            first_wait: FIRST_FRAME_WAIT,
+            ack_wait: ACK_WAIT,
         })
+    }
+
+    /// The same, reporting its conversations to `sessions`, which the server shows on `/metricz`.
+    pub(crate) fn with_sessions(mut self, sessions: Arc<Sessions>) -> Self {
+        sessions.show();
+        self.sessions = sessions;
+        self
+    }
+
+    /// The same, with room for `most` conversations, a wait of `first` for the request and of
+    /// `ack` for the answer to the offer.
+    #[cfg(test)]
+    pub(crate) fn with_session_bounds(
+        mut self,
+        most: usize,
+        first: Duration,
+        ack: Duration,
+    ) -> Self {
+        self.sessions = Arc::new(Sessions::new(most));
+        self.sessions.show();
+        (self.first_wait, self.ack_wait) = (first, ack);
+        self
+    }
+
+    /// The conversations' count, for the tests.
+    #[cfg(test)]
+    pub(crate) fn sessions(&self) -> Arc<Sessions> {
+        Arc::clone(&self.sessions)
     }
 
     /// The same, taking part in the `ready` step: a taker that asks for it (`take 1 ready`) has
@@ -222,26 +260,36 @@ impl Offer {
         let mut sessions = FuturesUnordered::new();
         loop {
             let control = self.control();
+            // At the limit nothing is accepted: a connection waits in the listen queue until a
+            // conversation ends (`sessions.rs`).
+            let room = sessions.len() < self.sessions.most();
+            if !room {
+                self.sessions.note_full();
+            }
             tokio::select! {
-                accepted = accept(control.as_deref()) => {
+                accepted = accept(control.as_deref()), if room => {
                     let failed = accepted.is_err();
                     let said = accepted.map_err(|why| {
                         tracing::warn!("tierstore: the hand-off socket cannot accept: {why}");
                     });
                     let accepted = said.ok().into_iter();
                     accepted.for_each(|(stream, _)| sessions.push(self.session(stream)));
+                    self.sessions.opened(sessions.len());
                     pause_after(failed, self.accept_pause).await;
                 }
-                Some(ended) = sessions.next() => match ended {
-                    Ended::Handed => {
-                        // The path is the successor's now, even if another session made it
-                        // this instance's again meanwhile: the drop must not remove it.
-                        self.linked.store(false, Ordering::SeqCst);
-                        return;
+                Some(ended) = sessions.next() => {
+                    self.sessions.opened(sessions.len());
+                    match ended {
+                        Ended::Handed => {
+                            // The path is the successor's now, even if another session made it
+                            // this instance's again meanwhile: the drop must not remove it.
+                            self.linked.store(false, Ordering::SeqCst);
+                            return;
+                        }
+                        Ended::Kept => {}
+                        Ended::Unlinked => self.remake(),
                     }
-                    Ended::Kept => {}
-                    Ended::Unlinked => self.remake(),
-                },
+                }
             }
         }
     }
@@ -388,7 +436,10 @@ impl Offer {
         stream: &UnixStream,
         state: &mut State,
     ) -> std::io::Result<Option<(Offered, MutexGuard<'_, ()>)>> {
-        let request = wire::recv(stream).await?;
+        let first = self
+            .sessions
+            .within(self.first_wait, "no request in time", wire::recv(stream));
+        let request = first.await?;
         let Some(asked) = self.asked(&request.lines) else {
             return refuse(stream, NOT_UNDERSTOOD).await;
         };
@@ -428,7 +479,12 @@ impl Offer {
         wire::send(stream, &lines, &fds).await?;
         // The taker has its own copies now.
         drop(extra_fds);
-        if wire::recv(stream).await?.lines != ["ack"] {
+        let answer = self.sessions.within(
+            self.ack_wait,
+            "no answer to the offer in time",
+            wire::recv(stream),
+        );
+        if answer.await?.lines != ["ack"] {
             return Ok(None);
         }
         // Whatever this instance writes is written before the taker reads it, which it does after

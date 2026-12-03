@@ -139,6 +139,10 @@ pub struct ServerConfig {
     /// The counters of the OCI read front, which `GET /metricz` shows; none by default, and then
     /// `/metricz` has no block of it. The binary sets them when it runs the front.
     pub oci_metrics: Option<Arc<oci::OciMetrics>>,
+    /// The conversations of the hand-off's control socket (`handoff/sessions.rs`): the offer of
+    /// this process reports to it (`Server::handoff_sessions`) and `/metricz` shows its gauges;
+    /// a process with no hand-off shows none.
+    pub handoff_sessions: Arc<super::handoff::Sessions>,
     /// The slot port this instance runs as (`--slot`), which `tierstore_build_info` carries as its
     /// `slot` label so that the update hook can tell which instance answered through the public
     /// port. None for a process that is not a slot, and then the gauge has no such label.
@@ -208,6 +212,9 @@ impl ServerConfig {
             cache_writes: false,
             usage_stale_after: Duration::from_secs(120),
             oci_metrics: None,
+            handoff_sessions: Arc::new(super::handoff::Sessions::new(
+                super::handoff::MOST_SESSIONS,
+            )),
             slot: None,
             config_sha256: None,
             clock,

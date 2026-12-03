@@ -188,7 +188,10 @@ pub async fn run_handing(
         oci_backend,
     )
     .await?;
-    let offer = offer.map(|offer| offer.with_accept_pause(listen.accept_pause));
+    let offer = offer.map(|offer| {
+        let offer = offer.with_accept_pause(listen.accept_pause);
+        offer.with_sessions(server.handoff_sessions())
+    });
     let stop = stopped_by(stop, offer);
     ready(addresses);
     let oci_drain = oci.as_ref().map(OciListener::drain);
