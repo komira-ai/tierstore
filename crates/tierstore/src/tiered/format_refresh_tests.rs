@@ -32,9 +32,16 @@ async fn beating(refresh: Duration, waits: &Arc<Stepped>) -> (Rig, Arc<Stepped>)
     (rig, beats)
 }
 
-/// The calls to the hot tier from the `from`th on, in order.
+/// The calls to the hot tier from the `from`th on, in order, on data keys and on the format
+/// object: the proxy's other objects (its registration, the usage object the rig reads at every
+/// use) are left out.
 fn hot_calls_from(rig: &Rig, from: usize) -> Vec<(Op, String)> {
-    rig.hot_faults.call_log().split_off(from)
+    rig.hot_faults
+        .call_log()
+        .split_off(from)
+        .into_iter()
+        .filter(|(_, key)| !key.starts_with('_') || key == FORMAT_KEY)
+        .collect()
 }
 
 /// Returns once the background refresh has reached a wait on `waits`, and fails the test if it has
