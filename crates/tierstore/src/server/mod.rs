@@ -431,6 +431,13 @@ mod ops;
 mod ops_detached_tests;
 #[cfg(test)]
 mod ops_tests;
+// The outbox's lane files (docs/design/ack-levels.md, slice 1 of section 16): a library that the
+// write and read paths take up in slice 5; until then only its own tests call it.
+#[allow(
+    dead_code,
+    reason = "slice 1 of the outbox: nothing outside its tests calls it until slice 5"
+)]
+mod outbox;
 #[cfg(test)]
 mod pipes;
 pub mod presign;
