@@ -3,7 +3,7 @@
 
 use hyper::StatusCode;
 
-use crate::server::testing::{BUCKET, Reply, Rig};
+use crate::server::testing::{BUCKET, Rig};
 
 const MEBIBYTE: u64 = 1 << 20;
 
@@ -65,22 +65,26 @@ async fn a_key_under_pins_of_any_shape_takes_any_body() {
     }
 }
 
+/// One request of a run: the method, what follows the key in the path, the extra headers, the body.
+type Step<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a [u8]);
+
 /// The status of each step of a run of writes to `key`, each step the request a client could send:
 /// a first `PUT`, the same `PUT` again, a create-only `PUT` of another body, a `PUT` with
 /// `If-Match`, a copy from `source`, and the start of a multipart upload; then the body it reads.
 async fn writes(rig: &Rig, key: &str, source: &str) -> (Vec<u16>, Option<String>) {
     let copy = format!("/{BUCKET}/{source}");
-    let steps: [(&str, String, Vec<(&str, &str)>, &[u8]); 6] = [
-        ("PUT", uri(key), vec![], b"first"),
-        ("PUT", uri(key), vec![], b"first"),
-        ("PUT", uri(key), vec![("if-none-match", "*")], b"second"),
-        ("PUT", uri(key), vec![("if-match", "\"abc\"")], b"third"),
-        ("PUT", uri(key), vec![("x-amz-copy-source", &copy)], b""),
-        ("POST", format!("{}?uploads", uri(key)), vec![], b""),
+    let steps: [Step<'_>; 6] = [
+        ("PUT", "", &[], b"first"),
+        ("PUT", "", &[], b"first"),
+        ("PUT", "", &[("if-none-match", "*")], b"second"),
+        ("PUT", "", &[("if-match", "\"abc\"")], b"third"),
+        ("PUT", "", &[("x-amz-copy-source", copy.as_str())], b""),
+        ("POST", "?uploads", &[], b""),
     ];
     let mut statuses = Vec::new();
-    for (method, path, extra, body) in steps {
-        let reply: Reply = rig.send(method, &path, &extra, body).await;
+    for (method, query, extra, body) in steps {
+        let path = format!("{}{query}", uri(key));
+        let reply = rig.send(method, &path, extra, body).await;
         statuses.push(reply.status.as_u16());
     }
     (statuses, read(rig, key).await)
