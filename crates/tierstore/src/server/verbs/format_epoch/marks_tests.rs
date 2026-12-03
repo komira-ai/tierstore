@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use clap::Parser;
+use objstore_s3::s3::fake::FakeS3;
 
 use super::super::super::testing::{
     register, register_old, register_reporting, set_format, status, stored_format, tier,
@@ -15,9 +16,10 @@ use super::Marks;
 use crate::faulty::{FaultyBackend, Op};
 use crate::format::{Format, FormatPhase};
 use crate::journal::FORMAT_KEY;
+use crate::s3::Capabilities;
 use crate::{
-    Backend, Error, MARKER_VERSION, Marker, MarkerState, MemoryBackend, RecordingSleeper, Sleeper,
-    TestClock, encode_marker,
+    Backend, Error, MARKER_VERSION, Marker, MarkerState, MemoryBackend, RecordingSleeper,
+    S3Backend, Sleeper, TestClock, encode_marker,
 };
 
 pub(super) const NAME: &str = "tier-marks";
@@ -337,6 +339,34 @@ async fn activate_marks_refuses_a_marks_bucket_that_is_missing_or_not_empty() {
         )
     );
     assert_eq!(stored_format(&*hot).await, Some(drained()));
+}
+
+/// What the activation says of a hot store that ignores `If-Match` on a DELETE.
+const IGNORES_IF_MATCH: &str = "refusing to activate marks: the marks bucket \"tier-marks\" took \
+     a DELETE of the probe object \"_tiering/probe/conditional-delete\" whose If-Match named \
+     another tag, and removed it: the hot store ignores If-Match on a DELETE, so \
+     hot_store.conditional_delete must be false for it (an eviction or a delete then reads the \
+     tag before a plain DELETE)";
+
+/// Asserts that the activation refuses a hot store that takes `If-Match` on a DELETE and ignores
+/// it, when the hot tier says it deletes conditionally: a DELETE of a probe object in the marks
+/// bucket that named another tag removed the object. Nothing is written, the format stays
+/// `drained`, and the marks bucket holds nothing afterwards. Catches an activation that trusts the
+/// setting, under which an eviction or a delete removes an object put after it read the tag.
+#[tokio::test]
+async fn activation_refuses_a_hot_store_that_ignores_if_match_on_delete() {
+    let (hot, _, clock) = ready().await;
+    let s3 = FakeS3::start().await;
+    s3.ignore_delete_condition();
+    let marks = S3Backend::new(s3.config(Capabilities::default()))
+        .unwrap()
+        .with_conditional_delete(true);
+    let sleeper = RecordingSleeper::new();
+    let (refused, out) = acted(&*hot, Some(&marks), &clock, &sleeper, &FENCED).await;
+    assert_eq!(refused, Err(IGNORES_IF_MATCH.to_owned()));
+    assert!(!out.contains("wrote the format"), "{out}");
+    assert_eq!(stored_format(&*hot).await, Some(drained()));
+    assert_eq!(s3.keys(), Vec::<String>::new());
 }
 
 /// Asserts that the activation does not go on without `--old-release-fenced`, in the dry run too,
