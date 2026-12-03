@@ -193,6 +193,7 @@ impl Core {
         self.report_opens();
         self.report_requests();
         self.report_tree_lists();
+        self.report_bounds();
         for line in self.lines.unsaid(self.now(), None) {
             tracing::warn!("{line}");
         }

@@ -2,7 +2,8 @@
 //! role: only the directories of objects that changed since its read-only open read them.
 //!
 //! The take of the write role (`Inner::promote`, at a tick that finds the lock free or with a lock
-//! handed over) must index every whole object of `obj/` and delete what is not whole. A read-only
+//! handed over) that does not load the saved index (`saved_index`: the holder wrote none, or a fill
+//! ran since it did) must index every whole object of `obj/` and delete what is not whole. A read-only
 //! open has already read every directory `obj/<aa>/<bb>`, without deleting. So it notes, for each
 //! directory, the device, the inode and the time of last change it had when it read it
 //! ([`Snapshot`]), and the take reads again only the directories whose stamp is no longer the
@@ -36,10 +37,12 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use super::layout::{self, Scanned, Whole};
+use super::index::Index;
+use super::layout::{self, Whole};
 use super::metrics::{Counters, add};
+use super::saved_index::{self, DirStamp, Written};
 use super::{CacheConfig, Inner, locked};
 use crate::Clock;
 
@@ -102,28 +105,73 @@ impl Snapshot {
     }
 }
 
+/// What the open of a cache read: the index, what a read-only open saw of each directory for its
+/// first take (none for one that loaded the saved index, or holds the directory), whether the
+/// index was loaded from the saved index, and the write of the saved index it stands at.
+pub(super) struct Opened {
+    pub index: Index,
+    pub snapshot: Option<Snapshot>,
+    pub loaded: bool,
+    pub written: Written,
+}
+
 /// The read of the directory at the open of a cache. A cache that may write to it (it holds the
-/// lock, or takes none) empties `.stage/` and reads `obj/` with deletes, as a take does. One that
-/// waits for the lock reads `obj/` read-only and notes what it saw of each directory for its first
-/// take ([`Snapshot`]); it says on stderr how long the read took, which is about what a take that
-/// read every directory again would take, beside the take's own line (`Inner::promote`).
+/// lock, or takes none) empties `.stage/` and loads the saved index if it holds what the directory
+/// does (`saved_index`), else reads `obj/` with deletes, as a take does. One that waits for the
+/// lock loads the saved index, or, if there is none that reads, reads `obj/` read-only and notes what it saw of each directory for its first take
+/// ([`Snapshot`]). It says on stderr which it did and how long it took.
 ///
 /// # Errors
 /// What the system said about emptying `.stage/` or making `obj/`.
-pub(super) fn open_scan(
+pub(super) fn open_index(
     config: &CacheConfig,
     counters: &Counters,
     clock: &dyn Clock,
     writable: bool,
-) -> io::Result<(Scanned, Option<Snapshot>)> {
+) -> io::Result<Opened> {
     let root = &config.path;
-    if writable {
-        let removed = layout::clear_stage(root)?;
-        let scanned = layout::scan(root)?;
-        add(&counters.discarded_at_start, scanned.discarded + removed);
-        return Ok((scanned, None));
-    }
     let started = clock.now();
+    if writable {
+        // Looked at before `.stage/` is emptied, which changes it.
+        let stage = saved_index::stage_stamp(root);
+        let loaded = saved_index::load_held(root, stage);
+        saved_index::remove_leftovers(root, false);
+        let removed = layout::clear_stage(root)?;
+        layout::make_dirs(root, &layout::objects_dir(root))?;
+        add(&counters.discarded_at_start, removed);
+        let (index, loaded) = match loaded {
+            Ok(entries) => (saved_index::index_of(entries), Ok(())),
+            Err(why) => {
+                let scanned = layout::scan(root)?;
+                add(&counters.discarded_at_start, scanned.discarded);
+                let found: Vec<Whole> = scanned.found.into_iter().map(Into::into).collect();
+                (Index::of_found(found), Err(why))
+            }
+        };
+        say_opened(root, &index, &loaded, clock.now().saturating_sub(started));
+        let written = written_after(&index, loaded.is_ok().then_some(stage), clock.now());
+        return Ok(Opened {
+            index,
+            snapshot: None,
+            loaded: loaded.is_ok(),
+            written,
+        });
+    }
+    if let saved_index::Loaded::Read(file) = saved_index::read(root) {
+        let index = saved_index::index_of(file.entries);
+        tracing::info!(
+            "tierstore: local cache at {}: loaded the saved index read-only: {} objects in {} ms",
+            root.display(),
+            index.len(),
+            clock.now().saturating_sub(started),
+        );
+        return Ok(Opened {
+            index,
+            snapshot: None,
+            loaded: true,
+            written: Written::default(),
+        });
+    }
     let (scanned, snapshot) = layout::read_only_noting(root, &|| clock.now());
     tracing::info!(
         "tierstore: local cache at {}: read read-only: {} objects in {} directories in {} ms, {} \
@@ -134,7 +182,47 @@ pub(super) fn open_scan(
         clock.now().saturating_sub(started),
         snapshot.len()
     );
-    Ok((scanned, Some(snapshot)))
+    let found: Vec<Whole> = scanned.found.into_iter().map(Into::into).collect();
+    Ok(Opened {
+        index: Index::of_found(found),
+        snapshot: Some(snapshot),
+        loaded: false,
+        written: Written::default(),
+    })
+}
+
+/// The write of the saved index a cache that just read its directory stands at: one that loaded
+/// the file, written with the stamp `loaded` of `.stage/`, holds what the file holds, and writes
+/// it again once the index or `.stage/` changes; one that read the directory (`None`) writes it at
+/// its first tick.
+pub(super) fn written_after(index: &Index, loaded: Option<Option<DirStamp>>, now: u64) -> Written {
+    match loaded {
+        Some(stage) => Written {
+            at: Some(now),
+            stamp: index.stamp(),
+            stage,
+            handed: false,
+        },
+        None => Written::default(),
+    }
+}
+
+/// Says on stderr how a cache that holds its directory read it: the saved index loaded, or the
+/// directory read, and why the saved index was not loaded.
+pub(super) fn say_opened(root: &Path, index: &Index, loaded: &Result<(), String>, ms: u64) {
+    let objects = index.len();
+    match loaded {
+        Ok(()) => tracing::info!(
+            "tierstore: local cache at {}: loaded the saved index: {objects} objects in {ms} ms; \
+             their files are checked at their first use and behind the serving",
+            root.display(),
+        ),
+        Err(why) => tracing::info!(
+            "tierstore: local cache at {}: read the directory: {objects} objects in {ms} ms; the \
+             saved index was not loaded: {why}",
+            root.display(),
+        ),
+    }
 }
 
 /// What the take of the write role found in `obj/`, before the notes of deleted names are

@@ -30,9 +30,13 @@ async fn closed(stream: &UnixStream) {
 /// Runs until the successor's end of `stream` closes, or this process ends. A `written` that cannot
 /// be sent ends it without the unlock: the successor may still live.
 pub(super) async fn after_ready(stream: UnixStream, cache: LocalCache) {
+    // The end of the connection is looked at first: a successor that is gone by the time the
+    // writes end (the last of them, the write of the saved index, takes a moment) is not sent a
+    // `written` it cannot read, which would leave the lock locked to the end of this process.
     let gone = tokio::select! {
-        () = cache.writes_ended() => false,
+        biased;
         () = closed(&stream) => true,
+        () = cache.writes_ended() => false,
     };
     if !gone {
         if let Err(why) = wire::send(&stream, &[WRITTEN.to_owned()], &[]).await {

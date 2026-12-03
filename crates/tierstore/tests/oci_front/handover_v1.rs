@@ -404,7 +404,9 @@ async fn handover_v1_is_listed_with_the_three_behaviours_it_promises() {
     seed(&fake, &hex_of(&kept), &kept).await;
     seed(&fake, &hex_of(&missed), &missed).await;
     let mut first = Launch::loopback("50ms");
-    first.local = WRITE_THROUGH.to_owned();
+    // The holder ticks no more after its start: a tick writes its saved index (`index`), which
+    // would change the directory under the read-only instance's check that it changes nothing.
+    first.local = format!("{WRITE_THROUGH}\nlock_interval = \"1h\"");
     first.stderr = true;
     let holder = Node::launch(&fake, "handover-v1-holder", &first);
     let mut probe = conn(LOOPBACKS[0], holder.s3_all[0].port()).await;

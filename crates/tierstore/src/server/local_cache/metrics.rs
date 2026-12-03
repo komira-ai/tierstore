@@ -194,6 +194,7 @@ const WRITE_KEEP_SKIPPED: &str = "tierstore_cache_write_keep_skipped_total";
 const EVICTIONS: &str = "tierstore_cache_evictions_total";
 const REVALIDATIONS: &str = "tierstore_cache_revalidations_total";
 const MODE: &str = "tierstore_cache_mode";
+const PIN_EDGES: &str = "tierstore_cache_pin_edges";
 const FILL_JOINS: &str = "tierstore_cache_fill_joins_total";
 const UPSTREAM_READS_IN_FLIGHT: &str = "tierstore_cache_upstream_reads_in_flight";
 const UPSTREAM_SHORT_OBJECTS: &str = "tierstore_cache_upstream_short_objects_total";
@@ -499,11 +500,18 @@ impl LocalCache {
         text.push_str(&short_objects(inner.upstream.short_objects()));
         text.push_str(&inner.starts.render());
         text.push_str(&inner.preparations.render());
+        text.push_str(&pin_edges(locked(&inner.index).pins.edges() as u64));
+        text.push_str(&inner.ingest_gauges.render());
         if let Some(large) = inner.large.get() {
             text.push_str(&large.metrics());
         }
         text
     }
+}
+
+/// The family of the pins' edges: the gauge of the (owner, blob) pairs the pins hold now.
+pub(super) fn pin_edges(edges: u64) -> String {
+    format!("# TYPE {PIN_EDGES} {GAUGE}\n{PIN_EDGES} {edges}\n")
 }
 
 /// The families of what the upstream did after its writes that failed

@@ -25,6 +25,7 @@ use super::commit::PutOutcome;
 use super::names::Sha256Digest;
 use crate::Clock;
 use crate::server::local_cache::attaches::commits::PutCommit;
+use crate::server::local_cache::fs_holders::{Holder, HolderReport};
 use crate::server::treefs::fills::Report;
 use crate::server::treefs::in_process::InProcess;
 
@@ -102,6 +103,9 @@ pub(in crate::server) struct Uploader {
     clock: Arc<dyn Clock>,
     /// Takes a pause between two tries; a test replaces it.
     pause: Arc<dyn Fn(Duration) + Send + Sync>,
+    /// The id of the mount, which the reports of the put directory to the cache name; none for an
+    /// uploader that reports nothing.
+    mount: Option<String>,
 }
 
 impl Uploader {
@@ -118,6 +122,33 @@ impl Uploader {
             most: answer_timeout,
             clock,
             pause,
+            mount: None,
+        }
+    }
+
+    /// This, reporting what the put directory holds to the cache as the mount `mount`.
+    pub(in crate::server) fn reporting_as(mut self, mount: &str) -> Self {
+        self.mount = Some(mount.to_owned());
+        self
+    }
+
+    /// Tells the cache that `holder` holds `held` of at most `limit` and has not taken `refused`
+    /// since the process started; nothing if this reports as no mount.
+    pub(in crate::server) fn report_holder(
+        &self,
+        holder: Holder,
+        (held, limit): (usize, usize),
+        refused: u64,
+    ) {
+        if let Some(mount) = &self.mount {
+            self.client.report(Report::Holder(HolderReport {
+                mount: mount.clone(),
+                process: u64::from(std::process::id()),
+                holder,
+                held: u64::try_from(held).unwrap_or(u64::MAX),
+                limit: u64::try_from(limit).unwrap_or(u64::MAX),
+                refused,
+            }));
         }
     }
 

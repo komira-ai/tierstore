@@ -90,3 +90,37 @@ fn an_object_written_over_keeps_its_pins_and_a_removed_one_loses_them() {
     assert_eq!(index.pins.bytes(), 0);
     assert!(index.remove("x").is_none());
 }
+
+/// Asserts that the edges (the pairs of an owner and a blob it pins) follow every change and are
+/// never refused: two owners pin the same two blobs (4 edges), a third owner pins a blob already
+/// pinned and a new one (6 edges, both pinned), an owner that pins again what it pins costs nothing,
+/// and unpinning an owner and forgetting a blob take their edges away. It
+/// would catch a count that drifts, or a pin refused for the number of edges.
+#[test]
+fn the_edges_follow_every_way_they_change_and_never_refuse_a_pin() {
+    let mut pins = PinSet::default();
+    let (a, b, c) = (owner("m", "a"), owner("m", "b"), owner("m", "c"));
+    for blob in ["w", "x"] {
+        assert_eq!(pins.pin(&a, blob, Some(1), 1000), Pinned::Yes);
+        assert_eq!(pins.pin(&b, blob, Some(1), 1000), Pinned::Yes);
+    }
+    assert_eq!(pins.edges(), 4);
+    assert_eq!(pins.pin(&c, "w", Some(1), 1000), Pinned::Yes);
+    assert_eq!(pins.pin(&c, "y", Some(1), 1000), Pinned::Yes);
+    assert!(pins.is_pinned("y"));
+    assert_eq!(pins.edges(), 6);
+    assert_eq!(pins.pin(&a, "w", Some(1), 1000), Pinned::Yes);
+    assert_eq!(pins.edges(), 6);
+    assert_eq!(pins.bytes(), 3);
+
+    assert_eq!(pins.unpin(&c), 2);
+    assert_eq!(pins.edges(), 4);
+    pins.forget("w");
+    assert_eq!(pins.edges(), 2);
+    assert_eq!(pins.unpin(&a), 1);
+    assert_eq!(pins.edges(), 1);
+    assert_eq!(pins.unpin(&b), 1);
+    assert_eq!(pins.edges(), 0);
+    assert_eq!(pins.pin(&c, "y", Some(1), 1000), Pinned::Yes);
+    assert_eq!(pins.edges(), 1);
+}

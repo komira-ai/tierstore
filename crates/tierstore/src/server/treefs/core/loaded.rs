@@ -12,6 +12,12 @@
 //! then removes the tree from the map; the sweep for idle trees sets it whatever the count
 //! (`core/memory.rs`). A lookup that finds the mark does not count: it puts the tree back under
 //! the lock of the changes (`Trees::put_back`), so that a lookup is never lost.
+//!
+//! The trees that nothing holds (no lookup has them attached, no request is in flight on them)
+//! keep at most [`MOST_IDLE_TREE_BYTES`] of heap between them: when a tree is read, or at the sweep
+//! for idle trees, the one named longest ago leaves first until they fit (`core/idle_cap.rs`). A
+//! tree that is attached or in use is never taken out for the cap, so a read is always admitted
+//! and the attached trees are bounded by the attachments themselves.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,6 +39,21 @@ const UNCOUNTED: u64 = 1 << 62;
 /// The bits of a [`Lookups`] that hold the count.
 #[cfg(any(target_os = "linux", test))]
 const COUNT: u64 = UNCOUNTED - 1;
+
+/// The most heap bytes (`Tree::heap_bytes`) the trees that nothing holds keep in memory between
+/// them. A tree of 10,000 entries is about 1.5 MiB, so 4 GiB keeps some 2,700 of them: the farm's
+/// trees of a placement are lists, which hold tens of KiB each on the heap, and a node starts
+/// about 300 jobs a minute, so a tree of every start of the last nine minutes fits before the
+/// first is taken out.
+pub(super) const MOST_IDLE_TREE_BYTES: u64 = 4 << 30;
+
+/// What the bound of this module counted, since the process started: shared by every tree of a
+/// [`Trees`], so that a tree that leaves memory takes none of it away.
+#[derive(Debug, Default)]
+pub(super) struct Counts {
+    /// The trees taken out of memory for [`MOST_IDLE_TREE_BYTES`].
+    pub(super) evicted: AtomicU64,
+}
 
 /// The lookups of a tree's inodes that the kernel has not forgotten, as far as this process
 /// counted them, with the marks of the module docs.
@@ -151,14 +172,41 @@ impl Loaded {
 }
 
 /// The trees in memory, by tree number.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Trees {
     map: ArcSwap<HashMap<u64, Arc<Loaded>>>,
     /// Held by a change of the map, for the copy and the swap: no request that reads takes it.
     changes: Mutex<()>,
+    /// What the bounds counted, shared by every tree kept in the map.
+    pub(super) counts: Arc<Counts>,
+    /// The most heap bytes the trees that nothing holds keep between them
+    /// ([`MOST_IDLE_TREE_BYTES`]).
+    idle_cap: AtomicU64,
+}
+
+impl Default for Trees {
+    fn default() -> Self {
+        Self {
+            map: ArcSwap::default(),
+            changes: Mutex::new(()),
+            counts: Arc::default(),
+            idle_cap: AtomicU64::new(MOST_IDLE_TREE_BYTES),
+        }
+    }
 }
 
 impl Trees {
+    /// The most heap bytes the trees that nothing holds keep in memory between them.
+    pub(super) fn idle_cap(&self) -> u64 {
+        self.idle_cap.load(Ordering::Acquire)
+    }
+
+    /// Makes `bytes` the bound of the trees that nothing holds.
+    #[cfg(test)]
+    pub(super) fn set_idle_cap(&self, bytes: u64) {
+        self.idle_cap.store(bytes, Ordering::Release);
+    }
+
     /// The tree `number`, if it is in memory.
     pub(super) fn get(&self, number: u64) -> Option<Arc<Loaded>> {
         self.map.load().get(&number).map(Arc::clone)

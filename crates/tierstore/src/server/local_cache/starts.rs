@@ -34,6 +34,8 @@ use self::prepare_times::PrepareTimes;
 use self::provider_unavailable::ProviderUnavailable;
 use super::attaches::Attaches;
 use super::attaches::commits::Commits;
+use super::fs_bounds::Bounds;
+use super::fs_holders::Holders;
 use super::opens::Opened;
 use super::opens::requests::Answered;
 use super::tree_lists::Lists;
@@ -84,6 +86,10 @@ pub(super) struct Starts {
     pub(super) attaches: Attaches,
     /// The opens of files the mounts report (`opens`).
     pub(super) opens: Opened,
+    /// The holders the mounts bound by a count (`fs_holders`).
+    pub(super) holders: Holders,
+    /// The bounded maps and permits of the mounts' cores (`fs_bounds`).
+    pub(super) fs_bounds: Bounds,
     /// The tree lists the mounts hold mapped (`tree_lists`).
     pub(super) tree_lists: Lists,
     /// The requests of the mounts' frontends (`requests`).
@@ -153,7 +159,7 @@ impl Starts {
 
     /// The family in the Prometheus text format: cumulative buckets, the sum in seconds and the
     /// count, all of one moment; then the families of the mounts' reports (`attaches`,
-    /// `opens`, `tree_lists`, `requests`, `commits`), of the provider's refused lists
+    /// `opens`, `tree_lists`, `fs_bounds`, `requests`, `commits`), of the provider's refused lists
     /// (`list_refusals`), of the times of its preparations (`prepare_times`) and of its answers
     /// `UNAVAILABLE` (`provider_unavailable`).
     pub(super) fn render(&self) -> String {
@@ -171,6 +177,8 @@ impl Starts {
         text.push_str(&self.attaches.render());
         text.push_str(&self.opens.render());
         text.push_str(&self.tree_lists.render());
+        text.push_str(&self.fs_bounds.render());
+        text.push_str(&self.holders.render());
         text.push_str(&self.requests.render());
         text.push_str(&self.commits.render());
         text.push_str(&self.list_refusals.render());

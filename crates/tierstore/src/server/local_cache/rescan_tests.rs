@@ -150,7 +150,10 @@ async fn the_first_take_reads_again_only_the_directories_that_changed_since_the_
         "deleted at the upstream"
     );
 
-    // The lock file replaced and taken again: this cache held the directory since its open.
+    // The lock file replaced and taken again: this cache held the directory since its open. The
+    // take that reads the directory is under test, so the saved index the reader wrote at its
+    // take is removed: it would be loaded instead.
+    std::fs::remove_file(rig.config.path.join("index")).unwrap();
     std::fs::remove_file(rig.config.path.join(".lock")).unwrap();
     let other = rig.locked();
     assert_eq!(reader.tick().unwrap(), Tick::Lost);
@@ -486,7 +489,8 @@ async fn the_open_and_the_take_say_what_they_read_and_how_long_it_took() {
             format!(
                 "tierstore: local cache at {path}: took the write role in 37 ms: 3 objects, 0 of \
                  them read from 0 of {dirs} directories of objects (the rest as the open read \
-                 them); the stores beside it read the directory in 7 ms of that"
+                 them); the stores beside it read the directory in 7 ms of that; the saved \
+                 index was not loaded: there is none"
             ),
         ]
     );

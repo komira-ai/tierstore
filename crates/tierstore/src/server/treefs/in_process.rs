@@ -293,6 +293,8 @@ impl InProcess {
                 let _ = self.cache.run_started(&path);
             }
             Report::Attached(attach) => self.cache.tree_attached(attach),
+            Report::Bounds(bounds) => self.cache.fs_bounds_reported(bounds),
+            Report::Holder(holder) => self.cache.holder_reported(holder),
             Report::Opens(opens) => self.cache.opens_reported(*opens),
             Report::TreeLists(lists) => self.cache.tree_lists_reported(lists),
             Report::Requests(requests) => self.cache.requests_reported(*requests),

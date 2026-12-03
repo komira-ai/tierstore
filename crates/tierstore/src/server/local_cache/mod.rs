@@ -105,18 +105,20 @@
 //! The cache keeps its objects under `budget` bytes. Above `high_water` percent of it, and whenever the file system's
 //! free space is under `free_floor` percent, a pass ([`LocalCache::evict`]) removes the least recently used objects
 //! until the cache is down to `low_water` percent and the free space is back at the floor. The order of use is in
-//! memory, seeded at start from the files' times and written back to them (`utimensat`, once per object per pass
-//! however often it was used) so that a restart keeps it. An object with more than one link is in use by another tree:
-//! it is skipped, counted, and stays charged to the budget. So is an object that a created tree pins (module `pins`),
-//! counted separately. Files in `.stage/` are never evicted and are removed at start.
+//! memory, seeded at start from the files' times or loaded from the saved index (module `saved_index`), and written
+//! back to the files (`utimensat`, once per object per pass however often it was used) so that a restart keeps it. An
+//! object with more than one link is in use by another tree: it is skipped, counted, and stays charged to the budget.
+//! So is an object that a created tree pins (module `pins`), counted separately. Files in `.stage/` are never evicted
+//! and are removed at start.
 //!
 //! # The lock and read-only mode
 //!
 //! A cache opened with [`LocalCache::open_locked`] takes an exclusive lock on `<path>/.lock`.
 //! A second process over the directory (the next release, started beside the one that runs) is
-//! read-only until the first exits: it serves the hits its scan found, sends every miss and every
-//! write to the upstream, and creates, changes and removes nothing in the directory (no clean-up
-//! at open, no probe, no fill, no eviction, no file time, no deletion on a read error). When the
+//! read-only until the first exits: it serves the hits its scan, or the saved index it loaded,
+//! found, sends every miss and every write to the upstream, and creates, changes and removes
+//! nothing in the directory (no clean-up at open, no probe, no fill, no eviction, no file time, no
+//! deletion on a read error). When the
 //! lock is free, [`LocalCache::tick`] takes it, cleans up, reads again what changed since the
 //! open and makes the cache read-write. The module `hold` has the rules.
 //!
@@ -126,23 +128,30 @@
 //! changed on the disk; see [`scrub`].
 
 pub(super) mod attaches;
+mod cache_config;
 mod calls;
 mod disk;
 mod evict;
 mod fill;
+pub(super) mod fs_bounds;
+pub(super) mod fs_holders;
 mod hold;
 mod index;
+mod ingest_gauges;
 mod keep;
 pub mod large;
 pub(super) mod layout;
 mod listing;
+mod loaded;
 mod metrics;
 pub(super) mod opens;
 mod pin_set;
 mod pins;
 mod preparations;
+mod reconcile;
 mod rescan;
 mod revalidate;
+mod saved_index;
 mod scrub;
 mod selfcheck;
 pub(in crate::server) mod served;
@@ -392,46 +401,6 @@ pub struct CacheConfig {
     pub head_before_put: Option<bool>,
 }
 
-impl CacheConfig {
-    /// A cache in `path` of `budget` bytes, with the water marks at 90, 75 and 95 percent, a
-    /// floor of 10 percent free, a pin limit of half the budget, the fill sizes of the binary, and no writes.
-    #[must_use]
-    pub fn new(path: impl Into<PathBuf>, budget: u64, policies: Vec<(String, bool)>) -> Self {
-        Self {
-            path: path.into(),
-            budget,
-            high_water: 90,
-            low_water: 75,
-            critical: 95,
-            pin_limit: budget / 2,
-            free_floor: 10,
-            policies,
-            fill_chunk: FILL_CHUNK,
-            whole_limit: WHOLE_FILL_LIMIT,
-            max_concurrent_fills: MAX_CONCURRENT_FILLS,
-            max_concurrent_keeps: MAX_CONCURRENT_KEEPS,
-            keep_wait: KEEP_WAIT,
-            keep_deadline: KEEP_DEADLINE,
-            keep_queue_bytes: keep::KEEP_QUEUE_BYTES,
-            write_through: false,
-            forget_limit: FORGET_LIMIT,
-            pass_interval: PASS_INTERVAL,
-            lock_interval: LOCK_INTERVAL,
-            scrub_tick: SCRUB_TICK,
-            listing_calls: listing::LISTING_CALLS,
-            revalidate_after: None,
-            head_before_put: None,
-        }
-    }
-
-    /// The most the budget may be on a file system of `total` bytes: its size less the
-    /// `free_floor` percent that is kept free.
-    #[must_use]
-    pub fn room(&self, total: u64) -> u64 {
-        total.saturating_sub(percent_of(total, self.free_floor))
-    }
-}
-
 /// Refuses a read of a key that the proxy keeps for itself: the upstream may be a plain bucket
 /// that holds it, and nothing else on the way refuses it.
 fn refuse_reserved(key: &str) -> Result<(), Error> {
@@ -492,6 +461,8 @@ pub(super) struct Inner {
     starts: starts::Starts,
     /// The counts of the mount provider's sources and preparations (`preparations`).
     preparations: Arc<preparations::Preparations>,
+    /// The size of the put ingest's queue (`ingest_gauges`).
+    ingest_gauges: Arc<ingest_gauges::IngestGauges>,
     /// Whether a pass of the eviction is running.
     evicting: AtomicBool,
     /// Whether this cache may write to its directory, and the lock that says so.
@@ -500,6 +471,10 @@ pub(super) struct Inner {
     large: std::sync::OnceLock<Arc<large::LargeObjects>>,
     /// The trees the mount provider serves from the read path, once attached (see `served`).
     served: std::sync::OnceLock<Arc<served::ServedTrees>>,
+    /// The last write of the saved index (`saved_index`), and whether a check of the directory
+    /// is due after a load of it (`reconcile`).
+    saved: Mutex<saved_index::Written>,
+    reconcile_due: AtomicBool,
 }
 
 /// A read-through cache of an upstream, on a directory of the local file system.
@@ -515,10 +490,10 @@ impl LocalCache {
         &self.inner.config
     }
 
-    /// Opens the cache in `config.path`: makes the directory, removes what a fill that was
-    /// running left in `.stage/`, and reads the objects back (an object whose sidecar does not
-    /// say what the file holds is deleted), the least recently used first by the time of the
-    /// file.
+    /// Opens the cache in `config.path`: makes the directory, removes what a fill that was running
+    /// left in `.stage/`, and loads the saved index if it holds what the directory does (module
+    /// `saved_index`), or reads the objects back (an object whose manifest does not say what the
+    /// file holds is deleted), the least recently used first by the time of the file.
     ///
     /// This cache takes no lock: it is read-write whatever else has the directory open. The
     /// binary uses [`open_locked`](Self::open_locked); a second cache over a directory that has
@@ -585,9 +560,7 @@ impl LocalCache {
     ) -> io::Result<Self> {
         let counters = Counters::default();
         let writable = !matches!(standing, Standing::Waiting);
-        let (scanned, snapshot) = rescan::open_scan(&config, &counters, &*clock, writable)?;
-        let found: Vec<layout::Whole> = scanned.found.into_iter().map(Into::into).collect();
-        let index = index::Index::of_found(found);
+        let opened = rescan::open_index(&config, &counters, &*clock, writable)?;
         let permits = Arc::new(Semaphore::new(config.max_concurrent_fills.max(1)));
         let keeps = Arc::new(Semaphore::new(config.max_concurrent_keeps.max(1)));
         let inner = Inner {
@@ -595,7 +568,7 @@ impl LocalCache {
             disk,
             clock,
             config,
-            index: Mutex::new(index),
+            index: Mutex::new(opened.index),
             counters,
             flights: Mutex::new(HashMap::new()),
             invalidated: Mutex::new(HashSet::new()),
@@ -610,10 +583,13 @@ impl LocalCache {
             before_insert: Mutex::new(None),
             starts: starts::Starts::default(),
             preparations: Arc::default(),
+            ingest_gauges: Arc::default(),
             evicting: AtomicBool::new(false),
-            hold: Hold::new(standing, snapshot),
+            hold: Hold::new(standing, opened.snapshot),
             large: std::sync::OnceLock::new(),
             served: std::sync::OnceLock::new(),
+            saved: Mutex::new(opened.written),
+            reconcile_due: AtomicBool::new(opened.loaded && writable),
         };
         Ok(Self {
             inner: Arc::new(inner),

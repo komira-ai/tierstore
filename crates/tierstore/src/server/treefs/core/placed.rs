@@ -314,7 +314,7 @@ impl Core {
             }
             Place::Dir => {
                 let ino = dir_ino(&path);
-                let _ = locked(&self.dirs).insert(ino, path);
+                self.dirs.note(ino, path);
                 Ok(Looked::Found(self.namespace(ino)))
             }
             Place::Nothing => Err(Errno::NoEnt),
@@ -392,18 +392,22 @@ impl Core {
     /// [`Errno::NoEnt`] for a number that is no such directory now, [`Errno::Io`] for a cache
     /// that does not answer.
     pub(in crate::server::treefs) fn dir_path(&self, dir: u64) -> Result<String, Errno> {
-        if let Some(path) = locked(&self.dirs).get(&dir) {
-            return Ok(path.clone());
+        if let Some(path) = self.dirs.get(dir) {
+            return Ok(path);
         }
         let paths = self.fills.mounted().map_err(|why| self.asked("", &why))?;
-        let mut dirs = locked(&self.dirs);
+        let mut found = None;
         for path in &paths {
             for (at, _) in path.match_indices('/') {
                 let above = &path[..at];
-                let _ = dirs.insert(dir_ino(above), above.to_owned());
+                let ino = dir_ino(above);
+                if ino == dir {
+                    found = Some(above.to_owned());
+                }
+                self.dirs.note(ino, above.to_owned());
             }
         }
-        dirs.get(&dir).cloned().ok_or(Errno::NoEnt)
+        found.ok_or(Errno::NoEnt)
     }
 
     /// The inode of the directory that holds the root of `tree`: for a placed tree, the directory
@@ -417,9 +421,7 @@ impl Core {
             return ino::ROOT;
         };
         let ino = dir_ino(above);
-        let _ = locked(&self.dirs)
-            .entry(ino)
-            .or_insert_with(|| above.to_owned());
+        self.dirs.note_if_new(ino, above);
         ino
     }
 

@@ -41,6 +41,7 @@ use crate::{ByteRange, Error, Meta, ReadBody};
 
 use super::fill::{Filled, Live, Pending, Stop, not_its_name, tagged, written_over};
 use super::layout::{Name, Sidecar, data_path, meta_path, name_of};
+use super::loaded::Checked;
 use super::metrics::{add, bump};
 use super::scrub::identity;
 use super::{Inner, locked};
@@ -293,7 +294,12 @@ impl Inner {
     /// Whether the object the index holds is the one on the disk. A read-only cache's index is
     /// its scan, and the holder may have put the object again since, so the sidecar is read; a
     /// read-write cache, and a key named by its content, need no check.
-    pub(super) async fn unchanged(&self, name: &Name, meta: &Meta) -> bool {
+    /// An entry loaded from the saved index and not checked since is checked first (`loaded`).
+    pub(super) async fn unchanged(self: &Arc<Self>, name: &Name, meta: &Meta) -> bool {
+        match self.check_loaded_name(name).await {
+            Checked::Bad => return false,
+            Checked::Good | Checked::Nothing => {}
+        }
         if self.read_write() || name.content.is_some() {
             return true;
         }
@@ -369,6 +375,11 @@ impl Inner {
         range: Option<ByteRange>,
         hit: bool,
     ) -> Result<Option<ReadBody>, Error> {
+        // An entry loaded from the saved index is checked at its first use: one that is not what
+        // the file said is dropped, and the read is a miss.
+        if self.check_loaded_name(name).await == Checked::Bad {
+            return Ok(None);
+        }
         let used = locked(&self.index).used(&name.hex, self.clock.now());
         let Some(size) = used else {
             return Ok(None);

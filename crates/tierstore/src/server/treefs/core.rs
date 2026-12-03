@@ -185,7 +185,7 @@ pub(in crate::server) struct Core {
     /// The trees in memory, read with no lock (`core/loaded.rs`).
     trees: Trees,
     /// The path of each directory above the fs locations that a lookup found, by inode number.
-    dirs: Mutex<HashMap<u64, String>>,
+    dirs: bounded::KnownDirs,
     /// Held by a lookup that attaches a tree, and by the sweep for idle trees and the release of a
     /// list, for the work that changes the table of tree numbers or the attachments: so that
     /// `Core::hold` waits for that work and none starts after it. Not held across a call of the
@@ -278,7 +278,7 @@ impl Core {
                 attachments: Attachments::default(),
             }),
             trees: Trees::default(),
-            dirs: Mutex::new(HashMap::new()),
+            dirs: bounded::KnownDirs::default(),
             lifecycle: Mutex::new(()),
             places: PlaceLocks::new(),
             freeing: RwLock::new(()),
@@ -680,8 +680,11 @@ impl Core {
 
 #[cfg(any(target_os = "linux", test))]
 mod adopt;
+mod bounded;
 #[cfg(any(target_os = "linux", test))]
 mod handles;
+mod holders;
+mod idle_cap;
 mod implicit;
 mod lists;
 mod live;

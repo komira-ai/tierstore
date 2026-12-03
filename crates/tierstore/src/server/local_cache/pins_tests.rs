@@ -320,3 +320,34 @@ async fn a_pins_file_of_an_earlier_release_is_ignored_and_left_in_place() {
     assert!(!root.join("pins").exists());
     assert!(!root.join("pins.new").exists());
 }
+
+/// Asserts that a second tree that pins the blobs a first tree pins is pinned for them, not
+/// refused, and the gauge of the edges counts both: three blobs, two trees, 6 edges; when the first
+/// tree unpins, the blobs stay pinned by the second and the gauge reads 3. It would catch a pin
+/// refused for the number of edges, which lets a blob a running job needs be evicted once the other
+/// tree unpins.
+#[tokio::test]
+async fn a_second_tree_pins_the_blobs_of_the_first_and_keeps_them_when_the_first_unpins() {
+    let rig = small("tpins-edges", 1000);
+    let blobs = filled(&rig, 3, 10).await;
+    let all = PinAnswer {
+        pinned: 3,
+        refused: 0,
+        absent: 0,
+    };
+    assert_eq!(pin(&rig.cache, "t1", &blobs).unwrap(), all);
+    assert_eq!(pin(&rig.cache, "t2", &blobs).unwrap(), all);
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_pin_edges 6\n")
+    );
+
+    assert_eq!(unpin(&rig.cache, "t1"), 3);
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_pin_edges 3\n")
+    );
+    assert_eq!(pin(&rig.cache, "t2", &blobs).unwrap(), all);
+}

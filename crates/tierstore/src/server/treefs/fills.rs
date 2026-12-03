@@ -11,6 +11,8 @@ use crate::TreeDigest;
 use crate::server::local_cache::LocalCache;
 use crate::server::local_cache::attaches::Attach;
 use crate::server::local_cache::attaches::commits::PutCommit;
+use crate::server::local_cache::fs_bounds::FsBounds;
+use crate::server::local_cache::fs_holders::HolderReport;
 use crate::server::local_cache::opens::Opens;
 use crate::server::local_cache::opens::requests::Requests;
 use crate::server::local_cache::tree_lists::TreeLists;
@@ -103,6 +105,10 @@ pub(super) enum Report {
     Started(String),
     /// A lookup attached a tree, or could not (`local_cache/attaches.rs`).
     Attached(Attach),
+    /// The sizes of the maps the core bounds (`local_cache/fs_bounds.rs`).
+    Bounds(FsBounds),
+    /// A holder the mount bounds by a count, and what it holds (`local_cache/fs_holders.rs`).
+    Holder(HolderReport),
     /// How long the mount's opens took, and how many wait now (`local_cache/opens.rs`); boxed,
     /// as it is far larger than the others.
     Opens(Box<Opens>),

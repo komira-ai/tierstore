@@ -1,0 +1,49 @@
+//! The constructor of a [`CacheConfig`] with the binary's defaults, and the room a budget may have.
+
+use std::path::PathBuf;
+
+use super::{
+    CacheConfig, FILL_CHUNK, FORGET_LIMIT, KEEP_DEADLINE, KEEP_WAIT, LOCK_INTERVAL,
+    MAX_CONCURRENT_FILLS, MAX_CONCURRENT_KEEPS, PASS_INTERVAL, SCRUB_TICK, WHOLE_FILL_LIMIT, keep,
+    listing, percent_of,
+};
+
+impl CacheConfig {
+    /// A cache in `path` of `budget` bytes, with the water marks at 90, 75 and 95 percent, a
+    /// floor of 10 percent free, a pin limit of half the budget, the fill sizes of the binary, and no writes.
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>, budget: u64, policies: Vec<(String, bool)>) -> Self {
+        Self {
+            path: path.into(),
+            budget,
+            high_water: 90,
+            low_water: 75,
+            critical: 95,
+            pin_limit: budget / 2,
+            free_floor: 10,
+            policies,
+            fill_chunk: FILL_CHUNK,
+            whole_limit: WHOLE_FILL_LIMIT,
+            max_concurrent_fills: MAX_CONCURRENT_FILLS,
+            max_concurrent_keeps: MAX_CONCURRENT_KEEPS,
+            keep_wait: KEEP_WAIT,
+            keep_deadline: KEEP_DEADLINE,
+            keep_queue_bytes: keep::KEEP_QUEUE_BYTES,
+            write_through: false,
+            forget_limit: FORGET_LIMIT,
+            pass_interval: PASS_INTERVAL,
+            lock_interval: LOCK_INTERVAL,
+            scrub_tick: SCRUB_TICK,
+            listing_calls: listing::LISTING_CALLS,
+            revalidate_after: None,
+            head_before_put: None,
+        }
+    }
+
+    /// The most the budget may be on a file system of `total` bytes: its size less the
+    /// `free_floor` percent that is kept free.
+    #[must_use]
+    pub fn room(&self, total: u64) -> u64 {
+        total.saturating_sub(percent_of(total, self.free_floor))
+    }
+}
