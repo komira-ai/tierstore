@@ -35,6 +35,8 @@ mod entry_put_tests;
 mod entry_retry;
 #[cfg(test)]
 mod entry_retry_tests;
+#[cfg(test)]
+mod format_refresh_tests;
 mod heartbeat;
 mod heartbeat_log;
 #[cfg(test)]
