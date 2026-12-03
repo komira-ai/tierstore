@@ -131,11 +131,12 @@ impl ContentAddressed {
         }
         if let Some(reserved) = RESERVED_PREFIXES
             .iter()
-            .find(|reserved| prefix.starts_with(**reserved))
+            .copied()
+            .find(|reserved| prefix.starts_with(reserved))
         {
             return Err(ContentPrefixError::Reserved {
                 prefix: prefix.to_owned(),
-                reserved: *reserved,
+                reserved,
             });
         }
         Ok(Self::with_prefix(prefix, hash))
