@@ -411,7 +411,7 @@ Until slice 8, a policy or header asking `page` or `disk` is refused at load or 
 7. **Back-pressure and a failed sync**: the bounds and the budget of 7.3, the start's budget check, 6.2's failed sync.
 8. **Claims, reports, losses and the operator's verbs; `writers = "node"` enabled**: `node`, `state_prefix`, the claims at start (4.3), plain and create-only copies and the read-back of 7.4, the report, the start-time check of section 9, `outbox list`, `drop` and `lost`, the metrics of section 10, and the operations, configuration and limits docs. The first slice a user can run (a node's own shuffle and spill blocks).
 9. **Order groups, barriers and the flush call**: 5.2 and 5.3.
-10. **Measurement**: the `page`, `disk` and `hot` rows of 2.2 on the farm, as a Buck2 target of `storebench` run there, recorded in `docs/measurements/`.
+10. **Measurement**: the `page`, `disk` and `hot` rows of 2.2 on the farm, as a Buck2 target of a measurement crate of this repository run there (one that reads only the S3 API of the store, not the formats of the build service that writes into it), recorded in `docs/measurements/`.
 11. **`cold` through a two-tier upstream**: the proxy's wait for a key's copy and a wake-up of its reconciler (configuration C), and a storage node's `x-tierstore-ack: cold` answer. It changes the proxy and the reconciler, so it gets a short design of its own first (B22).
 
 Slices 1, 2 and 3 are independent of one another; 4 needs none of them; 5 needs 1 to 4; 6, 7 and 9 need 5; 8 needs 5 and 7; 10 needs 8; 11 needs 4.

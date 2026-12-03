@@ -147,7 +147,7 @@ pub(super) fn span_body(
         }
         let len = (end - at).min(CHUNK);
         let reading = Arc::clone(&file);
-        let read = tokio::task::spawn_blocking(move || {
+        let read = crate::blocking::work(move || {
             // `len` is at most a chunk, which memory holds.
             let mut bytes = vec![0; usize::try_from(len).unwrap_or(usize::MAX)];
             reading

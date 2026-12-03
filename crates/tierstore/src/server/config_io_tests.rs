@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use super::IoTuning;
+use crate::blocking::BlockingThreads;
 use crate::server::cli::Cli;
 use crate::server::config::{from_text, settings_from_text};
 use crate::server::config_testing::{DEFAULTS, MINIMAL};
@@ -46,6 +47,7 @@ fn without_the_keys_the_settings_are_the_values_the_code_had() {
         max_connections: 8192,
         max_concurrent_reads: 512,
         pin_verify_max_bytes: 16 << 30,
+        blocking_threads: BlockingThreads::new(64).unwrap(),
     };
     assert_eq!(cli.io_tuning, want);
     assert_eq!(cli.io_tuning, IoTuning::default());
@@ -68,6 +70,7 @@ oci_handshake_timeout  = "15s"
 pin_verify_max_bytes   = "3GiB"
 max_connections        = 300
 max_concurrent_reads   = 40
+max_blocking_threads   = 128
 s3_chunks_waiting      = 3
 dir_copy_chunk         = "2MiB"
 dir_read_chunk         = "128KiB"
@@ -82,6 +85,7 @@ dir_read_chunk         = "128KiB"
     assert_eq!(io.oci_handshake_timeout, Duration::from_secs(15));
     assert_eq!((io.max_connections, io.max_concurrent_reads), (300, 40));
     assert_eq!(io.pin_verify_max_bytes, 3 << 30);
+    assert_eq!(io.blocking_threads.get(), 128);
     let client = cli.s3_client;
     assert_eq!(client.chunks_waiting, 3);
     assert_eq!(client.dir_copy_chunk, 2 << 20);
@@ -108,6 +112,8 @@ fn a_value_outside_its_range_is_refused_naming_the_key() {
         ("max_connections", "1000000"),
         ("max_concurrent_reads", "1"),
         ("max_concurrent_reads", "1000000"),
+        ("max_blocking_threads", "16"),
+        ("max_blocking_threads", "4096"),
         ("s3_chunks_waiting", "1024"),
         ("dir_copy_chunk", "1"),
         ("dir_copy_chunk", "\"1GiB\""),
@@ -141,6 +147,8 @@ fn a_value_outside_its_range_is_refused_naming_the_key() {
         ("max_connections", "1000001"),
         ("max_concurrent_reads", "0"),
         ("max_concurrent_reads", "1000001"),
+        ("max_blocking_threads", "15"),
+        ("max_blocking_threads", "4097"),
         ("s3_chunks_waiting", "0"),
         ("s3_chunks_waiting", "1025"),
         ("dir_copy_chunk", "0"),
@@ -203,4 +211,14 @@ fn the_io_keys_are_known_to_this_release() {
     );
     let node = settings_from_text(&text, DEFAULTS).expect("a file");
     assert!(matches!(node, crate::server::config::Settings::Storage(_)));
+}
+
+/// Asserts the whole message a cap of the blocking threads under 16 is refused with: a lane of
+/// the blocking calls would have fewer than four threads.
+#[test]
+fn too_few_blocking_threads_are_refused_with_the_key_and_the_range() {
+    assert_eq!(
+        refusal("max_blocking_threads = 8"),
+        "server.max_blocking_threads: 8 is not between 16 and 4096"
+    );
 }

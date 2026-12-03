@@ -333,7 +333,7 @@ stop "the storage node"
 INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"verify.sh","version":"1"}}}'
 INITED='{"jsonrpc":"2.0","method":"notifications/initialized"}'
 LIST='{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-MOUNT='"name":"jobscheduler.provider.v1.MountProvider.Mount"'
+MOUNT='"name":"tierstore.mount.v1.MountProvider.Mount"'
 
 printf '%s\n%s\n%s\n' "$INIT" "$INITED" "$LIST" |
     "$TS" mcp stdio --socket "$SCRATCH/no-provider.sock" >"$SCRATCH/mcp.out" 2>"$SCRATCH/mcp.err" ||
@@ -341,7 +341,7 @@ printf '%s\n%s\n%s\n' "$INIT" "$INITED" "$LIST" |
 grep -qF '"protocolVersion":"2025-11-25"' "$SCRATCH/mcp.out" ||
     fail "mcp initialize" '"protocolVersion":"2025-11-25"' "$(cat "$SCRATCH/mcp.out")"
 grep -qF "$MOUNT" "$SCRATCH/mcp.out" || fail "mcp tools/list" "$MOUNT" "$(cat "$SCRATCH/mcp.out")"
-if grep -qF '"name":"jobscheduler.provider.v1.MountProvider.Prepare"' "$SCRATCH/mcp.out"; then
+if grep -qF '"name":"tierstore.mount.v1.MountProvider.Prepare"' "$SCRATCH/mcp.out"; then
     fail "mcp tools/list" "no Prepare without --allow-writes" "$(cat "$SCRATCH/mcp.out")"
 fi
 ok "mcp stdio tools/list (Mount only)"
@@ -350,7 +350,7 @@ printf '%s\n%s\n%s\n' "$INIT" "$INITED" "$LIST" |
     "$TS" mcp stdio --socket "$SCRATCH/no-provider.sock" --allow-writes >"$SCRATCH/mcp.out" 2>"$SCRATCH/mcp.err" ||
     fail "mcp stdio --allow-writes" "exit 0 at the end of its input" "exit $? $(cat "$SCRATCH/mcp.err")"
 for method in Prepare Mount Release Sweep; do
-    want="\"name\":\"jobscheduler.provider.v1.MountProvider.$method\""
+    want="\"name\":\"tierstore.mount.v1.MountProvider.$method\""
     grep -qF "$want" "$SCRATCH/mcp.out" || fail "mcp tools/list --allow-writes" "$want" "$(cat "$SCRATCH/mcp.out")"
 done
 ok "mcp stdio --allow-writes tools/list (Prepare, Mount, Release, Sweep)"

@@ -66,12 +66,16 @@ pub enum Pc {
     /// 5.4b step 3: resolve under the lock.
     IrH,
     IrC,
-    /// 5.6. `DHead` is the fix's HEAD of hot under the lock and `DGone` its CAS of `gone`.
+    /// 5.6. `DHead` is the fix's HEAD of hot under the lock and `DGone` its CAS of `gone`. `e` is
+    /// the version the HEAD found (0: a stub, or nothing), which an `If-Match` DELETE names.
     DHead,
     DGone {
+        e: u8,
         present: bool,
     },
-    DDel,
+    DDel {
+        e: u8,
+    },
     /// 5.5.
     ClC,
     ClW {
@@ -92,6 +96,13 @@ pub enum Pc {
         c: u8,
     },
     L4,
+    /// 5.8 with `list_hot_first`: the hot page alone, then the marker page beside the cold page
+    /// (`m`: 0 unread, 1 no marker, 2 a marker; `c`: 0 unread, else cold + 1), then as `L3`.
+    Lh,
+    Lw {
+        m: u8,
+        c: u8,
+    },
     /// The release of a lock after the acknowledgement. `k`: 0 `DIRTY(gone=false)`, 1
     /// `DIRTY(gone=true)`, 2 `CLEARING` then delete, 3 `DIRTY` keeping the lock's `gone`.
     Rel {
@@ -149,10 +160,14 @@ fn free_ghost_slot(s: &State) -> usize {
 }
 
 pub(super) fn ghost_kind_of(a: &State, b: &State) -> Option<GhostKind> {
-    if a.hot != b.hot {
-        Some(if a.hot != 0 && b.hot == 0 {
+    // A stub is something at the hot key: a write that leaves nothing there is a hot DELETE, one
+    // over nothing a create, any other a replace (a stub written over an object, an object over a
+    // stub).
+    let held = |x: &State| (x.hot != 0) | x.stub;
+    if (a.hot, a.stub) != (b.hot, b.stub) {
+        Some(if !held(b) {
             GhostKind::HotDelete
-        } else if a.hot == 0 {
+        } else if !held(a) {
             GhostKind::HotCreate
         } else {
             GhostKind::HotReplace
@@ -370,7 +385,7 @@ impl Marks {
                 if self.cfg.delete_decides_gone {
                     Pc::DHead
                 } else {
-                    Pc::DDel
+                    Pc::DDel { e: 0 }
                 }
             }
             _ => Pc::ClC,
@@ -416,6 +431,11 @@ impl Marks {
         };
         for o in self.outcomes(applicable) {
             self.emit(s, out, Marks::act(c as u8, label), false, |ns| {
+                // A lock taken by CAS keeps the put the marker names (4.2); a created lock names none.
+                let put = match (cas, ns.mk) {
+                    (Some(_), Some(old)) if self.cfg.cas_keeps_put => old.put,
+                    _ => 0,
+                };
                 let ver = ns.fresh();
                 let prev = cas.is_some_and(|x| x.1);
                 let gone = match why {
@@ -433,6 +453,7 @@ impl Marks {
                     why,
                     owner: ns.cl[c].id,
                     ver,
+                    put,
                 };
                 if matches!(o, Out::Ok | Out::UnkApplied) {
                     ns.mk_put(m)?;
@@ -640,6 +661,23 @@ impl Marks {
             ns.cl[c].pc = Pc::L2 { h, m };
         }
         Ok(())
+    }
+
+    /// 5.8 with `list_hot_first`, once the marker page and the cold page are both read (hot
+    /// missed): as the merge of `L2`.
+    fn lw_next(&self, ns: &mut State, c: usize, (m, cc): (u8, u8)) -> Result<(), String> {
+        if m == 0 || cc == 0 {
+            return Ok(());
+        }
+        let cv = cc - 1;
+        if cv == 0 {
+            self.finish_read(ns, c, 0, false)
+        } else if m == 2 {
+            ns.cl[c].pc = Pc::L3 { c: cv };
+            Ok(())
+        } else {
+            self.finish_read(ns, c, cv, false)
+        }
     }
 
     fn g1_next(&self, ns: &mut State, c: usize, (m, cc): (u8, u8)) -> Result<(), String> {
