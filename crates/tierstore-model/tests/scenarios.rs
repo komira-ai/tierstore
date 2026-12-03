@@ -4,7 +4,9 @@
 //! proxy, two crashes, up to a million states) run here too: the whole file takes seconds,
 //! because the crate is built with optimisations in test builds (root `Cargo.toml`).
 
-use tierstore_model::scenarios::verify;
+use tierstore_model::explore::{Limits, explore};
+use tierstore_model::marks::{Body, Cfg, Init, Marks, Op};
+use tierstore_model::scenarios::{fixed, verify};
 
 fn check(id: &str) {
     if let Err(line) = verify(id) {
@@ -485,6 +487,206 @@ fn holds_in_create_only_recheck_cold_only_key() {
 #[test]
 fn holds_in_create_only_recheck_recreated_key() {
     check("create-only-recheck/recreated-key");
+}
+
+/// A list racing a put and a delete of an evicted key, its hot page read first: it never lists an
+/// object overwritten before it began (A2; counterexample 3 of hot-tier-at-store-speed.md 4.4).
+#[test]
+fn holds_in_list_overwritten_before_it_began() {
+    check("list/overwritten-before-it-began");
+}
+
+/// The same list reading its marker page beside the hot page, as 5.8 of put-without-lock.md has
+/// it: it lists the cold copy of an object overwritten before it began (A2).
+#[test]
+fn rejects_a2_in_lit_list_marker_page_first() {
+    check("lit/list-marker-page-first");
+}
+
+/// `ColdOnly`, [Put, Delete] against [List], every correction on: no state lets the list return a
+/// version the key did not hold while it ran.
+#[test]
+fn a_list_never_returns_an_object_overwritten_before_it_began() {
+    let mut cfg = Cfg::new(Init::ColdOnly);
+    cfg.scripts[0] = vec![Op::Put(Body::Replay), Op::Delete];
+    cfg.scripts[1] = vec![Op::List];
+    let cfg = fixed(cfg);
+    let o = explore(&Marks::new(cfg.clone()), Limits::new(cfg.max_states, true));
+    assert!(!o.truncated, "the run reached its state bound");
+    if let Some(t) = o.trace {
+        panic!("{}", t.message);
+    }
+}
+
+/// Two one-wave plain puts and a reader of a key both tiers hold (A1 A2 A7).
+#[test]
+fn holds_in_one_wave_puts_get_both() {
+    check("one-wave/puts-get-both");
+}
+
+/// The same with hot ahead of cold (A1 A2 A7).
+#[test]
+fn holds_in_one_wave_puts_get_lagging() {
+    check("one-wave/puts-get-lagging");
+}
+
+/// Two one-wave overwrites of a copied key racing the copier and one eviction (A1 A7 A8).
+#[test]
+fn holds_in_one_wave_overwrite_race_both() {
+    check("one-wave/overwrite-race-both");
+}
+
+/// The same with hot ahead of cold (A1 A7 A8).
+#[test]
+fn holds_in_one_wave_overwrite_race_lagging() {
+    check("one-wave/overwrite-race-lagging");
+}
+
+/// The same with a crash of a proxy or the leader at every step (A4 A7 A18).
+#[test]
+fn holds_in_one_wave_overwrite_race_crash() {
+    check("one-wave/overwrite-race-crash");
+}
+
+/// A one-wave plain put racing a client delete of a copied key (A1 A2).
+#[test]
+fn holds_in_one_wave_put_delete_both() {
+    check("one-wave/put-delete-both");
+}
+
+/// The same for an absent key (A1 A2).
+#[test]
+fn holds_in_one_wave_put_delete_empty() {
+    check("one-wave/put-delete-empty");
+}
+
+/// The same for an evicted key, whose hot tier holds a stub (A1 A2).
+#[test]
+fn holds_in_one_wave_put_delete_cold_only() {
+    check("one-wave/put-delete-cold-only");
+}
+
+/// A one-wave plain put racing a one-wave create-only put of an absent key (A1 A5).
+#[test]
+fn holds_in_one_wave_put_vs_create_only_empty() {
+    check("one-wave/put-vs-create-only-empty");
+}
+
+/// The same for a copied key (A1 A5).
+#[test]
+fn holds_in_one_wave_put_vs_create_only_both() {
+    check("one-wave/put-vs-create-only-both");
+}
+
+/// Two one-wave create-only puts of an absent key: exactly one is 200 (A5).
+#[test]
+fn holds_in_one_wave_create_only_race() {
+    check("one-wave/create-only-race");
+}
+
+/// The same with a crash of a proxy or the leader at every step (A4 A5 A7).
+#[test]
+fn holds_in_one_wave_create_only_race_crash() {
+    check("one-wave/create-only-race-crash");
+}
+
+/// A one-wave create-only put of an evicted key is refused by its stub, never 200 (A5).
+#[test]
+fn holds_in_one_wave_create_only_cold_only() {
+    check("one-wave/create-only-cold-only");
+}
+
+/// A one-wave create-only put racing the eviction that writes the stub, key copied (A5 A16).
+#[test]
+fn holds_in_one_wave_create_only_vs_evict_both() {
+    check("one-wave/create-only-vs-evict-both");
+}
+
+/// The same with hot ahead of cold (A5 A16).
+#[test]
+fn holds_in_one_wave_create_only_vs_evict_lagging() {
+    check("one-wave/create-only-vs-evict-lagging");
+}
+
+/// A one-wave create-only put over a `gone` marker whose cold copy is not yet removed (A2 A5 A12).
+#[test]
+fn holds_in_one_wave_create_only_deleted_cold() {
+    check("one-wave/create-only-deleted-cold");
+}
+
+/// A one-wave plain put over the same (A2 A12).
+#[test]
+fn holds_in_one_wave_put_deleted_cold() {
+    check("one-wave/put-deleted-cold");
+}
+
+/// A one-wave plain put racing the copy-back that replaces a stub (A1 A17).
+#[test]
+fn holds_in_one_wave_copy_back_vs_put() {
+    check("one-wave/copy-back-vs-put");
+}
+
+/// Plain and create-only puts, a delete, reads, the copier, an eviction and the copy-back together
+/// (A1 A2 A5 A7 A8 A16 A17).
+#[test]
+fn holds_in_one_wave_heavy_mix() {
+    check("one-wave/heavy-mix");
+}
+
+/// A stalled delete's hot DELETE lands after a newer one-wave put (A8, as `ghost/hot-delete`).
+#[test]
+fn rejects_a8_in_one_wave_ghost_hot_delete() {
+    check("one-wave/ghost-hot-delete");
+}
+
+/// The same with the exclusion assertion off (A1, as `ghost/hot-delete-damage`).
+#[test]
+fn rejects_a1_in_one_wave_ghost_hot_delete_damage() {
+    check("one-wave/ghost-hot-delete-damage");
+}
+
+/// A stalled one-wave put's object lands after its orphan marker was cleared (A7, as
+/// `ghost/hot-create`).
+#[test]
+fn rejects_a7_in_one_wave_ghost_hot_create() {
+    check("one-wave/ghost-hot-create");
+}
+
+/// A stalled one-wave put's object replaces hot after its marker was cleared (A7, as
+/// `ghost/hot-replace`).
+#[test]
+fn rejects_a7_in_one_wave_ghost_hot_replace() {
+    check("one-wave/ghost-hot-replace");
+}
+
+/// The copier clears a marker whose put has not landed its object (A7).
+#[test]
+fn rejects_a7_in_negative_no_pending_check() {
+    check("negative/no-pending-check");
+}
+
+/// A second put's CAS drops the name of the first put's object, still in flight (A7).
+#[test]
+fn rejects_a7_in_negative_bump_drops_put() {
+    check("negative/bump-drops-put");
+}
+
+/// A delete's plain hot DELETE removes a one-wave put answered after the delete wrote `gone` (A1).
+#[test]
+fn rejects_a1_in_negative_plain_delete() {
+    check("negative/plain-delete");
+}
+
+/// An eviction's plain stub write replaces a one-wave put that landed after its compare (A1).
+#[test]
+fn rejects_a1_in_negative_plain_evict() {
+    check("negative/plain-evict");
+}
+
+/// Without stubs a one-wave create-only put of an evicted key answers 200 (A5).
+#[test]
+fn rejects_a5_in_negative_no_stubs() {
+    check("negative/no-stubs");
 }
 
 /// Four writes and two reads from an empty key, with an eviction (A1 A2 A3 A5 A6 A7).

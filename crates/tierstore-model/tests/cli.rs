@@ -1,7 +1,8 @@
 //! The command line: verdict lines, traces, the list and the ablation.
 
 use tierstore_model::cli::{run_cli, wanted, write_ablation, write_row, write_verdict};
-use tierstore_model::scenarios::{Expect, Row, all};
+use tierstore_model::marks::Op;
+use tierstore_model::scenarios::{Expect, Row, Sys, all};
 
 fn run(args: &[&str]) -> (bool, String) {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
@@ -103,6 +104,39 @@ fn the_name_heavy_runs_only_the_heavy_scenarios() {
     let (ok, text) = run(&["heavy"]);
     assert!(ok, "{text}");
     assert!(text.lines().all(|l| l.starts_with("heavy/")), "{text}");
+}
+
+/// The marker scenarios the verb `newput-sweep` runs again under `newput`: every one that must
+/// pass, but those of a put at hot `Full` (a cold landing), of the previous release and the
+/// `one-wave/` ones, which run under `newput` already.
+fn swept() -> Vec<&'static str> {
+    all()
+        .into_iter()
+        .filter(|s| s.expect == Expect::Pass && !s.id.starts_with("one-wave/"))
+        .filter(|s| match &s.sys {
+            Sys::Marks(c) => !c.scripts.iter().flatten().any(|op| {
+                matches!(op, Op::PutCold | Op::OldPut | Op::OldGet | Op::OldDelete)
+            }),
+            _ => false,
+        })
+        .map(|s| s.id)
+        .collect()
+}
+
+#[test]
+fn the_newput_sweep_passes_every_passing_marker_scenario_under_newput() {
+    let (ok, text) = run(&["newput-sweep"]);
+    assert!(ok, "{text}");
+    let ids = swept();
+    assert!(ids.contains(&"heavy/two-crashes"), "{ids:?}");
+    assert!(!ids.contains(&"cold-land"), "{ids:?}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), ids.len(), "{text}");
+    for (line, id) in lines.iter().zip(&ids) {
+        let rest = line.strip_prefix("newput ").unwrap_or_else(|| panic!("{line}"));
+        assert!(rest.starts_with(&format!("{id} ")), "{line}");
+        assert!(line.ends_with("PASS"), "{line}");
+    }
 }
 
 #[test]
