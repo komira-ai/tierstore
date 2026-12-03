@@ -331,6 +331,8 @@ mod config_cache_tuning;
 mod config_combined;
 #[cfg(test)]
 mod config_combined_tests;
+#[cfg(test)]
+mod config_content_tests;
 mod config_entry;
 mod config_fill;
 mod config_handoff;

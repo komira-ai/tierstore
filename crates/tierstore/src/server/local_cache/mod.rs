@@ -180,6 +180,8 @@ pub mod trees;
 mod write;
 
 #[cfg(test)]
+mod content_addressed_tests;
+#[cfg(test)]
 mod copy_through_tests;
 #[cfg(test)]
 mod evict_tests;
@@ -278,9 +280,9 @@ use tokio::sync::Semaphore;
 use crate::journal::is_reserved;
 use crate::server::lock;
 use crate::{
-    Backend, BodyDigests, ByteRange, Clock, Error, Listed, Meta, OpenUpload, Opened, PartBody,
-    PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, StoreCopy, TreeDigest, UploadedPart,
-    UploadsAfter,
+    Backend, BodyDigests, ByteRange, Clock, ContentAddressed, Error, Listed, Meta, OpenUpload,
+    Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, StoreCopy, TreeDigest,
+    UploadedPart, UploadsAfter,
 };
 
 pub use disk::{Disk, Space, SystemDisk};
@@ -431,6 +433,11 @@ pub struct CacheConfig {
     /// holds after the whole body ([`Backend::refuses_held_key_after_body`]), which the HEAD spares
     /// the transfer of a blob it has; an S3 store refuses by `If-None-Match` and is not asked.
     pub head_before_put: Option<bool>,
+    /// The folder and hash of the objects named by their hash (`[content_addressed]`; `cas/` and
+    /// SHA-256 by default): a key `<prefix>l/<64 hex>` is filled only if its bytes hash to the
+    /// name, kept under the name, and served with no second look at the upstream; every other key
+    /// is an ordinary object.
+    pub content_addressed: ContentAddressed,
 }
 
 /// Refuses a read of a key that the proxy keeps for itself: the upstream may be a plain bucket

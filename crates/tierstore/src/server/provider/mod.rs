@@ -8,11 +8,11 @@
 //! job, and the provider makes the source's tree local while the agent readies the container:
 //!
 //! - **`Prepare(source, ref)`** checks the ref, which must be the key of a tree list
-//!   (`cas/l/<64 hex>`, `<id>` the tree id), and answers at once. In the background it reads the
-//!   tree's L2 sidecar `cas/l2/<id>` (`docs/design/fetch-cache-serve.md`, 3.5) through the cache,
-//!   checks it whole and that its version 2 projection hashes to the id, keeps that list as the
-//!   tree of exactly its entries, and places it in the tree store at the path of the source under
-//!   the mount of `tierstore fs` (module `names`). A sidecar of a version it does not read is
+//!   (`<prefix>l/<64 hex>`, `<id>` the tree id), and answers at once. In the background it reads
+//!   the tree's L2 sidecar `<prefix>l2/<id>` (`docs/design/fetch-cache-serve.md`, 3.5) through the
+//!   cache, checks it whole and that its version 2 projection hashes to the id, keeps that list as
+//!   the tree of exactly its entries, and places it in the tree store at the path of the source
+//!   under the mount of `tierstore fs` (module `names`). A sidecar of a version it does not read is
 //!   refused with `ListVersionUnsupported` (`tree list not supported: <reason>`) and counted. A
 //!   tree with no sidecar is placed from the list at the ref, as the release before the sidecar
 //!   placed every tree (version 1, [`parse_tree_list`](crate::parse_tree_list), or version 2,
@@ -108,6 +108,8 @@ mod check_objects_tests;
 mod check_tests;
 #[cfg(test)]
 mod check_upstream_tests;
+#[cfg(test)]
+mod content_addressed_tests;
 #[cfg(test)]
 mod groups_tests;
 #[cfg(test)]
