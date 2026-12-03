@@ -578,10 +578,12 @@ impl ServedTrees {
 
     /// Whether the source at `path` holds a tree the provider read the L2 list of whose session is
     /// not open, and the source is not failed: the first open of one of its files opens the
-    /// session ([`ServedTrees::open`]).
+    /// session ([`ServedTrees::open`]). Never once the trees are handed over
+    /// ([`ServedTrees::hand_over`]): no session is opened again, and the file is read through the
+    /// cache, as a file of a tree the read path does not serve.
     pub(in crate::server) fn unopened(&self, path: &str) -> bool {
         let state = lock(&self.state);
-        if state.failed.contains_key(path) {
+        if self.is_handed() || state.failed.contains_key(path) {
             return false;
         }
         state

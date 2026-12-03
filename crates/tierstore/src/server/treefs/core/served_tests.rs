@@ -6,16 +6,22 @@
 
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
 use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
+#[cfg(target_os = "linux")]
 use tierstore_fetch_api::ids::PackId;
+#[cfg(target_os = "linux")]
 use tierstore_fetch_api::list::ListL2 as _;
 use tierstore_list::TreeListL2;
 
 use super::Found;
 use crate::server::local_cache::served::testing::Served;
+use crate::server::local_cache::testing::until;
 use crate::server::local_cache::trees::testing::fs_at;
 use crate::server::provider::testing::sidecar_of;
+#[cfg(target_os = "linux")]
 use crate::server::treefs::core::{Errno, Opened};
+#[cfg(target_os = "linux")]
 use crate::server::treefs::handle;
 use crate::server::treefs::ino;
 use crate::server::treefs::live_testing::{Live, walk};
@@ -45,6 +51,7 @@ async fn known(
 }
 
 /// The id of the first pack of `list`.
+#[cfg(target_os = "linux")]
 fn first_pack(list: &TreeListL2<Vec<u8>>) -> PackId {
     PackId {
         key: list.pack_record(0).unwrap().key,
@@ -174,6 +181,25 @@ async fn the_nfs_front_finds_a_file_unopened_until_its_session_is_opened() {
     })
     .await;
     assert!(served.trees.at(AT).is_some());
+}
+
+/// Asserts that once the instance has handed its trees over, a file of a tree whose session is
+/// not open is no longer one to open a session for: the open finds no served file and goes to the
+/// cache, rather than failing with `EIO` on the refusal of a handed-over read path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_the_hand_over_a_file_of_a_tree_with_no_session_is_read_through_the_cache() {
+    let (live, served, _) = known("core-served-handed", Served::in_process, 1 << 40).await;
+    served.trees.hand_over();
+    until("the trees are let go", || !served.trees.letting_go()).await;
+    assert!(!served.trees.unopened(AT));
+    let core = Arc::clone(&live.core);
+    live.on_core(move |core_ref| {
+        let tool = walk(&core, &[AT, "bin", "tool"]);
+        assert!(matches!(core_ref.served_file_now(tool), Found::Not));
+        assert!(matches!(core_ref.served_file(tool), Ok(None)));
+    })
+    .await;
+    assert!(served.trees.at(AT).is_none());
 }
 
 /// Asserts that a READ of a handle the process before this one gave out for a file of a tree the

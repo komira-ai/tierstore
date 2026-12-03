@@ -20,8 +20,10 @@
 //! has opened yet. The first open of one of its files opens the session ([`Core::served`]); an
 //! open that is answered with no request of the cache (`core/now.rs`) is parked for it instead,
 //! and so is a READ of the NFS front. A session that cannot be opened fails the open (or the
-//! READ) with `EIO`: a file of a tree the read path serves is never read through the cache. A handle the process before this one gave out for a file of
-//! such a tree is made again as a handle of its session (`core/adopt.rs`).
+//! READ) with `EIO`: a file of a tree the read path serves is never read through the cache. A
+//! handle the process before this one gave out for a file of such a tree is made again as a handle
+//! of its session (`core/adopt.rs`). Once this instance has handed its trees over, no session is
+//! opened again, and its files are read through the cache.
 
 use std::sync::Arc;
 
