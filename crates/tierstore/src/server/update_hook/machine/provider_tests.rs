@@ -26,6 +26,7 @@ use crate::server::local_cache::trees::{TreeStore, TreesConfig};
 use crate::server::provider::check::{TREES, WITH_SIDECAR, pack, pack_key};
 use crate::server::provider::testing::{Rig, listening};
 use crate::server::provider::{NOT_PREPARED_HERE, serve};
+use crate::server::verbs::mcp::testing::{Reply, frame, provider};
 
 /// The mount the test provider answers directories under.
 const MOUNT: &str = "/run/tierstore/fs";
@@ -662,4 +663,38 @@ async fn a_node_whose_preparations_are_all_taken_defers_the_check() {
     );
     assert_eq!(served.rig.bench.store.sizes().0, 0);
     gate.add_permits(1);
+}
+
+/// Asserts that the hook's client names the service by tierstore's package, `tierstore.mount.v1`,
+/// in the path of every call of the mount check (`Prepare`, `Mount`, `Release`), as a provider that
+/// keeps the path of each call it is sent sees it. Catches a hook left on the package the service
+/// was first served under, which a provider answers only until that name is dropped.
+#[tokio::test]
+async fn the_hooks_calls_name_the_tierstore_package() {
+    let (_dir, socket, calls) = provider(Reply::Ok(frame(&[])));
+    let answers = tokio::task::spawn_blocking(move || {
+        let client = ProviderSocket::new("/".into(), ProviderTimes::default());
+        (
+            client.prepare(&socket, 0, &TREES[0].key()),
+            client.mount(&socket, 0),
+            client.release(&socket, 0),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(answers, (Ok(()), Ok(PathBuf::new()), Ok(())));
+    let paths: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/tierstore.mount.v1.MountProvider/Prepare",
+            "/tierstore.mount.v1.MountProvider/Mount",
+            "/tierstore.mount.v1.MountProvider/Release",
+        ]
+    );
 }

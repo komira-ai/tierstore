@@ -53,7 +53,7 @@ fn session(flags: &[&str], messages: &[Value]) -> (Vec<Value>, String) {
 
 /// The full name of a method of the provider.
 fn method(name: &str) -> String {
-    format!("jobscheduler.provider.v1.MountProvider.{name}")
+    format!("tierstore.mount.v1.MountProvider.{name}")
 }
 
 /// The modern `_meta` of a request.

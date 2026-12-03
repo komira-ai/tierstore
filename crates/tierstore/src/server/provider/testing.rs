@@ -435,11 +435,32 @@ impl Client {
         method: &str,
         message: &impl Message,
     ) -> Option<Result<A, Status>> {
+        let path = tierstore_trees_api::provider::path(method);
+        self.try_call_at(&path, message).await
+    }
+
+    /// [`call`](Self::call) of the call whose path on the wire is `path`, as
+    /// [`try_call_at`](Self::try_call_at) sends it.
+    pub(super) async fn call_at<A: Message + Default>(
+        &mut self,
+        path: &str,
+        message: &impl Message,
+    ) -> Result<A, Status> {
+        self.try_call_at(path, message).await.expect("an answer")
+    }
+
+    /// [`try_call`](Self::try_call) of the call whose path on the wire is `path`
+    /// (`/<package>.<service>/<method>`), as a client that names the service by any package
+    /// sends it.
+    pub(in crate::server) async fn try_call_at<A: Message + Default>(
+        &mut self,
+        path: &str,
+        message: &impl Message,
+    ) -> Option<Result<A, Status>> {
         let bytes = message.encode_to_vec();
         let mut frame = vec![0];
         frame.extend_from_slice(&u32::try_from(bytes.len()).expect("small").to_be_bytes());
         frame.extend_from_slice(&bytes);
-        let path = tierstore_trees_api::provider::path(method);
         let request = hyper::Request::post(format!("http://provider{path}"))
             .header("content-type", "application/grpc")
             .header("te", "trailers")
