@@ -12,6 +12,8 @@ fn node(cache: &Path) -> Node {
         budget_mib: 256,
         upstream: "127.0.0.1:4567".to_owned(),
         max_placements: None,
+        write_through: false,
+        max_concurrent_fills: None,
         fs: true,
         s3_port: 0,
         handoff: false,
@@ -162,6 +164,33 @@ fn a_node_without_fs_has_no_fs_interface_and_no_provider() {
     assert!(without.contains("params = { addresses = [\"127.0.0.1:0\"] }\n\n[server]\n"));
     let mounts = "\n[[interface]]\ntype   = \"mount-provider\"\nparams = { socket = \"/s/t0/provider.sock\" }\n\n[[interface]]\ntype = \"fs\"\n[interface.params]\nmountpoint   = \"/s/t0/fs\"\nruntime_dir  = \"/s/t0/fsrun\"\nclient_group = \"1001\"\nowner        = \"1000:1001\"\n";
     assert_eq!(with.replacen(mounts, "", 1), without);
+}
+
+/// Asserts that a bench's node file has `write_through` and `max_concurrent_fills` in
+/// `[local_cache]`, between the budget and `[cold_store]`, each only when it is asked for, and that
+/// a case's node file has neither.
+#[test]
+fn a_bench_node_has_its_cache_tuning_in_the_local_cache_table() {
+    let paths = Paths::of(Path::new("/s/b"));
+    let mut node = node(Path::new("/s/b/cache"));
+    let plain = node.text(&paths);
+    assert!(!plain.contains("write_through") && !plain.contains("max_concurrent_fills"));
+    node.write_through = true;
+    node.max_concurrent_fills = Some(16);
+    assert!(node.text(&paths).contains(
+        "budget = \"256MiB\"\nwrite_through = true\nmax_concurrent_fills = 16\n\n[cold_store]\n"
+    ));
+    node.write_through = false;
+    assert!(
+        node.text(&paths)
+            .contains("budget = \"256MiB\"\nmax_concurrent_fills = 16\n\n[cold_store]\n")
+    );
+    node.max_concurrent_fills = None;
+    node.write_through = true;
+    assert!(
+        node.text(&paths)
+            .contains("budget = \"256MiB\"\nwrite_through = true\n\n[cold_store]\n")
+    );
 }
 
 /// Asserts that a node of a switch listens on the port it is given and names the hand-over socket

@@ -170,3 +170,79 @@ fn a_head_gives_the_checksum_only_when_asked() {
         "{asked}"
     );
 }
+
+/// Asserts that the MD5 of kept bytes is the MD5 of the bytes whatever the runs they are kept in:
+/// bytes and zeros mixed, zeros of a length that is not a multiple of a run, and no bytes at all.
+#[test]
+fn the_md5_of_kept_bytes_is_that_of_the_bytes() {
+    let mut bytes = vec![0u8; 3 * RUN + 10];
+    bytes[RUN + 5] = 7;
+    bytes[3 * RUN + 9] = 9;
+    for bytes in [
+        &bytes[..],
+        &bytes[RUN + 6..],
+        &[][..],
+        &vec![0u8; 2 * RUN + 3][..],
+    ] {
+        assert_eq!(Kept::of(bytes).md5().to_vec(), Md5::digest(bytes).to_vec());
+    }
+}
+
+/// Asserts that kept bytes are written to a stream as `read` gives them, whole and for a range
+/// that starts and ends inside runs of bytes and of zeros.
+#[tokio::test]
+async fn kept_bytes_are_written_as_they_are_read() {
+    let mut bytes = vec![0u8; 3 * RUN + 10];
+    bytes[RUN + 5] = 7;
+    bytes[3 * RUN + 9] = 9;
+    let kept = Kept::of(&bytes);
+    for (from, to) in [
+        (0, kept.len),
+        (3, RUN as u64 + 6),
+        (RUN as u64 + 6, kept.len),
+        (5, 5),
+    ] {
+        let mut out = Vec::new();
+        kept.write_to(&mut out, from, to).await.unwrap();
+        assert_eq!(out, kept.read(from, to));
+    }
+    let (mut gone, reader) = tokio::io::duplex(8);
+    drop(reader);
+    let refused = kept.write_to(&mut gone, 0, kept.len).await;
+    assert!(refused.is_err());
+}
+
+/// Asserts that a service that holds its answers (`delay_answers`) still answers a PUT, a whole
+/// GET and a ranged GET with the bytes written, that the GET's entity tag is the MD5 the PUT's
+/// answer named, and that an object of zeros reads back as zeros.
+#[tokio::test]
+async fn a_service_that_holds_its_answers_still_serves_the_bytes_it_took() {
+    use crate::ObjectStore as _;
+    use futures::StreamExt as _;
+    let fake = FakeS3::start().await;
+    fake.delay_answers(Duration::from_millis(1));
+    let store = fake.store(Capabilities {
+        conditional_put: false,
+        object_lock: false,
+    });
+    let mut bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8 + 1).collect();
+    bytes.extend(vec![0u8; 3 * RUN + 7]);
+    let key = ObjectKey::new("held").unwrap();
+    store
+        .put_new(&key, bytes::Bytes::from(bytes.clone()), None)
+        .await
+        .unwrap();
+    let mut read = store.get_stream(&key, None).await.unwrap();
+    assert_eq!(
+        read.etag,
+        Some(format!("\"{}\"", hex::encode(Md5::digest(&bytes))))
+    );
+    let mut got = Vec::new();
+    while let Some(piece) = read.body.next().await {
+        got.extend_from_slice(&piece.unwrap());
+    }
+    assert_eq!(got, bytes);
+    let range = crate::ByteRange::new(199_990, 100).unwrap();
+    let part = store.get_range(&key, range).await.unwrap();
+    assert_eq!(part.to_vec(), bytes[199_990..200_090]);
+}

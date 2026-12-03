@@ -5,9 +5,10 @@
 //! is the cold store's own client, not the node's upstream that
 //! [`CheckUpstream`](super::CheckUpstream) is in front of, and the check's objects are in no store.
 //! Two readers ask it:
-//! - the local cache, for a key it holds none of, locates the key there first, and a definitive
-//!   miss is the read's `NotFound`: without this front the provider finds no list of the check's
-//!   trees on a node whose cache does not hold them already;
+//! - the local cache, for a key it holds none of whose GET (through the node's upstream, where
+//!   [`CheckUpstream`](super::CheckUpstream) answers the check's keys) found it larger than
+//!   `whole_fill_limit`, locates the key there before the engine reads it, and a definitive miss is
+//!   the read's `NotFound`;
 //! - the tree placed from its manifest is served from the read path, whose session reads the
 //!   tree's pack through the fetch engine: without this front every file of that tree is an I/O
 //!   error through the mount.

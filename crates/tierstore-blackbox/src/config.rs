@@ -62,6 +62,10 @@ pub(crate) struct Node {
     pub upstream: String,
     /// `trees.max_placements`, when the case sets it; the node's default otherwise.
     pub max_placements: Option<u32>,
+    /// `local_cache.write_through = true`: the node takes PUTs and sends them upstream; a bench's.
+    pub write_through: bool,
+    /// `local_cache.max_concurrent_fills`, when the case sets it; the node's default otherwise.
+    pub max_concurrent_fills: Option<u32>,
     /// Whether the node has its `fs` interface, the FUSE mount, which needs `/dev/fuse` and root,
     /// and the mount provider that answers directories under it; a node without them is its S3
     /// front over its cache, since a node file with a provider and no `fs` interface is refused.
@@ -105,6 +109,21 @@ owner        = "{uid}:{gid}"
         )
     }
 
+    /// The lines of `[local_cache]` a bench adds, each with its newline: none for a case's node.
+    fn cache_tuning(&self) -> String {
+        let lines = [
+            self.write_through
+                .then(|| "write_through = true".to_owned()),
+            self.max_concurrent_fills
+                .map(|n| format!("max_concurrent_fills = {n}")),
+        ];
+        lines
+            .into_iter()
+            .flatten()
+            .map(|l| format!("{l}\n"))
+            .collect()
+    }
+
     /// The `handoff_socket` line of `[server]` at `paths`, with its newline; nothing for a node
     /// that does not hand over.
     fn handoff_line(&self, paths: &Paths) -> String {
@@ -133,7 +152,7 @@ drain_deadline  = "10s"
 [local_cache]
 path   = "{cache}"
 budget = "{budget}MiB"
-
+{tuning}
 [cold_store]
 kind             = "s3"
 bucket           = "cas"
@@ -150,6 +169,7 @@ cache  = true
             cache = self.cache.display(),
             budget = self.budget_mib,
             upstream = self.upstream,
+            tuning = self.cache_tuning(),
         );
         if let Some(most) = self.max_placements {
             text.push_str(&format!("\n[trees]\nmax_placements = {most}\n"));

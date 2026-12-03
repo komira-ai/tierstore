@@ -3,6 +3,8 @@
 //! mount-provider socket, its mount, its `/metricz`, its process and its files, as the job agent
 //! drives it (Prepare, Mount, a read of the tree through the mount, Release).
 //!
+//! A passthrough bench forwards here too: `tierstore-bench` ([`bench`]).
+//!
 //! Two programs forward here: `tierstore-blackbox`, the driver ([`driver_main`]), and `fake-s3`,
 //! the upstream the node is pointed at ([`fake_main`]). The modules the tests of this crate drive
 //! with those programs are public: [`os`] (a process the rig starts and stops, its memory, a full
@@ -17,6 +19,8 @@
 //! every system; the driver and its rig are Linux only (the mount is FUSE, the memory is read from
 //! /proc), and their modules say so.
 
+#[cfg(target_os = "linux")]
+pub mod bench;
 #[cfg(target_os = "linux")]
 mod cases;
 mod clock;
@@ -42,6 +46,8 @@ pub mod rig;
 mod start_line;
 pub mod tree;
 
+#[cfg(target_os = "linux")]
+pub use bench::main as bench_main;
 #[cfg(target_os = "linux")]
 pub use driver::main as driver_main;
 #[cfg(target_os = "linux")]

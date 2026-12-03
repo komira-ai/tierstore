@@ -3904,6 +3904,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tierstore-node"
+version = "0.1.0"
+dependencies = [
+ "tierstore 0.3.0",
+]
+
+[[package]]
 name = "tierstore-plan"
 version = "0.1.0"
 dependencies = [

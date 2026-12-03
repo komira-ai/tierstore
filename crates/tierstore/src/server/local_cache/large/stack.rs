@@ -217,9 +217,11 @@ pub(in crate::server) fn for_build_node(
 
 /// The upstream of the read path over the cold store's client `s3`: with the update check's
 /// objects in front of it on a node with a mount provider (`provider`), as the node has them in
-/// front of its own upstream (`provider/check.rs`). The cache locates a key it does not hold here
-/// first, and the tree of the check placed from its manifest is served from the read path, so
-/// both find the check's objects in memory and in no store; every other key is the cold store's.
+/// front of its own upstream (`provider/check.rs`). The cache locates here a key it holds none of
+/// whose GET found it large (a small one is the node's upstream's answer, where the check's
+/// objects are in front too), and the tree of the check placed from its manifest is served from the
+/// read path, so both find the check's objects in memory and in no store; every other key is the
+/// cold store's.
 pub(super) fn read_upstream(s3: Arc<S3Upstream>, provider: bool) -> Arc<dyn Upstream> {
     if provider {
         Arc::new(CheckObjects::new(s3))
