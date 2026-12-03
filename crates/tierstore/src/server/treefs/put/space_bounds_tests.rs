@@ -121,6 +121,19 @@ fn a_listing_gives_at_most_the_limit_a_call_and_every_name_once_across_calls() {
             (3, "n00.part".to_owned())
         ]
     );
+    for (stop, expected) in [
+        (1_usize, vec![(1, ".".to_owned())]),
+        (2, vec![(1, ".".to_owned()), (2, "..".to_owned())]),
+    ] {
+        let mut given = Vec::new();
+        space
+            .readdir(dir, 0, &mut |next, item| {
+                given.push((next, item.name));
+                given.len() < stop
+            })
+            .unwrap();
+        assert_eq!(given, expected, "a sink that refuses the entry {stop}");
+    }
     assert_eq!(
         listed(space, dir, 12)
             .into_iter()
