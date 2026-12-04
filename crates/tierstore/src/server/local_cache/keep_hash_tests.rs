@@ -9,7 +9,7 @@ use futures::StreamExt as _;
 use futures::stream;
 
 use super::super::testing::{Rig, digest};
-use super::{Keeping, Writer, tee};
+use super::{Keeping, SkippedKeep, Writer, tee};
 use crate::{Error, PartBody};
 
 /// A body of the pieces `parts`.
@@ -85,4 +85,32 @@ async fn a_hashing_writer_sent_nothing_gives_the_digest_of_no_bytes() {
     let (staged, hashed) = writer.finish().await.unwrap();
     assert_eq!(hashed, Some(digest(b"")));
     drop(staged);
+}
+
+/// Asserts that a put that names its SHA-256 takes that digest and hashes nothing when its key is
+/// not named by content, or is named by that same digest; but when the key is named by other
+/// content, the keeping still hashes the bytes on their way and takes no digest, so that the body
+/// is checked against the key's name and refused. Catches a put whose declared digest stands in
+/// for the check against its key's name, which would keep a body under a name it does not have.
+#[test]
+fn a_known_digest_is_taken_unless_the_key_is_named_by_other_content() {
+    let sha256 = crate::TreeDigest::of(b"abcdef");
+    let hex = sha256.to_string();
+    let keeping = |wanted| Keeping::new(wanted, Some(6), Err(SkippedKeep::Io));
+
+    let plain = keeping(None).known(sha256);
+    assert!(plain.hasher.is_none());
+    assert_eq!(plain.digest, hex);
+
+    let same = keeping(Some(hex.clone())).known(sha256);
+    assert!(same.hasher.is_none());
+    assert_eq!(same.digest, hex);
+
+    let other = keeping(Some(digest(b"other"))).known(sha256);
+    assert!(
+        other.hasher.is_some(),
+        "a body named by other content is not checked"
+    );
+    assert_eq!(other.digest, "");
+    assert_eq!(other.wanted, Some(digest(b"other")));
 }
