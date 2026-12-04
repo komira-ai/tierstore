@@ -21,21 +21,21 @@ fn cold_bucket(fake: &FakeS3) -> crate::S3Backend {
 }
 
 /// Puts `body` at `key` in the bucket of `fake` (see [`cold_bucket`]).
-pub(super) async fn cold_put(fake: &FakeS3, key: &str, body: &[u8]) {
+pub(in crate::server) async fn cold_put(fake: &FakeS3, key: &str, body: &[u8]) {
     let body = Bytes::copy_from_slice(body);
     cold_bucket(fake).put(key, body).await.unwrap();
 }
 
 /// A fake S3 on a runtime of its own: the cold store of a build node in a test that counts the
 /// tasks of its own runtime, which the fake's server is none of.
-pub(super) struct ColdFake {
+pub(in crate::server) struct ColdFake {
     runtime: Option<tokio::runtime::Runtime>,
     fake: Arc<FakeS3>,
 }
 
 impl ColdFake {
     /// A fake S3 serving on loopback.
-    pub(super) fn start() -> Self {
+    pub(in crate::server) fn start() -> Self {
         // Made on a thread of its own: the caller may run on a runtime, which `block_on` refuses.
         let (runtime, fake) = std::thread::spawn(|| {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -55,12 +55,12 @@ impl ColdFake {
     }
 
     /// The address of the fake: what a node's `[cold_store]` names.
-    pub(super) fn endpoint(&self) -> &str {
+    pub(in crate::server) fn endpoint(&self) -> &str {
         self.fake.endpoint()
     }
 
     /// Puts `body` at `key` in the bucket of the fake (see [`cold_bucket`]).
-    pub(super) async fn put(&self, key: &str, body: &[u8]) {
+    pub(in crate::server) async fn put(&self, key: &str, body: &[u8]) {
         let (fake, key, body) = (Arc::clone(&self.fake), key.to_owned(), body.to_vec());
         let runtime = self.runtime.as_ref().unwrap();
         let put = runtime.spawn(async move { cold_put(&fake, &key, &body).await });

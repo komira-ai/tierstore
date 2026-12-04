@@ -19,7 +19,8 @@ use super::Drained;
 use super::cache_cli::{
     bind_cache_s3, run_cache, serve_cache, size_of_file_system, unjudged_warning,
 };
-pub(super) use super::cache_cli_cold_tests::{ColdFake, cold_put};
+#[path = "cache_cli_cold_tests.rs"]
+mod cold;
 use super::cli::Error;
 use super::cli::{checked, exit_status};
 use super::config::{PerRun, Settings, settings_from_text};
@@ -34,6 +35,7 @@ use crate::{
     Backend, ByteRange as TierRange, Error as BackendError, FaultyBackend, Listed, MemoryBackend,
     Meta, Op,
 };
+pub(super) use cold::{ColdFake, cold_put};
 
 const KEY_ID: &str = "AKIDCACHE";
 const SECRET: &str = "cache-secret-0123456789";
