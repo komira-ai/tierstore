@@ -2,6 +2,7 @@
 //! successor is gone, and the successor's wait for `written` and its take of the write role.
 
 use std::os::unix::net::UnixStream as StdStream;
+use std::time::Duration;
 
 use tokio::net::UnixStream;
 
@@ -11,6 +12,9 @@ use super::{Predecessor, Wrote, after_ready, follow};
 use crate::server::local_cache::testing::Rig;
 use crate::server::local_cache::{LocalCache, Mode};
 use crate::server::lock::{Received, try_take};
+
+/// The length of a predecessor's drain no test reaches.
+const LONG: Duration = Duration::from_secs(3600);
 
 /// A connected pair of the conversation's streams: the running instance's end, the successor's.
 fn pair() -> (UnixStream, UnixStream) {
@@ -130,7 +134,7 @@ async fn the_successor_takes_the_write_role_on_written_or_the_end() {
     let new = rig.locked();
     assert_eq!(new.mode(), Mode::ReadOnly);
     let (near, far) = pair();
-    let following = tokio::spawn(follow(Predecessor(far), received, new.clone()));
+    let following = tokio::spawn(follow(Predecessor(far), received, new.clone(), LONG));
     for _ in 0..1000 {
         tokio::task::yield_now().await;
     }
@@ -157,7 +161,11 @@ async fn the_successor_takes_the_write_role_on_written_or_the_end() {
     let new = rig.locked();
     let (near, far) = pair();
     drop((near, old));
-    within("the take", follow(Predecessor(far), received, new.clone())).await;
+    within(
+        "the take",
+        follow(Predecessor(far), received, new.clone(), LONG),
+    )
+    .await;
     assert_eq!(new.mode(), Mode::ReadWrite);
     assert!(new.lock_to_hand().unwrap().is_some());
 
@@ -172,7 +180,7 @@ async fn the_successor_takes_the_write_role_on_written_or_the_end() {
     drop(near);
     within(
         "the refusal",
-        follow(Predecessor(far), received, new.clone()),
+        follow(Predecessor(far), received, new.clone(), LONG),
     )
     .await;
     assert_eq!(new.mode(), Mode::ReadOnly);
@@ -180,6 +188,38 @@ async fn the_successor_takes_the_write_role_on_written_or_the_end() {
         !new.is_promised(),
         "the hand-over is over for the mount's requests"
     );
+}
+
+/// Asserts that a predecessor that has neither said `written` nor ended within the length of its
+/// drain ends the promise of the write role: the successor's mount requests wait as on any
+/// read-only cache again, and the cache is still read-only; the predecessor's `written` after
+/// that still hands the write role over. The clock is paused. It would catch a mount whose
+/// requests wait for ever on a predecessor that hangs with its connection open.
+#[tokio::test(start_paused = true)]
+async fn a_predecessor_silent_past_its_drain_ends_the_promise_and_still_hands_over() {
+    let rig = Rig::new("handoff-follow-silent");
+    let (_old, received) = handed(&rig);
+    let new = rig.locked();
+    new.promise_write_role();
+    let drain = Duration::from_secs(60);
+    let (near, far) = pair();
+    let following = tokio::spawn(follow(Predecessor(far), received, new.clone(), drain));
+    tokio::time::sleep(drain / 2).await;
+    assert!(new.is_promised(), "within the drain the promise lasts");
+    tokio::time::sleep(drain).await;
+    assert!(!new.is_promised(), "past the drain the promise has ended");
+    assert_eq!(new.mode(), Mode::ReadOnly);
+    wire::send(&near, &["written".to_owned()], &[])
+        .await
+        .unwrap();
+    crate::server::local_cache::testing::wait_until("the write role", || {
+        new.mode() == Mode::ReadWrite
+    })
+    .await;
+    drop(near);
+    within("the end of the predecessor", following)
+        .await
+        .unwrap();
 }
 
 /// Asserts that a `written` that cannot be sent ends the running instance's part without the

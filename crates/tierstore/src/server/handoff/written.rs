@@ -9,6 +9,8 @@
 //! holder, lets its writes in flight end and unlocks, so that the successor started again takes the
 //! lock at its next tick rather than after this instance's whole drain.
 
+use std::time::Duration;
+
 use tokio::net::UnixStream;
 
 use crate::server::local_cache::LocalCache;
@@ -93,8 +95,29 @@ impl Predecessor {
 /// The successor's side of the lock after `bye`: it takes the write role with `received` on
 /// `written` or the end of the connection, and once the predecessor is gone it may offer the lock
 /// in its turn. It runs until the predecessor has ended, and holds the connection until then.
-pub(crate) async fn follow(predecessor: Predecessor, received: Received, cache: LocalCache) {
-    let wrote = predecessor.written().await;
+///
+/// The requests of the mount wait for the hand-over while the cache is promised the write role
+/// (`LocalCache::is_promised`), and the promise ends with the take. `bound` is the longest the
+/// predecessor's part may last: its drain's (`server.drain_lb_wait` and `server.drain_deadline`),
+/// after which it has exited. A predecessor that has neither said `written` nor ended by then
+/// ends the promise, so that the requests wait as on any read-only cache again; the write role
+/// is still taken at its `written` or its end.
+pub(crate) async fn follow(
+    predecessor: Predecessor,
+    received: Received,
+    cache: LocalCache,
+    bound: Duration,
+) {
+    let wrote = match tokio::time::timeout(bound, predecessor.written()).await {
+        Ok(wrote) => wrote,
+        Err(_) => {
+            tracing::warn!(
+                "tierstore: hand-off: the instance taken over from has neither said written nor                  ended in {bound:?}, the length of its drain; the mount's requests wait for the                  write role as on any read-only cache"
+            );
+            cache.end_promise();
+            predecessor.written().await
+        }
+    };
     let taking = cache.clone();
     let took = crate::blocking::work(move || taking.take_handed(received)).await;
     match took.map_err(std::io::Error::other).and_then(|took| took) {

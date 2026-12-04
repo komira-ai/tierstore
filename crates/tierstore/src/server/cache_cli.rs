@@ -612,6 +612,8 @@ pub(super) async fn serve_front(
     #[cfg(not(target_os = "linux"))]
     let ready_check = nfs_check;
     config.blocking = Some(Arc::clone(crate::blocking::slots()));
+    // The longest the instance a hand-over takes over from drains: then it has exited.
+    let promise_bound = fronts.lb_wait.saturating_add(config.drain_deadline);
     let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check, Source::own());
     let got = handed.map(|taken| Got::Taken(Box::new(taken))).or(sockets);
     let fronts_bound = async {
@@ -664,6 +666,7 @@ pub(super) async fn serve_front(
             predecessor,
             received,
             cache.clone(),
+            promise_bound,
         )));
     }
     // The copies the drain does not close: the next image gets them.
