@@ -82,10 +82,11 @@ fn server_info() -> Value {
 }
 
 /// Asserts each message that is not a request of the protocol gets JSON-RPC's error for it, with
-/// the request's id where one could be read and null where not: a line that is not JSON, a batch,
-/// JSON that is not an object, an id that is neither a string nor an integer, a request without
-/// `"jsonrpc": "2.0"` or a method, and parameters that are not an object. Catches a malformed
-/// line that ends the server or is answered with a result.
+/// the request's id where one could be read (an integer past `i64::MAX` among them) and null where
+/// not: a line that is not JSON, a batch, JSON that is not an object, an id that is neither a
+/// string nor an integer, a request without `"jsonrpc": "2.0"` or a method, and parameters that
+/// are not an object. Catches a malformed line that ends the server or is answered with a result,
+/// and an integer id past `i64::MAX` refused as no id.
 #[tokio::test]
 async fn what_is_not_a_request_gets_json_rpcs_error() {
     let (_dir, socket, _) = provider(Reply::NoStatus);
@@ -131,6 +132,11 @@ async fn what_is_not_a_request_gets_json_rpcs_error() {
     assert_eq!(
         ask(&mut server, json!({ "jsonrpc": "2.0", "id": 7 })).await,
         invalid(json!(7), neither)
+    );
+    // An integer past i64's range is an id too, given back as it came.
+    assert_eq!(
+        ask(&mut server, json!({ "jsonrpc": "2.0", "id": u64::MAX })).await,
+        invalid(json!(u64::MAX), neither)
     );
     assert_eq!(
         ask(&mut server, json!({ "jsonrpc": "2.0" })).await,
