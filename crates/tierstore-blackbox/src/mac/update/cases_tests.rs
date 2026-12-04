@@ -752,7 +752,7 @@ fn a_call_that_fails_fails_the_case_unless_the_case_ignores_it() {
         let mut faults = Vec::new();
         for (method, count) in &calls {
             for n in 0..*count {
-                faults.push((Fault::Fails(*method, n), false));
+                faults.push((Fault::Fails(method, n), false));
             }
         }
         for n in 0..calls["run"] {

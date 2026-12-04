@@ -177,8 +177,8 @@ fn what_the_check_must_not_run_on_is_refused() {
         out,
         "refused: system/tierstore is loaded: this check installs tierstore and takes its job, so it runs only on a Mac whose tierstore is not in service\n"
     );
-    // The one `installer` is the model's own boot of the node.
-    assert_eq!(model.ran_of(INSTALLER).len(), 1);
+    // Refused before anything is installed: the model's own boot of the node runs no command.
+    assert!(model.ran_of(INSTALLER).is_empty());
 
     let mut model = Model::fixed();
     let plist = step_plist(

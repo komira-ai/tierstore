@@ -81,7 +81,7 @@ fn the_first_argument_picks_the_mode() {
         words.iter().map(|word| OsString::from(*word)).collect()
     };
     let mode = parse(&argv(&["tierstore-mac-check", ROOT])).unwrap();
-    assert!(matches!(&mode, Mode::Check(given) if given.root == PathBuf::from(ROOT)));
+    assert!(matches!(&mode, Mode::Check(given) if given.root == ROOT));
     let mode = parse(&argv(&[
         "tierstore-mac-check",
         "update",
@@ -90,9 +90,7 @@ fn the_first_argument_picks_the_mode() {
         ROOT,
     ]))
     .unwrap();
-    assert!(
-        matches!(&mode, Mode::Update(given) if given.root == PathBuf::from(ROOT) && given.cases.len() == 1)
-    );
+    assert!(matches!(&mode, Mode::Update(given) if given.root == ROOT && given.cases.len() == 1));
     assert!(parse(&argv(&["tierstore-mac-check"])).is_err());
     assert!(parse(&argv(&["tierstore-mac-check", "update"])).is_err());
     let nope = argv(&["tierstore-mac-check", "update", "--case", "nope", ROOT]);
