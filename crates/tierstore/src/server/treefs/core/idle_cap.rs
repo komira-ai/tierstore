@@ -121,21 +121,17 @@ impl Core {
             if bytes <= most {
                 break;
             }
-            if now.saturating_sub(loaded.used.load(Ordering::Acquire)) < RECENT_MS {
-                continue;
-            }
+            let recent =
+                |at: u64| at.saturating_sub(loaded.used.load(Ordering::Acquire)) < RECENT_MS;
             let implicit = self.state().attachments.is_implicit_only(number);
-            if implicit && !may_end {
-                continue;
-            }
             if implicit {
+                if !may_end {
+                    continue;
+                }
                 // Decided under the state lock a lookup of the tree stamps its use under
-                // (`Core::used_if_attached`), as the sweep decides.
-                let again = self.now();
+                // (`Core::used_if_attached`), as the sweep decides: the use is read under it.
                 let mut state = self.state();
-                if again.saturating_sub(loaded.used.load(Ordering::Acquire)) < RECENT_MS
-                    || !loaded.lookups.remove()
-                {
+                if recent(self.now()) || !loaded.lookups.remove() {
                     continue;
                 }
                 let failures = state.attachments.remove_implicit(number);
@@ -144,7 +140,7 @@ impl Core {
                 if !failures.is_empty() {
                     trimmed.failed.push((number, loaded.digest, failures));
                 }
-            } else if !loaded.lookups.remove() {
+            } else if recent(now) || !loaded.lookups.remove() {
                 continue;
             }
             // A lookup's attachment ended above stays ended if the tree is not taken out here
