@@ -146,6 +146,19 @@ async fn what_is_not_a_request_gets_json_rpcs_error() {
     );
 }
 
+/// Asserts that an integer id above the signed range is an id: the answer carries it back as it
+/// came, not an `Invalid Request`.
+#[tokio::test]
+async fn an_integer_id_above_the_signed_range_is_answered_as_it_came() {
+    let (_dir, socket, _) = provider(Reply::NoStatus);
+    let mut server = server(false, &socket);
+    let line = r#"{"jsonrpc":"2.0","id":18446744073709551615,"method":"ping"}"#;
+    let answer = server.answer(line.as_bytes()).await.unwrap();
+    assert_eq!(answer["id"].as_u64(), Some(u64::MAX));
+    assert_eq!(answer["result"], json!({}));
+    assert!(answer.get("error").is_none());
+}
+
 /// Asserts notifications and a client's answers get no answer at all, before and after
 /// `initialize`.
 #[tokio::test]
