@@ -166,7 +166,7 @@ fn path_value(path: &Path) -> Value {
 }
 
 /// `texts` as a TOML array of strings.
-fn strings(texts: &[&str]) -> Value {
+pub(crate) fn strings(texts: &[&str]) -> Value {
     Value::Array(
         texts
             .iter()
@@ -225,14 +225,14 @@ fn outside(value: &Value, dir: &Path, key: &str) -> Option<(String, String)> {
 }
 
 /// The table `name` of `file`.
-fn table<'a>(file: &'a mut Table, name: &str) -> Result<&'a mut Table, String> {
+pub(crate) fn table<'a>(file: &'a mut Table, name: &str) -> Result<&'a mut Table, String> {
     file.get_mut(name)
         .and_then(Value::as_table_mut)
         .ok_or_else(|| format!("the farm's node file has no [{name}] table"))
 }
 
 /// The string at `path` (table names, then the key) of `value`.
-fn text<'a>(value: &'a Value, path: &[&str]) -> Result<&'a str, String> {
+pub(crate) fn text<'a>(value: &'a Value, path: &[&str]) -> Result<&'a str, String> {
     path.iter()
         .try_fold(value, |value, key| value.get(key))
         .and_then(Value::as_str)
@@ -240,7 +240,7 @@ fn text<'a>(value: &'a Value, path: &[&str]) -> Result<&'a str, String> {
 }
 
 /// The `params` of the one `[[interface]]` of type `kind`.
-fn params<'a>(file: &'a Table, kind: &str) -> Result<&'a Value, String> {
+pub(crate) fn params<'a>(file: &'a Table, kind: &str) -> Result<&'a Value, String> {
     file.get("interface")
         .and_then(Value::as_array)
         .into_iter()
