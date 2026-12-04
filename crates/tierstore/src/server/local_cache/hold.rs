@@ -236,12 +236,18 @@ pub(super) struct Hold {
     /// from its last look at the notes until `read_write` is set: a delete is noted before the
     /// promotion looks at the notes, or finds the cache read-write and removes the files itself.
     forgotten: Mutex<Forgotten>,
-    /// The mode, for whoever acts when it changes (the mount provider's socket and the put ingest
-    /// serve while the cache is read-write): set by the tick that changes `read_write`.
+    /// The mode, for whoever acts when it changes (the put ingest serves while the cache is
+    /// read-write, and the mount provider's socket as `LocalCache::provider_socket` says): set by
+    /// the tick that changes `read_write`.
     mode: watch::Sender<Mode>,
     /// Whether the process this cache's lock was handed over from still holds a descriptor of
     /// it: until it is gone the lock is offered to no successor (`handing.rs`).
     inherited: AtomicBool,
+    /// Whether a predecessor handed this cache its lock at `ready` and this cache takes the
+    /// write role at the predecessor's `written` (`LocalCache::promise_write_role`): the mount
+    /// provider's socket is served from then on, read-only as the cache still is. Cleared once
+    /// the cache is read-write (`Inner::promote`).
+    pub(super) promised: AtomicBool,
     /// What the read-only open saw of each directory of objects, for the first take of the write
     /// role, which reads again only the directories that changed since (`rescan`); taken by it.
     snapshot: Mutex<Option<Snapshot>>,
@@ -322,6 +328,7 @@ impl Hold {
             })
             .0,
             inherited: AtomicBool::new(false),
+            promised: AtomicBool::new(false),
             readying: Mutex::new(Vec::new()),
             #[cfg(test)]
             trace: Mutex::new(Trace::default()),
@@ -502,6 +509,9 @@ impl Inner {
                         },
                     )
                 });
+                // A hand-over's promise ends here: a lock lost later closes the provider's
+                // socket, as on any cache that is not read-write.
+                self.hold.promised.store(false, Ordering::SeqCst);
                 let _ = self.hold.mode.send_replace(Mode::ReadWrite);
                 self.say_taken(&said, held, (started, listed));
                 return Ok(());
@@ -718,3 +728,5 @@ impl LocalCache {
 
 #[path = "handing.rs"]
 mod handing;
+
+pub(in crate::server) use handing::SocketRole;

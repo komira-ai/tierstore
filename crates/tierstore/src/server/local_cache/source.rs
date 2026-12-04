@@ -324,8 +324,9 @@ impl LocalCache {
         }
     }
 
-    /// The mode of the cache now, and each time it changes: the mount provider's socket and the
-    /// put ingest serve while the cache is read-write and only then.
+    /// The mode of the cache now, and each time it changes: the put ingest serves while the cache
+    /// is read-write and only then; the mount provider's socket as
+    /// [`LocalCache::provider_socket`] says.
     pub(in crate::server) fn watch_mode(&self) -> watch::Receiver<Mode> {
         self.inner.hold.subscribe()
     }

@@ -60,9 +60,10 @@ pub(super) fn verify(c: &Ctx<'_, '_>, params: &Params, record: &Record) -> Resul
         .observed(target)
         .map_err(|done| not_ready_yet(done, &unit_name(next), params))?;
     // Before the commit the new instance must be the cache's writer: until it is, the node's jobs
-    // cannot fill their trees or reach the mount provider, and the node stays in its update.
+    // cannot fill their trees and their calls of the mount provider wait, and the node stays in
+    // its update.
     let mode = writable(observed, &unit_name(next), params.verify_retry_secs)?;
-    // The writer binds the mount provider's socket: the provider must now do its job.
+    // The writer answers the mount provider's calls: the provider must now do its job.
     let mounted = mount_check::on_node(c.ports.host, c.ports.provider, params, Read::Mount)?;
     // `verified` follows its act: everything above was observed.
     if !record.has(Marker::Verified) {

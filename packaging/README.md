@@ -721,8 +721,10 @@ read-only mount root, in flags of its own:
 ```
 
 The socket is mode 0600 and owned by `tierstore`; the agent, which runs as root, connects to it. It
-is bound only while the instance holds the lock of the cache directory, so during a hand-over the
-old instance answers until it exits, and the new one binds when it takes the lock. A Mac's file
+is bound while the instance holds the lock of the cache directory; during a hand-over the old
+instance keeps it after `ready`, answering every call `UNAVAILABLE`, until the new one, which binds
+right after the hand-over's conversation, renames its own socket over the path, and the new one's
+calls wait up to 4 s for the lock. A Mac's file
 (`macos/tierstore.toml`) has the entry with its own paths. What the provider does, and what each of
 its answers means to a job, is in `crates/tierstore/docs/operations.md`, "The mount provider".
 
