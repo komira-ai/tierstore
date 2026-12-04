@@ -336,9 +336,9 @@ impl Live {
     /// The hand-over of the update hook: the other unit started while the live one runs, and the
     /// live one exits by itself with status 0, looked at between pauses of the runtime.
     async fn hand_over(&mut self) -> Result<String, String> {
-        self.begin().await?;
+        self.begin_hand_over().await?;
         loop {
-            if let Some(ended) = self.ended().await {
+            if let Some(ended) = self.hand_over_ended().await {
                 return ended;
             }
             tokio::time::sleep(SOCKET_LOOK).await;

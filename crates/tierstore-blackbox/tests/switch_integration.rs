@@ -180,6 +180,8 @@ async fn the_rig_switches_two_units_as_the_hosts_do() {
     assert_eq!(word(&starts(dir.path(), 'b')[0], "fds"), "none");
     assert_eq!(live.running(), ['b']);
     assert!(live.alive());
+    // The stand-in binds no provider socket: nothing takes a connection at its path.
+    assert!(!live.socket_listens());
     std::fs::remove_file(&exit_a).unwrap();
 
     // A force stops b, drops both stores, and starts both units with no descriptor.
