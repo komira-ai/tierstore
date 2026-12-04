@@ -12,12 +12,22 @@
 //! behind a ready node, which fails the way, as does no tree within the budget. After a switch that
 //! keeps the unit's store (hand-over, restart, crash) the source mounted before it must still read;
 //! after a force it is cut, and is noted. At the end of each way exactly one instance runs.
+//!
+//! The hand-over is the contract of a live update: a client sees nothing of it. Before it a job
+//! reads [`Params::handover_trees`] trees of one file each, so that the live instance has as many
+//! entries of its cache open and lets go of them at the hand-over, which is what made it hold the
+//! cache's lock for minutes on the farm. While the hand-over runs, every [`Params::probe`] the
+//! case reads `/readyz`, looks whether the provider's socket takes a connection, reads the
+//! source mounted before it, and asks for a source of its own (Prepare, Mount, a read). While
+//! `/readyz` says 200, a socket that takes no connection, or a read that fails, fails the way at
+//! once; an answer "unavailable" is the agent's to ask again, and a refusal that fails a job's
+//! start fails the way too.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tierstore_trees_api::provider::v1::Source;
 
-use super::{Outcome, Params, Step, held, obtain, source_of};
+use super::{Outcome, Params, Step, cycle, held, obtain, source_of};
 use crate::rig::{Rig, Switch};
 use crate::tree::Tree;
 
@@ -150,6 +160,102 @@ async fn one_runs<R: Rig>(rig: &mut R, p: &Params, out: &mut Outcome, how: Switc
     }
 }
 
+/// The trees a job reads before the hand-over ([`Params::handover_trees`]): each put into the
+/// upstream, prepared, mounted, read and released, so that the live instance holds an entry of its
+/// cache for each. A job that fails is a failure of the way, and the warm-up ends there.
+async fn warm<R: Rig>(rig: &mut R, p: &Params, out: &mut Outcome) -> Result<(), String> {
+    for n in 0..p.handover_trees {
+        let name = format!("switch-warm-{n}");
+        let tree = Tree::new(&name, 1, p.cycle_file_bytes).map_err(|e| e.to_string())?;
+        rig.put(&tree).await?;
+        if let Err(step) = cycle(rig, &source_of("switch-warm", n), &tree).await {
+            out.fail(format!("hand-over: the job of tree {n} before it: {step}"));
+            return Ok(());
+        }
+    }
+    out.note(format!(
+        "hand-over: {} trees read before it, each a pack the live instance holds",
+        p.handover_trees
+    ));
+    Ok(())
+}
+
+/// What the looks during the hand-over counted.
+#[derive(Default)]
+struct Looks {
+    looks: usize,
+    mounted: usize,
+    waited: usize,
+}
+
+/// One look during the hand-over (module docs): none, or why the way fails at once.
+async fn look<R: Rig>(
+    rig: &mut R,
+    tree: &Tree,
+    kept: Option<&Path>,
+    asked: &Source,
+    seen: &mut Looks,
+) -> Option<String> {
+    seen.looks += 1;
+    let ready = rig.ready().await.is_ok_and(|(status, _)| status == 200);
+    if ready && !rig.socket_listens() {
+        return Some(
+            "the provider's socket took no connection during the hand-over while /readyz said 200"
+                .to_owned(),
+        );
+    }
+    if let Some(at) = kept
+        && let Err(fault) = rig.read(at, tree).await
+        && ready
+    {
+        return Some(format!(
+            "a read of the source mounted before it failed during the hand-over ({fault}) while /readyz said 200"
+        ));
+    }
+    match held(rig, asked, tree).await {
+        Ok(at) => match rig.read(&at, tree).await {
+            Ok(()) => seen.mounted += 1,
+            Err(fault) if ready => {
+                return Some(format!(
+                    "a read of a source mounted during the hand-over failed ({fault}) while /readyz said 200"
+                ));
+            }
+            Err(_) => seen.waited += 1,
+        },
+        Err(step) if step.refusal().is_some_and(|r| !r.fails_the_start()) => seen.waited += 1,
+        Err(step) => return Some(format!("during the hand-over: {step}")),
+    }
+    None
+}
+
+/// The hand-over, begun, until it ends: a look every [`Params::probe`] until the first that fails
+/// the way (said at once), then only the wait for its end. What came of it, or why it failed.
+async fn during<R: Rig>(
+    rig: &mut R,
+    p: &Params,
+    out: &mut Outcome,
+    tree: &Tree,
+    kept: Option<&Path>,
+    asked: &Source,
+) -> Result<String, String> {
+    let mut seen = Looks::default();
+    let mut failed = false;
+    loop {
+        if let Some(ended) = rig.hand_over_ended().await {
+            out.note(format!(
+                "hand-over: {} look(s) during it: {} Mount(s) answered and read, {} answered unavailable",
+                seen.looks, seen.mounted, seen.waited
+            ));
+            return ended;
+        }
+        if !failed && let Some(why) = look(rig, tree, kept, asked, &mut seen).await {
+            out.fail(format!("hand-over: {why}"));
+            failed = true;
+        }
+        rig.pause(p.probe).await;
+    }
+}
+
 /// The way `how`, the `n`th: a source mounted and read, the switch, the job, the held source
 /// read again, the Releases, and the check of the instances that run.
 async fn way<R: Rig>(
@@ -161,6 +267,9 @@ async fn way<R: Rig>(
     n: usize,
 ) -> Result<(), String> {
     let name = how.name();
+    if how == Switch::HandOver {
+        warm(rig, p, out).await?;
+    }
     let kept = source_of("switch", 2 * n);
     let until = rig.now() + p.tree_wait;
     let before: Option<PathBuf> = match obtain(rig, &kept, tree, until, p.look).await {
@@ -170,7 +279,19 @@ async fn way<R: Rig>(
             None
         }
     };
-    match rig.switch(how).await {
+    let asked = source_of("switch-during", n);
+    let switched = if how == Switch::HandOver {
+        match rig.begin_hand_over().await {
+            Ok(said) => {
+                out.note(format!("{name}: {said}"));
+                during(rig, p, out, tree, before.as_deref(), &asked).await
+            }
+            Err(why) => Err(why),
+        }
+    } else {
+        rig.switch(how).await
+    };
+    match switched {
         Ok(said) => out.note(format!("{name}: {said}")),
         Err(why) => {
             out.fail(format!("{name}: the switch failed: {why}"));
@@ -200,6 +321,11 @@ async fn way<R: Rig>(
     }
     if let Err(refusal) = rig.release(&kept).await {
         out.note(format!("{name}: the Release of {}: {refusal}", kept.run));
+    }
+    if how == Switch::HandOver
+        && let Err(refusal) = rig.release(&asked).await
+    {
+        out.note(format!("{name}: the Release of {}: {refusal}", asked.run));
     }
     one_runs(rig, p, out, how).await;
     Ok(())
