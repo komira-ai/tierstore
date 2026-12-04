@@ -43,6 +43,14 @@ credentials_file = "/etc/tierstore-cache/upstream-read.key"
 [[policy]]
 prefix = "cas/b/"
 cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
+cache  = true
 ```
 
 `[local_cache]` is the directory and the byte budget of the cache. `[cold_store]` is the remote store, reached over `http://` or `https://`; give it a key that can only read (on Amazon S3, in place of the key file, `credential_source = "auto"` takes the credentials of an IAM role that can only read: see [AWS credentials](configuration.md#aws-credentials)). The store is an S3-compatible store (MinIO, RustFS, or Amazon S3 at `s3.<region>.amazonaws.com` over `https://`, which takes the bucket in the host name; any other store takes it in the path); an `https://` store's certificate is verified against the system's CA certificates. `[[policy]]` names which keys are cached: here those under `cas/b/`, and at least one policy must say `cache = true`.

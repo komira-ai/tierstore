@@ -485,7 +485,7 @@ async fn digest_v1_holds_only_whole_objects_beside_extents_v1() {
     assert!(!rig.config.path.join("extents-v1").exists());
     fill(&rig, &pack, 1000, 3000).await.unwrap();
     assert!(rig.config.path.join("extents-v1").is_dir());
-    let old = layout::scan(&rig.config.path).unwrap();
+    let old = layout::scan(&rig.config.path, &rig.config.content_addressed).unwrap();
     assert_eq!(old.discarded, 0);
     let names: Vec<&str> = old.found.iter().map(|f| f.hex.as_str()).collect();
     assert_eq!(names, [name_of("cas/b/k0").hex.as_str()]);

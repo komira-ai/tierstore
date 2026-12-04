@@ -5,6 +5,8 @@
 
 use std::path::Path;
 
+#[path = "config_content.rs"]
+pub(super) mod content;
 #[path = "config_facts.rs"]
 pub(super) mod facts;
 
@@ -106,6 +108,15 @@ pub(super) fn removed(flag: &str) -> Option<String> {
 /// # Errors
 /// A [`ConfigError`] that names the file: it cannot be read, or is not a file of this format.
 pub(super) fn load(path: &Path, per_run: PerRun) -> Result<Settings, ConfigError> {
+    load_noting(path, per_run).map(|(settings, _)| settings)
+}
+
+/// What [`load`] gives, and whether the file has the `[content_addressed]` table, which a start
+/// from a file without it says on stderr (`content::hold_default_note`).
+///
+/// # Errors
+/// What [`load`] refuses.
+pub(super) fn load_noting(path: &Path, per_run: PerRun) -> Result<(Settings, bool), ConfigError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(source) => {
@@ -123,7 +134,8 @@ pub(super) fn load(path: &Path, per_run: PerRun) -> Result<Settings, ConfigError
     };
     let settings = settings_with_host(&text, per_run, host.as_deref()).map_err(in_file)?;
     announce_unknown_keys(&text);
-    Ok(settings.read_from(super::build_info::config_sha256(&text)))
+    let settings = settings.read_from(super::build_info::config_sha256(&text));
+    Ok((settings, content::has_table(&text)))
 }
 
 /// `message` with the name of each flag in it replaced by the key that stands for it in the
