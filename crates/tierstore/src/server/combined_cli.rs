@@ -145,6 +145,7 @@ pub(super) async fn serve_combined_until_signalled(
             line.push_str(&format!(" oci-listen={} ({how})", joined(&bound.oci_all)));
         }
         super::build_info::stderr_log::answer(&format!("{line} commit={COMMIT}\n"));
+        super::config_load::content::say_default_note();
     };
     let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
     serve_combined(&settings, disk, stop, announce).await?;

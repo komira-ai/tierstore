@@ -262,16 +262,17 @@ impl FailLog {
 }
 
 /// The line said about the failed open of `failure`, in the tree `digest` numbered `number`, of
-/// `size` bytes read from `source` (none: the object of the blob), after `tries` fills, with
-/// `unsaid` failures of the tree since the line before.
+/// `size` bytes read from `source` (none: the object of the blob, under `objects`, the first part
+/// of the key of an object named by its hash), after `tries` fills, with `unsaid` failures of the
+/// tree since the line before.
 pub(in crate::server::treefs) fn said(
     (digest, number): (&TreeDigest, u64),
     failure: &Failure,
-    (size, source): (u64, Option<&BlobSource>),
+    (size, source, objects): (u64, Option<&BlobSource>, &str),
     (tries, unsaid): (u32, u64),
 ) -> String {
     let from = source.map_or_else(
-        || format!("cas/l/{}", failure.digest),
+        || format!("{objects}{}", failure.digest),
         |source| format!("{} @ {}", source.key, source.offset),
     );
     let more = match unsaid {
@@ -340,7 +341,7 @@ impl Core {
                     .fill_blob((&sha, size), (&source.key, source.offset), Some(until))
             }
             None => {
-                let whole = format!("cas/l/{sha}");
+                let whole = format!("{}{sha}", self.fills.objects());
                 self.fills.fill_blob((&sha, size), (&whole, 0), Some(until))
             }
         };
@@ -439,7 +440,7 @@ impl Core {
             let line = said(
                 (&loaded.digest, number),
                 &failure,
-                (blob.1, blob.2),
+                (blob.1, blob.2, self.fills.objects()),
                 (tries, unsaid),
             );
             tracing::warn!("{line}");
@@ -476,7 +477,7 @@ impl Core {
                 return None;
             };
             let from = source.as_ref().map_or_else(
-                || format!("cas/l/{blob}"),
+                || format!("{}{blob}", self.fills.objects()),
                 |source| format!("{} @ {}", source.key, source.offset),
             );
             Some(format!(

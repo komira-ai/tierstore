@@ -32,6 +32,10 @@ budget = "800GiB"
 [cold_store]
 kind = "dir"
 path = "/srv/tierstore/cold"
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
 ```
 
 The same with S3 buckets for the tiers, and every other key left at its default spelled out:
@@ -71,6 +75,10 @@ kind             = "s3"
 bucket           = "tierstore-cold"
 endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore/cold.credentials"
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
 ```
 
 `presign_key_files` and `gc_key_files` hold scoped keys: one signs presigned PUT URLs, the other lists and deletes under one prefix for garbage collection (see [keys](keys.md)). Leave both out if you do not use them. Start it with the file and nothing else:
@@ -112,6 +120,14 @@ credentials_file = "/etc/tierstore-cache/upstream-read.key"
 [[policy]]
 prefix = "cas/b/"
 cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
+cache  = true
 ```
 
 How the cache behaves is in [operations](operations.md#a-build-node). The file is started as a storage node's is, with `--config` and the flags of the run.
@@ -147,6 +163,14 @@ budget = "40GiB"
 
 [[policy]]
 prefix = "cas/b/"
+cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
 cache  = true
 ```
 
@@ -668,6 +692,33 @@ How it behaves:
 
 The start refuses an `upstream` table whose password file others can read, that is missing or empty, whose `ca_file` holds no certificate, or whose address cannot work; `--check-config` reads the password file and the `ca_file` as the start does.
 
+## `[content_addressed]`
+
+tierstore stores its trees by the content hash of their bytes: a tree's manifest, and a file a manifest names by its hash and no pack, is the object `<prefix>l/<hex of the hash>`, and a tree's index of cells is `<prefix>l2/<hex>`. `[content_addressed]` names that folder and the hash. Clients may use this tree store: an object under `<prefix>l/` whose bytes do not hash to its name is never served from the cache as that name.
+
+A new install names a private folder, `.tierstore/`, as the example files at the top of this page, those of the configuring guide and of the examples, and the example files of the packages do; give a node that has a cache a `[[policy]]` with `cache = true` for that folder too, so that its trees are kept:
+
+```toml fragment
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+```
+
+| Key | Type, default | What |
+|---|---|---|
+| `content_addressed.prefix` | string, `".tierstore/"` in a new file; `"cas/"` when left out | the folder: one or more names, each ending in `/`; not under `_journal/`, `_tiering/` or `_entries/` |
+| `content_addressed.hash` | string, `"sha256"` | the hash that names the objects; `sha256` is the only value taken |
+
+Every shape of node takes the table and refuses a bad one; only a node with a cache uses it. On a build node (and a storage node with a cache) a key `<prefix>l/` and 64 lowercase hex digits is named by its bytes: the cache checks its bytes against the name when it fills it, keeps it under the name, and does not look at it upstream again after the fill (the check of an old hit, `local_cache.revalidate_after`, still does); the mount provider takes only such a key as the ref of a tree, and reads the tree's index of cells from `<prefix>l2/`. Every other key, `cas/l/<hex>` too when the folder is another, is an ordinary object: its bytes are not checked against its name, and it is looked at upstream again as any key that can change is.
+
+A file without the table means `prefix = "cas/"` and `hash = "sha256"`, the folder of the nodes installed before the table and what every release before it did, and a start from it says so once on stderr, after its start line:
+
+```message
+tierstore: the file has no [content_addressed] table: the objects named by their hash are under "cas/l/" and the hash is sha256, the defaults
+```
+
+`--check-config` does not print that line, and nor does a start refused before it serves. A release before the table warns of it as a key it does not know and ignores it, so a file whose table gives the defaults starts on that release as on this one. Changing the folder of a build node that has a cache leaves the entries the cache kept under the old folder's names; they are not served under the new folder's keys and are evicted as space is needed. The update hook reads the folder from the node's file for its check of the mount.
+
 ## `[[policy]]`
 
 `[[policy]]` has a `prefix` (empty for all the rest, or ending in `/`) and `cache`. Without `[local_cache]` a policy is read and checked and has no effect, and `policy.cache = true` is refused, since there is no cache. With `[local_cache]` (a build node, or a storage node with a cache) a key is kept if the longest prefix that holds it says `cache = true`, and at least one policy must say so. Two non-empty prefixes may not nest, a prefix may not be listed twice, and none may lie under `_journal/`, `_tiering/` or `_entries/`.
@@ -721,6 +772,7 @@ Each of these exits with status 2 and names the file and the key (a syntax error
 - an `s3` tier with both `endpoint` and `endpoints`, with an empty `endpoints` or with an address in it twice, a key a tier's `kind` does not take (`endpoints` included), a `dir` tier without `path`, an `s3` tier without `bucket`, `endpoint` (or `endpoints`) or `credentials_file` (with no `credential_source`, or `credential_source = "file"`), a `credentials_file` with a `credential_source` that names a source, a `credential_profile` with a `credential_source` other than `profile` or `auto`, and a key only one tier has in the other (`budget` and the reconciler's keys belong to `[hot_store]`, `skip_checks` to `[cold_store]`);
 - a water mark outside 1 to 100, and a budget, count or limit of zero;
 - an `[[interface]]` that breaks the rules of its section above: a type that is not `s3`, `oci`, `mount-provider` or `fs`, an entry of type `trees` (removed, see above), a `mount-provider` or `fs` entry in a file that is not a build node's, a second `mount-provider` or `fs` entry, an `fs` entry that breaks a rule of [the fs interface](configuration.md#the-fs-interface), a `mount-provider` entry without `params.socket`, neither `params.port` nor `params.addresses` or both, a port of zero, an address listened on twice, a param its type does not take, only one of the certificate and the key, `params.max_connections = 0`, `oci` entries that disagree, and a file with no `s3` entry;
+- a `content_addressed.hash` other than `sha256` (the message gives the key and not the value), and a `content_addressed.prefix` that is empty, does not end in `/`, has an empty name (it starts with `/` or has `//`) or lies under `_journal/`, `_tiering/` or `_entries/`;
 - a `[[policy]]` that breaks the rules above.
 
 ## Keys this release does not know
