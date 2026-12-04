@@ -283,12 +283,14 @@ impl LargeObjects {
     }
 
     /// The text of the families of the pool of read buffers, then of the read path, if one is
-    /// exported.
+    /// exported (the engine's wants among them), or else the engine's wants at 0 with their bound,
+    /// as a cache with no engine shows them.
     #[must_use]
     pub(crate) fn metrics(&self) -> String {
         let mut text = read_buffers::render(&self.buffers, BUFFERS_IN_USE, BUFFER_WAITS);
-        if let Some(exported) = self.exported.get() {
-            text.push_str(&exported.render());
+        match self.exported.get() {
+            Some(exported) => text.push_str(&exported.render()),
+            None => text.push_str(&no_engine_wants()),
         }
         text
     }
