@@ -268,6 +268,7 @@ socket2 0.6.5 60031
 spin 0.10.1 40591
 spin 0.9.9 39817
 stable_deref_trait 1.2.1 8186
+stats_alloc 0.1.10 4476
 strsim 0.11.1 14266
 subtle 2.6.1 14562
 syn 1.0.109 237611

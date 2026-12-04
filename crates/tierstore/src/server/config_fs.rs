@@ -180,11 +180,18 @@ pub(in crate::server) fn fs_of(at: &str, params: &Params) -> Result<FsInterface,
     for (key, given, why) in gone {
         refuse(&place, why, &[(key, given)])?;
     }
-    // Read by the releases that made the attachments of the file again at a start, which none does.
-    if params.reattach_concurrency.is_some() {
+    // Read by the releases that made the attachments of the file again at a start, and by those
+    // that read the cache files of trees into a pool of READ replies; this one does neither.
+    let ignored = [
+        (
+            "reattach_concurrency",
+            params.reattach_concurrency.is_some(),
+        ),
+        ("read_buffers", params.read_buffers.is_some()),
+    ];
+    for (key, _) in ignored.iter().filter(|(_, given)| *given) {
         tracing::warn!(
-            "tierstore: config key {place}.reattach_concurrency is not known to this release and \
-             is ignored"
+            "tierstore: config key {place}.{key} is not known to this release and is ignored"
         );
     }
     let nfs = params.nfs.clone().map(|strict| strict.0);
@@ -238,6 +245,7 @@ pub(in crate::server) fn refuse_fs_params(
         ),
         ("tree_idle_secs", params.tree_idle_secs.is_some()),
         ("tree_list_ram_bytes", params.tree_list_ram_bytes.is_some()),
+        ("read_buffers", params.read_buffers.is_some()),
         ("nfs", params.nfs.is_some()),
         ("put", params.put.is_some()),
         ("fill_socket", params.fill_socket.is_some()),

@@ -123,6 +123,9 @@ pub(super) struct Params {
     pub reattach_concurrency: Option<IgnoredAny>,
     pub tree_idle_secs: Option<u64>,
     pub tree_list_ram_bytes: Option<u64>,
+    // A key the releases with a pool of READ replies of cache files read; it is ignored, with a
+    // warning (`config_fs.rs`).
+    pub read_buffers: Option<IgnoredAny>,
     pub nfs: Option<Strict<NfsTable>>,
     pub put: Option<Strict<PutTable>>,
     // Keys of the two-process layout's `[fs]` table that are not params, each refused by name with why, whatever its value.

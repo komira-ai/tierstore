@@ -34,6 +34,7 @@ const LOCAL_CACHE_KEYS: &[&str] = &[
     "path",
     "layout",
     "max_concurrent_keeps",
+    "read_buffers",
     "keep_wait",
     "keep_deadline",
     "write_through",

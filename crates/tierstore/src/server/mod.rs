@@ -273,6 +273,8 @@
 mod admission;
 #[cfg(test)]
 mod admission_server_tests;
+#[cfg(test)]
+mod allocations_testing;
 mod auth;
 #[cfg(test)]
 mod auth_tests;
@@ -455,6 +457,7 @@ mod presign_server_tests;
 mod process;
 mod provider;
 mod put_ingest;
+mod read_buffers;
 mod ready;
 #[cfg(test)]
 mod ready_tests;

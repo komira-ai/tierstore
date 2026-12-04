@@ -335,6 +335,24 @@ another generation, and the budget's ceiling, parts in flight and reason are cop
 the page is read; the evictor counts into its families as it runs. A family no part of this
 release counts into yet stays at 0.
 
+Before those families, the path shows its pool of read buffers: the buffers a GET of the S3 front
+reads the cells of a large object into from disk, `local_cache.read_buffers` of them (128 by
+default, two to a GET). A GET takes its two when it reads its first cell and gives them back when
+its body is done; a GET that finds fewer free waits for them, as long as it takes, and is never
+refused for want of one.
+
+| name | type | labels | what it says |
+|---|---|---|---|
+| `tierstore_cache_read_buffer_waits_total` | counter | none | the GETs that found too few buffers of the pool free and waited for theirs |
+| `tierstore_cache_read_buffers_in_use` | gauge | none | the buffers of the pool held now by GETs, at most `local_cache.read_buffers` |
+
+GETs that have waited for read buffers in the last ten minutes: raise `local_cache.read_buffers`
+if they are many and the node has the memory (1 MiB a buffer).
+
+```promql
+increase(tierstore_cache_read_buffer_waits_total[10m]) > 0
+```
+
 ### v1: changes in the next release
 
 The series of "The build-node cache (v1)" above change as follows, and the cache gains the series

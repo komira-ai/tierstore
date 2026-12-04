@@ -196,7 +196,8 @@ handoff_wait = "40s"
 recover_wait = "50s"
 reattach_concurrency = 4
 tree_idle_secs = 60
-tree_list_ram_bytes = 8192"#;
+tree_list_ram_bytes = 8192
+read_buffers = 3"#;
 
 /// Asserts that `reattach_concurrency`, a param of an `fs` interface that a release before this
 /// one read when it made the attachments of its file again at a start, loads, whatever its value
@@ -220,6 +221,30 @@ fn a_retired_reattach_concurrency_loads_with_one_warning_and_changes_nothing() {
             log.text(),
             "tierstore: config key interface[1].params.reattach_concurrency is not known to \
              this release and is ignored\n",
+            "{value}"
+        );
+    }
+}
+
+/// Asserts that `read_buffers`, a param of an `fs` interface that a release before this one read
+/// for the pool its FUSE front read the cache files of trees into, loads, whatever its value (0 and
+/// a number over its old bound too): it is ignored, with one warning that names it, and the
+/// settings are those of the file without it.
+#[test]
+fn a_retired_read_buffers_loads_with_one_warning_and_changes_nothing() {
+    use crate::server::treefs::testing::{Logged, logged};
+    let node = build_node("", "");
+    let without = fs_of(&[s3(), fs("")], &node);
+    for value in [0, 32, 5000] {
+        let log = Logged::default();
+        let guard = logged(&log, tracing::Level::WARN);
+        let with = fs_of(&[s3(), fs(&format!("read_buffers = {value}"))], &node);
+        drop(guard);
+        assert_eq!(with, without, "{value}");
+        assert_eq!(
+            log.text(),
+            "tierstore: config key interface[1].params.read_buffers is not known to this release \
+             and is ignored\n",
             "{value}"
         );
     }
@@ -702,6 +727,7 @@ fn the_fs_params_and_the_other_types_params_are_apart() {
         "reattach_concurrency = 1",
         "tree_idle_secs = 1",
         "tree_list_ram_bytes = 4096",
+        "read_buffers = 1",
         "nfs = {}",
         "put = {}",
         "fill_socket = \"/f.sock\"",

@@ -518,3 +518,27 @@ async fn the_served_trees_ask_once_follow_a_source_to_its_new_tree_and_ignore_th
     assert!(served.trees.release(&path));
     assert!(!served.trees.holds(&path));
 }
+
+/// Asserts that a source registered again with the tree it already holds stays a holder of that
+/// tree once (one release of the source ends the tree), and that the tree is known while it is
+/// held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_registered_again_with_its_own_tree_holds_it_once() {
+    let (rig, served) = roomy("prov-served-same-tree").await;
+    let path = "mount-provider/again/0";
+    let list = super::testing::list_of(&rig.bench.pack);
+    let v2 = list.encode_v2().expect("a list");
+    let l2 = tierstore_list::TreeListL2::open(super::testing::sidecar_of(&rig.bench.pack, &v2))
+        .expect("a sidecar");
+    let digest = crate::TreeDigest::of(&v2);
+    let l2 = Arc::new(l2);
+    served.trees.known(digest, path, l2.clone());
+    served.trees.known(digest, path, l2);
+    assert!(served.trees.holds(path));
+    assert!(served.trees.release(path));
+    assert!(!served.trees.holds(path));
+    assert!(matches!(
+        served.trees.open(&digest).await,
+        Err(crate::server::local_cache::served::ServeError::Unknown(_))
+    ));
+}
