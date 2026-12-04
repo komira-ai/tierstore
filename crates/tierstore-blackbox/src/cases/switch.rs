@@ -22,6 +22,13 @@
 //! `/readyz` says 200, a socket that takes no connection, or a read that fails, fails the way at
 //! once; an answer "unavailable" is the agent's to ask again, and a refusal that fails a job's
 //! start fails the way too.
+//!
+//! The bound a client sees: a lookup or read beneath the mount waits through the hand-over, and
+//! no longer than it lasts plus the node's `fs.fetch_timeout` for its own answer. The hand-over
+//! lasts until the new instance takes the write role: the old instance's cache writes in flight
+//! end and its saved index is written (it says `written`), or it exits; then the new instance
+//! empties its stage and reads again the directories of objects that changed. No entry is folded
+//! in it, however many the old instance holds.
 
 use std::path::{Path, PathBuf};
 

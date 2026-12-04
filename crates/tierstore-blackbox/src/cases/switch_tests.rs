@@ -12,8 +12,17 @@ use super::*;
 
 const DEAD: &str = "f0: Transport endpoint is not connected (os error 107)";
 
+/// The warm-up of the tests of one way or one failure: the default's 20,000 trees are read in
+/// [`a_node_that_ends_every_switch_with_a_working_mount_passes`] alone.
+const WARM: usize = 20;
+
+/// The case against `model` with the default numbers but a warm-up of [`WARM`] trees.
 async fn switched(model: &mut Model) -> Outcome {
-    run(Case::Switch, model, &Params::defaults()).await
+    let p = Params {
+        handover_trees: WARM,
+        ..Params::defaults()
+    };
+    run(Case::Switch, model, &p).await
 }
 
 fn switches(model: &Model) -> Vec<&str> {
@@ -30,7 +39,7 @@ fn switches(model: &Model) -> Vec<&str> {
 #[tokio::test]
 async fn a_node_that_ends_every_switch_with_a_working_mount_passes() {
     let mut model = Model::healthy();
-    let out = switched(&mut model).await;
+    let out = run(Case::Switch, &mut model, &Params::defaults()).await;
     assert!(out.passed(), "{:?}", out.failures);
     assert_eq!(
         switches(&model),
@@ -53,7 +62,7 @@ async fn a_node_that_ends_every_switch_with_a_working_mount_passes() {
     // The hand-over moved the node to b; every way after it keeps the one live unit.
     assert_eq!(model.running, ['b']);
     let during = [
-        "hand-over: 2000 trees read before it, each a pack the live instance holds",
+        "hand-over: 20000 trees read before it, each a pack the live instance holds",
         "hand-over: the model started b",
         // A look every 100 ms over the model's 3 s hand-over.
         "hand-over: 30 look(s) during it: 30 Mount(s) answered and read, 0 answered unavailable",
@@ -68,7 +77,7 @@ async fn a_node_that_ends_every_switch_with_a_working_mount_passes() {
     let warmed = (model.calls.iter()).filter(|call| call.starts_with("Release js.switch-warm-"));
     assert_eq!(
         warmed.count(),
-        2000,
+        20_000,
         "each tree before the hand-over is released"
     );
 }
