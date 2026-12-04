@@ -661,7 +661,7 @@ impl Inner {
             return;
         }
         let from = files::data_of(&self.config.path, hex);
-        let hashing = tokio::task::spawn_blocking({
+        let hashing = crate::blocking::work({
             let from = from.clone();
             move || hash_file(&from)
         });
@@ -710,7 +710,8 @@ impl Inner {
         }
     }
 
-    /// Links the file of the entry into `obj/` with its sidecar, on a thread that may block.
+    /// Links the file of the entry into `obj/` with its sidecar, on a thread of the blocking pool
+    /// (the work lane).
     async fn publish_whole(
         self: &Arc<Self>,
         hex: &str,
@@ -720,7 +721,7 @@ impl Inner {
     ) -> std::io::Result<Published> {
         let (inner, hex, from) = (Arc::clone(self), hex.to_owned(), from.to_owned());
         let text = serde_json::to_vec(sidecar)?;
-        let publishing = tokio::task::spawn_blocking(move || {
+        let publishing = crate::blocking::work(move || {
             // The mode of an object of `obj/`, set on the file before it has a second name.
             std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o444))?;
             let root = &inner.config.path;
@@ -780,11 +781,12 @@ impl Inner {
     }
 }
 
-/// Runs `job` on a thread that may block; a job that panicked is `aborted`.
+/// Runs `job` on a thread of the blocking pool, once it holds a slot of the work lane; a job that
+/// panicked is `aborted`.
 async fn blocking<T: Send + 'static>(
     job: impl FnOnce() -> std::io::Result<T> + Send + 'static,
 ) -> Result<T, RangeError> {
-    let done = tokio::task::spawn_blocking(job).await;
+    let done = crate::blocking::work(job).await;
     done.map_or(Err(RangeError::Aborted), |ended| Ok(ended?))
 }
 

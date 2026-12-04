@@ -3,13 +3,13 @@
 //! `tierstore_list_refused_total{reason}`, `tierstore_l2_sidecar_missing_total` and
 //! `tierstore_l2_sidecar_fallback_total`, for the cache's `/metricz`.
 //!
-//! The provider reads a tree's L2 sidecar (`cas/l2/<id>`), and refuses a tree whose sidecar is
+//! The provider reads a tree's L2 sidecar (`<prefix>l2/<id>`), and refuses a tree whose sidecar is
 //! there and that it cannot read with `ListVersionUnsupported` ([`Refusal`]): the object there is
 //! a list of another version (`v1_list`, `unknown_version`) or names a digest function this
 //! release does not know (`unknown_cell_digest`). Each refusal of a preparation counts once under
 //! its reason. A tree whose sidecar is not there is not refused: the provider places it from its
-//! list `cas/l/<id>`, as the release before the sidecar did. Each such preparation counts once in
-//! `tierstore_l2_sidecar_missing_total`, the count the design's rollout watches (zero for 7 days
+//! list `<prefix>l/<id>`, as the release before the sidecar did. Each such preparation counts once
+//! in `tierstore_l2_sidecar_missing_total`, the count the design's rollout watches (zero for 7 days
 //! before the CAS service stops writing version 2 lists), and each tree so placed once in
 //! `tierstore_l2_sidecar_fallback_total`. `missing_sidecar` is kept as a reason, at zero: no tree
 //! is refused for it. A sidecar that is there and refused as malformed is not a refusal of the

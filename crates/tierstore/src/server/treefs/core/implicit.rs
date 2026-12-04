@@ -1,5 +1,5 @@
 //! Trees that resolve on lookup: a lookup of `trees/<digest>` that no run has attached reads the
-//! tree's manifests (the root `cas/l/<digest>` through the cache's fill of a manifest, which
+//! tree's manifests (the root `<prefix>l/<digest>` through the cache's fill of a manifest, which
 //! checks the bytes against the digest and takes at most 64 MiB, where the cache does not hold
 //! them; the new manifests of a new tree by one fill of the tree first, `core/placed.rs`),
 //! flattens it, and attaches it with no run: an implicit attachment. A root that is a version 2

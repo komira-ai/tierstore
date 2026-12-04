@@ -364,7 +364,7 @@ pub(crate) async fn let_the_others_run() {
 async fn a_delete_takes_a_lock_heads_decides_gone_deletes_hot_answers_204_and_asks_cold_nothing() {
     let rig = Rig::new().await;
     rig.seed_both("k").await;
-    let gate = rig.hot.gate(Op::Delete, "k", crate::Phase::Pre);
+    let gate = rig.hot.gate(Op::DeleteIfMatch, "k", crate::Phase::Pre);
     let (task, answer) = rig.start("k");
     gate.parked().await;
 
@@ -379,7 +379,7 @@ async fn a_delete_takes_a_lock_heads_decides_gone_deletes_hot_answers_204_and_as
     task.await.unwrap();
 
     assert!(!rig.hot_has("k").await);
-    assert_eq!(rig.hot_log("k"), [Op::Head, Op::Delete]);
+    assert_eq!(rig.hot_log("k"), [Op::Head, Op::DeleteIfMatch]);
     assert_eq!(rig.shape("k").await, dirty_shape(true));
     assert_eq!(
         rig.marks_log("k"),
@@ -480,6 +480,35 @@ async fn a_delete_of_a_cold_only_key_does_not_delete_an_object_that_landed_after
     assert_eq!(rig.hot_mem.get("k", None).await.unwrap(), body("new"));
     assert_eq!(rig.hot_log("k"), [Op::Head]);
     assert_eq!(rig.shape("k").await, dirty_shape(true));
+}
+
+/// Asserts that a put whose object lands in hot after the delete wrote `gone` and before its hot
+/// DELETE is not removed by that DELETE: the delete has taken effect when `gone` is written, so the
+/// put is a later write, and its object stays in hot. The delete is still answered, and its lock
+/// is released to `DIRTY(gone)`, so that the copier copies the later object. Catches a plain hot
+/// DELETE, which removes the object of a put answered after the delete took effect.
+#[tokio::test]
+async fn a_delete_never_removes_a_put_that_landed_after_it_wrote_gone() {
+    let rig = Rig::new().await;
+    rig.seed_both("k").await;
+    let wrote_gone = rig.marks.gate(Op::PutIfMatch, "k", crate::Phase::Post);
+    let (task, answer) = rig.start("k");
+    wrote_gone.parked().await;
+    assert_eq!(
+        rig.shape("k").await,
+        lock_shape(MarkerWhy::Delete, true, "p1")
+    );
+    let read = rig.hot_mem.head("k").await.unwrap().tag;
+    let put = rig.hot_mem.put_if_match("k", body("later"), &read);
+    put.await.unwrap();
+    assert!(wrote_gone.release());
+    assert_eq!(answer.await.unwrap(), Ok(()));
+    task.await.unwrap();
+
+    assert_eq!(rig.hot_mem.get("k", None).await.ok(), Some(body("later")));
+    assert_eq!(rig.shape("k").await, dirty_shape(true));
+    assert!(rig.cold_has("k").await);
+    assert_eq!(rig.cold.call_log(), []);
 }
 
 /// Asserts that a delete that finds a lock waits with the polls of the config (20 ms, then 40 ms)

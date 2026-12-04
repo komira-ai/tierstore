@@ -442,6 +442,23 @@ fn removing_takes_the_copy_away_and_needs_nothing_there() {
     assert!(copy_dir(&root).is_dir());
 }
 
+/// Asserts that removing, when there is no copy but the temporary file an install that died
+/// before its rename left beside where the copy goes, takes that file away and leaves the
+/// directories. Catches a removal that looks only for the copy and so leaves a half-written
+/// binary behind.
+#[test]
+fn removing_takes_a_temporary_file_away_when_the_copy_is_not_there() {
+    let (_guard, root) = scratch("binary-remove-temp-only");
+    let runner = FakeRunner::replying(vec![]);
+    let host = host(&root, &runner);
+    copy_dirs(&root);
+    fs::write(copy_dir(&root).join(".tierstore.new"), "half").unwrap();
+    assert!(!copy(&root).exists());
+    host.remove_binary().unwrap();
+    assert!(names(&root).is_empty());
+    assert!(copy_dir(&root).is_dir());
+}
+
 /// Asserts that removing refuses a directory on the way that is a link, naming it, and leaves
 /// what the link names alone; and that a copy that is a directory, or a directory that cannot be
 /// looked into, fails the removal with the path and the system's reason. Catches a removal that

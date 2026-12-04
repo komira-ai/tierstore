@@ -17,7 +17,7 @@ use super::files::{
 use super::location::{Location, Meets, PlacementId, Table, meets};
 use super::state::{Content, Placement, Shared, TreeInfo, closure};
 use crate::tree_image_list::ListImage;
-use crate::{BuiltFile, BuiltTree, RecordChild, TreeDigest, TreeImage};
+use crate::{BuiltFile, BuiltTree, ContentAddressed, RecordChild, TreeDigest, TreeImage};
 
 /// What [`TreeStore::create`] makes a tree and a placement of.
 #[derive(Debug)]
@@ -158,14 +158,14 @@ pub enum CreateError {
 }
 
 /// The packs of `files`, and where each file's bytes are in them. A file with no `from` is the
-/// whole object `cas/l/<sha256>`; one of size 0 has no bytes to fetch.
-fn sources_of(files: &[BuiltFile]) -> Sources {
+/// whole object `<prefix>l/<sha256>` of the folder `content`; one of size 0 has no bytes to fetch.
+fn sources_of(content: &ContentAddressed, files: &[BuiltFile]) -> Sources {
     let mut sources = Sources::default();
     let mut packs: HashMap<String, u32> = HashMap::new();
     for file in files.iter().filter(|file| file.size > 0) {
         let (key, offset) = match &file.source {
             Some(source) => (source.key.to_string(), source.offset),
-            None => (format!("cas/l/{}", file.sha256), 0),
+            None => (content.object_key(&file.sha256.to_string()), 0),
         };
         let next = packs.len() as u32;
         let pack = *packs.entry(key.clone()).or_insert_with(|| {
@@ -382,7 +382,8 @@ impl TreeStore {
             ttl,
             ready,
         } = request;
-        let sources = sources_of(&built.files);
+        let content = &self.shared.cache.config().content_addressed;
+        let sources = sources_of(content, &built.files);
         self.make(NewTree::Built(built, sources), at, ttl, ready)
     }
 

@@ -261,14 +261,14 @@ impl TreeNfs {
 
     /// The core's answer to a lookup of `name` in `dirid`. A lookup in the namespace may read a
     /// tree that no run has attached through the cache (`core/implicit.rs`), or ask it where
-    /// a path is among the placements (`core/placed.rs`), so it runs on a blocking thread, as a
-    /// fill for a read does, and holds up no other request.
+    /// a path is among the placements (`core/placed.rs`), so it runs on a blocking thread of the
+    /// wait lane (`blocking.rs`), as a fill for a read does, and holds up no other request.
     async fn looked(&self, dirid: fileid3, name: &str) -> Result<Looked, Errno> {
         if !namespace(dirid) {
             return self.core.lookup(dirid, name);
         }
         let (core, name) = (Arc::clone(&self.core), name.to_owned());
-        tokio::task::spawn_blocking(move || core.lookup(dirid, &name))
+        crate::blocking::wait(move || core.lookup(dirid, &name))
             .await
             .unwrap_or(Err(Errno::Io))
     }
@@ -391,8 +391,9 @@ impl TreeNfs {
             Arc::clone(&self.filling),
         );
         let timing = core.open_begins();
-        // The blocking task starts now, not when the watcher is first polled.
-        let blocking = tokio::task::spawn_blocking(move || {
+        // The blocking task starts now, not when the watcher is first polled; it waits for the
+        // cache's fill, so it takes a slot of the wait lane.
+        let blocking = crate::blocking::spawn_wait(move || {
             let mut timing = timing;
             let got = core.blob_file(id, &mut timing);
             let got = got.and_then(|file| file.ok_or(Errno::Io));

@@ -349,7 +349,10 @@ pub(super) async fn serve_cache_on(
     // neither read from the network nor written to the store (`provider/check.rs`).
     let upstream = settings.provider.as_ref().map_or_else(
         || Arc::clone(&upstream),
-        |_| -> Arc<dyn Backend> { Arc::new(CheckUpstream::new(Arc::clone(&upstream))) },
+        |_| -> Arc<dyn Backend> {
+            let content = &settings.cache.content_addressed;
+            Arc::new(CheckUpstream::new(Arc::clone(&upstream), content))
+        },
     );
     let cache = open(&settings.cache, &upstream, &disk, &run).await?;
     times.done("opening the local cache");
@@ -608,6 +611,7 @@ pub(super) async fn serve_front(
     let ready_check = nfs_check.or_else(|| served.as_ref().and_then(Served::ready_check));
     #[cfg(not(target_os = "linux"))]
     let ready_check = nfs_check;
+    config.blocking = Some(Arc::clone(crate::blocking::slots()));
     let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check, Source::own());
     let got = handed.map(|taken| Got::Taken(Box::new(taken))).or(sockets);
     let fronts_bound = async {
@@ -900,6 +904,7 @@ pub(super) async fn serve_cache_until_signalled(
             line.push_str(&format!(" oci-listen={} ({how})", joined(&bound.oci_all)));
         }
         super::build_info::stderr_log::answer(&format!("{line} commit={COMMIT}\n"));
+        super::config_load::content::say_default_note();
     };
     let imaging = Imaging {
         // Elsewhere no copy of the sockets is kept: a drain closes them, as it did.

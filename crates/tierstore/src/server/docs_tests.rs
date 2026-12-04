@@ -7,7 +7,7 @@
 //! on Linux and be refused for the put directory elsewhere: see `docs_linux_only.rs`), a metric
 //! name must occur in the source, and a block marked `message` must quote text that the source
 //! holds. The other way round, every flag of the binary and every key of the table must be named
-//! by some page.
+//! by some page. A command a page names must be a verb of the binary (`docs_commands.rs`).
 //!
 //! A section titled exactly `Not in a release yet` (a heading of any level; it runs to the next
 //! heading of the same or a higher level) is skipped by the exists-in-code checks: it is where a
@@ -29,12 +29,18 @@ use super::cli::Args;
 use super::config::{KEYS, keys_for_flags};
 use super::config_cache::LocalCacheTable;
 use super::config_interface::Params;
+use super::config_load::content::ContentAddressedTable;
 use super::config_policy::Policy;
 use super::config_testing::{DEFAULTS, loads};
 use super::config_unknown::fields_of;
 use super::treefs::FsTable;
+use keys::FLAGLESS_KEYS;
 use linux_only::{LINUX_ONLY, judged};
 
+#[path = "docs_commands.rs"]
+mod commands;
+#[path = "docs_keys_testing.rs"]
+mod keys;
 #[path = "docs_linux_only.rs"]
 mod linux_only;
 
@@ -44,8 +50,8 @@ const NOT_YET: &str = "Not in a release yet";
 /// Flags of other programs that a page may name (podman, curl, the examples' `aws s3api`, the
 /// install guide's `sha256sum -c`, `gh attestation verify` online and with a bundle and a trusted
 /// root, `cosign verify-blob-attestation`); the verbs' flags (`update-hook`, its `install-binary`,
-/// `format-epoch`, `entries`, `mcp`), read before the server's and not among them (`--hot` and its
-/// companions; `mcp stdio`'s socket and writes); and the jobscheduler agent's provider socket.
+/// `format-epoch`, `entries`), read before the server's and not among them (`--hot` and its
+/// companions); and the jobscheduler agent's provider socket.
 const FOREIGN_FLAGS: &[&str] = &[
     "--mount-provider",
     "--tls-verify",
@@ -77,13 +83,12 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--marks-bucket",
     "--old-release-fenced",
     "--apply",
-    "--allow-writes",
-    "--socket",
     "--departed",
     "--beat",
     "--beats",
     "--poll",
     "--hot",
+    "--hot-conditional-delete",
     "--hot-endpoint",
     "--hot-region",
     "--hot-credentials-file",
@@ -95,87 +100,6 @@ const FOREIGN_FLAGS: &[&str] = &[
 /// Flags of the binary the pages need not name.
 const UNDOCUMENTED_FLAGS: &[&str] = &[];
 
-/// `[server]` and `[hot_store]` keys that never had a flag (no entry of `KEYS`): pages name each.
-const FLAGLESS_KEYS: &[&str] = &[
-    "server.s3_connect_timeout",
-    "server.s3_min_bytes_per_sec",
-    "server.s3_pool_idle_timeout",
-    "server.s3_read_retries",
-    "server.s3_read_retry_wait",
-    "server.s3_endpoint_attempts",
-    "server.header_timeout",
-    "server.listen_backlog",
-    "server.accept_pause",
-    "server.door_grace",
-    "server.door_look",
-    "server.put_pieces_queued",
-    "server.oci_handshake_timeout",
-    "server.pin_verify_max_bytes",
-    "server.max_connections",
-    "server.max_concurrent_reads",
-    "server.s3_chunks_waiting",
-    "server.dir_copy_chunk",
-    "server.dir_read_chunk",
-    "server.s3_single_put_max",
-    "server.s3_part_bytes",
-    "hot_store.idle_min",
-    "hot_store.idle_max",
-    "hot_store.lease_renew",
-    "hot_store.lease_margin",
-    "hot_store.listing_page_size",
-    "hot_store.stop_wait",
-    "hot_store.lock_retry",
-    "hot_store.first_beat_poll",
-    "server.handoff_socket",
-    "server.proxy_id_from_facts",
-    "server.handoff_wait",
-    "server.drain_lb_wait",
-    "server.drain_deadline",
-    "server.domains",
-    "server.delete_concurrency",
-    "hot_store.usage_refresh",
-    "hot_store.compare_range",
-    "hot_store.listing_heads",
-    "hot_store.upload_listing_calls",
-    "hot_store.abandoned_upload_after",
-    "hot_store.retry_min",
-    "hot_store.retry_max",
-    "hot_store.stray_grace",
-    "hot_store.held_ttl",
-    "hot_store.marks_bucket",
-    "hot_store.stray_interval",
-    "hot_store.stray_rate",
-    "hot_store.copy_back_ttl",
-    "hot_store.copy_back_max",
-    "hot_store.usage_interval",
-    "hot_store.usage_scan_interval",
-    "hot_store.scan_pages",
-    "hot_store.candidate_limit",
-    "hot_store.tag_record_limit",
-    "hot_store.proxy_usage_stale_after",
-    "hot_store.format_refresh",
-    "hot_store.entry_rounds",
-    "hot_store.delete_wait",
-    "hot_store.delete_poll_min",
-    "hot_store.delete_poll_max",
-    "hot_store.emergency_cold_landing",
-    "hot_store.step_attempts",
-    "hot_store.step_retry_min",
-    "hot_store.step_retry_max",
-    "hot_store.read_window",
-    "hot_store.read_retries",
-    "hot_store.list_marker_pages",
-    "hot_store.want_retry",
-    "hot_store.want_recent_limit",
-    "hot_store.copy_back_max_bytes",
-    "hot_store.copy_concurrency",
-    "hot_store.marks_page",
-    "hot_store.orphan_after",
-    "hot_store.tombstone_hold",
-    "hot_store.lock_lease",
-    "hot_store.evict_min_age",
-];
-
 /// Keys of the table the pages need not name.
 const UNDOCUMENTED_KEYS: &[&str] = &[];
 
@@ -183,8 +107,7 @@ const UNDOCUMENTED_KEYS: &[&str] = &[];
 /// a name that no change adds, for the test of this rule to link to whatever pages land.
 const PENDING_PAGES: &[&str] = &["a-page-no-change-adds.md"];
 
-/// The tables of the file. The keys of `[[policy]]` and `[local_cache]`, which are not in the key
-/// table, are read from their structs (see `table_keys`).
+/// The tables of the file; `[[policy]]` and `[local_cache]` keys come from structs (`table_keys`).
 const SECTIONS: &[&str] = &[
     "server",
     "hot_store",
@@ -193,6 +116,7 @@ const SECTIONS: &[&str] = &[
     "params",
     "policy",
     "local_cache",
+    "content_addressed",
     "fs",
 ];
 
@@ -206,8 +130,7 @@ struct Doc {
 struct Code {
     flags: BTreeSet<String>,
     keys: BTreeSet<String>,
-    /// The keys of `[local_cache]`, which have no flag and so are not in `keys`: every page must
-    /// name each.
+    /// The keys of `[local_cache]`, which have no flag and so are not in `keys`: pages name each.
     cache_keys: BTreeSet<String>,
     /// The keys of `[[policy]]`, which a page may name.
     policy_keys: BTreeSet<String>,
@@ -633,6 +556,7 @@ fn code() -> Code {
         .chain(FLAGLESS_KEYS.iter().copied())
         .map(str::to_owned)
         .chain(table_keys::<Params>("params"))
+        .chain(table_keys::<ContentAddressedTable>("content_addressed"))
         .collect();
     let mut source = String::new();
     source_of(

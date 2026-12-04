@@ -79,7 +79,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::journal::{ENTRIES_PREFIX, to_body};
-use crate::{Backend, Clock, Error};
+use crate::{Backend, Clock, Error, ListCursor};
 
 /// The `v` of the bodies this release writes.
 const ENTRY_VERSION: u32 = 1;
@@ -440,25 +440,24 @@ impl Entries {
         }))
     }
 
-    /// The names of the entries in the hot tier, in ascending order, listed `page_size` at a time
-    /// (at least one). An entry that is made or removed while the listing is read may or may not
-    /// be in it.
+    /// The names of the entries in the hot tier, in the hot tier's order (ascending, except on a
+    /// store that lists in an order of its own, a directory bucket), listed `page_size` at a time
+    /// (at least one), each page resumed by the cursor of the one before. An entry that is made or
+    /// removed while the listing is read may or may not be in it.
     ///
     /// # Errors
     /// The backend's error for a failed listing.
     pub async fn list(&self, page_size: usize) -> Result<Vec<String>, Error> {
         let page_size = page_size.max(1);
         let mut paths: Vec<String> = Vec::new();
+        let mut from: Option<ListCursor> = None;
         loop {
-            let after = paths.last().cloned();
-            let page = self
-                .hot
-                .list_page(ENTRIES_PREFIX, after.as_deref(), page_size)
-                .await?;
-            let last = page.len() < page_size;
-            paths.extend(page.into_iter().map(|object| object.key));
-            if last {
-                return Ok(paths);
+            let listing = self.hot.list_from(ENTRIES_PREFIX, from.as_ref(), page_size);
+            let page = listing.await?;
+            paths.extend(page.objects.into_iter().map(|object| object.key));
+            match page.next {
+                Some(next) => from = Some(next),
+                None => return Ok(paths),
             }
         }
     }

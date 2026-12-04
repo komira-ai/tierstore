@@ -1,8 +1,9 @@
-//! The trees this process placed from their list `cas/l/<id>` because the store had no L2 sidecar
-//! of them: a preparation of one of them again reads its list at once, and asks for no sidecar.
+//! The trees this process placed from their list `<prefix>l/<id>` because the store had no L2
+//! sidecar of them: a preparation of one of them again reads its list at once, and asks for no
+//! sidecar.
 //!
-//! The sidecar `cas/l2/<id>` is named by the tree's id, so a read of it either finds the one object
-//! the id names or none; the cache keeps one it found like any object under `cas/`, and a
+//! The sidecar `<prefix>l2/<id>` is named by the tree's id, so a read of it either finds the one
+//! object the id names or none; the cache keeps one it found like any object under `cas/`, and a
 //! preparation of the same tree reads it from the node's disk. A sidecar that was not there leaves
 //! no object to keep: this remembers the tree once it is placed from its list, so the preparation
 //! again of it (another attempt of the job, or another job of the same tree) asks the store

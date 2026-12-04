@@ -96,10 +96,11 @@
 //!   a whole tree depth first, the root being 0, and refuses a tree over [`MAX_ENTRIES`],
 //!   [`MAX_DEPTH`] or [`MAX_MANIFEST_BYTES`] by name. `docs/tree-manifest.md` is the reference.
 //! - [`parse_tree_list`] reads, and [`TreeList::encode`] writes, a tree list: every entry of a
-//!   tree in one object, a JSON line each, named `cas/l/<sha256 of its bytes>`
-//!   ([`tree_list_key`]), which a client writes before it asks a node's mount provider for the
-//!   tree. [`TreeList::into_entries`] gives the entries [`build_tree`] makes the tree of. The same
-//!   page is the reference.
+//!   tree in one object, a JSON line each, named `<prefix>l/<sha256 of its bytes>` under the
+//!   folder of the objects named by their hash ([`ContentAddressed::manifest_key`]; `cas/l/` by
+//!   default, [`tree_list_key`]), which a client writes before it asks a node's mount provider for
+//!   the tree. [`TreeList::into_entries`] gives the entries [`build_tree`] makes the tree of. The
+//!   same page is the reference.
 //! - [`TreeListV2`] reads, and [`TreeList::encode_v2`] writes, version 2 of the tree list (the
 //!   `TSTREE` format): the same entries as fixed 32-byte little-endian records in breadth-first
 //!   order, with tables of their digests and pack keys, a blob of names and the ranges to read,
@@ -146,6 +147,8 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+#[cfg(feature = "server")]
+mod blocking;
 mod bounded;
 #[cfg(test)]
 mod bounded_tests;
@@ -157,10 +160,15 @@ mod cache;
 mod clock;
 #[cfg(test)]
 mod clock_tests;
+mod content_addressed;
+#[cfg(test)]
+mod content_addressed_tests;
 mod deadline;
 #[cfg(test)]
 mod deadline_tests;
 mod dir;
+#[cfg(test)]
+mod directory_bucket_testing;
 mod entry;
 #[cfg(test)]
 mod entry_body_tests;
@@ -210,6 +218,9 @@ mod memory;
 mod metrics;
 #[cfg(test)]
 mod metrics_names_tests;
+mod outbox_copier;
+#[cfg(test)]
+mod outbox_copier_tests;
 mod put_digests;
 mod put_sha256;
 #[cfg(test)]
@@ -256,12 +267,15 @@ mod tree_record_store_tests;
 mod tree_record_tests;
 
 pub use backend::{
-    Backend, ByteRange, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer, ReadBody, Span,
-    Staged, UploadedPart, UploadsAfter, Window,
+    Backend, ByteRange, ListCursor, Listed, ListedPage, Meta, OpenUpload, Opened, PartBody,
+    PutAnswer, ReadBody, Span, Staged, UploadedPart, UploadsAfter, Window,
 };
 pub use bounded::Bounded;
 pub use cache::CachedStore;
 pub use clock::{Clock, Mono, MonotonicClock, SystemClock};
+pub use content_addressed::{
+    ContentAddressed, ContentHash, ContentPrefixError, DEFAULT_CONTENT_PREFIX,
+};
 pub use deadline::Deadline;
 pub use dir::DirBackend;
 pub use entry::{

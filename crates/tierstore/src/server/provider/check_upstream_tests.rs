@@ -10,9 +10,10 @@ use sha2::{Digest, Sha256};
 
 use super::check::{CheckUpstream, TREES, WITH_SIDECAR, WITHOUT_SIDECAR, pack, pack_key};
 use crate::{
-    Backend, BodyDigests, ByteRange, CopyTarget, Error, Listed, MemoryBackend, Meta, OpenUpload,
-    Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects,
-    SourceConditions, Span, StoreCopy, TreeDigest, UploadedPart, UploadsAfter, Window,
+    Backend, BodyDigests, ByteRange, ContentAddressed, CopyTarget, Error, Listed, MemoryBackend,
+    Meta, OpenUpload, Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put,
+    ShortObjects, SourceConditions, Span, StoreCopy, TreeDigest, UploadedPart, UploadsAfter,
+    Window,
 };
 
 /// The bytes of a read stream.
@@ -33,7 +34,7 @@ async fn collected(mut body: ReadBody) -> Vec<u8> {
 #[tokio::test]
 async fn the_reads_of_the_check_objects_are_answered_from_memory() {
     let inner = Arc::new(MemoryBackend::new());
-    let up = CheckUpstream::new(inner.clone());
+    let up = CheckUpstream::new(inner.clone(), &ContentAddressed::default());
     let pack = pack();
     let key = pack_key();
     let tag = hex::encode(Sha256::digest(&pack));
@@ -378,7 +379,7 @@ fn said<T>(answer: Result<T, Error>) -> String {
 #[tokio::test]
 async fn every_other_call_reaches_the_upstream_as_itself() {
     let inner = Arc::new(Recorder::default());
-    let up = CheckUpstream::new(inner.clone());
+    let up = CheckUpstream::new(inner.clone(), &ContentAddressed::default());
     assert!(up.needs_length());
     assert!(up.refuses_held_key_after_body());
     assert_eq!(up.single_put_max(), Some(7));

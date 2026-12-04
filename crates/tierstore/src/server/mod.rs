@@ -237,7 +237,9 @@
 //! front ([`oci`]) and the local cache ([`local_cache`]). A line says so when the process has
 //! none of them. Then come the gauges of the front's bounds and their limits (`bounds`), and, for
 //! the servers the binary makes, the figures of its process (`process`; [`Server::new`] shows
-//! none). It is not signed either, and a bucket cannot be called `metricz`. A cache node
+//! none), then the bytes the heap's allocator has committed ([`heap`]: mimalloc, which the
+//! node's binaries install as their global allocator). `/metricz` is not signed either, and a
+//! bucket cannot be called `metricz`. A cache node
 //! and a storage node are different processes; the README of the crate lists every name and
 //! label. A server that is the front of a local cache is a read cache: it answers GET and HEAD
 //! and refuses every other method, copies and multipart calls included, with 403
@@ -331,6 +333,8 @@ mod config_cache_tuning;
 mod config_combined;
 #[cfg(test)]
 mod config_combined_tests;
+#[cfg(test)]
+mod config_content_tests;
 mod config_entry;
 mod config_fill;
 mod config_handoff;
@@ -383,6 +387,7 @@ pub mod handoff;
 mod handover;
 #[cfg(test)]
 mod header_timeout_tests;
+pub mod heap;
 mod hosted;
 #[cfg(test)]
 mod hosted_tests;
@@ -431,6 +436,13 @@ mod ops;
 mod ops_detached_tests;
 #[cfg(test)]
 mod ops_tests;
+// The outbox's lane files (docs/design/ack-levels.md, slice 1 of section 16): a library that the
+// write and read paths take up in slice 5; until then only its own tests call it.
+#[allow(
+    dead_code,
+    reason = "slice 1 of the outbox: nothing outside its tests calls it until slice 5"
+)]
+mod outbox;
 #[cfg(test)]
 mod pipes;
 pub mod presign;
@@ -461,6 +473,7 @@ mod retired_paths_tests;
 #[cfg(test)]
 mod role_tests;
 mod rounds;
+mod runtime;
 mod s3_tls;
 pub mod scoped;
 #[cfg(test)]

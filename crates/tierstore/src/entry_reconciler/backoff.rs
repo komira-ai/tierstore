@@ -44,7 +44,7 @@ impl Idle {
 
 /// The delay before an item that has now failed `failures` times in a row (at least one) is
 /// tried again: `min`, doubled for each failure after the first, and at most `max`.
-pub(super) fn retry_delay(min: Duration, max: Duration, failures: u32) -> Duration {
+pub(crate) fn retry_delay(min: Duration, max: Duration, failures: u32) -> Duration {
     let doublings = failures.saturating_sub(1).min(20);
     min.saturating_mul(1 << doublings).min(max)
 }

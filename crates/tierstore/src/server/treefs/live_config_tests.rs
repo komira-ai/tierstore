@@ -307,6 +307,7 @@ fn the_update_check_passes_on_the_linux_build_nodes_file_over_fuse() {
                 socket: socket.clone(),
                 mountpoint,
                 nfs: None,
+                content: crate::ContentAddressed::default(),
             };
             let checked = tokio::task::spawn_blocking(move || {
                 let provider = ProviderSocket::new("/".into(), ProviderTimes::default());
