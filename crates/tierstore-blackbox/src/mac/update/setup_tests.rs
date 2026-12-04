@@ -5,9 +5,10 @@
 use std::time::Duration;
 
 use super::*;
+use crate::mac::update::NODE_FILE;
 use crate::mac::update::cases::Case;
 use crate::mac::update::model::{
-    CANDIDATE, CANDIDATE_PKG, Model, PREVIOUS, PREVIOUS_PKG, V0_3_203, inputs,
+    CANDIDATE, CANDIDATE_PKG, Model, PREVIOUS, PREVIOUS_PKG, V0_3_203, V0_3_244, inputs,
 };
 
 const PREVIOUS_DIR: &str = "/var/lib/tierstore-mac-check/releases/0.3.100+000000000100";
