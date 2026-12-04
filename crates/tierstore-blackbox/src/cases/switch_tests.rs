@@ -281,7 +281,8 @@ async fn a_node_that_never_serves_again_fails_with_no_tree() {
 }
 
 /// Asserts that a node whose `/readyz` does not answer, and whose reads fail, fails each way with
-/// no tree, saying that `/readyz` gave no answer.
+/// no tree, saying that `/readyz` gave no answer; the hand-over's way also fails its first job
+/// before the hand-over, and still hands over.
 #[tokio::test]
 async fn a_node_with_no_readyz_answer_and_no_tree_is_named_as_such() {
     let mut model = Model::healthy();
@@ -291,11 +292,19 @@ async fn a_node_with_no_readyz_answer_and_no_tree_is_named_as_such() {
         why: "boom".to_owned(),
     });
     let out = switched(&mut model).await;
-    assert_eq!(out.failures.len(), 5, "{:?}", out.failures);
-    assert_eq!(
-        out.failures[0],
-        "hand-over: no tree within 120s after the switch; the last /readyz: no answer of /readyz: ready failed; the last answer: the read: f1: boom"
+    let no_tree = |how: &str| {
+        format!(
+            "{how}: no tree within 120s after the switch; the last /readyz: no answer of /readyz: ready failed; the last answer: the read: f1: boom"
+        )
+    };
+    let mut failures =
+        vec!["hand-over: the job of tree 0 before it: the read: f1: boom".to_owned()];
+    failures.extend(
+        ["hand-over", "restart", "crash", "force", "force-one"]
+            .iter()
+            .map(|how| no_tree(how)),
     );
+    assert_eq!(out.failures, failures);
 }
 
 /// Asserts that a hand-over, a restart and a crash that cut the source a job holds fail their
