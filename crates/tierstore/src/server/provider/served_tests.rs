@@ -78,8 +78,8 @@ async fn with_prefetch_every_pack_is_held_until_the_release_and_prepare_ensures_
             .iter()
             .all(|e| e.class == Class::Prepare && e.pack == packs[0])
     );
-    let job = ensures[0].job;
-    assert!(ensures.iter().all(|e| e.job == job));
+    let job = ensures[0].client;
+    assert!(ensures.iter().all(|e| e.client == job));
     assert_eq!(served.trees.reserved(), pack_size(&rig));
     drop(session);
     rig.provider.release(source("js.1", 0)).expect("released");
@@ -246,7 +246,7 @@ async fn launch_before_ready_counts_a_read_before_prepare_finishes() {
     let pack = tree.image().packs()[0].id.clone();
     // The fake engine answers a wait it was not told to park as ready.
     tree.wait(&wait).await;
-    let job = served.engine.ensures()[0].job;
+    let job = served.engine.ensures()[0].client;
     assert!(
         served
             .engine

@@ -730,7 +730,7 @@ its answers means to a job, is in `crates/tierstore/docs/operations.md`, "The mo
 
 The mount at `/run/tierstore/fs` is made by the one process, which is `tierstore@a` or
 `tierstore@b`, and every update moves it to the other letter. A unit that needs the mount
-(jobscheduler's agent on a cache node, say) names both letters, in a drop-in of its own:
+(jobscheduler's agent on a build node, say) names both letters, in a drop-in of its own:
 
 ```ini
 [Unit]

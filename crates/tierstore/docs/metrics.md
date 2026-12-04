@@ -136,7 +136,7 @@ The fills that the file system and the S3 front share, and the entries by extent
 | `tierstore_cache_extent_promotions_total` | counter | none | an entry filled to the whole pack and was moved into `obj/` as an ordinary object |
 | `tierstore_cache_extent_evictions_total` | counter | none | an entry was removed by the eviction pass (`tierstore_cache_evictions_total` counts objects only) |
 | `tierstore_cache_extent_flights_refused_total` | counter | none | a request for a range was answered `busy` because 8,192 fills of ranges were running already; a request for a range that is being filled joins that fill and is never refused |
-| `tierstore_cache_pin_edges` | gauge | none | pairs of an owner (a tree of a mount) and a blob it pins, now; not bounded, since a pin refused for the count could leave a blob that a running job needs to be evicted once another owner unpins it |
+| `tierstore_cache_pin_edges` | gauge | none | pairs of an owner (a tree of a mount) and a blob it pins, now; not bounded, since a pin refused for the count could leave a blob that a running client needs to be evicted once another owner unpins it |
 
 ### The cache mode
 
@@ -656,7 +656,7 @@ increase(tierstore_put_ingest_queue_full_total[5m]) > 0
 ### Cache node: request to start
 
 A cache node whose cache has a tree store and serves jobscheduler's mount provider (the
-`mount-provider` interface) times each job from its request to the start of its command, for the
+`mount-provider` interface) times each run from its request to the start of its command, for the
 launch budget of the fetch, cache and serve design (`docs/design/fetch-cache-serve.md`, sections 1
 and 12: under 200 ms, aiming for 100). The family is in the cache's block, with a `# TYPE` line, on
 every process with a cache, and stays at zero on one that serves no provider.
@@ -679,7 +679,7 @@ What it does not count:
 - A run whose `Prepare` this process did not take. This happens when the process started after it, when the run's request was forgotten because 4096 runs were kept at once (the oldest is forgotten first), or when an `fs` report was lost. A report is lost when 1024 reports wait at once, or when the cache is not answering the mount.
 
 A report that waits while the cache is not answering the mount (an update of the node's tierstore) ends its
-span when the node takes it, so such a span is longer than the job's real start.
+span when the node takes it, so such a span is longer than the real start of the run.
 
 The span is on the node's wall clock: a span across a step of the clock back is 0. Fraction of
 runs within the budget, over a day:

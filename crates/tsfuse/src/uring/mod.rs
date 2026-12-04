@@ -59,7 +59,7 @@ pub(crate) const MIN_PAYLOAD: u32 = 8192;
 
 /// How a session uses io_uring (5.2 item 4).
 ///
-/// The defaults serve both deployment profiles of section 21: their cache nodes have 88 possible
+/// The defaults serve both deployment profiles of section 21: their build nodes have 88 possible
 /// CPUs, and a tree mount with `max_pages` 32 (128 KiB payloads, the largest buffered READ, K21)
 /// registers `88 x 5 x (288 B + 128 KiB)`, 55 MiB, within the 64 MiB rule. A mount with
 /// `max_pages` 256 (1 MiB payloads, [`crate::abi::InitConfig::tree`]) registers 88 MiB at depth 1

@@ -93,7 +93,7 @@ impl ClientBudget {
         })
     }
 
-    /// The quantities of 4.3 now: at the active clients (the jobscheduler's hint while fresh,
+    /// The quantities of 4.3 now: at the active clients (the hint of active clients a scheduler sends, while fresh,
     /// else `N`) and the current `P` of the largest size class.
     #[must_use]
     pub fn quantities(&self) -> Quantities {

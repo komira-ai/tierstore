@@ -4,7 +4,7 @@
 //! One [`FetchEngine`] serves demand reads, mount Prepare and S3-front misses. What it does, by
 //! module:
 //! - [`plan`]: part sizing and the grid-relative ramp (4.4).
-//! - [`queue`]: the queue of a class: deficit round robin across jobs, then `(rank, offset)`, and
+//! - [`queue`]: the queue of a class: deficit round robin across clients, then `(rank, offset)`, and
 //!   the active-pack window (4.5).
 //! - [`route`]: which copy serves a part, a retry and a hedge (4.6, 10.6).
 //! - [`baseline`]: the first-byte and network baselines its timeouts are relative to (4.6).

@@ -19,7 +19,7 @@
 //! and the latency of metadata during them, on a file system of its own ([`stormfs`]);
 //! `fsbench storm-report` makes its tables ([`stormrec`]). `fsbench summary` ([`summary`]) puts
 //! the series of several results files in one table. `fsbench dstate-report` reads what a sampler of read-only tools printed on the
-//! cache nodes during a real build ([`dstate`]) and makes its tables ([`dstaterep`]): D state and
+//! build nodes during a real build ([`dstate`]) and makes its tables ([`dstaterep`]): D state and
 //! FUSE waiting under the farm's own jobs.
 //!
 //! The processes speak one line of JSON at a time over their standard streams: a reader says it

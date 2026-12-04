@@ -542,7 +542,7 @@ that first answered for it. File handles are derivable too: `fh` carries the ino
 the backing id (6.4). Lookup counts from `FORGET` are kept only to drop a flattened tree from memory early; a dropped tree
 needed again is flattened again. They are a hint, not a hold: the kernel sends `FORGET` only under memory pressure, so a
 tree kept until its inodes are forgotten stays as long as the process does, and the process grew with every tree any job
-named (the fs process's anonymous memory grew by 2 to 3 GB an hour on the cache nodes, to 40 to 84 GB after one to three days; read from the fs units' memory accounting, not a recorded experiment). So a tree that no run and no
+named (the fs process's anonymous memory grew by 2 to 3 GB an hour on the build nodes, to 40 to 84 GB after one to three days; read from the fs units' memory accounting, not a recorded experiment). So a tree that no run and no
 lookup has attached, and that no request has named for `fs.tree_idle_secs`, also leaves memory at the sweep for idle trees
 whatever the kernel holds of it; a `FORGET` of a tree not in memory changes nothing. A request that names it later reads it again and is answered as before while the tree can be read; a tree gone by then (its root manifest no longer upstream, its placement ended) is `ENOENT`, as after a restart. 6.9 says what this bounds. Sections 7 and 8 stand on this. The layout is a format between releases while a mount
 lives; section 10 says how it is versioned.

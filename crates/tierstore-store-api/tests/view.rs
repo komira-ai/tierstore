@@ -52,7 +52,7 @@ fn view() -> View {
         nodes: vec![
             node(1, Role::Storage, Admin::In, NodeState::Up),
             node(2, Role::Combined, Admin::Drain, NodeState::Up),
-            node(3, Role::Build, Admin::In, NodeState::Up),
+            node(3, Role::Cache, Admin::In, NodeState::Up),
             node(4, Role::Storage, Admin::In, NodeState::Down),
             node(5, Role::Storage, Admin::In, NodeState::Indexing),
             node(6, Role::Storage, Admin::In, NodeState::Suspect),
@@ -66,7 +66,7 @@ fn view() -> View {
 fn only_storage_and_combined_roles_store_data() {
     assert!(Role::Storage.stores());
     assert!(Role::Combined.stores());
-    assert!(!Role::Build.stores());
+    assert!(!Role::Cache.stores());
 }
 
 #[test]
@@ -131,7 +131,7 @@ fn admin_role_and_node_state_serialise_in_lowercase() {
         serde_json::to_string(&Role::Storage).unwrap(),
         "\"storage\""
     );
-    assert_eq!(serde_json::to_string(&Role::Build).unwrap(), "\"build\"");
+    assert_eq!(serde_json::to_string(&Role::Cache).unwrap(), "\"cache\"");
     assert_eq!(serde_json::to_string(&NodeState::Up).unwrap(), "\"up\"");
     assert_eq!(
         serde_json::to_string(&NodeState::Indexing).unwrap(),
@@ -152,7 +152,7 @@ fn lowercase_names_deserialise_and_capitalised_ones_are_refused() {
     );
     assert_eq!(
         serde_json::from_str::<Role>("\"build\"").unwrap(),
-        Role::Build
+        Role::Cache
     );
     assert_eq!(
         serde_json::from_str::<NodeState>("\"down\"").unwrap(),

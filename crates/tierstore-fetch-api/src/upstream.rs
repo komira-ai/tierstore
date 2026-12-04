@@ -11,7 +11,7 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use tierstore_format::ids::{BlockId, DriveId, Generation, NodeId};
 
-use crate::ids::{ByteRange, Class, JobId, PackKey, Rank};
+use crate::ids::{ByteRange, Class, ClientId, PackKey, Rank};
 
 /// The device a source reads from, the unit the per-drive budget of 4.3 charges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -221,8 +221,8 @@ pub struct GetRequest {
     pub generation: Generation,
     /// `x-ts-class`.
     pub class: Class,
-    /// `x-ts-job`.
-    pub job: JobId,
+    /// `x-ts-client` (and `x-ts-job`, the older name, which carries the same value).
+    pub client: ClientId,
     /// `x-ts-rank`.
     pub rank: Rank,
 }
@@ -334,7 +334,7 @@ pub trait Upstream: Send + Sync {
     /// negative cache, before a fill is declared lost (4.6).
     async fn locate(&self, key: &PackKey) -> Result<Located, UpstreamError>;
 
-    /// One part: `range` of the object from `source`, with `If-Match`, class, job and rank.
+    /// One part: `range` of the object from `source`, with `If-Match`, class, client and rank.
     async fn get(&self, req: GetRequest) -> Result<PartResponse, UpstreamError>;
 
     /// Tells the node that served `range` from `source` what the client found.

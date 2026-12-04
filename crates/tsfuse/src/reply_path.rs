@@ -24,7 +24,7 @@
 //! at `offset` needs `1 + ceil((offset % page + len) / page)` of them. Every pipe is sized with
 //! `F_SETPIPE_SZ` for the largest reply of the session at the worst offset before it is used (a
 //! splice into a full pipe moves a short count and the next would block, K17). A server without
-//! `CAP_SYS_RESOURCE` is held to `fs.pipe-max-size` (1 MiB on the cache nodes) and to a per-user
+//! `CAP_SYS_RESOURCE` is held to `fs.pipe-max-size` (1 MiB on the build nodes) and to a per-user
 //! total: where the kernel refuses the size, the next smaller one is asked for, down to the pipe's
 //! default, and a reply that does not fit the pipe it got goes by `pread`. Every splice into a pipe
 //! is `SPLICE_F_NONBLOCK`, so a miscount is a short count (and a `pread` reply), never a blocked

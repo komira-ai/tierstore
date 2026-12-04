@@ -9,7 +9,7 @@ pub const CELL_BYTES: u64 = 1 << CELL_SHIFT;
 /// The budget of the node cache and the constants eviction and admission read.
 ///
 /// Only the budget differs between nodes: on the NOW profile of section 21 it is what the
-/// combined node gives the cache on its SATA boot SSD, on the LATER profile what a cache node
+/// combined node gives the cache on its SATA boot SSD, on the LATER profile what a build node
 /// gives it on its local SSD. The other fields are the constants of the design and the same on
 /// both profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

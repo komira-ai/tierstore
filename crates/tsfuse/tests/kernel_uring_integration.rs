@@ -3,7 +3,7 @@
 //!
 //! What the session must do depends on the node's `fuse.enable_uring`, set at boot (5.2), and each
 //! check says which case it ran:
-//! - **Off** (every cache node today, K10, and CI's runners): the session says
+//! - **Off** (every build node today, K10, and CI's runners): the session says
 //!   [`Fallback::Disabled`], does not ask for `FUSE_OVER_IO_URING`, and serves on `/dev/fuse`: a
 //!   `stat` and a `pread` reach the file system and return its bytes, read by the `/dev/fuse`
 //!   reader.
@@ -197,7 +197,7 @@ impl Mounted {
             return None;
         }
         // A queue costs three descriptors (its ring, its runtime's epoll and wake descriptors),
-        // so a mount on io_uring takes about 3 x 88 on a cache node, and the checks here run in
+        // so a mount on io_uring takes about 3 x 88 on a build node, and the checks here run in
         // parallel: the soft limit is raised to the hard one, as a server's unit does.
         let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
         let _ = rustix::process::setrlimit(

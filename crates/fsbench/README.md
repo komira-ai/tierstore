@@ -1,7 +1,7 @@
 # fsbench
 
 The benchmark of the FUSE layer of `tierstore fs`, and a null file system to hold it against.
-Linux only. Results of a run on a cache node are in
+Linux only. Results of a run on a build node are in
 [`docs/measurements`](../../docs/measurements); their raw records are in [`data`](data).
 
 ## What a run does
@@ -56,7 +56,7 @@ fsbench dstate-report --index <runs.json>
 `docs/design/fetch-cache-serve.md`, 17.1): a row per series of each file, named by the file, with
 the figures the decision rules read, each the median of the runs kept with their least and most.
 
-`dstate-report` makes the tables of a real-build run: D state and FUSE waiting on the cache nodes
+`dstate-report` makes the tables of a real-build run: D state and FUSE waiting on the build nodes
 while the farm's own jobs build named targets (17.1). Nothing of `fsbench` runs on those nodes,
 which serve other work: a sampler of standard read-only tools, run as root over ssh, prints once
 a tick the load, the requests waiting on each FUSE connection, a row per thread in D state, per

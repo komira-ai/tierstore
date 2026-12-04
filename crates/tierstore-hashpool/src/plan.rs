@@ -39,7 +39,7 @@ const PROBE_MAX_CELLS: u64 = 256;
 /// thread beyond either has nothing to run on or nothing to hash). A `core` of zero counts as one
 /// byte per second.
 ///
-/// Today's cache nodes (no SHA-NI, about 0.29 GB/s per core) at the default 500 MB/s get 3
+/// Today's build nodes (no SHA-NI, about 0.29 GB/s per core) at the default 500 MB/s get 3
 /// threads; a core with SHA-NI (about 1.5 GB/s) gets 1.
 #[must_use]
 pub fn hash_threads(target: BytesPerSec, core: BytesPerSec, cpus: NonZeroUsize) -> NonZeroUsize {

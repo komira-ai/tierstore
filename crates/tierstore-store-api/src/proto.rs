@@ -13,7 +13,7 @@
 //! its UTF-8 bytes and is stored as the same bytes.
 
 use serde::{Deserialize, Serialize};
-use tierstore_fetch_api::ids::{Class, JobId, Rank};
+use tierstore_fetch_api::ids::{Class, ClientId, Rank};
 use tierstore_fetch_api::upstream::{DriveSignals, DriveState};
 use tierstore_format::FormatError;
 use tierstore_format::descriptor::StripeDescriptor;
@@ -62,7 +62,10 @@ pub mod route {
 pub mod header {
     /// The fetch class of a GET.
     pub const CLASS: &str = "x-ts-class";
-    /// The job of a GET.
+    /// The client of a GET, the key of its fair share.
+    pub const CLIENT: &str = "x-ts-client";
+    /// The older name of [`CLIENT`], which deployed peers send and read: a GET carries both, with
+    /// the same value.
     pub const JOB: &str = "x-ts-job";
     /// The rank of a GET.
     pub const RANK: &str = "x-ts-rank";
@@ -107,6 +110,14 @@ pub enum ProtoError {
     /// A header's value does not parse.
     #[error("header {0} is malformed")]
     BadHeader(&'static str),
+    /// Two headers that name the same thing carry different values.
+    #[error("headers {first} and {second} name different clients")]
+    ConflictingHeaders {
+        /// The header read first.
+        first: &'static str,
+        /// The header read second.
+        second: &'static str,
+    },
     /// A hex field is not lowercase hex of whole bytes.
     #[error("not lowercase hex")]
     BadHex,
@@ -710,8 +721,8 @@ pub struct GetHeaders {
     pub generation: Option<Generation>,
     /// `x-ts-class`.
     pub class: Class,
-    /// `x-ts-job`.
-    pub job: JobId,
+    /// `x-ts-client`, and the older `x-ts-job`, which carries the same value.
+    pub client: ClientId,
     /// `x-ts-rank`.
     pub rank: Rank,
 }
@@ -722,7 +733,8 @@ impl GetHeaders {
     pub fn encode(&self) -> Headers {
         let mut h = vec![
             (header::CLASS.into(), self.class.header().to_owned()),
-            (header::JOB.into(), self.job.0.to_string()),
+            (header::CLIENT.into(), self.client.0.to_string()),
+            (header::JOB.into(), self.client.0.to_string()),
             (header::RANK.into(), self.rank.0.to_string()),
         ];
         if let Some(g) = self.generation {
@@ -731,8 +743,9 @@ impl GetHeaders {
         h
     }
 
-    /// The fields in a header list; a missing `x-ts-class` is `background`, a missing job or rank
-    /// is 0.
+    /// The fields in a header list; a missing `x-ts-class` is `background`, a missing client or rank
+    /// is 0. The client is read from `x-ts-client` and from the older `x-ts-job`: either alone is
+    /// the client, both must agree, and a malformed one is named.
     pub fn decode(h: &[(String, String)]) -> Result<Self, ProtoError> {
         let class = match get(h, header::CLASS) {
             Some(v) => Class::from_header(v).ok_or(ProtoError::BadHeader(header::CLASS))?,
@@ -746,10 +759,19 @@ impl GetHeaders {
                     .ok_or(ProtoError::BadHeader("if-match"))
             })
             .transpose()?;
+        let named: Option<u64> = opt(h, header::CLIENT)?;
+        let older: Option<u64> = opt(h, header::JOB)?;
+        if named.is_some() && older.is_some() && named != older {
+            return Err(ProtoError::ConflictingHeaders {
+                first: header::CLIENT,
+                second: header::JOB,
+            });
+        }
+        let client = named.or(older);
         Ok(Self {
             generation,
             class,
-            job: JobId(opt(h, header::JOB)?.unwrap_or(0)),
+            client: ClientId(client.unwrap_or(0)),
             rank: Rank(opt(h, header::RANK)?.unwrap_or(0)),
         })
     }

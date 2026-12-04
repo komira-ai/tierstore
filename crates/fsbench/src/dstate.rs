@@ -1,4 +1,4 @@
-//! `fsbench dstate-report`'s input: D state and FUSE waiting on a cache node under a real build,
+//! `fsbench dstate-report`'s input: D state and FUSE waiting on a build node under a real build,
 //! from what the node's own read-only tools printed (`docs/design/fetch-cache-serve.md`, 17.1,
 //! "D-state and FUSE waiting under a real komira build").
 //!

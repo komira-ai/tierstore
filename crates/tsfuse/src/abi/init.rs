@@ -196,7 +196,7 @@ impl InitConfig {
     /// A read-only tree: a tiny `max_write` (the tree is read-only, so the reader's buffers stay
     /// 8 KiB), requests of up to 256 pages (1 MiB, one cell), readahead 128 KiB, and 1024
     /// background requests (the value the mount runs with today; the kernel default of 12
-    /// wedges a busy cache node).
+    /// wedges a busy build node).
     #[must_use]
     pub const fn tree() -> Self {
         Self {

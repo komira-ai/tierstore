@@ -55,7 +55,7 @@ pub struct BudgetConfig {
     /// A drive counts as "with traffic" for the node and client levels while its last answer is
     /// at most this old (one baseline span).
     pub traffic_ms: u64,
-    /// The jobscheduler's hint of active clients is used while it is at most this old (4.3:
+    /// The hint of active clients a scheduler sends is used while it is at most this old (4.3:
     /// 10 s); older or missing, the budget uses `N`.
     pub hint_max_age_ms: u64,
     /// The smallest baseline of a first-byte or queue-wait signal, in milliseconds: an idle

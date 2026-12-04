@@ -16,7 +16,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::future::Either;
 use tierstore_fetch_api::budget::{Observation, Outcome, Permit};
-use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, JobId, Rank};
+use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, Rank};
 use tierstore_fetch_api::upstream::{DriveSignals, DriveState, GetRequest, Source, UpstreamError};
 use tierstore_fetch_api::verify::{CellJob, Verdict, VerifyPriority};
 use tierstore_format::ids::Generation;
@@ -92,7 +92,7 @@ pub(crate) struct Attempt {
     pub generation: Generation,
     pub kind: GetKind,
     pub class: Class,
-    pub job: JobId,
+    pub client: ClientId,
     pub rank: Rank,
     pub permit: Option<Permit>,
     pub tx: mpsc::Sender<Event>,
@@ -189,7 +189,7 @@ impl Attempt {
             range,
             generation,
             class: self.class,
-            job: self.job,
+            client: self.client,
             rank: self.rank,
         };
         let t0 = inner.now();

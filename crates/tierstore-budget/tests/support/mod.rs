@@ -25,7 +25,7 @@ pub const MIB: u64 = 1 << 20;
 /// milliseconds is never inside the cooldown of the decrease before it.
 pub const PAST_COOLDOWN: u64 = 3_001;
 
-/// LATER (21.2): three storage nodes of one NVMe and 15 HDDs at two streams, 31 cache nodes.
+/// LATER (21.2): three storage nodes of one NVMe and 15 HDDs at two streams, 31 build nodes.
 pub fn later() -> Topology {
     Topology {
         cold_drives: 45,

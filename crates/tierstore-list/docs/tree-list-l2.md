@@ -101,7 +101,7 @@ A later writer may set a minor version, write a longer header, use the ignored f
 
 ## What it costs
 
-Measured with the crate's `l2_bench` example (`examples/l2_bench.rs` says how to run it), built for release in the `rust:1.95.0` container on a cache node without SHA extensions (Xeon E5-4669 v4, lightly loaded), each figure of the table below the median of 25 runs from the bytes in memory, two runs of it alike to within 3%.
+Measured with the crate's `l2_bench` example (`examples/l2_bench.rs` says how to run it), built for release in the `rust:1.95.0` container on a build node without SHA extensions (Xeon E5-4669 v4, lightly loaded), each figure of the table below the median of 25 runs from the bytes in memory, two runs of it alike to within 3%.
 
 On the tree of the version 2 measurements of `tierstore`'s `tree-manifest.md` (a komira checkout and the 112 packages of its toolchain: 56,093 entries, 47,468 files, 4.28 GB in 65 packs of 64 MiB, 4,110 cells), read from its saved list with stand-in cell digests:
 

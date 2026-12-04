@@ -33,7 +33,7 @@ interrupt and resend paths). Where upstream v7.0 differs at a cited line, the en
 `include/uapi/linux/fuse.h` is byte-identical to the pinned `crates/tsfuse/abi/fuse.h` (protocol
 7.45).
 
-Facts read on all six cache nodes (read only; nothing was changed on a node):
+Facts read on all six build nodes (read only; nothing was changed on a node):
 
 | Fact | Value on every node |
 |---|---|

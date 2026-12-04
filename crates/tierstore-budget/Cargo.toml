@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "The budget of a tierstore cache node (docs/design/fetch-cache-serve.md, 4.3): per-drive permits, a per-storage-node level and a client ceiling, the quantities of 4.3, the three-level controller on drive-reported signals, the ladders, the demand reserve and the jobscheduler's hint. It implements the frozen `Budget` of tierstore-fetch-api."
+description = "The budget of a tierstore cache node (docs/design/fetch-cache-serve.md, 4.3): per-drive permits, a per-storage-node level and a client ceiling, the quantities of 4.3, the three-level controller on drive-reported signals, the ladders, the demand reserve and the hint of active clients a scheduler sends. It implements the frozen `Budget` of tierstore-fetch-api."
 
 [dependencies]
 # `Budget` is an async trait boxed by async-trait.

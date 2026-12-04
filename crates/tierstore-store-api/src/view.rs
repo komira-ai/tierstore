@@ -30,8 +30,10 @@ pub enum Admin {
 pub enum Role {
     /// A storage node: S3 front, peer service, hot and cold stores.
     Storage,
-    /// A cache node: cache, mount, fetch engine; no durable data.
-    Build,
+    /// A cache node: cache, mount, fetch engine; no durable data. Read from `build` too, the
+    /// name earlier releases wrote.
+    #[serde(alias = "build")]
+    Cache,
     /// Both, in one process (the NOW profile, section 21).
     Combined,
 }

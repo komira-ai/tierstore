@@ -91,7 +91,7 @@ pub enum Observation {
         /// Milliseconds per MiB.
         ms_per_mib: u32,
     },
-    /// The jobscheduler's hint of active clients (`clients_active`; missing or older than 10 s
+    /// A scheduler's hint of active clients (`clients_active`; missing or older than 10 s
     /// means `N`).
     ClientsActive(u32),
 }
