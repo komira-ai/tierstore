@@ -3863,6 +3863,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tierstore-outbox-index"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "tierstore-plan"
 version = "0.1.0"
 dependencies = [
