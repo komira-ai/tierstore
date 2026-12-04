@@ -22,7 +22,7 @@ fn ran(args: &Args, mac: &mut Model) -> (ExitCode, String) {
 fn the_status_is_the_checks() {
     let (status, out) = ran(&args(ROOT), &mut Model::healthy());
     assert_eq!(status, ExitCode::SUCCESS);
-    assert_eq!(out.lines().count(), 10);
+    assert_eq!(out.lines().count(), 13);
     assert!(out.lines().all(|line| line.starts_with("PASS ")), "{out}");
     let (status, out) = ran(&args(ROOT), &mut Model::cannot_mount());
     assert_eq!(status, ExitCode::from(1));

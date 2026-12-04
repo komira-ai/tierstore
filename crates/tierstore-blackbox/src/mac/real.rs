@@ -8,14 +8,15 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use hyper::Method;
 use objstore_s3::s3::fake::FakeS3;
 use rustix::process::{Pid, kill_process};
 
-use super::{Asked, Exit, Mac, Ran, Signal, Started};
+use super::{Asked, Exit, Mac, Ran, Reads, Signal, Started};
 use crate::clock::Stopwatch;
 use crate::provider::{Bounds, Provider, Refusal};
 use crate::start_line::copy;
@@ -31,6 +32,57 @@ pub(crate) struct RealMac {
     provider: Option<(PathBuf, Provider)>,
     /// The node's process, once started.
     node: Option<Child>,
+    /// The readers of the trees, while they read.
+    readers: Option<Readers>,
+}
+
+/// The pause of a reader after a pass that failed, so that a reader of a mount that is gone does
+/// not spin: the passes are counted, never timed.
+const AFTER_A_FAILED_PASS: Duration = Duration::from_millis(100);
+
+/// Readers that read on threads of their own: what stops them, and what they read.
+struct Readers {
+    stop: Arc<AtomicBool>,
+    reads: Arc<Mutex<Reads>>,
+}
+
+impl Readers {
+    /// What they read so far.
+    fn reads(&self) -> Reads {
+        self.reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// The reader `n`: passes over `trees`, from its `n`th on, until `stop`, each counted in `reads`.
+fn read_until(n: usize, trees: &[(Tree, PathBuf)], stop: &AtomicBool, reads: &Mutex<Reads>) {
+    while !stop.load(Ordering::SeqCst) {
+        let fault = (0..trees.len()).find_map(|k| {
+            let (tree, dir) = &trees[(n + k) % trees.len()];
+            tree.check_listing(dir)
+                .and_then(|()| tree.check(dir))
+                .err()
+                .map(|fault| format!("the tree at {}: {fault}", dir.display()))
+        });
+        let failed = fault.is_some();
+        {
+            let mut reads = reads.lock().unwrap_or_else(PoisonError::into_inner);
+            reads.passes[n] += 1;
+            match fault {
+                None => reads.clean[n] += 1,
+                Some(why) => {
+                    reads.clean[n] = 0;
+                    reads.failed += 1;
+                    reads.first_failure.get_or_insert(why);
+                }
+            }
+        }
+        if failed {
+            std::thread::sleep(AFTER_A_FAILED_PASS);
+        }
+    }
 }
 
 impl RealMac {
@@ -51,6 +103,7 @@ impl RealMac {
             began: Stopwatch::start(),
             provider: None,
             node: None,
+            readers: None,
         })
     }
 
@@ -69,7 +122,9 @@ impl RealMac {
 
 impl Drop for RealMac {
     /// A node still running when the check ends is killed: the job ends with no process of it.
+    /// Readers still reading are stopped.
     fn drop(&mut self) {
+        let _ = self.stop_readers();
         if let Some(child) = &mut self.node
             && matches!(child.try_wait(), Ok(None))
         {
@@ -212,8 +267,9 @@ impl Mac for RealMac {
         std::thread::spawn(move || copy(stdout, out, &sent));
         match lines.recv_timeout(within) {
             Ok((line, front)) => {
+                let pid = child.id();
                 self.node = Some(child);
-                Ok(Started { line, front })
+                Ok(Started { line, front, pid })
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _ = child.kill();
@@ -294,6 +350,43 @@ impl Mac for RealMac {
         tree.check_listing(dir)
             .and_then(|()| tree.check(dir))
             .map_err(|fault| format!("the tree at {}: {fault}", dir.display()))
+    }
+
+    fn slow_upstream(&mut self, delay: Duration) {
+        self.upstream.delay_answers(delay);
+    }
+
+    fn start_readers(&mut self, trees: &[(Tree, PathBuf)], readers: usize) {
+        let _ = self.stop_readers();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(Mutex::new(Reads {
+            passes: vec![0; readers],
+            clean: vec![0; readers],
+            ..Reads::default()
+        }));
+        let trees: Arc<[(Tree, PathBuf)]> = trees.into();
+        for n in 0..readers {
+            let (stop, reads, trees) = (Arc::clone(&stop), Arc::clone(&reads), Arc::clone(&trees));
+            // Never joined: a reader blocked in a read of a mount whose server does not answer
+            // ends with the process.
+            std::thread::spawn(move || read_until(n, &trees, &stop, &reads));
+        }
+        self.readers = Some(Readers { stop, reads });
+    }
+
+    fn reads(&mut self) -> Reads {
+        self.readers
+            .as_ref()
+            .map(Readers::reads)
+            .unwrap_or_default()
+    }
+
+    fn stop_readers(&mut self) -> Reads {
+        let Some(readers) = self.readers.take() else {
+            return Reads::default();
+        };
+        readers.stop.store(true, Ordering::SeqCst);
+        readers.reads()
     }
 
     fn now(&self) -> Duration {

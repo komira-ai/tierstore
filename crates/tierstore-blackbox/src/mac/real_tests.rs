@@ -181,6 +181,65 @@ fn a_tree_is_listed_and_read() {
     );
 }
 
+/// Asserts that readers read every tree they were given, again and again, every pass whole and
+/// counted per reader, until they are stopped, which gives what they read and leaves none; that
+/// a reader of a directory that is not its tree fails every pass, naming the first failure; that
+/// readers started again stop the ones before; that a check that ends with readers reading stops
+/// them; and that the upstream made slow, and fast again, still takes the trees' objects.
+#[test]
+fn readers_read_the_trees_until_they_are_stopped() {
+    let dir = TestDir::under(std::env::temp_dir(), "mac-check-readers");
+    let mut mac = mac();
+    let (one, two) = (
+        Tree::new("mac-check-a", 4, 64).unwrap(),
+        Tree::new("mac-check-b", 3, 64).unwrap(),
+    );
+    let (at_one, at_two) = (dir.path().join("a"), dir.path().join("b"));
+    one.lay_out(&at_one);
+    two.lay_out(&at_two);
+    assert_eq!(mac.reads(), Reads::default());
+    assert_eq!(mac.stop_readers(), Reads::default());
+
+    let trees = [(one.clone(), at_one.clone()), (two, at_two)];
+    mac.start_readers(&trees, 3);
+    let none = Reads::default();
+    // Waited for by the passes the readers count, never by a time.
+    while !mac.reads().again_since(&none, 2) {
+        std::thread::yield_now();
+    }
+    let reads = mac.stop_readers();
+    assert!(reads.again_since(&none, 2), "{reads:?}");
+    assert_eq!(reads.passes.len(), 3);
+    assert_eq!(reads.passes, reads.clean);
+    assert_eq!((reads.failed, reads.first_failure), (0, None));
+    assert_eq!(mac.reads(), Reads::default());
+
+    let missing = dir.path().join("missing");
+    mac.start_readers(&[(one.clone(), missing.clone())], 2);
+    while mac.reads().failed < 4 {
+        std::thread::yield_now();
+    }
+    let failing = mac.reads();
+    assert_eq!(failing.clean, [0, 0]);
+    let first = failing.first_failure.unwrap();
+    assert!(
+        first.starts_with(&format!("the tree at {}: ", missing.display())),
+        "{first}"
+    );
+    // Started again: the readers before are stopped, and the new ones count from nothing.
+    mac.start_readers(&[(one, at_one)], 1);
+    let fresh = mac.reads();
+    assert_eq!(fresh.failed, 0);
+    assert_eq!(fresh.passes.len(), 1);
+
+    mac.slow_upstream(Duration::from_millis(1));
+    mac.put("build-cas", "cas/slow", b"bytes").unwrap();
+    mac.slow_upstream(Duration::ZERO);
+    mac.put("build-cas", "cas/fast", b"bytes").unwrap();
+    // The check ends with the reader reading: it is stopped.
+    drop(mac);
+}
+
 /// Asserts that the ids are the process's effective user and group, and that the clock moves
 /// forward and a pause of nothing returns.
 #[test]
@@ -240,6 +299,7 @@ fn a_node_is_started_signalled_and_stopped() {
             line: "tierstore 0.3.230 listen=127.0.0.1:49152 mode=read-cache args=--config /c.toml"
                 .to_owned(),
             front: "127.0.0.1:49152".to_owned(),
+            pid: mac.node.as_ref().unwrap().id(),
         }
     );
     assert_eq!(mac.ended(), None);

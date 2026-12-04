@@ -304,3 +304,49 @@ fn a_file_whose_changed_table_is_not_a_table_is_refused() {
     let started: Table = text.parse().unwrap();
     assert!(started["interface"][2]["params"].get("nfs").is_none());
 }
+
+/// Asserts that the node file with another mount point has it at both the `fs` interface and the
+/// mount provider, every other key as it was, and a layout with that mount point and without the
+/// old one among the directories the check makes; and that a file that is not TOML, or has not
+/// both interfaces, is refused naming it.
+#[test]
+fn a_file_with_another_mount_point_moves_both_interfaces() {
+    let (text, layout) = derived(FARM).unwrap();
+    let point = Path::new("/private/var/empty");
+    let (moved, moved_layout) = with_mount_point(&text, &layout, point).unwrap();
+    let mut file: Table = moved.parse().unwrap();
+    let mut was: Table = text.parse().unwrap();
+    for n in 1..3 {
+        assert_eq!(
+            file["interface"][n]["params"]["mountpoint"].as_str(),
+            Some("/private/var/empty")
+        );
+        let params = |table: &mut Table| {
+            table["interface"][n]["params"]
+                .as_table_mut()
+                .unwrap()
+                .remove("mountpoint")
+        };
+        params(&mut file);
+        params(&mut was);
+    }
+    assert_eq!(file, was);
+    assert_eq!(
+        moved_layout,
+        Layout {
+            mountpoint: point.to_owned(),
+            dirs: layout.dirs[1..].to_vec(),
+            ..layout.clone()
+        }
+    );
+
+    assert_eq!(
+        with_mount_point("[[x", &layout, point).unwrap_err(),
+        "the node file is not TOML: unclosed array table, expected `]]`"
+    );
+    let without = "[[interface]]\ntype = \"fs\"\n[interface.params]\nmountpoint = \"/m\"\n[[interface]]\ntype = \"s3\"\n";
+    assert_eq!(
+        with_mount_point(without, &layout, point).unwrap_err(),
+        "the node file has no [[interface]] of type \"fs\" and \"mount-provider\" with params"
+    );
+}

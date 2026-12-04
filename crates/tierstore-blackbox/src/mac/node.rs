@@ -37,6 +37,9 @@ pub(crate) const BUDGET: &str = "2GiB";
 /// The cache budget of the file of the config update.
 pub(crate) const UPDATED_BUDGET: &str = "3GiB";
 
+/// The cache budget of the file of the config update under load.
+pub(crate) const LOADED_BUDGET: &str = "4GiB";
+
 /// The proxy id of the node.
 pub(crate) const PROXY_ID: &str = "tierstore-cache-mac-check";
 
@@ -157,6 +160,45 @@ pub(crate) fn derive(
             ));
         }
     }
+    Ok((file.to_string(), layout))
+}
+
+/// The node file `text` (as [`derive`] made it) with the mount point of its `fs` interface and of
+/// its mount provider set to `point`, a directory outside the check's directory that the node
+/// does not write below (it makes the mount point only where it is not a directory yet), and
+/// its [`Layout`] `layout` with that mount point, and without it among the directories the check
+/// makes.
+///
+/// # Errors
+/// A file that is not TOML or has no such interface: a sentence naming it.
+pub(crate) fn with_mount_point(
+    text: &str,
+    layout: &Layout,
+    point: &Path,
+) -> Result<(String, Layout), String> {
+    let mut file: Table = text
+        .parse()
+        .map_err(|why: toml::de::Error| format!("the node file is not TOML: {}", why.message()))?;
+    let mut moved = 0;
+    for interface in interfaces(&mut file) {
+        let kind = interface.get("type").and_then(Value::as_str);
+        if !matches!(kind, Some("fs" | "mount-provider")) {
+            continue;
+        }
+        if let Some(params) = interface.get_mut("params").and_then(Value::as_table_mut) {
+            params.insert("mountpoint".to_owned(), path_value(point));
+            moved += 1;
+        }
+    }
+    if moved != 2 {
+        return Err(
+            "the node file has no [[interface]] of type \"fs\" and \"mount-provider\" with params"
+                .to_owned(),
+        );
+    }
+    let mut layout = layout.clone();
+    let was = std::mem::replace(&mut layout.mountpoint, point.to_owned());
+    layout.dirs.retain(|dir| *dir != was);
     Ok((file.to_string(), layout))
 }
 
