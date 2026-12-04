@@ -441,3 +441,50 @@ async fn a_release_that_fails_fails_the_way_only_for_the_jobs_source() {
         out.notes
     );
 }
+
+/// Asserts that a Release of the source asked for during the hand-over that fails is noted, and
+/// fails nothing: the way passes, and the note names the source and the refusal.
+#[tokio::test]
+async fn a_release_of_the_source_asked_during_the_hand_over_that_fails_is_noted() {
+    let (out, _) = handed(|model| {
+        let refusal = unavailable("gone");
+        model
+            .next
+            .push_back(("release", "js.switch-during-0", refusal));
+    })
+    .await;
+    assert!(out.passed(), "{:?}", out.failures);
+    let note = "hand-over: the Release of js.switch-during-0: Unavailable: gone".to_owned();
+    assert!(out.notes.contains(&note), "{:?}", out.notes);
+}
+
+/// Asserts the model's side of a hand-over and of its provider's socket: a hand-over from `b`
+/// starts `a` beside it; the socket takes a connection while the node lives and has its `fs`,
+/// outside a hand-over even when a hand-over would leave a gap, and none once it has no `fs` or
+/// is dead.
+#[tokio::test]
+async fn the_model_hands_over_from_either_unit_and_its_socket_listens_while_it_serves() {
+    use crate::rig::Rig as _;
+
+    let mut model = Model::healthy();
+    assert!(model.socket_listens());
+    model.handover_gap = true;
+    assert!(
+        model.socket_listens(),
+        "a gap shows only during a hand-over"
+    );
+    model.handover_gap = false;
+    model.running = vec!['b'];
+    assert_eq!(
+        model.begin_hand_over().await,
+        Ok("the model started a".to_owned())
+    );
+    assert_eq!(model.running, ['b', 'a']);
+    model.no_fs = true;
+    assert!(!model.socket_listens(), "no fs, no socket");
+    model.no_fs = false;
+    model.full_kills = true;
+    model.fill_disk().unwrap();
+    assert!(model.mount(&source_of("dies", 0)).await.is_err());
+    assert!(!model.socket_listens(), "a dead node has no socket");
+}
