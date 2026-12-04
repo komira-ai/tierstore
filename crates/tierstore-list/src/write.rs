@@ -15,14 +15,25 @@ use crate::layout::{
 /// (design 6.1), defined beside the other bits of the record in `tierstore-fetch-api`.
 pub use tierstore_fetch_api::list::PACK_SHARED;
 
-/// The prefix of the key of a tree's L2 sidecar: `cas/l2/<id>`, where `cas/l/<id>` is the key of
-/// the version 2 list the tree is named by.
+/// The prefix of the key of a tree's L2 sidecar under the default folder `cas/`: `cas/l2/<id>`,
+/// where `cas/l/<id>` is the key of the version 2 list the tree is named by. A node whose folder
+/// of objects named by their hash is another (`[content_addressed] prefix`) names the sidecar with
+/// [`sidecar_key_under`].
 pub const SIDECAR_PREFIX: &str = "cas/l2/";
 
-/// The key of the L2 sidecar of the tree whose version 2 list is `cas/l/<tree_id>`.
+/// The key of the L2 sidecar of the tree whose version 2 list is `cas/l/<tree_id>`: the key
+/// [`sidecar_key_under`] gives under the default folder `cas/`.
 #[must_use]
 pub fn sidecar_key(tree_id: &[u8; 32]) -> String {
-    format!("{SIDECAR_PREFIX}{}", hex(tree_id))
+    sidecar_key_under("cas/", tree_id)
+}
+
+/// The key of the L2 sidecar of the tree whose version 2 list is `<prefix>l/<tree_id>`:
+/// `<prefix>l2/<tree_id>`. `prefix` is the folder of the objects named by their hash, ending in
+/// `/` (`cas/` by default).
+#[must_use]
+pub fn sidecar_key_under(prefix: &str, tree_id: &[u8; 32]) -> String {
+    format!("{prefix}l2/{}", hex(tree_id))
 }
 
 /// The cells of a pack: its size and the SHA-256 of each 1 MiB of it, the last cell short.

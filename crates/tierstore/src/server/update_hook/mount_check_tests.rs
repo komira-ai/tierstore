@@ -19,6 +19,7 @@ fn shape() -> ProviderShape {
         socket: PathBuf::from(FAKE_SOCKET),
         mountpoint: PathBuf::from(FAKE_MOUNT),
         nfs: None,
+        content: crate::ContentAddressed::default(),
     }
 }
 

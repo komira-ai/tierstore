@@ -31,6 +31,7 @@ tierstore_model["tierstore-model"]
 tierstore_mount_client["tierstore-mount-client"]
 tierstore_mount_server["tierstore-mount-server"]
 tierstore_node["tierstore-node"]
+tierstore_outbox_index["tierstore-outbox-index"]
 tierstore_plan["tierstore-plan"]
 tierstore_store_api["tierstore-store-api"]
 tierstore_testkit["tierstore-testkit"]
@@ -346,11 +347,21 @@ A library in `crates/tierstore-mount-server`.
 
 ## tierstore-node
 
-The `tierstore` node with the `server` feature on (Cargo.toml says why this crate exists): forwards to the entry point of `crates/tierstore`.
+The `tierstore` node with the `server` feature on (Cargo.toml says why this crate exists): forwards to the entry point of `crates/tierstore`, with its global allocator (`tierstore::server::heap`).
 
 A binary in `crates/tierstore-node`.
 
 - Depends on: `tierstore`
+- Its tests also depend on: none
+- Used by: none
+
+## tierstore-outbox-index
+
+The write-behind outbox's index (`docs/design/ack-levels.md`, sections 6.3 and 7.3; slice 2 of section 16): the outbox's records that have not passed, in memory and ordered by key, with tombstones, the `max_records` bound, and which lane files are freed and which are compacted.
+
+A library in `crates/tierstore-outbox-index`.
+
+- Depends on: none
 - Its tests also depend on: none
 - Used by: none
 

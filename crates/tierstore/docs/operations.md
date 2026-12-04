@@ -536,6 +536,7 @@ A job that holds no key reads its objects with presigned GET URLs. The service t
 
 ## Not in a release yet
 
+- **The heap allocator**: the binary allocates with mimalloc instead of glibc's `malloc`, so memory a read freed goes back to the kernel within seconds (mimalloc's purge delay is 1 s), from whichever thread freed it, and a node's resident memory falls again after a burst of reads; with glibc it rose with every burst and stayed. `/metricz` shows the bytes the allocator has committed, `tierstore_heap_resident_bytes` (see [the heap](metrics.md#the-heap)); there is no gauge of the bytes allocated, which a release build of mimalloc does not count. It needs no setting of tierstore's and no `GLIBC_TUNABLES`.
 - **The pool of the file system's fills** of a build node (`local_cache.fill_socket_concurrency` and `fill_socket_wait`; see [fills for the file system](operations.md#fills-for-the-file-system)), with `local_cache.fill_socket` read and ignored and no `fill.sock` in the state directory. A storage node with a cache takes them too, from its cache with its own proxy as the upstream.
 - **The virtual build file system** (see [the virtual build file system](operations.md#the-virtual-build-file-system)): the `fs` interface and its params, and the pin requests of the file system's calls of the cache.
 - **Waiting for a put slot** A put over `server.max_concurrent_puts` waits for a slot, the slots shared fairly between the clients that wait, and is answered 503 `SlowDown` only once `server.put_permit_wait` (15 s) passes with no slot freed.

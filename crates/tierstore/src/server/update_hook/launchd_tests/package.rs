@@ -37,7 +37,7 @@ use std::time::Duration;
 use tierstore_testkit::dir::{SHORT_ROOT, TestDir};
 
 use super::fake::{assert_failed, assert_ok};
-use super::package_provider::{Arranged, FILE_FRONT, PackageProvider, SOCKET};
+use super::package_provider::{Arranged, FILE_FRONT, PackageProvider, SOCKET, node_content};
 use crate::server::build_info::{config_gauge, gauge};
 use crate::server::provider::check::WITHOUT_SIDECAR;
 use crate::server::update_hook::launchd::{Package, run_step_with};
@@ -766,7 +766,10 @@ fn a_farm_mac_whose_provider_refuses_a_tree_fails_verify_and_rolls_back() {
         "{said}"
     );
     assert!(
-        said.ends_with(&format!("no tree list at {}", WITHOUT_SIDECAR.key())),
+        said.ends_with(&format!(
+            "no tree list at {}",
+            WITHOUT_SIDECAR.key_in(&node_content())
+        )),
         "{said}"
     );
     assert!(!mac.record().has(Marker::Verified));
