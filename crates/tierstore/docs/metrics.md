@@ -350,6 +350,24 @@ another generation, and the budget's ceiling, parts in flight and reason are cop
 the page is read; the evictor counts into its families as it runs. A family no part of this
 release counts into yet stays at 0.
 
+Before those families, the path shows its pool of read buffers: the buffers a GET of the S3 front
+reads the cells of a large object into from disk, `local_cache.read_buffers` of them (128 by
+default, two to a GET). A GET takes its two when it reads its first cell and gives them back when
+its body is done; a GET that finds fewer free waits for them, as long as it takes, and is never
+refused for want of one.
+
+| name | type | labels | what it says |
+|---|---|---|---|
+| `tierstore_cache_read_buffer_waits_total` | counter | none | the GETs that found too few buffers of the pool free and waited for theirs |
+| `tierstore_cache_read_buffers_in_use` | gauge | none | the buffers of the pool held now by GETs, at most `local_cache.read_buffers` |
+
+GETs that have waited for read buffers in the last ten minutes: raise `local_cache.read_buffers`
+if they are many and the node has the memory (1 MiB a buffer).
+
+```promql
+increase(tierstore_cache_read_buffer_waits_total[10m]) > 0
+```
+
 ### v1: changes in the next release
 
 The series of "The cache-node cache (v1)" above change as follows, and the cache gains the series
@@ -978,9 +996,9 @@ increase(tierstore_fs_tree_list_over_cap_total[1h]) > 0
 
 ### Cache node: the maps and permits of the file system core
 
-`tierstore fs` bounds three more of what it keeps by construction: the directories above the fs
-locations that lookups found, the counts of the reads of each tree that its log line says, and the
-reads of trees of manifests that run at once. The mount reports them at each look for idle trees,
+`tierstore fs` bounds more of what it keeps by construction: the directories above the fs
+locations that lookups found, the buffers it reads the replies to READ into, the counts of the
+reads of each tree that its log line says, and the reads of trees of manifests that run at once. The mount reports them at each look for idle trees,
 with a `# TYPE` line on every process with a cache and no series until a mount reports; the node
 adds what each process's totals grew by since its previous report, as for the tree lists, and keeps
 at most 64 mounts. A report that was lost makes a gauge up to a minute old.
@@ -989,6 +1007,8 @@ at most 64 mounts. A report that was lost makes a gauge up to a minute old.
 |---|---|---|---|
 | `tierstore_fs_known_dirs` | gauge | `mount`: the mount's id | the directories above the fs locations the core holds the paths of, at most 65536 |
 | `tierstore_fs_known_dirs_cleared_total` | counter | `mount` | the times the map of directories was cleared at its bound; a path is found again from the locations there are |
+| `tierstore_fs_read_buffer_waits_total` | counter | `mount` | the READs of a file of the cache that found no buffer of the pool free and waited for one; a READ is never refused for want of one |
+| `tierstore_fs_read_buffers_in_use` | gauge | `mount` | the buffers of the pool held now by READs, from the read of the file to the reply, at most `fs.read_buffers` |
 | `tierstore_fs_tree_read_counts` | gauge | `mount` | the trees the core counts the reads of, at most 65536 |
 | `tierstore_fs_tree_read_counts_cleared_total` | counter | `mount` | the times the map of read counts was cleared at its bound; a tree whose count was cleared is said to be read for the first time |
 | `tierstore_fs_tree_reads_running` | gauge | `mount` | the reads of trees of manifests that run now, at most 32 |

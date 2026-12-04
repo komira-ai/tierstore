@@ -122,6 +122,7 @@ pub(super) struct Params {
     pub reattach_concurrency: Option<u32>,
     pub tree_idle_secs: Option<u64>,
     pub tree_list_ram_bytes: Option<u64>,
+    pub read_buffers: Option<u32>,
     pub nfs: Option<Strict<NfsTable>>,
     pub put: Option<Strict<PutTable>>,
     // Keys of the two-process layout's `[fs]` table that are not params, each refused by name with why, whatever its value.

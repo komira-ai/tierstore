@@ -125,6 +125,7 @@ fn parts(root: &Path, budget: u64, legacy: &Path, upstream: &Arc<FakeUpstream>) 
         tags: None,
         disk: disk(1 << 40, 1 << 39),
         free_floor: 10,
+        read_buffers: super::READ_BUFFERS,
     }
 }
 

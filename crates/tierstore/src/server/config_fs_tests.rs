@@ -193,7 +193,8 @@ handoff_wait = "40s"
 recover_wait = "50s"
 reattach_concurrency = 4
 tree_idle_secs = 60
-tree_list_ram_bytes = 8192"#;
+tree_list_ram_bytes = 8192
+read_buffers = 3"#;
 
 /// The `nfs` sub-table both say, none at its default.
 const SAME_NFS: &str = r#"listen = "127.0.0.1:12050"
@@ -241,6 +242,7 @@ fn an_fs_interface_makes_the_settings_the_params_make() {
     let got = fs_of(&[s3(), fs(&params)], &node);
     assert_eq!(got, want);
     assert_eq!(got.cache_path, PathBuf::from("/var/lib/tierstore-cache"));
+    assert_eq!(got.read_buffers, 3);
     assert_eq!(got.put.is_some(), cfg!(target_os = "linux"));
 
     let want = from_table("client_group = \"builders\"\nowner = \"1000:1001\"\n");
@@ -640,6 +642,7 @@ fn the_fs_params_and_the_other_types_params_are_apart() {
         "reattach_concurrency = 1",
         "tree_idle_secs = 1",
         "tree_list_ram_bytes = 4096",
+        "read_buffers = 1",
         "nfs = {}",
         "put = {}",
         "fill_socket = \"/f.sock\"",

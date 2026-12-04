@@ -144,6 +144,8 @@ pub(crate) struct StackParts {
     pub disk: Arc<dyn Disk>,
     /// The percent of the file system of `root` the evictor keeps free (`local_cache.free_floor`).
     pub free_floor: u8,
+    /// The buffers of the pool the S3 front reads present cells into (`local_cache.read_buffers`).
+    pub read_buffers: usize,
 }
 
 /// The read path, running (see the module).
@@ -211,6 +213,7 @@ pub(in crate::server) fn for_cache_node(
         tags: Some(tags),
         disk: disk.clone(),
         free_floor: settings.cache.free_floor,
+        read_buffers: settings.cache.read_buffers,
     })?;
     cache.route_large(stack.large());
     cache.serve_trees(stack.served());
@@ -435,7 +438,10 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         store: entries.clone(),
         holder: FRONT,
     });
-    let large = Arc::new(large.with_tags(parts.tags));
+    let large = large
+        .with_tags(parts.tags)
+        .with_read_buffers(parts.read_buffers);
+    let large = Arc::new(large);
     large.export(Arc::new(exported));
     let evicting = Arc::new(Evicting {
         root: parts.root,

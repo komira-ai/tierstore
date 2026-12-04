@@ -337,6 +337,7 @@ One cache entry: the cells of one pack (server side).
 - `touch`: Records a use at `now_ms` of the 16-cell `group`: `last_use = max(last_use, now_ms)` and the group's touch epoch (the `u32` of the state page, `crate::page::epoch_of`) becomes the epoch of the new `last_use`, which is `now_ms / 1000` truncated to a `u32` when the clock does not go back.
 - `touch_epoch`: The touch epoch of `group` (0 until it is touched), or `None` outside the pack.
 - `read_cell`: The bytes of `cell` as they are on disk (the cell's length: the last cell of a pack may be shorter), so a `recheck` cell can be re-hashed (section 8).
+- `read_cell_into`: Reads the bytes of `cell` into the start of `buf` under the rules of `read_cell`, and gives their number, the cell's length.
 - `fds`: The descriptors `open-pack` sends: the data file and the sealed state memfd.
 - `hold`: Takes a hold for `holder` (a refcount per holder; 7).
 - `release`: Drops `holder`'s hold; whether it held one.
