@@ -7,7 +7,7 @@ use crate::ContentAddressed;
 use super::{
     CacheConfig, FILL_CHUNK, FILL_SOCKET_CONCURRENCY, FILL_SOCKET_WAIT, FORGET_LIMIT,
     KEEP_DEADLINE, KEEP_WAIT, LOCK_INTERVAL, MAX_CONCURRENT_FILLS, MAX_CONCURRENT_KEEPS,
-    PASS_INTERVAL, SCRUB_TICK, WHOLE_FILL_LIMIT, keep, listing, percent_of,
+    PASS_INTERVAL, SCRUB_TICK, WHOLE_FILL_LIMIT, keep, large, listing, percent_of,
 };
 
 impl CacheConfig {
@@ -30,6 +30,7 @@ impl CacheConfig {
             fill_socket_concurrency: FILL_SOCKET_CONCURRENCY,
             fill_socket_wait: FILL_SOCKET_WAIT,
             max_concurrent_keeps: MAX_CONCURRENT_KEEPS,
+            read_buffers: large::READ_BUFFERS,
             keep_wait: KEEP_WAIT,
             keep_deadline: KEEP_DEADLINE,
             keep_queue_bytes: keep::KEEP_QUEUE_BYTES,

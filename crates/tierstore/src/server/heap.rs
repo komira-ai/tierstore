@@ -19,10 +19,12 @@
 //!
 //! A binary installs the allocator with [`global_allocator!`](crate::global_allocator): the
 //! node's two binaries (`crates/tierstore`'s `tierstore` and `crates/tierstore-node`'s) and the
-//! tests of the heap do. The library does not install it itself, so a program that links two
-//! copies of it (the compatibility tests link earlier releases beside this one) or wants another
-//! allocator can, as a program may have one global allocator only. In a program that has not
-//! installed it the gauge reads what mimalloc has committed for its own statistics alone.
+//! integration test of the heap do; the crate's unit tests run it behind the counters of their
+//! allocations (`allocations_testing`). The library does not install it itself, so a program
+//! that links two copies of it (the compatibility tests link earlier releases beside this one) or
+//! wants another allocator can, as a program may have one global allocator only. In a program
+//! that has not installed it the gauge reads what mimalloc has committed for its own statistics
+//! alone.
 
 /// The global allocator of a `tierstore` process, mimalloc.
 pub use mimalloc::MiMalloc as Allocator;
