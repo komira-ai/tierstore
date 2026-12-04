@@ -14,7 +14,6 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::super::object_key;
 use super::{Limits, MOST_TREE_FILLS, TreeFillError, TreeFilled};
 use crate::server::local_cache::FillError;
 use crate::server::local_cache::manifest_path;
@@ -23,7 +22,12 @@ use crate::tree_manifest::{
     MAX_DEPTH, MAX_ENTRIES, TreeDigest, TreeEntry, TreeError, flatten_in_waves,
 };
 use crate::tree_manifest_tests::{dir, file, manifest};
-use crate::{Backend as _, Op};
+use crate::{Backend as _, ContentAddressed, Op};
+
+/// The key of the object named by `hex` under the default folder.
+fn object_key(hex: &str) -> String {
+    ContentAddressed::default().object_key(hex)
+}
 
 /// More time than any test takes: what a fill that must not run out is given.
 const LONG: Duration = Duration::from_secs(600);

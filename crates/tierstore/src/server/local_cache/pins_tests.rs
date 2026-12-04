@@ -295,7 +295,7 @@ async fn a_release_without_pins_starts_on_a_cache_with_a_pins_file() {
         br#"{"trees":[],"future":1}"#.to_vec(),
     ] {
         std::fs::write(root.join("pins"), &text).unwrap();
-        let scanned = layout::scan(root).unwrap();
+        let scanned = layout::scan(root, &crate::ContentAddressed::default()).unwrap();
         assert_eq!((scanned.found.len(), scanned.discarded), (2, 0));
         assert_eq!(layout::read_only_scan(root).found.len(), 2);
         assert_eq!(layout::clear_stage(root).unwrap(), 0);

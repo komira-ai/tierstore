@@ -103,6 +103,12 @@ pub(super) struct InProcess {
 }
 
 impl InProcess {
+    /// The first part of the key of an object named by its hash, `<prefix>l/`, under the cache's
+    /// folder of them (`[content_addressed]`): a file with no pack is the object of its blob there.
+    pub(super) fn objects(&self) -> &str {
+        self.cache.config().content_addressed.objects()
+    }
+
     /// The requests of a core to `cache` and `trees`, whose work runs on `runtime`, each waiting
     /// at most `fetch_timeout`; the pauses between the core's tries are taken by `pause` (a sleep,
     /// but in a test).
@@ -226,7 +232,7 @@ impl InProcess {
         self.fetch_timeout
     }
 
-    /// Puts the whole object `cas/l/<sha256>` in the cache, answered by `until`.
+    /// Puts the whole object `<prefix>l/<sha256>` in the cache, answered by `until`.
     ///
     /// # Errors
     /// The words of the fill's failure, or that it was not answered in time.

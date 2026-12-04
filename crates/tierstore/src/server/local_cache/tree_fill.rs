@@ -58,8 +58,8 @@ use crate::tree_manifest::{
 
 use super::super::FILL_SOCKET_CONCURRENCY;
 use super::super::attaches::Via;
-use super::super::layout::{data_path, name_of};
-use super::{FillError, LocalCache, object_key};
+use super::super::layout::{data_path, name_in};
+use super::{FillError, LocalCache};
 
 /// The most descents of trees the node runs at once. A descent holds the digests of the tree it
 /// has seen and up to [`FILL_SOCKET_CONCURRENCY`] (16) manifests of up to [`MAX_MANIFEST_BYTES`]
@@ -341,7 +341,11 @@ impl LocalCache {
         root: bool,
     ) -> Result<Option<(Met, bool)>, TreeFillError> {
         let hex = digest.to_string();
-        let held = self.inner.present(&name_of(&object_key(&hex))).await;
+        let content = &self.inner.config.content_addressed;
+        let held = self
+            .inner
+            .present(&name_in(content, &content.object_key(&hex)))
+            .await;
         if held && !root {
             return Ok(None);
         }

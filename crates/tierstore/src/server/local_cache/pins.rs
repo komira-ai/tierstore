@@ -8,7 +8,7 @@
 //! holds it.
 //!
 //! - [`LocalCache::pin`] pins the blobs, named by the SHA-256 of their bytes: the blob a fill for
-//!   a tree kept and the object `cas/l/<sha256>` are one entry, named by the digest. A blob the
+//!   a tree kept and the object `<prefix>l/<sha256>` are one entry, named by the digest. A blob the
 //!   cache does not hold is not pinned (it is counted as absent: the caller
 //!   pins it again once it has been read). A pin that would take the pinned bytes over
 //!   [`CacheConfig::pin_limit`], or that would add a pair of an owner and a blob past

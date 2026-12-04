@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::super::layout::name_of;
+use super::super::layout::name_in;
 use super::super::pin_set::{Owner, TREE_MOUNT};
 use super::super::{LocalCache, PinAnswer, locked};
 use super::budget::records_heap;
@@ -169,10 +169,11 @@ impl Shared {
     /// Pins the packs of `tree` for it, as far as the cache holds them and the limit allows. A
     /// cache that is read-only pins nothing.
     pub(super) fn pin(&self, tree: &TreeInfo) -> PinAnswer {
+        let content = &self.cache.inner.config.content_addressed;
         let names: Vec<String> = tree
             .packs()
             .into_iter()
-            .map(|pack| name_of(pack).hex)
+            .map(|pack| name_in(content, pack).hex)
             .collect();
         let owner = tree.root.to_string();
         self.cache
