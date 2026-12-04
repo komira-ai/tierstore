@@ -14,6 +14,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use crate::ContentAddressed;
+use crate::server::config_load::content::content_addressed_of;
 use crate::server::provider::DEFAULT_MOUNTPOINT as PROVIDER_DEFAULT_MOUNTPOINT;
 use crate::server::treefs::{
     DEFAULT_CONTROL_SOCKET, DEFAULT_MOUNTPOINT, DEFAULT_NFS_LISTEN, DEFAULT_RUNTIME_DIR,
@@ -107,6 +109,9 @@ pub(in crate::server) struct ProviderShape {
     /// The NFS front of the node's `fs` interface, on a node whose check reads its trees from it
     /// (a Mac); `None`: the trees are read through the mount.
     pub(in crate::server) nfs: Option<SocketAddr>,
+    /// The folder and hash of the objects named by their hash (`[content_addressed]`): the check's
+    /// trees are named under it, as the node's provider takes a ref.
+    pub(in crate::server) content: ContentAddressed,
 }
 
 /// The `mount-provider` interface of the file whose text is `text`: `None` for a file with none
@@ -131,6 +136,7 @@ pub(super) fn provider_interface(text: &str) -> Result<Option<ProviderShape>, St
         socket: path("socket", None)?,
         mountpoint: path("mountpoint", Some(PROVIDER_DEFAULT_MOUNTPOINT))?,
         nfs: None,
+        content: content_addressed_of(text)?,
     }))
 }
 
@@ -172,6 +178,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{FsShape, ProviderShape, fs_interface, has_provider, provider_interface};
+    use crate::ContentAddressed;
 
     fn shape(mountpoint: &str, control_socket: &str, runtime_dir: &str) -> FsShape {
         FsShape {
@@ -287,6 +294,7 @@ mod tests {
             socket: PathBuf::from(socket),
             mountpoint: PathBuf::from(mountpoint),
             nfs: None,
+            content: ContentAddressed::default(),
         };
         assert_eq!(
             provider_interface(&entry("params = { socket = \"/var/p.sock\" }\n")),

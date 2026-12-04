@@ -90,6 +90,7 @@ use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics
 use super::committed::{Committed, Wake};
 use super::upstream::S3Upstream;
 use super::{LargeObjects, LargeParts, TagOf};
+use crate::ContentAddressed;
 use crate::server::build_info::VERSION;
 use crate::server::cache_cli::upstream_flags;
 use crate::server::cli::{Error, s3_backend};
@@ -194,7 +195,8 @@ pub(in crate::server) fn for_build_node(
         let s3 = s3.clone();
         Arc::new(move |key, generation| s3.tag(key, generation))
     };
-    let upstream = read_upstream(s3, settings.provider.is_some());
+    let content = &settings.cache.content_addressed;
+    let upstream = read_upstream(s3, settings.provider.is_some().then_some(content));
     let beside = read.shared.then(|| -> Held {
         let cache = cache.clone();
         Arc::new(move || cache.held().0)
@@ -225,11 +227,13 @@ pub(in crate::server) fn for_build_node(
 /// objects are in front too), and the tree of the check placed from its manifest is served from the
 /// read path, so both find the check's objects in memory and in no store; every other key is the
 /// cold store's.
-pub(super) fn read_upstream(s3: Arc<S3Upstream>, provider: bool) -> Arc<dyn Upstream> {
-    if provider {
-        Arc::new(CheckObjects::new(s3))
-    } else {
-        s3
+pub(super) fn read_upstream(
+    s3: Arc<S3Upstream>,
+    provider: Option<&ContentAddressed>,
+) -> Arc<dyn Upstream> {
+    match provider {
+        Some(content) => Arc::new(CheckObjects::new(s3, content)),
+        None => s3,
     }
 }
 

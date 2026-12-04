@@ -115,6 +115,37 @@ fn a_header_the_format_cannot_hold_is_refused() {
     ));
 }
 
+/// Asserts that a header with the must-understand flag clear is still kept when it is of a later
+/// version, and when it is a put of version 1 whose fields do not read (cut short, or of a level
+/// this release does not know); only a kind of version 1 this release does not know is passed
+/// over. Catches a reader that passes over a record of a later version, or a damaged put or
+/// delete, because its writer left the flag clear.
+#[test]
+fn a_header_with_its_flag_clear_is_kept_when_of_a_later_version_or_unreadable() {
+    let unknown = |version, kind, must_understand| Decoded::Unknown {
+        version,
+        kind,
+        must_understand,
+    };
+    let mut clear = fields(1, 1, 0, 0, b"k", b"");
+    clear[2] = 0;
+    let mut later = clear.clone();
+    later[0] = 2;
+    let mut bad_level = fields(1, 3, 0, 0, b"k", b"");
+    bad_level[2] = 0;
+    let mut other_kind = clear.clone();
+    other_kind[1] = 9;
+    let cases = [
+        (later, unknown(2, 1, true)),
+        (clear[..clear.len() - 3].to_vec(), unknown(1, 1, true)),
+        (bad_level, unknown(1, 1, true)),
+        (other_kind, unknown(1, 9, false)),
+    ];
+    for (i, (rest, want)) in cases.into_iter().enumerate() {
+        assert_eq!(decode_header(&rest), want, "case {i}");
+    }
+}
+
 /// Asserts which headers a reader keeps and which it passes over: only a kind it does not know,
 /// of version 1, with the must-understand flag clear, is passed over; a later version (its flag
 /// set or clear), or a put or delete whose fields do not read, is kept.

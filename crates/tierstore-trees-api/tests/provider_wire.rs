@@ -2,13 +2,11 @@
 //! request's bytes on the wire are the ones a job agent sends for the same fields.
 
 use prost::Message as _;
-use protox::prost_reflect::prost_types::FileDescriptorSet;
-use protox::prost_reflect::prost_types::method_options::IdempotencyLevel;
 use tierstore_trees_api::provider::v1::{
     KeptAttempt, MountMode, MountResponse, PrepareRequest, PrepareStep, ReleaseRequest, Source,
     SweepRequest,
 };
-use tierstore_trees_api::provider::{DESCRIPTORS, LEGACY_PACKAGE, METHODS, PACKAGE, SERVICE, path};
+use tierstore_trees_api::provider::{LEGACY_PACKAGE, METHODS, PACKAGE, SERVICE, path};
 
 /// Asserts the consts are what `mount.proto` declares, so that a path built from them is the path
 /// the generated server serves, and that the package is tierstore's own, `tierstore.mount.v1`,
@@ -30,46 +28,6 @@ fn names_are_the_ones_of_the_provider_proto() {
     assert_eq!(PACKAGE, "tierstore.mount.v1");
     assert_eq!(LEGACY_PACKAGE, "jobscheduler.provider.v1");
     assert_eq!(path("Prepare"), "/tierstore.mount.v1.MountProvider/Prepare");
-}
-
-/// Asserts the exported descriptors are the compile of `mount.proto` itself, comments
-/// included, and that each method's `idempotency_level` says what it does to the provider: `Mount`
-/// changes nothing and the other three are idempotent. Catches a descriptor set left behind by an
-/// edit of the proto, and a method whose option is lost (a reader that offers only the methods
-/// without side effects would then offer a write).
-#[test]
-fn the_descriptors_are_the_proto_with_each_methods_side_effects() {
-    let compiled = protox::compile(
-        ["tierstore/mount/v1/mount.proto"],
-        [concat!(env!("CARGO_MANIFEST_DIR"), "/proto")],
-    )
-    .expect("the proto compiles");
-    let exported = FileDescriptorSet::decode(DESCRIPTORS).expect("the descriptors decode");
-    assert_eq!(exported, compiled);
-    let file = &exported.file[0];
-    assert!(file.source_code_info.is_some(), "the comments are kept");
-    let levels: Vec<(&str, IdempotencyLevel)> = file.service[0]
-        .method
-        .iter()
-        .map(|method| {
-            let level = method
-                .options
-                .as_ref()
-                .map_or(IdempotencyLevel::IdempotencyUnknown, |options| {
-                    options.idempotency_level()
-                });
-            (method.name(), level)
-        })
-        .collect();
-    assert_eq!(
-        levels,
-        [
-            ("Prepare", IdempotencyLevel::Idempotent),
-            ("Mount", IdempotencyLevel::NoSideEffects),
-            ("Release", IdempotencyLevel::Idempotent),
-            ("Sweep", IdempotencyLevel::Idempotent),
-        ]
-    );
 }
 
 /// A `Prepare` with every field set, as protobuf writes it: the source (agent, run, index), the

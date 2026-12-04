@@ -1,7 +1,13 @@
 //! Fixtures of the tests of the configuration file, which `config_tests.rs` and
 //! `launch_tests.rs` share.
 
-use super::config::{DEFAULT_DRAIN_DEADLINE, DEFAULT_DRAIN_LB_WAIT, PerRun, settings_from_text};
+use super::cli::Cli;
+use super::config::cold::ColdSettings;
+use super::config::{
+    DEFAULT_DRAIN_DEADLINE, DEFAULT_DRAIN_LB_WAIT, PerRun, Settings, settings_from_text,
+};
+use super::config_cache::CacheSettings;
+use super::config_combined::CombinedSettings;
 
 /// The knobs of a run that gives none of them.
 pub(crate) const DEFAULTS: PerRun = PerRun {
@@ -109,6 +115,40 @@ kind = "memory"
 /// (each param after a comma: `, prefix = "cas/"`), as text to append to a file.
 pub(crate) fn oci_interface(listen: &str, more: &str) -> String {
     format!("\n[[interface]]\ntype = \"oci\"\nparams = {{ addresses = [\"{listen}\"]{more} }}\n")
+}
+
+impl Settings {
+    /// The settings of a storage node, if that is what these are.
+    pub(super) fn into_storage(self) -> Option<Cli> {
+        match self {
+            Settings::Storage(cli) => Some(*cli),
+            Settings::Cache(_) | Settings::Combined(_) | Settings::Cold(_) => None,
+        }
+    }
+
+    /// The settings of a build node, if that is what these are.
+    pub(super) fn into_cache(self) -> Option<CacheSettings> {
+        match self {
+            Settings::Storage(_) | Settings::Combined(_) | Settings::Cold(_) => None,
+            Settings::Cache(cache) => Some(*cache),
+        }
+    }
+
+    /// The settings of a storage node with a local cache, if that is what these are.
+    pub(super) fn into_combined(self) -> Option<CombinedSettings> {
+        match self {
+            Settings::Combined(combined) => Some(*combined),
+            Settings::Storage(_) | Settings::Cache(_) | Settings::Cold(_) => None,
+        }
+    }
+
+    /// The settings of a node over the cold tier alone, if that is what these are.
+    pub(super) fn into_cold(self) -> Option<ColdSettings> {
+        match self {
+            Settings::Cold(cold) => Some(*cold),
+            Settings::Storage(_) | Settings::Cache(_) | Settings::Combined(_) => None,
+        }
+    }
 }
 
 #[path = "live_configs.rs"]
