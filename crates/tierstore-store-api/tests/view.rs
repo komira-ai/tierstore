@@ -160,3 +160,14 @@ fn lowercase_names_deserialise_and_capitalised_ones_are_refused() {
     );
     assert!(serde_json::from_str::<NodeState>("\"Down\"").is_err());
 }
+
+#[test]
+fn a_cache_node_reads_as_cache_and_the_older_build_reads_the_same() {
+    let cache = serde_json::from_str::<Role>("\"cache\"").unwrap();
+    let build = serde_json::from_str::<Role>("\"build\"").unwrap();
+    assert_eq!(cache, build);
+    assert!(!cache.stores());
+    assert_eq!(serde_json::to_string(&cache).unwrap(), "\"cache\"");
+    assert!(serde_json::from_str::<Role>("\"Cache\"").is_err());
+    assert!(serde_json::from_str::<Role>("\"cache-node\"").is_err());
+}
