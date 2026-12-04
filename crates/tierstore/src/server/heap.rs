@@ -7,8 +7,10 @@
 //! and a node's resident memory rose with its load and never came back down, while every
 //! gauge of what the node holds read about 0. mimalloc gives a freed page back to the kernel
 //! once it has stayed free for its purge delay (1 s, `MADV_DONTNEED` on Linux), from whichever
-//! thread freed it, so the resident memory follows what the node holds. The test
-//! `tests/heap_returns_memory.rs` holds the allocator to that.
+//! thread freed it, so the resident memory follows what the node holds. When it does so is
+//! mimalloc's behaviour, and no test of this crate times it: what bounds the memory of a node's
+//! reads is the cap on its blocking threads, `server.max_blocking_threads` (`src/blocking.rs`),
+//! which the tests of that module hold the process to.
 //!
 //! The figure is mimalloc's own count of the bytes it has committed from the system, the
 //! `commit_current` of its statistics (what `mi_process_info` gives as `current_commit`). A
@@ -18,13 +20,12 @@
 //! `process_resident_memory_bytes`.
 //!
 //! A binary installs the allocator with [`global_allocator!`](crate::global_allocator): the
-//! node's two binaries (`crates/tierstore`'s `tierstore` and `crates/tierstore-node`'s) and the
-//! integration test of the heap do; the crate's unit tests run it behind the counters of their
-//! allocations (`allocations_testing`). The library does not install it itself, so a program
-//! that links two copies of it (the compatibility tests link earlier releases beside this one) or
-//! wants another allocator can, as a program may have one global allocator only. In a program
-//! that has not installed it the gauge reads what mimalloc has committed for its own statistics
-//! alone.
+//! node's two binaries (`crates/tierstore`'s `tierstore` and `crates/tierstore-node`'s) do; the
+//! crate's unit tests run it behind the counters of their allocations (`allocations_testing`).
+//! The library does not install it itself, so a program that links two copies of it (the
+//! compatibility tests link earlier releases beside this one) or wants another allocator can, as
+//! a program may have one global allocator only. In a program that has not installed it the gauge
+//! reads what mimalloc has committed for its own statistics alone.
 
 /// The global allocator of a `tierstore` process, mimalloc.
 pub use mimalloc::MiMalloc as Allocator;
