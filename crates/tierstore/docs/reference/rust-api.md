@@ -1415,7 +1415,7 @@ Why a protocol message does not decode.
 
 - `MissingHeader`: A required header is missing.
 - `BadHeader`: A header's value does not parse.
-- `ConflictingHeaders`: Two headers that name the same thing carry different values.
+- `ConflictingHeaders`: The two headers of a GET's client (`x-ts-client`, `x-ts-job`) name different clients.
 - `BadHex`: A hex field is not lowercase hex of whole bytes.
 - `BadQuery`: A query string is not the canonical form of the message.
 - `Format`: A binary format inside the message does not decode.

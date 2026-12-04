@@ -110,7 +110,7 @@ pub enum ProtoError {
     /// A header's value does not parse.
     #[error("header {0} is malformed")]
     BadHeader(&'static str),
-    /// Two headers that name the same thing carry different values.
+    /// The two headers of a GET's client (`x-ts-client`, `x-ts-job`) name different clients.
     #[error("headers {first} and {second} name different clients")]
     ConflictingHeaders {
         /// The header read first.
