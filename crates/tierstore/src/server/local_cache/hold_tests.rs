@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 
 use super::hold::{Trace, remove_if_there};
 use super::testing::{Rig, wait_advancing};
-use super::{Mode, Tick};
+use super::{Mode, Tick, layout};
 
 /// Asserts that a cache holds the lock when it opens with the lock free, and that a second cache
 /// over the directory while the first is open is read-only, finds the lock held at every try,
@@ -301,4 +301,33 @@ async fn the_mode_channel_follows_the_lock() {
     modes.changed().await.unwrap();
     assert_eq!(*modes.borrow_and_update(), Mode::ReadOnly);
     assert_eq!(*rig.cache.watch_mode().borrow(), Mode::ReadWrite);
+}
+
+/// Asserts that clearing every object under the root (what a take does after an overflow of the
+/// names it noted) removes the files of a name that has only its sidecar, of one that has only
+/// its data file, and of one that has both, with no error for the file each of the first two
+/// lacks, and leaves a file whose name is not a digest. Catches a clear that stops at the missing
+/// file of a half-made object and leaves the other objects' files, and so their entries, behind.
+#[test]
+fn clearing_the_objects_removes_a_name_that_has_only_one_of_its_two_files() {
+    let dir = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "tscache-clear-half");
+    let root = dir.path();
+    let (meta_only, data_only, both) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+    for hex in [&meta_only, &data_only, &both] {
+        std::fs::create_dir_all(layout::object_dir(root, hex)).unwrap();
+    }
+    let other = layout::object_dir(root, &both).join("not-a-digest");
+    std::fs::write(&other, b"left").unwrap();
+    std::fs::write(layout::meta_path(root, &meta_only), b"meta").unwrap();
+    std::fs::write(layout::data_path(root, &data_only), b"data").unwrap();
+    std::fs::write(layout::meta_path(root, &both), b"meta").unwrap();
+    std::fs::write(layout::data_path(root, &both), b"data").unwrap();
+
+    layout::clear_objects(root).unwrap();
+
+    for hex in [&meta_only, &data_only, &both] {
+        assert!(!layout::data_path(root, hex).exists(), "{hex}");
+        assert!(!layout::meta_path(root, hex).exists(), "{hex}");
+    }
+    assert_eq!(std::fs::read(&other).unwrap(), b"left");
 }

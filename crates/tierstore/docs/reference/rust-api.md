@@ -34,10 +34,6 @@ The name of the service, as it is in the path of a call.
 
 The methods of the service, in the order of the proto.
 
-### const `tierstore_trees_api::provider::DESCRIPTORS`
-
-The compiled `mount.proto`: one encoded `google.protobuf.FileDescriptorSet` with the file's comments (its source code info) and its options, written by `build.rs` from the same compile as the messages. A reader that derives what it offers from the proto (the tools of `tierstore mcp stdio`) decodes it; nothing on the wire depends on it.
-
 ### fn `tierstore_trees_api::provider::path`
 
 The path of a call of `method` on the wire (`/tierstore.mount.v1.MountProvider/Mount`).

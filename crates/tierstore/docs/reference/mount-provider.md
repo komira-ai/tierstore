@@ -8,8 +8,6 @@ The package is `tierstore.mount.v1`, in `crates/tierstore-trees-api/proto/tierst
 
 A node-local provider of the trees of jobs' layers and mounts.
 
-Each method says what a call does to the provider's state with protobuf's standard `idempotency_level` option: `Mount` changes nothing (NO_SIDE_EFFECTS), and the others change it in a way a repeated call does not change again (IDEMPOTENT). The option is not on the wire; a reader that derives a client from the file (tierstore's MCP server offers only the methods without side effects unless it is told to) reads it from here.
-
 ### rpc Prepare(PrepareRequest) returns (PrepareResponse)
 
 Begins making the tree of a source and answers at once.
