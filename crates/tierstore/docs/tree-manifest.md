@@ -156,7 +156,7 @@ The reader never reads outside the object: every offset and count is checked bef
 
 **Writing it the same way.** For the same entries to make the same bytes, and so the same key, `TreeList::encode_v2` writes: the header; the sections in the order above, each at the next multiple of 8, zero between them; the entries breadth first, siblings sorted by name; each name in the names once, at its first entry in that order, and each link's target after its link's name; the keys sorted; the ranges sorted by key and offset, merged within 64 KiB; zero in every ignored field. A writer in another language that follows this writes the same bytes; the golden test below is the check.
 
-**What it costs.** On a tree of 49,352 entries (47,468 files in 65 packs: a komira checkout and the 112 packages of its toolchain; 56,093 entries once every directory is one), measured with the crate's `tree_list_bench` example (`examples/tree_list_bench.rs` says how to run it), built for release, the medians of 25 runs from the bytes in memory, on two machines: a build node without SHA extensions (Xeon E5-4669 v4, idle) and a workstation with them (under load):
+**What it costs.** On a tree of 49,352 entries (47,468 files in 65 packs: a komira checkout and the 112 packages of its toolchain; 56,093 entries once every directory is one), measured with the crate's `tree_list_bench` example (`examples/tree_list_bench.rs` says how to run it), built for release, the medians of 25 runs from the bytes in memory, on two machines: a cache node without SHA extensions (Xeon E5-4669 v4, idle) and a workstation with them (under load):
 
 | | v1, node | v2, node | v1, workstation | v2, workstation |
 |---|---:|---:|---:|---:|

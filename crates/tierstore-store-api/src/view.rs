@@ -30,7 +30,7 @@ pub enum Admin {
 pub enum Role {
     /// A storage node: S3 front, peer service, hot and cold stores.
     Storage,
-    /// A build node: cache, mount, fetch engine; no durable data.
+    /// A cache node: cache, mount, fetch engine; no durable data.
     Build,
     /// Both, in one process (the NOW profile, section 21).
     Combined,
@@ -111,7 +111,7 @@ pub struct View {
     pub epoch: u64,
     /// The cluster settings of the epoch.
     pub settings: ClusterSettings,
-    /// The nodes of the document (storage and combined; build nodes are not listed).
+    /// The nodes of the document (storage and combined; cache nodes are not listed).
     pub nodes: Vec<NodeView>,
     /// The drives of the document.
     pub drives: Vec<DriveView>,

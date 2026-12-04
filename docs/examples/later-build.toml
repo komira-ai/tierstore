@@ -1,4 +1,4 @@
-# docs/examples/later-build.toml: one of the 31 build nodes of LATER; they differ only in addresses.
+# docs/examples/later-build.toml: one of the 31 cache nodes of LATER; they differ only in addresses.
 # Components: node cache, fetch engine, FUSE front, S3 front (caching proxy), Prepare provider.
 # No [node] section: a node that runs no store component has no node id.
 [client]                              # how tierstore-client finds the storage nodes (10.8)

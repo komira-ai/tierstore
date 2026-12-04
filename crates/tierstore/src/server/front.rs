@@ -35,7 +35,7 @@ pub(super) fn read_key(path: &Path) -> Result<(String, String), String> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct S3Tls {
     /// The certificate chain (PEM) of the `s3` interfaces, leaf first, issued by the CA the clients
-    /// trust. With it every connection of the front (the loopback socket a build node adds as
+    /// trust. With it every connection of the front (the loopback socket a cache node adds as
     /// well) is HTTPS. The leaf must name the front: a DNS subjectAltName (any), or else an IP
     /// subjectAltName for each `s3` address; it may have both. The files are read once, so a new
     /// certificate takes a restart. Give it with `tls_key` or not at all.
@@ -83,7 +83,7 @@ pub(super) fn warn_plain(listen: &[SocketAddr], mut out: impl Write) {
     }
 }
 
-/// What the S3 front is made of, which a storage node and a build node both are: the address,
+/// What the S3 front is made of, which a storage node and a cache node both are: the address,
 /// the names, the key files and the limits.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FrontSettings {

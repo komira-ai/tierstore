@@ -348,7 +348,7 @@ fn refuse_reserved(key: &str) -> Result<(), Error> {
 ///   next). A get (also an open or streamed read), a head, a put, a delete and every
 ///   multipart call of a key under a reserved prefix is refused with [`Error::Reserved`]; any
 ///   other key, `_uploads/x` or `_entries` (no slash) for one, is an ordinary key. The S3
-///   front and the local cache of a build node refuse those keys as well, each for itself.
+///   front and the local cache of a cache node refuse those keys as well, each for itself.
 /// - **Multipart uploads** (`create_upload`, `upload_part`, `complete_upload`, `abort_upload`)
 ///   are made in the hot tier whenever it has room and in the cold tier only when it is full
 ///   (`uploads.rs`): the tier is chosen at `create_upload`, as a put's is, and is named in the id

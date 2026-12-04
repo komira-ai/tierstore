@@ -212,7 +212,7 @@ fn serving(
 
 /// What `prepare` reads of the node's configuration to choose the way of an update.
 struct Shape {
-    /// The configuration has a `[local_cache]` table (a build node, or a storage node with a
+    /// The configuration has a `[local_cache]` table (a cache node, or a storage node with a
     /// cache).
     cache: bool,
     /// The configuration names `[server] handoff_socket`; if not, the release's default in the

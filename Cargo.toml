@@ -168,11 +168,11 @@ tierstore-trees-api = { path = "crates/tierstore-trees-api" }
 tierstore-testkit = { path = "crates/tierstore-testkit" }
 # The storage tier's on-disk and on-wire formats (pure: bytes in, bytes out).
 tierstore-format = { path = "crates/tierstore-format" }
-# The frozen interfaces of the read path on a build node, and their fakes.
+# The frozen interfaces of the read path on a cache node, and their fakes.
 tierstore-fetch-api = { path = "crates/tierstore-fetch-api" }
 # The L2 tree list: its reader and writer (pure: bytes in, bytes out).
 tierstore-list = { path = "crates/tierstore-list" }
-# The fetch engine of a build node: the `Engine` of the read path.
+# The fetch engine of a cache node: the `Engine` of the read path.
 tierstore-fetch = { path = "crates/tierstore-fetch" }
 tierstore-budget = { path = "crates/tierstore-budget" }
 tierstore-plan = { path = "crates/tierstore-plan" }

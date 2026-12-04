@@ -1,5 +1,5 @@
 //! `If-Match` from a stock S3 SDK (aws-sdk-rust) against the `tierstore` binary started as a
-//! build node that writes through its cache to one S3 bucket (the loopback S3 service of the
+//! cache node that writes through its cache to one S3 bucket (the loopback S3 service of the
 //! tests): the conditional update of a client nobody here wrote, through the process as it is
 //! deployed over a single upstream store.
 
@@ -18,7 +18,7 @@ use crate::files::{BIN_KEY_ID, BIN_SECRET, Files};
 
 pub(crate) const BUCKET: &str = "tier-bucket";
 
-/// The file of a build node that writes through a cache of `cas/` to the bucket of `endpoint`
+/// The file of a cache node that writes through a cache of `cas/` to the bucket of `endpoint`
 /// (also the node of `object_store_client.rs`).
 pub(crate) fn node_file(files: &Files, endpoint: &str) -> String {
     let upstream_key = files.secret("upstream.key", "UPKEY\nup-secret\n");
@@ -103,7 +103,7 @@ async fn read(client: &Client, key: &str) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
-/// Asserts the conditional update of a stock SDK through a build node over one S3 bucket: a put
+/// Asserts the conditional update of a stock SDK through a cache node over one S3 bucket: a put
 /// with a stale ETag is 412 and leaves the bytes, also after the node read them into its cache;
 /// one with the current ETag replaces the object and answers the new ETag, which a HEAD then
 /// gives, and a GET the new bytes; the ETag that was current is stale after; a key with no object
@@ -111,7 +111,7 @@ async fn read(client: &Client, key: &str) -> String {
 /// a multipart upload with `If-Match` of the current ETag replaces the object. The node exits 0 on
 /// SIGTERM.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_build_node_over_one_bucket_replaces_on_if_match_from_a_stock_sdk() {
+async fn a_cache_node_over_one_bucket_replaces_on_if_match_from_a_stock_sdk() {
     let fake = FakeS3::start().await;
     fake.require_credentials("UPKEY", "up-secret");
     let files = Files::new("bin-if-match");

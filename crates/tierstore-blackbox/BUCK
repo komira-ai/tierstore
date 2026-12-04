@@ -158,7 +158,7 @@ constraint_value(
 )
 
 # The check of the agent skill (`.agents/skills/tierstore/SKILL.md`): its script, verify.sh, run with busybox against the `tierstore` this tree
-# builds, on the farm like every action (skill.bzl). It starts a storage node and a build node on loopback ports the system picks, puts and gets
+# builds, on the farm like every action (skill.bzl). It starts a storage node and a cache node on loopback ports the system picks, puts and gets
 # through the S3 front with curl, reads `/metricz`, checks the refusals the skill lists and asks `tierstore mcp stdio` for its tools; it fails at
 # the first answer that is not the skill's. Run it with `buck2 build //crates/tierstore-blackbox:skill`.
 skill_check(

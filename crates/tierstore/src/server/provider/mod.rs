@@ -1,4 +1,4 @@
-//! The mount provider of a build node: the `MountProvider` protocol (`tierstore.mount.v1`, in
+//! The mount provider of a cache node: the `MountProvider` protocol (`tierstore.mount.v1`, in
 //! `tierstore-trees-api`, also answered under the name it was first served under,
 //! `jobscheduler.provider.v1`, see `listener.rs`) on a Unix socket, the `mount-provider` interface.
 //! The design is jobscheduler's `docs/design/mount-providers.md`
@@ -56,7 +56,7 @@
 //! `tierstore_prepare_seconds` and `tierstore_prepare_step_seconds{step}`
 //! (`local_cache/prepare_times.rs`).
 //!
-//! On a build node with a read path (over an S3 cold store, `[cache]`'s or its local cache's), a
+//! On a cache node with a read path (over an S3 cold store, `[cache]`'s or its local cache's), a
 //! tree placed from its L2 sidecar
 //! is served from it instead of the reads above (module `serving`, `local_cache::served`): its
 //! packs are held (through the mount protocol on Linux, in this process for the NFS front on

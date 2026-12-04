@@ -1,4 +1,4 @@
-//! `Budget`: flow control of a build node against what each drive and storage node advertise
+//! `Budget`: flow control of a cache node against what each drive and storage node advertise
 //! (4.3). T4 implements the three levels (per drive, per storage node, client ceiling), the
 //! ladders and the demand reserve.
 

@@ -126,7 +126,7 @@ RestartPreventExitStatus=3 4
 # This process serves the node's cache and the mount, whose jobs keep files of it open as long as they run.
 LimitNOFILE=1048576
 # A node's jobs read their trees through this process (the mount, the cache's fills), so on a busy
-# build node it is given ten times the CPU and IO share of a unit at systemd's default of 100, the
+# cache node it is given ten times the CPU and IO share of a unit at systemd's default of 100, the
 # job agent's unit and the jobs in it among them: under contention the jobs wait, not their mounts
 # and reads. Weights are shares, not limits or reservations: an idle host gives the jobs every
 # cycle this process does not use. IOWeight= takes effect where the device's IO controller honours

@@ -653,7 +653,7 @@ impl LabelValue for Drive503 {
     }
 }
 
-/// A disk of the per-disk gauges (`r_await`, `aqu_sz`, `util`): the cache device of a build node,
+/// A disk of the per-disk gauges (`r_await`, `aqu_sz`, `util`): the cache device of a cache node,
 /// or a drive (a hard drive or the hot device) of a storage node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Disk {

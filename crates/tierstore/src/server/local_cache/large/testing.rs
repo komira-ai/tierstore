@@ -377,11 +377,11 @@ pub(in crate::server::local_cache) fn span(first: u64, last: u64) -> Option<Span
     })
 }
 
-/// The text of a build node's file over an S3 cold store at `endpoint` (bucket `tier-cold`), its
+/// The text of a cache node's file over an S3 cold store at `endpoint` (bucket `tier-cold`), its
 /// cache in `dir/cache` with a `whole_fill_limit` of one cell, keeping `cas/`, its front signed
 /// with the key of `server::testing`, and `cache` as the body of its `[cache]` table (no table
 /// if it is empty). The key files it names are written under `dir`, mode 0600.
-pub(in crate::server) fn build_node_file(dir: &Path, endpoint: &str, cache: &str) -> String {
+pub(in crate::server) fn cache_node_file(dir: &Path, endpoint: &str, cache: &str) -> String {
     let key = dir.join("access.key");
     let credentials = dir.join("cold.credentials");
     for (path, text) in [
@@ -429,7 +429,7 @@ cache  = true
     )
 }
 
-/// The settings of the build node's file `text`.
+/// The settings of the cache node's file `text`.
 pub(in crate::server) fn cache_settings(text: &str) -> CacheSettings {
     settings_from_text(text, QUICK)
         .unwrap()

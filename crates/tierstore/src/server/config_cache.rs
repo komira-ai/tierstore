@@ -1,4 +1,4 @@
-//! The build-node shape of the configuration file: `[local_cache]` and `[cold_store]` and no
+//! The cache-node shape of the configuration file: `[local_cache]` and `[cold_store]` and no
 //! `[hot_store]`, a read cache in front of one upstream (see [`local_cache`](super::local_cache)).
 //!
 //! ```toml
@@ -231,7 +231,7 @@ pub(super) struct LocalCacheTable {
     pub put_ingest: Option<std::path::PathBuf>,
 }
 
-/// What a build-node file stands for.
+/// What a cache-node file stands for.
 #[derive(Debug)]
 pub(super) struct CacheSettings {
     /// The S3 front.
@@ -420,7 +420,7 @@ impl CachePart {
 }
 
 impl CacheSettings {
-    /// The settings of the tables of a build-node file.
+    /// The settings of the tables of a cache-node file.
     pub(super) fn new(
         server: ServerTable,
         tables: (LocalCacheTable, TierTable),
@@ -433,11 +433,11 @@ impl CacheSettings {
         check_policies(policy, true)?;
         require_keeping(policy)?;
         let unused = [("backend_check_wait", server.backend_check_wait.is_some())];
-        refuse("server", "not used by a build node", &unused)?;
+        refuse("server", "not used by a cache node", &unused)?;
         let handoff = handoff_of(&server, None, per_run.state_dir.as_deref())?;
         refuse_hot_keys(&cold)?;
         let skipping = [("skip_checks", cold.skip_checks.is_some())];
-        refuse("cold_store", "not for a build node", &skipping)?;
+        refuse("cold_store", "not for a cache node", &skipping)?;
         let upstream = tier("cold_store", &cold)?;
         let put_ingest = put_ingest_of(&table)?;
         let part = CachePart::new(table, policy)?;
@@ -458,7 +458,7 @@ impl CacheSettings {
         let fs = fs_settings(fronts.fs, &part.config.path, &sockets, per_run.host)?;
         if oci.upstream.is_some() {
             let why =
-                "a pull is stored, and a build node takes no writes: use a storage node's file";
+                "a pull is stored, and a cache node takes no writes: use a storage node's file";
             return Err(invalid("oci interface params.upstream", why));
         }
         let shared = front_of(server, fronts.s3, per_run)?;

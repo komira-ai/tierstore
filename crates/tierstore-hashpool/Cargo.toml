@@ -15,7 +15,7 @@ async-trait.workspace = true
 bytes.workspace = true
 # The one-shot channel a worker thread answers a cell on; runtime-agnostic, like the trait.
 futures.workspace = true
-# sha256, about twice the `sha2` crate on the build nodes' CPUs, which have no SHA-NI (4.7).
+# sha256, about twice the `sha2` crate on the cache nodes' CPUs, which have no SHA-NI (4.7).
 ring.workspace = true
 # The frozen `Verifier` trait and its types, and the injected clock.
 tierstore-fetch-api.workspace = true

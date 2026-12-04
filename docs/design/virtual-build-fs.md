@@ -13,7 +13,7 @@ the owner's decisions and sets out the macOS frontend (C9, decided 2026-11-10: N
 
 **The `fuser` crate was replaced by `tsfuse`** (row T-R of `docs/design/fetch-cache-serve.md`): the Linux frontend speaks the FUSE protocol through `tsfuse`, the FUSE library of this repository, which serves an initialised connection without a handshake and sends `FUSE_NOTIFY_RESEND` itself, and the `fuser` fork is retired. Where this document speaks of the `fuser` crate or its patch (sections 3, 6.2, 7.1 and the plan of section 12), it records the design as built before that change.
 
-**One process, one unit, one configuration file** (the owner's decision of 2026-11-23, design in [one-service.md](one-service.md)): the file system becomes the `[[interface]]` of type `fs` of the build node's `tierstore`, and `tierstore fs` as a process of its own, its unit or launchd job, `fs.toml`, the fill socket between the two (removed by komira-ai/tierstore#523: the core calls the node's cache in the process, and `tierstore fs` serving exits 2) and the second hand-over go. Section 6.2 is rewritten for it, and decision C5 is reversed. Where this document speaks of `tierstore fs` as a process, of the fill socket (which no release serves after komira-ai/tierstore#523), of `fs.toml` or of the hand-over of `tierstore fs` (sections 5, 6.3, 6.5, 6.8, 7, 8 and 12), it describes the two-process path, which release M+1 deleted on Linux (komira-ai/tierstore#524; the macOS update path of its job is komira-ai/tierstore#624) and which stays here as the record of the design.
+**One process, one unit, one configuration file** (the owner's decision of 2026-11-23, design in [one-service.md](one-service.md)): the file system becomes the `[[interface]]` of type `fs` of the cache node's `tierstore`, and `tierstore fs` as a process of its own, its unit or launchd job, `fs.toml`, the fill socket between the two (removed by komira-ai/tierstore#523: the core calls the node's cache in the process, and `tierstore fs` serving exits 2) and the second hand-over go. Section 6.2 is rewritten for it, and decision C5 is reversed. Where this document speaks of `tierstore fs` as a process, of the fill socket (which no release serves after komira-ai/tierstore#523), of `fs.toml` or of the hand-over of `tierstore fs` (sections 5, 6.3, 6.5, 6.8, 7, 8 and 12), it describes the two-process path, which release M+1 deleted on Linux (komira-ai/tierstore#524; the macOS update path of its job is komira-ai/tierstore#624) and which stays here as the record of the design.
 
 **What this document starts from.** An earlier proposal, built on researched findings, preceded it and recommended: one tierstore
 filesystem core in Rust with thin frontends (FUSE with passthrough on Linux, an NFSv4.0 loopback server on macOS, FSKit
@@ -311,7 +311,7 @@ only (union with an APFS volume as the upper, `mount_apfs -s` and `hdiutil attac
  └────────────┬───────────────────────────────────────────────────┬──────────────────────────────┘
               │ /dev/fuse  or  NFS                                │ calls of the cache, in process: fill, touch, pin, unpin
               ▼                                                   ▼
-  Linux job: overlayfs /work = upper (run dir)            tierstore (build node, as today)
+  Linux job: overlayfs /work = upper (run dir)            tierstore (cache node, as today)
              over /run/tierstore/fs/trees/<digest>          [local_cache]: one writer; pins; LRU
   macOS job: a writable directory the client builds (symlinks into the read-only
              trees/<digest>), or views/<run> if the core builds views (6.6)   upstream: shared tiers (S3)
@@ -384,10 +384,10 @@ frontend through the `fuser` crate on Linux, the NFS frontend on macOS (C2), an 
 split of its FUSE code into a virtual layer plus FUSE and NFS adapters is the precedent [S5]. The core has more than one
 frontend from its first macOS release, so it is not a single-implementation abstraction (R9).
 
-**One process on a build node** (the owner's decision of 2026-11-23, which reverses C5; the design is
-[one-service.md](one-service.md)). The file system is an interface of the build node's `tierstore`: `[[interface]]`
+**One process on a cache node** (the owner's decision of 2026-11-23, which reverses C5; the design is
+[one-service.md](one-service.md)). The file system is an interface of the cache node's `tierstore`: `[[interface]]`
 with `type = "fs"` in the node's one configuration file, whose `params` are what `fs.toml`'s `[fs]` table holds today
-(one-service.md section 1.2). It is allowed only on a build node (`[local_cache]` and `[cold_store]`, no `[hot_store]`),
+(one-service.md section 1.2). It is allowed only on a cache node (`[local_cache]` and `[cold_store]`, no `[hot_store]`),
 the shape that has a tree store. One unit on Linux (`tierstore@.service`, instances `a` and `b`), one launchd job on
 macOS.
 
@@ -542,7 +542,7 @@ that first answered for it. File handles are derivable too: `fh` carries the ino
 the backing id (6.4). Lookup counts from `FORGET` are kept only to drop a flattened tree from memory early; a dropped tree
 needed again is flattened again. They are a hint, not a hold: the kernel sends `FORGET` only under memory pressure, so a
 tree kept until its inodes are forgotten stays as long as the process does, and the process grew with every tree any job
-named (the fs process's anonymous memory grew by 2 to 3 GB an hour on the build nodes, to 40 to 84 GB after one to three days; read from the fs units' memory accounting, not a recorded experiment). So a tree that no run and no
+named (the fs process's anonymous memory grew by 2 to 3 GB an hour on the cache nodes, to 40 to 84 GB after one to three days; read from the fs units' memory accounting, not a recorded experiment). So a tree that no run and no
 lookup has attached, and that no request has named for `fs.tree_idle_secs`, also leaves memory at the sweep for idle trees
 whatever the kernel holds of it; a `FORGET` of a tree not in memory changes nothing. A request that names it later reads it again and is answered as before while the tree can be read; a tree gone by then (its root manifest no longer upstream, its placement ended) is `ENOENT`, as after a restart. 6.9 says what this bounds. Sections 7 and 8 stand on this. The layout is a format between releases while a mount
 lives; section 10 says how it is versioned.
@@ -658,7 +658,7 @@ Two different things depend on a tree, and the design keeps them apart:
 - **What the cache keeps** decides only speed. An evicted blob that is open stays readable (6.4); one that is not open yet
   is filled again on its next open.
 
-**Pins**, designed for the second. A pin is held by the cache's own writer, the build-node tierstore, so the cache keeps
+**Pins**, designed for the second. A pin is held by the cache's own writer, the cache-node tierstore, so the cache keeps
 one writer and one budget:
 
 - `tierstore fs` sends `pin <mount id> <tree> <sha256> ...` for each blob the first time it is opened under an attached
@@ -901,7 +901,7 @@ There is no per-job disk quota (CEO, 2026-11-09). The node's disk is one pool, a
   input it does not open.
 - **Page cache.** With passthrough, an input's pages are the cache file's pages: one copy on the node, however many jobs
   and trees read the blob (inferred from the passthrough mechanism [S1]; unmeasured). A fill's pages are written by the
-  build-node tierstore and charged to its service's memory cgroup; a page dropped since and read again is charged to the
+  cache-node tierstore and charged to its service's memory cgroup; a page dropped since and read again is charged to the
   job that reads it (inferred from the kernel's rule that a page is charged to the cgroup that brings it in). On macOS the
   NFS client caches pages of its own on top of the server's reads of the cache file, so a blob is cached twice: reading 1.5 GiB through
   NFSv3 grew file-backed pages by about 3.0 GiB (+3,108, +3,098 and +3,089 MiB in three runs), 2.02 times the bytes, against about 1.5 GiB (+1,537 MiB) natively (Measured: macos E17; idle drift measured before the runs was 37 to 41 MiB in two runs and 346 MiB in the first, where builds were running; reclaimability not measured; FSKit not measured). A cost in cache capacity, not committed memory (Inferred).
@@ -920,7 +920,7 @@ There is no per-job disk quota (CEO, 2026-11-09). The node's disk is one pool, a
 This is the hard part: the filesystem server is in the path of every lookup and open of every running job, and, on macOS
 and on Linux 6.8 (no passthrough), of every read; on macOS also of every write if the core's views are built. Sections 7.1 to 7.4 are Linux (FUSE); 7.5 is NFS.
 
-In the one process ([one-service.md](one-service.md) 2.3, 3.5) these are the steps of a build node's start and stop whose file has an `fs` interface (`server/treefs/interface.rs`).
+In the one process ([one-service.md](one-service.md) 2.3, 3.5) these are the steps of a cache node's start and stop whose file has an `fs` interface (`server/treefs/interface.rs`).
 
 ### 7.1 What makes it tractable, and what it needs (Linux)
 
@@ -1037,7 +1037,7 @@ socket listens, before `ack`.
   nothing the new one needs (open files are reopened by the new one from the inode, the put directory's state is in the
   runtime directory and the stage). So it exits at once, without taking its state apart: the end of the process releases
   its memory and closes its files. Freeing a state of tens of gigabytes one allocation at a time, part of it swapped out,
-  took minutes on a build node.
+  took minutes on a cache node.
 - Control requests in the gap wait in the listening socket's backlog, as S3 connections do in today's hand-off.
 - Backing ids belong to the connection, so the kernel keeps every one across the hand-over; the new instance learns them
   from the backing table in the runtime directory.
@@ -1078,7 +1078,7 @@ So the server must come back on the same endpoint, quickly, and answer the handl
   `crates/tierstore/docs/update-hook.md`). One launchd job has one process, so the hand-over of one-service.md section
   3.4 does not go to a second instance: the process, sent SIGUSR2, drains, writes the offer of its listening sockets,
   its control socket (`control <path>`, a Unix listening socket) and its cache lock into a `socketpair`, and executes its
-  own program path with `--handed 0`; the new image reads the offer on its standard input. A build node does this now
+  own program path with `--handed 0`; the new image reads the offer on its standard input. A cache node does this now
   (`server/next_image.rs`), with the NFS front's part when its file has an `fs` interface, and the hook sends SIGUSR2.
   An update of `tierstore fs` on a Mac (the two-job layout) is still a restart, which the crash path below covers.
 - **The endpoint.** After a crash or a restart, launchd starts the server again (`KeepAlive`) and it binds the same
@@ -1384,7 +1384,7 @@ the frontend that C9 chooses.) It is measured alongside the build from the first
   (7.4); first-touch latency (open of a blob not yet in the cache) as a distribution, p99 included; outputs time. Per
   node: bytes fetched from upstream against bytes copied or linked in arm A, bytes written to the disk (`/proc/diskstats`;
   `iostat` on macOS), page cache (`Cached` in `/proc/meminfo`, and `file` in each job cgroup's `memory.stat`), major
-  faults per job (`pgmajfault`), CPU of `tierstore fs` and of the build-node tierstore under concurrent actions, requests
+  faults per job (`pgmajfault`), CPU of `tierstore fs` and of the cache-node tierstore under concurrent actions, requests
   by kind and their latency (lookups, negative lookups, getattrs, opens, NFS RPCs by procedure, fills and their wait),
   cache hit rate, evictions against pinned skips and refused pins, backing ids live. Per build: total wall time, failed
   actions and why.
@@ -1400,7 +1400,7 @@ the frontend that C9 chooses.) It is measured alongside the build from the first
   frontend must beat a clone of 8 to 12 µs per file, 1.5 s per 190,000 files).
 - **Soak and faults** (phase 3; not timed): a week of real builds on the farm's nodes with the new path, counting hung-I/O
   incidents (a request waiting over 60 s) and stale-handle errors; and fault runs: kill `tierstore fs` under load with a
-  thread waiting on a fill; update it under load; update the build-node tierstore under load; stop the upstream
+  thread waiting on a fill; update it under load; update the cache-node tierstore under load; stop the upstream
   mid-build; fill the cache volume. Each must end with every action either succeeding or failing as an infrastructure
   failure (7.4), first-touch p99 during the update reported, and the node clean (no mount but the node-wide one, no
   attachment left).
@@ -1438,7 +1438,7 @@ SP4 and SP5:
 1. tierstore: this document, with the probes' and spikes' results. **This pull request (274).**
 2. tierstore: the tree manifest format, reader and flattener (a library module, no I/O): a test by name for every refusal
    and limit of 6.1, the exact-boundary test of 2^24 - 1 entries, and the cross-version manifest test (B8). **In progress.**
-3. tierstore: the fill socket on the build-node instance: source fills under `_tiering/fill/`, its own waiting permits,
+3. tierstore: the fill socket on the cache-node instance: source fills under `_tiering/fill/`, its own waiting permits,
    bound only by the lock holder; tests include "twenty cold fills with the S3 path's permits all taken complete, none
    passes through" and "a fill during an update of the S3 instance is answered by the old instance".
 4. tierstore: pins in the cache: the pin set, `pin_limit`, the pins file, eviction's skip; tests include "a pinned entry

@@ -14,7 +14,7 @@
 //!
 //! `attachments` ([`attachments`]) lists the attachments of the virtual build file system, asking
 //! the control socket of the `fs` interface of the node's file; it serves nothing. `fs` ([`fs`]) is
-//! the verb of the two-process layout, gone: it exits 2 and names the interface. `mcp stdio` ([`mcp`]) is a Model Context Protocol server, on standard input and output, whose tools call the node's mount provider. `gc legacy` ([`gc_legacy`]) removes the `digest-v1` layout of a build node's cache directory and never `packs-v2/`; it is held too. `update-hook` is [`update_hook`], and `config-hook`, the hook of a package of the node's configuration files, is [`update_hook::config_hook`]. `format-epoch` ([`format_epoch`]) and `entries`
+//! the verb of the two-process layout, gone: it exits 2 and names the interface. `mcp stdio` ([`mcp`]) is a Model Context Protocol server, on standard input and output, whose tools call the node's mount provider. `gc legacy` ([`gc_legacy`]) removes the `digest-v1` layout of a cache node's cache directory and never `packs-v2/`; it is held too. `update-hook` is [`update_hook`], and `config-hook`, the hook of a package of the node's configuration files, is [`update_hook::config_hook`]. `format-epoch` ([`format_epoch`]) and `entries`
 //! ([`entries`]) are the operator's: they read and write only tierstore's own objects in the hot
 //! tier (`_tiering/format`, `_tiering/proxies/`, `_entries/`), and ask a store how it behaves at
 //! one place only: `format-epoch --activate-marks`, over a hot tier that deletes conditionally,

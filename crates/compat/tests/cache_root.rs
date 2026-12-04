@@ -30,9 +30,9 @@ const CELL: usize = 1 << 20;
 /// The boot both stores of the on-disk test run in.
 const BOOT: BootId = BootId([5; 16]);
 
-/// A build node's file under `dir`, over an S3 cold store, with `cache` as the body of a
+/// A cache node's file under `dir`, over an S3 cold store, with `cache` as the body of a
 /// `[cache]` table (none if it is empty), written; its path.
-fn build_node_file(dir: &Path, cache: &str) -> OsString {
+fn cache_node_file(dir: &Path, cache: &str) -> OsString {
     let mut paths = Vec::new();
     for (name, text) in [
         ("access.key", "AKID\n0123456789abcdef\n"),
@@ -80,7 +80,7 @@ fn both(file: &OsString) -> (String, String) {
     (format!("{now:?}"), format!("{before:?}"))
 }
 
-/// Asserts that a build node's file with `[cache]` is read by this branch and refused by the
+/// Asserts that a cache node's file with `[cache]` is read by this branch and refused by the
 /// release before with status 2 (a table it does not know), so a host that may roll back takes
 /// the table out first; and that the same file without the table is read by both.
 #[test]
@@ -92,9 +92,9 @@ fn the_cache_table_is_read_here_and_refused_by_the_release_before() {
     // Budgets of a few MiB: this branch checks them against the file system of the test's
     // directory.
     let table = format!("root = \"{}\"\nbudget = \"8MiB\"", root.display());
-    let with = build_node_file(dir.path(), &table);
+    let with = cache_node_file(dir.path(), &table);
     assert_eq!(both(&with), (ok.clone(), refused));
-    let without = build_node_file(dir.path(), "");
+    let without = cache_node_file(dir.path(), "");
     assert_eq!(both(&without), (ok.clone(), ok));
 }
 

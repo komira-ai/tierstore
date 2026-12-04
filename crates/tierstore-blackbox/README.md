@@ -22,7 +22,7 @@ Four programs:
 
 ## The node
 
-A build node of the farm's shape (`src/config.rs`): a local cache over an S3 upstream, the
+A cache node of the farm's shape (`src/config.rs`): a local cache over an S3 upstream, the
 `mount-provider` interface and the `fs` interface (the FUSE mount, served in the node's process),
 the S3 front on a free loopback port. It has the rig's own paths, user and group, and no name,
 address or key of the farm. Every key of `[trees]` is the node's default, but `max_placements` in
@@ -314,7 +314,7 @@ check of the agent skill `.agents/skills/tierstore/SKILL.md`, against the `tiers
 (the unit of the binary with its `server` feature, which `skill.bzl` finds in the generated table),
 in a farm action like every other. The action has busybox, pinned as
 buildrules pins it, as the script's shell and its only utilities, and curl from a pinned static
-build as its S3 client; the script starts a storage node and a build node on loopback ports the
+build as its S3 client; the script starts a storage node and a cache node on loopback ports the
 system picks, and fails the action at the first answer that is not the skill's.
 
 ```sh

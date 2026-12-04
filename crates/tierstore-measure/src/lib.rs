@@ -1,7 +1,7 @@
 //! The farm measurements that set the constants of tierstore's fetch, cache and cold-tier
 //! design (`docs/measurements/2026-11-t0.md` holds the results and the constants they decide).
 //!
-//! One binary, `ts-measure`, runs every arm on a build node drained of jobs. Each arm writes one
+//! One binary, `ts-measure`, runs every arm on a cache node drained of jobs. Each arm writes one
 //! JSON line per cell and a Markdown table to its `--out` directory; the results document is
 //! assembled from those tables. Nothing here is part of tierstore itself.
 //!

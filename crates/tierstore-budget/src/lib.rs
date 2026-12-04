@@ -1,4 +1,4 @@
-//! The budget of a build node (`docs/design/fetch-cache-serve.md`, 4.3), the implementation of
+//! The budget of a cache node (`docs/design/fetch-cache-serve.md`, 4.3), the implementation of
 //! the frozen [`tierstore_fetch_api::budget::Budget`] (section 18, row T4).
 //!
 //! The budget is flow control against what each device and each storage node advertise, not a

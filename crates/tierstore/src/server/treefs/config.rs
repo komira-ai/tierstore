@@ -1,4 +1,4 @@
-//! The settings of the file system: the params of the `fs` interface of a build node's file, which
+//! The settings of the file system: the params of the `fs` interface of a cache node's file, which
 //! `config_fs.rs` reads and which [`FsSettings::of_interface`] checks and completes.
 //!
 //! | param | meaning | default |
@@ -132,7 +132,7 @@ pub(in crate::server) struct FsTable {
     pub(in crate::server) put: Option<PutTable>,
 }
 
-/// What the file system runs with: the `fs` interface of a build node's file.
+/// What the file system runs with: the `fs` interface of a cache node's file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::server) struct FsSettings {
     pub mountpoint: PathBuf,
@@ -241,7 +241,7 @@ fn not_two_parts(key: &str, text: &str) -> ConfigError {
 
 impl FsSettings {
     /// The settings of `table`, the params at `place` (`interface[2].params`) of an `fs`
-    /// interface of a build node whose cache directory is `cache_path`; `lookup` looks a group or
+    /// interface of a cache node whose cache directory is `cache_path`; `lookup` looks a group or
     /// user name up. The table has no `fill_socket`, `cache_path` or `handoff_socket` (the
     /// interface refuses them as params).
     ///

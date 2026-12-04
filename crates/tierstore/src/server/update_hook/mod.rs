@@ -169,7 +169,7 @@ pub const FS_CONFIG_FILE: &str = "/usr/local/tierstore/etc/fs.toml";
 /// The capability (`tierstore --capabilities`) of a release that offers and takes listening
 /// sockets over `server.handoff_socket`. Both releases need it for a hand-over.
 pub const HANDOFF_CAPABILITY: &str = crate::server::build_info::HANDOFF_SOCKET_CAPABILITY;
-/// The capability of a release whose build node and storage node with `[local_cache]` hand their
+/// The capability of a release whose cache node and storage node with `[local_cache]` hand their
 /// sockets over too. Both releases need it, beside [`HANDOFF_CAPABILITY`], for a hand-over of a
 /// node whose configuration has `[local_cache]`.
 pub const CACHE_HANDOFF_CAPABILITY: &str = crate::server::build_info::HANDOFF_CACHE_CAPABILITY;
@@ -179,12 +179,12 @@ pub const CACHE_HANDOFF_CAPABILITY: &str = crate::server::build_info::HANDOFF_CA
 /// configuration leaves the key out.
 pub const HANDOFF_STATE_DIR_CAPABILITY: &str =
     crate::server::build_info::HANDOFF_STATE_DIR_CAPABILITY;
-/// The capability of a release whose build node with an `fs` interface hands its mount over with
+/// The capability of a release whose cache node with an `fs` interface hands its mount over with
 /// its sockets, and takes them from the processes that run. Both releases need it for an update of
 /// a node whose file has an `fs` interface on Linux; without it `prepare` refuses the update
 /// ([`Reason::ModeUnsupported`]) unless the params say `mode = "restart"`.
 pub const HANDOFF_SERVICE_CAPABILITY: &str = crate::server::build_info::HANDOFF_SERVICE_CAPABILITY;
-/// The capability of a release whose build node hands over to the next image of its program on
+/// The capability of a release whose cache node hands over to the next image of its program on
 /// SIGUSR2 (macOS). Both releases need it for the launchd arm to hand a node over that way: an
 /// update of a Mac whose file has an `fs` interface is refused without it
 /// ([`Reason::ModeUnsupported`]) unless the params say `mode = "restart"`.

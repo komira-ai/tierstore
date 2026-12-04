@@ -11,7 +11,7 @@ komira-ai/tierstore#552, komira-ai/tierstore#553 and komira-ai/tierstore#554.
 
 Row T-F0 of `docs/design/fetch-cache-serve.md` (section 18): every Linux behaviour the design labels
 **[K]** (kernel behaviour from source knowledge, not yet checked), and the kernel facts it states
-without a label in 4.8, 5.1, 5.2 and 5.3, checked against the kernel the build nodes run. Each
+without a label in 4.8, 5.1, 5.2 and 5.3, checked against the kernel the cache nodes run. Each
 claim below has a verdict, the source lines that decide it, the farm run that shows it (where one
 can run), and the change to the design. The changes are applied to `fetch-cache-serve.md` in the
 same change as this document.
@@ -23,7 +23,7 @@ or **source** (read from the kernel's source only, with the reason it was not ru
 
 ## The kernel
 
-The build nodes run Ubuntu's `linux-hwe-7.0` kernel: `7.0.0-42-generic` on five nodes and
+The cache nodes run Ubuntu's `linux-hwe-7.0` kernel: `7.0.0-42-generic` on five nodes and
 `7.0.0-43-generic` on one. It is Linux 7.0.14 with Ubuntu's patches. Every source line below is of
 Ubuntu's git tag `Ubuntu-hwe-7.0-7.0.0-42.42_24.04.1`
 (`git.launchpad.net/~ubuntu-kernel/ubuntu/+source/linux/+git/noble`), not of upstream v7.0: the
@@ -33,7 +33,7 @@ interrupt and resend paths). Where upstream v7.0 differs at a cited line, the en
 `include/uapi/linux/fuse.h` is byte-identical to the pinned `crates/tsfuse/abi/fuse.h` (protocol
 7.45).
 
-Facts read on all six build nodes (read only; nothing was changed on a node):
+Facts read on all six cache nodes (read only; nothing was changed on a node):
 
 | Fact | Value on every node |
 |---|---|
@@ -57,10 +57,10 @@ answer INIT with the flags a check asks for, read each request on a chosen clone
 write each reply to a chosen descriptor, and wait only on kernel events (a request read, a reply
 written, a caller's system call returning), never on a timer. The five targets are
 `kernel_dev_integration`, `kernel_takeover_integration`, `kernel_interrupt_integration`,
-`kernel_cache_integration` and `kernel_mm_integration` (21 tests). On a build node of each kernel
+`kernel_cache_integration` and `kernel_mm_integration` (21 tests). On a cache node of each kernel
 build (`-42` and `-43`) all 21 passed 10 times in a row as root (mounts by `mount(2)`), and once as
 an unprivileged user (mounts by `fusermount3`, the path CI's runner takes); no mount was left
-behind. To run them again on a build node:
+behind. To run them again on a cache node:
 
 ```
 cargo test -p tsfuse --test kernel_dev_integration --test kernel_takeover_integration \
@@ -295,7 +295,7 @@ asks for it (with `FUSE_INIT_EXT`, it is in `flags2`) and the parameter is still
 (`inode.c:1455-1456`): a mount granted it keeps it whatever the parameter becomes. A REGISTER
 needs a ring made with `IORING_SETUP_SQE128` (`dev_uring.c:1248-1249`) and INIT already answered on
 `/dev/fuse` (`EAGAIN` before). There is one queue per **possible** CPU (`dev_uring.c:240`; 88 on the
-build nodes), and the ring carries requests only once every queue has an entry
+cache nodes), and the ring carries requests only once every queue has an entry
 (`dev_uring.c:1046-1068`, `1105`); until then the mount's ordinary requests wait in the kernel
 (`dev.c:179`). Any failed REGISTER turns io_uring off for the connection (`dev_uring.c:1289`), and
 after the ring is ready that wedges the mount: requests still go to the ring and every commit is
@@ -570,7 +570,7 @@ reads K15 to K17), and the T-F0 row and the "what was not run" notes. The measur
 - **The io_uring run (K10 to K14).** AGENTS.md R2 grants the ring's `unsafe` (`mmap`, `munmap`,
   `io_uring_setup`, `io_uring_enter` and the views of the mapped rings, all in
   `crates/tsfuse/src/uring/sys.rs`), so the transport (T-F5, komira-ai/tierstore#392) is built and
-  needs no further exception. What waits is a build node booted with `fuse.enable_uring=1` (a
+  needs no further exception. What waits is a cache node booted with `fuse.enable_uring=1` (a
   drained node and a reboot, by the node's operator).
 
   *Covered by a fake kernel* (`crates/tsfuse/src/uring/tests/`, which models REGISTER and

@@ -262,7 +262,7 @@ grep -qF 'tierstore_build_info{' "$SCRATCH/storage.metricz" ||
     fail "metricz of the storage node" "tierstore_build_info" "no such line"
 ok "metricz of the storage node (hot get hits $hits, tierstore_build_info)"
 
-# --- A build node in front of the storage node ----------------------------------------------------
+# --- A cache node in front of the storage node ----------------------------------------------------
 
 cat >"$SCRATCH/build.toml" <<EOF
 [[interface]]
@@ -290,26 +290,26 @@ cache  = true
 EOF
 
 if "$TS" --config "$SCRATCH/build.toml" --check-config >"$SCRATCH/check.out" 2>&1; then
-    ok "check-config of the build node (exit 0)"
+    ok "check-config of the cache node (exit 0)"
 else
-    fail "check-config of the build node" "exit 0" "exit $? $(cat "$SCRATCH/check.out")"
+    fail "check-config of the cache node" "exit 0" "exit $? $(cat "$SCRATCH/check.out")"
 fi
 
 start "$SCRATCH/build.toml" "$SCRATCH/build.log"
 BUILD="$NODE"
 BUILD_ADDR="$ADDR"
-ok "start of the build node (listen=$BUILD_ADDR)"
+ok "start of the cache node (listen=$BUILD_ADDR)"
 ready build
-ok "readyz of the build node"
+ok "readyz of the cache node"
 
 # The first read misses the cache and fills it from the storage node; a later read is a hit. The
 # fill may end after the first answer, so the read is repeated until the cache counts a hit.
 i=0
 while :; do
     code="$(s3 "$ID:$SECRET" -o "$SCRATCH/cached.txt" -w '%{http_code}' "http://$BUILD_ADDR/$BUCKET/$KEY" || true)"
-    [ "$code" = "200" ] || fail "get through the build node" "200" "$code $(cat "$SCRATCH/cached.txt")"
+    [ "$code" = "200" ] || fail "get through the cache node" "200" "$code $(cat "$SCRATCH/cached.txt")"
     cmp -s "$SCRATCH/hello.txt" "$SCRATCH/cached.txt" ||
-        fail "get through the build node" "the bytes put" "$(cat "$SCRATCH/cached.txt")"
+        fail "get through the cache node" "the bytes put" "$(cat "$SCRATCH/cached.txt")"
     "$CURL" -q -sS -o "$SCRATCH/build.metricz" "http://$BUILD_ADDR/metricz" || true
     hits="$(metric "$SCRATCH/build.metricz" tierstore_cache_hits_total)"
     case "$hits" in '' | 0) ;; *) break ;; esac
@@ -321,10 +321,10 @@ misses="$(metric "$SCRATCH/build.metricz" tierstore_cache_misses_total)"
 case "$misses" in
     '' | 0) fail "cache miss" "tierstore_cache_misses_total >= 1" "${misses:-no such line}" ;;
 esac
-ok "get through the build node (misses $misses, then hits $hits)"
+ok "get through the cache node (misses $misses, then hits $hits)"
 
 NODE="$BUILD"
-stop "the build node"
+stop "the cache node"
 NODE="$STORAGE"
 stop "the storage node"
 

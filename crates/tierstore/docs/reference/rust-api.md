@@ -48,7 +48,7 @@ The generated messages and stubs.
 
 ## tierstore-fetch-api
 
-The interfaces of the read path on a build node, as sections 2 to 9 of `docs/design/fetch-cache-serve.md` (revision 7) state them, frozen by the interface-freeze change (section 18, row T-I), with in-tree fakes so every task of section 18 can run against them before the real implementations land.
+The interfaces of the read path on a cache node, as sections 2 to 9 of `docs/design/fetch-cache-serve.md` (revision 7) state them, frozen by the interface-freeze change (section 18, row T-I), with in-tree fakes so every task of section 18 can run against them before the real implementations land.
 
 What is here, by module:
 
@@ -73,7 +73,7 @@ The retriable failure cause the mount provider reports to the jobscheduler for e
 
 ### mod `tierstore_fetch_api::budget`
 
-`Budget`: flow control of a build node against what each drive and storage node advertise (4.3). T4 implements the three levels (per drive, per storage node, client ceiling), the ladders and the demand reserve.
+`Budget`: flow control of a cache node against what each drive and storage node advertise (4.3). T4 implements the three levels (per drive, per storage node, client ceiling), the ladders and the demand reserve.
 
 ### struct `tierstore_fetch_api::budget::Charge`
 
@@ -180,7 +180,7 @@ The future of `ManualClock::sleep_until`.
 
 ### mod `tierstore_fetch_api::engine`
 
-`Engine`: the fetch engine of a build node (section 4). One engine serves demand reads, mount Prepare and S3-front misses of large objects, on Linux and macOS. T3 implements it.
+`Engine`: the fetch engine of a cache node (section 4). One engine serves demand reads, mount Prepare and S3-front misses of large objects, on Linux and macOS. T3 implements it.
 
 ### struct `tierstore_fetch_api::engine::PackDigests`
 
@@ -1719,7 +1719,7 @@ What the membership document says of a node's hot device or of a drive.
 The roles of a node (10.1).
 
 - `Storage`: A storage node: S3 front, peer service, hot and cold stores.
-- `Build`: A build node: cache, mount, fetch engine; no durable data.
+- `Build`: A cache node: cache, mount, fetch engine; no durable data.
 - `Combined`: Both, in one process (the NOW profile, section 21).
 
 ### enum `tierstore_store_api::view::NodeState`
@@ -1767,7 +1767,7 @@ A node's view of the cluster.
 
 - `epoch`: The membership epoch.
 - `settings`: The cluster settings of the epoch.
-- `nodes`: The nodes of the document (storage and combined; build nodes are not listed).
+- `nodes`: The nodes of the document (storage and combined; cache nodes are not listed).
 - `drives`: The drives of the document.
 
 ### fn `tierstore_store_api::view::definitive_miss_answers`

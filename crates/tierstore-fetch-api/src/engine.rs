@@ -1,4 +1,4 @@
-//! `Engine`: the fetch engine of a build node (section 4). One engine serves demand reads, mount
+//! `Engine`: the fetch engine of a cache node (section 4). One engine serves demand reads, mount
 //! Prepare and S3-front misses of large objects, on Linux and macOS. T3 implements it.
 
 use std::sync::Arc;

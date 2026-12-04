@@ -28,7 +28,7 @@
 //!   second one every retry backs off, so a copy that keeps refusing is not asked in a tight loop.
 //! - **Hedge:** only for `demand`, when no first byte came within the hedge trigger and the rules
 //!   of [`crate::route`] allow it, with `hedge_permits` (one) hedge in flight per engine, which is
-//!   one per build node.
+//!   one per cache node.
 //! - **Verification failure:** the cell is refetched once, at `demand`, from the alternative
 //!   source; a second failure marks it `bad` for `bad_cell_ms`. The serving node is told
 //!   (`x-ts-report: bitrot`) each time.

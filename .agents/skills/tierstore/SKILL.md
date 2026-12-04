@@ -1,13 +1,13 @@
 ---
 name: tierstore
-description: Run and use tierstore, an S3-compatible object store with a small fast hot tier in front of a large cold tier, or a build node's disk cache in front of one upstream store. Use it to install the `tierstore` binary, write and check its configuration file, start a node, put and get objects through its S3 front, read its metrics, explain the errors it answers with, or drive its mount provider from an MCP client.
+description: Run and use tierstore, an S3-compatible object store with a small fast hot tier in front of a large cold tier, or a cache node's disk cache in front of one upstream store. Use it to install the `tierstore` binary, write and check its configuration file, start a node, put and get objects through its S3 front, read its metrics, explain the errors it answers with, or drive its mount provider from an MCP client.
 ---
 
 # tierstore
 
 tierstore is one binary, `tierstore`, started with `--config <file>`. Clients speak S3 to one bucket. A storage node writes
 new objects to the hot tier, copies them to the cold tier in the background and evicts them from the hot tier when it fills.
-A build node keeps a disk cache in front of one upstream store and reads through it.
+A cache node keeps a disk cache in front of one upstream store and reads through it.
 
 ## When to use it
 
@@ -64,7 +64,7 @@ kind = "dir"
 path = "/abs/path/cold"
 ```
 
-A build node: a local cache (an absolute path and a budget) in front of an upstream S3 store, which is `[cold_store]`.
+A cache node: a local cache (an absolute path and a budget) in front of an upstream S3 store, which is `[cold_store]`.
 It keeps only the keys under a `[[policy]]` prefix with `cache = true`, and a file with no such policy is refused.
 
 ```toml
@@ -110,8 +110,8 @@ and prints the refusal and exits 2 when it would not:
 ```
 
 Once it has bound its addresses it prints its start line on stdout:
-`tierstore <version> listen=<address> commit=<commit>` (a build node adds `mode=<mode>` after the address). With port 0 the
-address in that line is the port the system gave. Then `GET /readyz` (unsigned) answers 200 `ready` (a build node:
+`tierstore <version> listen=<address> commit=<commit>` (a cache node adds `mode=<mode>` after the address). With port 0 the
+address in that line is the port the system gave. Then `GET /readyz` (unsigned) answers 200 `ready` (a cache node:
 `ready read-write` or `ready read-only`):
 
 ```sh
@@ -146,8 +146,8 @@ zero. Useful series, as [metrics.md](../../../crates/tierstore/docs/metrics.md) 
 | `tierstore_misses_total{tier,op}` | reads a tier answered "not found"; a hot miss goes on to the cold tier |
 | `tierstore_read_errors_total{tier,op}` | reads a tier failed (down, refused, timed out) |
 | `tierstore_s3_put_failures_total{reason}` | puts the front refused or could not finish |
-| `tierstore_cache_misses_total` | build node: reads the local cache did not have, read from the upstream |
-| `tierstore_cache_hits_total` | build node: reads answered from the local cache |
+| `tierstore_cache_misses_total` | cache node: reads the local cache did not have, read from the upstream |
+| `tierstore_cache_hits_total` | cache node: reads answered from the local cache |
 | `tierstore_build_info{version,commit}` | always 1; the version and commit that runs |
 
 ```sh
@@ -179,7 +179,7 @@ Exit statuses: 0 clean, 2 a flag or a file it refuses; the others, and every mes
 
 ## Drive the mount provider from an MCP client
 
-A build node with an `[[interface]]` of `type = "mount-provider"` serves the mount provider (`tierstore.mount.v1`) on the Unix socket of its
+A cache node with an `[[interface]]` of `type = "mount-provider"` serves the mount provider (`tierstore.mount.v1`) on the Unix socket of its
 `socket` param. `tierstore mcp stdio --socket <that socket>` is an MCP server on its stdin and stdout for that provider. Its tools are
 generated from the provider's `.proto`, one for each RPC, named by the RPC's full name. By default it offers only the read-only
 `tierstore.mount.v1.MountProvider.Mount`. With `--allow-writes` it also offers `Prepare`, `Release` and `Sweep`, which change
@@ -191,7 +191,7 @@ what the provider holds. An MCP client's server entry:
 
 ## Check this skill
 
-`verify.sh` runs the steps above against a tierstore binary. It starts a storage node and a build node on loopback ports the system
+`verify.sh` runs the steps above against a tierstore binary. It starts a storage node and a cache node on loopback ports the system
 picks. It puts and gets with curl, reads `/metricz`, checks the refusals listed above and asks `tierstore mcp stdio` for its tools.
 It prints `ok <step>` for each step and exits 1 at the first wrong answer:
 

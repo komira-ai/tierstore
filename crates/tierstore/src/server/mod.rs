@@ -217,7 +217,7 @@
 //!
 //! `GET /healthz` is 200 while the process runs. `GET /readyz` is 200 until the drain begins and
 //! 503 after. Neither is signed, so a bucket cannot have either name. The body of the 200 is
-//! `ready`, and for a build node `ready read-write` or `ready read-only`, the mode its cache is
+//! `ready`, and for a cache node `ready read-write` or `ready read-only`, the mode its cache is
 //! in ([`local_cache::Mode`]); a read-only node serves, so the status does not change with it.
 //! A Mac's node is 503 with the reason while its mount is gone (`treefs/nfs/watch.rs`, `ready.rs`).
 //!
@@ -985,7 +985,7 @@ impl Server {
         Some(answer(status, &headers, Bytes::from(text)))
     }
 
-    /// The body of a 200 from `/readyz`: `ready`, and for a build node the mode of its cache,
+    /// The body of a 200 from `/readyz`: `ready`, and for a cache node the mode of its cache,
     /// `ready read-only` or `ready read-write` (see [`local_cache::Mode`]). The status does not
     /// depend on the mode: a read-only node serves.
     fn ready_text(&self) -> String {

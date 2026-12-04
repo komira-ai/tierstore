@@ -1,7 +1,7 @@
 //! The peer protocol (10.6): HTTP/1.1 keep-alive on the storage nodes' private network address
 //! only, a cluster token on every request (read from a file, never an environment variable).
 //!
-//! Build nodes use the read routes (`locate`, hot, cold and degraded GET, `ping`); storage nodes
+//! Cache nodes use the read routes (`locate`, hot, cold and degraded GET, `ping`); storage nodes
 //! also use the internal routes, and every internal message carries the sender's cluster stamp
 //! ([`Envelope`]), which the receiver merges into its clock. Control bodies are JSON; a binary
 //! format of `tierstore-format` inside a JSON body (a descriptor, a free, a log entry) travels as

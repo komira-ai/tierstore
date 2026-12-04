@@ -77,7 +77,7 @@ fn the_plan_checks_the_parameter_the_offer_the_cpus_and_the_memory_in_that_order
     assert_eq!(
         plan(&config, &host(88), &n),
         Ok(UringMemory::of(88, 5, 128 << 10)),
-        "both profiles' build nodes: 88 possible CPUs"
+        "both profiles' cache nodes: 88 possible CPUs"
     );
     let off = Host {
         enabled: false,

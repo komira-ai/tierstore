@@ -3,7 +3,7 @@
 //! commit, and the lowercase JSON names of the admin, role and node states.
 //!
 //! Catches:
-//! - a build node, a `down`, `indexing` or `suspect` node, or a node whose hot device is `out`
+//! - a cache node, a `down`, `indexing` or `suspect` node, or a node whose hot device is `out`
 //!   counted as live;
 //! - a drive listed under the wrong node;
 //! - an off-by-one in `N - min_acks + 1`, or a definitive answer count for settings that cannot be

@@ -1,4 +1,4 @@
-//! The interfaces of the read path on a build node, as sections 2 to 9 of
+//! The interfaces of the read path on a cache node, as sections 2 to 9 of
 //! `docs/design/fetch-cache-serve.md` (revision 7) state them, frozen by the interface-freeze
 //! change (section 18, row T-I), with in-tree fakes so every task of section 18 can run against
 //! them before the real implementations land.

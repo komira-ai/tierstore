@@ -10,7 +10,7 @@ use crate::journal::RESERVED_PREFIXES;
 pub(super) struct Policy {
     /// The keys it is about: empty for all the rest, or ending in `/`.
     pub prefix: String,
-    /// Whether to keep the keys under the prefix in the local cache. Only a build node has one.
+    /// Whether to keep the keys under the prefix in the local cache. Only a cache node has one.
     #[serde(default)]
     pub cache: bool,
 }

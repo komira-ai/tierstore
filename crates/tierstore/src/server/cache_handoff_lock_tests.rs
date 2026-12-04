@@ -311,7 +311,7 @@ where
     (old, new)
 }
 
-/// What a build node over `upstream` and the real disk is run with.
+/// What a cache node over `upstream` and the real disk is run with.
 async fn run_cache_node(
     settings: &CacheSettings,
     upstream: &Arc<dyn Backend>,
@@ -325,7 +325,7 @@ async fn run_cache_node(
     serve_cache(settings, Arc::clone(upstream), disk, stopped, told).await
 }
 
-/// The settings of a build node over `node` with `slot`, that hands off over `socket`.
+/// The settings of a cache node over `node` with `slot`, that hands off over `socket`.
 fn cache_settings(node: &Node, socket: &Path, slot: u16) -> CacheSettings {
     let server = format!(
         "handoff_socket = {:?}\nhandoff_wait = \"1h\"\nslot = {slot}",
@@ -339,7 +339,7 @@ fn cache_settings(node: &Node, socket: &Path, slot: u16) -> CacheSettings {
 
 /// Fills the cache of the directory of `node` with `keys`, by reading them through a lone build
 /// node, and waits until that node has let the lock go.
-async fn warm_build_node(node: &Node, upstream: &Arc<dyn Backend>, keys: &[&str]) {
+async fn warm_cache_node(node: &Node, upstream: &Arc<dyn Backend>, keys: &[&str]) {
     let settings = node.settings("", "");
     let (told, bound) = oneshot::channel::<Addresses>();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -370,7 +370,7 @@ async fn free_lock(lock: &Path) {
     assert!(freed, "the lock was still held after the node exited");
 }
 
-/// Asserts (T12), for a build node over a warm cache directory, what the successor does to the
+/// Asserts (T12), for a cache node over a warm cache directory, what the successor does to the
 /// directory while the old instance holds its lock and has a fill in flight, and when it takes
 /// the lock. The old instance (slot 9411) has a fill of `cas/late` held at the upstream; the
 /// successor (slot 9412) takes the sockets and says `ready read-only`. Driven through the
@@ -386,7 +386,7 @@ async fn free_lock(lock: &Path) {
 /// scans with deletes or stamps hits while the old one fills, one that never takes the lock, and
 /// one that keeps an index that cannot see what the old one published.
 #[tokio::test]
-async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_old_one_exits() {
+async fn a_cache_node_successor_over_a_warm_directory_writes_nothing_until_the_old_one_exits() {
     let node = Node::new("tslock-build");
     let (_dir, socket) = control();
     let rig = Rig::new("tslock-build-upstream");
@@ -397,7 +397,7 @@ async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_o
     }
     let upstream = Arc::clone(&rig.upstream);
     let for_nodes: Arc<dyn Backend> = upstream.clone();
-    warm_build_node(&node, &for_nodes, &["cas/warm0", "cas/warm1"]).await;
+    warm_cache_node(&node, &for_nodes, &["cas/warm0", "cas/warm1"]).await;
     let root = node.cache_dir();
     assert_eq!(assert_no_stray_sidecars(&root), 2);
 
@@ -451,7 +451,7 @@ async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_o
             let store = client(new);
             let key = ObjectKey::new("cas/put").unwrap();
             let put = store.put_new(&key, Bytes::from_static(b"x"), None).await;
-            assert!(put.is_err(), "a build node takes no PUT");
+            assert!(put.is_err(), "a cache node takes no PUT");
             assert_eq!(upstream.calls(Op::Put), 0);
             assert_eq!(tree(&root), before, "the successor wrote to the directory");
             assert_eq!(staged(&root), held);

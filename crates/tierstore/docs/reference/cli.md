@@ -234,7 +234,7 @@ The node's configuration file, which has an `[[interface]]` with `type = "fs"` (
 
 ## tierstore gc
 
-Garbage collection of a build node's cache directory
+Garbage collection of a cache node's cache directory
 
 ```text
 Usage: tierstore gc <COMMAND>
@@ -252,7 +252,7 @@ Usage: tierstore gc legacy [OPTIONS] --config <CONFIG>
 
 Required.
 
-The configuration file of the build node, whose `[local_cache]` names the directory
+The configuration file of the cache node, whose `[local_cache]` names the directory
 
 ### `--apply`
 

@@ -216,7 +216,7 @@ impl State {
     }
 }
 
-/// The fetch engine of a build node.
+/// The fetch engine of a cache node.
 pub struct FetchEngine {
     inner: Arc<Inner>,
     loops: Vec<JoinHandle<()>>,

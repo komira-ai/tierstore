@@ -1,4 +1,4 @@
-//! The fetch engine of a build node (`docs/design/fetch-cache-serve.md`, section 4), the
+//! The fetch engine of a cache node (`docs/design/fetch-cache-serve.md`, section 4), the
 //! implementation of the frozen [`tierstore_fetch_api::engine::Engine`] (section 18, row T3).
 //!
 //! One [`FetchEngine`] serves demand reads, mount Prepare and S3-front misses. What it does, by

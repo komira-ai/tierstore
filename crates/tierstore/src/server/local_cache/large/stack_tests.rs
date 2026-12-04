@@ -26,7 +26,7 @@ use tierstore_testkit::dir::TestDir;
 use super::super::testing::{FakeDisk, Quirk, Rig, wait_until};
 use super::stack::{self, Held, Stack, StackParts, overlap_budget};
 use super::testing::{
-    LIMIT, MIB, build_node_file, cache_settings, generation, hot, object, pack_id,
+    LIMIT, MIB, cache_node_file, cache_settings, generation, hot, object, pack_id,
 };
 use crate::Backend;
 use crate::server::auth::sign;
@@ -159,7 +159,7 @@ async fn a_cache_section_builds_a_stack_that_serves_a_large_get_through_the_engi
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-serve");
     let root = dir.path().join("new");
     let table = format!("root = \"{}\"\nbudget = \"64MiB\"", root.display());
-    let settings = cache_settings(&build_node_file(
+    let settings = cache_settings(&cache_node_file(
         dir.path(),
         "http://192.0.2.1:9000",
         &table,

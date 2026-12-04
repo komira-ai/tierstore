@@ -35,7 +35,7 @@ impl Shared {
     }
 }
 
-/// The budget of a build node (4.3).
+/// The budget of a cache node (4.3).
 ///
 /// Every time it reads comes from the injected timer: the hint's age, the windows, the
 /// cooldowns and the pacing gap. Nothing it does depends on the machine's clock.

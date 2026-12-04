@@ -14,7 +14,7 @@ description = "The L2 tree list of the tierstore read path (docs/design/fetch-ca
 # The CRC-32C of the header, so a torn or flipped header byte is an error, not another layout.
 crc32c.workspace = true
 # sha256 of the cells, of `pack_root` and of the version 2 projection: about twice the `sha2`
-# crate on the build nodes' CPUs, which have no SHA-NI (design 4.7).
+# crate on the cache nodes' CPUs, which have no SHA-NI (design 4.7).
 ring.workspace = true
 # `ListL2`, `PackRecord`, `Refusal` and `ListVersionUnsupported`: the frozen contract this crate's
 # reader implements.

@@ -649,7 +649,7 @@ fn params_naming(config: Option<&str>) -> Params {
 /// nothing of the provider, and says nothing, on a node whose params name no file, whose file is
 /// not there, or whose file has no such interface; that an entry with no socket is
 /// `config_refused`; and that a file that cannot be read is the host's failure. Catches a storage
-/// node failed for a provider it does not have, and a build node whose check is skipped.
+/// node failed for a provider it does not have, and a cache node whose check is skipped.
 #[test]
 fn the_check_runs_on_a_node_with_a_mount_provider_alone() {
     let host = SystemdFake::installed();

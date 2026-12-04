@@ -1,7 +1,7 @@
 //! One cache directory shared by this branch's tree store and the tree store of the release before
 //! it (`tierstore_trees_prev`, the real `tierstore` library of that release's commit): the trees
 //! and placements one wrote, `trees/<T>/` and `placements/<id>`, are read by the other. That is
-//! what happens on every hand-over of a build node, where the trees the mount provider placed are
+//! what happens on every hand-over of a cache node, where the trees the mount provider placed are
 //! in the directory when a process of the other release starts over it.
 //!
 //! Each release writes the two kinds of tree: a tree of records (`records` and `sources`, what a

@@ -17,7 +17,7 @@ pub struct Topology {
     pub cold_drives: u32,
     /// The hot devices (an NVMe, or the SSD partition of a combined node), one per storage node.
     pub hot_devices: u32,
-    /// `N`: the clients that share the storage tier (the build nodes, or every combined node).
+    /// `N`: the clients that share the storage tier (the cache nodes, or every combined node).
     pub clients: u32,
     /// `s*`: the streams each hard drive admits at once (`drive.streams`, 10.7).
     pub drive_streams: u32,

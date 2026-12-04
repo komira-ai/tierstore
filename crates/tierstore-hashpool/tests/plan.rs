@@ -32,7 +32,7 @@ fn threads(target: u64, core: u64, cpus: usize) -> usize {
 
 #[test]
 fn the_thread_count_is_ceil_of_1_2_target_over_core_rate() {
-    // Today's build nodes: no SHA-NI, about 0.29 GB/s per core with ring (4.7): 3 threads.
+    // Today's cache nodes: no SHA-NI, about 0.29 GB/s per core with ring (4.7): 3 threads.
     assert_eq!(threads(500_000_000, 290_000_000, 88), 3);
     // A core with SHA-NI, about 1.5 GB/s: 1 thread.
     assert_eq!(threads(500_000_000, 1_500_000_000, 88), 1);

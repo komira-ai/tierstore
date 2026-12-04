@@ -3,7 +3,7 @@
 //! turn (`handoff/turn.rs`) takes the same kind of lock and waits for it ([`take_waiting`]), and
 //! so does the dir hot tier's instance lock (`instance_lock.rs`), without waiting.
 //!
-//! The build node's lock is `<cache>/.lock` (see [`local_cache`](super::local_cache)); a storage
+//! The cache node's lock is `<cache>/.lock` (see [`local_cache`](super::local_cache)); a storage
 //! node's is the file `--lock-file` names. The process that holds it is the writer; one that
 //! finds it held goes on without and tries again later. The kernel frees the lock when the
 //! process exits or crashes, so nothing has to release it.
