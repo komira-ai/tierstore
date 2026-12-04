@@ -44,7 +44,6 @@ server = [
     "dep:nfsserve",
     "dep:nix",
     "dep:percent-encoding",
-    "dep:prost-reflect",
     "dep:ring",
     "dep:rustix",
     "dep:roxmltree",
@@ -72,7 +71,6 @@ server = [
     "dep:libc",
     "dep:vm-memory",
     "s3",
-    "tokio/io-std",
     "tokio/macros",
     "tokio/net",
     "tokio/rt-multi-thread",
@@ -122,9 +120,6 @@ nfsserve = { workspace = true, optional = true }
 objstore-s3 = { workspace = true, optional = true }
 # The decoding of a request's path and query, and the encoding SigV4 signs (`server`).
 percent-encoding = { workspace = true, optional = true }
-# The tools of `tierstore mcp stdio`, made from the mount provider's descriptors, and the JSON of
-# their arguments and answers in protobuf's own JSON form (`server`, `server/verbs/mcp/`).
-prost-reflect = { workspace = true, optional = true }
 # The SHA-1 a client may send as the `x-amz-checksum-sha1` of a body (`server`).
 ring = { workspace = true, optional = true }
 # The user id the server runs as, which a key file must belong to, and the free space, the link count and
@@ -244,8 +239,6 @@ object_store.workspace = true
 objstore-conformance.workspace = true
 # Encodes the messages the tests of the mount provider send.
 prost.workspace = true
-# Compiles the small protos the tests of the tools of `tierstore mcp stdio` make their tools of.
-protox.workspace = true
 # Scratch directories and key files of the tests of the binary.
 tierstore-testkit.workspace = true
 # A test CA and a leaf with IP subjectAltNames, for the tests of the OCI read front.
@@ -257,6 +250,8 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 # SIGTERM to the binary.
 rustix = { workspace = true, features = ["process"] }
+# Counts the heap allocations of the tests of the pooled read buffers (`server::allocations_testing`).
+stats_alloc.workspace = true
 # Turns the `server` feature on for this crate's own tests, and for the clippy and coverage
 # runs over the workspace that build them.
 tierstore = { workspace = true, features = ["server"] }

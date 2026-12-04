@@ -192,7 +192,6 @@ object_store 0.14.2 310684
 oid-registry 0.8.1 16668
 once_cell 1.21.4 35010
 openssl-probe 0.2.1 9155
-ordered-float 2.10.1 16029
 outref 0.5.2 5621
 parking_lot 0.12.5 46735
 parking_lot_core 0.9.12 34110
@@ -248,7 +247,6 @@ scopeguard 1.2.0 11619
 self_cell 1.3.0 23869
 semver 1.0.28 33064
 serde 1.0.229 83669
-serde-value 0.7.0 10249
 serde_core 1.0.229 63100
 serde_derive 1.0.229 59864
 serde_json 1.0.151 156556
@@ -270,6 +268,7 @@ socket2 0.6.5 60031
 spin 0.10.1 40591
 spin 0.9.9 39817
 stable_deref_trait 1.2.1 8186
+stats_alloc 0.1.10 4476
 strsim 0.11.1 14266
 subtle 2.6.1 14562
 syn 1.0.109 237611

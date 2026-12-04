@@ -33,7 +33,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, mp
 use std::time::Duration;
 
 use crate::Clock;
-
+#[cfg(any(target_os = "linux", test))]
+use crate::server::read_buffers::ReadBuffer;
+use crate::server::read_buffers::ReadBuffers;
 use crate::tree_manifest::{EntryKind, TreeDigest, TreeEntry};
 
 use super::attach::{Attachments, Snapshot};
@@ -220,6 +222,8 @@ pub(super) struct Settings {
     pub tree_idle: Duration,
     /// The most bytes of tree lists kept mapped, at start (`fs.tree_list_ram_bytes`, `lists.rs`).
     pub tree_list_ram_bytes: u64,
+    /// The buffers of the pool the replies to READ are read into (`fs.read_buffers`).
+    pub read_buffers: usize,
     /// The clock the use of a tree is told by, in milliseconds: only its differences count.
     pub clock: Arc<dyn Clock>,
 }
@@ -301,6 +305,9 @@ pub(in crate::server) struct Core {
     memory_said: Mutex<Option<memory::Footprint>>,
     /// The tree lists mapped, under `fs.tree_list_ram_bytes` (`core/lists.rs`).
     lists: lists::Lists,
+    /// The pool the replies to READ are read into, `fs.read_buffers` of them
+    /// (`server/read_buffers.rs`).
+    read_buffers: Arc<ReadBuffers>,
     /// The requests served, by name, for the tests that count what reaches the core.
     #[cfg(test)]
     pub(super) served: Mutex<Vec<&'static str>>,
@@ -341,6 +348,7 @@ impl Core {
     ) -> Self {
         let ram = settings.tree_list_ram_bytes;
         Self {
+            read_buffers: ReadBuffers::new(settings.read_buffers),
             settings,
             lists: lists::Lists::new(fills.lists().unwrap_or_default(), ram),
             fills,
@@ -856,18 +864,21 @@ impl Core {
     }
 
     /// Reads up to `size` bytes at `offset` of the open file `fh`; fewer at the end of the file.
+    /// The bytes are read into a buffer of the pool, taken once the handle is known to be read
+    /// here and given back when the reply is dropped: the thread waits while the pool has none
+    /// free.
     ///
     /// # Errors
     /// [`Errno::Inval`] for a handle that is not open, [`Errno::Io`] for a read that fails, said
     /// on stderr (`Core::unreadable`).
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
+    pub(super) fn read(&self, fh: u64, offset: u64, size: u32) -> Result<ReadBuffer, Errno> {
         #[cfg(test)]
         self.note("read");
         let handle = self.handles.get(fh).ok_or(Errno::Inval)?;
         let (bytes, ino) = match handle.as_ref() {
             Handle::Cached { bytes, ino } => (bytes, *ino),
-            Handle::Empty => return Ok(Vec::new()),
+            Handle::Empty => return Ok(self.read_buffers.take_blocking()),
             // The kernel reads a passthrough file itself: a request for one is a fault.
             Handle::Adopted { ino } => {
                 let why = "the kernel reads this file itself (a backing id of an earlier release)";
@@ -879,9 +890,11 @@ impl Core {
                 return Err(self.unreadable(served.ino, offset, why));
             }
         };
+        let mut reply = self.read_buffers.take_blocking();
         bytes
-            .read(offset, size as usize)
-            .map_err(|error| self.unreadable(ino, offset, &error.to_string()))
+            .read_into(offset, size as usize, &mut reply)
+            .map_err(|error| self.unreadable(ino, offset, &error.to_string()))?;
+        Ok(reply)
     }
 
     /// Closes the open file `fh`.
