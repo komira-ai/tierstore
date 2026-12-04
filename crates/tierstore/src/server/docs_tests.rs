@@ -7,7 +7,7 @@
 //! on Linux and be refused for the put directory elsewhere: see `docs_linux_only.rs`), a metric
 //! name must occur in the source, and a block marked `message` must quote text that the source
 //! holds. The other way round, every flag of the binary and every key of the table must be named
-//! by some page.
+//! by some page. A command a page names must be a verb of the binary (`docs_commands.rs`).
 //!
 //! A section titled exactly `Not in a release yet` (a heading of any level; it runs to the next
 //! heading of the same or a higher level) is skipped by the exists-in-code checks: it is where a
@@ -37,6 +37,8 @@ use super::treefs::FsTable;
 use keys::FLAGLESS_KEYS;
 use linux_only::{LINUX_ONLY, judged};
 
+#[path = "docs_commands.rs"]
+mod commands;
 #[path = "docs_keys_testing.rs"]
 mod keys;
 #[path = "docs_linux_only.rs"]
@@ -48,8 +50,8 @@ const NOT_YET: &str = "Not in a release yet";
 /// Flags of other programs that a page may name (podman, curl, the examples' `aws s3api`, the
 /// install guide's `sha256sum -c`, `gh attestation verify` online and with a bundle and a trusted
 /// root, `cosign verify-blob-attestation`); the verbs' flags (`update-hook`, its `install-binary`,
-/// `format-epoch`, `entries`, `mcp`), read before the server's and not among them (`--hot` and its
-/// companions; `mcp stdio`'s socket and writes); and the jobscheduler agent's provider socket.
+/// `format-epoch`, `entries`), read before the server's and not among them (`--hot` and its
+/// companions); and the jobscheduler agent's provider socket.
 const FOREIGN_FLAGS: &[&str] = &[
     "--mount-provider",
     "--tls-verify",
@@ -81,8 +83,6 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--marks-bucket",
     "--old-release-fenced",
     "--apply",
-    "--allow-writes",
-    "--socket",
     "--departed",
     "--beat",
     "--beats",
