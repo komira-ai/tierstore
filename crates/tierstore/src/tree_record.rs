@@ -438,7 +438,7 @@ pub struct NewEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NewKind {
     /// A file: its contents' SHA-256 and size are required; with no `mode` it is 0644; with no
-    /// `from` the bytes are the whole object `cas/l/<sha256>`.
+    /// `from` the bytes are the whole object `<prefix>l/<sha256>` (`cas/l/` by default).
     File {
         /// The permission bits, if the client wrote any.
         mode: Option<Mode>,

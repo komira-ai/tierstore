@@ -57,6 +57,8 @@ cargo_package(
         "//crates/tierstore-mount-server:src",
         "//crates/tierstore-node:manifest",
         "//crates/tierstore-node:src",
+        "//crates/tierstore-outbox-index:manifest",
+        "//crates/tierstore-outbox-index:src",
         "//crates/tierstore-plan:manifest",
         "//crates/tierstore-plan:src",
         "//crates/tierstore-store-api:manifest",

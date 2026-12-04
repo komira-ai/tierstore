@@ -23,7 +23,7 @@
 use std::fs::File;
 use std::sync::Arc;
 
-use super::super::layout::{data_path, name_of};
+use super::super::layout::{data_path, name_in};
 use super::super::{Inner, locked};
 
 impl Inner {
@@ -36,7 +36,7 @@ impl Inner {
         offset: u64,
         size: u64,
     ) -> Option<Arc<File>> {
-        let hex = name_of(from).hex;
+        let hex = name_in(&self.config.content_addressed, from).hex;
         let whole = locked(&self.index).get(&hex)?.size;
         if offset.saturating_add(size) > whole {
             return None;

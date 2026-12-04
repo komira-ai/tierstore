@@ -13,7 +13,9 @@
 //! ```
 //!
 //! The entries are sorted by path, bytewise, with no path twice. The object is named
-//! `cas/l/<SHA-256 of its bytes>` ([`tree_list_key`]) and written create-only, so a client that
+//! `<prefix>l/<SHA-256 of its bytes>` under the node's folder of objects named by their hash
+//! ([`ContentAddressed`](crate::ContentAddressed); `cas/l/` by default, [`tree_list_key`]) and
+//! written create-only, so a client that
 //! sends the same tree again finds it written. Its key is the `ref` a job hands the mount provider
 //! (`server::provider`): the provider reads the object, checks that it hashes to its name and makes
 //! the node-local tree of exactly these entries. It is the flat successor of the per-directory
@@ -40,7 +42,9 @@ const VERSION: u64 = 1;
 /// The first line of every tree list of this version, its newline included.
 const HEADER: &str = "{\"format\":\"tierstore.tree-list\",\"version\":1}\n";
 
-/// The prefix of the key a tree list is stored under: `cas/l/<64 hex>`.
+/// The prefix of the key a tree list is stored under in the default folder `cas/`:
+/// `cas/l/<64 hex>`. A node whose `[content_addressed] prefix` is another stores it under
+/// [`ContentAddressed::objects`](crate::ContentAddressed::objects).
 pub const TREE_LIST_PREFIX: &str = "cas/l/";
 
 /// The largest tree list, in bytes: the bound of one create request (`trees.max_request_bytes`).
@@ -218,13 +222,17 @@ struct RawEntry {
     target: Option<String>,
 }
 
-/// The key a tree list of these bytes is stored under: `cas/l/<SHA-256 of the bytes>`.
+/// The key a tree list of these bytes is stored under in the default folder `cas/`:
+/// `cas/l/<SHA-256 of the bytes>`. Under another folder it is
+/// [`ContentAddressed::manifest_key`](crate::ContentAddressed::manifest_key).
 #[must_use]
 pub fn tree_list_key(bytes: &[u8]) -> String {
     format!("{TREE_LIST_PREFIX}{}", TreeDigest::of(bytes))
 }
 
-/// The digest a key of the form `cas/l/<64 lowercase hex>` names; any other key is `None`.
+/// The digest a key of the form `cas/l/<64 lowercase hex>` (the default folder) names; any other
+/// key is `None`. Under another folder it is
+/// [`ContentAddressed::digest_of`](crate::ContentAddressed::digest_of).
 #[must_use]
 pub fn tree_list_digest(key: &str) -> Option<TreeDigest> {
     key.strip_prefix(TREE_LIST_PREFIX)
