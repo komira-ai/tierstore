@@ -242,11 +242,16 @@ impl Core {
             process: u64::from(std::process::id()),
             gauges: [
                 self.dirs.len() as u64,
+                self.read_buffers.in_use() as u64,
                 self.reads.done.len() as u64,
                 self.tree_reads.running() as u64,
                 self.tree_reads.waiting(),
             ],
-            totals: [self.dirs.cleared(), self.reads.done.cleared()],
+            totals: [
+                self.dirs.cleared(),
+                self.read_buffers.waits(),
+                self.reads.done.cleared(),
+            ],
         }));
     }
 }

@@ -10,6 +10,8 @@ use std::io;
 use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
 
+#[cfg(any(target_os = "linux", test))]
+use crate::server::read_buffers::ReadBuffer;
 use crate::tree_manifest::EntryKind;
 
 use super::opens::Timing;
@@ -43,9 +45,35 @@ impl FileBytes {
     /// # Errors
     /// What the system said of a read that fails.
     pub(in crate::server::treefs) fn read(&self, offset: u64, size: usize) -> io::Result<Vec<u8>> {
+        read_file(
+            &self.file,
+            self.base.saturating_add(offset),
+            self.wanted(offset, size),
+        )
+    }
+
+    /// [`FileBytes::read`] into `into`, a buffer of the pool, which holds the bytes read: a
+    /// buffer read into before is written over with no allocation.
+    ///
+    /// # Errors
+    /// What the system said of a read that fails.
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::server::treefs) fn read_into(
+        &self,
+        offset: u64,
+        size: usize,
+        into: &mut ReadBuffer,
+    ) -> io::Result<()> {
+        let at = self.base.saturating_add(offset);
+        let have = fill_from(&self.file, at, into.fill(self.wanted(offset, size)))?;
+        into.truncate(have);
+        Ok(())
+    }
+
+    /// The bytes a read of `size` at `offset` asks for: none past the end.
+    fn wanted(&self, offset: u64, size: usize) -> usize {
         // At most `size`, a `usize`.
-        let wanted = self.size.saturating_sub(offset).min(size as u64) as usize;
-        read_file(&self.file, self.base.saturating_add(offset), wanted)
+        self.size.saturating_sub(offset).min(size as u64) as usize
     }
 }
 
@@ -59,6 +87,16 @@ pub(in crate::server::treefs) fn read_file(
     size: usize,
 ) -> io::Result<Vec<u8>> {
     let mut data = vec![0u8; size];
+    let have = fill_from(file, offset, &mut data)?;
+    data.truncate(have);
+    Ok(data)
+}
+
+/// Reads `file` at `offset` into `data` until it is full or the file ends, and gives the bytes read.
+///
+/// # Errors
+/// What the system said of a read that fails.
+fn fill_from(file: &File, offset: u64, data: &mut [u8]) -> io::Result<usize> {
     let mut have = 0;
     while have < data.len() {
         let got = file.read_at(&mut data[have..], offset + have as u64)?;
@@ -67,8 +105,7 @@ pub(in crate::server::treefs) fn read_file(
         }
         have += got;
     }
-    data.truncate(have);
-    Ok(data)
+    Ok(have)
 }
 
 impl Core {
@@ -215,6 +252,9 @@ impl Core {
     }
 }
 
+#[cfg(test)]
+#[path = "pooled_tests.rs"]
+mod pooled_tests;
 #[cfg(test)]
 #[path = "read_tests.rs"]
 mod tests;

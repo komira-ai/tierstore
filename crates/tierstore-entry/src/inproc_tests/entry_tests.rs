@@ -169,3 +169,48 @@ fn group_readers_count_the_entrys_own_readers_and_ignore_groups_outside_the_pack
     assert_eq!(e.group_readers(1), 0);
     assert_eq!(e.group_count(), 2);
 }
+
+/// Asserts that a read into a buffer gives each cell's bytes at its start and their number,
+/// whatever the buffer held: a whole cell, then a short last cell into the same buffer; that a
+/// buffer shorter than the cell is refused as an `InvalidInput` of the read, with nothing read
+/// into it, and one of the cell's length is not; and that a cell that is not readable is refused
+/// with its byte, as `read_cell` refuses it, and a cell outside the pack as out of range, the
+/// group's reader count back at zero after each.
+#[test]
+fn a_read_into_a_buffer_gives_each_cells_bytes_and_refuses_a_buffer_too_short() {
+    let dir = scratch("inproc-read-into");
+    let s = store(&dir, Some(BOOT));
+    let e = open(&s, "p", 2 * MIB + 100);
+    publish(&e, 0, 4);
+    publish(&e, 2, 6);
+    let whole = MIB as usize;
+    let mut buf = vec![9u8; whole];
+    assert_eq!(e.read_cell_into(0, &mut buf).unwrap(), whole);
+    assert_eq!(buf, cell_bytes(&e, 0, 4));
+    assert_eq!(e.read_cell_into(2, &mut buf).unwrap(), 100);
+    assert_eq!(buf[..100], cell_bytes(&e, 2, 6)[..]);
+    assert_eq!(buf[100..], cell_bytes(&e, 0, 4)[100..]);
+    let mut short = vec![0u8; 99];
+    let refused = e.read_cell_into(2, &mut short).unwrap_err();
+    assert!(
+        matches!(&refused, EntryError::Io { op: "pread", source, .. }
+            if source.kind() == std::io::ErrorKind::InvalidInput
+                && source.to_string() == "the buffer is shorter than the cell's 100 bytes"),
+        "{refused:?}"
+    );
+    assert_eq!(short, vec![0u8; 99]);
+    let mut exact = vec![0u8; 100];
+    assert_eq!(e.read_cell_into(2, &mut exact).unwrap(), 100);
+    assert_eq!(exact, cell_bytes(&e, 2, 6));
+    let refused = e.read_cell_into(1, &mut buf).unwrap_err();
+    assert!(
+        matches!(refused, EntryError::NotReadable { cell: 1, state, .. } if state.state() == Some(CellState::Absent)),
+        "{refused:?}"
+    );
+    let out = e.read_cell_into(99, &mut buf).unwrap_err();
+    assert!(
+        matches!(out, EntryError::CellOutOfRange { cell: 99, .. }),
+        "{out:?}"
+    );
+    assert_eq!(e.group_readers(0), 0);
+}
