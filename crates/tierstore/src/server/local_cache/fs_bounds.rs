@@ -1,17 +1,18 @@
-//! What the file system's core tells the cache of the maps and permits it bounds, for the cache's
-//! `/metricz`: the directories it knows by inode number, the read counts it keeps for its log
-//! lines, and the reads of trees of manifests that run and that wait for a permit now, and what
-//! each bound has done since the process started (`server/treefs/core/bounded.rs`).
+//! What the file system's core tells the cache of the maps, permits and buffers it bounds, for the
+//! cache's `/metricz`: the directories it knows by inode number, the buffers of its pool of READ
+//! replies held now, the read counts it keeps for its log lines, and the reads of trees of
+//! manifests that run and that wait for a permit now, and what each bound has done since the
+//! process started (`server/treefs/core/bounded.rs`).
 //!
 //! The core reports, at each look for idle trees, a [`FsBounds`]:
 //!
 //! - `mount`: the id of the mount, the name it uses in its pins;
 //! - `process`: the id of the mount process (its pid);
-//! - `gauges`: the directories known, the read counts kept and the reads of trees of manifests
-//!   running and waiting for a permit now;
+//! - `gauges`: the directories known, the buffers of the pool of READ replies held, the read
+//!   counts kept and the reads of trees of manifests running and waiting for a permit now;
 //! - `totals`: since that process started, the times the map of directories was cleared at its
-//!   bound and the times the map of read counts was: running totals, so that a report lost loses
-//!   nothing the next one carries.
+//!   bound, the READs that waited for a buffer of the pool, and the times the map of read counts
+//!   was cleared: running totals, so that a report lost loses nothing the next one carries.
 //!
 //! The node keeps, for each mount, the gauges of the last report and the counters, each grown by
 //! what the process's total grew by since its report before, and by the whole total of a process
@@ -26,14 +27,16 @@ use super::descriptors::{MOST_MOUNTS, PROCESSES};
 use super::{LocalCache, locked};
 
 /// The families, in the order of the gauges and then of the totals of a report.
-const GAUGES: [&str; 4] = [
+const GAUGES: [&str; 5] = [
     "tierstore_fs_known_dirs",
+    "tierstore_fs_read_buffers_in_use",
     "tierstore_fs_tree_read_counts",
     "tierstore_fs_tree_reads_running",
     "tierstore_fs_tree_reads_waiting",
 ];
-const COUNTERS: [&str; 2] = [
+const COUNTERS: [&str; 3] = [
     "tierstore_fs_known_dirs_cleared_total",
+    "tierstore_fs_read_buffer_waits_total",
     "tierstore_fs_tree_read_counts_cleared_total",
 ];
 
@@ -44,12 +47,12 @@ pub(in crate::server) struct FsBounds {
     pub mount: String,
     /// The id of the mount process.
     pub process: u64,
-    /// The directories known, the read counts kept, the reads of trees of manifests running and
-    /// waiting for a permit.
-    pub gauges: [u64; 4],
-    /// Since the process started: the clears of the map of directories and of the map of read
-    /// counts.
-    pub totals: [u64; 2],
+    /// The directories known, the buffers of the pool of READ replies held, the read counts kept,
+    /// the reads of trees of manifests running and waiting for a permit.
+    pub gauges: [u64; 5],
+    /// Since the process started: the clears of the map of directories, the READs that waited for
+    /// a buffer, and the clears of the map of read counts.
+    pub totals: [u64; 3],
 }
 
 /// `name` as the value of a label: `\` and `"` escaped.
@@ -61,11 +64,11 @@ fn escaped(name: &str) -> String {
 #[derive(Debug, Default)]
 struct Mount {
     /// The gauges of the last report.
-    gauges: [u64; 4],
+    gauges: [u64; 5],
     /// What the totals of its processes grew by, in all.
-    counters: [u64; 2],
+    counters: [u64; 3],
     /// The last totals of each of its latest processes, the latest last.
-    processes: Vec<(u64, [u64; 2])>,
+    processes: Vec<(u64, [u64; 3])>,
 }
 
 /// The reports of the mounts of one cache.

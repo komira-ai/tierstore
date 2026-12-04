@@ -394,6 +394,9 @@ pub struct CacheConfig {
     /// The most create-only puts that are copied to the stage directory at once, apart from the
     /// fills. A put that finds them all running is not kept. At least one (0 is read as 1).
     pub max_concurrent_keeps: usize,
+    /// The buffers of the pool the S3 front reads the present cells of a large object into
+    /// (`large.rs`): a read holds two, and waits while the pool has fewer free. At least two.
+    pub read_buffers: usize,
     /// The longest a put waits, after the upstream has the object, for its copy to be put in the
     /// cache; zero (the default) does not wait. Past it the put is answered and the keep goes on
     /// in the background; the object is at the upstream either way, so a read that misses costs
