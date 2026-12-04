@@ -138,7 +138,7 @@ impl ProviderSocket {
 }
 
 /// The gRPC frame of `message`: no compression, its length, its bytes.
-pub(in crate::server) fn framed(message: &impl Message) -> Result<Bytes, String> {
+pub(super) fn framed(message: &impl Message) -> Result<Bytes, String> {
     let bytes = message.encode_to_vec();
     let len = u32::try_from(bytes.len()).map_err(|_| "a request too large".to_owned())?;
     let mut frame = Vec::with_capacity(bytes.len() + 5);
@@ -150,11 +150,6 @@ pub(in crate::server) fn framed(message: &impl Message) -> Result<Bytes, String>
 
 /// The message of the one frame `data` holds.
 pub(super) fn unframed<A: Message + Default>(data: &[u8]) -> Result<A, String> {
-    A::decode(body_of(data)?).map_err(|error| format!("an answer that is not the message: {error}"))
-}
-
-/// The bytes of the message of the one uncompressed frame `data` holds.
-pub(in crate::server) fn body_of(data: &[u8]) -> Result<&[u8], String> {
     let Some((head, body)) = data.split_first_chunk::<5>() else {
         return Err(format!("an answer of {} bytes, not a frame", data.len()));
     };
@@ -166,16 +161,12 @@ pub(in crate::server) fn body_of(data: &[u8]) -> Result<&[u8], String> {
             body.len()
         ));
     }
-    Ok(body)
+    A::decode(body).map_err(|error| format!("an answer that is not the message: {error}"))
 }
 
 /// Sends `frame` as the call `path` on a new connection to the socket `at`: the call's status and
 /// the bytes of its answer.
-pub(in crate::server) async fn ask(
-    at: &Path,
-    path: &str,
-    frame: Bytes,
-) -> Result<(Status, Bytes), String> {
+async fn ask(at: &Path, path: &str, frame: Bytes) -> Result<(Status, Bytes), String> {
     let stream = UnixStream::connect(at)
         .await
         .map_err(|error| format!("{}: {error}", at.display()))?;
