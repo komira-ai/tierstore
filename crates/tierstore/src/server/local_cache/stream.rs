@@ -364,14 +364,16 @@ impl Inner {
         .boxed()
     }
 
-    /// The bytes of `range` of the object as a stream, if it is in the cache: `hit` says whether
-    /// this is a read the cache answers on its own (a hit) or the read that follows a fill.
+    /// The bytes of `range` of the object `key`, of the on-disk name `name`, as a stream, if it is
+    /// in the cache: `hit` says whether this is a read the cache answers on its own (a hit) or the
+    /// read that follows a fill.
     #[expect(
         clippy::expect_used,
         reason = "a blocking task's panic is a bug, passed on"
     )]
     pub(super) async fn open_kept(
         self: &Arc<Self>,
+        key: &str,
         name: &Name,
         range: Option<ByteRange>,
         hit: bool,
@@ -383,7 +385,7 @@ impl Inner {
         }
         let used = locked(&self.index).used(&name.hex, self.clock.now());
         let Some(size) = used else {
-            return self.open_extent(name, range).await;
+            return self.open_extent(key, name, range).await;
         };
         // A read-only cache's index is its scan, and the holder may have put the object again
         // since: the file and its sidecar are checked against the index. The bytes of a key named
@@ -438,10 +440,11 @@ impl Inner {
     )]
     async fn open_extent(
         self: &Arc<Self>,
+        key: &str,
         name: &Name,
         range: Option<ByteRange>,
     ) -> Result<Option<ReadBody>, Error> {
-        let Some((size, window, serial)) = self.extent_window(name, range) else {
+        let Some((size, window, serial)) = self.extent_window(key, name, range) else {
             return Ok(None);
         };
         let path = self.extent_path(&name.hex);
