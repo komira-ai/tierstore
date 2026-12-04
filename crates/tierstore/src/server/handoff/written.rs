@@ -103,6 +103,9 @@ pub(crate) async fn follow(predecessor: Predecessor, received: Received, cache: 
             "tierstore: hand-off: the handed cache lock was not taken ({why}); the next tick tries it"
         ),
     }
+    // The hand-over is over for the requests that waited for it: read-write now, or read-only
+    // until a tick takes the lock, as any cache that waits for one.
+    cache.end_promise();
     if wrote == Wrote::Written {
         predecessor.ended().await;
     }

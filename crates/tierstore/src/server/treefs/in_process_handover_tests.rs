@@ -1,0 +1,126 @@
+//! The requests of the core during a live update: from the `ready` of a hand-over to this process
+//! until it takes the write role, a request waits for the hand-over whatever its `fetch_timeout`,
+//! and its `fetch_timeout` counts from the hand-over's end. The clock is paused and moves when
+//! every task waits, so no test waits for real time. A request waits as long as it watches the
+//! mode of the cache: its task drops its receiver before it answers.
+
+use std::time::Duration;
+
+use tokio::runtime::Handle;
+
+use super::super::Missed;
+use super::{in_process, off_runtime};
+use crate::server::local_cache::testing::{Rig, until};
+use crate::server::local_cache::{Mode, Tick};
+
+/// The `fs.fetch_timeout` of these tests: far shorter than the hand-overs they make.
+const FETCH: Duration = Duration::from_secs(1);
+
+/// A hand-over sixty times as long as [`FETCH`]: node-02's lasted 4 min 16 s against its 60 s.
+const HAND_OVER: Duration = Duration::from_secs(60);
+
+/// Asserts that a request made while a hand-over to this process is under way waits for it past
+/// its `fetch_timeout`, and is answered once the cache takes the write role, with the whole of its
+/// `fetch_timeout` left for its work: after a hand-over sixty times as long as `fetch_timeout`
+/// the request has not ended, and once the cache is read-write its work, which takes half of
+/// `fetch_timeout`, is answered. Catches the update in which the lookups beneath the mount fail
+/// with `EIO` while the write role has not moved yet, because they waited only `fetch_timeout`.
+#[tokio::test(start_paused = true)]
+async fn a_request_during_a_hand_over_waits_for_it_past_its_fetch_timeout() {
+    let rig = Rig::new("tfs-in-handover");
+    let holder = rig.locked();
+    let taking = rig.locked();
+    assert_eq!(taking.mode(), Mode::ReadOnly);
+    taking.promise_write_role();
+    let watchers = taking.mode_watchers();
+    let over = in_process(&taking, None, FETCH);
+    let asked = tokio::spawn(off_runtime(move || {
+        over.call(FETCH, async { tokio::time::sleep(FETCH / 2).await })
+    }));
+    until("the request watches the mode of the cache", || {
+        taking.mode_watchers() > watchers
+    })
+    .await;
+    tokio::time::sleep(HAND_OVER).await;
+    assert_eq!(
+        taking.mode_watchers(),
+        watchers + 1,
+        "the request waits for the hand-over"
+    );
+    drop(holder);
+    assert_eq!(taking.tick().unwrap(), Tick::Took);
+    assert!(
+        !taking.is_promised(),
+        "the promise ends with the write role"
+    );
+    assert_eq!(asked.await.unwrap(), Ok(()));
+    assert_eq!(taking.mode_watchers(), watchers);
+}
+
+/// Asserts that a hand-over whose take fails ends the wait for it: a request that waited past its
+/// `fetch_timeout` for the hand-over then waits as on any read-only cache, for its `fetch_timeout`
+/// from the end of the promise, and fails `read-only`. Catches a request that waits for ever
+/// once the handed lock could not be taken.
+#[tokio::test(start_paused = true)]
+async fn a_hand_over_whose_take_fails_leaves_the_request_its_fetch_timeout() {
+    let rig = Rig::new("tfs-in-handover-failed");
+    let _holder = rig.locked();
+    let taking = rig.locked();
+    taking.promise_write_role();
+    let watchers = taking.mode_watchers();
+    let over = in_process(&taking, None, FETCH);
+    let asked = tokio::spawn(off_runtime(move || over.writer()));
+    until("the request watches the mode of the cache", || {
+        taking.mode_watchers() > watchers
+    })
+    .await;
+    tokio::time::sleep(HAND_OVER).await;
+    assert_eq!(
+        taking.mode_watchers(),
+        watchers + 1,
+        "the request waits for the hand-over"
+    );
+    taking.end_promise();
+    assert!(!taking.is_promised());
+    // Ended twice: the second end changes nothing.
+    taking.end_promise();
+    tokio::time::sleep(FETCH / 2).await;
+    assert_eq!(
+        taking.mode_watchers(),
+        watchers + 1,
+        "the request waits its fetch_timeout from the end of the promise"
+    );
+    assert_eq!(asked.await.unwrap(), Err(Missed::ReadOnly));
+    assert_eq!(taking.mode(), Mode::ReadOnly);
+}
+
+/// Asserts that a request that began before the promise of the write role, and finds it at the
+/// end of its `fetch_timeout`, waits on for the hand-over: it has not ended a hand-over later,
+/// and is answered once the cache takes the write role. Catches a request made in the moment
+/// between the mount's take and the promise, which would fail as on any read-only cache.
+#[tokio::test(start_paused = true)]
+async fn a_request_begun_before_the_promise_waits_on_for_the_hand_over() {
+    let rig = Rig::new("tfs-in-handover-late");
+    let holder = rig.locked();
+    let taking = rig.locked();
+    let watchers = taking.mode_watchers();
+    let over = in_process(&taking, None, FETCH);
+    let tasks = || Handle::current().metrics().num_alive_tasks();
+    let before = tasks();
+    let asked = tokio::spawn(off_runtime(move || over.writer()));
+    until("the request's task is spawned", || tasks() > before + 1).await;
+    // The request's task runs while this one sleeps, and the clock moves only once it waits:
+    // its wait for the write role began before the promise.
+    tokio::time::sleep(FETCH / 2).await;
+    assert_eq!(taking.mode_watchers(), watchers + 1);
+    taking.promise_write_role();
+    tokio::time::sleep(HAND_OVER).await;
+    assert_eq!(
+        taking.mode_watchers(),
+        watchers + 1,
+        "the request waits for the hand-over"
+    );
+    drop(holder);
+    assert_eq!(taking.tick().unwrap(), Tick::Took);
+    assert_eq!(asked.await.unwrap(), Ok(()));
+}

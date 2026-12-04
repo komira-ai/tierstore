@@ -202,10 +202,28 @@ impl LocalCache {
     /// takes the write role at the predecessor's `written` ([`take_handed`](Self::take_handed)).
     /// From here the mount provider's socket is this process's to serve
     /// ([`provider_socket`](Self::provider_socket)): the predecessor serves the node no more, and
-    /// a call this process is asked waits for the write role. The promise ends when the cache
-    /// is read-write.
+    /// a call this process is asked waits for the write role, as does every request of the mount
+    /// (`treefs/in_process.rs`), for as long as the promise lasts. The promise ends when the cache
+    /// is read-write, or at [`end_promise`](Self::end_promise).
     pub(in crate::server) fn promise_write_role(&self) {
         self.inner.hold.promised.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether this cache was promised the write role ([`promise_write_role`](Self::promise_write_role))
+    /// and the promise has not ended: a hand-over to this process is under way.
+    pub(in crate::server) fn is_promised(&self) -> bool {
+        self.inner.hold.promised.load(Ordering::SeqCst)
+    }
+
+    /// Ends the promise of the write role, if the cache was promised it: the take of the handed
+    /// lock is over, whether or not it made the cache read-write (`handoff::follow`). Every
+    /// watcher of the mode is woken, so that a request that waited for the hand-over to end
+    /// waits from here as for any read-only cache.
+    pub(in crate::server) fn end_promise(&self) {
+        let hold = &self.inner.hold;
+        if hold.promised.swap(false, Ordering::SeqCst) {
+            hold.mode.send_modify(|_| {});
+        }
     }
 
     /// What this process does with the mount provider's socket now (`provider/listener.rs`).
@@ -214,7 +232,7 @@ impl LocalCache {
         if matches!(*locked(&hold.standing), Standing::Handed(_)) {
             return SocketRole::Linger;
         }
-        if self.mode() == Mode::ReadWrite || hold.promised.load(Ordering::SeqCst) {
+        if self.mode() == Mode::ReadWrite || self.is_promised() {
             return SocketRole::Serve;
         }
         SocketRole::Off

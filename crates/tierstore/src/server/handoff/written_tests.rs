@@ -164,6 +164,7 @@ async fn the_successor_takes_the_write_role_on_written_or_the_end() {
     let rig = Rig::new("handoff-follow-replaced");
     let (_old, received) = handed(&rig);
     let new = rig.locked();
+    new.promise_write_role();
     let lock = rig.config.path.join(".lock");
     std::fs::remove_file(&lock).unwrap();
     std::fs::write(&lock, b"").unwrap();
@@ -175,6 +176,10 @@ async fn the_successor_takes_the_write_role_on_written_or_the_end() {
     )
     .await;
     assert_eq!(new.mode(), Mode::ReadOnly);
+    assert!(
+        !new.is_promised(),
+        "the hand-over is over for the mount's requests"
+    );
 }
 
 /// Asserts that a `written` that cannot be sent ends the running instance's part without the
