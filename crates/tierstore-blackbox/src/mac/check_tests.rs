@@ -345,9 +345,10 @@ fn a_release_that_answers_200_over_another_file_system_fails() {
 #[test]
 fn an_image_over_tierstores_mount_is_tried_again() {
     let mut mac = Model::healthy();
-    // The umount of the mount taken away is a plain one.
+    // The umount of the mount taken away is a plain one; the first try's is followed by a mount
+    // again.
     mac.plain_umounts = 1;
-    mac.eager_remounts = 2;
+    mac.eager_remounts = 1;
     let (passed, lines) = checked(&mut mac);
     assert!(passed, "{lines:#?}");
     assert_eq!(mac.ran_of("/usr/bin/hdiutil attach").len(), 2);
@@ -370,7 +371,7 @@ fn an_image_over_tierstores_mount_is_tried_again() {
 
     let mut mac = Model::healthy();
     mac.plain_umounts = 1;
-    mac.eager_remounts = 2;
+    mac.eager_remounts = 1;
     mac.detach_takes_all = true;
     let (passed, lines) = checked(&mut mac);
     assert!(passed, "{lines:#?}");
@@ -739,7 +740,7 @@ fn a_command_of_the_steps_that_fails_is_named() {
     assert_eq!(failed(&mut mac), detach);
     let mut mac = Model::healthy();
     mac.plain_umounts = 1;
-    mac.eager_remounts = 2;
+    mac.eager_remounts = 1;
     mac.fail("/usr/bin/hdiutil detach", "hdiutil: busy");
     assert_eq!(failed(&mut mac), detach);
     assert_eq!(mac.ran_of("/usr/bin/hdiutil attach").len(), 1);

@@ -174,7 +174,7 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
             ));
         }
         let reads = self.mac.reads();
-        match reads.first_failure {
+        match &reads.first_failure {
             None => Ok(()),
             Some(why) => Err(format!(
                 "a read through the mount failed under load ({} of {} passes failed): {why}",
