@@ -165,8 +165,8 @@ pub enum EntryKind {
         size: u64,
         /// Whether the file is executable.
         exec: bool,
-        /// Where the bytes are; without one they are the object `cas/l/<digest>`. Never set
-        /// for a file of size 0.
+        /// Where the bytes are; without one they are the object `<prefix>l/<digest>` (`cas/l/` by
+        /// default). Never set for a file of size 0.
         source: Option<BlobSource>,
     },
     /// A symbolic link.

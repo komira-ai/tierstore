@@ -7,10 +7,10 @@
 //! object, ranged as asked, tagged with the hex of its SHA-256. Every other call, and every call
 //! that is not a read, goes to the upstream unchanged.
 //!
-//! The keys are exact: nothing else under `cas/check/`, `cas/l/` or `cas/l2/` is answered here.
-//! The answers are the objects' only bytes, which every reader checks as it checks any (a list
-//! against its id, a sidecar against the list, a file against its SHA-256), so a job that names
-//! the same key gets the same bytes the store would give it.
+//! The keys are exact: nothing else under `cas/check/`, `<prefix>l/` or `<prefix>l2/` is answered
+//! here. The answers are the objects' only bytes, which every reader checks as it checks any (a
+//! list against its id, a sidecar against the list, a file against its SHA-256), so a job that
+//! names the same key gets the same bytes the store would give it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -22,9 +22,9 @@ use sha2::{Digest, Sha256};
 
 use super::{TREES, pack, pack_key};
 use crate::{
-    Backend, BodyDigests, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer,
-    PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects, Span, StoreCopy, TreeDigest,
-    UploadedPart, UploadsAfter, Window,
+    Backend, BodyDigests, ByteRange, ContentAddressed, Error, Listed, Meta, OpenUpload, Opened,
+    PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects, Span, StoreCopy,
+    TreeDigest, UploadedPart, UploadsAfter, Window,
 };
 
 /// An upstream with the update check's objects in front of it.
@@ -36,13 +36,15 @@ pub(in crate::server) struct CheckUpstream {
 }
 
 impl CheckUpstream {
-    /// `inner`, with the check's objects in front of it.
-    pub(in crate::server) fn new(inner: Arc<dyn Backend>) -> Self {
+    /// `inner`, with the check's objects in front of it, the trees' named under the folder
+    /// `content`.
+    pub(in crate::server) fn new(inner: Arc<dyn Backend>, content: &ContentAddressed) -> Self {
         let mut objects = BTreeMap::new();
         objects.insert(pack_key(), Bytes::from(pack()));
         for tree in TREES {
-            objects.insert(tree.key(), Bytes::from_static(tree.list));
-            objects.insert(tree.sidecar_key(), Bytes::from_static(tree.sidecar));
+            objects.insert(tree.key_in(content), Bytes::from_static(tree.list));
+            let index = tree.sidecar_key_in(content);
+            objects.insert(index, Bytes::from_static(tree.sidecar));
         }
         Self { objects, inner }
     }

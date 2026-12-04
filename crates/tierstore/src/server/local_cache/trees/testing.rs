@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use super::super::LocalCache;
 use super::super::pack_testing::Pack;
 use super::super::testing::Rig;
+use super::super::{CacheConfig, LocalCache};
 use super::{
     CreateRequest, FlatError, FlatTree, ImageRequest, Location, MountTree, PlacementId, TreeStore,
     TreesConfig,
@@ -31,7 +31,16 @@ impl Bench {
     }
 
     pub(in crate::server) async fn with(name: &str, config: TreesConfig) -> Self {
-        let rig = Rig::new(name);
+        Self::with_cache(name, config, |_| {}).await
+    }
+
+    /// The same, over a cache whose settings `change` makes from the bench's.
+    pub(in crate::server) async fn with_cache(
+        name: &str,
+        config: TreesConfig,
+        change: impl FnOnce(&mut CacheConfig),
+    ) -> Self {
+        let rig = Rig::with(name, change);
         let pack = Pack::put(&rig, "cas/pack/one", &[1000, 2000, 3000]).await;
         let store = TreeStore::open(rig.cache.clone(), config).expect("a store");
         Self { rig, pack, store }

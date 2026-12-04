@@ -58,6 +58,10 @@ kind             = "s3"
 bucket           = "tierstore-cold"
 endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore/cold.credentials"
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
 ```
 
 The three water marks are written out at their defaults so that they are in front of you; see "Sizing". The hot bucket needs a second bucket beside it, the marks bucket (see "The marks bucket and the activation").
@@ -94,6 +98,14 @@ credentials_file = "/etc/tierstore/cold.credentials"
 
 [[policy]]
 prefix = "cas/"
+cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
 cache  = true
 ```
 
@@ -143,6 +155,14 @@ free_floor = 10
 [[policy]]
 prefix = "cas/b/"
 cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
+cache  = true
 ```
 
 What to hold to in this shape:
@@ -182,6 +202,14 @@ credentials_file = "/etc/tierstore-cache/upstream-read.key"
 [[policy]]
 prefix = "cas/b/"
 cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
+cache  = true
 ```
 
 - `cold_store.bucket` is the `server.bucket` of the storage nodes, and `cold_store.credentials_file` holds a key of theirs: a read-only key (`server.read_only_key_files` there) is enough, since the node refuses every call but GET and HEAD with 403 unless `local_cache.write_through` is `true`. With `write_through = true` the node sends writes to the upstream, which must then be read with a key that may write.
@@ -208,6 +236,10 @@ kind             = "s3"
 bucket           = "tierstore-cold"
 endpoints        = ["http://storage-1.example:9000", "http://storage-2.example:9000"]
 credentials_file = "/etc/tierstore/cold.credentials"
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
 ```
 
 - `cold_store.credentials_file` holds a key that may write, since the front's writes go straight to the store.
@@ -235,6 +267,10 @@ endpoint           = "https://s3-cold.example"
 region             = "eu-west-1"
 credential_source  = "auto"
 conditional_delete = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
 ```
 
 - For AWS S3 the endpoint is `s3.<region>.amazonaws.com` of the bucket's region, over `https://` (here `https://s3-cold.example` stands for it).

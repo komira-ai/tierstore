@@ -229,7 +229,7 @@ impl Core {
                 return None;
             };
             let from = source.as_ref().map_or_else(
-                || format!("cas/l/{blob}"),
+                || format!("{}{blob}", self.fills.objects()),
                 |source| format!("{} @ {}", source.key, source.offset),
             );
             Some(format!(

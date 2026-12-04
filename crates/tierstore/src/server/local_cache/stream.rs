@@ -15,7 +15,7 @@
 //!   that finds every fill running) is read a chunk at a time by ranged reads, each made when
 //!   the one before has been taken. These are the reads of `get_stream`; the S3 front's
 //!   `open_read` reads the upstream with one GET (module `tee`).
-//! - Every read of all of a key named by its content (`cas/l/<sha256>`) is checked against its
+//! - Every read of all of a key named by its content (`<prefix>l/<sha256>`) is checked against its
 //!   name, whichever way its bytes come ([`Verify`]): a read from the upstream, the rest of a read
 //!   that followed a fill that ended without an object, and the S3 front's pass-through. Its last
 //!   bytes are given only once the whole has hashed to the name; a body that does not ends with
@@ -37,10 +37,10 @@ use futures::stream;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
-use crate::{ByteRange, Error, Meta, ReadBody};
+use crate::{ByteRange, ContentAddressed, Error, Meta, ReadBody};
 
 use super::fill::{Filled, Live, Pending, Stop, not_its_name, tagged, written_over};
-use super::layout::{Name, Sidecar, data_path, meta_path, name_of};
+use super::layout::{Name, Sidecar, data_path, meta_path, name_in};
 use super::loaded::Checked;
 use super::metrics::{add, bump};
 use super::scrub::identity;
@@ -71,9 +71,9 @@ pub(super) struct Verify {
 
 impl Verify {
     /// The check of a read of all of `key` from its first byte; none for a key that is not named
-    /// by its content.
-    pub(super) fn of(key: &str) -> Option<Self> {
-        let wanted = name_of(key).content?;
+    /// by its content under the folder `content`.
+    pub(super) fn of(content: &ContentAddressed, key: &str) -> Option<Self> {
+        let wanted = name_in(content, key).content?;
         let hasher = Sha256::new();
         Some(Self { hasher, wanted })
     }
@@ -478,7 +478,7 @@ impl Inner {
             key: key.to_owned(),
             // A whole read is checked against the name of its key, should it go on from the
             // upstream: the fill's own check covers the bytes only if the fill keeps them.
-            verify: range.map_or_else(|| Verify::of(key), |_| None),
+            verify: range.map_or_else(|| Verify::of(&self.config.content_addressed, key), |_| None),
             range,
             live: pending.live.clone(),
             live_open: true,
@@ -684,7 +684,7 @@ impl Chunks {
         let asked = ByteRange::new(self.at, self.left.unwrap_or(u64::MAX));
         let left = window(Some(asked), meta.size)?.1;
         if self.at == 0 && left == meta.size && self.verify.is_none() {
-            self.verify = Verify::of(&self.key);
+            self.verify = Verify::of(&self.inner.config.content_addressed, &self.key);
         }
         self.left = Some(left);
         self.pin = Some(meta);

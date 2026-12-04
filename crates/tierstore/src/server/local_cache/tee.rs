@@ -22,8 +22,8 @@
 //!   the last byte has passed:
 //!   - the body gave exactly the bytes its answer said, and then ended (a body that ends short,
 //!     or runs long, is the reader's error and keeps nothing);
-//!   - a key named by its content (`cas/l/<sha256>`) hashes to its name: the check is made when the
-//!     last byte has arrived and before it is given, so a body that does not hash ends with an
+//!   - a key named by its content (`<prefix>l/<sha256>`) hashes to its name: the check is made when
+//!     the last byte has arrived and before it is given, so a body that does not hash ends with an
 //!     error, never cleanly, and nothing is kept;
 //!   - a tag that has the form of an MD5 (32 hex digits: S3's `ETag` of an object put in one
 //!     piece) is the MD5 of the bytes, or the copy is not kept (counted in `fills_skipped`) and the
@@ -542,7 +542,7 @@ impl Inner {
             Window::Unsatisfiable => false,
         };
         if all {
-            read.verify = Verify::of(key);
+            read.verify = Verify::of(&self.config.content_addressed, key);
         }
         let fill = matches!(window, Window::Part(_)) && meta.size <= self.config.whole_limit;
         read.then = match then {
@@ -604,7 +604,7 @@ impl Inner {
     ) -> Result<Opened, Error> {
         let Opened { meta, window, body } = opened;
         let mut read = Read::new(self, body, window.bytes(meta.size));
-        read.verify = Verify::of(key);
+        read.verify = Verify::of(&self.config.content_addressed, key);
         read.copy = self.begin_copy(key, &meta, copy);
         let body = eager(read.into_body()).await?;
         Ok(Opened { meta, window, body })

@@ -27,7 +27,8 @@ use crate::server::local_cache::testing::until;
 use crate::server::local_cache::trees::testing::Bench;
 use crate::server::local_cache::trees::{TreeStore, TreesConfig};
 use crate::{
-    BlobSource, ListEntry, ListKind, Mode, TreeDigest, TreeList, tree_list_digest, tree_list_key,
+    BlobSource, ContentAddressed, ListEntry, ListKind, Mode, TreeDigest, TreeList,
+    tree_list_digest, tree_list_key,
 };
 
 /// The agent of the tests.
@@ -207,9 +208,20 @@ impl Rig {
         .await
     }
 
-    /// The same, with the provider's mount at `mountpoint`.
-    pub(in crate::server) async fn mounted_under(name: &str, mountpoint: &Path) -> Self {
-        Self::with(name, TreesConfig::default(), |settings| {
+    /// The same, with the provider's mount at `mountpoint`, over a cache whose folder of the
+    /// objects named by their hash is `content`, which it keeps.
+    pub(in crate::server) async fn mounted_under(
+        name: &str,
+        mountpoint: &Path,
+        content: &ContentAddressed,
+    ) -> Self {
+        let bench = Bench::with_cache(name, TreesConfig::default(), |cache| {
+            cache.content_addressed = content.clone();
+            cache.policies.push((content.prefix().to_owned(), true));
+        })
+        .await;
+        let served = read_path(&bench.rig.cache, &format!("{name}-served"));
+        Self::over(bench, served, |settings| {
             settings.mountpoint = mountpoint.to_path_buf();
         })
         .await

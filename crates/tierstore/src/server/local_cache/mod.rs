@@ -43,7 +43,7 @@
 //! The object is read from the upstream in chunks (ranged reads of `fill_chunk` bytes, so that a
 //! fill holds one chunk in memory whatever the object's size), each chunk written to a file in
 //! `<path>/.stage/` and hashed as it passes. The file is kept only if it is whole: the upstream
-//! gave every byte of the size it said, and a key named by its content (`cas/l/<sha256>`) has
+//! gave every byte of the size it said, and a key named by its content (`<prefix>l/<sha256>`) has
 //! bytes that hash to the name. Then the sidecar is renamed into place and the file is linked
 //! into `obj/` with a create-only link, so a name appears whole or not at all (layout:
 //! [`layout`]). A fill that fails is counted by reason and removed.
@@ -164,6 +164,8 @@ pub mod trees;
 mod write;
 
 #[cfg(test)]
+mod content_addressed_tests;
+#[cfg(test)]
 mod copy_through_tests;
 #[cfg(test)]
 mod evict_tests;
@@ -262,9 +264,9 @@ use tokio::sync::Semaphore;
 use crate::journal::is_reserved;
 use crate::server::lock;
 use crate::{
-    Backend, BodyDigests, ByteRange, Clock, Error, Listed, Meta, OpenUpload, Opened, PartBody,
-    PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, StoreCopy, TreeDigest, UploadedPart,
-    UploadsAfter,
+    Backend, BodyDigests, ByteRange, Clock, ContentAddressed, Error, Listed, Meta, OpenUpload,
+    Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, StoreCopy, TreeDigest,
+    UploadedPart, UploadsAfter,
 };
 
 pub use disk::{Disk, Space, SystemDisk};
@@ -278,7 +280,7 @@ use fill::Pending;
 use hold::{Hold, Standing};
 use index::Index;
 use keep::Sent;
-use layout::{Name, name_of};
+use layout::{Name, name_in};
 use metrics::bump;
 pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
 use revalidate::Verdict;
@@ -399,6 +401,11 @@ pub struct CacheConfig {
     /// holds after the whole body ([`Backend::refuses_held_key_after_body`]), which the HEAD spares
     /// the transfer of a blob it has; an S3 store refuses by `If-None-Match` and is not asked.
     pub head_before_put: Option<bool>,
+    /// The folder and hash of the objects named by their hash (`[content_addressed]`; `cas/` and
+    /// SHA-256 by default): a key `<prefix>l/<64 hex>` is filled only if its bytes hash to the
+    /// name, kept under the name, and served with no second look at the upstream; every other key
+    /// is an ordinary object.
+    pub content_addressed: ContentAddressed,
 }
 
 /// Refuses a read of a key that the proxy keeps for itself: the upstream may be a plain bucket
@@ -632,7 +639,9 @@ impl Inner {
             .iter()
             .filter(|(prefix, _)| key.starts_with(prefix.as_str()));
         let longest = holding.max_by_key(|(prefix, _)| prefix.len());
-        longest.is_some_and(|(_, keep)| *keep).then(|| name_of(key))
+        longest
+            .is_some_and(|(_, keep)| *keep)
+            .then(|| name_in(&self.config.content_addressed, key))
     }
 
     /// What the cache says of the object, if it holds it.

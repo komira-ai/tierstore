@@ -13,10 +13,13 @@
 //! under the key of that release's fills (`_tiering/fill/<sha256>`), and a scan that may write
 //! deletes its files.
 //!
-//! `<hex>` is the SHA-256 of the key's name, except for a key `cas/l/<sha256>`, which is the
-//! content's own SHA-256 (the name says what the bytes must hash to); `<aa>` and `<bb>` are its
-//! first two pairs of digits. The data file is created last, by a create-only link, so a name
-//! that has a data file has its `.meta`.
+//! `<hex>` is the SHA-256 of the key's name, except for a key `<prefix>l/<sha256>` under the
+//! folder of the objects named by their hash (`[content_addressed] prefix`, `cas/` by default:
+//! [`crate::ContentAddressed`]), which is the content's own SHA-256 (the name says what the bytes
+//! must hash to); every other key, `cas/l/<sha256>` too under another folder, is named by the
+//! SHA-256 of its name like any key. `<aa>` and `<bb>` are its first two pairs of digits. The
+//! data file is created last, by a create-only link, so a name that has a data file has its
+//! `.meta`.
 
 use std::collections::HashSet;
 use std::io;
@@ -29,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::rescan::{Snapshot, Stamp};
+use crate::ContentAddressed;
 
 /// The directory of the objects.
 const OBJECTS: &str = "obj";
@@ -38,9 +42,6 @@ pub(super) const STAGE: &str = ".stage";
 
 /// The ending of a sidecar's name.
 const SIDECAR: &str = ".meta";
-
-/// The prefix of the keys that are named by the SHA-256 of their bytes.
-const WHOLE_BLOBS: &str = "cas/l/";
 
 /// The prefix of the keys that an earlier release kept the blobs of the file system under.
 const OLD_FILL_PREFIX: &str = "_tiering/fill/";
@@ -59,10 +60,10 @@ pub(in crate::server) fn is_digest(text: &str) -> bool {
     text.len() == 64 && is_digest_text(text)
 }
 
-/// The on-disk name of `key`.
-pub(super) fn name_of(key: &str) -> Name {
-    let content = key.strip_prefix(WHOLE_BLOBS).filter(|rest| is_digest(rest));
-    match content {
+/// The on-disk name of `key` in a cache whose folder of the objects named by their hash is
+/// `content`.
+pub(super) fn name_in(content: &ContentAddressed, key: &str) -> Name {
+    match content.named_hash(key) {
         Some(digest) => Name {
             hex: digest.to_owned(),
             content: Some(digest.to_owned()),
@@ -72,6 +73,12 @@ pub(super) fn name_of(key: &str) -> Name {
             content: None,
         },
     }
+}
+
+/// The on-disk name of `key` in a cache of the default folder, `cas/`.
+#[cfg(test)]
+pub(super) fn name_of(key: &str) -> Name {
+    name_in(&ContentAddressed::default(), key)
 }
 
 /// The directory that holds the files of `hex` under `root`.
@@ -146,12 +153,12 @@ pub(super) struct Sidecar {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Origin {
-    /// The bytes are the upstream object `cas/l/<sha256>`, whole.
+    /// The bytes are the upstream object `<prefix>l/<sha256>`, whole.
     #[default]
     Object,
     /// The bytes were cut out of a larger object (a pack) by an earlier release: no upstream
-    /// object has the key `cas/l/<sha256>`, so the entry is not one the S3 front may serve. It is
-    /// read so that the scan can discard it, and never made.
+    /// object has the key `<prefix>l/<sha256>`, so the entry is not one the S3 front may serve.
+    /// It is read so that the scan can discard it, and never made.
     Span,
 }
 

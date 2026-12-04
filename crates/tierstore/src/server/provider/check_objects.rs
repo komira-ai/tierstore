@@ -40,6 +40,7 @@ use tierstore_fetch_api::upstream::{
 use tierstore_format::ids::Generation;
 
 use super::{TREES, pack, pack_key};
+use crate::ContentAddressed;
 use crate::server::local_cache::large::upstream::{STORE, generation_of, whole};
 
 /// One object of the check.
@@ -102,17 +103,18 @@ pub(in crate::server) struct CheckObjects {
 }
 
 impl CheckObjects {
-    /// `inner`, with the check's objects in front of it.
-    pub(in crate::server) fn new(inner: Arc<dyn Upstream>) -> Self {
+    /// `inner`, with the check's objects in front of it, the trees' named under the folder
+    /// `content`.
+    pub(in crate::server) fn new(inner: Arc<dyn Upstream>, content: &ContentAddressed) -> Self {
         let mut objects = BTreeMap::new();
         objects.insert(PackKey(pack_key()), Object::of(Bytes::from(pack())));
         for tree in TREES {
             objects.insert(
-                PackKey(tree.key()),
+                PackKey(tree.key_in(content)),
                 Object::of(Bytes::from_static(tree.list)),
             );
             objects.insert(
-                PackKey(tree.sidecar_key()),
+                PackKey(tree.sidecar_key_in(content)),
                 Object::of(Bytes::from_static(tree.sidecar)),
             );
         }

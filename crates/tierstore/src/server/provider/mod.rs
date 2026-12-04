@@ -9,13 +9,13 @@
 //! job, and the provider makes the source's tree local while the agent readies the container:
 //!
 //! - **`Prepare(source, ref)`** checks the ref, which must be the key of a tree list
-//!   (`cas/l/<64 hex>`, `<id>` the tree id), and answers at once. In the background it reads the
-//!   tree's L2 sidecar `cas/l2/<id>` (`docs/design/fetch-cache-serve.md`, 3.5) through the cache,
-//!   checks it whole and that its version 2 projection hashes to the id, keeps that list as the
-//!   tree of exactly its entries, and places it in the tree store at the path of the source under
-//!   the mount of `tierstore fs` (module `names`). A sidecar of a version it does not read, and a
-//!   tree with no sidecar at all, are refused with `ListVersionUnsupported` (`tree list not
-//!   supported: <reason>`) and counted; no list at `cas/l/<id>` is read for a tree with no
+//!   (`<prefix>l/<64 hex>`, `<id>` the tree id), and answers at once. In the background it reads
+//!   the tree's L2 sidecar `<prefix>l2/<id>` (`docs/design/fetch-cache-serve.md`, 3.5) through the
+//!   cache, checks it whole and that its version 2 projection hashes to the id, keeps that list as
+//!   the tree of exactly its entries, and places it in the tree store at the path of the source
+//!   under the mount of `tierstore fs` (module `names`). A sidecar of a version it does not read,
+//!   and a tree with no sidecar at all, are refused with `ListVersionUnsupported` (`tree list not
+//!   supported: <reason>`) and counted; no list at `<prefix>l/<id>` is read for a tree with no
 //!   sidecar. The files of the tree are read by the read path of `[cache]`, not by the provider
 //!   (below). With `trees.prepare_prefetch = "none"` `Prepare` asks the read path for no pack: the
 //!   first `Mount` of the tree opens it.
@@ -97,6 +97,8 @@ mod check_objects_tests;
 mod check_tests;
 #[cfg(test)]
 mod check_upstream_tests;
+#[cfg(test)]
+mod content_addressed_tests;
 #[cfg(test)]
 mod handed_tests;
 #[cfg(test)]

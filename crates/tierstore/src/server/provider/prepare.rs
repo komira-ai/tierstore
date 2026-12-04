@@ -2,8 +2,9 @@
 //! the tree built from it and placed at the source's path, and the tree handed to the read path
 //! that serves its files (module `serving`).
 //!
-//! The object of the tree read is its L2 sidecar, `cas/l2/<id>`
-//! (`docs/design/fetch-cache-serve.md`, 3.5). The sidecar is opened by the reader of
+//! The object of the tree read is its L2 sidecar, `<prefix>l2/<id>` under the node's folder of the
+//! objects named by their hash (`[content_addressed] prefix`, `cas/` by default;
+//! `docs/design/fetch-cache-serve.md`, 3.5). The sidecar is opened by the reader of
 //! `tierstore-list` ([`TreeListL2::open_sidecar`]), which refuses it whole unless its header names
 //! the tree and its version 2 projection (its entries, digests, keys, names and ranges) hashes to
 //! the id, so every path, mode, size, file digest, pack key, offset and range placed is the one the
@@ -11,8 +12,8 @@
 //! distinct `ListVersionUnsupported` (`tree list not supported: <reason>`, the reason the `Mount`
 //! answers with) and counted (`tierstore_list_refused_total{reason}`); so is a tree whose sidecar
 //! is not there (the store answers it has no such object), with the reason `missing_sidecar`, and
-//! nothing else of the tree is read: no list `cas/l/<id>` is placed. A sidecar that is there and
-//! malformed is refused as such and never placed.
+//! nothing else of the tree is read: no list `<prefix>l/<id>` is placed. A sidecar that is there
+//! and malformed is refused as such and never placed.
 //!
 //! The sidecar is opened through the cache as the S3 front opens an object
 //! ([`Backend::open_read`]): held by the cache, it is read from the cache's file; else it is one
@@ -53,7 +54,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use futures::StreamExt as _;
-use tierstore_list::{OpenError, TreeListL2, sidecar_key};
+use tierstore_list::{OpenError, TreeListL2};
 use tokio::sync::{SemaphorePermit, watch};
 
 use super::names::SourceId;
@@ -241,7 +242,7 @@ fn projection(
         }
         Err(OpenError::Malformed(why)) => Err(Stage::Refused(format!(
             "the L2 sidecar {} is refused: {why}",
-            sidecar_key(digest.as_bytes())
+            cache.config().content_addressed.cell_index_key(digest)
         ))),
     }
 }
@@ -282,7 +283,11 @@ fn stage_of(why: CreateError) -> Stage {
 /// The bytes of the L2 sidecar of tree `digest`, read through the cache within the list's bound,
 /// or none if the store has no such object.
 async fn read_sidecar(shared: &Shared, digest: &TreeDigest) -> Result<Option<Vec<u8>>, Stage> {
-    let key = sidecar_key(digest.as_bytes());
+    let key = shared
+        .cache
+        .config()
+        .content_addressed
+        .cell_index_key(digest);
     let what = format!("the L2 sidecar {key}");
     let bound = shared.settings.list_timeout;
     match tokio::time::timeout(bound, read_whole(shared, &key)).await {

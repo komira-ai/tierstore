@@ -2,6 +2,8 @@
 
 A tree manifest lists the children of one directory of a tree. A whole tree is a root manifest plus one manifest for each directory below it, each named by the SHA-256 of its bytes. This page is the reference for version 1, as the library reads it (`tierstore::parse_manifest` and `tierstore::flatten`), and for the tree list, the flat form a client writes for the mount provider (below).
 
+The keys on this page (`cas/l/<hex>` and `cas/l2/<hex>`) are those of the default folder `cas/`. tierstore stores its trees by content hash in the folder `[content_addressed] prefix` names ([configuration](configuration.md#content_addressed)), and a node whose folder is another reads a tree at `<prefix>l/<hex>` and its index of cells at `<prefix>l2/<hex>`; `tierstore::tree_list_key` and `tierstore_list::sidecar_key` give the keys of the default folder, `tierstore::ContentAddressed` those of any folder.
+
 ## The manifest
 
 A manifest is a JSON object:

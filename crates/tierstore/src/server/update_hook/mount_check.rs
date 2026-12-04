@@ -154,9 +154,11 @@ impl Asked<'_> {
     /// Prepares every source, mounts every one, and reads every tree.
     fn place_and_read(&self) -> Result<(), Done> {
         for tree in TREES {
-            let prepared = self
-                .provider
-                .prepare(&self.shape.socket, tree.index, &tree.key());
+            let prepared = self.provider.prepare(
+                &self.shape.socket,
+                tree.index,
+                &tree.key_in(&self.shape.content),
+            );
             prepared.map_err(|fault| self.failed("Prepare", &tree, fault))?;
         }
         let mut dirs = Vec::new();
@@ -287,7 +289,7 @@ impl Asked<'_> {
                     "the mount provider at {socket} refused {call} of the tree {} ({}) with \
                      {code:?}: {reason}",
                     tree.form,
-                    tree.key()
+                    tree.key_in(&self.shape.content)
                 ),
             ),
         }

@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::ContentAddressed;
+
 use super::{
     CacheConfig, FILL_CHUNK, FORGET_LIMIT, KEEP_DEADLINE, KEEP_WAIT, LOCK_INTERVAL,
     MAX_CONCURRENT_FILLS, MAX_CONCURRENT_KEEPS, PASS_INTERVAL, SCRUB_TICK, WHOLE_FILL_LIMIT, keep,
@@ -36,6 +38,7 @@ impl CacheConfig {
             scrub_tick: SCRUB_TICK,
             listing_calls: listing::LISTING_CALLS,
             revalidate_after: None,
+            content_addressed: ContentAddressed::default(),
             head_before_put: None,
         }
     }

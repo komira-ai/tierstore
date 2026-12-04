@@ -28,7 +28,7 @@ use super::{MOUNT_WAIT, NOT_PREPARED_HERE, ProviderError, ProviderFlags};
 use crate::server::local_cache::served::ServedTrees;
 use crate::server::local_cache::trees::{LifeError, PlacementId, PreparePrefetch, TreeStore};
 use crate::server::local_cache::{LocalCache, Preparations, ProviderLimits, Unavailable};
-use crate::{MAX_TREE_LIST_BYTES, TreeDigest, tree_list_digest};
+use crate::{MAX_TREE_LIST_BYTES, TreeDigest};
 
 /// What a `Mount` of a source whose tree is lost says after the cause.
 pub(super) const LOST: &str = "the tree's packs could not be read: it is being prepared again";
@@ -245,11 +245,12 @@ impl Provider {
         mode: i32,
     ) -> Result<(), ProviderError> {
         let id = SourceId::of(source)?;
-        let digest = tree_list_digest(reference).ok_or_else(|| {
-            ProviderError::Invalid(
-                "the ref is not the key of a tree list: cas/l/ and 64 lowercase hex digits"
-                    .to_owned(),
-            )
+        let content = &self.shared.cache.config().content_addressed;
+        let digest = content.digest_of(reference).ok_or_else(|| {
+            ProviderError::Invalid(format!(
+                "the ref is not the key of a tree list: {} and 64 lowercase hex digits",
+                content.objects()
+            ))
         })?;
         if !matches!(
             MountMode::try_from(mode),
@@ -301,7 +302,9 @@ impl Provider {
         let served = Arc::clone(&self.shared.served);
         let held = Held {
             key: key.to_owned(),
-            digest: tree_list_digest(key).expect("a list key"),
+            digest: (self.shared.cache.config().content_addressed)
+                .digest_of(key)
+                .expect("a list key"),
             stage: Arc::new(watch::channel(Stage::Preparing).0),
             released: Arc::new(AtomicBool::new(false)),
             timings: Kept::default(),
