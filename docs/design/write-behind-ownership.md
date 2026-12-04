@@ -16,10 +16,10 @@ Nothing was measured for this page. A figure about the broker was read from komi
 
 | # | Question | Recommendation | Section |
 |---|---|---|---|
-| W1 | What the broker gains, and what it must not do | A broker segment is a create-only object with a unique name, so it may be answered at `disk`. That saves the upload of the segment, up to 8 MiB, on each acknowledgement: an estimated 100 to 300 ms on S3 Standard, and less on Express One Zone. The manifest append (the commit and offset allocator), the head pointer, the exactly-once sentinel and the assignment blob are compare-and-set writes, and they stay at `hot`. A broker answering at `disk` gives Kafka's `acks=1`: a node lost before its segments are copied loses committed offset ranges. That can only be a mode the broker names; its default keeps every write at `hot`. | 2 |
+| W1 | What the broker gains, and what it must not do | A broker segment is a create-only object with a unique name, so it may be answered at `disk`. That saves the upload of the segment, about 8 MiB, on each acknowledgement: an estimated 100 to 300 ms on S3 Standard, and less on Express One Zone. The manifest append (the commit and offset allocator), the head pointer, the exactly-once sentinel and the assignment blob are compare-and-set writes, and they stay at `hot`. A broker answering at `disk` gives Kafka's `acks=1`: a node lost before its segments are copied loses committed offset ranges. That can only be a mode the broker names; its default keeps every write at `hot`. | 2 |
 | W2 | Who decides ownership | **The application.** The broker coordinator already assigns each partition to one node with a lease generation that only rises, saved by compare-and-swap in the object store. tierstore follows it. It does not elect an assigner, hash keys to slots, or keep a map of its own. The draft before this one did all three; it is set aside in 3.2. | 3 |
 | W3 | The primitive | **`claim(prefix, generation, valid_for)`** on the node, plus `release`. A claim is saved once, in the upstream, as `<state_prefix>claims/<sha256 of the prefix>`, by a conditional write that only takes a higher generation. Renewing a claim at the same generation is local and costs no request, so the application can renew it from its own heartbeat. A node answers at `page` or `disk` under a claimed prefix only while it holds a claim there that is still valid. Each record carries its generation. A put under the prefix on any other node is written through and answered at `hot`, as today. | 4 |
-| W4 | Fencing and failover | Create-only records with unique keys (every broker segment) are copied whatever their generation, since a create-only write can only fill an absent key. Plain overwrites and deletes are fenced by generation: the generation goes in the object's metadata, and every such copy is a compare-and-set, so a lower generation never replaces a higher one. tierstore adds no wait to failover: a claim at a higher generation is granted as soon as its conditional write lands, which takes tens of milliseconds (estimate). The bound is the application's: in the broker, about 20 s, from its 15 s stale threshold and 5 s heartbeat (inferred from code). The old node stops answering when its claim's `valid_for` runs out. | 5, 6 |
+| W4 | Fencing and failover | Create-only records with unique keys (every broker segment) are copied whatever their generation, since a create-only write can only fill an absent key. Plain overwrites and deletes are fenced by generation: the generation goes in the object's metadata, and every such copy is a compare-and-set, so a lower generation never replaces a higher one. tierstore adds no wait to failover: a claim at a higher generation is granted as soon as its conditional write lands, which takes tens of milliseconds (estimate). The bound is the application's: in the broker, about 20 s and at most about 25 s, from its 15 s stale threshold and 5 s heartbeat (inferred from code). The old node stops answering when its claim's `valid_for` runs out. | 5, 6 |
 | W5 | Moves, routing and reads | No routing in tierstore: the application sends each write to its owner, as Kafka clients do after `NOT_LEADER_OR_FOLLOWER`. A move is `release` on the old node, then `claim` on the new one. For create-only keys the new owner need not wait for the old one to drain. A read that misses in the upstream, for a key under a claimed prefix, asks the current and the earlier claimants over a signed peer channel, so a segment committed but not yet copied can be read from any node while its writer is up. | 7, 8, 9 |
 
 ## 1. The broker today, read from its code
@@ -29,14 +29,14 @@ This section is read from komira's `main`. Each fact names the file.
 - **The produce path** buffers records in memory (`src/broker/broker_core.mojo`, `produce`). It flushes at 8 MiB (`FLUSH_BYTES`) or 250 ms (`FLUSH_MS`) (`broker_core.mojo`, the constants and the module doc; `src/broker/README.md`). A flush makes these writes to the object store, in order:
   1. a **segment**: `<cluster>/topics/<topic>/<partition>/segments/<flush time>-<broker id>-<process id>-<counter>.seg`. It is an Arrow IPC stream with a 40-byte footer, written with `If-None-Match: *`, under a new name after a `412` (up to 8 tries). The name holds no offset and no generation.
   2. a **manifest append**: a create-only write of the next chunk under `<cluster>/_meta/topics/<topic>/<partition>`. It fixes the offsets of the segment's records ("the offset allocator"), so it is the commit.
-  3. a `GET` of the log start, to refuse a win in a slot that was reaped.
-- **The acknowledgement** is the flush returning after both the segment and the manifest append have landed. The broker's contract is "acked == in the object store (data) == committed in the manifest (offsets) == survives any broker death" (`broker_core.mojo`, module doc). A warm acknowledgement is three synchronous requests to the store (measured as a count of requests by `test_broker_flush_local_head_cache_offline.mojo`, not as a time).
+  3. a `GET` of the log start, inside the append, to refuse a win in a slot that was reaped (`enable_reaped_slot_guard`; the order is inferred from the code).
+- **The acknowledgement** is the flush returning after both the segment and the manifest append have landed. The broker's contract is "acked == in the object store (data) == committed in the manifest (offsets) == survives any broker death" (`broker_core.mojo`, module doc). A warm acknowledgement is three synchronous requests to the store (inferred: read from the assertions of `test_broker_flush_local_head_cache_offline.mojo` on an in-memory store; a count, not a time).
 - **Other writes.** These go to the store, all conditional:
   - a head pointer, with `If-Match`, every 64 appends and off the acknowledgement path;
   - an exactly-once sentinel, create-only;
   - a topic `config.json`, create-only.
 
-  Retention deletes segments by key (`src/broker/retention.mojo`). The log cleaner lists `segments/`, deletes orphans and writes rewritten segments there (`log_cleaner_driver.mojo`).
+  Retention deletes segments by key (`src/broker/retention.mojo`). The log cleaner writes compacted segments under `segments/` with a plain `PUT`, lists marker objects under the manifest prefix's `compaction_orphans/`, and after a grace deletes the original segment each marker names, by key (`log_cleaner_driver.mojo`).
 - **Reads** go straight to the store, with "no broker server in the read path" (`src/broker/consume_core.mojo`). A reader finds the tail by listing manifest chunks, then reads the segments they name.
 - **Assignment.** One coordinator per topic assigns each partition to one live node: each node gets the floor or the ceiling of P/N, and a partition stays with its live prior owner while it can (`src/broker/partition_assignment.mojo`). Each partition has a **lease generation**, an integer raised whenever its owner changes and never lowered (`partition_assignment.mojo`). The whole assignment is one object, `<cluster>/_meta/cluster/<topic>/assignment.bin`. It is created with `If-None-Match: *` and replaced by compare-and-swap on its tag (`src/broker/cluster_assignment_store.mojo`).
 - **Liveness and routing.**
@@ -54,7 +54,7 @@ This section is read from komira's `main`. Each fact names the file.
 
 | Write | Shape | At `page` or `disk`? | Why |
 |---|---|---|---|
-| Segment `.seg` | create-only, unique name, up to about 8 MiB, written once | **yes, in a mode the broker names** | Nothing else writes the key. A late copy can only fill an absent key, and the outbox checks a `412` against the bytes (ack-levels.md 7.4). This is the large write on the acknowledgement path. |
+| Segment `.seg` | create-only, unique name, about 8 MiB (the trigger is `>=`, so it can be larger), written once | **yes, in a mode the broker names** | Nothing else writes the key, as long as names are unique (2.3, item 1). A late copy can only fill an absent key, and the outbox checks a `412` against the bytes (ack-levels.md 7.4). This is the large write on the acknowledgement path. |
 | Manifest append | create-only on the *next* slot; a `412` means another writer won the slot, and the broker reads again and retries | **no** | It is the commit and the offset allocator. Its answer must come from the store, because whoever wins the slot decides the offsets. An answer from local disk could tell two writers they both won. |
 | Head pointer | `If-Match` | **no** | A compare-and-set: same reason. It is also off the acknowledgement path. |
 | Exactly-once sentinel, topic config | create-only, decides a race | **no** | Same reason. |
@@ -86,10 +86,10 @@ With segments at `disk`, the manifest commits offsets whose segment may still be
 
 The broker's contract "acked == survives any broker death" does not hold in this mode, so the mode must be one the broker names and a producer asks for. Its default keeps segments at `hot`. These are changes to komira, listed here so that tierstore offers what they need. None is part of tierstore:
 
-1. **A produce mode** that sends segments at `disk`, documented as `acks=1`-like.
+1. **A produce mode** that sends segments at `disk`, documented as `acks=1`-like. It needs a `broker_id` unique per node. Today a segment name is unique by broker id (default `"kafka-broker"`), process id and a counter, and the real guard is the `412` of `If-None-Match: *` (`test_broker_segment_key_collision_offline.mojo`). At `disk` the producer is answered before the store can return that `412`, so two processes with the default id, the same process id (containers) and the same millisecond would collide: the later copy is a kept conflict (ack-levels.md 7.4) while the manifest already names the key.
 2. **A missing segment named in a committed chunk** is "not yet" while tierstore says it is in an outbox. It becomes "lost" once tierstore's report or the operator's `tierstore outbox lost` names it, and the broker then marks the range lost, as Kafka truncates.
 3. **The broker node calls `claim`** when a heartbeat reply gives it a partition, with the partition's generation. It renews the claim on each reply that keeps the partition, and calls `release` when a reply takes it away (4.3).
-4. **The coordinator waits before it moves a partition** away from a node it has not heard from: at least the claim's `valid_for`, with room for clock drift (6.2). That changes two things: its staleness is measured on a monotonic clock, not the wall clock; and after a restart it waits before taking partitions from nodes it has not heard from yet, instead of giving them all to the first node.
+4. **The coordinator holds every moved partition** (leader -1) until the old node's heartbeat no longer reports it, which is the old node's `release`, or until the claim's `valid_for` with room for clock drift (6.2) has passed since the old node's last heartbeat. This applies to every move: a rebalance on a join or a leave as much as a node it has not heard from. Today it gives the partition to the new node at once. That also changes two other things: its staleness is measured on a monotonic clock, not the wall clock; and after a restart it waits before taking partitions from nodes it has not heard from yet, instead of giving them all to the first node.
 
 ### 2.4 Why not ask the broker to write to local disk itself
 
@@ -114,13 +114,13 @@ Two of its parts are kept:
 - **the fence by generation** in object metadata, with compare-and-set (5.2);
 - **owner reads** over a signed peer channel (section 9).
 
-An application with no coordinator and one writer per node, such as a node's own spill prefix, claims with `generation = "next"` (4.2) and needs nothing more.
+An application with no coordinator and one writer per node, such as a node's own spill prefix, claims with `generation = "next"` (4.2) and needs nothing more, as long as the prefix is per-node by construction (4.2).
 
 ## 4. The primitive
 
 ### 4.1 Claimable prefixes
 
-A policy opens a prefix to write-behind with `writers = "node"` (ack-levels.md 4.3) and names `claim_segments = k`. A **claimable prefix** is the policy's prefix plus exactly `k` more path segments. Every key under the policy has exactly one, so two claims never nest, and a claim is one object, with no listing.
+A policy opens a prefix to write-behind with `writers = "node"` (ack-levels.md 4.3) and names `claim_segments = k`. A **claimable prefix** is the policy's prefix plus exactly `k` more path segments. Every key with more than `k` segments below the policy's prefix has exactly one, so two claims never nest, and a claim is one object, with no listing. A key with `k` segments or fewer has none: it can never be claimed, and a put of it is written through at `hot`.
 
 For the broker: a policy on `<cluster>/topics/` with `claim_segments = 2` makes `<cluster>/topics/<topic>/<partition>/` claimable. A claim covers that partition's `segments/`. The manifest under `<cluster>/_meta/` has no policy with `writers`, so it is written through as today.
 
@@ -138,11 +138,12 @@ The calls go to the node's own front, under `/_tierstore/v1/`, signed like any S
   - **absent, or a lower generation**: it writes the claim with `If-None-Match: *`, or `If-Match` on the tag it read. The claim holds `{"prefix", "generation", "node", "peer"}`, with `"earlier"` carried forward (4.4). On `412` it reads again and decides again. On success it answers `200` with the generation.
   - **the same generation and this node**: a renewal (below).
   - **the same generation and another node, or a higher generation**: `409 Conflict`, naming the stored generation and node. Nothing changes.
-  - **`"next"`**: one more than the stored generation, or 1.
+  - **`"next"`**: one more than the stored generation, or 1. Two nodes that both claim `"next"` each get a claim, and the earlier one is not told, so `"next"` is only for a prefix that is per-node by construction, such as one that names the node. A generation given as a number is at least 1, since an object without one counts as 0 (5.2).
+  - **the same generation, this node, and not held in memory** (after a restart of the process without a hand-over, or after a `release`): granted with the one `GET` and no write, and a fresh deadline.
 - **Renewal**: a claim at the generation this node already holds is answered **from memory**, with no request to the upstream. It resets the claim's local deadline to `now + D`, on the node's own clock. The application renews from its own heartbeat: the broker node renews on each coordinator reply that keeps the partition. It passes as `D` the claim's length less the time since it **sent** that heartbeat, so the deadline never runs past what the coordinator believes.
-- **`POST release`** `{"prefix": P, "generation": G}`: the node stops answering at `page` and `disk` under P at once, and answers `200`. Its records keep being copied (5.1), and it removes itself from `"earlier"` when they have all passed (4.4).
+- **`POST release`** `{"prefix": P, "generation": G}`: the node stops answering at `page` and `disk` under P at once, and answers `200` with the count of its unpassed records of P. Its records keep being copied (5.1), and it removes itself from `"earlier"` when they have all passed (4.4).
 
-A node **answers a put at `page` or `disk` under P only while** it holds a claim on P whose local deadline has not passed. Acceptance is at the moment of the record's trailer, as in ack-levels.md 6.1: a trailer that finds the deadline passed ends the record `void`. The client gets the next level up (`hot`, by writing through), or `503` if that fails. Each record carries the claim's generation.
+A node **answers a put at `page` or `disk` under P only while** it holds a claim on P whose local deadline has not passed. Acceptance is at the moment of the record's trailer, as in ack-levels.md 6.1: a trailer that finds the deadline passed ends the record `void`. The client gets the next level up (`hot`): the node writes the body through, read back once from the lane it was streamed into, so nothing is held whole in memory (B16). If that fails, the client gets `503`. A put whose headers arrive with no valid claim is streamed straight through. Each record carries the claim's generation.
 
 A put under P on a node **without a valid claim** is written through and answered at `hot`. That is ack-levels.md 1.2: a level is a floor, and the answer names the level reached. Nothing is refused, so a misrouted write costs latency, not an error.
 
@@ -163,7 +164,7 @@ tierstore cannot check the last rule, because renewals are local, and that is wh
 - `prefix`, `generation`, `node` (the node's generated id, ack-levels.md section 9), and `peer` (its peer address);
 - `earlier`: a list of `{generation, node, peer}` for earlier claimants that still hold unpassed records of the prefix.
 
-A claim at a higher generation moves the current claimant into `earlier`. A node whose records of the prefix have all passed removes itself from `earlier` with `If-Match`. A lost node stays in `earlier` until `tierstore outbox lost <node>` removes it. The list is what a reader asks (section 9), and what a returning node reads to learn that its claim has gone (5.3). Unknown fields are kept (B8).
+A claim at a higher generation moves the current claimant into `earlier`, unless it is the claiming node itself. A node removes itself from `earlier` with `If-Match` at `release` when it has no unpassed records of the prefix, and otherwise when its last one passes; a node that learns from a claim object that its claim has gone does the same. At most `earlier_max` (8) entries are kept; a claim that would exceed it is `409` until older entries leave. A lost node stays in `earlier` until `tierstore outbox lost <node>` removes it. The list is what a reader asks (section 9), and what a returning node reads to learn that its claim has gone (5.3). Unknown fields are kept (B8).
 
 ## 5. Fencing
 
@@ -173,13 +174,14 @@ A create-only record is copied with `If-None-Match: *`. It can only fill an abse
 
 For the broker this is required, not merely allowed. A segment the old owner committed in the manifest before it lost the partition is referenced data. Fencing it would lose a committed range for nothing.
 
-The one residual: a key the newer history **deleted** while the old record was not yet copied comes back when the copy lands. For the broker that needs retention to delete a segment that has not been copied yet. Retention acts on segments older than the log start, which is far older than `max_age` unless the writer was away. If it happens, the key comes back as an unreferenced object, like the orphans of komira-ai/komira#488, and no reader sees it. It is named in the tests.
+The one residual: a key the newer history **deleted** while the old record was not yet copied comes back when the copy lands. For the broker that needs retention or the log cleaner to delete a segment that has not been copied yet. Both delete committed segments by key: retention those older than the log start, the cleaner a compacted original after its grace. Both act far later than `max_age` unless the writer was away. If it happens, the key comes back as an unreferenced object, like the orphans of komira-ai/komira#488, and no reader sees it. It is named in the tests.
 
 ### 5.2 Overwrites and deletes are fenced by generation
 
 The broker does not use these. They are kept from the earlier draft for the generic primitive. A plain put or a delete record is copied as a compare-and-set:
 
-- Every object a node copies under a claimed prefix carries `x-amz-meta-tierstore-generation: <G>`. An object without it counts as generation 0. The S3 front leaves the field out of its answers.
+- Every object a claimant writes upstream under a claimed prefix, by a copy or by a write-through at `hot`, carries `x-amz-meta-tierstore-generation: <G>`, and every such plain put or delete is the compare-and-set below. An object without the field counts as generation 0. The S3 front leaves the field out of its answers.
+- A write under a claimed prefix from a node without a claim (a cleaner's or retention's job) carries no generation. A lower generation's overwrite copied after it may replace it. That is a named residual. The broker does not meet it, because its overwrites (the cleaner's) are of keys no claimant overwrites.
 - The node sends `HEAD` of the key:
   - if it shows a higher generation, the record is **fenced**: not sent, kept and named (5.3);
   - otherwise the node sends `PUT` with `If-Match` on the tag it saw, or `If-None-Match: *` if the key was absent, or `DELETE` with `If-Match`.
@@ -189,14 +191,14 @@ So a lower generation's write never replaces a higher generation's object, whate
 
 The exception is the same as in 5.1: if the higher generation deleted the key, nothing is left to compare. Closing it would need a delete to leave a marker, which would change what a listing shows.
 
-What the upstream must offer: `If-Match` and `If-None-Match` on `PUT`, `If-Match` on `DELETE`, and user metadata. Amazon S3 offers all of these (AWS conditional-write and conditional-delete guides). The S3 backend sends a conditional `DELETE` only with the tier's `conditional_delete` set (`crates/tierstore/src/s3.rs`). The two-tier proxy refuses `If-Match` on `PUT` (`crates/tierstore/src/tiered.rs`, `Proxy::put_if_match`). A node checks this once, at start, and refuses a policy with `writers = "node"` whose upstream lacks the conditions, naming them. A policy whose puts are all create-only needs only `If-None-Match`, which the proxy offers.
+What the upstream must offer: `If-Match` and `If-None-Match` on `PUT`, `If-Match` on `DELETE`, and user metadata. Amazon S3 offers all of these (AWS conditional-write and conditional-delete guides). The S3 backend sends a conditional `DELETE` only with the tier's `conditional_delete` set (`crates/tierstore/src/s3.rs`). The two-tier proxy refuses `If-Match` on `PUT` (`crates/tierstore/src/tiered.rs`, `Proxy::put_if_match`). A node checks this once, at start, and refuses a policy with `writers = "node"` whose upstream lacks the conditions, naming them. The claim objects need `If-Match` on `PUT` in every case, so the two-tier proxy cannot serve `writers = "node"` until it offers it (Q7).
 
 Cost: one `HEAD` per copied overwrite or delete. Create-only copies (every broker segment) pay none beyond ack-levels.md's.
 
 ### 5.3 What the old owner keeps
 
 A node learns that its claim was superseded in one of three ways:
-- a `409` on renewal or claim;
+- a `409` on a claim call (a renewal is answered from memory and cannot tell it);
 - a `HEAD` showing a higher generation;
 - at its first copy after its claim lapsed, when it reads the claim object once.
 
@@ -212,7 +214,7 @@ When the owner N of prefix P dies, or is cut off from its coordinator:
 2. The application's coordinator declares N stale. In the broker this happens at 15 s, when some node next heartbeats (inferred: the coordinator has no timers of its own, `broker_coordinator_service.mojo`). It raises P's generation and gives P to M.
 3. M learns this from its next heartbeat reply, within 5 s in the broker, and calls `claim(P, G + 1)`. tierstore answers after one `GET` and one conditional `PUT` of the claim object: tens of milliseconds on S3 Standard (estimate).
 
-So in the broker, a dead owner's prefix is claimed again **about 20 s** after its last heartbeat (inferred from the 15 s threshold and the 5 s cadence). tierstore adds one conditional write to that. N stopped answering at `valid_for` = 10 s, before M began (4.3).
+So in the broker, a dead owner's prefix is claimed again **about 20 s** after its last heartbeat, and **at most about 25 s**: 15 s, plus up to 5 s until some node heartbeats and the coordinator scans, plus up to 5 s until M's next reply (inferred from the 15 s threshold and the 5 s cadence; the coordinator has no timers). tierstore adds one conditional write to that. N stopped answering at `valid_for` = 10 s, before M began (4.3).
 
 ### 6.2 What tierstore needs from the application's clocks
 
@@ -230,12 +232,12 @@ So in the broker, a dead owner's prefix is claimed again **about 20 s** after it
 
 A planned move of P from N to M:
 
-1. The application calls `release(P, G)` on N. N stops answering at `page` and `disk` under P.
-2. The application raises the generation and calls `claim(P, G + 1)` on M. M answers at once.
+1. The application calls `release(P, G)` on N. N stops answering at `page` and `disk` under P. In the broker, N's node calls it when a heartbeat reply no longer gives it P, and its next heartbeat no longer reports P.
+2. The application raises the generation and calls `claim(P, G + 1)` on M. M answers at once. In the broker, the coordinator gives P to M only after N's heartbeat stopped reporting it, or after the wait of 4.3 (2.3, item 4).
 
 For create-only keys there is **no drain**. M writes new keys, and N's records keep copying in the background (5.1). A segment N wrote stays readable from N through the earlier list (section 9).
 
-For overwrite workloads, the application can wait for N's records to pass before it moves P. `release` answers with the count of N's unpassed records of P, and `GET /_tierstore/v1/claims/<prefix>` gives the count on N. Otherwise N's overwrites that M has superseded are fenced (5.2).
+For overwrite workloads, the application can wait for N's records to pass before it moves P. `release` answers with the count of N's unpassed records of P (4.2), and `GET /_tierstore/v1/claims/<prefix>` gives the count on N. Otherwise N's overwrites that M has superseded are fenced (5.2).
 
 A move costs about four requests to the store:
 - the claim: one `GET` and one conditional `PUT`;
@@ -251,15 +253,15 @@ Writes of other jobs under a claimed prefix (the broker's retention deletes, the
 
 A `GET` or `HEAD` that **misses** in the cache and the upstream, for a key under a claimed prefix, asks the claimants:
 1. The node reads the claim object, and keeps it for `claim_cache` (1 s) per prefix.
-2. It asks the current claimant, then each earlier one, over the peer channel, each with a limit of `peer_read_wait` (1 s).
+2. It asks the current claimant and the earlier ones (at most `earlier_max`, 4.4) over the peer channel, all at once, with a limit of `peer_read_wait` (1 s).
 3. A claimant answers from its outbox (a live record, or a tombstone as `404`) or says it has none.
 4. If none has the key, the answer is the upstream's `404`.
 
-For the broker, a reader that finds a chunk naming a segment not yet copied gets the segment from its writer while the writer is up. The reader is any consumer reading through tierstore on any node. Hits pay nothing extra, because a broker segment never changes once written, so an upstream or cache hit is always right.
+For the broker, a reader that finds a chunk naming a segment not yet copied gets the segment from its writer while the writer is up. The reader is any consumer reading through tierstore on any node. Hits pay nothing extra, because a broker segment never changes once written, so an upstream or cache hit is always right. A claim object kept for `claim_cache` may not yet name a claimant that claimed within the last second, so a read can miss that claimant's segment for up to 1 s; the broker retries a missing segment anyway (2.3).
 
 For an overwrite workload, a non-claimant may serve the upstream's older version until the copy lands, as ack-levels.md 8.2 says for every other node. Q3 asks whether to ask the claimant first for such prefixes.
 
-A **listing** under a claimed prefix merges only the upstream and this node's own outbox. The broker lists manifest chunks, not segments, so it is not affected. The log cleaner lists `segments/` to find orphans, and it cannot see an uncopied segment, so it cannot delete one.
+A **listing** under a claimed prefix merges only the upstream and this node's own outbox. The broker lists manifest chunks, not segments, so it is not affected. The log cleaner finds its work through marker objects, not a listing of `segments/`, and deletes by key; 5.1 names what that means for an uncopied segment.
 
 The **peer channel** is HTTP on `peer_listen`, under `/_tierstore/v1/peer/`, signed with `peer_key` from the node's secret key file (S1). A request without that signature is `403`. Someone with the key can read any uncopied key of a claimed prefix, as an S3 client with a read key can read the upstream. The claimants' addresses come from the claim object in the upstream, which takes the upstream's credentials to change, and never from a peer.
 
@@ -286,8 +288,8 @@ List prices for us-east-1 come from the AWS S3 pricing page. On S3 Standard: `PU
 | One move or failover of one prefix | about 2 `GET` + 2 `PUT` (7) | $0.0000108 | $0.0000023 |
 | A coordinator restart that moves 10,000 partitions (estimate of a large cluster's partition count) | about 40,000 | about $0.11 | about $0.02 |
 | Reads that miss: one claim-object `GET` per prefix per `claim_cache` | at most 1 per second per prefix read during a miss | under $0.0015 an hour per prefix | negligible |
-| For comparison: the draft before this one, an assigner's lease | 0.5 `PUT`/s | $6.48 a month | $1.46 a month |
-| For comparison: one lease object per prefix renewed in the store, 10,000 prefixes, 20 s lease renewed every 6.7 s | 1,500 `PUT`/s | $19,440 a month | $4,393 a month |
+| For comparison: the draft before this one (in this pull request's first commit), an assigner's lease | 0.5 `PUT`/s | $6.48 a month | $1.46 a month |
+| For comparison: one lease object per prefix renewed in the store, 10,000 prefixes, 20 s lease renewed every 6.7 s | about 1,500 `PUT`/s | $19,440 a month | $4,393 a month |
 
 All rows are inferred from the list prices and the counts shown; a month is 2,592,000 s.
 
@@ -311,6 +313,11 @@ These are Rust tests in the crates their slice touches. Nodes are in-process ove
 | `a_renewal_makes_no_request_to_the_upstream` | 4.2 | the fake upstream counts no request on renewal |
 | `no_page_or_disk_answer_without_a_live_claim` | 4.2 | before a claim, after `valid_for` with no renewal, and after `release`, a put asking `disk` is answered `hot` by write-through |
 | `a_trailer_after_the_deadline_is_void_and_written_through` | 4.2 | the clock steps past the deadline between body and trailer: the record is void, and the answer is `hot` |
+| `a_key_with_too_few_segments_is_never_claimed` | 4.1 | a key with `k` segments below the policy's prefix is written through at `hot` |
+| `a_restarted_node_reclaims_its_stored_generation_with_no_write` | 4.2 | after a restart without hand-over, a claim at the stored generation by the stored node is granted after one `GET` and no `PUT` |
+| `claim_next_twice_on_two_nodes_gives_both_a_claim` | 4.2 | the documented limit of `"next"`; a numeric generation 0 is `400` |
+| `a_void_body_is_written_through_from_its_lane` | 4.2, B16 | the write-through reads the lane once; the body is never held whole |
+| `earlier_is_bounded_and_drained` | 4.4 | a release with nothing unpassed removes the node; a claim past `earlier_max` is `409`; a node re-claiming is not listed in `earlier` |
 | `each_record_carries_its_claims_generation` | 4.2, 13 | a lane record read back holds `G` |
 | `a_suspended_node_finds_its_claim_expired` | 4.2 | the boottime clock advances while the monotonic one does not; the claim has lapsed |
 | `a_create_only_record_is_copied_after_its_claim_moved` | 5.1 | N writes a segment at `disk`, M claims `G + 1`, and N's copy lands |
@@ -321,13 +328,20 @@ These are Rust tests in the crates their slice touches. Nodes are in-process ove
 | `a_lower_generation_write_that_lands_first_is_replaced` | 5.2 | M's `HEAD` shows `G`, and M's copy replaces it |
 | `a_late_delete_of_a_lower_generation_deletes_nothing_newer` | 5.2 | as above, for `DELETE` with `If-Match` |
 | `the_generation_metadata_is_written_and_not_shown` | 5.2 | the store has it; a `HEAD` through the S3 front does not show it; an object without it counts as 0 |
-| `an_upstream_without_the_conditions_refuses_the_policy_at_start` | 5.2 | the start names the missing condition; a policy of create-only puts over the proxy starts |
+| `an_upstream_without_the_conditions_refuses_the_policy_at_start` | 5.2 | the start names the missing condition; over the two-tier proxy, which refuses `If-Match` on `PUT`, a policy of create-only puts is refused too, for the claim objects |
+| `a_claimants_write_through_carries_the_generation_and_is_fenced` | 5.2 | a `hot` plain put by the claimant carries `G + 1`; N's later copy of `G` sees it and is fenced |
+| `a_write_by_a_node_without_a_claim_can_be_replaced_by_a_lower_generation` | 5.2 | the named residual: the unclaimed write carries no generation, and N's copy of `G` replaces it |
+| `a_create_only_copy_after_a_move_that_finds_other_bytes_is_a_kept_conflict` | 5.1 | the copy is not retried, is named by `outbox list --conflicts`, and the store keeps the other bytes |
 | `a_superseded_nodes_fenced_records_are_named` | 5.3 | not copied, not served, named in the report, counted `fenced`; `drop` removes them |
 | `a_release_then_claim_moves_a_prefix_with_no_drain` | 7 | N releases and M claims `G + 1`: M answers at `disk` at once; N's create-only records land later; `earlier` lists N until they have, then not |
 | `release_reports_the_unpassed_count` | 7 | the count equals the records of P not passed |
+| `a_hand_over_keeps_the_claims_and_their_deadlines` | 14.1 (ack-levels.md 6.5) | the new process answers at `disk` under the claim, and the deadline is the old one's |
+| `outbox_lost_removes_the_node_from_earlier` | 4.4 | after the verb, no claim object lists the node |
+| `the_claims_call_reports_the_count_on_the_node` | 7 | `GET /_tierstore/v1/claims/<prefix>` gives the unpassed count |
 | `a_put_on_a_node_without_the_claim_is_answered_hot` | 8 | no `503`, no forward; the store has the object when the answer comes |
 | `a_miss_reads_the_writers_uncopied_record` | 9 | on another node, `GET` and `HEAD` of N's uncopied segment return N's bytes; a tombstone is `404` |
 | `a_miss_asks_earlier_claimants_after_the_current_one` | 9 | after a move, N's uncopied segment is served by N through `earlier` |
+| `a_miss_asks_claimants_at_once_and_uses_the_cached_claim` | 9 | the claimants are asked in parallel; within `claim_cache` no second `GET` of the claim object is sent |
 | `a_miss_whose_claimants_do_not_answer_is_the_upstreams_404` | 9 | after `peer_read_wait` on the stepped clock, `404` |
 | `a_peer_call_without_the_peer_key_is_403` | 9 | for a read |
 | `a_claim_object_with_fields_of_a_later_release_reads`, `a_lane_record_without_a_generation_reads_as_0` and `a_lane_record_with_a_generation_reads` | 13 | each fixture reads |
@@ -336,7 +350,7 @@ These are Rust tests in the crates their slice touches. Nodes are in-process ove
 
 The contract is in `crates/tierstore/tests/ownership_contract.rs`. It drives in-process nodes only through their S3 fronts, the claim calls and `/metricz`, with stepped clocks.
 
-- `two_nodes_never_both_answer_a_write_behind_put_of_one_prefix`. Three nodes and a fake coordinator that follows the rule of 4.3 run under a fixed list of seeds. Each seed drives a schedule of create-only and plain puts at `disk`. Between steps, it cuts the links between the coordinator and a node and between a node and the store, kills nodes, and moves prefixes by `release` then `claim`. The test asserts:
+- `two_nodes_never_both_answer_a_write_behind_put_of_one_prefix`. Three nodes and a fake coordinator that follows the rule of 4.3 run under a fixed list of seeds, with each node's clock stepped at its own rate, up to `ρ` = 1% apart. Each seed drives a schedule of create-only and plain puts at `disk`. Between steps, it cuts the links between the coordinator and a node and between a node and the store, kills nodes, and moves prefixes by `release` then `claim`. The test asserts:
   - for each prefix, the `disk` answers, in the order the steps made them, never come from two nodes in one step, and their generations never go back;
   - after every schedule and a flush, the store holds every create-only key answered at `disk`, except where the schedule lost a node for good, and those are named by the outbox report;
   - for each plain key, the store holds the last write of its highest generation, except where the schedule made the exception of 5.2, which the test names.
@@ -379,7 +393,7 @@ Everything here is new and additive, and no default comes from a measurement.
 | `policy.claim_segments` | config | an integer from 1; required with `writers = "node"` (4.1) |
 | `outbox.state_prefix` | config (ack-levels.md section 9) | required with `writers = "node"`; holds `claims/` and the reports |
 | `outbox.peer_listen`, `outbox.peer_advertise`, `outbox.peer_key` | config | the peer channel (section 9); `peer_key` names a key in the secret key file (S1) |
-| `outbox.peer_read_wait`, `outbox.claim_cache` | config | `1s`; `1s` |
+| `outbox.peer_read_wait`, `outbox.claim_cache`, `outbox.earlier_max` | config | `1s`; `1s`; 8 |
 | `outbox.node` | config (proposed by ack-levels.md section 9 before) | **dropped**: the id is generated into `<outbox.path>/node` |
 | `/_tierstore/v1/claim`, `/renew`, `/release`, `GET /claims/<prefix>` | the S3 front | 4.2, 7 |
 | `tierstore outbox claim`, `renew`, `release`, `list --fenced` | CLI verbs | 4.2, 5.3 |
@@ -395,6 +409,7 @@ Compatibility:
 - **The lane record** gains the generation as an optional header field. Slice 1's records (`crates/tierstore/tests/stored_formats/fixtures/outbox_lane_v1.bin`) read as generation 0, and none was written under a claim. A release that predates the field skips it, under the lane format's rule for unknown fields. New fixtures are described in `docs/stored-formats.md`.
 - **The claim object** is JSON whose unknown fields are kept. ack-levels.md's claim object of 4.3 never shipped.
 - **Mixed releases.** A node of a release without claims warns about `claim_segments` and `writers` and writes through (ack-levels.md 6.6). The test that runs the previous release on the new configuration is ack-levels.md's `the_previous_release_starts_over_a_config_with_the_new_keys`, whose key list now includes `claim_segments`.
+- **The previous release on new data**: `the_previous_release_reads_a_lane_with_generations` runs the last release over an outbox directory whose lane records carry the generation field, and asserts that it replays and copies them as it does records without the field; `the_previous_release_ignores_claim_objects` starts it with claim objects under `state_prefix` and asserts it neither reads nor changes them. **The new release on old data**: `a_lane_record_without_a_generation_reads_as_0` (12.1).
 - No released data changes.
 
 ## 14. What changes in ack-levels.md and in the slices
@@ -463,6 +478,7 @@ Then slice 8 enables `writers = "node"`. Until then slice 4 refuses it, so nothi
 - **Q4. Gating the broker's manifest append by the claim.** tierstore could refuse a write-through under a claimed prefix from a node whose claim on it has lapsed. If the broker claims its manifest prefix too, that is a second fence for the window its code admits. **Recommendation**: no for now. It only narrows a window the broker's own design closes with per-generation sub-lineages (`partition_assignment.mojo`), and it would make tierstore refuse writes it accepts today.
 - **Q5. Report cost at scale.** **Recommendation**: write a report only when it changed (14.1). Keep 10 s.
 - **Q6. The peer channel's transport.** **Recommendation**: signed HTTP now; TLS when a deployment's network needs it.
+- **Q7. Configuration C.** The two-tier proxy refuses `If-Match` on `PUT`, which the claim objects need. **Recommendation**: refuse `writers = "node"` over the proxy at start until the proxy offers `If-Match`; the broker's deployments write to S3 directly (configuration A).
 
 ## Sources
 

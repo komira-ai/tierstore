@@ -358,7 +358,7 @@ What this design needs from any fast tier (the hot tier of configuration C, or t
 3. `GET`, `HEAD` and `DELETE`; a plain `PUT` that replaces a key, for a plain put under a node's prefix;
 4. room for the report objects of section 9 and the claim objects (create-only writes, deletes, and `PUT` with `If-Match`), under a prefix the operator names;
 5. a request price that allows one `PUT` per acknowledged object (and a `HEAD` and a `GET` when a create-only copy finds its key, 7.4), plus one report every `report_interval` (the copier sends no more than that), and, if it is the hot tier of configuration C, whatever its own protocol costs per put (today, under markers, four hot-side requests and a cold `HEAD`: 2.1).
-6. for plain puts and deletes under a claimed prefix, `If-Match` on `PUT` and `DELETE` and user metadata kept on an object, for the fenced copies of write-behind-ownership.md 5.2 (a `HEAD` per such copy besides its write); a policy of create-only puts needs only `If-None-Match`. A node checks the conditions once at start.
+6. for plain puts and deletes under a claimed prefix, `If-Match` on `PUT` and `DELETE` and user metadata kept on an object, for the fenced copies of write-behind-ownership.md 5.2 (a `HEAD` per such copy besides its write); the claim objects of item 4 need `If-Match` on `PUT` under any policy with `writers = "node"`. A node checks the conditions once at start.
 
 It does not need multipart or versioning for this design.
 
