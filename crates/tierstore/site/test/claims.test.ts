@@ -58,10 +58,12 @@ export function code(text: string): string {
 
 /** The files that export metrics, one a line, in the order of their paths. */
 const EXPORTERS = new Set([
+  'blocking.rs',
   'metrics.rs',
   'server/bounds.rs',
   'server/build_info.rs',
   'server/front_counts.rs',
+  'server/heap.rs',
   'server/local_cache/attaches.rs',
   'server/local_cache/commits.rs',
   'server/local_cache/descriptors.rs',

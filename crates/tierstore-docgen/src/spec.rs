@@ -87,12 +87,6 @@ pub(crate) const FRONT: Front = Front {
         ),
         op("PutObject", "PUT /{bucket}/{key}", "put_streamed", "ops.rs"),
         op(
-            "PutObject of a pin index entry",
-            "PUT /{bucket}/{key} where the key is pins/{kind}/{hex}",
-            "pin_write",
-            "ops/pins.rs",
-        ),
-        op(
             "CopyObject and UploadPartCopy",
             "PUT /{bucket}/{key} with x-amz-copy-source",
             "copy",
@@ -181,7 +175,7 @@ pub(crate) const MOUNT_PROVIDER: Proto = Proto {
     page: "mount-provider",
     title: "The mount provider service (gRPC)",
     include: "crates/tierstore-trees-api/proto",
-    file: "jobscheduler/provider/v1/provider.proto",
+    file: "tierstore/mount/v1/mount.proto",
 };
 
 /// The crates whose public items are listed: the interfaces between the parts of tierstore.

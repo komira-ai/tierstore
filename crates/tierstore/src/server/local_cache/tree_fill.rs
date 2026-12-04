@@ -50,8 +50,8 @@ use crate::tree_manifest::{
 
 use super::super::FILL_SOCKET_CONCURRENCY;
 use super::super::attaches::Via;
-use super::super::layout::{data_path, name_of};
-use super::{FillError, LocalCache, object_key};
+use super::super::layout::{data_path, name_in};
+use super::{FillError, LocalCache};
 
 /// What a fill of a tree's new manifests did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,7 +242,11 @@ impl LocalCache {
         root: bool,
     ) -> Result<Option<(Met, bool)>, TreeFillError> {
         let hex = digest.to_string();
-        let held = self.inner.present(&name_of(&object_key(&hex))).await;
+        let content = &self.inner.config.content_addressed;
+        let held = self
+            .inner
+            .present(&name_in(content, &content.object_key(&hex)))
+            .await;
         if held && !root {
             return Ok(None);
         }
@@ -252,7 +256,7 @@ impl LocalCache {
                 .map_err(|error| TreeFillError::Fill { digest, error })?;
         }
         let path = data_path(&self.inner.config.path, &hex);
-        let read = tokio::task::spawn_blocking(move || met(&path, &digest, root)).await;
+        let read = crate::blocking::work(move || met(&path, &digest, root)).await;
         let read = read.unwrap_or_else(|why| Err(why.to_string()));
         read.map(|met| Some((met, !held)))
             .map_err(|why| TreeFillError::Read { digest, why })

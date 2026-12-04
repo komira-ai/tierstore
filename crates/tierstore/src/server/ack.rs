@@ -17,11 +17,16 @@
 //! `x-tierstore-ack`; a write with neither is answered exactly as before, without the header. The
 //! header is read on no other method.
 
+#[path = "config_ack.rs"]
+pub(super) mod config_ack;
+
 use hyper::Method;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
+use hyper::http::request::Parts;
 use serde::Deserialize;
 
-use super::local_cache::CacheConfig;
+use super::ServerConfig;
+use super::local_cache::{CacheConfig, LocalCache};
 use super::reply::{Answer, S3Error};
 use super::request::Target;
 
@@ -91,28 +96,27 @@ fn set_for(config: &CacheConfig, key: &str) -> Option<AckLevel> {
         .and_then(|(_, level)| *level)
 }
 
-/// The level to name in the answer to the request `method` of `target`, with `headers`, on a
-/// node whose local cache has the settings `cache` (none: the node has no local cache, and its
-/// writes reach `hot`): none for a request that is not a `PUT` or `DELETE` of an object, or one
+/// The level to name in the answer to the request `parts` of `target` on a server with the
+/// settings `config` (whose local cache, if it has one, sets the level its writes reach; without
+/// one they reach `hot`): none for a request that is not a `PUT` or `DELETE` of an object, or one
 /// that neither asks for a level nor falls under a policy that sets one.
 ///
 /// # Errors
 /// 400 `InvalidArgument` for a header that is not a level or is given twice; 501 `NotImplemented`
 /// for a level above the one the node's writes reach.
 pub(super) fn level_of(
-    cache: Option<&CacheConfig>,
-    method: &Method,
+    config: &ServerConfig,
+    parts: &Parts,
     target: &Target,
-    headers: &HeaderMap,
 ) -> Result<Option<AckLevel>, S3Error> {
     let Target::Object(key) = target else {
         return Ok(None);
     };
-    if !matches!(*method, Method::PUT | Method::DELETE) {
+    if !matches!(parts.method, Method::PUT | Method::DELETE) {
         return Ok(None);
     }
-    let asked = asked(headers)?;
-    let (reached, set) = match cache {
+    let asked = asked(&parts.headers)?;
+    let (reached, set) = match config.cache.as_ref().map(LocalCache::config) {
         Some(config) => (config.upstream_level, set_for(config, key)),
         None => (AckLevel::Hot, None),
     };
@@ -127,8 +131,16 @@ pub(super) fn level_of(
     Ok((asked.is_some() || set.is_some()).then_some(reached))
 }
 
+/// What `answer` answers, naming `level` in its header if there is one.
+pub(super) async fn answered(
+    level: Option<AckLevel>,
+    answer: impl Future<Output = Result<Answer, S3Error>>,
+) -> Result<Answer, S3Error> {
+    answer.await.map(|answer| stamped(answer, level))
+}
+
 /// `answer`, naming `level` in its header if there is one.
-pub(super) fn stamped(mut answer: Answer, level: Option<AckLevel>) -> Answer {
+fn stamped(mut answer: Answer, level: Option<AckLevel>) -> Answer {
     if let Some(level) = level {
         let value = HeaderValue::from_static(level.as_str());
         answer
@@ -137,3 +149,7 @@ pub(super) fn stamped(mut answer: Answer, level: Option<AckLevel>) -> Answer {
     }
     answer
 }
+
+#[cfg(test)]
+#[path = "ack_tests.rs"]
+mod tests;

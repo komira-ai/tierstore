@@ -12,11 +12,12 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 use serde::de::{self, DeserializeOwned, Deserializer, Error as _, Visitor};
 
+use super::ack::config_ack::OutboxTable;
 use super::config::{File, ServerTable, TierTable};
-use super::config_ack::OutboxTable;
 use super::config_cache::LocalCacheTable;
 use super::config_cache::read_path::CacheTable;
 use super::config_interface::OciTable;
+use super::config_load::content::ContentAddressedTable;
 use super::config_policy::Policy;
 use super::local_cache::trees::TreesTable;
 
@@ -113,6 +114,7 @@ pub(super) fn unknown_key_warnings(file: &toml::Table) -> Vec<String> {
             }
             "trees" => fields_of::<TreesTable>(),
             "cache" => fields_of::<CacheTable>(),
+            "content_addressed" => fields_of::<ContentAddressedTable>(),
             "policy" => fields_of::<Policy>(),
             // An `[[interface]]` entry keeps refusing a key it does not have: see `config_interface`.
             "interface" => continue,

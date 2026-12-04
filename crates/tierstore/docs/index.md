@@ -35,6 +35,10 @@ budget = "1GiB"
 [cold_store]
 kind = "dir"
 path = "/srv/tierstore/cold"
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
 ```
 
 Each key, in one line:

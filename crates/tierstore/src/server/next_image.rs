@@ -159,13 +159,13 @@ fn stop_or_next_on(
 }
 
 /// The new image's step of the lock it was handed: the cache, opened read-only because the
-/// offer's descriptor holds the lock, takes the write role with it (on a thread that may block,
+/// offer's descriptor holds the lock, takes the write role with it (in the work lane,
 /// for the scan); no process is left to hand it back, so the cache may offer it in its turn at
 /// once. A take that fails is said: the received descriptor is closed, which frees the lock, and
 /// the next tick takes it.
 pub(in crate::server) async fn take_write_role(cache: LocalCache, received: Received) {
     let taking = cache.clone();
-    let took = tokio::task::spawn_blocking(move || taking.take_handed(received)).await;
+    let took = crate::blocking::work(move || taking.take_handed(received)).await;
     match took.map_err(std::io::Error::other).and_then(|took| took) {
         Ok(tick) => tracing::info!("tierstore: the handed cache lock: {tick:?}"),
         Err(why) => tracing::warn!(

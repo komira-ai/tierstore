@@ -59,7 +59,7 @@
 //! `backend_check_wait`. With an `oci` interface it also refuses a front whose blobs (the keys under
 //! `<prefix>blobs/sha256/`) no `[[policy]]` with `cache = true` keeps. The keys of the levels of
 //! acknowledgement (`upstream_level`, `[local_cache.outbox]`, and a policy's `ack`, `writers` and
-//! `order`) are checked as [`config_ack`](super::config_ack) says.
+//! `order`) are checked as [`config_ack`](super::ack::config_ack) says.
 
 use std::fmt;
 use std::time::Duration;
@@ -68,13 +68,13 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use super::ack::AckLevel;
+use super::ack::config_ack::{OutboxTable, check_outbox, upstream_level};
 use super::cli::DEFAULT_OCI_PREFIX;
 use super::config::fs::fs_settings;
 use super::config::{
     ConfigError, OciFlags, PerRun, ServerTable, TierParts, TierTable, duration, front_of, invalid,
     refuse, require, tier, within,
 };
-use super::config_ack::{OutboxTable, check_outbox, upstream_level};
 use super::config_cache_tuning;
 use super::config_handoff::{check_outside_cache, handoff_of};
 use super::config_hot_only::refuse_hot_keys;

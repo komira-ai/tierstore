@@ -21,7 +21,7 @@ use tierstore_fetch_api::ids::{PackKey, PackRoot};
 use tierstore_fetch_api::list::{ListL2, NodeIndex, PackRecord};
 use tierstore_list::{
     CellHasher, NodeKind, PACK_SHARED, PackCells, PackInfo, SIDECAR_PREFIX, TreeListL2,
-    sidecar_from_v2, sidecar_key,
+    sidecar_from_v2, sidecar_key, sidecar_key_under,
 };
 
 const MIB: usize = 1 << 20;
@@ -398,6 +398,21 @@ fn sidecar_key_is_cas_l2_and_the_lowercase_hex_of_the_id() {
         sidecar_key(&[0; 32]),
         "cas/l2/0000000000000000000000000000000000000000000000000000000000000000"
     );
+}
+
+/// Asserts that the sidecar key under a folder is the folder, `l2/` and the hex of the id, and
+/// that the folder `cas/` gives the key of [`sidecar_key`].
+#[test]
+fn sidecar_key_under_a_folder_is_the_folder_l2_and_the_hex_of_the_id() {
+    assert_eq!(
+        sidecar_key_under("objs/", &[0xab; 32]),
+        format!("objs/l2/{}", "ab".repeat(32))
+    );
+    assert_eq!(
+        sidecar_key_under("a/b/", &[0; 32]),
+        format!("a/b/l2/{}", "00".repeat(32))
+    );
+    assert_eq!(sidecar_key_under("cas/", &[7; 32]), sidecar_key(&[7; 32]));
 }
 
 #[test]

@@ -124,9 +124,6 @@
 //! any other condition is refused without being stored. [`ServerConfig::max_request_bytes`] is
 //! the most bytes a body may have, not a bound on memory.
 //!
-//! A `PUT` or `DELETE` of an object may ask for a level of acknowledgement, `x-tierstore-ack`;
-//! one that is not a level or is above the node's own is refused before its body (`ack.rs`).
-//!
 //! Before the first byte of a streamed body (a put, or a part of an upload) is read, the request
 //! is refused if it gives no `Content-Length` and the backend needs the length to stream
 //! ([`Backend::needs_length`](crate::Backend::needs_length): an S3 tier does, and would hold the
@@ -240,7 +237,9 @@
 //! front ([`oci`]) and the local cache ([`local_cache`]). A line says so when the process has
 //! none of them. Then come the gauges of the front's bounds and their limits (`bounds`), and, for
 //! the servers the binary makes, the figures of its process (`process`; [`Server::new`] shows
-//! none). It is not signed either, and a bucket cannot be called `metricz`. A cache node
+//! none), then the bytes the heap's allocator has committed ([`heap`]: mimalloc, which the
+//! node's binaries install as their global allocator). `/metricz` is not signed either, and a
+//! bucket cannot be called `metricz`. A cache node
 //! and a storage node are different processes; the README of the crate lists every name and
 //! label. A server that is the front of a local cache is a read cache: it answers GET and HEAD
 //! and refuses every other method, copies and multipart calls included, with 403
@@ -272,8 +271,6 @@
 //! `tierstore_oci_drain_late_requests_total`.
 
 mod ack;
-#[cfg(test)]
-mod ack_tests;
 mod admission;
 #[cfg(test)]
 mod admission_server_tests;
@@ -330,9 +327,6 @@ mod conditional_date_tests;
 #[cfg(test)]
 mod conditional_delete_tests;
 mod config;
-mod config_ack;
-#[cfg(test)]
-mod config_ack_tests;
 mod config_cache;
 #[cfg(test)]
 mod config_cache_tests;
@@ -340,6 +334,8 @@ mod config_cache_tuning;
 mod config_combined;
 #[cfg(test)]
 mod config_combined_tests;
+#[cfg(test)]
+mod config_content_tests;
 mod config_entry;
 mod config_fill;
 mod config_handoff;
@@ -392,6 +388,7 @@ pub mod handoff;
 mod handover;
 #[cfg(test)]
 mod header_timeout_tests;
+pub mod heap;
 mod hosted;
 #[cfg(test)]
 mod hosted_tests;
@@ -440,6 +437,13 @@ mod ops;
 mod ops_detached_tests;
 #[cfg(test)]
 mod ops_tests;
+// The outbox's lane files (docs/design/ack-levels.md, slice 1 of section 16): a library that the
+// write and read paths take up in slice 5; until then only its own tests call it.
+#[allow(
+    dead_code,
+    reason = "slice 1 of the outbox: nothing outside its tests calls it until slice 5"
+)]
+mod outbox;
 #[cfg(test)]
 mod pipes;
 pub mod presign;
@@ -470,6 +474,7 @@ mod retired_paths_tests;
 #[cfg(test)]
 mod role_tests;
 mod rounds;
+mod runtime;
 mod s3_tls;
 pub mod scoped;
 #[cfg(test)]
@@ -529,7 +534,6 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::Backend;
 
-pub use ack::AckLevel;
 pub use gc::GcKey;
 pub use keys::AccessKey;
 use keys::Role;
@@ -893,8 +897,7 @@ impl Server {
     /// The answer to a request: a probe (`/healthz`, `/readyz`, `/usagez`, `/metricz`) on a host
     /// that is not a bucket's, or else, once its signature or presigned grant and the role's
     /// permission are checked, the bucket and key resolved from the host or the path, and the
-    /// checks of the body's hashes and limits set up, what `dispatch` answers, naming the level
-    /// of acknowledgement a write reached when it asked for one or its policy sets one (`ack`).
+    /// checks of the body's hashes and limits set up, what `dispatch` answers, stamped by `ack`.
     async fn respond<B>(&self, parts: &Parts, body: B) -> Result<Answer, S3Error>
     where
         B: hyper::body::Body + Send,
@@ -964,10 +967,9 @@ impl Server {
             (None, Role::Full) => ops::Writes::Full,
             (None, _) => ops::Writes::Creates,
         };
-        let cache = self.config.cache.as_ref().map(LocalCache::config);
-        let acked = ack::level_of(cache, &parts.method, &target, &parts.headers)?;
+        let acked = ack::level_of(&self.config, parts, &target)?;
         let answer = self.dispatch(parts, target, &query, reader, check, writes);
-        Ok(ack::stamped(answer.await?, acked))
+        ack::answered(acked, answer).await
     }
 
     /// The answer to a health or readiness probe, which are not signed.

@@ -16,7 +16,11 @@
 //!   underscored name, in a URL or in a comment;
 //! - a banned word in the path of a tracked file;
 //! - a scan that cannot see a defect: the same scan, run on texts that hold a word of a
-//!   test-only deny list, finds it, and finds nothing in clean text.
+//!   test-only deny list, finds it, and finds nothing in clean text;
+//! - a reader of the build service's own store format: the magic word that ends a segment of
+//!   that store holds the banned name inside a longer word, which the word scan does not see,
+//!   so it has a scan of its own, in any case, over every tracked file. tierstore mounts an
+//!   object store as a file system and does not depend on the build system that writes it.
 
 #![allow(
     clippy::unwrap_used,
@@ -283,4 +287,60 @@ fn a_file_deleted_in_the_work_tree_is_skipped_explicitly() {
         read_tracked(dir.path(), "here.md", &gone, &deny),
         Ok(Some(b"text".to_vec()))
     );
+}
+
+/// The magic word that ends a segment of the build service's store, built from parts so that
+/// this file does not hold it.
+fn segment_magic() -> String {
+    [["k", "b", "f"].concat().to_uppercase(), "SEG".to_owned()].concat()
+}
+
+/// Whether `bytes` hold `needle`, in any ASCII case. `needle` is not empty.
+fn holds(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Asserts that no tracked file holds the magic word of the build service's store segments, so
+/// that the workspace has no reader of that format. A finding is the file's path, with a banned
+/// word of it redacted.
+#[test]
+fn no_tracked_file_holds_the_segment_magic_of_the_build_services_store() {
+    let deny = real_deny();
+    let gone = deleted();
+    let magic = segment_magic();
+    let mut found = Vec::new();
+    for rel in tracked() {
+        match read_tracked(&root(), &rel, &gone, &deny) {
+            Ok(Some(bytes)) if holds(&bytes, magic.as_bytes()) => {
+                found.push(redact(&rel, &deny));
+            }
+            Ok(_) => {}
+            Err(e) => found.push(e),
+        }
+    }
+    assert_eq!(found, Vec::<String>::new());
+}
+
+/// Asserts that the magic word is found as a Rust byte string writes it, in lowercase, alone, at
+/// the start and the end of a text and inside a longer word, and that a text with only part of
+/// it, or none, holds it not.
+#[test]
+fn the_segment_magic_is_found_in_every_shape_and_its_parts_are_not() {
+    let magic = segment_magic();
+    let needle = magic.as_bytes();
+    for text in [
+        format!("pub const MAGIC: [u8; 8] = *b\"{magic}\\r\\n\";"),
+        magic.to_lowercase(),
+        magic.clone(),
+        format!("{magic} at the start"),
+        format!("at the end x{magic}"),
+        format!("a{magic}ment"),
+    ] {
+        assert!(holds(text.as_bytes(), needle), "{text}");
+    }
+    for text in ["", "SEG", &magic[..5], &magic[1..], "a segment's magic"] {
+        assert!(!holds(text.as_bytes(), needle), "{text}");
+    }
 }

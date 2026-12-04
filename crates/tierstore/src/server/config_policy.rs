@@ -3,8 +3,8 @@
 use serde::Deserialize;
 
 use super::ack::AckLevel;
+use super::ack::config_ack::check_policy_levels;
 use super::config::{ConfigError, invalid};
-use super::config_ack::check_policy_levels;
 use crate::journal::RESERVED_PREFIXES;
 
 /// `[[policy]]`: what is done with the keys under a prefix.

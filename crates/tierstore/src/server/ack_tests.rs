@@ -14,12 +14,12 @@ use hyper::body::{Body, Frame};
 use hyper::header::HeaderValue;
 use hyper::{Request, StatusCode};
 
-use super::auth::sign;
-use super::config::settings_from_text;
-use super::config_testing::DEFAULTS;
-use super::local_cache::testing::{Rig, never_expires};
-use super::testing::{BUCKET, KEY_ID, NOW, Reply, Rig as StorageRig, SECRET, texts};
-use super::{Server, ServerConfig};
+use crate::server::auth::sign;
+use crate::server::config::settings_from_text;
+use crate::server::config_testing::DEFAULTS;
+use crate::server::local_cache::testing::{Rig, never_expires};
+use crate::server::testing::{BUCKET, KEY_ID, NOW, Reply, Rig as StorageRig, SECRET, texts};
+use crate::server::{Server, ServerConfig};
 use crate::{Backend, Op};
 
 /// The header of the levels.
@@ -88,7 +88,7 @@ async fn answer<B>(server: &Server, request: Request<B>) -> Reply
 where
     B: Body + Send,
     B::Data: Send,
-    B::Error: Into<super::request::BoxError>,
+    B::Error: Into<crate::server::request::BoxError>,
 {
     let response = server.handle(request).await;
     let (parts, body) = response.into_parts();

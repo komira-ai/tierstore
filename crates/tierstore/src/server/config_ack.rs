@@ -1,5 +1,5 @@
 //! The keys of the configuration file for the levels of acknowledgement of a write (see
-//! [`ack`](super::ack) and `docs/design/ack-levels.md`, sections 4.4 and 14): `ack`, `writers` and
+//! [`ack`](super) and `docs/design/ack-levels.md`, sections 4.4 and 14): `ack`, `writers` and
 //! `order` of a `[[policy]]`, `local_cache.upstream_level`, and the table `[local_cache.outbox]`.
 //!
 //! ```toml
@@ -35,12 +35,12 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use super::ack::AckLevel;
-use super::config::{ConfigError, invalid, require, within};
-use super::config_cache::LocalCacheTable;
-use super::config_combined::normalised;
-use super::config_policy::Policy;
-use super::config_units::Size;
+use super::AckLevel;
+use crate::server::config::{ConfigError, invalid, require, within};
+use crate::server::config_cache::LocalCacheTable;
+use crate::server::config_combined::normalised;
+use crate::server::config_policy::Policy;
+use crate::server::config_units::Size;
 
 /// The one value of `policy.writers`.
 const NODE: &str = "node";
@@ -51,7 +51,7 @@ const OUTBOX: &str = "local_cache.outbox";
 /// `[local_cache.outbox]`: the directory and the budget of the outbox of a node that writes
 /// behind.
 #[derive(Debug, Deserialize)]
-pub(super) struct OutboxTable {
+pub(in crate::server) struct OutboxTable {
     /// The directory of the outbox: absolute, apart from the cache directory.
     #[serde(default)]
     pub path: Option<PathBuf>,
@@ -64,7 +64,7 @@ pub(super) struct OutboxTable {
 /// (`policy[3]`), where the table of legal combinations does not allow them, or this release
 /// cannot do them; `caching` says whether the node has a local cache (a node without one answers
 /// its writes at `hot`).
-pub(super) fn check_policy_levels(
+pub(in crate::server) fn check_policy_levels(
     policy: &Policy,
     key: &str,
     caching: bool,
@@ -102,7 +102,7 @@ pub(super) fn check_policy_levels(
 
 /// The level a write of a cache reaches once its upstream has it (`local_cache.upstream_level` of
 /// `table`, `hot` if left out), with each policy of `policies` that sets a level above it refused.
-pub(super) fn upstream_level(
+pub(in crate::server) fn upstream_level(
     table: &LocalCacheTable,
     policies: &[Policy],
 ) -> Result<AckLevel, ConfigError> {
@@ -124,7 +124,7 @@ pub(super) fn upstream_level(
 }
 
 /// Refuses the `[local_cache.outbox]` of `table` if it cannot be the outbox of the cache.
-pub(super) fn check_outbox(table: &LocalCacheTable) -> Result<(), ConfigError> {
+pub(in crate::server) fn check_outbox(table: &LocalCacheTable) -> Result<(), ConfigError> {
     let Some(outbox) = &table.outbox else {
         return Ok(());
     };
@@ -149,3 +149,7 @@ pub(super) fn check_outbox(table: &LocalCacheTable) -> Result<(), ConfigError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "config_ack_tests.rs"]
+mod tests;

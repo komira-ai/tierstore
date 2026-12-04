@@ -2,9 +2,9 @@
 //! `order` of a `[[policy]]` (the table of legal combinations), `local_cache.upstream_level` and
 //! `[local_cache.outbox]`, in each of the four shapes of the file.
 
-use super::config::settings_from_text;
-use super::config_testing::{DEFAULTS, MINIMAL};
-use super::config_unknown::unknown_key_warnings;
+use crate::server::config::settings_from_text;
+use crate::server::config_testing::{DEFAULTS, MINIMAL};
+use crate::server::config_unknown::unknown_key_warnings;
 
 /// A build node's file that writes through, with a policy that keeps `cas/` (`policy[0]`).
 const BUILD: &str = r#"
