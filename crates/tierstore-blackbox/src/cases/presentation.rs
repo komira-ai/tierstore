@@ -67,18 +67,18 @@ pub(super) async fn run<R: Rig>(rig: &mut R, p: &Params, out: &mut Outcome) -> R
         let seen = rig.job(&job).await?;
         let failed = judge(&seen);
         let key = format!("{BUILD}/n{n}/{NAME}");
-        let committed = seen.commit.is_ok() && rig.requests_of(&key).await? == 0;
+        let unsent = seen.commit.is_ok() && rig.requests_of(&key).await? == 0;
         for failure in &failed {
             out.fail(format!("{} (attempt {attempt}): {failure}", source.run));
         }
-        if committed {
+        if unsent {
             out.fail(format!(
                 "{} (attempt {attempt}): the job's commit of {} never reached the cold store as {key}",
                 source.run,
                 put.join(NAME).display()
             ));
         }
-        if failed.is_empty() && !committed {
+        if failed.is_empty() && !unsent {
             out.note(format!(
                 "attempt {attempt}: the documented path, and a job of {}:{} saw its tree and put directory as its own and committed {key}",
                 seen.ids.0, seen.ids.1

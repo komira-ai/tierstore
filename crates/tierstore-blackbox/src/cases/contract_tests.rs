@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use super::model::{Model, unavailable};
+use super::model::{MOUNTPOINT, Model, unavailable};
 use super::node_file::{CHECK_AGENT, CHECK_RUN};
 use super::*;
 use crate::tree::UpdateCheck;
@@ -22,7 +22,7 @@ fn refusal(code: Code, message: &str) -> Refusal {
 
 /// The directory the model's Mount of the source `n` of `case` answers, as documented.
 fn dir(case: &str, n: usize) -> String {
-    documented(Path::new("/n/fs"), &source_of(case, n))
+    documented(Path::new(MOUNTPOINT), &source_of(case, n))
         .display()
         .to_string()
 }
@@ -31,10 +31,10 @@ fn dir(case: &str, n: usize) -> String {
 /// its index in decimal, and `a<attempt>` between them for a source that names its attempt.
 #[test]
 fn the_documented_path_of_a_source() {
-    let at = Path::new("/run/tierstore/fs");
+    let at = Path::new("/m");
     assert_eq!(
         documented(at, &source("ab", "js.x", 3)),
-        Path::new("/run/tierstore/fs/mount-provider/6162/6a732e78/3")
+        Path::new("/m/mount-provider/6162/6a732e78/3")
     );
     let attempt = Source {
         attempt: 12,
@@ -42,7 +42,7 @@ fn the_documented_path_of_a_source() {
     };
     assert_eq!(
         documented(at, &attempt),
-        Path::new("/run/tierstore/fs/mount-provider/6162/6a732e78/a12/0")
+        Path::new("/m/mount-provider/6162/6a732e78/a12/0")
     );
 }
 
@@ -97,8 +97,8 @@ async fn the_contract_cases_pass_against_a_healthy_node() {
     assert!(model.calls.contains(&"switch crash".to_owned()));
 }
 
-/// Catches a node that refuses a tree written with its list alone, no L2 sidecar beside it
-///: the job's tree fails the case with the refusal, the others still read.
+/// Catches a node that refuses a tree written with its list alone, no L2 sidecar beside it:
+/// the job's tree fails the case with the refusal, the others still read.
 #[tokio::test]
 async fn node_file_fails_a_node_that_refuses_a_tree_without_its_sidecar() {
     let mut model = Model::healthy();
@@ -177,7 +177,7 @@ async fn presentation_fails_a_mount_at_another_path() {
             format!(
                 "the Mount of js.presentation-1 (attempt 2) answered /n/fs/js.presentation-1, not the documented {}",
                 documented(
-                    Path::new("/n/fs"),
+                    Path::new(MOUNTPOINT),
                     &Source {
                         attempt: 2,
                         ..source_of("presentation", 1)
@@ -255,6 +255,21 @@ fn what_a_job_saw_is_judged_line_by_line() {
 /// Catches a commit that never reaches the cold store, and a job the rig cannot run.
 #[tokio::test]
 async fn presentation_fails_a_commit_that_reaches_no_cold_store() {
+    let mut model = Model::healthy();
+    model.commit_unsent = true;
+    let out = against(Case::Presentation, &mut model).await;
+    assert_eq!(
+        out.failures,
+        [
+            format!(
+                "js.presentation-0 (attempt 0): the job's commit of {MOUNTPOINT}/put/cas/b/blackbox/n0/out never reached the cold store as cas/b/blackbox/n0/out"
+            ),
+            format!(
+                "js.presentation-1 (attempt 2): the job's commit of {MOUNTPOINT}/put/cas/b/blackbox/n1/out never reached the cold store as cas/b/blackbox/n1/out"
+            ),
+        ]
+    );
+
     let mut model = Model::healthy();
     model.rig_fails = Some("job");
     let out = against(Case::Presentation, &mut model).await;

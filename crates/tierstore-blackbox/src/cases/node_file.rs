@@ -56,7 +56,6 @@ pub(super) async fn run<R: Rig>(rig: &mut R, p: &Params, out: &mut Outcome) -> R
             made(Tree::update_check(UpdateCheck::WithoutSidecar))?,
         ),
     ];
-    let mut check_sources = Vec::new();
     let mut keys = Vec::new();
     for (index, (what, tree)) in (0u32..).zip(&checks) {
         let check = source(CHECK_AGENT, CHECK_RUN, index);
@@ -69,7 +68,6 @@ pub(super) async fn run<R: Rig>(rig: &mut R, p: &Params, out: &mut Outcome) -> R
                 "the Release of the update check's tree {what}: {refusal}"
             ));
         }
-        check_sources.push(check);
         keys.extend([tree.key(), tree.sidecar_key(), tree.pack_key()]);
     }
     keys.sort_unstable();

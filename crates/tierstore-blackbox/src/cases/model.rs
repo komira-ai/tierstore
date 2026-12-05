@@ -18,10 +18,10 @@
 //! 1000, the tree's directory mode 0755 and the put directory's 0700, and its commit reach the
 //! upstream as the key below `put/`. The gauges show each bounded gauge beside its limit. The
 //! model's switches for the contract cases change each of those as a release once did, or would:
-//! the shape of the path, the owner or mode the job sees, a tree without
-//! its sidecar refused, the update check's trees read from the upstream, gauges a release does not
-//! show, a place kept while a file of it is held open after its Release, and a Prepare refused
-//! after a restart for a source the agent held across it.
+//! the shape of the path, the owner or mode the job sees, a commit that fails or never reaches
+//! the upstream, a tree without its sidecar refused, the update check's trees read from the
+//! upstream, gauges a release does not show, a place kept while a file of it is held open after
+//! its Release, and a Prepare refused after a restart for a source the agent held across it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -154,6 +154,8 @@ pub(crate) struct Model {
     pub put_mode: u32,
     /// A job's commit fails, saying this.
     pub commit_fails: Option<String>,
+    /// A job's commit succeeds and never reaches the upstream.
+    pub commit_unsent: bool,
     /// A Mount of a tree written without its sidecar is answered so.
     pub list_only_answer: Option<Refusal>,
     /// The update check's trees (any tree not put into the upstream) are read from the upstream.
@@ -228,6 +230,7 @@ impl Model {
             tree_mode: 0o755,
             put_mode: 0o700,
             commit_fails: None,
+            commit_unsent: false,
             list_only_answer: None,
             check_reads_upstream: false,
             gauges_unshown: false,
@@ -516,7 +519,7 @@ impl Rig for Model {
             dir: true,
         };
         let commit = self.commit_fails.clone().map_or(Ok(()), Err);
-        if commit.is_ok() {
+        if commit.is_ok() && !self.commit_unsent {
             let below = job.put.strip_prefix(Path::new(MOUNTPOINT).join("put"));
             let dir = below.map_err(|_| format!("{} is no put directory", job.put.display()))?;
             self.request(&format!("{}/{}", dir.display(), job.name));

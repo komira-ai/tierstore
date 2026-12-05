@@ -1,6 +1,7 @@
 //! The rig of a running node: `fake-s3` started as its upstream, the node file written for it
-//! ([`crate::config`], or the farm's own moved onto the case, `crate::farm`), the node started from the command the driver gives (the binary of the
-//! package under test with `--config <file>`), and everything a case asks done from outside: the
+//! ([`crate::config`], or the farm's own moved onto the case, `crate::farm`), the node started
+//! from the command the driver gives (the binary of the package under test with
+//! `--config <file>`), and everything a case asks done from outside: the
 //! provider's socket, the mount, `/metricz` on the node's S3 front, the placements in its cache
 //! directory, `/proc/<pid>/status`, the upstream's control socket, a ballast file on its disk.
 //!
@@ -90,7 +91,7 @@ pub struct Setup {
     /// Whether the node's file is the farm's Linux build node's, moved onto the case
     /// (`crate::farm`), in place of the file of `crate::config`: the cache then has the farm's
     /// layout and keys, and the trees are written into the farm's bucket. `small_disk`,
-    /// `max_placements`, `write_through`, `max_concurrent_fills` and `switching` are not read.
+    /// `max_placements`, `write_through` and `max_concurrent_fills` are not read.
     pub farm: bool,
     /// The command that runs a stand-in job ([`crate::job::run`]): its program and first
     /// arguments; empty: the rig runs no job.
@@ -768,8 +769,8 @@ impl Rig for Live {
         tokio::time::sleep(time).await;
     }
 
-    /// Closes the held files, then stops every instance the rig started and did not see end (SIGTERM, so that it takes its
-    /// mount down) and the upstream. A process that could not be stopped fails, and so does a node
+    /// Closes the held files, then stops every instance the rig started and did not see end
+    /// (SIGTERM, so that it takes its mount down) and the upstream. A process that could not be stopped fails, and so does a node
     /// that did not end as asked, one that ended by itself before the stop among them.
     async fn stop(mut self) -> Result<(), String> {
         self.held.clear();

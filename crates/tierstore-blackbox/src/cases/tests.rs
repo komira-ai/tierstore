@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use super::model::{Model, NO_PROVIDER, unavailable};
+use super::model::{MOUNTPOINT, Model, NO_PROVIDER, unavailable};
 use super::*;
 
 fn refusal(code: Code, message: &str) -> Refusal {
@@ -170,7 +170,7 @@ async fn t2_fails_a_burst_mount_that_is_not_refused_unavailable_for_too_many() {
         out.failures[0],
         format!(
             "the burst's Mount of js.t2-burst-0 past 1024 placements answered {}",
-            documented(Path::new("/n/fs"), &source_of("t2-burst", 0)).display()
+            documented(Path::new(MOUNTPOINT), &source_of("t2-burst", 0)).display()
         )
     );
     assert!(out.notes.contains(
@@ -410,7 +410,7 @@ async fn the_case_of_errors_fails_a_start_that_would_not_wait() {
         out.failures,
         [format!(
             "js.errors-0 got a tree at {} while every read of the upstream failed",
-            documented(Path::new("/n/fs"), &source_of("errors", 0)).display()
+            documented(Path::new(MOUNTPOINT), &source_of("errors", 0)).display()
         )]
     );
 

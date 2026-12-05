@@ -3,8 +3,8 @@
 //! running job's process holds its input), then releases every one of them while their files are
 //! still held, and then sends a burst of `burst` Prepares and Mounts of new sources: each must get
 //! its tree, read as the tree, asked as the agent asks within its budget for a tree. A node whose
-//! held trees keep their places after their Releases refuses the burst for too many placements
-//!. The files are closed after the burst; at the end the node keeps no placement.
+//! held trees keep their places after their Releases refuses the burst for too many placements.
+//! The files are closed after the burst; at the end the node keeps no placement.
 
 use tierstore_trees_api::provider::v1::Source;
 

@@ -56,7 +56,8 @@ What each case needs of the host it runs on:
 | `start-without-fs` | no | nothing: an ordinary user, the package unpacked |
 | `node-file` | yes | - |
 | `presentation` | yes | `unshare` of util-linux 2.38 or later in the namespace of the run, for the stand-in job's namespace (below) |
-| `t1-cycles`, `t2-placements`, `release-burst`, `t3-stall` | yes | as many open files as `max_placements` (`release-burst` raises its limit to the hard one) |
+| `t1-cycles`, `t2-placements`, `t3-stall` | yes | - |
+| `release-burst` | yes | as many open files as `max_placements` and its own (it raises its limit to the hard one) |
 | `upstream-errors` | yes | the node's pid, for its resident memory |
 | `restart` | yes | to kill the node and start it again on the same files |
 | `restart-held` | yes | as `switch` |
@@ -108,7 +109,7 @@ long as the agent's does (Prepare 10 s, Mount 30 s, Release 5 s) and is "no answ
 node gets 60 s for its start line. A tree that comes after its case's deadline fails the case as
 one that does not come. `t3-stall` reads the bounded gauges and their limits, which a release
 without them fails. Each wait is a bound on a condition
-the case looks for (once a second, or every 5 s for the memory), never a pause whose length is the
+the case looks for (once a second, or every 5 s for the memory or the gauges), never a pause whose length is the
 test.
 
 The numbers are the plan's; the flags `--cycles`, `--max-placements`, `--burst`, `--prepares`,
