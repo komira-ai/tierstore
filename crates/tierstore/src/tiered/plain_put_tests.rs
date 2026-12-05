@@ -400,6 +400,7 @@ pub(super) fn marker(key: &str, st: MarkerState, gone: bool, owner: Option<&str>
         why: lock.then_some(MarkerWhy::Overwrite),
         owner: owner.map(str::to_owned),
         nonce: "seed".to_owned(),
+        put: None,
         extra: serde_json::Map::new(),
     }
 }

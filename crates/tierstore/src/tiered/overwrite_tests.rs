@@ -497,6 +497,7 @@ fn a_multipart_etag_never_takes_the_same_bytes_shortcut() {
         size: 4,
         tag: format!("{digest}-2"),
         modified: 0,
+        write_token: None,
     };
     let claim = PutClaim { tags: vec![digest] };
     assert!(!claim.is_met_by(&multipart, Some(4)));

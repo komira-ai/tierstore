@@ -497,6 +497,12 @@ impl Backend for S3Backend {
         true
     }
 
+    /// The object of a digested put keeps the token it names as its metadata
+    /// `x-amz-meta-write-token` (single PUT or multipart upload), which a HEAD gives back.
+    fn keeps_write_tokens(&self) -> bool {
+        true
+    }
+
     /// The `server.s3_single_put_max` of the store, kept to S3's limit for one PUT.
     fn single_put_max(&self) -> Option<u64> {
         Some(self.store.single_put_max())
@@ -707,6 +713,7 @@ impl Backend for S3Backend {
             size,
             tag: answered_tag(read.etag, key)?,
             modified,
+            write_token: None,
         };
         let name = key.to_owned();
         let body = read
@@ -733,6 +740,7 @@ impl Backend for S3Backend {
             size: head.size,
             tag: unquoted(&head.etag),
             modified: head.modified_millis,
+            write_token: head.write_token,
         })
     }
 

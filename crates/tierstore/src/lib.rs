@@ -205,6 +205,8 @@ mod marks_leader;
 mod marks_leader_tests;
 #[cfg(test)]
 mod marks_moves_tests;
+#[cfg(test)]
+mod marks_put_tests;
 mod marks_sweep;
 #[cfg(test)]
 mod marks_sweep_tests;

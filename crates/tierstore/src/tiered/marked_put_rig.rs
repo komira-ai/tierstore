@@ -137,8 +137,19 @@ impl MarkRig {
         Self::tuned(format, |_| {}).await
     }
 
+    /// As [`MarkRig::new`] over a hot tier that keeps no write tokens
+    /// ([`Backend::keeps_write_tokens`]).
+    pub(super) async fn tokenless() -> Self {
+        Self::over(MARKS_FORMAT, |_| {}, true).await
+    }
+
     /// As [`MarkRig::with_format`], with `tune` applied to the settings first.
     pub(super) async fn tuned(format: &str, tune: impl FnOnce(&mut ProxyConfig)) -> Self {
+        Self::over(format, tune, false).await
+    }
+
+    /// As [`MarkRig::tuned`], the hot tier keeping no write tokens if `tokenless`.
+    async fn over(format: &str, tune: impl FnOnce(&mut ProxyConfig), tokenless: bool) -> Self {
         let clock = Arc::new(TestClock::new());
         let mono = Arc::new(Mono::new());
         let hot_mem = Arc::new(MemoryBackend::with_clock(clock.clone()));
@@ -147,7 +158,7 @@ impl MarkRig {
         if !format.is_empty() {
             hot_mem.put(FORMAT_KEY, body(format)).await.unwrap();
         }
-        let hot_faults = Arc::new(FaultyBackend::new(hot_mem.clone()));
+        let hot_faults = hot_faults(hot_mem.clone(), tokenless);
         let hot = Arc::new(GateBackend::new(hot_faults.clone()));
         let cold_faults = Arc::new(FaultyBackend::new(cold_mem.clone()));
         let cold = Arc::new(GateBackend::new(cold_faults.clone()));
@@ -257,6 +268,18 @@ fn ops(faults: &FaultyBackend, key: &str) -> Vec<Op> {
         .collect()
 }
 
+/// The faults of the hot tier over `hot`, keeping no write tokens if `tokenless`: apart from
+/// [`MarkRig`]'s constructor, which is generic over its settings, so that the choice is made in
+/// one place.
+fn hot_faults(hot: Arc<MemoryBackend>, tokenless: bool) -> Arc<FaultyBackend> {
+    let faults = FaultyBackend::new(hot);
+    Arc::new(if tokenless {
+        faults.without_write_tokens()
+    } else {
+        faults
+    })
+}
+
 /// A marker as another actor leaves it.
 pub(super) fn marker(key: &str, st: MarkerState, gone: bool, dirty: bool) -> Marker {
     Marker {
@@ -268,6 +291,7 @@ pub(super) fn marker(key: &str, st: MarkerState, gone: bool, dirty: bool) -> Mar
         why: None,
         owner: None,
         nonce: "other".to_owned(),
+        put: None,
         extra: serde_json::Map::new(),
     }
 }

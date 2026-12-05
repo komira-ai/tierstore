@@ -5,6 +5,7 @@ use tierstore::{Marker, MarkerState, MarkerWhy, decode_marker, encode_marker};
 const DIRTY: &[u8] = include_bytes!("fixtures/marker.json");
 const LOCKED: &[u8] = include_bytes!("fixtures/marker_lock.json");
 const NEWER: &[u8] = include_bytes!("fixtures/marker_newer.json");
+const PUT: &[u8] = include_bytes!("fixtures/marker_put.json");
 const WANT: &[u8] = include_bytes!("fixtures/marker_want.json");
 
 fn dirty() -> Marker {
@@ -17,6 +18,7 @@ fn dirty() -> Marker {
         why: None,
         owner: None,
         nonce: "3f9c0d7a41b2e86f5a0c9d17e4b3a285".to_owned(),
+        put: None,
         extra: serde_json::Map::new(),
     }
 }
@@ -31,6 +33,7 @@ fn deleting() -> Marker {
         why: Some(MarkerWhy::Delete),
         owner: Some("node1-b7f3".to_owned()),
         nonce: "b1e5d2c80a794f36e8d1c05a7b2f4963".to_owned(),
+        put: None,
         extra: serde_json::Map::new(),
     }
 }
@@ -47,6 +50,7 @@ fn newer() -> Marker {
         why: Some(MarkerWhy::Other("REBALANCE".to_owned())),
         owner: Some("node1-b7f3".to_owned()),
         nonce: "0a4c7e91d3b5f8260e1a9c3d5b7f2e84".to_owned(),
+        put: None,
         extra: extra.as_object().unwrap().clone(),
     }
 }
@@ -118,8 +122,27 @@ fn the_want_marker_of_a_cold_read_is_the_fixture() {
         why: None,
         owner: None,
         nonce: "7d2e9a05c1b84f3690a5e2d8c4b7f1a3".to_owned(),
+        put: None,
         extra: serde_json::Map::new(),
     };
     assert_eq!(decode_marker(WANT).unwrap(), want);
     assert_eq!(&encode_marker(&want)[..], WANT);
+}
+
+/// Asserts that the `DIRTY` marker a put writes beside its object, which names that object by its
+/// write token (`put`), reads and is written as its fixture, `put` after `nonce`; that a marker
+/// naming none leaves `put` out of the body (the fixture `marker.json`); and that `put` is read
+/// into its own field, not kept as a field this release does not know.
+/// Catches a renamed `put`, or one written where it is not set.
+#[test]
+fn the_marker_a_put_writes_beside_its_object_names_it_and_is_the_fixture() {
+    let named = Marker {
+        nonce: "5c1e8b3a90d74f62a1b0e9c8d7f6a543".to_owned(),
+        put: Some("9e4a1c7b2d58f0361a2b3c4d5e6f7089".to_owned()),
+        ..dirty()
+    };
+    assert_eq!(decode_marker(PUT).unwrap(), named);
+    assert!(decode_marker(PUT).unwrap().extra.is_empty());
+    assert_eq!(&encode_marker(&named)[..], PUT);
+    assert_eq!(decode_marker(DIRTY).unwrap().put, None);
 }

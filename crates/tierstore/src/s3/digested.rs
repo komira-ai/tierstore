@@ -25,6 +25,7 @@ pub(super) async fn put(
     let checksums = PutChecksums {
         md5: digests.md5,
         sha256: digests.sha256,
+        write_token: digests.write_token,
     };
     let replaces = matches!(kind, PutKind::Replaces(_));
     let sending = |len, source| async move {

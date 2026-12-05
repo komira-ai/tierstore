@@ -66,7 +66,7 @@ impl S3Store {
             self.put_whole_with(key, len, body, headers, false).await?;
         } else {
             let rule = Rule::Match(&etag);
-            multipart::put(&self.conn, key, len, body, rule, Some(sha256)).await?;
+            multipart::put(&self.conn, key, len, body, rule, (Some(sha256), None)).await?;
         }
         let size = stored.size;
         tracing::warn!(%key, size, len, %etag, "replaced a damaged content-bound object");
