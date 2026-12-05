@@ -18,7 +18,7 @@
 //! header is read on no other method.
 
 #[path = "config_ack.rs"]
-pub(super) mod config_ack;
+pub(in crate::server) mod config_ack;
 
 use hyper::Method;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
