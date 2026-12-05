@@ -1,6 +1,7 @@
 //! The mount of the export, and its unmount, by the commands of macOS (`mount_nfs`, `umount`,
 //! `diskutil`), run as the user the mount is made as. The commands go through a [`Runner`], so that
-//! a test runs none.
+//! a test runs none; the runner of the process ([`System`]) has them run by the process's helper
+//! (`helper.rs`), whose few descriptors, not the node's many, are what a command is started with.
 //!
 //! Every command has a limit, `fs.nfs.unmount_wait`: one that has not ended by then is killed with
 //! its process group, and counts as failed, so that no command keeps the process waiting (a command
@@ -98,8 +99,8 @@ pub(super) enum AtPoint {
     Other(String),
 }
 
-/// What a command said.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a command said (as the helper answers it, `helper.rs`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Ran {
     /// Whether it exited with status 0.
     pub success: bool,
@@ -131,12 +132,13 @@ pub(super) trait Runner: Send + Sync {
     fn pause(&self, how_long: Duration);
 }
 
-/// The commands of this machine.
-pub(super) struct System;
+/// The commands of this machine, run by the helper (`helper.rs`), and the `unmount(2)` of this
+/// process.
+pub(super) use super::helper::System;
 
 impl Runner for System {
     fn run_within(&self, argv: &[String], limit: Duration) -> std::io::Result<Ran> {
-        run_noting(argv, limit, |_| {})
+        self.run(argv, limit)
     }
 
     fn force_unmount(&self, path: &Path, limit: Duration) -> std::io::Result<()> {
@@ -153,7 +155,11 @@ impl Runner for System {
 /// `limit` for it to end and to close its output; past that, kills its process group (with
 /// whatever it started that keeps its output open), waits [`REAP_WAIT`] for it to be collected,
 /// and says it timed out.
-fn run_noting(argv: &[String], limit: Duration, spawned: impl FnOnce(u32)) -> std::io::Result<Ran> {
+pub(super) fn run_noting(
+    argv: &[String],
+    limit: Duration,
+    spawned: impl FnOnce(u32),
+) -> std::io::Result<Ran> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
@@ -640,14 +646,6 @@ impl Ran {
         } else {
             error.to_owned()
         }
-    }
-}
-
-#[cfg(test)]
-impl System {
-    /// The runner of this machine, for a test.
-    pub(super) fn for_tests() -> Self {
-        Self
     }
 }
 
