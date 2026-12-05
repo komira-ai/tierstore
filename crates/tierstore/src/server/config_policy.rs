@@ -4,6 +4,8 @@ use serde::Deserialize;
 
 use super::config::{ConfigError, invalid};
 use super::config_units::Dur;
+use super::ops::ack::AckLevel;
+use super::ops::ack::config_ack::check_policy_levels;
 use crate::journal::RESERVED_PREFIXES;
 
 /// `[[policy]]`: what is done with the keys under a prefix.
@@ -19,11 +21,23 @@ pub(super) struct Policy {
     /// `cache = true` policy has one, and an object named by its hash is never checked.
     #[serde(default)]
     pub revalidate_after: Option<Dur>,
+    /// The level of acknowledgement of the writes under the prefix, a floor (see `config_ack`):
+    /// none, a write's answer is what it was before levels.
+    #[serde(default)]
+    pub ack: Option<AckLevel>,
+    /// Who writes the keys under the prefix: `"node"`, this node alone, which opens the prefix to
+    /// write-behind; none, any node.
+    #[serde(default)]
+    pub writers: Option<String>,
+    /// The order group of the policy: none, its own.
+    #[serde(default)]
+    pub order: Option<String>,
 }
 
 /// Refuses the policies that are duplicates, overlap or name a reserved prefix, those that ask for
-/// a cache when the shape has none (`caching` says whether it has), and a `revalidate_after` on a
-/// policy that keeps nothing.
+/// a cache when the shape has none (`caching` says whether it has), a `revalidate_after` on a
+/// policy that keeps nothing, and those whose levels of acknowledgement the table of legal
+/// combinations refuses (`check_policy_levels`).
 pub(super) fn check_policies(policies: &[Policy], caching: bool) -> Result<(), ConfigError> {
     for (at, policy) in policies.iter().enumerate() {
         let key = format!("policy[{at}]");
@@ -50,6 +64,7 @@ pub(super) fn check_policies(policies: &[Policy], caching: bool) -> Result<(), C
                        or leave out revalidate_after";
             return Err(invalid(&format!("{key}.revalidate_after"), why));
         }
+        check_policy_levels(policy, &key, caching)?;
         for (before, other) in policies.iter().enumerate().take(at) {
             let (theirs, ours) = (other.prefix.as_str(), prefix);
             if theirs == ours {

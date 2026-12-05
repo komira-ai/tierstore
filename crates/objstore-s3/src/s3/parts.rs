@@ -43,7 +43,7 @@ use reqwest::header::CONTENT_LENGTH;
 use reqwest::{Method, Response, StatusCode};
 
 use super::sigv4::UNSIGNED_PAYLOAD;
-use super::{Conn, Failed, S3Store, Stalled, failure, multipart, transport, xml};
+use super::{Conn, Failed, RequestOp, S3Store, Stalled, failure, multipart, transport, xml};
 use crate::body::{too_long, too_short};
 use crate::{BodyStream, KeyPrefix, ObjectKey, ObjectStoreError, PageSize};
 
@@ -305,7 +305,8 @@ impl Conn {
         source: BodyStream,
     ) -> Result<Response, Failed> {
         let source = Arc::new(Mutex::new(source.fuse()));
-        self.failing_over_marked(false, |keys, target| {
+        let op = RequestOp::of(&Method::PUT, Some(key), query);
+        self.failing_over_marked(op, false, |keys, target| {
             let pulse = Arc::new(Pulse::default());
             let body = Streamed::sharing(Arc::clone(&source), len, Arc::clone(&pulse));
             let request = self

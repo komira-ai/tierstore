@@ -31,7 +31,8 @@
 //! and at least one is needed. `write_through` is true, left out or given: the node owns the data
 //! and takes writes, and they pass through the cache so that its entries stay right; `false` is
 //! refused. The cache's upstream is the proxy, which says what one version of an object is (see
-//! `Backend::same_version`).
+//! `Backend::same_version`), and which answers a write when its hot tier has it, so
+//! `local_cache.upstream_level = "cold"` is refused.
 //!
 //! What it refuses, besides what every file does: the refusals of a storage node's file, those of
 //! a build node's `[local_cache]` table, `write_through = false`, and a cache directory that is
@@ -49,6 +50,7 @@ use super::config::{ConfigError, OciFlags, PerRun, ServerTable, TierTable, inval
 use super::config_cache::{CachePart, LocalCacheTable, check_oci_is_kept};
 use super::config_interface::Interfaces;
 use super::config_policy::{Policy, check_policies, require_keeping};
+use super::ops::ack::AckLevel;
 use super::put_ingest::config::refuse_put_ingest;
 
 /// What a file with all three tables stands for.
@@ -75,11 +77,18 @@ pub(super) fn combined(
         let why = "a node that owns the data takes writes, and they pass through the cache so that its entries stay right: leave it out or give true";
         return Err(invalid("local_cache.write_through", why));
     }
+    if table.upstream_level == Some(AckLevel::Cold) {
+        let why = "the upstream of this cache is the node's own proxy, which answers when its hot tier has a write: leave it out or give \"hot\"";
+        return Err(invalid("local_cache.upstream_level", why));
+    }
     refuse_put_ingest(&table)?;
     let node = storage(server, tiers, fronts, per_run)?;
     overlap(&table.path, &node)?;
-    let mut cache = CachePart::new(table, policy)?;
-    cache.config.write_through = true;
+    let table = LocalCacheTable {
+        write_through: Some(true),
+        ..table
+    };
+    let cache = CachePart::new(table, policy)?;
     check_oci_is_kept(&oci_flags(&node), policy)?;
     Ok(CombinedSettings { node, cache })
 }

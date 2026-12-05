@@ -4,12 +4,16 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+#[cfg(feature = "s3")]
+use objstore_s3::s3::{OpTimes, RequestOp};
 
 use crate::{BodyDigests, Error, PutClaim, PutKind, Sha256Put, ShortObjects};
 use crate::{StoreCopy, TreeDigest};
 
 #[path = "backend_list.rs"]
 mod list;
+#[path = "backend_open.rs"]
+mod open;
 #[path = "backend_pages.rs"]
 mod pages;
 #[path = "backend_staged.rs"]
@@ -18,6 +22,7 @@ mod staged;
 #[cfg(feature = "s3")]
 pub(crate) use list::Cursor;
 pub use list::{ListCursor, Listed, ListedPage};
+pub(crate) use open::open_by_head;
 pub use pages::{OpenUpload, UploadedPart, UploadsAfter};
 pub(crate) use pages::{part_page, upload_page};
 pub use staged::Staged;
@@ -33,23 +38,6 @@ pub type PartBody<'a> = BoxStream<'a, Result<Bytes, Error>>;
 /// holds one chunk at a time. A chunk that is an error ends the body: the bytes before it were
 /// not the whole of what was asked, and a reader must not take the body for complete.
 pub type ReadBody = BoxStream<'static, Result<Bytes, Error>>;
-
-/// [`Backend::open_read`] as a HEAD and a streamed read of the range the size resolves the span
-/// to: the provided implementation, and what a backend that cannot ask for the span uses.
-pub(crate) async fn open_by_head<B: Backend + ?Sized>(
-    backend: &B,
-    key: &str,
-    span: Option<Span>,
-) -> Result<Opened, Error> {
-    let meta = backend.head(key).await?;
-    let window = Window::of(span, meta.size);
-    let body = match window {
-        Window::Whole => backend.get_stream(key, None).await?,
-        Window::Part(range) => backend.get_stream(key, Some(range)).await?,
-        Window::Unsatisfiable => futures::stream::empty().boxed(),
-    };
-    Ok(Opened { meta, window, body })
-}
 
 /// The error of a multipart call that a backend does not override.
 fn not_supported(call: &str) -> Error {
@@ -295,6 +283,14 @@ pub trait Backend: Send + Sync {
     /// was taken in (`true` for [`Proxy`](crate::Proxy)); `false`, the default, by `If-None-Match`.
     fn refuses_held_key_after_body(&self) -> bool {
         false
+    }
+
+    /// The times of the requests of `op` the backend has sent to its store so far: those of the
+    /// S3 client of a store over S3; none, the default, for a backend that sends no requests.
+    /// With the feature `s3` alone, which brings the S3 client and its operations.
+    #[cfg(feature = "s3")]
+    fn request_times(&self, _op: RequestOp) -> OpTimes {
+        OpTimes::default()
     }
 
     /// Writes an object, only if the key does not exist (`If-None-Match: *`).

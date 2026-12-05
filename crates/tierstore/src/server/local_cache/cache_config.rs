@@ -7,7 +7,7 @@ use crate::ContentAddressed;
 
 use super::layout::Name;
 use super::{
-    CacheConfig, FILL_CHUNK, FILL_SOCKET_CONCURRENCY, FILL_SOCKET_WAIT, FORGET_LIMIT,
+    AckLevel, CacheConfig, FILL_CHUNK, FILL_SOCKET_CONCURRENCY, FILL_SOCKET_WAIT, FORGET_LIMIT,
     KEEP_DEADLINE, KEEP_WAIT, LOCK_INTERVAL, MAX_CONCURRENT_FILLS, MAX_CONCURRENT_KEEPS,
     PASS_INTERVAL, SCRUB_TICK, WHOLE_FILL_LIMIT, keep, large, listing, percent_of,
 };
@@ -37,6 +37,8 @@ impl CacheConfig {
             keep_deadline: KEEP_DEADLINE,
             keep_queue_bytes: keep::KEEP_QUEUE_BYTES,
             write_through: false,
+            upstream_level: AckLevel::Hot,
+            acks: Vec::new(),
             forget_limit: FORGET_LIMIT,
             pass_interval: PASS_INTERVAL,
             lock_interval: LOCK_INTERVAL,
