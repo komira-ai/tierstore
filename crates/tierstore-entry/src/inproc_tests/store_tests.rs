@@ -12,7 +12,9 @@
 //! another boot (or of an unknown boot) without a recheck; a close that leaves the journal to
 //! replay; a removal that leaves a file behind, removes a held entry, or drops an entry whose
 //! files could not all be unlinked; a let-go that keeps an unused entry locked, unlocks one still
-//! in use, or keeps one whose close failed; an open failure that does not name its step.
+//! in use, or keeps one whose close failed; a drop of the unused entries that folds a journal,
+//! loses a committed cell or unlocks an entry still in use; an open failure that does not name
+//! its step.
 
 use std::sync::Arc;
 
@@ -390,6 +392,63 @@ fn letting_go_unlocks_the_entries_nothing_uses_and_keeps_those_in_use_until_they
     drop(in_use);
     assert!(first.entry(&pack("held")).unwrap().release(HolderId(1)));
     assert_eq!(first.let_go_unused().unwrap(), 2);
+    assert!(first.packs().is_empty());
+    open(&second, "in-use", MIB);
+    open(&second, "held", MIB);
+}
+
+#[test]
+fn dropping_the_unused_entries_unlocks_them_without_a_fold_and_keeps_those_in_use() {
+    let dir = scratch("inproc-drop-unused");
+    let first = store(&dir, Some(BOOT));
+    let unused = open(&first, "unused", 2 * MIB);
+    publish(&unused, 0, 5);
+    unused.commit_batch().unwrap();
+    publish(&unused, 1, 6);
+    unused.touch(88_000, 0);
+    let snapshot = unused.path(FileKind::Snapshot);
+    let before = std::fs::read(&snapshot).unwrap();
+    drop(unused);
+    let in_use = open(&first, "in-use", MIB);
+    let held = open(&first, "held", MIB);
+    held.hold(HolderId(1));
+    drop(held);
+    assert_eq!(first.drop_unused(), 1);
+    assert_eq!(first.packs(), vec![pack("held"), pack("in-use")]);
+    assert_eq!(
+        std::fs::read(&snapshot).unwrap(),
+        before,
+        "no fold wrote a new snapshot"
+    );
+    let second = store(&dir, Some(BOOT));
+    let opened = open(&second, "unused", 2 * MIB);
+    assert_eq!(
+        state(&opened, 0),
+        CellState::Present,
+        "the committed cell comes back from the journal's replay"
+    );
+    assert_eq!(opened.read_cell(0).unwrap(), cell_bytes(&opened, 0, 5));
+    assert_eq!(
+        state(&opened, 1),
+        CellState::Absent,
+        "a cell published and not committed does not"
+    );
+    assert_ne!(
+        opened.last_use(),
+        88_000,
+        "the last use since the last fold is not recorded"
+    );
+    for name in ["in-use", "held"] {
+        let err = second.open(&spec(name, MIB)).err().unwrap();
+        assert!(
+            matches!(err, EntryError::Io { op: "flock", .. }),
+            "{name} stays locked by the first: {err:?}"
+        );
+    }
+    assert_eq!(first.drop_unused(), 0, "a second call drops nothing");
+    drop(in_use);
+    assert!(first.entry(&pack("held")).unwrap().release(HolderId(1)));
+    assert_eq!(first.drop_unused(), 2);
     assert!(first.packs().is_empty());
     open(&second, "in-use", MIB);
     open(&second, "held", MIB);

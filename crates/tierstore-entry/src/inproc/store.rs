@@ -142,6 +142,24 @@ impl InProcStore {
         first.map(|()| let_go.len())
     }
 
+    /// Drops every entry nothing but the store holds (the entries [`Self::let_go_unused`] lets
+    /// go), without closing them: no journal is folded, so the call does no file work but the
+    /// closing of each entry's descriptors, which unlocks its data file. It is what a crash
+    /// leaves: the next open of a pack replays its journal, whose committed cells come back, and
+    /// folds it then. The process an update takes over from calls it while its successor waits
+    /// for the node's writes to end; a fold per entry, of thousands, is minutes of `fdatasync`
+    /// there. What a fold would have recorded and the journal does not is lost: the entry's
+    /// last use since its last fold, and a failed recheck, which is checked again. How many
+    /// were dropped.
+    ///
+    /// Under the map of entries, as [`Self::let_go_unused`] is.
+    pub fn drop_unused(&self) -> usize {
+        let mut entries = lock(&self.entries);
+        let before = entries.len();
+        entries.retain(|_, e| Arc::strong_count(e) > 1 || e.holders() > 0);
+        before - entries.len()
+    }
+
     /// The store with eviction by punch turned off, as on a volume that cannot punch.
     #[cfg(test)]
     pub(crate) fn without_punch(mut self) -> Self {

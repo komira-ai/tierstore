@@ -7,8 +7,8 @@ wire format (komira-ai/tierstore#452), the macOS hand-over to the next image (ko
 the switch (komira-ai/tierstore#458). The Linux start now also takes the cache lock with the sockets, and its verify waits for read-write
 (komira-ai/tierstore#571). The Linux start takes the mount, the control socket, the sockets and the lock in one
 conversation (`take 1`, `ready`, `mount`: `cache_cli_mount.rs`) or adopts the descriptor of its unit's store or mounts
-afresh; it never asks `take-fs 1`. The successor binds the mount-provider socket at `written` once
-its cache has taken the write role, which reads again only the directories of objects the old process changed since
+afresh; it never asks `take-fs 1`. The successor binds the mount-provider socket after `bye`, its calls
+waiting for the write role its cache takes at `written`, which reads again only the directories of objects the old process changed since
 the successor's open (komira-ai/tierstore#479; `tierstore-handover.md` section 5). Phase 2 (P9, release M+1, section 5) is built
 on Linux (komira-ai/tierstore#523 and komira-ai/tierstore#524): the fill socket and the `Fills` trait are gone (the core
 calls the node's cache in the process alone), `local_cache.fill_socket` is read and ignored with a line on stderr,
@@ -433,7 +433,7 @@ start runs it, and that the take is the one hand-over of 3.1:
    table, the attachments made again from their manifests, the control socket or, for a take, the one received, the put
    directory's stage and journal), start the session (the `INIT` handshake of a fresh mount, or the recorded `INIT` reply
    after a take or an adoption, with `FUSE_NOTIFY_RESEND` where the kernel offers it) and the readers, and bind the
-   mount-provider socket when the cache holds its lock, as today.
+   mount-provider socket when the cache holds its lock, or, after a take, from `bye` (3.2).
 4. `READY=1`.
 
 ## 3. Live update: one hand-over
@@ -473,7 +473,9 @@ new (tierstore@b)                                              old (tierstore@a,
  | ◀── "written"   (or the connection ends: it exited)           |
  | takes the write role: what a take of the lock does today       | drains S3 (in-flight requests), exits at once,
  | (stage emptied, changed dirs reread, index replaced); fills go;|  without unlocking and without freeing its state
- | binds the mount-provider socket                                |
+ |                                                                |
+ | the mount-provider socket: bound after "bye", renamed over the | provider socket: answers UNAVAILABLE at once
+ | old one's file; its calls wait up to 4 s for the write role    | until its file is replaced, then closes
 ```
 
 Where each step comes from:
@@ -554,17 +556,20 @@ long. So the lock passes in the hand-over:
   descriptor of another file, `nak`, a taker gone before `ready`) it only closes it, and the old keeps the lock. (On macOS
   there is no old holder after the exec: an image that refuses its offer exits, which frees the lock, 3.4.) The old process closes its descriptor only by exiting, but for the one case below.
 - **One writer at a time.** The old process stays the writer until `ready`. At `ready` it starts no new cache write (its
-  mode becomes read-only, as on a lost lock today but without dropping its `LockFile`, so its own mount-provider and fill
-  sockets close) and lets the writes in
+  mode becomes read-only, as on a lost lock today but without dropping its `LockFile`; its mount-provider socket answers
+  every call `UNAVAILABLE` until the successor's replaces its file) and lets the writes in
   flight end; when none is left it sends `written`. The new process becomes the writer on `written`, or when the connection
   ends (the old exited or crashed, so it writes nothing more).
 - **The packs of the read path.** Each process has its own entry store over the node's one `packs-v2/`, and a store
   holds the `flock` of each entry it opened as long as it has it. At `ready` the old process also hands its served trees
   over (`local_cache/served/hand.rs`): it opens no tree's session again, forgets its sessions, ends every holder of its
-  mount protocol server, commits the cells published so far and lets go of every entry nothing uses (the lock goes with
-  it), and `written` waits for that let-go; an entry still in use then (a fill, a drained GET's read) is let go by the
-  evictor's next pass once it is not. So the successor, which serves the mount provider from `written`, opens the packs
-  of the trees the old one served rather than having its `open-pack` refused until the old process exits.
+  mount protocol server, commits the cells published so far and drops every entry nothing uses (the lock goes with
+  it) without folding its journal: a fold per entry (a snapshot written and synced, the journal reset and synced) of
+  thousands of entries took minutes, all inside the read-only window; the successor's open replays the journal, as after
+  a crash, and folds it then. `written` waits for that let-go, which the old process logs with its count and its time;
+  an entry still in use then (a fill, a drained GET's read) is let go, with a fold, by the evictor's next pass once it is
+  not. So the successor, which takes the write role at `written`, opens the packs of the trees the old one served rather
+  than having its `open-pack` refused until the old process exits.
 - **A successor that dies after `ready`.** Its descriptor of the lock closes with it, and the old process, which writes
   nothing new any more, is the lock's only holder. The old keeps the connection open until it exits; when it ends early,
   the old lets its cache writes in flight end (as before `written`) and then unlocks (the only `flock(LOCK_UN)` of the
@@ -586,13 +591,14 @@ long. So the lock passes in the hand-over:
   (`handoff::offered_with`), holding the received descriptor in a type whose drop only closes it (`Received`); against an
   instance that holds no mount it takes the sockets and the lock there and the mount by `take-fs 1`, as in 4.2, and says
   `ready` on `server.handoff_socket` after the mount's `bye`. Either way it says `ready` before it serves or binds its own
-  control socket, and its cache becomes the writer at `written` or at the end of the connection (`handoff::follow`), and
-  binds the mount provider then. A lock the running instance offers of another file (a configuration that moves
+  control socket, and its cache becomes the writer at `written` or at the end of the connection (`handoff::follow`). It
+  binds the mount provider from then (`LocalCache::promise_write_role`), at a name of its own renamed over the path, so
+  the path answers throughout; a call waits up to 4 s for the write role and is otherwise `UNAVAILABLE`. A lock the running instance offers of another file (a configuration that moves
   `local_cache.path`) is closed and left with it, not refused with `nak`: the two caches are two directories. One
   that does not answer `bye` serves on, with its lock: the start then fails before it serves anything, leaving the
-  mount it took to its descriptor store, and the restart adopts it and takes the sockets again. The mount provider
-  is bound after the successor's take at `written` (`promote`), which reads again only the directories of objects that
-  changed since the successor's open, so it is as long as the old process's changes in that time, not as the cache.
+  mount it took to its descriptor store, and the restart adopts it and takes the sockets again. The successor's take
+  at `written` (`promote`) reads again only the directories of objects that changed since the successor's open, so it
+  is as long as the old process's changes in that time, not as the cache.
 
 ### 3.3 What jobs see
 
@@ -604,10 +610,13 @@ long. So the lock passes in the hand-over:
   `params.handoff_wait`) and what the new one does between `done` and `ready` (seconds: it opened its cache and made its
   attachments before it asked, 2.2). A `stat` of the mount by any process waits the same.
 - **Fills** wait from `ready` to `written` (3.2).
-- **The mount provider** socket is closed by the old process at `ready` and bound by the new one when it becomes the writer;
-  the job agent asks again after 200 ms within its bounds (10 s to prepare, 30 s to mount, `--mount-provider-wait` 120 s from
-  admission; read in the job agent's `provider/mod.rs` and `lifecycle/mount_providers.rs`), as it does over today's gap of a
-  lock tick plus the old drain.
+- **The mount provider** socket answers at every moment: the old process keeps its socket from `ready`, answering every
+  call `UNAVAILABLE` at once, until the new one, after `bye`, binds its own at a name beside the path and renames it over
+  the path; the old one then closes its socket within a second (`provider/listener.rs`). A call of the new one waits up
+  to 4 s for the write role it takes at `written`, and is otherwise `UNAVAILABLE`; the job agent asks again after 200 ms
+  within its bounds (10 s to prepare, 30 s to mount, `--mount-provider-wait` 120 s from admission; read in the job
+  agent's `provider/mod.rs` and `lifecycle/mount_providers.rs`). 4 s keeps a `Mount`'s wait for its tree (25 s) and the
+  writer's wait together below the 30 s the agent gives it.
 - **S3 clients** connected to the old process finish on it; new connections queue in the shared listening socket until the
   new process accepts at `bye`. Nothing is refused.
 
