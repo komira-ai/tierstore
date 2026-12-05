@@ -1,15 +1,15 @@
 //! The bounds of the index in memory: the count of objects the eviction holds the cache to, the
 //! names a pass of the eviction and a round of the scrub hold at once, and their gauges.
 
-use super::evict::Pass;
-use super::index::Index;
-use super::index_bounds::{EVICT_BATCH, IndexBounds, MOST_CACHE_OBJECTS, SCRUB_BATCH};
-use super::layout::name_of;
-use super::locked;
-use super::metrics::{Evicted, read};
-use super::scrub::Scrubber;
-use super::scrub_tests::{fill, rot};
-use super::testing::{Rig, pattern};
+use super::{EVICT_BATCH, IndexBounds, MOST_CACHE_OBJECTS, SCRUB_BATCH};
+use crate::server::local_cache::evict::Pass;
+use crate::server::local_cache::index::Index;
+use crate::server::local_cache::layout::name_of;
+use crate::server::local_cache::locked;
+use crate::server::local_cache::metrics::{Evicted, read};
+use crate::server::local_cache::scrub::Scrubber;
+use crate::server::local_cache::scrub_tests::{fill, rot};
+use crate::server::local_cache::testing::{Rig, pattern};
 
 /// A cache of a mebibyte whose file system reports itself empty, with no object in it.
 fn rig(name: &str) -> Rig {

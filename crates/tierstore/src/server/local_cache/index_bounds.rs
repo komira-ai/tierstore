@@ -144,3 +144,7 @@ impl IndexBounds {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "index_bounds_tests.rs"]
+mod tests;
