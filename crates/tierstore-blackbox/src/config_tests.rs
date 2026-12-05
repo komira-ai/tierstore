@@ -101,9 +101,8 @@ fn a_tuned_node_has_its_fs_keys_its_put_table_and_lazy_trees() {
         lazy_trees: true,
     };
     let text = node.text(&paths);
-    assert!(
-        text.contains(
-            r#"owner        = "1000:1001"
+    assert!(text.contains(
+        r#"owner        = "1000:1001"
 threads      = 64
 fetch_timeout = "20000ms"
 [interface.params.put]
@@ -112,13 +111,8 @@ prefixes  = ["cas/b/"]
 stage_dir = "/s/f/put-stage"
 
 [server]"#
-        ),
-        "{text}"
-    );
-    assert!(
-        text.ends_with("cache  = true\n\n[trees]\nprepare_prefetch = \"none\"\n"),
-        "{text}"
-    );
+    ));
+    assert!(text.ends_with("cache  = true\n\n[trees]\nprepare_prefetch = \"none\"\n"));
     node.max_placements = Some(64);
     assert!(
         node.text(&paths).ends_with(
