@@ -608,6 +608,29 @@ tierstore_blocking_calls_waiting > 0
 tierstore_blocking_calls_running >= tierstore_blocking_calls_limit
 ```
 
+### The requests of the stores
+
+A storage node (one with a proxy) times every request its S3 client sends to each of its stores,
+from just before the request is signed until its answer's headers arrive, by store and operation:
+a request sent again after a failed one, a refused one and a CreateSession of a directory bucket
+of S3 Express One Zone each count once. A store that is not over S3 shows every series at zero.
+The family is on every process with a proxy (every `tierstore` binary is built with S3 stores), with a `# TYPE` line. It does not count the requests
+of a build node's cache to its upstream, nor those of a process with no proxy.
+
+| name | type | labels | what it says |
+|---|---|---|---|
+| `tierstore_store_request_seconds` | histogram | `tier`: `hot`, `cold`, `marks` (the marks bucket of the hot store, shown only when the proxy has one); `op`: `get`, `head`, `put`, `copy`, `delete`, `list`, `multipart` (every call of a multipart upload), `session` (a CreateSession); `le` on `_bucket`: 0.001, 0.002, 0.003, 0.005, 0.007, 0.01, 0.015, 0.02, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, `+Inf` | one sample per request a store sent: the seconds from its signing to its answer's headers, whatever the answer |
+| `tierstore_store_request_seconds_bucket` | counter | `tier`, `op`, `le` | the requests at or under `le` seconds |
+| `tierstore_store_request_seconds_sum` | counter | `tier`, `op` | their seconds |
+| `tierstore_store_request_seconds_count` | counter | `tier`, `op` | the requests |
+
+The median and the 99th percentile of a GET of the hot store over five minutes:
+
+```promql
+histogram_quantile(0.5, sum by (le) (rate(tierstore_store_request_seconds_bucket{tier="hot",op="get"}[5m])))
+histogram_quantile(0.99, sum by (le) (rate(tierstore_store_request_seconds_bucket{tier="hot",op="get"}[5m])))
+```
+
 ### The process
 
 The `/metricz` of the `tierstore` binary has the process's own figures, after the families of

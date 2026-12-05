@@ -122,6 +122,10 @@
 //!   list of the paths asked for, the directories above them and the [`ExtraBlob`]s, reading the
 //!   record of each directory on a path (and below a path that is a directory) and no other. It
 //!   writes nothing: the caller stores the bytes create-only under [`InputTree::key`].
+//! - `tree_from_folder` (`server`) makes the tree of a folder on disk, as `tierstore tree put`
+//!   stores it (`docs/design/trees-for-users.md`, sections 3.1 and 3.2): its version 2 list, its
+//!   id, its manifest (the L2 list) and the packs and whole files that hold its files' bytes,
+//!   with no network. It only reads the folder.
 //!
 //! The keys under `_journal/` (the per-node journals of the releases before the entries, which
 //! this release does not apply; their formats stay readable as bytes, see [`decode_journal`]), `_entries/` and `_tiering/` belong to the proxy and the
@@ -179,6 +183,11 @@ mod error;
 mod faulty;
 #[cfg(test)]
 mod faulty_tests;
+#[cfg(feature = "server")]
+mod folder_tree;
+#[cfg(feature = "server")]
+#[cfg(test)]
+mod folder_tree_tests;
 mod format;
 #[cfg(test)]
 mod format_tests;
@@ -242,6 +251,8 @@ mod sleeper_tests;
 mod store_copy;
 #[cfg(test)]
 mod store_copy_tests;
+#[cfg(feature = "s3")]
+mod store_requests;
 mod tiered;
 mod tree_image;
 #[cfg(feature = "server")]
@@ -285,6 +296,10 @@ pub use entry::{
 pub use entry_reconciler::{EntryReconciler, EntryReconcilerConfig, StepReport};
 pub use error::Error;
 pub use faulty::{FaultyBackend, Op};
+#[cfg(feature = "server")]
+pub use folder_tree::{
+    FolderTree, FolderTreeError, ObjectKind, PlannedFile, PlannedObject, tree_from_folder,
+};
 pub use gate::{Gate, GateBackend, Phase};
 pub use input_tree::{ExtraBlob, InputTree, InputTreeError, input_tree};
 pub use journal::{

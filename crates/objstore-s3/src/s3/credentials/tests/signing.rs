@@ -46,6 +46,7 @@ fn built(
         access_key_id: &keys_of.access_key_id,
         secret_access_key: &keys_of.secret_access_key,
         region: "us-east-1",
+        service: "s3",
     }
     .authorization(
         &Request {
@@ -121,6 +122,34 @@ async fn a_store_signs_with_the_keys_of_its_source() {
         .unwrap();
     assert_eq!(&got[..], b"hello");
     assert_eq!(container.seen().len(), 1);
+}
+
+/// Asserts that a store of a directory bucket whose credentials come from a container endpoint
+/// asks for its session with the keys of that source, their token sent and signed as
+/// `x-amz-security-token` (the service, which requires that key pair, gives the session), and then
+/// writes and reads with the session; the endpoint was asked once.
+#[tokio::test]
+async fn a_directory_bucket_asks_for_its_session_with_the_keys_of_its_source() {
+    let answer = json_credentials("ASIACONTAINER", "container-secret", "container-token", FAR);
+    let container = Fake::start(move |_| (200, answer.clone())).await;
+    let s3 = FakeS3::start().await;
+    s3.require_credentials("ASIACONTAINER", "container-secret");
+    s3.require_sessions();
+    let uri = format!("{}/creds", container.url());
+    let mut config = from_container(&s3, &uri);
+    config.bucket = "tierstore-fake--x-s3".to_owned();
+    let store = S3Store::new(config).unwrap();
+    let key = ObjectKey::new("object".to_owned()).unwrap();
+    store
+        .put_new(&key, Bytes::from_static(b"hello"), None)
+        .await
+        .unwrap();
+    let got = store
+        .get_range(&key, ByteRange::new(0, 5).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(&got[..], b"hello");
+    assert_eq!((s3.sessions_given(), container.seen().len()), (1, 1));
 }
 
 /// Asserts that when the source cannot give credentials the write fails with
