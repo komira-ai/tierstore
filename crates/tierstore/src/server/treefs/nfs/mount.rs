@@ -7,9 +7,10 @@
 //! its process group, and counts as failed, so that no command keeps the process waiting (a command
 //! that touches a mount whose server does not answer can wait in the kernel for ever).
 //!
-//! The mount is `hard` with `deadtimeout` and `mutejukebox`: a server that restarts is waited for,
-//! a mount whose server has not answered for `fs.nfs.dead_timeout` is marked dead by the kernel,
-//! after which every call on it fails (`ENXIO`) instead of waiting, and a read the server answers
+//! The mount is `hard` with `deadtimeout`, `intr` and `mutejukebox`: a server that restarts is
+//! waited for, a mount whose server has not answered for `fs.nfs.dead_timeout` is marked dead by
+//! the kernel, after which every call on it fails (`ENXIO`) instead of waiting, a process waiting
+//! for a server that does not answer can be killed, and a read the server answers
 //! `NFS3ERR_JUKEBOX` (a fill it waits for) is not counted as a server that does not answer.
 //!
 //! A mount point that `mount_nfs` refuses with `Resource busy` while the listing of the mounts has
@@ -77,9 +78,14 @@ const SUDO: &str = "/usr/bin/sudo";
 /// wait for fills one after another under load keep it so for longer than `deadtimeout`: the
 /// kernel then marks the mount dead while the server answers every request (`nfs_down` and
 /// `nfs_request_finish`, `kext/nfs_socket.c` of apple-oss-distributions/NFS). With it, only a
-/// server that answers nothing makes the mount unresponsive. `deadtimeout`, `port` and
-/// `mountport` are added.
-const OPTIONS: &str = "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,mutejukebox";
+/// server that answers nothing makes the mount unresponsive. `intr`, so that a request waiting
+/// for a server that does not answer ends (`EINTR`) when its process is sent a termination signal:
+/// without it a job reading a mount whose server is stalled cannot be killed until the server
+/// answers or the kernel marks the mount dead, and a forced unmount waits for it
+/// (`nfs_sigintr` and `nfs_wait_reply`, `kext/nfs_socket.c`, look at the mount's `NFSMNT_INT`).
+/// A wait below the NFS requests, in the kernel's buffer cache, is not one of them: no option
+/// ends it. `deadtimeout`, `port` and `mountport` are added.
+const OPTIONS: &str = "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,intr,mutejukebox";
 
 /// How long a command killed at its limit is waited for once more, to be collected. A command
 /// asleep in the kernel ends only when it wakes: its thread is left to collect it.
