@@ -165,6 +165,8 @@ pub(crate) struct Model {
     /// Whether a look whose mount fails while the mount point is held answers `/readyz` 200 when
     /// the look before it failed too.
     pub ready_after_failed_mount: bool,
+    /// Whether the node, its mount point given back, mounts no more and answers `/readyz` 200.
+    pub away_for_good: bool,
     /// The looks at its process after which the node whose mount cannot be made ends with
     /// status 1.
     pub unmountable_dies_after: Option<u32>,
@@ -246,6 +248,7 @@ impl Model {
             readers_stall_from: None,
             releases_good: 0,
             ready_after_failed_mount: false,
+            away_for_good: false,
             unmountable_dies_after: None,
             unmountable_said: None,
             unmountable_watch_bare: false,
@@ -349,7 +352,7 @@ impl Model {
             } else {
                 Some(Self::unmountable_reason())
             };
-        } else if self.moved || self.files.contains_key(Path::new(POINT)) {
+        } else if self.moved {
             self.not_ready = if self.ready_after_failed_mount && self.not_ready.is_some() {
                 None
             } else {
@@ -502,6 +505,10 @@ impl Mac for Model {
                     });
                 }
                 self.moved = from == POINT;
+                if !self.moved && self.away_for_good {
+                    self.can_mount = false;
+                    self.readyz = Some((200, "ready read-only\n".to_owned()));
+                }
                 ok(String::new())
             }
             ("/bin/rm", path) => {
@@ -760,7 +767,7 @@ impl Mac for Model {
             self.look();
             self.next_look += WATCH_EVERY;
         }
-        if self.unmountable && self.unmountable_watch_bare && self.running() {
+        if self.unmountable && self.unmountable_watch_bare {
             self.not_ready = match self.not_ready.take() {
                 Some(why) if why.contains('(') => {
                     Some("not mounted: /private/var/empty".to_owned())

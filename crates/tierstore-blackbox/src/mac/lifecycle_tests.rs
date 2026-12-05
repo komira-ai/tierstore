@@ -181,8 +181,9 @@ fn a_node_ready_again_while_its_mount_point_is_held_fails() {
 }
 
 /// Asserts that a mount point that cannot be put back fails the step naming the command, that
-/// readers that read nothing after the mount came back fail at the bound, and that the Release
-/// of the readers' source is checked.
+/// readers that read nothing after the mount came back fail at the bound, that the Release of
+/// the readers' source is checked, and that a mount that does not come back fails at the bound,
+/// naming a `/readyz` 200 without it.
 #[test]
 fn the_mount_taken_away_fails_what_does_not_come_back() {
     let mut mac = Model::healthy();
@@ -207,6 +208,46 @@ fn the_mount_taken_away_fails_what_does_not_come_back() {
         failed(&mut mac),
         "FAIL mount taken away: the Release of js.tierstore-mac-check-24: not now (no answer within 5s)"
     );
+
+    let mut mac = Model::healthy();
+    mac.away_for_good = true;
+    assert_eq!(
+        failed(&mut mac),
+        format!(
+            "FAIL mount taken away: tierstore's mount was not at {POINT} with /readyz 200 within 180s: nothing is mounted there, /readyz 200 ready read-only; /readyz answered 200 while it was not"
+        )
+    );
+}
+
+/// The first line of the check that fails `step` with `/readyz` answering `answer` from some GET
+/// on, and that line's text after the step's name is `then`.
+fn readyz_from_a_get_fails(step: &str, answer: &str, then: &str) -> String {
+    let line = format!("FAIL {step}: {then}");
+    (0..10_000)
+        .map(|good| {
+            let mut mac = Model::healthy();
+            mac.readyz = Some((503, format!("{answer}\n")));
+            mac.readyz_good = good;
+            failed(&mut mac)
+        })
+        .find(|failed| *failed == line)
+        .unwrap_or_else(|| panic!("no GET from which /readyz answers {answer} fails with {line}"))
+}
+
+/// Asserts that a 503 whose reason is not that the mount is gone, from the umount on, fails the
+/// mount taken away at its bound; and that a 503 that is neither reason the start whose mount
+/// cannot be made may give, from its second look on, fails that step at that look.
+#[test]
+fn a_503_with_another_reason_fails_the_step() {
+    let then = format!(
+        "/readyz answered 503 not ready: starting for 60s while nothing was mounted at {POINT}"
+    );
+    readyz_from_a_get_fails("mount taken away", "not ready: starting", &then);
+    let cut = "not mounted: /private/var/empty (cut";
+    let then = format!(
+        "/readyz answered 503 {cut} at look 2 of 180, not 503 not mounted: /private/var/empty (<why>)"
+    );
+    readyz_from_a_get_fails("a start whose mount cannot be made", cut, &then);
 }
 
 /// Asserts that the start whose mount cannot be made fails, each with its exact line, for a node
