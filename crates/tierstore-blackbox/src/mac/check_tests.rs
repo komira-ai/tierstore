@@ -44,7 +44,7 @@ pub(super) fn failed(mac: &mut Model) -> String {
         .clone()
 }
 
-pub(super) const ALL: [&str; 13] = [
+pub(super) const ALL: &[&str] = &[
     "PASS upstream",
     "PASS start",
     "PASS serves after the start",
@@ -56,6 +56,7 @@ pub(super) const ALL: [&str; 13] = [
     "PASS serves after the mount came back",
     "PASS another file system at the mount point",
     "PASS serves after the other file system left",
+    "PASS mount taken away while the node holds more than 10240 descriptors",
     "PASS stop",
     "PASS a start whose mount cannot be made",
 ];
@@ -130,6 +131,9 @@ fn a_release_that_keeps_its_mount_passes_every_step() {
                 image_line()
             ),
             format!("PASS serves after the other file system left: {}", read(26)),
+            format!(
+                "PASS mount taken away while the node holds more than 10240 descriptors: 10400 connections held to the S3 front, process_open_fds 12500; umount -f; then {POINT} mounted and /readyz 200 after 5s; the tree read at {POINT}/trees/js.tierstore-mac-check-27/0"
+            ),
             format!("PASS stop: the node exited 0 after 0s; nothing is mounted at {POINT}"),
             format!(
                 "PASS a start whose mount cannot be made: {START_LINE}; pid {PID} ran through 180 looks, at each /readyz 503 {}, or without the why while a look of the watch tried the mount; the node exited 0 after 0s; nothing is mounted at {empty}",
@@ -652,7 +656,7 @@ fn the_stop_fails_when_the_node_does_not_end_as_asked() {
         ]
     );
     // The killed node's mount is taken away.
-    assert_eq!(mac.ran_of("/sbin/umount").len(), 3);
+    assert_eq!(mac.ran_of("/sbin/umount").len(), 4);
     assert!(!mac.mounted());
     let mut mac = Model::healthy();
     mac.term_ends = Some(Exit::Code(1));
@@ -666,10 +670,11 @@ fn the_stop_fails_when_the_node_does_not_end_as_asked() {
         failed(&mut mac),
         format!("FAIL stop: the node exited 0 and left {POINT} with tierstore's mount")
     );
-    // The mount left behind is taken away after the failure: the two of the steps, then this one.
+    // The mount left behind is taken away after the failure: the three of the steps, then this
+    // one.
     assert_eq!(
         mac.ran_of("/sbin/umount"),
-        vec![format!("/sbin/umount -f {POINT}"); 3]
+        vec![format!("/sbin/umount -f {POINT}"); 4]
     );
     assert!(!mac.mounted());
     // The node that ends at the last look before the stop: the first count of looks at its
