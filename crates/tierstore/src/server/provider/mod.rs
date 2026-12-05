@@ -144,6 +144,8 @@ mod prepare_v2_tests;
 #[cfg(test)]
 mod release_tests;
 #[cfg(test)]
+mod renew_tests;
+#[cfg(test)]
 mod serve_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod served_handover_tests;

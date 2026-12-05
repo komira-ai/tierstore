@@ -99,6 +99,8 @@ mod mapped_image_tests;
 #[cfg(test)]
 mod read_tests;
 #[cfg(test)]
+mod renew_tests;
+#[cfg(test)]
 mod start_tests;
 #[cfg(test)]
 mod table_tests;
