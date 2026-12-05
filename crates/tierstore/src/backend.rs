@@ -18,6 +18,7 @@ mod staged;
 #[cfg(feature = "s3")]
 pub(crate) use list::Cursor;
 pub use list::{ListCursor, Listed, ListedPage};
+pub use pages::{OpenUpload, UploadedPart, UploadsAfter};
 pub(crate) use pages::{part_page, upload_page};
 pub use staged::Staged;
 
@@ -258,39 +259,6 @@ impl Meta {
         (self.size, &self.tag) == (other.size, &other.tag)
     }
 }
-
-/// A multipart upload that was started and is neither completed nor aborted, as
-/// [`Backend::list_uploads`] lists it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct OpenUpload {
-    /// The key of the object the upload is for.
-    pub key: String,
-    /// The id of the upload, which names it in the calls of [`Backend::upload_part`],
-    /// [`Backend::complete_upload`] and [`Backend::abort_upload`].
-    pub id: String,
-    /// When the upload was started, in milliseconds since the Unix epoch, as the backend's
-    /// clock counts them (as for [`Meta::modified`]).
-    pub initiated: u64,
-}
-
-/// A part stored in an open upload, as [`Backend::list_parts`] lists it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct UploadedPart {
-    /// The number of the part, from 1.
-    pub number: u32,
-    /// The content tag of the part, as [`Backend::upload_part`] gave it (the tag a completion
-    /// names).
-    pub tag: String,
-    /// The size of the part in bytes.
-    pub size: u64,
-    /// When the part was stored, in milliseconds since the Unix epoch, as the backend's clock
-    /// counts them (as for [`Meta::modified`]).
-    pub modified: u64,
-}
-
-/// Where a page of [`Backend::list_uploads`] starts: after this key and, if there is one, this
-/// upload id, which is the last upload of the page before.
-pub type UploadsAfter<'a> = (&'a str, Option<&'a str>);
 
 /// An S3-compatible object store with the calls this crate needs, and no more.
 ///
@@ -678,6 +646,13 @@ pub trait Backend: Send + Sync {
     /// the call.
     fn same_version(&self, a: &Meta, b: &Meta) -> bool {
         a.same_content(b)
+    }
+
+    /// Whether a tag of 32 hex digits is the MD5 of the bytes, as S3 makes it of an object put in
+    /// one piece (`true`, the default); `false` where it is not (an S3 Express One Zone directory
+    /// bucket's tags are random), and a cache's copy of a read is then kept without that check.
+    fn tags_are_md5(&self) -> bool {
+        true
     }
 
     /// Opens a read in one call: the object's [`Meta`] and the bytes of `span` of it (all of it

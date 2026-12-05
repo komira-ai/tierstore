@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use super::listing::{self, At};
 use super::node::{self, Layout, Place};
-use super::{Asked, Exit, Mac, Signal};
+use super::{Asked, Exit, Mac, Signal, Started};
 use crate::provider::source;
 use crate::tree::Tree;
 use tierstore_trees_api::provider::v1::Source;
@@ -82,6 +82,7 @@ pub(crate) fn check(
         layout: None,
         front: None,
         image: None,
+        held: None,
         asked: 0,
     };
     let result = run.all();
@@ -103,6 +104,9 @@ struct Run<'a, M: Mac, W: Write> {
     front: Option<String>,
     /// The mount point of the disk image while it is attached.
     image: Option<String>,
+    /// The mount point, and where it was set aside, while a file holds its place
+    /// ([`lifecycle`]).
+    held: Option<(PathBuf, String)>,
     /// The sources asked for so far: each read is of a source of its own.
     asked: u32,
 }
@@ -114,11 +118,14 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         self.step("serves after the start", Self::serves)?;
         self.step("config update", Self::config_update)?;
         self.step("serves after the config update", Self::serves)?;
+        self.step("config update under load", Self::update_under_load)?;
+        self.step("serves after the config update under load", Self::serves)?;
         self.step("mount taken away", Self::taken_away)?;
         self.step("serves after the mount came back", Self::serves)?;
         self.step("another file system at the mount point", Self::covered)?;
         self.step("serves after the other file system left", Self::serves)?;
-        self.step("stop", Self::stop)
+        self.step("stop", Self::stop)?;
+        self.step("a start whose mount cannot be made", Self::unmountable)
     }
 
     /// Runs `what`, printing its line.
@@ -199,6 +206,15 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         for (key, bytes) in tree.objects() {
             self.mac.put(&layout.bucket, key, bytes)?;
         }
+        let point = layout.mountpoint.clone();
+        let started = self.launch(&text, layout)?;
+        let ready = self.back(&point)?;
+        Ok(format!("{}; {ready}", started.line))
+    }
+
+    /// The node of the file `text` started: the directories and key files of `layout` made, the
+    /// file written at its `--config`, and its start line waited for.
+    fn launch(&mut self, text: &str, layout: Layout) -> Result<Started, String> {
         for dir in &layout.dirs {
             self.mac.make_dir(dir)?;
         }
@@ -210,15 +226,14 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         let program = self.root.join(BINARY);
         let config = layout.config.display().to_string();
         let logs = layout.logs.clone();
-        let point = layout.mountpoint.clone();
         // From here the node's program is started: its logs are there to read after a failure.
         self.layout = Some(layout);
+        self.front = None;
         let started = self
             .mac
             .start(&program, &["--config", &config], &logs, START_LINE_WITHIN)?;
-        self.front = Some(started.front);
-        let ready = self.back(&point)?;
-        Ok(format!("{}; {ready}", started.line))
+        self.front = Some(started.front.clone());
+        Ok(started)
     }
 
     /// 3: the node serves: its mount, `trees`, `/readyz`, and a tree read through the mount.
@@ -265,23 +280,34 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
     /// the mount, then released: the directory it was read at.
     fn read(&mut self, layout: &Layout) -> Result<PathBuf, String> {
         let tree = self.tree.clone().ok_or("no tree")?;
-        self.asked += 1;
-        let source = source(AGENT, &format!("js.{AGENT}-{}", self.asked), 0);
-        let dir = self.placed(layout, &source, &tree);
-        let read = dir.and_then(|dir| {
-            if !dir.starts_with(&layout.mountpoint) {
-                return Err(format!(
-                    "the Mount answered {}, which is not below the mount point {}",
-                    dir.display(),
-                    layout.mountpoint.display()
-                ));
-            }
-            self.mac.read_tree(&tree, &dir).map(|()| dir)
-        });
+        let source = self.next_source();
+        let read = self
+            .below(layout, &source, &tree)
+            .and_then(|dir| self.mac.read_tree(&tree, &dir).map(|()| dir));
         let released = self.mac.release(&layout.socket, &source);
         let dir = read?;
         released.map_err(|why| format!("the Release of {}: {why}", source.run))?;
         Ok(dir)
+    }
+
+    /// The next source of the check's own: each mount of a tree is of a source of its own.
+    fn next_source(&mut self) -> Source {
+        self.asked += 1;
+        source(AGENT, &format!("js.{AGENT}-{}", self.asked), 0)
+    }
+
+    /// [`Run::placed`], and the directory it answered, which must be below the mount point.
+    fn below(&mut self, layout: &Layout, source: &Source, tree: &Tree) -> Result<PathBuf, String> {
+        let dir = self.placed(layout, source, tree)?;
+        if dir.starts_with(&layout.mountpoint) {
+            Ok(dir)
+        } else {
+            Err(format!(
+                "the Mount answered {}, which is not below the mount point {}",
+                dir.display(),
+                layout.mountpoint.display()
+            ))
+        }
     }
 
     /// Prepare and Mount of `source`, asked again a second later as the agent asks while the
@@ -321,7 +347,17 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
     /// 4: the config update, as the config hook applies it on a Mac: the new file at the node's
     /// `--config`, then `SIGUSR2`; `/metricz` must name the new file, the node running.
     fn config_update(&mut self) -> Result<String, String> {
-        let (text, _) = self.derive(node::UPDATED_BUDGET)?;
+        self.update(node::UPDATED_BUDGET, |_| Ok(()))
+    }
+
+    /// The config update to the file of the budget `budget` ([`Run::config_update`]), with
+    /// `look` asked at each look until `/metricz` names the new file: its failure is the step's.
+    fn update(
+        &mut self,
+        budget: &str,
+        mut look: impl FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<String, String> {
+        let (text, _) = self.derive(budget)?;
         let layout = self.layout()?.clone();
         let front = self.front()?;
         self.mac.write(&layout.config, text.as_bytes(), 0o600)?;
@@ -332,6 +368,7 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         loop {
             self.running()
                 .map_err(|why| format!("{why} after SIGUSR2, the hand-over to the new file"))?;
+            look(self)?;
             // While the front drains and the next image starts, a GET may find no one.
             let seen = self.mac.get(&front, "/metricz");
             if let Ok((200, metrics)) = &seen
@@ -354,13 +391,6 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
             }
             self.mac.pause(LOOK_EVERY);
         }
-    }
-
-    /// 5: the mount taken away; it must come back.
-    fn taken_away(&mut self) -> Result<String, String> {
-        let point = self.layout()?.mountpoint.clone();
-        self.must("/sbin/umount", &["-f", &point.display().to_string()])?;
-        self.back(&point)
     }
 
     /// Waits for tierstore's mount at `point` and `/readyz` 200, within [`BACK_WITHIN`], the node
@@ -398,7 +428,7 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         }
     }
 
-    /// 6: another file system at the mount point: `/readyz` must say so, and the mount must
+    /// 7: another file system at the mount point: `/readyz` must say so, and the mount must
     /// come back once it is gone.
     fn covered(&mut self) -> Result<String, String> {
         let layout = self.layout()?.clone();
@@ -498,7 +528,7 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         }
     }
 
-    /// 7: `SIGTERM`: the node must end with status 0 within [`STOP_WITHIN`], its mount gone.
+    /// 8: `SIGTERM`: the node must end with status 0 within [`STOP_WITHIN`], its mount gone.
     fn stop(&mut self) -> Result<String, String> {
         let point = self.layout()?.mountpoint.clone();
         self.running()
@@ -543,6 +573,8 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
             let _ = writeln!(self.out, "LOG {line}");
         }
         let _ = self.detach();
+        let _ = self.mac.stop_readers();
+        let _ = self.unhold();
         // A node with no start line was not left running (the start ended it or found it ended).
         if self.front.is_some() && self.mac.ended().is_none() {
             let _ = self.mac.signal(Signal::Term);
@@ -558,6 +590,9 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         }
     }
 }
+
+#[path = "lifecycle.rs"]
+mod lifecycle;
 
 #[cfg(test)]
 #[path = "check_tests.rs"]

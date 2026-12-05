@@ -719,6 +719,11 @@ impl Backend for LocalCache {
         self.inner.same_version(a, b)
     }
 
+    /// The cache's tags are its upstream's.
+    fn tags_are_md5(&self) -> bool {
+        self.inner.upstream.tags_are_md5()
+    }
+
     async fn put(&self, key: &str, body: Bytes) -> Result<(), Error> {
         self.inner.put_whole(key, body).await
     }

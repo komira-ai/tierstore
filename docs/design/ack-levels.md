@@ -11,11 +11,11 @@ Two layouts matter on AWS. **Layout 1**: an instance's local NVMe, in front of S
 | D1 | The levels | Four, weakest first: `page`, `disk`, `hot`, `cold`. A level is a floor: a put is answered at the asked level or a stronger one, never a weaker one, and the answer names the level reached. | 1 |
 | D2 | Who chooses | A key `ack` on `[[policy]]` (per prefix) and a request header `x-tierstore-ack` (per request). With neither, a put behaves exactly as today. | 1.3 |
 | D3 | Where write-behind lives | A new **outbox** in the local cache layer (configurations A and C), owned by the one process that holds the cache lock, copying to the node's upstream through the existing `Backend`. Not a new mode of the two-tier hot tier. | 3 |
-| D4 | Two writers of one key | Write-behind (`page`, `disk`) only under a prefix that one node owns: its policy says `writers = "node"`, and the node claims the prefix in the upstream at start, so no other node with an outbox can claim it. No other prefix is open to write-behind. No round trip on the put. | 4 |
+| D4 | Two writers of one key | Write-behind (`page`, `disk`) only under a prefix whose policy says `writers = "node"`, and only on the node that holds a **claim** on the key's claimable prefix: an application claims a prefix for a node at a generation, at run time, and tierstore refuses older generations ([write-behind-ownership.md](write-behind-ownership.md)). A put on any other node is written through and answered `hot`. No other prefix is open to write-behind. No round trip to the upstream on the put. | 4 |
 | D5 | Order | A put at `hot` or `cold` waits until every earlier `page` or `disk` put of its **order group** has reached that level, or fails with 503 when it cannot; a flush call waits for a whole group. | 5 |
 | D6 | The local write | Append-only segment files, one per concurrent body (a **lane**), data and record together, the hash in a trailer after the body, one `fdatasync` per dirty lane per group commit, no timer. | 6 |
 | D7 | Back-pressure | Past a bound on uncopied bytes, records or age, a new write-behind put is written through (today's path); at the outbox's budget, 503 `SlowDown`. | 7.3 |
-| D8 | Reads from another node | No peer read: an object only one node holds is a 404 elsewhere until it is copied. Every node with an outbox publishes what it has not copied, so a loss can be counted and named. | 9 |
+| D8 | Reads from another node | A read that misses in the upstream, under a claimed prefix, asks the claimants over the peer channel, so a key acknowledged but not yet copied is readable from any node while its writer is up ([write-behind-ownership.md](write-behind-ownership.md), section 9). Every node with an outbox publishes what it has not copied, so a loss can be counted and named. | 8.2, 9 |
 | D9 | S3 Express One Zone as a tier | A separate decision. Section 13 lists what this design needs from any fast tier. | 13 |
 
 ## 1. The levels, and what each loses
@@ -99,20 +99,20 @@ Today the upstream's create-only put is the one arbiter between two writers of a
 
 | Option | What a put pays | What it gives up |
 |---|---|---|
-| (a) Write-behind only under a prefix one node owns, so one writer is guaranteed | nothing on the put; one claim per prefix at start | write-behind for any prefix that more than one node writes: such a prefix stays write-through |
+| (a) Write-behind only where one node holds a claim on the key's prefix, so one writer is guaranteed | nothing on the put; one conditional write in the upstream when an application claims a prefix at a new generation, none on a renewal ([write-behind-ownership.md](write-behind-ownership.md)) | write-behind for a prefix with no claim: such a put is written through |
 | (b) A claim in the fast tier before the answer: a create-only put of a claim object for K in the hot tier, then the answer | one round trip to the fast tier per put | most of the latency `page` and `disk` exist to save; and it needs a fast tier, which layout 2 does not have |
 
-**Recommendation: (a).** Option (b) makes `page` and `disk` cost about what `hot` costs on a fast tier, which removes the reason for them. The workloads that gain from write-behind (a node's own shuffle and spill blocks, its own offload space) already write under a prefix that only one node writes; the workloads where the put is the commit (table manifests, write-ahead logs) must not be write-behind at all (5.1).
+**Recommendation: (a).** Option (b) makes `page` and `disk` cost about what `hot` costs on a fast tier, which removes the reason for them. The workloads that gain from write-behind (a message broker's segments, shuffle and spill blocks, offload space) can live with one node writing each prefix at a time; the workloads where the put is the commit (table manifests, a broker's manifest append, write-ahead logs) must not be write-behind at all (5.1).
 
 ### 4.3 The `writers` rule
 
-A prefix is **open to write-behind** exactly when its policy has `writers = "node"`: the prefix is one node's alone, so two writers of one key cannot both be answered before the upstream has either. A policy with `ack = "page"` or `"disk"` and no `writers = "node"` is refused at load, and so is any other value of `writers`.
+A prefix is **open to write-behind** exactly when its policy has `writers = "node"`: each of its keys is one node's at a time, so two writers of one key cannot both be answered before the upstream has either. A policy with `ack = "page"` or `"disk"` and no `writers = "node"` is refused at load, and so is any other value of `writers`.
 
-`writers = "node"` means the prefix is this node's alone. At start the node lists the claims under `<state_prefix>claims/` in the upstream: a claim of another node whose prefix equals or nests with one of its own fails the start, naming both; then it writes its own claims, create-only, at `<state_prefix>claims/<sha256 of the prefix>`, naming `[local_cache.outbox] node`; a claim already there that names this node is its own, from an earlier start, and is kept. A claim is released only by `tierstore outbox lost` for a lost node (section 9). The node is the only writer, so plain puts overwrite: the copier sends a plain put for a plain put and a create-only put for a create-only one. A create-only put answered 200 whose copy then finds other bytes under the key upstream is a conflict (7.4): the client was told it created a key that existed. Plain overwrites need an upstream that replaces a key: Amazon S3 does, a tierstore storage node on `active-marks` does, and one on `active` (entries, every `dir:` hot tier) answers 412, which the copier keeps as a refusal (7.2).
+`writers = "node"` means each claimable prefix of the policy (its prefix plus `claim_segments` path segments) is written by one node at a time: the node an application has claimed it on, at a generation that only rises, as [write-behind-ownership.md](write-behind-ownership.md) describes. The claim is one object in the upstream, `<state_prefix>claims/<sha256 of the prefix>`, written only when the generation changes; renewals are answered from memory. Every node has the same configuration and no node name. A put under the prefix on a node without a live claim is written through and answered `hot` (1.2). The claimant is the only write-behind writer, so plain puts overwrite: the copier sends a plain put for a plain put and a create-only put for a create-only one. A create-only put answered 200 whose copy then finds other bytes under the key upstream is a conflict (7.4): the client was told it created a key that existed. Plain overwrites need an upstream that replaces a key: Amazon S3 does, a tierstore storage node on `active-marks` does, and one on `active` (entries, every `dir:` hot tier) answers 412, which the copier keeps as a refusal (7.2).
 
 A create-only put (`If-None-Match: *`) of a key the node's index holds as a live object is `412` at once.
 
-The claims are one listing and one create-only write per prefix at start, and they turn a configuration mistake that would corrupt data silently (two nodes given one prefix) into a refused start. They are checked once, at start, never on a put (B20).
+A claim costs no request to the upstream on a put: the node checks a deadline it holds in memory. Its failure cases (a lapsed claim, a dead owner, a move) are in [write-behind-ownership.md](write-behind-ownership.md), sections 5 to 7.
 
 **Relation to put-without-lock.md.** That design decided that the per-key lock between proxies stays for every user, with no write-once or content-addressed mode (its decision 5 and section 7.5): dropping the lock for a write-once policy would let eviction, copy-back and delete race on a key that is deleted and recreated in the shared hot tier. This design does not reopen that. The proxy, its lock and its markers are unchanged; the `writers` rule applies only to the outbox, which is in front of the proxy, has one process as writer, and enters the proxy through its ordinary puts and deletes. Q1 (section 17) asks that this be confirmed.
 
@@ -144,12 +144,13 @@ Each `[[policy]]` belongs to one **order group**: its own, or the one named by `
 - The copier keeps for each group the highest n such that every record up to n has passed: the **watermark**. Copies run in parallel and finish out of order; the watermark moves only over a gap-free run.
 - A barrier waits at most `barrier_wait` (30 s). Past it, or at once while a record of G it waits for is kept as a conflict or refusal, it is answered `503 SlowDown` naming the count it waited for and, for a kept record, its key; nothing of the barrier is stored, so the client may retry. A commit is never written over data that has not landed.
 - A write-behind put (`page`, `disk`) is not a barrier: it names nothing.
+- Order holds within one **claimable prefix** of the group: only that prefix's records are on one node, so a barrier waits only for the earlier records of its group under its own claimable prefix ([write-behind-ownership.md](write-behind-ownership.md), 4.1). The policies of one group use one `claim_segments`.
 
 A layout whose commit objects sit under its data prefix (Delta keeps data files at the table root and its log in `_delta_log/` below) cannot be split into sibling policies, because two non-empty policy prefixes may not nest (`crates/tierstore/src/server/config_policy.rs:47-53`). Such a client either sends the header on its commits or keeps the table at the default level (Q2).
 
 ### 5.3 The flush call
 
-`POST /_tierstore/v1/flush`, signed as any request, on a node with an outbox, body JSON `{"group": "<name>"}` or `{"prefix": "<prefix>"}`, optional `"level"` (default `hot`) and `"deadline_ms"`. It is a barrier with no object: it answers `200 {"level": ..., "through": <n>}` once every record of the group up to the last one assigned at its arrival has passed the level, and `503` with the count still waiting, and the keys of any kept records, if the deadline passes first or a kept record blocks it (the copier keeps trying). A flush of `{}` covers every group. It follows the existing signed control calls on the S3 port, `/_tierstore/v1/hydrate` and `/_tierstore/v1/release` (`crates/tierstore/src/server/hydrate.rs`: a path outside every bucket, JSON whose unknown fields are ignored); a server without the call answers 404. A read-only key may not flush.
+`POST /_tierstore/v1/flush`, signed as any request, on a node with an outbox, body JSON `{"group": "<name>"}` or `{"prefix": "<prefix>"}`, optional `"level"` (default `hot`) and `"deadline_ms"`. It is a barrier with no object: it answers `200 {"level": ..., "through": <n>}` once every record of the group up to the last one assigned at its arrival has passed the level, and `503` with the count still waiting, and the keys of any kept records, if the deadline passes first or a kept record blocks it (the copier keeps trying). A flush of `{}` covers every group. A flush covers the records of this node's outbox; an application flushes on the node that holds the claim. It follows the existing signed control calls on the S3 port, `/_tierstore/v1/hydrate` and `/_tierstore/v1/release` (`crates/tierstore/src/server/hydrate.rs`: a path outside every bucket, JSON whose unknown fields are ignored); a server without the call answers 404. A read-only key may not flush.
 
 ## 6. The local write
 
@@ -186,7 +187,7 @@ At start the node takes the cache lock, then replays the outbox. For each lane, 
 
 ### 6.5 Hand-over and a process that does not hold the lock
 
-A live update (`docs/design/tierstore-handover.md`) stops the old process's write-behind puts, syncs every lane (so even `page` records are durable), and waits for every copy in flight to answer or be cut before it passes the cache lock; the new process replays. One residual remains: a request the upstream took whose answer never came may still apply after the new process has sent a later record of the same key, so the two land out of order. Every client that retries after a timeout has the same residual today. A barrier or flush waiting in the old process is answered 503 and retried by its client against the new one. A process that does not hold the cache lock answers a write-behind put `503 SlowDown`, since only the outbox's owner may order it.
+A live update (`docs/design/tierstore-handover.md`) stops the old process's write-behind puts, syncs every lane (so even `page` records are durable), and waits for every copy in flight to answer or be cut before it passes the cache lock; the new process replays. One residual remains: a request the upstream took whose answer never came may still apply after the new process has sent a later record of the same key, so the two land out of order. Every client that retries after a timeout has the same residual today. A barrier or flush waiting in the old process is answered 503 and retried by its client against the new one. A process that does not hold the cache lock answers a write-behind put `503 SlowDown`, since only the outbox's owner may order it. The node's id is in the outbox directory, and the new process takes over the old one's claims with their deadlines, so a hand-over keeps them.
 
 ### 6.6 A downgrade
 
@@ -196,7 +197,7 @@ A release before this design warns about the configuration keys it does not know
 
 ### 7.1 Order and parallelism
 
-The copier takes records in sequence order and keeps up to `copy_parallel` (16) copies in flight: a put record becomes an upstream put of its body, read back from its lane (create-only or plain, by the record's write mode and the rule of 4.3), and a delete record an upstream delete. It never runs two records of one key at once and applies them in sequence order, so a put, a delete and a put of one key land upstream in that order. After a put is copied, an object under a `cache = true` prefix is written into the cache as a write-through put's keep is today, and the record passes.
+The copier takes records in sequence order and keeps up to `copy_parallel` (16) copies in flight: a put record becomes an upstream put of its body, read back from its lane (create-only or plain, by the record's write mode and the rule of 4.3), and a delete record an upstream delete. A create-only record is copied with `If-None-Match: *` whatever its claim's generation, since it can only fill an absent key. A plain put or a delete is a compare-and-set: the object carries the record's generation in its metadata, and the copier sends a `HEAD`, then `PUT` with `If-Match` (or `If-None-Match: *` for an absent key) or `DELETE` with `If-Match`; a `HEAD` that shows a higher generation fences the record (write-behind-ownership.md, 5.1 to 5.3). It never runs two records of one key at once and applies them in sequence order, so a put, a delete and a put of one key land upstream in that order. After a put is copied, an object under a `cache = true` prefix is written into the cache as a write-through put's keep is today, and the record passes.
 
 ### 7.2 Retries and refusals
 
@@ -237,15 +238,16 @@ A delete under a prefix open to write-behind, at `page` or `disk`, is itself a r
 
 ### 8.2 On another node
 
-Another node does not know the object exists: it asks its own cache and its upstream, and gets 404 until the copy lands. A peer read from the writer's disk is not offered: the only peer protocol is in the storage tier of [fetch-cache-serve.md](fetch-cache-serve.md), which is proposed and not built, and a peer read would turn one node's loss into failed reads on others. So write-behind gives read-your-writes on the writing node only. A workload that reads across nodes before a copy (a reducer on another node) writes at `hot`, or flushes (5.3) before it publishes the names.
+Another node reads from its cache and its upstream as today. A read that misses there, for a key under a claimed prefix, asks the claim's current and earlier claimants over the peer channel ([write-behind-ownership.md](write-behind-ownership.md), section 9). A claimant answers from its outbox (a live record, or a tombstone as 404) or says it has no record. So a key acknowledged but not yet copied is readable from every node while its writer is up, and a create-only key, which never changes, is always read right. A plain key overwritten on the claimant may be read at its older upstream version on another node until the copy lands. A claimant that does not answer within `peer_read_wait` (1 s) leaves the upstream's 404: an owner's loss costs other nodes a wait, not an error. A listing merges the upstream and the asking node's own index, so a workload that lists another node's writes flushes (5.3) there first.
 
 ## 9. Losses: how they are counted and named
 
-A 404 from the upstream cannot tell "not copied yet" from "lost" from "never written", and nothing on the read path can: the knowledge was on the lost disk. So a node with an outbox must set `[local_cache.outbox] node` and `state_prefix` (the configuration is refused without them when any policy is open to write-behind), and it publishes a **report** to the upstream every `report_interval` (10 s): a create-only object `<state_prefix><node>/report/<n>` with the time, the count, bytes and age of its records that have not passed, the keys of the oldest `report_keys` (10,000) of them, and the keys of records it has lost on a live node or dropped; then it deletes the report before it (create-only writes and deletes work on every upstream, including a hot tier that refuses to replace a key).
+A 404 from the upstream cannot tell "not copied yet" from "lost" from "never written", and nothing on the read path can: the knowledge was on the lost disk. So a node with an outbox must set `[local_cache.outbox] state_prefix` (the configuration is refused without it when any policy is open to write-behind). The node's name is its id, generated into its outbox directory at first start (write-behind-ownership.md, section 13). It publishes a **report** to the upstream when its content has changed, at most every `report_interval` (10 s): a create-only object `<state_prefix>nodes/<node id>/report/<n>` with the time, the count, bytes and age of its records that have not passed, the keys of the oldest `report_keys` (10,000) of them, and the keys of records it has lost on a live node or dropped; then it deletes the report before it (create-only writes and deletes work on every upstream, including a hot tier that refuses to replace a key).
 
-- **A node that is lost.** `tierstore outbox lost <node>` reads its last report, asks the upstream for each named key, and prints those still absent: the acknowledged writes that may be lost. It is at most `report_interval` out of date (writes of the last interval are in no report) and names keys only up to `report_keys`, then gives a count. The same verb releases the node's claims (4.3).
-- **A node that comes back with an empty or different outbox** (a new instance-store disk under the same node name) finds at start that its last report lists records its replay does not have; it logs them, counts them in `tierstore_outbox_lost_records_total`, and writes them to its next report as lost.
+- **A node that is lost.** `tierstore outbox lost <node>` reads its last report, asks the upstream for each named key, and prints those still absent: the acknowledged writes that may be lost. It is at most `report_interval` out of date (writes of the last interval are in no report) and names keys only up to `report_keys`, then gives a count. The verb also removes the node from the `earlier` list of each claim object; its claims need no release, since the application raises their generation when it moves the prefixes (write-behind-ownership.md, 4.4 and 6.1).
+- **A node that comes back with a new disk** is a new node, with a new id; its old id is a lost node, above. **A node whose outbox lacks records** (`page` records cut by a power loss, or a disk restored from an older copy) finds at start that its last report lists records its replay does not have; it logs them, counts them in `tierstore_outbox_lost_records_total`, and writes them to its next report as lost.
 - **A record lost on a live node** (6.2, 7.2, or dropped by the operator, 5.2) is named by key in the log and the report and counted in the same metric.
+- **A record fenced** because a higher generation of its prefix wrote the key (write-behind-ownership.md, 5.3) is kept, never copied or served, named by key in the log and the report, and counted with `why="fenced"`. Only plain puts and deletes are fenced; a create-only record is copied whatever its generation.
 
 A reader learns of a loss only through these: the report under `state_prefix`, the metric and the operator's verb. There is no per-read signal; an application that must know per key reads the answer header of its own put, or writes at `hot`.
 
@@ -267,7 +269,7 @@ On the node's `/metricz`, new families (an additive change to the metrics text):
 | `tierstore_outbox_written_through_total{reason}` | counter | write-behind puts written through: `bytes`, `records`, `age`, `sync_failed`, `not_open` |
 | `tierstore_outbox_barrier_waits_total{outcome}` | counter | barriers and flushes: `passed`, `deadline`, `kept` |
 | `tierstore_outbox_dropped_total{why}` | counter | lane tails cut at replay: `torn` |
-| `tierstore_outbox_lost_records_total{why}` | counter | acknowledged records lost: `sync_failed`, `read_back`, `missing_at_start`, `dropped` |
+| `tierstore_outbox_lost_records_total{why}` | counter | acknowledged records lost: `sync_failed`, `read_back`, `missing_at_start`, `dropped`, `fenced` |
 
 Today `/metricz` carries none of this: a storage node exports read counters only (`crates/tierstore/src/metrics.rs`), and the copy lag that the two-tier reconciler publishes in the hot tier (`_tiering/usage`, field `copy_lag`) is the bytes of keys whose copy failed or that it adopted, not the backlog (`entry_reconciler/usage.rs`, `Tally::lags`). komira-ai/tierstore#542 and komira-ai/tierstore#543 (open) are the two-tier store's own signals; this design does not need them.
 
@@ -309,8 +311,7 @@ Each slice of section 16 adds its tests as Rust tests in the crate it touches. N
 | `a_body_that_fails_is_void_and_invisible` | a client that goes away mid-body leaves a `void` record: no index entry, no copy, the next record follows it |
 | `a_write_behind_put_outside_an_open_prefix_is_answered_at_the_policy_level` | a `disk` header under a prefix with no `writers` is stored upstream before the answer, which says `hot` |
 | `a_write_behind_policy_without_writers_node_is_refused_at_load` | `ack = "page"` and `ack = "disk"` with no `writers`, and `writers = "digest"` or any other value but `"node"`, each refuse the configuration, naming the policy |
-| `a_node_prefix_claimed_by_another_node_does_not_start` | equal and nested prefixes both fail the start naming both nodes; the other claim is unchanged |
-| `node_keys_need_a_state_prefix` | a policy open to write-behind with no `state_prefix` or `node` is refused at load |
+| `node_keys_need_a_state_prefix` | a policy open to write-behind with no `state_prefix`, `claim_segments` or `peer_listen` is refused at load |
 | `a_create_only_node_key_found_upstream_with_other_bytes_is_a_conflict_and_a_plain_one_overwrites` | the create-only copy is kept as a conflict, named by `outbox list --conflicts` and not retried; the plain copy replaces the upstream object |
 | `a_create_only_node_key_found_upstream_with_its_own_bytes_passes_same` | an upstream object with the record's SHA-256 passes `same`; one of equal size and other bytes is a conflict, so the size alone does not decide; one of another size is a conflict with no read of its body |
 | `a_create_only_node_key_gone_before_its_read_back_is_retried` | a `412` and then a `404` on the read-back is a failed attempt retried by 7.2's backoff, not a conflict; the next attempt's put is `created` |
@@ -328,6 +329,7 @@ Each slice of section 16 adds its tests as Rust tests in the crate it touches. N
 | `a_deleted_key_is_not_served_from_the_upstream_before_its_delete_lands` | with the upstream delete held, a `GET` on the node is 404 |
 | `the_records_of_one_key_land_upstream_in_order` | put, delete, put of K land as put, delete, put |
 | `a_listing_on_the_writing_node_shows_its_own_writes` | uncopied keys are listed in key order with the upstream's, tombstoned keys are not |
+| `a_fenced_record_is_named_and_counted` | a plain put of a lower generation whose key a higher generation wrote is in the report and counted `why="fenced"` (the ownership tests are in write-behind-ownership.md, section 12) |
 | `a_lost_node_is_reported_by_key` | with a report written and the outbox then discarded, `outbox lost` prints exactly the reported keys the upstream lacks |
 | `a_node_back_with_an_empty_outbox_reports_what_it_lost` | the start counts the keys of its last report that replay lacks and writes them to the next report |
 | `a_put_with_no_level_is_exactly_todays_put` | with no `[local_cache.outbox]`, and with one but no `ack` and no header: the existing write-through tests pass unchanged; no outbox directory is made |
@@ -337,8 +339,8 @@ Each slice of section 16 adds its tests as Rust tests in the crate it touches. N
 ### 12.2 Compatibility (B8)
 
 - **The lane file** is a new on-disk format, version 1, with a fixture `outbox_lane_v1.bin` described in `docs/stored-formats.md`. `a_lane_v1_fixture_replays` reads it. A later record kind is additive: a reader skips a record whose kind it does not know when its must-understand flag is clear, and keeps it untouched (never copied, never freed) when the flag is set, taking no write-behind puts while such a record is live and naming it in the log; it never drops an acknowledged record. `a_record_of_an_unknown_kind_is_skipped_or_kept_by_its_flag` covers both.
-- **The report and claim objects** are JSON whose unknown fields are kept; `a_report_with_fields_of_a_later_release_reads` and `a_claim_with_fields_of_a_later_release_reads` read fixtures with extra fields.
-- **The previous release on new input**: `the_previous_release_starts_over_a_config_with_the_new_keys` (it warns about `ack`, `writers`, `order`, `upstream_level` and `[local_cache.outbox]` and starts write-through) and `the_previous_release_answers_a_put_with_the_ack_header_as_today` (the header is ignored; the answer has no `x-tierstore-ack`, from which a client knows the level was not applied), in `crates/compat/tests/`.
+- **The report** is JSON whose unknown fields are kept; `a_report_with_fields_of_a_later_release_reads` reads a fixture with extra fields. The claim object and the peer messages are covered in write-behind-ownership.md, section 13.
+- **The previous release on new input**: `the_previous_release_starts_over_a_config_with_the_new_keys` (it warns about `ack`, `writers`, `order`, `claim_segments`, `upstream_level` and `[local_cache.outbox]` and starts write-through) and `the_previous_release_answers_a_put_with_the_ack_header_as_today` (the header is ignored; the answer has no `x-tierstore-ack`, from which a client knows the level was not applied), in `crates/compat/tests/`.
 - **The new release on old input**: `a_put_with_no_level_is_exactly_todays_put` (12.1) is the new release on an old configuration; there is no old outbox to read.
 
 ### 12.3 Why this list is complete
@@ -354,10 +356,11 @@ What this design needs from any fast tier (the hot tier of configuration C, or t
 1. a create-only `PUT` (`If-None-Match: *`) that refuses an existing key with 412: the arbiter of 7.4;
 2. strong read-after-write for `GET`, `HEAD` and listings, so that a copied object is visible to every node at once and a barrier (5.2) means what it says;
 3. `GET`, `HEAD` and `DELETE`; a plain `PUT` that replaces a key, for a plain put under a node's prefix;
-4. room for the claim and report objects of 4.3 and section 9 (create-only writes, deletes and a listing of the claims), under a prefix the operator names;
+4. room for the report objects of section 9 and the claim objects (create-only writes, deletes, and `PUT` with `If-Match`), under a prefix the operator names;
 5. a request price that allows one `PUT` per acknowledged object (and a `HEAD` and a `GET` when a create-only copy finds its key, 7.4), plus one report every `report_interval` (the copier sends no more than that), and, if it is the hot tier of configuration C, whatever its own protocol costs per put (today, under markers, four hot-side requests and a cold `HEAD`: 2.1).
+6. for plain puts and deletes under a claimed prefix, `If-Match` on `PUT` and `DELETE` and user metadata kept on an object, for the fenced copies of write-behind-ownership.md 5.2 (a `HEAD` per such copy besides its write); the claim objects of item 4 need `If-Match` on `PUT` under any policy with `writers = "node"`. A node checks the conditions once at start.
 
-It does not need `If-Match`, multipart or versioning for this design.
+It does not need multipart or versioning for this design.
 
 ## 14. Configuration and wire surface proposed
 
@@ -367,7 +370,8 @@ All additive; nothing exists yet. Every default below is an **estimate** with no
 |---|---|---|
 | `[local_cache.outbox]` | config table | absent: no outbox, today's behaviour; needs `local_cache.write_through = true` |
 | `outbox.path`, `outbox.budget` | config | required in the table |
-| `outbox.node`, `outbox.state_prefix` | config | required when any policy is open to write-behind (section 9) |
+| `outbox.state_prefix` | config | required when any policy is open to write-behind (section 9) |
+| `outbox.peer_*`, `outbox.peer_read_wait`, `outbox.claim_cache`, `policy.claim_segments`, the claim calls | config; the S3 front | write-behind-ownership.md, section 13 |
 | `outbox.high_water`, `outbox.max_records`, `outbox.max_age` | config | 80 percent; 1,000,000; `60s` (7.3) |
 | `outbox.lanes`, `outbox.lane_bytes` | config | 16; `64MiB` (6.1) |
 | `outbox.copy_parallel`, `outbox.retry_min`, `outbox.retry_max` | config | 16; `1s`; `60s` (7.1, 7.2) |
@@ -381,13 +385,13 @@ All additive; nothing exists yet. Every default below is an **estimate** with no
 | `POST /_tierstore/v1/flush` | S3 port | 5.3 |
 | `tierstore outbox list`, `drop`, `lost` | CLI verbs | 7.2, 7.4, section 9 |
 | `tierstore_outbox_*` | `/metricz` | section 10 |
-| lane file v1; report and claim JSON | on disk; in the upstream | 12.2 |
+| lane file v1; report JSON; the claim objects | on disk; in the upstream | 12.2; write-behind-ownership.md, section 13 |
 
 ## 15. Decisions
 
 Choices this page makes, each with its reason:
 
-- **Write-behind only under a prefix one node owns** (owner's decision, 2026-12-03): answering a put once it is on the node's disk is appropriate only where that node alone owns the prefix, so no other writer can collide on it. tierstore is agnostic to the build system, or any other client: it mounts an object store as a file system with caching layers, so it offers no write-behind mode shaped for one kind of client, such as content-addressed keys. `writers = "node"` is therefore the only rule (4.3).
+- **Write-behind only where one node owns the key** (owner's decision, 2026-12-03): answering a put once it is on the node's disk is appropriate only where that node alone owns what it writes, so no other writer can collide on it. Ownership is claimed at run time by the application, at a generation, for nodes that share one configuration, not written into each node's configuration; komira's message broker, whose coordinator already assigns partitions with generations, is its first user (write-behind-ownership.md). tierstore is agnostic to the build system, or any other client: it mounts an object store as a file system with caching layers, so it offers no write-behind mode shaped for one kind of client, such as content-addressed keys. `writers = "node"` is therefore the only rule (4.3).
 - **Level names are tier names** (`hot`, `cold`), not cloud names: they are tierstore's own words for its two tiers (`[hot_store]`, `[cold_store]`); the fast tier is `hot` and the cheap tier `cold`.
 - **A stronger answer instead of a refusal** for `page` and `disk` where they are not allowed: the client asked for at least that durability, and the answer header tells it what it got.
 - **Multipart is never write-behind**: an upload's parts would have to stay in the outbox until completion, and the completion is a commit; one `PUT` up to 256 MiB covers the workloads of 4.2.
@@ -409,16 +413,18 @@ Until slice 8, a policy or header asking `page` or `disk` is refused at load or 
 5. **The server's write and read paths**: puts and deletes into the outbox, reads, ranges and listings from the index (8.1), replay at start, the copier running; behind the refusal.
 6. **Hand-over and the lock**: 6.5, the downgrade steps of 6.6 in the operations doc.
 7. **Back-pressure and a failed sync**: the bounds and the budget of 7.3, the start's budget check, 6.2's failed sync.
-8. **Claims, reports, losses and the operator's verbs; `writers = "node"` enabled**: `node`, `state_prefix`, the claims at start (4.3), plain and create-only copies and the read-back of 7.4, the report, the start-time check of section 9, `outbox list`, `drop` and `lost`, the metrics of section 10, and the operations, configuration and limits docs. The first slice a user can run (a node's own shuffle and spill blocks).
-9. **Order groups, barriers and the flush call**: 5.2 and 5.3.
-10. **Measurement**: the `page`, `disk` and `hot` rows of 2.2 on the farm, as a Buck2 target of a measurement crate of this repository run there (one that reads only the S3 API of the store, not the formats of the build service that writes into it), recorded in `docs/measurements/`.
+8. **Reports, losses and the operator's verbs; `writers = "node"` enabled**: `state_prefix`, plain and create-only copies and the read-back of 7.4, the report (written when changed), fenced records, `writers = "node"` after the claims of write-behind-ownership.md (slices C1 to C4), the start-time check of section 9, `outbox list`, `drop` and `lost`, the metrics of section 10, and the operations, configuration and limits docs. The first slice a user can run (shuffle and spill blocks).
+9. **Order groups, barriers and the flush call**: 5.2 and 5.3, with order per claimable prefix (write-behind-ownership.md, 4.1).
+10. **Measurement**: the `page`, `disk` and `hot` rows of 2.2 on the farm, and an 8 MiB create-only put at `disk` and at `hot` against S3 Standard and Express One Zone (write-behind-ownership.md, 2.2), as a Buck2 target of a measurement crate of this repository run there (one that reads only the S3 API of the store, not the formats of the build service that writes into it), recorded in `docs/measurements/`.
 11. **`cold` through a two-tier upstream**: the proxy's wait for a key's copy and a wake-up of its reconciler (configuration C), and a storage node's `x-tierstore-ack: cold` answer. It changes the proxy and the reconciler, so it gets a short design of its own first (B22).
 
-Slices 1, 2 and 3 are independent of one another; 4 needs none of them; 5 needs 1 to 4; 6, 7 and 9 need 5; 8 needs 5 and 7; 10 needs 8; 11 needs 4.
+The claims are built by slices C1 to C4 of write-behind-ownership.md (section 14.3), which replace the static claims that slice 8 carried before.
+
+Slices 1, 2 and 3 are independent of one another; 4 needs none of them; 5 needs 1 to 4; 6 and 7 need 5; 9 needs 5 and C1; 8 needs 7 and C4; 10 needs 8; 11 needs 4.
 
 ## 17. Open questions
 
-- **Q1.** Is a per-node ownership rule *in front of* the proxy (4.3) acceptable, given that put-without-lock.md declined a write-once mode *inside* it? The recommendation depends on it; option (b) of 4.2 is the alternative.
+- **Q1.** Is an ownership rule *in front of* the proxy (4.3: one node holds the claim on each prefix, write-behind-ownership.md) acceptable, given that put-without-lock.md declined a write-once mode *inside* it? The recommendation depends on it; option (b) of 4.2 is the alternative.
 - **Q2.** Table formats whose commit objects sit under their data prefix (Delta) cannot use sibling policies (5.2). Allow a nested policy that sets only `ack` and `order`, or leave them to the header? Recommendation: the header, until a user asks; section 5.1 is why their commits should not be write-behind in any case.
 - **Q3.** `max_age` 60 s and `high_water` 80% are guesses at a loss window an operator accepts. Should the defaults be stricter (for example 10 s) at the cost of more written-through puts in bursts?
 - **Q4.** Slice 10 measures on the farm only. A run on AWS (an instance-store NVMe volume and a gp3 volume) costs money; until one is run, the `page` and `disk` targets stay estimates.
