@@ -8,7 +8,6 @@
 //! - `handle`: the file handle, the core's inode number and the epoch.
 //! - `fs`: the procedures, on the core. The protocol under it is the `nfsserve` crate (our fork),
 //!   which decodes the RPCs and calls one trait, `NFSFileSystem`.
-//! - `fdcache`: the open cache files of the files read lately.
 //! - `mount`: the mount and unmount commands, behind a runner a test replaces.
 //! - `run`: the start and the leave around it, which the `fs` interface starts and stops (and
 //!   which the tests drive as the loop of a process of its own).
@@ -24,7 +23,6 @@
 mod boot;
 pub(in crate::server) mod config;
 mod error;
-mod fdcache;
 mod fs;
 mod handle;
 mod interface;

@@ -1,6 +1,6 @@
 //! The provider on its socket: the four calls and a refusal over gRPC, the codes and the bound of a
-//! refusal's reason, a tree with no L2 sidecar mounted from its list, and when the socket is bound,
-//! rebound and removed.
+//! refusal's reason, a tree with no L2 sidecar refused, and when the socket is bound, rebound and
+//! removed.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -232,11 +232,12 @@ async fn the_four_calls_are_answered_over_the_socket() {
 }
 
 /// Asserts that a tree whose version 2 list is in the store but whose L2 sidecar (`cas/l2/<id>`) is
-/// not is mounted over the socket from its list: `Mount` answers the source's directory, and a
-/// `Mount` asked again answers the same; the list is read once, and the preparation is counted
-/// once as a missing sidecar and once as a tree placed from its list, and as no refusal.
+/// not is refused over the socket: `Prepare` answers at once, and `Mount` answers
+/// `FAILED_PRECONDITION` with `tree list not supported: missing_sidecar`, as often as it is asked;
+/// the list is never read, the refusal is counted under `missing_sidecar` once for each
+/// preparation, and nothing is placed.
 #[tokio::test]
-async fn a_tree_with_no_sidecar_is_mounted_from_its_list_and_counted() {
+async fn a_tree_with_no_manifest_is_refused_over_the_socket_and_counted() {
     let rig = Rig::new("prov-no-sidecar").await;
     let place = Place::new("prov-no-sidecar");
     let served = Served::start(&rig.provider, &rig.bench.rig.cache, &place.path);
@@ -256,29 +257,22 @@ async fn a_tree_with_no_sidecar_is_mounted_from_its_list_and_counted() {
     let mount = MountRequest {
         source: source("js.1", 0),
     };
-    for _ in 0..2 {
-        let mounted: MountResponse = client.call("Mount", &mount).await.unwrap();
-        assert_eq!(
-            mounted.path,
-            Rig::path_of("js.1", 0).to_string_lossy().into_owned()
-        );
-    }
-    let metricz = rig.bench.rig.cache.metrics();
-    for counted in [
-        "tierstore_list_refused_total{reason=\"missing_sidecar\"} 0\n",
-        "tierstore_list_refused_total{reason=\"v1_list\"} 0\n",
-        "tierstore_l2_sidecar_missing_total 1\n",
-        "tierstore_l2_sidecar_fallback_total 1\n",
-    ] {
-        assert!(metricz.contains(counted), "{counted} in {metricz}");
-    }
-    assert!(
-        rig.bench
-            .store
-            .locate_fs(&Rig::place_of("js.1", 0))
-            .is_some()
+    let refused = client
+        .call::<MountResponse>("Mount", &mount)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.code(), refused.message()),
+        (
+            Code::FailedPrecondition,
+            "tree list not supported: missing_sidecar"
+        )
     );
-    assert_eq!(rig.bench.rig.calls_on(Op::Get, &key), 1);
+    let metricz = rig.bench.rig.cache.metrics();
+    let counted = "tierstore_list_refused_total{reason=\"missing_sidecar\"} 1\n";
+    assert!(metricz.contains(counted), "{metricz}");
+    assert!(rig.bench.store.mount_paths().is_empty());
+    assert_eq!(rig.bench.rig.calls_on(Op::Get, &key), 0);
     served.stop().await;
 }
 
@@ -309,8 +303,8 @@ async fn a_read_only_instance_binds_nothing_until_it_takes_the_lock() {
 }
 
 /// Asserts that a socket that cannot be bound (its directory is not there) is tried again after a
-/// pause, and is bound when the directory is made; and that a halt stops the reads of files the
-/// provider had not begun. The clock is paused and moves when every task waits.
+/// pause, and is bound when the directory is made; and that a halt stops the preparations that had
+/// not begun. The clock is paused and moves when every task waits.
 #[tokio::test(start_paused = true)]
 async fn a_socket_that_cannot_be_bound_is_tried_again() {
     let rig = Rig::new("prov-socket-rebind").await;
@@ -330,6 +324,6 @@ async fn a_socket_that_cannot_be_bound_is_tried_again() {
     )
     .await;
     served.stop().await;
-    assert!(rig.provider.shared.fills.is_closed());
+    assert!(rig.provider.shared.turns.is_closed());
     until("the socket is gone", || !path.exists()).await;
 }

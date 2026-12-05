@@ -1,27 +1,25 @@
-//! The trees of the update check: two small trees made for the purpose, which the update hook's
+//! The tree of the update check: a small tree made for the purpose, which the update hook's
 //! `verify` has the node's mount provider prepare, mount and release, as jobscheduler's agent does
 //! for a job, and whose every file it reads back through the mount (`update_hook/mount_check.rs`).
 //!
-//! The two trees are stored as a client writes a tree today, both forms a store holds:
-//! [`WITH_SIDECAR`] has its version 2 list at `<prefix>l/<id>` and its L2 sidecar at
-//! `<prefix>l2/<id>`, under the node's folder of the objects named by their hash
-//! (`[content_addressed] prefix`, `cas/` by default; [`CheckTree::key_in`]), and
-//! [`WITHOUT_SIDECAR`] has its version 2 list alone (a tree written while its pack's cells were
-//! not known, or before the sidecar). The provider places the first from its sidecar and the
-//! second from its list, so a release that refuses either form of tree fails the check. Their
-//! files lie in one pack, [`pack`], at [`pack_key`]: a key the lists name in their bytes, so the
-//! same under every folder, and an ordinary object (no key under `<prefix>l/` is the pack's),
-//! which only the check's own upstream answers.
+//! The tree is stored as a client writes a tree today: [`WITH_SIDECAR`] has its version 2 list at
+//! `<prefix>l/<id>` and its L2 sidecar at `<prefix>l2/<id>`, under the node's folder of the
+//! objects named by their hash (`[content_addressed] prefix`, `cas/` by default;
+//! [`CheckTree::key_in`]). The provider places it from its sidecar and serves it from the read
+//! path, so a release that refuses such a tree fails the check. (A tree with no sidecar is
+//! refused, so the check has none: it was the second tree of the check while a tree without a
+//! sidecar was placed from its list.) Its files lie in one pack, [`pack`], at [`pack_key`]: a key
+//! the list names in its bytes, so the same under every folder, and an ordinary object (no key
+//! under `<prefix>l/` is the pack's), which only the check's own upstream answers.
 //!
 //! The objects are this module's, never the upstream's: [`CheckUpstream`] answers the reads of
-//! exactly their keys from memory (and that the second tree has no sidecar), and hands every other
-//! call to the upstream unchanged; on a node with a read path, which locates a key the cache does
-//! not hold with a client of the cold store of its own and serves the tree placed from its
-//! manifest from it, [`CheckObjects`] answers the same keys the same way, in front of that client.
-//! So the check reads nothing
-//! from the network and writes nothing to the store. The lists and the sidecar are kept as the
-//! bytes the writers made (`check/*.list`, `check/*.l2`); a test makes them again with the writers
-//! of today (`TreeList::encode_v2`, `tierstore_list::sidecar_from_v2`) and compares.
+//! exactly their keys from memory, and hands every other call to the upstream unchanged; on a node
+//! with a read path, which locates a key the cache does not hold with a client of the cold store
+//! of its own and serves the tree placed from its manifest from it, [`CheckObjects`] answers the
+//! same keys the same way, in front of that client. So the check reads nothing from the network
+//! and writes nothing to the store. The list and the sidecar are kept as the bytes the writers
+//! made (`check/*.list`, `check/*.l2`); a test makes them again with the writers of today
+//! (`TreeList::encode_v2`, `tierstore_list::sidecar_from_v2`) and compares.
 //!
 //! The check's sources are [`AGENT`]'s, a name no agent of jobscheduler has (an agent is named by
 //! its host's id), so a check never touches a job's sources, and nothing sweeps them.
@@ -52,32 +50,34 @@ pub(in crate::server) const RUN: &str = "js.tierstore-verify";
 /// hash is.
 pub(in crate::server) const PACK_PREFIX: &str = "cas/check/";
 
-/// The bytes of the executable file of both trees.
+/// The bytes of the executable file of the tree.
 const TOOL: &[u8] = b"#!/bin/sh\n# tierstore update check: read back through the mount\nexit 0\n";
 
-/// The bytes of the plain file of both trees.
+/// The bytes of the plain file of the tree.
 const DATA: &[u8] = b"tierstore update check: the bytes of a file the provider placed\n";
 
-/// The bytes of `variant` in the tree placed from its sidecar.
+/// The bytes of `variant` in the tree.
 const FROM_SIDECAR: &[u8] = b"placed from its L2 sidecar\n";
 
-/// The bytes of `variant` in the tree placed from its list.
-const FROM_LIST: &[u8] = b"placed from its tree list\n";
+/// The bytes of the file of the check's second tree, which was placed from its list. No tree names
+/// them now; they stay in the pack, so that its bytes, its key and the stored lists are the ones
+/// every release made.
+const RETIRED: &[u8] = b"placed from its tree list\n";
 
 /// The files of the pack, in its order.
-const BLOBS: [&[u8]; 4] = [TOOL, DATA, FROM_SIDECAR, FROM_LIST];
+const BLOBS: [&[u8]; 4] = [TOOL, DATA, FROM_SIDECAR, RETIRED];
 
 /// One tree of the check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::server) struct CheckTree {
-    /// What it is, for the details: `with its L2 sidecar` or `without an L2 sidecar`.
+    /// What it is, for the details: `with its L2 sidecar`.
     pub form: &'static str,
     /// Its source's place among the check's sources.
     pub index: u32,
     /// The bytes of its version 2 list.
     pub list: &'static [u8],
-    /// The bytes of its L2 sidecar, if it has one.
-    pub sidecar: Option<&'static [u8]>,
+    /// The bytes of its L2 sidecar.
+    pub sidecar: &'static [u8],
     /// The bytes of its file `variant`.
     variant: &'static [u8],
 }
@@ -87,21 +87,12 @@ pub(in crate::server) const WITH_SIDECAR: CheckTree = CheckTree {
     form: "with its L2 sidecar",
     index: 0,
     list: include_bytes!("check/with_sidecar.list"),
-    sidecar: Some(include_bytes!("check/with_sidecar.l2")),
+    sidecar: include_bytes!("check/with_sidecar.l2"),
     variant: FROM_SIDECAR,
 };
 
-/// The tree without an L2 sidecar.
-pub(in crate::server) const WITHOUT_SIDECAR: CheckTree = CheckTree {
-    form: "without an L2 sidecar",
-    index: 1,
-    list: include_bytes!("check/without_sidecar.list"),
-    sidecar: None,
-    variant: FROM_LIST,
-};
-
-/// Both trees, in the order the check takes them.
-pub(in crate::server) const TREES: [CheckTree; 2] = [WITH_SIDECAR, WITHOUT_SIDECAR];
+/// The trees of the check, in the order the check takes them.
+pub(in crate::server) const TREES: [CheckTree; 1] = [WITH_SIDECAR];
 
 impl CheckTree {
     /// The key of its list under the folder `content`, `<prefix>l/<id>`: the ref a `Prepare`
@@ -110,8 +101,7 @@ impl CheckTree {
         content.manifest_key(self.list)
     }
 
-    /// The key of its L2 sidecar under the folder `content`, `<prefix>l2/<id>`, whether it has one
-    /// or not.
+    /// The key of its L2 sidecar under the folder `content`, `<prefix>l2/<id>`.
     pub(in crate::server) fn sidecar_key_in(&self, content: &ContentAddressed) -> String {
         content.cell_index_key(&TreeDigest::of(self.list))
     }
@@ -144,7 +134,7 @@ impl CheckTree {
     }
 }
 
-/// The bytes of the pack both trees' files lie in.
+/// The bytes of the pack the tree's files lie in.
 pub(in crate::server) fn pack() -> Vec<u8> {
     BLOBS.concat()
 }

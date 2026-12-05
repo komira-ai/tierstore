@@ -171,7 +171,7 @@ fn one_budget_shared_with_the_local_cache_is_not_summed() {
     let dir = TestDir::under(std::env::temp_dir(), "tscheck-shared");
     let mut settings = cache_settings(&build_node_file(dir.path(), "http://192.0.2.1:9000", ""));
     settings.cache.budget = 185 * GIB;
-    let read = settings.read_path.clone().unwrap();
+    let read = settings.read_path.clone();
     assert!(read.shared);
     assert_eq!(read.root, settings.cache.path);
     let farm = disk(210 * GIB, 200 * GIB);
@@ -184,7 +184,7 @@ fn one_budget_shared_with_the_local_cache_is_not_summed() {
     let above = dir.path().join("above");
     std::fs::create_dir(&above).unwrap();
     let mut closed = settings;
-    closed.read_path.as_mut().unwrap().root = above.join("cache");
+    closed.read_path.root = above.join("cache");
     std::fs::set_permissions(&above, std::fs::Permissions::from_mode(0o500)).unwrap();
     let why = stack::check(&closed, &farm)
         .err()
@@ -219,8 +219,7 @@ fn a_budget_on_its_own_file_system_is_judged_alone() {
 }
 
 /// Asserts that a file system whose size cannot be read, or that reports 0 bytes, is not judged,
-/// and that each says so on stderr, word for word; and that a file without `[cache]` checks
-/// nothing.
+/// and that each says so on stderr, word for word.
 #[test]
 fn a_file_system_of_unknown_size_is_not_judged() {
     let dir = TestDir::under(std::env::temp_dir(), "tscheck-unknown");
@@ -243,7 +242,4 @@ fn a_file_system_of_unknown_size_is_not_judged() {
              read: permission denied; cache.budget is not checked against it\n"
         )
     );
-    let mut without = settings;
-    without.read_path = None;
-    stack::check(&without, &disk(1, 0)).unwrap();
 }

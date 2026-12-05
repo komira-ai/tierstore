@@ -15,23 +15,23 @@
 //! budget = "185GiB"                     # what packs-v2 holds; half of it while digest-v1 files remain
 //! ```
 //!
-//! The read path is a cold store of kind `s3`'s alone: the engine reads the parts of a large
-//! object with ranged GETs that carry `If-Match`, which only that kind is read with. A build node
-//! over another kind (`dir`, `memory`) without the table has none and serves as before; with the
-//! table it is refused. The table is a build node's alone. Both keys are required: `root` an
-//! absolute path, `budget` a size of at least one byte. A key of the table that this release does
-//! not know is warned of and left out (`config_unknown`), as in every table. The releases before
-//! 0.3.225 refuse a file with the table (they refuse a table they do not know), so a host that
-//! may roll back to one of them has no table; a release from 0.3.225 that has no default (one
-//! before this) builds no read path without it.
+//! The table is a build node's alone. A build node's cold store is of kind `s3`, with or without
+//! the table, and a file whose cold store is `memory` or `dir` is refused at load
+//! (`over_upstream`): the engine reads the parts of a large object with ranged GETs that carry
+//! `If-Match`, which only that kind is read with. Both keys are required: `root` an absolute path,
+//! `budget` a size of at least one byte. A key of the table that this release does not know is
+//! warned of and left out (`config_unknown`), as in every table. The releases before 0.3.225
+//! refuse a file with the table (they refuse a table they do not know), so a host that may roll
+//! back to one of them has no table; a release from 0.3.225 that has no default (one before this)
+//! builds no read path without it.
 
 use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use super::super::config::{ConfigError, invalid, require, within};
+use super::super::config::{ConfigError, TierParts, invalid, require, within};
 use super::super::config_units::Size;
-use super::CacheSettings;
+use super::super::local_cache::CacheConfig;
 use crate::server::boot_source::BootSource;
 
 /// The name of the table.
@@ -96,34 +96,33 @@ pub(in crate::server) fn read_path_of(
     }))
 }
 
-/// The settings of the build node `cache` with the read path `read` of its `[cache]` table, checked
-/// against its upstream; without the table, over a cold store of kind `s3`, the read path of the
-/// local cache (see the module).
+/// The read path of a build node whose cold store is `upstream` and whose local cache is `cache`:
+/// `read`, the one of its `[cache]` table, or, without the table, the local cache's (see the
+/// module). A build node reads its cold store with ranged GETs that carry `If-Match`, so the cold
+/// store is of kind `s3` whether or not the file has `[cache]`.
 ///
 /// # Errors
-/// [`ConfigError::Invalid`] naming `cache.root` when there is a `[cache]` table and the cold store
-/// is not of kind `s3`.
+/// [`ConfigError::Invalid`] naming `cold_store.kind` and the kind the file gave, when the cold
+/// store is not of kind `s3`.
 pub(in crate::server) fn over_upstream(
     read: Option<ReadPath>,
-    mut cache: CacheSettings,
-) -> Result<CacheSettings, ConfigError> {
-    let s3 = cache.upstream.spec.starts_with("s3:");
-    if read.is_some() && !s3 {
-        let why = "the new cache reads the cold store with ranged GETs that carry If-Match: it \
-                   needs [cold_store] kind = \"s3\"";
-        return Err(invalid("cache.root", why));
+    upstream: &TierParts,
+    cache: &CacheConfig,
+) -> Result<ReadPath, ConfigError> {
+    let kind = upstream.spec.split(':').next().unwrap_or_default();
+    if kind != "s3" {
+        let why = format!(
+            "a build node reads its cold store with ranged GETs that carry If-Match: it needs \
+             kind = \"s3\", not \"{kind}\""
+        );
+        return Err(invalid("cold_store.kind", why));
     }
-    cache.read_path = match read {
-        Some(read) => Some(read),
-        None if s3 => Some(ReadPath {
-            root: cache.cache.path.clone(),
-            budget: cache.cache.budget,
-            shared: true,
-            boot: BootSource::system(),
-        }),
-        None => None,
-    };
-    Ok(cache)
+    Ok(read.unwrap_or_else(|| ReadPath {
+        root: cache.path.clone(),
+        budget: cache.budget,
+        shared: true,
+        boot: BootSource::system(),
+    }))
 }
 
 #[cfg(test)]

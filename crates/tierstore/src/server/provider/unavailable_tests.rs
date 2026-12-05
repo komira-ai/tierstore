@@ -7,7 +7,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::sources::no_fs;
-use super::testing::{AGENT, MOUNT, READ_ONLY, Rig, settings, sidecar_key_of, source, unavailable};
+use super::testing::{
+    AGENT, MOUNT, READ_ONLY, Rig, read_path, settings, sidecar_key_of, source, unavailable,
+};
 use super::{Provider, ProviderError};
 use crate::Op;
 use crate::server::local_cache::LocalCache;
@@ -122,7 +124,8 @@ async fn a_mount_past_its_wait_counts_not_ready() {
 #[tokio::test]
 async fn a_mount_of_a_source_not_prepared_here_counts_so() {
     let bench = Bench::new("prov-unavail-here").await;
-    let provider = Provider::with(bench.store.clone(), bench.rig.cache.clone(), settings());
+    let _served = read_path(&bench.rig.cache, "prov-unavail-here-served");
+    let provider = Provider::over(bench.store.clone(), bench.rig.cache.clone(), settings());
     let answer = provider.mount(source("js.1", 0)).await.unwrap_err();
     assert_eq!(unavailable(answer), "the source is not prepared here");
     assert_eq!(counted(&bench.rig.cache), only("not_prepared_here", 1));
@@ -194,7 +197,12 @@ async fn a_release_and_a_sweep_the_store_cannot_make_count_not_released() {
     rig.mounted("js.1", 0).await;
     let holder = rig.bench.rig.locked();
     let waiting = rig.bench.rig.locked();
-    let provider = Provider::with(Bench::reopen(waiting.clone()), waiting.clone(), settings());
+    let store = Bench::reopen(waiting.clone());
+    let provider = Provider::with(
+        store,
+        (waiting.clone(), rig.served.trees.clone()),
+        settings(),
+    );
     assert!(provider.release(source("js.1", 0)).is_err());
     assert!(provider.sweep(AGENT, &[], &[]).is_err());
     assert_eq!(counted(&waiting), only("not_released", 2));

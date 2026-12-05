@@ -9,8 +9,9 @@
 //!   its size, the `ETag` its SHA-256 (quoted hex), `Last-Modified` the time the placement was
 //!   made, and `x-amz-meta-mode` its mode in four octal digits (`4755`). A `Range` is served as for
 //!   an object, and so are the conditions (`If-Match` and the rest) and the `response-*`
-//!   overrides. The bytes are a span of a pack in the cache, filled from the upstream (whole, and
-//!   checked against the file's SHA-256) by the first read that does not find them there.
+//!   overrides. The bytes are the file's range of its pack, read as the front reads any object
+//!   (from `obj/`, or through the fetch engine for a large pack) and hashed as they stream: a pack
+//!   whose bytes are not the file's ends the body with an error.
 //! - A symbolic link is an object of no bytes, its `ETag` the SHA-256 of nothing, with
 //!   `x-amz-meta-symlink-target` its target (each byte that is not printable ASCII, and `%`,
 //!   written `%XX`).
@@ -26,12 +27,6 @@
 //! A placement that ends between the lookup and the answer leaves an ordinary key: the request is
 //! then answered as one.
 
-use std::fs::File;
-use std::io;
-use std::os::unix::fs::FileExt as _;
-use std::path::Path;
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt as _, stream};
@@ -43,15 +38,11 @@ use crate::{Backend, Error, Listed, Meta, ReadBody, TreeDigest, Window};
 use super::{asked, conditional, object_headers, overridden, overrides, read_answer};
 use crate::server::Server;
 use crate::server::listing::Keys;
-use crate::server::local_cache::RangeError;
 use crate::server::local_cache::trees::{
-    FetchError, Located, OpenFile, ReadError, ReadHold, Resolved, TreeStore,
+    FetchError, Located, OpenFile, ReadError, Resolved, TreeStore,
 };
 use crate::server::reply::{Answer, S3Error, answer};
 use crate::server::request::{Query, Target, header};
-
-/// The most bytes read from a pack's file at a time for a response.
-pub(super) const CHUNK: u64 = 1 << 20;
 
 /// The refusal of a write under a placement.
 pub(in crate::server) fn read_only() -> S3Error {
@@ -99,25 +90,14 @@ pub(super) fn unanswered(key: &str, error: ReadError) -> Option<S3Error> {
     }
 }
 
-/// The answer to a read whose bytes could not be filled: `503 SlowDown` for what a retry can
-/// mend (the cache busy, read-only, full or changed under the fill, the upstream failing), and
-/// `500 InternalError` for a source that does not hold the file's bytes.
-pub(super) fn unfilled(key: &str, error: &RangeError) -> S3Error {
-    let retry = match error {
-        RangeError::Upstream(status) => *status >= 500,
-        RangeError::Busy
-        | RangeError::ReadOnly
-        | RangeError::NoSpace
-        | RangeError::Io
-        | RangeError::Changed
-        | RangeError::Aborted => true,
-        RangeError::NotKept
-        | RangeError::Empty
-        | RangeError::Past
-        | RangeError::Mismatch
-        | RangeError::Short => false,
-    };
-    if retry {
+/// The answer to a read of a file's bytes from its pack that was refused: `503 SlowDown` for what
+/// a retry can mend (the cache full or busy, the upstream or the engine not answering), and `500
+/// InternalError` for a pack that is not there or that the upstream refuses.
+pub(super) fn unread(key: &str, error: &Error) -> S3Error {
+    if matches!(
+        error,
+        Error::Unavailable(_) | Error::SlowDown(_) | Error::Full(_)
+    ) {
         return slow_down();
     }
     S3Error::from(Error::Other(format!(
@@ -125,47 +105,14 @@ pub(super) fn unfilled(key: &str, error: &RangeError) -> S3Error {
     )))
 }
 
-/// `503 SlowDown`: the bytes are not in the cache and cannot be had now.
+/// `503 SlowDown`: the bytes cannot be had now.
 fn slow_down() -> S3Error {
     let text = "The bytes of this tree file could not be fetched now; retry after a moment.";
     S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", text).with("retry-after", "1")
 }
 
-/// `len` bytes of the file at `path` from `offset`, a chunk at a time, holding `hold` until the
-/// last is given or the body is dropped.
-pub(super) fn span_body(
-    path: &Path,
-    offset: u64,
-    len: u64,
-    hold: ReadHold,
-) -> io::Result<ReadBody> {
-    let file = Arc::new(File::open(path)?);
-    let start = (file, offset, offset + len, hold);
-    let body = stream::try_unfold(start, |(file, at, end, hold)| async move {
-        if at >= end {
-            return Ok(None);
-        }
-        let len = (end - at).min(CHUNK);
-        let reading = Arc::clone(&file);
-        let read = crate::blocking::work(move || {
-            // `len` is at most a chunk, which memory holds.
-            let mut bytes = vec![0; usize::try_from(len).unwrap_or(usize::MAX)];
-            reading
-                .read_exact_at(&mut bytes, at)
-                .map(|()| Bytes::from(bytes))
-        })
-        .await;
-        let bytes = read
-            .map_err(io::Error::other)
-            .and_then(std::convert::identity)
-            .map_err(|why| Error::Other(format!("reading a tree file: {why}")))?;
-        Ok(Some((bytes, (file, at + len, end, hold))))
-    });
-    Ok(body.boxed())
-}
-
 /// The bytes `[start, start + len)` of the file `open` gives; none if the placement ended.
-pub(super) fn file_body(
+pub(super) async fn file_body(
     key: &str,
     open: Result<OpenFile, FetchError>,
     start: u64,
@@ -175,15 +122,9 @@ pub(super) fn file_body(
         Ok(open) => open,
         Err(FetchError::Read(error)) => return unanswered(key, error).map_or(Ok(None), Err),
         Err(FetchError::NotAFile(_)) => return Err(no_such_key(key)),
-        Err(FetchError::Fill(error)) => return Err(unfilled(key, &error)),
-        Err(FetchError::Lost) => return Err(slow_down()),
     };
-    let Some(span) = open.span else {
-        return Ok(Some(stream::empty().boxed()));
-    };
-    let body = span_body(&span.path, span.offset + start, len, open.hold);
-    // The cache's file went between the fill and the open: it was evicted or replaced.
-    body.map(Some).map_err(|_| slow_down())
+    let body = open.body(start, len).await;
+    body.map(Some).map_err(|error| unread(key, &error))
 }
 
 impl Server {
@@ -226,7 +167,7 @@ impl Server {
     ///
     /// # Errors
     /// `404 NoSuchKey` for a directory or a path not in the tree; a failed condition or range as
-    /// for an object; what [`unfilled`] says of a fill that failed.
+    /// for an object; what [`unread`] says of a pack that could not be read.
     pub(in crate::server) async fn read_placed(
         &self,
         parts: &Parts,
@@ -309,8 +250,8 @@ impl Server {
             Window::Unsatisfiable => return Err(S3Error::invalid_range(size)),
         };
         let bytes = if shown.file && size > 0 {
-            let open = store.open_file(&located.placement, &located.path).await;
-            let Some(read) = file_body(key, open, start, len)? else {
+            let open = store.open_file(&located.placement, &located.path);
+            let Some(read) = file_body(key, open, start, len).await? else {
                 return Ok(None);
             };
             read

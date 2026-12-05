@@ -3,7 +3,6 @@
 //! into bytes given back with the last of them, a blocking take, and the two families.
 
 use std::sync::Arc;
-use std::sync::mpsc;
 
 use futures::FutureExt as _;
 
@@ -207,31 +206,6 @@ async fn a_buffer_shows_and_compares_as_its_bytes_read() {
     assert_eq!(buf, [1, 2, 3]);
     assert_eq!(buf, vec![1, 2, 3]);
     assert_ne!(buf, [1, 2, 3, 9]);
-}
-
-/// Asserts that a blocking take on a thread of its own waits while the pool has no buffer free,
-/// is counted, and returns once one is given back.
-#[test]
-fn a_blocking_take_waits_on_its_thread_for_a_buffer() {
-    let pool = ReadBuffers::new(1);
-    let held = pool.take_blocking();
-    let (tx, rx) = mpsc::channel();
-    let taker = std::thread::spawn({
-        let pool = Arc::clone(&pool);
-        move || {
-            let mut buf = pool.take_blocking();
-            buf.fill(1);
-            tx.send(buf.len()).unwrap();
-        }
-    });
-    while pool.waits() == 0 {
-        std::thread::yield_now();
-    }
-    assert!(rx.try_recv().is_err());
-    drop(held);
-    assert_eq!(rx.recv().unwrap(), 1);
-    taker.join().unwrap();
-    assert_eq!((pool.in_use(), pool.waits()), (0, 1));
 }
 
 /// Asserts that the permits of a closed semaphore, which the pool never closes, are waited for

@@ -79,7 +79,6 @@ impl Rig {
                 image: open_image(v2.clone()),
                 at: vec![fs_at("jobs")],
                 ttl: None,
-                ready: false,
                 staged: None,
             })
             .expect("placed");
@@ -410,11 +409,11 @@ async fn a_served_read_that_outwaits_the_patience_is_jukebox_and_the_next_answer
 }
 
 /// Asserts that a file of a tree whose L2 list is known but whose session was never opened (a
-/// tree prepared with `prepare_prefetch = "none"`, not yet mounted) is read through the cache, as
-/// a tree with no L2 sidecar is: its bytes come from the cache, with no entry of the read path's
-/// store opened and no wait on the engine.
+/// tree prepared with `prepare_prefetch = "none"`, not yet mounted) is `NFS3ERR_IO` to read: the
+/// file of a tree is read only through a session, and the cache is not asked for its bytes, with no
+/// entry of the read path's store opened and no wait on the engine.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_of_a_tree_with_no_open_session_is_read_through_the_cache() {
+async fn a_file_of_a_tree_with_no_open_session_is_nfs3err_io() {
     let live = Live::new("nfs-engine-no-session").await;
     let served = Served::in_process("nfs-engine-no-session-served", 1 << 30, 1 << 40);
     assert!(live.cache.serve_trees(served.trees.clone()));
@@ -429,9 +428,8 @@ async fn a_file_of_a_tree_with_no_open_session_is_read_through_the_cache() {
     for part in ["jobs", "bin", "tool"] {
         here = fs.lookup(here, &part.as_bytes().into()).await.unwrap();
     }
-    let (data, eof) = fs.read(here, 0, 4096).await.unwrap();
-    assert_eq!(data, live.bench.pack.content(0));
-    assert!(eof);
+    assert!(is_io(&fs.read(here, 0, 4096).await.unwrap_err()));
     assert!(served.store.packs().is_empty());
     assert!(served.engine.waits().is_empty());
+    assert_eq!(fills(&live.cache), 0);
 }

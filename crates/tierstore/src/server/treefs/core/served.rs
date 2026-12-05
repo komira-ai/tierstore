@@ -2,14 +2,15 @@
 //! preparation read its L2 sidecar on a node whose cache has the read path. Its namespace is the
 //! placed tree's, as for any placement (`core/placed.rs`), for the FUSE front and the NFS front
 //! alike: lookups, attributes and listings are answered from it. Its files are read through the
-//! tree's session, never through the cache:
+//! tree's session, and only through it: the core holds no bytes of a file, and a file of a tree
+//! with no session fails to open (`EIO`, said on stderr):
 //!
 //! - the FUSE front (Linux): an open of one of its files is answered with a handle that names the
 //!   tree's session and the file's index, with no request of the cache, and the frontend reads the
 //!   file through the session (`node_fs.rs`), never through [`Core::read`];
 //! - the NFS front (macOS), which opens nothing: a READ of the file finds its session and index by
-//!   its inode ([`Core::served_file`]) and reads through the session (`nfs/fs.rs`), never through
-//!   [`Core::blob_file`].
+//!   its inode ([`Core::served_file`]) and reads through the session (`nfs/fs.rs`); a file whose
+//!   tree has no session is `NFS3ERR_IO`.
 //!
 //! The file's index in the session's tree is its index in the placed tree: the placed tree is the
 //! version 2 projection of the same L2 list, whose entries are the L2 list's, byte for byte.
@@ -23,9 +24,11 @@ use crate::server::local_cache::served::Session;
 use crate::server::treefs::ino;
 use crate::tree_manifest::EntryKind;
 
-#[cfg(target_os = "linux")]
-use super::Handle;
+#[cfg(any(target_os = "linux", test))]
+use super::said::{Failing, path_of};
 use super::{Core, Loaded};
+#[cfg(any(target_os = "linux", test))]
+use super::{Errno, Handle};
 
 /// An open file of a tree served from the read path.
 pub(in crate::server::treefs) struct Served {
@@ -61,6 +64,45 @@ impl Core {
             node: NodeIndex(u64::from(index)),
             ino,
         })
+    }
+
+    /// The handle of an open of the entry `index` of `loaded`, the tree `number` (inode `ino`): a
+    /// file of no bytes reads nothing, a file of a tree served from the read path names the
+    /// tree's session, and any other file with bytes is `EIO`, said on stderr once in
+    /// `SAY_EVERY_MS` for the tree: the core has no other way to read a file.
+    ///
+    /// # Errors
+    /// [`Errno::NoEnt`] for an index the tree lacks, [`Errno::IsDir`] for a directory,
+    /// [`Errno::Inval`] for a link, [`Errno::Io`] for a file of a tree with no session.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn file_handle(
+        &self,
+        loaded: &Loaded,
+        (number, index): (u64, u32),
+        ino: u64,
+    ) -> Result<Handle, Errno> {
+        let entry = loaded.tree.entry(index).ok_or(Errno::NoEnt)?;
+        match &entry.kind {
+            EntryKind::Dir { .. } => Err(Errno::IsDir),
+            EntryKind::Symlink { .. } => Err(Errno::Inval),
+            EntryKind::File { size: 0, .. } => Ok(Handle::Empty),
+            EntryKind::File { .. } => {
+                #[cfg(target_os = "linux")]
+                if let Some(served) = self.served(loaded, index, ino) {
+                    return Ok(Handle::Served(served));
+                }
+                self.say_failed((number, Failing::Open), Some(&loaded.digest), &|| {
+                    format!(
+                        "tierstore fs: cannot open {} in the tree {} (number {number}): the tree \
+                         has no session of the read path, and the files of a tree are read only \
+                         through one",
+                        path_of(&loaded.tree, index),
+                        loaded.digest,
+                    )
+                });
+                Err(Errno::Io)
+            }
+        }
     }
 
     /// The session and the file's index of the inode `ino` of a file, if it has bytes and its tree

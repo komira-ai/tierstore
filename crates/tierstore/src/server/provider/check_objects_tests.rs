@@ -1,6 +1,5 @@
 //! [`CheckObjects`]: the update check's objects located and read from memory in front of the read
-//! path's upstream, the manifest of the tree without one a definitive miss, and every other key
-//! handed to the upstream.
+//! path's upstream, and every other key handed to the upstream.
 
 use std::sync::Arc;
 
@@ -13,7 +12,7 @@ use tierstore_fetch_api::upstream::{
 };
 use tierstore_format::ids::Generation;
 
-use super::check::{CheckObjects, CheckUpstream, WITH_SIDECAR, WITHOUT_SIDECAR, pack, pack_key};
+use super::check::{CheckObjects, CheckUpstream, WITH_SIDECAR, pack, pack_key};
 use crate::server::local_cache::large::upstream::{STORE, generation_of, whole};
 use crate::{Backend as _, ContentAddressed, MemoryBackend};
 
@@ -40,17 +39,12 @@ async fn bytes_of(response: PartResponse) -> Result<Vec<u8>, UpstreamError> {
     Ok(bytes)
 }
 
-/// The check's objects that are there: each key with its bytes (the pack, both lists, the one
-/// manifest).
+/// The check's objects: each key with its bytes (the pack, the list, the manifest).
 fn present() -> Vec<(String, Vec<u8>)> {
     vec![
         (pack_key(), pack()),
         (WITH_SIDECAR.key(), WITH_SIDECAR.list.to_vec()),
-        (WITHOUT_SIDECAR.key(), WITHOUT_SIDECAR.list.to_vec()),
-        (
-            WITH_SIDECAR.sidecar_key(),
-            WITH_SIDECAR.sidecar.unwrap().to_vec(),
-        ),
+        (WITH_SIDECAR.sidecar_key(), WITH_SIDECAR.sidecar.to_vec()),
     ]
 }
 
@@ -61,8 +55,8 @@ async fn tagged_generation(key: &str) -> Generation {
     generation_of(&up.head(key).await.unwrap().tag)
 }
 
-/// Asserts that a `locate` of each of the check's objects that is there (the pack, both lists,
-/// the one manifest) is found with its size, one source (the whole of it) and the generation of
+/// Asserts that a `locate` of each of the check's objects (the pack, the list, the manifest) is
+/// found with its size, one source (the whole of it) and the generation of
 /// the tag the node's [`CheckUpstream`] gives it, and that its parts (a range inside it, its last
 /// byte, the whole of it) are its bytes of that generation, though the upstream under it holds
 /// nothing and is never asked. Catches a read path that asks the cold store for the check's
@@ -94,30 +88,6 @@ async fn the_check_objects_are_located_and_read_from_memory() {
             assert_eq!(read, bytes[start..end], "{key}");
         }
     }
-    assert!(inner.locates().is_empty(), "{:?}", inner.locates());
-    assert!(inner.gets().is_empty(), "{:?}", inner.gets());
-}
-
-/// Asserts that the manifest of the tree without one is a definitive miss to `locate` and
-/// `NotFound` to a part, as the cold store answers a key it does not hold, without asking the
-/// upstream. Catches a tree without a manifest that is found to have one, or whose absence is
-/// asked of the network.
-#[tokio::test]
-async fn the_manifest_of_the_tree_without_one_is_a_definitive_miss() {
-    let inner = Arc::new(FakeUpstream::new());
-    let up = CheckObjects::new(inner.clone(), &ContentAddressed::default());
-    let key = WITHOUT_SIDECAR.sidecar_key();
-    let located = up.locate(&PackKey(key.clone())).await.unwrap();
-    assert_eq!(located, Located::DefinitiveMiss);
-    let refused = up
-        .get(part(&key, Generation([1; 16]), 0, 1))
-        .await
-        .unwrap_err();
-    let expected = UpstreamError::NotFound {
-        key: PackKey(key),
-        device: STORE,
-    };
-    assert_eq!(refused, expected);
     assert!(inner.locates().is_empty(), "{:?}", inner.locates());
     assert!(inner.gets().is_empty(), "{:?}", inner.gets());
 }
@@ -164,7 +134,7 @@ async fn a_part_of_another_generation_or_not_within_the_object_is_refused() {
 /// Asserts that every other key goes to the upstream unchanged: a job's pack is located and read
 /// from it, a key that is the check's pack key and one more character is the upstream's
 /// definitive miss, and a report on any key but the check's reaches it, while a report on one of
-/// the check's keys (an object there, or the absent manifest) is dropped. Catches a front that
+/// the check's keys (the pack, the manifest) is dropped. Catches a front that
 /// answers or hides a job's objects.
 #[tokio::test]
 async fn every_other_key_goes_to_the_upstream() {
@@ -197,7 +167,7 @@ async fn every_other_key_goes_to_the_upstream() {
 
     let source = whole(size);
     let range = ByteRange { offset: 0, len: 1 };
-    for check in [pack_key(), WITHOUT_SIDECAR.sidecar_key()] {
+    for check in [pack_key(), WITH_SIDECAR.sidecar_key()] {
         up.report(&PackKey(check), &source, range, Report::Bitrot)
             .await;
     }

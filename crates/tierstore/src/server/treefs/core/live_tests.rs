@@ -1,4 +1,4 @@
-//! The announcement of a start (`pins-live`, `places-live`): sent by a thread of its own, asked
+//! The announcement of a start (`places-live`): sent by a thread of its own, asked
 //! again until the node's cache answers (it waits for the write role), before every request that
 //! changes what the node holds for the mount, and never by a process whose successor is taking
 //! over. The announcement is seen in the tree store: the hold of the mount on a placement that the
@@ -76,7 +76,6 @@ fn core_over(live: &Live, pause: Arc<dyn Fn(Duration) + Send + Sync>) -> Arc<Cor
         live.core.settings().clone(),
         asks,
         TreeTable::open(&live.runtime).unwrap(),
-        &live.runtime,
     ))
 }
 
@@ -190,7 +189,7 @@ async fn a_request_that_finds_the_cache_read_only_fails_and_the_announcement_sta
             .unwrap();
     assert_eq!(looked, Err(Errno::Io));
     assert_eq!(settled, Err(AskError::ReadOnly));
-    // The end of a tree of manifests (`unpin`) and of a placement (`unplace`) is not sent either.
+    // The end of a tree that holds nothing and of a placement (`unplace`) is not sent either.
     let letting = Arc::clone(&core);
     let placement = key_of(created.placement.as_str(), "jobs/1f3a/root").unwrap();
     tokio::task::spawn_blocking(move || {
@@ -227,6 +226,63 @@ async fn a_held_core_sends_no_announcement_until_the_hold_is_let_go() {
     })
     .await;
     live.on_core(|core| core.settled().unwrap()).await;
+}
+
+/// Asserts that the thread of a core whose successor is taking over rests after a try that finds
+/// the hold on, with nothing sent (the hold of the earlier start is not ended), and that once the
+/// hold is let go its next try sends the announcement.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_thread_of_a_held_core_rests_and_sends_once_the_hold_is_let_go() {
+    let live = Live::new("tfs-live-rests").await;
+    let created = held_placement(&live);
+    let (entering, entered) = mpsc::channel::<()>();
+    let (go, resting) = mpsc::channel::<()>();
+    let resting = Mutex::new(resting);
+    let pause = Arc::new(move |_: Duration| {
+        let _ = entering.send(());
+        // The thread rests until the test lets it go on, or ends.
+        let _ = resting.lock().unwrap().recv();
+    });
+    let core = core_over(&live, pause);
+    core.hold(true);
+    core.tell_live_later().unwrap();
+    let rested = tokio::task::spawn_blocking(move || entered.recv());
+    within("the thread rested while the hold was on", rested)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held(&live, &created), 1);
+    core.hold(false);
+    go.send(()).unwrap();
+    until("the announcement ends the hold", || {
+        held(&live, &created) == 0
+    })
+    .await;
+}
+
+/// Asserts that requests that find the announcement being sent, when that attempt fails (the cache
+/// stays read-only), are all answered with its failure, `ReadOnly`, and that the hold of the
+/// earlier start is not ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_that_wait_for_an_announcement_that_fails_take_its_failure() {
+    let live = Live::in_process_with("tfs-live-failed", read_only, SHORT).await;
+    let created = held_placement(&live);
+    let watching = live.cache.mode_watchers();
+    live.core.tell_live_later().unwrap();
+    until("the announcement waits for the write role", || {
+        live.cache.mode_watchers() > watching
+    })
+    .await;
+    let waiting: Vec<_> = (0..3)
+        .map(|_| {
+            let core = Arc::clone(&live.core);
+            tokio::task::spawn_blocking(move || core.settled())
+        })
+        .collect();
+    for waiter in waiting {
+        assert_eq!(waiter.await.unwrap(), Err(AskError::ReadOnly));
+    }
+    assert_eq!(held(&live, &created), 1);
 }
 
 /// Asserts that the sending of the announcement ends when the core is gone, with nothing sent: the

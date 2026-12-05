@@ -1,5 +1,5 @@
 //! The bound on the trees in memory that nothing holds (`MOST_IDLE_TREE_BYTES`), and what the
-//! mount tells the node of it and of the bounds of a tree's spans and pins (`core/loaded.rs`).
+//! mount tells the node of it (`core/loaded.rs`).
 //!
 //! A tree is *idle* here when no run and no lookup has it attached and no request is in flight on
 //! it: the map of the trees and the look hold it, and nothing else. The heap bytes of the idle
@@ -24,7 +24,6 @@ use std::sync::{Arc, MutexGuard, TryLockError};
 
 use crate::server::local_cache::fs_holders::Holder;
 
-use super::loaded::{MOST_PINNED, MOST_SPANS};
 use super::memory::Gone;
 use super::{Core, Loaded, locked};
 
@@ -122,42 +121,25 @@ impl Core {
         self.finish_trim(gone)
     }
 
-    /// The heap bytes of the idle trees now, and the most spans and the most pins any tree in
-    /// memory holds.
-    fn tree_memory(&self) -> (u64, usize, usize) {
+    /// The heap bytes of the idle trees now.
+    fn tree_memory(&self) -> u64 {
         let all = self.trees.all();
-        let idle: u64 = self
-            .idle_trees(&all)
+        self.idle_trees(&all)
             .iter()
             .map(|(_, loaded)| loaded.tree.heap_bytes())
-            .sum();
-        let spans = all.iter().map(|(_, loaded)| loaded.span_count()).max();
-        let pins = all.iter().map(|(_, loaded)| loaded.pinned.len()).max();
-        (idle, spans.unwrap_or(0), pins.unwrap_or(0))
+            .sum()
     }
 
     /// Tells the node the heap bytes of the idle trees against their bound and the trees taken
-    /// out for it, and the most spans and pins one tree holds against theirs with those not kept
-    /// (`local_cache/fs_holders.rs`).
+    /// out for it (`local_cache/fs_holders.rs`).
     pub(super) fn report_tree_memory(&self) {
-        let (idle, spans, pins) = self.tree_memory();
-        let counts = &self.trees.counts;
+        let idle = self.tree_memory();
         let cap = usize::try_from(self.trees.idle_cap()).unwrap_or(usize::MAX);
         let idle = usize::try_from(idle).unwrap_or(usize::MAX);
         self.report_holder(
             Holder::IdleTreeBytes,
             (idle, cap),
-            counts.evicted.load(Ordering::Acquire),
-        );
-        self.report_holder(
-            Holder::TreeSpans,
-            (spans, MOST_SPANS),
-            counts.spans_skipped.load(Ordering::Acquire),
-        );
-        self.report_holder(
-            Holder::TreePins,
-            (pins, MOST_PINNED),
-            counts.pins_skipped.load(Ordering::Acquire),
+            self.trees.counts.evicted.load(Ordering::Acquire),
         );
     }
 }

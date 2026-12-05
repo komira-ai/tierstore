@@ -1,9 +1,9 @@
 //! The time of each OPEN and the count of the OPENs waiting (`core/opens.rs`), as the FUSE frontend
-//! makes them: an OPEN answered on the reader is `cached`, one parked that asked the node for its
-//! bytes `filled`, one refused `error`, each in the bucket of the time from its arrival to its
-//! answer on the core's clock; the opens parked are counted as waiting until each is answered,
-//! whatever its answer and whether or not the kernel took it; the report of the counts reaches the
-//! node's cache, which renders them.
+//! makes them: an OPEN answered on the reader and one parked (the tree of its file is not in memory
+//! and is read first) are `cached`, no open asks the node for its bytes, one refused is `error`,
+//! each in the bucket of the time from its arrival to its answer on the core's clock; the opens
+//! parked are counted as waiting until each is answered, whatever its answer and whether or not
+//! the kernel took it; the report of the counts reaches the node's cache, which renders them.
 
 use std::time::Duration;
 
@@ -44,113 +44,133 @@ fn spans(ms: u64, bucket: usize, count: u64) -> Spans {
     Spans { ms, buckets }
 }
 
-/// The digest of the blob of `include/a.h`.
-fn header_blob() -> String {
-    sha(b"int a;")
+/// Takes the tree of the wire out of memory (its attachment ends with no lookup counted), so that
+/// an open of a file of it is parked, and holds the reads of manifests at the upstream until the
+/// test lets them through.
+fn unload_and_gate(wire: &Wire) {
+    wire.rig.core.detach_tree(1);
+    assert_eq!(wire.rig.core.trees_in_memory(), 0);
+    wire.rig.upstream.gate_manifests();
 }
 
-/// Asserts each kind through the frontend, each in its exact bucket: an empty file and a cached
-/// one opened on the reader are `ok` and `cached` in the first bucket; a directory refused at once
-/// is `error` and `cached`; a parked open whose fill the node answers after 30 ms is `ok` and
-/// `filled` in the bucket up to 0.05 s; one whose fill fails after 7 s is `error` and `filled` in
-/// the bucket up to 10 s. The clock moves only while a fill is held, so every span is exact.
+/// Asserts each kind through the frontend, each in its exact bucket: an empty file opened on the
+/// reader is `ok` and `cached` in the first bucket; a directory refused at once is `error` and
+/// `cached`; an open of a file of a tree that is not in memory is parked, and answered once the tree
+/// is read: after 30 ms it is `ok` and `cached` in the bucket up to 0.05 s. No open is `filled`: no
+/// open asks the node for the bytes of its file. The clock moves only while the read of the tree is
+/// held, so every span is exact.
 #[test]
 fn each_open_is_counted_by_outcome_and_source_in_the_bucket_of_its_span() {
     let wire = Wire::new("nodefs-opens-kinds");
     assert_eq!(wire.error(op::OPEN, node(EMPTY), &open_in(0)), 0);
     let isdir = reads(rustix::io::Errno::ISDIR);
     assert_eq!(wire.error(op::OPEN, node(BIN), &open_in(0)), isdir);
-    wire.rig.upstream.gate_verb("fill");
+    unload_and_gate(&wire);
     let device = Arc::new(Recorder::default());
-    assert_eq!(hand(&wire, op::OPEN, node(TOOL), &device), Handled::Parked);
-    wire.rig.upstream.wait_for_verb("fill", 1);
+    assert_eq!(hand(&wire, op::OPEN, node(EMPTY), &device), Handled::Parked);
+    wire.rig.upstream.wait_for_manifest_fills(1);
     wire.rig.clock.advance(Duration::from_millis(30));
-    wire.rig.upstream.permit_verb("fill", 1);
+    wire.rig.upstream.permit_manifests(1_000);
     until(|| wire.fs.parked() == 0);
-    let _ = locked(&wire.rig.upstream.failing).insert(header_blob(), "upstream 404".to_owned());
-    assert_eq!(hand(&wire, op::OPEN, node(A_H), &device), Handled::Parked);
-    wire.rig.upstream.wait_for_verb("fill", 2);
-    wire.rig.clock.advance(Duration::from_millis(7_000));
-    wire.rig.upstream.permit_verb("fill", 1);
-    until(|| wire.fs.parked() == 0);
-    // `bin/tool` is in the cache now, and pinned for the tree: answered on the reader.
-    assert_eq!(hand(&wire, op::OPEN, node(TOOL), &device), Handled::Done);
     let errors: Vec<i32> = locked(&device.0).iter().map(|reply| reply.error).collect();
-    assert_eq!(errors, [0, reads(rustix::io::Errno::IO), 0]);
+    assert_eq!(errors, [0]);
+    let mut cached = spans(30, 5, 1);
+    cached.buckets[0] = 1;
+    let want = Opens {
+        mount: "mount-1".to_owned(),
+        process: u64::from(std::process::id()),
+        waiting: 0,
+        spans: [cached, spans(0, 0, 0), spans(0, 0, 1), spans(0, 0, 0)],
+    };
+    assert_eq!(opens(&wire), want);
+}
+
+/// Asserts that a parked open whose tree is gone (its root manifest is not at the upstream; the
+/// read fails after 7 s) is answered `ENOENT`, `error` and `cached` in the bucket up to 10 s.
+#[test]
+fn a_parked_open_whose_tree_is_gone_is_error_and_cached_in_the_bucket_of_its_span() {
+    let wire = Wire::new("nodefs-opens-gone");
+    unload_and_gate(&wire);
+    let root = wire.rig.upstream.built.lock().unwrap().root.clone();
+    let _ = locked(&wire.rig.upstream.failing).insert(root, "upstream 404".to_owned());
+    let device = Arc::new(Recorder::default());
+    assert_eq!(hand(&wire, op::OPEN, node(EMPTY), &device), Handled::Parked);
+    wire.rig.upstream.wait_for_manifest_fills(1);
+    wire.rig.clock.advance(Duration::from_millis(7_000));
+    wire.rig.upstream.permit_manifests(1_000);
+    until(|| wire.fs.parked() == 0);
+    let errors: Vec<i32> = locked(&device.0).iter().map(|reply| reply.error).collect();
+    assert_eq!(errors, [reads(rustix::io::Errno::NOENT)]);
     let want = Opens {
         mount: "mount-1".to_owned(),
         process: u64::from(std::process::id()),
         waiting: 0,
         spans: [
-            spans(0, 0, 2),
-            spans(30, 5, 1),
-            spans(0, 0, 1),
+            spans(0, 0, 0),
+            spans(0, 0, 0),
             spans(7_000, 12, 1),
+            spans(0, 0, 0),
         ],
     };
     assert_eq!(opens(&wire), want);
 }
 
-/// Asserts that the opens parked behind fills the node holds are counted as waiting from their
-/// arrival, more of them than the fetches have threads, and that the count falls to zero once
-/// the node answers and every one of them is answered: those that asked the node are `filled`,
-/// and those that waited in the queue until the file was in the cache are `cached`.
+/// Asserts that the opens parked behind the read of their tree are counted as waiting from their
+/// arrival, more of them than the fetches have threads, and that the count falls to zero once the
+/// tree is read and every one of them is answered: each is `ok` and `cached`.
 #[test]
 fn opens_waiting_rise_with_parked_opens_and_fall_to_zero_when_they_are_answered() {
     let wire = Wire::new("nodefs-opens-waiting");
-    wire.rig.upstream.gate_verb("fill");
+    unload_and_gate(&wire);
     let parked = FETCHERS.get() + 4;
     let device = Arc::new(Recorder::default());
     for n in 1..=parked {
-        assert_eq!(hand(&wire, op::OPEN, node(TOOL), &device), Handled::Parked);
+        assert_eq!(hand(&wire, op::OPEN, node(EMPTY), &device), Handled::Parked);
         assert_eq!(opens(&wire).waiting, n as u64);
     }
-    // The cache keeps one fill of the blob, which the other fetches join.
-    wire.rig.upstream.wait_for_verb("fill", 1);
-    until(|| wire.joins() == FETCHERS.get() as u64 - 1);
+    wire.rig.upstream.wait_for_manifest_fills(1);
     assert_eq!(opens(&wire).waiting, parked as u64);
     assert_eq!(counts(&wire), [0; 4]);
-    wire.rig.upstream.permit_verb("fill", parked);
+    wire.rig.upstream.permit_manifests(1_000);
     until(|| wire.fs.parked() == 0);
     assert_eq!(opens(&wire).waiting, 0);
-    let filled = FETCHERS.get() as u64;
-    assert_eq!(counts(&wire), [4, filled, 0, 0]);
+    assert_eq!(counts(&wire), [parked as u64, 0, 0, 0]);
     assert!(locked(&device.0).iter().all(|reply| reply.error == 0));
 }
 
-/// Asserts that the opens waiting fall to zero when the fill they wait on fails (each `error` and
-/// `filled`), and when the kernel does not take the answer: an OPEN interrupted while it was
-/// parked, and one answered on the reader to a device that is gone, are each still counted, as
-/// the opens the core made.
+/// Asserts that the opens waiting fall to zero when the read of their tree fails (each `error` and
+/// `cached`), and when the kernel does not take the answer: an OPEN interrupted while it was
+/// parked, and one answered on the reader to a device that is gone, are each still counted, as the
+/// opens the core made.
 #[test]
-fn opens_waiting_fall_to_zero_when_the_fill_fails_and_when_the_open_is_interrupted() {
+fn opens_waiting_fall_to_zero_when_the_tree_read_fails_and_when_the_open_is_interrupted() {
     let wire = Wire::new("nodefs-opens-failed");
-    let _ = locked(&wire.rig.upstream.failing).insert(header_blob(), "upstream 404".to_owned());
-    wire.rig.upstream.gate_verb("fill");
+    unload_and_gate(&wire);
+    let root = wire.rig.upstream.built.lock().unwrap().root.clone();
+    let _ = locked(&wire.rig.upstream.failing).insert(root, "upstream 404".to_owned());
     let device = Arc::new(Recorder::default());
     for _ in 0..3 {
-        assert_eq!(hand(&wire, op::OPEN, node(A_H), &device), Handled::Parked);
+        assert_eq!(hand(&wire, op::OPEN, node(EMPTY), &device), Handled::Parked);
     }
-    // The cache keeps one fill of the blob, which the other opens join.
-    wire.rig.upstream.wait_for_verb("fill", 1);
-    until(|| wire.joins() == 2);
+    wire.rig.upstream.wait_for_manifest_fills(1);
     assert_eq!(opens(&wire).waiting, 3);
-    wire.rig.upstream.permit_verb("fill", 3);
+    wire.rig.upstream.permit_manifests(1_000);
     until(|| wire.fs.parked() == 0);
     assert_eq!(opens(&wire).waiting, 0);
-    assert_eq!(counts(&wire), [0, 0, 0, 3]);
-    // `bin/tool` asks a fill, which the gate lets through.
-    wire.rig.upstream.permit_verb("fill", 1);
-    let replies = wire.deliver(Delivery::Interrupted, op::OPEN, node(TOOL), &open_in(0));
+    assert_eq!(counts(&wire), [0, 0, 3, 0]);
+    // The tree is there again: an interrupted open is parked and made, the one to a device that is
+    // gone is answered on the reader and made.
+    locked(&wire.rig.upstream.failing).clear();
+    let replies = wire.deliver(Delivery::Interrupted, op::OPEN, node(EMPTY), &open_in(0));
     assert_not_taken(Delivery::Interrupted, &replies);
     let replies = wire.deliver(Delivery::Gone, op::OPEN, node(EMPTY), &open_in(0));
     assert_not_taken(Delivery::Gone, &replies);
     assert_eq!(opens(&wire).waiting, 0);
-    assert_eq!(counts(&wire), [1, 1, 0, 3]);
+    assert_eq!(counts(&wire), [2, 0, 3, 0]);
     assert_eq!(wire.rig.core.open_files(), 0);
 }
 
-/// Asserts that 1000 opens of a cached file from 16 threads at once are each answered on the
+/// Asserts that 1000 opens of an empty file from 16 threads at once are each answered on the
 /// reader and each counted once, and that the report of the counts the core makes next reaches the
 /// node's cache with every one of them: its `/metricz` has them all, in the bucket of the shortest
 /// spans, as `ok` and `cached`.
@@ -159,9 +179,9 @@ fn a_thousand_opens_from_sixteen_threads_are_each_counted_once_and_reported() {
     const THREADS: u64 = 16;
     const OPENS: u64 = 1000;
     let wire = Wire::new("nodefs-opens-lockfree");
-    // `bin/cc` is filled and pinned for the tree: its opens are answered on the reader.
-    let first = open_out(&wire.ask(op::OPEN, node(CC), &open_in(0))).fh;
-    let _ = wire.ask(op::RELEASE, node(CC), &release_in(first));
+    // An empty file: its opens are answered on the reader.
+    let first = open_out(&wire.ask(op::OPEN, node(EMPTY), &open_in(0))).fh;
+    let _ = wire.ask(op::RELEASE, node(EMPTY), &release_in(first));
     let before = counts(&wire);
     let (fs, tokens) = (&wire.fs, &wire.tokens);
     let device = Arc::new(Recorder::default());
@@ -172,7 +192,7 @@ fn a_thousand_opens_from_sixteen_threads_are_each_counted_once_and_reported() {
                 let mine = (0..OPENS).filter(|n| n % THREADS == thread);
                 for n in mine {
                     let unique = 1_000_000 + n;
-                    let bytes = request(op::OPEN, unique, node(CC), &open_in(0));
+                    let bytes = request(op::OPEN, unique, node(EMPTY), &open_in(0));
                     let req = Request::parse(&bytes).unwrap();
                     let device: Arc<dyn ReplyDevice> = device.clone();
                     assert_eq!(
@@ -204,15 +224,15 @@ fn a_thousand_opens_from_sixteen_threads_are_each_counted_once_and_reported() {
 #[test]
 fn the_stop_of_the_readers_reports_the_opens_once_they_are_answered() {
     let wire = Wire::new("nodefs-opens-drain");
-    wire.rig.upstream.gate_verb("fill");
+    unload_and_gate(&wire);
     let device = Arc::new(Recorder::default());
-    assert_eq!(hand(&wire, op::OPEN, node(TOOL), &device), Handled::Parked);
-    wire.rig.upstream.wait_for_verb("fill", 1);
-    wire.rig.upstream.permit_verb("fill", 1);
+    assert_eq!(hand(&wire, op::OPEN, node(EMPTY), &device), Handled::Parked);
+    wire.rig.upstream.wait_for_manifest_fills(1);
+    wire.rig.upstream.permit_manifests(1_000);
     wire.fs.drain();
     // The report was made as the readers stopped: the cache has the open, and none waiting.
     assert_eq!(wire.metric("tierstore_fs_opens_waiting"), 0);
-    let filled = "outcome=\"ok\",source=\"filled\"";
-    let count = format!("tierstore_fs_open_seconds_count{{{filled}}}");
+    let cached = "outcome=\"ok\",source=\"cached\"";
+    let count = format!("tierstore_fs_open_seconds_count{{{cached}}}");
     assert_eq!(wire.metric(&count), 1);
 }

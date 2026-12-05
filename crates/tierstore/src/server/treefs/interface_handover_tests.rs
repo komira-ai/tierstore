@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use objstore_s3::s3::fake::FakeS3;
 use objstore_s3::{ObjectKey, ObjectStore as _};
 use tierstore_trees_api::provider::v1::{
     MountRequest, MountResponse, PrepareRequest, PrepareResponse,
@@ -23,7 +24,7 @@ use tokio::task::JoinHandle;
 
 use super::{FsNode, Held, Started, assert_answers, left_state, memory, platform, start_on, stop};
 use crate::server::Drained;
-use crate::server::cache_cli_tests::{QUICK, client, probe};
+use crate::server::cache_cli_tests::{QUICK, client, cold_put, probe};
 use crate::server::cache_handoff_lock_tests::{Pin, pin};
 use crate::server::cli::Addresses;
 use crate::server::config::{PerRun, settings_from_text};
@@ -95,6 +96,8 @@ struct Draining {
     /// Dropped before the node's directory, where its socket is.
     _manager: FakeManager,
     node: FsNode,
+    /// The node's cold store, which holds what the upstreams hold for reading.
+    cold: FakeS3,
     control: PathBuf,
     first: Started,
     first_bound: Addresses,
@@ -109,7 +112,8 @@ impl Draining {
     /// Starts the first process of `node` (with the provider at `provider`, if any), and its HEAD of
     /// `cas/held`, which waits at the upstream.
     async fn start(name: &str, provider: Option<&std::path::Path>) -> Self {
-        let node = FsNode::new(name);
+        let cold = FakeS3::start().await;
+        let node = FsNode::new(name).over(cold.endpoint());
         let control = node.dir.path().join("control.sock");
         let provider = provider.map(|file| node.dir.path().join(file));
         let first_settings = settings(&node, (&control, FIRST), "127.0.0.1:0", provider.as_deref());
@@ -140,6 +144,7 @@ impl Draining {
         Self {
             _manager: manager,
             node,
+            cold,
             control,
             first,
             first_bound,
@@ -245,13 +250,18 @@ async fn a_provider_mount_during_the_hand_over_is_answered_by_the_second_process
         .await;
     let upstream = MemoryBackend::new();
     let pack = Pack::new("cas/pack/one", &[1000, 2000, 3000]);
-    upstream
-        .put(&pack.key, Bytes::copy_from_slice(pack.bytes()))
-        .await
-        .unwrap();
     let [(key, list), (sidecar, l2)] = tree_objects(&pack);
-    upstream.put(&key, Bytes::from(list)).await.unwrap();
-    upstream.put(&sidecar, Bytes::from(l2)).await.unwrap();
+    // The second's upstream holds the objects, and so does the cold store, which the read path of
+    // each process asks what an object is before the cache reads it from its own upstream (the
+    // first's holds none of them).
+    for (at, bytes) in [
+        (&pack.key, pack.bytes().to_vec()),
+        (&key, list),
+        (&sidecar, l2),
+    ] {
+        upstream.put(at, Bytes::from(bytes.clone())).await.unwrap();
+        cold_put(&draining.cold, at, &bytes).await;
+    }
     let (second, to_second, manager) = draining
         .take_over(Arc::new(upstream), Some("provider.sock".as_ref()))
         .await;

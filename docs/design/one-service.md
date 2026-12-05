@@ -87,7 +87,8 @@ refusing a key it does not have").
 |---|---|
 | `fs.mountpoint` | `params.mountpoint`, same default `/run/tierstore/fs` |
 | `fs.owner` | `params.owner`; also accepts a table, below |
-| `fs.client_group`, `fs.control_socket`, `fs.runtime_dir`, `fs.threads`, `fs.recover_wait`, `fs.reattach_concurrency`, `fs.tree_idle_secs`, `fs.fetch_timeout` | the param of the same name, same default and range |
+| `fs.client_group`, `fs.control_socket`, `fs.runtime_dir`, `fs.threads`, `fs.recover_wait`, `fs.tree_idle_secs`, `fs.fetch_timeout` | the param of the same name, same default and range |
+| `fs.reattach_concurrency` | retired by the release that deletes the old read path (komira-ai/tierstore#493): no attachment is made again at a start, so nothing is left for it to size; a file that has `params.reattach_concurrency` starts and says on stderr that the key is not known to this release and is ignored |
 | `fs.handoff_wait` | `params.handoff_wait`, same default (120 s): it bounds the file system's part of the one hand-over (section 3.1) |
 | `fs.nfs.*` except the three below | `params.nfs.*`, same name, default and range |
 | `fs.put.*` | `params.put.*`, same name, default and range |
@@ -120,9 +121,10 @@ group. A Mac keeps the `user:group` form with names (`_tierstore:_tierstore`), w
 **Interfaces and the fill socket keys after the change.** `local_cache.fill_socket` names a socket nothing needs once no
 `tierstore fs` process is left; section 4 keeps it for one release and section 5 retires it (a file that still has it starts
 and says on stderr that it is ignored, as the removed `fs.passthrough` is today). `local_cache.fill_socket_concurrency` and
-`local_cache.fill_socket_wait` keep their names and meanings: they bound the fills the file system asks for, which keep their
-own pool of permits and wait for one (`local_cache/stall.rs`), whether they arrive on a socket or by a call. Renaming them
-would break files for no gain.
+`local_cache.fill_socket_wait` sized the pool of permits that the fills the file system asked for waited on
+(`local_cache/stall.rs`); the release that deletes the old read path (komira-ai/tierstore#493) deletes the pool and its
+file, since the file system reads through the read path of the node's `[cache]` and asks the cache for no fill, so both keys
+are retired: a file that has them starts and says on stderr, once for each, that the key is not known to this release.
 
 ### 1.3 The two groups' files as they would be
 

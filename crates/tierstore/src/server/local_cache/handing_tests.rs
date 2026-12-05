@@ -86,7 +86,7 @@ async fn the_old_starts_no_cache_write_after_ready() {
 }
 
 /// Asserts that the wait for the writes in flight returns only once each kind of write has ended:
-/// a fill held at the upstream, a pass of the eviction, a put, a keep and a fill of a range, each
+/// a fill held at the upstream, a pass of the eviction, a put and a keep, each
 /// on its own. It would catch a `written` said while the old instance still writes to the
 /// directory its successor is about to scan.
 #[tokio::test(start_paused = true)]
@@ -122,7 +122,7 @@ async fn the_writes_in_flight_end_before_the_wait_does() {
     waiting.await.unwrap();
 
     // The other writes, one at a time.
-    let writes: [(&str, Switch<'_>, Switch<'_>); 4] = [
+    let writes: [(&str, Switch<'_>, Switch<'_>); 3] = [
         (
             "an eviction pass",
             Box::new(|| inner.evicting.store(true, Ordering::SeqCst)),
@@ -144,11 +144,6 @@ async fn the_writes_in_flight_end_before_the_wait_does() {
                 let _ = inner.keeps.forget_permits(1);
             }),
             Box::new(|| inner.keeps.add_permits(1)),
-        ),
-        (
-            "a fill of a range",
-            Box::new(|| inner.extents.set_test_flight(true)),
-            Box::new(|| inner.extents.set_test_flight(false)),
         ),
     ];
     for (what, begin, end) in writes {

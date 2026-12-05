@@ -4,7 +4,9 @@
 //! `tierstore_cache_upstream_reads_total{op}` counts each call once and
 //! `tierstore_cache_upstream_bytes_read_total` the bytes the GETs that returned brought back. The
 //! listings are counted where they are sent (`listing`), one for each page. The writes are
-//! counted by `keep` and `write`, by what the upstream answered.
+//! counted by `keep` and `write`, by what the upstream answered. A call that has been sent and
+//! not answered counts in `tierstore_cache_upstream_reads_in_flight` until its future is done or
+//! dropped (see [`Tally`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,8 +17,25 @@ use crate::{ByteRange, Error, Meta, Opened, PartBody, Span};
 
 use super::Inner;
 use super::metrics::{Call, add};
-use super::stall::Tally;
 use super::stream::read_within;
+
+/// One more in a gauge for as long as it lives, so that a future that is cancelled counts down
+/// too.
+pub(super) struct Tally<'a>(&'a AtomicU64);
+
+impl<'a> Tally<'a> {
+    /// Counts one more in `gauge`, until the guard is dropped.
+    pub(super) fn new(gauge: &'a AtomicU64) -> Self {
+        let _ = gauge.fetch_add(1, Ordering::Relaxed);
+        Self(gauge)
+    }
+}
+
+impl Drop for Tally<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 impl Inner {
     /// A HEAD of `key` at the upstream, counted.

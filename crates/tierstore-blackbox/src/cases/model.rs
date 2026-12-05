@@ -6,12 +6,10 @@
 //! waits), the disk is full and the model refuses then, or the node holds `max_placements` (the
 //! preparation is unmade; the next Prepare or Mount tries again). A Mount answers the placed
 //! source's directory, or "unavailable" with the node's reason. A Release frees the place, unless
-//! the model keeps it (komira-ai/tierstore#619 undone). A Prepare under a stall of the packs adds
-//! its reads' heap to the resident memory, up to the bound when the model has one
-//! (komira-ai/tierstore#613). A restart forgets the sources and keeps the placements, as the
-//! node keeps them on disk. A switch ends with the instances the model has running; a force can
-//! leave the mount dead for a time, with `/readyz` as the model has it say, and any switch can cut
-//! the sources mounted before it.
+//! the model keeps it (komira-ai/tierstore#619 undone). A restart forgets the sources and keeps the
+//! placements, as the node keeps them on disk. A switch ends with the instances the model has
+//! running; a force can leave the mount dead for a time, with `/readyz` as the model has it say,
+//! and any switch can cut the sources mounted before it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -56,21 +54,16 @@ pub(crate) struct Model {
     pub max_placements: usize,
     serving: Serving,
     pub idle: u64,
-    heap: u64,
     stalled: u64,
     alive: bool,
     disk_full: bool,
     pub calls: Vec<String>,
-    /// The heap one Prepare's queued reads take under a stall, and the most of it the node holds;
-    /// none: no bound (#613 undone).
-    pub heap_per_prepare: u64,
-    pub heap_bound: Option<u64>,
     /// A Release leaves the place counted (#619 undone).
     pub release_keeps_place: bool,
     /// A stall reaches none of the node's reads.
     pub stall_unreached: bool,
-    /// The queues stay busy after a stall.
-    pub queues_stuck: bool,
+    /// The preparations stay under way after a stall.
+    pub preparations_stuck: bool,
     /// How a Mount is answered while the upstream fails.
     pub failing_answer: Refusal,
     /// How a Prepare and a Mount are answered with the disk full; none: the tree is served.
@@ -135,16 +128,13 @@ impl Model {
             max_placements: 1024,
             serving: Serving::All,
             idle: 200 << 20,
-            heap: 0,
             stalled: 0,
             alive: true,
             disk_full: false,
             calls: Vec::new(),
-            heap_per_prepare: 1 << 20,
-            heap_bound: Some(256 << 20),
             release_keeps_place: false,
             stall_unreached: false,
-            queues_stuck: false,
+            preparations_stuck: false,
             failing_answer: unavailable("the read of cas/l/... failed: 503 SlowDown"),
             full_answer: Some(unavailable(
                 "the tree was not made: No space left on device (os error 28)",
@@ -259,8 +249,6 @@ impl Rig for Model {
         self.sources.insert(source.run.clone(), tree.to_owned());
         if matches!(self.serving, Serving::Stalled { .. }) && !self.stall_unreached {
             self.stalled += 1;
-            let heap = self.heap + self.heap_per_prepare;
-            self.heap = self.heap_bound.map_or(heap, |bound| heap.min(bound));
         }
         // A preparation that cannot place the tree now is no answer of the Prepare's.
         let _ = self.place(&source.run);
@@ -323,15 +311,13 @@ impl Rig for Model {
     fn resident(&mut self) -> Result<u64, String> {
         self.rig("resident")?;
         self.idle += self.leak_per_read;
-        Ok(self.idle + self.heap)
+        Ok(self.idle)
     }
 
     async fn gauges(&mut self) -> Result<Gauges, String> {
         self.rig("gauges")?;
-        let busy = u64::from(self.queues_stuck);
         Ok(Gauges {
-            queued_bytes: Some(self.heap.max(busy)),
-            preparing: Some(0),
+            preparing: Some(u64::from(self.preparations_stuck)),
         })
     }
 
@@ -360,9 +346,6 @@ impl Rig for Model {
 
     async fn serve_as(&mut self, serving: Serving) -> Result<(), String> {
         self.rig("serve_as")?;
-        if serving == Serving::All {
-            self.heap = 0;
-        }
         if !(self.failing_sticks && serving == Serving::All) {
             self.serving = serving;
         }
@@ -378,7 +361,6 @@ impl Rig for Model {
         self.rig("restart")?;
         self.calls.push("restart".to_owned());
         self.sources.clear();
-        self.heap = 0;
         if self.restart_drops_places {
             self.placed.clear();
         }

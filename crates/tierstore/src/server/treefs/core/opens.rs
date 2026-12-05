@@ -6,11 +6,9 @@
 //! frontend takes a [`Timing`] when the request arrives ([`Core::open_begins`]) and gives it back
 //! when the open is answered ([`Core::open_ends`]). For FUSE that is an OPEN, whether it is
 //! answered on the reader that read it or parked and answered by a thread of the fetches
-//! (`node_fs.rs`); NFS has no open, and its open is the fill of the descriptor a first read of a
-//! file asks for, from that read's arrival to the descriptor or its failure (`nfs/fs.rs`). The
-//! open is `filled` when it asked the node for the file's bytes (a fill of the blob, or the span
-//! of a pack) and `cached` when it did not; `ok` when it was answered with a handle, `error` when
-//! it was not.
+//! (`node_fs.rs`); NFS has no open. The open is `ok` when it was answered with a handle, `error`
+//! when it was not. No open asks the node for the file's bytes, so every one is `cached`: the
+//! `filled` series of the metric stays at zero.
 //!
 //! An open waits from its [`Timing`] to the drop of it, which comes when it is answered, and also
 //! when it is never answered (its request was dropped, or the thread that held it panicked), so
@@ -23,11 +21,16 @@
 //! running totals since the process started, so that a report lost loses nothing the next one
 //! carries (`Core::look_around`, `NodeFs::drain`, `Running::hand_to_image`).
 
+#[cfg(any(target_os = "linux", test))]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::server::local_cache::attaches::{BUCKETS, bucket_of};
-use crate::server::local_cache::opens::{KINDS, Opens, Outcome, Source, Spans, kind};
+use crate::server::local_cache::attaches::BUCKETS;
+#[cfg(any(target_os = "linux", test))]
+use crate::server::local_cache::attaches::bucket_of;
+use crate::server::local_cache::opens::{KINDS, Opens, Spans};
+#[cfg(any(target_os = "linux", test))]
+use crate::server::local_cache::opens::{Outcome, Source, kind};
 
 use super::super::fills::Report;
 use super::Core;
@@ -60,16 +63,15 @@ impl OpenTimes {
 }
 
 /// One open, from the arrival of its request: waiting until it is dropped.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug)]
 pub(in crate::server::treefs) struct Timing {
     times: Arc<OpenTimes>,
-    /// When the request arrived, on the core's clock: the open's fills are answered by
-    /// `fs.fetch_timeout` after it (`core/blob.rs`).
-    pub begun: u64,
-    /// Whether the open asked the node for the file's bytes: set by the open.
-    pub source: Source,
+    /// When the request arrived, on the core's clock.
+    begun: u64,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Drop for Timing {
     fn drop(&mut self) {
         let _ = self.times.waiting.fetch_sub(1, Ordering::Relaxed);
@@ -79,21 +81,22 @@ impl Drop for Timing {
 impl Core {
     /// An open whose request arrives now: it waits until the timing is dropped, and is counted
     /// when it is given back to [`Core::open_ends`].
+    #[cfg(any(target_os = "linux", test))]
     pub(in crate::server::treefs) fn open_begins(&self) -> Timing {
         let _ = self.opens.waiting.fetch_add(1, Ordering::Relaxed);
         Timing {
             times: Arc::clone(&self.opens),
             begun: self.now(),
-            source: Source::Cached,
         }
     }
 
     /// The open of `timing` is answered now, with a handle if `ok`: its span is counted under its
-    /// outcome and source, and it no longer waits.
+    /// outcome, and it no longer waits.
+    #[cfg(any(target_os = "linux", test))]
     pub(in crate::server::treefs) fn open_ends(&self, timing: Timing, ok: bool) {
         let ms = self.now().saturating_sub(timing.begun);
         let outcome = if ok { Outcome::Ok } else { Outcome::Error };
-        let at = kind(outcome, timing.source);
+        let at = kind(outcome, Source::Cached);
         let _ = self.opens.ms[at].fetch_add(ms, Ordering::Relaxed);
         let _ = self.opens.buckets[at][bucket_of(ms)].fetch_add(1, Ordering::Relaxed);
     }

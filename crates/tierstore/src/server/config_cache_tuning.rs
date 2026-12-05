@@ -1,7 +1,8 @@
 //! The keys of `[local_cache]` that set the times and limits of the cache's loops: how often the
 //! eviction pass runs and the lock of the directory is tried, how often the scrub ticks, how many
-//! pages one listing of the upstream may read, and the sizes of a fill's read, of the copy a put
-//! keeps and of the memory of the deletes a read-only cache has seen.
+//! pages one listing of the upstream may read, and the sizes of the copy a put keeps and of the
+//! memory of the deletes a read-only cache has seen. (The size of a fill's read and the count of
+//! fills that run at once are constants of the cache, not keys: see `local_cache`.)
 //!
 //! Each has the value that was a constant of the code before it was a key as its default, and a
 //! range; the relation to `scrub_min_round` is checked by the caller, once, when the file is read.
@@ -14,7 +15,7 @@ use super::config_tuning::{HOUR, MS};
 use super::config_units::Dur;
 use super::local_cache::CacheConfig;
 
-/// A bound on the largest read, or queue, of a key in bytes: a gibibyte.
+/// A bound on the largest queue of a key in bytes: a gibibyte.
 const GIB: u64 = 1 << 30;
 
 /// The duration of `local_cache.key`, from 1 ms to an hour; `default` if the file leaves it out.
@@ -55,22 +56,10 @@ pub(super) fn apply(table: &LocalCacheTable, cache: &mut CacheConfig) -> Result<
         .unwrap_or_else(|| u32::try_from(cache.forget_limit).unwrap_or(u32::MAX));
     let forget = within("local_cache", "forget_limit", forget, 1, 100_000_000)?;
     cache.forget_limit = forget as usize;
-    let chunk = table.fill_chunk.map_or(cache.fill_chunk, |size| size.0);
-    cache.fill_chunk = within("local_cache", "fill_chunk", chunk, 4096, GIB)?;
     let queue = table
         .keep_queue_bytes
         .map_or(cache.keep_queue_bytes, |size| size.0);
     cache.keep_queue_bytes = within("local_cache", "keep_queue_bytes", queue, 1, GIB)?;
-    let fills = table
-        .fill_socket_concurrency
-        .unwrap_or_else(|| u32::try_from(cache.fill_socket_concurrency).unwrap_or(u32::MAX));
-    let fills = within("local_cache", "fill_socket_concurrency", fills, 1, 1024)?;
-    cache.fill_socket_concurrency = fills as usize;
-    cache.fill_socket_wait = time(
-        "fill_socket_wait",
-        table.fill_socket_wait,
-        cache.fill_socket_wait,
-    )?;
     Ok(())
 }
 

@@ -59,7 +59,6 @@ fn drift(page: &str, metricz: &str) -> Vec<String> {
 /// digest), with the lanes of the blocking calls of a process.
 async fn every_block() -> String {
     let cache = cache_with_large("tscache-metrics-page");
-    cache.cache.queued_reads().set_limit(256 << 20);
     cache.cache.preparations().set_limits(ProviderLimits {
         sources: 16_384,
         preparing: 8,

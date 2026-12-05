@@ -23,7 +23,6 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 
 use super::super::{LocalCache, locked};
-use super::runs::RunOutcome;
 use super::{BUCKETS, Histogram, bucket_of};
 
 /// The families, with a `# TYPE` line each, and their series, each written out for
@@ -37,13 +36,35 @@ const PART_BUCKET: &str = "tierstore_fs_put_commit_part_seconds_bucket";
 const PART_SUM: &str = "tierstore_fs_put_commit_part_seconds_sum";
 const PART_COUNT: &str = "tierstore_fs_put_commit_part_seconds_count";
 
+/// How a commit ended: the label `outcome`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::server) enum CommitOutcome {
+    /// The rename answered success.
+    Ok,
+    /// The rename did not.
+    Failed,
+}
+
+impl CommitOutcome {
+    /// Every outcome, in the order they are rendered.
+    pub(super) const ALL: [Self; 2] = [Self::Ok, Self::Failed];
+
+    /// The word of the outcome, in a report and as the label `outcome`.
+    pub(super) fn word(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// The parts of a commit, in the order of a report and of the rendered series: the label `part`.
 const PARTS: [&str; 4] = ["wait", "hash", "upload", "record"];
 
 /// A commit of the put directory: how it ended, how long it took, and its parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::server) struct PutCommit {
-    pub outcome: RunOutcome,
+    pub outcome: CommitOutcome,
     pub ms: u64,
     /// The milliseconds of each part, in the order of [`PARTS`]: wait, hash, upload, record.
     pub parts: [u64; 4],
@@ -56,7 +77,7 @@ fn one(histogram: &mut Histogram, ms: u64) {
     histogram.add(&buckets, ms);
 }
 
-/// The counts of the reports taken so far, each by [`RunOutcome::ALL`].
+/// The counts of the reports taken so far, each by [`CommitOutcome::ALL`].
 #[derive(Debug, Default)]
 struct State {
     /// `tierstore_fs_put_commit_seconds`.
@@ -75,7 +96,7 @@ impl Commits {
     /// Counts the report of a commit.
     fn committed(&self, commit: PutCommit) {
         let mut state = locked(&self.state);
-        // The outcomes are numbered in the order of `RunOutcome::ALL`.
+        // The outcomes are numbered in the order of `CommitOutcome::ALL`.
         let at = commit.outcome as usize;
         one(&mut state.commits[at], commit.ms);
         for (part, ms) in state.parts.iter_mut().zip(commit.parts) {
@@ -88,14 +109,14 @@ impl Commits {
     pub(in crate::server::local_cache) fn render(&self) -> String {
         let state = locked(&self.state);
         let mut text = format!("# TYPE {COMMIT} histogram\n");
-        for (outcome, histogram) in RunOutcome::ALL.iter().zip(&state.commits) {
+        for (outcome, histogram) in CommitOutcome::ALL.iter().zip(&state.commits) {
             let label = format!("outcome=\"{}\",", outcome.word());
             let names = [COMMIT_BUCKET, COMMIT_SUM, COMMIT_COUNT];
             histogram.render(&mut text, names, &label);
         }
         let _ = writeln!(text, "# TYPE {PART} histogram");
         for (part, histograms) in PARTS.iter().zip(&state.parts) {
-            for (outcome, histogram) in RunOutcome::ALL.iter().zip(histograms) {
+            for (outcome, histogram) in CommitOutcome::ALL.iter().zip(histograms) {
                 let label = format!("part=\"{part}\",outcome=\"{}\",", outcome.word());
                 let names = [PART_BUCKET, PART_SUM, PART_COUNT];
                 histogram.render(&mut text, names, &label);

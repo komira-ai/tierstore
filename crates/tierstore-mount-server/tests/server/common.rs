@@ -381,6 +381,9 @@ pub struct FdStore {
     pub dropped: Mutex<Vec<HolderId>>,
     /// The next `attach`, once done, says so on the first channel and waits on the second.
     pub attach_pause: Mutex<Option<AttachPause>>,
+    /// The next `drop_holder`, before it drops anything, says so on the first channel and waits on
+    /// the second.
+    pub drop_pause: Mutex<Option<AttachPause>>,
 }
 
 /// The two channels of [`FdStore::attach_pause`].
@@ -463,6 +466,11 @@ impl EntryStore for FdStore {
     }
     fn drop_holder(&self, holder: HolderId) -> u32 {
         self.dropped.lock().unwrap().push(holder);
+        let pause = self.drop_pause.lock().unwrap().take();
+        if let Some((dropping, proceed)) = pause {
+            dropping.send(()).unwrap();
+            proceed.recv().unwrap();
+        }
         self.inner.drop_holder(holder)
     }
 }

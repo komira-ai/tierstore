@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use objstore_s3::s3::fake::FakeS3;
 use objstore_s3::{ByteRange, ObjectKey, ObjectStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -23,7 +24,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::Drained;
 use super::build_info::{COMMIT, VERSION, gauge};
 use super::cache_cli::serve_cache;
-use super::cache_cli_tests::{Node, QUICK, client, probe};
+use super::cache_cli_tests::{Node, QUICK, client, cold_put, probe};
 use super::cache_handoff_tests::successor_readyz;
 use super::cli::{Addresses, Error};
 use super::combined_cli::serve_combined;
@@ -32,6 +33,7 @@ use super::config::settings_from_text;
 use super::config_cache::CacheSettings;
 use super::config_combined::CombinedSettings;
 use super::local_cache::testing::{Rig, age, digest, pattern, tree, wait_until};
+use super::local_cache::tree_testing::tree_beside_read_path;
 use super::local_cache::{Disk, SystemDisk};
 use super::lock::try_take;
 use crate::{Backend, Op};
@@ -376,7 +378,8 @@ async fn free_lock(lock: &Path) {
 /// successor (slot 9412) takes the sockets and says `ready read-only`. Driven through the
 /// successor alone: a hit of an object the scan found, a miss, and a refused PUT, with the
 /// listing of the whole directory (names, sizes, modes, inodes and times, after the tree was
-/// stamped with an old time) the same after them, the old one's staged fill still there, and the upstream asked once for the miss and not
+/// stamped with an old time, but for `packs-v2/`, the directory of the node's read path, which the
+/// successor probes as it starts) the same after them, the old one's staged fill still there, and the upstream asked once for the miss and not
 /// for the hit and not at all to write. After the old one's fill is released and published, the
 /// listing is again the same across more reads through the successor, and the object the old one
 /// published after the scan is a miss for the successor (upstream asked, no hit counted). When
@@ -387,13 +390,15 @@ async fn free_lock(lock: &Path) {
 /// one that keeps an index that cannot see what the old one published.
 #[tokio::test]
 async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_old_one_exits() {
-    let node = Node::new("tslock-build");
+    let fake = FakeS3::start().await;
+    let node = Node::new("tslock-build").over(fake.endpoint());
     let (_dir, socket) = control();
     let rig = Rig::new("tslock-build-upstream");
     let body = pattern(SIZE as usize);
     let keys = ["cas/warm0", "cas/warm1", "cas/miss", "cas/late"];
     for key in keys {
         rig.put(key, &body).await;
+        cold_put(&fake, key, &body).await;
     }
     let upstream = Arc::clone(&rig.upstream);
     let for_nodes: Arc<dyn Backend> = upstream.clone();
@@ -439,7 +444,7 @@ async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_o
             assert_eq!(counts(new).await, (0, 0, 0));
 
             age(&root);
-            let before = tree(&root);
+            let before = tree_beside_read_path(&root);
             let held = staged(&root);
             assert_eq!(held.len(), 1, "the fill of the old instance: {held:?}");
             let gets = upstream.calls(Op::Get);
@@ -453,10 +458,14 @@ async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_o
             let put = store.put_new(&key, Bytes::from_static(b"x"), None).await;
             assert!(put.is_err(), "a build node takes no PUT");
             assert_eq!(upstream.calls(Op::Put), 0);
-            assert_eq!(tree(&root), before, "the successor wrote to the directory");
+            assert_eq!(
+                tree_beside_read_path(&root),
+                before,
+                "the successor wrote to the directory"
+            );
             assert_eq!(staged(&root), held);
             assert_eq!(counts(new).await, (1, 1, 0));
-            assert_eq!(tree(&root), before);
+            assert_eq!(tree_beside_read_path(&root), before);
 
             // The old instance's fill is released and published.
             gate.add_permits(100);
@@ -479,7 +488,7 @@ async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_o
             })
             .await;
             age(&root);
-            let published = tree(&root);
+            let published = tree_beside_read_path(&root);
 
             // The successor's index was scanned before, so what the old one published is a miss.
             let gets = upstream.calls_on(Op::Get, "cas/late");
@@ -488,7 +497,7 @@ async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_o
             assert_eq!(read(new, "cas/warm1").await, body);
             assert_eq!(counts(new).await, (2, 2, 0));
             assert_eq!(
-                tree(&root),
+                tree_beside_read_path(&root),
                 published,
                 "the successor wrote after the publish"
             );

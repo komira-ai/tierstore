@@ -4,7 +4,7 @@
 //! in memory keeps serving its open files, its mapped list and its inodes. A new lookup of the
 //! source's path is `ENOENT`, and so is a tree the mount has to read again once it has left memory.
 
-use super::{Errno, Fetched, Unread, key_of};
+use super::{Errno, Unread, key_of};
 use crate::server::local_cache::trees::testing::fs_at;
 use crate::server::local_cache::trees::{Created, image_path};
 use crate::server::treefs::core::{Core, Entry, Kind, Looked};
@@ -58,29 +58,26 @@ fn released_now(live: &Live, created: &Created) {
 }
 
 /// Asserts that after `release_now` of a placement the mount has looked up, mapped the list of
-/// and opened a file of, the open file still reads to its end, the root and a directory still
+/// and opened a file of, the open file still reads (an empty file), the root and a directory still
 /// answer `getattr` and `readdir` by inode and a name below the root is still looked up, while
 /// the tree is in the mount's memory with its list mapped; and that a new lookup of the source's
 /// path is `ENOENT`.
 #[tokio::test(flavor = "multi_thread")]
 async fn after_release_now_the_tree_in_memory_serves_and_a_new_lookup_is_enoent() {
     let (live, created) = placed("tfs-release-now-serve").await;
-    let want = live.bench.pack.content(0).to_vec();
     let (root, bin, fh) = live
         .on_core(|core| {
             let root = found(core, ino::ROOT, "jobs");
             let bin = found(core, root.attr.ino, "bin");
-            let tool = found(core, bin.attr.ino, "tool");
-            let fh = open_cached(core, tool.attr.ino, false).unwrap();
+            let zero = found(core, root.attr.ino, "zero");
+            let fh = open_cached(core, zero.attr.ino, false).unwrap();
             assert_eq!(core.lists.mapped.mapped().lists, 1);
             (root.attr.ino, bin.attr.ino, fh)
         })
         .await;
     released_now(&live, &created);
     live.on_core(move |core| {
-        assert_eq!(core.read(fh, 0, 100_000).unwrap(), want);
-        assert_eq!(core.read(fh, 900, 500).unwrap(), want[900..]);
-        assert!(core.read(fh, 5000, 10).unwrap().is_empty());
+        assert_eq!(core.read(fh, 0), Ok(Vec::new()));
         core.release(fh);
         assert_eq!(core.getattr(root).unwrap().attr.kind, Kind::Dir);
         assert_eq!(core.getattr(bin).unwrap().attr.kind, Kind::Dir);
@@ -115,7 +112,7 @@ async fn a_tree_that_leaves_memory_after_release_now_is_enoent_when_named_again(
         assert!(matches!(core.getattr(root), Err(Errno::NoEnt)));
         assert!(matches!(core.getattr(bin), Err(Errno::NoEnt)));
         let key = key_of(&id, "jobs").expect("a key");
-        let read = core.read_tree(&key, &Fetched::default());
+        let read = core.read_tree(&key);
         assert!(matches!(read, Err(Unread::Gone(_))));
     })
     .await;

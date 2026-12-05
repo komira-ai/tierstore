@@ -1,8 +1,7 @@
-//! Fixtures of the tests of the core's fills: an upstream object made of blobs, and the questions a
+//! Fixtures of the tests of fills of ranges: an upstream object made of blobs, and the questions a
 //! test asks of a cache after the fills.
 
 use super::LocalCache;
-use super::layout::name_of;
 use super::testing::{Rig, digest};
 
 /// `len` bytes that differ from the bytes of any other `seed`.
@@ -12,8 +11,8 @@ pub(in crate::server) fn distinct(seed: usize, len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// An upstream object made of blobs, one after the other: what the core's fills read
-/// from.
+/// An upstream object made of blobs, one after the other: what the fills of ranges
+/// read from.
 pub(in crate::server) struct Pack {
     pub(in crate::server) key: String,
     /// The digest, offset and size of each blob.
@@ -50,17 +49,6 @@ impl Pack {
         &self.bytes
     }
 
-    /// The blob `i` as the cache is asked for it.
-    pub(in crate::server) fn blob(&self, i: usize) -> super::Blob<'_> {
-        let (sha256, offset, size) = &self.blobs[i];
-        super::Blob {
-            sha256,
-            size: *size,
-            from: &self.key,
-            offset: *offset,
-        }
-    }
-
     /// The bytes of the blob `i`.
     pub(in crate::server) fn content(&self, i: usize) -> &[u8] {
         let (_, offset, size) = &self.blobs[i];
@@ -71,20 +59,4 @@ impl Pack {
 /// The fills `cache` has made.
 pub(in crate::server) fn fills(cache: &LocalCache) -> u64 {
     super::metrics::read(&cache.counters().fills)
-}
-
-/// The names of the objects of `cache` in the order of their use, the least recently used first.
-pub(in crate::server) fn recency(cache: &LocalCache) -> Vec<String> {
-    let index = super::locked(&cache.inner.index);
-    index
-        .oldest_first()
-        .into_iter()
-        .map(|(hex, _)| hex)
-        .collect()
-}
-
-/// The name on disk of the blob `sha256` of the core: its digest, as for any object
-/// `cas/l/<sha256>`.
-pub(in crate::server) fn blob_hex(sha256: &str) -> String {
-    name_of(&format!("cas/l/{sha256}")).hex
 }

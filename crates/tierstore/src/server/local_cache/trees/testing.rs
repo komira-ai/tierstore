@@ -7,7 +7,7 @@ use bytes::Bytes;
 
 use super::super::pack_testing::Pack;
 use super::super::testing::Rig;
-use super::super::{CacheConfig, LocalCache, RangeWant};
+use super::super::{CacheConfig, LocalCache};
 use super::{
     CreateRequest, FlatError, FlatTree, ImageRequest, Location, MountTree, PlacementId, TreeStore,
     TreesConfig,
@@ -113,7 +113,6 @@ impl Bench {
             built: self.built(),
             at,
             ttl: None,
-            ready: false,
         }
     }
 
@@ -171,34 +170,27 @@ impl Bench {
 
     /// A request to place the small tree as an image at `at`, with its image not staged.
     pub(in crate::server) fn image_request(&self, at: Vec<Location>) -> ImageRequest {
-        let bytes = self.image_bytes();
-        ImageRequest {
-            digest: TreeDigest::of(&bytes),
-            image: open_image(bytes),
-            at,
-            ttl: None,
-            ready: false,
-            staged: None,
-        }
+        image_request_of(&self.list(), at)
     }
 
-    /// Fills the range of the blob `blob` of the pack.
-    pub(in crate::server) async fn fill(&self, blob: usize) {
-        let (sha256, offset, size) = &self.pack.blobs[blob];
-        let want = RangeWant {
-            pack: &self.pack.key,
-            known: None,
-            offset: *offset,
-            len: *size,
-            sha256,
-        };
-        self.rig.cache.fill_range(&want).await.expect("a fill");
-    }
-
+    /// Reads the whole pack through the cache, which keeps it as an object.
     pub(in crate::server) async fn fill_all(&self) {
-        for blob in 0..self.pack.blobs.len() {
-            self.fill(blob).await;
-        }
+        self.rig
+            .get(&self.pack.key)
+            .await
+            .expect("a whole read of the pack");
+    }
+}
+
+/// A request to place the tree `list` as an image at `at`, with its image not staged.
+pub(in crate::server) fn image_request_of(list: &TreeList, at: Vec<Location>) -> ImageRequest {
+    let bytes = Bytes::from(list.encode_v2().expect("an encoding"));
+    ImageRequest {
+        digest: TreeDigest::of(&bytes),
+        image: open_image(bytes),
+        at,
+        ttl: None,
+        staged: None,
     }
 }
 

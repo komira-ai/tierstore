@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use super::metrics::{Counters, LABELLED, PLAIN, queued_reads, short_objects};
+use super::metrics::{Counters, LABELLED, PLAIN, short_objects};
 use crate::ShortObjects;
 
 /// The families of `text` in the order they come, each with its kind and its samples, or a
@@ -35,12 +35,14 @@ fn families(text: &str) -> Result<Vec<(String, String, Vec<String>)>, String> {
 
 /// Asserts that every family of the block has exactly one `# TYPE` line, before its first
 /// sample, that its samples follow it together, that the gauges (bytes, objects, free
-/// bytes, staging files, the mode, the requests of the fill socket that wait or run and the reads of the upstream in flight) are typed `gauge` and every other family `counter`, and
-/// that a labelled family has one sample for each of its values. It fails on a sample with no
-/// type, a family typed twice or with the wrong kind, and a missing label value.
+/// bytes, staging files, the mode and the reads of the upstream in flight) are typed `gauge` and
+/// every other family `counter`, that a labelled family has one sample for each of its values,
+/// and that the three families of the fill socket's pool (waiting, running, busy) are gone. It
+/// fails on a sample with no type, a family typed twice or with the wrong kind, and a missing
+/// label value.
 #[test]
 fn every_family_has_one_type_line_of_its_kind_before_its_samples() {
-    let text = Counters::default().render(3, 2, 1, true, 5);
+    let text = Counters::default().render(3, 2, 1, true);
     let found = families(&text).unwrap_or_else(|problem| panic!("{problem}\n{text}"));
     let kinds: BTreeMap<&str, &str> = found
         .iter()
@@ -52,8 +54,6 @@ fn every_family_has_one_type_line_of_its_kind_before_its_samples() {
         "tierstore_cache_fs_free_bytes",
         "tierstore_cache_staging_files",
         "tierstore_cache_mode",
-        "tierstore_cache_fill_socket_waiting",
-        "tierstore_cache_fill_socket_running",
         "tierstore_cache_upstream_reads_in_flight",
     ];
     for (name, kind) in &kinds {
@@ -81,6 +81,7 @@ fn every_family_has_one_type_line_of_its_kind_before_its_samples() {
             .collect();
         assert_eq!(got, want, "{name}");
     }
+    assert!(!text.contains("fill_socket"), "{text}");
     assert!(text.contains("tierstore_cache_bytes 3\n"), "{text}");
     assert!(text.contains("tierstore_cache_mode{mode=\"read_write\"} 1\n"));
     assert!(text.contains("tierstore_cache_mode{mode=\"read_only\"} 0\n"));
@@ -104,26 +105,6 @@ fn the_reader_of_the_text_finds_each_defect() {
     assert!(families(apart).unwrap_err().contains("no # TYPE line"));
     let good = families("# TYPE a counter\na 1\n").unwrap();
     assert_eq!(good, [("a".into(), "counter".into(), vec!["a 1".into()])]);
-}
-
-/// Asserts the text of the families of the reads the mount provider queues, in full: the bytes
-/// held, a gauge, and the preparations refused room, a counter, each with its type line; and,
-/// once a provider has said its bound, the bound, a gauge, after them.
-#[test]
-fn the_queued_reads_are_a_gauge_of_the_bytes_and_a_counter_of_the_refusals() {
-    let unbound = "# TYPE tierstore_provider_prefetch_queued_bytes gauge\n\
-                   tierstore_provider_prefetch_queued_bytes 4096\n\
-                   # TYPE tierstore_provider_prefetch_skipped_total counter\n\
-                   tierstore_provider_prefetch_skipped_total 1\n";
-    assert_eq!(queued_reads(4096, 1, None), unbound);
-    assert_eq!(
-        queued_reads(4096, 1, Some(268_435_456)),
-        format!(
-            "{unbound}# TYPE tierstore_provider_prefetch_queued_bytes_limit gauge\n\
-             tierstore_provider_prefetch_queued_bytes_limit 268435456\n"
-        )
-    );
-    assert!(families(&queued_reads(0, 0, Some(1))).is_ok());
 }
 
 /// Asserts the text of the families of what the S3 upstream did after its failed writes, in full:

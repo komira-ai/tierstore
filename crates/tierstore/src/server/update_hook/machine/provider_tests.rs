@@ -30,7 +30,7 @@ use super::super::shape::ProviderShape;
 use super::provider::{MAX_FILE_BYTES, MAX_PATHS, ProviderSocket, ProviderTimes};
 use super::provider::{code_of, framed, unframed, utf8_name, utf8_target};
 use crate::server::local_cache::trees::{TreeStore, TreesConfig};
-use crate::server::provider::check::{TREES, WITH_SIDECAR, WITHOUT_SIDECAR, pack, pack_key};
+use crate::server::provider::check::{TREES, WITH_SIDECAR, pack, pack_key};
 use crate::server::provider::testing::{Rig, listening};
 use crate::server::provider::{NOT_PREPARED_HERE, serve};
 
@@ -47,21 +47,20 @@ struct Served {
 
 impl Served {
     /// The provider, with the check's objects in its upstream as a build service stores them: the
-    /// pack, both lists and the one sidecar, the list of the tree without a sidecar left out when
-    /// `refuse_plain`, so that the provider refuses that tree.
-    async fn start(name: &str, refuse_plain: bool) -> Self {
-        Self::over(Rig::new(name).await, name, refuse_plain).await
+    /// pack, the list and the sidecar, the sidecar left out when `refuse`, so that the provider
+    /// refuses the tree.
+    async fn start(name: &str, refuse: bool) -> Self {
+        Self::over(Rig::new(name).await, name, refuse).await
     }
 
     /// [`Served::start`] over `rig`.
-    async fn over(rig: Rig, name: &str, refuse_plain: bool) -> Self {
+    async fn over(rig: Rig, name: &str, refuse: bool) -> Self {
         let up = &rig.bench.rig;
         up.put(&pack_key(), &pack()).await;
         up.put(&WITH_SIDECAR.key(), WITH_SIDECAR.list).await;
-        up.put(&WITH_SIDECAR.sidecar_key(), WITH_SIDECAR.sidecar.unwrap())
-            .await;
-        if !refuse_plain {
-            up.put(&WITHOUT_SIDECAR.key(), WITHOUT_SIDECAR.list).await;
+        if !refuse {
+            up.put(&WITH_SIDECAR.sidecar_key(), WITH_SIDECAR.sidecar)
+                .await;
         }
         let dir = TestDir::under(std::env::temp_dir(), name);
         let socket = dir.path().join("provider.sock");
@@ -153,11 +152,10 @@ async fn checked(served: &Served) -> Result<String, Done> {
 }
 
 /// Asserts that the hook's client drives the node's real provider through the whole check over
-/// its socket: both trees prepared from the objects as a build service stores them (one placed
-/// from its L2 sidecar, one from its list alone), mounted at their sources' directories, found
-/// placed there, released, and then not prepared here; and that no placement is left. Catches a
-/// client whose requests the provider does not take, a provider that cannot place one of the two
-/// forms, and a check that leaves a placement.
+/// its socket: the tree prepared from the objects as a build service stores them (placed from its
+/// L2 sidecar), mounted at its source's directory, found placed there, released, and then not
+/// prepared here; and that no placement is left. Catches a client whose requests the provider does
+/// not take, a provider that cannot place the tree, and a check that leaves a placement.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_check_passes_against_the_real_provider_and_leaves_no_placement() {
     let served = Served::start("hook-prov-pass", false).await;
@@ -166,18 +164,18 @@ async fn the_check_passes_against_the_real_provider_and_leaves_no_placement() {
     assert_eq!(served.rig.bench.store.sizes().0, 0);
 }
 
-/// Asserts that against a real provider that refuses the tree without an L2 sidecar (its list is
-/// not in the store, so the provider answers its `Mount` `FAILED_PRECONDITION`), the check fails
-/// with `provider_refused` and the provider's own reason, and leaves no placement of either tree.
-/// Catches a verify that passes a node whose provider refuses that form of tree.
+/// Asserts that against a real provider that refuses the tree for want of an L2 sidecar (the store
+/// has none of it, so the provider answers its `Mount` `FAILED_PRECONDITION`), the check fails
+/// with `provider_refused` and the provider's own reason, and leaves no placement. Catches a
+/// verify that passes a node whose provider refuses the tree.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_real_provider_that_refuses_the_tree_without_a_sidecar_fails_the_check() {
+async fn a_real_provider_that_refuses_the_tree_for_want_of_a_manifest_fails_the_check() {
     let served = Served::start("hook-prov-refuse", true).await;
     let done = checked(&served).await.expect_err("the check fails");
     assert_eq!(done.outcome, Outcome::Failure);
     assert_eq!(done.report.reason, Some(Reason::ProviderRefused));
     let detail = done.report.detail.unwrap_or_default();
-    let reason = format!("no tree list at {}", WITHOUT_SIDECAR.key());
+    let reason = "tree list not supported: missing_sidecar";
     assert!(
         detail.ends_with(&format!("with FailedPrecondition: {reason}")),
         "{detail}"
@@ -200,7 +198,7 @@ async fn the_client_names_each_answer_by_its_status() {
         client
             .prepare(&socket, 0, &WITH_SIDECAR.key())
             .expect("prepared");
-        let again = client.prepare(&socket, 0, &WITHOUT_SIDECAR.key());
+        let again = client.prepare(&socket, 0, &crate::tree_list_key(b"another tree"));
         let mounted = client.mount(&socket, 0);
         client.release(&socket, 0).expect("released");
         let unknown = client.mount(&socket, 7);
@@ -558,9 +556,6 @@ async fn an_answer_with_no_grpc_status_is_silence() {
     );
 }
 
-/// The reads every preparation may queue together, as the provider's default.
-const QUEUE: u64 = 256 << 20;
-
 /// The check's failure or deferral against `served`: its outcome, reason, class and detail.
 async fn deferred(served: &Served) -> (Outcome, Option<Reason>, Class, String) {
     let done = checked(served).await.expect_err("the check does not pass");
@@ -580,13 +575,7 @@ async fn a_node_at_its_placement_limit_defers_the_check() {
         max_placements: 1,
         ..TreesConfig::default()
     };
-    let rig = Rig::bounded(
-        "hook-load-placements",
-        config,
-        Duration::from_secs(3600),
-        QUEUE,
-    )
-    .await;
+    let rig = Rig::bounded("hook-load-placements", config, Duration::from_secs(3600)).await;
     let _ = rig.mounted("js.job", 0).await;
     let served = Served::over(rig, "hook-load-placements", false).await;
     let (outcome, reason, class, detail) = deferred(&served).await;
@@ -617,13 +606,7 @@ async fn a_node_at_its_sources_bound_defers_the_check() {
         max_sources: 1,
         ..TreesConfig::default()
     };
-    let rig = Rig::bounded(
-        "hook-load-sources",
-        config,
-        Duration::from_secs(3600),
-        QUEUE,
-    )
-    .await;
+    let rig = Rig::bounded("hook-load-sources", config, Duration::from_secs(3600)).await;
     let _ = rig.mounted("js.job", 0).await;
     let served = Served::over(rig, "hook-load-sources", false).await;
     let (outcome, reason, class, detail) = deferred(&served).await;
@@ -646,7 +629,7 @@ async fn a_node_at_its_sources_bound_defers_the_check() {
 }
 
 /// Asserts that on a node whose preparations are all taken (`trees.prepare_concurrency` of one,
-/// held by a job's preparation whose list read the store does not answer), the check's `Prepare`
+/// held by a job's preparation whose sidecar read the store does not answer), the check's `Prepare`
 /// is taken and waits for a turn, its `Mount` is answered `UNAVAILABLE` `not ready` once the
 /// provider's wait for the tree has passed, and the check defers with `provider_busy`, leaving no
 /// placement. The job's read never ends while the check runs, so the answer does not depend on how
@@ -659,7 +642,7 @@ async fn a_node_whose_preparations_are_all_taken_defers_the_check() {
         prepare_concurrency: 1,
         ..TreesConfig::default()
     };
-    let rig = Rig::bounded("hook-load-turns", config, Duration::from_millis(200), QUEUE).await;
+    let rig = Rig::bounded("hook-load-turns", config, Duration::from_millis(200)).await;
     let gate = rig
         .bench
         .rig
@@ -687,26 +670,6 @@ async fn a_node_whose_preparations_are_all_taken_defers_the_check() {
     );
     assert_eq!(served.rig.bench.store.sizes().0, 0);
     gate.add_permits(1);
-}
-
-/// Asserts that on a node whose read-ahead queue has no room (its bound is 0 bytes here, as a
-/// queue already full of other sources' reads leaves none), the check's trees are placed without
-/// their reads queued, as with `trees.prepare_prefetch = "none"`, and the check passes: a full
-/// queue is no refusal at all, and the files are read as the mount opens them. Catches a check
-/// that fails, or waits, on a node whose read-ahead is busy.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_whose_read_ahead_queue_is_full_passes_the_check() {
-    let rig = Rig::bounded(
-        "hook-load-queue",
-        TreesConfig::default(),
-        Duration::from_secs(3600),
-        0,
-    )
-    .await;
-    let served = Served::over(rig, "hook-load-queue", false).await;
-    let said = checked(&served).await.expect("the check passes");
-    assert!(said.starts_with("the mount provider at "), "{said}");
-    assert_eq!(served.rig.bench.store.sizes().0, 0);
 }
 
 /// Asserts that the hook's client names the service by tierstore's package, `tierstore.mount.v1`,

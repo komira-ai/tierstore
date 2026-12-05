@@ -5,8 +5,11 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt;
+use tokio::sync::watch;
+
 use super::names::SourceId;
-use super::prepare::run;
+use super::prepare::{gone, run};
 use super::sources::Stage;
 use super::testing::{AGENT, READ_ONLY, Rig, sidecar_key_of, source, unavailable};
 use crate::server::local_cache::testing::until;
@@ -203,4 +206,17 @@ async fn a_preparation_waiting_for_its_turn_fails_when_the_process_stops() {
     );
     assert_eq!(counts(&rig).1, 0);
     drop(taken);
+}
+
+/// Asserts that a preparation is gone once its source is released, and is not gone when the sender
+/// of its stage is dropped with no release: that is not a release.
+#[tokio::test]
+async fn a_source_is_gone_when_released_and_not_when_its_sender_is_dropped() {
+    let (sender, mut stage) = watch::channel(Stage::Preparing);
+    assert!(gone(&mut stage).now_or_never().is_none());
+    sender.send_replace(Stage::Released);
+    assert!(gone(&mut stage).now_or_never().is_some());
+    let (sender, mut stage) = watch::channel(Stage::Preparing);
+    drop(sender);
+    assert!(gone(&mut stage).now_or_never().is_none());
 }

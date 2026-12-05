@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -11,7 +11,7 @@ use bytes::Bytes;
 use super::super::PinAnswer;
 use super::TreeStore;
 use super::files::{
-    At, IMAGE, PlacementFile, READY, RECORDS, SOURCES, STAGING, Source, Sources, encode_records,
+    At, IMAGE, PlacementFile, RECORDS, SOURCES, STAGING, Source, Sources, encode_records,
     image_path, placement_file, tree_dir, trees_dir, write_new,
 };
 use super::location::{Location, Meets, PlacementId, Table, meets};
@@ -29,8 +29,6 @@ pub struct CreateRequest {
     /// How long the placement lasts after this create; none is `trees.ttl`. A longer one than
     /// `trees.ttl_max` is taken as that.
     pub ttl: Option<Duration>,
-    /// Whether every range of the tree's files is in the cache already, as the caller has seen.
-    pub ready: bool,
 }
 
 /// What [`TreeStore::create_image`] makes a tree and a placement of: a tree served straight from
@@ -47,8 +45,6 @@ pub struct ImageRequest {
     pub at: Vec<Location>,
     /// How long the placement lasts after this create, as [`CreateRequest::ttl`].
     pub ttl: Option<Duration>,
-    /// Whether every range of the tree's files is in the cache already, as the caller has seen.
-    pub ready: bool,
     /// The image written ahead by [`TreeStore::stage_image`], if it was: a create of a tree the
     /// node does not have renames it into place rather than writing the image, if it holds the
     /// image's own bytes (the same buffer) and is still there. Otherwise it is removed, and the
@@ -296,41 +292,30 @@ impl Shared {
         }
     }
 
-    /// Renames the staging directory `staging` to the directory of the tree `root`, with its
-    /// `ready` marker if `ready`; removes it if it cannot.
-    fn settle(&self, staging: &Path, root: &TreeDigest, ready: bool) -> Result<(), CreateError> {
-        let settled = (|| {
-            if ready {
-                std::fs::write(staging.join(READY), b"")?;
-            }
-            std::fs::rename(staging, tree_dir(&self.root, root))
-        })();
-        settled.map_err(|why| {
+    /// Renames the staging directory `staging` to the directory of the tree `root`; removes it if
+    /// it cannot.
+    fn settle(&self, staging: &Path, root: &TreeDigest) -> Result<(), CreateError> {
+        std::fs::rename(staging, tree_dir(&self.root, root)).map_err(|why| {
             let _ = std::fs::remove_dir_all(staging);
             io_error(&why)
         })
     }
 
-    /// Writes the directory of a new tree, its `files` and its `ready` marker if `ready`, under a
-    /// staging name, and renames it to its own.
-    fn write_tree(
-        &self,
-        root: &TreeDigest,
-        files: &[(&str, &[u8])],
-        ready: bool,
-    ) -> Result<(), CreateError> {
+    /// Writes the directory of a new tree, its `files`, under a staging name, and renames it to
+    /// its own.
+    fn write_tree(&self, root: &TreeDigest, files: &[(&str, &[u8])]) -> Result<(), CreateError> {
         let staging = self.stage(files)?;
-        self.settle(&staging, root, ready)
+        self.settle(&staging, root)
     }
 
     /// Writes the directory of the new tree `tree` and gives what the store keeps of it.
-    fn write_new_tree(&self, tree: NewTree, ready: bool) -> Result<Content, CreateError> {
+    fn write_new_tree(&self, tree: NewTree) -> Result<Content, CreateError> {
         let root = tree.root();
         match tree {
             NewTree::Built(built, sources) => {
                 let (records, places) = encode_records(&built.records);
                 let files = [(RECORDS, &records[..]), (SOURCES, &sources.encode()[..])];
-                self.write_tree(&root, &files, ready)?;
+                self.write_tree(&root, &files)?;
                 Ok(Content::Records {
                     records: places.into_iter().collect(),
                     sources,
@@ -340,10 +325,9 @@ impl Shared {
                 // A staged image that cannot be renamed into place (a read of the directory when
                 // the cache took its lock again removes what is staged) is written again here.
                 let staging = staged.and_then(|mut staged| staged.take_for(image.bytes()));
-                let settled =
-                    staging.is_some_and(|staging| self.settle(&staging, &root, ready).is_ok());
+                let settled = staging.is_some_and(|staging| self.settle(&staging, &root).is_ok());
                 if !settled {
-                    self.write_tree(&root, &[(IMAGE, &image.bytes()[..])], ready)?;
+                    self.write_tree(&root, &[(IMAGE, &image.bytes()[..])])?;
                 }
                 // The file is in place and never changes: the list is read from its mapping from
                 // now on, and the heap bytes go with the request.
@@ -376,15 +360,10 @@ impl TreeStore {
     /// # Errors
     /// See [`CreateError`]; nothing is made when one is given.
     pub fn create(&self, request: CreateRequest) -> Result<Created, CreateError> {
-        let CreateRequest {
-            built,
-            at,
-            ttl,
-            ready,
-        } = request;
+        let CreateRequest { built, at, ttl } = request;
         let content = &self.shared.cache.config().content_addressed;
         let sources = sources_of(content, &built.files);
-        self.make(NewTree::Built(built, sources), at, ttl, ready)
+        self.make(NewTree::Built(built, sources), at, ttl)
     }
 
     /// Makes the tree of the version 2 tree list of `request` and places it at its locations, as
@@ -401,7 +380,6 @@ impl TreeStore {
             digest,
             at,
             ttl,
-            ready,
             staged,
         } = request;
         let tree = NewTree::Image {
@@ -409,7 +387,7 @@ impl TreeStore {
             image,
             staged,
         };
-        self.make(tree, at, ttl, ready)
+        self.make(tree, at, ttl)
     }
 
     /// Writes the image `bytes` under a staging name, for the create of its tree to rename into
@@ -440,7 +418,6 @@ impl TreeStore {
         tree: NewTree,
         at: Vec<Location>,
         ttl: Option<Duration>,
-        ready: bool,
     ) -> Result<Created, CreateError> {
         let shared = &self.shared;
         let config = &shared.config;
@@ -495,11 +472,6 @@ impl TreeStore {
             // The same tree at the same places: a refresh.
             placement.expires_ms = expires_ms;
             shared.write_placement(placement)?;
-            state
-                .trees
-                .get(&root)
-                .into_iter()
-                .for_each(|info| self.set_ready(info, ready));
             return Ok(Created {
                 created: false,
                 ..summary
@@ -528,21 +500,14 @@ impl TreeStore {
         let new_tree = !state.trees.contains_key(&root);
         let mut pins = PinAnswer::default();
         if new_tree {
-            let content = shared.write_new_tree(tree, ready)?;
+            let content = shared.write_new_tree(tree)?;
             let info = TreeInfo {
                 root,
                 closure: closure(&state.trees, root, &children),
                 content,
-                ready: AtomicBool::new(ready),
             };
             pins = shared.pin(&info);
             state.trees.insert(root, Arc::new(info));
-        } else {
-            state
-                .trees
-                .get(&root)
-                .into_iter()
-                .for_each(|info| self.set_ready(info, ready));
         }
         if let Err(why) = shared.write_placement(&placement) {
             // The tree this made, if any, has no placement: it goes.
@@ -558,21 +523,5 @@ impl TreeStore {
             pins,
             ..summary
         })
-    }
-
-    /// Says every range of the tree was in the cache and pinned, if the caller says so.
-    fn set_ready(&self, info: &TreeInfo, ready: bool) {
-        if ready && !info.ready.swap(true, Ordering::SeqCst) {
-            // A file that cannot be written leaves the tree as it was: the flag is a hint for the
-            // next start, which reads a tree with no marker as one it holds no ranges of.
-            let marker = tree_dir(&self.shared.root, &info.root).join(READY);
-            if let Err(why) = std::fs::write(marker, b"") {
-                tracing::warn!(
-                    "tierstore: trees: {} was not marked ready: {why}",
-                    info.root
-                );
-            }
-            let _ = self.shared.pin(info);
-        }
     }
 }

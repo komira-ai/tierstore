@@ -149,9 +149,9 @@ impl Service {
             runtime: runtime.clone(),
         };
         let mine = settings.clone();
-        // The start waits for the cache's answers (the attachments are made again through it),
-        // which are worked out on the runtime: it runs on a thread of its own, not one of the
-        // blocking pool.
+        // The start blocks (the mount, the files of the runtime directory) and calls the cache,
+        // whose answers are worked out on the runtime: it runs on a thread of its own, not one of
+        // the blocking pool.
         let started = crate::blocking::own_thread("ts-fs-start", move || {
             let mut steps = Steps::new(Arc::clone(&platform.clock));
             let started = runtime.block_on(launch::start((&mine, &reach), &platform, &mut steps));
@@ -259,8 +259,8 @@ impl Mounted {
                 None
             }
         });
-        // The take-over waits for the cache's answers (the attachments are made again through it),
-        // which are worked out on the runtime: it runs on a thread of its own, not one of the
+        // The take-over blocks (the files of the runtime directory) and calls the cache, whose
+        // answers are worked out on the runtime: it runs on a thread of its own, not one of the
         // blocking pool.
         let running = crate::blocking::own_thread("ts-fs-take", move || {
             let mut steps = Steps::new(Arc::clone(&platform.clock));

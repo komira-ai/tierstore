@@ -1,13 +1,12 @@
 //! A bounded pool of read buffers ([`ReadBuffers`]): the buffers the S3 front reads present cells
-//! into (`local_cache/large/cells.rs`) and the FUSE front replies to a READ of a cache file from
-//! (`treefs/core.rs`). A read takes a buffer of the pool and gives it back when its bytes are
+//! into (`local_cache/large/cells.rs`). A read takes a buffer of the pool and gives it back when its bytes are
 //! dropped, and the buffer is used again by the next read: the pool holds at most its size of
 //! buffers, whatever the reads in flight, and allocates one only when no buffer it made is free.
 //!
 //! **Waits, never a fallback.** When every buffer is held, a reader waits for one to be given back:
 //! there is no buffer of its own and no refusal. Waiters are served first come first served (a
 //! `tokio` semaphore). [`ReadBuffers::waits`] counts the readers that had to wait and
-//! [`ReadBuffers::in_use`] the buffers held now; the fronts show both on `/metricz`.
+//! [`ReadBuffers::in_use`] the buffers held now; the front shows both on `/metricz`.
 //!
 //! **Lanes, so a streaming reader never waits holding a buffer.** A reader takes the buffers it
 //! holds while its bytes stream in one step, a [`Lane`] of them, and then takes its buffers from
@@ -16,7 +15,7 @@
 //! reader whose consumer gives each piece back before it asks for the one after next holds no part
 //! of the pool while it waits on the pool. The S3 front's body holds back the piece it was given
 //! last until the next one comes (`server/reply.rs`), so a read of the S3 front holds two buffers
-//! at once: its lane is two. A FUSE READ holds one, from its `pread` to its reply.
+//! at once: its lane is two.
 //!
 //! **A consumer that keeps more pieces.** A consumer may keep more pieces of a read than its lane
 //! has (one that collects a body before it looks at it). Its reader, every buffer of its lane
@@ -28,8 +27,7 @@
 //!
 //! **Sizes.** A buffer keeps the allocation it grew to: a read asks for the length it may fill
 //! ([`ReadBuffer::fill`]), and a buffer that held a cell of 1 MiB holds the next one with no
-//! allocation and no zeroing. The memory of the pool is its size times the largest read, a cell or a
-//! READ of the kernel's `max_pages`.
+//! allocation and no zeroing. The memory of the pool is its size times the largest read, a cell.
 
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -94,14 +92,6 @@ impl ReadBuffers {
                 _held: held,
             }),
         }
-    }
-
-    /// A buffer for one FUSE READ, a lane of one: blocks the calling thread while the pool has
-    /// none free. Called on the threads that serve the kernel's requests and on the blocking
-    /// threads of the opens that wait, never on a thread of a runtime.
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn take_blocking(self: &Arc<Self>) -> ReadBuffer {
-        futures::executor::block_on(async { self.lane(1).await.take().await })
     }
 
     /// A buffer the pool made before, or a new one.

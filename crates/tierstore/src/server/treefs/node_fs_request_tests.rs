@@ -81,26 +81,28 @@ fn each_request_is_counted_under_the_kind_of_its_opcode() {
 }
 
 /// Asserts that a request parked on the fetches is timed from its arrival on the reader to its
-/// answer on a thread of the fetches: an OPEN whose fill the node answers 30 ms later is one
-/// `open` of 30 ms, in the bucket up to 0.05 s, and no other kind counts anything.
+/// answer on a thread of the fetches: an OPEN of a file of a tree that is not in memory, whose read
+/// the node answers 30 ms later, is one `open` of 30 ms, in the bucket up to 0.05 s, and no other
+/// kind counts anything.
 #[test]
 fn a_parked_request_is_timed_to_its_answer_on_the_fetches() {
     let wire = Wire::new("nodefs-requests-parked");
-    wire.rig.upstream.gate_verb("fill");
+    wire.rig.core.detach_tree(1);
+    wire.rig.upstream.gate_manifests();
     let device = Arc::new(Recorder::default());
     let unique = wire.next.get() + 1;
     wire.next.set(unique);
-    let bytes = request(op::OPEN, unique, node(TOOL), &open_in(0));
+    let bytes = request(op::OPEN, unique, node(EMPTY), &open_in(0));
     let req = Request::parse(&bytes).unwrap();
     let replier = wire
         .tokens
         .register(unique, device.clone() as Arc<dyn ReplyDevice>);
     assert_eq!(wire.fs.handle(req, replier), Handled::Parked);
-    wire.rig.upstream.wait_for_verb("fill", 1);
+    wire.rig.upstream.wait_for_manifest_fills(1);
     // Not answered yet: not counted yet.
     assert_eq!(counts(&wire), [0; KINDS.len()]);
     wire.rig.clock.advance(Duration::from_millis(30));
-    wire.rig.upstream.permit_verb("fill", 1);
+    wire.rig.upstream.permit_manifests(1_000);
     until(|| wire.fs.parked() == 0);
     let mut buckets = [0; BUCKETS];
     buckets[5] = 1;

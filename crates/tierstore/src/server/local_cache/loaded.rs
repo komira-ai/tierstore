@@ -5,21 +5,17 @@
 //! directory (the holder that wrote it ended in a crash after it changed an object, or a release
 //! that does not write the index held the directory since). So every entry it loads is marked
 //! unverified, and the first use of one checks it as a read-only cache checks a hit
-//! (`stream::open_believed`), and an entry by extents has its manifest read again:
-//!
-//! - an object: its data file has the size of the entry, and its manifest (`<hex>.meta`) reads and
-//!   says the size and the tag of the entry (the entry takes the time and the origin the manifest
-//!   says). A key named by its content is checked so too: a power cut can leave its data file
-//!   without its manifest, which the scan at start would delete. Its bytes are the scrub's to hash,
-//!   as they are of any object.
-//! - an entry by extents: its data file has the object's size and its manifest (`<hex>.ext`) the
-//!   key, the size and the tag of the entry; the ranges the manifest says replace those of the
-//!   entry, since the manifest is written after the bytes and is what the file holds.
+//! (`stream::open_believed`): its data file has the size of the entry, and its manifest
+//! (`<hex>.meta`) reads and says the size and the tag of the entry, and is not of origin `span`,
+//! which an earlier release made and this one does not keep (the entry takes the time the manifest
+//! says). A key named by its content is checked so too: a power cut can leave its data file
+//! without its manifest, which the scan at start would delete. Its bytes are the scrub's to hash,
+//! as they are of any object.
 //!
 //! An entry that passes is marked verified and is used as any other from then on. One that does
-//! not is dropped, with its files, by a cache that holds the directory (`drop_if_unchanged`,
-//! `drop_partial_of`: only if no fill of the name runs and the name is still the file that was
-//! checked), and the use is a miss: what the upstream has is read again. A read-only cache drops
+//! not is dropped, with its files, by a cache that holds the directory (`drop_if_unchanged`: only
+//! if no fill of the name runs and the name is still the file that was checked), and the use is a
+//! miss: what the upstream has is read again. A read-only cache drops
 //! nothing; its use is a miss, and the next use checks again. The check of the directory that
 //! runs behind the serving after a load (`reconcile`) makes the same check of every entry that no
 //! use checked first.
@@ -27,9 +23,7 @@
 use std::fs::File;
 use std::sync::Arc;
 
-use super::extents::files::{self as extent_files, ExtentSidecar};
-use super::extents::map::ExtentMap;
-use super::layout::{Name, Sidecar, data_path, meta_path};
+use super::layout::{Name, Origin, Sidecar, data_path, meta_path};
 use super::scrub::identity;
 use super::{Inner, locked};
 
@@ -45,15 +39,12 @@ pub(super) enum Checked {
 }
 
 impl Inner {
-    /// Whether the object or the entry by extents `hex` was loaded from the saved index and not
-    /// checked since.
+    /// Whether the object `hex` was loaded from the saved index and not checked since.
     pub(super) fn unverified(&self, hex: &str) -> bool {
-        let index = locked(&self.index);
-        let partial = index.partials.get(hex).is_some_and(|entry| !entry.verified);
-        index.unverified(hex) || partial
+        locked(&self.index).unverified(hex)
     }
 
-    /// Checks the entries of `name` loaded from the saved index, if there are any, on a thread
+    /// Checks the entry of `name` loaded from the saved index, if there are any, on a thread
     /// that may block, in the work lane of the blocking calls: see the module docs. A use that
     /// finds an entry [`Checked::Bad`] is a miss.
     pub(super) async fn check_loaded_name(self: &Arc<Self>, name: &Name) -> Checked {
@@ -68,17 +59,6 @@ impl Inner {
 
     /// [`check_loaded_name`](Self::check_loaded_name), on this thread.
     pub(super) fn check_loaded(&self, hex: &str) -> Checked {
-        let whole = self.check_loaded_whole(hex);
-        let partial = self.check_loaded_partial(hex);
-        match (whole, partial) {
-            (Checked::Bad, _) | (_, Checked::Bad) => Checked::Bad,
-            (Checked::Nothing, Checked::Nothing) => Checked::Nothing,
-            _ => Checked::Good,
-        }
-    }
-
-    /// The check of the object `hex`, if it was loaded and not checked.
-    fn check_loaded_whole(&self, hex: &str) -> Checked {
         let believed = {
             let index = locked(&self.index);
             index
@@ -107,12 +87,13 @@ impl Inner {
                 .ok()
                 .and_then(|text| serde_json::from_slice::<Sidecar>(&text).ok())
                 .filter(|manifest| (manifest.size, manifest.tag.as_str()) == (size, tag.as_str()))
+                .filter(|manifest| manifest.origin == Origin::Object)
         } else {
             None
         };
         if let Some(manifest) = manifest {
             // Only the entry that was loaded is marked: one a fill made since is its own.
-            let verifying = (size, tag.as_str(), manifest.modified, manifest.origin);
+            let verifying = (size, tag.as_str(), manifest.modified);
             locked(&self.index).verify(hex, verifying);
             return Checked::Good;
         }
@@ -121,45 +102,6 @@ impl Inner {
         let _ = self.drop_if_unchanged(hex, found);
         drop(opened);
         Checked::Bad
-    }
-
-    /// The check of the entry by extents `hex`, if it was loaded and not checked.
-    fn check_loaded_partial(&self, hex: &str) -> Checked {
-        let loaded = {
-            let index = locked(&self.index);
-            index
-                .partials
-                .get(hex)
-                .filter(|entry| !entry.verified)
-                .map(|entry| (entry.serial, entry.object.clone()))
-        };
-        let Some((serial, object)) = loaded else {
-            return Checked::Nothing;
-        };
-        let root = &self.config.path;
-        let sized = std::fs::metadata(extent_files::data_of(root, hex))
-            .ok()
-            .and_then(|meta| file_size(&meta))
-            == Some(object.size);
-        let read = std::fs::read(extent_files::meta_of(root, hex)).ok();
-        let manifest = read.and_then(|text| serde_json::from_slice::<ExtentSidecar>(&text).ok());
-        let wanted = (true, object.key.as_str(), object.size, object.tag.as_str());
-        let map = manifest
-            .filter(|got| (sized, got.key.as_str(), got.size, got.tag.as_str()) == wanted)
-            .and_then(|manifest| ExtentMap::from_pairs(&manifest.extents, manifest.size))
-            .filter(|map| !map.is_empty());
-        match map {
-            Some(map) => {
-                locked(&self.index).extent_verified(hex, serial, map);
-                Checked::Good
-            }
-            None => {
-                if self.read_write() {
-                    self.drop_partial_of(hex, serial);
-                }
-                Checked::Bad
-            }
-        }
     }
 }
 

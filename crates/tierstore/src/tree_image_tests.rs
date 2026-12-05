@@ -1,4 +1,4 @@
-//! Tests of the tree image: the counts, keys and ranges the walk of a version 2 tree list reads,
+//! Tests of the tree image: the counts and keys the walk of a version 2 tree list reads,
 //! what it refuses, and the spans it hands out. The reads of a list in place, on the heap and
 //! mapped, are tested in `tree_image_list_tests.rs`, over the lists these helpers make.
 
@@ -113,11 +113,11 @@ pub(crate) fn set_size(bytes: &mut [u8], index: usize, size: u64) {
     bytes[at + 24..at + 32].copy_from_slice(&size.to_le_bytes());
 }
 
-/// Asserts that the counts, keys, ranges, bytes and length of an image are those of its list:
-/// every file counted whatever its size, the sizes summed, the keys once each in order, the ranges
-/// the list's writer gave, and the bytes the very bytes handed in.
+/// Asserts that the counts, keys, bytes and length of an image are those of its list: every file
+/// counted whatever its size, the sizes summed, the keys once each in order, and the bytes the very
+/// bytes handed in.
 #[test]
-fn the_counts_keys_ranges_and_bytes_are_those_of_the_list() {
+fn the_counts_keys_and_bytes_are_those_of_the_list() {
     let bytes = Bytes::from(sample());
     let image = TreeImage::open(bytes.clone(), &TreeLimits::default(), |_| {}).unwrap();
     assert_eq!(image.files(), 6);
@@ -125,10 +125,6 @@ fn the_counts_keys_ranges_and_bytes_are_those_of_the_list() {
     assert_eq!(image.len(), 10);
     assert!(!image.is_empty());
     assert_eq!(image.keys(), [Arc::<str>::from("k1"), Arc::from("k2")]);
-    let list = TreeListV2::open(&bytes).unwrap();
-    let ranges: Vec<_> = image.ranges().collect();
-    assert_eq!(ranges, list.ranges().collect::<Vec<_>>());
-    assert!(!ranges.is_empty());
     assert_eq!(image.bytes(), &bytes);
     assert_eq!(image.bytes().as_ptr(), bytes.as_ptr());
 }

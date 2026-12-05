@@ -26,7 +26,10 @@ path   = "/var/lib/tierstore-cache"
 budget = 1000
 
 [cold_store]
-kind = "memory"
+kind             = "s3"
+bucket           = "tier-cold"
+endpoint         = "http://127.0.0.1:9"
+credentials_file = "/k"
 
 [[policy]]
 prefix = "cas/"
@@ -68,7 +71,6 @@ fn a_build_node_has_the_default_trees_with_no_table_and_with_an_empty_one() {
         (256 << 20, 32 << 30)
     );
     assert_eq!(default.max_placements, 1024);
-    assert_eq!(default.fill_concurrency, 8);
     assert_eq!(default.prepare_concurrency, 8);
     assert_eq!(default.max_sources, 16_384);
     assert_eq!(default.prefetch_default, Prefetch::Wait);
@@ -92,7 +94,6 @@ max_dir_entries = 50
 max_request_bytes = "1MiB"
 max_bytes = "2GiB"
 max_placements = 7
-fill_concurrency = 3
 prepare_concurrency = 2
 max_sources = 9
 prefetch_default = "background"
@@ -113,7 +114,6 @@ max_failures = 5
             max_request_bytes: 1 << 20,
             max_bytes: 2 << 30,
             max_placements: 7,
-            fill_concurrency: 3,
             prepare_concurrency: 2,
             max_sources: 9,
             prefetch_default: Prefetch::Background,
@@ -170,8 +170,6 @@ fn a_key_out_of_its_range_is_refused_by_name() {
         ("max_bytes = \"2TiB\"", "trees.max_bytes:"),
         ("max_placements = 0", "trees.max_placements:"),
         ("max_placements = 1000001", "trees.max_placements:"),
-        ("fill_concurrency = 0", "trees.fill_concurrency:"),
-        ("fill_concurrency = 1025", "trees.fill_concurrency:"),
         ("prepare_concurrency = 0", "trees.prepare_concurrency:"),
         ("prepare_concurrency = 1025", "trees.prepare_concurrency:"),
         ("max_sources = 0", "trees.max_sources:"),
@@ -222,7 +220,7 @@ fn only_a_build_node_has_the_table_and_an_unknown_key_is_a_warning() {
     );
     assert!(refusal(&combined).starts_with("trees: only a build node has trees"));
     let known = fields_of::<TreesTable>();
-    assert_eq!(known.len(), 16);
+    assert_eq!(known.len(), 15);
     let table: toml::Table = toml::from_str("[trees]\nttl = \"1h\"\nnew_knob = 1\n").unwrap();
     assert_eq!(
         unknown_key_warnings(&table),
@@ -230,16 +228,16 @@ fn only_a_build_node_has_the_table_and_an_unknown_key_is_a_warning() {
     );
 }
 
-/// Asserts that a file written for an earlier release, which sets the four keys that release read
-/// and nothing used (`fill_rate`, `fill_queue`, `coalesce_gap`, `whole_pack_percent`), still
-/// loads: each key is warned about by name and ignored, the settings are the defaults, and a
-/// value that release refused as out of range is no longer refused.
+/// Asserts that a file written for an earlier release, which sets the keys that release read and
+/// nothing uses now (`fill_rate`, `fill_queue`, `coalesce_gap`, `whole_pack_percent`,
+/// `fill_concurrency`), still loads: each key is warned about by name and ignored, the settings
+/// are the defaults, and a value that release refused as out of range is no longer refused.
 #[test]
 fn a_file_with_the_removed_fill_keys_loads_with_a_warning_for_each() {
-    let old = "fill_rate = \"200MiB/s\"\nfill_queue = 99\ncoalesce_gap = \"64KiB\"\nwhole_pack_percent = 75\n";
+    let old = "fill_rate = \"200MiB/s\"\nfill_queue = 99\ncoalesce_gap = \"64KiB\"\nwhole_pack_percent = 75\nfill_concurrency = 3\n";
     assert_eq!(trees(old), TreesConfig::default());
     assert_eq!(
-        trees("whole_pack_percent = 101\nfill_queue = 0"),
+        trees("whole_pack_percent = 101\nfill_queue = 0\nfill_concurrency = 0"),
         TreesConfig::default()
     );
     let table: toml::Table = toml::from_str(&format!("[trees]\n{old}")).unwrap();
@@ -247,6 +245,7 @@ fn a_file_with_the_removed_fill_keys_loads_with_a_warning_for_each() {
         unknown_key_warnings(&table),
         [
             "tierstore: config key trees.coalesce_gap is not known to this release and is ignored",
+            "tierstore: config key trees.fill_concurrency is not known to this release and is ignored",
             "tierstore: config key trees.fill_queue is not known to this release and is ignored",
             "tierstore: config key trees.fill_rate is not known to this release and is ignored",
             "tierstore: config key trees.whole_pack_percent is not known to this release and is ignored",

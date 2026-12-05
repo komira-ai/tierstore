@@ -1,8 +1,8 @@
 //! The lines said on stderr about the requests that failed with `EIO`, and the count of those not
 //! said.
 //!
-//! A herd of jobs can meet one failure many times at once: every open of a header whose blob
-//! cannot be had. So the lines about one tree and one kind of request ([`Failing`]) are said at
+//! A herd of jobs can meet one failure many times at once: every open of a header of a tree that
+//! has no session. So the lines about one tree and one kind of request ([`Failing`]) are said at
 //! most once in [`SAY_EVERY_MS`] on the core's clock, each with the count of the failures since the
 //! line before that were not said. That count is never lost: the sweep for idle trees
 //! (`core/implicit.rs`, every quarter of `fs.tree_idle_secs`, at least a second and at most a
@@ -12,21 +12,22 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use crate::tree_manifest::TreeDigest;
+use crate::tree_manifest::{EntryKind, TreeDigest};
 
-use crate::server::local_cache::descriptors::Descriptors;
-
-use super::super::fills::Report;
+use super::super::ino;
 use super::super::locked;
-use super::Core;
-use super::blob::{FailLog, SAY_EVERY_MS};
+use super::super::tree::Tree;
+use super::{Core, Errno};
+
+/// The least time between two lines about the failures of one tree and kind, in milliseconds.
+pub(in crate::server::treefs) const SAY_EVERY_MS: u64 = 10_000;
 
 /// What kind of request failed: the lines of each kind are counted apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::server::treefs) enum Failing {
-    /// An open of a file: its bytes could not be had (`core/blob.rs`).
+    /// An open of a file of a tree that is not served from the read path (`core/served.rs`).
     Open,
-    /// A read of a file that is open: the cache file could not be read.
+    /// A read of a file that is open that failed.
     Read,
     /// A read of a tree into memory, or of the table of tree numbers (`core/memory.rs`).
     Tree,
@@ -50,6 +51,40 @@ impl Failing {
             ),
         };
         format!("{count} more {}", if count == 1 { one } else { many })
+    }
+}
+
+/// The lines said about the failures of one tree and kind: when the last was said, and how many
+/// failures came since.
+#[derive(Debug, Default)]
+pub(in crate::server::treefs) struct FailLog {
+    said: Option<u64>,
+    unsaid: u64,
+}
+
+impl FailLog {
+    /// Counts one more failure at `now`; whether to say it, and how many failures before it were
+    /// not said, if none was said in the last [`SAY_EVERY_MS`].
+    pub(in crate::server::treefs) fn failed(&mut self, now: u64) -> Option<u64> {
+        if self
+            .said
+            .is_some_and(|said| now.saturating_sub(said) < SAY_EVERY_MS)
+        {
+            self.unsaid += 1;
+            return None;
+        }
+        self.said = Some(now);
+        Some(std::mem::take(&mut self.unsaid))
+    }
+
+    /// How long before `now` the last line was said; all of `now` if none was.
+    pub(in crate::server::treefs) fn quiet_for(&self, now: u64) -> u64 {
+        now.saturating_sub(self.said.unwrap_or(0))
+    }
+
+    /// The failures not said, which are not counted from now on.
+    pub(in crate::server::treefs) fn take_unsaid(&mut self) -> u64 {
+        std::mem::take(&mut self.unsaid)
     }
 }
 
@@ -147,23 +182,14 @@ impl Core {
     }
 
     /// What the thread that detaches idle trees does at each look besides (`core/implicit.rs`):
-    /// tells the node how many files of the cache this process holds open and how many opens
-    /// failed for lack of descriptors since it started (`descriptors`, for the node's metrics: a
-    /// total, so a report lost loses nothing the next one carries), and how long its opens took and
-    /// how many wait now (`opens`, `core/opens.rs`, totals too), how long the requests of its
+    /// tells the node how long its opens took and how many wait now (`opens`, `core/opens.rs`,
+    /// totals, so a report lost loses nothing the next one carries), how long the requests of its
     /// frontend took if one was answered since the last look (`requests`, `core/requests.rs`,
     /// totals too), and the tree lists it holds mapped (`treelists`, `core/lists.rs`, the
-    /// releases totals too), says the counts of failures
-    /// not said whose last line is [`SAY_EVERY_MS`] old, and says the trees in memory if they
-    /// changed (`Core::say_memory`, `core/memory.rs`).
+    /// releases totals too), says the counts of failures not said whose last line is
+    /// [`SAY_EVERY_MS`] old, and says the trees in memory if they changed (`Core::say_memory`,
+    /// `core/memory.rs`).
     pub(in crate::server::treefs) fn look_around(&self) {
-        let report = Descriptors {
-            mount: self.settings.mount_id.clone(),
-            process: u64::from(std::process::id()),
-            held: self.open_descriptors() as u64,
-            short: self.open_files.short(),
-        };
-        self.fills.report(Report::Descriptors(report));
         self.report_opens();
         self.report_requests();
         self.report_tree_lists();
@@ -173,6 +199,64 @@ impl Core {
         }
         self.say_memory();
     }
+
+    /// What a read of the file `ino` at `offset` that failed for `why` is answered: `EIO`, said on
+    /// stderr at warn, once in [`SAY_EVERY_MS`] for a tree (`core/said.rs`), with the tree, the
+    /// path of the file in it, its blob and where it is read from, where the tree is in memory, and
+    /// the inode alone where it is not.
+    pub(in crate::server::treefs) fn unreadable(&self, ino: u64, offset: u64, why: &str) -> Errno {
+        let (number, index) = ino::split(ino);
+        let loaded = self.trees.get(number);
+        let digest = loaded.as_ref().map(|loaded| loaded.digest);
+        let key = (number, Failing::Read);
+        let Some(unsaid) = self.lines.failed(key, digest.as_ref(), self.now()) else {
+            return Errno::Io;
+        };
+        let more = match unsaid {
+            0 => String::new(),
+            1 => "; 1 more failed read of an open file of this tree since the last line".to_owned(),
+            n => format!("; {n} more failed reads of open files of this tree since the last line"),
+        };
+        let file = loaded.as_ref().and_then(|loaded| {
+            let entry = loaded.tree.entry(index)?;
+            let EntryKind::File {
+                digest: blob,
+                size,
+                source,
+                ..
+            } = &entry.kind
+            else {
+                return None;
+            };
+            let from = source.as_ref().map_or_else(
+                || format!("{}{blob}", self.fills.objects()),
+                |source| format!("{} @ {}", source.key, source.offset),
+            );
+            Some(format!(
+                "{} in the tree {} (number {number}) at {offset}: the blob {blob} of {size} bytes \
+                 from {from}",
+                path_of(&loaded.tree, index),
+                loaded.digest,
+            ))
+        });
+        let file = file.unwrap_or_else(|| format!("the inode {ino} at {offset}"));
+        tracing::warn!("tierstore fs: cannot read {file}: {why}{more}");
+        Errno::Io
+    }
+}
+
+/// The path of the entry `index` in its tree, from the root: `/a/b/c`.
+pub(in crate::server::treefs) fn path_of(tree: &Tree, index: u32) -> String {
+    let mut names = Vec::new();
+    let mut at = tree.entry(index);
+    while let Some(entry) = at {
+        if entry.parent.is_some() {
+            names.push(entry.name.to_string());
+        }
+        at = entry.parent.and_then(|parent| tree.entry(parent));
+    }
+    names.reverse();
+    format!("/{}", names.join("/"))
 }
 
 #[cfg(test)]

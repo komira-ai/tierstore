@@ -1,34 +1,31 @@
-//! The checks of the words of the core's requests, before the cache is asked: the keys of the
-//! upstream objects come from the trees, and the keys and paths of a put from the names a job
-//! gives in the put directory. A request that fails one is answered `refused` and the words of
-//! its [`Refusal`].
+//! The checks of the words of the core's requests, before the cache is asked: the keys and paths
+//! of a put come from the names a job gives in the put directory, and a placement id from a
+//! request. A request that fails one is answered `refused` and the words of its [`Refusal`].
 
+#[cfg(any(target_os = "linux", test))]
 use crate::journal::is_reserved;
-use crate::server::local_cache::layout::is_digest;
 
 /// The longest key of an S3 object, in bytes.
+#[cfg(any(target_os = "linux", test))]
 const MAX_KEY: usize = 1024;
 
 /// Why a request is refused. The text follows `refused ` in the answer.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(in crate::server::treefs) enum Refusal {
-    /// A digest that is not sixty-four lower-case hex digits.
+    /// A digest that is not sixty-four lower-case hex digits: the digest of a put, which the put
+    /// directory makes on Linux alone.
+    #[cfg(any(target_os = "linux", test))]
     #[error("not a sha256 digest")]
     Digest,
-    /// A blob of no bytes: an empty file needs no fill.
-    #[error("size is zero")]
-    Empty,
-    /// The blob ends past what 64 bits count.
-    #[error("offset and size pass 2^64")]
-    Overflow,
     /// A key that is empty or longer than an S3 key.
+    #[cfg(any(target_os = "linux", test))]
     #[error("not a usable key")]
     Key,
     /// A key under a prefix the proxy keeps for itself.
+    #[cfg(any(target_os = "linux", test))]
     #[error("reserved key")]
     Reserved,
-    /// A path that is not absolute: the staged file of a put, which the put directory makes on
-    /// Linux alone.
+    /// A path that is not absolute: the staged file of a put.
     #[cfg(any(target_os = "linux", test))]
     #[error("not an absolute path")]
     Path,
@@ -39,6 +36,7 @@ pub(in crate::server::treefs) enum Refusal {
 
 /// Why the object key `text` cannot be written: empty, longer than an S3 key, or under a prefix
 /// the proxy keeps for itself.
+#[cfg(any(target_os = "linux", test))]
 fn key(text: &str) -> Result<(), Refusal> {
     if text.is_empty() || text.len() > MAX_KEY {
         return Err(Refusal::Key);
@@ -61,25 +59,6 @@ pub(in crate::server::treefs) fn check_put(
         return Err(Refusal::Path);
     }
     Ok(())
-}
-
-/// Why a fill or a span of the blob `sha256` of `size` bytes at `offset` of the object `from` is
-/// refused: a digest that is not one, a blob of no bytes, one that ends past 2^64, a key that is
-/// not usable ([`key`]).
-pub(in crate::server::treefs) fn check_blob(
-    (sha256, size): (&str, u64),
-    (from, offset): (&str, u64),
-) -> Result<(), Refusal> {
-    if !is_digest(sha256) {
-        return Err(Refusal::Digest);
-    }
-    if size == 0 {
-        return Err(Refusal::Empty);
-    }
-    if offset.checked_add(size).is_none() {
-        return Err(Refusal::Overflow);
-    }
-    key(from)
 }
 
 #[cfg(test)]

@@ -47,12 +47,11 @@ impl Inner {
         matches!(&*locked(&self.hold.standing), Standing::Handed(Some(_)))
     }
 
-    /// Whether a write this cache started is running: a fill of an object or of a range, a put,
-    /// a keep, a pass of the eviction, or the hand-over's let-go of the read path's entries.
+    /// Whether a write this cache started is running: a fill of an object, a put, a keep, a pass
+    /// of the eviction, or the hand-over's let-go of the read path's entries.
     fn writing(&self) -> bool {
         let keeps = self.config.max_concurrent_keeps.max(1);
         !locked(&self.flights).is_empty()
-            || self.extents.filling()
             || !locked(&self.writers).is_empty()
             || self.keeps.available_permits() < keeps
             || self.evicting.load(Ordering::SeqCst)
@@ -78,16 +77,14 @@ impl LocalCache {
         }
     }
 
-    /// The step of `ready`: the pins file is written, and from here the cache starts no write. It
+    /// The step of `ready`: from here the cache starts no write. It
     /// is read-only for good and never tries the lock again, whatever it stood (a cache that lost
     /// the lock since the offer does not take it back); a lock it held is kept, disarmed, so that
     /// the end of this process closes it and does not unlock it. A write already under way stops
     /// at its next look, as on a lost lock. The trees served from the read path, if any, are
     /// handed over (`ServedTrees::hand_over`), which lets go of the entries nothing uses.
     pub(in crate::server) fn hand_writes(&self) {
-        let inner = &self.inner;
-        inner.save_pins(true);
-        let hold = &inner.hold;
+        let hold = &self.inner.hold;
         let mut standing = locked(&hold.standing);
         let before = std::mem::replace(&mut *standing, Standing::Waiting);
         *standing = Standing::Handed(match before {
@@ -105,17 +102,17 @@ impl LocalCache {
         hold.read_write.store(false, Ordering::SeqCst);
         let _ = hold.mode.send_replace(Mode::ReadOnly);
         drop(standing);
-        if let Some(served) = inner.served.get() {
+        if let Some(served) = self.inner.served.get() {
             served.hand_over();
         }
     }
 
     /// Returns once no write this cache started is running (see [`hand_writes`](Self::hand_writes),
-    /// after which none starts): a fill of an object or a range (the fills of the mounts are
-    /// fills of the table too), a put, a keep, an eviction pass, or the hand-over's let-go of the
-    /// read path's entries. It looks every 20 ms. The short writes that are not counted (a stamp
-    /// of file times, the pins file, a scrub's removal of a damaged object) look at the mode before
-    /// each file they write, as on a lost lock, so what is left of them is the step under way.
+    /// after which none starts): a fill of an object, a put, a keep, an eviction pass, or the
+    /// hand-over's let-go of the read path's entries. It looks every 20 ms. The short writes that
+    /// are not counted (a stamp of file times, a scrub's removal of a damaged object) look at the
+    /// mode before each file they write, as on a lost lock, so what is left of them is the step
+    /// under way.
     pub(in crate::server) async fn writes_ended(&self) {
         while self.inner.writing() {
             tokio::time::sleep(WRITES_LOOK).await;

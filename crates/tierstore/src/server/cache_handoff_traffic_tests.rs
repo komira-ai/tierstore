@@ -15,13 +15,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use objstore_s3::s3::fake::FakeS3;
 use tierstore_testkit::dir::TestDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 
 use super::cache_cli::serve_cache;
-use super::cache_cli_tests::{Node as BuildNode, QUICK, kept, probe};
+use super::cache_cli_tests::{Node as BuildNode, QUICK, cold_put, kept, probe};
 use super::cli::{Addresses, Error};
 use super::combined_cli::serve_combined;
 use super::combined_cli_tests::Node as StorageNode;
@@ -293,8 +294,9 @@ async fn draining(at: SocketAddr) {
 
 /// The upstream of a node, and what it takes to read it back.
 enum Kind {
-    /// A build node over a memory upstream.
-    Build(Box<CacheSettings>, Arc<MemoryBackend>),
+    /// A build node over a memory upstream, whose cold store is a fake S3 that holds what the
+    /// upstream holds for reading (the read path of the node locates there).
+    Build(Box<CacheSettings>, Arc<MemoryBackend>, Arc<FakeS3>),
     /// A storage node over a hot and a cold directory.
     Storage(Box<CombinedSettings>, PathBuf, PathBuf),
 }
@@ -332,8 +334,9 @@ fn settle(settle: Duration) -> PerRun {
 
 impl Shape {
     /// A build node, with `write_through` as given.
-    fn build(name: &str, writes: bool, per_run: PerRun) -> Self {
-        let node = BuildNode::new(name);
+    async fn build(name: &str, writes: bool, per_run: PerRun) -> Self {
+        let fake = Arc::new(FakeS3::start().await);
+        let node = BuildNode::new(name).over(fake.endpoint());
         let (dir, socket) = control();
         let server = format!("{}\nhandoff_wait = \"1h\"", socket_line(&socket));
         let local = if writes { "write_through = true" } else { "" };
@@ -343,9 +346,10 @@ impl Shape {
             kind: Kind::Build(
                 Box::new(settings.into_cache().unwrap()),
                 Arc::new(MemoryBackend::new()),
+                Arc::clone(&fake),
             ),
             writes,
-            _scratch: vec![Box::new(node), Box::new(dir)],
+            _scratch: vec![Box::new(node), Box::new(dir), Box::new(fake)],
         }
     }
 
@@ -368,11 +372,24 @@ impl Shape {
         }
     }
 
-    /// Puts `body` in the upstream, to be read through the node.
-    async fn seed(&self, key: &str, body: &[u8]) {
-        let body = Bytes::copy_from_slice(body);
+    /// The cold store of a build node: where the node's read path locates what it reads.
+    fn cold(&self) -> Option<Arc<FakeS3>> {
         match &self.kind {
-            Kind::Build(_, upstream) => upstream.put(key, body).await.unwrap(),
+            Kind::Build(_, _, fake) => Some(Arc::clone(fake)),
+            Kind::Storage(..) => None,
+        }
+    }
+
+    /// Puts `body` in the upstream, to be read through the node (a build node's cold store holds
+    /// it too: its read path locates it there).
+    async fn seed(&self, key: &str, body: &[u8]) {
+        let bytes = Bytes::copy_from_slice(body);
+        let body = bytes.clone();
+        match &self.kind {
+            Kind::Build(_, upstream, fake) => {
+                cold_put(fake, key, &bytes).await;
+                upstream.put(key, body).await.unwrap();
+            }
             Kind::Storage(_, hot, _) => {
                 StorageNode::tier(hot.clone()).put(key, body).await.unwrap()
             }
@@ -384,7 +401,7 @@ impl Shape {
     /// comes before the removal from the hot one).
     async fn stored(&self, key: &str) -> Option<Vec<u8>> {
         let found = match &self.kind {
-            Kind::Build(_, upstream) => upstream.get(key, None).await.ok(),
+            Kind::Build(_, upstream, _) => upstream.get(key, None).await.ok(),
             Kind::Storage(_, hot, cold) => {
                 let hot = StorageNode::tier(hot.clone());
                 match hot.get(key, None).await {
@@ -409,7 +426,7 @@ impl Shape {
         };
         let ready = move |at| drop(told.send(at));
         let drained = match &self.kind {
-            Kind::Build(settings, upstream) => {
+            Kind::Build(settings, upstream, _) => {
                 let upstream: Arc<dyn Backend> = upstream.clone();
                 serve_cache(settings, upstream, disk, stop, ready).await
             }
@@ -492,7 +509,7 @@ where
 /// The two shapes that take writes.
 async fn writing_shapes(name: &str) -> [Shape; 2] {
     [
-        Shape::build(&format!("{name}-b"), true, QUICK),
+        Shape::build(&format!("{name}-b"), true, QUICK).await,
         Shape::storage(&format!("{name}-s"), QUICK).await,
     ]
 }
@@ -534,8 +551,8 @@ async fn a_put_half_sent_before_the_take_is_stored_whole_when_it_completes_after
 #[tokio::test]
 async fn a_streamed_get_of_a_hit_and_of_a_miss_is_whole_across_the_take() {
     let shapes = [
-        Shape::build("tscache-traffic-get-b", false, QUICK),
-        Shape::build("tscache-traffic-get-w", true, QUICK),
+        Shape::build("tscache-traffic-get-b", false, QUICK).await,
+        Shape::build("tscache-traffic-get-w", true, QUICK).await,
         Shape::storage("tscache-traffic-get-s", QUICK).await,
     ];
     for shape in shapes {
@@ -640,9 +657,11 @@ async fn a_multipart_upload_goes_on_across_the_take_and_an_abort_removes_it() {
         let two = pattern(90 * 1024 + 5);
         let three = pattern(60 * 1024 + 9);
         let joined = [&one[..], &two[..], &three[..]].concat();
+        let cold = shape.cold();
         let work = |mut pair: Pair| {
             let (one, two, three, joined) =
                 (one.clone(), two.clone(), three.clone(), joined.clone());
+            let cold = cold.clone();
             async move {
                 let at = pair.at;
                 let mut first = Conn::served(at, false).await;
@@ -696,6 +715,11 @@ async fn a_multipart_upload_goes_on_across_the_take_and_an_abort_removes_it() {
                 assert_eq!(done.head.status, 200, "{}", done.text());
                 assert_eq!(texts(&done.text(), "Key"), ["cas/multi"]);
                 assert!(open_uploads(&mut second).await.is_empty());
+                // The object is in the upstream the node wrote it to; a build node's read path
+                // locates a key in its cold store, which holds it from now.
+                if let Some(cold) = &cold {
+                    cold_put(cold, "cas/multi", &joined).await;
+                }
                 let read = second.call(&wire("GET", &obj("cas/multi"), b"")).await;
                 assert_eq!(digest(&read.body), digest(&joined));
                 drop((first, in_flight, second, refusing));
@@ -761,7 +785,7 @@ async fn every_acknowledged_put_of_a_node_that_writes_through_is_in_the_upstream
 /// the first refused, and a write that reaches the upstream.
 #[tokio::test]
 async fn a_read_cache_refuses_writes_on_both_instances_and_stores_nothing() {
-    let shape = Shape::build("tscache-traffic-readonly", false, QUICK);
+    let shape = Shape::build("tscache-traffic-readonly", false, QUICK).await;
     assert!(!shape.writes);
     shape.seed("cas/read", b"readable").await;
     let words = "This tierstore is a read cache: it does not accept writes; send them to the \
@@ -805,7 +829,7 @@ async fn a_read_cache_refuses_writes_on_both_instances_and_stores_nothing() {
         shape.stored("cas/read").await.as_deref(),
         Some(&b"readable"[..])
     );
-    let Kind::Build(_, upstream) = &shape.kind else {
+    let Kind::Build(_, upstream, _) = &shape.kind else {
         unreachable!("a build node");
     };
     assert_eq!(upstream.list("").await.unwrap().len(), 1);
@@ -823,7 +847,7 @@ async fn a_read_cache_refuses_writes_on_both_instances_and_stores_nothing() {
 async fn a_keep_alive_connection_of_the_draining_instance_is_answered_with_connection_close() {
     let long = settle(Duration::from_secs(2));
     let shapes = [
-        Shape::build("tscache-traffic-ka-b", false, long.clone()),
+        Shape::build("tscache-traffic-ka-b", false, long.clone()).await,
         Shape::storage("tscache-traffic-ka-s", long.clone()).await,
     ];
     for shape in shapes {
@@ -856,7 +880,7 @@ async fn a_keep_alive_connection_of_the_draining_instance_is_answered_with_conne
 async fn the_overlap_the_traffic_tests_hold_is_a_real_one() {
     let long = settle(Duration::from_secs(2));
     let shapes = [
-        Shape::build("tscache-traffic-overlap-b", true, long.clone()),
+        Shape::build("tscache-traffic-overlap-b", true, long.clone()).await,
         Shape::storage("tscache-traffic-overlap-s", long).await,
     ];
     for shape in shapes {

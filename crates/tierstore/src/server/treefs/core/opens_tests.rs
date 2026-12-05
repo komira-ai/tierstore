@@ -4,11 +4,10 @@
 
 use std::time::Duration;
 
-use super::super::Opened;
 use crate::server::local_cache::attaches::BUCKETS;
 use crate::server::local_cache::opens::{Opens, Spans};
 use crate::server::treefs::ino;
-use crate::server::treefs::testing::{Rig, sample, sha};
+use crate::server::treefs::testing::{Rig, sample};
 
 /// The entries of the sample tree (`testing::sample`), numbered 1: the index of each.
 const BIN: u32 = 2;
@@ -20,7 +19,7 @@ const A_H: u32 = 7;
 fn attached(name: &str) -> Rig {
     let rig = Rig::new(name, sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, "run-1").unwrap();
+    let _ = rig.attach(&root);
     rig
 }
 
@@ -29,11 +28,11 @@ fn attached(name: &str) -> Rig {
 /// is closed again.
 fn timed(rig: &Rig, index: u32, ms: u64) -> bool {
     let core = &rig.core;
-    let mut timing = core.open_begins();
+    let timing = core.open_begins();
     rig.clock.advance(Duration::from_millis(ms));
-    let opened = core.open_from(ino::of(1, index), false, &mut timing);
+    let opened = core.open_from(ino::of(1, index), false);
     let ok = opened.is_ok();
-    if let Ok(Opened::Cached(fh) | Opened::Adopted { fh, .. }) = opened {
+    if let Ok(fh) = opened {
         core.release(fh);
     }
     core.open_ends(timing, ok);
@@ -47,37 +46,29 @@ fn spans(ms: u64, bucket: usize, count: u64) -> Spans {
     Spans { ms, buckets }
 }
 
-/// Asserts each kind of open in its exact bucket: the first open of a file the cache does not
-/// hold fills it (`ok`, `filled`, 30 ms: the bucket up to 0.05 s); the next opens of it and of an
-/// empty file find it (`ok`, `cached`, 2 ms and none: the buckets up to 0.002 s and 0.001 s); a
-/// file whose fill fails is `error` and `filled` (7 s: up to 10 s); a directory, refused without
-/// asking the node, is `error` and `cached` (just over 300 s: above the last bound).
+/// Asserts each kind of open in its exact bucket: the opens of an empty file are `ok` and `cached`
+/// (2 ms and none: the buckets up to 0.002 s and 0.001 s); a file with bytes of a tree with no
+/// session, a file whose open is `EIO` (30 ms: up to 0.05 s; 7 s: up to 10 s), and a directory,
+/// refused (just over 300 s: above the last bound), are `error` and `cached`: no open asks the node
+/// for the file's bytes, so no open is `filled`.
 #[test]
 fn each_open_is_counted_by_outcome_and_source_in_the_bucket_of_its_span() {
     let rig = attached("tfs-opens-kinds");
-    let _ = rig
-        .upstream
-        .failing
-        .lock()
-        .unwrap()
-        .insert(sha(b"int a;"), "upstream 404".to_owned());
-    assert!(timed(&rig, TOOL, 30));
-    assert!(timed(&rig, TOOL, 2));
+    assert!(timed(&rig, EMPTY, 2));
     assert!(timed(&rig, EMPTY, 0));
+    assert!(!timed(&rig, TOOL, 30));
     assert!(!timed(&rig, A_H, 7_000));
     assert!(!timed(&rig, BIN, 300_001));
     let mut cached = spans(2, 1, 1);
     cached.buckets[0] = 1;
+    let mut failed = spans(30 + 7_000 + 300_001, 5, 1);
+    failed.buckets[12] = 1;
+    failed.buckets[BUCKETS - 1] = 1;
     let want = Opens {
         mount: "mount-1".to_owned(),
         process: u64::from(std::process::id()),
         waiting: 0,
-        spans: [
-            cached,
-            spans(30, 5, 1),
-            spans(300_001, BUCKETS - 1, 1),
-            spans(7_000, 12, 1),
-        ],
+        spans: [cached, spans(0, 0, 0), failed, spans(0, 0, 0)],
     };
     assert_eq!(rig.core.opens_report(), want);
 }

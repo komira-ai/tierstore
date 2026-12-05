@@ -15,14 +15,11 @@
 //! low_water  = 75
 //! critical   = 95
 //! free_floor = 10
-//! max_concurrent_fills = 4
 //! max_concurrent_keeps = 8
 //! keep_wait            = "0s"   # how long a put waits for its copy; 0s answers at once
 //! keep_deadline        = "60s"
 //! write_through        = false  # true: take writes and send them to the upstream
 //! # fill_socket        = "/var/lib/tierstore/fill.sock"   # read and ignored: no fill socket is served
-//! # fill_socket_concurrency = 16
-//! # fill_socket_wait        = "60s"
 //! # put_ingest              = "/usr/local/tierstore/put"   # a Mac's: needs write_through = true
 //!
 //! [cold_store]                  # the upstream: an S3 endpoint
@@ -149,9 +146,6 @@ pub(super) struct LocalCacheTable {
     /// The most bytes of objects that trees may pin (0 to the budget, default half the budget).
     #[serde(default)]
     pub pin_limit: Option<Size>,
-    /// The most fills that run at once (1 to 64, default 4).
-    #[serde(default)]
-    pub max_concurrent_fills: Option<u8>,
     /// The most create-only puts that are copied into the cache at once (1 to 64, default 8).
     #[serde(default)]
     pub max_concurrent_keeps: Option<u8>,
@@ -214,9 +208,6 @@ pub(super) struct LocalCacheTable {
     /// tiers; an S3 store refuses by `If-None-Match`).
     #[serde(default)]
     pub head_before_put: Option<bool>,
-    /// The bytes a fill reads from the upstream at a time (4KiB to 1GiB, default 8MiB).
-    #[serde(default)]
-    pub fill_chunk: Option<Size>,
     /// The most bytes of a put's body that wait for the disk before its copy is dropped (1 byte
     /// to 1GiB, default 4MiB).
     #[serde(default)]
@@ -224,14 +215,6 @@ pub(super) struct LocalCacheTable {
     /// Read and ignored, with a line on stderr (`config_fill.rs`): no fill socket is served.
     #[serde(default)]
     pub fill_socket: Option<serde::de::IgnoredAny>,
-    /// The most fills of blobs inside larger objects the cache runs at once for the file system
-    /// (1 to 1024, default 16).
-    #[serde(default)]
-    pub fill_socket_concurrency: Option<u32>,
-    /// The longest a fill for the file system waits for one of those fills to come free (1ms to
-    /// 1h, default `60s`).
-    #[serde(default)]
-    pub fill_socket_wait: Option<Dur>,
     /// The root of the put ingest: an absolute path, under which the jobs' put directories are
     /// plain directories `cas/b/<build>/<nonce>` (a Mac's). Left out, nothing is ingested.
     #[serde(default)]
@@ -271,10 +254,9 @@ pub(super) struct CacheSettings {
     pub fs: Option<FsSettings>,
     /// The root of the put ingest (`local_cache.put_ingest`), or none.
     pub put_ingest: Option<std::path::PathBuf>,
-    /// The read path of the new cache, which serves the S3 front's large objects: `[cache]`'s, or,
-    /// without it, the local cache's; none over a cold store not of kind `s3` (see
-    /// `config_read_path`).
-    pub read_path: Option<read_path::ReadPath>,
+    /// The read path of the new cache, which serves the S3 front's large objects and the trees of
+    /// the mount: `[cache]`'s, or, without it, the local cache's (see `config_read_path`).
+    pub read_path: read_path::ReadPath,
 }
 
 /// The percent in `value`, or `default`, from `low` to `high`.
@@ -373,10 +355,6 @@ impl CachePart {
         cache.low_water = low;
         cache.critical = critical;
         cache.free_floor = floor;
-        if let Some(fills) = table.max_concurrent_fills {
-            let fills = within("local_cache", "max_concurrent_fills", fills, 1, 64)?;
-            cache.max_concurrent_fills = usize::from(fills);
-        }
         if let Some(keeps) = table.max_concurrent_keeps {
             let keeps = within("local_cache", "max_concurrent_keeps", keeps, 1, 64)?;
             cache.max_concurrent_keeps = usize::from(keeps);
@@ -438,7 +416,7 @@ impl CacheSettings {
         fronts: Interfaces,
         policy: &[Policy],
         per_run: PerRun,
-        trees: TreesConfig,
+        (trees, read): (TreesConfig, Option<read_path::ReadPath>),
     ) -> Result<Self, ConfigError> {
         let (table, cold) = tables;
         check_policies(policy, true)?;
@@ -474,6 +452,7 @@ impl CacheSettings {
         }
         let shared = front_of(server, fronts.s3, per_run)?;
         check_oci_is_kept(&oci, policy)?;
+        let read_path = read_path::over_upstream(read, &upstream, &part.config)?;
         Ok(Self {
             front: shared.front,
             s3_request_timeout: shared.s3_request_timeout,
@@ -488,7 +467,7 @@ impl CacheSettings {
             provider,
             fs,
             put_ingest,
-            read_path: None,
+            read_path,
         })
     }
 }

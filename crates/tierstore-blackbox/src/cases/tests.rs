@@ -56,7 +56,8 @@ fn every_case_has_its_name() {
 
 /// Asserts that every case passes against a healthy node, at the plan's numbers, with what it
 /// saw noted: T1's cycles, T2's refusals of the whole burst, T3's held requests and its idle
-/// queues, the restart's two kills, the waits of the case of errors, the refusals of a full disk.
+/// preparations, the restart's two kills, the waits of the case of errors, the refusals of a
+/// full disk.
 #[tokio::test]
 async fn every_case_passes_against_a_healthy_node() {
     for case in Case::ALL
@@ -87,11 +88,11 @@ async fn every_case_passes_against_a_healthy_node() {
         "{stall:?}"
     );
     assert!(
-        stall.contains(&"the queues were idle 0ns after the stall".to_owned()),
+        stall.contains(&"the preparations were idle 0ns after the stall".to_owned()),
         "{stall:?}"
     );
     assert!(
-        stall.contains(&"the peak resident memory: 456 MiB over 61 samples".to_owned()),
+        stall.contains(&"the peak resident memory: 200 MiB over 61 samples".to_owned()),
         "{stall:?}"
     );
     assert!(
@@ -265,16 +266,16 @@ async fn t1_names_the_cycle_and_the_step_that_failed() {
     );
 }
 
-/// Catches a node with no bound on the heap of the reads it queues while the upstream stalls
-/// (komira-ai/tierstore#613 undone): its resident memory passes idle plus 1 GiB.
+/// Catches a node whose memory grows without a bound while the upstream stalls: its resident
+/// memory passes idle plus 1 GiB.
 #[tokio::test]
-async fn t3_fails_a_node_whose_queued_reads_have_no_bound() {
+async fn t3_fails_a_node_whose_memory_grows_without_a_bound_under_the_stall() {
     let mut model = Model::healthy();
-    model.heap_bound = None;
+    model.leak_per_read = 50 << 20;
     let out = against(Case::Stall, &mut model).await;
     assert!(!out.passed());
     assert!(
-        out.failures[0].ends_with("MiB, over the idle 200 MiB and 1024 MiB"),
+        out.failures[0].ends_with("MiB, over the idle 250 MiB and 1024 MiB"),
         "{:?}",
         out.failures
     );
@@ -286,23 +287,22 @@ async fn t3_fails_a_node_whose_queued_reads_have_no_bound() {
 #[tokio::test]
 async fn t3_fails_a_memory_that_does_not_level_off() {
     let mut model = Model::healthy();
-    model.heap_bound = None;
-    model.heap_per_prepare = 100 << 10;
-    let params = Params {
-        arrival: Duration::from_secs(300),
-        ..Params::defaults()
-    };
-    let out = with(Case::Stall, &mut model, &params).await;
+    model.leak_per_read = 5 << 20;
+    let out = against(Case::Stall, &mut model).await;
+    // The model's memory grows by 5 MiB at each read, and it is read every 5 s from the idle read
+    // (205 MiB) on: 450 MiB at 240 s, where the last 60 s of the 300 s stall begin, to 510 MiB at
+    // 300 s.
     assert_eq!(
         out.failures,
         [
-            "the resident memory grew 58 MiB over the last 60s of the stall, over 32 MiB: it did not level off"
+            "the resident memory grew 60 MiB over the last 60s of the stall, over 32 MiB: it did not level off"
         ]
     );
 }
 
 /// Asserts that T3 proves nothing, and says so, when the stall held no request of the node; and
-/// that it fails when the queues are not idle 120 s after the stall, or a Prepare is refused.
+/// that it fails when the preparations are not idle 120 s after the stall, or a Prepare is
+/// refused.
 #[tokio::test]
 async fn t3_fails_an_unreached_stall_busy_queues_and_refused_prepares() {
     let mut model = Model::healthy();
@@ -314,13 +314,11 @@ async fn t3_fails_an_unreached_stall_busy_queues_and_refused_prepares() {
     );
 
     let mut model = Model::healthy();
-    model.queues_stuck = true;
+    model.preparations_stuck = true;
     let out = against(Case::Stall, &mut model).await;
     assert_eq!(
         out.failures,
-        [
-            "the queues were not idle 120s after the stall: tierstore_provider_prefetch_queued_bytes 1"
-        ]
+        ["the preparations were not idle 120s after the stall: tierstore_provider_preparing 1"]
     );
 
     let mut model = Model::healthy();

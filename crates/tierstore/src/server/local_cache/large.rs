@@ -3,8 +3,8 @@
 //!
 //! A cache serves its objects from `obj/`, filled whole. With a [`LargeObjects`] attached
 //! ([`LocalCache::route_large`]), a GET through the S3 front ([`Backend::open_read`]) of a key the
-//! cache keeps, which neither `obj/` nor an entry by extents holds, asks first the front's book of
-//! the objects it has met what the object is. An object the book does not know is not asked of
+//! cache keeps, which `obj/` does not hold, asks first the front's book of the objects it has met
+//! what the object is. An object the book does not know is not asked of
 //! the upstream before the read: the read sends its own GET, as the path of `obj/` does, and the
 //! answer says the object's size. Only an answer over `whole_fill_limit` is followed by `LOCATE`
 //! (one call of the engine's [`Upstream`]); the GET is then dropped and the read is the engine's.
@@ -511,12 +511,11 @@ impl Inner {
         let Some(large) = self.large.get() else {
             return Ok(None);
         };
-        let Some(name) = self.served_name(key) else {
+        let Some(name) = self.cacheable(key) else {
             return Ok(None);
         };
         {
-            let index = locked(&self.index);
-            if index.get(&name.hex).is_some() || index.partials.get(&name.hex).is_some() {
+            if locked(&self.index).get(&name.hex).is_some() {
                 return Ok(None);
             }
         }
@@ -540,7 +539,7 @@ impl Inner {
         let Some(large) = self.large.get() else {
             return Ok(None);
         };
-        if self.served_name(key).is_none() {
+        if self.cacheable(key).is_none() {
             return Ok(None);
         }
         if size <= self.config.whole_limit {

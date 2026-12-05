@@ -8,8 +8,6 @@
 //! | `fs.nfs.mount_user` | the user the mount is made as, who must own `fs.mountpoint` | the user of the process |
 //! | `fs.nfs.mount_wait` | how long a mount that fails is tried again, at the start and at each look of the watch of the mount (a start whose mount still fails serves without it, not ready) | `30s` |
 //! | `fs.nfs.mount_retry` | the pause between two tries | `500ms` |
-//! | `fs.nfs.fd_cache_shards` | shards of the cache of open cache files | `64` |
-//! | `fs.nfs.fd_cache_per_shard` | open cache files kept in one shard | `64` |
 //! | `fs.nfs.drain_wait` | how long an instance that handed over waits for the clients to close their connections before it ends | `10s` |
 //! | `fs.nfs.jukebox_after` | how long a read waits for a fill before the client is told to ask again (macOS then sleeps 4 s or more before it asks) | `20s` |
 //! | `fs.nfs.dead_timeout` | how long the mount may be unresponsive before the kernel marks it dead and every call on it fails (`deadtimeout` of `mount_nfs`); more than `fs.fetch_timeout`, so that a fill the server still waits for never ends the mount, and more than `fs.nfs.drain_wait` and `fs.fetch_timeout` together, the longest a hand-over to the next image leaves the mount unanswered by what the file sets ([`check_handover`]) | `fs.fetch_timeout` and `fs.nfs.drain_wait` and `20s` |
@@ -17,14 +15,17 @@
 //!
 //! The hand-off keys an earlier release read (`handoff_socket`, `handoff_wait`,
 //! `handoff_ready_wait`) are not keys of this table: the NFS front hands its socket over with the
-//! process (`SIGUSR2`), as `run.rs` says.
+//! process (`SIGUSR2`), as `run.rs` says. Nor are `fd_cache_shards` and `fd_cache_per_shard`, which
+//! sized the cache of open cache files of a release that read the files of a tree from the
+//! cache: they still load, and are ignored with one warning each.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 
-use crate::server::config::{ConfigError, invalid, within};
+use crate::server::config::{ConfigError, invalid};
 use crate::server::config_tuning::{HOUR, MS};
 use crate::server::config_units::Dur;
 
@@ -38,12 +39,6 @@ const DEFAULT_MOUNT_WAIT: Duration = Duration::from_secs(30);
 
 /// The pause between two tries when the file leaves out `fs.nfs.mount_retry`.
 const DEFAULT_MOUNT_RETRY: Duration = Duration::from_millis(500);
-
-/// The shards of the cache of open files when the file leaves out `fs.nfs.fd_cache_shards`.
-const DEFAULT_SHARDS: u32 = 64;
-
-/// The open files of a shard when the file leaves out `fs.nfs.fd_cache_per_shard`.
-const DEFAULT_PER_SHARD: u32 = 64;
 
 /// The wait for a fill when the file leaves out `fs.nfs.jukebox_after`.
 ///
@@ -89,8 +84,9 @@ pub(in crate::server) struct NfsTable {
     mount_user: Option<String>,
     mount_wait: Option<Dur>,
     mount_retry: Option<Dur>,
-    fd_cache_shards: Option<u32>,
-    fd_cache_per_shard: Option<u32>,
+    // Keys an earlier release read; they are ignored, with a warning (`NfsSettings::of`).
+    fd_cache_shards: Option<IgnoredAny>,
+    fd_cache_per_shard: Option<IgnoredAny>,
     jukebox_after: Option<Dur>,
     drain_wait: Option<Dur>,
     dead_timeout: Option<Dur>,
@@ -108,8 +104,6 @@ pub(in crate::server) struct NfsSettings {
     pub mount_user: Option<String>,
     pub mount_wait: Duration,
     pub mount_retry: Duration,
-    pub fd_cache_shards: usize,
-    pub fd_cache_per_shard: usize,
     pub jukebox_after: Duration,
     /// How long an instance that handed over waits for the clients to close their connections.
     pub drain_wait: Duration,
@@ -128,8 +122,6 @@ impl Default for NfsSettings {
             mount_user: None,
             mount_wait: DEFAULT_MOUNT_WAIT,
             mount_retry: DEFAULT_MOUNT_RETRY,
-            fd_cache_shards: DEFAULT_SHARDS as usize,
-            fd_cache_per_shard: DEFAULT_PER_SHARD as usize,
             jukebox_after: DEFAULT_JUKEBOX_AFTER,
             drain_wait: DEFAULT_DRAIN_WAIT,
             dead_timeout: dead_timeout_after(
@@ -186,9 +178,9 @@ fn dead_timeout_of(
 /// Refuses a dead timeout that is not more than the longest time a hand-over to the next image of
 /// the process (SIGUSR2, `run.rs`) leaves the mount unanswered by what the file sets: the old
 /// image's drain of its NFS connections (`drain_wait`) and its hold of the core, which waits for
-/// the mount's pins being told to the cache (an answer of the cache, at most `fetch_timeout`).
-/// The next image serves before it makes the attachments again (`core/restore.rs`), so its start
-/// adds no wait for the cache; what it adds (the exec, opening the cache and the tree store) is
+/// the mount's placements being told to the cache (an answer of the cache, at most `fetch_timeout`).
+/// The next image's start asks the cache nothing before it serves, so it adds no wait for the
+/// cache; what it adds (the exec, opening the cache and the tree store) is
 /// set by nothing in the file, and the margin above this sum is for it. A file that leaves the
 /// dead timeout out gets one above the sum ([`dead_timeout_after`]), so only a dead timeout the
 /// file gives is refused. `place` is where the table's keys are, and `fetch_key` the key of the
@@ -285,20 +277,17 @@ impl NfsSettings {
         let place = format!("{fs}.nfs");
         let place = place.as_str();
         let key = |name: &str| format!("{place}.{name}");
-        let shards = within(
-            place,
-            "fd_cache_shards",
-            table.fd_cache_shards.unwrap_or(DEFAULT_SHARDS),
-            1,
-            4096,
-        )?;
-        let per_shard = within(
-            place,
-            "fd_cache_per_shard",
-            table.fd_cache_per_shard.unwrap_or(DEFAULT_PER_SHARD),
-            1,
-            65_536,
-        )?;
+        for (name, given) in [
+            ("fd_cache_shards", table.fd_cache_shards.is_some()),
+            ("fd_cache_per_shard", table.fd_cache_per_shard.is_some()),
+        ] {
+            if given {
+                tracing::warn!(
+                    "tierstore: config key {place}.{name} is not known to this release and is \
+                     ignored"
+                );
+            }
+        }
         let fetch_key = format!("{fs}.fetch_timeout");
         let drain_wait = span(
             (place, "drain_wait"),
@@ -338,8 +327,6 @@ impl NfsSettings {
                 DEFAULT_MOUNT_RETRY,
                 (MS, Duration::from_secs(60)),
             )?,
-            fd_cache_shards: shards as usize,
-            fd_cache_per_shard: per_shard as usize,
             jukebox_after: span(
                 (place, "jukebox_after"),
                 table.jukebox_after,

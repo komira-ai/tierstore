@@ -2,15 +2,14 @@
 //! that sweeps what has ended.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::sync::Notify;
 
 use super::super::evict::joined;
-use super::super::{PinAnswer, locked};
+use super::super::locked;
 use super::TreeStore;
-use super::files::{READY, placement_file, tree_dir};
+use super::files::placement_file;
 use super::location::{Location, PlacementId};
 use super::state::{Placement, Shared, State};
 use crate::TreeDigest;
@@ -24,9 +23,6 @@ pub enum LifeError {
     /// The cache does not hold the lock of its directory, or has not read it since it took it.
     #[error("this node does not hold the lock of its cache directory")]
     ReadOnly,
-    /// The tree is not on this node.
-    #[error("no such tree")]
-    UnknownTree,
 }
 
 /// What a sweep took away.
@@ -55,8 +51,6 @@ pub struct PlacementInfo {
     pub attachments: usize,
     /// The reads open on it.
     pub reads: usize,
-    /// Whether every range of its tree was in the cache and pinned.
-    pub ready: bool,
 }
 
 /// A read open on a placement: while it is held the placement is not taken away, even if its
@@ -232,10 +226,6 @@ impl TreeStore {
         let state = self.shared.lock();
         let now = self.shared.now();
         let placement = state.placements.get(id).filter(|p| p.retained(now))?;
-        let ready = state
-            .trees
-            .get(&placement.tree)
-            .is_some_and(|info| info.ready.load(Ordering::SeqCst));
         Some(PlacementInfo {
             tree: placement.tree,
             locations: placement.locations.clone(),
@@ -244,7 +234,6 @@ impl TreeStore {
             released: placement.released,
             attachments: placement.attachments.len(),
             reads: placement.reads,
-            ready,
         })
     }
 
@@ -253,37 +242,6 @@ impl TreeStore {
     pub fn sizes(&self) -> (usize, usize) {
         let state = self.shared.lock();
         (state.placements.len(), state.trees.len())
-    }
-
-    /// Pins the packs of the tree for it, as far as the cache holds them and the limit allows: a
-    /// tree whose files were fetched after it was made asks again.
-    ///
-    /// # Errors
-    /// [`LifeError::UnknownTree`].
-    pub fn pin(&self, tree: &TreeDigest) -> Result<PinAnswer, LifeError> {
-        let state = self.shared.lock();
-        let info = state.trees.get(tree).ok_or(LifeError::UnknownTree)?;
-        Ok(self.shared.pin(info))
-    }
-
-    /// Says that every range of the tree is in the cache: a start then drops the tree if the
-    /// cache loses one. Pins what the cache holds, as [`pin`](Self::pin) does.
-    ///
-    /// # Errors
-    /// [`LifeError::UnknownTree`], [`LifeError::ReadOnly`] if the cache holds no lock.
-    pub fn mark_ready(&self, tree: &TreeDigest) -> Result<PinAnswer, LifeError> {
-        let state = self.shared.lock();
-        if !self.shared.writable(&state) {
-            return Err(LifeError::ReadOnly);
-        }
-        let info = state.trees.get(tree).ok_or(LifeError::UnknownTree)?;
-        if !info.ready.swap(true, Ordering::SeqCst) {
-            let marker = tree_dir(&self.shared.root, tree).join(READY);
-            if let Err(why) = std::fs::write(marker, b"") {
-                tracing::warn!("tierstore: trees: {tree} was not marked ready: {why}");
-            }
-        }
-        Ok(self.shared.pin(info))
     }
 
     /// One step of the loop: reads the directory again if the cache took the lock since the store

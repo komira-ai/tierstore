@@ -8,18 +8,20 @@
 //! ```
 //!
 //! The sidecar's `origin` says whether the bytes are the upstream object of the key (the default,
-//! left out of the file) or a `span` cut out of a pack; the core's blobs are entries named
-//! by their digest like any `<prefix>l/<sha256>` object.
+//! left out of the file) or a `span` cut out of a pack, which an earlier release kept for the file
+//! system and this one never makes: the scan neither indexes nor keeps such an entry, nor an entry
+//! under the key of that release's fills (`_tiering/fill/<sha256>`), and a scan that may write
+//! deletes its files.
 //!
 //! `<hex>` is the SHA-256 of the key's name, except for a key `<prefix>l/<sha256>` under the
 //! folder of the objects named by their hash (`[content_addressed] prefix`, `cas/` by default:
 //! [`crate::ContentAddressed`]), which is the content's own SHA-256 (the name says what the bytes
 //! must hash to); every other key, `cas/l/<sha256>` too under another folder, is named by the
-//! SHA-256 of its name like any key. `<aa>` and `<bb>` are its
-//! first two pairs of digits. The data file is created last, by a create-only link, so a name
-//! that has a data file has its `.meta`.
+//! SHA-256 of its name like any key. `<aa>` and `<bb>` are its first two pairs of digits. The
+//! data file is created last, by a create-only link, so a name that has a data file has its
+//! `.meta`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -41,7 +43,7 @@ pub(super) const STAGE: &str = ".stage";
 /// The ending of a sidecar's name.
 const SIDECAR: &str = ".meta";
 
-/// The prefix of the keys that the previous release kept the blobs of the file system under.
+/// The prefix of the keys that an earlier release kept the blobs of the file system under.
 const OLD_FILL_PREFIX: &str = "_tiering/fill/";
 
 /// What a key is called on disk, and what its bytes must hash to.
@@ -140,7 +142,9 @@ pub(super) struct Sidecar {
     /// The time the upstream gave the object, in milliseconds.
     pub modified: u64,
     /// Where the bytes came from. A sidecar of the previous release has no such field, and
-    /// reads as [`Origin::Object`]; a release that does not know the field ignores it.
+    /// reads as [`Origin::Object`]; a release that does not know the field ignores it. This
+    /// release writes only [`Origin::Object`] (so it leaves the field out), and reads a sidecar of
+    /// origin `span` only to discard its entry.
     #[serde(default, skip_serializing_if = "Origin::is_object")]
     pub origin: Origin,
 }
@@ -152,8 +156,9 @@ pub(super) enum Origin {
     /// The bytes are the upstream object `<prefix>l/<sha256>`, whole.
     #[default]
     Object,
-    /// The bytes were cut out of a larger object (a pack): no upstream object has the key
-    /// `<prefix>l/<sha256>`, so the S3 front does not serve the entry as one.
+    /// The bytes were cut out of a larger object (a pack) by an earlier release: no upstream
+    /// object has the key `<prefix>l/<sha256>`, so the entry is not one the S3 front may serve.
+    /// It is read so that the scan can discard it, and never made.
     Span,
 }
 
@@ -182,7 +187,6 @@ pub(super) struct Whole {
     pub size: u64,
     pub tag: String,
     pub modified: u64,
-    pub origin: Origin,
     /// The time of last change of the data file when it was read, in milliseconds.
     pub used: u64,
 }
@@ -193,7 +197,6 @@ impl From<Found> for Whole {
             size,
             tag,
             modified,
-            origin,
             ..
         } = found.sidecar;
         Self {
@@ -201,7 +204,6 @@ impl From<Found> for Whole {
             size,
             tag,
             modified,
-            origin,
             used: found.used,
         }
     }
@@ -212,11 +214,9 @@ impl From<Found> for Whole {
 pub(super) struct Scanned {
     /// The whole objects.
     pub found: Vec<Found>,
-    /// The files that were not part of a whole object and were deleted.
+    /// The files that were not part of a whole object, or of an entry of an earlier release that
+    /// is no more kept (see [`is_retired`]), and were deleted.
     pub discarded: u64,
-    /// The entries of the previous release's fill keys that were given the name of their digest:
-    /// the old name, and the new one (a pins file of that release names the old).
-    pub renamed: HashMap<String, String>,
     /// The directories of objects (`obj/<aa>/<bb>`) that were read.
     pub dirs: usize,
 }
@@ -325,10 +325,11 @@ fn whole(root: &Path, path: &Path) -> Option<Found> {
     })
 }
 
-/// The object `hex` under `root` as the scan reads it, if it is whole: its data file and its
-/// manifest are there, and the manifest reads and says the size the file has.
+/// The object `hex` under `root` as the scan reads it, if it is whole and kept: its data file and
+/// its manifest are there, and the manifest reads and says the size the file has, and it is not an
+/// entry of an earlier release that is no more kept (see [`is_retired`]).
 pub(super) fn found_at(root: &Path, hex: &str) -> Option<Found> {
-    whole(root, &data_path(root, hex))
+    whole(root, &data_path(root, hex)).filter(|found| !is_retired(found))
 }
 
 /// The names of the data files in the directory of objects `leaf`, unchecked; none if it cannot
@@ -348,33 +349,25 @@ fn is_sidecar(path: &Path) -> bool {
 
 /// Reads the object directory under `root`: the objects that are whole, and the number of files
 /// that are not part of one (a data file whose sidecar is missing, unreadable or says another
-/// size, a sidecar with no data file, a file with a name that is not a digest in its place),
-/// which are deleted (one that cannot be is not counted and is left).
-///
-/// An entry of an old fill key is renamed to an entry named by its digest under the key
-/// `<prefix>l/<digest>` of `content`.
+/// size, a sidecar with no data file, a file with a name that is not a digest in its place, an
+/// entry that is retired: see [`is_retired`]), which are deleted (one that cannot be is not
+/// counted and is left).
 ///
 /// # Errors
 /// What the system said about making the directory.
-pub(super) fn scan(root: &Path, content: &ContentAddressed) -> io::Result<Scanned> {
+pub(super) fn scan(root: &Path) -> io::Result<Scanned> {
     make_dirs(root, &objects_dir(root))?;
     let leaves: Vec<PathBuf> = leaves(root).into_iter().map(|leaf| leaf.path).collect();
-    Ok(scan_leaves((root, content), &leaves, &|_| false))
+    Ok(scan_leaves(root, &leaves))
 }
 
 /// What [`scan`] does, of the directories `leaves` alone: the take of the write role reads again
-/// only the directories that changed since the read-only open (`rescan`). `elsewhere` says which names
-/// the objects of the other directories have, which an entry of an old fill key is not renamed to.
-pub(super) fn scan_leaves(
-    at: (&Path, &ContentAddressed),
-    leaves: &[PathBuf],
-    elsewhere: &dyn Fn(&str) -> bool,
-) -> Scanned {
+/// only the directories that changed since the read-only open (`rescan`).
+pub(super) fn scan_leaves(root: &Path, leaves: &[PathBuf]) -> Scanned {
     let mut scanned = Scanned::default();
     for leaf in leaves {
-        let _ = walk_leaf(at.0, leaf, true, &mut scanned);
+        let _ = walk_leaf(root, leaf, true, &mut scanned);
     }
-    rename_fill_entries(at, &mut scanned, elsewhere);
     scanned
 }
 
@@ -409,80 +402,16 @@ pub(super) fn clear_objects(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The digest of an entry that the previous release kept under the key `_tiering/fill/<sha256>`
-/// (the name of such an entry is the hash of that key).
-fn old_fill_digest(key: &str) -> Option<String> {
-    let digest = key.strip_prefix(OLD_FILL_PREFIX)?;
-    is_digest(digest).then(|| digest.to_owned())
-}
-
-/// Gives each entry of the previous release's fill keys the name of its digest, which is the
-/// name every blob has now. The entry keeps its recency (the data file is renamed, so its time
-/// of change stays). If the digest name is taken the old entry is removed: it holds the same
-/// bytes. An entry that cannot be renamed is removed too, which costs a refill. Each step leaves
-/// a state the scan reads back whole or deletes, so a crash in the middle loses at most the entry.
-fn rename_fill_entries(
-    (root, content): (&Path, &ContentAddressed),
-    scanned: &mut Scanned,
-    elsewhere: &dyn Fn(&str) -> bool,
-) {
-    let found = std::mem::take(&mut scanned.found);
-    let mut taken: HashSet<String> = found.iter().map(|entry| entry.hex.clone()).collect();
-    for entry in found {
-        let Some(digest) = old_fill_digest(&entry.sidecar.key) else {
-            scanned.found.push(entry);
-            continue;
-        };
-        let moved = if taken.contains(&digest) || elsewhere(&digest) {
-            // The digest entry holds the same bytes: the pins of the old name go to it.
-            scanned.renamed.insert(entry.hex.clone(), digest.clone());
-            None
-        } else {
-            rename_entry(root, &entry, (&content.object_key(&digest), &digest))
-        };
-        match moved {
-            Some(moved) => {
-                taken.insert(digest.clone());
-                scanned.renamed.insert(entry.hex, digest);
-                scanned.found.push(moved);
-            }
-            None => {
-                let gone = std::fs::remove_file(data_path(root, &entry.hex));
-                let _ = std::fs::remove_file(meta_path(root, &entry.hex));
-                scanned.discarded += u64::from(gone.is_ok());
-            }
-        }
-    }
-}
-
-/// Moves `entry` to the name `digest`, as an entry of origin `span` under the key `key`
-/// (`<prefix>l/<digest>`): the new sidecar first, then the data file, then the old sidecar.
-fn rename_entry(root: &Path, entry: &Found, (key, digest): (&str, &str)) -> Option<Found> {
-    let sidecar = Sidecar {
-        key: key.to_owned(),
-        origin: Origin::Span,
-        ..entry.sidecar.clone()
-    };
-    let text = serde_json::to_vec(&sidecar).ok()?;
-    make_dirs(root, &object_dir(root, digest)).ok()?;
-    let mut temporary = meta_path(root, digest).into_os_string();
-    temporary.push(".new");
-    let temporary = PathBuf::from(temporary);
-    let meta = meta_path(root, digest);
-    std::fs::write(&temporary, text)
-        .and_then(|()| std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o644)))
-        .and_then(|()| std::fs::rename(&temporary, &meta))
-        .ok()?;
-    if std::fs::rename(data_path(root, &entry.hex), data_path(root, digest)).is_err() {
-        let _ = std::fs::remove_file(&meta);
-        return None;
-    }
-    let _ = std::fs::remove_file(meta_path(root, &entry.hex));
-    Some(Found {
-        hex: digest.to_owned(),
-        sidecar,
-        used: entry.used,
-    })
+/// Whether `found` is an entry that an earlier release kept for the file system and this one
+/// does not: one of origin [`Origin::Span`], or one under the key `_tiering/fill/<sha256>` of that
+/// release's fills. It is not indexed, and the scan that may write deletes it.
+fn is_retired(found: &Found) -> bool {
+    let old_fill = found
+        .sidecar
+        .key
+        .strip_prefix(OLD_FILL_PREFIX)
+        .is_some_and(is_digest);
+    old_fill || found.sidecar.origin == Origin::Span
 }
 
 /// Reads the object directory as [`scan`] does and changes nothing in it: the directory is not
@@ -505,14 +434,9 @@ pub(super) fn read_only_noting(root: &Path, now: &dyn Fn() -> u64) -> (Scanned, 
     let mut snapshot = Snapshot::default();
     let read_at = now();
     for leaf in leaves(root) {
-        let before = scanned.found.len();
         let whole = walk_leaf(root, &leaf.path, false, &mut scanned);
-        let renamed = scanned.found[before..]
-            .iter()
-            .any(|found| old_fill_digest(&found.sidecar.key).is_some());
         if let Some(digits) = leaf.digits
             && whole
-            && !renamed
         {
             snapshot.note(digits, leaf.stamp, read_at);
         }
@@ -540,8 +464,11 @@ fn walk_leaf(root: &Path, leaf: &Path, delete: bool, scanned: &mut Scanned) -> b
         .partition(|p| is_sidecar(p));
     for path in data {
         match whole(root, &path) {
-            Some(found) => scanned.found.push(found),
-            None => {
+            Some(found) if !is_retired(&found) => scanned.found.push(found),
+            // An entry of an earlier release that is no more kept goes as a file with no whole
+            // object does, and its sidecar after it. A read-only scan leaves it, and the leaf is
+            // not noted, so the take of the write role reads it again and deletes it.
+            _ => {
                 whole_only = false;
                 scanned.discarded += discard(&path, delete);
             }

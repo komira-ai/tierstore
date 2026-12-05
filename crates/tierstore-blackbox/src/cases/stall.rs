@@ -1,12 +1,11 @@
 //! T3: the upstream stalled for `stall` while `prepares` Prepares of new sources of one tree arrive
 //! over `arrival`, evenly. The stall holds every read of a pack (the files' bytes); the tree's list
-//! and sidecar are served, so the node places each tree and queues the reads of its files, as
-//! a burst of jobs does when the store hangs. The resident memory, read every `sample` from the
-//! idle size before the first Prepare, must stay under idle plus `memory_bound` at every sample,
-//! and grow by at most `level_growth` over the stall's last `level_window`; the stall must have
-//! held requests of the node (else the case proved nothing). Within `drain` of the stall's end
-//! the queue gauges must be 0. A node with no bound on the heap of its queued reads
-//! (komira-ai/tierstore#613) grows by every Prepare's reads.
+//! and sidecar are served, so the node places each tree and asks for its packs, as a burst of
+//! jobs does when the store hangs. The resident memory, read every `sample` from the idle size
+//! before the first Prepare, must stay under idle plus `memory_bound` at every sample, and grow by
+//! at most `level_growth` over the stall's last `level_window`; the stall must have held requests
+//! of the node (else the case proved nothing). Within `drain` of the stall's end the gauge of the
+//! preparations under way must be 0.
 
 use std::time::Duration;
 
@@ -82,12 +81,14 @@ pub(super) async fn run<R: Rig>(rig: &mut R, p: &Params, out: &mut Outcome) -> R
         let waited = rig.now().saturating_sub(ended);
         match idle {
             Ok(()) => {
-                out.note(format!("the queues were idle {waited:?} after the stall"));
+                out.note(format!(
+                    "the preparations were idle {waited:?} after the stall"
+                ));
                 break;
             }
             Err(busy) if waited >= p.drain => {
                 out.fail(format!(
-                    "the queues were not idle {:?} after the stall: {busy}",
+                    "the preparations were not idle {:?} after the stall: {busy}",
                     p.drain
                 ));
                 break;

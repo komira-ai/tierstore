@@ -76,6 +76,9 @@ fn server(threads: u32) -> String {
 
 const HOT: &str = "\n[hot_store]\nkind = \"memory\"\nbudget = 1000\n";
 const COLD: &str = "\n[cold_store]\nkind = \"memory\"\n";
+/// The cold store of a file with a local cache: a build node reads it with ranged GETs, so it is
+/// an S3 store.
+const COLD_S3: &str = "\n[cold_store]\nkind = \"s3\"\nbucket = \"cold\"\nendpoint = \"http://127.0.0.1:1\"\ncredentials_file = \"/etc/cold.key\"\n";
 const CACHE: &str = "\n[local_cache]\npath = \"/c\"\nbudget = 1000\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n";
 
 /// Asserts that `server.max_blocking_threads` reaches the cap of a start from a file of each of
@@ -84,8 +87,8 @@ const CACHE: &str = "\n[local_cache]\npath = \"/c\"\nbudget = 1000\n\n[[policy]]
 fn the_cap_of_each_shape_of_file_is_its_max_blocking_threads() {
     let shapes = [
         (format!("{}{HOT}{COLD}", server(20)), 20),
-        (format!("{}{CACHE}{COLD}", server(24)), 24),
-        (format!("{}{HOT}{COLD}{CACHE}", server(28)), 28),
+        (format!("{}{CACHE}{COLD_S3}", server(24)), 24),
+        (format!("{}{HOT}{COLD_S3}{CACHE}", server(28)), 28),
         (format!("{}{COLD}", server(32)), 32),
     ];
     let mut kinds = Vec::new();

@@ -1,16 +1,13 @@
 //! The requests of the NFS front (`core/requests.rs`): every call of the protocol layer into the
 //! file system timed under its kind, from its start to its end on the core's clock, whatever its
-//! answer: a lookup, a getattr, an access, a read (the fill of a cold file's descriptor timed in
-//! it), a listing, a link's target, and FSINFO and the refused changes as `other`.
-
-use std::time::Duration;
+//! answer: a lookup, a getattr, an access, a read, a listing, a link's target, and FSINFO and the
+//! refused changes as `other`.
 
 use nfsserve::nfs::sattr3;
 use nfsserve::vfs::NFSFileSystem as _;
 
 use crate::server::local_cache::opens::requests::{KINDS, RequestKind};
 use crate::server::treefs::ino;
-use crate::server::treefs::nfs::config::NfsSettings;
 use crate::server::treefs::nfs::fixtures::{UID, attached, auth, endless, fs_of};
 
 /// The entries of the sample tree (`testing::sample`), numbered 1.
@@ -29,12 +26,12 @@ fn counts(fs: &super::TreeNfs) -> [u64; KINDS.len()] {
 /// Asserts that each call of the protocol layer is counted once under its kind, whether it is
 /// answered with what it asked or refused: a LOOKUP, and one of a name that is not there; a
 /// GETATTR; an ACCESS, and one with no user (`NFS3ERR_ACCES`); a READDIR; a READLINK; an FSINFO;
-/// a SETATTR, a WRITE and a MKDIR (`NFS3ERR_ROFS`) as `other`. And that a READ of a cold file is
-/// timed from its start to its answer, the 30 ms its fill held the clock included.
+/// a SETATTR, a WRITE and a MKDIR (`NFS3ERR_ROFS`) as `other`. And that a READ is timed from its
+/// start to its answer, whatever the answer.
 #[tokio::test]
 async fn each_call_of_the_protocol_layer_is_counted_under_its_kind() {
     let (rig, _) = attached("nfs-requests");
-    let fs = fs_of(&rig, &NfsSettings::default(), endless());
+    let fs = fs_of(&rig, endless());
     let (bin, tool, lib) = (ino::of(1, BIN), ino::of(1, TOOL), ino::of(1, LIB));
     assert_eq!(counts(&fs), [0; KINDS.len()]);
     assert_eq!(
@@ -61,19 +58,11 @@ async fn each_call_of_the_protocol_layer_is_counted_under_its_kind() {
     want[RequestKind::Other.index()] = 4;
     assert_eq!(counts(&fs), want);
 
-    rig.upstream.gate_verb("fill");
-    let clock = std::sync::Arc::clone(&rig.clock);
-    let upstream = std::sync::Arc::clone(&rig.upstream);
-    let driver = std::thread::spawn(move || {
-        upstream.wait_for_verb("fill", 1);
-        clock.advance(Duration::from_millis(30));
-        upstream.permit_verb("fill", 1);
-    });
+    // A READ of a file of a tree with no session is `NFS3ERR_IO`, and is timed as a read all the
+    // same: at once, in the first bucket.
     let read = fs.read(tool, 0, 100).await;
-    driver.join().unwrap();
-    assert_eq!(read.ok(), Some((b"tool bytes".to_vec(), true)));
+    assert!(read.is_err());
     let read = fs.core.requests_report().spans[RequestKind::Read.index()];
-    // 30 ms: in the bucket up to 0.05 s.
-    assert_eq!((read.ms, read.buckets[5]), (30, 1));
+    assert_eq!((read.ms, read.buckets[0]), (0, 1));
     assert_eq!(read.buckets.iter().sum::<u64>(), 1);
 }

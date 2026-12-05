@@ -35,8 +35,7 @@ impl Inner {
         }
         let checked = Some(self.clock.now());
         let kept = (sidecar.size, sidecar.tag.clone(), sidecar.modified);
-        locked(&self.index).insert_from(&name.hex, kept, checked, sidecar.origin);
-        self.retire_partial(&name.hex);
+        locked(&self.index).insert(&name.hex, kept, checked);
         // A delete that came while the object was being read marked this fill: what it read is
         // gone from the upstream, so it is not kept (the mark is looked for after the entry is
         // in the index; see `forget`).

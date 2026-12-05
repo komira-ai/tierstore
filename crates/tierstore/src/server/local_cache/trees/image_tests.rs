@@ -4,7 +4,7 @@
 
 use bytes::Bytes;
 
-use super::files::{IMAGE, READY, RECORDS, placement_file, trees_dir};
+use super::files::{IMAGE, RECORDS, placement_file, trees_dir};
 use super::flat::{FlatError, MountTree};
 use super::read::{FileSpan, Kind, Listing, Resolved, Stat};
 use super::testing::{Bench, built, fs_at, open_image, s3_at, tree_path};
@@ -18,7 +18,6 @@ pub(super) fn explicit(
     digest: TreeDigest,
     bytes: Bytes,
     at: Vec<Location>,
-    ready: bool,
     staged: Option<StagedImage>,
 ) -> ImageRequest {
     ImageRequest {
@@ -26,7 +25,6 @@ pub(super) fn explicit(
         image: open_image(bytes),
         at,
         ttl: None,
-        ready,
         staged,
     }
 }
@@ -61,7 +59,7 @@ fn names_of(listing: &Listing) -> Vec<&str> {
 
 /// Asserts that a create of an image names the tree by the digest of the request, reports the
 /// files, bytes and packs of the list, writes the list as `image` in the tree's directory with no
-/// records file and no ready marker, writes the placement file, pins the pack once, leaves nothing
+/// records file, writes the placement file, pins the pack once, leaves nothing
 /// in staging, and counts the tree and the placement in the store.
 #[tokio::test]
 async fn create_image_writes_the_list_as_the_tree_and_pins_its_pack() {
@@ -82,7 +80,7 @@ async fn create_image_writes_the_list_as_the_tree_and_pins_its_pack() {
     );
     let dir = tree_path(&bench.rig, &digest);
     assert_eq!(std::fs::read(dir.join(IMAGE)).unwrap(), bench.image_bytes());
-    assert!(!dir.join(RECORDS).exists() && !dir.join(READY).exists());
+    assert!(!dir.join(RECORDS).exists());
     assert!(placement_file(&bench.rig.config.path, &made.placement).is_file());
     assert_eq!(trees_names(&bench), vec![digest.to_string()]);
     assert_eq!(bench.rig.cache.pinned_bytes(), 6000);
@@ -287,7 +285,7 @@ async fn list_of_an_image_pages_in_name_order_with_zero_digest_directories() {
 
 /// Asserts that a create of the same image at the same locations again is a refresh: it is not
 /// created and the node had the tree, the lease moves to the later time, the files and packs are
-/// reported as before, a ready create marks the tree ready, and nothing new is in the directory.
+/// reported as before, and nothing new is in the directory.
 #[tokio::test]
 async fn create_image_again_at_the_same_places_refreshes_the_lease() {
     let bench = Bench::new("image-refresh").await;
@@ -299,23 +297,18 @@ async fn create_image_again_at_the_same_places_refreshes_the_lease() {
     bench.rig.clock.advance(HOUR);
     let again = bench
         .store
-        .create_image(ImageRequest {
-            ready: true,
-            ..bench.image_request(vec![fs_at("a")])
-        })
+        .create_image(bench.image_request(vec![fs_at("a")]))
         .unwrap();
     assert_eq!(again.placement, first.placement);
     assert!(!again.created && !again.new_tree);
     assert_eq!(again.expires_ms, 5 * HOUR);
     assert_eq!((again.files, again.bytes, again.packs), (4, 6000, 1));
-    assert!(tree_path(&bench.rig, &first.tree).join(READY).is_file());
     assert_eq!(bench.store.sizes(), (1, 1));
     assert_eq!(trees_names(&bench).len(), 1);
 }
 
 /// Asserts that a second placement of an image the node has is a new placement of the same tree:
-/// it is created and the tree is not new, the file of the image is not written again, and a ready
-/// create marks the tree ready.
+/// it is created and the tree is not new, and the file of the image is not written again.
 #[tokio::test]
 async fn a_second_placement_of_an_image_shares_the_tree() {
     let bench = Bench::new("image-second").await;
@@ -327,22 +320,17 @@ async fn a_second_placement_of_an_image_shares_the_tree() {
     std::fs::write(&image, b"marker").unwrap();
     let second = bench
         .store
-        .create_image(ImageRequest {
-            ready: true,
-            ..bench.image_request(vec![fs_at("b")])
-        })
+        .create_image(bench.image_request(vec![fs_at("b")]))
         .unwrap();
     assert!(second.created && !second.new_tree);
     assert_ne!(second.placement, first.placement);
     assert_eq!(std::fs::read(&image).unwrap(), b"marker");
-    assert!(tree_path(&bench.rig, &first.tree).join(READY).is_file());
     assert_eq!(bench.store.sizes(), (2, 1));
 }
 
 /// Asserts that the packs of an image tree are the keys of its list and those of a records tree
-/// the keys of its sources, by what pinning each does: one pack pinned for either, however many
-/// files, and that pinning an image tree again by its digest gives that answer, and an image of no
-/// file pins nothing.
+/// the keys of its sources, by what the create pins for each: one pack pinned for either, however
+/// many files, and an image of no file pins nothing.
 #[tokio::test]
 async fn pinning_an_image_tree_pins_the_packs_of_its_list() {
     let bench = Bench::new("image-pin").await;
@@ -352,8 +340,10 @@ async fn pinning_an_image_tree_pins_the_packs_of_its_list() {
         .create_image(bench.image_request(vec![fs_at("img")]))
         .unwrap();
     assert_eq!(bench.rig.cache.pinned_bytes(), 6000);
-    let again = bench.store.pin(&made.tree).unwrap();
-    assert_eq!((again.pinned, again.refused, again.absent), (1, 0, 0));
+    assert_eq!(
+        (made.pins.pinned, made.pins.refused, made.pins.absent),
+        (1, 0, 0)
+    );
     {
         let state = bench.store.shared.lock();
         assert_eq!(
@@ -387,7 +377,6 @@ async fn pinning_an_image_tree_pins_the_packs_of_its_list() {
             TreeDigest::of(&bytes),
             bytes,
             vec![fs_at("none")],
-            false,
             None,
         ))
         .unwrap();
@@ -438,34 +427,29 @@ async fn mount_tree_is_the_image_for_an_image_and_the_flat_tree_for_records() {
 }
 
 /// Asserts that a restart keeps an image tree and its placement: the placement is found by
-/// location, every path resolves as before, the image is the one written, the tree is not marked
-/// ready when it was not, and the pack is pinned again for a ready one.
+/// location, every path resolves as before, the image is the one written, and the pack is pinned
+/// again.
 #[tokio::test]
 async fn a_restart_keeps_an_image_tree_and_its_placement() {
     let bench = Bench::new("image-restart").await;
     bench.fill_all().await;
-    let ready = bench
+    let made = bench
         .store
-        .create_image(ImageRequest {
-            ready: true,
-            ..bench.image_request(vec![fs_at("jobs/1"), s3_at("jobs/1/")])
-        })
+        .create_image(bench.image_request(vec![fs_at("jobs/1"), s3_at("jobs/1/")]))
         .unwrap();
-    let before = bench.store.resolve(&ready.placement, "lib/deep/data");
+    let before = bench.store.resolve(&made.placement, "lib/deep/data");
     let cache = bench.rig.reopen();
     let store = Bench::reopen(cache.clone());
     assert_eq!(store.sizes(), (1, 1));
     assert_eq!(cache.pinned_bytes(), 6000);
     let found = store.locate_s3("build-cas", "jobs/1/bin/tool").unwrap();
-    assert_eq!(found.placement, ready.placement);
-    assert_eq!(found.tree, ready.tree);
-    assert_eq!(store.resolve(&ready.placement, "lib/deep/data"), before);
-    let info = store.placement(&ready.placement).unwrap();
-    assert!(info.ready);
+    assert_eq!(found.placement, made.placement);
+    assert_eq!(found.tree, made.tree);
+    assert_eq!(store.resolve(&made.placement, "lib/deep/data"), before);
     assert_eq!(
-        store.mount_tree(&ready.placement),
+        store.mount_tree(&made.placement),
         Ok(MountTree::Image {
-            tree: ready.tree,
+            tree: made.tree,
             paths: vec!["jobs/1".to_owned()]
         })
     );
@@ -525,7 +509,6 @@ async fn an_image_directory_that_does_not_hold_up_is_dropped_and_removed() {
                 }]),
                 at: vec![fs_at("other")],
                 ttl: None,
-                ready: false,
             })
             .unwrap();
         // The store that mapped the image is gone first, as at a restart: nothing changes an
@@ -546,39 +529,17 @@ async fn an_image_directory_that_does_not_hold_up_is_dropped_and_removed() {
     }
 }
 
-/// Asserts that a ready image tree whose pack the cache lost is dropped at a restart with its
-/// placement and directory, that the same restart keeps one that is not ready, and that a ready
-/// image whose files are all in the cache is kept.
+/// Asserts that a restart keeps an image tree, with its placement and its directory, whose pack
+/// the cache has lost: what the cache holds of the packs is no condition of a tree, and the pack
+/// is not pinned at the restart.
 #[tokio::test]
-async fn a_ready_image_tree_whose_spans_the_cache_lost_is_dropped() {
+async fn an_image_tree_whose_pack_the_cache_lost_is_kept_at_a_restart() {
     let bench = Bench::new("image-lost").await;
     bench.fill_all().await;
-    let ready = bench
+    let made = bench
         .store
-        .create_image(ImageRequest {
-            ready: true,
-            ..bench.image_request(vec![fs_at("ready")])
-        })
+        .create_image(bench.image_request(vec![fs_at("kept")]))
         .unwrap();
-    let lazy_list = crate::TreeList {
-        entries: vec![crate::ListEntry {
-            path: "d".to_owned(),
-            kind: crate::ListKind::Dir { mode: Mode::DIR },
-        }],
-    };
-    let lazy_bytes = Bytes::from(lazy_list.encode_v2().unwrap());
-    let lazy = bench
-        .store
-        .create_image(explicit(
-            TreeDigest::of(&lazy_bytes),
-            lazy_bytes,
-            vec![fs_at("lazy")],
-            false,
-            None,
-        ))
-        .unwrap();
-    assert_eq!(Bench::reopen(bench.rig.reopen()).sizes(), (2, 2));
-
     let hex = super::super::layout::name_of(&bench.pack.key).hex;
     let root = &bench.rig.config.path;
     for path in [
@@ -587,11 +548,11 @@ async fn a_ready_image_tree_whose_spans_the_cache_lost_is_dropped() {
     ] {
         let _ = std::fs::remove_file(path);
     }
-    let _ = std::fs::remove_dir_all(root.join("extents-v1"));
-    let store = Bench::reopen(bench.rig.reopen());
+    let cache = bench.rig.reopen();
+    let store = Bench::reopen(cache.clone());
     assert_eq!(store.sizes(), (1, 1));
-    assert!(store.placement(&ready.placement).is_none());
-    assert!(!tree_path(&bench.rig, &ready.tree).exists());
-    assert!(!placement_file(root, &ready.placement).exists());
-    assert!(store.placement(&lazy.placement).is_some());
+    assert!(store.placement(&made.placement).is_some());
+    assert!(tree_path(&bench.rig, &made.tree).exists());
+    assert!(placement_file(root, &made.placement).exists());
+    assert_eq!(cache.pinned_bytes(), 0);
 }

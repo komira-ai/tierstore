@@ -34,8 +34,7 @@ use super::super::error::PutError;
 use super::super::names::{PutDir, is_part};
 use super::super::store::{Rename, StagedStore};
 use super::PutSpace;
-use crate::server::local_cache::attaches::commits::PutCommit;
-use crate::server::local_cache::attaches::runs::RunOutcome;
+use crate::server::local_cache::attaches::commits::{CommitOutcome, PutCommit};
 use crate::server::local_cache::fs_holders::Holder;
 use crate::server::treefs::locked;
 
@@ -415,9 +414,9 @@ impl PutSpace {
         );
         self.uploader.report(PutCommit {
             outcome: if finished.is_ok() {
-                RunOutcome::Ok
+                CommitOutcome::Ok
             } else {
-                RunOutcome::Failed
+                CommitOutcome::Failed
             },
             ms: ended.saturating_sub(started),
             parts: [waited, hash, upload, record],

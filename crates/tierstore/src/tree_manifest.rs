@@ -13,11 +13,6 @@ use std::sync::Arc;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-#[cfg(feature = "server")]
-mod waves;
-#[cfg(feature = "server")]
-pub(crate) use waves::flatten_in_waves;
-
 /// The most entries below a tree's root, counted across all its directories. The root makes
 /// 2^24 inodes, and an index is 24 bits.
 pub const MAX_ENTRIES: u64 = (1 << 24) - 1;

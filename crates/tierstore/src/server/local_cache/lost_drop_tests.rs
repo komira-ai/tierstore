@@ -99,32 +99,3 @@ async fn a_read_that_finds_its_file_short_drops_it_when_nothing_was_filled_since
     assert_eq!(rig.get(key).await.unwrap(), pattern(1000));
     assert_eq!(rig.cache.held(), (1000, 1));
 }
-
-// Catches: the check of a request of the core (`present`) dropping the object a fill put again
-// after it read the size of the entry whose file was gone.
-#[tokio::test]
-async fn the_check_of_a_request_keeps_the_object_filled_again_meanwhile() {
-    let key = "cas/b/asked";
-    let rig = kept("tscache-lost-present", key).await;
-    std::fs::remove_file(rig.file(key)).unwrap();
-    refill_before_the_drop(&rig, key);
-    assert!(!rig.cache.inner.present(&name_of(key)).await);
-    fresh_is_kept(&rig, key).await;
-    // Then the same check finds the object whole.
-    assert!(rig.cache.inner.present(&name_of(key)).await);
-}
-
-// Catches: the check of a request keeping an entry whose file is short when nothing was put on
-// the name since, which would answer for bytes the cache does not have.
-#[tokio::test]
-async fn the_check_of_a_request_drops_a_short_file_when_nothing_was_filled_since() {
-    let key = "cas/b/asked-short";
-    let rig = kept("tscache-lost-present-short", key).await;
-    let path = rig.file(key);
-    let short = rig.config.path.join("short");
-    std::fs::write(&short, pattern(10)).unwrap();
-    std::fs::rename(&short, &path).unwrap();
-    assert!(!rig.cache.inner.present(&name_of(key)).await);
-    assert_eq!(rig.cache.held(), (0, 0));
-    assert!(!rig.has_file(key));
-}

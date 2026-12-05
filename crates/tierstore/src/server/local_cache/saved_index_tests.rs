@@ -1,12 +1,10 @@
 //! The file of the saved index: what it holds, what is not loaded, and when a cache writes it.
 
-use super::super::extents::map::ExtentMap;
-use super::super::extents::table::Object;
-use super::super::layout::{Origin, Whole, stage_dir};
+use super::super::layout::{Whole, stage_dir};
 use super::super::testing::{Rig, until};
 use super::{
-    DirStamp, File, INDEX, Loaded, SAVE_EVERY_MS, Saved, decode, encode, entries_of, in_order,
-    index_of, load_held, read, remove_leftovers, stage_stamp, write,
+    DirStamp, File, INDEX, Loaded, SAVE_EVERY_MS, decode, encode, entries_of, in_order, index_of,
+    load_held, read, remove_leftovers, stage_stamp, write,
 };
 
 /// A 64-digit name that starts with `first`.
@@ -15,28 +13,13 @@ fn hex_of(first: &str) -> String {
 }
 
 /// An object of `size` bytes named `hex_of(first)`.
-fn whole(first: &str, size: u64) -> Saved {
-    Saved::Whole(Whole {
+fn whole(first: &str, size: u64) -> Whole {
+    Whole {
         hex: hex_of(first),
         size,
         tag: format!("\"tag-{first}\""),
         modified: 1_790_000_000_000,
-        origin: Origin::Object,
         used: 7,
-    })
-}
-
-/// An entry by extents named `hex_of(first)` of a 100-byte pack with the ranges `pairs`.
-fn extents(first: &str, pairs: &[[u64; 2]]) -> Saved {
-    Saved::Extents {
-        hex: hex_of(first),
-        object: Object {
-            key: format!("cas/l/{first}"),
-            size: 100,
-            tag: "\"pack\"".to_owned(),
-            modified: 5,
-        },
-        map: ExtentMap::from_pairs(pairs, 100).unwrap(),
     }
 }
 
@@ -67,15 +50,10 @@ fn ignored(text: &[u8]) -> String {
     }
 }
 
-/// Asserts that a file holds its objects and entries by extents, in order, with the stamp it was
-/// written with, the origin `span` included.
+/// Asserts that a file holds its objects, in order, with the stamp it was written with.
 #[test]
 fn a_file_reads_back_what_was_written() {
-    let mut span = whole("bb", 9);
-    if let Saved::Whole(whole) = &mut span {
-        whole.origin = Origin::Span;
-    }
-    let entries = vec![whole("aa", 3), extents("cc", &[[0, 10], [50, 5]]), span];
+    let entries = vec![whole("aa", 3), whole("bb", 9), whole("cc", 1)];
     let text = encode(Some(STAMP), &entries).unwrap();
     let file = File {
         stage: Some(STAMP),
@@ -148,21 +126,47 @@ fn a_file_of_another_version_or_with_a_bad_line_is_not_loaded() {
         ignored(&file_of(&[header, short])),
         "\"abc\" is not the name of an object"
     );
-    let hex = hex_of("aa");
-    let empty = format!(
-        r#"{{"extents":{{"hex":"{hex}","key":"k","size":10,"tag":"t","modified":0,"extents":[]}}}}"#
+}
+
+/// Asserts that a file the release before this one wrote loads and its entries by extents and its
+/// objects of origin `span` are passed over, however they read: its other objects, in their order,
+/// are the entries, and the end line counts every line.
+#[test]
+fn the_file_of_the_release_before_loads_without_its_extents_and_span_entries() {
+    let header = r#"{"format":"tierstore-cache-index","version":1,"stage":[1,2,3,4]}"#;
+    let line = |hex: &str, more: &str| {
+        format!(r#"{{"whole":{{"hex":"{hex}","size":3,"tag":"t","modified":2{more},"seed":4}}}}"#)
+    };
+    let (aa, bb, cc) = (hex_of("aa"), hex_of("bb"), hex_of("cc"));
+    let extents = format!(
+        r#"{{"extents":{{"hex":"{bb}","key":"cas/l/{bb}","size":100,"tag":"p","modified":5,"extents":[[0,10],[50,5]]}}}}"#
     );
-    assert_eq!(
-        ignored(&file_of(&[header, &empty])),
-        format!("the entry by extents {hex:?} does not read")
+    let broken = format!(
+        r#"{{"extents":{{"hex":"{cc}","key":"k","size":10,"tag":"t","modified":0,"extents":[[5,9]]}}}}"#
     );
-    let past = format!(
-        r#"{{"extents":{{"hex":"{hex}","key":"k","size":10,"tag":"t","modified":0,"extents":[[5,9]]}}}}"#
-    );
-    assert!(matches!(
-        decode(&file_of(&[header, &past])),
-        Loaded::Ignored(_)
-    ));
+    let text = file_of(&[
+        header,
+        &line(&aa, ""),
+        &extents,
+        &broken,
+        &line(&bb, r#","origin":"span""#),
+        &line(&cc, r#","origin":"object""#),
+    ]);
+    let Loaded::Read(file) = decode(&text) else {
+        panic!("not loaded");
+    };
+    let kept = |hex: &str| Whole {
+        hex: hex.to_owned(),
+        size: 3,
+        tag: "t".to_owned(),
+        modified: 2,
+        used: 4,
+    };
+    assert_eq!(file.entries, vec![kept(&aa), kept(&cc)]);
+    assert_eq!(file.stage, Some(DirStamp(1, 2, 3, 4)));
+    let index = index_of(file.entries);
+    assert_eq!(index.len(), 2);
+    assert!(index.get(&bb).is_none());
 }
 
 /// Asserts that a line of a kind this release does not know is passed over, and a field it does
@@ -183,10 +187,9 @@ fn a_later_release_may_add_lines_and_fields() {
         size: 3,
         tag: "t".to_owned(),
         modified: 2,
-        origin: Origin::Object,
         used: 4,
     };
-    assert_eq!(file.entries, vec![Saved::Whole(whole)]);
+    assert_eq!(file.entries, vec![whole]);
     assert_eq!(file.stage, None);
 }
 
@@ -273,21 +276,17 @@ fn a_holder_loads_the_file_only_with_the_stamp_of_the_stage() {
 }
 
 /// Asserts that the index of a file keeps the order of the file, marks every entry unverified,
-/// keeps an object whole over an entry by extents of the same name (either way round), and keeps
-/// no entry by extents when asked not to.
+/// and keeps the later of two entries of one name.
 #[test]
 fn the_index_of_a_file_is_unverified_and_in_its_order() {
     let entries = vec![
         whole("aa", 3),
-        extents("bb", &[[0, 10]]),
-        extents("cc", &[[0, 10]]),
+        whole("bb", 4),
         whole("cc", 100),
         whole("bb", 100),
-        extents("aa", &[[0, 10]]),
     ];
-    let index = index_of(entries.clone(), true);
+    let index = index_of(entries.clone());
     assert_eq!(index.len(), 3);
-    assert_eq!(index.partials.len(), 0);
     let oldest: Vec<String> = index
         .oldest_first()
         .into_iter()
@@ -297,11 +296,7 @@ fn the_index_of_a_file_is_unverified_and_in_its_order() {
     let mut names = index.unverified_names();
     names.sort();
     assert_eq!(names, vec![hex_of("aa"), hex_of("bb"), hex_of("cc")]);
-    let index = index_of(vec![whole("aa", 3), extents("bb", &[[0, 10]])], true);
-    assert_eq!(index.partials.unverified_names(), vec![hex_of("bb")]);
-    assert_eq!(in_order(entries_of(&index)).len(), 2);
-    let read_only = index_of(vec![whole("aa", 3), extents("bb", &[[0, 10]])], false);
-    assert_eq!((read_only.len(), read_only.partials.len()), (1, 0));
+    assert_eq!(in_order(entries_of(&index)).len(), 3);
 }
 
 /// Asserts when a cache that holds the directory writes the file: at its first tick after a

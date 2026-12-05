@@ -1,8 +1,5 @@
-//! The gauges of a node's `/metricz` (the Prometheus text format) that say whether its queues of
-//! preparations and reads are idle: what the case of a stalled upstream waits for after the stall.
-
-/// The heap bytes held by the reads of preparations not yet sent upstream.
-pub(crate) const QUEUED_BYTES: &str = "tierstore_provider_prefetch_queued_bytes";
+//! The gauge of a node's `/metricz` (the Prometheus text format) that says whether its preparations
+//! are idle: what the case of a stalled upstream waits for after the stall.
 
 /// The preparations under way.
 pub(crate) const PREPARING: &str = "tierstore_provider_preparing";
@@ -10,8 +7,6 @@ pub(crate) const PREPARING: &str = "tierstore_provider_preparing";
 /// The gauges of one `/metricz` text; a gauge the text does not have is none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Gauges {
-    /// [`QUEUED_BYTES`].
-    pub queued_bytes: Option<u64>,
     /// [`PREPARING`].
     pub preparing: Option<u64>,
 }
@@ -21,27 +16,23 @@ impl Gauges {
     #[must_use]
     pub fn of(text: &str) -> Self {
         Self {
-            queued_bytes: value(text, QUEUED_BYTES),
             preparing: value(text, PREPARING),
         }
     }
 
-    /// Whether every queue is empty.
+    /// Whether no preparation is under way.
     ///
     /// # Errors
     /// Each gauge that is not 0, or that the node does not show, with its value.
     pub fn idle(&self) -> Result<(), String> {
-        let busy: Vec<String> = [
-            (QUEUED_BYTES, self.queued_bytes),
-            (PREPARING, self.preparing),
-        ]
-        .into_iter()
-        .filter_map(|(name, value)| match value {
-            Some(0) => None,
-            Some(value) => Some(format!("{name} {value}")),
-            None => Some(format!("{name} not shown")),
-        })
-        .collect();
+        let busy: Vec<String> = [(PREPARING, self.preparing)]
+            .into_iter()
+            .filter_map(|(name, value)| match value {
+                Some(0) => None,
+                Some(value) => Some(format!("{name} {value}")),
+                None => Some(format!("{name} not shown")),
+            })
+            .collect();
         if busy.is_empty() {
             Ok(())
         } else {

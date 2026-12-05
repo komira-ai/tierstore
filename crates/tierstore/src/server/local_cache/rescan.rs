@@ -13,17 +13,16 @@
 //!
 //! It holds because of how the holder writes the directory: it changes a name in a directory for
 //! every change of an object in it. A publish renames the sidecar in and links the data file, a
-//! removal (a delete, an eviction, a scrub) unlinks them, and the rename of an old fill entry
-//! renames them; a system moves the time of last change of a directory at each. The one change in
+//! removal (a delete, an eviction, a scrub) unlinks them; a system moves the time of last change of a directory at each. The one change in
 //! place is the time of a data file, the record of its recency: it moves no name, so the order of
 //! use of an object in a directory that did not change is the one the open read, and the uses the
 //! holder recorded after the open are not seen, which makes the eviction's order less exact and
 //! changes nothing else.
 //!
 //! The open notes a directory only if every file in it was part of a whole object (a file that is
-//! not is the middle of a publish, or what a process that ended in one left: the take reads the
-//! directory again and deletes it), none of its objects has a key of the previous release's fills
-//! (the take renames those), and its time of last change was at least [`SETTLED_MS`] before the
+//! not is the middle of a publish, or what a process that ended in one left, or an entry that an
+//! earlier release kept for the file system and this one does not, see `layout::is_retired`: the
+//! take reads the directory again and deletes it), and its time of last change was at least [`SETTLED_MS`] before the
 //! cache's clock when the open began to read it. A system stamps a change with a clock that may
 //! be behind the machine's by as much as its granularity (a second on some), so without the
 //! margin a change made just after the open read a directory could carry the very time the open
@@ -44,7 +43,7 @@ use super::index::Index;
 use super::layout::{self, Whole};
 use super::metrics::{Counters, add};
 use super::saved_index::{self, DirStamp, Written};
-use super::{CacheConfig, Inner, extents, locked, pins};
+use super::{CacheConfig, Inner, locked};
 use crate::Clock;
 
 /// How long before the clock read, when the open began to list the directories, the last change
@@ -118,9 +117,8 @@ pub(super) struct Opened {
 
 /// The read of the directory at the open of a cache. A cache that may write to it (it holds the
 /// lock, or takes none) empties `.stage/` and loads the saved index if it holds what the directory
-/// does (`saved_index`), else reads `obj/` and `extents-v1/` with deletes, as a take does. One that
-/// waits for the lock loads the saved index without its entries by extents, or, if there is none
-/// that reads, reads `obj/` read-only and notes what it saw of each directory for its first take
+/// does (`saved_index`), else reads `obj/` with deletes, as a take does. One that waits for the
+/// lock loads the saved index, or, if there is none that reads, reads `obj/` read-only and notes what it saw of each directory for its first take
 /// ([`Snapshot`]). It says on stderr which it did and how long it took.
 ///
 /// # Errors
@@ -142,19 +140,12 @@ pub(super) fn open_index(
         layout::make_dirs(root, &layout::objects_dir(root))?;
         add(&counters.discarded_at_start, removed);
         let (index, loaded) = match loaded {
-            Ok(entries) => {
-                let mut index = saved_index::index_of(entries, true);
-                pins::restore(config, &mut index, &HashMap::new());
-                (index, Ok(()))
-            }
+            Ok(entries) => (saved_index::index_of(entries), Ok(())),
             Err(why) => {
-                let scanned = layout::scan(root, &config.content_addressed)?;
+                let scanned = layout::scan(root)?;
                 add(&counters.discarded_at_start, scanned.discarded);
                 let found: Vec<Whole> = scanned.found.into_iter().map(Into::into).collect();
-                let partials = extents::scan(config, counters, &found, true);
-                let mut index = extents::build_index(root, found, partials, &|_| false);
-                pins::restore(config, &mut index, &scanned.renamed);
-                (index, Err(why))
+                (Index::of_found(found), Err(why))
             }
         };
         say_opened(root, &index, &loaded, clock.now().saturating_sub(started));
@@ -167,7 +158,7 @@ pub(super) fn open_index(
         });
     }
     if let saved_index::Loaded::Read(file) = saved_index::read(root) {
-        let index = saved_index::index_of(file.entries, false);
+        let index = saved_index::index_of(file.entries);
         tracing::info!(
             "tierstore: local cache at {}: loaded the saved index read-only: {} objects in {} ms",
             root.display(),
@@ -193,7 +184,7 @@ pub(super) fn open_index(
     );
     let found: Vec<Whole> = scanned.found.into_iter().map(Into::into).collect();
     Ok(Opened {
-        index: extents::build_index(root, found, Vec::new(), &|_| false),
+        index: Index::of_found(found),
         snapshot: Some(snapshot),
         loaded: false,
         written: Written::default(),
@@ -219,17 +210,16 @@ pub(super) fn written_after(index: &Index, loaded: Option<Option<DirStamp>>, now
 /// Says on stderr how a cache that holds its directory read it: the saved index loaded, or the
 /// directory read, and why the saved index was not loaded.
 pub(super) fn say_opened(root: &Path, index: &Index, loaded: &Result<(), String>, ms: u64) {
-    let (objects, extents) = (index.len(), index.partials.len());
+    let objects = index.len();
     match loaded {
         Ok(()) => tracing::info!(
-            "tierstore: local cache at {}: loaded the saved index: {objects} objects and \
-             {extents} entries by extents in {ms} ms; their files are checked at their first use \
-             and behind the serving",
+            "tierstore: local cache at {}: loaded the saved index: {objects} objects in {ms} ms; \
+             their files are checked at their first use and behind the serving",
             root.display(),
         ),
         Err(why) => tracing::info!(
-            "tierstore: local cache at {}: read the directory: {objects} objects and {extents} \
-             entries by extents in {ms} ms; the saved index was not loaded: {why}",
+            "tierstore: local cache at {}: read the directory: {objects} objects in {ms} ms; the \
+             saved index was not loaded: {why}",
             root.display(),
         ),
     }
@@ -242,8 +232,6 @@ pub(super) struct Listing {
     pub listed: Vec<Whole>,
     /// The files that were not part of a whole object and were deleted.
     pub discarded: u64,
-    /// The old fill entries given the name of their digest (see `layout::Scanned::renamed`).
-    pub renamed: HashMap<String, String>,
     /// The directories of objects there are.
     pub dirs: usize,
     /// The directories read again: those that changed since the open, or all of them.
@@ -259,7 +247,6 @@ impl Listing {
         Self {
             listed: scanned.found.into_iter().map(Whole::from).collect(),
             discarded: scanned.discarded,
-            renamed: scanned.renamed,
             dirs: scanned.dirs,
             read_dirs: scanned.dirs,
             read_objects,
@@ -287,12 +274,8 @@ impl Inner {
         let same: HashSet<[u8; 4]> = same.iter().filter_map(|leaf| leaf.digits).collect();
         let kept = locked(&self.index)
             .listed(|hex| layout::digits_of(hex).is_some_and(|digits| same.contains(&digits)));
-        let names: HashSet<&str> = kept.iter().map(|listed| listed.hex.as_str()).collect();
         let changed: Vec<PathBuf> = changed.into_iter().map(|leaf| leaf.path).collect();
-        let scanned =
-            layout::scan_leaves((root, &self.config.content_addressed), &changed, &|hex| {
-                names.contains(hex)
-            });
+        let scanned = layout::scan_leaves(root, &changed);
         let mut listing = Listing::of(scanned);
         listing.dirs = dirs;
         listing.listed.extend(kept);

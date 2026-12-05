@@ -76,9 +76,7 @@ use tokio::task::JoinHandle;
 
 use crate::{Error, Meta, Opened, ReadBody, Span, Window};
 
-use super::fill::{
-    Class, Ended, Filled, Flight, Launch, Plan, Reserved, Staged, Stop, not_its_name, tagged,
-};
+use super::fill::{Ended, Filled, Flight, Launch, Reserved, Staged, Stop, not_its_name, tagged};
 use super::layout::{Name, Origin, Sidecar};
 use super::metrics::{add, bump};
 use super::stream::{Verify, eager};
@@ -443,7 +441,7 @@ impl LocalCache {
             return Ok(opened);
         }
         refuse_reserved(key)?;
-        let Some(name) = inner.served_name(key) else {
+        let Some(name) = inner.cacheable(key) else {
             return inner.passed(key, span, None).await;
         };
         if inner.holds_entry(&name) {
@@ -463,10 +461,9 @@ impl LocalCache {
 }
 
 impl Inner {
-    /// Whether the index holds the object, or ranges of it (an entry by extents).
+    /// Whether the index holds the object.
     fn holds_entry(&self, name: &Name) -> bool {
-        let index = locked(&self.index);
-        index.get(&name.hex).is_some() || index.partials.get(&name.hex).is_some()
+        locked(&self.index).get(&name.hex).is_some()
     }
 
     /// The upstream's GET of `span` of `key`, given on and keeping nothing; with `then`, the name
@@ -624,8 +621,8 @@ impl Inner {
             if flights.contains_key(&name.hex) {
                 return None;
             }
-            let permit = self.foreground_permit(Class::S3).ok()?;
-            let (mut pending, launch) = self.place(key, name, Plan::Object);
+            let permit = self.foreground_permit().ok()?;
+            let (mut pending, launch) = self.place(key, name);
             pending.streamed = true;
             let _ = flights.insert(name.hex.clone(), pending);
             (launch, permit)
@@ -636,8 +633,7 @@ impl Inner {
     }
 
     /// Runs the task that waits for the copy and keeps it: it holds the place in the table of the
-    /// fills until the copy is kept or dropped, and is what the readers that wait for the fill
-    /// (the core's requests) wait for. The permit is not its own: it goes with the copy (see
+    /// fills until the copy is kept or dropped. The permit is not its own: it goes with the copy (see
     /// [`End`]).
     fn keep_later(self: &Arc<Self>, launch: Launch, ended: oneshot::Receiver<Outcome>) {
         // Nobody follows the progress of a copy: `live` is dropped.
@@ -770,7 +766,7 @@ impl Inner {
         // A fill that runs is not joined (the join would be counted); one in the index is not
         // started again (`join_or_start`).
         if self.read_write() && !locked(&self.flights).contains_key(&name.hex) {
-            drop(self.join_or_start(key, name, Plan::Object, Class::S3));
+            drop(self.join_or_start(key, name));
         }
     }
 }

@@ -66,7 +66,10 @@ budget = "40GiB"
 {local}
 
 [cold_store]
-kind = "memory"
+kind             = "s3"
+bucket           = "tier-cold"
+endpoint         = "http://127.0.0.1:9"
+credentials_file = "/etc/tierstore-cache/cold.credentials"
 
 [[policy]]
 prefix = "cas/"
@@ -196,14 +199,100 @@ tree_idle_secs = 60
 tree_list_ram_bytes = 8192
 read_buffers = 3"#;
 
+/// Asserts that `reattach_concurrency`, a param of an `fs` interface that a release before this
+/// one read when it made the attachments of its file again at a start, loads, whatever its value
+/// (0 and a number over its old bound too): it is ignored, with one warning that names it, and the
+/// settings are those of the file without it.
+#[test]
+fn a_retired_reattach_concurrency_loads_with_one_warning_and_changes_nothing() {
+    use crate::server::treefs::testing::{Logged, logged};
+    let node = build_node("", "");
+    let without = fs_of(&[s3(), fs("")], &node);
+    for value in [0, 4, 5000] {
+        let log = Logged::default();
+        let guard = logged(&log, tracing::Level::WARN);
+        let with = fs_of(
+            &[s3(), fs(&format!("reattach_concurrency = {value}"))],
+            &node,
+        );
+        drop(guard);
+        assert_eq!(with, without, "{value}");
+        assert_eq!(
+            log.text(),
+            "tierstore: config key interface[1].params.reattach_concurrency is not known to \
+             this release and is ignored\n",
+            "{value}"
+        );
+    }
+}
+
+/// Asserts that `read_buffers`, a param of an `fs` interface that a release before this one read
+/// for the pool its FUSE front read the cache files of trees into, loads, whatever its value (0 and
+/// a number over its old bound too): it is ignored, with one warning that names it, and the
+/// settings are those of the file without it.
+#[test]
+fn a_retired_read_buffers_loads_with_one_warning_and_changes_nothing() {
+    use crate::server::treefs::testing::{Logged, logged};
+    let node = build_node("", "");
+    let without = fs_of(&[s3(), fs("")], &node);
+    for value in [0, 32, 5000] {
+        let log = Logged::default();
+        let guard = logged(&log, tracing::Level::WARN);
+        let with = fs_of(&[s3(), fs(&format!("read_buffers = {value}"))], &node);
+        drop(guard);
+        assert_eq!(with, without, "{value}");
+        assert_eq!(
+            log.text(),
+            "tierstore: config key interface[1].params.read_buffers is not known to this release \
+             and is ignored\n",
+            "{value}"
+        );
+    }
+}
+
+/// Asserts that `trees.fill_concurrency`, a key of the `[trees]` of a build node with an `fs`
+/// interface that a release before this one read to bound the fills of the mount's files, loads,
+/// whatever its value (0 and a number over its old bound too): it is ignored, with one warning
+/// that names it, and the settings of the fs interface and of the trees are those of the file
+/// without it, since nothing reads it.
+#[test]
+fn a_config_that_sets_a_deleted_fill_key_loads_with_a_warning_and_the_key_does_nothing() {
+    use crate::server::treefs::testing::{Logged, logged};
+    let entries = [s3(), fs("")].concat();
+    let node = build_node("", "");
+    let text_of = |trees: &str| format!("{entries}{node}\n[trees]\n{trees}\n");
+    let cache_of = |text: &str| {
+        settings_from_text(text, run(one_volume))
+            .expect("a file that loads")
+            .into_cache()
+            .expect("a build node")
+    };
+    let without = cache_of(&text_of(""));
+    for value in [0, 3, 5000] {
+        let log = Logged::default();
+        let guard = logged(&log, tracing::Level::WARN);
+        let text = text_of(&format!("fill_concurrency = {value}"));
+        let with = cache_of(&text);
+        // The load of the file says the unknown keys of its text (`config_load`).
+        crate::server::config_unknown::announce_unknown_keys(&text);
+        drop(guard);
+        assert_eq!(with.fs, without.fs, "{value}");
+        assert_eq!(with.trees, without.trees, "{value}");
+        assert_eq!(
+            log.text(),
+            "tierstore: config key trees.fill_concurrency is not known to this release and is \
+             ignored\n",
+            "{value}"
+        );
+    }
+}
+
 /// The `nfs` sub-table both say, none at its default.
 const SAME_NFS: &str = r#"listen = "127.0.0.1:12050"
 mount = false
 mount_user = "builder"
 mount_wait = "5s"
 mount_retry = "1s"
-fd_cache_shards = 8
-fd_cache_per_shard = 16
 jukebox_after = "2s"
 drain_wait = "3s"
 dead_timeout = "90s"
@@ -242,7 +331,6 @@ fn an_fs_interface_makes_the_settings_the_params_make() {
     let got = fs_of(&[s3(), fs(&params)], &node);
     assert_eq!(got, want);
     assert_eq!(got.cache_path, PathBuf::from("/var/lib/tierstore-cache"));
-    assert_eq!(got.read_buffers, 3);
     assert_eq!(got.put.is_some(), cfg!(target_os = "linux"));
 
     let want = from_table("client_group = \"builders\"\nowner = \"1000:1001\"\n");
@@ -324,14 +412,11 @@ fn an_fs_param_this_release_lacks_is_refused() {
         "{put}"
     );
     let typed = refusal(
-        &[
-            s3(),
-            fs("[interface.params.nfs]\nfd_cache_shards = \"many\""),
-        ],
+        &[s3(), fs("[interface.params.nfs]\nmount = \"many\"")],
         &node,
     );
     assert!(
-        typed.ends_with("not a value this key takes (it is not shown); expected u32"),
+        typed.ends_with("not a value this key takes (it is not shown); expected a boolean"),
         "{typed}"
     );
     assert!(!typed.contains("many"), "{typed}");

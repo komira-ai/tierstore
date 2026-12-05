@@ -191,21 +191,21 @@ fn a_restart_serves_the_descriptor_the_manager_kept_and_asks_for_the_requests_ag
 
 /// Asserts that a start tells the service manager it is ready while the node's cache is read-only
 /// (another process holds the lock of its directory, as after a boot, when the node's cache reads
-/// its whole directory before it takes the write role), so that the mount's pins, which wait for
+/// its whole directory before it takes the write role), so that the mount's placements, which wait for
 /// the write role, have not been answered at `READY=1`. Once the cache takes the lock, the process
 /// serves on and ends at the signal. Each step of the start is said on stderr as it ends, in order,
 /// and the launch's own steps and the time to ready on the platform's clock, which the test does
 /// not move: 0 ms. Catches a start that waits for the write role of the cache before it says
 /// ready.
 #[test]
-fn a_start_says_ready_before_the_cache_takes_the_pins() {
+fn a_start_says_ready_before_the_cache_takes_the_placements() {
     let _one_at_a_time = SIGNALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let rig = Rig::new("tfs-launch-ready-first", sample());
     leave_record(&rig, true);
     let mut settings = rig.settings();
-    // Long enough that the pins wait for the test, not for the core's own time.
+    // Long enough that the placements wait for the test, not for the core's own time.
     settings.fetch_timeout = std::time::Duration::from_secs(600);
     let work = rig.work.handle();
     let _entered = work.enter();
@@ -246,7 +246,6 @@ fn a_start_says_ready_before_the_cache_takes_the_pins() {
         timed,
         [
             "tierstore fs: making the directories",
-            "tierstore fs: making the 0 attachments of the file again",
             "tierstore fs: setting up the core",
             "tierstore fs: opening the put directory",
             "tierstore fs: serving the connection",

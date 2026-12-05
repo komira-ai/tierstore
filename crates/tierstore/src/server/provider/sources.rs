@@ -4,7 +4,9 @@
 //! `Mount` waits on. The table holds at most `trees.max_sources` sources: a `Prepare` of a new
 //! source past that is refused `UNAVAILABLE`, and a `Release` or a `Sweep` makes room. At most
 //! `trees.prepare_concurrency` preparations read and make their tree at once; the others wait for a
-//! turn (`local_cache/preparations.rs`). What a release, a sweep or a mount needs beyond the table
+//! turn (`local_cache/preparations.rs`). Every tree is served from the read path of the node
+//! (module `serving`), which the provider is given when it is made: every build node has one. What
+//! a release, a sweep or a mount needs beyond the table
 //! it finds in the tree store by the source's path (module `names`), so that after a restart of
 //! this process, which empties the table, a source the agent prepared before is still mounted and
 //! released.
@@ -18,16 +20,14 @@ use std::time::Duration;
 use tierstore_trees_api::provider::v1::{KeptAttempt, MountMode, Source};
 use tokio::sync::{Semaphore, watch};
 
-use super::missing::Missing;
 use super::names::{SourceId, check_name, source_of};
 use super::prepare::{Job, run};
 use super::serving::{Mounted, mounted, released as forget_served};
 use super::timings::{Kept, Timings, keep, kept};
 use super::{MOUNT_WAIT, NOT_PREPARED_HERE, ProviderError, ProviderFlags};
+use crate::server::local_cache::served::ServedTrees;
 use crate::server::local_cache::trees::{LifeError, PlacementId, PreparePrefetch, TreeStore};
-use crate::server::local_cache::{
-    LocalCache, Preparations, ProviderLimits, QueuedReads, Unavailable,
-};
+use crate::server::local_cache::{LocalCache, Preparations, ProviderLimits, Unavailable};
 use crate::{MAX_TREE_LIST_BYTES, TreeDigest};
 
 /// What a `Mount` of a source whose tree is lost says after the cause.
@@ -86,26 +86,13 @@ pub(super) struct Settings {
     pub served: bool,
     /// The longest read of a tree's sidecar.
     pub list_timeout: Duration,
-    /// The longest read of the bytes of one file.
-    pub fill_timeout: Duration,
     /// The longest a `Mount` waits for its tree.
     pub mount_wait: Duration,
     /// How long a placement lasts unless it is released.
     pub ttl: Duration,
     /// The largest sidecar read.
     pub max_list_bytes: usize,
-    /// The most bytes of heap the reads queued by every preparation together hold
-    /// ([`PREFETCH_QUEUE_BYTES`]).
-    pub max_queued_bytes: u64,
-    /// The most trees remembered with no L2 sidecar ([`MOST_MISSING`](super::missing::MOST_MISSING)).
-    pub most_missing: usize,
 }
-
-/// The most bytes of heap the reads queued by the preparations of the node hold together: about a
-/// hundred bytes for each file, so the reads of two or three million files. A preparation whose
-/// reads do not fit queues none, and its files are read when first opened
-/// (`local_cache/queued_reads.rs`).
-pub(super) const PREFETCH_QUEUE_BYTES: u64 = 256 << 20;
 
 /// The reason of every `Prepare` and `Mount` of a provider whose mount `mountpoint` no process of
 /// this release serves: no `fs` interface serves it (a file that loads has one, so this is the
@@ -122,21 +109,16 @@ pub(super) fn no_fs(mountpoint: &std::path::Path) -> String {
 pub(super) struct Shared {
     /// The node's trees.
     pub store: TreeStore,
-    /// The node's cache, which the sidecars are read through.
+    /// The node's cache.
     pub cache: LocalCache,
+    /// The read path every tree is served from: its sessions are opened and released here.
+    pub served: Arc<ServedTrees>,
     pub settings: Settings,
-    /// The reads of files of every source together: `trees.fill_concurrency` at once. Closed when
-    /// the process stops, and the reads not begun are then not made.
-    pub fills: Semaphore,
-    /// The room of the reads queued, the node's (`local_cache/queued_reads.rs`).
-    pub queued: Arc<QueuedReads>,
     /// The turns of the preparations that read and make their tree: `trees.prepare_concurrency`
     /// at once. Closed when the process stops, and a preparation waiting for one then fails.
     pub turns: Semaphore,
     /// The counts of the sources and the preparations (`local_cache/preparations.rs`).
     pub counts: Arc<Preparations>,
-    /// The trees whose L2 sidecar the store did not have (module `missing`).
-    pub missing: Missing,
     sources: Mutex<BTreeMap<SourceId, Held>>,
 }
 
@@ -161,8 +143,8 @@ impl Shared {
 /// The line the log has at the start of a provider: the mode of its `Prepare`.
 pub(super) fn mode_line(mode: PreparePrefetch) -> String {
     let what = match mode {
-        PreparePrefetch::Background => "Prepare reads every file of a tree in the background",
-        PreparePrefetch::None => "Prepare reads no file: each is read when first opened",
+        PreparePrefetch::Background => "Prepare asks the read path for every pack of a tree",
+        PreparePrefetch::None => "Prepare asks for no pack: the first Mount of a tree opens it",
     };
     format!(
         "tierstore: mount provider: trees.prepare_prefetch = \"{}\": {what}",
@@ -171,12 +153,13 @@ pub(super) fn mode_line(mode: PreparePrefetch) -> String {
 }
 
 impl Provider {
-    /// The provider of the node whose trees are `store`, over `cache`, as the interface's `flags`
-    /// say: its placements last `trees.ttl_max`, and it reads at most `trees.fill_concurrency`
-    /// files at once, or none if `trees.prepare_prefetch` is `none`, which the log says once here.
+    /// The provider of the node whose trees are `store`, over `cache` and the read path `served`
+    /// that serves them, as the interface's `flags` say: its placements last `trees.ttl_max`, and
+    /// `trees.prepare_prefetch` says whether `Prepare` asks the read path for the tree's packs,
+    /// which the log says once here.
     pub(in crate::server) fn new(
         store: TreeStore,
-        cache: LocalCache,
+        (cache, served): (LocalCache, Arc<ServedTrees>),
         flags: &ProviderFlags,
     ) -> Self {
         tracing::info!("{}", mode_line(store.config().prepare_prefetch));
@@ -184,39 +167,35 @@ impl Provider {
             mountpoint: flags.mountpoint.clone(),
             served: flags.served,
             list_timeout: flags.fetch_timeout,
-            fill_timeout: flags.fetch_timeout,
             mount_wait: MOUNT_WAIT,
             ttl: store.config().ttl_max,
             max_list_bytes: MAX_TREE_LIST_BYTES,
-            max_queued_bytes: PREFETCH_QUEUE_BYTES,
-            most_missing: super::missing::MOST_MISSING,
         };
-        Self::with(store, cache, settings)
+        Self::with(store, (cache, served), settings)
     }
 
     /// The same, with `settings`. It tells the cache's counts its bounds, which `/metricz` shows
     /// beside what is held.
-    pub(super) fn with(store: TreeStore, cache: LocalCache, settings: Settings) -> Self {
-        let fills = Semaphore::new(store.config().fill_concurrency);
+    pub(super) fn with(
+        store: TreeStore,
+        (cache, served): (LocalCache, Arc<ServedTrees>),
+        settings: Settings,
+    ) -> Self {
         let turns = Semaphore::new(store.config().prepare_concurrency);
-        let (queued, counts) = (cache.queued_reads(), cache.preparations());
+        let counts = cache.preparations();
         counts.set_sources(0);
         counts.set_limits(ProviderLimits {
             sources: store.config().max_sources as u64,
             preparing: store.config().prepare_concurrency as u64,
         });
-        queued.set_limit(settings.max_queued_bytes);
-        let missing = Missing::new(settings.most_missing);
         Self {
             shared: Arc::new(Shared {
                 store,
                 cache,
+                served,
                 settings,
-                fills,
-                queued,
                 turns,
                 counts,
-                missing,
                 sources: Mutex::new(BTreeMap::new()),
             }),
         }
@@ -244,10 +223,8 @@ impl Provider {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stops the reads of files and the preparations that have not begun: the process is
-    /// stopping.
+    /// Stops the preparations that have not begun: the process is stopping.
     pub(in crate::server) fn halt(&self) {
-        self.shared.fills.close();
         self.shared.turns.close();
     }
 
@@ -259,8 +236,8 @@ impl Provider {
     /// # Errors
     /// [`ProviderError::Invalid`] for a source or a ref that is not well formed;
     /// [`ProviderError::Refused`] for a mode other than read-only, or a source prepared with
-    /// another ref; [`ProviderError::Unavailable`] ([`no_fs`]) if no process serves the mount,
-    /// and for a new source while the table holds `trees.max_sources` sources, counted.
+    /// another ref; [`ProviderError::Unavailable`] ([`no_fs`]) if no process serves the mount, and
+    /// for a new source while the table holds `trees.max_sources` sources, counted.
     pub(super) fn prepare(
         &self,
         source: Option<Source>,
@@ -283,6 +260,7 @@ impl Provider {
             return Err(ProviderError::Refused(why.to_owned()));
         }
         self.served()?;
+        let served = Arc::clone(&self.shared.served);
         // The first `Prepare` of the run stamps it; a later one keeps the stamp while the cache
         // keeps the run (until a release or a sweep of a source of it, or the cache's bound).
         self.shared.cache.run_requested(&id.run_dir());
@@ -294,7 +272,7 @@ impl Provider {
                     held.key
                 )));
             }
-            self.again_if_failed(&id, held);
+            self.again_if_failed(&id, held, &served);
             return Ok(());
         }
         let most = self.shared.store.config().max_sources;
@@ -311,7 +289,7 @@ impl Provider {
             released: Arc::new(AtomicBool::new(false)),
             timings: Kept::default(),
         };
-        self.start(&id, &held);
+        self.start(&id, &held, &served);
         sources.insert(id, held);
         self.shared.counts.set_sources(sources.len());
         Ok(())
@@ -321,6 +299,7 @@ impl Provider {
     /// begun now on the cache's clock.
     #[cfg(test)]
     pub(super) fn hold(&self, id: SourceId, key: &str) -> (Job, watch::Receiver<Stage>) {
+        let served = Arc::clone(&self.shared.served);
         let held = Held {
             key: key.to_owned(),
             digest: (self.shared.cache.config().content_addressed)
@@ -331,7 +310,7 @@ impl Provider {
             timings: Kept::default(),
         };
         let seen = held.stage.subscribe();
-        let job = self.job(&id, &held);
+        let job = self.job(&id, &held, &served);
         let mut sources = self.lock();
         sources.insert(id, held);
         self.shared.counts.set_sources(sources.len());
@@ -339,22 +318,30 @@ impl Provider {
     }
 
     /// Begins the preparation of `held` again if it failed.
-    fn again_if_failed(&self, id: &SourceId, held: &Held) {
+    fn again_if_failed(&self, id: &SourceId, held: &Held, served: &Arc<ServedTrees>) {
         if matches!(*held.stage.borrow(), Stage::Failed(_) | Stage::Unmade(_)) {
-            self.start(id, held);
+            self.start(id, held, served);
         }
     }
 
-    /// Begins the preparation of the source `id`, held as `held`, on a task of its own.
-    fn start(&self, id: &SourceId, held: &Held) {
+    /// Begins the preparation of the source `id` again, if the table still holds it.
+    fn begin_again(&self, id: &SourceId, served: &Arc<ServedTrees>) {
+        if let Some(held) = self.lock().get(id) {
+            self.start(id, held, served);
+        }
+    }
+
+    /// Begins the preparation of the source `id`, held as `held`, on a task of its own, serving
+    /// its tree from `served`.
+    fn start(&self, id: &SourceId, held: &Held, served: &Arc<ServedTrees>) {
         held.stage.send_replace(Stage::Preparing);
-        let job = self.job(id, held);
+        let job = self.job(id, held, served);
         tokio::spawn(run(Arc::clone(&self.shared), job));
     }
 
     /// The preparation of the source `id`, held as `held`, begun now on the cache's clock: the
     /// times of an earlier one are dropped.
-    fn job(&self, id: &SourceId, held: &Held) -> Job {
+    fn job(&self, id: &SourceId, held: &Held, served: &Arc<ServedTrees>) -> Job {
         keep(&held.timings, None);
         Job {
             id: id.clone(),
@@ -364,6 +351,7 @@ impl Provider {
             released: Arc::clone(&held.released),
             began_ms: self.shared.cache.now_ms(),
             timings: Arc::clone(&held.timings),
+            served: Arc::clone(served),
         }
     }
 
@@ -382,8 +370,9 @@ impl Provider {
     ///
     /// # Errors
     /// [`ProviderError::Unavailable`] if no process serves the mount ([`no_fs`]), the tree is not
-    /// placed within the wait, or its preparation failed (and is begun again), or the source was
-    /// never prepared here, each counted under its reason;
+    /// placed within the wait, or its preparation failed (and is begun again), or its session
+    /// could not be opened (the next `Mount` tries again), or the source was never prepared here,
+    /// each counted under its reason;
     /// [`ProviderError::Refused`] if the ref cannot be used, or the source was released.
     pub(super) async fn mount_timed(
         &self,
@@ -391,6 +380,7 @@ impl Provider {
     ) -> Result<(PathBuf, Option<Timings>), ProviderError> {
         let id = SourceId::of(source)?;
         self.served()?;
+        let served = Arc::clone(&self.shared.served);
         let path = self.shared.settings.mountpoint.join(id.path());
         let (mut stage, timings, digest) = {
             let sources = self.lock();
@@ -400,7 +390,7 @@ impl Provider {
                 });
                 return placed.map(|path| (path, None));
             };
-            self.again_if_failed(&id, held);
+            self.again_if_failed(&id, held, &served);
             (
                 held.stage.subscribe(),
                 Arc::clone(&held.timings),
@@ -419,25 +409,22 @@ impl Provider {
             // A placement whose lease ended without a release (a run longer than `trees.ttl_max`,
             // or a clock that moved) is made again.
             Stage::Preparing | Stage::Placed if self.placement_at(&id).is_none() => {
-                if let Some(held) = self.lock().get(&id) {
-                    self.start(&id, held);
-                }
+                self.begin_again(&id, &served);
                 Err(self.unavailable(
                     Unavailable::TreeGone,
                     "the tree is gone: it is being prepared again".to_owned(),
                 ))
             }
-            Stage::Preparing | Stage::Placed => match mounted(&self.shared, &id, &digest).await {
+            Stage::Preparing | Stage::Placed => match mounted(&served, &id, &digest).await {
                 Mounted::Ready => Ok((path, kept(&timings))),
                 // The tree is lost (4.6), or its list is not its image: the source is prepared
                 // again, and the agent asks again.
                 Mounted::Again(reason, why) => {
                     forget_served(&self.shared, &id);
-                    if let Some(held) = self.lock().get(&id) {
-                        self.start(&id, held);
-                    }
+                    self.begin_again(&id, &served);
                     Err(self.unavailable(reason, why))
                 }
+                // The source is held as it is: the next `Mount` opens the session again.
                 Mounted::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),
             },
             Stage::Refused(why) => Err(ProviderError::Refused(why)),

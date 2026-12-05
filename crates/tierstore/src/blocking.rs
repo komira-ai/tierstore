@@ -11,8 +11,8 @@
 //! - **work** ([`Lane::Work`]): a call that does its own reading, writing, hashing or syncing and
 //!   waits for nothing else of the process: half the threads (32 of 64).
 //! - **wait** ([`Lane::Wait`]): a call that holds its thread while it waits for other work of the
-//!   process, which may need a blocking thread of its own (a fill of the NFS frontend waits for the
-//!   cache's fill; a write of a `dir` tier waits for the lock of an entry another write holds): a
+//!   process, which may need a blocking thread of its own (a lookup of the NFS frontend waits for
+//!   the cache; a write of a `dir` tier waits for the lock of an entry another write holds): a
 //!   quarter of the threads (16 of 64). A call of this lane waits only for calls of the work lane,
 //!   or for work that holds no blocking thread, never for another call of its own lane.
 //!
@@ -349,13 +349,6 @@ pub(crate) fn spawn_work<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Spawned<T> {
     slots().spawn(Lane::Work, work)
-}
-
-/// [`Slots::spawn`] with the lanes of this process, in the wait lane.
-pub(crate) fn spawn_wait<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Spawned<T> {
-    slots().spawn(Lane::Wait, work)
 }
 
 /// Why a call on a thread of its own gave no answer: the thread could not be started, or `work`

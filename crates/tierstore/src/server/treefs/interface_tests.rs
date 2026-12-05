@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use objstore_s3::s3::fake::FakeS3;
 use objstore_s3::{ByteRange as ObjectRange, ObjectKey, ObjectStore as _};
 use tierstore_testkit::dir::TestDir;
 use tokio::sync::{Notify, oneshot};
@@ -18,7 +19,7 @@ use tokio::task::JoinHandle;
 use super::Service;
 use crate::server::Drained;
 use crate::server::cache_cli::{Imaging, OnSystem, serve_cache_on};
-use crate::server::cache_cli_tests::{Node, QUICK, client, probe};
+use crate::server::cache_cli_tests::{Node, QUICK, client, cold_put, probe};
 use crate::server::cli::{Addresses, Error, exit_status};
 use crate::server::config::settings_from_text;
 use crate::server::config_cache::CacheSettings;
@@ -51,6 +52,14 @@ impl FsNode {
             node: Node::new(name),
             dir: TestDir::under(std::env::temp_dir(), &format!("{name}-fs")),
         }
+    }
+
+    /// This node with its cold store at `endpoint`, the address of a fake S3: a test whose node
+    /// reads an object of its upstream through the S3 front puts the object there too, which the
+    /// node's read path asks what it is before the cache reads it from the upstream.
+    fn over(mut self, endpoint: &str) -> Self {
+        self.node = self.node.over(endpoint);
+        self
     }
 
     fn mountpoint(&self) -> PathBuf {
@@ -449,7 +458,8 @@ impl Backend for Held {
 /// before the drain, which fails the jobs whose fills wait for the upstream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_fronts_drain_before_the_mount_is_left() {
-    let node = FsNode::new("tsfs-one-drain");
+    let fake = FakeS3::start().await;
+    let node = FsNode::new("tsfs-one-drain").over(fake.endpoint());
     // With the put directory, whose puts are calls of the cache too.
     let put = format!(
         "[interface.params.put]\nenabled = true\nprefixes = [\"cas/b/\"]\nstage_dir = {:?}",
@@ -469,6 +479,7 @@ async fn the_fronts_drain_before_the_mount_is_left() {
         .put("cas/held", Bytes::from_static(b"held"))
         .await
         .unwrap();
+    cold_put(&fake, "cas/held", b"held").await;
     held.armed.store(true, Ordering::SeqCst);
     let (stored, kept) = fakedev::pair();
     let manager = FakeManager::start(&node.dir.path().join("notify.sock"));

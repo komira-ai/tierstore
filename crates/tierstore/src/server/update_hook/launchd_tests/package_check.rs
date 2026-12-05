@@ -11,7 +11,7 @@ use crate::server::provider::check::{AGENT, RUN};
 use crate::server::update_hook::{Marker, Reason, Step};
 
 /// Asserts that a farm Mac's `verify` (after `prepare`, hostkeeper's `activate` and `cutover`)
-/// passes the mount check in one run, its detail saying that both trees were read from the NFS
+/// passes the mount check in one run, its detail saying that the tree was read from the NFS
 /// front the node's file names, with nothing placed after it, and that `cleanup` then commits.
 /// The read of the volume is answered as macOS answers the hook's process, so a check that reads
 /// the volume on a Mac fails here. Catches the update of 0.3.212 on a farm Mac: its check read
@@ -31,7 +31,7 @@ fn a_farm_mac_verifies_its_trees_from_the_nfs_front_and_never_the_volume() {
     assert!(
         said.starts_with(&format!(
             "the mount provider at {SOCKET} placed, served and released a tree with its L2 \
-             sidecar and one without an L2 sidecar, read from the NFS front at {FILE_FRONT}; "
+             sidecar, read from the NFS front at {FILE_FRONT}; "
         )),
         "{said}"
     );

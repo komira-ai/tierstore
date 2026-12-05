@@ -18,16 +18,11 @@ use tsfuse::abi::{
 use tsfuse::{Errno, Fs, Handled, Interrupted, ReplyDevice, Request, Tokens};
 
 use super::{ABSENT, NodeFs, attr as attr_of, errno as kernel_errno};
-use crate::server::treefs::backing::{BackingId, FILE, Guard, Saved};
 use crate::server::treefs::core::{self, FIXED_MTIME, Kind, TREE_TTL};
 use crate::server::treefs::put::testing::SpaceRig;
 use crate::server::treefs::serving::{init_config, mount_options};
-use crate::server::treefs::testing::{Built, FakeKernel, OWNER, Rig, file, sample, sha, until};
+use crate::server::treefs::testing::{Built, OWNER, Rig, file, sample, until};
 use crate::server::treefs::{handle, ino};
-use crate::tree_manifest::TreeDigest;
-
-/// The run the sample tree is attached for.
-const RUN: &str = "run-1";
 
 /// The threads of the fetches of the frontend, as many as the readers of the default settings.
 const FETCHERS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16).unwrap();
@@ -254,7 +249,7 @@ fn assert_not_taken(how: Delivery, replies: &[Reply]) {
     }
 }
 
-/// A rig with the sample tree attached for [`RUN`], a `NodeFs` over its core, and the recording
+/// A rig with the sample tree attached, a `NodeFs` over its core, and the recording
 /// device its requests are answered on.
 struct Wire {
     fs: NodeFs,
@@ -285,7 +280,7 @@ impl Wire {
     /// A frontend over the core of `rig`, with the put directory served or not.
     fn on(rig: Rig, name: &str, put: bool) -> Self {
         let root = rig.upstream.built.lock().unwrap().root.clone();
-        let _ = rig.core.attach(&root, RUN).unwrap();
+        let _ = rig.attach(&root);
         let scratch = put.then(|| {
             let space = SpaceRig::new(&format!("{name}-put"));
             rig.core.serve_put(Arc::new(space.space));
@@ -358,29 +353,11 @@ impl Wire {
         found.unwrap_or_else(|| panic!("no sample {series} in the cache's metrics"))
     }
 
-    /// The reads of the mount that joined a fill the cache already had running.
-    fn joins(&self) -> u64 {
-        self.metric("tierstore_cache_fill_joins_total{path=\"mount\"}")
-    }
-
     /// The trees the core keeps in memory once the run is detached: those of which the kernel
     /// holds a lookup, as far as the core counted.
     fn kept_after_detach(&self) -> usize {
-        let _ = self.rig.core.detach(RUN);
+        self.rig.core.detach_tree(1);
         self.rig.core.trees_in_memory()
-    }
-
-    /// Has the core answer the open of `bin/cc` with backing id `id`, as the guard `wrap` makes.
-    fn adopt(&self, id: u32, wrap: &dyn Fn(u32) -> Guard) {
-        let cc: Vec<u8> = (0..3000u32).map(|i| (i % 241) as u8).collect();
-        let saved = Saved {
-            blob: TreeDigest::from_hex(&sha(&cc)).unwrap(),
-            id,
-            opens: 1,
-            exact: false,
-        };
-        let path = self.rig.runtime.join(FILE);
-        self.rig.core.adopt_backing(&path, &[saved], wrap);
     }
 }
 
@@ -540,42 +517,53 @@ fn getattr_answers_the_attributes_and_readlink_the_target() {
     assert_eq!(file, reads(rustix::io::Errno::INVAL));
 }
 
-/// Asserts that an OPEN is a cached open (`FOPEN_KEEP_CACHE`, no backing id) with a handle, that a
-/// READ of the handle gives the file's bytes, that a RELEASE ends the open, that a READ of the
-/// closed handle is `EINVAL`, and that a file of no bytes opens and reads as empty.
+/// Asserts that an OPEN of a file with bytes of a tree that has no session of the read path is
+/// `EIO` and leaves no handle; that an OPEN of a file of no bytes is a cached open
+/// (`FOPEN_KEEP_CACHE`, no backing id) with a handle whose READ is empty, that a RELEASE ends the
+/// open, and that a READ of the closed handle is `EINVAL`.
 #[test]
-fn an_open_is_cached_and_its_reads_reach_the_core_until_it_is_released() {
+fn an_open_of_a_file_with_no_session_is_eio_and_an_empty_one_is_a_cached_open() {
     let wire = Wire::new("nodefs-open");
-    let opened = open_out(&wire.ask(op::OPEN, node(CC), &open_in(0)));
+    assert_eq!(
+        wire.error(op::OPEN, node(CC), &open_in(0)),
+        reads(rustix::io::Errno::IO)
+    );
+    assert_eq!(wire.rig.core.open_files(), 0);
+    let opened = open_out(&wire.ask(op::OPEN, node(EMPTY), &open_in(0)));
     assert_eq!(
         (opened.open_flags, opened.backing_id),
         (fopen::KEEP_CACHE, 0)
     );
     assert_eq!(wire.rig.core.open_files(), 1);
-    let read = wire.ask(op::READ, node(CC), &read_in(opened.fh, 0, 16));
-    let first: Vec<u8> = (0..16u32).map(|i| (i % 241) as u8).collect();
-    assert_eq!((read.error, read.body), (0, first));
-    let released = wire.ask(op::RELEASE, node(CC), &release_in(opened.fh));
+    let none = wire.ask(op::READ, node(EMPTY), &read_in(opened.fh, 0, 16));
+    assert_eq!((none.error, none.body.len()), (0, 0));
+    let released = wire.ask(op::RELEASE, node(EMPTY), &release_in(opened.fh));
     assert_eq!((released.error, released.body.len()), (0, 0));
     assert_eq!(wire.rig.core.open_files(), 0);
-    let closed = wire.error(op::READ, node(CC), &read_in(opened.fh, 0, 16));
+    let closed = wire.error(op::READ, node(EMPTY), &read_in(opened.fh, 0, 16));
     assert_eq!(closed, reads(rustix::io::Errno::INVAL));
-
-    let empty = open_out(&wire.ask(op::OPEN, node(EMPTY), &open_in(0)));
-    let none = wire.ask(op::READ, node(EMPTY), &read_in(empty.fh, 0, 16));
-    assert_eq!((none.error, none.body.len()), (0, 0));
 }
 
-/// Asserts that a READ that names a handle an earlier process gave out is made again as a cached
-/// open and answered, and that its RELEASE ends it.
+/// Asserts that a READ that names a handle an earlier process gave out is made again from its
+/// inode: an empty file is answered empty and its RELEASE ends the open; a file with bytes of a
+/// tree with no session is `EIO` and leaves no handle.
 #[test]
-fn a_read_of_a_handle_an_earlier_process_gave_out_is_answered() {
+fn a_read_of_a_handle_an_earlier_process_gave_out_is_made_again_or_is_eio() {
     let wire = Wire::new("nodefs-foreign-handle");
     let earlier = handle::make(7, 3);
-    let read = wire.ask(op::READ, node(A_H), &read_in(earlier, 0, 100));
-    assert_eq!((read.error, read.body), (0, b"int a;".to_vec()));
+    let read = wire.ask(op::READ, node(EMPTY), &read_in(earlier, 0, 100));
+    assert_eq!((read.error, read.body), (0, Vec::new()));
     assert_eq!(wire.rig.core.open_files(), 1);
-    assert_eq!(wire.error(op::RELEASE, node(A_H), &release_in(earlier)), 0);
+    assert_eq!(
+        wire.error(op::RELEASE, node(EMPTY), &release_in(earlier)),
+        0
+    );
+    assert_eq!(wire.rig.core.open_files(), 0);
+    let with_bytes = handle::make(7, 4);
+    assert_eq!(
+        wire.error(op::READ, node(A_H), &read_in(with_bytes, 0, 100)),
+        reads(rustix::io::Errno::IO)
+    );
     assert_eq!(wire.rig.core.open_files(), 0);
 }
 
@@ -598,43 +586,6 @@ fn an_open_that_the_core_refuses_is_an_errno_and_leaves_no_handle() {
         );
     }
     assert_eq!(wire.rig.core.open_files(), 0);
-}
-
-/// Asserts that an open of a blob the core holds a backing id of an earlier release for is
-/// answered `FOPEN_PASSTHROUGH` with that id, and that the opens of other files are cached ones.
-#[test]
-fn an_open_of_a_blob_with_an_adopted_id_is_answered_with_the_id() {
-    let wire = Wire::new("nodefs-adopted");
-    wire.adopt(9, &|id| -> Guard { Arc::new(BackingId(id)) });
-    let opened = open_out(&wire.ask(op::OPEN, node(CC), &open_in(0)));
-    assert_eq!(
-        (opened.open_flags, opened.backing_id),
-        (fopen::PASSTHROUGH, 9)
-    );
-    assert_eq!(wire.rig.core.open_files(), 1);
-    let other = open_out(&wire.ask(op::OPEN, node(TOOL), &open_in(0)));
-    assert_eq!((other.open_flags, other.backing_id), (fopen::KEEP_CACHE, 0));
-}
-
-/// Asserts that an open of a blob the core holds an adopted id for, which the frontend cannot
-/// answer with (an id too large for the kernel's `i32`, or a handle that is not a [`BackingId`],
-/// here the test kernel's), fails with `EIO` and ends the open the core made, rather than
-/// answering a cached open on an inode the kernel serves by passthrough; and that the opens of
-/// other files are cached opens as before.
-#[test]
-fn an_adopted_id_too_large_or_of_another_kind_fails_the_open_and_ends_it() {
-    let too_large = Wire::new("nodefs-adopted-large");
-    too_large.adopt(u32::MAX, &|id| -> Guard { Arc::new(BackingId(id)) });
-    let kernel = FakeKernel::new();
-    let foreign = Wire::new("nodefs-adopted-foreign");
-    foreign.adopt(9, &|id| kernel.wrap(id));
-    for wire in [&too_large, &foreign] {
-        let refused = wire.error(op::OPEN, node(CC), &open_in(0));
-        assert_eq!(refused, reads(rustix::io::Errno::IO));
-        assert_eq!(wire.rig.core.open_files(), 0);
-        let other = open_out(&wire.ask(op::OPEN, node(TOOL), &open_in(0)));
-        assert_eq!(other.open_flags, fopen::KEEP_CACHE);
-    }
 }
 
 /// Asserts OPENDIR and RELEASEDIR: a directory opens with handle 0 and `FOPEN_CACHE_DIR`, the
@@ -903,17 +854,11 @@ mod session;
 #[path = "node_fs_kernel_tests.rs"]
 mod kernel;
 
-#[path = "node_fs_shared_read_tests.rs"]
-mod shared_reads;
-
 #[path = "node_fs_stall_tests.rs"]
 mod stall;
 
 #[path = "node_fs_open_tests.rs"]
 mod opens;
-
-#[path = "node_fs_fault_tests.rs"]
-mod faults;
 
 #[path = "node_fs_request_tests.rs"]
 mod requests;

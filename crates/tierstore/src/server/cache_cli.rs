@@ -99,6 +99,7 @@ use super::front::{InvalidFlags, server_config};
 use super::handoff::{self, Handed, Handing, Handoff, Image, Own, Want, read_handed};
 use super::listen::{LoopbackBind, bind_set, bind_with, joined};
 use super::local_cache::large::stack::for_build_node;
+use super::local_cache::served::ServedTrees;
 use super::local_cache::trees::{TreeStore, TreesConfig};
 use super::local_cache::{CacheConfig, Disk, Every, LocalCache, Mode, SystemDisk, check_local};
 use super::oci::OciListener;
@@ -357,8 +358,9 @@ pub(super) async fn serve_cache_on(
     let cache = open(&settings.cache, &upstream, &disk, &run).await?;
     times.done("opening the local cache");
     // Kept until the fronts have drained: dropping it commits and folds the new cache's entries.
-    let _read_path = for_build_node(settings, &cache, &disk)?;
+    let read_path = for_build_node(settings, &cache, &disk)?;
     times.done("starting the read path");
+    let read_trees = read_path.served();
     if settings.cache.write_through {
         config.cache_writes = true;
     }
@@ -371,7 +373,10 @@ pub(super) async fn serve_cache_on(
         beating: None,
         handoff: settings.handoff.as_ref(),
         trees: Some(settings.trees.clone()),
-        provider: settings.provider.as_ref(),
+        provider: settings
+            .provider
+            .as_ref()
+            .map(|flags| (flags, read_trees.clone())),
         put_ingest: settings.put_ingest.as_deref(),
         system,
         imaging,
@@ -412,10 +417,10 @@ pub(super) struct Fronts<'a> {
     /// The node-local trees (`[trees]`), kept beside the cache; none for a node whose file has no
     /// such table (a storage node with a cache).
     pub(super) trees: Option<TreesConfig>,
-    /// The mount provider, if the settings have a `mount-provider` interface: served over the
-    /// node's trees, while the cache holds the lock of its directory (see
-    /// [`provider`](super::provider)).
-    pub(super) provider: Option<&'a ProviderFlags>,
+    /// The mount provider, if the settings have a `mount-provider` interface, with the read path
+    /// that serves its trees: served over the node's trees, while the cache holds the lock of its
+    /// directory (see [`provider`](super::provider)).
+    pub(super) provider: Option<(&'a ProviderFlags, Arc<ServedTrees>)>,
     /// The root of the put ingest (`local_cache.put_ingest`), ingested while the cache holds the
     /// lock of its directory (see [`put_ingest`](super::put_ingest)); none for a node without one.
     pub(super) put_ingest: Option<&'a std::path::Path>,
@@ -698,8 +703,7 @@ pub(super) async fn serve_front(
     let (watcher, oci_stopped) = stop_watcher(stop, Arc::clone(&server), oci_drain, fronts.lb_wait);
     // One Notify for each loop: `notify_one` wakes one waiter, and keeps the wake for a loop that
     // is not waiting just now.
-    let halts: [Arc<Notify>; 9] = [
-        Arc::new(Notify::new()),
+    let halts: [Arc<Notify>; 8] = [
         Arc::new(Notify::new()),
         Arc::new(Notify::new()),
         Arc::new(Notify::new()),
@@ -715,7 +719,6 @@ pub(super) async fn serve_front(
         scrub_halt,
         trees_halt,
         provider_halt,
-        watch_halt,
         ingest_halt,
         fs_halt,
         _,
@@ -755,10 +758,6 @@ pub(super) async fn serve_front(
             .await;
         tracing::debug!("tierstore: scrub ended");
     };
-    let watching = async {
-        cache.watch_fills(watch_halt).await;
-        tracing::debug!("tierstore: fill watchdog ended");
-    };
     let sweeping = async {
         if let Some(trees) = &trees {
             trees.maintain(loops.pass, trees_halt).await;
@@ -768,8 +767,8 @@ pub(super) async fn serve_front(
     // A file with a mount-provider interface is a build node's, which has a tree store.
     let provided = fronts.provider.zip(trees.clone());
     let providing = async {
-        if let Some((flags, store)) = provided {
-            let provider = Provider::new(store, cache.clone(), flags);
+        if let Some(((flags, served), store)) = provided {
+            let provider = Provider::new(store, (cache.clone(), served), flags);
             provider::serve(provider, &cache, &flags.socket, provider_halt).await;
             tracing::debug!("tierstore: mount provider ended");
         }
@@ -800,7 +799,7 @@ pub(super) async fn serve_front(
         let _unmounted = (fs_halt, failed);
         Ok::<Option<Handing>, Error>(None)
     };
-    let ((drained, oci_cut), (), (), (), (), (), (), (), (), mounted) = tokio::join!(
+    let ((drained, oci_cut), (), (), (), (), (), (), (), mounted) = tokio::join!(
         serving,
         beside,
         maintaining,
@@ -808,7 +807,6 @@ pub(super) async fn serve_front(
         scrubbing,
         sweeping,
         providing,
-        watching,
         ingesting,
         mounting
     );

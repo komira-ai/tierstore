@@ -153,6 +153,33 @@ async fn mount_once(socket: &Path, run: &str, key: &str) -> Option<String> {
     Some(mounted.path)
 }
 
+/// Prepares the source `run` of the list `key` on the provider's socket at `socket`, which is
+/// listening, and asks for its Mount once: the status the provider refuses it with.
+async fn refused_mount(socket: &Path, run: &str, key: &str) -> tonic::Status {
+    let mut client = Client::try_connect(socket)
+        .await
+        .expect("the provider listens");
+    let prepare = PrepareRequest {
+        source: source(run, 0),
+        r#ref: key.to_owned(),
+        mode: READ_ONLY,
+        host: String::new(),
+    };
+    let _: PrepareResponse = client
+        .try_call("Prepare", &prepare)
+        .await
+        .expect("an answer")
+        .expect("prepared");
+    let mount = MountRequest {
+        source: source(run, 0),
+    };
+    client
+        .try_call::<MountResponse>("Mount", &mount)
+        .await
+        .expect("an answer")
+        .unwrap_err()
+}
+
 /// Releases the source `run` on the provider's socket at `socket`, which is listening.
 async fn release(socket: &Path, run: &str) {
     let mut client = Client::try_connect(socket).await.unwrap();
@@ -190,15 +217,18 @@ fn look(root: &Path) -> Seen {
     }
 }
 
-/// Asserts that the node started on the farm's Linux file serves, over a real FUSE mount, the trees
-/// its mount provider is asked for: one whose upstream holds its list and its L2 sidecar, and one
-/// whose upstream holds its list alone (the build service writes such trees). The file's `fs` and
-/// `mount-provider` interfaces share the mount, which is made afresh; each source's Mount answers
-/// its directory under the mount, which lists the tree's names, holds the bytes of its files and a
-/// link to its target; `/readyz` says `ready read-write`; and a Release of each source and a stop
+/// Asserts that the node started on the farm's Linux file serves, over a real FUSE mount, the
+/// trees its mount provider is asked for as the release serves a tree: one whose upstream holds
+/// its list and the manifest beside it is placed, and one whose upstream holds its list alone (the
+/// build service writes such trees) is refused. The file's `fs` and `mount-provider` interfaces
+/// share the mount, which is made afresh; the first source's Mount answers its directory under the
+/// mount, which lists the tree's names, holds the bytes of its files (read through the tree's
+/// session on the read path, from the pack in the cold store) and a link to its target; the second
+/// source's Mount is `FAILED_PRECONDITION` with `tree list not supported: missing_sidecar` and
+/// nothing of it is served; `/readyz` says `ready read-write`; and a Release of each and a stop
 /// end the node with no request abandoned and its socket gone. Catches a release that loads the
-/// farm's Linux file and serves no tree from it: a refused tree without a sidecar, or a mount
-/// provider whose mount nothing serves.
+/// farm's Linux file and serves no tree from it: a mount provider whose mount nothing serves, or a
+/// tree with no manifest that is served all the same.
 #[test]
 fn the_linux_build_nodes_file_serves_its_mount_provider_over_fuse() {
     let (dir, _) = TestDir::for_socket(
@@ -231,23 +261,35 @@ fn the_linux_build_nodes_file_serves_its_mount_provider_over_fuse() {
             let (status, text) = probe(bound.s3, "/readyz").await;
             assert_eq!((status, text.as_str()), (200, "ready read-write"));
 
-            for (run, key, pack, which) in [
-                ("js.1", &with, &one, "the tree with its sidecar"),
-                ("js.2", &without, &two, "the tree without its sidecar"),
-            ] {
-                let mounted = mount(&socket, run, key);
-                let answered = within("the provider mounts the source", mounted).await;
-                assert_eq!(answered, mountpoint.join(Rig::place_of(run, 0)), "{which}");
-                let root = answered.clone();
-                let seen = tokio::task::spawn_blocking(move || look(&root))
-                    .await
-                    .unwrap();
-                let names = ["bin", "empty", "lib", "link", "zero"];
-                assert_eq!(seen.names, names, "{which}");
-                assert_eq!(seen.tool, pack.content(0), "{which}");
-                assert_eq!(seen.deep, pack.content(2), "{which}");
-                assert_eq!(seen.link, Path::new("bin/tool"), "{which}");
-            }
+            let answered = within(
+                "the provider mounts the source",
+                mount(&socket, "js.1", &with),
+            )
+            .await;
+            assert_eq!(answered, mountpoint.join(Rig::place_of("js.1", 0)));
+            let root = answered.clone();
+            let seen = tokio::task::spawn_blocking(move || look(&root))
+                .await
+                .unwrap();
+            let names = ["bin", "empty", "lib", "link", "zero"];
+            assert_eq!(seen.names, names);
+            assert_eq!(seen.tool, one.content(0));
+            assert_eq!(seen.deep, one.content(2));
+            assert_eq!(seen.link, Path::new("bin/tool"));
+
+            // The tree whose list is alone has no manifest: it is refused, not served.
+            let refused = within(
+                "the provider refuses the source",
+                refused_mount(&socket, "js.2", &without),
+            )
+            .await;
+            assert_eq!(
+                (refused.code(), refused.message()),
+                (
+                    tonic::Code::FailedPrecondition,
+                    "tree list not supported: missing_sidecar"
+                )
+            );
 
             release(&socket, "js.1").await;
             release(&socket, "js.2").await;
@@ -259,15 +301,15 @@ fn the_linux_build_nodes_file_serves_its_mount_provider_over_fuse() {
 }
 
 /// Asserts that the update check of `verify` passes against the node started on the farm's Linux
-/// file, over a real FUSE mount, with nothing of the check in its upstream or its cold store: both
-/// trees of the check are prepared, mounted, read back through the mount byte for byte and
-/// released, the one placed from its manifest served from the read path of the node (the file
-/// has no `[cache]`: the local cache's), and no request for the check's objects reaches the cold
-/// store. The check runs once the provider's socket answers, which can be after the node says
-/// where it serves: before it, the check defers (`NotReady`) and hostkeeper asks again. Catches a
-/// read path that asks the cold store for the check's pack, which no store holds: the file
-/// `variant` of the tree placed from its manifest is then an I/O error through the mount, and
-/// `verify` fails every release on every Linux build node with `mounted_tree_wrong`.
+/// file, over a real FUSE mount, with nothing of the check in its upstream or its cold store: the
+/// tree of the check is prepared, mounted, read back through the mount byte for byte and released,
+/// placed from its manifest and served from the read path of the node (the file has no `[cache]`:
+/// the local cache's), and no request for the check's objects reaches the cold store. The check
+/// runs once the provider's socket answers, which can be after the node says where it serves:
+/// before it, the check defers (`NotReady`) and hostkeeper asks again. Catches a read path that
+/// asks the cold store for the check's pack, which no store holds: the file `variant` of the tree
+/// is then an I/O error through the mount, and `verify` fails every release on every Linux build
+/// node with `mounted_tree_wrong`.
 #[test]
 fn the_update_check_passes_on_the_linux_build_nodes_file_over_fuse() {
     use crate::server::provider::check::{TREES, pack_key};
@@ -286,7 +328,6 @@ fn the_update_check_passes_on_the_linux_build_nodes_file_over_fuse() {
         .unwrap();
     let cold = runtime.block_on(FakeS3::start());
     let settings = settings_on(dir.path(), cold.endpoint());
-    assert!(settings.read_path.is_some(), "a read path");
     let socket = dir.path().join("state/provider.sock");
     let mountpoint = settings.fs.as_ref().unwrap().mountpoint.clone();
     with_fuse(|| {
@@ -315,8 +356,7 @@ fn the_update_check_passes_on_the_linux_build_nodes_file_over_fuse() {
             });
             let said = checked.await.unwrap().unwrap();
             let expected = format!(
-                "the mount provider at {} placed, served and released a tree with its L2 sidecar \
-                 and one without an L2 sidecar",
+                "the mount provider at {} placed, served and released a tree with its L2 sidecar",
                 socket.display()
             );
             assert_eq!(said, expected);

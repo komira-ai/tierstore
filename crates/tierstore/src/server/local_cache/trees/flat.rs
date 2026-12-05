@@ -12,7 +12,7 @@
 //! numbers the tree at each location apart), flattened depth first in name order: every record of
 //! the tree is read once at each place it is held (a directory a tree holds twice, by one digest,
 //! is listed at each place), and each file says where its bytes are, by the pack and the offset
-//! that [`TreeStore::fetch_span`] makes readable.
+//! that [`OpenFile::body`](super::OpenFile::body) reads.
 
 use std::collections::HashMap;
 

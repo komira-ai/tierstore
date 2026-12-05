@@ -29,7 +29,8 @@ use super::config_cache::CacheSettings;
 use super::config_combined::CombinedSettings;
 use super::handoff::HandoffError;
 use super::handoff::testing::{connect, send};
-use super::local_cache::testing::{age, tree};
+use super::local_cache::testing::age;
+use super::local_cache::tree_testing::tree_beside_read_path;
 use super::local_cache::{Disk, SystemDisk};
 use super::lock::try_take;
 use super::testing::beside_loopback;
@@ -666,7 +667,9 @@ async fn let_go(stream: &tokio::net::UnixStream) {
 /// and the exact words; binds nothing (`ready` is never called); leaves the running instance
 /// answering, holding the cache directory's lock, the hot tier's lock file (where there is one)
 /// and its control socket; leaves the cache directory's tree as it was (every entry's kind, size,
-/// mode, inode and time of change, taken after the tree was aged); and that a correct start then
+/// mode, inode and time of change, taken after the tree was aged, but for `packs-v2/`, the
+/// directory of a build node's read path, which a start probes with a file it makes and removes);
+/// and that a correct start then
 /// takes the sockets and serves read-write once the first has ended.
 async fn failed_start_changes_nothing(shape: Shape, failure: Failure) {
     let rig = Rig::new(shape).await;
@@ -677,7 +680,7 @@ async fn failed_start_changes_nothing(shape: Shape, failure: Failure) {
         async move {
             let at = pair.old.s3;
             age(root);
-            let before = tree(root);
+            let before = tree_beside_read_path(root);
             let silent_path = rig.control.path().join("silent.sock");
             let mut silent = None;
             let mut held = None;
@@ -726,7 +729,11 @@ async fn failed_start_changes_nothing(shape: Shape, failure: Failure) {
             assert_eq!((status, text.as_str()), (200, "ok"));
             let (status, text) = probe(at, "/readyz").await;
             assert_eq!((status, text.as_str()), (200, "ready read-write"));
-            assert_eq!(tree(root), before, "{shape:?} {failure:?}: the tree");
+            assert_eq!(
+                tree_beside_read_path(root),
+                before,
+                "{shape:?} {failure:?}: the tree"
+            );
             assert!(try_take(&rig.cache_lock()).unwrap().is_none());
             if let Some(lock) = rig.hot_lock() {
                 assert!(try_take(&lock).unwrap().is_none());

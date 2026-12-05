@@ -5,12 +5,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use objstore_s3::s3::fake::FakeS3;
 use objstore_s3::{ByteRange, ObjectKey, ObjectStore};
 
 use super::Drained;
 use super::build_info::{COMMIT, VERSION, gauge};
-use super::cache_cli_tests::{Node, client, kept, probe, serving};
-use super::local_cache::testing::{age, pattern, tree};
+use super::cache_cli_tests::{Node, client, cold_put, kept, probe, serving};
+use super::local_cache::testing::{age, pattern};
+use super::local_cache::tree_testing::tree_beside_read_path;
 use super::local_cache::{Disk, LocalCache, Mode, SystemDisk};
 use super::lock::try_take;
 use crate::{Backend, Clock, FaultyBackend, MemoryBackend, SystemClock};
@@ -20,16 +22,20 @@ use crate::{Backend, Clock, FaultyBackend, MemoryBackend, SystemClock};
 /// hit is read from the directory and a miss comes from the upstream, the start-up probe of the
 /// file system is not made (it writes under `.stage/` and `obj/`), nothing the holder left in
 /// `.stage/` is removed, and the listing of the whole directory is the same after the node has
-/// drained as before it started. It would catch a start that cleans up or probes in a directory
-/// that another process writes to.
+/// drained as before it started, but for `packs-v2/`, the directory of the node's read path, which
+/// the node makes and probes (it exists before the listing is taken, and the listing leaves it
+/// out). It would catch a start that cleans up or probes in a directory that another process
+/// writes to.
 #[tokio::test]
 async fn a_build_node_over_a_held_directory_serves_read_only_and_leaves_the_directory_alone() {
-    let node = Node::new("tscache-lock-ro");
+    let fake = FakeS3::start().await;
+    let node = Node::new("tscache-lock-ro").over(fake.endpoint());
     let settings = node.settings("", "");
     let memory = Arc::new(MemoryBackend::new());
     let body = pattern(1000);
     for key in ["cas/hit", "cas/miss"] {
         memory.put(key, Bytes::from(body.clone())).await.unwrap();
+        cold_put(&fake, key, &body).await;
     }
     let upstream = Arc::new(FaultyBackend::new(memory.clone()));
     let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
@@ -42,8 +48,9 @@ async fn a_build_node_over_a_held_directory_serves_read_only_and_leaves_the_dire
     let root = node.cache_dir();
     let stage = root.join(".stage");
     std::fs::write(stage.join("0000000000000009"), b"a fill of the holder").unwrap();
+    std::fs::create_dir(root.join("packs-v2")).unwrap();
     age(&root);
-    let before = tree(&root);
+    let before = tree_beside_read_path(&root);
 
     let work = |addr: SocketAddr| async move {
         let (status, text) = probe(addr, "/readyz").await;
@@ -68,7 +75,7 @@ async fn a_build_node_over_a_held_directory_serves_read_only_and_leaves_the_dire
     };
     let drained = serving(&settings, upstream, disk, work).await.unwrap();
     assert_eq!(drained, Drained { abandoned: 0 });
-    assert_eq!(tree(&root), before);
+    assert_eq!(tree_beside_read_path(&root), before);
     assert_eq!(holder.mode(), Mode::ReadWrite);
 }
 
@@ -131,13 +138,15 @@ fn samples<'a>(text: &'a str, family: &str) -> Vec<&'a str> {
 /// scrape cannot tell apart, and a read-only node that fills, evicts or cleans up.
 #[tokio::test]
 async fn two_build_nodes_over_one_directory_say_their_slot_and_their_mode() {
-    let node = Node::new("tscache-lock-two");
+    let fake = FakeS3::start().await;
+    let node = Node::new("tscache-lock-two").over(fake.endpoint());
     let first = node.settings("slot = 9301", "");
     let second = node.settings("slot = 9302", "");
     let memory = Arc::new(MemoryBackend::new());
     let body = pattern(1000);
     for key in ["cas/hit", "cas/miss"] {
         memory.put(key, Bytes::from(body.clone())).await.unwrap();
+        cold_put(&fake, key, &body).await;
     }
     let upstream = Arc::new(FaultyBackend::new(memory.clone()));
     let disk: Arc<dyn Disk> = Arc::new(SystemDisk);

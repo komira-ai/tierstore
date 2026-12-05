@@ -26,7 +26,8 @@ const RUN: PerRun = PerRun {
     ..DEFAULTS
 };
 
-/// A build node's file with nothing but what one needs.
+/// A build node's file with nothing but what one needs (its cold store is an S3 store: a build
+/// node reads it with ranged GETs).
 const BUILD_NODE: &str = r#"
 [[interface]]
 type   = "s3"
@@ -43,7 +44,10 @@ layout = "digest-v1"
 budget = "1GiB"
 
 [cold_store]
-kind = "memory"
+kind             = "s3"
+bucket           = "tier-cold"
+endpoint         = "http://127.0.0.1:9"
+credentials_file = "/k"
 
 [[policy]]
 prefix = "cas/"

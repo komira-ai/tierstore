@@ -18,7 +18,8 @@ use crate::server::local_cache::served::Session;
 use crate::server::local_cache::served::testing::Served;
 use crate::server::local_cache::trees::testing::fs_at;
 use crate::server::provider::testing::sidecar_of;
-use crate::server::treefs::core::{Core, Opened};
+use crate::server::treefs::core::Core;
+use crate::server::treefs::handle;
 use crate::server::treefs::live_testing::{Live, walk};
 use crate::server::treefs::testing::until;
 
@@ -41,6 +42,11 @@ impl ReplyDevice for Recorder {
 }
 
 impl Recorder {
+    /// How many replies are waiting to be taken.
+    fn pending(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
     /// The replies so far, taken: each its error and its payload.
     fn take(&self) -> Vec<(i32, Vec<u8>)> {
         std::mem::take(&mut *self.0.lock().unwrap())
@@ -166,8 +172,8 @@ async fn a_served_file_is_opened_with_no_cache_request_and_read_through_its_sess
             let front = Front::over(&core);
             let fh = front.open(tool);
             assert!(core.served_open(fh).is_some());
-            assert!(core.read(fh, 0, 16).is_err());
-            let Ok(Opened::Cached(other)) = core.open(tool, false) else {
+            assert!(core.read(fh, 0).is_err());
+            let Ok(other) = core.open(tool, false) else {
                 panic!("an open of a served file");
             };
             assert!(core.served_open(other).is_some());
@@ -179,6 +185,22 @@ async fn a_served_file_is_opened_with_no_cache_request_and_read_through_its_sess
     assert_eq!(read[0].0, 0);
     assert_eq!(read[0].1, blob);
     assert_eq!(served.launched_before_ready(), 0);
+}
+
+/// Asserts that a file with bytes of a served tree has the session and the index it is read
+/// through by its inode (as the NFS front opens no handle), and an empty file of it has none: it
+/// reads as no bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_file_of_a_served_tree_is_read_through_no_session() {
+    let (live, _served, _session) = served("nodefs-served-empty").await;
+    let core = Arc::clone(&live.core);
+    live.on_core(move |_| {
+        let tool = walk(&core, &["jobs", "bin", "tool"]);
+        assert!(core.served_file(tool).is_some());
+        let zero = walk(&core, &["jobs", "zero"]);
+        assert!(core.served_file(zero).is_none());
+    })
+    .await;
 }
 
 /// Asserts that a READ of cells not present parks, counts once in `launch_before_ready_total`
@@ -236,4 +258,74 @@ async fn a_file_of_a_tree_read_in_this_process_is_eio_on_the_fuse_front() {
         .await;
     assert_eq!(read.len(), 1);
     assert_eq!(read[0].0, EIO);
+}
+
+/// Asserts that an OPEN of a file with bytes of a placed tree whose list the read path knows but
+/// whose session was never opened is answered `EIO` and leaves no handle: the file of a tree is
+/// opened only through its session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_of_a_tree_with_no_open_session_is_eio_to_open() {
+    let live = Live::new("nodefs-served-no-session").await;
+    let served = Served::new("nodefs-served-no-session-served", 1 << 30, 1 << 40);
+    assert!(live.cache.serve_trees(served.trees.clone()));
+    let request = live.bench.image_request(vec![fs_at("jobs")]);
+    let digest = request.digest;
+    live.bench.store.create_image(request).expect("placed");
+    let v2 = live.bench.image_bytes();
+    let list = TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).expect("a list");
+    served.trees.known(digest, "jobs", Arc::new(list));
+    let core = Arc::clone(&live.core);
+    let (replies, open_files) = live
+        .on_core(move |_| {
+            let tool = walk(&core, &["jobs", "bin", "tool"]);
+            let front = Front::over(&core);
+            let body = OpenIn {
+                flags: 0,
+                open_flags: 0,
+            };
+            assert_eq!(front.submit(1, OPEN, tool, body.as_bytes()), Handled::Done);
+            (front.device.take(), core.open_files())
+        })
+        .await;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, EIO);
+    assert_eq!(open_files, 0);
+}
+
+/// Asserts that a READ that names a handle an earlier process gave out, of a file of a tree served
+/// from the read path, makes the open again as one that names the tree's session and is answered
+/// with the file's bytes through it: the handle is then a served open, and a file of a tree whose
+/// session is gone is `EIO` (`core/adopt.rs`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_of_a_handle_an_earlier_process_gave_out_is_made_again_through_the_session() {
+    let (live, served, session) = served("nodefs-served-foreign").await;
+    let pack = session.tree().unwrap().image().packs()[0].id.clone();
+    let entry = served.store.entry(&pack).expect("the pack's entry");
+    for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+        entry
+            .publish(cell, live.bench.pack.bytes())
+            .expect("published");
+    }
+    let (_, offset, size) = live.bench.pack.blobs[0].clone();
+    let blob = live.bench.pack.bytes()[offset as usize..(offset + size) as usize].to_vec();
+    let core = Arc::clone(&live.core);
+    let front = Arc::new(live.on_core(move |_| Front::over(&core)).await);
+    let core = Arc::clone(&live.core);
+    let reading = Arc::clone(&front);
+    let foreign = handle::make(7, 3);
+    let tool = live
+        .on_core(move |_| {
+            let tool = walk(&core, &["jobs", "bin", "tool"]);
+            assert!(core.served_open(foreign).is_none());
+            assert_eq!(reading.read(2, tool, foreign, 1 << 16), Handled::Parked);
+            tool
+        })
+        .await;
+    until(|| front.device.pending() == 1);
+    let replies = front.device.take();
+    assert_eq!((replies[0].0, replies[0].1.clone()), (0, blob));
+    assert!(live.core.served_open(foreign).is_some());
+    assert_eq!(live.core.open_files(), 1);
+    live.core.release(foreign);
+    assert!(tool > 0);
 }

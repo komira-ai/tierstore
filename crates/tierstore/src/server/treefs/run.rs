@@ -5,9 +5,8 @@
 //! the mount point, which no process serves at a fresh start (it holds the lock of the mount,
 //! `mount_lock.rs`), is aborted and detached, with no look at the mount point; the cache directory must be on a file system that is not stacked (the job's
 //! overlay above this mount must stay within the kernel's depth of stacking); the neutral start is
-//! done (`Setup`: a table of tree numbers afresh, the attachments made again, the thread started
-//! that tells the cache which trees are attached once the cache answers, the control socket
-//! bound); the mount is made and the record of its `INIT` handshake written. Each step's time is
+//! done (`Setup`: a table of tree numbers afresh, the thread started that tells the cache which
+//! trees are attached once the cache answers, the control socket bound); the mount is made and the record of its `INIT` handshake written. Each step's time is
 //! said as it ends (`steps.rs`). That is [`Running::start`]. [`Running::adopt`] is the
 //! start of a process that takes a connection over (after a crash or a restart, with the
 //! descriptor the service manager kept, or in a hand-over from the running instance): the same
@@ -25,7 +24,6 @@ use std::sync::{Arc, Mutex};
 
 use rustix::mount::UnmountFlags;
 
-use super::backing::{self, Saved};
 use super::config::FsSettings;
 use super::control::Control;
 use super::core::Core;
@@ -38,8 +36,7 @@ use super::put::{StagedStore, Uploader};
 use super::recover;
 use super::serving::Serving;
 use super::start::{
-    Identity, Restore, Setup, StartError, control_error, core_of, create_mount_point,
-    create_runtime_dir, io,
+    Identity, Setup, StartError, control_error, core_of, create_mount_point, create_runtime_dir, io,
 };
 use super::steps::Steps;
 use super::table::TreeTable;
@@ -151,12 +148,10 @@ fn check_cache(path: &Path) -> Result<(), StartError> {
 }
 
 /// What a process that takes over a connection reads before it takes it: the record of the `INIT`
-/// handshake (with the generation this process will have), the backing ids an earlier release
-/// registered on the connection (`backing.rs`), and the table of tree numbers. Nothing is changed by reading it, so a failure
-/// leaves the process before in charge.
+/// handshake (with the generation this process will have) and the table of tree numbers. Nothing
+/// is changed by reading it, so a failure leaves the process before in charge.
 pub(super) struct Prepared {
     record: Record,
-    saved: Vec<Saved>,
     table: TreeTable,
 }
 
@@ -168,13 +163,7 @@ impl Prepared {
     pub(super) fn load(settings: &FsSettings) -> Result<Self, StartError> {
         let record = init_record::read(&settings.runtime_dir)?.next();
         let table = TreeTable::open(&settings.runtime_dir)?;
-        let saved = backing::saved(&settings.runtime_dir.join(backing::FILE))
-            .map_err(io("reading the backing table"))?;
-        Ok(Self {
-            record,
-            saved,
-            table,
-        })
+        Ok(Self { record, table })
     }
 }
 
@@ -236,12 +225,7 @@ impl Running {
             mount_id,
             _control: control,
             ..
-        } = Setup::start(
-            (settings, reach),
-            (true, Restore::Before),
-            Identity::Fresh,
-            None,
-        )?;
+        } = Setup::start((settings, reach), true, Identity::Fresh, None)?;
         let _ = steps.done("setting up the core and the control socket");
         // A hand-over left by an earlier mount names nothing of this one.
         carry::remove(&settings.runtime_dir)
@@ -308,17 +292,13 @@ impl Running {
         let mut steps = Steps::new(Arc::new(MonotonicClock::new()));
         make_state_directories(settings)?;
         let _ = steps.done("making the directories");
-        let Prepared {
-            record,
-            saved,
-            table,
-        } = prepared;
+        let Prepared { record, table } = prepared;
         let core = core_of(
             (settings, reach),
             table,
             record.mount_id.clone(),
             record.generation,
-            (true, Restore::Before),
+            true,
         )?;
         let _ = steps.done("setting up the core");
         let handed = carry::read(&settings.runtime_dir)
@@ -341,16 +321,10 @@ impl Running {
         init_record::write(&settings.runtime_dir, &record)?;
         let mut control = control;
         let serving = if reading {
-            Serving::adopt(
-                &core,
-                settings,
-                device,
-                record.outcome,
-                (Some(&saved), resend),
-            )
+            Serving::adopt(&core, settings, device, record.outcome, resend)
         } else {
             control.pause();
-            Serving::paused(&core, settings, device, record.outcome, &saved)
+            Serving::paused(&core, settings, device, record.outcome)
         }
         .map_err(io("serving the connection"))?;
         let _ = steps.done("serving the connection");
@@ -451,8 +425,9 @@ impl Running {
         let mut parts = locked(&self.parts);
         parts.control.pause();
         parts.serving.stop_reading();
-        // From here the successor numbers trees and owns the pins of this mount: no idle tree is
-        // detached (an unpin of a tree the successor pinned again) until a resume.
+        // From here the successor numbers trees and owns the holds of this mount's placements: no
+        // idle tree is detached (which would give back a hold the successor made again) until a
+        // resume.
         self.core.hold(true);
         hand_put(&self.core, &self.settings.runtime_dir, true);
         steps.done("the hand-over's stop of the readers");

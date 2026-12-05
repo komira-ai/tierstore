@@ -4,24 +4,19 @@
 //! Everything is read-only: each procedure that would change a tree is answered `NFS3ERR_ROFS`.
 //! Every entry reports one fixed, old time, so that the client's caches never revalidate.
 //!
-//! A file's bytes are read one of two ways:
-//!
-//! - **A file of a tree served from the read path** (`local_cache::served`; a tree placed from its
-//!   L2 sidecar on a node with a read path, `[cache]`'s or its local cache's;
-//!   `docs/design/fetch-cache-serve.md` 5.6): read through the tree's session in this process, from
-//!   the entry of its pack in the in-process entry store, by the reader protocol of 5.1 with its
-//!   post-read recheck. A read whose cells are not present awaits the engine for them, as a parked
-//!   FUSE read does, and reads again when they land; a cell evicted between the wait and the read
-//!   is waited for again. A `bad` cell, a wait answered `eio`, and a lost fill answer `NFS3ERR_IO`;
-//!   a lost fill also marks the whole tree lost, so that every later read of it answers
-//!   `NFS3ERR_IO` and the sources that hold it are failed (`tree-lost`). LOOKUP, GETATTR, ACCESS,
-//!   READLINK and READDIR of such a tree answer from the placed tree, the version 2 projection of
-//!   the same L2 list, lost or not.
-//! - **Any other file**: from the cache file of its blob, which the core fills on the first read;
-//!   the open cache files are kept in a sharded cache.
-//!
-//! Either way a read that waits longer than `fs.nfs.jukebox_after` is answered `NFS3ERR_JUKEBOX`,
-//! which has the client ask again, while the fill goes on.
+//! A file's bytes are read only through the session of its tree, **a tree served from the read
+//! path** (`local_cache::served`; a tree placed from its L2 sidecar on a node with a read path,
+//! `[cache]`'s or its local cache's; `docs/design/fetch-cache-serve.md` 5.6): through the tree's
+//! session in this process, from the entry of its pack in the in-process entry store, by the reader
+//! protocol of 5.1 with its post-read recheck. A read whose cells are not present awaits the engine
+//! for them, as a parked FUSE read does, and reads again when they land; a cell evicted between
+//! the wait and the read is waited for again. A read that waits longer than `fs.nfs.jukebox_after`
+//! is answered `NFS3ERR_JUKEBOX`, which has the client ask again, while the fill goes on. A `bad`
+//! cell, a wait answered `eio`, and a lost fill answer `NFS3ERR_IO`; a lost fill also marks the
+//! whole tree lost, so that every later read of it answers `NFS3ERR_IO` and the sources that hold
+//! it are failed (`tree-lost`). LOOKUP, GETATTR, ACCESS, READLINK and READDIR of such a tree answer
+//! from the placed tree, the version 2 projection of the same L2 list, lost or not. A READ of a
+//! file of a tree with no session answers `NFS3ERR_IO`, said on stderr (`Core::unreadable`).
 //!
 //! Every call of `nfsserve` into the file system is timed from its start to its end, under its
 //! kind (`core/requests.rs`): `lookup`, `getattr`, `access`, `read`, `readdir` (READDIR and
@@ -30,10 +25,9 @@
 //! (`getattr`). What `nfsserve` answers with no call (NULL, an unknown procedure, a change it
 //! refuses itself on a read-only file system) is not timed.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use nfsserve::auth_unix;
@@ -45,23 +39,17 @@ use nfsserve::nfs::{
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 #[cfg(any(target_os = "macos", test))]
 use tierstore_fetch_api::list::NodeIndex;
-use tokio::sync::watch;
 
-use super::config::NfsSettings;
-use super::fdcache::FdCache;
 use super::handle;
 use crate::server::local_cache::opens::requests::RequestKind;
 #[cfg(any(target_os = "macos", test))]
 use crate::server::local_cache::served::Session;
-use crate::server::treefs::core::{Attr, Core, Errno, FIXED_MTIME, FileBytes, Kind, Looked};
-use crate::server::treefs::{ino, locked};
+use crate::server::treefs::core::{Attr, Core, Errno, FIXED_MTIME, Kind, Looked};
+use crate::server::treefs::ino;
 
-/// A future that is ready when a read has waited long enough for a fill; one is made for each read
-/// that has to fill. The process makes it a timer, a test makes it ready or never.
+/// A future that is ready when a read has waited long enough for the cells of its file; one is made
+/// for each read that has to wait. The process makes it a timer, a test makes it ready or never.
 pub(super) type Patience = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
-
-/// The state of a fill: not done, or the open file or why there is none.
-type Fill = Option<Result<Arc<FileBytes>, nfsstat3>>;
 
 /// The cookie verifier of every listing: the same for every start, so that a client's cookies
 /// outlive a restart.
@@ -216,31 +204,18 @@ fn granted(
 /// The NFS file system of the core.
 pub(super) struct TreeNfs {
     core: Arc<Core>,
-    fds: Arc<FdCache>,
     patience: Patience,
     /// The epoch of the mount, which its handles carry.
     epoch: u32,
-    /// The fills that are on, by inode.
-    filling: Arc<Mutex<HashMap<fileid3, watch::Receiver<Fill>>>>,
 }
 
 impl TreeNfs {
     /// The file system of `core`, the mount of `epoch`.
-    pub(super) fn new(
-        core: Arc<Core>,
-        settings: &NfsSettings,
-        patience: Patience,
-        epoch: u32,
-    ) -> Self {
+    pub(super) fn new(core: Arc<Core>, patience: Patience, epoch: u32) -> Self {
         Self {
             core,
-            fds: Arc::new(FdCache::new(
-                settings.fd_cache_shards,
-                settings.fd_cache_per_shard,
-            )),
             patience,
             epoch,
-            filling: Arc::default(),
         }
     }
 
@@ -262,7 +237,7 @@ impl TreeNfs {
     /// The core's answer to a lookup of `name` in `dirid`. A lookup in the namespace may read a
     /// tree that no run has attached through the cache (`core/implicit.rs`), or ask it where
     /// a path is among the placements (`core/placed.rs`), so it runs on a blocking thread of the
-    /// wait lane (`blocking.rs`), as a fill for a read does, and holds up no other request.
+    /// wait lane (`blocking.rs`) and holds up no other request.
     async fn looked(&self, dirid: fileid3, name: &str) -> Result<Looked, Errno> {
         if !namespace(dirid) {
             return self.core.lookup(dirid, name);
@@ -319,13 +294,9 @@ impl TreeNfs {
                 .read_served(id, (&session, node), offset, wanted, attr.size)
                 .await;
         }
-        let file = self.file(id).await?;
-        // `wanted` is at most `RTMAX`.
-        let data = file
-            .read(offset, wanted as usize)
-            .map_err(|error| status(self.core.unreadable(id, offset, &error.to_string())))?;
-        let end = offset + data.len() as u64 >= attr.size;
-        Ok((data, end))
+        let why = "the file's tree has no session of the read path, and its files are read only \
+                   through one";
+        Err(status(self.core.unreadable(id, offset, why)))
     }
 
     /// The answer to READ of `wanted` bytes at `offset` of the file `id` of `size` bytes, the file
@@ -352,64 +323,6 @@ impl TreeNfs {
             read.map_err(|error| status(self.core.unreadable(id, offset, &error.to_string())))?;
         let end = offset + data.len() as u64 >= size;
         Ok((data, end))
-    }
-
-    /// The open cache file of the file `id`: the cached descriptor, else the core's, which fills
-    /// the blob first. The fill goes on in a thread of its own, so that a read that waits longer
-    /// than the patience is answered `NFS3ERR_JUKEBOX` and finds the descriptor cached when the
-    /// client asks again.
-    async fn file(&self, id: fileid3) -> Result<Arc<FileBytes>, nfsstat3> {
-        if let Some(file) = self.fds.get(id) {
-            return Ok(file);
-        }
-        let mut done = self.fill_of(id);
-        tokio::select! {
-            // A fill whose task died leaves no answer: that is an I/O error.
-            result = done.wait_for(Option::is_some) => result
-                .ok()
-                .and_then(|answer| answer.clone())
-                .unwrap_or(Err(nfsstat3::NFS3ERR_IO)),
-            () = (self.patience)() => Err(nfsstat3::NFS3ERR_JUKEBOX),
-        }
-    }
-
-    /// The receiver of the fill of `id`: one blocking task fills a blob however many reads ask for
-    /// it, so a client that is told JUKEBOX and asks again, or eight threads that read one cold
-    /// header, wait for the fill that is on and do not start another. That fill is the open of the
-    /// file, timed from the read that started it to the descriptor or its failure, and waiting
-    /// meanwhile (`core/opens.rs`).
-    fn fill_of(&self, id: fileid3) -> watch::Receiver<Fill> {
-        let mut filling = locked(&self.filling);
-        if let Some(done) = filling.get(&id) {
-            return done.clone();
-        }
-        let (sender, receiver) = watch::channel(None);
-        filling.insert(id, receiver.clone());
-        let (core, fds, table) = (
-            Arc::clone(&self.core),
-            Arc::clone(&self.fds),
-            Arc::clone(&self.filling),
-        );
-        let timing = core.open_begins();
-        // The blocking task starts now, not when the watcher is first polled; it waits for the
-        // cache's fill, so it takes a slot of the wait lane.
-        let blocking = crate::blocking::spawn_wait(move || {
-            let mut timing = timing;
-            let got = core.blob_file(id, &mut timing);
-            let got = got.and_then(|file| file.ok_or(Errno::Io));
-            core.open_ends(timing, got.is_ok());
-            let file = Arc::new(got?.0);
-            fds.insert(id, Arc::clone(&file));
-            Ok::<_, Errno>(file)
-        });
-        tokio::spawn(async move {
-            let result = blocking.await.unwrap_or(Err(Errno::Io)).map_err(status);
-            // Out of the table first, so that a read that finds no descriptor after a failure
-            // starts a fill of its own.
-            let _ = locked(&table).remove(&id);
-            sender.send_replace(Some(result));
-        });
-        receiver
     }
 }
 

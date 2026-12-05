@@ -566,14 +566,16 @@ read key can read, so give build clients scoped keys. The directories the cache 
 whatever the umask.
 
 Memory. A fill holds one chunk (8 MiB) at a time, so the memory of the fills is at most
-`max_concurrent_fills` chunks (4 by default: 32 MiB). A miss of a key with no fill running, when
-that many fills are running, does not wait for one: it is served from the upstream as a
-pass-through, keeps nothing, and is counted in `fills_skipped_total` and `fills_skipped_busy_total`.
+4 chunks (32 MiB; no key of the file sets the chunk or the count: `max_concurrent_fills` and
+`fill_chunk`, which earlier releases read, are warned about as keys this release does not know and
+ignored). A miss of a key with no fill running, when that many fills are running, does not wait
+for one: it is served from the upstream as a pass-through, keeps nothing, and is counted in
+`fills_skipped_total` and `fills_skipped_busy_total`.
 The misses of a key whose fill is running share it and need no slot. A pass-through is not retried:
 the object is filled by the next miss of its key that finds a free slot, so with every slot busy
 for long, as under a sustained cold load, new keys are warmed more slowly (watch
-`fills_skipped_busy_total`; raise `max_concurrent_fills` if it climbs). That bound is only for the
-fills. A read of the cache is streamed: a hit is read from its file, a miss is given to the client
+`fills_skipped_busy_total`). That bound is only for the fills. A read of the cache is streamed: a
+hit is read from its file, a miss is given to the client
 as the fill writes the bytes (every reader of a key reads the staged file through the descriptor
 the fill writes it with, never a copy in memory), and a pass-through is read from the upstream a
 chunk at a time, so a GET holds at most two chunks of 8 MiB in memory (the front keeps the last one
@@ -636,7 +638,6 @@ put 403.
 | `local_cache.low_water` | percent of the budget a pass evicts down to (default 75, below `high_water`) |
 | `local_cache.critical` | percent of the budget above which a fill is skipped (default 95, not below `high_water`) |
 | `local_cache.free_floor` | percent of the file system that is kept free (0 to 99, default 10): below it a pass evicts, even under the budget; it does not stop a fill, and `budget` may not be above the file system's size less the floor (exit status 2), unless its size cannot be read or is 0, which the start warns of and does not judge |
-| `local_cache.max_concurrent_fills` | the most fills that run at once (1 to 64, default 4); a miss that finds them all running is served from the upstream and kept nowhere |
 | `local_cache.max_concurrent_keeps` | the most puts (create-only or plain) that are copied into the cache at once (1 to 64, default 8), apart from the fills; a put that finds them all running succeeds and is not kept |
 | `local_cache.read_buffers` | the buffers of 1 MiB the S3 front reads the cells of large objects into from disk, a pool used again (2 to 65536, default 128, so 128 MiB); a GET holds two from its first cell to its end, and one that finds fewer free waits for them and is never refused |
 | `local_cache.keep_wait` | the longest a put waits, once the upstream has the object, for its copy to be put in the cache (default `0s`: the put is answered when the upstream has answered). Past it the put is answered 200 and the copy is finished in the background; counted in `tierstore_cache_keeps_expired_total`. Safe because the upstream already holds the object: a read of it that misses costs only the trip, so read-your-write on the node is best effort past this wait |
@@ -652,18 +653,18 @@ put 403.
 | `local_cache.scrub_tick` | the time between two ticks of the scrub (1ms to 1h, default `1s`); `scrub_rate` stays a rate in bytes a second, and `scrub_min_round` may not be shorter than a tick |
 | `local_cache.listing_calls` | the most pages of the upstream one listing reads to make up for the names it leaves out (1 to 1000000, default 100); a listing that needs more is answered 503 |
 | `local_cache.forget_limit` | the most keys a read-only cache remembers it deleted or replaced through the upstream (1 to 100000000, default 65536); past it the cache is emptied when it takes the lock |
-| `local_cache.fill_chunk` | the bytes a fill reads from the upstream at a time (4KiB to 1GiB, default `8MiB`) |
 | `local_cache.keep_queue_bytes` | the most bytes of a put's body that may wait for the disk before its copy is dropped (1 byte to 1GiB, default `4MiB`) |
 | `local_cache.fill_socket` | read and ignored, with a line on stderr: no fill socket is served, the file system of an `fs` interface calls the cache in the process (see crates/tierstore/docs/configuration.md) |
-| `local_cache.fill_socket_concurrency` | the most fills of the file system the cache runs at once (1 to 1024, default 16), a pool apart from `max_concurrent_fills` |
-| `local_cache.fill_socket_wait` | the longest a fill of the file system waits for a permit of that pool (1ms to 1h, default `60s`) |
 | `local_cache.put_ingest` | a Mac's: the root of the jobs' put directories (`cas/b/<build>/<nonce>`), whose committed objects the node stores and removes; an absolute path apart from the cache, and it needs `write_through = true` (default none: nothing is ingested; see `crates/tierstore/docs/operations.md`, "The put ingest") |
 | `local_cache.revalidate_after` | how old a hit may be (since its entry was filled or last checked) before one HEAD to the upstream checks it, comparing the version and never reading the body; unset, the default, never checks, and `0s` checks every hit. A changed or missing object drops the entry and the read goes upstream; a HEAD that fails serves the cached copy and is logged and counted |
 | `local_cache.head_before_put` | `true`: a create-only put first asks the upstream for the key with one HEAD and refuses a key it holds before the body is read. `false`: the put goes to the upstream as it is; for an upstream that refuses a key it holds before it reads the body (a proxy whose format is `active-marks`), where the HEAD is three requests more for every put of a new key. Left out (the default), only a proxy of two tiers in the process is asked; an `s3` upstream is not, as S3 refuses a key it holds by the put's own `If-None-Match: *`. Set `true` for an `s3` upstream that is the front of a tierstore proxy under the entry protocol |
 | `cold_store.endpoints` | a list of exactly one endpoint, in place of `endpoint`: several are refused as not supported yet, since the cache reads from one upstream |
 
-`[cold_store]` is the upstream: any `kind` (an `s3` bucket, with `endpoint` and a `credentials_file`
-of a read-only key, in practice, or of a key that writes with `write_through`), and without `skip_checks` and the keys of the reconciler. `[server]`
+`[cold_store]` is the upstream: a bucket of kind `s3`, with `endpoint` and a `credentials_file`
+of a read-only key, in practice, or of a key that writes with `write_through`. A build node (no
+`[hot_store]`) reads it with ranged GETs that carry `If-Match`, so a `memory` or `dir` cold store
+is refused with status 2, naming `cold_store.kind`. It has no `skip_checks` and no keys of the
+reconciler. `[server]`
 is as for a storage node, without `backend_check_wait`. A `[[policy]]` with `cache = true` is needed.
 The three tables `[hot_store]`, `[local_cache]` and `[cold_store]` together are a storage node with
 a cache in front of its own proxy: the S3 and OCI fronts read through the

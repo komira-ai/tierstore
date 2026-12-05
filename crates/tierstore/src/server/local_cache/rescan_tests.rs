@@ -346,14 +346,13 @@ async fn a_directory_gone_or_new_since_the_open() {
     );
 }
 
-/// Asserts that an entry of a key of the previous release's fills makes its directory one the
-/// open does not note: the take reads it again and gives the entry the name of its digest, as the
-/// take that read every directory did; and that where the digest's name is held already, by an
-/// object in a directory the take does not read, the old entry is removed and not renamed over
-/// it. It would catch a take that keeps the old name, which the file system's reads no longer
-/// look under, and one that renames an old entry over an object it kept from the open.
+/// Asserts that an entry of a key of an earlier release's fills makes its directory one the open
+/// does not note: the take reads it again and deletes the entry (its data file and its sidecar,
+/// counted as discarded at start), as the take that read every directory did, and the objects of
+/// that directory are those the open read. It would catch a take that trusts the open's reading
+/// of a directory that holds an entry this release does not keep, and one that indexes the entry.
 #[tokio::test]
-async fn a_directory_with_an_old_fill_entry_is_read_again_and_the_entry_renamed() {
+async fn a_directory_with_an_old_fill_entry_is_read_again_and_the_entry_deleted() {
     let keys = keys(3);
     let rig = filled("tscache-rescan-old-fill", &keys).await;
     let root = rig.config.path.clone();
@@ -379,38 +378,18 @@ async fn a_directory_with_an_old_fill_entry_is_read_again_and_the_entry_renamed(
     .unwrap();
     settle(&rig);
     let reader = rig.locked();
+    assert_eq!(reader.held(), (3 * 30, 3));
     drop(holder);
     assert_eq!(reader.tick().unwrap(), Tick::Took);
     let taken = reader.last_take().unwrap();
     let changed: HashSet<[u8; 4]> = [digits_of(&old).unwrap()].into();
     assert_eq!(taken.read_dirs, 1);
-    assert_eq!(taken.read_objects, 1 + in_dirs(&keys, &changed));
-    assert!(!data_path(&root, &old).exists());
-    assert_eq!(std::fs::read(data_path(&root, &sha256)).unwrap(), body);
-    assert_eq!(reader.held(), (3 * 30 + 40, 4));
-
-    // The digest's name held already, in a directory the take does not read: the old entry goes.
-    let rig = filled("tscache-rescan-old-fill-held", &keys).await;
-    let root = rig.config.path.clone();
-    let whole = format!("cas/l/{sha256}");
-    rig.put(&whole, &body).await;
-    let _ = rig.cache.get(&whole, None).await.unwrap();
-    let holder = rig.locked();
-    std::fs::create_dir_all(data_path(&root, &old).parent().unwrap()).unwrap();
-    std::fs::write(data_path(&root, &old), &body).unwrap();
-    std::fs::write(
-        meta_path(&root, &old),
-        serde_json::to_vec(&sidecar).unwrap(),
-    )
-    .unwrap();
-    settle(&rig);
-    let reader = rig.locked();
-    drop(holder);
-    assert_eq!(reader.tick().unwrap(), Tick::Took);
+    assert_eq!(taken.read_objects, in_dirs(&keys, &changed));
     assert!(!data_path(&root, &old).exists());
     assert!(!meta_path(&root, &old).exists());
-    assert_eq!(reader.held(), (3 * 30 + 40, 4));
-    assert_eq!(reader.counters().discarded_at_start(), 1);
+    assert!(!data_path(&root, &sha256).exists());
+    assert_eq!(reader.held(), (3 * 30, 3));
+    assert_eq!(reader.counters().discarded_at_start(), 2);
 }
 
 /// A clock the test moves: each reading moves it on by `step` milliseconds after it is read, and
@@ -464,9 +443,9 @@ impl Write for Lines {
 /// Asserts the lines the read-only open and the take say on stderr, word for word, on a clock the
 /// test moves: the open's count of objects, directories and directories noted, and the time its
 /// reading took (the clock moves a second at each of its readings: before, at the listing, after);
-/// the take's count of objects, of objects and directories read again, of directories and of
-/// entries by extents, the whole time of the take (30 ms in its round, 7 ms in the store's call
-/// before it said read-write) and the time of the store's call alone. It would catch a line that
+/// the take's count of objects, of objects and directories read again, and of directories, the
+/// whole time of the take (30 ms in its round, 7 ms in the store's call before it said
+/// read-write) and the time of the store's call alone. It would catch a line that
 /// says another count than the take read, a time measured from another point, and a line that is
 /// not said.
 #[tokio::test]
@@ -510,8 +489,8 @@ async fn the_open_and_the_take_say_what_they_read_and_how_long_it_took() {
             format!(
                 "tierstore: local cache at {path}: took the write role in 37 ms: 3 objects, 0 of \
                  them read from 0 of {dirs} directories of objects (the rest as the open read \
-                 them), 0 entries by extents; the stores beside it read the directory in 7 ms of \
-                 that; the saved index was not loaded: there is none"
+                 them); the stores beside it read the directory in 7 ms of that; the saved \
+                 index was not loaded: there is none"
             ),
         ]
     );

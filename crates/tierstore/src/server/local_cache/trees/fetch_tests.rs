@@ -1,13 +1,21 @@
-//! Making a file of a placement readable: `open_file` by placement and path and `fetch_span` by
-//! span, over the small tree of the fixture, from a cache that holds the range and from one that
-//! must fill it.
+//! Reading a file of a placement: `open_file` by placement and path, and the body of the open file,
+//! which is the file's range of its pack read through the cache's own read of the pack's key and
+//! hashed as it streams. The small tree of the fixture has its pack in `obj/`; a tree of one file
+//! of a large pack is read through the engine.
 
-use std::os::unix::fs::FileExt as _;
+use std::sync::Arc;
 
-use super::super::RangeError;
-use super::testing::{Bench, s3_at};
-use super::{FetchError, FileSpan, PlacementId, ReadError, Resolved, SweepReport};
-use crate::{Mode, Op, TreeDigest};
+use bytes::Bytes;
+use futures::{StreamExt as _, stream};
+
+use super::super::large::testing::{LargeRig, MIB, generation, object};
+use super::fetch::verified;
+use super::testing::{Bench, built, s3_at};
+use super::{
+    CreateRequest, FetchError, OpenFile, PlacementId, ReadError, Resolved, SweepReport, TreeStore,
+    TreesConfig,
+};
+use crate::{BlobSource, Error, Mode, NewEntry, NewKind, Op, ReadBody, TreeDigest};
 
 async fn placed(name: &str) -> (Bench, PlacementId) {
     let bench = Bench::new(name).await;
@@ -23,114 +31,142 @@ fn upstream_calls(bench: &Bench) -> (u64, u64) {
     (bench.rig.calls(Op::Head), bench.rig.calls(Op::Get))
 }
 
-/// The span of the blob `blob` of the pack, its size and its digest, as `fetch_span` is asked.
-fn blob_of(bench: &Bench, blob: usize) -> (FileSpan, u64, TreeDigest) {
-    let (sha, offset, size) = &bench.pack.blobs[blob];
-    let span = FileSpan {
-        pack: bench.pack.key.clone(),
-        offset: *offset,
-    };
-    (span, *size, TreeDigest::from_hex(sha).unwrap())
+/// Every chunk of `body`, in order, with the error that ended it if one did.
+async fn chunks(mut body: ReadBody) -> (Vec<u8>, Option<Error>) {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.next().await {
+        match chunk {
+            Ok(chunk) => bytes.extend_from_slice(&chunk),
+            Err(error) => return (bytes, Some(error)),
+        }
+    }
+    (bytes, None)
 }
 
-/// The `len` bytes of `file` from `offset`.
-fn read_at(file: &std::path::Path, offset: u64, len: u64) -> Vec<u8> {
-    let mut bytes = vec![0; len as usize];
-    std::fs::File::open(file)
-        .unwrap()
-        .read_exact_at(&mut bytes, offset)
-        .unwrap();
+/// The `len` bytes from `start` of the file `open`, which must be given whole and without error.
+async fn read(open: OpenFile, start: u64, len: u64) -> Vec<u8> {
+    let body = open.body(start, len).await.unwrap();
+    let (bytes, error) = chunks(body).await;
+    assert_eq!(error, None);
     bytes
 }
 
-/// Asserts that a file whose range the cache holds opens with its mode (the setuid bit kept), its
-/// size and its digest, with a span whose file holds exactly the blob's bytes at the span's
-/// offset, and that the open makes no request of the upstream.
+/// Places a tree of the one file `path`, whose bytes are `size` bytes of `pack` from `offset`
+/// and which says its SHA-256 is `sha256`, at `prefix` of the bucket.
+fn place_file(
+    store: &TreeStore,
+    prefix: &str,
+    path: &str,
+    from: (&str, u64),
+    size: u64,
+    sha256: TreeDigest,
+) -> PlacementId {
+    let entry = NewEntry {
+        path: path.to_owned(),
+        kind: NewKind::File {
+            mode: None,
+            sha256,
+            size,
+            from: Some(BlobSource {
+                key: Arc::from(from.0),
+                offset: from.1,
+            }),
+        },
+    };
+    let request = CreateRequest {
+        built: built(vec![entry]),
+        at: vec![s3_at(prefix)],
+        ttl: None,
+    };
+    store.create(request).unwrap().placement
+}
+
+/// Asserts that a file opens with its mode (the setuid bit kept), its size, its digest and where
+/// its bytes are (the pack and the offset), for each of the three files, and that opening makes
+/// no request of the upstream.
 #[tokio::test]
-async fn a_file_the_cache_holds_opens_without_an_upstream_request() {
-    let (bench, id) = placed("trees-open-held").await;
-    bench.fill_all().await;
+async fn a_file_opens_with_its_mode_size_digest_and_pack_span() {
+    let (bench, id) = placed("trees-open").await;
     let before = upstream_calls(&bench);
-    let open = bench.store.open_file(&id, "bin/tool").await.unwrap();
-    assert_eq!(open.mode, Mode::new(0o4755).unwrap());
-    let (_, size, sha) = blob_of(&bench, 0);
-    assert_eq!((open.size, open.sha256), (size, sha));
-    let span = open.span.as_ref().expect("a span");
-    assert_eq!(
-        read_at(&span.path, span.offset, open.size),
-        bench.pack.content(0)
-    );
-    let other = bench.store.open_file(&id, "lib/deep/data").await.unwrap();
-    assert_eq!(other.mode, Mode::FILE);
-    let span = other.span.as_ref().expect("a span");
-    assert_eq!(
-        read_at(&span.path, span.offset, other.size),
-        bench.pack.content(2)
-    );
+    for (path, blob, mode) in [
+        ("bin/tool", 0, Mode::new(0o4755).unwrap()),
+        ("bin/other", 1, Mode::FILE),
+        ("lib/deep/data", 2, Mode::FILE),
+    ] {
+        let open = bench.store.open_file(&id, path).unwrap();
+        let (sha, offset, size) = &bench.pack.blobs[blob];
+        assert_eq!(open.mode, mode, "{path}");
+        assert_eq!(open.size, *size, "{path}");
+        assert_eq!(open.sha256, TreeDigest::from_hex(sha).unwrap(), "{path}");
+        let span = open.span.as_ref().expect("a span");
+        assert_eq!(
+            (span.pack.as_str(), span.offset),
+            (bench.pack.key.as_str(), *offset)
+        );
+    }
     assert_eq!(upstream_calls(&bench), before);
 }
 
-/// Asserts that a file the cache does not hold is filled by the open: the cache holds the range
-/// after it, the span's file has the blob's bytes, and a second open of the file asks the upstream
-/// for nothing more.
+/// Asserts that the body of an open file is its bytes of the pack, whole, and for a window of it
+/// (from the start, from the middle, the last byte), read through the cache from the upstream's
+/// pack, which the first read of a file not in the cache asks for.
 #[tokio::test]
-async fn a_file_the_cache_lacks_is_filled_once() {
-    let (bench, id) = placed("trees-open-fill").await;
-    let (span, size, _) = blob_of(&bench, 1);
-    assert_eq!(bench.rig.cache.span_of(&span.pack, span.offset, size), None);
-    let open = bench.store.open_file(&id, "bin/other").await.unwrap();
-    let held = bench
-        .rig
-        .cache
-        .span_of(&span.pack, span.offset, size)
-        .expect("the range is held");
-    assert_eq!(open.span, Some(held.clone()));
+async fn the_body_of_a_file_is_its_bytes_of_the_pack_whole_or_in_part() {
+    let (bench, id) = placed("trees-body").await;
+    let content = bench.pack.content(2);
+    let open = |path: &str| bench.store.open_file(&id, path).unwrap();
+    assert_eq!(bench.rig.calls_on(Op::Get, &bench.pack.key), 0);
+    assert_eq!(read(open("lib/deep/data"), 0, 3000).await, content);
+    assert!(bench.rig.calls_on(Op::Get, &bench.pack.key) > 0);
+    assert_eq!(read(open("lib/deep/data"), 0, 10).await, &content[..10]);
+    assert_eq!(read(open("lib/deep/data"), 10, 20).await, &content[10..30]);
+    assert_eq!(read(open("lib/deep/data"), 2999, 1).await, &content[2999..]);
+    assert_eq!(read(open("bin/tool"), 0, 1000).await, bench.pack.content(0));
     assert_eq!(
-        read_at(&held.path, held.offset, size),
-        bench.pack.content(1)
+        read(open("bin/other"), 1990, 10).await,
+        &bench.pack.content(1)[1990..]
     );
-    assert!(upstream_calls(&bench).1 > 0);
-    let after = upstream_calls(&bench);
-    let again = bench.store.open_file(&id, "bin/other").await.unwrap();
-    assert_eq!(again.span, Some(held));
-    assert_eq!(upstream_calls(&bench), after);
 }
 
-/// Asserts that the open file keeps its placement: after the placement is released and swept it is
-/// still there while the open file is kept (its locations are gone), and once the open file is
-/// dropped a sweep leaves nothing of it.
+/// Asserts that the open file keeps its placement: after the placement is released and swept it
+/// is still there while the open file or the body it gave is kept (its locations are gone), and
+/// once the body is dropped a sweep leaves nothing of it.
 #[tokio::test]
-async fn an_open_file_holds_its_placement_until_it_is_dropped() {
+async fn an_open_file_and_its_body_hold_the_placement_until_dropped() {
     let (bench, id) = placed("trees-open-hold").await;
     let store = &bench.store;
-    let open = store.open_file(&id, "bin/tool").await.unwrap();
+    let open = store.open_file(&id, "bin/tool").unwrap();
     assert_eq!(store.placement(&id).unwrap().reads, 1);
     store.release(&id).unwrap();
     assert_eq!(store.sweep(), SweepReport::default());
     assert!(store.placement(&id).is_some());
     assert!(store.resolve(&id, "bin/tool").is_ok());
-    drop(open);
+    let body = open.body(0, 1000).await.unwrap();
+    assert_eq!(store.placement(&id).unwrap().reads, 1);
+    assert_eq!(store.sweep(), SweepReport::default());
+    drop(body);
     store.sweep();
     assert!(store.placement(&id).is_none());
     assert_eq!(store.sizes(), (0, 0));
     assert_eq!(
-        store.open_file(&id, "bin/tool").await.unwrap_err(),
+        store.open_file(&id, "bin/tool").unwrap_err(),
         FetchError::Read(ReadError::NoPlacement)
     );
 }
 
-/// Asserts that the empty file opens with no span, size 0 and the digest of no bytes, and asks the
-/// upstream for nothing and fills nothing.
+/// Asserts that the empty file opens with no span, size 0 and the digest of no bytes, and that its
+/// body is empty and asks the upstream for nothing.
 #[tokio::test]
-async fn the_empty_file_has_no_span_and_no_fill() {
+async fn the_empty_file_has_no_span_and_an_empty_body() {
     let (bench, id) = placed("trees-open-empty").await;
-    let open = bench.store.open_file(&id, "zero").await.unwrap();
+    let open = bench.store.open_file(&id, "zero").unwrap();
     assert_eq!(open.span, None);
     assert_eq!(open.size, 0);
     assert_eq!(open.sha256, TreeDigest::of(b""));
     assert_eq!(open.mode, Mode::FILE);
+    assert_eq!(read(open, 0, 0).await, Vec::<u8>::new());
     assert_eq!(upstream_calls(&bench), (0, 0));
-    assert_eq!(bench.rig.cache.extents_held(), (0, 0));
+    assert_eq!(bench.store.placement(&id).unwrap().reads, 0);
 }
 
 /// Asserts that a directory (the root, a named one, an empty one) and a symbolic link are refused
@@ -145,11 +181,11 @@ async fn a_directory_or_a_link_is_not_a_file() {
             entries,
         })
     };
-    assert_eq!(open("bin").await.unwrap_err(), dir(2));
-    assert_eq!(open("").await.unwrap_err(), dir(5));
-    assert_eq!(open("empty").await.unwrap_err(), dir(0));
+    assert_eq!(open("bin").unwrap_err(), dir(2));
+    assert_eq!(open("").unwrap_err(), dir(5));
+    assert_eq!(open("empty").unwrap_err(), dir(0));
     assert_eq!(
-        open("link").await.unwrap_err(),
+        open("link").unwrap_err(),
         FetchError::NotAFile(Resolved::Symlink {
             target: "bin/tool".to_owned()
         })
@@ -173,26 +209,26 @@ async fn a_path_that_is_not_there_and_a_placement_that_is_not_there_are_refused(
     let store = &bench.store;
     for path in ["nothing", "bin/nothing", "lib/deep/nothing"] {
         assert_eq!(
-            store.open_file(&id, path).await.unwrap_err(),
+            store.open_file(&id, path).unwrap_err(),
             FetchError::Read(ReadError::NotFound),
             "{path:?}"
         );
     }
     for path in ["bin/tool/more", "zero/more"] {
         assert_eq!(
-            store.open_file(&id, path).await.unwrap_err(),
+            store.open_file(&id, path).unwrap_err(),
             FetchError::Read(ReadError::NotADirectory),
             "{path:?}"
         );
     }
     let nothing = PlacementId::parse(&"ab".repeat(16)).unwrap();
     assert_eq!(
-        store.open_file(&nothing, "bin/tool").await.unwrap_err(),
+        store.open_file(&nothing, "bin/tool").unwrap_err(),
         FetchError::Read(ReadError::NoPlacement)
     );
     bench.rig.clock.advance(5 * 3600 * 1000);
     assert_eq!(
-        store.open_file(&id, "bin/tool").await.unwrap_err(),
+        store.open_file(&id, "bin/tool").unwrap_err(),
         FetchError::Read(ReadError::NoPlacement)
     );
     assert_eq!(upstream_calls(&bench), (0, 0));
@@ -202,169 +238,230 @@ async fn a_path_that_is_not_there_and_a_placement_that_is_not_there_are_refused(
     );
 }
 
-/// Asserts that a range asked under a digest the bytes do not have is refused as a mismatch and
-/// leaves nothing of the range in the cache.
+/// Asserts that a file whose digest the pack's bytes do not have is given as the pack has it and
+/// the body then ends with an error naming the pack, the offset, the size and the digest; also
+/// for a window that ends before the end of the file, which is still checked against all of it,
+/// and that a file of the same tree that is right is read.
 #[tokio::test]
-async fn a_wrong_digest_is_a_mismatch_and_leaves_nothing() {
-    let bench = Bench::new("trees-fetch-mismatch").await;
-    let (span, size, _) = blob_of(&bench, 0);
+async fn a_pack_whose_bytes_do_not_hash_to_the_files_digest_ends_the_body_with_an_error() {
+    let bench = Bench::new("trees-body-mismatch").await;
     let wrong = TreeDigest::of(b"other bytes");
-    assert_eq!(
-        bench.store.fetch_span(&span, size, &wrong).await,
-        Err(FetchError::Fill(RangeError::Mismatch))
-    );
-    assert_eq!(bench.rig.cache.span_of(&span.pack, span.offset, size), None);
-    assert_eq!(bench.rig.cache.extents_held(), (0, 0));
-    assert_eq!(bench.rig.cache.held(), (0, 0));
-    assert_eq!(
-        FetchError::Fill(RangeError::Mismatch).to_string(),
-        "fill: mismatch"
-    );
+    let (right, offset, size) = bench.pack.blobs[1].clone();
+    let key = bench.pack.key.as_str();
+    let bad = place_file(&bench.store, "bad/", "file", (key, 0), 1000, wrong);
+    let right = TreeDigest::from_hex(&right).unwrap();
+    let good = place_file(&bench.store, "good/", "file", (key, offset), size, right);
+    let said = Error::Other(format!(
+        "the 1000 bytes of the pack cas/pack/one from 0 do not hash to {wrong}"
+    ));
+    let content = bench.pack.content(0);
+    for (start, len) in [(0, 1000), (10, 5)] {
+        let open = bench.store.open_file(&bad, "file").unwrap();
+        let (bytes, error) = chunks(open.body(start, len).await.unwrap()).await;
+        let end = usize::try_from(start + len).unwrap();
+        assert_eq!(bytes, &content[usize::try_from(start).unwrap()..end]);
+        assert_eq!(error.as_ref(), Some(&said), "{start} {len}");
+    }
+    let open = bench.store.open_file(&good, "file").unwrap();
+    assert_eq!(read(open, 0, size).await, bench.pack.content(1));
 }
 
-/// Asserts that a span that ends past the end of the pack is refused as past the end, as the
-/// cache's own fill refuses it, and that a span of a pack the upstream does not have is the
-/// upstream's 404; neither leaves anything in the cache.
+/// Asserts that a file that runs past the end of its pack (its last bytes are not there), and one
+/// that starts past it, end the body with an error that says how many bytes the pack gave.
 #[tokio::test]
-async fn a_span_past_the_pack_or_of_no_pack_is_refused_as_the_fill_refuses_it() {
-    let bench = Bench::new("trees-fetch-past").await;
+async fn a_pack_shorter_than_the_file_ends_the_body_with_an_error() {
+    let bench = Bench::new("trees-body-short").await;
+    let key = bench.pack.key.as_str();
+    // Each file has a SHA-256 of its own: a tree is kept by what its files are, so two files of
+    // one SHA-256 are one source, whichever offsets they are placed at.
+    let past = place_file(
+        &bench.store,
+        "past/",
+        "file",
+        (key, 5500),
+        1000,
+        TreeDigest::of(b"a file that runs past the end"),
+    );
+    let after = place_file(
+        &bench.store,
+        "after/",
+        "file",
+        (key, 7000),
+        1000,
+        TreeDigest::of(b"a file that starts past the end"),
+    );
+    for (id, gave, from) in [(past, 500, 5500), (after, 0, 7000)] {
+        let open = bench.store.open_file(&id, "file").unwrap();
+        let (bytes, error) = chunks(open.body(0, 1000).await.unwrap()).await;
+        assert_eq!(bytes.len(), gave, "{from}");
+        let said =
+            format!("the pack cas/pack/one gave {gave} bytes from {from} for a file of 1000");
+        assert_eq!(error, Some(Error::Other(said)), "{from}");
+    }
+}
+
+/// Asserts that a pack the upstream does not have is refused when the body is opened, as the
+/// cache's read of that key is, and that an upstream that is down is refused as unavailable and
+/// the next read, once it is back, gives the file's bytes.
+#[tokio::test]
+async fn a_pack_that_cannot_be_read_is_refused_when_the_body_is_opened() {
+    let bench = Bench::new("trees-body-refused").await;
     let sha = TreeDigest::of(b"anything");
-    let past = FileSpan {
-        pack: bench.pack.key.clone(),
-        offset: 5500,
-    };
-    assert_eq!(
-        bench.store.fetch_span(&past, 1000, &sha).await,
-        Err(FetchError::Fill(RangeError::Past))
-    );
-    let none = FileSpan {
-        pack: "cas/pack/none".to_owned(),
-        offset: 0,
-    };
-    assert_eq!(
-        bench.store.fetch_span(&none, 10, &sha).await,
-        Err(FetchError::Fill(RangeError::Upstream(404)))
-    );
-    assert_eq!(bench.rig.cache.extents_held(), (0, 0));
-    assert_eq!(bench.rig.cache.held(), (0, 0));
-}
+    let id = place_file(&bench.store, "none/", "file", ("cas/pack/none", 0), 10, sha);
+    let open = bench.store.open_file(&id, "file").unwrap();
+    let refused = open.body(0, 10).await.err();
+    assert_eq!(refused, Some(Error::NotFound("cas/pack/none".to_owned())));
 
-/// Asserts that a upstream that fails gives the fill's own error with the upstream's status, for
-/// the span alone and for a file opened by path, and that once the upstream is back the same
-/// request is answered and the bytes are the blob's.
-#[tokio::test]
-async fn an_upstream_that_fails_is_its_status_and_the_next_try_fills() {
-    let (bench, id) = placed("trees-fetch-down").await;
-    let (span, size, sha) = blob_of(&bench, 2);
+    let made = bench
+        .store
+        .create(bench.request(vec![s3_at("jobs/1/root/")]))
+        .unwrap();
     bench.rig.upstream.set_down(true);
-    assert_eq!(
-        bench.store.fetch_span(&span, size, &sha).await,
-        Err(FetchError::Fill(RangeError::Upstream(503)))
-    );
-    assert_eq!(
-        bench
-            .store
-            .open_file(&id, "lib/deep/data")
-            .await
-            .unwrap_err(),
-        FetchError::Fill(RangeError::Upstream(503))
-    );
-    assert_eq!(bench.rig.cache.span_of(&span.pack, span.offset, size), None);
+    let open = bench
+        .store
+        .open_file(&made.placement, "lib/deep/data")
+        .unwrap();
+    let refused = open.body(0, 3000).await.err().expect("a refusal");
+    assert!(refused.is_unavailable(), "{refused}");
     bench.rig.upstream.set_down(false);
-    let held = bench.store.fetch_span(&span, size, &sha).await.unwrap();
-    assert_eq!(
-        read_at(&held.path, held.offset, size),
-        bench.pack.content(2)
-    );
-}
-
-/// Asserts that two members of one pack fetched by span are two spans of one cache file: the same
-/// path, the offsets of the members, each holding its own bytes.
-#[tokio::test]
-async fn two_members_of_a_pack_are_two_spans_of_one_file() {
-    let bench = Bench::new("trees-fetch-two").await;
-    let (first, size_first, sha_first) = blob_of(&bench, 0);
-    let (third, size_third, sha_third) = blob_of(&bench, 2);
-    let one = bench
+    let open = bench
         .store
-        .fetch_span(&first, size_first, &sha_first)
-        .await
+        .open_file(&made.placement, "lib/deep/data")
         .unwrap();
-    let two = bench
-        .store
-        .fetch_span(&third, size_third, &sha_third)
-        .await
-        .unwrap();
-    assert_eq!(one.path, two.path);
-    assert_eq!((one.offset, two.offset), (first.offset, third.offset));
-    assert_ne!(one.offset, two.offset);
-    assert_eq!(
-        read_at(&one.path, one.offset, size_first),
-        bench.pack.content(0)
-    );
-    assert_eq!(
-        read_at(&two.path, two.offset, size_third),
-        bench.pack.content(2)
-    );
-    let before = upstream_calls(&bench);
-    assert_eq!(
-        bench.store.fetch_span(&first, size_first, &sha_first).await,
-        Ok(one)
-    );
-    assert_eq!(upstream_calls(&bench), before);
+    assert_eq!(read(open, 0, 3000).await, bench.pack.content(2));
 }
 
-/// The blob `blob` of the pack as `fetch_parts` is asked: offset, size and digest.
-fn part_of(bench: &Bench, blob: usize) -> (u64, u64, TreeDigest) {
-    let (span, size, sha) = blob_of(bench, blob);
-    (span.offset, size, sha)
+/// A tree store over the cache of `rig`, with the tree of one file `data` placed in it: `size`
+/// bytes of `cas/big` from `offset`, which it says have the digest `sha256`.
+fn big_file(
+    rig: &LargeRig,
+    offset: u64,
+    size: u64,
+    sha256: TreeDigest,
+) -> (TreeStore, PlacementId) {
+    let store = TreeStore::open(rig.rig.cache.clone(), TreesConfig::default()).unwrap();
+    let id = place_file(&store, "big/", "data", ("cas/big", offset), size, sha256);
+    (store, id)
 }
 
-/// Asserts that `fetch_parts` of two blobs of a pack is one GET over them, that after it both
-/// spans are held and `span_held` says so while it says no for the blob between them and for a
-/// pack the cache has not seen, and that the bytes at each span are the blob's.
+/// Asserts that a file of a pack too large for `obj/` is read through the engine: the whole file
+/// and windows of it (one across a cell boundary, the last byte) are its bytes of the pack, the
+/// upstream of `obj/` is asked for the pack once (the first read's GET, whose answer says the pack
+/// is large and is dropped for the engine; the front's book knows the pack after it), and the
+/// engine fetched it.
 #[tokio::test]
-async fn parts_are_fetched_in_one_read_and_their_spans_are_held() {
-    let bench = Bench::new("trees-fetch-parts").await;
-    let (first, third) = (part_of(&bench, 0), part_of(&bench, 2));
-    let (_, size, _) = blob_of(&bench, 1);
-    let (span, _, _) = blob_of(&bench, 1);
-    assert!(!bench.store.span_held(&bench.pack.key, first.0, first.1));
-    bench
-        .store
-        .fetch_parts(&bench.pack.key, &[first, third])
-        .await
-        .unwrap();
-    assert_eq!(bench.rig.calls(Op::Get), 1);
-    assert!(bench.store.span_held(&bench.pack.key, first.0, first.1));
-    assert!(bench.store.span_held(&bench.pack.key, third.0, third.1));
-    assert!(!bench.store.span_held(&span.pack, span.offset, size));
-    assert!(!bench.store.span_held("cas/pack/none", 0, 10));
-    let held = bench
-        .rig
-        .cache
-        .span_of(&bench.pack.key, third.0, third.1)
-        .unwrap();
-    assert_eq!(
-        read_at(&held.path, held.offset, third.1),
-        bench.pack.content(2)
-    );
+async fn a_file_of_a_large_pack_is_read_through_the_engine() {
+    let rig = LargeRig::new("trees-body-large");
+    let pack = object(3 * MIB, 5);
+    rig.stored("cas/big", &pack, generation(1));
+    let (offset, size) = (MIB / 2 + 7, 2 * MIB);
+    let file = &pack[usize::try_from(offset).unwrap()..usize::try_from(offset + size).unwrap()];
+    let (store, id) = big_file(&rig, offset, size, TreeDigest::of(file));
+    let open = || store.open_file(&id, "data").unwrap();
+    assert!(rig.gets().is_empty());
+    assert_eq!(read(open(), 0, size).await, file);
+    assert!(!rig.gets().is_empty());
+    let across = MIB / 2 - 9;
+    let from = usize::try_from(across).unwrap();
+    assert_eq!(read(open(), across, 100).await, &file[from..from + 100]);
+    assert_eq!(read(open(), size - 1, 1).await, &file[file.len() - 1..]);
+    assert_eq!(rig.rig.calls_on(Op::Get, "cas/big"), 1);
 }
 
-/// Asserts that `fetch_parts` with one wrong digest is the fill's mismatch, with the part that was
-/// right kept and the wrong one not held.
+/// Asserts that a file of a large pack whose digest the pack's bytes do not have ends the body
+/// with the error after the bytes the pack has.
 #[tokio::test]
-async fn a_part_with_a_wrong_digest_is_a_mismatch_and_the_other_stays_held() {
-    let bench = Bench::new("trees-fetch-parts-wrong").await;
-    let (first, third) = (part_of(&bench, 0), part_of(&bench, 2));
-    let wrong = (third.0, third.1, TreeDigest::of(b"other bytes"));
-    assert_eq!(
-        bench
-            .store
-            .fetch_parts(&bench.pack.key, &[first, wrong])
-            .await,
-        Err(FetchError::Fill(RangeError::Mismatch))
-    );
-    assert!(bench.store.span_held(&bench.pack.key, first.0, first.1));
-    assert!(!bench.store.span_held(&bench.pack.key, third.0, third.1));
+async fn a_large_pack_whose_bytes_do_not_hash_to_the_files_digest_ends_the_body_with_an_error() {
+    let rig = LargeRig::new("trees-body-large-wrong");
+    let pack = object(3 * MIB, 6);
+    rig.stored("cas/big", &pack, generation(2));
+    let wrong = TreeDigest::of(b"other bytes");
+    let (store, id) = big_file(&rig, 0, 2 * MIB, wrong);
+    let open = store.open_file(&id, "data").unwrap();
+    let (bytes, error) = chunks(open.body(0, 2 * MIB).await.unwrap()).await;
+    assert_eq!(bytes, &pack[..usize::try_from(2 * MIB).unwrap()]);
+    let said = format!("the 2097152 bytes of the pack cas/big from 0 do not hash to {wrong}");
+    assert_eq!(error, Some(Error::Other(said)));
+}
+
+/// `data` as the chunks of `sizes` (which add up to its length), the body of a read of the pack.
+fn in_chunks(data: &[u8], sizes: &[usize]) -> Vec<Result<Bytes, Error>> {
+    let mut left = data;
+    sizes
+        .iter()
+        .map(|size| {
+            let (chunk, rest) = left.split_at(*size);
+            left = rest;
+            Ok(Bytes::copy_from_slice(chunk))
+        })
+        .collect()
+}
+
+/// The body of `pieces` as the bytes of the file of `data` that the window `window` cuts out of it.
+async fn verified_body(
+    bench: &Bench,
+    id: &PlacementId,
+    pieces: Vec<Result<Bytes, Error>>,
+    data: &[u8],
+    window: (u64, u64),
+) -> (Vec<u8>, Option<Error>) {
+    let file = (data.len() as u64, TreeDigest::of(data));
+    let pack = ("cas/pack/x".to_owned(), 40);
+    let hold = bench.store.open_read(id).unwrap();
+    chunks(verified(
+        stream::iter(pieces).boxed(),
+        file,
+        window,
+        pack,
+        hold,
+    ))
+    .await
+}
+
+/// Asserts that the window asked for is cut from the chunks of the pack's read whatever their
+/// edges (a chunk before the window, one that holds its start, one inside it, one that holds its
+/// end, an empty one, one after it), and that the body ends without an error.
+#[tokio::test]
+async fn a_window_is_cut_from_chunks_whatever_their_edges() {
+    let (bench, id) = placed("trees-body-chunks").await;
+    let data: Vec<u8> = (0..25).collect();
+    for (start, len) in [(0, 25), (3, 10), (4, 9), (13, 1), (24, 1), (0, 0), (25, 0)] {
+        let pieces = in_chunks(&data, &[4, 0, 9, 1, 11]);
+        let (bytes, error) = verified_body(&bench, &id, pieces, &data, (start, len)).await;
+        let (from, to) = (
+            usize::try_from(start).unwrap(),
+            usize::try_from(start + len).unwrap(),
+        );
+        assert_eq!(bytes, &data[from..to], "{start}+{len}");
+        assert_eq!(error, None, "{start}+{len}");
+    }
+}
+
+/// Asserts that a chunk of the pack's read that fails ends the body with its error, after the
+/// bytes of the window that came before it and with none that came after.
+#[tokio::test]
+async fn a_chunk_that_fails_ends_the_body_with_its_error() {
+    let (bench, id) = placed("trees-body-chunk-error").await;
+    let data: Vec<u8> = (0..25).collect();
+    let down = Error::Unavailable("the read was cut".to_owned());
+    let mut pieces = in_chunks(&data, &[10, 15]);
+    pieces.insert(1, Err(down.clone()));
+    let (bytes, error) = verified_body(&bench, &id, pieces, &data, (0, 25)).await;
+    assert_eq!(bytes, &data[..10]);
+    assert_eq!(error, Some(down));
+}
+
+/// Asserts that a pack that gives more bytes than the file has ends the body with an error, after
+/// the file's own bytes.
+#[tokio::test]
+async fn a_pack_that_gives_more_than_the_file_has_ends_the_body_with_an_error() {
+    let (bench, id) = placed("trees-body-long").await;
+    let data: Vec<u8> = (0..25).collect();
+    let mut longer = data.clone();
+    longer.extend_from_slice(&[1, 2, 3, 4, 5]);
+    let pieces = in_chunks(&longer, &[20, 10]);
+    let (bytes, error) = verified_body(&bench, &id, pieces, &data, (0, 25)).await;
+    assert_eq!(bytes, data);
+    let said = "the pack cas/pack/x gave 30 bytes from 40 for a file of 25";
+    assert_eq!(error, Some(Error::Other(said.to_owned())));
 }

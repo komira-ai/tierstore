@@ -17,7 +17,6 @@ use tokio::sync::Semaphore;
 
 use crate::server::local_cache::layout::{data_path, name_of};
 use crate::server::local_cache::metrics::{FailedFill, read};
-use crate::server::local_cache::source::Blob;
 use crate::server::local_cache::stream::whole;
 use crate::server::local_cache::testing::{BlockingGate, Rig, digest, pattern, until};
 use crate::server::local_cache::{CacheConfig, Counters, LocalCache, locked};
@@ -532,7 +531,7 @@ async fn a_miss_that_finds_a_copy_running_reads_the_upstream_itself() {
     gate.add_permits(10);
     assert_eq!(tee.read("cas/b/obj").await.unwrap(), bytes);
     assert_eq!(tee.upstream.calls(Op::Get), 2);
-    assert_eq!(tee.counters().joins(true), 0);
+    assert_eq!(tee.counters().joins(), 0);
     assert_eq!(read(&tee.counters().misses), 2);
     gate.add_permits(9);
     // The first piece, taken before the call returned, is the body's first.
@@ -805,39 +804,6 @@ async fn a_delete_while_the_copy_is_made_keeps_nothing() {
     tee.settled().await;
     assert_eq!(tee.cache.held(), (0, 0));
     assert_eq!(tee.counters().failures(FailedFill::Changed), 1);
-}
-
-// Catches: a request of the core that finds a copy running answered `no space` instead of being
-// served once the copy is kept.
-#[tokio::test]
-async fn a_request_of_the_core_waits_for_a_copy_and_finds_the_object() {
-    let tee = Tee::new("tee-core");
-    let bytes = pattern(1000);
-    let sha = digest(&bytes);
-    let key = format!("cas/l/{sha}");
-    tee.put(&key, &bytes).await;
-    let gate = tee.paced.hold_pieces();
-    gate.add_permits(1);
-    let body = tee.cache.open_read(&key, None).await.unwrap().body;
-    let (cache, from) = (tee.cache.clone(), key.clone());
-    let asking = tokio::spawn(async move {
-        let blob = Blob {
-            sha256: &sha,
-            size: 1000,
-            from: &from,
-            offset: 0,
-        };
-        cache.fill_blob(&blob).await
-    });
-    until("the request joined the copy", || {
-        tee.counters().joins(false) == 1
-    })
-    .await;
-    gate.add_permits(9);
-    assert_eq!(drain(body).await.unwrap().concat().len(), 1000);
-    until("the request was answered", || asking.is_finished()).await;
-    assert!(asking.await.unwrap().is_ok());
-    assert_eq!(tee.upstream.calls(Op::Get), 1);
 }
 
 // Catches: a body that does not hash to its name, given in pieces, ending as a complete answer

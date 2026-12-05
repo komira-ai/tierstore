@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
+use objstore_s3::s3::fake::FakeS3;
 use rustix::process::{Pid, Signal, kill_process};
 use tierstore_testkit::dir::TestDir;
 
@@ -48,17 +49,55 @@ const SERVING: &str = "tierstore fs: serving NFS on ";
 /// The line the NFS front says when the mount is there already and is not made again.
 const KEPT: &str = "is mounted already: the clients' mount goes on";
 
-/// The words of the line a start says once it has made the attachments of the file again.
-const RESTORED: &str = "attachments of the file again";
-
 /// The program number of NFS, and its procedure NULL.
 const NFS: u32 = 100_003;
 const NULL: u32 = 0;
 
-/// A node's scratch directory, the control socket of its file system in it, and its file.
+/// A loopback fake S3 on a runtime of its own: the cold store of a build node started as a
+/// process, which is an S3 bucket and nothing else.
+struct Upstream {
+    fake: FakeS3,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Upstream {
+    fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fake = runtime.block_on(FakeS3::start());
+        Self {
+            fake,
+            _runtime: runtime,
+        }
+    }
+
+    /// The `[cold_store]` lines over this fake, with `credentials` as the key file.
+    fn cold_store(&self, credentials: &Path) -> String {
+        format!(
+            "kind = \"s3\"\nbucket = \"tier-cold\"\nendpoint = \"{}\"\ncredentials_file = {:?}\n",
+            self.fake.endpoint(),
+            credentials.display().to_string()
+        )
+    }
+}
+
+/// The lines the fake's key file holds.
+const COLD_KEY: &str = "cold-key\ncold-secret\n";
+
+/// The `[cold_store]` lines of a file that is only checked, which opens no upstream: an address
+/// that nothing answers at.
+const CHECKED_COLD: &str = "kind = \"s3\"\nbucket = \"tier-cold\"\nendpoint = \"http://192.0.2.1:9000\"\n\
+                            credentials_file = \"/etc/tierstore/cold.credentials\"\n";
+
+/// A node's scratch directory, the control socket of its file system in it, its file, and the
+/// upstream of its cold store.
 struct Node {
     dir: TestDir,
     config: PathBuf,
+    _upstream: Upstream,
 }
 
 impl Node {
@@ -87,6 +126,14 @@ impl Node {
             rustix::process::geteuid().as_raw(),
             rustix::process::getegid().as_raw(),
         );
+        let upstream = Upstream::start();
+        let credentials = dir.path().join("cold.credentials");
+        std::fs::write(&credentials, COLD_KEY).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let cold = upstream.cold_store(&credentials);
         let text = format!(
             "[[interface]]\ntype = \"s3\"\nparams = {{ addresses = [\"127.0.0.1:0\"] }}\n\n\
              [[interface]]\ntype = \"fs\"\n[interface.params]\nmountpoint = {mountpoint:?}\n\
@@ -97,11 +144,15 @@ impl Node {
              [server]\nproxy_id = \"fs-interface\"\nbucket = \"b\"\naccess_key_file = {key:?}\n\
              drain_lb_wait = \"50ms\"\n\n\
              [local_cache]\npath = {cache:?}\nbudget = \"64MiB\"\n\n\
-             [cold_store]\nkind = \"memory\"\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
+             [cold_store]\n{cold}\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
         );
         let config = dir.path().join("node.toml");
         std::fs::write(&config, text).unwrap();
-        Self { dir, config }
+        Self {
+            dir,
+            config,
+            _upstream: upstream,
+        }
     }
 
     fn mountpoint(&self) -> PathBuf {
@@ -177,14 +228,6 @@ impl Running {
             if line.contains(words) {
                 return line;
             }
-        }
-    }
-
-    /// Returns once standard error has said a line that contains `words` `times` times in all,
-    /// counting the lines read before.
-    fn said_times(&mut self, words: &str, times: usize) {
-        while self.said.iter().filter(|line| line.contains(words)).count() < times {
-            let _ = self.said_with(words);
         }
     }
 
@@ -387,7 +430,7 @@ fn check(name: &str, group: &str, owner: &str) -> (std::process::Output, TestDir
          runtime_dir = {runtime:?}\nclient_group = \"{group}\"\nowner = \"{owner}\"\n\n\
          [server]\nproxy_id = \"fs-interface\"\nbucket = \"b\"\naccess_key_file = {key:?}\n\n\
          [local_cache]\npath = {cache:?}\nbudget = \"64MiB\"\n\n\
-         [cold_store]\nkind = \"memory\"\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
+         [cold_store]\n{CHECKED_COLD}\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
     );
     let file = dir.path().join("node.toml");
     std::fs::write(&file, text).unwrap();
@@ -482,7 +525,7 @@ fn the_next_image_serves_a_new_file_with_the_mount_and_an_open_handle_kept() {
     assert!(held.is_dir());
 
     let refused = node.dir.path().join("refused.toml");
-    std::fs::write(&refused, first.replace("kind = \"memory\"", "kind = 7")).unwrap();
+    std::fs::write(&refused, first.replace("kind = \"s3\"", "kind = 7")).unwrap();
     let check = Command::new(BIN)
         .arg("--config")
         .arg(&refused)
@@ -561,31 +604,16 @@ fn listed(mountpoint: &Path) -> bool {
         .any(|line| line.contains(&on))
 }
 
-/// Hands the mount of a node whose attachments file holds `unreadable` attachments (of trees no
-/// store has) over to the next image while a reader looks up names through the mount, one after
-/// the other, and asserts that no lookup failed, that lookups were answered after the next image
-/// had made its attachments again, and that the mount is still listed and served. Says on stderr
-/// how long the hand-over took from SIGUSR2 to the next image serving and how long the slowest
-/// lookup waited: the measurement of the gap, for the log.
-fn reader_sees_no_error_across_the_hand_over(name: &str, unreadable: usize) {
+/// Hands the mount of a node over to the next image while a reader looks up names through the
+/// mount, one after the other, and asserts that no lookup failed, that lookups were answered after
+/// the next image served, and that the mount is still listed and served. Says on stderr how long
+/// the hand-over took from SIGUSR2 to the next image serving and how long the slowest lookup
+/// waited: the measurement of the gap, for the log.
+fn reader_sees_no_error_across_the_hand_over(name: &str) {
     let node = Node::new(name, true);
-    // One tree read at a time, so that the restore takes as long as all its reads together.
-    let text = std::fs::read_to_string(&node.config).unwrap();
-    let text = text.replace(
-        "fetch_timeout = \"2s\"\n",
-        "fetch_timeout = \"2s\"\nreattach_concurrency = 1\n",
-    );
-    std::fs::write(&node.config, text).unwrap();
     let mut running = Running::start(&node);
     let _ = running.start_line();
     let _ = running.said_with("mounted at");
-    running.said_times(RESTORED, 1);
-    // The next image reads this file: trees no store has, each read through the cache, which
-    // waits for its write role, then finds nothing.
-    let saved: String = (1..=unreadable)
-        .map(|n| format!("{n:064x} run-{n}\n"))
-        .collect();
-    std::fs::write(node.dir.path().join("run/attachments"), saved).unwrap();
     let reads = Arc::new(Reads::default());
     let reader = read_until_stopped(node.mountpoint(), Arc::clone(&reads));
     while reads.made.load(Ordering::SeqCst) < 10 && reader_alive(&reader) {
@@ -598,8 +626,6 @@ fn reader_sees_no_error_across_the_hand_over(name: &str, unreadable: usize) {
     let _ = running.nfs_address();
     let serving_ms = signalled.elapsed().as_millis();
     let _ = running.said_with(KEPT);
-    running.said_times(RESTORED, 2);
-    let restored_ms = signalled.elapsed().as_millis();
     let after = reads.made.load(Ordering::SeqCst);
     while reads.made.load(Ordering::SeqCst) < after + 10 && reader_alive(&reader) {
         std::thread::yield_now();
@@ -607,15 +633,14 @@ fn reader_sees_no_error_across_the_hand_over(name: &str, unreadable: usize) {
     reads.stop.store(true, Ordering::SeqCst);
     reader.join().unwrap();
     eprintln!(
-        "measured ({name}, {unreadable} unreadable attachments): SIGUSR2 to the next image \
-         serving NFS {serving_ms} ms, to its attachments made again {restored_ms} ms; the \
-         slowest lookup of the reader waited {} ms",
+        "measured ({name}): SIGUSR2 to the next image serving NFS {serving_ms} ms; the slowest \
+         lookup of the reader waited {} ms",
         reads.longest_ms.load(Ordering::SeqCst)
     );
     assert_eq!(*reads.failed.lock().unwrap(), None, "{:?}", running.said);
     assert!(
         reads.made.load(Ordering::SeqCst) >= after + 10,
-        "lookups were answered after the restore"
+        "lookups were answered after the hand-over"
     );
     assert!(listed(&node.mountpoint()), "the mount is listed");
     assert!(node.mounted());
@@ -628,23 +653,10 @@ fn reader_alive(reader: &std::thread::JoinHandle<()>) -> bool {
 }
 
 /// Asserts that a reader looping through the mount sees no error across a hand-over to the next
-/// image of a node with no attachment to make again (warm: the next image's start reads nothing
-/// through the cache), and that the mount stays listed.
+/// image, and that the mount stays listed.
 #[test]
-fn a_reader_sees_no_error_across_a_warm_hand_over() {
-    reader_sees_no_error_across_the_hand_over("fs-gap-warm", 0);
-}
-
-/// Asserts that a reader looping through the mount sees no error across a hand-over to the next
-/// image of a node whose attachments file holds trees that must be read through the cache, which
-/// takes the write role only once the next image's start is done (cold: each read waits for it up
-/// to the fetch timeout, and the ten of them, one at a time, take far longer than the mount's dead
-/// timeout), and that the mount stays listed. Catches a next image that makes its attachments
-/// again before it serves: the mount goes unanswered past its dead timeout, the kernel marks it
-/// dead, and the reader's lookup fails.
-#[test]
-fn a_reader_sees_no_error_across_a_cold_hand_over() {
-    reader_sees_no_error_across_the_hand_over("fs-gap-cold", 10);
+fn a_reader_sees_no_error_across_a_hand_over() {
+    reader_sees_no_error_across_the_hand_over("fs-gap-warm");
 }
 
 /// The status `/readyz` of the S3 front at `addr` answers with.
