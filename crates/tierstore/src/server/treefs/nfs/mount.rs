@@ -644,8 +644,20 @@ impl Ran {
 }
 
 #[cfg(test)]
+impl System {
+    /// The runner of this machine, for a test.
+    pub(super) fn for_tests() -> Self {
+        Self
+    }
+}
+
+#[cfg(test)]
 #[path = "mount_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "spawn_fds_tests.rs"]
+mod spawn_fds_tests;
 
 #[cfg(test)]
 #[path = "set_aside_tests.rs"]
