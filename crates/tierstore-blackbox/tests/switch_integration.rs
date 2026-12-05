@@ -38,7 +38,8 @@ fn scratch(name: &str) -> (TestDir, PathBuf) {
 
 /// The stand-in node. It is unit `a` or `b` by its notify socket (`notify-<unit>.sock`), and
 /// refuses to start when `abort-<unit>` is in the directory. Its start line has the unit, its pid,
-/// what its standard input and its descriptor 3 are, and the variables of the manager. It ends
+/// what its standard input and its descriptor 3 are, the variables of the manager, and the
+/// binary it stands in for (`BINARY`, `none` when it is not set). It ends
 /// with status 0 when `exit-<unit>` is there, and with status 3 when `fail-<unit>` is.
 const STAND_IN: &str = r#"
 u=${NOTIFY_SOCKET##*-}; u=${u%.sock}
@@ -46,7 +47,7 @@ d=${NOTIFY_SOCKET%/*}
 [ -e "$d/abort-$u" ] && exit 1
 fd3=none
 [ -n "$LISTEN_FDS" ] && fd3=$(readlink /proc/self/fd/3)
-echo "stand-in listen=127.0.0.1:1 unit=$u pid=$$ listen_pid=${LISTEN_PID-none} fds=${LISTEN_FDS-none} names=${LISTEN_FDNAMES-none} fd0=$(readlink /proc/self/fd/0) fd3=$fd3"
+echo "stand-in listen=127.0.0.1:1 unit=$u pid=$$ listen_pid=${LISTEN_PID-none} fds=${LISTEN_FDS-none} names=${LISTEN_FDNAMES-none} fd0=$(readlink /proc/self/fd/0) fd3=$fd3 bin=${BINARY-none}"
 while [ ! -e "$d/exit-$u" ] && [ ! -e "$d/fail-$u" ]; do sleep 0.05; done
 [ -e "$d/fail-$u" ] && exit 3
 exit 0
@@ -56,6 +57,15 @@ fn stand_in() -> NodeCommand {
     Box::new(|_file: &Path| {
         let mut command = Command::new("/bin/sh");
         command.arg("-c").arg(STAND_IN);
+        command
+    })
+}
+
+/// The stand-in node as the binary `binary`, which its start line names.
+fn stand_in_for(binary: &'static str) -> NodeCommand {
+    Box::new(move |_file: &Path| {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(STAND_IN).env("BINARY", binary);
         command
     })
 }
@@ -296,5 +306,61 @@ async fn a_hand_over_whose_live_unit_does_not_exit_fails_naming_it() {
     assert_eq!(refused, "tierstore-a did not exit by itself within 0ns");
     std::fs::write(dir.path().join("exit-a"), b"").unwrap();
     std::fs::write(dir.path().join("exit-b"), b"").unwrap();
+    live.stop().await.unwrap();
+}
+
+/// Asserts that a rig of two binaries runs unit `a` by the first and unit `b` by the second at
+/// every start, whatever the way: the first start is `a` by `from`; a hand-over starts `b` by `to`;
+/// a restart of `b` starts it by `to` again, with its stored descriptor; a force starts `a` by
+/// `from` and `b` by `to` at once; a force of the live unit alone starts `b` by `to`. Catches a rig
+/// that runs both units by one binary, or swaps them, when a switch is between two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_unit_of_a_two_binary_rig_runs_its_own_binary() {
+    let (dir, _) = scratch("switch-two");
+    let kept = dir.path().join("kept.txt");
+    std::fs::write(&kept, b"kept").unwrap();
+    let mut live = Live::start_two(setup(dir.path()), stand_in_for("from"), stand_in_for("to"))
+        .await
+        .unwrap();
+    assert_eq!(live.running(), ['a']);
+    assert_eq!(word(&starts(dir.path(), 'a')[0], "bin"), "from");
+
+    let exit_a = dir.path().join("exit-a");
+    let b_log = dir.path().join("logs/tierstore-b.out");
+    let (said, ()) = tokio::join!(live.switch(Switch::HandOver), async {
+        while !std::fs::read_to_string(&b_log).is_ok_and(|text| text.contains("unit=b")) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::fs::write(&exit_a, b"").unwrap();
+    });
+    assert_eq!(
+        said.unwrap(),
+        "tierstore-b started; tierstore-a exited 0 by itself"
+    );
+    assert_eq!(live.running(), ['b']);
+    assert_eq!(word(&starts(dir.path(), 'b')[0], "bin"), "to");
+    std::fs::remove_file(&exit_a).unwrap();
+
+    store(
+        dir.path(),
+        'b',
+        &OwnedFd::from(std::fs::File::open(&kept).unwrap()),
+    );
+    let said = live.switch(Switch::Restart).await.unwrap();
+    assert_eq!(said, "tierstore-b started with 1 stored descriptor(s)");
+    let restarted = &starts(dir.path(), 'b')[1];
+    assert_eq!(word(restarted, "bin"), "to");
+    assert_eq!(word(restarted, "fds"), "1");
+
+    let said = live.switch(Switch::Force).await.unwrap();
+    assert_eq!(said, "tierstore-a started; tierstore-b started");
+    assert_eq!(live.running(), ['a', 'b']);
+    assert_eq!(word(&starts(dir.path(), 'a')[1], "bin"), "from");
+    assert_eq!(word(&starts(dir.path(), 'b')[2], "bin"), "to");
+
+    let said = live.switch(Switch::ForceOne).await.unwrap();
+    assert_eq!(said, "tierstore-b started");
+    assert_eq!(live.running(), ['b']);
+    assert_eq!(word(&starts(dir.path(), 'b')[3], "bin"), "to");
     live.stop().await.unwrap();
 }
