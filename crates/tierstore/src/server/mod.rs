@@ -899,7 +899,7 @@ impl Server {
     /// The answer to a request: a probe (`/healthz`, `/readyz`, `/usagez`, `/metricz`) on a host
     /// that is not a bucket's, or else, once its signature or presigned grant and the role's
     /// permission are checked, the bucket and key resolved from the host or the path, and the
-    /// checks of the body's hashes and limits set up, what `dispatch` answers.
+    /// checks of the body's hashes and limits set up, what `dispatch` answers, stamped by `ack`.
     async fn respond<B>(&self, parts: &Parts, body: B) -> Result<Answer, S3Error>
     where
         B: hyper::body::Body + Send,
@@ -969,8 +969,8 @@ impl Server {
             (None, Role::Full) => ops::Writes::Full,
             (None, _) => ops::Writes::Creates,
         };
-        self.dispatch(parts, target, &query, reader, check, writes)
-            .await
+        let dispatch = |target| self.dispatch(parts, target, &query, reader, check, writes);
+        ops::ack::answered(&self.config, parts, target, dispatch).await
     }
 
     /// The answer to a health or readiness probe, which are not signed.

@@ -12,6 +12,8 @@ use tokio::time::Instant;
 
 use crate::journal::{USAGE_KEY, Usage, is_reserved, proxy_key};
 use crate::metrics::{Counters, Read, Tier};
+#[cfg(feature = "s3")]
+use crate::store_requests;
 use crate::{
     Backend, ByteRange, Clock, Entries, Error, Listed, Markers, Meta, MonotonicClock, OpenUpload,
     Opened, PartBody, PutAnswer, ReadBody, Sleeper, Span, TokioSleeper, UploadedPart, UploadsAfter,
@@ -505,16 +507,32 @@ impl Proxy {
 
     /// What this proxy has counted of its reads since it started, in the Prometheus text
     /// format: hits, misses and errors of each tier, the bytes each served and read, and the
-    /// copies into the hot tier that cold reads made. Every sample is a counter
-    /// whose labels have a few fixed values; the names and their meaning are in the README of
-    /// the crate.
+    /// copies into the hot tier that cold reads made, each a counter whose labels have a few
+    /// fixed values; then, with the feature `s3`, the time of each request its stores sent, by
+    /// store and operation (`store_requests.rs`). The names and their meaning are in
+    /// `docs/metrics.md`.
     #[must_use]
     pub fn metrics(&self) -> String {
-        self.inner.counters.render()
+        let text = self.inner.counters.render();
+        #[cfg(feature = "s3")]
+        let text = text + &store_requests::render(&self.inner.stores());
+        text
     }
 }
 
 impl Inner {
+    /// The stores of the proxy, each with the value of its `tier` label: the hot and the cold
+    /// store, and the marks bucket of the hot store if the proxy has one.
+    #[cfg(feature = "s3")]
+    fn stores(&self) -> Vec<(&str, &dyn Backend)> {
+        let mut stores: Vec<(&str, &dyn Backend)> =
+            vec![("hot", &*self.hot), ("cold", &*self.cold)];
+        if let Some(marks) = &self.config.marks {
+            stores.push(("marks", &**marks));
+        }
+        stores
+    }
+
     fn latch_full(&self) {
         let until = Instant::now() + self.config.usage_refresh;
         locked(&self.capacity).full_until = Some(until);
