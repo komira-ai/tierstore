@@ -44,7 +44,7 @@ pub(super) fn failed(mac: &mut Model) -> String {
         .clone()
 }
 
-pub(super) const ALL: &[&str] = &[
+pub(in crate::mac) const ALL: &[&str] = &[
     "PASS upstream",
     "PASS start",
     "PASS serves after the start",
@@ -174,9 +174,10 @@ fn a_release_that_keeps_its_mount_passes_every_step() {
         mac.signals,
         [Signal::Usr2, Signal::Usr2, Signal::Term, Signal::Term]
     );
+    // The mount taken away, and taken away with the descriptors held.
     assert_eq!(
         mac.ran_of("/sbin/umount"),
-        vec![format!("/sbin/umount -f {POINT}"); 2]
+        vec![format!("/sbin/umount -f {POINT}"); 3]
     );
     let away = format!("{POINT}.away");
     assert_eq!(
@@ -379,8 +380,9 @@ fn an_image_over_tierstores_mount_is_tried_again() {
     mac.detach_takes_all = true;
     let (passed, lines) = checked(&mut mac);
     assert!(passed, "{lines:#?}");
-    // The one of the mount taken away and the first try's; the second try found nothing.
-    assert_eq!(mac.ran_of("/sbin/umount").len(), 2);
+    // The one of the mount taken away and the first try's (the second try found nothing), and
+    // the one of the mount taken away with the descriptors held.
+    assert_eq!(mac.ran_of("/sbin/umount").len(), 3);
 }
 
 /// Asserts that a mount that is back at the first look is taken at once: the wait ends with no

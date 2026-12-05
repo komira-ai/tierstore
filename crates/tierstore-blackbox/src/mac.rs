@@ -48,8 +48,8 @@
 //! 9. The stop: `SIGTERM`; the node must end with status 0 within [`check::STOP_WITHIN`] and
 //!    leave nothing mounted at its mount point.
 //! 10. A start whose mount cannot be made: a second node whose mount point is a directory of
-//!    root's; it must print its start line, answer `/readyz` 503 `not mounted: <point> (<why>)`
-//!    at each of three minutes of looks with the process still running, and stop with status 0.
+//!     root's; it must print its start line, answer `/readyz` 503 `not mounted: <point> (<why>)`
+//!     at each of three minutes of looks with the process still running, and stop with status 0.
 //!
 //! Steps 5, 6 and 10 are in `mac/lifecycle.rs`, step 8 in `mac/descriptors.rs`.
 //!

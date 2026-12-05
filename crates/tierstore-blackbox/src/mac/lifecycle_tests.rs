@@ -131,8 +131,9 @@ fn a_mount_point_that_tierstore_mounts_again_is_tried_again() {
     mac.eager_remounts = 2;
     let (passed, lines) = checked(&mut mac);
     assert!(passed, "{lines:#?}");
-    // Three of the mount taken away, one of the other file system.
-    assert_eq!(mac.ran_of("/sbin/umount").len(), 4);
+    // Three of the mount taken away, one of the other file system, one of the mount taken away
+    // with the descriptors held.
+    assert_eq!(mac.ran_of("/sbin/umount").len(), 5);
     assert_eq!(mac.ran_of("/bin/mv").len(), 4);
 
     let mut mac = Model::healthy();

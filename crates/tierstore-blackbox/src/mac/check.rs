@@ -603,4 +603,4 @@ mod lifecycle;
 
 #[cfg(test)]
 #[path = "check_tests.rs"]
-mod tests;
+pub(super) mod tests;

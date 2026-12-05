@@ -10,15 +10,15 @@
 //! the node hold that many by holding [`HELD_CONNECTIONS`] idle connections to its S3 front (the
 //! node's file lets the front take them and keep them, `node.rs`), waits until the node's
 //! `process_open_fds` on `/metricz` is above [`OPEN_MAX`], takes the mount away (`umount -f`), and
-//! then the node must mount again with `/readyz` 200 within [`BACK_WITHIN`], and a tree be read
-//! through the mount, all while the connections are held. The connections are let go however the
-//! step ends.
+//! then the node must mount again with `/readyz` 200 within
+//! [`BACK_WITHIN`](super::BACK_WITHIN), and a tree be read through the mount, all while the
+//! connections are held. The connections are let go however the step ends.
 
 use std::io::Write;
 use std::time::Duration;
 
 use super::node::Layout;
-use super::{BACK_WITHIN, LOOK_EVERY, Run};
+use super::{LOOK_EVERY, Run};
 use crate::mac::Mac;
 
 /// The number macOS refuses a started program's descriptors from (`OPEN_MAX`).
