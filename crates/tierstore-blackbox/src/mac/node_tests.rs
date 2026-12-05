@@ -349,4 +349,10 @@ fn a_file_with_another_mount_point_moves_both_interfaces() {
         with_mount_point(without, &layout, point).unwrap_err(),
         "the node file has no [[interface]] of type \"fs\" and \"mount-provider\" with params"
     );
+    // A mount provider with no params is not moved, so the file has one interface moved.
+    let bare = "[[interface]]\ntype = \"fs\"\n[interface.params]\nmountpoint = \"/m\"\n[[interface]]\ntype = \"mount-provider\"\n";
+    assert_eq!(
+        with_mount_point(bare, &layout, point).unwrap_err(),
+        "the node file has no [[interface]] of type \"fs\" and \"mount-provider\" with params"
+    );
 }
