@@ -29,9 +29,10 @@
 //!   filling), with how long the preparation took from the `Prepare` that began it and each step
 //!   of it (`MountResponse.prepare_ms` and `prepare_steps`, module `timings`; none for a tree this
 //!   process did not place), or `UNAVAILABLE` "not ready" after [`MOUNT_WAIT`], and the agent asks
-//!   again. A `Mount` that answers the directory renews the placement's lease to `trees.ttl_max`
-//!   from then, so a source mounted again within its lease stays placed, also while idle; a ref the provider cannot use (a sidecar refused, no sidecar and no list or a list
-//!   refused, a tree the store refuses) is `FAILED_PRECONDITION` with the reason.
+//!   again; a ref the provider cannot use (a sidecar refused, no sidecar and no list or a list
+//!   refused, a tree the store refuses) is `FAILED_PRECONDITION` with the reason. A `Mount` that
+//!   answers the directory renews the placement's lease to `trees.ttl_max` from then, so a source
+//!   mounted again within its lease stays placed, also while idle.
 //! - **`Release(source)`** stops the source's reads and removes its placement at once, ending
 //!   the hold `tierstore fs`'s mount took on it at a lookup, so that it no longer counts toward
 //!   `trees.max_placements`. A tree in the mount's memory keeps serving its open files and
