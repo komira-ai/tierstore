@@ -135,7 +135,14 @@ fn an_unknown_key_that_looks_like_a_secret_is_still_refused() {
 fn the_keys_of_a_table_are_the_fields_of_its_struct() {
     assert_eq!(
         fields_of::<Policy>(),
-        ["prefix", "cache", "revalidate_after", "ack", "writers", "order"]
+        [
+            "prefix",
+            "cache",
+            "revalidate_after",
+            "ack",
+            "writers",
+            "order"
+        ]
     );
     assert!(fields_of::<TierTable>().contains(&"journal_retention"));
     assert!(fields_of::<TierTable>().contains(&"endpoints"));
