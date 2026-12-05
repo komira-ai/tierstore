@@ -641,7 +641,7 @@ put 403.
 | `local_cache.read_buffers` | the buffers of 1 MiB the S3 front reads the cells of large objects into from disk, a pool used again (2 to 65536, default 128, so 128 MiB); a GET holds two from its first cell to its end, and one that finds fewer free waits for them and is never refused |
 | `local_cache.keep_wait` | the longest a put waits, once the upstream has the object, for its copy to be put in the cache (default `0s`: the put is answered when the upstream has answered). Past it the put is answered 200 and the copy is finished in the background; counted in `tierstore_cache_keeps_expired_total`. Safe because the upstream already holds the object: a read of it that misses costs only the trip, so read-your-write on the node is best effort past this wait |
 | `local_cache.keep_deadline` | the longest a copy takes in all, from the upstream's acknowledgement (default `60s`, above 0 and not below `keep_wait`); a copy that is not done by then (a hung disk or upstream) is abandoned: its stage file is removed, its slot and room are given back, and it is counted as `deadline` |
-| `local_cache.write_through` | `false` by default: a read cache that refuses every write with 403 before the role of the key is looked at. `true`: the node takes the writes its keys may do and sends each to the upstream, which must be written with a key that may write; the upstream is not tested at start |
+| `local_cache.write_through` | `false` by default: a read cache that refuses every write with 403 before the role of the key is looked at. `true`: the node takes the writes its keys may do and sends each to the upstream, which must be written with a key that may write; the upstream is not tested at start. With it, `local_cache.upstream_level` and `local_cache.outbox`: `local_cache.upstream_level` is `"hot"` (the default) or `"cold"`, the level of acknowledgement a write reaches once the upstream has it (`"cold"`: the upstream is the final store, so a write that asks `x-tierstore-ack: cold` is answered `cold`; with `"hot"` that ask is refused 501; a storage node with a cache refuses `"cold"`); `local_cache.outbox` is the table `[local_cache.outbox]` of a node that writes behind, with `path` (absolute, apart from the cache directory) and `budget` (above 0), both required, which this release checks and makes no directory of. A policy's `ack`, `writers` and `order` and the header `x-tierstore-ack` are in `crates/tierstore/docs/configuration.md`, "The levels of acknowledgement of a write" |
 | `local_cache.whole_fill_limit` | the most an object may be for a ranged read of it to fill the whole of it: a number or a size such as `"512MiB"`, from 1 byte to the `budget` (default 64 MiB); a larger object is passed through and kept nowhere. A fill reads 8 MiB at a time whatever the limit, so raising it does not raise the memory of the fills |
 | `local_cache.pin_limit` | the most bytes of cached objects that trees may pin against eviction: a number or a size such as `"20GiB"`, from 0 to the `budget` (default half the budget); a pin that would take the pinned bytes over it is refused and the object is kept by recency only |
 | `local_cache.cache` | `true`, the default; `false` is refused (leave `[local_cache]` out to run without a cache) |
@@ -722,8 +722,10 @@ read-only mount root, in flags of its own:
 ```
 
 The socket is mode 0600 and owned by `tierstore`; the agent, which runs as root, connects to it. It
-is bound only while the instance holds the lock of the cache directory, so during a hand-over the
-old instance answers until it exits, and the new one binds when it takes the lock. A Mac's file
+is bound while the instance holds the lock of the cache directory; during a hand-over the old
+instance keeps it after `ready`, answering every call `UNAVAILABLE`, until the new one, which binds
+right after the hand-over's conversation, renames its own socket over the path, and the new one's
+calls wait up to 4 s for the lock. A Mac's file
 (`macos/tierstore.toml`) has the entry with its own paths. What the provider does, and what each of
 its answers means to a job, is in `crates/tierstore/docs/operations.md`, "The mount provider".
 

@@ -57,7 +57,7 @@ What they do not count:
 - A fill that the file system asks of the cache (see [operations](operations.md#fills-for-the-file-system)), in this process, is counted as any fill is: in `fills_total`, in `fill_failures_total` under its reason, in `fills_skipped_total` when it finds no room, and in `upstream_reads_total` and `upstream_bytes_read_total`. It is a read of no client, so it counts no hit, miss or bytes served.
 - A key the cache is not set to keep (outside every keep policy, or under a reserved prefix) is passed through to the upstream. It counts bytes under `bytes_served_upstream` and is neither a hit nor a miss.
 - A miss counts once for each reader. Readers that share one fill each count a miss, and the fill counts once.
-- A GET of the S3 front of a key that is not held counts its miss before its one GET of the upstream, whatever the upstream answers. A ranged GET of an object over the whole-object limit is passed through: it fills nothing and counts bytes under `bytes_served_upstream`. Any other GET of a key that is not held counts its miss before the fill starts, so a failed fill still shows as a miss. A file that could not be read from disk is a miss on the paths that count one.
+- A GET of the S3 front of a key that is not held counts its miss before its one GET of the upstream, whatever the upstream answers. A ranged GET that misses counts bytes under `bytes_served_upstream` and keeps its range in a partial entry, whose cells around it are filled after the answer (all of an object up to the whole-object limit): that fill counts under `extent_fills_total` and `extent_fill_bytes_total`, not `fills_total`. A later ranged GET whose first byte the entry holds is a hit. Any other GET of a key that is not held counts its miss before the fill starts, so a failed fill still shows as a miss. A file that could not be read from disk is a miss on the paths that count one.
 - A range past the end of an object the cache holds is an error of the client: it is neither a hit nor a miss.
 - A GET of the S3 front of a key the upstream does not have counts a miss: the miss is counted before the GET that answers 404. (Of `get_stream`, the OCI front's read, a ranged GET whose size HEAD fails counts none.)
 - Bytes are counted when the cache hands them to the front, so a client that disconnects while they are sent still has them counted.
@@ -577,6 +577,29 @@ tierstore_blocking_calls_waiting > 0
 tierstore_blocking_calls_running >= tierstore_blocking_calls_limit
 ```
 
+### The requests of the stores
+
+A storage node (one with a proxy) times every request its S3 client sends to each of its stores,
+from just before the request is signed until its answer's headers arrive, by store and operation:
+a request sent again after a failed one, a refused one and a CreateSession of a directory bucket
+of S3 Express One Zone each count once. A store that is not over S3 shows every series at zero.
+The family is on every process with a proxy (every `tierstore` binary is built with S3 stores), with a `# TYPE` line. It does not count the requests
+of a build node's cache to its upstream, nor those of a process with no proxy.
+
+| name | type | labels | what it says |
+|---|---|---|---|
+| `tierstore_store_request_seconds` | histogram | `tier`: `hot`, `cold`, `marks` (the marks bucket of the hot store, shown only when the proxy has one); `op`: `get`, `head`, `put`, `copy`, `delete`, `list`, `multipart` (every call of a multipart upload), `session` (a CreateSession); `le` on `_bucket`: 0.001, 0.002, 0.003, 0.005, 0.007, 0.01, 0.015, 0.02, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, `+Inf` | one sample per request a store sent: the seconds from its signing to its answer's headers, whatever the answer |
+| `tierstore_store_request_seconds_bucket` | counter | `tier`, `op`, `le` | the requests at or under `le` seconds |
+| `tierstore_store_request_seconds_sum` | counter | `tier`, `op` | their seconds |
+| `tierstore_store_request_seconds_count` | counter | `tier`, `op` | the requests |
+
+The median and the 99th percentile of a GET of the hot store over five minutes:
+
+```promql
+histogram_quantile(0.5, sum by (le) (rate(tierstore_store_request_seconds_bucket{tier="hot",op="get"}[5m])))
+histogram_quantile(0.99, sum by (le) (rate(tierstore_store_request_seconds_bucket{tier="hot",op="get"}[5m])))
+```
+
 ### The process
 
 The `/metricz` of the `tierstore` binary has the process's own figures, after the families of
@@ -795,7 +818,7 @@ provider.
 
 | name | type | labels | what it says |
 |---|---|---|---|
-| `tierstore_provider_unavailable_total` | counter | `reason`: `no_fs`, `not_ready`, `not_prepared_here`, `tree_gone`, `read_failed`, `store_failed`, `not_released` | the provider's answers `UNAVAILABLE`: a `Prepare` or `Mount` of a provider whose mount no process serves (`no_fs`; a file with a mount provider and no `fs` interface is refused at load, so a node that started does not count it); a `Mount` whose tree was not placed within its wait (`not_ready`), of a source this process has no preparation and finds no placement of, as after a restart between the agent's `Prepare` and `Mount` (`not_prepared_here`), whose placement ended without a release (`tree_gone`), whose preparation could not read the tree's sidecar or list (`read_failed`) or whose tree the store could not make now, such as at `trees.max_placements` (`store_failed`); a `Release` or `Sweep` whose placement the store could not remove now (`not_released`). A `Prepare` refused at `trees.max_sources` is counted in `tierstore_provider_prepare_refused_total` instead |
+| `tierstore_provider_unavailable_total` | counter | `reason`: `no_fs`, `not_ready`, `not_prepared_here`, `tree_gone`, `read_failed`, `store_failed`, `not_released` | the provider's answers `UNAVAILABLE`: a `Prepare` or `Mount` of a provider whose mount no process serves (`no_fs`; a file with a mount provider and no `fs` interface is refused at load, so a node that started does not count it); a `Mount` whose tree was not placed within its wait, or a call during a live update asked of the instance that handed the node over or of a successor that did not take the cache's write role within the call's wait (`not_ready`), of a source this process has no preparation and finds no placement of, as after a restart between the agent's `Prepare` and `Mount` (`not_prepared_here`), whose placement ended without a release (`tree_gone`), whose preparation could not read the tree's sidecar or list (`read_failed`) or whose tree the store could not make now, such as at `trees.max_placements` (`store_failed`); a `Release` or `Sweep` whose placement the store could not remove now (`not_released`). A `Prepare` refused at `trees.max_sources` is counted in `tierstore_provider_prepare_refused_total` instead |
 
 What it does not count: a start the agent fails on its own look at the directory the provider
 answered (the agent's failure text says so), and the waits a `Mount` ends with its directory.

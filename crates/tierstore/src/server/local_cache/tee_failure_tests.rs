@@ -70,7 +70,7 @@ fn breaking(name: &str) -> (Tee, Arc<Breaking>) {
         writes: AtomicBool::new(false),
         ends: AtomicBool::new(false),
     });
-    let tee = Tee::on(name, |_| {}, Some(disk.clone()));
+    let tee = Tee::on(name, |_| {}, Some(disk.clone()), false);
     (tee, disk)
 }
 
@@ -222,9 +222,10 @@ async fn an_empty_body_that_does_not_hash_to_its_name_is_refused() {
 }
 
 // Catches: a range from the start of an empty object (no byte to give) keeping a copy or the
-// key's place; and a range of a large object, not from its start, filling it.
+// key's place; and a range of a large object, not from its start, filling more than the cell it
+// touches (here all of the object) or fetching a byte twice.
 #[tokio::test]
-async fn ranges_that_fill_nothing_leave_nothing() {
+async fn a_range_of_an_empty_object_keeps_nothing_and_one_of_a_large_object_its_cell() {
     let tee = Tee::with("tee-ranges-nothing", |config| config.whole_limit = 1000);
     tee.put("cas/b/empty", b"").await;
     let opened = tee.cache.open_read("cas/b/empty", span(0, 100)).await;
@@ -235,7 +236,12 @@ async fn ranges_that_fill_nothing_leave_nothing() {
     let opened = tee.cache.open_read("cas/b/large", span(100, 100)).await;
     let got = drain(opened.unwrap().body).await.unwrap().concat();
     assert_eq!(got, &pattern(2000)[100..200]);
+    until("the cell was filled", || {
+        tee.cache.held() == (2000, 1) && tee.cache.extents_held() == (0, 0)
+    })
+    .await;
     tee.settled().await;
-    assert_eq!(tee.upstream.calls(Op::Get), 2);
-    assert_eq!(tee.cache.held(), (0, 0));
+    // The empty object's GET, the range's, and the two of the bytes around the range.
+    assert_eq!(tee.upstream.calls(Op::Get), 4);
+    assert_eq!(read(&tee.counters().upstream_bytes_read), 2000);
 }

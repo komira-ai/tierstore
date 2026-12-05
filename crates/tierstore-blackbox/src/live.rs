@@ -11,7 +11,9 @@
 //! (`Setup::switching`): the one node file, with a fixed port for the S3 front and a hand-over
 //! socket, and for each unit a notify socket with a descriptor store, as systemd gives it
 //! ([`crate::manager`]). A unit is started with the descriptor its store holds, and [`Rig::switch`]
-//! does what an update, a restart, a crash or hostkeeper's force does to the two units.
+//! does what an update, a restart, a crash or hostkeeper's force does to the two units. Both units
+//! run the one command, or, for a switch between two binaries ([`Live::start_two`]), unit `a` the
+//! first and unit `b` the second.
 
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -135,6 +137,8 @@ pub struct Live {
     paths: Paths,
     file: PathBuf,
     command: NodeCommand,
+    /// The command of unit `b` when it is not `command` ([`Live::start_two`]).
+    to: Option<NodeCommand>,
     units: [Unit; 2],
     current: usize,
     metrics: String,
@@ -147,6 +151,9 @@ pub struct Live {
     provides: bool,
     socket_wait: Duration,
     handover_wait: Duration,
+    /// The hand-over under way ([`Rig::begin_hand_over`]): when it began, on the rig's clock, and
+    /// what came of the other instance's start.
+    handing: Option<(Duration, String)>,
     clock: Stopwatch,
 }
 
@@ -156,6 +163,29 @@ impl Live {
     /// # Errors
     /// What did not start, and why.
     pub async fn start(setup: Setup, command: NodeCommand) -> Result<Self, String> {
+        Self::start_with(setup, command, None).await
+    }
+
+    /// Starts the upstream and the node of `setup` as [`Live::start`] does, for a switch between
+    /// two binaries: unit `a` by `from` at each of its starts, unit `b` by `to` at each of its own.
+    ///
+    /// # Errors
+    /// What did not start, and why.
+    pub async fn start_two(
+        setup: Setup,
+        from: NodeCommand,
+        to: NodeCommand,
+    ) -> Result<Self, String> {
+        Self::start_with(setup, from, Some(to)).await
+    }
+
+    /// Starts the upstream and the node of `setup`, unit `a` by `command`, unit `b` by `to` or else
+    /// by `command`.
+    async fn start_with(
+        setup: Setup,
+        command: NodeCommand,
+        to: Option<NodeCommand>,
+    ) -> Result<Self, String> {
         let clock = Stopwatch::start();
         let paths = Paths::of(&setup.dir);
         std::fs::create_dir_all(&paths.logs)
@@ -198,6 +228,7 @@ impl Live {
             paths,
             file,
             command,
+            to,
             units,
             current: 0,
             metrics: String::new(),
@@ -209,6 +240,7 @@ impl Live {
             provides: setup.fs,
             socket_wait: setup.socket_wait,
             handover_wait: setup.handover_wait,
+            handing: None,
             clock,
         };
         live.start_node().await?;
@@ -225,10 +257,13 @@ impl Live {
         self.provider_up().await
     }
 
-    /// The command and the standard input that start the unit `which`: with the descriptor its
-    /// store holds, when it has a manager.
+    /// The command and the standard input that start the unit `which` (unit `b` by `to`, when the
+    /// rig has it): with the descriptor its store holds, when it has a manager.
     fn launch(&self, which: usize) -> Result<(Command, Stdio), String> {
-        let command = (self.command)(&self.file);
+        let command = match (&self.to, which) {
+            (Some(to), 1) => to(&self.file),
+            _ => (self.command)(&self.file),
+        };
         let unit = &self.units[which];
         let Some(manager) = &unit.manager else {
             return Ok((command, Stdio::null()));
@@ -330,42 +365,66 @@ impl Live {
     }
 
     /// The hand-over of the update hook: the other unit started while the live one runs, and the
-    /// live one exits by itself with status 0.
+    /// live one exits by itself with status 0, looked at between pauses of the runtime.
     async fn hand_over(&mut self) -> Result<String, String> {
-        let (live, other) = (self.current, 1 - self.current);
+        self.begin_hand_over().await?;
+        loop {
+            if let Some(ended) = self.hand_over_ended().await {
+                return ended;
+            }
+            tokio::time::sleep(SOCKET_LOOK).await;
+        }
+    }
+
+    /// The other unit started while the live one runs ([`Rig::begin_hand_over`]).
+    async fn begin(&mut self) -> Result<String, String> {
+        let other = 1 - self.current;
         if self.units[other].runs() {
             return Err(format!("{} runs already", self.units[other].name));
         }
         let started = self.start_units(&[other])?;
         let said = (self.adopt(started).into_iter()).collect::<Result<Vec<_>, _>>()?;
+        let said = said.join("; ");
+        self.handing = Some((self.clock.elapsed(), said.clone()));
+        Ok(said)
+    }
+
+    /// The end of the hand-over [`Live::begin`] began ([`Rig::hand_over_ended`]).
+    async fn ended(&mut self) -> Option<Result<String, String>> {
+        let (since, said) = self.handing.clone()?;
+        let live = self.current;
         let name = self.units[live].name.clone();
-        let process = (self.units[live].process.as_mut()).ok_or("the live unit has no process")?;
-        // Looked at between pauses of the runtime, so that the rest of the case runs meanwhile.
-        let since = self.clock.elapsed();
-        let ended = loop {
-            let ended = process.ended();
-            if ended.is_some() || self.clock.elapsed().saturating_sub(since) >= self.handover_wait {
-                break ended;
-            }
-            tokio::time::sleep(SOCKET_LOOK).await;
-        };
-        match ended {
+        let ended = match self.units[live].process.as_mut() {
+            Some(process) => process.ended(),
             None => {
-                return Err(format!(
-                    "{name} did not exit by itself within {:?}",
-                    self.handover_wait
-                ));
+                self.handing = None;
+                return Some(Err("the live unit has no process".to_owned()));
             }
+        };
+        let waited = self.clock.elapsed().saturating_sub(since);
+        let status = match ended {
+            None if waited < self.handover_wait => return None,
+            None => Err(format!(
+                "{name} did not exit by itself within {:?}",
+                self.handover_wait
+            )),
             Some(status) if !status.success() => {
-                return Err(format!("{name} ended {status} after the hand-over"));
+                Err(format!("{name} ended {status} after the hand-over"))
             }
-            Some(_) => {}
+            Some(_) => Ok(()),
+        };
+        self.handing = None;
+        if let Err(why) = status {
+            return Some(Err(why));
         }
         self.units[live].process = None;
         self.clear_store(live);
-        self.current = other;
-        self.provider_up().await?;
-        Ok(format!("{}; {name} exited 0 by itself", said.join("; ")))
+        self.current = 1 - live;
+        Some(
+            self.provider_up()
+                .await
+                .map(|()| format!("{said}; {name} exited 0 by itself")),
+        )
     }
 
     /// `systemctl restart` or a crash and its restart: the live unit ended (by SIGTERM and a wait,
@@ -654,6 +713,22 @@ impl Rig for Live {
             .ok_or("the node is not running")?;
         node.kill().map_err(|e| e.to_string())?;
         self.start_node().await
+    }
+
+    async fn begin_hand_over(&mut self) -> Result<String, String> {
+        self.begin().await
+    }
+
+    async fn hand_over_ended(&mut self) -> Option<Result<String, String>> {
+        let ended = self.ended().await;
+        if ended.is_some() {
+            self.settle();
+        }
+        ended
+    }
+
+    fn socket_listens(&mut self) -> bool {
+        std::os::unix::net::UnixStream::connect(&self.paths.socket).is_ok()
     }
 
     async fn switch(&mut self, how: Switch) -> Result<String, String> {

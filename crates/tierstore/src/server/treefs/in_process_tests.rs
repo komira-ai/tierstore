@@ -25,6 +25,8 @@ use crate::{Backend as _, Clock, Op, TreeDigest};
 
 #[path = "in_process_fill_tests.rs"]
 mod fill_words;
+#[path = "in_process_handover_tests.rs"]
+mod handover;
 #[path = "in_process_mount_tests.rs"]
 mod mount;
 

@@ -44,10 +44,17 @@ async fn the_chunks_waiting_given_are_how_many_chunks_wait_for_the_request() {
 /// channel of the bodies is never made with a depth of zero, which it refuses.
 #[test]
 fn a_depth_of_zero_chunks_waiting_is_one() {
-    let config = S3Config {
+    let backend = S3Backend::new(config_of("tierstore-test")).unwrap();
+    assert_eq!(backend.chunks_waiting, CHUNKS_WAITING);
+    assert_eq!(backend.with_chunks_waiting(0).chunks_waiting, 1);
+}
+
+/// A configuration of `bucket` on a local address nothing is sent to.
+fn config_of(bucket: &str) -> S3Config {
+    S3Config {
         endpoint: "http://127.0.0.1:9".to_owned(),
         region: "us-east-1".to_owned(),
-        bucket: "tierstore-test".to_owned(),
+        bucket: bucket.to_owned(),
         addressing: Addressing::Auto,
         ca_pem: None,
         credentials: Credentials::new("k", "s"),
@@ -55,10 +62,22 @@ fn a_depth_of_zero_chunks_waiting_is_one() {
         connect_timeout: std::time::Duration::from_secs(1),
         request_timeout: std::time::Duration::from_secs(1),
         min_body_rate: None,
-    };
-    let backend = S3Backend::new(config).unwrap();
-    assert_eq!(backend.chunks_waiting, CHUNKS_WAITING);
-    assert_eq!(backend.with_chunks_waiting(0).chunks_waiting, 1);
+    }
+}
+
+// Catches: a directory bucket of S3 Express One Zone, whose tags are random, said to have MD5 tags;
+// and a bucket that only names `x-s3` elsewhere than as the suffix taken for one.
+#[test]
+fn only_a_directory_bucket_says_its_tags_are_not_md5() {
+    for (bucket, md5) in [
+        ("tierstore-test", true),
+        ("hot--use1-az4--x-s3", false),
+        ("x-s3--hot", true),
+        ("hot-x-s3", true),
+    ] {
+        let backend = S3Backend::new(config_of(bucket)).unwrap();
+        assert_eq!(backend.tags_are_md5(), md5, "{bucket}");
+    }
 }
 
 /// Asserts that each answer of the client is the error of this crate the trait documents
