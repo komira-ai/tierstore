@@ -1,8 +1,8 @@
 use super::{commit_current, gauge, render};
 
 // The global allocator of this test binary is mimalloc, the node's, behind the counters of
-// `server::allocations_testing` (a program has one global allocator only); the macro the node's
-// binaries install it with is invoked by `tests/heap_returns_memory.rs`.
+// `server::allocations_testing` (a program has one global allocator only); the node's two
+// binaries install it with the macro `tierstore::global_allocator!`.
 
 /// The committed bytes mimalloc reports now, read through the gauge's own path.
 fn committed_now() -> u64 {
