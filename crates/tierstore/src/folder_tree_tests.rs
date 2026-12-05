@@ -340,6 +340,13 @@ fn a_socket_is_refused_naming_its_path() {
     );
 }
 
+/// Asserts the words of the refusal of a device, which a test cannot make without root: the kind
+/// of `/dev/null`, read and not opened, is `a device`. Catches a device named as another kind.
+#[test]
+fn a_device_is_named_a_device() {
+    assert_eq!(testing::kind(Path::new("/dev/null")).unwrap(), "a device");
+}
+
 /// Asserts that a name that is not UTF-8, and a link whose target is not UTF-8, are refused,
 /// naming the path. Catches a name or target made lossy, which would name another file. Linux
 /// only: the file systems of macOS refuse to make a name that is not UTF-8.

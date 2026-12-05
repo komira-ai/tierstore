@@ -18,7 +18,9 @@
 //! (bytewise), end to end, each distinct content once; a pack ends after a file whose path's
 //! SHA-256, its first 8 bytes read as a big-endian number, is below 2^64 × size / 8 MiB, and
 //! before a file that would take it over 32 MiB. A pack is the object `<folder>l/<sha256 of the
-//! pack>`. These numbers decide the keys, so the id; they are constants, not settings.
+//! pack>`. A file whose bytes are already in a pack of the tree (a copy, a hard link) points at
+//! them, adds nothing to the open pack and does not end it. These numbers decide the keys, so the
+//! id; they are constants, not settings.
 //!
 //! Each file is read with no more than [`READ_BYTES`] of it in memory at a time. A small file
 //! whose bytes are not yet in a pack is read twice: once for its SHA-256, which says whether it is
@@ -697,6 +699,12 @@ pub(crate) mod testing {
     /// [`name_of`] of the entry at `disk`.
     pub(crate) fn name(disk: &Path, name: &OsStr) -> Result<String, FolderTreeError> {
         name_of(disk, name).map(str::to_owned)
+    }
+
+    /// [`special`]'s words for the kind of the entry at `disk`, not followed.
+    pub(crate) fn kind(disk: &Path) -> Result<&'static str, FolderTreeError> {
+        let meta = fs::symlink_metadata(disk).map_err(cannot_read(disk))?;
+        Ok(special(&meta.file_type()))
     }
 
     /// [`target_of`] of the link at `disk`.
