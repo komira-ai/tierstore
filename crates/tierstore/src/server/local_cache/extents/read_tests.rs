@@ -203,6 +203,28 @@ async fn reads_the_entry_does_not_serve_go_to_the_upstream() {
     assert_eq!(read(&aged.cache.counters().hits), 0);
 }
 
+/// Asserts that whether an entry by extents serves a range of its pack is the pack key's own
+/// setting: with `0s` on another policy's prefix only, a range the entry holds is a hit with no
+/// GET upstream, and with `0s` on the pack's policy it is not (the entry has no age to check).
+#[tokio::test]
+async fn an_entry_serves_a_range_unless_the_pack_key_itself_is_checked() {
+    for (checked, prefix) in [(false, "tools/"), (true, "cas/")] {
+        let rig = Rig::with(&format!("tsext-read-policy-{checked}"), |config| {
+            config.policies.push(("tools/".to_owned(), true));
+            config.revalidate_prefixes = vec![(prefix.to_owned(), Duration::ZERO)];
+        });
+        let pack = pack_in(&rig).await;
+        fill(&rig, &pack, 1000, 3000).await.unwrap();
+        let gets = rig.calls(Op::Get);
+        let range = Some(ByteRange::new(1200, 300));
+        let got = rig.cache.get(&pack.key, range).await.unwrap();
+        assert_eq!(got, pack.bytes()[1200..1500], "{prefix}");
+        assert_eq!(rig.calls(Op::Get) > gets, checked, "{prefix}");
+        let hits = read(&rig.cache.counters().hits);
+        assert_eq!(hits, u64::from(!checked), "{prefix}");
+    }
+}
+
 /// Asserts that an entry whose file was removed from under the cache is dropped by the read that
 /// finds it, which is then a miss that gives the true bytes.
 #[tokio::test]
@@ -241,7 +263,11 @@ async fn a_read_that_finds_the_file_gone_keeps_an_entry_made_again_meanwhile() {
         ..Trace::default()
     });
     let range = Some(ByteRange::new(1200, 300));
-    let opened = rig.cache.inner.open_kept(&name, range, true).await;
+    let opened = rig
+        .cache
+        .inner
+        .open_kept(&pack.key, &name, range, true)
+        .await;
     assert!(opened.unwrap().is_none());
     rig.cache.inner.set_trace(Trace::default());
     assert_eq!(rig.cache.extents_held(), (1, 2000));

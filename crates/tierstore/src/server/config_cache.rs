@@ -218,7 +218,8 @@ pub(super) struct LocalCacheTable {
     pub forget_limit: Option<u32>,
     /// How old a hit may be, since it was filled or last checked, before it is checked against
     /// the upstream with one HEAD, such as `1h` (left out: never, a hit is served from the disk
-    /// until the entry is evicted; `0s` checks every hit).
+    /// until the entry is evicted; `0s` checks every hit), for a key whose `[[policy]]` has no
+    /// `revalidate_after` of its own. An object named by its hash is never checked.
     #[serde(default)]
     pub revalidate_after: Option<Dur>,
     /// Whether a create-only put asks the upstream for the key before it reads the body (left
@@ -418,6 +419,10 @@ impl CachePart {
             .collect();
         check_outbox(&table)?;
         cache.revalidate_after = table.revalidate_after.map(|after| after.0);
+        cache.revalidate_prefixes = policy
+            .iter()
+            .filter_map(|policy| Some((policy.prefix.clone(), policy.revalidate_after?.0)))
+            .collect();
         cache.head_before_put = table.head_before_put;
         config_cache_tuning::apply(&table, &mut cache)?;
         let scrub_min_round = duration(table.scrub_min_round, SCRUB_MIN_ROUND);
