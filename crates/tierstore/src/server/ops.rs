@@ -1,6 +1,5 @@
 //! The S3 operations: each is calls to the backend and the answer S3 gives.
 
-use std::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -9,7 +8,6 @@ use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::http::request::Parts;
 use hyper::{Method, StatusCode};
 use objstore_s3::key_rules;
-use tokio::task::JoinError;
 
 use crate::journal::is_reserved;
 use crate::{Error, Meta, Opened, PutAnswer, PutKind, ReadBody, Span, Window};
@@ -18,6 +16,7 @@ use super::Server;
 use super::bucket;
 use super::chunked::Framing;
 use super::delete_objects::DELETE_BODY_LIMIT;
+use super::detached::{detached, joined};
 use super::handover::hand_over;
 use super::list_token;
 use super::listing::{self, Start, UploadsNext};
@@ -43,6 +42,8 @@ mod copy_scoped_tests;
 #[cfg(test)]
 mod copy_tests;
 mod landed;
+#[cfg(test)]
+mod pins_keys_tests;
 pub(super) mod placed;
 #[cfg(test)]
 mod placed_tests;
@@ -369,29 +370,6 @@ fn conditional(parts: &Parts, key: &str, meta: &Meta) -> Result<Option<Answer>, 
     Ok(None)
 }
 
-/// Runs a call that changes the store to its end on a task of its own. The server drops the
-/// future of a request when the client goes away, and a delete dropped after it removed the
-/// object from one tier would leave it in the other. The completion of a multipart upload is
-/// carried to its end too, so that the parts it joins are not left half joined. (A put does
-/// the same on its own, see `put_streamed`.)
-pub(super) async fn detached<T, F>(call: F) -> Result<T, Error>
-where
-    T: Send + 'static,
-    F: Future<Output = Result<T, Error>> + Send + 'static,
-{
-    joined(tokio::spawn(call).await)
-}
-
-/// What a call run on a task of its own came to: its result, or, if the task panicked or was
-/// cancelled, a failure of the call.
-fn joined<T>(done: Result<Result<T, Error>, JoinError>) -> Result<T, Error> {
-    done.unwrap_or_else(|lost| {
-        Err(Error::Other(format!(
-            "a call to the backend did not finish: {lost}"
-        )))
-    })
-}
-
 /// Whether a put only creates: it has no `If-Match`, and its `If-None-Match` is absent or `*`
 /// (the rule of a scoped key). Which puts stream their body, and how, is decided by
 /// [`conditional::streamed`].
@@ -605,6 +583,9 @@ impl Server {
         }
     }
 
+    /// HeadObject: the headers a GET of the object answers with (its metadata, its length and the
+    /// `response-*` overrides) and no body, after the conditions of the request, judged as a GET's
+    /// are. A key under a tree placement is answered from its tree.
     async fn head_object(
         &self,
         parts: &Parts,
@@ -712,10 +693,13 @@ impl Server {
         Ok(landed::answer_put(self.backend.as_ref(), key, answered).await)
     }
 
+    /// DeleteObject: the backend removes the key, and the answer is 204 No Content. The call is
+    /// carried to its end on a task of its own (see [`detached`]).
     async fn delete_object(&self, key: &str) -> Result<Answer, S3Error> {
         refuse_reserved(key)?;
+        let slot = self.detached_slot()?;
         let (backend, key) = (Arc::clone(&self.backend), key.to_owned());
-        let deleted = detached(async move { backend.delete(&key).await }).await;
+        let deleted = detached(slot, async move { backend.delete(&key).await }).await;
         deleted.map_err(S3Error::from)?;
         Ok(answer(StatusCode::NO_CONTENT, &[], Bytes::new()))
     }
@@ -910,6 +894,8 @@ impl Server {
         Ok(xml_answer(StatusCode::OK, listing.to_xml()))
     }
 
+    /// CreateMultipartUpload: the backend makes an upload of the key, and the answer gives its id
+    /// in the XML of the S3 API. A key the front does not store is refused before.
     async fn start_upload(&self, key: &str) -> Result<Answer, S3Error> {
         refuse_reserved(key)?;
         refuse_unstorable(key)?;
@@ -954,6 +940,8 @@ impl Server {
         Ok(answer(StatusCode::OK, &headers, Bytes::new()))
     }
 
+    /// AbortMultipartUpload: the backend drops the upload that `uploadId` names, and the answer is
+    /// 204 No Content.
     async fn abort_upload(&self, query: &Query, key: &str) -> Result<Answer, S3Error> {
         refuse_reserved(key)?;
         let id = query.get("uploadId").unwrap_or_default();

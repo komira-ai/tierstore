@@ -52,10 +52,10 @@ use futures::{StreamExt as _, TryStreamExt as _, stream};
 use hyper::StatusCode;
 use hyper::header::HeaderMap;
 use hyper::http::request::Parts;
-use tokio::sync::OwnedSemaphorePermit;
 
 use super::{PART_LIMIT, Writes, detached, refuse_reserved, refuse_unstorable, upload_error};
 use crate::server::Server;
+use crate::server::admission::Slot;
 use crate::server::reply::{Answer, S3Error, xml_answer};
 use crate::server::request::{Query, decode, header};
 use crate::server::time::parse_http_date;
@@ -246,7 +246,7 @@ struct ObjectCopy {
 impl ObjectCopy {
     /// Makes the copy: by the store when it makes it, otherwise by a read and a put, holding the
     /// permit of a put while it writes. Gives what the copy made.
-    async fn run(self, _permit: OwnedSemaphorePermit) -> Result<PutAnswer, Error> {
+    async fn run(self, _permit: Slot) -> Result<PutAnswer, Error> {
         let (backend, size) = (&self.backend, self.meta.size);
         if self.replaces {
             let copy = StoreCopy {
@@ -327,6 +327,7 @@ impl Server {
         if !holds(&conditions, &meta) {
             return Err(S3Error::from(Error::PreconditionFailed(from)));
         }
+        let slot = self.detached_slot()?;
         let permit = self.permit().await?;
         let copy = ObjectCopy {
             backend: Arc::clone(&self.backend),
@@ -336,7 +337,7 @@ impl Server {
             key: key.to_owned(),
             replaces,
         };
-        let made = detached(copy.run(permit)).await?;
+        let made = detached(slot, copy.run(permit)).await?;
         Ok(self.copied("CopyObjectResult", &made))
     }
 

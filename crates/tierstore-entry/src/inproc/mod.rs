@@ -1,15 +1,20 @@
 //! The in-process entry store (5.6; task T-M1): the store of macOS, where the NFS server runs
 //! inside the tierstore process, so an entry needs no state memfd, no counter memfd and no
-//! descriptor passing. It builds and runs on Linux too, where its tests and the `EntryStore`
-//! conformance suite run it (section 14: the suite "passes on the memfd implementation (Linux)
-//! and the in-process implementation (macOS path)").
+//! descriptor passing; and, on Linux, the store of the tierstore daemon's own read path, whose
+//! entries are also served to the mounts of the same process through the mount protocol: there
+//! an entry keeps its cells in a sealed state memfd and passes it, with a read-only descriptor of
+//! its data file ([`InProcEntry`]; 5.1, 5.4), and keeps the journal replay the Linux
+//! `FileEntryStore` lacks. Its tests and the `EntryStore` conformance suite run on Linux too
+//! (section 14: the suite "passes on the memfd implementation (Linux) and the in-process
+//! implementation (macOS path)").
 //!
 //! - [`InProcStore`]: one entry per pack under the same layout as the Linux store
 //!   (`<cache>/packs-v2/aa/bb/<hash>.pack`, with the journal `.jnl` and the snapshot `.meta`
 //!   beside it), each data file sparse and held under `flock(LOCK_EX)` by the store that opened
 //!   it (7). Whether eviction may punch is probed once per store ([`punches_inside_a_file`]).
-//! - [`InProcEntry`]: the cells of one pack as `SeqCst` atomics with the CAS rules of section 2,
-//!   a reader counter per 16-cell group, holds and the regions of attached holders; its journal,
+//! - [`InProcEntry`]: the cells of one pack as `SeqCst` atomics with the CAS rules of section 2
+//!   (in the sealed state memfd on Linux, on the heap on macOS), a reader counter per 16-cell
+//!   group, holds and the regions of attached holders; its journal,
 //!   snapshot, restart, `boot_id` and `recheck` are `tierstore-journal`'s, the shared code of
 //!   5.6 (e). An entry opened again after a crash comes back from its journal: `present` in the
 //!   same boot, `recheck` in another or with no boot id.
@@ -30,6 +35,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+mod cells;
 mod entry;
 mod read;
 mod store;

@@ -21,13 +21,17 @@ use tokio::sync::{Semaphore, watch};
 use super::missing::Missing;
 use super::names::{SourceId, check_name, source_of};
 use super::prepare::{Job, run};
+use super::serving::{Mounted, mounted, released as forget_served};
 use super::timings::{Kept, Timings, keep, kept};
 use super::{MOUNT_WAIT, NOT_PREPARED_HERE, ProviderError, ProviderFlags};
 use crate::server::local_cache::trees::{LifeError, PlacementId, PreparePrefetch, TreeStore};
 use crate::server::local_cache::{
     LocalCache, Preparations, ProviderLimits, QueuedReads, Unavailable,
 };
-use crate::{MAX_TREE_LIST_BYTES, TreeDigest, tree_list_digest};
+use crate::{MAX_TREE_LIST_BYTES, TreeDigest};
+
+/// What a `Mount` of a source whose tree is lost says after the cause.
+pub(super) const LOST: &str = "the tree's packs could not be read: it is being prepared again";
 
 /// Where the preparation of a source is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -264,11 +268,12 @@ impl Provider {
         mode: i32,
     ) -> Result<(), ProviderError> {
         let id = SourceId::of(source)?;
-        let digest = tree_list_digest(reference).ok_or_else(|| {
-            ProviderError::Invalid(
-                "the ref is not the key of a tree list: cas/l/ and 64 lowercase hex digits"
-                    .to_owned(),
-            )
+        let content = &self.shared.cache.config().content_addressed;
+        let digest = content.digest_of(reference).ok_or_else(|| {
+            ProviderError::Invalid(format!(
+                "the ref is not the key of a tree list: {} and 64 lowercase hex digits",
+                content.objects()
+            ))
         })?;
         if !matches!(
             MountMode::try_from(mode),
@@ -318,7 +323,9 @@ impl Provider {
     pub(super) fn hold(&self, id: SourceId, key: &str) -> (Job, watch::Receiver<Stage>) {
         let held = Held {
             key: key.to_owned(),
-            digest: tree_list_digest(key).expect("a list key"),
+            digest: (self.shared.cache.config().content_addressed)
+                .digest_of(key)
+                .expect("a list key"),
             stage: Arc::new(watch::channel(Stage::Preparing).0),
             released: Arc::new(AtomicBool::new(false)),
             timings: Kept::default(),
@@ -385,7 +392,7 @@ impl Provider {
         let id = SourceId::of(source)?;
         self.served()?;
         let path = self.shared.settings.mountpoint.join(id.path());
-        let (mut stage, timings) = {
+        let (mut stage, timings, digest) = {
             let sources = self.lock();
             let Some(held) = sources.get(&id) else {
                 let placed = self.placed_path(&id).ok_or_else(|| {
@@ -394,7 +401,11 @@ impl Provider {
                 return placed.map(|path| (path, None));
             };
             self.again_if_failed(&id, held);
-            (held.stage.subscribe(), Arc::clone(&held.timings))
+            (
+                held.stage.subscribe(),
+                Arc::clone(&held.timings),
+                held.digest,
+            )
         };
         let waited = tokio::time::timeout(
             self.shared.settings.mount_wait,
@@ -416,7 +427,19 @@ impl Provider {
                     "the tree is gone: it is being prepared again".to_owned(),
                 ))
             }
-            Stage::Preparing | Stage::Placed => Ok((path, kept(&timings))),
+            Stage::Preparing | Stage::Placed => match mounted(&self.shared, &id, &digest).await {
+                Mounted::Ready => Ok((path, kept(&timings))),
+                // The tree is lost (4.6), or its list is not its image: the source is prepared
+                // again, and the agent asks again.
+                Mounted::Again(reason, why) => {
+                    forget_served(&self.shared, &id);
+                    if let Some(held) = self.lock().get(&id) {
+                        self.start(&id, held);
+                    }
+                    Err(self.unavailable(reason, why))
+                }
+                Mounted::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),
+            },
             Stage::Refused(why) => Err(ProviderError::Refused(why)),
             Stage::Failed(why) => Err(self.unavailable(Unavailable::ReadFailed, why)),
             Stage::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),
@@ -466,11 +489,12 @@ impl Provider {
             self.shared.counts.set_sources(sources.len());
             held
         };
-        let mut released = false;
+        forget_served(&self.shared, id);
+        let mut was = false;
         if let Some(held) = held {
             held.released.store(true, Ordering::SeqCst);
             held.stage.send_replace(Stage::Released);
-            released = true;
+            was = true;
         }
         // After the flag: a preparation that places the tree after this lookup sees the flag and
         // releases the placement itself.
@@ -485,9 +509,9 @@ impl Provider {
                 let why = format!("the placement was not released: {why}");
                 return Err(self.unavailable(Unavailable::NotReleased, why));
             }
-            released = true;
+            was = true;
         }
-        Ok(released)
+        Ok(was)
     }
 
     /// The placement whose location is exactly the path of `id`.

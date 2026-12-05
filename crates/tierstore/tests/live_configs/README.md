@@ -50,3 +50,8 @@ the file is stated, so a copy that gains or loses a path fails the test that rea
 - `src/server/update_hook/config_hook/steps_tests/live_configs.rs`: the update of a release, and
   the config hook's switch from the layout before, on each copy, over the fake systemd and launchd
   of the hook's tests: each ends with the node serving its mount, or fails and rolls back.
+
+One file is read outside this crate: `crates/tierstore-blackbox`'s `tierstore-mac-check`, the
+check of the release's macOS build on a farm Mac (komira-ai/tierstore#643), starts the release's binary with `mac-build-node.toml` as its node file, compiled
+in: every path moved below the black-box job's directory, its sockets' places shortened, its fronts on ports of the system's choosing, and its upstream,
+proxy id, account and cache budget made the check's (`src/mac/node.rs` of that crate); a path it does not move fails the check.

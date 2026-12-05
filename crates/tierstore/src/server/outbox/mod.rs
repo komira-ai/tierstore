@@ -1,0 +1,127 @@
+//! The lane files of the outbox (`docs/design/ack-levels.md`, section 6; slice 1 of section 16):
+//! the record format, the lanes, the group commit, void records, and the replay with its cut
+//! rule. Nothing calls it yet: the server's write and read paths take it up in slice 5, so a
+//! policy or header asking `page` or `disk` is still refused or answered `hot`.
+//!
+//! - [`format`]: a record is a header, the body as chunks of up to 1 MiB with a CRC32C each, and
+//!   a trailer with the sequence number, the body's length and SHA-256, the outcome (`live` or
+//!   `void`) and a CRC32C of the header and the trailer (6.1; `docs/stored-formats.md`).
+//! - [`lanes::Lanes`]: a fixed number of lanes, one body written into each at a time; a writer waits for
+//!   a free lane. The sequence number is assigned as the trailer is written, so sequence order is
+//!   commit order. A lane moves to a new file past `lane_bytes`, and new files are made and their
+//!   names synced ahead of need.
+//! - [`commit::GroupCommit`]: a `page` record is answered once written; a `disk` record once a round of
+//!   the group commit synced its lane file. No timer: one round at a time, one `fdatasync` per
+//!   lane file written since the round before (6.2).
+//! - [`replay::replay`]: what a start finds, file by file, cut at the first bad record of each (6.4).
+//!
+//! The files are reached through [`files::LaneFiles`]: a directory of the local disk
+//! ([`files::DirLaneFiles`]), or in the tests `tierstore_journal::fake::MemFs`, which keeps the durable
+//! and the volatile bytes apart and can crash, tear or drop what was not synced.
+
+pub(crate) mod commit;
+#[cfg(test)]
+mod commit_tests;
+#[cfg(test)]
+mod crash_tests;
+#[cfg(test)]
+mod dir_files_tests;
+pub(crate) mod files;
+pub(crate) mod format;
+#[cfg(test)]
+mod format_tests;
+pub(crate) mod lanes;
+#[cfg(test)]
+mod lanes_tests;
+pub(crate) mod replay;
+#[cfg(test)]
+mod replay_tests;
+#[cfg(test)]
+mod testing;
+
+use std::io;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+
+use files::LaneName;
+use lanes::BodyFault;
+
+/// Why a call on the lanes failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LaneError {
+    /// A call on one lane file failed.
+    #[error("outbox: {op} of lane file {file}: {source}")]
+    File {
+        /// `create`, `read` or `write`.
+        op: &'static str,
+        /// The lane file.
+        file: LaneName,
+        /// What the file system answered.
+        source: io::Error,
+    },
+    /// The listing or the sync of the outbox directory failed.
+    #[error("outbox: the outbox directory: {source}")]
+    Dir {
+        /// What the file system answered.
+        source: io::Error,
+    },
+    /// A group commit's sync failed: this outbox takes no record until the process restarts.
+    #[error(
+        "outbox: the sync of lane file {file} failed ({cause}); the outbox takes no record until it restarts"
+    )]
+    SyncFailed {
+        /// The lane file whose sync failed first.
+        file: LaneName,
+        /// What the file system answered.
+        cause: String,
+    },
+    /// A record's key is empty.
+    #[error("outbox: a record's key is empty")]
+    EmptyKey,
+    /// A record's key is longer than the format holds.
+    #[error("outbox: a key of {0} bytes is longer than 1024")]
+    KeyTooLong(usize),
+    /// A record's order group is longer than the format holds.
+    #[error("outbox: an order group of {0} bytes is longer than 1024")]
+    GroupTooLong(usize),
+    /// A delete record was given a body.
+    #[error("outbox: a delete record has no body")]
+    DeleteBody,
+    /// A body is not of the length its request declared.
+    #[error("outbox: a body of {got} bytes where the request declared {declared}")]
+    Length {
+        /// The length the request declared.
+        declared: u64,
+        /// The bytes given, or the bytes the body would have with the last write.
+        got: u64,
+    },
+    /// The record ended, or an earlier write of it failed: it can only be given up.
+    #[error("outbox: the record has ended, or an earlier write of it failed")]
+    Failed,
+    /// A body read back does not check.
+    #[error("outbox: the body in lane file {file} at {offset}: {fault}")]
+    Body {
+        /// The lane file.
+        file: LaneName,
+        /// The offset of the frame or chunk that failed the check.
+        offset: u64,
+        /// The check that failed.
+        fault: BodyFault,
+    },
+}
+
+impl LaneError {
+    fn file(op: &'static str, file: LaneName, source: io::Error) -> Self {
+        Self::File { op, file, source }
+    }
+}
+
+/// Locks a mutex; a holder that panicked has failed its own caller, and the state it guards is
+/// whole between calls, so it is used as it is.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Waits on a condition variable, as [`lock`] takes a poisoned lock.
+fn wait<'a, T>(c: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    c.wait(g).unwrap_or_else(PoisonError::into_inner)
+}

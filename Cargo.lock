@@ -899,6 +899,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cty"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b365fabc795046672053e29c954733ec3b05e4be654ab130fe8f1f94d7051f35"
+
+[[package]]
 name = "dashmap"
 version = "6.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1817,6 +1823,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+ "cty",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1989,6 +2005,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
 ]
 
 [[package]]
@@ -2645,37 +2670,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "readbench"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "clap",
- "futures",
- "hex",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "ring",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "thiserror",
- "tierstore 0.3.0",
- "tierstore-budget",
- "tierstore-entry",
- "tierstore-fetch",
- "tierstore-fetch-api 0.1.0",
- "tierstore-format 0.1.0",
- "tierstore-hashpool",
- "tierstore-list 0.1.0",
- "tierstore-plan",
- "tierstore-testkit",
- "tokio",
-]
-
-[[package]]
 name = "redb"
 version = "4.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3250,23 +3244,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "storebench"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "bytes",
- "clap",
- "crc32c",
- "futures",
- "hex",
- "objstore-s3 0.1.0",
- "rustix",
- "serde",
- "serde_json",
- "thiserror",
- "tierstore-testkit",
- "tokio",
-]
+name = "stats_alloc"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c0e04424e733e69714ca1bbb9204c1a57f09f5493439520f9f68c132ad25eec"
 
 [[package]]
 name = "strsim"
@@ -3419,6 +3400,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "md-5",
+ "mimalloc",
  "nfsserve",
  "nix",
  "object_store",
@@ -3436,6 +3418,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "stats_alloc",
  "thiserror",
  "tierstore 0.3.0",
  "tierstore-budget",
@@ -3449,6 +3432,9 @@ dependencies = [
  "tierstore-journal",
  "tierstore-list 0.1.0",
  "tierstore-metrics",
+ "tierstore-mount-client 0.1.0",
+ "tierstore-mount-server",
+ "tierstore-plan",
  "tierstore-testkit",
  "tierstore-tree 0.1.0",
  "tierstore-trees-api 0.1.0",
@@ -3551,6 +3537,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
+ "futures",
  "hex",
  "http-body-util",
  "hyper",
@@ -3564,6 +3551,7 @@ dependencies = [
  "tierstore-testkit",
  "tierstore-trees-api 0.1.0",
  "tokio",
+ "toml",
  "tonic",
 ]
 
@@ -3601,6 +3589,21 @@ dependencies = [
  "tierstore-journal",
  "tierstore-testkit",
  "tokio",
+]
+
+[[package]]
+name = "tierstore-docgen"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "proc-macro2",
+ "prost-types",
+ "protox",
+ "syn 2.0.119",
+ "thiserror",
+ "tierstore 0.3.0",
+ "tierstore-testkit",
+ "toml",
 ]
 
 [[package]]
@@ -3876,6 +3879,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tierstore-node"
+version = "0.1.0"
+dependencies = [
+ "tierstore 0.3.0",
+]
+
+[[package]]
+name = "tierstore-outbox-index"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "tierstore-plan"
 version = "0.1.0"
 dependencies = [
@@ -3924,6 +3941,7 @@ dependencies = [
  "tierstore-entry",
  "tierstore-fetch-api 0.1.0",
  "tierstore-list 0.1.0",
+ "tierstore-metrics",
  "tierstore-mount-client 0.1.0",
  "tierstore-mount-server",
  "tierstore-testkit",

@@ -558,6 +558,34 @@ fn read_cell_returns_the_bytes_of_a_present_or_recheck_cell() {
     assert_eq!(e.read_cell(0).unwrap(), cell_bytes(4));
 }
 
+/// The default `read_cell_into` (the fake does not override it): the cell's bytes go to the
+/// start of the buffer, whatever it held, and their number is given; a buffer shorter than the
+/// cell is refused as an `InvalidInput` and left as it was, as is the buffer of a refused read.
+#[test]
+fn read_cell_into_puts_the_bytes_of_the_cell_in_the_buffer() {
+    let e = MemEntry::new(&spec("p", MIB as u64 + 10)).unwrap();
+    claim_publish(&e, 0, 4);
+    let mut buf = vec![1; MIB + 1];
+    assert_eq!(e.read_cell_into(0, &mut buf).unwrap(), MIB);
+    assert_eq!(buf[..MIB], cell_bytes(4)[..]);
+    assert_eq!(buf[MIB], 1);
+    let mut short = vec![1; MIB - 1];
+    let err = e.read_cell_into(0, &mut short).unwrap_err();
+    assert!(
+        matches!(&err, EntryError::Io { op: "read a cell into a buffer", source, .. }
+            if source.kind() == std::io::ErrorKind::InvalidInput
+                && source.to_string() == format!("the buffer is shorter than the cell's {MIB} bytes")),
+        "{err:?}"
+    );
+    assert_eq!(short, vec![1; MIB - 1]);
+    let err = e.read_cell_into(1, &mut buf).unwrap_err();
+    assert!(
+        matches!(&err, EntryError::NotReadable { cell: 1, .. }),
+        "{err:?}"
+    );
+    assert_eq!(buf[..MIB], cell_bytes(4)[..]);
+}
+
 #[test]
 fn read_cell_of_any_other_state_names_the_byte_it_saw() {
     let e = entry(5);

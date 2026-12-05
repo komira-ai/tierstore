@@ -90,6 +90,9 @@ use super::treefs::FsSettings;
 /// The only layout of the cache directory.
 const LAYOUT: &str = "digest-v1";
 
+/// The most `local_cache.read_buffers` may be: 65,536 buffers of a cell, 64 GiB.
+const MOST_READ_BUFFERS: u32 = 1 << 16;
+
 /// A rate in the file: a size and `/s`, such as `50MiB/s`, or `off` (which is 0 bytes a second).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Rate(pub u64);
@@ -152,6 +155,10 @@ pub(super) struct LocalCacheTable {
     /// The most create-only puts that are copied into the cache at once (1 to 64, default 8).
     #[serde(default)]
     pub max_concurrent_keeps: Option<u8>,
+    /// The buffers of the pool the S3 front reads the cells of large objects into (2 to 65536,
+    /// default 128).
+    #[serde(default)]
+    pub read_buffers: Option<u32>,
     /// The longest a put waits for its copy to be put in the cache once the upstream has the
     /// object, such as `5s` (default `0s`: the put is answered when the upstream has answered).
     /// Past it the put is answered and the copy is finished in the background.
@@ -264,8 +271,9 @@ pub(super) struct CacheSettings {
     pub fs: Option<FsSettings>,
     /// The root of the put ingest (`local_cache.put_ingest`), or none.
     pub put_ingest: Option<std::path::PathBuf>,
-    /// The new cache (`[cache]`), whose read path serves the S3 front's large objects; none
-    /// without the table.
+    /// The read path of the new cache, which serves the S3 front's large objects: `[cache]`'s, or,
+    /// without it, the local cache's; none over a cold store not of kind `s3` (see
+    /// `config_read_path`).
     pub read_path: Option<read_path::ReadPath>,
 }
 
@@ -372,6 +380,10 @@ impl CachePart {
         if let Some(keeps) = table.max_concurrent_keeps {
             let keeps = within("local_cache", "max_concurrent_keeps", keeps, 1, 64)?;
             cache.max_concurrent_keeps = usize::from(keeps);
+        }
+        if let Some(buffers) = table.read_buffers {
+            let buffers = within("local_cache", "read_buffers", buffers, 2, MOST_READ_BUFFERS)?;
+            cache.read_buffers = buffers as usize;
         }
         if let Some(wait) = table.keep_wait {
             cache.keep_wait = wait.0;

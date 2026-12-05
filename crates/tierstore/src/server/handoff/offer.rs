@@ -188,7 +188,8 @@ impl Offer {
         self
     }
 
-    /// Tells the hold, if there is one, on a thread that may block.
+    /// Tells the hold, if there is one, on a thread that may block. Only tests set the hold, so it
+    /// takes no lane.
     async fn held(&self, on: bool) {
         if let Some(hold) = self.hold.clone() {
             let _ = tokio::task::spawn_blocking(move || hold(on)).await;
@@ -355,8 +356,8 @@ impl Offer {
         }
     }
 
-    /// The lines and descriptors offered besides the sockets for `asked`: the mount's, if it was
-    /// asked for, and the cache lock's, to a taker that asked for the `ready` step, where the
+    /// The lines and descriptors offered besides the sockets for `asked`: the mount's (with the
+    /// lock of the mount, where it is held), if it was asked for, and the cache lock's, to a taker that asked for the `ready` step, where the
     /// cache holds the lock.
     fn extras(&self, asked: &Asked) -> std::io::Result<(Vec<String>, Vec<OwnedFd>, Offered)> {
         let (mut lines, mut fds, mut offered) = (Vec::new(), Vec::new(), Offered::default());
@@ -364,6 +365,10 @@ impl Offer {
             let (device, control) = (held.share)()?;
             lines.extend(mount::lines(&held.mountpoint, &held.control));
             fds.extend([device, control]);
+            if let Some((path, lock)) = (held.lock)()? {
+                lines.push(format!("{} {}", mount::MOUNT_LOCK, path.display()));
+                fds.push(lock);
+            }
             offered.mount = true;
         }
         let cache = self.cache.as_ref().filter(|_| asked.ready.is_some());
@@ -468,10 +473,12 @@ impl Offer {
     }
 }
 
-/// Runs a step of the mount on a thread that may block.
+/// Runs a step of the mount on a thread of its own (`ts-handoff-step`): the quiesce step waits for
+/// uploads, unpins and readers, whose work may need blocking threads, so it holds none of the
+/// pool's.
 async fn run(step: &mount::Step) {
     let step = Arc::clone(step);
-    let _ = tokio::task::spawn_blocking(move || step()).await;
+    let _ = crate::blocking::own_thread("ts-handoff-step", move || step()).await;
 }
 
 /// What one conversation changed, for the undoing of a taker that did not complete.

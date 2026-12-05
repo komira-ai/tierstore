@@ -10,7 +10,8 @@
 //! The cache directory is `local_cache.path` of the file. The legacy layout is three directories
 //! under it: `obj/` (the objects and their `.meta` sidecars), `.stage/` (fills in progress) and
 //! `extents-v1/` (the entries by extents). Nothing else is touched: not `packs-v2/`, which is the
-//! new cache's when `[cache] root` is the same directory, not the lock file `.lock`, and no other
+//! new cache's on a build node without `[cache]` or whose `[cache] root` is the same directory,
+//! not the lock file `.lock`, and no other
 //! file. Each directory is walked depth first; every file is removed on its own, then each
 //! directory once it is empty. A symbolic link is removed itself and never followed.
 //!
@@ -52,7 +53,7 @@ const LOWEST: i32 = 19;
 /// The arguments of the verb.
 #[derive(Debug, Parser)]
 #[command(about = "Garbage collection of a build node's cache directory")]
-struct Args {
+pub(super) struct Args {
     #[command(subcommand)]
     command: Command,
 }

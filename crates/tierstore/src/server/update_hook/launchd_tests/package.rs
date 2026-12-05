@@ -37,7 +37,7 @@ use std::time::Duration;
 use tierstore_testkit::dir::{SHORT_ROOT, TestDir};
 
 use super::fake::{assert_failed, assert_ok};
-use super::package_provider::{Arranged, FILE_FRONT, PackageProvider, SOCKET};
+use super::package_provider::{Arranged, FILE_FRONT, PackageProvider, SOCKET, node_content};
 use crate::server::build_info::{config_gauge, gauge};
 use crate::server::provider::check::WITHOUT_SIDECAR;
 use crate::server::update_hook::launchd::{Package, run_step_with};
@@ -741,8 +741,8 @@ fn a_farm_mac_with_a_failed_attempt_staged_updates_the_same_way() {
 /// Asserts that a farm Mac whose next release's mount provider refuses the tree without an L2
 /// sidecar (its list is not in the store, as a release that refuses every such tree answers) fails
 /// `verify` with `provider_refused` after the volume was proved, records nothing verified and
-/// leaves no placement, and that the `rollback` hostkeeper runs next hands the same process back
-/// to 0.3.202. Catches a Mac update reported healthy while its provider refuses every job's tree
+/// leaves no placement, and that the `rollback` hostkeeper runs next boots the job out and in on
+/// 0.3.202. Catches a Mac update reported healthy while its provider refuses every job's tree
 /// of that form, on the package the release ships and the node file a Mac has.
 #[test]
 fn a_farm_mac_whose_provider_refuses_a_tree_fails_verify_and_rolls_back() {
@@ -766,21 +766,26 @@ fn a_farm_mac_whose_provider_refuses_a_tree_fails_verify_and_rolls_back() {
         "{said}"
     );
     assert!(
-        said.ends_with(&format!("no tree list at {}", WITHOUT_SIDECAR.key())),
+        said.ends_with(&format!(
+            "no tree list at {}",
+            WITHOUT_SIDECAR.key_in(&node_content())
+        )),
         "{said}"
     );
     assert!(!mac.record().has(Marker::Verified));
     assert_eq!(mac.provider.placements(), 0);
     mac.activate(CURRENT);
     assert_ok(&mac.step(Step::Rollback, &params));
-    assert_eq!(mac.serving(), Some((pid, CURRENT.to_owned())));
+    let (back, version) = mac.serving().expect("the job serves");
+    assert_eq!(version, CURRENT);
+    assert_ne!(back, pid, "the job was booted out and in");
 }
 
 /// Asserts that a rollback after `cutover` (hostkeeper's `activate` of the kept 0.3.202 package
-/// first) hands the same process back to 0.3.202 with SIGUSR2 and leaves the record at rest.
-/// Catches a rollback that cannot ask the releases of the installer package what they list.
+/// first) boots the job out and in on 0.3.202, with no second SIGUSR2, and leaves the record at
+/// rest. Catches a rollback that signals the process the failed hand-over left.
 #[test]
-fn a_rollback_after_cutover_hands_the_mac_back_to_its_previous_package() {
+fn a_rollback_after_cutover_restarts_the_mac_on_its_previous_package() {
     let mac = farm_mac("mac-package-rollback");
     let (pid, _) = mac.serving().expect("the job serves");
     mac.stage(NEXT);
@@ -790,16 +795,18 @@ fn a_rollback_after_cutover_hands_the_mac_back_to_its_previous_package() {
     assert_ok(&mac.step(Step::Cutover, &params));
     mac.activate(CURRENT);
     assert_ok(&mac.step(Step::Rollback, &params));
-    assert_eq!(mac.serving(), Some((pid, CURRENT.to_owned())));
+    let (back, version) = mac.serving().expect("the job serves");
+    assert_eq!(version, CURRENT);
+    assert_ne!(back, pid, "the job was booted out and in");
     assert_eq!(mac.record(), Record::idle(None));
     assert_eq!(
         mac.launchctl_verbs()
             .iter()
             .filter(|v| *v == "kill")
             .count(),
-        2
+        1
     );
-    assert!(!mac.launchctl_verbs().iter().any(|v| v == "bootout"));
+    assert!(mac.launchctl_verbs().iter().any(|v| v == "bootout"));
 }
 
 /// Asserts that the boot step of a Mac whose job is not loaded (after a reboot) loads the plist

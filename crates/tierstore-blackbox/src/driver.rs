@@ -6,6 +6,13 @@
 //! tierstore-blackbox <root> [--case <name>]...
 //! ```
 //!
+//! A case that mounts needs a user and a mount namespace in which the program is root, to open
+//! `/dev/fuse` and mount in. A run that is not root and selects such a case runs itself again,
+//! with the same arguments and the hidden flag `--in-namespace`, under `unshare --user
+//! --map-root-user --mount` ([`in_namespace`]); the node, its files and its ids are then the
+//! namespace's, and nothing outside sees its mount. A run that is root, or has the flag, runs the
+//! cases where it is.
+//!
 //! The second form is the driver of a `blackbox_test` of buildrules, which runs it with one
 //! argument, the root the package under test was unpacked onto: the binary is
 //! `<root>/usr/libexec/tierstore/tierstore`, `fake-s3` is the program beside the driver's own,
@@ -22,6 +29,7 @@
 //! It prints one line per case, `PASS <case>: <what it saw>` or `FAIL <case>: <what failed>`,
 //! and exits 0 when every case passed, 1 when one failed, and 2 when its flags are refused.
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -30,7 +38,7 @@ use std::time::Duration;
 use clap::Parser;
 
 use crate::cases::{self, Case, Outcome, Params};
-use crate::live::{Live, Setup};
+use crate::live::{HANDOVER_WAIT, Live, Setup};
 use crate::os;
 use crate::rig::Rig;
 
@@ -65,13 +73,16 @@ struct Args {
     #[arg(long, required_unless_present = "root")]
     scratch: Option<PathBuf>,
     /// A case to run (start-without-fs, t1-cycles, t2-placements, t3-stall, restart,
-    /// upstream-errors, disk-full);
+    /// upstream-errors, disk-full, switch);
     /// again for more. Every case when none is named.
     #[arg(long = "case", value_parser = case_of)]
     cases: Vec<Case>,
     /// A file system of its own for the cache of `disk-full`, which fills it.
     #[arg(long)]
     small_disk: Option<PathBuf>,
+    /// Set by the program itself when it runs again in its own namespaces: this run is inside them.
+    #[arg(long, hide = true)]
+    in_namespace: bool,
     /// T1: the cycles.
     #[arg(long, default_value_t = Params::defaults().cycles)]
     cycles: usize,
@@ -149,6 +160,45 @@ impl Args {
     }
 }
 
+/// The flag that tells the program it runs inside its own namespaces ([`in_namespace`]).
+const INSIDE: &str = "--in-namespace";
+
+/// Whether a run must run itself again in namespaces of its own: it selects a case that mounts,
+/// is not inside them already, and is not root.
+fn needs_namespace(cases: &[Case], inside: bool, root: bool) -> bool {
+    !inside && !root && cases.iter().any(|case| case.mounts())
+}
+
+/// The command that runs `exe` with `args` again in a user namespace and a mount namespace of its
+/// own, where its user and group are root's (`unshare` of util-linux), and the flag that says it
+/// is inside.
+fn in_namespace(exe: &Path, args: impl IntoIterator<Item = OsString>) -> Command {
+    let mut command = Command::new("unshare");
+    command
+        .args(["--user", "--map-root-user", "--mount"])
+        .arg(exe)
+        .args(args)
+        .arg(INSIDE);
+    command
+}
+
+/// Runs `command` and exits as it does (1 when it was ended by a signal); when it cannot be
+/// started, 1, saying why on `err`.
+fn rerun(command: &mut Command, err: &mut impl Write) -> ExitCode {
+    match command.status() {
+        Ok(status) => ExitCode::from(
+            status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1),
+        ),
+        Err(why) => {
+            let _ = writeln!(err, "tierstore-blackbox: unshare: {why}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 /// The programs a run starts and the directory of its cases.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Programs {
@@ -158,7 +208,7 @@ struct Programs {
 }
 
 /// Where the binary of the package is under the root it was unpacked onto.
-const PACKAGED_BINARY: &str = "usr/libexec/tierstore/tierstore";
+pub(crate) const PACKAGED_BINARY: &str = "usr/libexec/tierstore/tierstore";
 
 /// The scratch directory under the root.
 const ROOT_SCRATCH: &str = "var/tmp/tierstore-blackbox";
@@ -235,8 +285,13 @@ impl Rigs for Nodes<'_> {
             small_disk,
             budget_mib,
             max_placements,
+            write_through: false,
+            max_concurrent_fills: None,
+            answer_delay_ms: 0,
             fs: case.mounts(),
             socket_wait: SOCKET_WAIT,
+            switching: case == Case::Switch,
+            handover_wait: HANDOVER_WAIT,
         };
         let tierstore = self.programs.tierstore.clone();
         let command = Box::new(move |file: &Path| {
@@ -250,7 +305,7 @@ impl Rigs for Nodes<'_> {
 
 /// The budget, in MiB, of a cache on a file system of `size` bytes: a share of it, and at most
 /// [`BUDGET_MIB`] unless the file system is the case's own disk.
-fn budget_mib(size: u64, own_disk: bool) -> u64 {
+pub(crate) fn budget_mib(size: u64, own_disk: bool) -> u64 {
     let share = ((size / SMALL_DISK_SHARE) >> 20).max(1);
     if own_disk {
         share
@@ -303,6 +358,39 @@ fn line(case: Case, outcome: &Outcome) -> String {
     }
 }
 
+/// Runs the program at `exe` again with `args` in namespaces of its own ([`in_namespace`]) by
+/// `run`, and exits as it does; a path of the program that cannot be had is said on `err`, and is
+/// status 1.
+fn into_namespaces(
+    exe: std::io::Result<PathBuf>,
+    args: impl IntoIterator<Item = OsString>,
+    run: impl FnOnce(&mut Command) -> ExitCode,
+) -> ExitCode {
+    into_namespaces_saying(exe, args, run, &mut std::io::stderr())
+}
+
+/// [`into_namespaces`], saying on `err` why it cannot.
+fn into_namespaces_saying(
+    exe: std::io::Result<PathBuf>,
+    args: impl IntoIterator<Item = OsString>,
+    run: impl FnOnce(&mut Command) -> ExitCode,
+    err: &mut impl Write,
+) -> ExitCode {
+    match exe {
+        Ok(exe) => run(&mut in_namespace(&exe, args)),
+        Err(why) => {
+            let _ = writeln!(err, "tierstore-blackbox: the path of this program: {why}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// [`rerun`] of `command`, saying a failure on this program's standard error; its own failure to
+/// find the program is said there too.
+fn rerun_here(command: &mut Command) -> ExitCode {
+    rerun(command, &mut std::io::stderr())
+}
+
 /// The program: the flags, then every case.
 pub fn main() -> ExitCode {
     let args = match Args::try_parse() {
@@ -319,6 +407,17 @@ pub fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if needs_namespace(
+        &cases,
+        args.in_namespace,
+        rustix::process::geteuid().is_root(),
+    ) {
+        return into_namespaces(
+            std::env::current_exe(),
+            std::env::args_os().skip(1),
+            rerun_here,
+        );
+    }
     let programs = match args.programs(std::env::current_exe()) {
         Ok(programs) => programs,
         Err(why) => {

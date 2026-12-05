@@ -60,6 +60,13 @@ impl Core {
             } => (digest, *size, source.as_ref()),
         };
         let placed = loaded.tree.location().is_some();
+        // A file of a tree served from the read path is opened with no request of the cache.
+        #[cfg(target_os = "linux")]
+        if let Some(served) = self.served(&loaded, index, ino) {
+            #[cfg(test)]
+            self.note("open");
+            return Some(Ok(Opened::Cached(self.new_handle(Handle::Served(served)))));
+        }
         // A pin to ask first: the first open of a blob of an attached tree.
         let pins = !placed && !loaded.pinned.contains(digest) && self.attached(number);
         // An open answered with an earlier release's backing id, as `Core::open_from` answers it.

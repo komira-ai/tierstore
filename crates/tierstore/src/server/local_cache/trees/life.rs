@@ -329,7 +329,7 @@ impl TreeStore {
                 () = tokio::time::sleep(interval) => {}
             }
             let store = self.clone();
-            let stepping = tokio::task::spawn_blocking(move || store.step());
+            let stepping = crate::blocking::work(move || store.step());
             let _ = joined(stepping.await, "a step of the tree store");
         }
     }

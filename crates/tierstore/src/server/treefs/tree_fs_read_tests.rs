@@ -55,7 +55,7 @@ fn read_of_present_cells_below_the_splice_threshold_answers_the_exact_bytes() {
         read_ok(&mut h, "lib/a.txt", 10, 20),
         h.content("lib/a.txt")[10..30]
     );
-    let counts = h.fs.reply.counts();
+    let counts = h.fs.reads.reply.counts();
     assert_eq!(
         counts.splice_bytes, 0,
         "below the threshold nothing is spliced"
@@ -84,7 +84,7 @@ fn read_of_16_kib_and_more_is_spliced_with_the_exact_bytes() {
         read_ok(&mut h, "bin/cc", 7, 16 * 1024 - 1),
         cc[7..7 + 16 * 1024 - 1]
     );
-    let counts = h.fs.reply.counts();
+    let counts = h.fs.reads.reply.counts();
     assert_eq!(counts.splice_bytes, 16 * 1024 + 64 * 1024 + 20_010);
     assert_eq!(counts.pread_bytes, 16 * 1024 - 1);
 }
@@ -178,7 +178,8 @@ fn a_parked_read_is_answered_with_its_bytes_after_publish_and_ready() {
     assert_eq!((stats.parked, stats.served, stats.waits), (1, 1, 1));
 }
 
-/// Asserts that a parked READ spliced on its second try is answered with the exact bytes.
+/// Asserts that a parked READ spliced on its second try is answered with the exact bytes, and
+/// that, once the read is counted as answered, its bytes are counted as spliced.
 #[test]
 fn a_parked_read_over_the_splice_threshold_is_answered_by_splice() {
     let mut h = Harness::new("park-splice", &sample());
@@ -191,7 +192,10 @@ fn a_parked_read_over_the_splice_threshold_is_answered_by_splice() {
     let msg = h.recv();
     assert_eq!((msg.unique, msg.errno()), (unique, 0));
     assert_eq!(msg.payload, h.content("bin/ld")[..100_000]);
-    assert_eq!(h.fs.reply.counts().splice_bytes, 100_000);
+    // The splice is counted after the device took the reply, and the read as answered after
+    // that: the reply can be read before either.
+    h.until_answered(1);
+    assert_eq!(h.fs.reads.reply.counts().splice_bytes, 100_000);
 }
 
 /// Asserts that a READ whose wait is answered `Ready` before its cells are published parks again

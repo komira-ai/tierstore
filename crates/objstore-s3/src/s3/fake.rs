@@ -1,6 +1,7 @@
 //! An S3 service on loopback, for tests (feature `testkit`): PUT, GET (whole or one range, with
 //! `If-Match` refused as for a write, and kept: [`FakeS3::reads`]),
-//! HEAD, ListObjectsV2 (prefix, `max-keys`, `continuation-token`, `start-after`), and
+//! HEAD, ListObjectsV2 (prefix, `max-keys`, `continuation-token`, `start-after`; or as a directory
+//! bucket lists, unsorted and refusing `start-after`: `fake/list.rs`), and
 //! multipart upload (create, parts, complete, abort, and ListMultipartUploads with `prefix`,
 //! `max-uploads`, `key-marker` and `upload-id-marker`, in the order of key and id; and ListParts
 //! with `max-parts` and `part-number-marker`), with S3's rules on
@@ -12,15 +13,13 @@
 //!
 //! Every object has a time of last write: the system clock until a test sets one
 //! ([`FakeS3::set_time`]), in whole seconds as S3 keeps them. The entity tag of an object is
-//! the quoted hex MD5 of its bytes, as S3 makes it for an object written by one PUT. It is
-//! worked out when a HEAD asks for it and for a PUT that carries `If-Match` (an object of
-//! many GiB of zeros is held compactly, and hashing it at every PUT would cost what the
-//! compact form saves), so a HEAD of an object that does not fit in memory is not for this
-//! service. The tag of a part depends on its bytes alone ([`part_etag`]; it is not an MD5,
-//! which a part of many MiB of zeros would cost the same), and the tag of an object made of
-//! parts is, as on S3, not the MD5 of its bytes: it is the quoted hex MD5 of the tags of the
-//! parts, a dash and the number of parts. The answer to the completion names it, and so does
-//! a HEAD.
+//! the quoted hex MD5 of its bytes, as S3 makes it for an object written by one PUT; it is worked
+//! out once, when the object is stored, run by run with no copy (an object of many GiB of zeros
+//! costs a hash of its length at its PUT). The tag of a part depends on its bytes alone
+//! ([`part_etag`]; it is not an MD5, which a part of many MiB of zeros would cost the same), and
+//! the tag of an object made of parts is, as on S3, not the MD5 of its bytes: it is the quoted hex
+//! MD5 of the tags of the parts, a dash and the number of parts. The answer to the completion
+//! names it, and so does a HEAD.
 //!
 //! An upload is known by its id and its key: a part, a completion or an abort that names
 //! the id of an upload with another key finds no upload, as on S3 (`NoSuchUpload`, 404 for a
@@ -77,6 +76,7 @@ mod dates;
 mod escape;
 mod held;
 mod kept;
+mod list;
 mod read;
 mod tls;
 mod uploads;
@@ -86,6 +86,7 @@ use self::dates::{http_date, iso_date, system_seconds};
 use self::escape::{unescape, xml_text};
 pub use self::held::Serving;
 use self::kept::Kept;
+use self::list::list;
 pub use self::read::FakeRead;
 use self::uploads::{list_parts, list_uploads};
 use super::sigv4::{Request as Signed, Signer};
@@ -146,14 +147,14 @@ impl State {
         at.map(|i| self.failures.remove(i)).is_some()
     }
 
-    /// Keeps `kept` under `key`, stamped with the time of the service, with the entity tag
-    /// `joined` if it is made of parts and the tag of its bytes if not, and with `sums`.
-    fn store(&mut self, key: String, kept: Kept, joined: Option<String>, sums: Sums) {
+    /// Keeps `kept` under `key`, stamped with the time of the service, with the entity tag `etag`
+    /// (worked out once, here, not at each read) and with `sums`.
+    fn store(&mut self, key: String, kept: Kept, etag: String, sums: Sums) {
         let modified = self.time.unwrap_or_else(system_seconds);
         let stored = Stored {
             kept,
             modified,
-            joined,
+            etag,
             sums,
         };
         self.objects.insert(key, stored);
@@ -162,8 +163,7 @@ impl State {
 
 /// The entity tag S3 gives an object written by one PUT: the quoted hex MD5 of its bytes.
 fn etag_of(kept: &Kept) -> String {
-    let digest = Md5::digest(kept.read(0, kept.len));
-    format!("\"{}\"", hex::encode(digest))
+    format!("\"{}\"", hex::encode(kept.md5()))
 }
 
 /// The entity tag this service gives a part: quoted, and a hash of the bytes that is
@@ -213,8 +213,8 @@ struct Upload {
 struct Stored {
     kept: Kept,
     modified: u64,
-    /// The entity tag of an object made of parts; none for an object of one PUT.
-    joined: Option<String>,
+    /// The entity tag, worked out once: the parts' tag for an object of parts, else its quoted MD5.
+    etag: String,
     /// Its metadata and checksum.
     sums: Sums,
 }
@@ -222,7 +222,7 @@ struct Stored {
 impl Stored {
     /// The entity tag of the object.
     fn etag(&self) -> String {
-        self.joined.clone().unwrap_or_else(|| etag_of(&self.kept))
+        self.etag.clone()
     }
 }
 
@@ -273,6 +273,13 @@ struct State {
     hold_heads: Option<u32>,
     /// What the service does with each request, and how many it held ([`FakeS3::serve_as`]).
     serving: held::Modes,
+    /// The body of the GET `handle` just answered, with the first and the end of the bytes: the
+    /// answer holds its head only, and `serve` writes the body after it let go of the lock.
+    unsent: Option<(Kept, u64, u64)>,
+    /// How long each answer is held before it is written ([`FakeS3::delay_answers`]).
+    answer_delay: Duration,
+    /// Listings are a directory bucket's ([`FakeS3::list_as_directory_bucket`]).
+    directory: bool,
 }
 
 /// An S3 service on loopback (module docs). It serves until the runtime it was
@@ -480,6 +487,12 @@ impl FakeS3 {
         own.map(|(_, line)| line.clone()).collect()
     }
 
+    /// From now on holds every answer for `delay` before it is written (a PUT's after its body was
+    /// taken), outside the lock: an upstream's first-byte time. Zero, at the start, holds none.
+    pub fn delay_answers(&self, delay: Duration) {
+        self.lock().answer_delay = delay;
+    }
+
     /// Every GET of an object so far, whole or ranged, conditional or not, in order: its key,
     /// its `Range` and its `If-Match` as they came.
     #[must_use]
@@ -539,12 +552,21 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             return None;
         }
         held::let_go(&state, &changed, &request).await;
-        let answer = {
+        let (answer, unsent, delay) = {
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-            held::failed(&state, &request).unwrap_or_else(|| handle(&mut state, &request))
+            state.unsent = None;
+            let answer =
+                held::failed(&state, &request).unwrap_or_else(|| handle(&mut state, &request));
+            (answer, state.unsent.take(), state.answer_delay)
         };
         changed.notify_waiters();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         sock.write_all(&answer).await.ok()?;
+        if let Some((kept, from, to)) = unsent {
+            kept.write_to(&mut sock, from, to).await.ok()?;
+        }
     }
 }
 
@@ -757,8 +779,9 @@ fn put_object(state: &mut State, key: String, conditional: bool, request: &Reque
         Err(refused) => return refused,
     };
     let kept = Kept::of(&request.body);
-    let headers = vec![("etag", etag_of(&kept))];
-    state.store(key, kept, None, sums);
+    let etag = etag_of(&kept);
+    let headers = vec![("etag", etag.clone())];
+    state.store(key, kept, etag, sums);
     state.stats.single_puts += 1;
     answer("200 OK", &headers, b"")
 }
@@ -910,7 +933,7 @@ fn complete(
         return refused;
     }
     state.uploads.remove(id);
-    state.store(key.to_owned(), object, Some(joined.clone()), sums);
+    state.store(key.to_owned(), object, joined.clone(), sums);
     state.stats.completed += 1;
     let done = format!(
         "<CompleteMultipartUploadResult><ETag>{joined}</ETag>\
@@ -931,50 +954,6 @@ fn head(state: &State, key: &str, request: &Request) -> Vec<u8> {
     ];
     headers.extend(checksums::head_headers(&stored.sums, request));
     answer_sized("200 OK", stored.kept.len, &headers, b"")
-}
-
-/// A ListObjectsV2: at most `max-keys` of the keys under `prefix` that sort after the
-/// continuation token (the last key of the page before) or, without one, after
-/// `start-after`.
-fn list(state: &State, request: &Request) -> Vec<u8> {
-    let query = |name: &str| request.query.get(name).map(|value| unescape(value));
-    let prefix = query("prefix").unwrap_or_default();
-    let max_keys: usize = query("max-keys")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1000);
-    let token = query("continuation-token");
-    let after = token.or_else(|| query("start-after"));
-    let after = after.as_deref().unwrap_or("");
-    let matching: Vec<(&String, &Stored)> = state
-        .objects
-        .iter()
-        .filter(|(key, _)| key.starts_with(&prefix))
-        .filter(|(key, _)| key.as_str() > after)
-        .collect();
-    let page = &matching[..matching.len().min(max_keys)];
-    let mut body = String::from("<ListBucketResult>");
-    for (key, stored) in page {
-        body.push_str(&format!(
-            "<Contents><Key>{}</Key><Size>{}</Size>\
-             <LastModified>{}</LastModified><ETag>{}</ETag></Contents>",
-            xml_text(key),
-            stored.kept.len,
-            iso_date(stored.modified),
-            stored.etag()
-        ));
-    }
-    let more = page.last().filter(|_| matching.len() > page.len());
-    let tail = match more {
-        Some((last, _)) => format!(
-            "<IsTruncated>true</IsTruncated>\
-             <NextContinuationToken>{}</NextContinuationToken>",
-            xml_text(last)
-        ),
-        None => "<IsTruncated>false</IsTruncated>".to_owned(),
-    };
-    body.push_str(&tail);
-    body.push_str("</ListBucketResult>");
-    answer("200 OK", &[], body.as_bytes())
 }
 
 #[cfg(test)]

@@ -1,17 +1,20 @@
 //! The fake of the launchd arm's ports, in one world: the one job of the system domain (loaded
 //! or not, and the release it runs), the copy of a release's binary the plist runs, the node's
 //! configuration files, the record and its lock. A job that is loaded runs the program of the
-//! plist's `ProgramArguments` as its `UserName`: when that program is [`SERVICE_BINARY`] it runs
-//! the release whose binary the hook put there (`install_binary`); with none there, or with any
-//! other program (the binary inside a release, which hostkeeper keeps closed to every user but
-//! root), the job is loaded and runs nothing. It answers `/readyz` and `/metricz` on the public
-//! port from what runs. hostkeeper's link `current` is not in the world: the hook never reads it.
+//! plist's `ProgramArguments` ([`plist`]): its root install step puts the binary of the release
+//! hostkeeper's link `current` names at [`SERVICE_BINARY`] (the world has the link, which each
+//! step moves as hostkeeper does), and the program that follows, as `_tierstore`, runs the release
+//! whose binary is there; with none there, or with any other program (the binary inside a
+//! release, which hostkeeper keeps closed to every user but root), the job is loaded and runs
+//! nothing. It answers `/readyz` and `/metricz` on the public port from what runs.
 //! The clock is a number that `pause` moves on; nothing sleeps.
 //!
 //! A release lists no capabilities at first (`set_capabilities` gives it some) and accepts the
 //! node's file unless `set_refusal` says otherwise, so an update is a restart unless a test makes
 //! it a hand-over. `hand_to_next_image` models `launchctl kill SIGUSR2`: the job's process keeps
-//! its place and runs the release whose binary the hook put at [`SERVICE_BINARY`].
+//! its place and runs the release whose binary the hook put at [`SERVICE_BINARY`], unless
+//! `hang_at_hand_over` made it hang there: it then answers nothing and acts on no later signal
+//! until a bootout ends it.
 //!
 //! The job of `tierstore fs` is a second job of the domain (`FS_LABEL`, plist `FS_LAUNCHD_PLIST`)
 //! that makes a mount (`FS_MOUNT`) when it is loaded and ends it when it is booted out, unless
@@ -64,18 +67,10 @@ pub const OLD_VERSION: &str = "0.3.0+000000000003";
 /// The version of `NEW`.
 pub const NEW_VERSION: &str = "0.4.0+000000000004";
 
-/// The plist the package ships.
-const PLIST: &str = include_str!("../../../../../../packaging/hostkeeper/units/tierstore.plist");
+#[path = "plist.rs"]
+mod plist;
 
-/// The program of the plist: the first string of its `ProgramArguments`.
-pub fn plist_program() -> &'static str {
-    PLIST
-        .split("<key>ProgramArguments</key>")
-        .nth(1)
-        .and_then(|rest| rest.split("<string>").nth(1))
-        .and_then(|rest| rest.split("</string>").next())
-        .expect("the plist has a program")
-}
+pub use plist::{plist_arguments, plist_program};
 
 /// What the main job's process makes of the volume of the node's file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +99,8 @@ struct World {
     busy: bool,
     /// The release whose binary the hook put at [`SERVICE_BINARY`].
     installed: Option<PathBuf>,
+    /// The release hostkeeper's link `current` names: what the plist's install step copies.
+    current: Option<PathBuf>,
     job: Option<PathBuf>,
     /// The node's file as the job's process read it at its start (or its last exec).
     read: Option<String>,
@@ -126,6 +123,8 @@ struct World {
     versions: BTreeMap<PathBuf, String>,
     lies: BTreeMap<PathBuf, String>,
     mute: BTreeSet<PathBuf>,
+    /// The process hangs: 1 at its next `SIGUSR2`, 2 now.
+    hangs: u8,
     read_only: bool,
     configs: BTreeMap<PathBuf, String>,
     /// The words each release lists; a release not here cannot be run.
@@ -214,6 +213,7 @@ impl Fake {
             record,
             busy: false,
             installed: installed.map(PathBuf::from),
+            current: installed.map(PathBuf::from),
             read: Some("[server]\n".to_owned()),
             job: job.map(PathBuf::from),
             broken: false,
@@ -230,6 +230,7 @@ impl Fake {
             ]),
             lies: BTreeMap::new(),
             mute: BTreeSet::new(),
+            hangs: 0,
             read_only: false,
             configs: BTreeMap::from([(PathBuf::from(CONFIG), "[server]\n".to_owned())]),
             capabilities: BTreeMap::from([
@@ -338,6 +339,7 @@ impl Fake {
 
     /// Runs `step` with `params` and the job `label`.
     pub fn run_with(&self, step: Step, params: &Params, label: &str) -> Done {
+        self.move_current(step, params);
         run_step_with(step, params, label, &self.ports(), Package::Release)
     }
 
@@ -489,9 +491,10 @@ impl Fake {
         self.w.borrow_mut().mute.insert(PathBuf::from(release));
     }
 
-    /// The job of `release` answers again.
-    pub fn unmute(&self, release: &str) {
-        self.w.borrow_mut().mute.remove(Path::new(release));
+    /// The job's process hangs at its next `SIGUSR2` (`at_signal`) or now: it answers nothing
+    /// and acts on no signal until a bootout ends it.
+    pub fn hang_at_hand_over(&self, at_signal: bool) {
+        self.w.borrow_mut().hangs = if at_signal { 1 } else { 2 };
     }
 
     /// Whether the job answers `/readyz` as a build node that has not taken the cache lock.
@@ -708,10 +711,7 @@ impl Launchd for Fake {
                 "Bootstrap failed: 5: Input/output error (the job is loaded)",
             ));
         }
-        // The job's account reaches only the copy at `SERVICE_BINARY`.
-        let reached = (plist_program() == SERVICE_BINARY)
-            .then(|| w.installed.clone())
-            .flatten();
+        let reached = w.start_job_process();
         w.broken = reached.is_none();
         w.job = reached;
         w.read = read;
@@ -725,6 +725,7 @@ impl Launchd for Fake {
             let mut w = self.w.borrow_mut();
             w.job = None;
             w.broken = false;
+            w.hangs = 0;
         } else if label == FS_LABEL {
             let mut w = self.w.borrow_mut();
             w.fs_job = false;
@@ -765,6 +766,10 @@ impl Launchd for Fake {
         if w.job.is_none() {
             return Err(PortError::failed(PortKind::Launchd, "No such process"));
         }
+        if w.hangs > 0 {
+            w.hangs = 2;
+            return Fake::after(late, PortKind::Launchd);
+        }
         let reached = (plist_program() == SERVICE_BINARY)
             .then(|| w.installed.clone())
             .flatten();
@@ -798,7 +803,7 @@ impl Instances for Fake {
             .as_ref()
             .filter(|_| port == 9300)
             .ok_or_else(refused)?;
-        if w.mute.contains(running) {
+        if w.mute.contains(running) || w.hangs == 2 {
             return Err(PortError::failed(PortKind::Instances, "timed out"));
         }
         let body = match path {

@@ -28,6 +28,10 @@ pub(in crate::server::local_cache) struct Partial {
     pub serial: u64,
     /// The fills that are writing to the file; the entry is not evicted while there are any.
     filling: usize,
+    /// Whether the entry's manifest was seen to say what the entry says since it was made: false
+    /// for an entry loaded from the saved index, whose ranges are not served before its manifest
+    /// is read again (see `saved_index`).
+    pub verified: bool,
 }
 
 /// The entries by extents of the cache.
@@ -54,6 +58,12 @@ impl ExtentTable {
     pub(in crate::server::local_cache) fn get(&self, hex: &str) -> Option<&Partial> {
         self.entries.get(hex)
     }
+
+    /// The names of the entries loaded from the saved index and not checked since.
+    pub(in crate::server::local_cache) fn unverified_names(&self) -> Vec<String> {
+        let loaded = self.entries.iter().filter(|(_, entry)| !entry.verified);
+        loaded.map(|(hex, _)| hex.clone()).collect()
+    }
 }
 
 impl Index {
@@ -64,8 +74,25 @@ impl Index {
         object: Object,
         map: ExtentMap,
     ) {
+        self.extent_listed(hex, (object, map), true);
+    }
+
+    /// [`extent_found`](Self::extent_found) of an entry the saved index holds: its ranges are
+    /// served once its manifest was read again (see `saved_index`).
+    pub(in crate::server::local_cache) fn extent_loaded(
+        &mut self,
+        hex: &str,
+        object: Object,
+        map: ExtentMap,
+    ) {
+        self.extent_listed(hex, (object, map), false);
+    }
+
+    /// The work of both: `verified` says whether the manifest was seen to say the entry.
+    fn extent_listed(&mut self, hex: &str, (object, map): (Object, ExtentMap), verified: bool) {
         let used = self.next;
         self.next += 1;
+        self.changes += 1;
         let table = &mut self.partials;
         table.serial += 1;
         table.bytes += map.bytes();
@@ -78,8 +105,44 @@ impl Index {
             used,
             serial,
             filling,
+            verified,
         };
         table.entries.insert(hex.to_owned(), entry);
+    }
+
+    /// Replaces the ranges of the entry `hex` of `serial`, loaded from the saved index, by those
+    /// its manifest says, which are what the file holds, and notes it checked. Nothing if the
+    /// entry is gone or is another.
+    pub(in crate::server::local_cache) fn extent_verified(
+        &mut self,
+        hex: &str,
+        serial: u64,
+        map: ExtentMap,
+    ) {
+        let loaded = (self.partials.entries.get_mut(hex))
+            .filter(|entry| (entry.serial, entry.verified) == (serial, false));
+        let Some(entry) = loaded else {
+            return;
+        };
+        let (before, after) = (entry.map.bytes(), map.bytes());
+        self.changes += u64::from(entry.map != map);
+        entry.map = map;
+        entry.verified = true;
+        self.partials.bytes = self.partials.bytes - before + after;
+        self.pins.resize(hex, after);
+    }
+
+    /// Every entry by extents, the least recently used first, with its place in the order: what
+    /// the saved index holds of them.
+    pub(in crate::server::local_cache) fn extents_in_order(
+        &self,
+    ) -> Vec<(u64, String, Object, ExtentMap)> {
+        let table = &self.partials;
+        let listed = table.order.iter().filter_map(|(used, hex)| {
+            let entry = table.entries.get(hex)?;
+            Some((*used, hex.clone(), entry.object.clone(), entry.map.clone()))
+        });
+        listed.collect()
     }
 
     /// Takes a fill's hold of the entry `hex`, making the entry (empty) if there is none; gives
@@ -131,6 +194,7 @@ impl Index {
             return None;
         }
         let added = entry.map.insert(start, end);
+        self.changes += 1;
         let whole = entry.map.is_whole(entry.object.size);
         let bytes = entry.map.bytes();
         let before = std::mem::replace(&mut entry.used, used);
@@ -167,11 +231,13 @@ impl Index {
         self.partials.order.remove(&entry.used);
         self.partials.bytes -= entry.map.bytes();
         self.touched.remove(hex);
+        self.changes += 1;
         Some(entry)
     }
 
     /// Takes the entry `hex` out, and its pins: it is gone from the cache.
     pub(in crate::server::local_cache) fn extent_drop(&mut self, hex: &str) -> Option<Partial> {
+        self.note_gone(hex);
         let entry = self.extent_take(hex)?;
         if self.get(hex).is_none() {
             self.pins.forget(hex);

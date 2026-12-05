@@ -104,7 +104,10 @@ have a third line, `mount`: an instance that holds the mount offers it after the
 taker goes before `ready`, and gives it up at `ready` (its store entry removed) before it says `bye`; an instance that holds
 none refuses the line (`this instance holds no mount`) and the taker asks again without it, and an instance that holds one
 refuses a taker that does not ask for it: at the request of one that asks `take 1` alone, and at the `ready` of one that
-asked for that step (`refused` in place of `bye`). The claim of the mount (`handoff/mount.rs`) keeps two sessions from taking it together. A cache instance offers its lock (`lock <path>`, a descriptor of `<cache>/.lock`) to a
+asked for that step (`refused` in place of `bye`). An instance that holds the lock of the mount (`<fs.runtime_dir>/mount.lock`,
+`treefs/mount_lock.rs`) offers a descriptor of it after the mount's two lines (`mount-lock <path>`), which the taker holds from
+before `ack` and the instance drops when it gives the mount up, so that the lock is held throughout; a taker of a release before
+it skips the line as one it does not know, and closes the descriptor. The claim of the mount (`handoff/mount.rs`) keeps two sessions from taking it together. A cache instance offers its lock (`lock <path>`, a descriptor of `<cache>/.lock`) to a
 taker that asked for `ready`, starts no cache write from `ready` on, and says `written` after `bye` once its writes in flight
 have ended; the taker takes the write role then, or when the connection ends (`handoff/written.rs`). Its cache tells
 the requests that wait for the write role that it is read-write only after its tree store has read the cache directory again
@@ -147,8 +150,7 @@ the params say `mode = "restart"` (`docs/design/one-service.md` section 3.6).
 The package ships one unit template, `tierstore@.service`, and the hook alternates between its two instances, `tierstore@a` and
 `tierstore@b`, both running `/usr/local/libexec/tierstore/tierstore` (the hook's copy of the binary of the release the link `current`
 names: hostkeeper keeps its packages closed to every user but root) and serving the public port 9300. hostkeeper switches the link
-`current` before `cutover` and back before `rollback`; the hook never does. An instance starts only when its marker file `/var/lib/tierstore/run-<i>`
-is there (`ConditionPathExists=`), so at boot only the recorded one runs.
+`current` before `cutover` and back before `rollback`; the hook never does. No marker file decides which instance starts: both are enabled and either may start at any time, and a start takes its turn (a lock beside the hand-over socket) and takes the sockets of the instance that serves, so of two starts at once the later one serves. The hook still writes `/var/lib/tierstore/run-<i>`, which no unit of this release reads.
 
 - `prepare` reads the node's configuration (`config_file`), requires `server.handoff_socket` for an update, asks both releases for
   `--capabilities`, and records the mode: a hand-over when both list `handoff-socket-v1` (and, for a configuration with a `[local_cache]` table, `handoff-cache-v1`), else a restart. `mode = "restart"` in the

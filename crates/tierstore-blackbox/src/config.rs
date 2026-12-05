@@ -3,7 +3,8 @@
 //! `fs` mount, with the rig's own paths, its
 //! own user and group, and none of the farm's names, addresses or keys. The upstream is
 //! `fake-s3`, by its loopback address; the S3 front listens on a free loopback port, which the
-//! node's start line names.
+//! node's start line names, unless the case gives a port (the two instances of a switch listen on
+//! the one port, and take each other's sockets over `server.handoff_socket`).
 //!
 //! Every file of a node is in its case's directory: the node file, its two key files (mode 0600,
 //! the rig's user's, as tierstore asks), the provider's socket, the mount point and the mount's
@@ -30,6 +31,8 @@ pub(crate) struct Paths {
     pub dir: PathBuf,
     pub file: PathBuf,
     pub socket: PathBuf,
+    /// `server.handoff_socket`, where a node of a switch hands its sockets over.
+    pub handoff: PathBuf,
     pub mountpoint: PathBuf,
     pub logs: PathBuf,
 }
@@ -41,6 +44,7 @@ impl Paths {
             dir: dir.to_owned(),
             file: dir.join("node.toml"),
             socket: dir.join("provider.sock"),
+            handoff: dir.join("handoff.sock"),
             mountpoint: dir.join("fs"),
             logs: dir.join("logs"),
         }
@@ -58,10 +62,19 @@ pub(crate) struct Node {
     pub upstream: String,
     /// `trees.max_placements`, when the case sets it; the node's default otherwise.
     pub max_placements: Option<u32>,
+    /// `local_cache.write_through = true`: the node takes PUTs and sends them upstream; a bench's.
+    pub write_through: bool,
+    /// `local_cache.max_concurrent_fills`, when the case sets it; the node's default otherwise.
+    pub max_concurrent_fills: Option<u32>,
     /// Whether the node has its `fs` interface, the FUSE mount, which needs `/dev/fuse` and root,
     /// and the mount provider that answers directories under it; a node without them is its S3
     /// front over its cache, since a node file with a provider and no `fs` interface is refused.
     pub fs: bool,
+    /// The port of the S3 front on the loopback; 0: a free one, which the start line names.
+    pub s3_port: u16,
+    /// Whether the node file names `server.handoff_socket`, so that a second instance on the same
+    /// file takes the first one's sockets and mount over.
+    pub handoff: bool,
     /// The user and group the mount is owned by and served to: the rig's own.
     pub uid: u32,
     pub gid: u32,
@@ -96,6 +109,30 @@ owner        = "{uid}:{gid}"
         )
     }
 
+    /// The lines of `[local_cache]` a bench adds, each with its newline: none for a case's node.
+    fn cache_tuning(&self) -> String {
+        let lines = [
+            self.write_through
+                .then(|| "write_through = true".to_owned()),
+            self.max_concurrent_fills
+                .map(|n| format!("max_concurrent_fills = {n}")),
+        ];
+        lines
+            .into_iter()
+            .flatten()
+            .map(|l| format!("{l}\n"))
+            .collect()
+    }
+
+    /// The `handoff_socket` line of `[server]` at `paths`, with its newline; nothing for a node
+    /// that does not hand over.
+    fn handoff_line(&self, paths: &Paths) -> String {
+        if !self.handoff {
+            return String::new();
+        }
+        format!("handoff_socket  = \"{}\"\n", paths.handoff.display())
+    }
+
     /// The text of the node file at `paths`.
     pub(crate) fn text(&self, paths: &Paths) -> String {
         let dir = paths.dir.display();
@@ -103,7 +140,7 @@ owner        = "{uid}:{gid}"
             r#"# The node file of tierstore's black-box test: a build node of the farm's shape.
 [[interface]]
 type   = "s3"
-params = {{ addresses = ["127.0.0.1:0"] }}
+params = {{ addresses = ["127.0.0.1:{port}"] }}
 {mounts}
 [server]
 proxy_id        = "blackbox"
@@ -111,11 +148,11 @@ bucket          = "cas"
 access_key_file = "{dir}/access.key"
 drain_lb_wait   = "1s"
 drain_deadline  = "10s"
-
+{handoff}
 [local_cache]
 path   = "{cache}"
 budget = "{budget}MiB"
-
+{tuning}
 [cold_store]
 kind             = "s3"
 bucket           = "cas"
@@ -126,10 +163,13 @@ credentials_file = "{dir}/upstream.key"
 prefix = "cas/"
 cache  = true
 "#,
+            port = self.s3_port,
+            handoff = self.handoff_line(paths),
             mounts = self.mount_interfaces(paths),
             cache = self.cache.display(),
             budget = self.budget_mib,
             upstream = self.upstream,
+            tuning = self.cache_tuning(),
         );
         if let Some(most) = self.max_placements {
             text.push_str(&format!("\n[trees]\nmax_placements = {most}\n"));
@@ -158,6 +198,17 @@ cache  = true
             .map_err(|why| format!("{}: {why}", paths.file.display()))?;
         Ok(paths.file.clone())
     }
+}
+
+/// A free loopback port: the one a bind of port 0 was given, released. Another program may take
+/// it before the node does; a port picked once for a case is the case's.
+///
+/// # Errors
+/// The bind or the read of its address failed.
+pub(crate) fn free_port() -> Result<u16, String> {
+    let said = |why: std::io::Error| format!("a free loopback port: {why}");
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(said)?;
+    Ok(listener.local_addr().map_err(said)?.port())
 }
 
 /// Writes `text` to a new file at `path` that only its owner reads.

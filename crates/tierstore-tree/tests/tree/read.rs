@@ -12,7 +12,9 @@
 //! - a cell that leaves `present` while the stage fills makes the bytes be discarded, not
 //!   committed, and the read park; the read is served once the cell is back;
 //! - a stage that cannot fill ends the read with its own error;
-//! - the first read of each cell is counted once per session, as ready or not.
+//! - the first read of each cell is counted once per session, as ready or not, and a tree given
+//!   its touch metrics counts the same in `first_touch_total{ready}` and samples
+//!   `first_read_seconds` once, at its first served read, on the injected clock.
 //!
 //! Catches: bytes served over a cell evicted during the read; a counter left raised after a
 //! park, a failure or a discard; a read past the end of a file that reads another file's bytes.
@@ -21,11 +23,16 @@ use crate::support::{
     Events, MIB, Tree, VecStage, empty, failed, fill_failed, find, pack_bytes, parked, served,
     small_tree,
 };
+use std::sync::Arc;
+
+use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::entry::EvictStep;
 use tierstore_fetch_api::ids::{ByteRange, CellRun};
 use tierstore_fetch_api::list::NodeIndex;
+use tierstore_metrics::labels::Ready;
+use tierstore_metrics::{FirstTouch, Metrics};
 use tierstore_tree::testing::Rig;
-use tierstore_tree::{ImageOptions, ReadFailure, TreeStats};
+use tierstore_tree::{ImageOptions, ReadFailure, TouchMetrics, TreeStats};
 
 fn rig_of(name: &str, tree: &Tree) -> Rig {
     Rig::new(
@@ -287,4 +294,87 @@ fn the_first_read_of_each_cell_is_counted_once_as_ready_or_not() {
     let a = find(tree.image(), "lib/a.txt");
     served(tree.read(a, 0, 10, VecStage::new(&events)));
     assert_eq!(first(&tree), (2, 1));
+}
+
+/// The first-touch families of a registry of their own, and a tree of `rig` counting into them,
+/// whose Prepare was at `prepared_ms` on `clock`.
+fn touched(
+    rig: &Rig,
+    clock: &ManualClock,
+    prepared_ms: u64,
+) -> (Arc<FirstTouch>, tierstore_tree::Tree) {
+    let families = Metrics::new("test").first_touch();
+    let tree = rig
+        .tree(ImageOptions::default())
+        .with_touch_metrics(TouchMetrics {
+            families: families.clone(),
+            clock: Arc::new(clock.clone()),
+            prepared_ms,
+        });
+    (families, tree)
+}
+
+/// `first_touch_total` by `ready` (yes, no), and the count and sum of `first_read_seconds`.
+fn touches(families: &FirstTouch) -> ((u64, u64), (u64, f64)) {
+    let ready = |r| families.first_touch_total.with(r).get();
+    let first_read = families.first_read_seconds.with(());
+    (
+        (ready(Ready::Yes), ready(Ready::No)),
+        (first_read.count(), first_read.sum()),
+    )
+}
+
+/// Asserts that a tree given its touch metrics counts a first read of a present cell in
+/// `first_touch_total{ready="yes"}` and one of a cell not present in `{ready="no"}`, each cell
+/// once, as its own stats do; that `first_read_seconds` is sampled once, at the first served read,
+/// with the injected clock's time since the Prepare (a parked read before it samples nothing, a
+/// served read after it nothing more); and that the tree's debug text shows the Prepare's stamp.
+#[test]
+fn a_first_read_of_a_present_cell_counts_ready_yes() {
+    let rig = small("read-first-touch-metrics");
+    let clock = ManualClock::new();
+    clock.advance(1_000);
+    let (families, tree) = touched(&rig, &clock, 1_000);
+    assert!(
+        format!("{tree:?}").contains("TouchMetrics { prepared_ms: 1000, .. }"),
+        "{tree:?}"
+    );
+    let cc = find(tree.image(), "bin/cc");
+    let events = Events::default();
+    // Cell 1 is not present: a first touch not ready, and no read served yet.
+    clock.advance(100);
+    parked(tree.read(cc, MIB, 10, VecStage::new(&events)));
+    assert_eq!(touches(&families), ((0, 1), (0, 0.0)));
+    // Cell 0, present: a first touch ready, and the first served read, 250 ms after the Prepare.
+    rig.publish(0, cells(0, 1));
+    clock.advance(150);
+    served(tree.read(cc, 0, 100, VecStage::new(&events)));
+    assert_eq!(touches(&families), ((1, 1), (1, 0.25)));
+    // Cell 0 again and cell 1 once present: no first touch, and no second sample.
+    rig.publish(0, cells(1, 1));
+    clock.advance(5_000);
+    served(tree.read(cc, 50, 100, VecStage::new(&events)));
+    served(tree.read(cc, MIB - 10, 20, VecStage::new(&events)));
+    assert_eq!(touches(&families), ((1, 1), (1, 0.25)));
+    let stats = tree.stats();
+    assert_eq!((stats.first_touch_ready, stats.first_touch_unready), (1, 1));
+    // A read over cell 1, touched, and cell 2, not yet: only cell 2 is a first touch.
+    rig.publish(0, cells(2, 1));
+    let ld = find(tree.image(), "bin/ld");
+    served(tree.read(ld, 0, 1 << 20, VecStage::new(&events)));
+    assert_eq!(touches(&families), ((2, 1), (1, 0.25)));
+}
+
+/// Asserts that a first served read the clock stamps before the tree's Prepare is sampled as 0
+/// seconds.
+#[test]
+fn a_first_read_stamped_before_its_prepare_counts_zero_seconds() {
+    let rig = small("read-first-touch-early");
+    let clock = ManualClock::new();
+    let (families, tree) = touched(&rig, &clock, 10_000);
+    rig.publish(0, cells(0, 1));
+    let cc = find(tree.image(), "bin/cc");
+    let events = Events::default();
+    served(tree.read(cc, 0, 10, VecStage::new(&events)));
+    assert_eq!(touches(&families), ((1, 0), (1, 0.0)));
 }

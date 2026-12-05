@@ -22,6 +22,7 @@ use tierstore_trees_api::provider::v1::{
     SweepRequest, SweepResponse,
 };
 use tokio::net::UnixListener;
+use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use tonic::codegen::Service as _;
 use tonic::{Request, Response, Status};
@@ -102,9 +103,11 @@ impl MountProvider for Front {
     }
 }
 
-/// The provider (module docs); it serves until it is dropped.
+/// The provider (module docs); it serves until it is stopped ([`FakeProvider::stop`]) or
+/// dropped.
 pub struct FakeProvider {
     state: Arc<Mutex<State>>,
+    halt: Arc<Notify>,
     task: JoinHandle<()>,
 }
 
@@ -118,11 +121,17 @@ impl FakeProvider {
         };
         let service = MountProviderServer::new(front);
         let listener = UnixListener::bind(socket).unwrap();
-        // The connections are the accept loop's: when the loop is aborted, they end with it.
+        let halt = Arc::new(Notify::new());
+        let halted = Arc::clone(&halt);
+        // The connections are the accept loop's: when the loop is aborted, they end with it; when
+        // it is halted, it ends them and waits until each has ended.
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
-                let (stream, _) = listener.accept().await.unwrap();
+                let stream = tokio::select! {
+                    accepted = listener.accept() => accepted.unwrap().0,
+                    () = halted.notified() => break,
+                };
                 let service = service.clone();
                 let _ = connections.spawn(async move {
                     let service = service_fn(move |request| {
@@ -134,8 +143,17 @@ impl FakeProvider {
                         .await;
                 });
             }
+            connections.shutdown().await;
         });
-        Self { state, task }
+        Self { state, halt, task }
+    }
+
+    /// Stops serving, and returns once the accept loop and every connection it took have ended:
+    /// a call after it finds its connection closed. A drop stops the provider too, but the loop
+    /// and its connections end after the drop, when the runtime gets to them.
+    pub async fn stop(mut self) {
+        self.halt.notify_one();
+        (&mut self.task).await.unwrap();
     }
 
     /// Answers the next call with `status`, whatever it asks; after the answers set before.

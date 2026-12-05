@@ -1,6 +1,8 @@
-//! A build node started from its file, with `[cache]`, over the loopback S3 service as its cold
-//! store: a GET of a large object through its S3 front goes through the read path the start
-//! built (`local_cache::large::stack`), every part of it a ranged GET with `If-Match`, and none
+//! A build node started from its file, with `[cache]` or without it, over the loopback S3 service
+//! as its cold store: a GET of a large object through its S3 front goes through the read path the
+//! start built (`local_cache::large::stack`), after the front's own first GET (ranged, with no
+//! `If-Match`, dropped once its answer says the object is large) every part of it a ranged GET with
+//! `If-Match`, and none
 //! of it is kept whole in `obj/`; an object of a multipart upload shows the store's `ETag` on a
 //! HEAD and a GET alike; and a start whose `packs-v2/` cannot be made is refused before it serves.
 
@@ -16,6 +18,7 @@ use objstore_s3::{BodyStream, ByteRange, Capabilities, ObjectKey, ObjectStore as
 use tierstore_testkit::dir::TestDir;
 use tokio::sync::oneshot;
 
+use crate::server::boot_source::BootSource;
 use crate::server::cache_cli::run_cache;
 use crate::server::cache_cli_tests::probe;
 use crate::server::cli::{Addresses, exit_status};
@@ -45,12 +48,32 @@ fn front(addr: SocketAddr) -> S3Store {
 /// does not make the evictor remove what a test reads.
 fn with_cache(dir: &TestDir, fake: &FakeS3, root: &Path) -> CacheSettings {
     let table = format!("root = \"{}\"\nbudget = \"64MiB\"", root.display());
-    let mut settings = cache_settings(&build_node_file(dir.path(), fake.endpoint(), &table));
+    on_own_boot(dir, &build_node_file(dir.path(), fake.endpoint(), &table))
+}
+
+/// The settings of the build node's file `text`, whose read path reads a boot id file under `dir`,
+/// with no free floor.
+fn on_own_boot(dir: &TestDir, text: &str) -> CacheSettings {
+    let mut settings = cache_settings(text);
     let boot = dir.path().join("boot_id");
     std::fs::write(&boot, "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0\n").unwrap();
-    settings.read_path.as_mut().unwrap().boot_id_file = boot;
+    settings.read_path.as_mut().unwrap().boot = BootSource::of(&boot, "false", &[]);
     settings.cache.free_floor = 0;
     settings
+}
+
+/// Asserts what the cold store saw of a large object that a front read once: the front's own GET,
+/// the first of the read (ranged as the client's range is, with no `If-Match`: the object's tag is
+/// not known yet), and then the engine's parts, every one a ranged GET with `If-Match` of `etag`.
+fn only_the_engine_matches(reads: &[objstore_s3::s3::fake::FakeRead], etag: &str) {
+    let (own, engine): (Vec<_>, Vec<_>) = reads.iter().partition(|read| read.if_match.is_none());
+    assert_eq!(own.len(), 1, "{reads:?}");
+    assert!(own[0].range.is_some(), "{reads:?}");
+    assert!(!engine.is_empty(), "{reads:?}");
+    for read in engine {
+        assert_eq!(read.if_match.as_deref(), Some(etag), "{read:?}");
+        assert!(read.range.is_some(), "{read:?}");
+    }
 }
 
 /// Every file under `dir`, at any depth (none if it is not there).
@@ -71,8 +94,9 @@ fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
 }
 
 /// Asserts that a node started from a file whose cold store holds an object larger than its
-/// `whole_fill_limit` serves a ranged GET of it through the engine: the bytes of the range, every
-/// GET the cold store saw of the object a ranged one with `If-Match` of the object's tag, no file
+/// `whole_fill_limit` serves a ranged GET of it through the engine: the bytes of the range, of the
+/// GETs the cold store saw of the object the front's own first one ranged with no `If-Match` and
+/// every other a ranged one with `If-Match` of the object's tag, no file
 /// of the object in `obj/`, its pack under `packs-v2/`, and the families of the read path on
 /// `/metricz`.
 #[tokio::test]
@@ -118,11 +142,7 @@ async fn s3_get_of_a_large_object_goes_through_the_engine_in_a_started_server() 
         .into_iter()
         .filter(|read| read.key == "cas/big/object")
         .collect();
-    assert!(!reads.is_empty());
-    for read in &reads {
-        assert_eq!(read.if_match.as_deref(), Some(etag.as_str()), "{read:?}");
-        assert!(read.range.is_some(), "{read:?}");
-    }
+    only_the_engine_matches(&reads, &etag);
     assert_eq!(
         files_under(&root.join("obj")),
         Vec::<std::path::PathBuf>::new()
@@ -144,18 +164,21 @@ async fn s3_get_of_a_large_object_goes_through_the_engine_in_a_started_server() 
     );
 }
 
-/// Asserts that a node whose file has no `[cache]` serves the same GET through `obj/` as
-/// before: the cold store sees no read with `If-Match`, and no `packs-v2/` is made.
+/// Asserts that a node whose file has no `[cache]` serves the same GET through the read path of
+/// its local cache: of the reads the cold store saw of the object, the front's own first one is
+/// ranged with no `If-Match` and every other a ranged one with `If-Match` of its tag, nothing of it in `obj/`, and its pack under `packs-v2/` of `local_cache.path`.
 #[tokio::test]
-async fn a_file_without_a_cache_table_builds_no_read_path() {
+async fn a_file_without_a_cache_table_serves_through_the_local_caches_read_path() {
     let dir = TestDir::under(std::env::temp_dir(), "tss3large-none");
     let fake = FakeS3::start().await;
     let direct = fake.store(Capabilities::default());
     let key = ObjectKey::new("cas/big/plain").unwrap();
     let bytes = object(3 * MIB, 2);
     direct.put_new(&key, bytes.clone(), None).await.unwrap();
-    let settings = cache_settings(&build_node_file(dir.path(), fake.endpoint(), ""));
-    assert!(settings.read_path.is_none());
+    let etag = direct.head(&key).await.unwrap().etag;
+    let settings = on_own_boot(&dir, &build_node_file(dir.path(), fake.endpoint(), ""));
+    let cache = settings.cache.path.clone();
+    assert_eq!(cache, dir.path().join("cache"));
     let (stop, stopped) = oneshot::channel::<()>();
     let (told, bound) = oneshot::channel::<Addresses>();
     let running = run_cache(
@@ -175,15 +198,30 @@ async fn a_file_without_a_cache_table_builds_no_read_path() {
     let (ran, got) = tokio::join!(running, driving);
     ran.unwrap();
     assert_eq!(got, bytes.slice(0..10));
-    assert!(fake.reads().iter().all(|read| read.if_match.is_none()));
-    assert!(!dir.path().join("cache/packs-v2").exists());
+    let reads: Vec<_> = fake
+        .reads()
+        .into_iter()
+        .filter(|read| read.key == "cas/big/plain")
+        .collect();
+    only_the_engine_matches(&reads, &etag);
+    assert_eq!(
+        files_under(&cache.join("obj")),
+        Vec::<std::path::PathBuf>::new()
+    );
+    let packs = files_under(&cache.join("packs-v2"));
+    let pack = packs
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "pack"))
+        .count();
+    assert_eq!(pack, 1, "{packs:?}");
 }
 
 /// Asserts that an object a multipart upload made (its `ETag` is `<hex>-<parts>`, which no
 /// generation spells) shows one `ETag` through the S3 front of a node with `[cache]`: a HEAD and a
 /// ranged GET served through the engine both show the store's tag without its quotes, so a GET
-/// whose `If-Match` is the tag of the HEAD is answered with the bytes of the range, and every read
-/// the cold store saw of the object was a ranged one with `If-Match` of the store's tag.
+/// whose `If-Match` is the tag of the HEAD is answered with the bytes of the range, and of the reads
+/// the cold store saw of the object the front's own first was ranged with no `If-Match` and every
+/// other a ranged one with `If-Match` of the store's tag.
 #[tokio::test]
 async fn a_head_and_a_get_of_a_multipart_object_show_the_stores_etag() {
     let dir = TestDir::under(std::env::temp_dir(), "tss3large-multi");
@@ -249,11 +287,7 @@ async fn a_head_and_a_get_of_a_multipart_object_show_the_stores_etag() {
         .into_iter()
         .filter(|read| read.key == "cas/big/multi")
         .collect();
-    assert!(!reads.is_empty());
-    for read in &reads {
-        assert_eq!(read.if_match.as_deref(), Some(etag.as_str()), "{read:?}");
-        assert!(read.range.is_some(), "{read:?}");
-    }
+    only_the_engine_matches(&reads, &etag);
 }
 
 /// Asserts that a node whose `cache.root` is a file is refused at its start with exit status 2,

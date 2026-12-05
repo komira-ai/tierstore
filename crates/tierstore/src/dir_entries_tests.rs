@@ -8,7 +8,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, stream};
 use tierstore_testkit::dir::TestDir;
@@ -388,6 +387,17 @@ async fn the_rest_of_an_entry_key_must_make_a_file_name() {
     assert_eq!(keys(&backend, "_entries/").await, [longest]);
 }
 
+/// Asserts that a replacement of the entry key `_entries/`, whose empty rest makes no file name
+/// and for which the previous release made no file either, fails as not found and leaves no
+/// object behind.
+#[tokio::test]
+async fn a_replacement_of_a_key_with_no_file_name_and_no_old_file_is_not_found() {
+    let (_dir, backend) = backend();
+    let replaced = backend.put_if_match("_entries/", body("n"), "tag").await;
+    assert_eq!(replaced, Err(Error::NotFound("_entries/".to_owned())));
+    assert!(keys(&backend, "").await.is_empty());
+}
+
 /// Asserts that every conditional write of an entry key keeps its meaning under the lock: a
 /// create-only put of a key that exists is refused, a replacement by a tag that is not the current
 /// one is refused, one by the current tag lands, one of a key that is not there fails, a delete
@@ -500,10 +510,9 @@ async fn the_lock_is_exclusive_between_open_files_and_released_on_drop() {
 /// Reports each wait for the lock on a channel, and syncs directories for real.
 struct Reached(UnboundedSender<()>);
 
-#[async_trait]
 impl SyncDir for Reached {
-    async fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
-        tokio::fs::File::open(dir).await?.sync_all().await
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::File::open(dir)?.sync_all()
     }
 
     fn lock_reached(&self) {

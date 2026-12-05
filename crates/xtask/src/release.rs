@@ -16,7 +16,8 @@
 //!   appends it to `--output` (on Actions, `GITHUB_OUTPUT`). So a commit that failed its tests
 //!   is never released, though the signing does not wait for them.
 //! - `release check <dir> --commit <sha>` ([`check`]): `<dir>` passes `verify-assets sums`,
-//!   `SHA256SUMS` lists exactly the assets of that commit ([`expected_assets`],
+//!   `SHA256SUMS` lists exactly the assets of that commit ([`expected_assets`], with the tarball of
+//!   the Mac check, [`mac_check_asset`],
 //!   [`hostkeeper_assets`] of the one version of its hostkeeper packages, and
 //!   [`distribution_assets`] of the release version that version names, and its
 //!   [`macos_pkg_name`]) and no other,
@@ -25,11 +26,12 @@
 //!   else.
 //! - `release publish <dir> --repo <owner/repo> --tag <tag> --commit <sha> --run-id <id>
 //!   --notes-file <file> [--note <text>]... [--gh <program>]` ([`publish`]): `check`, then
-//!   creates release `<tag>` at `<sha>` as a draft with every file of `<dir>`, reads the
-//!   draft's assets back and refuses unless they are exactly those files, and only then
-//!   publishes it (which is when GitHub creates the tag). A tag or a published release that
-//!   exists is refused; a draft a failed run left is replaced. A create GitHub answers with a
-//!   server error (HTTP 5xx) is tried again, up to three times in all, after removing any
+//!   creates release `<tag>` at `<sha>` as a draft with every file of `<dir>`, reads the draft's
+//!   assets back (reading the release list again, up to twelve reads 10 s apart, while it shows no
+//!   draft of the tag yet) and refuses unless they are exactly those files of exactly one draft,
+//!   and only then publishes it (which is when GitHub creates the tag). A tag or a published
+//!   release that exists is refused; a draft a failed run left is replaced. A create GitHub answers
+//!   with a server error (HTTP 5xx) is tried again, up to three times in all, after removing any
 //!   draft it left.
 //!
 //! Beside them, the hostkeeper packages, which `artifacts.yml` makes and checks:
@@ -76,6 +78,7 @@ pub mod glibc;
 pub mod hostkeeper_index;
 pub mod hostkeeper_package;
 pub mod hostkeeper_verify;
+pub mod mac_check_args;
 pub mod macos_assets;
 pub mod macos_pkg;
 pub mod pkg_signature;
@@ -137,10 +140,34 @@ pub const ARTIFACTS: [&str; 6] = [
     "bundles",
 ];
 
+/// The program the black-box test of a release runs on a farm Mac (`tierstore-blackbox`'s
+/// `tierstore-mac-check`): a test program, shipped as a release file of its own but to no host.
+pub const MAC_CHECK: &str = "tierstore-mac-check";
+
+/// The directory [`MAC_CHECK`]'s tarball holds its files in: the black-box runner unpacks it
+/// beside the tarball of [`BINARY`], which holds `tierstore` at its top, and refuses two packages
+/// that ship the same path.
+pub const MAC_CHECK_DIR: &str = MAC_CHECK;
+
+/// The tarball of [`MAC_CHECK`] for `commit`, `tierstore-mac-check-<commit>-macos-arm64.tar.gz`:
+/// macOS arm64 alone, and with no SBOM.
+pub fn mac_check_asset(commit: &str) -> String {
+    format!(
+        "{}.tar.gz",
+        asset_stem(MAC_CHECK, commit, Platform::MacosArm64)
+    )
+}
+
+/// Whether the release file `name` is a [`MAC_CHECK`] tarball (of any commit): the one tarball
+/// that has no SBOM and so no SBOM attestation.
+pub fn is_mac_check(name: &str) -> bool {
+    name.starts_with(&format!("{MAC_CHECK}-")) && name.ends_with(".tar.gz")
+}
+
 /// The files `SHA256SUMS` lists for `commit` besides its hostkeeper packages, sorted: for each
-/// platform the tarball and the SBOM of [`BINARY`].
+/// platform the tarball and the SBOM of [`BINARY`], and the tarball of [`MAC_CHECK`].
 pub fn expected_assets(commit: &str) -> Vec<String> {
-    let mut names = Vec::new();
+    let mut names = vec![mac_check_asset(commit)];
     for platform in Platform::ALL {
         let stem = asset_stem(BINARY, commit, platform);
         names.push(format!("{stem}.tar.gz"));

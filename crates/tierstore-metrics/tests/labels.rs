@@ -16,9 +16,9 @@ use tierstore_format::ids::{DriveId, Generation, NodeId};
 use tierstore_metrics::labels::{
     AbandonReason, AdmissionReason, BudgetReason, Copies, DegradedCause, DestageOutcome,
     DestagePriority, Dir, Disk, Drive503, DriveState, FreeOutcome, FuseOp, GetKind, ListRefusal,
-    LocateResult, Margin, PackLostPhase, PromoteOutcome, PutOutcome, ReadWaitCause, RebuildKind,
-    ReclaimKind, RecoveryPhase, SealReason, SealRound, SizeClass, StripeCode, StripeState,
-    TransportMode,
+    LocateResult, Margin, PackLostPhase, PromoteOutcome, PutOutcome, ReadWaitCause, Ready,
+    RebuildKind, ReclaimKind, RecoveryPhase, SealReason, SealRound, SizeClass, StripeCode,
+    StripeState, TransportMode,
 };
 use tierstore_metrics::{LabelValue, State};
 use tierstore_store_api::hot::{self, Unavailable};
@@ -82,6 +82,8 @@ fn every_closed_label_has_distinct_texts_indexed_by_position() {
         check::<AdmissionReason>(AdmissionReason::as_str),
         ["budget", "enospc", "oversize"]
     );
+    assert_eq!(check::<Ready>(Ready::as_str), ["yes", "no"]);
+    assert_eq!(Ready::NAME, "ready");
     assert_eq!(
         check::<TransportMode>(TransportMode::as_str),
         ["dev_fuse", "io_uring"]

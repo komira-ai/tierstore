@@ -396,14 +396,14 @@ fn matrix(name: &str, arm: Arm) {
     assert!(got.entries.is_empty(), "READs for a zero-length pread");
 
     // 3 MiB at once into an aligned buffer: READs of the largest size, in order, covering it.
+    // The log is in the order the two readers finished answering, so the READs are put back in
+    // the order the kernel issued them (by unique) before their offsets are compared.
     let piece = rig.max_pages.min(max_pages_limit()) * 4096;
     let got = rig.read_aligned("big", 0, 3 * MIB);
     rig.check(ino, 0, 3 * MIB, &got);
-    let reads: Vec<(u64, u32)> = got
-        .entries
-        .iter()
-        .map(|e| (e.read.offset, e.read.size))
-        .collect();
+    let mut issued: Vec<_> = got.entries.iter().map(|e| e.read).collect();
+    issued.sort_by_key(|r| r.unique);
+    let reads: Vec<(u64, u32)> = issued.iter().map(|r| (r.offset, r.size)).collect();
     let want: Vec<(u64, u32)> = (0..(3 * MIB).div_ceil(piece))
         .map(|i| {
             let from = i * piece;

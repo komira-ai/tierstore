@@ -818,9 +818,10 @@ async fn a_hung_disk_drops_the_copy_when_the_queued_bytes_pass_the_bound() {
 async fn a_finished_writer_takes_no_chunk_and_finishes_once() {
     let rig = Rig::writing("tscache-keep-writer");
     let inner = Arc::clone(&rig.cache.inner);
-    let mut writer = Writer::start(&inner);
+    let mut writer = Writer::start(&inner, false);
     assert_eq!(writer.send(Bytes::from_static(b"abc")), Ok(()));
-    let staged = writer.finish().await.unwrap();
+    let (staged, hashed) = writer.finish().await.unwrap();
+    assert_eq!(hashed, None);
     assert_eq!(writer.send(Bytes::from_static(b"x")), Err(SkippedKeep::Io));
     let again = writer.finish().await;
     assert!(again.is_err(), "a second finish gave a stage file");

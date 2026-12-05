@@ -129,35 +129,42 @@ async fn ranged_get_of_a_large_object_is_partial_content_with_the_range_bytes() 
     assert!(front.rig.gets().iter().all(|get| get.generation == g));
 }
 
-/// Asserts that a key the storage tier definitively does not hold is 404 with the S3 code
-/// `NoSuchKey` and no GET sent, and that a miss that is not definitive is 503
-/// `ServiceUnavailable`, which is not remembered: the next read asks again and is served.
+/// Asserts that a key that is not in the upstream is 404 with the S3 code `NoSuchKey` (the answer
+/// of the read's own GET) with no `LOCATE` and no GET to the engine's upstream, and that a miss of
+/// `LOCATE` that is not definitive, asked after the GET found the object large, no longer fails the
+/// read with 503 `ServiceUnavailable`: it is 200 with the object's bytes from the GET's answer,
+/// counted `unavailable` and not remembered, so the next read asks again and is served by the
+/// engine.
 #[tokio::test]
-async fn definitive_miss_is_no_such_key_and_other_misses_are_service_unavailable() {
+async fn a_missing_key_is_no_such_key_and_a_not_definitive_locate_after_the_get_is_served() {
     let front = Front::new("tscache-lfront-miss");
     let missing = front.get("cas/big/none", &[]).await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
     assert!(missing.has_code("NoSuchKey"));
     assert_eq!(front.rig.gets().len(), 0);
-    assert_eq!(front.rig.large.counters().counts().misses, 1);
+    assert_eq!(front.rig.locates(), 0);
+    assert_eq!(front.rig.large.counters().counts().misses, 0);
 
     let bytes = object(2 * MIB, 4);
     front.rig.stored(KEY, &bytes, generation(1));
     let unsure = Located::NotDefinitive(NotDefinitive::TooFewAnswers);
     front.rig.upstream.script_locate(Ok(unsure));
     let reply = front.get(KEY, &[]).await;
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(reply.has_code("ServiceUnavailable"));
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body, bytes.to_vec());
     assert_eq!(front.rig.gets().len(), 0);
     assert_eq!(front.rig.large.counters().counts().unavailable, 1);
 
     let again = front.get(KEY, &[]).await;
     assert_eq!(again.status, StatusCode::OK);
     assert_eq!(again.body, bytes.to_vec());
+    assert_eq!(front.rig.large.counters().counts().routed, 1);
+    assert!(!front.rig.gets().is_empty());
 }
 
 /// Asserts that a range that starts past the end of a large object is 416 `InvalidRange` with
-/// no byte of the object and no engine fill.
+/// no byte of the object and no engine fill (the read's GET answered the size, `LOCATE` routed
+/// the object, and the engine's read of an unsatisfiable range is empty).
 #[tokio::test]
 async fn unsatisfiable_range_of_a_large_object_is_invalid_range() {
     let front = Front::new("tscache-lfront-416");
@@ -202,7 +209,9 @@ async fn client_conditionals_are_judged_against_the_generation() {
 
 /// Asserts that when every copy holds another generation than the location names, so the first
 /// cell cannot be filled, the client is told 503 `ServiceUnavailable` and the answer is exactly
-/// the error's body, with not one byte of the other object.
+/// the error's body, with not one byte of the other object (the read's GET found it large and
+/// `LOCATE` routed it: a fill of the engine that fails after routing is not answered from the
+/// GET's bytes).
 #[tokio::test]
 async fn fill_failure_on_the_first_cell_is_503_with_none_of_the_other_bytes() {
     let front = Front::new("tscache-lfront-fail");
@@ -234,13 +243,12 @@ async fn fill_failure_on_the_first_cell_is_503_with_none_of_the_other_bytes() {
 }
 
 /// Asserts that a small object (at most the whole-fill limit) is served 200 with its exact bytes
-/// from `obj/` through the memory upstream, with no engine GET and no fill, and that a second
-/// read is served the same way and still routes nothing to the engine.
+/// from `obj/` through the memory upstream, with no engine GET, no fill and no `LOCATE`, and that
+/// a second read is served the same way and still routes nothing to the engine.
 #[tokio::test]
 async fn small_object_through_the_front_is_served_from_obj_without_a_fill() {
     let front = Front::new("tscache-lfront-small");
     let bytes = object(1000, 8);
-    front.rig.rig.put(KEY, &bytes).await;
     front.rig.stored(KEY, &bytes, generation(3));
     let reply = front.get(KEY, &[]).await;
     assert_eq!(reply.status, StatusCode::OK);
@@ -249,6 +257,7 @@ async fn small_object_through_the_front_is_served_from_obj_without_a_fill() {
     assert_eq!(front.rig.gets().len(), 0);
     assert_eq!(front.rig.engine.stats().fills, 0);
     assert_eq!(front.rig.large.counters().counts().small, 1);
+    assert_eq!(front.rig.locates(), 0);
     // The copy of the read is kept after its last byte.
     crate::server::local_cache::testing::settled(&front.rig.rig.cache).await;
 

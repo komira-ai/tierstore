@@ -64,6 +64,12 @@ libc = "0.2.190"
 # protocol code in tierstore-evict (tests only). MIT.
 loom = "0.7.2"
 md-5 = "0.11.0"
+# The global allocator of a `tierstore` process (`server`, crates/tierstore/src/server/heap.rs):
+# mimalloc 3, which gives a page freed by any thread back to the kernel after its purge delay,
+# where glibc's malloc kept it in the arena of the thread that freed it. Its build compiles one C
+# file through the `cc` crate, as `ring` and `blake3` do. `extended` for the safe `stats_json`,
+# whose `commit_current` is `tierstore_heap_resident_bytes`. MIT.
+mimalloc = { version = "0.1.52", default-features = false, features = ["extended"] }
 # The NFSv3 and MOUNT protocol of `tierstore fs` on macOS (BSD-3-Clause), `nfsserve` 0.11.0 from
 # crates.io plus one commit on the branch `komira-0.11` of our fork: the transaction tracker
 # sweeps its map once a second and not on every request (the largest single factor of a cold walk
@@ -83,6 +89,9 @@ nix = { version = "0.31.4", default-features = false, features = ["mount"] }
 # hands it, built on ring by tierstore-testkit) and ring for its signing. MIT OR Apache-2.0.
 object_store = { version = "=0.14.2", default-features = false, features = ["aws-base", "reqwest", "ring"] }
 percent-encoding = "2.3.2"
+# The token trees of the macros whose calls the reference generator reads (tierstore-docgen), as
+# `syn` parses them. Already in the tree through every derive. MIT OR Apache-2.0.
+proc-macro2 = "1.0.107"
 # The protobuf runtime of the mount provider's wire contract (Apache-2.0), and its well-known
 # types (the `Any` of the farm tests).
 prost = "0.14.1"
@@ -114,6 +123,15 @@ rustix = "1.1.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
+# Counts the heap allocations of the tests that check reads take their buffers from a pool
+# (tierstore's `server::allocations_testing`), through a safe interface: a dev-dependency only. MIT.
+# `nightly` makes only `StatsAlloc::new` a `const fn` (it compiles on stable), so that the counters
+# can wrap mimalloc, the node's allocator, in a `static`.
+stats_alloc = { version = "0.1.10", features = ["nightly"] }
+# The Rust parser of the reference generator (tierstore-docgen): the items, doc comments and
+# calls of the files the generated pages cite. Already in the tree through every derive; `full` for
+# items and expressions, `visit` for the walk of a function's body. MIT OR Apache-2.0.
+syn = { version = "2.0.119", features = ["full", "visit"] }
 thiserror = "2.0.21"
 # gRPC (MIT): the generated service of the mount provider contract, with tonic's own transport and
 # TLS left off; `tierstore` serves it over its own hyper listener. `tonic-prost` is its prost codec
@@ -146,7 +164,7 @@ objstore-conformance = { path = "crates/objstore-conformance" }
 # The hot/cold object store library; it depends on no other workspace crate unless its `s3`
 # feature is on.
 tierstore = { path = "crates/tierstore" }
-# The wire contract of the mount provider (`provider.proto`) and its generated stubs.
+# The wire contract of the mount provider (`mount.proto`, package `tierstore.mount.v1`) and its generated stubs.
 tierstore-trees-api = { path = "crates/tierstore-trees-api" }
 # Scratch directories, loopback ports and child processes for tests.
 tierstore-testkit = { path = "crates/tierstore-testkit" }

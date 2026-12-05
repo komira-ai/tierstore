@@ -21,6 +21,8 @@ use std::os::unix::fs::MetadataExt as _;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -276,6 +278,7 @@ impl Rig {
             reattach_concurrency: 4,
             tree_idle: TREE_IDLE,
             tree_list_ram_bytes: TREE_LIST_RAM,
+            read_buffers: READ_BUFFERS,
             allow_other: false,
             nfs: crate::server::treefs::nfs::config::NfsSettings::default(),
             put: None,
@@ -333,6 +336,9 @@ pub(in crate::server) const TREE_IDLE: Duration = Duration::from_secs(60);
 /// The bytes of tree lists a rig keeps mapped, but where a test sets its own (`Rig::capped`).
 pub(in crate::server) const TREE_LIST_RAM: u64 = 512 << 20;
 
+/// The buffers of the pool the rig's FUSE reads take (`fs.read_buffers`).
+pub(in crate::server) const READ_BUFFERS: usize = 4;
+
 /// The owner every entry of the rigs reports.
 pub(in crate::server) const OWNER: (u32, u32) = (1234, 5678);
 
@@ -372,6 +378,7 @@ impl Rig {
                 count_lookups: false,
                 tree_idle: TREE_IDLE,
                 tree_list_ram_bytes: TREE_LIST_RAM,
+                read_buffers: READ_BUFFERS,
                 clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
             },
             self.asks(),
@@ -413,6 +420,7 @@ impl Rig {
                 count_lookups,
                 tree_idle: TREE_IDLE,
                 tree_list_ram_bytes: cap,
+                read_buffers: READ_BUFFERS,
                 clock: Arc::clone(&clock) as Arc<dyn Clock>,
             },
             asks,
@@ -497,6 +505,8 @@ pub(in crate::server::treefs) struct Message {
 pub(in crate::server::treefs) struct FakeManager {
     path: PathBuf,
     messages: Arc<Mutex<Vec<Message>>>,
+    /// Notified by the receiving thread after each message it keeps.
+    arrived: Arc<Condvar>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -518,6 +528,8 @@ impl FakeManager {
         rustix::net::sockopt::set_socket_passcred(&socket, true).unwrap();
         let messages = Arc::new(Mutex::new(Vec::new()));
         let kept = Arc::clone(&messages);
+        let arrived = Arc::new(Condvar::new());
+        let announce = Arc::clone(&arrived);
         let thread = std::thread::spawn(move || {
             loop {
                 let mut buffer = [0u8; 1024];
@@ -545,11 +557,13 @@ impl FakeManager {
                 } else {
                     locked(&kept).push(Message { text, fds });
                 }
+                announce.notify_all();
             }
         });
         Self {
             path: path.to_owned(),
             messages,
+            arrived,
             thread: Some(thread),
         }
     }
@@ -565,6 +579,22 @@ impl FakeManager {
             .iter()
             .map(|message| message.text.clone())
             .collect()
+    }
+
+    /// Waits until a message whose text is `text` has been received. The wait ends on the
+    /// receiving thread's notice of a message; the limit of 120 s, a hang guard as `within`'s is,
+    /// only turns a message that never comes into a failure that names it instead of a hang.
+    pub(in crate::server::treefs) fn wait_for_text(&self, text: &str) {
+        let (messages, result) = self
+            .arrived
+            .wait_timeout_while(
+                locked(&self.messages),
+                Duration::from_secs(120),
+                |messages| !messages.iter().any(|message| message.text == text),
+            )
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!result.timed_out(), "{text:?} never reached the manager");
+        drop(messages);
     }
 
     /// Takes the descriptors that came with the first message whose text is `text`.

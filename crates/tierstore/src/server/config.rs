@@ -23,8 +23,7 @@
 //!   build node serves the registry from its cache.
 //!   The keys of the release before, `server.listen` and the `[oci]` table, are still read and
 //!   make an `s3` and an `oci` interface (see [`config_interface`](super::config_interface)).
-//! - `[server]`: the id, the bucket and region, the key files, the limits on requests and
-//!   bodies.
+//! - `[server]`: the id, the bucket and region, the key files, the limits on requests and bodies.
 //! - `[hot_store]`: the hot tier and what only it has: its budget and water marks, the
 //!   reconciler and its lease, and the heartbeat of the proxy.
 //! - `[cold_store]`: the cold tier.
@@ -72,6 +71,7 @@ use super::config_interface::{
     InterfaceTable, Interfaces, OciTable, interfaces, no_tree_store, with_legacy,
 };
 use super::config_io::io_tuning;
+use super::config_load::content::{ContentAddressedTable, check_content_addressed};
 use super::config_load::facts::FactsId;
 use super::config_load::facts::proxy_id_of;
 use super::config_policy::{Policy, check_policies};
@@ -315,6 +315,9 @@ pub(super) struct File {
     /// The new cache of a build node (see `config_read_path`).
     #[serde(default)]
     pub cache: Option<CacheTable>,
+    /// The folder of the objects named by their hash (see `config_content`).
+    #[serde(default)]
+    pub content_addressed: Option<ContentAddressedTable>,
 }
 
 /// `[server]`: what the process is, its limits, and two retired no-op `grant_*` keys. A key that
@@ -388,6 +391,7 @@ pub(super) struct ServerTable {
     pub oci_handshake_timeout: Option<Dur>,
     pub max_connections: Option<u32>,
     pub max_concurrent_reads: Option<u32>,
+    pub max_blocking_threads: Option<u32>,
     pub s3_chunks_waiting: Option<u32>,
     pub dir_copy_chunk: Option<Size>,
     pub dir_read_chunk: Option<Size>,
@@ -630,41 +634,6 @@ pub(super) enum Settings {
     Cold(Box<ColdSettings>),
 }
 
-#[cfg(test)]
-impl Settings {
-    /// The settings of a storage node, if that is what these are.
-    pub(super) fn into_storage(self) -> Option<Cli> {
-        match self {
-            Settings::Storage(cli) => Some(*cli),
-            Settings::Cache(_) | Settings::Combined(_) | Settings::Cold(_) => None,
-        }
-    }
-
-    /// The settings of a build node, if that is what these are.
-    pub(super) fn into_cache(self) -> Option<CacheSettings> {
-        match self {
-            Settings::Storage(_) | Settings::Combined(_) | Settings::Cold(_) => None,
-            Settings::Cache(cache) => Some(*cache),
-        }
-    }
-
-    /// The settings of a storage node with a local cache, if that is what these are.
-    pub(super) fn into_combined(self) -> Option<CombinedSettings> {
-        match self {
-            Settings::Combined(combined) => Some(*combined),
-            Settings::Storage(_) | Settings::Cache(_) | Settings::Cold(_) => None,
-        }
-    }
-
-    /// The settings of a node over the cold tier alone, if that is what these are.
-    pub(super) fn into_cold(self) -> Option<ColdSettings> {
-        match self {
-            Settings::Cold(cold) => Some(*cold),
-            Settings::Storage(_) | Settings::Cache(_) | Settings::Combined(_) => None,
-        }
-    }
-}
-
 /// The settings a file stands for, with the knobs of this run, by the shape its tables make.
 ///
 /// `host` is the host id of the facts file when `server.proxy_id_from_facts` is given and the
@@ -684,7 +653,9 @@ pub(super) fn settings(
         policy,
         trees,
         cache: read_table,
+        content_addressed,
     } = file;
+    let content = check_content_addressed(content_addressed.as_ref())?;
     server.id = proxy_id_of(
         server.proxy_id.as_deref(),
         server.proxy_id_from_facts.as_ref(),
@@ -700,7 +671,7 @@ pub(super) fn settings(
     let listed = with_legacy(interface, server.listen.take(), oci)?;
     let fronts = interfaces(&listed)?;
     let read_path = read_path_of(read_table, hot_store.is_none() && local_cache.is_some())?;
-    match (hot_store, cold_store, local_cache) {
+    let shaped = match (hot_store, cold_store, local_cache) {
         (Some(hot), Some(cold), None) => {
             check_policies(&policy, false)?;
             no_tree_store(&fronts, "a storage node")?;
@@ -725,7 +696,8 @@ pub(super) fn settings(
             let why = "the file needs [cold_store]: with [hot_store] (the storage-node shape), with [local_cache] (the build-node shape), with both, or alone (a node over the cold tier)";
             Err(invalid("hot_store, cold_store, local_cache", why))
         }
-    }
+    };
+    Ok(shaped?.with_content_addressed(content))
 }
 
 /// The settings of a storage-node file (and of the node of a file that also has `[local_cache]`).
@@ -991,8 +963,8 @@ fn drain_part(
 }
 
 #[cfg(test)]
-pub(super) use super::config_load::{from_text, settings_from_text};
-pub(super) use super::config_load::{keys_for_flags, load, removed};
+pub(super) use super::config_load::{from_text, load, settings_from_text};
+pub(super) use super::config_load::{keys_for_flags, load_noting, removed};
 
 #[cfg(test)]
 #[path = "config_tests.rs"]

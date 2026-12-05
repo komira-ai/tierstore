@@ -2,7 +2,8 @@
 //! file or from the upstream, so that a read holds one chunk (`fill_chunk` bytes) in memory
 //! whatever the size of the object.
 //!
-//! - A hit is read from the object's file a chunk at a time.
+//! - A hit is read from the object's file a piece at a time (a MiB, or `fill_chunk` if that is
+//!   less), the next piece read while one is sent, so a read holds at most two pieces.
 //! - A miss whose fill runs is read from the file the fill stages, up to the bytes the fill has
 //!   written, while the fill goes on: the readers of one key each read the file with a handle of
 //!   their own and share no bytes in memory. The last `fill_chunk` bytes of the window a reader
@@ -14,7 +15,7 @@
 //!   that finds every fill running) is read a chunk at a time by ranged reads, each made when
 //!   the one before has been taken. These are the reads of `get_stream`; the S3 front's
 //!   `open_read` reads the upstream with one GET (module `tee`).
-//! - Every read of all of a key named by its content (`cas/l/<sha256>`) is checked against its
+//! - Every read of all of a key named by its content (`<prefix>l/<sha256>`) is checked against its
 //!   name, whichever way its bytes come ([`Verify`]): a read from the upstream, the rest of a read
 //!   that followed a fill that ended without an object, and the S3 front's pass-through. Its last
 //!   bytes are given only once the whole has hashed to the name; a body that does not ends with
@@ -36,10 +37,11 @@ use futures::stream;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
-use crate::{ByteRange, Error, Meta, ReadBody};
+use crate::{ByteRange, ContentAddressed, Error, Meta, ReadBody};
 
 use super::fill::{Filled, Live, Pending, Stop, not_its_name, tagged, written_over};
-use super::layout::{Name, Sidecar, data_path, meta_path, name_of};
+use super::layout::{Name, Sidecar, data_path, meta_path, name_in};
+use super::loaded::Checked;
 use super::metrics::{add, bump};
 use super::scrub::identity;
 use super::{Inner, locked};
@@ -69,9 +71,9 @@ pub(super) struct Verify {
 
 impl Verify {
     /// The check of a read of all of `key` from its first byte; none for a key that is not named
-    /// by its content.
-    pub(super) fn of(key: &str) -> Option<Self> {
-        let wanted = name_of(key).content?;
+    /// by its content under the folder `content`.
+    pub(super) fn of(content: &ContentAddressed, key: &str) -> Option<Self> {
+        let wanted = name_in(content, key).content?;
         let hasher = Sha256::new();
         Some(Self { hasher, wanted })
     }
@@ -104,18 +106,80 @@ enum Served {
     Upstream,
 }
 
-/// `len` bytes of `file` from `offset`, read on a thread that may block.
+/// The most bytes a read of a cached file holds in one piece: a hit of an object of many MiB is
+/// handed on a MiB at a time, with the next MiB read meanwhile ([`Inner::from_file`]).
+pub(super) const FILE_PIECE: u64 = 1 << 20;
+
+/// The piece a read of a cached file is made of: [`FILE_PIECE`], or `fill_chunk` if that is less,
+/// so that a read holds at most two pieces (the one being sent and the one read ahead), never more
+/// than two chunks.
+pub(super) fn file_piece(chunk: u64) -> u64 {
+    chunk.clamp(1, FILE_PIECE)
+}
+
+/// A read of a window of a cached file a piece at a time, with the read of the next piece begun
+/// when a piece is handed on (see [`Inner::from_file`]).
+struct Ahead {
+    inner: Arc<Inner>,
+    file: Arc<File>,
+    /// The offset of the next piece to hand on.
+    at: u64,
+    end: u64,
+    piece: u64,
+    /// The read of the piece at `at`, once begun.
+    reading: Option<crate::blocking::Spawned<io::Result<Bytes>>>,
+}
+
+impl Ahead {
+    /// The read of the piece at `offset`, begun in the work lane of the blocking calls, on a
+    /// thread that may block.
+    fn begin(&self, offset: u64) -> crate::blocking::Spawned<io::Result<Bytes>> {
+        let len = (self.end - offset).min(self.piece);
+        let file = Arc::clone(&self.file);
+        crate::blocking::spawn_work(move || read_at(&file, offset, len))
+    }
+
+    /// The next piece, `None` at the end of the window; the read of the one after it is begun
+    /// before this one is returned.
+    async fn next(&mut self) -> Result<Option<Bytes>, Error> {
+        if self.at >= self.end {
+            return Ok(None);
+        }
+        let reading = match self.reading.take() {
+            Some(reading) => reading,
+            None => self.begin(self.at),
+        };
+        // A read whose task panicked is an error of the read, as its own failure is.
+        let bytes = reading
+            .await
+            .map_err(io::Error::other)
+            .and_then(|read| read);
+        let bytes =
+            bytes.map_err(|error| Error::Other(format!("reading the cached object: {error}")))?;
+        self.at += bytes.len() as u64;
+        if self.at < self.end {
+            self.reading = Some(self.begin(self.at));
+        }
+        Ok(Some(bytes))
+    }
+}
+
+/// `len` bytes of `file` from `offset`, read on the calling thread, which may block.
+fn read_at(file: &File, offset: u64, len: u64) -> io::Result<Bytes> {
+    // `len` is at most a chunk, which memory holds.
+    let mut bytes = vec![0; len as usize];
+    file.read_exact_at(&mut bytes, offset)?;
+    Ok(Bytes::from(bytes))
+}
+
+/// `len` bytes of `file` from `offset`, read on a thread that may block, in the work lane of the
+/// blocking calls.
 #[expect(
     clippy::expect_used,
     reason = "a blocking task's panic is a bug, passed on"
 )]
 pub(super) async fn read_piece(file: Arc<File>, offset: u64, len: u64) -> io::Result<Bytes> {
-    let reading = tokio::task::spawn_blocking(move || {
-        // `len` is at most a chunk, which memory holds.
-        let mut bytes = vec![0; len as usize];
-        file.read_exact_at(&mut bytes, offset)?;
-        Ok(Bytes::from(bytes))
-    });
+    let reading = crate::blocking::work(move || read_at(&file, offset, len));
     reading.await.expect("a read does not panic")
 }
 
@@ -232,7 +296,12 @@ impl Inner {
     /// Whether the object the index holds is the one on the disk. A read-only cache's index is
     /// its scan, and the holder may have put the object again since, so the sidecar is read; a
     /// read-write cache, and a key named by its content, need no check.
-    pub(super) async fn unchanged(&self, name: &Name, meta: &Meta) -> bool {
+    /// An entry loaded from the saved index and not checked since is checked first (`loaded`).
+    pub(super) async fn unchanged(self: &Arc<Self>, name: &Name, meta: &Meta) -> bool {
+        match self.check_loaded_name(name).await {
+            Checked::Bad => return false,
+            Checked::Good | Checked::Nothing => {}
+        }
         if self.read_write() || name.content.is_some() {
             return true;
         }
@@ -241,8 +310,7 @@ impl Inner {
             tag: meta.tag.clone(),
         };
         let (root, hex) = (self.config.path.clone(), name.hex.clone());
-        let reading =
-            tokio::task::spawn_blocking(move || same_version_on_disk(&root, &hex, &believed));
+        let reading = crate::blocking::work(move || same_version_on_disk(&root, &hex, &believed));
         reading.await.unwrap_or(false)
     }
 
@@ -308,6 +376,11 @@ impl Inner {
         range: Option<ByteRange>,
         hit: bool,
     ) -> Result<Option<ReadBody>, Error> {
+        // An entry loaded from the saved index is checked at its first use: one that is not what
+        // the file said is dropped, and the read is a miss.
+        if self.check_loaded_name(name).await == Checked::Bad {
+            return Ok(None);
+        }
         let used = locked(&self.index).used(&name.hex, self.clock.now());
         let Some(size) = used else {
             return self.open_extent(name, range).await;
@@ -327,7 +400,7 @@ impl Inner {
         };
         let root = self.config.path.clone();
         let hex = name.hex.clone();
-        let opening = tokio::task::spawn_blocking(move || match believed {
+        let opening = crate::blocking::work(move || match believed {
             Some(believed) => open_believed(&root, &hex, &believed),
             None => open_whole(&data_path(&root, &hex), size),
         });
@@ -372,7 +445,7 @@ impl Inner {
             return Ok(None);
         };
         let path = self.extent_path(&name.hex);
-        let opening = tokio::task::spawn_blocking(move || open_whole(&path, size));
+        let opening = crate::blocking::work(move || open_whole(&path, size));
         match opening.await.expect("an open does not panic") {
             Ok(file) => {
                 bump(&self.counters.hits);
@@ -398,20 +471,29 @@ impl Inner {
         })
     }
 
-    /// `len` bytes of `file` from `offset`, a chunk at a time.
+    /// `len` bytes of `file` from `offset`, a piece at a time ([`file_piece`]), each piece read
+    /// while the one before it is sent: the read of the next piece starts as a piece is handed
+    /// on, so the disk and the client's socket work at once, and the first byte goes out after one
+    /// piece, not after the whole object. No thread waits for the client: the read ahead is a
+    /// blocking call of its own (in the work lane), whose bytes wait in memory (one piece) until
+    /// they are asked for.
     fn from_file(self: &Arc<Self>, file: Arc<File>, window: (u64, u64), from: Served) -> ReadBody {
         let (offset, len) = window;
-        let start = (Arc::clone(self), file, offset, offset + len);
-        stream::try_unfold(start, move |(inner, file, at, end)| async move {
-            if at >= end {
+        let piece = file_piece(self.chunk());
+        let start = Ahead {
+            inner: Arc::clone(self),
+            file,
+            at: offset,
+            end: offset + len,
+            piece,
+            reading: None,
+        };
+        stream::try_unfold(start, move |mut ahead| async move {
+            let Some(bytes) = ahead.next().await? else {
                 return Ok(None);
-            }
-            let len = (end - at).min(inner.chunk());
-            let bytes = read_piece(Arc::clone(&file), at, len)
-                .await
-                .map_err(|error| Error::Other(format!("reading the cached object: {error}")))?;
-            inner.served(from, len);
-            Ok(Some((bytes, (inner, file, at + len, end))))
+            };
+            ahead.inner.served(from, bytes.len() as u64);
+            Ok(Some((bytes, ahead)))
         })
         .boxed()
     }
@@ -428,7 +510,7 @@ impl Inner {
             key: key.to_owned(),
             // A whole read is checked against the name of its key, should it go on from the
             // upstream: the fill's own check covers the bytes only if the fill keeps them.
-            verify: range.map_or_else(|| Verify::of(key), |_| None),
+            verify: range.map_or_else(|| Verify::of(&self.config.content_addressed, key), |_| None),
             range,
             live: pending.live.clone(),
             live_open: true,
@@ -634,7 +716,7 @@ impl Chunks {
         let asked = ByteRange::new(self.at, self.left.unwrap_or(u64::MAX));
         let left = window(Some(asked), meta.size)?.1;
         if self.at == 0 && left == meta.size && self.verify.is_none() {
-            self.verify = Verify::of(&self.key);
+            self.verify = Verify::of(&self.inner.config.content_addressed, &self.key);
         }
         self.left = Some(left);
         self.pin = Some(meta);

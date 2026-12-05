@@ -73,8 +73,16 @@ fn the_copy_is_the_commit_named_tarball_byte_for_byte_and_is_listed_in_the_platf
     std::fs::write(&notice, b"THIRD-PARTY\n").expect("notice");
     let out = dir.join("dist");
     for platform in Platform::ALL {
-        crate::package::package_with(&binary, &sbom, Some(&notice), platform, COMMIT, &out)
-            .expect("package");
+        crate::package::package_with(
+            &binary,
+            Some(&sbom),
+            Some(&notice),
+            None,
+            platform,
+            COMMIT,
+            &out,
+        )
+        .expect("package");
         let printed = tap_tarball(&out, COMMIT, "0.4.0", platform).expect("tap tarball");
         let source =
             std::fs::read(out.join(format!("tierstore-{COMMIT}-{}.tar.gz", platform.name())))

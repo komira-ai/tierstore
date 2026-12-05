@@ -1,9 +1,9 @@
 //! The FUSE side of the process of `tierstore fs`: what a start checks and makes around the neutral
 //! start (`start.rs`). Linux only: the mount is a FUSE mount.
 //!
-//! A start, in order: a mount of this file system that the kernel's table of mounts shows at the
-//! mount point, which no process serves at a fresh start, is aborted and detached, with no look
-//! at the mount point; the cache directory must be on a file system that is not stacked (the job's
+//! A start, in order: each mount of this file system that the kernel's table of mounts shows at
+//! the mount point, which no process serves at a fresh start (it holds the lock of the mount,
+//! `mount_lock.rs`), is aborted and detached, with no look at the mount point; the cache directory must be on a file system that is not stacked (the job's
 //! overlay above this mount must stay within the kernel's depth of stacking); the neutral start is
 //! done (`Setup`: a table of tree numbers afresh, the attachments made again, the thread started
 //! that tells the cache which trees are attached once the cache answers, the control socket
@@ -76,7 +76,8 @@ fn serve_put(
         put.commit_deadline,
         clock.clone(),
         Arc::new(std::thread::sleep),
-    );
+    )
+    .reporting_as(core.mount_id());
     let space = PutSpace::new(
         store,
         uploader,
@@ -437,11 +438,16 @@ impl Running {
     /// the readers stopped the mount would answer nothing for that long. A request that takes the lifecycle lock (a lookup that attaches a
     /// tree) can still wait for the unpins, as a detach decided in the meantime waits for them under
     /// that lock. What begins after this first wait is waited for after the stop, as before.
+    ///
+    /// Each step says on stderr how long it took: the successor's start waits for all of them.
     pub(super) fn quiesce(&self) {
+        let mut steps = Steps::new(Arc::new(MonotonicClock::new()));
         if let Some(put) = self.core.put() {
             put.drain_uploads();
         }
+        steps.done("the hand-over's wait for the uploads that run");
         self.core.wait_freeing();
+        steps.done("the hand-over's wait for the unpins");
         let mut parts = locked(&self.parts);
         parts.control.pause();
         parts.serving.stop_reading();
@@ -449,6 +455,7 @@ impl Running {
         // detached (an unpin of a tree the successor pinned again) until a resume.
         self.core.hold(true);
         hand_put(&self.core, &self.settings.runtime_dir, true);
+        steps.done("the hand-over's stop of the readers");
     }
 
     /// Answers again after [`Running::quiesce`]: a hand-over that did not complete.
@@ -544,13 +551,14 @@ impl Kernel {
     }
 }
 
-/// Aborts and detaches a mount of this file system (type `fuse.tierstore-fs`) that `kernel` shows
-/// at `fs.mountpoint`, as a fresh start finds one: no process serves it, since nothing answered
-/// the hand-over and the service manager's store held nothing. Every request waiting on it then
-/// fails, and the mount point is free for a new mount. The mount is found in the kernel's table of
-/// mounts and the mount point is not looked at: a `stat` of a mount whose descriptor a process
-/// holds and does not read waits for ever (`docs/design/one-service.md`, decision 2). A mount of
-/// another file system there is left.
+/// Aborts and detaches each mount of this file system (type `fuse.tierstore-fs`) that `kernel`
+/// shows at `fs.mountpoint`, as a fresh start finds them: no process serves them, since nothing
+/// answered the hand-over, the service manager's store held nothing, and this start holds the
+/// lock of the mount, which the process that serves a mount holds (`mount_lock.rs`). Every request
+/// waiting on them then fails, and the mount point is free for a new mount. The mounts are found in
+/// the kernel's table of mounts and the mount point is not looked at: a `stat` of a mount whose
+/// descriptor a process holds and does not read waits for ever (`docs/design/one-service.md`,
+/// decision 2). A mount of another file system there is left, and so is what it covers.
 fn discard_unserved(settings: &FsSettings, kernel: &Kernel) {
     let detach = |path: &Path| {
         rustix::mount::unmount(path, UnmountFlags::DETACH).map_err(std::io::Error::from)
@@ -558,19 +566,43 @@ fn discard_unserved(settings: &FsSettings, kernel: &Kernel) {
     discard_with(&settings.mountpoint, kernel, &detach);
 }
 
-/// [`discard_unserved`] with the call that detaches a mount given. Neither a connection that
-/// cannot be aborted nor a mount that cannot be detached stops the start: each is said.
+/// The most mounts a fresh start detaches at the mount point, one after the other: more than
+/// starts of two instances leave there.
+const MOST_DISCARDED: usize = 16;
+
+/// [`discard_unserved`] with the call that detaches a mount given. The table is read again after
+/// each detach, since a detach uncovers the mount below; the discard ends at a mount of another
+/// file system, at a mount the table still shows after it was detached, or when no mount is
+/// there. Neither a connection that cannot be aborted nor a mount that cannot be detached stops
+/// the start: each is said.
 fn discard_with(mountpoint: &Path, kernel: &Kernel, detach: &dyn Fn(&Path) -> std::io::Result<()>) {
-    let Some(number) = kernel.tierstore_connection_of(mountpoint) else {
-        return;
-    };
-    if let Err(why) = recover::Connection::new(&kernel.connections, number).abort() {
-        tracing::warn!("tierstore fs: cannot abort the connection {number}: {why}");
-    }
+    let ours = format!("fuse.{}", super::serving::NAME);
     let shown = mountpoint.display();
-    if let Err(why) = detach(mountpoint) {
-        tracing::warn!("tierstore fs: cannot detach {shown}: {why}");
+    let mut detached = None;
+    for _ in 0..MOST_DISCARDED {
+        let info = std::fs::read_to_string(&kernel.mountinfo).unwrap_or_default();
+        let Some(found) = recover::shown_at(&info, mountpoint) else {
+            return;
+        };
+        if found.fstype != ours {
+            return;
+        }
+        if found.minor.is_some() && found.minor == detached {
+            tracing::error!("tierstore fs: {shown} is still mounted after its detach");
+            return;
+        }
+        if let Some(number) = found.minor
+            && let Err(why) = recover::Connection::new(&kernel.connections, number).abort()
+        {
+            tracing::warn!("tierstore fs: cannot abort the connection {number}: {why}");
+        }
+        if let Err(why) = detach(mountpoint) {
+            tracing::warn!("tierstore fs: cannot detach {shown}: {why}");
+            return;
+        }
+        detached = found.minor;
     }
+    tracing::error!("tierstore fs: {shown} still has mounts after {MOST_DISCARDED} detaches");
 }
 
 #[cfg(test)]

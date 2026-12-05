@@ -1,0 +1,239 @@
+//! `NodeFs` over a placed tree the cache serves from its read path (`local_cache::served`,
+//! `core/served.rs`): an open of a file of the tree is answered with no request of the cache, a
+//! READ goes through the tree's session with the post-read recheck, a READ that waits counts in
+//! `launch_before_ready_total` and is answered `EIO` when the tree is lost, and a drain waits for
+//! it.
+
+use std::sync::{Arc, Mutex};
+
+use tierstore_fetch_api::engine::WaitOutcome;
+use tierstore_fetch_api::entry::Entry as _;
+use tierstore_fetch_api::ids::CellRun;
+use tierstore_list::TreeListL2;
+use tsfuse::abi::{InHeader, OpenIn, ReadIn};
+use tsfuse::{Fs as _, Handled, ReplyConfig, ReplyDevice, Request, Tokens};
+
+use super::NodeFs;
+use crate::server::local_cache::served::Session;
+use crate::server::local_cache::served::testing::Served;
+use crate::server::local_cache::trees::testing::fs_at;
+use crate::server::provider::testing::sidecar_of;
+use crate::server::treefs::core::{Core, Opened};
+use crate::server::treefs::live_testing::{Live, walk};
+use crate::server::treefs::testing::until;
+
+/// `OPEN` and `READ` of the uapi `fuse.h`.
+const OPEN: u32 = 14;
+const READ: u32 = 15;
+
+/// `EIO`, as a reply carries it: negated.
+const EIO: i32 = -5;
+
+/// The replies a device was given, each whole.
+#[derive(Default)]
+struct Recorder(Mutex<Vec<Vec<u8>>>);
+
+impl ReplyDevice for Recorder {
+    fn send(&self, parts: &[&[u8]]) -> std::io::Result<()> {
+        self.0.lock().unwrap().push(parts.concat());
+        Ok(())
+    }
+}
+
+impl Recorder {
+    /// The replies so far, taken: each its error and its payload.
+    fn take(&self) -> Vec<(i32, Vec<u8>)> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+            .into_iter()
+            .map(|reply| {
+                let error = i32::from_le_bytes(reply[4..8].try_into().unwrap());
+                (error, reply[16..].to_vec())
+            })
+            .collect()
+    }
+}
+
+/// A live core with the bench's small tree placed at `jobs`, served from a read path with a fake
+/// engine through the mount protocol, and the tree's session.
+async fn served(name: &str) -> (Live, Served, Arc<Session>) {
+    served_by(name, Served::new).await
+}
+
+/// [`served`], with the trees served by `make`.
+async fn served_by(name: &str, make: fn(&str, u64, u64) -> Served) -> (Live, Served, Arc<Session>) {
+    let live = Live::new(name).await;
+    let served = make(&format!("{name}-served"), 1 << 30, 1 << 40);
+    assert!(live.cache.serve_trees(served.trees.clone()));
+    let request = live.bench.image_request(vec![fs_at("jobs")]);
+    let digest = request.digest;
+    live.bench.store.create_image(request).expect("placed");
+    let v2 = live.bench.image_bytes();
+    let list = TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).expect("a list");
+    served.trees.known(digest, "jobs", Arc::new(list));
+    let session = served.trees.open(&digest).await.expect("a session");
+    (live, served, session)
+}
+
+/// A frontend over `core` that reads served trees, and a device to answer on.
+struct Front {
+    fs: NodeFs,
+    device: Arc<Recorder>,
+    tokens: Tokens,
+}
+
+impl Front {
+    fn over(core: &Arc<Core>) -> Self {
+        let config = ReplyConfig {
+            splice_min: None,
+            max_data: 128 << 10,
+            pool: 2,
+            move_pages: false,
+        };
+        let fs = NodeFs::new(Arc::clone(core), std::num::NonZeroUsize::MIN)
+            .unwrap()
+            .reading_trees(config)
+            .unwrap();
+        Self {
+            fs,
+            device: Arc::default(),
+            tokens: Tokens::new(),
+        }
+    }
+
+    /// Hands `opcode` on `nodeid` with `body` to the frontend, as request `unique`.
+    fn submit(&self, unique: u64, opcode: u32, nodeid: u64, body: &[u8]) -> Handled {
+        let header = InHeader {
+            len: u32::try_from(InHeader::SIZE + body.len()).unwrap(),
+            opcode,
+            unique,
+            nodeid,
+            uid: 0,
+            gid: 0,
+            pid: 1,
+            total_extlen: 0,
+            padding: 0,
+        };
+        let bytes = [header.as_bytes(), body].concat();
+        let req = Request::parse(&bytes).unwrap();
+        let device: Arc<dyn ReplyDevice> = self.device.clone();
+        self.fs.handle(req, self.tokens.register(unique, device))
+    }
+
+    /// The handle of an OPEN of `ino`, answered at once.
+    fn open(&self, ino: u64) -> u64 {
+        let body = OpenIn {
+            flags: 0,
+            open_flags: 0,
+        };
+        assert_eq!(self.submit(1, OPEN, ino, body.as_bytes()), Handled::Done);
+        let replies = self.device.take();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].0, 0);
+        u64::from_le_bytes(replies[0].1[..8].try_into().unwrap())
+    }
+
+    /// READ of `size` bytes at 0 of the open `fh` of `ino`, as request `unique`.
+    fn read(&self, unique: u64, ino: u64, fh: u64, size: u32) -> Handled {
+        let body = ReadIn {
+            fh,
+            size,
+            ..ReadIn::default()
+        };
+        self.submit(unique, READ, ino, body.as_bytes())
+    }
+}
+
+/// Asserts that a file of a served tree opens with no request of the cache, both by the open
+/// answered at once and by the open a parked request makes, that a READ of its present cells is
+/// answered at once through the session with the file's bytes, and that the core refuses to read
+/// such a handle itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_file_is_opened_with_no_cache_request_and_read_through_its_session() {
+    let (live, served, session) = served("nodefs-served-read").await;
+    let pack = session.tree().unwrap().image().packs()[0].id.clone();
+    let entry = served.store.entry(&pack).expect("the pack's entry");
+    for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+        entry
+            .publish(cell, live.bench.pack.bytes())
+            .expect("published");
+    }
+    let (_, offset, size) = live.bench.pack.blobs[0].clone();
+    let blob = live.bench.pack.bytes()[offset as usize..(offset + size) as usize].to_vec();
+    let core = Arc::clone(&live.core);
+    let read = live
+        .on_core(move |_| {
+            let tool = walk(&core, &["jobs", "bin", "tool"]);
+            let front = Front::over(&core);
+            let fh = front.open(tool);
+            assert!(core.served_open(fh).is_some());
+            assert!(core.read(fh, 0, 16).is_err());
+            let Ok(Opened::Cached(other)) = core.open(tool, false) else {
+                panic!("an open of a served file");
+            };
+            assert!(core.served_open(other).is_some());
+            assert_eq!(front.read(2, tool, fh, 1 << 16), Handled::Done);
+            front.device.take()
+        })
+        .await;
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].0, 0);
+    assert_eq!(read[0].1, blob);
+    assert_eq!(served.launched_before_ready(), 0);
+}
+
+/// Asserts that a READ of cells not present parks, counts once in `launch_before_ready_total`
+/// while Prepare's runs are not present, is answered `EIO` once the tree is lost, and that a
+/// drain of the frontend returns once it is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_read_that_waits_counts_before_prepare_and_is_eio_once_the_tree_is_lost() {
+    let (live, served, session) = served("nodefs-served-lost").await;
+    let digest = crate::TreeDigest::of(&live.bench.image_bytes());
+    assert!(served.trees.prepare(&digest, &session) > 0);
+    let pack = session.tree().unwrap().image().packs()[0].id.clone();
+    served.engine.park(pack.clone());
+    let core = Arc::clone(&live.core);
+    let front = Arc::new(live.on_core(move |_| Front::over(&core)).await);
+    let core = Arc::clone(&live.core);
+    let reading = Arc::clone(&front);
+    let tool = live
+        .on_core(move |_| {
+            let tool = walk(&core, &["jobs", "bin", "tool"]);
+            let fh = reading.open(tool);
+            assert_eq!(reading.read(2, tool, fh, 4096), Handled::Parked);
+            tool
+        })
+        .await;
+    assert!(tool > 0);
+    assert_eq!(served.launched_before_ready(), 1);
+    until(|| served.engine.parked(&pack) == 1);
+    served.engine.complete(&pack, WaitOutcome::Lost);
+    let draining = Arc::clone(&front);
+    tokio::task::spawn_blocking(move || draining.fs.drain())
+        .await
+        .unwrap();
+    let replies = front.device.take();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, EIO);
+}
+
+/// Asserts that the node's mount does not read a file of a tree whose session reads in this
+/// process (the NFS front's): the open names the session, and the READ is answered `EIO` by the
+/// core, as any READ of a served file that does not go through a session of the mount protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_of_a_tree_read_in_this_process_is_eio_on_the_fuse_front() {
+    let (live, _served, session) = served_by("nodefs-served-in-process", Served::in_process).await;
+    assert!(session.tree().is_none());
+    let core = Arc::clone(&live.core);
+    let read = live
+        .on_core(move |_| {
+            let tool = walk(&core, &["jobs", "bin", "tool"]);
+            let front = Front::over(&core);
+            let fh = front.open(tool);
+            assert!(core.served_open(fh).is_some());
+            assert_eq!(front.read(2, tool, fh, 4096), Handled::Done);
+            front.device.take()
+        })
+        .await;
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].0, EIO);
+}

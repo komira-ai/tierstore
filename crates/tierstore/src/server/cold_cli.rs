@@ -51,6 +51,7 @@ pub(in crate::server) async fn serve_cold(
     let oci = oci_setup_of(&settings.oci, &config, true)?;
     config.oci_metrics = oci.as_ref().map(|setup| Arc::clone(&setup.metrics));
     let listen = config.listen;
+    config.blocking = Some(Arc::clone(crate::blocking::slots()));
     let server = Server::with_process(Arc::clone(&cold), config, Source::own());
     let addrs = &settings.front.listen;
     let Bound {
@@ -145,6 +146,7 @@ pub(in crate::server) async fn serve_cold_until_signalled(
     let stop = signals()?;
     let announce = |bound: Addresses| {
         crate::server::build_info::stderr_log::answer(&announce_line(&bound));
+        crate::server::config_load::content::say_default_note();
     };
     run_cold(&settings, stop, announce).await?;
     Ok(())

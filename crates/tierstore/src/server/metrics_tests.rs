@@ -13,7 +13,7 @@ use crate::Backend;
 pub(super) const BUDGET: u64 = 1 << 20;
 
 /// Every series of `/metricz` with its labels, as the text names it.
-const SERIES: [&str; 42] = [
+const SERIES: &[&str] = &[
     "tierstore_hits_total{tier=\"hot\",op=\"get\"}",
     "tierstore_hits_total{tier=\"hot\",op=\"head\"}",
     "tierstore_hits_total{tier=\"cold\",op=\"get\"}",
@@ -53,9 +53,12 @@ const SERIES: [&str; 42] = [
     "tierstore_s3_reads_in_flight",
     "tierstore_s3_reads_refused_total",
     "tierstore_s3_bodies_in_flight",
+    "tierstore_s3_bodies_waiting",
     "tierstore_s3_connections_limit",
     "tierstore_s3_reads_limit",
     "tierstore_s3_bodies_limit",
+    "tierstore_s3_detached_in_flight",
+    "tierstore_s3_detached_refused_total",
 ];
 
 async fn metricz(rig: &Rig) -> Reply {
@@ -127,7 +130,7 @@ async fn metricz_lists_every_series_with_its_labels() {
     let reply = metricz(&rig).await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.header("content-type"), "text/plain");
-    for series in SERIES {
+    for &series in SERIES {
         let want = match series {
             "tierstore_s3_connections_limit" => 8192,
             "tierstore_s3_reads_limit" => 512,
@@ -239,7 +242,8 @@ async fn metricz_names_the_digest_of_the_file_the_server_read_only_when_there_is
 /// line that names the sources, and then the server's own series, the late requests of the drain,
 /// the failed puts of each reason and the gauges and counter of its bounds (`bounds`), at zero,
 /// then the gauges of their limits at the defaults of their settings, and
-/// (left out here) the build gauge, and nothing else. It would catch a probe that fails or says
+/// (left out here, the heap's checked on its own) the heap's committed bytes and the build gauge,
+/// and nothing else. It would catch a probe that fails or says
 /// nothing when there is nothing to count, and a server whose own series is shown only with a
 /// source.
 #[tokio::test]
@@ -251,8 +255,30 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         .body
         .lines()
         .filter(|line| !line.contains("tierstore_build_info"))
+        .filter(|line| !line.contains("tierstore_heap_resident_bytes"))
         .collect();
-    assert_eq!(lines.len(), 26, "{}", reply.body);
+    let heap: Vec<&str> = reply
+        .body
+        .lines()
+        .filter(|line| line.contains("tierstore_heap_resident_bytes"))
+        .collect();
+    assert_eq!(heap.len(), 2, "{}", reply.body);
+    assert_eq!(heap[0], "# TYPE tierstore_heap_resident_bytes gauge");
+    let committed = heap[1].strip_prefix("tierstore_heap_resident_bytes ");
+    assert!(
+        committed
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|bytes| bytes > 0),
+        "{}",
+        reply.body
+    );
+    let bounds = super::bounds::bound_families(0, 0, 0, (0, 0));
+    let limits = super::bounds::limit_families(8192, 512, 32);
+    let detached = super::bounds::detached_families(0, 0);
+    // The source line, two of the drain, nine of the failed puts, then the bounds, the limits and
+    // the detached calls.
+    let own = 12 + bounds.lines().count() + limits.lines().count() + detached.lines().count();
+    assert_eq!(lines.len(), own, "{}", reply.body);
     for name in ["proxy", "OCI read front", "local cache"] {
         assert!(
             lines[0].starts_with('#') && lines[0].contains(name),
@@ -280,9 +306,7 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         let want = format!("tierstore_s3_put_failures_total{{reason=\"{reason}\"}} 0");
         assert_eq!(*line, want);
     }
-    let bounds = super::bounds::bound_families(0, 0, 0, 0);
-    let limits = super::bounds::limit_families(8192, 512, 32);
-    assert_eq!(lines[12..].join("\n") + "\n", bounds + &limits);
+    assert_eq!(lines[12..].join("\n") + "\n", bounds + &limits + &detached);
 }
 
 /// Asserts that a server with a proxy and an OCI front shows both blocks, the proxy's first, each
@@ -541,7 +565,7 @@ async fn a_get_whose_cold_read_finds_nothing_counts_a_cold_get_miss() {
 
 /// Asserts that no series of `/metricz` is named twice, whatever its value, and that every line
 /// is a comment or `name value` or `name{labels} value`, and that the only series beyond
-/// `SERIES` is `tierstore_build_info`. It would catch two code paths that emit the same series,
+/// `SERIES` are `tierstore_build_info` and `tierstore_heap_resident_bytes`. It would catch two code paths that emit the same series,
 /// which a scraper takes as a duplicate and drops, and an unlisted series in place of the gauge.
 #[tokio::test]
 async fn no_series_is_emitted_twice() {
@@ -554,21 +578,23 @@ async fn no_series_is_emitted_twice() {
         assert!(number.parse::<u64>().is_ok(), "{line}");
         assert!(seen.insert(name.to_owned()), "{name} twice in:\n{text}");
     }
-    // Every series of SERIES, and one more: the build gauge, whose labels name the build and so
-    // are not in the list. Any other extra series fails here.
+    // Every series of SERIES, and two more: the build gauge, whose labels name the build and so
+    // are not in the list, and the heap's committed bytes, which are never 0 as the series of the
+    // list are before any read. Any other extra series fails here.
     let extra: Vec<&String> = seen
         .iter()
         .filter(|name| !SERIES.contains(&name.as_str()))
         .collect();
-    assert_eq!(extra.len(), 1, "series beyond SERIES: {extra:?}");
+    assert_eq!(extra.len(), 2, "series beyond SERIES: {extra:?}");
     assert!(
         extra[0].starts_with("tierstore_build_info{"),
-        "the series beyond SERIES is {}, not tierstore_build_info",
+        "the first series beyond SERIES is {}, not tierstore_build_info",
         extra[0]
     );
+    assert_eq!(extra[1], "tierstore_heap_resident_bytes");
     assert_eq!(
         seen.len(),
-        SERIES.len() + 1,
+        SERIES.len() + 2,
         "a series of SERIES is missing"
     );
 }

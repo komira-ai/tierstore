@@ -27,3 +27,12 @@ fn the_operator_verbs_are_answered_by_name() {
     let entries = answer(&args(&["entries", "--help"])).unwrap();
     assert_eq!(format!("{entries:?}"), status(0));
 }
+
+/// Asserts that `mcp`, a verb of earlier releases, is no verb: `mcp --help` and the server entry an
+/// MCP client had (`mcp stdio --socket <socket>`) are left to the flags of a start, which refuse
+/// them. It would catch the verb, or an answer by its name, brought back.
+#[test]
+fn mcp_is_not_a_verb() {
+    assert!(answer(&args(&["mcp", "--help"])).is_none());
+    assert!(answer(&args(&["mcp", "stdio", "--socket", "provider.sock"])).is_none());
+}

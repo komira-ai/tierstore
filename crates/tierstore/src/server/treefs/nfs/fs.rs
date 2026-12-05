@@ -2,11 +2,26 @@
 //! the inode numbers of the core (`docs/design/virtual-build-fs.md` sections 6.3 and 8).
 //!
 //! Everything is read-only: each procedure that would change a tree is answered `NFS3ERR_ROFS`.
-//! Every entry reports one fixed, old time, so that the client's caches never revalidate. A file's
-//! bytes are read from the cache file of its blob, which the core fills on the first read; the
-//! open cache files are kept in a sharded cache, and a read that waits longer than
-//! `fs.nfs.jukebox_after` for a fill is answered `NFS3ERR_JUKEBOX`, which has the client ask
-//! again, while the fill goes on.
+//! Every entry reports one fixed, old time, so that the client's caches never revalidate.
+//!
+//! A file's bytes are read one of two ways:
+//!
+//! - **A file of a tree served from the read path** (`local_cache::served`; a tree placed from its
+//!   L2 sidecar on a node with a read path, `[cache]`'s or its local cache's;
+//!   `docs/design/fetch-cache-serve.md` 5.6): read through the tree's session in this process, from
+//!   the entry of its pack in the in-process entry store, by the reader protocol of 5.1 with its
+//!   post-read recheck. A read whose cells are not present awaits the engine for them, as a parked
+//!   FUSE read does, and reads again when they land; a cell evicted between the wait and the read
+//!   is waited for again. A `bad` cell, a wait answered `eio`, and a lost fill answer `NFS3ERR_IO`;
+//!   a lost fill also marks the whole tree lost, so that every later read of it answers
+//!   `NFS3ERR_IO` and the sources that hold it are failed (`tree-lost`). LOOKUP, GETATTR, ACCESS,
+//!   READLINK and READDIR of such a tree answer from the placed tree, the version 2 projection of
+//!   the same L2 list, lost or not.
+//! - **Any other file**: from the cache file of its blob, which the core fills on the first read;
+//!   the open cache files are kept in a sharded cache.
+//!
+//! Either way a read that waits longer than `fs.nfs.jukebox_after` is answered `NFS3ERR_JUKEBOX`,
+//! which has the client ask again, while the fill goes on.
 //!
 //! Every call of `nfsserve` into the file system is timed from its start to its end, under its
 //! kind (`core/requests.rs`): `lookup`, `getattr`, `access`, `read`, `readdir` (READDIR and
@@ -28,12 +43,16 @@ use nfsserve::nfs::{
     specdata3,
 };
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
+#[cfg(any(target_os = "macos", test))]
+use tierstore_fetch_api::list::NodeIndex;
 use tokio::sync::watch;
 
 use super::config::NfsSettings;
 use super::fdcache::FdCache;
 use super::handle;
 use crate::server::local_cache::opens::requests::RequestKind;
+#[cfg(any(target_os = "macos", test))]
+use crate::server::local_cache::served::Session;
 use crate::server::treefs::core::{Attr, Core, Errno, FIXED_MTIME, FileBytes, Kind, Looked};
 use crate::server::treefs::{ino, locked};
 
@@ -50,6 +69,30 @@ const SERVER_ID: [u8; 8] = *b"tierstfs";
 
 /// The block a file's `used` bytes are counted in.
 const BLOCK: u64 = 512;
+
+/// The most bytes one READ is answered with, the `rtmax` of FSINFO: the kernel client never asks
+/// for more, and a client that does gets a short read (legal in NFS3: the reply's count says how
+/// many bytes came and `eof` whether more remain), so that a request's buffer is at most 1 MiB
+/// however large its `count` and the file are.
+const RTMAX: u32 = 1024 * 1024;
+
+/// The most entries one READDIR or READDIRPLUS answers with: 4096 entries of about 180 bytes
+/// (attributes, handle and name) are about 0.7 MiB. A client that asks for more is answered a page
+/// that is not the end, and asks again from the last file id of it, as it does for any page.
+const READDIR_PAGE: usize = 4096;
+
+/// How many bytes a READ of `count` at `offset` of a file of `size` bytes is answered with.
+fn read_len(size: u64, offset: u64, count: u32) -> u64 {
+    size.saturating_sub(offset)
+        .min(u64::from(count))
+        .min(u64::from(RTMAX))
+}
+
+/// How many entries a listing that asked for `max_entries` is answered with at most: at least
+/// one, so that a listing always goes on, and at most [`READDIR_PAGE`].
+fn page_len(max_entries: usize) -> usize {
+    max_entries.clamp(1, READDIR_PAGE)
+}
 
 /// The NFS status for a failure of the core.
 fn status(errno: Errno) -> nfsstat3 {
@@ -218,14 +261,14 @@ impl TreeNfs {
 
     /// The core's answer to a lookup of `name` in `dirid`. A lookup in the namespace may read a
     /// tree that no run has attached through the cache (`core/implicit.rs`), or ask it where
-    /// a path is among the placements (`core/placed.rs`), so it runs on a blocking thread, as a
-    /// fill for a read does, and holds up no other request.
+    /// a path is among the placements (`core/placed.rs`), so it runs on a blocking thread of the
+    /// wait lane (`blocking.rs`), as a fill for a read does, and holds up no other request.
     async fn looked(&self, dirid: fileid3, name: &str) -> Result<Looked, Errno> {
         if !namespace(dirid) {
             return self.core.lookup(dirid, name);
         }
         let (core, name) = (Arc::clone(&self.core), name.to_owned());
-        tokio::task::spawn_blocking(move || core.lookup(dirid, &name))
+        crate::blocking::wait(move || core.lookup(dirid, &name))
             .await
             .unwrap_or(Err(Errno::Io))
     }
@@ -266,16 +309,48 @@ impl TreeNfs {
             Kind::Symlink => return Err(nfsstat3::NFS3ERR_INVAL),
             Kind::File => {}
         }
-        let wanted = attr.size.saturating_sub(offset).min(u64::from(count));
+        let wanted = read_len(attr.size, offset, count);
         if wanted == 0 {
             return Ok((Vec::new(), offset >= attr.size));
         }
+        #[cfg(any(target_os = "macos", test))]
+        if let Some((session, node)) = self.core.served_file(id) {
+            return self
+                .read_served(id, (&session, node), offset, wanted, attr.size)
+                .await;
+        }
         let file = self.file(id).await?;
-        // `wanted` is at most `count`, a `u32`.
+        // `wanted` is at most `RTMAX`.
         let data = file
             .read(offset, wanted as usize)
             .map_err(|error| status(self.core.unreadable(id, offset, &error.to_string())))?;
         let end = offset + data.len() as u64 >= attr.size;
+        Ok((data, end))
+    }
+
+    /// The answer to READ of `wanted` bytes at `offset` of the file `id` of `size` bytes, the file
+    /// `node` of a tree served from the read path through `session`: the bytes once its cells are
+    /// present, `NFS3ERR_JUKEBOX` if they are not by the patience (the engine's fill goes on, and
+    /// the client's next READ waits for it again), and `NFS3ERR_IO` for a read that failed or a
+    /// tree that is lost.
+    #[cfg(any(target_os = "macos", test))]
+    async fn read_served(
+        &self,
+        id: fileid3,
+        (session, node): (&Session, NodeIndex),
+        offset: u64,
+        wanted: u64,
+        size: u64,
+    ) -> Result<(Vec<u8>, bool), nfsstat3> {
+        let read = tokio::select! {
+            // A read of cells that are present is answered whatever the patience.
+            biased;
+            read = session.read(node, offset, wanted) => read,
+            () = (self.patience)() => return Err(nfsstat3::NFS3ERR_JUKEBOX),
+        };
+        let data =
+            read.map_err(|error| status(self.core.unreadable(id, offset, &error.to_string())))?;
+        let end = offset + data.len() as u64 >= size;
         Ok((data, end))
     }
 
@@ -316,8 +391,9 @@ impl TreeNfs {
             Arc::clone(&self.filling),
         );
         let timing = core.open_begins();
-        // The blocking task starts now, not when the watcher is first polled.
-        let blocking = tokio::task::spawn_blocking(move || {
+        // The blocking task starts now, not when the watcher is first polled; it waits for the
+        // cache's fill, so it takes a slot of the wait lane.
+        let blocking = crate::blocking::spawn_wait(move || {
             let mut timing = timing;
             let got = core.blob_file(id, &mut timing);
             let got = got.and_then(|file| file.ok_or(Errno::Io));
@@ -453,7 +529,7 @@ impl NFSFileSystem for TreeNfs {
                 let mut end = true;
                 self.core
                     .readdir_after(dirid, start_after, &mut |item| {
-                        if entries.len() >= max_entries.max(1) {
+                        if entries.len() >= page_len(max_entries) {
                             end = false;
                             return false;
                         }
@@ -499,8 +575,8 @@ impl NFSFileSystem for TreeNfs {
                 });
             Ok(fsinfo3 {
                 obj_attributes: root,
-                rtmax: 1024 * 1024,
-                rtpref: 1024 * 1024,
+                rtmax: RTMAX,
+                rtpref: RTMAX,
                 rtmult: 4096,
                 wtmax: 0,
                 wtpref: 0,
@@ -534,6 +610,10 @@ impl NFSFileSystem for TreeNfs {
 fn namespace(id: fileid3) -> bool {
     ino::split(id).0 == 0 || ino::is_placed_dir(id)
 }
+
+#[cfg(test)]
+#[path = "engine_read_tests.rs"]
+mod engine_read_tests;
 
 #[cfg(test)]
 #[path = "fs_tests.rs"]

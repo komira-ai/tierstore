@@ -394,6 +394,32 @@ mod tests {
 
     use super::*;
 
+    /// Asserts that a request stays on the wire while any streamed body of its answer is held: with
+    /// the answer written and flushed in full and two holds, dropping the first leaves the request
+    /// on the wire, and dropping the last takes it off.
+    #[tokio::test]
+    async fn the_wire_is_cleared_by_the_last_hold_dropped_and_not_before() {
+        let drain = Arc::new(Drain::new(
+            Duration::from_secs(1),
+            Arc::new(AtomicU64::new(0)),
+        ));
+        let (peer, _other) = duplex(64);
+        let (_stream, wire) = Lingering::new(peer, &drain);
+        wire.on.store(true, Ordering::SeqCst);
+        drain.unanswered.fetch_add(1, Ordering::SeqCst);
+        wire.wrote.store(true, Ordering::SeqCst);
+        let first = wire.hold();
+        let second = wire.hold();
+
+        drop(first);
+        assert!(wire.is_on());
+        assert_eq!(drain.unanswered.load(Ordering::SeqCst), 1);
+
+        drop(second);
+        assert!(!wire.is_on());
+        assert_eq!(drain.unanswered.load(Ordering::SeqCst), 0);
+    }
+
     /// Asserts that once the stream is taken for the lingering close, every poll of the stream
     /// (read, write, vectored write, flush, shutdown) is answered `NotConnected` and none panics.
     #[tokio::test]

@@ -6,6 +6,8 @@ use super::super::record::{Marker, Mode, Record};
 use super::super::report::{Done, Reason};
 use super::{Ctx, next_of, unit_name};
 
+/// The `cutover` step: installs the staged binary, starts `next` (by a hand-over, a restart or a
+/// first start), waits for it to serve the target version, and records `swapped`.
 pub(super) fn cutover(c: &Ctx<'_, '_>, params: &Params, record: &Record) -> Result<Done, Done> {
     if !record.updating || record.committed() {
         return Err(Done::fail(

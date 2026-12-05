@@ -13,6 +13,8 @@
 //! - bytes written to the lifeline and a shut-down writing side are not a hangup;
 //! - `release` ends the holder as a hangup does, only for the connection's own holder and epoch, and
 //!   the holder can register again;
+//! - `end_all` ends every live holder as a `release` does, once, and a holder that handshakes
+//!   after it is served;
 //! - 130 holders of one pack are all served and all their counters count;
 //! - a region past the server's mapping is mapped before `PackOpened` is sent, and one past what can
 //!   be mapped is refused with no hold.
@@ -320,4 +322,55 @@ async fn a_hangup_after_a_release_ends_nothing_more() {
     let stats = fx.server.wait_for(|s| s.lifeline_hangups == 1).await;
     assert_eq!((stats.holders_released, stats.holders_hung_up), (1, 0));
     assert_eq!(*fx.store.dropped.lock().unwrap(), vec![mount.holder]);
+}
+
+#[tokio::test]
+async fn end_all_ends_every_live_holder_as_a_release_does_and_serves_a_later_one() {
+    let fx = Fixture::new();
+    let mut first = MountProc::new(9, 4096);
+    let mut second = MountProc::new(10, 4096);
+    let mut conn = fx.connect();
+    let mut other = fx.connect();
+    assert_eq!(conn.handshake(&first).await, Message::HandshakeOk);
+    assert_eq!(other.handshake(&second).await, Message::HandshakeOk);
+    let h0 = handle(&conn.call(first.open(0, 0), &[]).await.0.message);
+    let h1 = handle(&other.call(second.open(1, 0), &[]).await.0.message);
+    assert_eq!((fx.store.holders_of(0), fx.store.holders_of(1)), (1, 1));
+
+    assert_eq!(fx.server.end_all().await, 2);
+    let stats = fx.server.stats();
+    assert_eq!((stats.holders_released, stats.holders_live()), (2, 0));
+    let mut dropped = fx.store.dropped.lock().unwrap().clone();
+    dropped.sort();
+    assert_eq!(dropped, vec![first.holder, second.holder]);
+    assert_eq!((fx.store.holders_of(0), fx.store.holders_of(1)), (0, 0));
+    assert!(fx.store.remove(&pack_id(0)).unwrap());
+    // Nothing of an ended holder is served again.
+    let (reply, _) = conn.call(wait(h0), &[]).await;
+    assert_eq!(reply.message, refused(RefusalCode::UnknownHandle));
+    let (reply, _) = other.call(wait(h1), &[]).await;
+    assert_eq!(reply.message, refused(RefusalCode::UnknownHandle));
+    let (reply, _) = conn.call(first.open(2, 0), &[]).await;
+    assert_eq!(reply.message, refused(RefusalCode::NotHandshaken));
+
+    // Each holder is ended once: a second call and the lifelines' hangups end nothing more.
+    assert_eq!(fx.server.end_all().await, 0);
+    first.exit();
+    second.exit();
+    fx.server.wait_for(|s| s.lifeline_hangups == 2).await;
+    let stats = fx.server.stats();
+    assert_eq!((stats.holders_released, stats.holders_hung_up), (2, 0));
+    assert_eq!(fx.store.dropped.lock().unwrap().len(), 2);
+
+    // A holder that handshakes after it is served.
+    let later = MountProc::new(11, 4096);
+    let mut third = fx.connect();
+    assert_eq!(third.handshake(&later).await, Message::HandshakeOk);
+    let (reply, fds) = third.call(later.open(1, 0), &[]).await;
+    assert!(
+        matches!(reply.message, Message::PackOpened { .. }),
+        "{reply:?}"
+    );
+    assert_eq!(fds.len(), 2);
+    assert_eq!(fx.server.stats().holders_live(), 1);
 }

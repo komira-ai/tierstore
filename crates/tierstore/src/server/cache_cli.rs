@@ -63,10 +63,11 @@
 //! too (see [`NfsService`]): after the cache and the tree store are open it serves the front (on the
 //! sockets it was handed, or on its own) and mounts the export where the `mount` listing does not
 //! show it mounted, and only then takes or binds the S3 and OCI
-//! sockets; a start that fails after that leaves the mount where it is. While it serves, the watch
-//! of the mount looks every few seconds, makes `/readyz` say 503 `not mounted: <mount point>` while
-//! the mount is gone, and mounts the export again. A stop drains the fronts, serving the
-//! mount, and then unmounts while the NFS front still answers; an NFS server that stops by itself
+//! sockets; a start that fails after that leaves the mount where it is, and a mount that cannot be
+//! made does not fail the start (`/readyz` says why, below). While it serves, the watch of the
+//! mount looks every few seconds, makes `/readyz` say 503 `not mounted: <mount point>` while the
+//! mount is gone (with ` (<why>)` once a mount of it failed), and mounts the export again. A stop
+//! drains the fronts, serving the mount, and then unmounts while the NFS front still answers; an NFS server that stops by itself
 //! stops the fronts as a signal does, and the start ends in failure.
 //!
 //! On SIGTERM or SIGINT the process drains as a storage node does; the eviction pass, the lock
@@ -105,11 +106,12 @@ use super::process::Source;
 use super::provider::check::CheckUpstream;
 use super::provider::{self, Provider, ProviderFlags};
 use super::put_ingest::PutIngest;
+use super::start_times::StartTimes;
 use super::stop_watcher::{oci_cut_note, serve_fronts, serve_oci, stop_watcher};
-#[cfg(target_os = "linux")]
-use super::treefs::Service;
 #[cfg(any(target_os = "macos", test))]
 use super::treefs::{NfsServed, NfsService};
+#[cfg(target_os = "linux")]
+use super::treefs::{Served, Service};
 use super::{Drained, Server, ServerConfig};
 #[cfg(target_os = "linux")]
 use mount::{Own as Asked, take_mount_and_sockets, with_mount};
@@ -336,6 +338,7 @@ pub(super) async fn serve_cache_on(
     imaging: Imaging<'_>,
 ) -> Result<Drained, Error> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let times = StartTimes::new(Arc::clone(&clock));
     let mut config = server_config(&settings.front, Arc::clone(&clock), true)?;
     // The front's flags and files are checked before the cache is opened, as the storage node's.
     let oci = oci_setup_of(&settings.oci, &config, true)?;
@@ -346,11 +349,16 @@ pub(super) async fn serve_cache_on(
     // neither read from the network nor written to the store (`provider/check.rs`).
     let upstream = settings.provider.as_ref().map_or_else(
         || Arc::clone(&upstream),
-        |_| -> Arc<dyn Backend> { Arc::new(CheckUpstream::new(Arc::clone(&upstream))) },
+        |_| -> Arc<dyn Backend> {
+            let content = &settings.cache.content_addressed;
+            Arc::new(CheckUpstream::new(Arc::clone(&upstream), content))
+        },
     );
     let cache = open(&settings.cache, &upstream, &disk, &run).await?;
+    times.done("opening the local cache");
     // Kept until the fronts have drained: dropping it commits and folds the new cache's entries.
     let _read_path = for_build_node(settings, &cache, &disk)?;
+    times.done("starting the read path");
     if settings.cache.write_through {
         config.cache_writes = true;
     }
@@ -367,6 +375,7 @@ pub(super) async fn serve_cache_on(
         put_ingest: settings.put_ingest.as_deref(),
         system,
         imaging,
+        times,
     };
     // On the heap: the serving of a node is a large future, and a caller's stack is not.
     Box::pin(serve_front(
@@ -413,6 +422,8 @@ pub(super) struct Fronts<'a> {
     /// What the node gets from its system: the service manager, and the mount of the `fs`
     /// interface, which is got before the sockets of the fronts and left after they drain.
     pub(super) system: OnSystem,
+    /// The times of the steps of the start, said as each ends and at ready.
+    pub(super) times: StartTimes,
     /// The hand-over to the next image of the program, of a build node ([`next_image`]).
     pub(super) imaging: Imaging<'a>,
 }
@@ -482,6 +493,9 @@ pub(super) async fn serve_front(
     beside: impl Future<Output = ()>,
 ) -> Result<Drained, Error> {
     config.cache = Some(cache.clone());
+    // Polled by a start that waits for the lock of its mount, and by the fronts once they serve.
+    #[cfg(target_os = "linux")]
+    let mut stop: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(stop);
     let trees = fronts
         .trees
         .map(|trees| TreeStore::open(cache.clone(), trees))
@@ -493,6 +507,7 @@ pub(super) async fn serve_front(
             )
         })?;
     config.trees.clone_from(&trees);
+    fronts.times.done("reading the trees");
     let OnSystem {
         #[cfg(target_os = "linux")]
         service,
@@ -526,14 +541,17 @@ pub(super) async fn serve_front(
     };
     // On macOS the NFS front of the `fs` interface serves, and its export is mounted where it is
     // not mounted already, before any socket of a front is bound, as the mount is got first on
-    // Linux.
+    // Linux. A mount that cannot be made does not end the start: the fronts bind, and `/readyz`
+    // says why the node is not ready until the watch makes the mount.
     #[cfg(any(target_os = "macos", test))]
     let nfs_served: Option<NfsServed> = match nfs {
-        Some(service) => Some(
-            service
+        Some(service) => {
+            let started = service
                 .start((cache.clone(), trees.clone()), fs_handed)
-                .await?,
-        ),
+                .await?;
+            fronts.times.done("getting the mount");
+            Some(started)
+        }
         None => None,
     };
     #[cfg(not(any(target_os = "macos", test)))]
@@ -560,10 +578,22 @@ pub(super) async fn serve_front(
                 s3: &s3,
                 oci: &oci_listen,
                 lock: &lock_path,
+                times: &fronts.times,
             };
             let stores = (cache.clone(), trees.clone());
-            let (served, sockets) =
-                Box::pin(take_mount_and_sockets(service, stores, handoff, &own)).await?;
+            let taken = Box::pin(take_mount_and_sockets(
+                service,
+                stores,
+                handoff,
+                &own,
+                stop.as_mut(),
+            ))
+            .await?;
+            // Stopped while it waited for the lock of the mount: nothing was served.
+            let Some((served, sockets)) = taken else {
+                return Ok(Drained { abandoned: 0 });
+            };
+            fronts.times.done("getting the mount");
             (Some(served), sockets)
         }
         None => (None, None),
@@ -571,11 +601,17 @@ pub(super) async fn serve_front(
     let listen = config.listen;
     // The registry front reads what the S3 front reads: through the cache.
     let backend: Arc<dyn Backend> = Arc::new(cache.clone());
-    // `/readyz` of a Mac whose NFS front watches its mount says 503 while the mount is gone.
+    // `/readyz` of a Mac whose NFS front watches its mount says 503 while the mount is gone, and
+    // so does that of a Linux node whose mount the watch finds aborted or not its own.
     #[cfg(any(target_os = "macos", test))]
-    let ready_check = nfs_served.as_ref().and_then(NfsServed::ready_check);
+    let nfs_check = nfs_served.as_ref().and_then(NfsServed::ready_check);
     #[cfg(not(any(target_os = "macos", test)))]
-    let ready_check = None;
+    let nfs_check: Option<super::ready::ReadyCheck> = None;
+    #[cfg(target_os = "linux")]
+    let ready_check = nfs_check.or_else(|| served.as_ref().and_then(Served::ready_check));
+    #[cfg(not(target_os = "linux"))]
+    let ready_check = nfs_check;
+    config.blocking = Some(Arc::clone(crate::blocking::slots()));
     let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check, Source::own());
     let got = handed.map(|taken| Got::Taken(Box::new(taken))).or(sockets);
     let fronts_bound = async {
@@ -598,7 +634,10 @@ pub(super) async fn serve_front(
         lock,
         follow,
     } = match fronts_bound.await {
-        Ok(bound) => bound,
+        Ok(bound) => {
+            fronts.times.done("binding the fronts");
+            bound
+        }
         Err(why) => {
             // The mount was served: it is left, as at a stop, for the next start.
             #[cfg(target_os = "linux")]
@@ -648,6 +687,7 @@ pub(super) async fn serve_front(
         }
     };
     let stop = stopped_by(stop, offer);
+    let _ = fronts.times.ready();
     ready(addresses);
     #[cfg(target_os = "linux")]
     if let Some(served) = &served {
@@ -864,6 +904,7 @@ pub(super) async fn serve_cache_until_signalled(
             line.push_str(&format!(" oci-listen={} ({how})", joined(&bound.oci_all)));
         }
         super::build_info::stderr_log::answer(&format!("{line} commit={COMMIT}\n"));
+        super::config_load::content::say_default_note();
     };
     let imaging = Imaging {
         // Elsewhere no copy of the sockets is kept: a drain closes them, as it did.

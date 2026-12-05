@@ -1,0 +1,251 @@
+//! `tierstore-mac-check`: the release's macOS build started and checked on a Mac as the black-box
+//! test of a farm Mac runs it (komira-ai/tierstore#643), before the release is set for the farm's
+//! Macs. It is the driver of `//crates/tierstore-blackbox:released_macos_arm64`: buildrules'
+//! runner puts the release's macOS tarball (`tierstore`) and this program's own archive
+//! (`tierstore-mac-check/tierstore-mac-check`) onto a fresh root in the job's directory and runs
+//!
+//! ```text
+//! tierstore-mac-check <root>
+//! ```
+//!
+//! as the job's account, a fresh account that is not root, with loopback, Unix sockets and mounts
+//! below the job's directory (`access = ["loopback", "mount"]`) and nothing else of the machine.
+//!
+//! What it does, in order ([`check`]):
+//!
+//! 1. The upstream: a loopback S3 service of its own (`objstore_s3::s3::fake`) with one tree in it,
+//!    written as a CAS service writes one ([`crate::tree`]).
+//! 2. The start: the farm's Mac node file (compiled in, `tests/live_configs/mac-build-node.toml`
+//!    of the `tierstore` crate) with every path it names moved below `<root>/n` and its upstream,
+//!    proxy id, accounts and cache budget made the check's ([`node`]), its key files written, and
+//!    `<root>/tierstore --config <file>` started directly, as the launchd job starts it on a farm
+//!    Mac; the node must print its start line, mount its NFS export at its mount point and answer
+//!    `/readyz` 200.
+//! 3. The node serves: its mount is listed at the mount point and is tierstore's
+//!    (`127.0.0.1:/ on <mount point> (nfs ...)`, and nothing else is mounted there), the mount
+//!    point's `trees` is a directory, `/readyz` answers 200, and a tree is prepared and mounted on
+//!    the mount-provider socket, listed and read through the mount, and released.
+//! 4. A config update, as `tierstore config-hook cutover` applies one to the process on a Mac: the
+//!    new file at the node's `--config` path, then `SIGUSR2` (the hand-over to the next image of
+//!    the program); the node must go on running and its `/metricz` name the digest of the new file;
+//!    then it serves again.
+//! 5. The mount taken away (`umount -f`), as 0.3.215 lost it after a config update: the node must
+//!    mount it again and answer `/readyz` 200, within [`check::BACK_WITHIN`], and serve.
+//! 6. Another file system put on the mount point (a disk image): `/readyz` must answer 503 `not
+//!    tierstore's mount: ...` while it is there, within [`check::NOTICED_WITHIN`]; once it is
+//!    removed, the mount must come back as in 5, and the node serve.
+//! 7. The stop: `SIGTERM`; the node must end with status 0 within [`check::STOP_WITHIN`] and
+//!    leave nothing mounted at its mount point.
+//!
+//! Each line it prints is `PASS <step>: ...` or `FAIL <step>: ...`; the first failure ends the run
+//! (the steps build on each other), followed by the last lines of the node's standard error
+//! (`LOG ...`: a farm job leaves no file to read), and the node is stopped. It exits 0 when every
+//! step passed, 1 when one failed, 2 when its argument is refused or it runs as root (the farm's
+//! account is not, and a root run would check another thing).
+//!
+//! The machine's programs, the node's process and sockets, and the clock are behind [`Mac`], so the
+//! tests run the steps against a model of a Mac and a node (`check_tests.rs`); [`real`] is the Mac.
+
+mod check;
+mod listing;
+#[cfg(test)]
+mod model;
+mod node;
+mod real;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::Parser;
+
+use crate::tree::Tree;
+use tierstore_trees_api::provider::v1::Source;
+
+/// The farm's Mac node file, as the `tierstore` crate commits it.
+pub(crate) const FARM: &str =
+    include_str!("../../tierstore/tests/live_configs/mac-build-node.toml");
+
+/// The flags of `tierstore-mac-check`.
+#[derive(Debug, Parser)]
+#[command(
+    name = "tierstore-mac-check",
+    about = "Starts the release's macOS tierstore below <root> as this account, applies a config update, and checks the node's NFS mount, /readyz and a tree read through the mount"
+)]
+pub(crate) struct Args {
+    /// The root the black-box runner put the packages onto: the release's `tierstore` is
+    /// `<root>/tierstore`, and the node's files go below `<root>/n`.
+    root: PathBuf,
+}
+
+/// What one program the check ran said.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ran {
+    /// Its exit status; `None` when a signal ended it.
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Ran {
+    /// Whether it exited 0.
+    pub(crate) fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// How the node's process ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exit {
+    /// It exited with this status.
+    Code(i32),
+    /// This signal ended it.
+    Signal(i32),
+}
+
+impl std::fmt::Display for Exit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Code(code) => write!(f, "exited {code}"),
+            Self::Signal(signal) => write!(f, "ended by signal {signal}"),
+        }
+    }
+}
+
+/// A signal the check sends the node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Signal {
+    /// The hand-over to the next image of the program, on the new file (a config update).
+    Usr2,
+    /// Stop.
+    Term,
+    /// Stop now: the end of a run that failed, when `SIGTERM` was not enough.
+    Kill,
+}
+
+/// The node's start line and where it serves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Started {
+    /// The first line of its standard output with a `listen=` word.
+    pub line: String,
+    /// That word's address: the S3 front (`/readyz`, `/metricz`).
+    pub front: String,
+}
+
+/// The Mac the check runs on, and the node it starts there: everything the check does outside
+/// its own memory. Each error is a sentence naming what failed.
+pub(crate) trait Mac {
+    /// The effective user and group of the check.
+    fn ids(&self) -> (u32, u32);
+    /// Runs `program` with `args` and waits for it.
+    fn run(&mut self, program: &str, args: &[&str]) -> Result<Ran, String>;
+    /// Writes `bytes` to the file `path` (made, or replaced) with the mode `mode`, making its
+    /// parent directories.
+    fn write(&mut self, path: &Path, bytes: &[u8], mode: u32) -> Result<(), String>;
+    /// Makes the directory `dir` and its parents.
+    fn make_dir(&mut self, dir: &Path) -> Result<(), String>;
+    /// Whether `path` is a directory (followed through a link).
+    fn is_dir(&mut self, path: &Path) -> bool;
+    /// `path` with its links resolved, or `path` when it cannot be resolved.
+    fn resolve(&mut self, path: &Path) -> PathBuf;
+    /// The loopback address of the upstream, `127.0.0.1:<port>`.
+    fn upstream(&self) -> String;
+    /// Stores `bytes` at `key` of `bucket` in the upstream.
+    fn put(&mut self, bucket: &str, key: &str, bytes: &[u8]) -> Result<(), String>;
+    /// `GET <path>` of the HTTP service at `address`: the status and the body.
+    fn get(&mut self, address: &str, path: &str) -> Result<(u16, String), String>;
+    /// Starts the node, `program` with `args`, its standard output and error copied to
+    /// `<logs>/tierstore.out` and `.err`: its start line, waited for at most `within`.
+    fn start(
+        &mut self,
+        program: &Path,
+        args: &[&str],
+        logs: &Path,
+        within: Duration,
+    ) -> Result<Started, String>;
+    /// Sends `signal` to the node.
+    fn signal(&mut self, signal: Signal) -> Result<(), String>;
+    /// How the node ended, or `None` while it runs.
+    fn ended(&mut self) -> Option<Exit>;
+    /// The last `lines` lines of the file `path`; none when it cannot be read.
+    fn tail(&mut self, path: &Path, lines: usize) -> Vec<String>;
+    /// Prepare of `source` with the tree `tree` on the provider's socket `socket`.
+    /// [`Asked::Again`] is an answer the agent asks again after (`UNAVAILABLE`, or no answer yet);
+    /// [`Asked::Refused`] a refusal that fails a job.
+    fn prepare(&mut self, socket: &Path, source: &Source, tree: &str) -> Result<(), Asked>;
+    /// Mount of `source`: the directory of its tree.
+    fn mount(&mut self, socket: &Path, source: &Source) -> Result<PathBuf, Asked>;
+    /// Release of `source`.
+    fn release(&mut self, socket: &Path, source: &Source) -> Result<(), Asked>;
+    /// Lists every directory below `dir` and reads every file, against `tree`.
+    fn read_tree(&mut self, tree: &Tree, dir: &Path) -> Result<(), String>;
+    /// The time since the check began.
+    fn now(&self) -> Duration;
+    /// Waits `span`.
+    fn pause(&mut self, span: Duration);
+}
+
+/// Why a call on the provider's socket did not succeed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// Not now: `UNAVAILABLE`, or no answer within the call's bound. The agent asks again.
+    Again(String),
+    /// A refusal that fails a job.
+    Refused(String),
+}
+
+impl std::fmt::Display for Asked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Again(why) => write!(f, "not now ({why})"),
+            Self::Refused(why) => write!(f, "refused ({why})"),
+        }
+    }
+}
+
+/// The program: the argument, then the check on this Mac.
+pub fn main() -> ExitCode {
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(refused) => {
+            let _ = refused.print();
+            return ExitCode::from(2);
+        }
+    };
+    let mut out = std::io::stdout();
+    match real::RealMac::start() {
+        Ok(mut mac) => run(&args, &mut mac, &mut out),
+        Err(why) => {
+            let _ = writeln!(out, "FAIL upstream: {why}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// The check of `args` on `mac`, its lines to `out`: the exit status.
+pub(crate) fn run(args: &Args, mac: &mut impl Mac, out: &mut impl Write) -> ExitCode {
+    if !args.root.is_absolute() {
+        let _ = writeln!(
+            out,
+            "refused: the root {} is not an absolute path",
+            args.root.display()
+        );
+        return ExitCode::from(2);
+    }
+    if mac.ids().0 == 0 {
+        let _ = writeln!(
+            out,
+            "refused: the check runs as the black-box job's account, which is not root"
+        );
+        return ExitCode::from(2);
+    }
+    match check::check(&args.root, FARM, mac, out) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(()) => ExitCode::from(1),
+    }
+}
+
+#[cfg(test)]
+#[path = "mac/mac_tests.rs"]
+mod tests;

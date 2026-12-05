@@ -560,13 +560,13 @@ fn cleanup_waits_for_readyz_at_most_ready_attempts_looks() {
 }
 
 /// Runs `tierstore update-hook <step> --params <file>` as hostkeeper does, through the verb's
-/// command line and params file, with the systemd steps over `fake`: the exit status and the
-/// report line.
+/// command line and params file, with the systemd steps over `fake`: the exit status, the
+/// report line, and what it wrote to standard error.
 pub(super) fn on_the_command_line(
     fake: &SystemdFake,
     step: &str,
     name: &str,
-) -> (ExitCode, serde_json::Value) {
+) -> (ExitCode, serde_json::Value, String) {
     let dir = TestDir::under(std::env::temp_dir(), name);
     let file = dir.path().join("params.toml");
     let text = params_text(NEW, Some(OLD), &format!("config_file = \"{CONFIG}\"\n"));
@@ -580,23 +580,28 @@ pub(super) fn on_the_command_line(
     let machine = Machine { step: &step };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(&args, &mut out, &mut err, &machine);
-    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
     let out = String::from_utf8(out).unwrap();
-    (code, serde_json::from_str(out.trim_end()).unwrap())
+    let err = String::from_utf8(err).unwrap();
+    (code, serde_json::from_str(out.trim_end()).unwrap(), err)
 }
 
 /// Asserts the same two ends through the verb hostkeeper runs, `update-hook cleanup --params`:
 /// past two 503 answers of the draining old instance it exits 0 with a report that is not
-/// reversible and the update committed and finished; when the draining instance answers every
-/// look it exits 1 with `not_confirmed`, reversible, and nothing committed.
+/// reversible and the update committed and finished, writing nothing to standard error; when the
+/// draining instance answers every look it exits 1 with `not_confirmed`, reversible, and nothing
+/// committed, and says so on standard error in one line.
 #[test]
 fn update_hook_cleanup_on_the_command_line_commits_past_the_draining_503() {
     let p = params(NEW, Some(OLD));
     let fake = SystemdFake::installed();
     fake.drive(&p, &[Prepare, Cutover, Verify]);
     fake.answer_draining(2);
-    let (code, line) = on_the_command_line(&fake, "cleanup", "tierstore-hook-cleanup-503");
+    let (code, line, err) = on_the_command_line(&fake, "cleanup", "tierstore-hook-cleanup-503");
     assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::from(0)));
+    assert_eq!(
+        err, "",
+        "a step that succeeds writes nothing to standard error"
+    );
     assert!(line.get("reason").is_none(), "{line}");
     assert_eq!(line["reversible"], false);
     let finished = fake.record();
@@ -607,9 +612,14 @@ fn update_hook_cleanup_on_the_command_line_commits_past_the_draining_503() {
     let fake = SystemdFake::installed();
     fake.drive(&p, &[Prepare, Cutover, Verify]);
     fake.answer_draining(READY_ATTEMPTS);
-    let (code, line) = on_the_command_line(&fake, "cleanup", "tierstore-hook-cleanup-mute");
+    let (code, line, err) = on_the_command_line(&fake, "cleanup", "tierstore-hook-cleanup-mute");
     assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::from(1)));
     assert_eq!(line["reason"], "not_confirmed");
+    let detail = line["detail"].as_str().unwrap();
+    assert_eq!(
+        err,
+        format!("tierstore update-hook cleanup: exit 1 not_confirmed: {detail}\n")
+    );
     assert_eq!(line["reversible"], true);
     assert!(!fake.record().committed());
 }
@@ -628,8 +638,9 @@ fn update_hook_cutover_on_the_command_line_does_not_wait_for_the_cache_lock() {
     fake.drive(&p, &[Prepare]);
     fake.set_drain_looks(13);
     fake.hold_cache_lock(28);
-    let (code, line) = on_the_command_line(&fake, "cutover", "tierstore-hook-cutover-lock");
+    let (code, line, err) = on_the_command_line(&fake, "cutover", "tierstore-hook-cutover-lock");
     assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::from(0)));
+    assert_eq!(err, "");
     assert!(line.get("reason").is_none(), "{line}");
     assert_eq!(line["reversible"], true);
     assert_eq!(

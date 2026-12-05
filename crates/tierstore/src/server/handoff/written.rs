@@ -30,9 +30,13 @@ async fn closed(stream: &UnixStream) {
 /// Runs until the successor's end of `stream` closes, or this process ends. A `written` that cannot
 /// be sent ends it without the unlock: the successor may still live.
 pub(super) async fn after_ready(stream: UnixStream, cache: LocalCache) {
+    // The end of the connection is looked at first: a successor that is gone by the time the
+    // writes end (the last of them, the write of the saved index, takes a moment) is not sent a
+    // `written` it cannot read, which would leave the lock locked to the end of this process.
     let gone = tokio::select! {
-        () = cache.writes_ended() => false,
+        biased;
         () = closed(&stream) => true,
+        () = cache.writes_ended() => false,
     };
     if !gone {
         if let Err(why) = wire::send(&stream, &[WRITTEN.to_owned()], &[]).await {
@@ -92,7 +96,7 @@ impl Predecessor {
 pub(crate) async fn follow(predecessor: Predecessor, received: Received, cache: LocalCache) {
     let wrote = predecessor.written().await;
     let taking = cache.clone();
-    let took = tokio::task::spawn_blocking(move || taking.take_handed(received)).await;
+    let took = crate::blocking::work(move || taking.take_handed(received)).await;
     match took.map_err(std::io::Error::other).and_then(|took| took) {
         Ok(tick) => tracing::info!("tierstore: hand-off: the cache lock: {tick:?}"),
         Err(why) => tracing::warn!(

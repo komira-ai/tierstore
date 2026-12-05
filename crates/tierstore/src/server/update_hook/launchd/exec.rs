@@ -8,9 +8,12 @@
 //! such an update unless the params say `mode = "restart"`.
 //!
 //! For a release the way is decided from the params and the releases' capabilities alone, in
-//! `prepare`, `cutover` and `rollback` alike; the record holds no mode. For a config package
+//! `prepare` and `cutover` alike; the record holds no mode. For a config package
 //! (`Package::Config`) `prepare` decides it the same way, with the binary that serves as both
-//! releases, and records a hand-over (`mode = "handover"`), which `cutover` and `rollback` read.
+//! releases, and records a hand-over (`mode = "handover"`), which `cutover` reads. `rollback`
+//! decides no way: it boots the job out and in whatever the update was, since the process a failed
+//! hand-over leaves may hang where no `SIGUSR2` reaches it. `cutover` hands over only to a process
+//! that answers `/readyz` when it looks, and restarts one that does not.
 
 use std::path::Path;
 

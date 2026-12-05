@@ -6,14 +6,19 @@ provider. None of the node's runtime is linked in (the driver links the tree-lis
 trees, and the provider's messages): it sees the node's provider socket, its mount, the `/metricz`
 of its S3 front, its process (`/proc/<pid>/status`, signals) and the files of its cache directory.
 
-Two programs:
+Four programs:
 
 - `tierstore-blackbox`, the driver. It runs the cases below, each against a node of its own in
   `<scratch>/<case>`, prints `PASS <case>: ...` or `FAIL <case>: ...` for each, and exits 0 when
   every case passed, 1 when one failed, 2 when its flags are refused.
 - `fake-s3`, the node's upstream: the loopback S3 service of `objstore_s3::s3::fake` as a program
   of its own, with a control socket that stalls or fails every request under a key prefix
-  (`src/fake.rs` has its commands). It serves on `--listen <address>`, or a free loopback port. The node is pointed at it by its file (`[cold_store] endpoint`).
+  (`src/fake.rs` has its commands; `stats` also counts the requests it has handled by method). It serves on `--listen <address>`, or a free loopback port, and holds every answer `--answer-delay-ms <n>` milliseconds when asked (0 otherwise). The node is pointed at it by its file (`[cold_store] endpoint`).
+- `tierstore-mac-check`, the driver of the black-box test of the release's macOS build on a farm
+  Mac ([The Mac check](#the-mac-check)).
+- `tierstore-bench`, the passthrough bench: one client through a node and the same client straight
+  to its upstream ([The passthrough bench](#the-passthrough-bench)); with `--pass heap`, the heap
+  bench ([The heap bench](#the-heap-bench)).
 
 ## The node
 
@@ -39,6 +44,11 @@ What each case needs of the host it runs on:
 | `t3-stall`, `upstream-errors` | yes | the node's pid, for its resident memory |
 | `restart` | yes | to kill the node and start it again on the same files |
 | `disk-full` | yes | a small file system of its own for the cache (`--small-disk`) |
+| `switch` | yes | `/bin/sh` and a free loopback port; the node file names `server.handoff_socket` and a fixed port for the S3 front, and the rig serves each of the two units a notify socket (below) |
+
+A run that is not root and selects a case that mounts runs itself again in a user namespace and a mount namespace of its own, where its user and group are root's, with `unshare --user --map-root-user --mount` (util-linux) and the same arguments
+plus the hidden flag `--in-namespace`; the node opens `/dev/fuse` and mounts there, with the ids it writes into its node file (`owner`, `client_group`) read from inside the namespace, and nothing outside sees its mount.
+A run that is root, or has the flag, runs the cases where it is. A host needs unprivileged user namespaces for that, and a farm job needs `/dev/fuse`.
 
 ## The cases
 
@@ -57,8 +67,15 @@ later, by a Prepare and a Mount again, for at most the agent's budget for a tree
 | `t2-placements` (T2) | 1,024 sources prepared, mounted and read (held, as running jobs hold their trees), then a burst of 64 more Prepares, a Mount of each, then the Releases of the held 1,024 | each Mount of the burst is "unavailable" for too many placements (none succeeds, none is a refusal that fails the job); within 60 s of the Releases every source of the burst has its tree; no placement is left 60 s after | a Release that leaves the place counted while the mount holds the tree (komira-ai/tierstore#619) |
 | `t3-stall` (T3) | the reads of every pack stalled for 300 s while 3,000 Prepares of new sources of one tree of 16,384 files arrive evenly over the first 60 s; the lists and sidecars are served, so the node places each tree and queues its reads | the resident memory, read every 5 s, is under its idle size plus 1 GiB at every sample and grows by at most 32 MiB over the stall's last 60 s; the stall held requests of the node; the queue gauges (`tierstore_provider_prefetch_queued_bytes`, `tierstore_provider_preparing`) are 0 within 120 s of the stall's end | no bound on the heap of the reads queued while the upstream stalls (komira-ai/tierstore#613) |
 | `restart` | the node killed (SIGKILL) right after a Prepare's answer, and again after a second source's placement is on disk, each time started again on the same files | each source, asked again as the agent asks, gets its tree, read as the tree, within the agent's budget | a node that forgets or refuses a source it was asked to prepare before a crash |
+| `switch` | the node run as the two units `tierstore@a` and `tierstore@b` of `packaging/hostkeeper/units/tierstore@.service` (below), switched by each way, in this order: `hand-over` (the update hook: the other instance started while the live one runs, which hands its sockets and mount over and exits 0 by itself), `restart` (SIGTERM, the wait, the same instance started with the descriptor its store kept), `crash` (SIGKILL, the same), `force` (each running instance stopped, which drops its store, then both instances started at once, as hostkeeper's force does when both markers exist) and `force-one` (the same with only the live instance started). Before each, a source is mounted and read and kept; after it a job asks as the agent does (Prepare, Mount, a read of the tree through the mount, `/readyz` read at each attempt) | a tree is read through the mount within the agent's budget after each way; a read that fails while `/readyz` is not 200 is noted and asked again; the source kept from before reads again after `hand-over`, `restart` and `crash` (after a force it is cut, which is noted); exactly one instance runs at the end of each way | a switch that leaves a dead mount behind a node that says it is ready: released tierstore, with both instances started at once, aborts the second start, which detaches the first one's mount, and answers `/readyz` 200 while every lookup answers ENOTCONN (os error 107) |
 | `upstream-errors` | every request to the upstream answered 503 for 60 s, while 8 sources ask for a tree not yet in the cache once a second | every answer meanwhile is "unavailable" with a reason (the start waits): never a tree, never a refusal that fails the job; the resident memory stays under idle plus 1 GiB; once the upstream serves, every source gets its tree | an upstream failure turned into a failed job, or into memory that grows while the starts wait |
 | `disk-full` | the cache on a file system of its own (`--small-disk`), filled to its last byte by a ballast file; 5 cycles of a tree not in the cache; the ballast removed; one more source | each answer is a tree read as the tree, a read that fails as the job sees it (an error of the mount, never other bytes), or a refusal with its reason; each Release succeeds; the node lives through it; once the disk has room, the new source gets its tree | a full disk that crashes the node, answers nothing, or serves wrong bytes |
+
+The two units of `switch` are what systemd gives `tierstore@.service` (`FileDescriptorStoreMax=1`, `FileDescriptorStorePreserve=restart`), emulated by the rig (`src/manager.rs`): each has a datagram socket, `NOTIFY_SOCKET`
+of its instance, served by a thread that takes `FDSTORE=1` with `FDNAME=` (the descriptor is kept; a second one while the store is full is refused and closed, as systemd refuses it), `FDSTOREREMOVE=1` with `FDNAME=`, and
+`BARRIER=1` (the descriptor it carries is closed at once, which releases the node's wait), and ignores `READY=1` and the rest. An instance is started with the descriptor its store holds as systemd starts one: at descriptor 3, with `LISTEN_FDS=1`,
+`LISTEN_FDNAMES` and `LISTEN_PID` its own pid, by `/bin/sh` that takes the descriptor as its standard input and runs the program (no `unsafe` code); an instance whose store is empty has none of the three. A store lives across `restart` and `crash` and
+is dropped when its instance stops, by a force or by its exit in a hand-over. Both instances read the one node file. `hand-over` fails when the live instance does not exit with status 0 by itself within 30 s; `force` fails when no instance comes up (an instance that aborts is noted).
 
 Every case also fails when the node is not running at its end, and when it does not end as asked
 (status 0, or by the SIGTERM) when its rig stops it. Each call on the provider's socket waits as
@@ -103,7 +120,10 @@ buck2 test //crates/tierstore-blackbox:released \
 A farm job is an ordinary user with no capabilities, no `/dev/fuse` and no network but loopback, so
 `:released` runs `start-without-fs` alone. The cases that mount (every other case of the table
 above) wait for `blackbox_test` to offer `/dev/fuse` and a right to mount on the farm; until then
-nothing runs them, and their code is tested against the model of a node. The driver's other form
+nothing runs them but `:switch`, and their code is tested against the model of a node. `:switch` runs the case `switch` alone
+against the package's pin, the latest release's `.deb` (`:switch_driver` is `:driver` with `--case switch`), with `devices = ["fuse"]`, which asks the farm for `/dev/fuse`; the driver makes its own namespaces
+for the node (above). The farm does not pass `/dev/fuse` to a job yet (buildrules' `rules/blackbox` README, "A FUSE mount"), so until it does `:switch` is red on the farm for that reason; it is in no workflow, and it takes a release's package by
+the same `-c blackbox.tierstore_*` keys as `:released`. Against the released package it fails `force`. The driver's other form
 names its programs and its scratch, for a host that can mount:
 
 ```sh
@@ -113,3 +133,252 @@ tierstore-blackbox --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> [--s
 Each case's directory keeps the node file and the logs of both programs (`logs/tierstore.out`,
 `.err`, `logs/fake-s3.out`, `.err`); a program that ends before its start line is reported with the
 first line it wrote to its standard error, since a farm job leaves no log to read.
+
+## The passthrough bench
+
+`tierstore-bench` measures what a tierstore node adds to a read or a write that goes through it. It
+runs one client, `objstore_s3::s3::S3Store` with the node's access key, against two ways to the same
+bytes on one machine: the S3 front of a node (the node arm), and `fake-s3`, the node's own upstream
+(the direct arm). It starts both: `fake-s3` with `--answer-delay-ms` (`--upstream-delay-ms`, 10 by
+default, a stand-in for a real upstream's first-byte time, so that one more round trip to the
+upstream costs what it would), and the node as the black-box cases start it, without `fs`, with
+`write_through = true` and `max_concurrent_fills = 16` in `[local_cache]`. The keys are
+`cas/bench/...`, under the policy prefix that caches. The objects are pseudo-random bytes of their
+key (8 MiB by default); the upstream's objects are written straight into `fake-s3`, never through
+the node. Every PUT is one streamed PUT with an unsigned payload, every read one whole GET drained
+to its end, and every answer is checked for its status, its length and its bytes.
+
+The passes, each printed as `ROW <pass> arm=<node|direct|disk> n=<requests> p50_ms=... p90_ms=...
+p99_ms=... max_ms=... wall_ms=... mib_s=...`:
+
+| pass | what it does |
+|---|---|
+| `put-8m` | `--put-count` PUTs of one object each to fresh keys, the two arms alternating, which goes first alternating too; then the PUTs through the node are read back from the upstream (`CHECK`) |
+| `miss-8m` | `--miss-count` objects written into the upstream, each read whole through the node (a miss) and straight from `fake-s3`, alternating as above |
+| `c16-miss` | `--objects` objects written into the upstream and read by `--readers` lanes at once, each lane taking its share whole: through the node first (the misses fill the cache), then straight from `fake-s3` |
+| `c16-hit-warm` | the same objects through the node again, `--hit-rounds` rounds, the page cache as it is |
+| `c16-hit-cold` | as `c16-hit-warm`, with every regular file under the node's cache directory taken out of the page cache (written to the disk, then `posix_fadvise` `DONTNEED`) before each round, so that the hits read the disk |
+| `disk-c16` | the disk's own rate for the same bytes: after the same eviction, `--readers` threads each read their share of the cache's files whole with `pread`, 8 MiB at a time, with no tierstore involved |
+| `c16-direct` | the lanes against `fake-s3` for the same objects, `--hit-rounds` rounds |
+
+The paired passes (`put-8m`, `miss-8m`) also print `PAIR <pass> n=<pairs>
+node_minus_direct_p50_ms=<ms>`: the p50 of the node's time less the direct arm's, over the pairs.
+
+Each pass is sampled before and after, and prints, after its rows:
+
+- `COUNTERS <pass> name{labels}=change ...`: the change of every `tierstore_cache_*`,
+  `tierstore_s3_*` and upstream series of the node's `/metricz` that moved (histogram buckets left
+  out), so that hits, misses, fills and fills skipped for want of a slot show;
+- `UPSTREAM <pass> get=<n> head=<n> put=<n> ...`: the requests `fake-s3` handled in the pass, by
+  method, from its control socket's `stats`. A HEAD the node sends of its own (the `LOCATE` of an
+  object whose GET answered over `whole_fill_limit`) is in no counter of the node's, so this is where
+  it shows;
+- `CPU <pass> wall_s=... node_cpu_s=... node_cores=... fake_cpu_s=... bench_cpu_s=...`: the user
+  and system time of the node, of `fake-s3` and of the bench itself, from `/proc/<pid>/stat`, and the
+  cores they make over the pass's wall time;
+- `THREADS <pass> node name/tid=seconds ...`: the eight threads of the node that used the most CPU in
+  the pass;
+- `DISK <pass> node_read_bytes=... node_write_bytes=... dev_sectors_read=... dev_sectors_written=...
+  dev_io_ms=...`: the node's `read_bytes` and `write_bytes` from `/proc/<pid>/io`, and the counters
+  of the block device that holds the scratch directory from `/proc/diskstats`, found by the
+  scratch's `st_dev`. Each is `n/a` where it cannot be read, as on a file system with no block device
+  of its own (an overlay or a tmpfs has none).
+
+A run begins with `HOST` (processors, kernel release, memory), `SCRATCH` (its size and free bytes
+and its device), `NODE` (the node's start line, its version), `UPSTREAM` (the delay) and `PLAN`
+(what will run), and a `NOTE` for each count cut to fit the cache: the cache's budget is half the
+scratch's file system, 1,024 MiB at most, the objects of the run take 80% of it at most, so that
+nothing is evicted during a run, and the PUTs and the misses are cut first (to 8 each), then the
+objects of the 16-reader passes (to one for each reader); a scratch that cannot hold even that is
+refused.
+
+It exits 0 when every request was answered right and prints `DONE`, 1 when one was not or a program
+failed (a `FAIL <reason>` line), 2 when its flags are refused. It never judges a time: no row is
+compared with another, and no number fails a run; the rows are for a person to read.
+
+On the farm, as a black-box test, by hand (it is not scheduled and is in no workflow):
+
+```sh
+buck2 test //crates/tierstore-blackbox:passthrough_bench
+```
+
+`:passthrough_bench` puts `:tierstore_node_deb` onto the farm's base image, a `.deb` of the optimized
+`tierstore-node` of `crates/tierstore-node` built from the commit, at the path of the package's
+`tierstore` (the release graph of
+`crates/tierstore` alone has no optimized node, since its binary needs the `server` feature), and
+runs `:bench_driver`, the optimized `tierstore-bench` and `fake-s3` in one directory, with the root.
+The other form names its programs and its scratch:
+
+```sh
+tierstore-bench --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> \
+    [--put-count <n>] [--miss-count <n>] [--objects <n>] [--readers <n>] [--hit-rounds <n>] \
+    [--object-mib <n>] [--upstream-delay-ms <n>]
+```
+
+The tests of the bench run against `objstore_s3::s3::fake` services on loopback ports of the
+kernel's choosing, with tiny sizes, and against this crate's own `fake-s3` as a node that forwards
+nothing (`tests/bench_integration.rs`).
+
+## The heap bench
+
+`tierstore-bench --pass heap` measures the node's anonymous memory (`RssAnon`) as the node is built:
+its global allocator is mimalloc, which gives freed memory back to the kernel. Before that, glibc's
+malloc kept the buffers that blocking threads freed in per-thread arenas, and `RssAnon` ratcheted
+from wave to wave. The node reads a cache hit a piece at a time, each piece into a fresh, zeroed
+1 MiB buffer on a blocking thread of its runtime, and frees the buffer when the piece is sent. A
+burst of readers makes the blocking pool grow, the pool's idle threads end after the runtime's
+keep-alive (10 s), and a later burst makes new threads. If the allocator holds what those threads
+freed, the node's `RssAnon` rises step by step with the bursts while the gauges of what the cache
+holds read about nothing. The pass replays such bursts over a warm cache for a long time and prints
+the node's memory as it goes, so that a person can read whether it climbs or stays level.
+
+It starts `fake-s3` and the node as the passthrough bench does (the same header, the same cache
+budget, the objects taking 80% of it at most, cut to fit with a `NOTE`), and then:
+
+1. **Seeds** `--objects` objects of `--object-mib` MiB (`cas/bench/heap/<i>`) straight into
+   `fake-s3`. No PUT or miss pass runs: these objects are all the cache is asked to hold.
+2. **Warms** the cache: every object is read whole through the node, one after another, and read
+   again until one whole read of all of them is hits and no misses, by the change of the node's
+   `tierstore_cache_hits_total` and `tierstore_cache_misses_total` (summed over their labels) in
+   `/metricz`, with 2 s between reads. After ten reads of every object it stops with a failure that
+   names what it waited for and what the last read had.
+3. **Samples the baseline** (`phase=warm`, `wave=0`, `t_s=0.0`).
+4. Until `--heap-minutes` have passed since the baseline (a wave is started only before they are
+   over), **replays a wave** and then **rests** `--heap-idle-secs`. A wave is `lanes` readers at
+   once; with `n` objects, the `l`th reader reads `ceil(n / lanes)` of them whole through the node,
+   one after the other, starting at object `l * ceil(n / lanes)` (the first again after the last),
+   so that every object is read and every reader reads at least one, and the reads in flight at
+   once are the readers. Every answer is checked as
+   the other passes check theirs (status, length, bytes). The waves take their `lanes` from the
+   cycle `--heap-readers` in turn, so the blocking pool grows and shrinks; the rest is longer than
+   the runtime's keep-alive by default, so the pool's threads end and the next wave makes new ones.
+5. Prints the summary and `DONE`.
+
+The memory is sampled from `/proc/<node pid>/status`, every `--sample-secs` while a wave runs and
+while the pass rests, and once when a wave ends. The pass reads its time from a clock it is given
+(the machine's, in a run), so a test of the pass moves that clock and waits for nothing. The lines:
+
+- `HEAP t_s=<seconds since the baseline> wave=<n> phase=<warm|wave|idle> rss_anon_kib=<n>
+  vm_rss_kib=<n> vm_hwm_kib=<n> threads=<n>`: `RssAnon`, `VmRSS` and `VmHWM` in KiB and the node's
+  thread count. `phase=wave` is a sample taken while wave `n` runs or when it has ended,
+  `phase=idle` one taken in the rest after it. Each number is `n/a` where the file cannot be read
+  (a node that is gone, a kernel before 4.5, which has no `RssAnon`).
+- `WAVE n=<n> lanes=<readers> reads=<whole reads made>`, when a wave has ended.
+- `HEAPSUM first_wave_end_kib=<n> last_idle_kib=<n> max_kib=<n> min_idle_kib_after_first=<n>
+  waves=<n>`: the `RssAnon` of the sample taken when the first wave ended, of the last sample of the
+  last rest, the most of any sample, and the least of any sample taken in a rest (every rest follows
+  the first wave), with `n/a` for a word that has no sample (no wave, or no rest).
+
+Reading the curve of `rss_anon_kib` over `t_s`: after each wave the node frees its read buffers, so
+a node whose allocator gives them back drops in the rests (`phase=idle`) to about where it was
+before the wave, and the curve stays level from wave to wave: `last_idle_kib` is near or below
+`first_wave_end_kib`. A node whose allocator keeps them shows steps: `rss_anon_kib` rises when a
+wave asks for more threads than any before it, does not fall in the rests, and the least of the
+rests (`min_idle_kib_after_first`) stays near `max_kib`. `threads` says whether the pool grew and
+shrank as the cycle asks (it falls in the rests, once the keep-alive has passed), and `vm_hwm_kib`
+is the node's high-water mark. The bench judges no number: it prints the curve, exits 0 when every
+request was answered right, 1 on a wrong answer, a failure or a cache that did not warm, and 2
+when its flags are refused.
+
+The flags, with the passthrough bench's `--objects` (32 by default), `--object-mib` and
+`--upstream-delay-ms`:
+
+| flag | default | meaning |
+|---|---|---|
+| `--pass <passthrough\|heap>` | `passthrough` | what the run does; the flags below `--pass` are read by `heap` alone |
+| `--heap-minutes <n>` | 24 | how long waves are started for, from the baseline; 0 prints the baseline and the summary only |
+| `--heap-idle-secs <n>` | 15 | the rest after each wave, 1 or more |
+| `--sample-secs <n>` | 5 | the time between samples, 1 or more |
+| `--heap-readers <n>,<n>,...` | `64,256,512,128` | the readers of the waves, in turn, each 1 or more |
+
+On the farm, by hand (it is not scheduled or in a workflow, and judges no number):
+
+```sh
+buck2 test //crates/tierstore-blackbox:heap_bench
+```
+
+`:heap_bench` is `:passthrough_bench` with `--pass heap` (`:heap_bench_driver`, a `blackbox_driver`
+with its `flags`), the same `:tierstore_node_deb` on the same base image. The runner appends the
+root after the flags. To run the pass with other flags, use the form that names its programs, as
+above, with `--pass heap`.
+
+The tests of the pass run against `objstore_s3::s3::fake` services and a `/metricz` that answers what
+the test scripts, with a clock of the test's own that moves only when the pass rests, and with tiny
+sizes (`src/bench/heap_tests.rs`); `tests/bench_integration.rs` runs the pass against a node that
+forwards nothing.
+
+## The Mac check
+
+`tierstore-mac-check` checks the release's macOS build on a farm Mac before any farm Mac is given the
+release (komira-ai/tierstore#643). It exists because 0.3.215 reached every farm Mac at once and left
+two of them without their NFS mount, and nothing in the release had started the Mac binary on a
+Mac.
+
+It is the driver of `//crates/tierstore-blackbox:released_macos_arm64`, a `blackbox_test` of
+buildrules with `platform = "macos-arm64"` and `access = ["loopback", "mount"]`. `buck2 test` of it
+on the farm runs one job on a farm Mac, as an account of its own that is not root and that no
+earlier black-box run used, in a directory of the job's, with loopback TCP and UDP, Unix sockets
+below that directory and mounts at directories below it, and nothing else of the machine. The
+runner puts two packages onto a fresh root there, `<job directory>/blackbox-root`:
+
+- the release's `tierstore-<commit>-macos-arm64.tar.gz`: `tierstore` and its licence notice;
+- the release's `tierstore-mac-check-<commit>-macos-arm64.tar.gz`: this program and its licence
+  notice, in `tierstore-mac-check/`, built by the release's macOS build beside `tierstore`;
+
+and runs `<root>/tierstore-mac-check/tierstore-mac-check <root>`. The test is its status. The two
+packages are the release's own files and nothing else: they are given by
+`-c blackbox.tierstore_macos_url/_sha256/_size` and `-c blackbox.tierstore_mac_check_macos_url/_sha256/_size`,
+and without them the target is incompatible (`release_file`, `blackbox.bzl`), so a run tests the
+files a release published or does not run. The farm's Mac properties come from
+`[buildrules_re] macos_aarch64_properties`, `macos_loopback_properties` and `macos_mount_properties`.
+release.yml's `check-mac` passes all of them, and `deploy-mac` waits for it
+(docs/ci-and-release.md).
+
+```sh
+buck2 test //crates/tierstore-blackbox:released_macos_arm64 \
+    -c blackbox.tierstore_macos_url=<url> -c blackbox.tierstore_macos_sha256=<sha256> -c blackbox.tierstore_macos_size=<bytes> \
+    -c blackbox.tierstore_mac_check_macos_url=<url> -c blackbox.tierstore_mac_check_macos_sha256=<sha256> -c blackbox.tierstore_mac_check_macos_size=<bytes>
+```
+
+The node runs as a farm Mac runs it, but with the release's binary started directly rather than by
+launchd. Its node file is the farm's (`crates/tierstore/tests/live_configs/mac-build-node.toml`,
+compiled into the program) moved below `<root>/n` (`src/mac/node.rs`):
+
+- every path the file names moves there, and the mount point to `<root>/n/mnt`;
+- the two Unix sockets are kept short, at `<root>/n/p.sock` and `<root>/n/f/control.sock` (at most
+  103 bytes each, or the check fails at its start naming the socket);
+- the S3 front and the NFS front listen on ports of the system's choosing, since the jobs of a Mac
+  share its loopback;
+- the upstream, the proxy id, the account (`owner`, `client_group`: the job's own ids) and the cache
+  budget are the check's.
+
+A path in the file that the check does not move fails it rather than send the node outside the
+job's directory. The config update is applied as the config hook applies one to the process on a
+Mac: the new file at the node's `--config`, then `SIGUSR2`, the hand-over to the next image of the
+program.
+
+Its steps, each printed `PASS <step>: ...` or `FAIL <step>: ...` (`src/mac/check.rs`). The first
+failure ends the run, followed by the last 20 lines of the node's standard error (`LOG ...`), and
+the node is stopped:
+
+| step | what it does | fails when |
+|---|---|---|
+| `upstream` | a loopback S3 service of its own (`objstore_s3::s3::fake`) and a tree of 16 files to put in it | - |
+| `start` | the tree put into the upstream; the node file, its key files (mode 0600) and its directories written below `<root>/n`; `<root>/tierstore --config <root>/n/etc/tierstore.toml` started, its output in `<root>/n/log/` | the file names a path the check does not move, or a socket too long; a file or directory cannot be made; the node prints no start line within 60 s, or ends first; its mount is not listed with `/readyz` 200 within 180 s; the node ends |
+| `serves after the start` | the mount listing at the mount point, `<mount point>/trees`, `/readyz`, and a tree prepared and mounted on the provider's socket, listed and read through the mount, then released | the mount is not listed, is not tierstore's (`127.0.0.1:/ on <point> (nfs`) or is not alone; `trees` is not a directory; `/readyz` is not 200; the provider refuses, answers "not now" for 120 s, or answers a directory outside the mount; the listing or a file is not the tree's |
+| `config update` | the file with another cache budget written at the node's `--config`, then `SIGUSR2` | the node ends; `/metricz` does not name the digest of the new file within 180 s |
+| `serves after the config update` | as after the start | as after the start: a hand-over that lost the mount |
+| `mount taken away` | `umount -f` of the mount, as 0.3.215 lost it | tierstore's mount is not back with `/readyz` 200 within 180 s |
+| `serves after the mount came back` | as after the start | as after the start |
+| `another file system at the mount point` | a disk image attached at the mount point (tried again when tierstore's watch mounted first) | `/readyz` is not 503 `not tierstore's mount: ...` within 60 s; the mount is not back with 200 within 180 s of the image's detach |
+| `serves after the other file system left` | as after the start | as after the start |
+| `stop` | `SIGTERM` | the node does not end within 210 s (launchd's `ExitTimeOut`), ends with another status than 0, or leaves something mounted at its mount point |
+
+It exits 0 when every step passed, 1 when one failed, and 2 when its one argument (the root,
+absolute) is refused or it runs as root.
+
+A release whose Mac binary cannot mount fails `start`. A release before komira-ai/tierstore#656
+fails `mount taken away`: it looked at its mount once, at its start, and answered `/readyz` 200
+with no mount. The steps are tested against a model of a Mac and a node (`src/mac/model.rs`), which
+is each of those releases by a switch. The real Mac's parts are tested on any system
+(`src/mac/real_tests.rs`).

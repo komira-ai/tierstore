@@ -33,7 +33,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, mp
 use std::time::Duration;
 
 use crate::Clock;
-
+#[cfg(any(target_os = "linux", test))]
+use crate::server::read_buffers::ReadBuffer;
+use crate::server::read_buffers::ReadBuffers;
 use crate::tree_manifest::{EntryKind, TreeDigest, TreeEntry};
 
 use super::attach::{Attachments, Snapshot};
@@ -143,6 +145,10 @@ enum Handle {
     /// A blob the kernel reads itself, from the backing id an earlier release registered on this
     /// connection (`backing.rs`), of the file `ino`: reads never reach this process.
     Adopted { ino: u64 },
+    /// A file of a tree served from the read path (`core/served.rs`): the frontend reads it
+    /// through the tree's session, never through [`Core::read`].
+    #[cfg(target_os = "linux")]
+    Served(served::Served),
 }
 
 /// What an open is answered with.
@@ -213,6 +219,8 @@ pub(super) struct Settings {
     pub tree_idle: Duration,
     /// The most bytes of tree lists kept mapped, at start (`fs.tree_list_ram_bytes`, `lists.rs`).
     pub tree_list_ram_bytes: u64,
+    /// The buffers of the pool the replies to READ are read into (`fs.read_buffers`).
+    pub read_buffers: usize,
     /// The clock the use of a tree is told by, in milliseconds: only its differences count.
     pub clock: Arc<dyn Clock>,
 }
@@ -228,7 +236,9 @@ pub(in crate::server) struct Core {
     /// The trees in memory, read with no lock (`core/loaded.rs`).
     trees: Trees,
     /// The path of each directory above the fs locations that a lookup found, by inode number.
-    dirs: Mutex<HashMap<u64, String>>,
+    dirs: bounded::KnownDirs,
+    /// The permits of the reads of trees of manifests (`core/bounded.rs`).
+    tree_reads: bounded::TreeReads,
     /// Held by an attach, a restore and a detach for the work that changes the table of tree
     /// numbers or the attachments (and their file), and by a lookup that attaches a tree: so that
     /// `Core::hold` waits for that work and none starts after it, and two of them never write the
@@ -259,6 +269,9 @@ pub(in crate::server) struct Core {
     /// with the token of its thread: a detach removes the entry, and a thread whose token is no
     /// longer the tree's has been replaced and stops.
     prefetching: Mutex<HashMap<u64, Arc<()>>>,
+    /// The prefetch threads that run, and the prefetches refused for want of a slot
+    /// (`core/prefetch.rs`).
+    prefetch_threads: prefetch::Threads,
     /// The reads of trees that run now, which every request for the same tree waits for
     /// (`core/memory.rs`).
     reads: Reads,
@@ -289,6 +302,9 @@ pub(in crate::server) struct Core {
     memory_said: Mutex<Option<memory::Footprint>>,
     /// The tree lists mapped, under `fs.tree_list_ram_bytes` (`core/lists.rs`).
     lists: lists::Lists,
+    /// The pool the replies to READ are read into, `fs.read_buffers` of them
+    /// (`server/read_buffers.rs`).
+    read_buffers: Arc<ReadBuffers>,
     /// The requests served, by name, for the tests that count what reaches the core.
     #[cfg(test)]
     pub(super) served: Mutex<Vec<&'static str>>,
@@ -328,6 +344,7 @@ impl Core {
     ) -> Self {
         let ram = settings.tree_list_ram_bytes;
         Self {
+            read_buffers: ReadBuffers::new(settings.read_buffers),
             settings,
             lists: lists::Lists::new(fills.lists().unwrap_or_default(), ram),
             fills,
@@ -336,7 +353,8 @@ impl Core {
                 attachments: Attachments::new(runtime_dir),
             }),
             trees: Trees::default(),
-            dirs: Mutex::new(HashMap::new()),
+            dirs: bounded::KnownDirs::default(),
+            tree_reads: bounded::TreeReads::default(),
             lifecycle: Mutex::new(()),
             pins: PinLocks::new(),
             freeing: RwLock::new(()),
@@ -344,6 +362,7 @@ impl Core {
             restoring: restore::Restoring::default(),
             live: live::Announcement::default(),
             prefetching: Mutex::new(HashMap::new()),
+            prefetch_threads: prefetch::Threads::new(prefetch::MOST_PREFETCHES),
             reads: Reads::default(),
             sweeper: Mutex::new(None),
             #[cfg(any(target_os = "linux", test))]
@@ -772,6 +791,11 @@ impl Core {
             .adopted
             .get()
             .filter(|_| loaded.tree.location().is_none());
+        // A file of a tree served from the read path (`core/served.rs`).
+        #[cfg(target_os = "linux")]
+        if let Some(served) = self.served(&loaded, index, ino) {
+            return Ok(Opened::Cached(self.new_handle(Handle::Served(served))));
+        }
         let handle = match &entry.kind {
             EntryKind::Dir { .. } => return Err(Errno::IsDir),
             EntryKind::Symlink { .. } => return Err(Errno::Inval),
@@ -836,27 +860,37 @@ impl Core {
     }
 
     /// Reads up to `size` bytes at `offset` of the open file `fh`; fewer at the end of the file.
+    /// The bytes are read into a buffer of the pool, taken once the handle is known to be read
+    /// here and given back when the reply is dropped: the thread waits while the pool has none
+    /// free.
     ///
     /// # Errors
     /// [`Errno::Inval`] for a handle that is not open, [`Errno::Io`] for a read that fails, said
     /// on stderr (`Core::unreadable`).
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
+    pub(super) fn read(&self, fh: u64, offset: u64, size: u32) -> Result<ReadBuffer, Errno> {
         #[cfg(test)]
         self.note("read");
         let handle = self.handles.get(fh).ok_or(Errno::Inval)?;
         let (bytes, ino) = match handle.as_ref() {
             Handle::Cached { bytes, ino } => (bytes, *ino),
-            Handle::Empty => return Ok(Vec::new()),
+            Handle::Empty => return Ok(self.read_buffers.take_blocking()),
             // The kernel reads a passthrough file itself: a request for one is a fault.
             Handle::Adopted { ino } => {
                 let why = "the kernel reads this file itself (a backing id of an earlier release)";
                 return Err(self.unreadable(*ino, offset, why));
             }
+            #[cfg(target_os = "linux")]
+            Handle::Served(served) => {
+                let why = "a file of a tree served from the read path is read through its session";
+                return Err(self.unreadable(served.ino, offset, why));
+            }
         };
+        let mut reply = self.read_buffers.take_blocking();
         bytes
-            .read(offset, size as usize)
-            .map_err(|error| self.unreadable(ino, offset, &error.to_string()))
+            .read_into(offset, size as usize, &mut reply)
+            .map_err(|error| self.unreadable(ino, offset, &error.to_string()))?;
+        Ok(reply)
     }
 
     /// Closes the open file `fh`.
@@ -875,9 +909,12 @@ impl Core {
 #[cfg(any(target_os = "linux", test))]
 mod adopt;
 mod blob;
+mod bounded;
 mod fetched;
 #[cfg(any(target_os = "linux", test))]
 mod handles;
+mod holders;
+mod idle_cap;
 mod implicit;
 mod lists;
 mod live;
@@ -894,6 +931,7 @@ mod requests;
 mod restore;
 mod runs;
 mod said;
+mod served;
 
 pub(super) use implicit::look_every;
 pub(super) use read::FileBytes;

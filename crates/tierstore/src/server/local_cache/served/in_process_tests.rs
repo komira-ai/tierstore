@@ -1,0 +1,326 @@
+//! The trees served in this process (`InProcTree`, through `ServedTrees::in_process`): a session
+//! holds every pack of its tree until it goes, a tree whose bytes the admission refuses or whose
+//! pack cannot be opened is not served and holds nothing, a read names what it cannot read, and
+//! the hand-over lets go of the packs.
+
+use std::sync::Arc;
+
+use tierstore_entry::inproc::InProcStore;
+use tierstore_fetch_api::clock::MonotonicClock;
+use tierstore_fetch_api::engine::Engine;
+use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
+use tierstore_fetch_api::fake::FakeEngine;
+use tierstore_fetch_api::ids::{CellRun, HolderId, JobId, PackId};
+use tierstore_fetch_api::list::{ListL2 as _, NodeIndex};
+use tierstore_list::TreeListL2;
+use tierstore_testkit::dir::TestDir;
+
+use super::{InProcTree, ReadFailure, TreeParts};
+use crate::TreeDigest;
+use crate::server::local_cache::pack_testing::Pack;
+use crate::server::local_cache::served::ServeError;
+use crate::server::local_cache::served::testing::Served;
+use crate::server::local_cache::testing::wait_until;
+use crate::server::provider::testing::{list_of, sidecar_of};
+use crate::{BlobSource, ListEntry, ListKind, Mode};
+
+/// The pack of the tests: three blobs, 6000 bytes, one cell.
+fn pack() -> Pack {
+    Pack::new("cas/pack/one", &[1000, 2000, 3000])
+}
+
+/// The L2 list of the provider's tree of `pack`, with `extra` files in packs of their own, and
+/// the tree's digest.
+fn list(pack: &Pack, extra: &[(&str, &str)]) -> (TreeDigest, Arc<TreeListL2<Vec<u8>>>) {
+    let mut tree = list_of(pack);
+    for (path, key) in extra {
+        tree.entries.push(ListEntry {
+            path: (*path).to_owned(),
+            kind: ListKind::File {
+                mode: Mode::new(0o644).unwrap(),
+                size: 10,
+                source: Some(BlobSource {
+                    key: Arc::from(*key),
+                    offset: 0,
+                }),
+                sha256: Some(TreeDigest::of(&[0u8; 10])),
+            },
+        });
+    }
+    let v2 = tree.encode_v2().unwrap();
+    let list = TreeListL2::open(sidecar_of(pack, &v2)).unwrap();
+    (TreeDigest::of(&v2), Arc::new(list))
+}
+
+/// Every pack of `list`, by number.
+fn packs(list: &TreeListL2<Vec<u8>>) -> Vec<PackId> {
+    (0..list.pack_count())
+        .map(|pack| PackId {
+            key: list.pack_record(pack).unwrap().key,
+            root: list.pack_root(pack).unwrap(),
+        })
+        .collect()
+}
+
+/// The holders of the entry of `pack`, 0 for none.
+fn holders(served: &Served, pack: &PackId) -> u32 {
+    served.store.entry(pack).map_or(0, |entry| entry.holders())
+}
+
+/// The node at `path` (names joined by `/`) of `list`.
+fn node(list: &TreeListL2<Vec<u8>>, path: &str) -> NodeIndex {
+    path.split('/').fold(NodeIndex(0), |dir, name| {
+        list.children(dir)
+            .unwrap()
+            .map(NodeIndex)
+            .find(|child| list.node(*child).unwrap().name == name.as_bytes())
+            .unwrap()
+    })
+}
+
+/// Asserts that a session holds every pack of its tree once, that a second source of the tree
+/// shares it with no second hold, and that the holds go once every source is released and the
+/// session is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_holds_every_pack_once_until_it_goes() {
+    let served = Served::in_process("served-inproc-holds", 1 << 30, 1 << 40);
+    let pack = pack();
+    let (digest, list) = list(&pack, &[("two/file", "cas/pack/two")]);
+    served.trees.known(digest, "jobs/a", list.clone());
+    served.trees.known(digest, "jobs/b", list.clone());
+    let session = served.trees.open(&digest).await.unwrap();
+    let again = served.trees.open(&digest).await.unwrap();
+    assert!(Arc::ptr_eq(&session, &again));
+    let ids = packs(&list);
+    assert_eq!(ids.len(), 2);
+    for id in &ids {
+        assert_eq!(holders(&served, id), 1, "{id:?}");
+    }
+    assert!(served.trees.reserved() > 0);
+    assert!(served.trees.release("jobs/a"));
+    assert!(served.trees.release("jobs/b"));
+    assert!(served.trees.at("jobs/a").is_none());
+    drop((session, again));
+    for id in &ids {
+        assert_eq!(holders(&served, id), 0, "{id:?}");
+    }
+    assert_eq!(served.trees.reserved(), 0);
+}
+
+/// Asserts that a tree whose bytes the admission refuses is not served: the open is refused,
+/// no pack of it is held, and nothing is reserved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tree_the_admission_refuses_is_not_opened_and_holds_nothing() {
+    let served = Served::in_process("served-inproc-refused", 1 << 30, 0);
+    let pack = pack();
+    let (digest, list) = list(&pack, &[]);
+    served.trees.known(digest, "jobs", list.clone());
+    let refused = served.trees.open(&digest).await.err().unwrap();
+    assert!(matches!(refused, ServeError::Refused(_)), "{refused:?}");
+    assert_eq!(holders(&served, &packs(&list)[0]), 0);
+    assert_eq!(served.trees.reserved(), 0);
+}
+
+/// Asserts that a tree with a pack whose entry cannot be opened (an entry of the same pack with
+/// another size) is not served: the open fails naming the pack, the packs opened before it are
+/// released, and the reservation is given back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pack_that_cannot_be_opened_fails_the_open_and_releases_the_packs_before_it() {
+    let served = Served::in_process("served-inproc-unopened", 1 << 30, 1 << 40);
+    let pack = pack();
+    let (digest, list) = list(&pack, &[("two/file", "cas/pack/two")]);
+    let ids = packs(&list);
+    let size = list.pack_record(1).unwrap().pack_size;
+    let _ = served
+        .store
+        .open(&EntrySpec {
+            pack: ids[1].clone(),
+            size: size + 1,
+        })
+        .unwrap();
+    served.trees.known(digest, "jobs", list.clone());
+    let failed = served.trees.open(&digest).await.err().unwrap();
+    let ServeError::Open(why) = failed else {
+        panic!("{failed:?}");
+    };
+    assert!(why.starts_with("pack 1: "), "{why}");
+    assert_eq!(holders(&served, &ids[0]), 0);
+    assert_eq!(holders(&served, &ids[1]), 0);
+    assert_eq!(served.trees.reserved(), 0);
+}
+
+/// Asserts that a read in this process of a node that is not a file with bytes (a directory, a
+/// link, an empty file, a node past the list's end) is refused naming the node, that a read at or
+/// past a file's end gives no bytes, and that none of them waits on the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_of_what_is_not_a_file_with_bytes_is_refused_and_one_past_the_end_is_empty() {
+    let served = Served::in_process("served-inproc-unreadable", 1 << 30, 1 << 40);
+    let pack = pack();
+    let (digest, list) = list(&pack, &[]);
+    served.trees.known(digest, "jobs", list.clone());
+    let session = served.trees.open(&digest).await.unwrap();
+    let past = NodeIndex(u64::from(u32::MAX));
+    for unreadable in [
+        node(&list, "bin"),
+        node(&list, "link"),
+        node(&list, "zero"),
+        past,
+    ] {
+        let refused = session.read(unreadable, 0, 16).await.unwrap_err();
+        assert!(
+            matches!(refused, ReadFailure::Unreadable(n) if n == unreadable),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            format!("the node {unreadable:?} is not a file of the tree read in this process")
+        );
+    }
+    let tool = node(&list, "bin/tool");
+    assert_eq!(
+        session.read(tool, 1000, 16).await.unwrap(),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        session.read(tool, 5000, 16).await.unwrap(),
+        Vec::<u8>::new()
+    );
+    assert!(served.engine.waits().is_empty());
+}
+
+/// Asserts that a tree opened directly holds every pack for its holder, that its loss is not
+/// reported once it is dropped (the waiter stays pending), and that dropping it releases the
+/// holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tree_dropped_before_it_is_lost_releases_its_holds_and_never_reports_a_loss() {
+    let dir = TestDir::under(std::env::temp_dir(), "served-inproc-dropped");
+    let store = Arc::new(InProcStore::new(dir.path(), None).unwrap());
+    let pack = pack();
+    let (_, list) = list(&pack, &[]);
+    let holder = HolderId(7);
+    let tree = InProcTree::open(TreeParts {
+        list: list.clone(),
+        store: store.clone(),
+        engine: Arc::new(FakeEngine::new()) as Arc<dyn Engine>,
+        clock: Arc::new(MonotonicClock::new()),
+        holder,
+        job: JobId(9),
+    })
+    .unwrap();
+    let id = &packs(&list)[0];
+    assert_eq!(store.entry(id).unwrap().holders(), 1);
+    assert!(!tree.is_lost());
+    let mut lost = Box::pin(tree.lost());
+    drop(tree);
+    assert_eq!(store.entry(id).unwrap().holders(), 0);
+    assert!(futures::poll!(lost.as_mut()).is_pending());
+    assert!(!store.entry(id).unwrap().release(holder));
+}
+
+/// Asserts that a cell present when the read begins is read with no wait and nothing counted as
+/// parked, and one that is not is counted as parked once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_is_counted_as_parked_only_when_its_cells_are_not_present() {
+    let served = Served::in_process("served-inproc-parked", 1 << 30, 1 << 40);
+    let pack = pack();
+    let (digest, list) = list(&pack, &[]);
+    served.trees.known(digest, "jobs", list.clone());
+    let session = served.trees.open(&digest).await.unwrap();
+    assert!(served.trees.prepare(&digest, &session) > 0);
+    let tool = node(&list, "bin/tool");
+    // The fake engine answers every wait ready: the read waits, and is refused once the cells
+    // are gone again after every wait.
+    let unsettled = session.read(tool, 0, 16).await.unwrap_err();
+    assert!(matches!(unsettled, ReadFailure::Read(_)), "{unsettled:?}");
+    assert_eq!(served.launched_before_ready(), 1);
+    let entry = served.store.entry(&packs(&list)[0]).unwrap();
+    for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+        entry.publish(cell, pack.bytes()).unwrap();
+    }
+    let waits = served.engine.waits().len();
+    assert_eq!(
+        session.read(tool, 0, 16).await.unwrap(),
+        pack.content(0)[..16].to_vec()
+    );
+    assert_eq!(served.engine.waits().len(), waits);
+    assert_eq!(served.launched_before_ready(), 1);
+}
+
+/// Asserts that Prepare asks the engine once per session: nothing for a tree no source holds any
+/// more, nothing again once it has asked, and nothing once every cell it asked is present; and that
+/// a source placed again with another tree forgets the tree it held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepare_asks_once_per_session_and_a_source_placed_again_forgets_its_old_tree() {
+    let served = Served::in_process("served-inproc-prepare", 1 << 30, 1 << 40);
+    let pack = pack();
+    let (digest, tree) = list(&pack, &[]);
+    served.trees.known(digest, "jobs", tree.clone());
+    let forgotten = served.trees.open(&digest).await.unwrap();
+    assert!(served.trees.release("jobs"));
+    assert_eq!(served.trees.prepare(&digest, &forgotten), 0);
+    assert!(served.engine.ensures().is_empty());
+    served.trees.known(digest, "jobs", tree.clone());
+    let session = served.trees.open(&digest).await.unwrap();
+    assert!(served.trees.prepare(&digest, &session) > 0);
+    let asked = served.engine.ensures().len();
+    assert_eq!(served.trees.prepare(&digest, &session), 0);
+    let entry = served.store.entry(&packs(&tree)[0]).unwrap();
+    for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+        entry.publish(cell, pack.bytes()).unwrap();
+    }
+    session.parked();
+    assert_eq!(served.launched_before_ready(), 0);
+    assert_eq!(served.trees.prepare(&digest, &session), 0);
+    assert_eq!(served.engine.ensures().len(), asked);
+    let (other, other_list) = list(&pack, &[("two/file", "cas/pack/two")]);
+    served.trees.known(other, "jobs", other_list);
+    assert!(matches!(
+        served.trees.open(&digest).await,
+        Err(ServeError::Unknown(_))
+    ));
+    assert!(served.trees.holds("jobs"));
+}
+
+/// Asserts that a session served through the mount protocol (the FUSE front) is not read in
+/// this process, and one read in this process has no tree of the mount protocol.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_session_is_read_only_through_its_own_reader() {
+    let mounted = Served::new("served-inproc-mounted", 1 << 30, 1 << 40);
+    let in_process = Served::in_process("served-inproc-own", 1 << 30, 1 << 40);
+    let pack = pack();
+    let (digest, list) = list(&pack, &[]);
+    let tool = node(&list, "bin/tool");
+    for served in [&mounted, &in_process] {
+        served.trees.known(digest, "jobs", list.clone());
+    }
+    let through_mount = mounted.trees.open(&digest).await.unwrap();
+    assert!(through_mount.tree().is_some());
+    let refused = through_mount.read(tool, 0, 16).await.unwrap_err();
+    assert!(matches!(refused, ReadFailure::Unreadable(n) if n == tool));
+    let here = in_process.trees.open(&digest).await.unwrap();
+    assert!(here.tree().is_none());
+}
+
+/// Asserts that trees read in this process (the NFS front) are handed over as those of the mount
+/// protocol are: once the hand-over has let go, the session is forgotten, the store holds no entry
+/// of the tree's packs, and an open of the tree is refused `Handed` and opens no pack. Catches an
+/// instance whose in-process reads keep their packs locked after it is taken over from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trees_read_in_this_process_let_go_of_their_packs_at_the_hand_over() {
+    let served = Served::in_process("served-inproc-handed", 1 << 30, 1 << 40);
+    let pack = pack();
+    let (digest, list) = list(&pack, &[]);
+    served.trees.known(digest, "jobs", list.clone());
+    drop(served.trees.open(&digest).await.unwrap());
+    assert_eq!(served.store.packs(), packs(&list));
+    served.trees.hand_over();
+    wait_until("the hand-over lets go", || !served.trees.letting_go()).await;
+    assert!(served.trees.at("jobs").is_none(), "no session is kept");
+    assert!(served.store.packs().is_empty(), "every pack is let go");
+    assert!(matches!(
+        served.trees.open(&digest).await,
+        Err(ServeError::Handed)
+    ));
+    assert!(served.store.packs().is_empty(), "nothing was opened again");
+}

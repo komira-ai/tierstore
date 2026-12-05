@@ -12,7 +12,9 @@ use tokio::net::{TcpListener, UnixStream};
 
 use crate::server::lock::Received;
 
-use super::mount::{self, CONTROL, FUSE, MountWant, TakenMount, check_control, check_listening};
+use super::mount::{
+    self, CONTROL, FUSE, MOUNT_LOCK, MountWant, TakenMount, check_control, check_listening,
+};
 use super::offer::{BYE, LOCK, MOUNT, NO_MOUNT, NOT_UNDERSTOOD, READY, TAKE};
 use super::wire::{self, Frame};
 use super::written::Predecessor;
@@ -288,7 +290,7 @@ fn entry(text: &str) -> Result<Entry, HandoffError> {
     if let Some(front) = Front::named(name) {
         return Ok(Entry::Socket(front, rest.parse().map_err(|_| protocol())?));
     }
-    Ok([FUSE, CONTROL, LOCK]
+    Ok([FUSE, CONTROL, LOCK, MOUNT_LOCK]
         .into_iter()
         .find(|known| *known == name)
         .map_or(Entry::Unknown, |known| Entry::Named(known, rest.to_owned())))
@@ -302,7 +304,7 @@ pub(super) struct Parts {
     pub(super) sockets: Vec<(Option<Front>, OwnedFd)>,
     /// The addresses of the sockets of the fronts this release knows.
     addrs: Vec<(Front, SocketAddr)>,
-    /// The `fuse`, `control` and `lock` lines, by name, with their descriptors.
+    /// The `fuse`, `control`, `lock` and `mount-lock` lines, by name, with their descriptors.
     pub(super) named: Vec<(&'static str, String, OwnedFd)>,
 }
 
@@ -637,8 +639,12 @@ async fn offer_of(
     }))
 }
 
-/// The mount of an offer, checked against `ask.mount`, when it was asked for: the device and the
-/// control socket.
+/// The descriptors of the mount of an offer: the device, the control socket, and the lock of the
+/// mount where it was offered.
+type MountFds = (OwnedFd, OwnedFd, Option<OwnedFd>);
+
+/// The mount of an offer, checked against `ask.mount`, when it was asked for: the device, the
+/// control socket and the lock of the mount, where the offer has it.
 ///
 /// # Errors
 /// An offer of the mount that was not asked for, or none when it was; other paths than the
@@ -647,7 +653,8 @@ fn check_mount(
     parts: &mut Parts,
     request: Request,
     ask: &Ask<'_>,
-) -> Result<Option<(OwnedFd, OwnedFd)>, HandoffError> {
+) -> Result<Option<MountFds>, HandoffError> {
+    let lock = parts.take(MOUNT_LOCK);
     let offered = (parts.take(FUSE), parts.take(CONTROL));
     let want = ask.mount.as_ref().filter(|_| request == Request::Mount);
     let (want, (fuse, fuse_fd), (control, control_fd)) = match (want, offered) {
@@ -682,7 +689,23 @@ fn check_mount(
         let marked = fcntl_setfd(fd, FdFlags::CLOEXEC).map_err(std::io::Error::from);
         marked.map_err(HandoffError::io("marking a descriptor"))?;
     }
-    Ok(Some((fuse_fd, control_fd)))
+    let lock = match lock {
+        None => None,
+        Some((path, fd)) => {
+            let (offered, own) = (
+                format!("{MOUNT_LOCK} {path}"),
+                format!("{MOUNT_LOCK} {}", want.lock.display()),
+            );
+            if offered != own {
+                return Err(HandoffError::Mismatch {
+                    offered: vec![offered],
+                    wanted: vec![own],
+                });
+            }
+            Some(fd)
+        }
+    };
+    Ok(Some((fuse_fd, control_fd, lock)))
 }
 
 /// Runs `ask.mount`'s `prepare` with the device of `offered`, if the mount was offered.
@@ -690,10 +713,10 @@ fn check_mount(
 /// # Errors
 /// What `prepare` said.
 fn prepare(
-    offered: Option<(OwnedFd, OwnedFd)>,
+    offered: Option<MountFds>,
     ask: &mut Ask<'_>,
 ) -> Result<Option<TakenMount>, HandoffError> {
-    let (Some((device, control)), Some(want)) = (offered, ask.mount.as_mut()) else {
+    let (Some((device, control, lock)), Some(want)) = (offered, ask.mount.as_mut()) else {
         return Ok(None);
     };
     if let Err(why) = (want.prepare)(&device) {
@@ -702,7 +725,11 @@ fn prepare(
         ));
     }
     let control = std::os::unix::net::UnixListener::from(control);
-    Ok(Some(TakenMount { device, control }))
+    Ok(Some(TakenMount {
+        device,
+        control,
+        lock,
+    }))
 }
 
 /// The cache lock of an offer, when it offers one and the taker has a cache: the descriptor must

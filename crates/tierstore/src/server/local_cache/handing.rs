@@ -11,9 +11,11 @@
 //!   successor exits, under the one it was handed on to.
 //! - **At `ready`** the cache starts no write any more ([`LocalCache::hand_writes`]): it is read-only
 //!   as on a lost lock (the generation moves on, so a write under way stops at its next look), but
-//!   keeps the descriptor, disarmed, so that nothing of this process unlocks it. Then
-//!   [`LocalCache::writes_ended`] returns once no write it started is running, and the
-//!   conversation says `written`.
+//!   keeps the descriptor, disarmed, so that nothing of this process unlocks it. The trees served
+//!   from the read path are handed over too (`served/hand.rs`): their sessions end and the read
+//!   path's store lets go of the entries nothing uses, so that the successor can open their packs.
+//!   Then [`LocalCache::writes_ended`] returns once no write it started is running and that let-go
+//!   is done, and the conversation says `written`.
 //! - **A successor that dies after `ready`** leaves this process the lock's only holder; it
 //!   unlocks ([`LocalCache::unlock_handed`]) so that the successor started again takes the lock at
 //!   its next tick.
@@ -25,11 +27,13 @@
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::server::lock::Received;
 
+use super::super::evict::joined;
 use super::super::{Inner, LocalCache, locked};
 use super::{Mode, Standing, Tick};
 
@@ -37,8 +41,14 @@ use super::{Mode, Standing, Tick};
 const WRITES_LOOK: Duration = Duration::from_millis(20);
 
 impl Inner {
+    /// Whether this cache handed over a lock it held: what lets it write the saved index once its
+    /// writes have ended, read-only as it is.
+    pub(in crate::server::local_cache) fn handed_a_lock(&self) -> bool {
+        matches!(&*locked(&self.hold.standing), Standing::Handed(Some(_)))
+    }
+
     /// Whether a write this cache started is running: a fill of an object or of a range, a put,
-    /// a keep, or a pass of the eviction.
+    /// a keep, a pass of the eviction, or the hand-over's let-go of the read path's entries.
     fn writing(&self) -> bool {
         let keeps = self.config.max_concurrent_keeps.max(1);
         !locked(&self.flights).is_empty()
@@ -46,6 +56,7 @@ impl Inner {
             || !locked(&self.writers).is_empty()
             || self.keeps.available_permits() < keeps
             || self.evicting.load(Ordering::SeqCst)
+            || self.served.get().is_some_and(|served| served.letting_go())
     }
 }
 
@@ -71,7 +82,8 @@ impl LocalCache {
     /// is read-only for good and never tries the lock again, whatever it stood (a cache that lost
     /// the lock since the offer does not take it back); a lock it held is kept, disarmed, so that
     /// the end of this process closes it and does not unlock it. A write already under way stops
-    /// at its next look, as on a lost lock.
+    /// at its next look, as on a lost lock. The trees served from the read path, if any, are
+    /// handed over (`ServedTrees::hand_over`), which lets go of the entries nothing uses.
     pub(in crate::server) fn hand_writes(&self) {
         let inner = &self.inner;
         inner.save_pins(true);
@@ -92,18 +104,27 @@ impl LocalCache {
         let _ = hold.generation.fetch_add(1, Ordering::SeqCst);
         hold.read_write.store(false, Ordering::SeqCst);
         let _ = hold.mode.send_replace(Mode::ReadOnly);
+        drop(standing);
+        if let Some(served) = inner.served.get() {
+            served.hand_over();
+        }
     }
 
     /// Returns once no write this cache started is running (see [`hand_writes`](Self::hand_writes),
     /// after which none starts): a fill of an object or a range (the fills of the mounts are
-    /// fills of the table too), a put, a keep, or an eviction pass. It looks
-    /// every 20 ms. The short writes that are not counted (a stamp of file times, the pins file, a
-    /// scrub's removal of a damaged object) look at the mode before each file they write, as on a
-    /// lost lock, so what is left of them is the step under way.
+    /// fills of the table too), a put, a keep, an eviction pass, or the hand-over's let-go of the
+    /// read path's entries. It looks every 20 ms. The short writes that are not counted (a stamp
+    /// of file times, the pins file, a scrub's removal of a damaged object) look at the mode before
+    /// each file they write, as on a lost lock, so what is left of them is the step under way.
     pub(in crate::server) async fn writes_ended(&self) {
         while self.inner.writing() {
             tokio::time::sleep(WRITES_LOOK).await;
         }
+        // Nothing changes the directory from here: the index the successor loads at its take of
+        // the write role is written now, before `written` is said.
+        let inner = Arc::clone(&self.inner);
+        let saving = crate::blocking::work(move || inner.save_index_handed());
+        let _ = joined(saving.await, "the write of the saved index");
     }
 
     /// Unlocks the lock this cache handed over, for every descriptor of it: its successor is gone,

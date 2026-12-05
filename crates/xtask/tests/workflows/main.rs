@@ -47,6 +47,8 @@ mod graph_tests;
 mod hostkeeper;
 mod hostkeeper_tests;
 mod lint;
+mod mac_check;
+mod mac_check_tests;
 mod macos_farm;
 mod macos_farm_skip_tests;
 mod macos_farm_tests;

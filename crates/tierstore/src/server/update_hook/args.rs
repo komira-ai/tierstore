@@ -1,4 +1,6 @@
-//! The command line of the hook: `tierstore update-hook <step> [<artifact>] --params <file>`.
+//! The command line of the hook: `tierstore update-hook <step> [<artifact>] --params <file>`, and
+//! of its one other form, `tierstore update-hook install-binary [--release <dir>] [--run-as
+//! <account> -- <program> <args>...]` ([`InstallBinary`]).
 //!
 //! hostkeeper runs `<command> <step> --params <file>`, the command being the manifest's
 //! `["bin/tierstore", "update-hook"]`. This module parses what follows the verb: the step, the
@@ -99,6 +101,21 @@ pub enum ArgsError {
     /// No `--params`.
     #[error("--params <file> is required")]
     MissingParams,
+    /// `--release` is the last word.
+    #[error("--release needs a directory")]
+    MissingReleaseDir,
+    /// `--release` twice.
+    #[error("--release given twice")]
+    DuplicateRelease,
+    /// `--run-as` is the last word.
+    #[error("--run-as needs an account")]
+    MissingAccount,
+    /// `--run-as` twice.
+    #[error("--run-as given twice")]
+    DuplicateRunAs,
+    /// `--run-as <account>` not followed by `--` and a program.
+    #[error("--run-as <account> needs `-- <program> [<args>...]` after it")]
+    MissingProgram,
 }
 
 /// The step a hook was asked to run, with its arguments.
@@ -148,5 +165,77 @@ impl Invocation {
             artifact,
             params: params.ok_or(ArgsError::MissingParams)?,
         })
+    }
+}
+
+/// The program `install-binary --run-as` runs once the binary is in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunAs {
+    /// The account the program runs as: its user id and primary group.
+    pub account: String,
+    /// The program, as given after the `--`.
+    pub program: OsString,
+    /// The program's arguments.
+    pub args: Vec<OsString>,
+}
+
+/// `install-binary`: put the binary of a release where the units run it, and with `--run-as`
+/// then run a program as an account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallBinary {
+    /// The release directory: the link `current` or a version directory. Without it, the release
+    /// of the binary that runs the verb.
+    pub release: Option<PathBuf>,
+    /// The program to run when the binary is in place, if any.
+    pub run_as: Option<RunAs>,
+}
+
+impl InstallBinary {
+    /// Parses the arguments that follow `install-binary`: optionally `--release <dir>`, and optionally
+    /// `--run-as <account> -- <program> <args>...`. Everything after the `--` belongs to the
+    /// program.
+    ///
+    /// # Errors
+    /// [`ArgsError`] for a missing, repeated or incomplete flag, a `--run-as` with no program
+    /// after it, and any other argument.
+    pub fn parse<I>(args: I) -> Result<InstallBinary, ArgsError>
+    where
+        I: IntoIterator<Item = OsString>,
+    {
+        let mut args = args.into_iter();
+        let (mut release, mut account, mut program) = (None, None, None);
+        while let Some(arg) = args.next() {
+            if arg == "--release" {
+                let dir = args.next().ok_or(ArgsError::MissingReleaseDir)?;
+                if release.replace(PathBuf::from(dir)).is_some() {
+                    return Err(ArgsError::DuplicateRelease);
+                }
+            } else if arg == "--run-as" {
+                let name = args.next().ok_or(ArgsError::MissingAccount)?;
+                if account
+                    .replace(name.to_string_lossy().into_owned())
+                    .is_some()
+                {
+                    return Err(ArgsError::DuplicateRunAs);
+                }
+            } else if arg == "--" && account.is_some() {
+                program = Some(args.by_ref().collect::<Vec<OsString>>());
+            } else {
+                return Err(ArgsError::Unexpected(arg));
+            }
+        }
+        let run_as = match (account, program) {
+            (None, _) => None,
+            (Some(account), Some(words)) => {
+                let mut words = words.into_iter();
+                Some(RunAs {
+                    account,
+                    program: words.next().ok_or(ArgsError::MissingProgram)?,
+                    args: words.collect(),
+                })
+            }
+            (Some(_), None) => return Err(ArgsError::MissingProgram),
+        };
+        Ok(InstallBinary { release, run_as })
     }
 }
