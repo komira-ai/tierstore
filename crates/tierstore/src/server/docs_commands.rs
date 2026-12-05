@@ -4,13 +4,13 @@
 //! or a path that ends in `/tierstore`, after a `sudo`, a `$` prompt or clap's `Usage:`) and whose
 //! next word is lowercase letters and `-`: that word must be a verb of the binary. A flag, a
 //! placeholder (`tierstore <version>`) or a version after the program is not a command. Every page
-//! of `crates/tierstore/docs/` is read, the generated reference of `reference/` with them, outside
-//! their `Not in a release yet` sections, so that no page tells an operator to run a verb that is
-//! gone, as `tierstore mcp` went, or one that never was.
+//! of `crates/tierstore/docs/` is read, outside its `Not in a release yet` sections, so that no
+//! page tells an operator to run a verb that is gone, as `tierstore mcp` went, or one that never
+//! was.
 
 use std::collections::BTreeSet;
 
-use super::{Doc, docs_dir, parse, read_docs, read_pages};
+use super::{Doc, parse, read_docs};
 
 /// The verbs of the binary: those clap parses ([`crate::server::cli::commands`], each by the
 /// program name it is parsed under) and those read by hand (`fs`, `update-hook`, `config-hook`).
@@ -73,13 +73,6 @@ fn unknown_commands(docs: &[Doc], verbs: &BTreeSet<String>) -> Vec<String> {
     problems
 }
 
-/// The pages of `docs/` and of the generated reference, `docs/reference/`.
-fn pages() -> Vec<Doc> {
-    let mut docs = read_docs();
-    read_pages(&docs_dir().join("reference"), "reference/", &mut docs);
-    docs
-}
-
 /// One page, `page.md`, of `text`.
 fn page(text: &str) -> Vec<Doc> {
     vec![Doc {
@@ -88,17 +81,16 @@ fn page(text: &str) -> Vec<Doc> {
     }]
 }
 
-/// Asserts that every command the pages and the reference name is a verb of the binary, and that
-/// the check reads both: the reference's usage line of `gc`, the guide's `update-hook` block and
-/// its spans of `fs`, a verb read by hand, are among the commands it found. Catches a page that
-/// still tells an operator to run `tierstore mcp` (or any verb removed), and a reference page left
-/// behind by one.
+/// Asserts that every command the pages name is a verb of the binary, and that the check reads
+/// them: the guide's `gc legacy`, its `update-hook` steps (those of the hand-over page among them)
+/// and its spans of `fs`, a verb read by hand, are among the commands it found. Catches a page
+/// that still tells an operator to run `tierstore mcp` (or any verb removed).
 #[test]
 fn every_command_a_page_names_is_a_verb_of_the_binary() {
-    let docs = pages();
+    let docs = read_docs();
     assert!(
-        docs.iter().any(|doc| doc.name == "reference/cli.md"),
-        "the reference is read"
+        docs.iter().any(|doc| doc.name == "handover.md"),
+        "the hand-over page is read"
     );
     let verbs = verbs();
     for verb in ["format-epoch", "entries", "attachments", "gc", "fs"] {

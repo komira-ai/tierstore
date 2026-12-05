@@ -1,8 +1,17 @@
 # The generated reference: API pages and architecture diagrams made from the repository
 
-Status: **built.** Main builds sections 1 to 4: the generator `crates/tierstore-docgen`, the pages of
-`crates/tierstore/docs/reference/`, the test that holds them to the code, and the site's reading of
-them. What section 5 leaves out is not built.
+Status: **built, and superseded where it checks the pages in.** Main builds the generator
+`crates/tierstore-docgen` and the site's reading of a `docs/reference/` directory (sections 1 to 4).
+A generated page is a build output and is not checked in: `crates/tierstore/docs/reference/` is not
+in the source tree, and `crates/tierstore-docgen/tests/current.rs` fails while it is. Where sections 1
+and 4 say the pages are checked in, that the test compares them with the code, and that the site
+lists them, that no longer holds. The path of a
+request, the hand-over, the S3 front and the mount provider service are hand-written pages of the
+guide (`crates/tierstore/docs/request-paths.md`, `handover.md`, `s3-front.md`, `mount-provider.md`),
+whose files, functions and protocol declarations a test of the crate holds to the code
+(`crates/tierstore/src/server/docs_claims_tests.rs`); the command line, the crate graph and the
+public items of the interface crates have no page in the source tree. What section 5 leaves out is
+not built.
 
 This is the design of `crates/tierstore-docgen`, the program that writes the pages of
 `crates/tierstore/docs/reference/`: the reference of the interfaces tierstore offers (its command line,
