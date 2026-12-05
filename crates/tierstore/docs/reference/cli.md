@@ -258,6 +258,40 @@ The configuration file of the build node, whose `[local_cache]` names the direct
 
 Remove the files; without it the verb says what it would remove and writes nothing
 
+## tierstore tree
+
+The trees of the node's store: a folder put as a tree, named by its id
+
+```text
+Usage: tierstore tree <COMMAND>
+```
+
+## tierstore tree put
+
+Put the folder into the node's store as a tree, through the node's S3 front, and print the tree's id
+
+```text
+Usage: tierstore tree put [OPTIONS] <DIR>
+```
+
+### `--config <PATH>`
+
+The node's configuration file, whose `s3` interface, `[server]` bucket, region and key and `[content_addressed]` folder the put uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS
+
+### `--key-file <PATH>`
+
+The key file the requests are signed with, in place of the node's own key (`server.access_key_file`): a scoped key needs to read and write the folder
+
+### `--ttl <DURATION>`
+
+How long the tree is kept: a number and s, m, h or d, as in 7d; without it the tree is kept until it is deleted
+
+### `<DIR>`
+
+Required.
+
+The folder to put; links in it are kept as links and not followed
+
 ## tierstore update-hook
 
 The command line of the hook: `tierstore update-hook <step> [<artifact>] --params <file>`, and of its one other form, `tierstore update-hook install-binary [--release <dir>] [--run-as <account> -- <program> <args>...]` (`InstallBinary`).
