@@ -7,7 +7,9 @@
 //!
 //! `<hex>` is the name `digest-v1` gives the key (`layout::name_of`). The sidecar lists the
 //! `[offset, length]` ranges whose bytes are in the file and were checked against the SHA-256
-//! the caller gave; the bytes outside them are holes or unchecked and are never served. The
+//! the caller gave, or, for an entry of the S3 front's range reads, read from answers that name
+//! the object of the sidecar's size and tag (module `front`); the bytes outside them are holes
+//! or unchecked and are never served. The
 //! data file is written before the sidecar says its ranges are filled, so a crash of the
 //! process leaves a sidecar that is behind the file, never ahead of it. An entry whose file has
 //! not the size its sidecar says (a file cut short) is dropped at start.

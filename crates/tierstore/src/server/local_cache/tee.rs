@@ -44,11 +44,12 @@
 //!   finds the permit of its last one free, and the permits still bound the chunks the copies
 //!   hold.
 //! - **A ranged read that misses** is the GET of its range alone, given on as it arrives (a range
-//!   that is the whole object is copied as a whole read is). When the
-//!   upstream has given the last byte of the range, a fill of the whole object starts on its own
-//!   task (the fill of `fill`, off the reader's path) if the object is at most `whole_limit` bytes
-//!   and a permit is free; else nothing is kept. A range of a larger object keeps nothing, as
-//!   before.
+//!   that is the whole object is copied as a whole read is). Its bytes are teed into the partial
+//!   entry of the object, which holds the range once the body has ended where its answer said;
+//!   then the cells around it (all of an object of at most `whole_limit` bytes) are filled off the
+//!   reader's path, by identity, each byte once (`extents::front`). A ranged read whose first
+//!   byte a partial entry holds is served from it. A range from the first byte that could not
+//!   take the key's place keeps nothing.
 //! - **A read that finds a fill of the key running** does not wait for it: it is a GET of its own,
 //!   and keeps nothing.
 //! - A key the cache does not keep, and every read of a read-only cache, is the upstream's GET
@@ -76,6 +77,7 @@ use tokio::task::JoinHandle;
 
 use crate::{Error, Meta, Opened, ReadBody, Span, Window};
 
+use super::extents::RangeTee;
 use super::fill::{
     Class, Ended, Filled, Flight, Launch, Plan, Reserved, Staged, Stop, not_its_name, tagged,
 };
@@ -93,18 +95,9 @@ enum Outcome {
     /// The copy is not kept, and nothing went wrong (no room, a tag that cannot tell versions
     /// apart): counted in `fills_skipped` where it was decided.
     Skipped,
-    /// The read was a range of the object, not all of it: no copy, and the place is given back;
-    /// with `true`, for a fill of the whole object (see `fill_whole`).
-    Released(bool),
-}
-
-/// What a ranged read does once its range has arrived.
-enum Then {
-    /// Fills the whole object of the key (see `fill_whole`).
-    Fill(String, Name),
-    /// Gives back the place a read from the start of the object took in case it was all of it,
-    /// and with `true` has the task fill the whole object once the place is free.
-    Release(End, bool),
+    /// The read was a range of the object, not all of it: no copy, and the place is given back
+    /// (the range is kept in a partial entry, see `extents::front`).
+    Released,
 }
 
 /// The way to the task that keeps a copy, and the fill permit (`max_concurrent_fills`) the copy
@@ -114,7 +107,7 @@ enum Then {
 /// miss finds the permit of its last one free. The keeping of the copy (the link, the index)
 /// holds none; only a copy whose writer still has bytes queued keeps the permit until they are
 /// written, so the permits still bound the chunks the copies hold in memory.
-struct End {
+pub(super) struct End {
     sender: oneshot::Sender<Outcome>,
     permit: OwnedSemaphorePermit,
 }
@@ -296,8 +289,11 @@ struct Read {
     /// The check of the bytes against the name, for a read of all of a key named by its content.
     verify: Option<Verify>,
     copy: Option<Copy>,
-    /// What to do once the range has all arrived.
-    then: Option<Then>,
+    /// The place a read from the start of the object took in case it was all of it, given back
+    /// once the range has all arrived.
+    release: Option<End>,
+    /// The copy of a range into the partial entry of its object.
+    range: Option<RangeTee>,
     done: bool,
 }
 
@@ -310,7 +306,8 @@ impl Read {
             rest: Bytes::new(),
             verify: None,
             copy: None,
-            then: None,
+            release: None,
+            range: None,
             done: false,
         }
     }
@@ -337,6 +334,7 @@ impl Read {
             self.inner.count(&stop);
         }
         self.stop(stop);
+        self.range = None;
         self.done = true;
         self.rest = Bytes::new();
         Some(Err(error))
@@ -377,6 +375,9 @@ impl Read {
                     if let Some(copy) = self.copy.take() {
                         copy.complete();
                     }
+                    if let Some(range) = self.range.take() {
+                        range.complete();
+                    }
                     self.done = true;
                 }
             }
@@ -407,22 +408,28 @@ impl Read {
         if let Some(stop) = refused {
             self.stop(stop);
         }
+        // A range whose disk fell behind drops its copy, never the reader.
+        if self
+            .range
+            .as_ref()
+            .is_some_and(|range| !range.send(piece.clone()))
+        {
+            self.range = None;
+            bump(&self.inner.counters.fills_skipped);
+            bump(&self.inner.counters.fills_skipped_slow);
+        }
         if self.left == 0 {
             self.check()?;
         }
         Ok(())
     }
 
-    /// The end of the window, once: checks the hash of a key named by its content, and starts the
-    /// whole fill a range asks for. The copy is handed on when the body ends, so that a body that
-    /// runs past its length is not kept.
+    /// The end of the window, once: checks the hash of a key named by its content, and gives
+    /// back the place a range from the start took. The copies are handed on when the body ends,
+    /// so that a body that runs past its length is not kept.
     fn check(&mut self) -> Result<(), (Stop, Error)> {
-        match self.then.take() {
-            Some(Then::Fill(key, name)) => self.inner.fill_whole(&key, &name),
-            Some(Then::Release(end, fill)) => {
-                end.send(Outcome::Released(fill));
-            }
-            None => {}
+        if let Some(end) = self.release.take() {
+            end.send(Outcome::Released);
         }
         if self.verify.take().is_some_and(|verify| !verify.matches()) {
             return Err((Stop::Mismatch, not_its_name()));
@@ -446,7 +453,15 @@ impl LocalCache {
         let Some(name) = inner.served_name(key) else {
             return inner.passed(key, span, None).await;
         };
-        if inner.holds_entry(&name) {
+        // A range whose first byte a partial entry holds is served from it (`extents::front`).
+        if let Some(span) = span
+            && let Some(opened) = inner.open_partial(key, &name, span).await?
+        {
+            return Ok(opened);
+        }
+        // A whole object is read as a hit is; so is a whole read of a key with a partial entry,
+        // which a range that misses is not: it tees into the entry.
+        if inner.holds_entry(&name, span.is_none()) {
             return crate::backend::open_by_head(self, key, span).await;
         }
         // One miss for each read of a kept key that the cache does not hold, counted before any
@@ -463,16 +478,16 @@ impl LocalCache {
 }
 
 impl Inner {
-    /// Whether the index holds the object, or ranges of it (an entry by extents).
-    fn holds_entry(&self, name: &Name) -> bool {
+    /// Whether the index holds the object, or, if `partial`, ranges of it (an entry by extents).
+    fn holds_entry(&self, name: &Name, partial: bool) -> bool {
         let index = locked(&self.index);
-        index.get(&name.hex).is_some() || index.partials.get(&name.hex).is_some()
+        index.get(&name.hex).is_some() || (partial && index.partials.get(&name.hex).is_some())
     }
 
-    /// The upstream's GET of `span` of `key`, given on and keeping nothing; with `then`, the name
-    /// of a kept key whose range misses, filled whole once the range has arrived. A range from the
-    /// first byte takes the key's place first, with its stage file made while the GET is on its
-    /// way: if it is all of the object, it is copied as it passes as a whole read is (see the
+    /// The upstream's GET of `span` of `key`, given on; with `then`, the name of a kept key whose
+    /// range misses, teed into the partial entry of its object (`extents::front`). A range from
+    /// the first byte takes the key's place first, with its stage file made while the GET is on
+    /// its way: if it is all of the object, it is copied as it passes as a whole read is (see the
     /// module).
     async fn passed(
         self: &Arc<Self>,
@@ -481,6 +496,9 @@ impl Inner {
         then: Option<Name>,
     ) -> Result<Opened, Error> {
         let from_start = matches!(span, Some(Span::From { first: 0, .. }));
+        // The writes through the cache before the GET: one after it may be of a version the
+        // answer is not, and the range is then not kept.
+        let seen = self.forgets();
         let claimed = match &then {
             Some(name) if from_start => self.claim(key, name),
             _ => None,
@@ -495,10 +513,9 @@ impl Inner {
                 return Ok(routed);
             }
             // A range from the start that could not take the place (no permit, a fill running)
-            // fills nothing after it.
-            let then = then.filter(|_| !from_start);
-            let then = then.map(|name| Then::Fill(key.to_owned(), name));
-            return self.passed_on(key, opened, then).await;
+            // keeps nothing.
+            let then = then.filter(|_| !from_start).map(|name| (name, seen));
+            return self.passed_on(key, opened, None, then).await;
         };
         let generation = self.generation();
         let (opened, staged) = tokio::join!(self.upstream_open(key, span), self.stage(generation));
@@ -515,7 +532,7 @@ impl Inner {
             .await
             .transpose()
         {
-            end.send(Outcome::Released(false));
+            end.send(Outcome::Released);
             return routed;
         }
         let Opened { meta, window, .. } = &opened;
@@ -524,18 +541,20 @@ impl Inner {
             return self.copied(key, opened, (end, staged, generation)).await;
         }
         drop(staged);
-        self.passed_on(key, opened, Some(Then::Release(end, false)))
-            .await
+        let then = then.map(|name| (name, seen));
+        self.passed_on(key, opened, Some(end), then).await
     }
 
-    /// `opened`, the answer of `key`, given on and keeping nothing; with `then`, what to do once a
-    /// range has arrived (a fill of the whole object only if it is at most `whole_limit` bytes).
-    /// All of a key named by its content is checked against its name.
-    async fn passed_on(
+    /// `opened`, the answer of `key`, given on; `release`, the place to give back once the window
+    /// has arrived; with `partial`, the name of a kept key whose range is teed into the partial
+    /// entry of its object, and the count of writes through the cache before its GET was sent. All
+    /// of a key named by its content is checked against its name.
+    pub(super) async fn passed_on(
         self: &Arc<Self>,
         key: &str,
         opened: Opened,
-        then: Option<Then>,
+        release: Option<End>,
+        partial: Option<(Name, u64)>,
     ) -> Result<Opened, Error> {
         let Opened { meta, window, body } = opened;
         let mut read = Read::new(self, body, window.bytes(meta.size));
@@ -547,12 +566,10 @@ impl Inner {
         if all {
             read.verify = Verify::of(&self.config.content_addressed, key);
         }
-        let fill = matches!(window, Window::Part(_)) && meta.size <= self.config.whole_limit;
-        read.then = match then {
-            Some(Then::Fill(key, name)) if fill => Some(Then::Fill(key, name)),
-            Some(Then::Release(end, _)) => Some(Then::Release(end, fill)),
-            _ => None,
-        };
+        read.release = release;
+        if let (Some((name, seen)), Window::Part(range)) = (partial, &window) {
+            read.range = self.begin_range(key, &name, (&meta, seen), *range);
+        }
         let body = eager(read.into_body()).await?;
         Ok(Opened { meta, window, body })
     }
@@ -575,7 +592,7 @@ impl Inner {
                     // The answer says the object is large: the engine's read (or its error), and
                     // no copy here.
                     Some(routed) => {
-                        end.send(Outcome::Released(false));
+                        end.send(Outcome::Released);
                         routed
                     }
                 }
@@ -715,7 +732,7 @@ impl Inner {
             Outcome::Whole(copied) => copied,
             Outcome::Stopped(stop) => return (Err(stop), false),
             Outcome::Skipped => return (Ok(Filled::Skipped), false),
-            Outcome::Released(fill) => return (Ok(Filled::Skipped), fill),
+            Outcome::Released => return (Ok(Filled::Skipped), false),
         };
         let Copied {
             mut writer,
@@ -763,15 +780,13 @@ impl Inner {
         (kept, false)
     }
 
-    /// Starts the fill of the whole object of `key` on a task of its own, after a ranged read of
-    /// it, unless the cache holds it or a fill of it runs (a busy pool is counted, see
-    /// `join_or_start`).
+    /// Starts the fill of the whole object of `key` on a task of its own, after a copy whose MD5
+    /// is not its tag, unless the cache holds it (a busy pool is counted, see `join_or_start`).
     fn fill_whole(self: &Arc<Self>, key: &str, name: &Name) {
-        // A fill that runs is not joined (the join would be counted); one in the index is not
-        // started again (`join_or_start`).
-        if self.read_write() && !locked(&self.flights).contains_key(&name.hex) {
-            drop(self.join_or_start(key, name, Plan::Object, Class::S3));
-        }
+        // The copy's place was given back just before: a fill that took it since is joined, and
+        // one in the index is not started again (`join_or_start`). The copy was kept only while
+        // the cache owned its directory, and a fill that finds the lock lost makes no file.
+        drop(self.join_or_start(key, name, Plan::Object, Class::S3));
     }
 }
 
