@@ -97,9 +97,12 @@ async fn plain(cache: &LocalCache, key: &str, bytes: &[u8]) {
     answered.await.expect("the upstream takes the put");
 }
 
+/// A way to set the cache's settings, named for the test's messages.
+type Setting = (&'static str, fn(&mut CacheConfig));
+
 /// The settings of a policy `cas/` that checks every hit, set on the policy and, as the default of
 /// every prefix without one, on the cache.
-fn every_hit() -> [(&'static str, fn(&mut CacheConfig)); 2] {
+fn every_hit() -> [Setting; 2] {
     [
         ("policy", |config: &mut CacheConfig| {
             config.revalidate_prefixes = vec![("cas/".to_owned(), Duration::ZERO)];
