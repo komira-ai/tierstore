@@ -57,7 +57,9 @@
 //! `cache = false`, marks out of order, no `[[policy]]` with `cache = true`, and the keys of the
 //! storage node that do nothing here: `skip_checks`, the reconciler's keys and
 //! `backend_check_wait`. With an `oci` interface it also refuses a front whose blobs (the keys under
-//! `<prefix>blobs/sha256/`) no `[[policy]]` with `cache = true` keeps.
+//! `<prefix>blobs/sha256/`) no `[[policy]]` with `cache = true` keeps. The keys of the levels of
+//! acknowledgement (`upstream_level`, `[local_cache.outbox]`, and a policy's `ack`, `writers` and
+//! `order`) are checked as [`config_ack`](super::ops::ack::config_ack) says.
 
 use std::fmt;
 use std::time::Duration;
@@ -82,6 +84,8 @@ use super::front::FrontSettings;
 use super::handoff::Handoff;
 use super::local_cache::trees::TreesConfig;
 use super::local_cache::{CacheConfig, SCRUB_MIN_ROUND, SCRUB_RATE};
+use super::ops::ack::AckLevel;
+use super::ops::ack::config_ack::{OutboxTable, check_outbox, upstream_level};
 use super::provider::ProviderFlags;
 use super::provider::config::check_provider_socket;
 use super::put_ingest::config::put_ingest_of;
@@ -171,6 +175,13 @@ pub(super) struct LocalCacheTable {
     /// Whether the node takes writes and sends them to the upstream (default `false`).
     #[serde(default)]
     pub write_through: Option<bool>,
+    /// The level a write reaches once the upstream has it: `hot` (the default), or `cold` for an
+    /// upstream that is the final store (see `config_ack`).
+    #[serde(default)]
+    pub upstream_level: Option<AckLevel>,
+    /// `[local_cache.outbox]`: the outbox of a node that writes behind (see `config_ack`).
+    #[serde(default)]
+    pub outbox: Option<OutboxTable>,
     /// The most an object may be for a ranged read of it to fill the whole of it (1 byte up to
     /// the budget, default 64 MiB). Of a larger object, a ranged read keeps the 1 MiB cells it
     /// touches and the four after them.
@@ -400,6 +411,12 @@ impl CachePart {
             return Err(invalid("local_cache.keep_deadline", why));
         }
         cache.write_through = table.write_through.unwrap_or(false);
+        cache.upstream_level = upstream_level(&table, policy)?;
+        cache.acks = policy
+            .iter()
+            .map(|policy| (policy.prefix.clone(), policy.ack))
+            .collect();
+        check_outbox(&table)?;
         cache.revalidate_after = table.revalidate_after.map(|after| after.0);
         cache.head_before_put = table.head_before_put;
         config_cache_tuning::apply(&table, &mut cache)?;
