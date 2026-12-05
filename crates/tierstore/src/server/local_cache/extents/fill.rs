@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read as _;
 use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
@@ -97,10 +97,10 @@ pub(super) struct Wanted {
 }
 
 /// A fill of a range that is running, shared by the requests for it.
-type Flight = Shared<BoxFuture<'static, Result<(), RangeError>>>;
+pub(super) type Flight = Shared<BoxFuture<'static, Result<(), RangeError>>>;
 
 /// The pack, the first byte, the end and the digest of a flight.
-type FlightKey = (String, u64, u64, String);
+pub(super) type FlightKey = (String, u64, u64, String);
 
 /// The most flights that run at once, over all packs. A flight is a task that waits for a permit of
 /// `fill_socket_concurrency` (16 by default) and then reads, so the flights past those that read
@@ -119,6 +119,9 @@ pub(in crate::server::local_cache) struct ExtentState {
     /// The most flights the table holds: a request that would start another is refused.
     pub(super) flights_max: AtomicUsize,
     pub counters: ExtentCounters,
+    /// The writes and deletes of keys through the cache so far (`forget`): a range read that
+    /// saw one start while it was answered keeps nothing (`front`).
+    pub(in crate::server::local_cache) forgets: AtomicU64,
     /// Held while a sidecar is written, so that the last to write has the latest ranges.
     writing: Mutex<()>,
 }
@@ -129,6 +132,7 @@ impl Default for ExtentState {
             flights: Mutex::new(HashMap::new()),
             flights_max: AtomicUsize::new(FLIGHTS_MAX),
             counters: ExtentCounters::default(),
+            forgets: AtomicU64::new(0),
             writing: Mutex::new(()),
         }
     }
@@ -174,9 +178,9 @@ enum Entered {
 
 /// A flight's place in the table, taken out when it is dropped (the fill ended, panicked or was
 /// cancelled).
-struct Place {
-    inner: Arc<Inner>,
-    key: FlightKey,
+pub(super) struct Place {
+    pub(super) inner: Arc<Inner>,
+    pub(super) key: FlightKey,
 }
 
 impl Drop for Place {
@@ -187,10 +191,10 @@ impl Drop for Place {
 
 /// A fill's hold of an entry: the entry is not evicted while one is held, and an entry that has
 /// no range when the last hold ends is removed.
-struct Holding {
-    inner: Arc<Inner>,
-    hex: String,
-    serial: u64,
+pub(super) struct Holding {
+    pub(super) inner: Arc<Inner>,
+    pub(super) hex: String,
+    pub(super) serial: u64,
 }
 
 impl Drop for Holding {
@@ -577,7 +581,8 @@ impl Inner {
         add(&self.extents.counters.fill_bytes, added);
         self.extent_save(hex, generation).await?;
         if whole {
-            self.move_whole(name, (object, serial), generation).await;
+            self.move_whole(name, (object, serial), generation, true)
+                .await;
         }
         self.relieve().await;
         if checked.len() < wanted.parts.len() {
@@ -642,19 +647,26 @@ impl Inner {
     }
 
     /// Moves the entry, which is filled whole, into `obj/` as the object of its key: checked
-    /// against the upstream's version (and the hash a key named by its content has), hashed,
-    /// hard-linked under the name `digest-v1` gives it, and taken out of `extents-v1/`. An entry
-    /// that cannot be moved now stays where it is, whole, and serves its ranges.
-    async fn move_whole(
+    /// against the upstream's version by a HEAD if `head` says so (an entry whose every range
+    /// was checked by identity as it was fetched needs none, see `front`) and against the hash a
+    /// key named by its content has, hashed, hard-linked under the name `digest-v1` gives it, and
+    /// taken out of `extents-v1/`. An entry that cannot be moved now stays where it is, whole, and
+    /// serves its ranges.
+    pub(super) async fn move_whole(
         self: &Arc<Self>,
         name: &Name,
         (object, serial): (&Object, u64),
         generation: u64,
+        head: bool,
     ) {
         let hex = &name.hex;
-        let checked = match self.upstream_head(&object.key).await {
-            Ok(now) => self.same_version(&now, &meta_of(object)),
-            Err(_) => return,
+        let checked = if head {
+            match self.upstream_head(&object.key).await {
+                Ok(now) => self.same_version(&now, &meta_of(object)),
+                Err(_) => return,
+            }
+        } else {
+            true
         };
         if !checked {
             self.drop_partial(hex);
@@ -783,7 +795,7 @@ impl Inner {
 
 /// Runs `job` on a thread of the blocking pool, once it holds a slot of the work lane; a job that
 /// panicked is `aborted`.
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     job: impl FnOnce() -> std::io::Result<T> + Send + 'static,
 ) -> Result<T, RangeError> {
     let done = crate::blocking::work(job).await;
@@ -791,7 +803,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// The HEAD answer an entry's object stands for.
-fn meta_of(object: &Object) -> Meta {
+pub(super) fn meta_of(object: &Object) -> Meta {
     Meta {
         size: object.size,
         tag: object.tag.clone(),
@@ -802,7 +814,12 @@ fn meta_of(object: &Object) -> Meta {
 /// Writes the parts of `chunk`, which is the bytes from `at` of the object, that lie in the
 /// `gaps` (the parts of the range that no verified extent holds): a byte that a verified extent
 /// holds is never written over.
-fn write_gaps(file: &File, gaps: &[(u64, u64)], at: u64, chunk: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_gaps(
+    file: &File,
+    gaps: &[(u64, u64)],
+    at: u64,
+    chunk: &[u8],
+) -> std::io::Result<()> {
     let end = at + chunk.len() as u64;
     for (start, stop) in gaps {
         let (from, to) = ((*start).max(at), (*stop).min(end));

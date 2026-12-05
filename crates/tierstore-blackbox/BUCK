@@ -175,6 +175,37 @@ blackbox_test(
     driver_in_package = "tierstore-mac-check/tierstore-mac-check",
 )
 
+# The release's update of a Mac as hostkeeper's daemon does it (`tierstore-mac-check update`; README.md, "The Mac update check"): the previous release's .pkg
+# (v0.3.244, pinned) installed through `installer`, its job booted in, and the release's own update-hook steps run as launchd jobs of the system domain with
+# the manifest the release published, a node reading through its mount at every look. The check's own archive, the release's `.pkg` and its hostkeeper manifest
+# come from `-c blackbox.tierstore_mac_check_macos_url=...`, `-c blackbox.tierstore_macos_pkg_url=...` and `-c blackbox.tierstore_macos_pkg_manifest_url=...` (and the
+# `_sha256` and `_size` of each), as `released_macos_arm64`'s files do. The test is incompatible, and in no workflow (it has no labels), until the farm offers
+# what it needs, which it does not yet:
+# - a Mac job that runs as root (`installer`, `launchctl bootstrap system`, a node file at `/usr/local/tierstore/etc` and the mount below `/private/var`), in the
+#   system launchd domain, on a Mac whose own tierstore is not in service (the check refuses to run on a loaded `system/tierstore` or `system/tierstore-fs`, or with a node's files there), whose privacy profile gives
+#   the job Full Disk Access and the launchd jobs it starts none, as the farm's Macs have (the check's step jobs meet the Mac as hostkeeper's meet it);
+# - the two `.pkg` files and the manifest put onto the root as the files they are (`update/previous.pkg`, `update/candidate.pkg`, `update/manifest.json`), not
+#   unpacked as an archive; and
+# - the driver's first argument `update`: the runner appends the root alone.
+# `:waiting_on_mac_root_jobs_package` is the marker of that: take it and the lines it stands for out of `packages` when the farm has them.
+blackbox_test(
+    name = "update_macos_arm64",
+    platform = "macos-arm64",
+    access = ["loopback", "mount"],
+    packages = [
+        ":tierstore_mac_check_macos",
+        {
+            "url": "https://github.com/komira-ai/tierstore/releases/download/v0.3.244/tierstore-0.3.244-macos-arm64.pkg",
+            "sha256": "f59b38ad6944fcf54c9fa07a00f7be5e0e2a06aab81001e17b7977521880615b",
+            "size": 9634521,
+        },
+        ":tierstore_macos_pkg",
+        ":tierstore_macos_pkg_manifest",
+        ":waiting_on_mac_root_jobs_package",
+    ],
+    driver_in_package = "tierstore-mac-check/tierstore-mac-check",
+)
+
 # The release's `tierstore-<commit>-macos-arm64.tar.gz`: `tierstore` and `THIRD-PARTY-LICENSES.txt` at its top.
 release_file(
     name = "tierstore_macos",
@@ -189,12 +220,41 @@ release_file(
     waiting = ":waiting_on_release_keys",
 )
 
+# The release's `tierstore-<version>-macos-arm64.pkg`: the package `update_macos_arm64` activates and whose update-hook it runs.
+release_file(
+    name = "tierstore_macos_pkg",
+    candidate = "tierstore_macos_pkg",
+    waiting = ":waiting_on_release_keys",
+)
+
+# The hostkeeper manifest of that package (`cargo xtask release macos-pkg` writes it beside the package): its hook's command, the bounds of its steps and its params.
+release_file(
+    name = "tierstore_macos_pkg_manifest",
+    candidate = "tierstore_macos_pkg_manifest",
+    waiting = ":waiting_on_release_keys",
+)
+
 # The constraint no platform has, which a `release_file` without its keys requires.
 constraint_setting(name = "release_keys")
 
 constraint_value(
     name = "waiting_on_release_keys",
     constraint_setting = ":release_keys",
+)
+
+# The constraint no platform has, which `update_macos_arm64` requires until the farm has a Mac job that runs as root (see that test).
+constraint_setting(name = "mac_root_jobs")
+
+constraint_value(
+    name = "waiting_on_mac_root_jobs",
+    constraint_setting = ":mac_root_jobs",
+)
+
+# An empty package that requires it: a test that takes it is incompatible.
+filegroup(
+    name = "waiting_on_mac_root_jobs_package",
+    srcs = [],
+    target_compatible_with = [":waiting_on_mac_root_jobs"],
 )
 
 # Read by the tests of tierstore-docgen, which make the generated reference (the crate graph from the

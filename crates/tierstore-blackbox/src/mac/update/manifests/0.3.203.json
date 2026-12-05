@@ -1,0 +1,45 @@
+{
+  "package": "com.komira.tierstore",
+  "hook": {
+    "command": [
+      "/Library/Application Support/tierstore/bin/tierstore",
+      "update-hook"
+    ],
+    "boot": "restore",
+    "timeoutSecs": {
+      "prepare": "0",
+      "cutover": "4000",
+      "verify": "1000",
+      "rollback": "1500",
+      "cleanup": "1300",
+      "uninstall": "300"
+    },
+    "verifyDeadlineSecs": "2500",
+    "promotionCeilingSecs": "3600",
+    "cleanupRetries": 3
+  },
+  "run": [
+    "tierstore"
+  ],
+  "healthUrl": "http://127.0.0.1:9300/readyz",
+  "params": {
+    "config_file": {
+      "text": "/usr/local/tierstore/etc/tierstore.toml"
+    },
+    "service_manager": {
+      "text": "launchd"
+    },
+    "launchd_label": {
+      "text": "tierstore"
+    },
+    "fs_launchd_label": {
+      "text": "tierstore-fs"
+    }
+  },
+  "minHostkeeper": "0.1.225",
+  "installerBounds": {
+    "stageSecs": "600",
+    "activateSecs": "300",
+    "removeSecs": "300"
+  }
+}

@@ -144,6 +144,36 @@ fn the_check_names_what_is_not_the_trees() {
     );
 }
 
+/// Asserts that one file of the tree is read by its number, counted round and round: file 1 is
+/// the second file, a number past the last is the first file again, a file that is missing is named,
+/// and a file with other bytes is named with what it has, while the other files pass.
+#[test]
+fn one_file_is_read_by_its_number_round_and_round() {
+    let dir = TestDir::under(std::env::temp_dir(), "blackbox-tree-nth");
+    let tree = Tree::new("nth", 3, 16).unwrap();
+    tree.lay_out(dir.path());
+    assert_eq!(tree.check_nth(dir.path(), 1), Ok(()));
+    assert_eq!(tree.check_nth(dir.path(), 4), Ok(()));
+    assert_eq!(tree.nth_path(1), "d0000/f0000001");
+    assert_eq!(tree.nth_path(3), "d0000/f0000000");
+    std::fs::write(dir.path().join("d0000/f0000001"), [7u8; 16]).unwrap();
+    assert_eq!(tree.check_nth(dir.path(), 0), Ok(()));
+    assert_eq!(
+        tree.check_nth(dir.path(), 1).unwrap_err().to_string(),
+        "d0000/f0000001: 16 bytes that are not the tree's 16"
+    );
+    assert_eq!(
+        tree.check_nth(dir.path(), 4).unwrap_err().to_string(),
+        "d0000/f0000001: 16 bytes that are not the tree's 16"
+    );
+    std::fs::remove_file(dir.path().join("d0000/f0000002")).unwrap();
+    let said = tree.check_nth(dir.path(), 2).unwrap_err();
+    assert!(
+        matches!(&said, TreeFault::Unreadable { path, .. } if path == "d0000/f0000002"),
+        "{said}"
+    );
+}
+
 /// Asserts that a listing of a mount of the tree finds exactly its paths, and names a path the
 /// listing lacks (a missing file, a missing directory, a root that is not there) and one it has
 /// that the tree does not.
