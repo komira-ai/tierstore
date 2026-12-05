@@ -9,7 +9,10 @@
 //! - `no_fs`: a `Prepare` or a `Mount` of a provider whose mount no process of this release serves
 //!   (its `served` flag is clear). A file with a `mount-provider` entry and no `fs` entry is
 //!   refused at load, so a node that loaded its file does not count it.
-//! - `not_ready`: a `Mount` that waited its time and found the tree not yet placed.
+//! - `not_ready`: a `Mount` that waited its time and found the tree not yet placed; or a call of
+//!   any kind during a live update, asked of the instance that handed the node over (answered at
+//!   once), or of its successor when it did not take the cache's write role within the call's
+//!   wait (`provider/sources.rs`, `Provider::writer`).
 //! - `not_prepared_here`: a `Mount` of a source this process has no preparation of and finds no
 //!   placement of (the process started after the source's `Prepare`).
 //! - `tree_gone`: a `Mount` whose source's placement had ended without a release; it is prepared
@@ -40,7 +43,8 @@ pub(in crate::server::local_cache) const UNAVAILABLE: &str = "tierstore_provider
 pub(in crate::server) enum Unavailable {
     /// No process of this release serves the mount: the node's file has no `fs` interface.
     NoFs,
-    /// The tree was not placed within the wait of a `Mount`.
+    /// The tree was not placed within the wait of a `Mount`, or the cache is being handed over
+    /// and holds no write role.
     NotReady,
     /// This process has no preparation of the source and finds no placement of it.
     NotPreparedHere,

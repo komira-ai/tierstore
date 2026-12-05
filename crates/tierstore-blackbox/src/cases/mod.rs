@@ -132,6 +132,13 @@ pub(crate) struct Params {
     /// The case of errors: how long the upstream fails, and the sources that ask meanwhile.
     pub errors_for: Duration,
     pub errors_sources: usize,
+    /// The case switch: the trees of one file each that a job reads and releases before the
+    /// hand-over, so that the live instance has that many entries of its cache open (each tree
+    /// is a pack of its own) and lets go of them at the hand-over (20,000 by default: node-02,
+    /// whose hand-over left its mount's lookups failing for 4 minutes, had 15,845); and the pause
+    /// between two looks during the hand-over.
+    pub handover_trees: usize,
+    pub probe: Duration,
     /// The case of a full disk: the cycles while it is full, and the tree.
     pub disk_cycles: usize,
     pub disk_files: usize,
@@ -166,6 +173,8 @@ impl Params {
             stall_file_bytes: 64,
             errors_for: Duration::from_secs(60),
             errors_sources: 8,
+            handover_trees: 20_000,
+            probe: Duration::from_millis(100),
             disk_cycles: 5,
             disk_files: 64,
             disk_file_bytes: 64 << 10,
