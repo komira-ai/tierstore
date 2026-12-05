@@ -2,7 +2,7 @@
 
 ## What it does
 
-tierstore is an S3-compatible object store with a small fast hot tier in front of a large cold tier, or a build node's disk cache in
+tierstore is an S3-compatible object store with a small fast hot tier in front of a large cold tier, or a node's disk cache in
 front of one upstream store. It is one binary, `tierstore`, started with `--config <file>`. Clients speak S3 to one bucket. A storage
 node writes new objects to the hot tier, copies them to the cold tier in the background and evicts them from the hot tier when it
 fills. A build node keeps a disk cache in front of one upstream store and reads through it.
@@ -11,7 +11,7 @@ Use it when:
 
 - you need an S3 endpoint on one machine whose data lives on two tiers (an SSD directory or bucket in front of a disk directory or
   bucket);
-- you need a read cache of an S3 store on a build machine, for content-addressed keys (keys that are their digest and never change).
+- you need a read cache of an S3 store on a machine that reads it, for content-addressed keys (keys that are their digest and never change).
 
 Not for: several buckets (a node serves one), or a key that is rewritten under a cached prefix (a cache serves the copy it keeps; see
 "What to cache" in [configure.md](../../crates/tierstore/docs/configure.md)).
@@ -75,8 +75,8 @@ payload hash header too, `UNSIGNED-PAYLOAD` being one of the values the front ac
 ```sh ignore (needs a running node)
 S3='--aws-sigv4 aws:amz:us-east-1:s3 --user AKIDEXAMPLE:example-secret-change-me -H x-amz-content-sha256:UNSIGNED-PAYLOAD'
 echo hello > hello.txt
-curl -s $S3 -T hello.txt http://127.0.0.1:<port>/tierstore/cas/hello.txt     # PUT: 200
-curl -s $S3 -o out.txt   http://127.0.0.1:<port>/tierstore/cas/hello.txt     # GET: 200, the same bytes
+curl -s $S3 -T hello.txt http://127.0.0.1:<port>/tierstore/data/hello.txt    # PUT: 200
+curl -s $S3 -o out.txt   http://127.0.0.1:<port>/tierstore/data/hello.txt    # GET: 200, the same bytes
 ```
 
 SDKs and the aws CLI: see [clients.md](../../crates/tierstore/docs/clients.md) for the settings each needs.

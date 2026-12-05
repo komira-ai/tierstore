@@ -6,12 +6,12 @@ Status: **The entry protocol of sections 5 to 8 and 10 is built and is the base 
 
 ## 1. The problem
 
-Many workloads, such as builds and CI, read and write very large numbers of large, immutable objects: build artifacts, container image layers, dependency caches. Two properties of such a workload decide the design.
+tierstore is object storage mounted as a filesystem, with caching layers in front of it: a cache on a machine's own disk, a small fast hot tier and a large cold tier. Programs reach the objects over S3, or as files through the mount. It is for any workload that reads and writes very large numbers of large objects that do not change once written: datasets, media, container image layers, build outputs and dependency caches are examples. Two properties of such a workload decide the design.
 
 - **Most reads are repeats.** The same objects are read again and again, and the set of objects in use changes slowly. A store for it is judged by how rarely a read has to reach its slowest part.
 - **Writes arrive in bursts and are never overwritten.** A burst of many writes is hard on hard disks and on a store that must agree across nodes before each write returns. An object that is never overwritten can be copied, retried and re-copied without a reader ever seeing its bytes change.
 
-A single S3 store forces a choice. A small store on fast media answers quickly and runs out of room. A large store on cheap disks, or one that is far away, holds everything and answers slowly. Compute nodes meanwhile have fast local NVMe that no shared store uses. The clients already speak S3, and the machines that run container images already speak OCI (pull by digest); neither should change.
+A single S3 store forces a choice. A small store on fast media answers quickly and runs out of room. A large store on cheap disks, or one that is far away, holds everything and answers slowly. Compute nodes meanwhile have fast local NVMe that no shared store uses. The clients already speak S3, and the machines that run container images already speak OCI (pull by digest); neither should change. A program that reads files and speaks no S3 should read the same objects as files.
 
 From this follow the requirements:
 

@@ -150,7 +150,7 @@ const page = (name: string): string => read(SITE, 'content', `${name}.html`);
 test('the pages say what they say about the cache and metrics, so the code check below is not vacuous', () => {
   assert.match(read(DOCS, 'operations.md'), /the counters of the OCI read front/);
   assert.match(read(DOCS, 'configuration.md'), /A file for a build node[\s\S]*?The file has `\[local_cache\]` and `\[cold_store\]` and no `\[hot_store\]`/);
-  assert.match(page('index'), /a build node, file only/);
+  assert.match(page('index'), /a cache node, file only/);
   // The metric names the page gives exist in the source, and the demo says what the drain does.
   // (that they are printed by the program, not only named in a comment, is staleClaims' check.)
   for (const name of ['tierstore_build_info', 'tierstore_drain_late_requests_total']) assert.match(read(DOCS, 'metrics.md'), new RegExp(`\`${name}\``));
