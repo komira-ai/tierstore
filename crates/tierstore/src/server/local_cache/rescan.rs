@@ -148,7 +148,7 @@ pub(super) fn open_index(
                 (index, Ok(()))
             }
             Err(why) => {
-                let scanned = layout::scan(root)?;
+                let scanned = layout::scan(root, &config.content_addressed)?;
                 add(&counters.discarded_at_start, scanned.discarded);
                 let found: Vec<Whole> = scanned.found.into_iter().map(Into::into).collect();
                 let partials = extents::scan(config, counters, &found, true);
@@ -289,7 +289,10 @@ impl Inner {
             .listed(|hex| layout::digits_of(hex).is_some_and(|digits| same.contains(&digits)));
         let names: HashSet<&str> = kept.iter().map(|listed| listed.hex.as_str()).collect();
         let changed: Vec<PathBuf> = changed.into_iter().map(|leaf| leaf.path).collect();
-        let scanned = layout::scan_leaves(root, &changed, &|hex| names.contains(hex));
+        let scanned =
+            layout::scan_leaves((root, &self.config.content_addressed), &changed, &|hex| {
+                names.contains(hex)
+            });
         let mut listing = Listing::of(scanned);
         listing.dirs = dirs;
         listing.listed.extend(kept);

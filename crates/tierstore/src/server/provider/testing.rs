@@ -24,7 +24,8 @@ use crate::server::local_cache::testing::until;
 use crate::server::local_cache::trees::TreesConfig;
 use crate::server::local_cache::trees::testing::Bench;
 use crate::{
-    BlobSource, ListEntry, ListKind, Mode, TreeDigest, TreeList, tree_list_digest, tree_list_key,
+    BlobSource, ContentAddressed, ListEntry, ListKind, Mode, TreeDigest, TreeList,
+    tree_list_digest, tree_list_key,
 };
 
 /// The agent of the tests.
@@ -163,12 +164,27 @@ impl Rig {
         .await
     }
 
-    /// The same, with the provider's mount at `mountpoint`.
-    pub(in crate::server) async fn mounted_under(name: &str, mountpoint: &Path) -> Self {
-        Self::with(name, TreesConfig::default(), |settings| {
-            settings.mountpoint = mountpoint.to_path_buf();
+    /// The same, with the provider's mount at `mountpoint`, over a cache whose folder of the
+    /// objects named by their hash is `content`, which it keeps.
+    pub(in crate::server) async fn mounted_under(
+        name: &str,
+        mountpoint: &Path,
+        content: &ContentAddressed,
+    ) -> Self {
+        let bench = Bench::with_cache(name, TreesConfig::default(), |cache| {
+            cache.content_addressed = content.clone();
+            cache.policies.push((content.prefix().to_owned(), true));
         })
-        .await
+        .await;
+        let mut settings = settings();
+        settings.mountpoint = mountpoint.to_path_buf();
+        let provider = Provider::with(bench.store.clone(), bench.rig.cache.clone(), settings);
+        let key = put_pack_list(&bench).await;
+        Self {
+            bench,
+            key,
+            provider,
+        }
     }
 
     /// Puts the version 1 bytes of `list` in the upstream under its key, and no sidecar (none is
@@ -414,11 +430,32 @@ impl Client {
         method: &str,
         message: &impl Message,
     ) -> Option<Result<A, Status>> {
+        let path = tierstore_trees_api::provider::path(method);
+        self.try_call_at(&path, message).await
+    }
+
+    /// [`call`](Self::call) of the call whose path on the wire is `path`, as
+    /// [`try_call_at`](Self::try_call_at) sends it.
+    pub(super) async fn call_at<A: Message + Default>(
+        &mut self,
+        path: &str,
+        message: &impl Message,
+    ) -> Result<A, Status> {
+        self.try_call_at(path, message).await.expect("an answer")
+    }
+
+    /// [`try_call`](Self::try_call) of the call whose path on the wire is `path`
+    /// (`/<package>.<service>/<method>`), as a client that names the service by any package
+    /// sends it.
+    pub(in crate::server) async fn try_call_at<A: Message + Default>(
+        &mut self,
+        path: &str,
+        message: &impl Message,
+    ) -> Option<Result<A, Status>> {
         let bytes = message.encode_to_vec();
         let mut frame = vec![0];
         frame.extend_from_slice(&u32::try_from(bytes.len()).expect("small").to_be_bytes());
         frame.extend_from_slice(&bytes);
-        let path = tierstore_trees_api::provider::path(method);
         let request = hyper::Request::post(format!("http://provider{path}"))
             .header("content-type", "application/grpc")
             .header("te", "trailers")

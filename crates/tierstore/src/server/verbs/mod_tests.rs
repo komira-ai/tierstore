@@ -28,11 +28,11 @@ fn the_operator_verbs_are_answered_by_name() {
     assert_eq!(format!("{entries:?}"), status(0));
 }
 
-/// Asserts that `mcp` is answered by name, before any flag of a start is read: its help is a
-/// status 0.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Asserts that `mcp`, a verb of earlier releases, is no verb: `mcp --help` and the server entry an
+/// MCP client had (`mcp stdio --socket <socket>`) are left to the flags of a start, which refuse
+/// them. It would catch the verb, or an answer by its name, brought back.
 #[test]
-fn the_mcp_server_is_answered_by_name() {
-    let mcp = answer(&args(&["mcp", "--help"])).unwrap();
-    assert_eq!(format!("{mcp:?}"), status(0));
+fn mcp_is_not_a_verb() {
+    assert!(answer(&args(&["mcp", "--help"])).is_none());
+    assert!(answer(&args(&["mcp", "stdio", "--socket", "provider.sock"])).is_none());
 }

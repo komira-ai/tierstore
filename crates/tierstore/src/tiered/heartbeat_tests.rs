@@ -45,6 +45,15 @@ impl Stepped {
         self.reached.acquire().await.unwrap().forget();
     }
 
+    /// Whether the loop has reached a wait since the last one this or `beat_done` took, without
+    /// waiting for it: true takes that one.
+    pub(super) fn try_reached(&self) -> bool {
+        self.reached
+            .try_acquire()
+            .map(|permit| permit.forget())
+            .is_ok()
+    }
+
     /// Lets the loop leave its wait.
     pub(super) fn next(&self) {
         self.go.add_permits(1);
@@ -930,7 +939,7 @@ mod in_flight {
         };
         rig.hot_mem.put("d", body("v")).await.unwrap();
 
-        let held = rig.hot.gate(Op::Delete, "d", Phase::Pre);
+        let held = rig.hot.gate(Op::DeleteIfMatch, "d", Phase::Pre);
         let proxy = rig.proxy.clone();
         let delete = tokio::spawn(async move { proxy.delete("d").await });
         held.parked().await;

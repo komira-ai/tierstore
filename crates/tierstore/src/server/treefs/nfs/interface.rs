@@ -144,10 +144,11 @@ impl NfsService {
             runtime: runtime.clone(),
         };
         // The start may block (the mount's commands, the files of the runtime directory) and the
-        // cache's answers are worked out on the runtime: it runs on a thread of its own, on which
-        // the lines the start says itself go where the caller's go (the process's log; a test's).
+        // cache's answers are worked out on the runtime: it runs on a thread of its own (not one
+        // of the blocking pool), on which the lines the start says itself go where the caller's go
+        // (the process's log; a test's).
         let logging = tracing::dispatcher::get_default(Clone::clone);
-        let mut running = tokio::task::spawn_blocking(move || {
+        let mut running = crate::blocking::own_thread("ts-nfs-start", move || {
             tracing::dispatcher::with_default(&logging, || {
                 let epoch = epoch(&boot)?;
                 let ways = (runner, euid, None, epoch);
@@ -160,7 +161,7 @@ impl NfsService {
             })
         })
         .await
-        .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))?;
+        .unwrap_or_else(|gave_none| gave_none.resume())?;
         // Where the front mounts, `/readyz` reads the state of the mount from here on (not ready
         // from the start when the mount could not be made), and the watch, where there is one,
         // keeps it.

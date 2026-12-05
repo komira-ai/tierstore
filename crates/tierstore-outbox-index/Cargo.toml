@@ -1,0 +1,15 @@
+[package]
+name = "tierstore-outbox-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "The write-behind outbox's index (docs/design/ack-levels.md 6.3 and 7.3, slice 2 of section 16): the outbox's records that have not passed, in memory and ordered by key, with tombstones, the max_records bound, and which lane files are freed and which are compacted."
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -13,7 +13,7 @@ use crate::server::treefs::in_process::InProcess;
 use crate::server::treefs::ino;
 use crate::server::treefs::table::TreeTable;
 use crate::server::treefs::testing::{
-    Built, OWNER, Rig, TREE_IDLE, TREE_LIST_RAM, dir, file, sample, until,
+    Built, OWNER, READ_BUFFERS, Rig, TREE_IDLE, TREE_LIST_RAM, dir, file, sample, until,
 };
 use crate::{Backend, Clock, Mono, TestClock};
 
@@ -37,6 +37,7 @@ fn core_calling(rig: &Rig, asks: Arc<InProcess>) -> Arc<Core> {
             count_lookups: true,
             tree_idle: TREE_IDLE,
             tree_list_ram_bytes: TREE_LIST_RAM,
+            read_buffers: READ_BUFFERS,
             clock: Arc::clone(&rig.clock) as Arc<dyn Clock>,
         },
         asks,

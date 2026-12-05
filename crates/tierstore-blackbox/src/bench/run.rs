@@ -1,4 +1,5 @@
-//! The run: the upstream and the node started, the header printed, the passes run, both stopped.
+//! The run: the upstream and the node started, the header printed, the passes (or the heap pass) run,
+//! both stopped.
 
 use std::io::Write;
 use std::path::Path;
@@ -9,6 +10,7 @@ use std::time::Duration;
 use clap::Parser as _;
 
 use super::args::{Args, Programs};
+use super::heap::{Machine, run_heap};
 use super::passes::{Targets, run_all};
 use super::procfs;
 use super::sample::Probes;
@@ -148,14 +150,19 @@ async fn pass_through(
             "UPSTREAM fake-s3 answer_delay_ms={}",
             args.upstream_delay_ms()
         ),
-        format!(
-            "PLAN put_count={} miss_count={} objects={} readers={} hit_rounds={} object_mib={}",
-            plan.put_count,
-            plan.miss_count,
-            plan.objects,
-            plan.readers,
-            plan.hit_rounds,
-            plan.object_bytes >> 20
+        args.heap().map_or_else(
+            || {
+                format!(
+                    "PLAN put_count={} miss_count={} objects={} readers={} hit_rounds={} object_mib={}",
+                    plan.put_count,
+                    plan.miss_count,
+                    plan.objects,
+                    plan.readers,
+                    plan.hit_rounds,
+                    plan.object_bytes >> 20
+                )
+            },
+            |heap| heap.plan_line(&plan),
         ),
     ];
     header.extend(cuts.iter().map(|cut| format!("NOTE {cut}")));
@@ -176,7 +183,10 @@ async fn pass_through(
         plan,
         cache: live.cache_dir().to_owned(),
     };
-    run_all(&targets, &probes, out).await
+    match args.heap() {
+        None => run_all(&targets, &probes, out).await,
+        Some(heap) => run_heap(&targets, &probes, &heap, &Machine::start(), out).await,
+    }
 }
 
 #[cfg(test)]

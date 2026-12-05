@@ -1,0 +1,375 @@
+//! The background copier of a node's outbox (`docs/design/ack-levels.md`, section 7, slice 3 of
+//! section 16): it takes the outbox's records in sequence order and copies each to the node's
+//! upstream through its ordinary [`Backend`] calls, a put record as a put of its body and a delete
+//! record as a delete.
+//!
+//! - **Order** (7.1). Up to [`CopierConfig::copy_parallel`] copies are in flight at once, taken in
+//!   sequence order. Two records of one key never run at once, and a key's records are applied in
+//!   sequence order: a record starts only once every earlier record of its key has passed.
+//! - **Watermarks** (5.2). Each record belongs to an order [`Group`]. The watermark of a group is
+//!   the highest sequence number up to which every record of the group has passed; copies finish
+//!   out of order, and the watermark moves only over a run with no gap.
+//! - **Retries** (7.2). A copy that fails for a reason that can pass (the upstream is unavailable
+//!   or busy, a 409, a full store) is tried again after [`CopierConfig::retry_min`], doubling to
+//!   [`CopierConfig::retry_max`], with no limit on attempts: the copier never gives up an
+//!   acknowledged write by itself. A refusal that will not pass (403, a 412 to a plain put, a 400
+//!   or another answer the backend has no name for) keeps the record ([`Kept`]): it holds its key,
+//!   and its group's watermark, until the operator drops it; later records of other keys go on.
+//! - **What a create-only copy finds** (7.4). A create-only put that the upstream refuses because
+//!   the key exists is followed by a `HEAD`: another size is a conflict at once; the same size is
+//!   read once and hashed as it streams, and the record's SHA-256 passes it as [`Passed::Same`]
+//!   (its own copy, which landed before its passing was written), other bytes are a conflict. A
+//!   `404` or a failure of that `HEAD` or read is a failed attempt, retried as any. A conflict is
+//!   kept, never retried and never overwritten. A plain put has no "exists" outcome: the upstream
+//!   replaces the key, or refuses it.
+//! - **Cancellation by a delete** (7.5). A delete record cancels the earlier records of its key
+//!   that are waiting, neither in flight nor kept (they pass as [`Passed::Cancelled`] and are never sent), and is sent
+//!   after a copy of the key that is in flight. A record whose attempt fails while a delete of its
+//!   key waits behind it is cancelled the same way, since the delete is sent next.
+//! - **The body** is read back from the outbox ([`Bodies`]) for each attempt and checked against
+//!   the record's length and SHA-256 as it is sent; a body that is not them ends the upstream put
+//!   with an error before it completes, so nothing of it is stored, and the record is kept
+//!   ([`Kept::ReadBack`]), as is one whose body cannot be read.
+//!
+//! The records not yet passed are held in memory, at most [`CopierConfig::max_records`] of them:
+//! a commit past that is refused ([`CommitError::Full`]), so the copier's maps are bounded by
+//! construction. The time of a retry is read from an injected [`Clock`] and waited for through an
+//! injected [`Sleeper`], so a test moves time by hand.
+
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "a library until the server's write path starts it (slice 5 of docs/design/ack-levels.md); only its tests call it before then"
+    )
+)]
+
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt as _, StreamExt as _};
+use tokio::sync::{Notify, watch};
+
+use crate::{Backend, Clock, Error, PartBody, Sleeper, TreeDigest};
+
+mod copy;
+#[cfg(test)]
+mod copy_tests;
+mod queue;
+#[cfg(test)]
+mod queue_tests;
+
+use queue::Queue;
+
+/// The sequence number of an outbox record: the order records were committed in. Numbers start at
+/// 1; [`Seq::ZERO`] is the watermark of a copier that has passed nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Seq(pub(crate) u64);
+
+impl Seq {
+    /// Before every record.
+    pub(crate) const ZERO: Seq = Seq(0);
+}
+
+/// The name of an order group (`docs/design/ack-levels.md` 5.2): a policy's own, or the one its
+/// `order` key names.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Group(pub(crate) String);
+
+/// How a put record is written upstream: as the client wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteMode {
+    /// A create-only put (`If-None-Match: *`).
+    Create,
+    /// A plain put, which replaces the key.
+    Replace,
+}
+
+/// What a put record's body is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PutRecord {
+    /// Create-only or plain.
+    pub(crate) mode: WriteMode,
+    /// The body's length in bytes.
+    pub(crate) len: u64,
+    /// The body's SHA-256.
+    pub(crate) sha256: TreeDigest,
+}
+
+/// What a record does upstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    /// A put of the record's body.
+    Put(PutRecord),
+    /// A delete of the key.
+    Delete,
+}
+
+/// An outbox record, as the copier is given it when it is committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Record {
+    /// Its sequence number.
+    pub(crate) seq: Seq,
+    /// The key it writes or deletes.
+    pub(crate) key: String,
+    /// Its order group.
+    pub(crate) group: Group,
+    /// What it does.
+    pub(crate) action: Action,
+}
+
+/// Where the copier reads a put record's body back from for each attempt: the outbox's lane
+/// files, or a test's bodies.
+#[async_trait]
+pub(crate) trait Bodies: Send + Sync {
+    /// The body of the put record `record`, as the chunks it is read in.
+    ///
+    /// # Errors
+    /// The read's own error; the record is then kept as [`Kept::ReadBack`].
+    async fn open(&self, record: &Record) -> Result<PartBody<'static>, Error>;
+}
+
+/// How a record passed: it no longer needs copying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Passed {
+    /// Its put was made upstream.
+    Created,
+    /// Its create-only put found the key upstream holding its own bytes.
+    Same,
+    /// A later delete of its key cancelled it before it was sent, or after an attempt that failed.
+    Cancelled,
+    /// Its delete was acknowledged upstream.
+    Deleted,
+}
+
+/// Why a record is kept for the operator: it holds its key and its group until it is dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// A create-only put found other bytes under its key upstream.
+    Conflict,
+    /// The upstream refused the copy with an answer that will not change.
+    Refused(Error),
+    /// The body read back from the outbox could not be read, or is not the record's length and
+    /// SHA-256.
+    ReadBack(Error),
+}
+
+/// A record kept for the operator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeptRecord {
+    /// Its sequence number.
+    pub(crate) seq: Seq,
+    /// Its key.
+    pub(crate) key: String,
+    /// Why it is kept.
+    pub(crate) why: Kept,
+}
+
+/// What the copier has done since it was made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Counts {
+    /// Records passed as [`Passed::Created`].
+    pub(crate) created: u64,
+    /// Records passed as [`Passed::Same`].
+    pub(crate) same: u64,
+    /// Records passed as [`Passed::Cancelled`].
+    pub(crate) cancelled: u64,
+    /// Records passed as [`Passed::Deleted`].
+    pub(crate) deleted: u64,
+    /// Attempts that failed and are tried again.
+    pub(crate) failed_attempts: u64,
+}
+
+/// The settings of a copier (`docs/design/ack-levels.md` section 14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopierConfig {
+    /// How many copies may be in flight at once.
+    pub(crate) copy_parallel: NonZeroUsize,
+    /// The wait before the first retry of a failed copy.
+    pub(crate) retry_min: Duration,
+    /// The longest wait between two attempts of one copy.
+    pub(crate) retry_max: Duration,
+    /// How many records that have not passed the copier holds.
+    pub(crate) max_records: NonZeroUsize,
+}
+
+impl Default for CopierConfig {
+    /// The defaults of the design: 16 copies, 1 s doubling to 60 s, 1,000,000 records.
+    fn default() -> Self {
+        Self {
+            copy_parallel: NonZeroUsize::MIN.saturating_add(15),
+            retry_min: Duration::from_secs(1),
+            retry_max: Duration::from_secs(60),
+            max_records: NonZeroUsize::MIN.saturating_add(999_999),
+        }
+    }
+}
+
+/// Why a record was not taken.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum CommitError {
+    /// Its number is not after the last record committed.
+    #[error("record {seq:?} of {key} is not after the last record committed, {last:?}")]
+    OutOfOrder {
+        /// The record's number.
+        seq: Seq,
+        /// The record's key.
+        key: String,
+        /// The last number committed.
+        last: Seq,
+    },
+    /// The copier holds as many records as it may.
+    #[error(
+        "the copier holds {max} records that have not passed; record {seq:?} of {key} is refused"
+    )]
+    Full {
+        /// The record's number.
+        seq: Seq,
+        /// The record's key.
+        key: String,
+        /// [`CopierConfig::max_records`].
+        max: usize,
+    },
+}
+
+/// The copier: the records not yet passed, and the loop that copies them ([`Copier::run`]).
+pub(crate) struct Copier {
+    upstream: Arc<dyn Backend>,
+    bodies: Arc<dyn Bodies>,
+    clock: Arc<dyn Clock>,
+    sleeper: Arc<dyn Sleeper>,
+    config: CopierConfig,
+    queue: Mutex<Queue>,
+    /// Wakes [`Copier::run`] when a record is committed.
+    wake: Notify,
+    /// Moved on each time a record is committed or an attempt ends, for a caller to wait on.
+    progress: watch::Sender<u64>,
+}
+
+impl Copier {
+    /// A copier with no record, copying to `upstream` the bodies `bodies` reads back, timing its
+    /// retries by `clock` and waiting for them through `sleeper`.
+    pub(crate) fn new(
+        upstream: Arc<dyn Backend>,
+        bodies: Arc<dyn Bodies>,
+        clock: Arc<dyn Clock>,
+        sleeper: Arc<dyn Sleeper>,
+        config: CopierConfig,
+    ) -> Self {
+        Self {
+            upstream,
+            bodies,
+            clock,
+            sleeper,
+            config,
+            queue: Mutex::new(Queue::new(config.max_records)),
+            wake: Notify::new(),
+            progress: watch::Sender::new(0),
+        }
+    }
+
+    /// Takes a record that was committed to the outbox, after every record committed before it. A
+    /// delete cancels the earlier records of its key that are waiting, neither in flight nor kept.
+    ///
+    /// # Errors
+    /// [`CommitError::OutOfOrder`] if `record` is not after the last record taken;
+    /// [`CommitError::Full`] if the copier holds [`CopierConfig::max_records`] records. Nothing is
+    /// taken.
+    pub(crate) fn commit(&self, record: Record) -> Result<(), CommitError> {
+        self.queue().commit(record)?;
+        self.wake.notify_one();
+        self.moved();
+        Ok(())
+    }
+
+    /// The highest number up to which every record of `group` has passed.
+    pub(crate) fn watermark(&self, group: &Group) -> Seq {
+        self.queue().watermark(group)
+    }
+
+    /// The records kept for the operator, in sequence order.
+    pub(crate) fn kept(&self) -> Vec<KeptRecord> {
+        self.queue().kept()
+    }
+
+    /// The records that have not passed, the kept ones included.
+    pub(crate) fn unpassed(&self) -> usize {
+        self.queue().unpassed()
+    }
+
+    /// What the copier has done.
+    pub(crate) fn counts(&self) -> Counts {
+        self.queue().counts()
+    }
+
+    /// A receiver that sees a change each time a record is committed or an attempt ends.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.progress.subscribe()
+    }
+
+    /// Copies the records, for as long as the future is polled. A copier is run once: dropping
+    /// the future stops the loop and cuts the copies in flight, whose records stay unpassed here
+    /// and are copied again by the process that replays the outbox next.
+    pub(crate) async fn run(&self) {
+        let mut copies = FuturesUnordered::new();
+        loop {
+            let now = self.clock.now();
+            let (jobs, due) = {
+                let mut queue = self.queue();
+                (
+                    queue.start(now, self.config.copy_parallel.get()),
+                    queue.next_due(),
+                )
+            };
+            for record in jobs {
+                let upstream = &*self.upstream;
+                let bodies = &*self.bodies;
+                copies.push(async move {
+                    let attempt = copy::attempt(upstream, bodies, &record).await;
+                    (record.seq, attempt)
+                });
+            }
+            let ended = {
+                let next = async {
+                    if copies.is_empty() {
+                        futures::future::pending().await
+                    } else {
+                        copies.next().await
+                    }
+                };
+                let timer = async {
+                    match due {
+                        Some(due) => {
+                            let wait = Duration::from_millis(due.saturating_sub(now));
+                            self.sleeper.sleep(wait).await;
+                        }
+                        None => futures::future::pending().await,
+                    }
+                };
+                futures::select_biased! {
+                    ended = next.fuse() => ended,
+                    () = self.wake.notified().fuse() => None,
+                    () = timer.fuse() => None,
+                }
+            };
+            if let Some((seq, attempt)) = ended {
+                let now = self.clock.now();
+                let (min, max) = (self.config.retry_min, self.config.retry_max);
+                self.queue().finish(seq, attempt, now, min, max);
+                self.moved();
+            }
+        }
+    }
+
+    fn moved(&self) {
+        self.progress.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        // No method panics while holding the lock, so a poisoned queue is still whole.
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}

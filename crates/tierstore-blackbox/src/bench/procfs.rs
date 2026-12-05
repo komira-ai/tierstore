@@ -1,6 +1,7 @@
 //! What the bench reads of the machine from `/proc`: the CPU time of each thread of a process,
-//! the bytes a process read from and wrote to its disk, the counters of the block device that
-//! holds the scratch directory, and the machine's memory and kernel.
+//! the bytes a process read from and wrote to its disk, the memory and thread count of a process,
+//! the counters of the block device that holds the scratch directory, and the machine's memory and
+//! kernel.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt as _;
@@ -29,6 +30,43 @@ pub(super) fn parse_io(text: &str) -> Option<(u64, u64)> {
         line.trim().parse().ok()
     };
     Some((field("read_bytes:")?, field("write_bytes:")?))
+}
+
+/// What `/proc/<pid>/status` says of a process's memory and threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Status {
+    /// `RssAnon`: the resident pages that are not file-backed, in KiB.
+    pub rss_anon_kib: u64,
+    /// `VmRSS`: all resident pages, in KiB.
+    pub vm_rss_kib: u64,
+    /// `VmHWM`: the most `VmRSS` has been, in KiB.
+    pub vm_hwm_kib: u64,
+    /// `Threads`.
+    pub threads: u64,
+}
+
+/// The number of the line that starts with `name` (with its colon) in the text of a status file,
+/// as KiB when `kib` (the line must then end in the unit `kB`) and as it stands otherwise.
+fn status_field(text: &str, name: &str, kib: bool) -> Option<u64> {
+    let rest = text.lines().find_map(|line| line.strip_prefix(name))?;
+    let mut words = rest.split_whitespace();
+    let number = words.next()?.parse().ok()?;
+    if kib {
+        (words.next()? == "kB").then_some(number)
+    } else {
+        Some(number)
+    }
+}
+
+/// The memory and the threads in the text of `/proc/<pid>/status`: none when a line is missing
+/// (kernels before 4.5 have no `RssAnon`), is no number, or a size is in another unit than kB.
+pub(super) fn parse_status(text: &str) -> Option<Status> {
+    Some(Status {
+        rss_anon_kib: status_field(text, "RssAnon:", true)?,
+        vm_rss_kib: status_field(text, "VmRSS:", true)?,
+        vm_hwm_kib: status_field(text, "VmHWM:", true)?,
+        threads: status_field(text, "Threads:", false)?,
+    })
 }
 
 /// What `/proc/diskstats` counts of one block device.
@@ -135,6 +173,22 @@ fn read_io_in(proc: &Path, pid: u32) -> Result<(u64, u64), String> {
     let shown = path.display();
     let text = std::fs::read_to_string(&path).map_err(|why| format!("{shown}: {why}"))?;
     parse_io(&text).ok_or_else(|| format!("{shown} has no read_bytes and write_bytes"))
+}
+
+/// The memory and threads of the process `pid`.
+///
+/// # Errors
+/// `/proc/<pid>/status` cannot be read or lacks a line the bench reads.
+pub(super) fn read_status(pid: u32) -> Result<Status, String> {
+    read_status_in(Path::new("/proc"), pid)
+}
+
+/// [`read_status`] of the process files under `proc`, which is `/proc` on a machine.
+fn read_status_in(proc: &Path, pid: u32) -> Result<Status, String> {
+    let path = proc.join(pid.to_string()).join("status");
+    let shown = path.display();
+    let text = std::fs::read_to_string(&path).map_err(|why| format!("{shown}: {why}"))?;
+    parse_status(&text).ok_or_else(|| format!("{shown} has no RssAnon, VmRSS, VmHWM and Threads"))
 }
 
 /// The counters of the block device `major:minor`.
