@@ -4,10 +4,16 @@
 //!
 //! The node is a release with tierstore's watch of its mount (komira-ai/tierstore#656) unless
 //! [`Model::release_0_3_215`]: it looks at its mount every 5 seconds; with nothing mounted it
-//! mounts again, and with another file system there `/readyz` answers 503 `not tierstore's mount:
-//! ...` until it leaves. The release before it looked at its mount once, at its start, and
-//! answered `/readyz` 200 whatever was mounted. [`Model::cannot_mount`] is a release whose binary
-//! cannot mount at all. The other switches each take away one thing a release must do.
+//! mounts again (and fails while a file holds the mount point), and with another file system there
+//! `/readyz` answers 503 `not tierstore's mount: ...` until it leaves. The release before it looked
+//! at its mount once, at its start, and answered `/readyz` 200 whatever was mounted.
+//! [`Model::release_0_3_226`] ended a start whose mount could not be made with status 1, before
+//! its start line (komira-ai/tierstore#697); a release since serves, not ready, saying why.
+//! [`Model::cannot_mount`] is a release whose binary cannot mount at all. The other switches each
+//! take away one thing a release must do.
+//!
+//! The readers of the trees end one pass each at every pause of the check: whole while
+//! tierstore's mount is there and answers, failed while it is not.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,7 +21,7 @@ use std::time::Duration;
 
 use tierstore_trees_api::provider::v1::Source;
 
-use super::{Asked, Exit, Mac, Ran, Signal, Started};
+use super::{Asked, Exit, Mac, Ran, Reads, Signal, Started};
 use crate::tree::Tree;
 
 /// The root the runner put the packages onto.
@@ -26,6 +32,12 @@ pub(crate) const POINT: &str = "/job/blackbox-root/n/mnt";
 
 /// The node's file below [`ROOT`].
 pub(crate) const CONFIG: &str = "/job/blackbox-root/n/etc/tierstore.toml";
+
+/// The file of the start whose mount cannot be made, below [`ROOT`].
+pub(crate) const UNMOUNTABLE_CONFIG: &str = "/job/blackbox-root/u/etc/tierstore.toml";
+
+/// The node's process id.
+pub(crate) const PID: u32 = 4242;
 
 /// The address of the model's upstream.
 pub(crate) const UPSTREAM: &str = "127.0.0.1:9999";
@@ -55,6 +67,8 @@ pub(crate) struct Model {
     failing: Vec<(String, String)>,
     pub puts: Vec<String>,
     pub put_fails: bool,
+    /// The PUTs answered before [`Model::put_fails`] holds.
+    pub puts_good: usize,
     /// A file the check cannot write.
     pub unwritable: Option<PathBuf>,
     /// A directory the check cannot make.
@@ -80,6 +94,8 @@ pub(crate) struct Model {
     pub notices_other: bool,
     /// The umounts after which the watch mounts again at once, before the check's next step.
     pub eager_remounts: u32,
+    /// The umounts, before those, after which it does not.
+    pub plain_umounts: u32,
     /// Whether a detach of the image takes tierstore's mount below it too.
     pub detach_takes_all: bool,
     next_look: Duration,
@@ -122,6 +138,48 @@ pub(crate) struct Model {
     pub outside: bool,
     pub release_fails: bool,
     pub read_fails: bool,
+    /// How long the upstream holds each answer, each time the check set it.
+    pub upstream_delays: Vec<Duration>,
+    /// Each start of readers: the trees and the readers.
+    pub readers_started: Vec<(usize, usize)>,
+    /// The readers while they read, and what they read.
+    readers: usize,
+    reads: Reads,
+    /// Whether the mount point's directory is set aside (`mv`).
+    moved: bool,
+    /// Whether the node runs with the mount point of the start whose mount cannot be made.
+    unmountable: bool,
+    /// Whether a start whose mount cannot be made ends with status 1 before its start line.
+    pub unmountable_ends: bool,
+    /// Whether a hand-over while readers read leaves the mount unanswered past its dead timeout:
+    /// the kernel fails the reads of it, then unmounts it (komira-ai/tierstore#658).
+    pub handover_goes_dead: bool,
+    /// Whether the dead mount stays listed (its reads fail, and nothing unmounts it).
+    pub dead_listed: bool,
+    dead: bool,
+    /// The readers end no pass from this start of readers on (0: the first): each is held in a
+    /// read that never ends.
+    pub readers_stall_from: Option<usize>,
+    /// The Releases answered before [`Model::release_fails`] holds.
+    pub releases_good: u32,
+    /// Whether a look whose mount fails while the mount point is held answers `/readyz` 200 when
+    /// the look before it failed too.
+    pub ready_after_failed_mount: bool,
+    /// Whether the node, its mount point given back, mounts no more and answers `/readyz` 200.
+    pub away_for_good: bool,
+    /// The looks at its process after which the node whose mount cannot be made ends with
+    /// status 1.
+    pub unmountable_dies_after: Option<u32>,
+    /// The 503 body the node whose mount cannot be made gives in place of its reason.
+    pub unmountable_said: Option<String>,
+    /// Whether the watch of the node whose mount cannot be made gives the reason without its why
+    /// at every other look, as its look does while it tries the mount.
+    pub unmountable_watch_bare: bool,
+    /// Whether the node whose mount cannot be made answers `/readyz` 200.
+    pub unmountable_ready: bool,
+    /// Whether the listing has tierstore's mount at the root's directory the second node was
+    /// given.
+    pub empty_mounted: bool,
 }
 
 impl Model {
@@ -137,6 +195,7 @@ impl Model {
             failing: Vec::new(),
             puts: Vec::new(),
             put_fails: false,
+            puts_good: 0,
             unwritable: None,
             unmakeable: None,
             log: vec!["tierstore: mounted 127.0.0.1:/ at the mount point".to_owned()],
@@ -151,6 +210,7 @@ impl Model {
             watch: true,
             notices_other: true,
             eager_remounts: 0,
+            plain_umounts: 0,
             detach_takes_all: false,
             next_look: WATCH_EVERY,
             not_ready: None,
@@ -175,6 +235,25 @@ impl Model {
             outside: false,
             release_fails: false,
             read_fails: false,
+            upstream_delays: Vec::new(),
+            readers_started: Vec::new(),
+            readers: 0,
+            reads: Reads::default(),
+            moved: false,
+            unmountable: false,
+            unmountable_ends: false,
+            handover_goes_dead: false,
+            dead_listed: false,
+            dead: false,
+            readers_stall_from: None,
+            releases_good: 0,
+            ready_after_failed_mount: false,
+            away_for_good: false,
+            unmountable_dies_after: None,
+            unmountable_said: None,
+            unmountable_watch_bare: false,
+            unmountable_ready: false,
+            empty_mounted: false,
         }
     }
 
@@ -182,6 +261,15 @@ impl Model {
     pub(crate) fn release_0_3_215() -> Self {
         Self {
             watch: false,
+            ..Self::healthy()
+        }
+    }
+
+    /// A Mac with 0.3.226: a start whose mount cannot be made ends with status 1 before its start
+    /// line.
+    pub(crate) fn release_0_3_226() -> Self {
+        Self {
+            unmountable_ends: true,
             ..Self::healthy()
         }
     }
@@ -239,13 +327,75 @@ impl Model {
             .unwrap_or_default()
     }
 
+    /// The reason `/readyz` gives for the mount point of the start whose mount cannot be made.
+    pub(crate) fn unmountable_reason() -> String {
+        format!(
+            "not mounted: /private/var/empty (fs.mountpoint /private/var/empty is owned by uid 0, not by the mount user (uid {}); give it to that user)",
+            IDS.0
+        )
+    }
+
+    /// The reason `/readyz` gives while a file holds the mount point.
+    pub(crate) fn held_reason() -> String {
+        format!(
+            "not mounted: {POINT} (mounting {POINT} did not succeed in 60 tries: mount_nfs: can't mount / from 127.0.0.1 onto {POINT}: Not a directory)"
+        )
+    }
+
     /// The node mounts: its export at the mount point, or why it cannot.
     fn mount_nfs(&mut self) {
-        if self.can_mount {
+        if self.unmountable {
+            self.not_ready = if self.unmountable_ready {
+                None
+            } else if let Some(said) = &self.unmountable_said {
+                Some(said.clone())
+            } else {
+                Some(Self::unmountable_reason())
+            };
+        } else if self.moved {
+            self.not_ready = if self.ready_after_failed_mount && self.not_ready.is_some() {
+                None
+            } else {
+                Some(Self::held_reason())
+            };
+        } else if self.can_mount {
             self.nfs = true;
             self.not_ready = None;
         } else {
             self.not_ready = Some(format!("not mounted: {POINT}"));
+        }
+    }
+
+    /// One pass of each reader: whole while tierstore's mount is there and answers.
+    fn read_a_pass(&mut self) {
+        if self
+            .readers_stall_from
+            .is_some_and(|from| self.readers_started.len() > from)
+        {
+            return;
+        }
+        let whole = self.nfs && !self.dead && !self.read_fails;
+        let why = if self.dead {
+            "Device not configured"
+        } else {
+            "No such file or directory"
+        };
+        for n in 0..self.readers {
+            self.reads.passes[n] += 1;
+            if whole {
+                self.reads.clean[n] += 1;
+            } else {
+                self.reads.clean[n] = 0;
+                self.reads.failed += 1;
+                self.reads.first_failure.get_or_insert_with(|| {
+                    format!("the tree at {POINT}/trees: d0000/f0000000: {why}")
+                });
+            }
+        }
+        if self.dead && !self.dead_listed {
+            // The kernel unmounts the mount it marked dead.
+            self.dead = false;
+            self.nfs = false;
         }
     }
 
@@ -325,14 +475,44 @@ impl Mac for Model {
                     listing.push_str(&Self::image_line());
                     listing.push('\n');
                 }
+                if self.empty_mounted {
+                    listing.push_str(
+                        "127.0.0.1:/ on /private/var/empty (nfs, nodev, nosuid, read-only, mounted by mac-check)\n",
+                    );
+                }
                 ok(listing)
             }
             // The check unmounts only tierstore's mount, alone at the point.
+            ("/sbin/umount", _) if self.plain_umounts > 0 => {
+                self.plain_umounts -= 1;
+                self.nfs = false;
+                ok(String::new())
+            }
             ("/sbin/umount", _) => {
                 self.nfs = self.eager_remounts > 0;
                 if self.nfs {
                     self.eager_remounts -= 1;
                 }
+                ok(String::new())
+            }
+            // The check sets aside the mount point's directory, and puts it back.
+            ("/bin/mv", from) => {
+                if from == POINT && self.nfs {
+                    return Ok(Ran {
+                        code: Some(1),
+                        stdout: String::new(),
+                        stderr: format!("mv: rename {POINT} to {POINT}.away: Resource busy\n"),
+                    });
+                }
+                self.moved = from == POINT;
+                if !self.moved && self.away_for_good {
+                    self.can_mount = false;
+                    self.readyz = Some((200, "ready read-only\n".to_owned()));
+                }
+                ok(String::new())
+            }
+            ("/bin/rm", path) => {
+                self.files.remove(Path::new(path));
                 ok(String::new())
             }
             ("/usr/bin/hdiutil", "attach") => {
@@ -381,7 +561,7 @@ impl Mac for Model {
     }
 
     fn put(&mut self, bucket: &str, key: &str, _bytes: &[u8]) -> Result<(), String> {
-        if self.put_fails {
+        if self.put_fails && self.puts.len() >= self.puts_good {
             return Err(format!("PUT /{bucket}/{key} to the upstream answered 500"));
         }
         self.puts.push(format!("/{bucket}/{key}"));
@@ -432,12 +612,20 @@ impl Mac for Model {
             program.to_owned(),
             args.iter().map(|arg| (*arg).to_owned()).collect(),
         ));
+        self.unmountable = args.get(1) == Some(&UNMOUNTABLE_CONFIG);
+        if self.unmountable && self.unmountable_ends {
+            return Err(format!(
+                "{ROOT}/tierstore exited 1 before its start line: tierstore: fs.mountpoint /private/var/empty is owned by uid 0"
+            ));
+        }
         self.running = true;
+        self.exit = None;
         self.serving = self.config_digest();
         self.mount_nfs();
         Ok(Started {
             line: START_LINE.to_owned(),
             front: FRONT.to_owned(),
+            pid: PID,
         })
     }
 
@@ -457,6 +645,7 @@ impl Mac for Model {
                     if self.handover_drops_mount {
                         self.nfs = false;
                     }
+                    self.dead = self.handover_goes_dead && self.readers > 0;
                 }
             },
             Signal::Term => {
@@ -474,6 +663,16 @@ impl Mac for Model {
     }
 
     fn ended(&mut self) -> Option<Exit> {
+        if self.unmountable
+            && self.running()
+            && let Some(after) = self.unmountable_dies_after
+        {
+            if after == 0 {
+                self.end(Exit::Code(1));
+            } else {
+                self.unmountable_dies_after = Some(after - 1);
+            }
+        }
         if let Some(exit) = self.dies
             && self.running()
         {
@@ -514,6 +713,10 @@ impl Mac for Model {
     }
 
     fn release(&mut self, _socket: &Path, _source: &Source) -> Result<(), Asked> {
+        if self.releases_good > 0 {
+            self.releases_good -= 1;
+            return Ok(());
+        }
         if self.release_fails {
             return Err(Asked::Again("no answer within 5s".to_owned()));
         }
@@ -530,15 +733,47 @@ impl Mac for Model {
         Ok(())
     }
 
+    fn slow_upstream(&mut self, delay: Duration) {
+        self.upstream_delays.push(delay);
+    }
+
+    fn start_readers(&mut self, trees: &[(Tree, PathBuf)], readers: usize) {
+        self.readers_started.push((trees.len(), readers));
+        self.readers = readers;
+        self.reads = Reads {
+            passes: vec![0; readers],
+            clean: vec![0; readers],
+            ..Reads::default()
+        };
+    }
+
+    fn reads(&mut self) -> Reads {
+        self.reads.clone()
+    }
+
+    fn stop_readers(&mut self) -> Reads {
+        self.readers = 0;
+        std::mem::take(&mut self.reads)
+    }
+
     fn now(&self) -> Duration {
         self.clock
     }
 
     fn pause(&mut self, span: Duration) {
         self.clock += span;
+        self.read_a_pass();
         while self.watch && self.running() && self.next_look <= self.clock {
             self.look();
             self.next_look += WATCH_EVERY;
+        }
+        if self.unmountable && self.unmountable_watch_bare {
+            self.not_ready = match self.not_ready.take() {
+                Some(why) if why.contains('(') => {
+                    Some("not mounted: /private/var/empty".to_owned())
+                }
+                _ => Some(Self::unmountable_reason()),
+            };
         }
     }
 }

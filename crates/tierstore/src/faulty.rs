@@ -285,6 +285,10 @@ impl Backend for FaultyBackend {
         self.inner.same_version(a, b)
     }
 
+    fn tags_are_md5(&self) -> bool {
+        self.inner.tags_are_md5()
+    }
+
     /// A streamed put is a call of kind [`Op::Put`], so what is planned for puts applies to it.
     async fn put_stream(
         &self,
