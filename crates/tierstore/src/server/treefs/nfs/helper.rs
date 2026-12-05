@@ -23,6 +23,7 @@
 //! does), or when the node's process ends.
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt as _;
 use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -156,9 +157,17 @@ struct Helper {
 
 impl Helper {
     /// Starts the helper of `program`, and the thread that reads its answers.
+    ///
+    /// The helper is started with the process's own user set, which makes the standard library
+    /// fork and execute it instead of `posix_spawn` it: the pipes of a helper started again while
+    /// the node holds more than 10240 descriptors are numbered above that, which `posix_spawn`
+    /// refuses on macOS and the `dup2` of a forked child takes. The user is the one it runs as
+    /// already; as root, the standard library also clears the helper's supplementary groups, which
+    /// root needs for none of the commands (those of the mount user go through `sudo`).
     fn start(program: Program) -> std::io::Result<Self> {
         let mut child = program
             .command()?
+            .uid(rustix::process::geteuid().as_raw())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -216,10 +225,12 @@ impl Helper {
 }
 
 impl Drop for Helper {
-    /// Ends the helper: its input closed, it ends once the command it runs (if any) has; one that
-    /// failed is killed first ([`System`]), so the wait is for a process that is ending.
+    /// Ends the helper: its input closed, and killed, so that the wait does not depend on its
+    /// input's end reaching it (a program started meanwhile may hold a copy of the pipe's end until
+    /// it executes). No command is in flight: the runner's lock is held for a command's whole run.
     fn drop(&mut self) {
         drop(self.input.take());
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }

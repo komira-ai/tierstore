@@ -132,6 +132,30 @@ fn the_helper_answers_each_request_and_passes_over_other_lines() {
     );
 }
 
+/// A writer that takes every write and refuses to flush it, as a pipe whose reader is gone.
+struct Refusing;
+
+impl std::io::Write for Refusing {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    }
+}
+
+/// Asserts that the helper stops serving, with the error, when its input is not text or its
+/// answer cannot be written (the node that reads it is gone): the exit of status 1.
+#[test]
+fn the_helper_stops_at_input_it_cannot_read_and_an_answer_it_cannot_write() {
+    let unreadable = serve(Cursor::new(b"run \xff\n".to_vec()), Vec::new()).unwrap_err();
+    assert_eq!(unreadable.kind(), std::io::ErrorKind::InvalidData);
+    let request = r#"run {"argv":["/bin/echo","one"],"limit_ms":3600000}"#;
+    let unwritten = serve(Cursor::new(request), Refusing).unwrap_err();
+    assert_eq!(unwritten.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
 /// Asserts that a command the helper runs past its limit is killed there, as the runner of the
 /// node's own process killed it: the answer says it timed out. The command never ends by itself.
 #[test]

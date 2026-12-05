@@ -13,7 +13,8 @@ use std::collections::BTreeSet;
 use super::{Doc, docs_dir, parse, read_docs, read_pages};
 
 /// The verbs of the binary: those clap parses ([`crate::server::cli::commands`], each by the
-/// program name it is parsed under) and those read by hand (`fs`, `command-helper`, `update-hook`, `config-hook`).
+/// program name it is parsed under) and those read by hand (`fs`, `command-helper`,
+/// `update-hook`, `config-hook`).
 fn verbs() -> BTreeSet<String> {
     let mut verbs: BTreeSet<String> = crate::server::cli::commands()
         .iter()
