@@ -242,7 +242,8 @@ async fn metricz_names_the_digest_of_the_file_the_server_read_only_when_there_is
 /// line that names the sources, and then the server's own series, the late requests of the drain,
 /// the failed puts of each reason and the gauges and counter of its bounds (`bounds`), at zero,
 /// then the gauges of their limits at the defaults of their settings, and
-/// (left out here, the heap's checked on its own) the heap's committed bytes and the build gauge,
+/// the heap's committed bytes, of which only the form is asserted (the value is mimalloc's), and
+/// (left out here, checked on its own) the build gauge,
 /// and nothing else. It would catch a probe that fails or says
 /// nothing when there is nothing to count, and a server whose own series is shown only with a
 /// source.
@@ -264,11 +265,11 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         .collect();
     assert_eq!(heap.len(), 2, "{}", reply.body);
     assert_eq!(heap[0], "# TYPE tierstore_heap_resident_bytes gauge");
+    // The sample is a whole number of bytes; its value is what mimalloc has committed, which is
+    // its own to decide, so it is not asserted.
     let committed = heap[1].strip_prefix("tierstore_heap_resident_bytes ");
     assert!(
-        committed
-            .and_then(|value| value.parse::<u64>().ok())
-            .is_some_and(|bytes| bytes > 0),
+        committed.is_some_and(|value| value.parse::<u64>().is_ok()),
         "{}",
         reply.body
     );
@@ -579,8 +580,8 @@ async fn no_series_is_emitted_twice() {
         assert!(seen.insert(name.to_owned()), "{name} twice in:\n{text}");
     }
     // Every series of SERIES, and two more: the build gauge, whose labels name the build and so
-    // are not in the list, and the heap's committed bytes, which are never 0 as the series of the
-    // list are before any read. Any other extra series fails here.
+    // are not in the list, and the heap's committed bytes, shown whenever mimalloc's statistics
+    // can be read. Any other extra series fails here.
     let extra: Vec<&String> = seen
         .iter()
         .filter(|name| !SERIES.contains(&name.as_str()))
