@@ -4,10 +4,10 @@
 //! hands to buildrules. Without one buck2 has no execution platform for the farm, and this says so
 //! before the build starts. It prints the line it checked.
 //!
-//! The build itself is not run here: farm.yml runs `buck2 build //:ci` through komira's buck2-farm
-//! action, which runs it again after a cut or dead connection to the farm (its watchdog ends a run
-//! whose connections to the farm have all gone silent) and fails it unless every summary line says
-//! `local: 0`.
+//! The build itself is not run here: farm.yml runs `buck2 build //:ci //:mojo` through komira's
+//! buck2-farm action, which runs it again after a cut or dead connection to the farm (its watchdog
+//! ends a run whose connections to the farm have all gone silent) and fails it unless every summary
+//! line says `local: 0`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

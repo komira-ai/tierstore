@@ -11,6 +11,11 @@
   none = none
   # A git external cell needs no directory; nothing is checked out at this path.
   buildrules = buildrules-ext
+  # komira, a git external cell too: the Mojo rules, toolchains and packages that the Mojo packages of
+  # src/ build with and depend on (docs/design/mojo-tierstore.md, section 4.2). The cell must be called
+  # `komira`: output paths contain the cell name, and keeping it gives komira's actions the digests they
+  # have in a komira checkout, so both share remote-cache entries.
+  komira = komira-ext
 
 [cell_aliases]
   config = prelude
@@ -19,14 +24,31 @@
   fbsource = none
   fbcode_macros = none
   buck = none
+  # komira names its own `tests` cell in a few visibility lists; the alias makes those patterns resolve
+  # (to packages that are not there), as in mopm's .buckconfig. komira's README examples tool also takes
+  # test data from that cell (komira-ai/komira#2670), which no consumer can mount, so a Mojo package
+  # builds only once komira takes that data from its own cell.
+  tests = komira
 
 [external_cells]
   prelude = bundled
   buildrules = git
+  komira = git
 
 [external_cell_buildrules]
   git_origin = https://github.com/komira-ai/buildrules
   commit_hash = ed5d0162602fb36ab0bbdbb9fe6f6440b7d44372
+
+# komira, at the head of komira-ai/komira#2605, which loads under the buck2 release farm.yml installs
+# (2026-11-15); komira main before it does not (its tools/build/mojo/cxx.bzl loads a prelude symbol that
+# release dropped). Moves to komira main once that change and the fix of komira-ai/komira#2670 are merged.
+# komira's own .buckconfig pins buildrules at an ancestor of the commit above, whose Mojo and mopm rules are
+# the same; only the pin above is read (buildrules is one cell, and the root's pin wins). A bump is one
+# change: this line, and toolchains/mojo_pins.bzl and mopm_pins.bzl from komira's
+# tools/build/cells/toolchains/ at the new commit.
+[external_cell_komira]
+  git_origin = https://github.com/komira-ai/komira.git
+  commit_hash = 1b94eccf29df4dc9ec65132433ae098bc6ac503a
 
 # The farm's linux x86_64 worker property set, for buildrules, which reads it from this (the root)
 # cell. In CI, komira's farm-connect action (.github/workflows/farm.yml) writes it under
@@ -45,7 +67,9 @@
   name = BUCK
 
 [parser]
-  target_platform_detector_spec = target:tierstore//...->buildrules//platforms:linux_x86_64 target:toolchains//...->buildrules//platforms:linux_x86_64 target:buildrules//...->buildrules//platforms:linux_x86_64
+  # Every cell's targets are configured for platforms/BUCK's linux_x86_64, which carries both buildrules'
+  # constraints and the prelude's (komira's toolchains select on the latter).
+  target_platform_detector_spec = target:tierstore//...->tierstore//platforms:linux_x86_64 target:toolchains//...->tierstore//platforms:linux_x86_64 target:buildrules//...->tierstore//platforms:linux_x86_64 target:komira//...->tierstore//platforms:linux_x86_64
 
 [build]
   execution_platforms = tierstore//platforms:exec
@@ -54,6 +78,12 @@
   materializations = deferred
   sqlite_materializer_state = true
   defer_write_actions = true
+
+[komira]
+  # The timeout of buck2's test runner, as in komira's .buckconfig, which says why: a Mojo test stops
+  # itself 60 s before it. komira's rules read it from the root cell, so komira's own setting does not
+  # reach a build run from here.
+  test_timeout_s = 600
 
 [http]
   connect_timeout_ms = 30000
