@@ -36,7 +36,8 @@
 //! # What keeps a tree
 //!
 //! A placement is alive while something holds it: its **lease**, from the last create until the
-//! `ttl` of the request (at most `trees.ttl_max`), an **attachment** of a run of the mount
+//! `ttl` of the request (at most `trees.ttl_max`), or from a renewal of it (`TreeStore::renew`, a
+//! `Mount` of the mount provider), an **attachment** of a run of the mount
 //! ([`TreeStore::attach`], until [`TreeStore::detach`]), or an open **read** ([`ReadHold`]). A tree
 //! is alive while a placement of it is, or another alive tree holds it by digest (a `tree` entry,
 //! its **parent**). [`TreeStore::release`] removes a placement's locations at once; it lasts for

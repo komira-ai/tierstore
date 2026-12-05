@@ -146,7 +146,10 @@ async fn a_mount_after_a_restart_renews_the_placement_it_finds() {
     let first = clock.now();
     let answer = restarted.mount(source("js.1", 0)).await;
     assert_eq!(answer, Ok(Rig::path_of("js.1", 0)));
-    assert_eq!(lease_end(store, &Rig::place_of("js.1", 0)), first + LEASE_MS);
+    assert_eq!(
+        lease_end(store, &Rig::place_of("js.1", 0)),
+        first + LEASE_MS
+    );
 
     clock.advance(LEASE_MS * 2 / 3);
     let second = clock.now();

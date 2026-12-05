@@ -81,7 +81,10 @@ async fn a_renewal_of_a_placement_that_is_not_alive_is_refused() {
     let (bench, id) = placed("trees-renew-gone").await;
     let (store, clock) = (&bench.store, &bench.rig.clock);
     let never = PlacementId::parse(&"cd".repeat(16)).unwrap();
-    assert_eq!(store.renew(&never, hours(1)), Err(LifeError::UnknownPlacement));
+    assert_eq!(
+        store.renew(&never, hours(1)),
+        Err(LifeError::UnknownPlacement)
+    );
 
     let other = store.create(bench.request(vec![fs_at("jobs/2")])).unwrap();
     store.release(&other.placement).unwrap();

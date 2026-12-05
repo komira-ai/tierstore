@@ -29,7 +29,8 @@
 //!   filling), with how long the preparation took from the `Prepare` that began it and each step
 //!   of it (`MountResponse.prepare_ms` and `prepare_steps`, module `timings`; none for a tree this
 //!   process did not place), or `UNAVAILABLE` "not ready" after [`MOUNT_WAIT`], and the agent asks
-//!   again; a ref the provider cannot use (a sidecar refused, no sidecar and no list or a list
+//!   again. A `Mount` that answers the directory renews the placement's lease to `trees.ttl_max`
+//!   from then, so a source mounted again within its lease stays placed, also while idle; a ref the provider cannot use (a sidecar refused, no sidecar and no list or a list
 //!   refused, a tree the store refuses) is `FAILED_PRECONDITION` with the reason.
 //! - **`Release(source)`** stops the source's reads and removes its placement at once, ending
 //!   the hold `tierstore fs`'s mount took on it at a lookup, so that it no longer counts toward
@@ -84,8 +85,8 @@
 //! Every call is idempotent by its source. Every read of the store has a bound,
 //! `params.fetch_timeout`; a read that passes it fails that file (an open reads it again) or, for
 //! the sidecar or the list, the preparation, which the next `Mount` starts again. A placement lasts
-//! `trees.ttl_max` from its preparation unless it is released, so a source an agent never released
-//! goes in its turn.
+//! `trees.ttl_max` from its preparation, or from the last `Mount` that answered its directory,
+//! unless it is released, so a source an agent never released goes in its turn.
 
 pub(in crate::server) mod check;
 pub(super) mod config;
