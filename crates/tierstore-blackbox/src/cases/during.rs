@@ -38,7 +38,7 @@ use std::time::Duration;
 use objstore_s3::s3::fake::Serving;
 use tierstore_trees_api::provider::v1::Source;
 
-use super::{Outcome, Params, Step, cycle, held, obtain, source_of, switch};
+use super::{Outcome, Params, Step, held, obtain, source_of, switch};
 use crate::during::calls::Marker;
 use crate::during::judge::{Rules, Window, judge};
 use crate::during::{BOUND, Loads, Plan};
@@ -169,9 +169,14 @@ async fn setup<R: Rig>(rig: &mut R, p: &Params, scenario: Scenario) -> Result<Se
     for n in 0..p.handover_trees {
         let tree = made(&format!("fuse-many-{n}"), 1, p.load_file_bytes)?;
         rig.put(&tree).await?;
-        cycle(rig, &source_of("fuse-many", n), &tree)
+        let source = source_of("fuse-many", n);
+        let until = rig.now() + p.tree_wait;
+        obtain(rig, &source, &tree, until, p.look)
             .await
             .map_err(|step| format!("the tree {n} of one file: {step}"))?;
+        if let Err(refusal) = rig.release(&source).await {
+            return Err(format!("the tree {n} of one file: Release: {refusal}"));
+        }
     }
     let cold = if scenario.stalls() {
         let tree = made("fuse-cold", p.cold_files, p.load_file_bytes)?;

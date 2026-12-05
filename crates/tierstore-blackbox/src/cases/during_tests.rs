@@ -372,6 +372,15 @@ async fn a_step_that_cannot_be_done_is_said() {
         let out = run_small(Case::FuseStalled, &mut model).await;
         assert_eq!(out.failures, vec![said.to_owned()]);
     }
+    let mut model = Model::healthy();
+    model
+        .next
+        .push_back(("release", "js.fuse-many-0", refused.clone()));
+    let out = run_small(Case::FuseHandOver, &mut model).await;
+    assert_eq!(
+        out.failures,
+        vec!["the rig: the tree 0 of one file: Release: FailedPrecondition: no".to_owned()]
+    );
 }
 
 /// Asserts that the stalled tree is asked for again while the node answers it as one the agent
