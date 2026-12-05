@@ -200,6 +200,7 @@ pub(in crate::server) fn fs_of(at: &str, params: &Params) -> Result<FsInterface,
         reattach_concurrency: params.reattach_concurrency,
         tree_idle_secs: params.tree_idle_secs,
         tree_list_ram_bytes: params.tree_list_ram_bytes,
+        read_buffers: params.read_buffers,
         put: params.put.clone().map(|strict| strict.0),
     };
     Ok(FsInterface {
@@ -232,6 +233,7 @@ pub(in crate::server) fn refuse_fs_params(
         ),
         ("tree_idle_secs", params.tree_idle_secs.is_some()),
         ("tree_list_ram_bytes", params.tree_list_ram_bytes.is_some()),
+        ("read_buffers", params.read_buffers.is_some()),
         ("nfs", params.nfs.is_some()),
         ("put", params.put.is_some()),
         ("fill_socket", params.fill_socket.is_some()),

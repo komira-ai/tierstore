@@ -147,8 +147,8 @@ fn a_header_with_its_flag_clear_is_kept_when_of_a_later_version_or_unreadable() 
 }
 
 /// Asserts which headers a reader keeps and which it passes over: only a kind it does not know,
-/// of version 1, with the must-understand flag clear, is passed over; a later version, or a put
-/// or delete whose fields do not read, is kept.
+/// of version 1, with the must-understand flag clear, is passed over; a later version (its flag
+/// set or clear), or a put or delete whose fields do not read, is kept.
 #[test]
 fn a_header_this_release_cannot_read_is_kept_unless_its_kind_is_unknown_and_its_flag_clear() {
     let unknown = |version, kind, must_understand| Decoded::Unknown {
@@ -159,6 +159,8 @@ fn a_header_this_release_cannot_read_is_kept_unless_its_kind_is_unknown_and_its_
     let good = fields(1, 1, 0, 0, b"k", b"");
     let mut later = good.clone();
     later[0] = 2;
+    let mut later_clear = later.clone();
+    later_clear[2] = 0;
     let mut skip = good.clone();
     skip[1] = 9;
     skip[2] = 0;
@@ -166,6 +168,7 @@ fn a_header_this_release_cannot_read_is_kept_unless_its_kind_is_unknown_and_its_
     keep[2] = 1;
     let cases = [
         (later, unknown(2, 1, true)),
+        (later_clear, unknown(2, 1, true)),
         (skip, unknown(1, 9, false)),
         (keep, unknown(1, 9, true)),
         (fields(1, 3, 0, 0, b"k", b""), unknown(1, 1, true)),
