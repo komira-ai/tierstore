@@ -45,6 +45,12 @@
 //!
 //! The machine's programs, the node's process and sockets, and the clock are behind [`Mac`], so the
 //! tests run the steps against a model of a Mac and a node (`check_tests.rs`); [`real`] is the Mac.
+//!
+//! The program has a second mode, `tierstore-mac-check update [--case <name>]... <root>`: the
+//! update of tierstore on a Mac, as hostkeeper's daemon does it, checked from outside
+//! (komira-ai/tierstore#643; [`update`]). It runs as root on a Mac whose own tierstore is not in
+//! service, installs the previous release through its `.pkg`, boots the `tierstore` job in, and
+//! runs the candidate release's update-hook steps as launchd jobs of the system domain.
 
 mod check;
 mod listing;
@@ -52,7 +58,9 @@ mod listing;
 mod model;
 mod node;
 mod real;
+mod update;
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -71,7 +79,7 @@ pub(crate) const FARM: &str =
 #[derive(Debug, Parser)]
 #[command(
     name = "tierstore-mac-check",
-    about = "Starts the release's macOS tierstore below <root> as this account, applies a config update, and checks the node's NFS mount, /readyz and a tree read through the mount"
+    about = "Starts the release's macOS tierstore below <root> as this account, applies a config update, and checks the node's NFS mount, /readyz and a tree read through the mount. With `update` as its first argument it is the update check instead (`tierstore-mac-check update --help`)"
 )]
 pub(crate) struct Args {
     /// The root the black-box runner put the packages onto: the release's `tierstore` is
@@ -204,10 +212,35 @@ impl std::fmt::Display for Asked {
     }
 }
 
-/// The program: the argument, then the check on this Mac.
+/// What the command line asks for.
+#[derive(Debug)]
+pub(crate) enum Mode {
+    /// The check of the release's build, started below the root as the job's account.
+    Check(Args),
+    /// The update check, as root on a whole Mac.
+    Update(update::UpdateArgs),
+}
+
+/// The mode `argv` (the program's name, then its arguments) asks for: `update` as the first
+/// argument is the update check, and anything else is the check of the release.
+///
+/// # Errors
+/// What clap refuses: the text it prints, and that is status 2.
+pub(crate) fn parse(argv: &[OsString]) -> Result<Mode, clap::Error> {
+    if argv.get(1).is_some_and(|first| first == "update") {
+        let name = OsString::from("tierstore-mac-check update");
+        let rest = std::iter::once(name).chain(argv[2..].iter().cloned());
+        update::UpdateArgs::try_parse_from(rest).map(Mode::Update)
+    } else {
+        Args::try_parse_from(argv).map(Mode::Check)
+    }
+}
+
+/// The program: the arguments, then the check on this Mac.
 pub fn main() -> ExitCode {
-    let args = match Args::try_parse() {
-        Ok(args) => args,
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    let mode = match parse(&argv) {
+        Ok(mode) => mode,
         Err(refused) => {
             let _ = refused.print();
             return ExitCode::from(2);
@@ -215,7 +248,10 @@ pub fn main() -> ExitCode {
     };
     let mut out = std::io::stdout();
     match real::RealMac::start() {
-        Ok(mut mac) => run(&args, &mut mac, &mut out),
+        Ok(mut mac) => match mode {
+            Mode::Check(args) => run(&args, &mut mac, &mut out),
+            Mode::Update(args) => update::run(&args, &mut mac, &mut out),
+        },
         Err(why) => {
             let _ = writeln!(out, "FAIL upstream: {why}");
             ExitCode::from(1)

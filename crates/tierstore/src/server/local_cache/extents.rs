@@ -29,8 +29,12 @@
 //!   and count the object's bytes once however many trees pin it) pins an entry by extents for
 //!   the bytes it has filled, and the pin grows when the entry does.
 //! - An ordinary ranged read of the pack's key is served from the entry if the range is held
-//!   (and no `revalidate_after` is set for the key), and is otherwise a miss, filled or passed
-//!   through as it is today; the entry is never read for a range it does not hold.
+//!   (and no `revalidate_after` is set for the key); the entry is never read for a range it does
+//!   not hold.
+//! - The S3 front's range reads make entries of this directory too, checked by the object's
+//!   size and tag instead of a SHA-256 (module `front`): a range that misses is teed into the
+//!   entry, the cells around it are filled after the answer, and a read whose first byte the
+//!   entry holds is served from it, the rest (if any) from the upstream.
 //! - An entry that is filled whole is moved into `obj/` under the same name, as an ordinary
 //!   object: the file is hashed once, hard-linked and its name in `extents-v1/` removed. A
 //!   pin of the entry stays.
@@ -53,6 +57,7 @@ mod counts;
 mod error;
 pub(super) mod files;
 mod fill;
+mod front;
 pub(super) mod map;
 mod read;
 pub(super) mod table;
@@ -75,6 +80,7 @@ mod table_tests;
 pub use error::RangeError;
 pub(super) use fill::ExtentState;
 pub use fill::{PartsWant, RangePart, RangeWant};
+pub(super) use front::RangeTee;
 pub use read::Span;
 pub(super) use read::{build_index, scan};
 pub(super) use table::ExtentTable;
