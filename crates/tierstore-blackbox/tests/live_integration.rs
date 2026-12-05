@@ -288,13 +288,9 @@ async fn the_live_rig_runs_the_farm_file_a_stand_in_job_and_held_files() {
     assert_eq!(std::fs::read(put.join("out")).unwrap(), COMMITTED);
 
     live.hold(&at, &tree).unwrap();
-    assert_eq!(
-        live.read_held().await,
-        [format!(
-            "the held {}: 1 bytes that are not its own",
-            path.display()
-        )]
-    );
+    live.hold(&at, &tree).unwrap();
+    let wrong = format!("the held {}: 1 bytes that are not its own", path.display());
+    assert_eq!(live.read_held().await, [wrong.clone(), wrong]);
     live.let_go();
     assert!(live.read_held().await.is_empty());
     let none = dir.path().join("none");

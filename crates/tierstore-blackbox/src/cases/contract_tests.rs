@@ -4,9 +4,10 @@
 
 use std::path::Path;
 
-use super::model::{MOUNTPOINT, Model, unavailable};
+use super::model::{Dead, MOUNTPOINT, Model, unavailable};
 use super::node_file::{CHECK_AGENT, CHECK_RUN};
 use super::*;
+use crate::rig::Switch;
 use crate::tree::UpdateCheck;
 
 async fn against(case: Case, model: &mut Model) -> Outcome {
@@ -307,6 +308,36 @@ async fn release_burst_fails_a_node_that_keeps_the_places_of_held_mounts() {
             "0 of 64 sources of the burst got their trees after the Releases of 1024 held mounts",
         ]
     );
+
+    // Only a held tree keeps its place: cycles that hold nothing pass on the same node.
+    let mut model = Model::healthy();
+    model.release_keeps_held = true;
+    let out = against(Case::Cycles, &mut model).await;
+    assert!(out.passed(), "{:?}", out.failures);
+}
+
+/// Asserts that the model's held files fail to read while its mount is dead, as files held
+/// through a mount that a force left dead do, and read again once it is back.
+#[tokio::test]
+async fn a_held_file_does_not_read_while_the_mount_is_dead() {
+    let mut model = Model::healthy();
+    model.force_dead = Some(Dead {
+        ready: 503,
+        lasts: Some(Duration::from_secs(5)),
+    });
+    let tree = Tree::new("dead", 1, 8).unwrap();
+    let at = Path::new(MOUNTPOINT).join("held");
+    model.hold(&at, &tree).unwrap();
+    model.switch(Switch::Force).await.unwrap();
+    assert_eq!(
+        model.read_held().await,
+        [format!(
+            "the held {}/f0: Transport endpoint is not connected (os error 107)",
+            at.display()
+        )]
+    );
+    model.pause(Duration::from_secs(5)).await;
+    assert!(model.read_held().await.is_empty());
 }
 
 /// Catches a mount that cannot be held, and a Release of a held mount that is refused.
