@@ -30,6 +30,8 @@ use super::xml::{
     self, Listing, ListingV1, NULL_VERSION, PartListing, UploadListing, VersionListing,
 };
 
+#[path = "ack.rs"]
+pub(super) mod ack;
 mod admit;
 mod conditional;
 #[cfg(test)]
