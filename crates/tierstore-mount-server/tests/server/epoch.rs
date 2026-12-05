@@ -11,7 +11,7 @@
 
 use crate::common::{Conn, Fixture, MountProc, pack_id};
 use tierstore_fetch_api::engine::WaitOutcome;
-use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, JobId, Rank};
+use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, Rank};
 use tierstore_fetch_api::wire::{Epoch, Message, PackHandle, RefusalCode};
 
 fn refused(code: RefusalCode) -> Message {
@@ -25,7 +25,7 @@ fn wait(pack: PackHandle) -> Message {
             offset: 0,
             len: 4096,
         },
-        job: JobId(1),
+        client: ClientId(1),
     }
 }
 
@@ -34,7 +34,7 @@ fn ensure(pack: PackHandle) -> Message {
         pack,
         runs: vec![CellRun { first: 0, count: 1 }],
         class: Class::Prepare,
-        job: JobId(1),
+        client: ClientId(1),
         rank: Rank(0),
     }
 }

@@ -11,7 +11,7 @@
 //! - **Reads.** At most [`ServerConfig::max_concurrent_reads`] (`server.max_concurrent_reads`)
 //!   GETs of an object hold a permit at once, from before the object is opened until the body of
 //!   the answer ends, fails or is dropped with its connection. A read holds what its backend
-//!   streams it by, up to two chunks (on a build node, two of `fill_chunk`, 8 MiB each). A GET
+//!   streams it by, up to two chunks (on a cache node, two of `fill_chunk`, 8 MiB each). A GET
 //!   that finds every permit taken is answered 503 `SlowDown` with `Retry-After`, nothing is
 //!   opened, and it is counted. Gauges: `tierstore_s3_reads_in_flight`, and the counter
 //!   `tierstore_s3_reads_refused_total`.
@@ -60,7 +60,7 @@ use super::ServerConfig;
 pub const MAX_CONNECTIONS: usize = 8192;
 
 /// The default of [`ServerConfig::max_concurrent_reads`]: a read holds at most two chunks of its
-/// read (two of `fill_chunk`, 8 MiB, on a build node), so the reads of a build node hold at most
+/// read (two of `fill_chunk`, 8 MiB, on a cache node), so the reads of a cache node hold at most
 /// 8 GiB. A node that answers several thousand GETs a minute, each streamed for a second or less,
 /// has some tens of them in flight.
 pub const MAX_CONCURRENT_READS: usize = 512;

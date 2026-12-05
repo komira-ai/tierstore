@@ -1,4 +1,4 @@
-//! The keys of `[local_cache]` that the fill socket of a build node had: `local_cache.fill_socket`,
+//! The keys of `[local_cache]` that the fill socket of a cache node had: `local_cache.fill_socket`,
 //! read and ignored with a line on stderr (no fill socket is served: the file system of an `fs`
 //! interface calls the cache in this process, `docs/design/one-service.md` section 5), so that a
 //! file written for a release that served one still starts; and `fill_socket_concurrency` and

@@ -25,9 +25,9 @@ use tierstore_testkit::dir::TestDir;
 /// The header that asks for a level and names the level a write reached.
 const ACK: &str = "x-tierstore-ack";
 
-/// A build node's file under `dir`, writing through to an S3 cold store, with `cache_extra` in
+/// A cache node's file under `dir`, writing through to an S3 cold store, with `cache_extra` in
 /// `[local_cache]`, `tables` after it and `policy_extra` in its one policy, written; its path.
-fn build_node_file(dir: &Path, cache_extra: &str, tables: &str, policy_extra: &str) -> OsString {
+fn cache_node_file(dir: &Path, cache_extra: &str, tables: &str, policy_extra: &str) -> OsString {
     let mut paths = Vec::new();
     for (name, text) in [
         ("access.key", "AKID\n0123456789abcdef\n"),
@@ -76,7 +76,7 @@ fn all(file: &OsString) -> (String, String, String) {
     )
 }
 
-/// Asserts that a build node's file with every new key this branch takes (`upstream_level`,
+/// Asserts that a cache node's file with every new key this branch takes (`upstream_level`,
 /// `[local_cache.outbox]`, a policy's `ack` and `order`) is read by this branch and by the release
 /// with the tree store, which warns of the keys and starts, and refused with status 2 by the
 /// release before that, which refuses a key it does not know, so a host that may roll back that
@@ -93,11 +93,11 @@ fn the_previous_release_starts_over_a_config_with_the_new_keys() {
         dir.path().join("outbox").display()
     );
     let policy = "ack = \"cold\"\norder = \"cas\"";
-    let with = build_node_file(dir.path(), "upstream_level = \"cold\"", &outbox, policy);
+    let with = cache_node_file(dir.path(), "upstream_level = \"cold\"", &outbox, policy);
     assert_eq!(all(&with), (ok.clone(), ok.clone(), refused.clone()));
-    let writers = build_node_file(dir.path(), "", "", "ack = \"disk\"\nwriters = \"node\"");
+    let writers = cache_node_file(dir.path(), "", "", "ack = \"disk\"\nwriters = \"node\"");
     assert_eq!(all(&writers), (refused.clone(), ok.clone(), refused));
-    let without = build_node_file(dir.path(), "", "", "");
+    let without = cache_node_file(dir.path(), "", "", "");
     assert_eq!(all(&without), (ok.clone(), ok.clone(), ok));
 }
 

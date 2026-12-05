@@ -1,6 +1,6 @@
 //! A node with a local cache: the sockets a hand-off moves, and a hand-off that fails.
 //!
-//! Three shapes of node are run through the same cases: a build node, a storage node with
+//! Three shapes of node are run through the same cases: a cache node, a storage node with
 //! `[local_cache]`, and, as a control that must stay as it is, a storage node with none. The
 //! hand-off of a node over the cold tier alone is in `cold_cli_tests`.
 
@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 
 use super::Drained;
 use super::cache_cli::serve_cache;
-use super::cache_cli_tests::{Node as BuildNode, QUICK, probe};
+use super::cache_cli_tests::{Node as CacheNode, QUICK, probe};
 use super::cache_handoff_tests::successor_readyz;
 use super::cli::{Addresses, Cli, Error, HandingError, exit_status, run_serving};
 use super::combined_cli::serve_combined;
@@ -52,7 +52,7 @@ const PAUSE: Duration = Duration::from_millis(20);
 enum Shape {
     /// A storage node with no cache: the control.
     Plain,
-    /// A build node.
+    /// A cache node.
     Build,
     /// A storage node with `[local_cache]`.
     Combined,
@@ -82,7 +82,7 @@ enum Config {
 struct Rig {
     /// The directory of a plain node, and its key file.
     plain: Option<(TestDir, PathBuf)>,
-    build: Option<BuildNode>,
+    build: Option<CacheNode>,
     combined: Option<CombinedNode>,
     /// The directory of the control socket.
     control: TestDir,
@@ -109,7 +109,7 @@ impl Rig {
                 std::fs::set_permissions(&key, Permissions::from_mode(0o600)).unwrap();
                 rig.plain = Some((dir, key));
             }
-            Shape::Build => rig.build = Some(BuildNode::new("tscache-sockets-build")),
+            Shape::Build => rig.build = Some(CacheNode::new("tscache-sockets-build")),
             Shape::Combined => {
                 let node = CombinedNode::new("tscache-sockets-combined");
                 node.activate().await;
@@ -121,7 +121,7 @@ impl Rig {
 
     /// The cache directory, if the shape has one.
     fn cache_dir(&self) -> Option<PathBuf> {
-        let build = self.build.as_ref().map(BuildNode::cache_dir);
+        let build = self.build.as_ref().map(CacheNode::cache_dir);
         build.or_else(|| self.combined.as_ref().map(CombinedNode::cache_dir))
     }
 
@@ -603,11 +603,11 @@ async fn a_plain_storage_node_returns_after_the_swap_and_answers_every_request()
     swap_answers_every_request(Shape::Plain).await;
 }
 
-/// Asserts (T03) the swap of a build node: see [`swap_answers_every_request`]. Besides, the cache
+/// Asserts (T03) the swap of a cache node: see [`swap_answers_every_request`]. Besides, the cache
 /// directory's lock is held by the first before, by the second once it is read-write (`ready
 /// read-write` after the first returned), and free after the second has stopped.
 #[tokio::test]
-async fn a_build_node_returns_after_the_swap_and_answers_every_request() {
+async fn a_cache_node_returns_after_the_swap_and_answers_every_request() {
     swap_answers_every_request(Shape::Build).await;
 }
 
@@ -758,7 +758,7 @@ async fn failed_start_changes_nothing(shape: Shape, failure: Failure) {
     );
 }
 
-/// Asserts (T04) that a build node and a storage node with a cache whose settings name other
+/// Asserts (T04) that a cache node and a storage node with a cache whose settings name other
 /// addresses than the running instance (a wildcard for its loopback address) fail the start with
 /// the exact `Mismatch` words after the cache is open, and change nothing: see
 /// [`failed_start_changes_nothing`]. Catches: a read-only starter that cleans up, scans with

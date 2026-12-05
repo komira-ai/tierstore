@@ -1,4 +1,4 @@
-//! `verify` on a build node with a mount provider: the mount check runs once the new instance is
+//! `verify` on a cache node with a mount provider: the mount check runs once the new instance is
 //! the cache's writer, and its failure or deferral is the step's.
 
 use crate::server::provider::check::WITHOUT_SIDECAR;
@@ -11,7 +11,7 @@ use super::fake::{
 
 use Step::{Cleanup, Cutover, Prepare, Rollback, Verify};
 
-/// A host that runs `OLD` on a build node with a mount provider, the update to `NEW` cut over.
+/// A host that runs `OLD` on a cache node with a mount provider, the update to `NEW` cut over.
 fn cut_over() -> SystemdFake {
     let fake = SystemdFake::installed();
     fake.set_config(Some(&format!("{WITH_SOCKET}{PROVIDER_ENTRY}")));
@@ -41,7 +41,7 @@ fn verify_fails_when_the_mount_provider_refuses_the_tree_without_a_sidecar() {
     assert_ok(&fake.run(Rollback, &p));
 }
 
-/// Asserts that on a build node with a mount provider `verify` passes once the check passes: it
+/// Asserts that on a cache node with a mount provider `verify` passes once the check passes: it
 /// records `verified`, its detail leads with what the check did, the provider holds nothing of the
 /// check afterwards, and `cleanup` commits. A `verify` run again runs the check again.
 #[test]

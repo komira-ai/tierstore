@@ -15,7 +15,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::StreamExt;
 use tierstore_fetch_api::clock::ManualClock;
-use tierstore_fetch_api::ids::{ByteRange, Class, JobId, Rank};
+use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, Rank};
 use tierstore_format::ids::{BlockId, DriveId, Generation, NodeId};
 use tierstore_format::seal::Ballot;
 use tierstore_format::stamp::Stamp;
@@ -104,7 +104,7 @@ pub fn headers(generation: Option<Generation>) -> GetHeaders {
     GetHeaders {
         generation,
         class: Class::Demand,
-        job: JobId(1),
+        client: ClientId(1),
         rank: Rank(0),
     }
 }

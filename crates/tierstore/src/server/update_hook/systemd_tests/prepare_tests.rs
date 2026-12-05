@@ -124,7 +124,7 @@ fn a_storage_node_hands_over_with_the_socket_word_alone() {
 
 /// Asserts that a configuration that leaves `handoff_socket` out, of any shape (nothing in
 /// `[server]`, no `[server]`, a top-level key outside it, a `[server]` that is not a table, a
-/// build node), is not refused: the update is a hand-over when both releases list
+/// cache node), is not refused: the update is a hand-over when both releases list
 /// `handoff-state-dir-v1` (and `handoff-cache-v1` for a cache shape), and a restart when either
 /// lacks the state-directory word, since the running release would have no control socket.
 #[test]
@@ -408,7 +408,7 @@ fn prepare_reports_a_failed_unit_look_and_a_failed_write() {
 
 /// The line a release that predates the cache shapes prints when it refuses the key.
 const REFUSAL: &str = "tierstore: config file /etc/tierstore/config.toml: server.handoff_socket: \
-     a build node does not hand off its sockets; leave it out";
+     a cache node does not hand off its sockets; leave it out";
 
 /// Asserts (T29, H01) that when the previous release refuses the configuration, `prepare` fails
 /// with `config_refused` of class environment, the detail names the previous release, its path

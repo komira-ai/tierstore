@@ -1,4 +1,4 @@
-//! The `tierstore` binary started from the file of a build node: a read cache over an S3
+//! The `tierstore` binary started from the file of a cache node: a read cache over an S3
 //! upstream that wants its own key, in a process.
 
 use std::io::{BufRead as _, BufReader};
@@ -18,7 +18,7 @@ use tierstore_testkit::reaped::{Reaped, spawn};
 use crate::binary::{run, start};
 use crate::files::{BIN_KEY_ID, BIN_SECRET, Files, oci_interface};
 
-/// The file of a build node whose upstream is `endpoint`, read with the key file `upstream_key`,
+/// The file of a cache node whose upstream is `endpoint`, read with the key file `upstream_key`,
 /// with its cache in `cache_dir`.
 fn node_file(files: &Files, endpoint: &str, upstream_key: &Path, cache_dir: &Path) -> String {
     let text = format!(
@@ -76,13 +76,13 @@ async fn kept(addr: impl std::fmt::Display, fills: u64) {
     }
 }
 
-/// Asserts that a build node serves an object it reads from the upstream with the upstream's
+/// Asserts that a cache node serves an object it reads from the upstream with the upstream's
 /// key (the upstream refuses any other), reads it once from the upstream however often it is
 /// asked, answers a range of it from the disk, refuses a write with the upstream untouched,
 /// shows the counters on `/metricz` without a signature, keeps the object in its directory, and
 /// exits with status 0 on SIGTERM.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_build_node_reads_through_an_upstream_and_refuses_writes() {
+async fn a_cache_node_reads_through_an_upstream_and_refuses_writes() {
     let fake = FakeS3::start().await;
     let upstream = fake.store(Capabilities {
         conditional_put: true,
@@ -144,12 +144,12 @@ async fn a_build_node_reads_through_an_upstream_and_refuses_writes() {
     assert!(cache_dir.join("obj").is_dir());
 }
 
-/// Asserts the exit status of a build node that cannot start: 1 for a cache directory that is a
+/// Asserts the exit status of a cache node that cannot start: 1 for a cache directory that is a
 /// file and for a bucket that is the name of a probe path, with the keys of the file in the
 /// message and not flags, and 2 for a file with a hot store and a cache that is not to take
 /// writes (a node that owns the data takes them).
 #[test]
-fn a_build_node_that_cannot_start_says_why_and_exits_with_the_status_of_the_reason() {
+fn a_cache_node_that_cannot_start_says_why_and_exits_with_the_status_of_the_reason() {
     let files = Files::new("bin-cache-refused");
     let upstream_key = files.secret("upstream.key", "UPKEY\nup-secret\n");
     let in_the_way = files.secret("in-the-way", "a file");
@@ -184,7 +184,7 @@ fn a_build_node_that_cannot_start_says_why_and_exits_with_the_status_of_the_reas
     assert!(err.contains("local_cache.write_through"), "{err}");
 }
 
-/// The file of a build node with `extra` lines in `[local_cache]`, over an upstream at `endpoint`
+/// The file of a cache node with `extra` lines in `[local_cache]`, over an upstream at `endpoint`
 /// that the check must not call, with the cache in `cache_dir`.
 fn check_file(files: &Files, extra: &str, endpoint: &str, cache_dir: &Path) -> String {
     let upstream_key = files.secret("upstream.key", "UPKEY\nup-secret\n");
@@ -227,7 +227,7 @@ fn checking(config: &str) -> Vec<String> {
         .to_vec()
 }
 
-/// Asserts that `--check-config` of a good build-node file with `write_through` prints nothing
+/// Asserts that `--check-config` of a good cache-node file with `write_through` prints nothing
 /// and exits 0, and that it does not make the cache directory: it reads the file and the key files
 /// and does no more.
 #[test]
@@ -365,11 +365,11 @@ fn check_config_refuses_a_bad_oci_interface_with_the_message_of_a_start() {
     }
 }
 
-/// Asserts that `--check-config` of a build-node file with an `oci` interface passes with no
+/// Asserts that `--check-config` of a cache-node file with an `oci` interface passes with no
 /// output and status 0 on an address that is not loopback (no warning, no bind), and refuses a bad
 /// certificate and a certificate without its key with the start's message and status 2.
 #[test]
-fn check_config_checks_the_oci_interface_of_a_build_node() {
+fn check_config_checks_the_oci_interface_of_a_cache_node() {
     let files = Files::new("bin-check-oci-cache");
     let cache_dir = files.key.with_file_name("cache");
     let base = check_file(&files, "", "http://192.0.2.1:9300", &cache_dir);
@@ -409,7 +409,7 @@ fn check_config_checks_the_oci_interface_of_a_build_node() {
     }
 }
 
-/// A build node started by [`started`]: waited on only by events, its start line and its exit,
+/// A cache node started by [`started`]: waited on only by events, its start line and its exit,
 /// with no deadline of the test's own. A node that never prints or never exits is ended by
 /// nextest's slow-timeout (`.config/nextest.toml`), and the guard stops the process.
 struct Started {
@@ -481,7 +481,7 @@ async fn readyz(client: &Client, addr: &str) -> String {
     answer.unwrap().text().await.unwrap()
 }
 
-/// Asserts that of two build nodes started on one cache directory the second is read-only while
+/// Asserts that of two cache nodes started on one cache directory the second is read-only while
 /// the first runs, and that once the first is killed (SIGKILL: no drain, and no code of its own
 /// runs on the way out) the second takes the lock by itself: it empties `.stage/` and discards a
 /// sidecar the first left without its data file (the middle of a publish), counted as discarded,
@@ -491,7 +491,7 @@ async fn readyz(client: &Client, addr: &str) -> String {
 /// removes, or a process id written in it), which leaves the second read-only for good after the
 /// first crashed, and a take that keeps what the first left half done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_second_build_node_takes_the_lock_when_the_first_is_killed() {
+async fn a_second_cache_node_takes_the_lock_when_the_first_is_killed() {
     let fake = FakeS3::start().await;
     let upstream = fake.store(Capabilities {
         conditional_put: true,

@@ -681,7 +681,7 @@ fn the_new_instance_serves_read_only_until_it_takes_the_released_cache_lock() {
     assert_eq!(readyz(&fake), "ready read-write");
 }
 
-/// Asserts that a hand-over whose new instance opens its cache for 65 looks (as a build node's
+/// Asserts that a hand-over whose new instance opens its cache for 65 looks (as a cache node's
 /// read-only open of 493589 objects took 65 s), while the old instance answers `/readyz` and the
 /// build gauge with the previous version, cuts over: the new instance serves the target version,
 /// the old one drains, `swapped` is recorded, and the wait took 65 looks and the probe 3. Catches

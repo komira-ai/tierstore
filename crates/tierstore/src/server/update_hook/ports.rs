@@ -260,7 +260,7 @@ pub trait Launchd {
     ) -> Result<(), PortError>;
 
     /// Sends the process of the job `label` SIGUSR2 (`launchctl kill SIGUSR2 system/<label>`): a
-    /// build node of a release that lists `handoff-exec-v1` then hands over to the next image of
+    /// cache node of a release that lists `handoff-exec-v1` then hands over to the next image of
     /// its program, keeping its pid and its job. Returns once launchd has taken the signal; what
     /// the process does with it is seen on the public port.
     ///
