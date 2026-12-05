@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use support::provider::FakeProvider;
 use tierstore_blackbox::during::calls::{Answer, Marker, Op};
+use tierstore_blackbox::during::load::PACE;
 use tierstore_blackbox::during::{Loads as _, Plan};
 use tierstore_blackbox::live::{Live, NodeCommand, Setup, Tuning};
 use tierstore_blackbox::rig::Rig as _;
@@ -117,6 +118,11 @@ async fn the_live_load_runs_through_a_killed_hand_over() {
         placer: Some(tree.clone()),
         handles: 2,
     };
+    // Before the load: nothing to hold, no marks, no calls.
+    live.load_pause(true);
+    live.load_pause(false);
+    assert_eq!(live.marks(), Vec::new());
+    assert_eq!(live.load_stop(), Vec::new());
     provider.answer_next_of("Prepare", Status::unavailable("busy"));
     provider.answer_next_of("Mount", Status::unavailable("busy"));
     live.load_start(&plan).unwrap();
@@ -154,6 +160,8 @@ async fn the_live_load_runs_through_a_killed_hand_over() {
     };
     until(|| released() >= 2).await;
     live.load_pause(true);
+    // The lanes and the placer look at the hold a few times; nothing asserted depends on how often.
+    tokio::time::sleep(PACE * 5).await;
     live.load_pause(false);
     let calls = live.load_stop();
     assert_eq!(live.load_stop(), Vec::new());
@@ -202,4 +210,37 @@ async fn the_live_load_runs_through_a_killed_hand_over() {
 
     live.stop().await.unwrap();
     provider.stop().await;
+}
+
+/// Asserts that a kill in a hand-over whose new instance does not give way fails once the rig's
+/// wait for one instance is over, naming the instances that run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kill_after_which_two_instances_run_fails() {
+    let (dir, _) = scratch("during-two");
+    let mountpoint = dir.path().join("fs");
+    std::fs::create_dir_all(&mountpoint).unwrap();
+    let mut short = setup(dir.path());
+    short.handover_wait = Duration::from_secs(1);
+    let mut live = Live::start(short, stand_in()).await.unwrap();
+    let plan = Plan {
+        lanes: 1,
+        root: mountpoint,
+        held: Vec::new(),
+        cold: None,
+        put: None,
+        placer: None,
+        handles: 0,
+    };
+    live.load_start(&plan).unwrap();
+    live.begin_hand_over().await.unwrap();
+    assert_eq!(
+        live.kill_in_hand_over().await.unwrap_err(),
+        "2 instance(s) run 1s after tierstore-a was killed in the hand-over, not one"
+    );
+    let calls = live.load_stop();
+    assert!(calls.iter().all(|call| call.op == Op::Root), "{calls:?}");
+    for unit in ['a', 'b'] {
+        std::fs::write(dir.path().join(format!("exit-{unit}")), b"").unwrap();
+    }
+    live.stop().await.unwrap();
 }

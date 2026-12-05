@@ -219,7 +219,7 @@ impl Steps {
             Kind::Root => (Op::Root, Step::Stat(self.root.clone())),
             Kind::Placed => {
                 let newest = placed.len().min(NEWEST);
-                let at = placed.get(placed.len().checked_sub(1 + k % newest.max(1))?)?;
+                let at = &placed[placed.len().checked_sub(1 + k % newest.max(1))?];
                 (Op::Placed, Step::Stat(at.clone()))
             }
             Kind::Lookup => {
@@ -375,12 +375,12 @@ impl Load {
         // The lanes still in a call are left to the kernel: their handles are dropped, which
         // detaches them.
         drop(lanes);
+        // The flight's lock is taken first and held, as a lane holds it while it moves its call
+        // to the calls: a call is in one of the two, never in neither.
+        let mut flight = locked(&self.shared.flight);
         let mut calls = std::mem::take(&mut *locked(&self.shared.calls));
-        calls.extend(
-            locked(&self.shared.flight)
-                .iter_mut()
-                .filter_map(Option::take),
-        );
+        calls.extend(flight.iter_mut().filter_map(Option::take));
+        drop(flight);
         calls.sort_by_key(|call| (call.start, call.lane));
         calls
     }
@@ -416,13 +416,17 @@ fn run_lane(
         locked(&shared.flight)[lane] = Some(call);
         let answer = target.run(&step);
         let end = clock.elapsed();
+        // After a put's write that failed there is no file to commit: the next call writes again.
+        let skip = usize::from(op == Op::PutWrite && answer != Answer::Done);
+        let mut flight = locked(&shared.flight);
         // None when the load's stop took the call as not answered, after its grace.
-        let taken = locked(&shared.flight)[lane].take();
+        let taken = flight[lane].take();
         locked(&shared.calls).extend(taken.map(|call| Call {
             done: Some((end, answer)),
             ..call
         }));
-        k += 1;
+        drop(flight);
+        k += 1 + skip;
         std::thread::sleep(PACE);
     }
 }

@@ -11,6 +11,8 @@ use crate::during::judge::ENOENT;
 #[derive(Default)]
 struct Fake {
     block: Option<Step>,
+    /// A write fails with EIO.
+    refuse_writes: bool,
     state: Mutex<(Vec<Step>, bool)>,
     changed: Condvar,
 }
@@ -45,6 +47,9 @@ impl Target for Fake {
         self.changed.notify_all();
         while self.block.as_ref() == Some(step) && !state.1 {
             state = self.changed.wait(state).unwrap();
+        }
+        if self.refuse_writes && matches!(step, Step::Write(..)) {
+            return Answer::Errno(5);
         }
         Answer::Done
     }
@@ -372,4 +377,45 @@ fn a_held_load_calls_no_more_and_a_late_call_is_returned_unanswered() {
     assert_eq!(calls[0].what, "");
     fake.open();
     assert_eq!(load.stop(Duration::from_secs(60)), Vec::new());
+}
+
+/// Asserts that a lane of puts whose write failed writes again, and never commits a file it did
+/// not write.
+#[test]
+fn a_failed_put_write_is_not_committed() {
+    let dir = Path::new("/m");
+    let plan = Plan {
+        held: Vec::new(),
+        put: Some(dir.join("put")),
+        ..plan(dir, 2)
+    };
+    let fake = Arc::new(Fake {
+        refuse_writes: true,
+        ..Fake::default()
+    });
+    let target: Arc<dyn Target> = fake.clone();
+    let load = Load::start(&plan, target, Stopwatch::start());
+    let mut seen = fake.wait_for(1);
+    while seen
+        .iter()
+        .filter(|step| matches!(step, Step::Write(..)))
+        .count()
+        < 3
+    {
+        seen = fake.wait_for(seen.len() + 1);
+    }
+    let calls = load.stop(Duration::from_secs(60));
+    assert!(
+        !seen.iter().any(|step| matches!(step, Step::Rename(..))),
+        "{seen:?}"
+    );
+    let writes: Vec<&Call> = calls.iter().filter(|call| call.lane == 1).collect();
+    assert!(writes.len() >= 3, "{writes:?}");
+    for call in writes {
+        assert_eq!(call.op, Op::PutWrite);
+        assert_eq!(
+            call.done.as_ref().map(|done| &done.1),
+            Some(&Answer::Errno(5))
+        );
+    }
 }

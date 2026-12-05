@@ -175,6 +175,14 @@ async fn requests_left_waiting_fail() {
         assert!(has(&out, &left), "{left}: {:?}", out.failures);
     }
 
+    // In fuse-stalled the stalled reads stay parked until their fills time out: the count has
+    // the node's fs.fetch_timeout before it.
+    let mut model = Model::healthy();
+    model.load.waiting = 2;
+    let out = run_small(Case::FuseStalled, &mut model).await;
+    let left = "hand-over 1: 2 request(s) of the mount's connection still waited for an answer 25s after it";
+    assert!(has(&out, left), "{:?}", out.failures);
+
     let mut model = Model::healthy();
     model.load.gauge_fails = true;
     let out = run_small(Case::FuseWays, &mut model).await;

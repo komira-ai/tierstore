@@ -8,7 +8,8 @@
 //! the new instance's `ack` to the old one's `bye`, and not only after it; a handle opened before
 //! the switch reads the same bytes after it; and no request the old instance read is left without
 //! an answer: the kernel's count of the connection's waiting requests is 0 within
-//! [`WAITING_WITHIN`] of `bye`, with the load held.
+//! [`WAITING_WITHIN`] of `bye` (in `fuse-stalled`, whose stalled reads stay parked until their
+//! fills time out, within the node's `fs.fetch_timeout` and that), with the load held.
 //!
 //! Each case starts the node as the two units `tierstore@a` and `tierstore@b`, fills its cache
 //! (trees of many files, each held mounted for the load, and many trees of one file each, read and
@@ -256,11 +257,12 @@ async fn switches<R: Rig + Loads>(
             .map(|how| (how.name().to_owned(), how))
             .collect(),
     };
+    let within = waiting_within(scenario, p);
     for (label, how) in ways {
         let window = match (scenario, how) {
-            (Scenario::LostReply, _) => lost_reply(rig, p, out, &label).await?,
-            (_, Switch::HandOver) => hand_over(rig, p, out, &label).await,
-            _ => other(rig, p, out, &label, how).await,
+            (Scenario::LostReply, _) => lost_reply(rig, p, out, &label, within).await?,
+            (_, Switch::HandOver) => hand_over(rig, p, out, &label, within).await,
+            _ => other(rig, p, out, &label, how, within).await,
         };
         match window {
             Ok(window) => windows.push(window),
@@ -289,6 +291,7 @@ async fn hand_over<R: Rig + Loads>(
     p: &Params,
     out: &mut Outcome,
     label: &str,
+    within: Duration,
 ) -> Result<Window, String> {
     let begin = rig.now();
     let said = rig.begin_hand_over().await?;
@@ -299,14 +302,14 @@ async fn hand_over<R: Rig + Loads>(
         }
         if !counted && let Some(bye) = first_mark(rig, Marker::Bye, begin) {
             counted = true;
-            drained(rig, p, out, label, bye).await;
+            drained(rig, p, out, label, bye, within).await;
         }
         rig.pause(p.probe).await;
     };
     let ended = ended?;
     let end = rig.now();
     if !counted {
-        drained(rig, p, out, label, end).await;
+        drained(rig, p, out, label, end, within).await;
     }
     out.note(format!("{label}: {said}; {ended}"));
     Ok(Window::new(label.to_owned(), Switch::HandOver, begin, end))
@@ -319,6 +322,7 @@ async fn lost_reply<R: Rig + Loads>(
     p: &Params,
     out: &mut Outcome,
     label: &str,
+    within: Duration,
 ) -> Result<Result<Window, String>, String> {
     let begin = rig.now();
     if let Err(why) = rig.begin_hand_over().await {
@@ -347,7 +351,7 @@ async fn lost_reply<R: Rig + Loads>(
         Err(why) => return Ok(Err(why)),
     };
     let end = rig.now();
-    drained(rig, p, out, label, end).await;
+    drained(rig, p, out, label, end, within).await;
     out.note(format!("{label}: {said}"));
     let mut window = Window::new(label.to_owned(), Switch::HandOver, begin, end);
     window.killed = true;
@@ -362,19 +366,31 @@ async fn other<R: Rig + Loads>(
     out: &mut Outcome,
     label: &str,
     how: Switch,
+    within: Duration,
 ) -> Result<Window, String> {
     let begin = rig.now();
     let said = rig.switch(how).await?;
     let end = rig.now();
     if how.keeps_the_mount() {
-        drained(rig, p, out, label, end).await;
+        drained(rig, p, out, label, end, within).await;
     }
     out.note(format!("{label}: {said}"));
     Ok(Window::new(label.to_owned(), how, begin, end))
 }
 
+/// How soon the count of waiting requests must be 0 after a switch of `scenario`:
+/// [`WAITING_WITHIN`], and in `fuse-stalled`, whose stalled reads stay parked in the node until
+/// their fills time out, the node's `fs.fetch_timeout` before it.
+fn waiting_within(scenario: Scenario, p: &Params) -> Duration {
+    if scenario == Scenario::Stalled {
+        p.cold_fetch_timeout.saturating_add(WAITING_WITHIN)
+    } else {
+        WAITING_WITHIN
+    }
+}
+
 /// With the load held, waits until the kernel's count of the connection's waiting requests is 0,
-/// at most until [`WAITING_WITHIN`] after `from`; then lets the load go on. A count that stays
+/// at most until `within` after `from` ([`waiting_within`]); then lets the load go on. A count that stays
 /// above 0, or cannot be read, fails the case.
 async fn drained<R: Rig + Loads>(
     rig: &mut R,
@@ -382,15 +398,16 @@ async fn drained<R: Rig + Loads>(
     out: &mut Outcome,
     label: &str,
     from: Duration,
+    within: Duration,
 ) {
     rig.load_pause(true);
     let counted = loop {
         let waited = rig.now().saturating_sub(from);
         match rig.waiting() {
             Ok(0) => break Ok(waited),
-            Ok(left) if waited >= WAITING_WITHIN => {
+            Ok(left) if waited >= within => {
                 break Err(format!(
-                    "{left} request(s) of the mount's connection still waited for an answer {WAITING_WITHIN:?} after it"
+                    "{left} request(s) of the mount's connection still waited for an answer {within:?} after it"
                 ));
             }
             Ok(_) => {}
