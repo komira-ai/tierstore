@@ -16,7 +16,7 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::{Request, StatusCode};
 use tierstore_entry::inproc::InProcStore;
 use tierstore_fetch_api::clock::ManualClock;
-use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
+use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
 use tierstore_fetch_api::fake::{FakeObject, FakeUpstream};
 use tierstore_fetch_api::ids::PackKey;
 use tierstore_fetch_api::upstream::Location;
