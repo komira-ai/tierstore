@@ -7,9 +7,12 @@
 
 use std::time::Duration;
 
+use objstore_s3::s3::fake::Serving;
+
 use super::during_model::ENOTCONN;
 use super::model::{Model, unavailable};
 use super::*;
+use crate::during::Plan;
 use crate::during::judge::EIO;
 
 /// The numbers of the tests: few and small trees, and one lane of each kind.
@@ -332,12 +335,12 @@ async fn a_step_that_cannot_be_done_is_said() {
     }
 
     let mut model = Model::healthy();
+    // The stall is armed before the load starts: its failure ends the case there, with no load
+    // to stop and no stall to end.
     model.rig_fails = Some("serve_as");
     let out = run_small(Case::FuseStalled, &mut model).await;
-    assert_eq!(
-        out.failures,
-        vec!["serve_as failed".to_owned(), "serve_as failed".to_owned()]
-    );
+    assert_eq!(out.failures, vec!["the rig: serve_as failed".to_owned()]);
+    assert!(!model.calls.contains(&"load start".to_owned()));
 
     let p = Params {
         load_file_bytes: 0,
@@ -415,4 +418,27 @@ async fn the_stalled_tree_is_asked_for_again_and_a_refused_release_is_noted() {
         out.failures,
         vec!["the rig: the stalled tree: Mount: Unavailable: busy".to_owned()]
     );
+}
+
+/// Asserts that a stall armed after the load began reading the stalled tree holds none of its
+/// reads, as a node whose first read filled the tree's one-cell pack answers the rest from its
+/// cache: the case arms the stall before it starts the load (it passes above).
+#[tokio::test]
+async fn a_stall_armed_after_the_load_reads_the_tree_holds_nothing() {
+    let mut model = Model::healthy();
+    let tree = Tree::new("cold", 8, 64).unwrap();
+    let plan = Plan {
+        lanes: 9,
+        root: PathBuf::from("/m"),
+        held: Vec::new(),
+        cold: Some((PathBuf::from("/m/cold"), tree.clone())),
+        put: None,
+        placer: None,
+        handles: 0,
+    };
+    model.load_start(&plan).unwrap();
+    let prefix = tree.objects()[0].0.clone();
+    model.serve_as(Serving::Stalled { prefix }).await.unwrap();
+    assert!(model.stall_unreached);
+    assert_eq!(model.stalled().await.unwrap(), 0);
 }

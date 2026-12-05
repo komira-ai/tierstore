@@ -392,6 +392,11 @@ impl Rig for Model {
         if serving == Serving::All {
             self.heap = 0;
         }
+        // A stall armed after the load began reading the stalled tree finds its pack, one cell,
+        // filled by the first read: it holds none of the node's reads.
+        if matches!(serving, Serving::Stalled { .. }) && self.load.reads_cold() {
+            self.stall_unreached = true;
+        }
         if !(self.failing_sticks && serving == Serving::All) {
             self.serving = serving;
         }

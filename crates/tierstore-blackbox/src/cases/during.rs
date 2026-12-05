@@ -114,9 +114,15 @@ pub(super) async fn run<R: Rig + Loads>(
         placer: set.held.first().map(|h| h.tree.clone()),
         handles: p.handles,
     };
+    // The stall is armed before the load starts: the load's first read of the cold tree would
+    // otherwise fill its pack, one cell, and leave no read for the stall to hold.
+    let armed = match &set.cold {
+        Some(cold) => Some(stall(rig, &cold.tree).await?),
+        None => None,
+    };
     rig.load_start(&plan)?;
-    let stalled = match &set.cold {
-        Some(cold) => stall(rig, p, &cold.tree).await,
+    let stalled = match armed {
+        Some(before) => held_read(rig, p, before).await,
         None => Ok(()),
     };
     let mut windows = Vec::new();
@@ -220,12 +226,17 @@ async fn placed<R: Rig>(
     }
 }
 
-/// Has the upstream hold every read of the pack of `tree`, and waits until it holds one of the
-/// node's: a read of the load parked in the node.
-async fn stall<R: Rig>(rig: &mut R, p: &Params, tree: &Tree) -> Result<(), String> {
+/// Has the upstream hold every read of the pack of `tree`: the reads it held before.
+async fn stall<R: Rig>(rig: &mut R, tree: &Tree) -> Result<u64, String> {
     let before = rig.stalled().await?;
     let prefix = tree.objects()[0].0.clone();
     rig.serve_as(Serving::Stalled { prefix }).await?;
+    Ok(before)
+}
+
+/// Waits until the upstream holds a read past the `before` it held at the stall's start: a read
+/// of the load parked in the node.
+async fn held_read<R: Rig>(rig: &mut R, p: &Params, before: u64) -> Result<(), String> {
     let until = rig.now() + p.tree_wait;
     while rig.stalled().await? <= before {
         if rig.now() >= until {
