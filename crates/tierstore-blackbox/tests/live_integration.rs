@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use objstore_s3::s3::fake::Serving;
 use support::provider::FakeProvider;
-use tierstore_blackbox::live::{Live, NodeCommand, Setup};
+use tierstore_blackbox::live::{Live, NodeCommand, Setup, Tuning};
 use tierstore_blackbox::metrics::Gauges;
 use tierstore_blackbox::provider::{Code, source};
 use tierstore_blackbox::rig::Rig as _;
@@ -85,6 +85,7 @@ fn setup(dir: &Path, small_disk: Option<PathBuf>) -> Setup {
         socket_wait: Duration::from_secs(30),
         switching: false,
         handover_wait: Duration::from_secs(30),
+        tuning: Tuning::default(),
     }
 }
 

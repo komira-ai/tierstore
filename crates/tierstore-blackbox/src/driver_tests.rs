@@ -77,7 +77,7 @@ fn flags_the_cases_cannot_run_with_are_refused() {
     let refused = args(&["--case", "t9"]).unwrap_err().to_string();
     assert!(
         refused.contains(
-            "no case \"t9\"; the cases: start-without-fs, t1-cycles, t2-placements, t3-stall, restart, upstream-errors, disk-full, switch"
+            "no case \"t9\"; the cases: start-without-fs, t1-cycles, t2-placements, t3-stall, restart, upstream-errors, disk-full, fuse-handover, fuse-stalled, fuse-lost-reply, fuse-ways, switch"
         ),
         "{refused}"
     );
@@ -383,4 +383,124 @@ fn the_entry_with_the_programs_own_error_runs_the_command() {
     assert_eq!(code, ExitCode::SUCCESS);
     assert!(args.contains(&OsString::from("/root")), "{args:?}");
     assert_eq!(args.last(), Some(&OsString::from("--in-namespace")));
+}
+
+/// Asserts that a run given the root alone reads its cases and flags from the file beside the
+/// program (one per line, blank lines skipped) before the root; that the file is not read when
+/// more than the root is given or the program's path is not known; that a missing file leaves the
+/// root alone; and that a file that cannot be read is said and refused with status 2.
+#[test]
+fn a_root_alone_takes_its_flags_from_the_file_beside_the_driver() {
+    let dir = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "blackbox-args-file");
+    let exe = dir.path().join("tierstore-blackbox");
+    let root = OsString::from("/root");
+    let none = with_args_file(vec![root.clone()], &Ok(exe.clone())).unwrap();
+    assert_eq!(none, vec![root.clone()]);
+
+    std::fs::write(
+        dir.path().join(ARGS_FILE),
+        "--case\nfuse-handover\n\n--fs-threads\n64\n",
+    )
+    .unwrap();
+    let argv = vec![OsString::from("tierstore-blackbox"), root.clone()];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (args, given) = parse(argv, &Ok(exe.clone()), &mut out, &mut err).unwrap();
+    let want: Vec<OsString> = ["--case", "fuse-handover", "--fs-threads", "64", "/root"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    assert_eq!(given, want);
+    assert_eq!(args.cases().unwrap(), vec![Case::FuseHandOver]);
+    assert_eq!(args.params().fs_threads, 64);
+    assert_eq!(args.root, Some(PathBuf::from("/root")));
+
+    let two = vec![OsString::from("--case"), OsString::from("switch")];
+    assert_eq!(with_args_file(two.clone(), &Ok(exe.clone())).unwrap(), two);
+    let unknown = Err(std::io::Error::other("gone"));
+    assert_eq!(
+        with_args_file(vec![root.clone()], &unknown).unwrap(),
+        vec![root.clone()]
+    );
+
+    let blocked = dir.path().join("blocked");
+    std::fs::create_dir_all(blocked.join(ARGS_FILE)).unwrap();
+    let argv = vec![OsString::from("tierstore-blackbox"), root];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let refused = parse(
+        argv,
+        &Ok(blocked.join("tierstore-blackbox")),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(refused.err(), Some(ExitCode::from(2)));
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        format!(
+            "tierstore-blackbox: {}: Is a directory (os error 21)\n",
+            blocked.join(ARGS_FILE).display()
+        )
+    );
+    assert!(out.is_empty());
+}
+
+/// Asserts that refused flags are said on standard error with clap's status 2, and that `--help`
+/// is said on standard output with status 0; an empty command line parses as no program.
+#[test]
+fn refused_flags_and_help_are_said_where_clap_says_them() {
+    let exe = Err(std::io::Error::other("gone"));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let argv = vec![
+        OsString::from("tierstore-blackbox"),
+        OsString::from("--nope"),
+    ];
+    assert_eq!(
+        parse(argv, &exe, &mut out, &mut err).err(),
+        Some(ExitCode::from(2))
+    );
+    assert!(out.is_empty());
+    assert!(String::from_utf8(err).unwrap().contains("--nope"));
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let argv = vec![
+        OsString::from("tierstore-blackbox"),
+        OsString::from("--help"),
+    ];
+    assert_eq!(
+        parse(argv, &exe, &mut out, &mut err).err(),
+        Some(ExitCode::SUCCESS)
+    );
+    assert!(err.is_empty());
+    assert!(String::from_utf8(out).unwrap().contains("fuse-lost-reply"));
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert!(parse(Vec::new(), &exe, &mut out, &mut err).is_err());
+}
+
+/// Asserts the tuning of each case's node: the node's defaults but for the fuse cases, which have
+/// the fs threads of the params and the put interface, and, for the two that stall the upstream,
+/// the fill's timeout of the params and trees whose first Mount reads no file.
+#[test]
+fn the_fuse_cases_tune_their_node() {
+    let mut params = Params::defaults();
+    params.fs_threads = 64;
+    assert_eq!(tuning(Case::Switch, &params), Tuning::default());
+    let handover = tuning(Case::FuseHandOver, &params);
+    assert_eq!(
+        handover,
+        Tuning {
+            fs_threads: Some(64),
+            fetch_timeout: None,
+            put: true,
+            lazy_trees: false,
+        }
+    );
+    assert_eq!(tuning(Case::FuseWays, &params), handover);
+    let stalled = Tuning {
+        fs_threads: Some(64),
+        fetch_timeout: Some(params.cold_fetch_timeout),
+        put: true,
+        lazy_trees: true,
+    };
+    assert_eq!(tuning(Case::FuseStalled, &params), stalled);
+    assert_eq!(tuning(Case::FuseLostReply, &params), stalled);
 }

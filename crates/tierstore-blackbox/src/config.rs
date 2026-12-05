@@ -13,6 +13,7 @@
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The most bytes of a Unix socket's path that every system tierstore runs on binds.
 pub(crate) const MOST_SOCKET_PATH: usize = 103;
@@ -51,6 +52,21 @@ impl Paths {
     }
 }
 
+/// The keys of a node file that the cases of the mount during an update set (`crate::during`); each
+/// the node's default when it is none or false.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tuning {
+    /// `fs.threads`: the node's threads that serve the mount's parked requests.
+    pub fs_threads: Option<u32>,
+    /// `fs.fetch_timeout`: how long a parked request waits for its fill.
+    pub fetch_timeout: Option<Duration>,
+    /// The `fs` interface's put directory (`[interface.params.put]`), under the prefix `cas/b/`,
+    /// its stage in the case's directory.
+    pub put: bool,
+    /// `trees.prepare_prefetch = "none"`: a Prepare reads none of the tree's files.
+    pub lazy_trees: bool,
+}
+
 /// What a node file says beyond its paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Node {
@@ -78,6 +94,8 @@ pub(crate) struct Node {
     /// The user and group the mount is owned by and served to: the rig's own.
     pub uid: u32,
     pub gid: u32,
+    /// The keys the cases of the mount during an update set.
+    pub tuning: Tuning,
 }
 
 impl Node {
@@ -100,13 +118,35 @@ mountpoint   = "{mountpoint}"
 runtime_dir  = "{dir}/fsrun"
 client_group = "{gid}"
 owner        = "{uid}:{gid}"
-"#,
+{fs_tuning}"#,
             socket = paths.socket.display(),
             mountpoint = paths.mountpoint.display(),
             dir = paths.dir.display(),
             uid = self.uid,
             gid = self.gid,
+            fs_tuning = self.fs_tuning(paths),
         )
+    }
+
+    /// The keys of the `fs` interface the tuning sets, each line with its newline, and the put
+    /// directory's table when it has one.
+    fn fs_tuning(&self, paths: &Paths) -> String {
+        let tuning = &self.tuning;
+        let lines = [
+            tuning.fs_threads.map(|n| format!("threads      = {n}")),
+            (tuning.fetch_timeout).map(|t| format!("fetch_timeout = \"{}ms\"", t.as_millis())),
+            tuning.put.then(|| {
+                format!(
+                    "[interface.params.put]\nenabled   = true\nprefixes  = [\"cas/b/\"]\nstage_dir = \"{}/put-stage\"",
+                    paths.dir.display()
+                )
+            }),
+        ];
+        lines
+            .into_iter()
+            .flatten()
+            .map(|l| format!("{l}\n"))
+            .collect()
     }
 
     /// The lines of `[local_cache]` a bench adds, each with its newline: none for a case's node.
@@ -171,8 +211,14 @@ cache  = true
             upstream = self.upstream,
             tuning = self.cache_tuning(),
         );
-        if let Some(most) = self.max_placements {
-            text.push_str(&format!("\n[trees]\nmax_placements = {most}\n"));
+        let trees = [
+            self.max_placements
+                .map(|most| format!("max_placements = {most}")),
+            (self.tuning.lazy_trees).then(|| "prepare_prefetch = \"none\"".to_owned()),
+        ];
+        let trees: Vec<String> = trees.into_iter().flatten().collect();
+        if !trees.is_empty() {
+            text.push_str(&format!("\n[trees]\n{}\n", trees.join("\n")));
         }
         text
     }

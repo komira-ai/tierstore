@@ -27,7 +27,9 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 
 use crate::clock::Stopwatch;
+pub use crate::config::Tuning;
 use crate::config::{FRONT_KEY, Node, Paths, free_port};
+use crate::during::calls::Marker;
 use crate::manager::{self, Manager};
 use crate::metrics::Gauges;
 use crate::os::{self, OsError, Process};
@@ -83,6 +85,8 @@ pub struct Setup {
     /// How long the live unit of a hand-over may take to exit by itself once the other serves
     /// ([`HANDOVER_WAIT`] in a run of the driver).
     pub handover_wait: Duration,
+    /// The keys of the node file the cases of the mount during an update set.
+    pub tuning: Tuning,
 }
 
 /// One of the two units a node runs as: its process, when it runs, and its manager, when the rig
@@ -151,6 +155,8 @@ pub struct Live {
     /// what came of the other instance's start.
     handing: Option<(Duration, String)>,
     clock: Stopwatch,
+    /// The load on the mount and the reading of the units' logs (`crate::during::Loads`).
+    during: loads::State,
 }
 
 impl Live {
@@ -190,6 +196,7 @@ impl Live {
             handoff: setup.switching,
             uid: rustix::process::getuid().as_raw(),
             gid: rustix::process::getgid().as_raw(),
+            tuning: setup.tuning.clone(),
         };
         let file = node.write(&paths)?;
         let units = [
@@ -214,6 +221,7 @@ impl Live {
             handover_wait: setup.handover_wait,
             handing: None,
             clock,
+            during: loads::State::default(),
         };
         live.start_node().await?;
         Ok(live)
@@ -371,6 +379,9 @@ impl Live {
             }
         };
         let waited = self.clock.elapsed().saturating_sub(since);
+        if ended.is_some() {
+            self.during.mark(self.units[live].letter, Marker::Exit);
+        }
         let status = match ended {
             None if waited < self.handover_wait => return None,
             None => Err(format!(
@@ -771,6 +782,9 @@ impl Rig for Live {
         upstream.map(drop).map_err(|e| e.to_string())
     }
 }
+
+#[path = "live_during.rs"]
+mod loads;
 
 #[cfg(test)]
 #[path = "live_tests.rs"]

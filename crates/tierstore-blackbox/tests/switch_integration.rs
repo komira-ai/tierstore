@@ -23,7 +23,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
-use tierstore_blackbox::live::{Live, NodeCommand, Setup};
+use tierstore_blackbox::live::{Live, NodeCommand, Setup, Tuning};
 use tierstore_blackbox::rig::{Rig as _, Switch};
 use tierstore_testkit::dir::TestDir;
 
@@ -74,6 +74,7 @@ fn setup(dir: &Path) -> Setup {
         socket_wait: Duration::from_secs(30),
         switching: true,
         handover_wait: Duration::from_secs(30),
+        tuning: Tuning::default(),
     }
 }
 
