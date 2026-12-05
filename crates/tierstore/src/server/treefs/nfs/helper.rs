@@ -44,6 +44,12 @@ const ANSWER: &str = "ran ";
 /// How much longer than the command's limit and [`REAP_WAIT`] the node waits for the answer.
 const ANSWER_SLACK: Duration = Duration::from_secs(5);
 
+/// How long a helper let go has to exit by itself, at the end of its input, before it is killed.
+const END_WAIT: Duration = Duration::from_secs(5);
+
+/// How often the let-go of a helper looks whether it has exited.
+const END_LOOK_EVERY: Duration = Duration::from_millis(10);
+
 /// A command to run: the program and its arguments, and its limit.
 #[derive(Debug, Serialize, Deserialize)]
 struct Request {
@@ -225,12 +231,28 @@ impl Helper {
 }
 
 impl Helper {
-    /// Ends the helper: its input closed, and killed, so that the wait does not depend on its
-    /// input's end reaching it (a program started meanwhile may hold a copy of the pipe's end until
-    /// it executes). How it ended. No command is in flight: the runner's lock is held for a
+    /// Ends the helper: its input closed, then up to [`END_WAIT`] for it to exit by itself, as it
+    /// does at the end of its input; killed only if it has not by then. A helper killed while it
+    /// exits leaves what it writes at its exit half written (the coverage profile of an
+    /// instrumented build). The wait is bounded because the input's end may not reach the helper:
+    /// a program started meanwhile holds a copy of the pipe's end until it executes, and one that
+    /// never does keeps it. How it ended. No command is in flight: the runner's lock is held for a
     /// command's whole run.
     fn end(&mut self) -> std::io::Result<ExitStatus> {
+        self.end_within(END_WAIT)
+    }
+
+    /// [`Helper::end`], with `wait` for the helper to exit by itself.
+    fn end_within(&mut self, wait: Duration) -> std::io::Result<ExitStatus> {
         drop(self.input.take());
+        let mut waited = Duration::ZERO;
+        while waited < wait {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            std::thread::sleep(END_LOOK_EVERY);
+            waited = waited.saturating_add(END_LOOK_EVERY);
+        }
         let _ = self.child.kill();
         self.child.wait()
     }

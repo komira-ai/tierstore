@@ -81,6 +81,19 @@ fn answers_without_an_error_number() {
     }
 }
 
+/// A helper that reads its input to the end and then does not exit.
+#[test]
+#[ignore = "a helper of the tests of the runner, which start it with its marker; it never exits by itself"]
+fn outlives_its_input() {
+    as_a_helper_only();
+    for line in std::io::BufRead::lines(std::io::stdin().lock()) {
+        line.unwrap();
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
 /// A helper that answers nothing.
 #[test]
 #[ignore = "a helper of the tests of the runner, which start it with its marker; it reads its standard input to the end"]
@@ -265,6 +278,17 @@ fn a_helper_let_go_ends_by_itself_at_the_end_of_its_input() {
     let mut helper = system.helper.lock().unwrap().take().unwrap();
     let ended = helper.end().unwrap();
     assert_eq!(ended.code(), Some(0), "{ended:?}");
+}
+
+/// Asserts that a helper let go that has not exited at the end of the let-go's wait is killed,
+/// so that a stop or a hand-over never waits on a helper for good: here one that does not exit
+/// at the end of its input, with no wait.
+#[test]
+fn a_helper_let_go_that_does_not_exit_is_killed() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let mut helper = Helper::start(Program::Tests("outlives_its_input")).unwrap();
+    let ended = helper.end_within(Duration::ZERO).unwrap();
+    assert_eq!(ended.signal(), Some(9), "{ended:?}");
 }
 
 /// Asserts that a helper's answer of a failure is the runner's error: the system's error, by its
