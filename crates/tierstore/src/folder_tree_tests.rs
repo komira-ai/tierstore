@@ -780,6 +780,6 @@ fn a_golden_folder_has_a_fixed_id() {
     let tree = tree(&dir);
     assert_eq!(
         tree.id.to_string(),
-        "0000000000000000000000000000000000000000000000000000000000000000"
+        "b8790c8c832e922b24ba5bac77b9bd5e21419db14338044a3be46322056e11e5"
     );
 }
