@@ -9,7 +9,8 @@
 //! the upstream the node is pointed at ([`fake_main`]). The modules the tests of this crate drive
 //! with those programs are public: [`os`] (a process the rig starts and stops, its memory, a full
 //! disk), [`provider`] (a client of the provider's socket), [`rig`] (what a case asks of a node),
-//! [`live`] (that rig over a running node and its upstream), [`tree`] (a tree as a CAS service
+//! [`live`] (that rig over a running node and its upstream), [`during`] (a load on the mount while
+//! the node is switched, and its judge), [`tree`] (a tree as a CAS service
 //! writes it) and [`metrics`].
 //! Everything else is the driver's own.
 //!
@@ -28,6 +29,8 @@ mod clock;
 mod config;
 #[cfg(target_os = "linux")]
 mod driver;
+#[cfg(target_os = "linux")]
+pub mod during;
 #[cfg(target_os = "linux")]
 mod fake;
 mod http;

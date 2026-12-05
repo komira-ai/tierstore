@@ -15,7 +15,7 @@ use super::passes::{Targets, run_all};
 use super::procfs;
 use super::sample::Probes;
 use crate::driver::budget_mib;
-use crate::live::{Live, NodeCommand, Setup, front_store};
+use crate::live::{Live, NodeCommand, Setup, Tuning, front_store};
 use crate::os;
 use crate::rig::Rig as _;
 
@@ -107,6 +107,7 @@ pub async fn run(
         socket_wait: Duration::ZERO,
         switching: false,
         handover_wait: Duration::ZERO,
+        tuning: Tuning::default(),
     };
     let live = Live::start(setup, node).await?;
     let ran = pass_through(&live, programs, args, plan, size, &cuts, out).await;

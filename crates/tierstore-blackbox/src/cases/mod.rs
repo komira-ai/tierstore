@@ -16,6 +16,10 @@
 //!   (unavailable, never a refusal), the memory stays bounded, and the trees come after.
 //! - [`Case::Disk`]: the disk of the cache full: each answer is a success or a refusal with its
 //!   reason, nothing reads wrong, the node lives on, and a tree comes once the disk has room.
+//! - [`Case::FuseHandOver`], [`Case::FuseStalled`], [`Case::FuseLostReply`], [`Case::FuseWays`]:
+//!   tierstore switched while lanes call on its mount (`during`): every request is answered within
+//!   a bound of its arrival during the switch, a handle opened before reads after it, and no
+//!   request is left waiting.
 //! - [`Case::Switch`]: tierstore switched to another process by each way an update, a restart, a
 //!   crash or hostkeeper's force switches it: a job that reads through the mount afterwards gets
 //!   its tree, or `/readyz` says the node is not ready; never an error of the mount behind a 200.
@@ -29,12 +33,14 @@ use std::time::Duration;
 
 use tierstore_trees_api::provider::v1::Source;
 
+use crate::during::Loads;
 use crate::provider::{Code, Refusal, source};
 use crate::rig::Rig;
 use crate::tree::{Tree, TreeFault};
 
 mod cycles;
 mod disk;
+mod during;
 mod errors;
 mod nofs;
 mod placements;
@@ -55,12 +61,16 @@ pub(crate) enum Case {
     Restart,
     Errors,
     Disk,
+    FuseHandOver,
+    FuseStalled,
+    FuseLostReply,
+    FuseWays,
     Switch,
 }
 
 impl Case {
     /// Every case, in the order the driver runs them.
-    pub(crate) const ALL: [Case; 8] = [
+    pub(crate) const ALL: [Case; 12] = [
         Case::NoFs,
         Case::Cycles,
         Case::Placements,
@@ -68,6 +78,10 @@ impl Case {
         Case::Restart,
         Case::Errors,
         Case::Disk,
+        Case::FuseHandOver,
+        Case::FuseStalled,
+        Case::FuseLostReply,
+        Case::FuseWays,
         Case::Switch,
     ];
 
@@ -81,6 +95,10 @@ impl Case {
             Case::Restart => "restart",
             Case::Errors => "upstream-errors",
             Case::Disk => "disk-full",
+            Case::FuseHandOver => "fuse-handover",
+            Case::FuseStalled => "fuse-stalled",
+            Case::FuseLostReply => "fuse-lost-reply",
+            Case::FuseWays => "fuse-ways",
             Case::Switch => "switch",
         }
     }
@@ -89,6 +107,28 @@ impl Case {
     /// `/dev/fuse` and a right to mount; `start-without-fs` alone has none.
     pub(crate) fn mounts(self) -> bool {
         self != Case::NoFs
+    }
+
+    /// The case of the mount during an update this case is, if it is one (`during`).
+    pub(crate) fn during(self) -> Option<during::Scenario> {
+        match self {
+            Case::FuseHandOver => Some(during::Scenario::HandOver),
+            Case::FuseStalled => Some(during::Scenario::Stalled),
+            Case::FuseLostReply => Some(during::Scenario::LostReply),
+            Case::FuseWays => Some(during::Scenario::Ways),
+            _ => None,
+        }
+    }
+
+    /// Whether the node runs as the two units of a switch.
+    pub(crate) fn switches(self) -> bool {
+        self == Case::Switch || self.during().is_some()
+    }
+
+    /// Whether the case stalls the fills of a tree (`fuse-stalled`, `fuse-lost-reply`): its node
+    /// file sets `fs.fetch_timeout` and has trees prepared without their files read.
+    pub(crate) fn stalls(self) -> bool {
+        self.during().is_some_and(during::Scenario::stalls)
     }
 
     /// The case named `name`.
@@ -143,6 +183,21 @@ pub(crate) struct Params {
     pub disk_cycles: usize,
     pub disk_files: usize,
     pub disk_file_bytes: usize,
+    /// The cases of the mount during an update (`during`): the node's `fs.threads`; the lanes of
+    /// the load; the trees it holds mounted and reads, their files and the bytes of each; the
+    /// handles it opens before the switches; the hand-overs of `fuse-handover` and
+    /// `fuse-stalled`; how long the load runs before the first switch and after each; and the
+    /// stalled tree's files and the node's `fs.fetch_timeout` while it stalls.
+    pub fs_threads: u32,
+    pub load_lanes: usize,
+    pub load_trees: usize,
+    pub load_files: usize,
+    pub load_file_bytes: usize,
+    pub handles: usize,
+    pub handovers: usize,
+    pub between: Duration,
+    pub cold_files: usize,
+    pub cold_fetch_timeout: Duration,
 }
 
 impl Params {
@@ -178,6 +233,16 @@ impl Params {
             disk_cycles: 5,
             disk_files: 64,
             disk_file_bytes: 64 << 10,
+            fs_threads: 16,
+            load_lanes: 64,
+            load_trees: 8,
+            load_files: 32_768,
+            load_file_bytes: 64,
+            handles: 64,
+            handovers: 3,
+            between: Duration::from_secs(5),
+            cold_files: 64,
+            cold_fetch_timeout: Duration::from_secs(20),
         }
     }
 }
@@ -206,7 +271,7 @@ impl Outcome {
 
 /// Runs `case` on `rig`: its outcome, with a failure of the rig itself as a failure of the case,
 /// and a node that no longer runs at its end as another.
-pub(crate) async fn run<R: Rig>(case: Case, rig: &mut R, params: &Params) -> Outcome {
+pub(crate) async fn run<R: Rig + Loads>(case: Case, rig: &mut R, params: &Params) -> Outcome {
     let mut out = Outcome::default();
     let ran = match case {
         Case::NoFs => nofs::run(rig, params, &mut out).await,
@@ -216,6 +281,12 @@ pub(crate) async fn run<R: Rig>(case: Case, rig: &mut R, params: &Params) -> Out
         Case::Restart => restart::run(rig, params, &mut out).await,
         Case::Errors => errors::run(rig, params, &mut out).await,
         Case::Disk => disk::run(rig, params, &mut out).await,
+        Case::FuseHandOver => during::run(rig, params, &mut out, during::Scenario::HandOver).await,
+        Case::FuseStalled => during::run(rig, params, &mut out, during::Scenario::Stalled).await,
+        Case::FuseLostReply => {
+            during::run(rig, params, &mut out, during::Scenario::LostReply).await
+        }
+        Case::FuseWays => during::run(rig, params, &mut out, during::Scenario::Ways).await,
         Case::Switch => switch::run(rig, params, &mut out).await,
     };
     if let Err(why) = ran {
@@ -413,6 +484,10 @@ fn waits(refusal: &Refusal) -> bool {
     refusal.code == Code::Unavailable && !refusal.message.is_empty()
 }
 
+#[cfg(test)]
+mod during_model;
+#[cfg(test)]
+mod during_tests;
 #[cfg(test)]
 pub(crate) mod model;
 #[cfg(test)]

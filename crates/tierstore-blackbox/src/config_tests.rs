@@ -19,6 +19,7 @@ fn node(cache: &Path) -> Node {
         handoff: false,
         uid: 1000,
         gid: 1001,
+        tuning: Tuning::default(),
     }
 }
 
@@ -83,6 +84,46 @@ fn a_case_that_sets_max_placements_gets_a_trees_table() {
     assert!(
         node.text(&paths)
             .ends_with("cache  = true\n\n[trees]\nmax_placements = 64\n")
+    );
+}
+
+/// Asserts the keys a fuse case's tuning adds: the fs threads and the fill's timeout among the
+/// `fs` interface's params, its put directory's table after them, and trees whose Prepare reads
+/// no file in the `[trees]` table, after `max_placements` when the case sets that too.
+#[test]
+fn a_tuned_node_has_its_fs_keys_its_put_table_and_lazy_trees() {
+    let paths = Paths::of(Path::new("/s/f"));
+    let mut node = node(Path::new("/s/f/cache"));
+    node.tuning = Tuning {
+        fs_threads: Some(64),
+        fetch_timeout: Some(std::time::Duration::from_secs(20)),
+        put: true,
+        lazy_trees: true,
+    };
+    let text = node.text(&paths);
+    assert!(
+        text.contains(
+            r#"owner        = "1000:1001"
+threads      = 64
+fetch_timeout = "20000ms"
+[interface.params.put]
+enabled   = true
+prefixes  = ["cas/b/"]
+stage_dir = "/s/f/put-stage"
+
+[server]"#
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("cache  = true\n\n[trees]\nprepare_prefetch = \"none\"\n"),
+        "{text}"
+    );
+    node.max_placements = Some(64);
+    assert!(
+        node.text(&paths).ends_with(
+            "cache  = true\n\n[trees]\nmax_placements = 64\nprepare_prefetch = \"none\"\n"
+        )
     );
 }
 

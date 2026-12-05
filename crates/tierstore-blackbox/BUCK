@@ -83,7 +83,7 @@ blackbox_test(
     driver = ":heap_bench_driver",
 )
 
-# The driver of `:switch`: the same two programs, the one case `switch` (`--case switch`, then the root the runner appends).
+# The driver of `:switch`: the same two programs, the one case `switch` (`--case switch`, written beside the driver for the root the runner gives).
 blackbox_driver(
     name = "switch_driver",
     bins = ":bin",
@@ -113,6 +113,68 @@ blackbox_test(
     ],
     devices = ["fuse"],
     driver = ":switch_driver",
+)
+
+# The drivers of the mount during an update (README.md, "The mount during an update"): the four cases `fuse-handover`, `fuse-stalled`, `fuse-lost-reply`
+# and `fuse-ways`, with the node's fs.threads at 16 and at 64.
+blackbox_driver(
+    name = "fuse_driver",
+    bins = ":bin",
+    cases = [
+        "fuse-handover",
+        "fuse-lost-reply",
+        "fuse-stalled",
+        "fuse-ways",
+    ],
+)
+
+blackbox_driver(
+    name = "fuse_driver_64",
+    bins = ":bin",
+    cases = [
+        "fuse-handover",
+        "fuse-lost-reply",
+        "fuse-stalled",
+        "fuse-ways",
+    ],
+    flags = ["--fs-threads", "64"],
+)
+
+# The mount during an update, under load: every request on the mount answered within the contract's bound through a hand-over, a hand-over with a
+# stalled upstream, a hand-over whose old instance is killed after its ack, and each way a host switches the node; and no request left waiting
+# after each. The node is `crates/tierstore-node` built from this commit (`:tierstore_node_deb`), at fs.threads 16 (`fuse_during_update`) and 64
+# (`fuse_during_update_64`); `fuse_during_update_released` runs the same against the latest release's .deb (v0.3.244), the code before the
+# fixes of the hand-over. Like `:switch`, each needs /dev/fuse in the job (`devices = ["fuse"]`), which the farm does not yet pass, so they
+# are red on the farm for that reason until it does, and in no workflow (they have no labels). Run by hand with `buck2 test` of each.
+blackbox_test(
+    name = "fuse_during_update",
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [":tierstore_node_deb"],
+    devices = ["fuse"],
+    driver = ":fuse_driver",
+)
+
+blackbox_test(
+    name = "fuse_during_update_64",
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [":tierstore_node_deb"],
+    devices = ["fuse"],
+    driver = ":fuse_driver_64",
+)
+
+blackbox_test(
+    name = "fuse_during_update_released",
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [
+        {
+            "url": "https://github.com/komira-ai/tierstore/releases/download/v0.3.244/tierstore_0.3.244_amd64.deb",
+            "sha256": "e69e8efbfef8c461aa5cf9be2721140871bd6e509b4384d0c73bf5be79ff4fea",
+            "size": 9385434,
+            "candidate": "tierstore",
+        },
+    ],
+    devices = ["fuse"],
+    driver = ":fuse_driver",
 )
 
 # The release's macOS build as a black-box test on a farm Mac (`buck2 test`; README.md, "The Mac check"): the release's macOS tarball (`tierstore`)
