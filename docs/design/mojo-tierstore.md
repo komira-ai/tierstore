@@ -490,9 +490,10 @@ A node may switch to a Mojo release only when that release passes all of these, 
 
 1. **The black-box suite** (`crates/tierstore-blackbox`), every case, against the Mojo binary. The driver already takes
    the binary as a flag (`--tierstore <binary>`, `src/driver.rs`), so no driver change is needed for this item.
-2. **A two-binary switch case.** The `switch` case runs units `a` and `b` from one binary (`src/manager.rs`). Step T17
-   adds `--tierstore-from` and `--tierstore-to`. The case then switches Rust to Mojo and Mojo to Rust on the same cache
-   directory and the same node file: by restart first (section 5.4, item 3), and by hand-over after step T20.
+2. **A two-binary switch case.** The `switch` case runs units `a` and `b` (`src/manager.rs`). With `--tierstore-from`
+   and `--tierstore-to` (step T17, `src/driver.rs`) unit `a` runs the first binary and unit `b` the second, on the same
+   cache directory and the same node file; a run with the two flags the other way round switches back. The case then
+   switches Rust to Mojo and Mojo to Rust: by restart first (section 5.4, item 3), and by hand-over after step T20.
 3. **The object-store suite against the S3 front:** the Rust `objstore-conformance` runner, pointed at the Mojo front.
 4. **`--check-config`** with the Mojo binary, as `crates/tierstore/tests/live_configs.rs` runs it: the files moved onto a
    scratch directory, with fixture key files and the host's own owner ids. `linux-build-node.toml` and
