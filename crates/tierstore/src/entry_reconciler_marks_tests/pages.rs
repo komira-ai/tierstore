@@ -256,15 +256,14 @@ async fn a_finished_gone_marker_takes_the_key_out_of_the_tally() {
 }
 
 /// Asserts the tally's rule for a deleted key: the size counted for it (by the copies since the
-/// last listing, else by the listing) comes off the figure, behind a listing in progress as the
-/// bytes that listing will end without, otherwise as the bytes that shrank; a key neither counted
+/// last listing, else by the listing) comes off the figure, while a listing runs as the bytes that
+/// listing will end without, otherwise as the bytes that shrank; a key neither counted
 /// takes nothing off, and the lagging keys of vanished markers are forgotten.
 #[test]
 fn the_tally_takes_a_deleted_key_off_the_figure_once() {
     use crate::entry_reconciler::usage::Tally;
     let tally = Tally::default();
-    tally.start(100);
-    tally.reach(Some("m"));
+    tally.start(100, std::collections::BTreeSet::new());
     tally.listed("a", 30, 150);
     tally.deleted("a");
     tally.deleted("a");
@@ -276,8 +275,7 @@ fn the_tally_takes_a_deleted_key_off_the_figure_once() {
     tally.deleted("b");
     assert_eq!(tally.take_landed(), (7, 7));
 
-    tally.start(0);
-    tally.reach(Some("m"));
+    tally.start(0, std::collections::BTreeSet::new());
     tally.copied("c", 9, 150);
     assert_eq!(tally.finish(), (9, 0));
     tally.deleted("c");

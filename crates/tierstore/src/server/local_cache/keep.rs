@@ -58,7 +58,7 @@
 //!   the cleanup's `drop_entry` may remove the entry of a fill of the same key that a reader
 //!   started and finished after the abandonment, which costs that reader's next read a trip to
 //!   the upstream (a lost entry, never stale data: the cleanup removes files, it adds none).
-//! - A key named by its content (`cas/l/<sha256>`) is hashed as the body passes, whether or not
+//! - A key named by its content (`<prefix>l/<sha256>`) is hashed as the body passes, whether or not
 //!   it is copied. The check is made when the declared length has passed, in place of the chunk
 //!   that completes the body, or when the body ends: a body that does not hash to the name ends
 //!   the stream with [`Error::BadDigest`], so that the upstream, which stores nothing of a body

@@ -87,9 +87,23 @@ endpoints        = [
     "http://192.0.2.5:9300",
     "http://192.0.2.6:9300",
 ]
-# A key of the storage nodes that may read cas/ and write cas/b/: the put ingest's objects.
+# A key of the storage nodes that may read cas/ and .tierstore/ and write cas/b/: the put ingest's
+# objects.
 credentials_file = "/usr/local/tierstore/etc/upstream-write.key"
 
+# The objects under cas/: the put ingest's (cas/b/), and the other objects of cas/ this Mac reads.
 [[policy]]
 prefix = "cas/"
 cache  = true
+
+# The folder tierstore stores its trees in by the content hash of their bytes
+# (crates/tierstore/docs/configuration.md, `[content_addressed]`): a private folder for a new
+# install, kept by the cache. A file without the table means "cas/", the folder of the Macs
+# installed before it.
+[[policy]]
+prefix = ".tierstore/"
+cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
