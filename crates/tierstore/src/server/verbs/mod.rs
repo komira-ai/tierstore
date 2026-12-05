@@ -9,7 +9,12 @@
 //! tierstore attachments --config <node file>
 //! tierstore fs [...]
 //! tierstore gc legacy --config <file> [--apply]
+//! tierstore command-helper
 //! ```
+//!
+//! `command-helper` is the node's own, not an operator's: the process that runs the commands of
+//! the mount of the `fs` interface for a node on macOS (`treefs/nfs/helper.rs`), reading requests
+//! on its standard input until it ends.
 //!
 //! `attachments` ([`attachments`]) lists the attachments of the virtual build file system, asking
 //! the control socket of the `fs` interface of the node's file; it serves nothing. `fs` ([`fs`]) is
@@ -42,6 +47,7 @@ use clap::{Args, CommandFactory, Parser};
 use super::cli::{S3Flags, check_conditional_delete, open_tier, parse_duration};
 use super::config_tier::{SourceName, SourceSetting};
 use super::config_tuning::S3Client;
+use super::treefs::command_helper;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::update_hook;
 use crate::{Backend, SystemClock, TokioSleeper};
@@ -291,6 +297,7 @@ pub(super) fn answer(args: &[OsString]) -> Option<ExitCode> {
         Some(ENTRIES) => Some(entries::run(args, &mut out, &mut err, &SystemClock)),
         Some(ATTACHMENTS) => Some(attachments::run(args, &mut out, &mut err)),
         Some(FS) => Some(fs::run(args, &mut out, &mut err)),
+        Some(command_helper::VERB) => Some(command_helper::main()),
         Some(gc_legacy::VERB) => Some(gc_legacy::run(args, &mut out, &mut err)),
         _ => None,
     }

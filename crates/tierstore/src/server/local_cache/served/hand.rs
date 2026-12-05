@@ -2,10 +2,12 @@
 //! section 3.2): the packs this instance no longer uses become the successor's to open.
 //!
 //! Each instance has its own entry store over the node's one `packs-v2/`, and a store holds the
-//! `flock` of every entry it opened for as long as it has the entry, which, unless the evictor
-//! removes it, is until the process exits. The instance taken over from lives on while it drains
-//! (up to its drain deadline), so the successor's open of a pack it once opened (the `open-pack`
-//! of a tree's session) would fail on the lock, and be refused, until then.
+//! `flock` of every entry it opened for as long as it has the entry: until the evictor removes
+//! it, or a pass of the evictor's loop lets go of it among the least recently used entries nothing
+//! uses past the bound of open entries (`KEEP_OPEN` in `large/stack.rs`). The instance taken over
+//! from lives on while it drains (up to its drain deadline), so the successor's open of a pack it
+//! once opened (the `open-pack` of a tree's session) would fail on the lock, and be refused, until
+//! then.
 //!
 //! So, at `ready` (`LocalCache::hand_writes`), once the successor has the node's mount and the
 //! mount provider's socket, and this instance serves no tree any more:
@@ -118,6 +120,23 @@ impl ServedTrees {
                 tracing::warn!(
                     "tierstore: hand-off: the new cache let go of its unused entries, one of \
                      whose journals was not folded (its next open replays it): {why}"
+                );
+                0
+            }
+        }
+    }
+
+    /// Lets the store go of the entries nothing uses past `keep` open entries, least recently used
+    /// first ([`tierstore_entry::inproc::InProcStore::let_go_unused_past`]), as every pass of the
+    /// evictor's loop does before the hand-over (`large/stack.rs`): how many. Blocks for the
+    /// closes' file work, a fold of each entry's journal.
+    pub(in crate::server) fn let_go_past(&self, keep: usize) -> usize {
+        match self.store.let_go_unused_past(keep) {
+            Ok(count) => count,
+            Err(why) => {
+                tracing::warn!(
+                    "tierstore: the cache let go of its unused entries past {keep}, one of whose \
+                     journals was not folded (its next open replays it): {why}"
                 );
                 0
             }

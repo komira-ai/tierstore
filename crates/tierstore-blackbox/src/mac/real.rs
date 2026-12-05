@@ -4,6 +4,8 @@
 
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -14,7 +16,8 @@ use std::time::Duration;
 
 use hyper::Method;
 use objstore_s3::s3::fake::FakeS3;
-use rustix::process::{Pid, kill_process};
+use rustix::io::fcntl_dupfd_cloexec;
+use rustix::process::{Pid, Resource, Rlimit, getrlimit, kill_process, setrlimit};
 
 use super::{Asked, Exit, Mac, Ran, Reads, Signal, Started};
 use crate::clock::Stopwatch;
@@ -36,6 +39,32 @@ pub(crate) struct RealMac {
     node: Option<Child>,
     /// The readers of the trees, while they read.
     readers: Option<Readers>,
+    /// The connections [`Mac::hold_connections`] holds.
+    held: Vec<OwnedFd>,
+}
+
+/// The soft limit of descriptors the check raises its own to, as far as its hard limit lets it,
+/// before it starts the node, which takes it over (the launchd job of the package gives the node
+/// a million, `NumberOfFiles`): room for the connections the check holds, at numbers of
+/// [`HELD_FROM`] and above, and for the node's descriptors of them.
+pub(super) const FILES: u64 = 32768;
+
+/// The lowest number of a descriptor of a held connection: macOS's `OPEN_MAX`, from which it
+/// refuses a program's descriptors (`posix_spawn_file_actions_adddup2`), so that the check's own
+/// programs are started with the low numbers the held connections leave free.
+pub(super) const HELD_FROM: i32 = 10240;
+
+/// The bound on the connect of one held connection.
+const CONNECT_WITHIN: Duration = Duration::from_secs(10);
+
+/// The descriptor limit `was` raised to [`FILES`], as far as its hard limit lets it; a soft
+/// limit above that, or none, is kept.
+pub(super) fn raised(was: Rlimit) -> Rlimit {
+    let want = was.maximum.map_or(FILES, |most| most.min(FILES));
+    Rlimit {
+        current: was.current.map(|now| now.max(want)),
+        maximum: was.maximum,
+    }
 }
 
 /// The pause of a reader after a pass that failed, so that a reader of a mount that is gone does
@@ -99,6 +128,8 @@ impl RealMac {
             .build()
             .map_err(|why| format!("the runtime: {why}"))?;
         let upstream = runtime.block_on(FakeS3::start());
+        // A limit that cannot be raised is said by the step that needs it: its connections fail.
+        let _ = setrlimit(Resource::Nofile, raised(getrlimit(Resource::Nofile)));
         Ok(Self {
             runtime,
             upstream,
@@ -106,6 +137,7 @@ impl RealMac {
             provider: None,
             node: None,
             readers: None,
+            held: Vec::new(),
         })
     }
 
@@ -387,6 +419,31 @@ impl Mac for RealMac {
         };
         readers.stop.store(true, Ordering::SeqCst);
         readers.reads()
+    }
+
+    fn hold_connections(&mut self, address: &str, count: usize) -> Result<(), String> {
+        self.held.clear();
+        let to: SocketAddr = address
+            .parse()
+            .map_err(|why| format!("the address {address}: {why}"))?;
+        let mut held = Vec::with_capacity(count);
+        for n in 1..=count {
+            let fault = |why: &dyn std::fmt::Display| {
+                format!(
+                    "connection {n} of {count} to {address}: {why} (the soft limit of the check's descriptors is {:?})",
+                    getrlimit(Resource::Nofile).current
+                )
+            };
+            let stream =
+                TcpStream::connect_timeout(&to, CONNECT_WITHIN).map_err(|why| fault(&why))?;
+            held.push(fcntl_dupfd_cloexec(&stream, HELD_FROM).map_err(|why| fault(&why))?);
+        }
+        self.held = held;
+        Ok(())
+    }
+
+    fn let_go_connections(&mut self) {
+        self.held.clear();
     }
 
     fn now(&self) -> Duration {

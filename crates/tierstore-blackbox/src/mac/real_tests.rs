@@ -439,3 +439,82 @@ fn a_tail_is_the_last_lines() {
     assert_eq!(mac.tail(&path, 20), ["one", "two", "three"]);
     assert!(mac.tail(&dir.path().join("none"), 2).is_empty());
 }
+
+/// Asserts the check's descriptor limit: raised to [`FILES`] as far as the hard limit lets it,
+/// a higher soft limit (or none) kept, and the hard limit never changed.
+#[test]
+fn the_descriptor_limit_is_raised_as_far_as_the_hard_limit_lets_it() {
+    let limit = |current, maximum| Rlimit { current, maximum };
+    let both = |rlimit: Rlimit| (rlimit.current, rlimit.maximum);
+    assert_eq!(both(raised(limit(Some(256), None))), (Some(FILES), None));
+    assert_eq!(
+        both(raised(limit(Some(256), Some(20_000)))),
+        (Some(20_000), Some(20_000))
+    );
+    assert_eq!(
+        both(raised(limit(Some(65_536), Some(1_048_576)))),
+        (Some(65_536), Some(1_048_576))
+    );
+    assert_eq!(both(raised(limit(None, None))), (None, None));
+}
+
+/// Asserts that the connections held are open to the service, each at a descriptor numbered
+/// 10240 or more, so that the check's own programs are started with numbers below it; that a
+/// program still runs while they are held; and that letting them go closes them. Catches held
+/// connections at the lowest free numbers, which would make every program the check starts
+/// fail on macOS as the node's did.
+#[test]
+fn connections_are_held_above_10240_and_let_go() {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    let mut mac = mac();
+    let hard = getrlimit(Resource::Nofile).maximum;
+    assert!(
+        hard.is_none_or(|most| most > 10_250),
+        "the hard limit of descriptors, {hard:?}, leaves no room above 10240: raise it where the test runs"
+    );
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = service.local_addr().unwrap().to_string();
+    mac.hold_connections(&address, 3).unwrap();
+    assert_eq!(mac.held.len(), 3);
+    assert!(
+        mac.held.iter().all(|fd| fd.as_raw_fd() >= HELD_FROM),
+        "{:?}",
+        mac.held
+    );
+    let mut accepted: Vec<_> = (0..3).map(|_| service.accept().unwrap().0).collect();
+    let ran = mac.run("/bin/echo", &["still"]).unwrap();
+    assert_eq!(ran.stdout, "still\n");
+    mac.let_go_connections();
+    assert!(mac.held.is_empty());
+    for stream in &mut accepted {
+        let mut rest = Vec::new();
+        assert_eq!(stream.read_to_end(&mut rest).unwrap(), 0);
+    }
+}
+
+/// Asserts that connections that cannot be made are an error naming the connection, the
+/// address, why and the check's limit, with none held; and that an address that is not one is
+/// named.
+#[test]
+fn connections_that_cannot_be_made_are_named() {
+    let mut mac = mac();
+    let dead = dead_addr().to_string();
+    let refused = mac.hold_connections(&dead, 2).unwrap_err();
+    assert!(
+        refused.starts_with(&format!("connection 1 of 2 to {dead}: Connection refused")),
+        "{refused}"
+    );
+    assert!(
+        refused.ends_with(&format!(
+            "(the soft limit of the check's descriptors is {:?})",
+            getrlimit(Resource::Nofile).current
+        )),
+        "{refused}"
+    );
+    assert!(mac.held.is_empty());
+    assert_eq!(
+        mac.hold_connections("nowhere", 1).unwrap_err(),
+        "the address nowhere: invalid socket address syntax"
+    );
+}

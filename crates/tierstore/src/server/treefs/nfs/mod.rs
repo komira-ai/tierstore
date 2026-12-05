@@ -10,6 +10,8 @@
 //!   which decodes the RPCs and calls one trait, `NFSFileSystem`.
 //! - `fdcache`: the open cache files of the files read lately.
 //! - `mount`: the mount and unmount commands, behind a runner a test replaces.
+//! - `helper`: the process that runs those commands for the node (`tierstore command-helper`), so
+//!   that how many descriptors the node holds never stops a command from starting.
 //! - `run`: the start and the leave around it, which the `fs` interface starts and stops (and
 //!   which the tests drive as the loop of a process of its own).
 //! - `interface`: the front as the `fs` interface of the one process, started and stopped by the
@@ -27,6 +29,7 @@ mod error;
 mod fdcache;
 mod fs;
 mod handle;
+pub(in crate::server) mod helper;
 mod interface;
 mod mount;
 mod run;

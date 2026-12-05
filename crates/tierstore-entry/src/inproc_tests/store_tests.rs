@@ -357,6 +357,33 @@ fn a_close_that_fails_on_one_entry_still_closes_the_others_and_returns_the_error
     assert_eq!(open(&s, "b", MIB).last_use(), 77_000);
 }
 
+/// Asserts that the let-go past a bound of open entries lets go of none at or under it, of the
+/// least recently used past it (ties in the order of their packs), and never of an entry in use
+/// however old: the entries in use are kept past a bound they alone exceed.
+#[test]
+fn letting_go_past_a_bound_lets_go_of_the_least_recently_used_and_keeps_those_in_use() {
+    let dir = scratch("inproc-let-go-past");
+    let s = store(&dir, Some(BOOT));
+    for (name, at) in [("a", 3_000), ("b", 1_000), ("c", 2_000), ("d", 1_000)] {
+        open(&s, name, MIB).touch(at, 0);
+    }
+    let in_use = open(&s, "e", MIB);
+    assert_eq!(s.let_go_unused_past(5).unwrap(), 0, "none at the bound");
+    assert_eq!(s.let_go_unused_past(3).unwrap(), 2);
+    assert_eq!(s.packs(), vec![pack("a"), pack("c"), pack("e")]);
+    assert_eq!(s.let_go_unused_past(2).unwrap(), 1);
+    assert_eq!(s.packs(), vec![pack("a"), pack("e")]);
+    assert_eq!(s.let_go_unused_past(0).unwrap(), 1);
+    assert_eq!(
+        s.packs(),
+        vec![pack("e")],
+        "the entry in use is kept past the bound"
+    );
+    drop(in_use);
+    assert_eq!(s.let_go_unused_past(0).unwrap(), 1);
+    assert!(s.packs().is_empty());
+}
+
 #[test]
 fn letting_go_unlocks_the_entries_nothing_uses_and_keeps_those_in_use_until_they_are_not() {
     let dir = scratch("inproc-let-go");
