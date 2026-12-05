@@ -130,7 +130,8 @@ impl MemoryBackend {
 
     /// This bucket with content tags of 32 hex digits, the shape of the ETag of an S3 object put
     /// in one piece, so that a test can have two tiers whose tags are comparable. The tag is still
-    /// a function of the bytes, which an MD5 is not here.
+    /// a function of the bytes, which an MD5 is not here: [`Backend::tags_are_md5`] says `false`,
+    /// as an S3 Express One Zone directory bucket's does.
     #[must_use]
     pub fn with_short_tags(mut self) -> Self {
         self.short_tags = true;
@@ -220,6 +221,11 @@ impl MemoryBackend {
 
 #[async_trait]
 impl Backend for MemoryBackend {
+    /// Short tags have the form of an MD5 and are not one.
+    fn tags_are_md5(&self) -> bool {
+        !self.short_tags
+    }
+
     async fn put(&self, key: &str, body: Bytes) -> Result<(), Error> {
         self.create(key, body)
     }

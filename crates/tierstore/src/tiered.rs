@@ -88,6 +88,8 @@ mod put;
 mod read;
 #[cfg(test)]
 mod restart_tests;
+#[cfg(test)]
+mod tags_md5_tests;
 mod uploads;
 #[cfg(test)]
 mod uploads_tests;
@@ -870,6 +872,12 @@ impl Backend for Proxy {
     /// local cache (`local_cache.revalidate_after`) does not ask this: it compares the tag as well.
     fn same_version(&self, a: &Meta, b: &Meta) -> bool {
         a.size == b.size
+    }
+
+    /// The tag of an object is the tag of the tier that answers, so a tag of the form of an MD5 is
+    /// one only if both tiers' are: `false` over an S3 Express One Zone hot tier.
+    fn tags_are_md5(&self) -> bool {
+        self.inner.hot.tags_are_md5() && self.inner.cold.tags_are_md5()
     }
 
     async fn delete(&self, key: &str) -> Result<(), Error> {
