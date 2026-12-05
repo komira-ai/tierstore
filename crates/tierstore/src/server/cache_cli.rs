@@ -676,6 +676,7 @@ pub(super) async fn serve_front(
     let offer = offer.zip(fronts.handoff).map(|(offer, handoff)| {
         let offer = offer
             .with_accept_pause(listen.accept_pause)
+            .with_sessions(server.handoff_sessions())
             .with_ready_wait(handoff.wait)
             .with_lock(cache.clone());
         // The mount is offered with the sockets and the lock, to a successor that asks for it.

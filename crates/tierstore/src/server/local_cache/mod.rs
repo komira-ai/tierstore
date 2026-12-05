@@ -116,12 +116,12 @@
 //!
 //! The cache keeps its objects under `budget` bytes. Above `high_water` percent of it, and whenever the file system's
 //! free space is under `free_floor` percent, a pass ([`LocalCache::evict`]) removes the least recently used objects
-//! until the cache is down to `low_water` percent and the free space is back at the floor. The order of use is in
-//! memory, seeded at start from the files' times or loaded from the saved index (module `saved_index`), and written
-//! back to the files (`utimensat`, once per object per pass however often it was used) so that a restart keeps it. An
-//! object with more than one link is in use by another tree: it is skipped, counted, and stays charged to the budget.
-//! So is an object that a tree pins (module `pins`), counted separately. Files in `.stage/` are never evicted and are
-//! removed at start.
+//! until the cache is down to `low_water` percent and the free space is back at the floor; the count of objects is
+//! bounded the same way (module `index_bounds`). The order of use is in memory, seeded at start from the files' times
+//! or loaded from the saved index (module `saved_index`), and written back to the files (`utimensat`, once per object
+//! per pass however often it was used) so that a restart keeps it. An object with more than one link is in use by
+//! another tree: it is skipped, counted, and stays charged to the budget. So is an object that a tree pins (module
+//! `pins`), counted separately. Files in `.stage/` are never evicted and are removed at start.
 //!
 //! # The lock and read-only mode
 //!
@@ -151,6 +151,7 @@ pub(super) mod fs_bounds;
 pub(super) mod fs_holders;
 mod hold;
 mod index;
+mod index_bounds;
 mod ingest_gauges;
 mod keep;
 pub mod large;
@@ -178,6 +179,7 @@ mod stream;
 mod tee;
 pub(super) mod tree_lists;
 pub mod trees;
+mod upstream_answers;
 mod write;
 
 #[cfg(test)]
@@ -525,6 +527,12 @@ pub(super) struct Inner {
     preparations: Arc<preparations::Preparations>,
     /// The size of the put ingest's queue (`ingest_gauges`).
     ingest_gauges: Arc<ingest_gauges::IngestGauges>,
+    /// The bytes the tree store's trees of records hold (`trees::budget`).
+    record_budget: trees::RecordBudget,
+    /// The bounds of the index and what its batches have held (`index_bounds`).
+    index_bounds: index_bounds::IndexBounds,
+    /// The slots of the descents of trees the node runs, and what they hold (`source/tree_fill`).
+    tree_fills: source::TreeFills,
     /// Whether a pass of the eviction is running.
     evicting: AtomicBool,
     /// Whether this cache may write to its directory, and the lock that says so.
@@ -650,6 +658,9 @@ impl LocalCache {
             queued_reads: Arc::default(),
             preparations: Arc::default(),
             ingest_gauges: Arc::default(),
+            record_budget: trees::RecordBudget::default(),
+            index_bounds: index_bounds::IndexBounds::default(),
+            tree_fills: source::TreeFills::default(),
             evicting: AtomicBool::new(false),
             hold: Hold::new(standing, opened.snapshot),
             large: std::sync::OnceLock::new(),

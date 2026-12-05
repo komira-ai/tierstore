@@ -936,14 +936,20 @@ impl Inner {
         })
     }
 
-    /// Runs a pass of the eviction if the cache is above its high water mark.
+    /// Runs a pass of the eviction if the cache is above its high water mark, in bytes or in
+    /// objects (`index_bounds`).
     #[expect(
         clippy::expect_used,
         reason = "a blocking task's panic is a bug, passed on"
     )]
     pub(super) async fn relieve(self: &Arc<Self>) {
-        let held = locked(&self.index).bytes();
-        if held > percent_of(self.config.budget, self.config.high_water) {
+        let (held, objects) = {
+            let index = locked(&self.index);
+            (index.bytes(), index.len() + index.partials.len())
+        };
+        let (high, low) = (self.config.high_water, self.config.low_water);
+        let over_count = self.index_bounds.objects_need(objects, high, low) > 0;
+        if over_count || held > percent_of(self.config.budget, high) {
             let inner = Arc::clone(self);
             let pass = crate::blocking::work(move || inner.evict_pass());
             pass.await.expect("a pass does not panic");
