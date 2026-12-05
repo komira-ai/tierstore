@@ -44,6 +44,8 @@ fn the_numbers_are_the_plans_unless_a_flag_sets_them() {
         "64",
         "--errors-secs",
         "5",
+        "--handover-trees",
+        "12",
         "--sample-secs",
         "2",
     ])
@@ -61,6 +63,7 @@ fn the_numbers_are_the_plans_unless_a_flag_sets_them() {
             stall_files: 100,
             memory_bound: 64 << 20,
             errors_for: Duration::from_secs(5),
+            handover_trees: 12,
             sample: Duration::from_secs(2),
             ..Params::defaults()
         }
