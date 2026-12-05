@@ -56,6 +56,7 @@ const LOCAL_CACHE_KEYS: &[&str] = &[
     "fill_socket_concurrency",
     "fill_socket_wait",
     "put_ingest",
+    "put_ingest_prefixes",
 ];
 
 /// Whether `key` is a name some table of the file holds: the last part of a key in [`KEYS`], a

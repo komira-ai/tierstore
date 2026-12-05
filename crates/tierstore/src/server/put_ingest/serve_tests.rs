@@ -239,7 +239,8 @@ async fn a_failed_put_is_left_and_tried_again() {
 }
 
 /// Asserts that a job's directory unchanged for a day is removed with what it holds, and a build's
-/// directory left empty for as long with it, while a younger one is kept.
+/// directory left empty for as long with it, while a younger one is kept, and the prefix's own
+/// directory, as old, is kept.
 #[tokio::test]
 async fn an_abandoned_directory_is_removed() {
     let mut bench = Bench::new("ingest-abandoned");
@@ -254,6 +255,10 @@ async fn an_abandoned_directory_is_removed() {
     bench.start().await;
     assert!(!dir.exists());
     assert!(!bench.root.join("cas/b/b1").exists());
+    assert!(
+        bench.root.join("cas/b").is_dir(),
+        "the prefix's directory is kept"
+    );
     bench.clock.set(0);
     let young = bench.job("b2", "n2");
     bench.wait(|report| *report == Report::Scanned).await;
@@ -359,4 +364,118 @@ async fn a_build_node_with_the_key_ingests_while_it_serves() {
     assert_eq!(drained, Drained { abandoned: 0 });
     let got = memory.get("cas/b/b1/n1/pack", None).await.unwrap();
     assert_eq!(got.to_vec(), bytes);
+}
+
+/// The bytes the prefix tests commit.
+const PREFIXED: &[u8] = b"committed under a configured prefix";
+
+/// Serves a build node whose file names the root `put` beside its cache and
+/// `local_cache.put_ingest_prefixes = [<prefixes>]`; makes, under the root, a job's directory
+/// `data/in/old` last changed at the epoch (the first scan removes it, which says the watcher is in
+/// place) and whatever `before` makes; then commits [`PREFIXED`] as `pack` in the directory `dir`
+/// under the root, waits for its file to be removed, and stops the node. The node's upstream, the
+/// root and the node (whose scratch directory, the root's, goes when it is dropped) are given back.
+async fn serve_prefixed(
+    name: &str,
+    prefixes: &str,
+    dir: &str,
+    before: impl FnOnce(&std::path::Path),
+) -> (Arc<MemoryBackend>, std::path::PathBuf, Node) {
+    let node = Node::new(name);
+    let root = node.cache_dir().with_file_name("put");
+    let local = format!(
+        "write_through = true\nput_ingest = \"{}\"\nput_ingest_prefixes = [{prefixes}]",
+        root.display()
+    );
+    let settings = node.settings("", &local);
+    let memory = Arc::new(MemoryBackend::new());
+    let upstream: Arc<dyn Backend> = Arc::new(FaultyBackend::new(memory.clone()));
+    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let old = root.join("data/in/old");
+    std::fs::create_dir_all(&old).unwrap();
+    set_epoch(&old);
+    before(&root);
+    let dir = root.join(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let staged = dir.join(format!("pack.sha256-{}.part", sha(PREFIXED)));
+    std::fs::write(&staged, PREFIXED).unwrap();
+    let pack = dir.join("pack");
+    let work = |_| async {
+        wait_until("the first scan removes the old directory", || !old.exists()).await;
+        std::fs::rename(&staged, &pack).unwrap();
+        wait_until("the pack is stored and its file removed", || !pack.exists()).await;
+    };
+    let drained = serving(&settings, upstream, disk, work).await.unwrap();
+    assert_eq!(drained, Drained { abandoned: 0 });
+    (memory, root, node)
+}
+
+/// Sets the time the directory `dir` was last changed to the epoch.
+fn set_epoch(dir: &std::path::Path) {
+    let epoch = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    std::fs::File::open(dir)
+        .unwrap()
+        .set_modified(epoch)
+        .unwrap();
+}
+
+/// Asserts that a build node whose file names `local_cache.put_ingest_prefixes = ["data/in/"]`
+/// ingests a put directory three directories below that prefix, `data/in/x/y/z`, which is no
+/// `cas/b/<build>/<nonce>`: the pack committed there is stored as `data/in/x/y/z/pack` with its
+/// bytes, and its file is removed.
+#[tokio::test]
+async fn a_put_directory_three_below_a_configured_prefix_is_ingested() {
+    let (memory, _, _node) = serve_prefixed(
+        "ingest-prefix-deep",
+        "\"data/in/\"",
+        "data/in/x/y/z",
+        |_| {},
+    )
+    .await;
+    let got = memory.get("data/in/x/y/z/pack", None).await.unwrap();
+    assert_eq!(got.to_vec(), PREFIXED);
+}
+
+/// Asserts that a build node whose file names `local_cache.put_ingest_prefixes = ["data/in/"]`
+/// leaves alone a job's directory `cas/b/b1/n1` outside that prefix, though it holds a committed
+/// `pack` with its declaration beside it and was last changed at the epoch: nothing is stored
+/// under `cas/b/`, and the directory and both files are still there once a pack committed under
+/// the prefix has been stored.
+#[tokio::test]
+async fn a_put_directory_outside_every_configured_prefix_is_left_alone() {
+    let bytes = b"outside the prefixes".to_vec();
+    let outside = |root: &std::path::Path| root.join("cas/b/b1/n1");
+    let (memory, root, _node) = serve_prefixed(
+        "ingest-prefix-outside",
+        "\"data/in/\"",
+        "data/in/j1",
+        |root| {
+            let dir = outside(root);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(format!("pack.sha256-{}.part", sha(&bytes))),
+                &bytes,
+            )
+            .unwrap();
+            std::fs::write(dir.join("pack"), &bytes).unwrap();
+            set_epoch(&dir);
+        },
+    )
+    .await;
+    let dir = outside(&root);
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "pack".to_owned(),
+            format!("pack.sha256-{}.part", sha(&bytes))
+        ]
+    );
+    assert!(memory.get("cas/b/b1/n1/pack", None).await.is_err());
+    let got = memory.get("data/in/j1/pack", None).await.unwrap();
+    assert_eq!(got.to_vec(), PREFIXED);
 }

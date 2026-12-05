@@ -1,17 +1,16 @@
-//! The names under the put root: where a path is (above the jobs' directories, a job's directory
-//! `cas/b/<build>/<nonce>`, or a file of one), and what a file's name says (a `.part` name, a `.part`
-//! name that declares the SHA-256 its committed name must have, or a committed name).
+//! The names under the put root: which directories are put directories, which lead to one, where a
+//! file is, and what a file's name says (a `.part` name, a `.part` name that declares the SHA-256
+//! its committed name must have, or a committed name).
+//!
+//! A put directory is what the put directory of Linux takes as one ([`PutDir`]): a directory whose
+//! path under the root, with a `/` after it, is at or under one of the configured prefixes, of at
+//! most 32 components, each a name of the put directory ([`check_component`]). A file directly in
+//! one, whose key (its path under the root) fits a key, is ingested; nothing else is.
 
-use std::fmt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use crate::TreeDigest;
-
-/// The components above a job's directory that are not the build's: `cas/b`.
-pub(super) const PREFIX: [&str; 2] = ["cas", "b"];
-
-/// The most bytes of one component (`NAME_MAX`).
-const MAX_NAME_BYTES: usize = 255;
+use crate::server::treefs::{PutDir, check_component};
 
 /// The ending of a name that is not committed.
 const PART: &str = ".part";
@@ -19,97 +18,86 @@ const PART: &str = ".part";
 /// What comes before the hex of a declared digest in a `.part` name.
 const DIGEST_MARK: &str = ".sha256-";
 
-/// Whether `name` may be one component of a key: 1 to [`MAX_NAME_BYTES`] bytes, not `.` or `..`,
-/// and no `/`, NUL, white space or control character (the rules of the put directory's names).
+/// A file of a put directory: the directory and the file's name.
+pub(super) type FileId = (PutDir, String);
+
+/// Whether `name` may be one component of a key: a name of the put directory (1 to 255 bytes, not
+/// `.` or `..`, and no `/`, NUL, white space or control character).
 pub(super) fn is_component(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name.len() <= MAX_NAME_BYTES
-        && !name
-            .chars()
-            .any(|c| c == '/' || c.is_whitespace() || c.is_control())
+    check_component(name).is_ok()
 }
 
-/// The directory of one job: `cas/b/<build>/<nonce>` under the root, each component checked.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct JobDir {
-    build: String,
-    job_name: String,
+/// The key of the file `name` of `dir`: its path under the root.
+pub(super) fn key_of((dir, name): &FileId) -> String {
+    format!("{}/{name}", dir.as_str())
 }
 
-impl JobDir {
-    /// The directory of `build` and `nonce`, or none when either is not a component.
-    pub(super) fn new(build: &str, job_name: &str) -> Option<Self> {
-        (is_component(build) && is_component(job_name)).then(|| Self {
-            build: build.to_owned(),
-            job_name: job_name.to_owned(),
-        })
-    }
-
-    /// The build's directory under the root: `cas/b/<build>`.
-    pub(super) fn build_dir(&self) -> PathBuf {
-        let [cas, b] = PREFIX;
-        [cas, b, self.build.as_str()].iter().collect()
-    }
-
-    /// The directory under the root: `cas/b/<build>/<nonce>`.
-    pub(super) fn rel(&self) -> PathBuf {
-        self.build_dir().join(&self.job_name)
-    }
-
-    /// The key of the file `name` of the directory, `cas/b/<build>/<nonce>/<name>`: at most 773
-    /// bytes, three components and the prefix, so within the 1024 bytes of an S3 key.
-    pub(super) fn key(&self, name: &str) -> String {
-        format!("{self}/{name}")
-    }
-}
-
-impl fmt::Display for JobDir {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [cas, b] = PREFIX;
-        write!(f, "{cas}/{b}/{}/{}", self.build, self.job_name)
-    }
-}
-
-/// Where a path under the root is.
+/// The prefixes the put directories under a root are at or under: what the file of the node names,
+/// each names joined by `/` and ending in `/` (checked at its load).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Place {
-    /// The root, `cas`, `cas/b` or a build's directory: the number of components (0 to 3).
-    Above(usize),
-    /// A job's directory.
-    Job(JobDir),
-    /// The file of that name in a job's directory.
-    File(JobDir, String),
-    /// Anything else: a name of the wrong shape, or a path deeper than a job's files.
-    Elsewhere,
+pub(super) struct Layout {
+    prefixes: Vec<String>,
 }
 
-/// Where the path `rel`, relative to the root, is.
-pub(super) fn place(rel: &Path) -> Place {
-    let mut parts = Vec::new();
-    for component in rel.components() {
-        let Component::Normal(name) = component else {
-            return Place::Elsewhere;
-        };
-        let Some(name) = name.to_str().filter(|name| is_component(name)) else {
-            return Place::Elsewhere;
-        };
-        parts.push(name);
+impl Layout {
+    /// The layout of `prefixes`.
+    pub(super) fn new(prefixes: &[String]) -> Self {
+        Self {
+            prefixes: prefixes.to_vec(),
+        }
     }
-    if parts.iter().zip(PREFIX).any(|(part, want)| *part != want) {
-        return Place::Elsewhere;
+
+    /// The text of the path `rel` under the root, its components joined by `/` (empty for the root
+    /// itself); none when a component is `..`, the root of the file system, or not a name.
+    fn text(rel: &Path) -> Option<String> {
+        let mut parts = Vec::new();
+        for component in rel.components() {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            parts.push(name.to_str().filter(|name| is_component(name))?);
+        }
+        Some(parts.join("/"))
     }
-    // Every part is a component already.
-    let job = || JobDir {
-        build: parts[2].to_owned(),
-        job_name: parts[3].to_owned(),
-    };
-    match parts.len() {
-        depth @ 0..=3 => Place::Above(depth),
-        4 => Place::Job(job()),
-        5 => Place::File(job(), parts[4].to_owned()),
-        _ => Place::Elsewhere,
+
+    /// Whether some prefix is under the directory of the text `text`: `text` leads to a prefix.
+    fn leads_to_prefix(&self, text: &str) -> bool {
+        let below = format!("{text}/");
+        self.prefixes
+            .iter()
+            .any(|prefix| prefix.len() > below.len() && prefix.starts_with(&below))
+    }
+
+    /// The put directory at `rel` under the root, if it is one.
+    pub(super) fn dir(&self, rel: &Path) -> Option<PutDir> {
+        let text = Self::text(rel)?;
+        PutDir::new(&text, &self.prefixes).ok()
+    }
+
+    /// Whether the directory `rel` is watched and walked: the root, a directory that leads to a
+    /// prefix, or a put directory.
+    pub(super) fn watched(&self, rel: &Path) -> bool {
+        let Some(text) = Self::text(rel) else {
+            return false;
+        };
+        text.is_empty() || self.leads_to_prefix(&text) || PutDir::new(&text, &self.prefixes).is_ok()
+    }
+
+    /// The file at `rel` under the root, if it is a name directly in a put directory whose key
+    /// fits a key.
+    pub(super) fn file(&self, rel: &Path) -> Option<FileId> {
+        let dir = self.dir(rel.parent()?)?;
+        let name = rel.file_name()?.to_str()?;
+        (is_component(name) && dir.key(name).is_ok()).then(|| (dir, name.to_owned()))
+    }
+
+    /// Whether the put directory `dir` is the directory of a prefix, or leads to one: the ingest
+    /// never removes it.
+    pub(super) fn holds_prefix(&self, dir: &PutDir) -> bool {
+        let below = format!("{}/", dir.as_str());
+        self.prefixes
+            .iter()
+            .any(|prefix| prefix.starts_with(&below))
     }
 }
 

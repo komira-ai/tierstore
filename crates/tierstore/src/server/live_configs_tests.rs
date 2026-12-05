@@ -12,6 +12,7 @@ use crate::server::config_cache::CacheSettings;
 use crate::server::config_interface::NO_FS;
 use crate::server::config_testing::DEFAULTS;
 use crate::server::config_testing::live_configs::{self, HOST};
+use crate::server::put_ingest::config::PutIngestConfig;
 use crate::server::update_hook::launchd::fs::mountpoint_of;
 
 /// The knobs of a run on the farm's accounts.
@@ -69,9 +70,10 @@ fn the_linux_file_loads_as_a_build_node_serving_its_provider_over_fuse() {
 /// Asserts that the Mac node's file loads as a build node: its `fs` interface is served over NFS
 /// on loopback, at the mount point of the file, for the farm's group and its `_tierstore` user and
 /// group (the test's own); its mount provider is served at that mount point on a socket of the
-/// run directory; its put ingest is the directory the file names; it has no put directory and no
-/// handoff. Catches a Mac file whose provider answers directories under a
-/// mount that no `fs` interface serves, and a put ingest the load drops.
+/// run directory; its put ingest is the directory the file names, under the prefix `cas/b/` that a
+/// file naming no prefixes takes; it has no put directory and no handoff. Catches a Mac file whose
+/// provider answers directories under a mount that no `fs` interface serves, a put ingest the load
+/// drops, and one that no longer ingests the jobs' `cas/b/<build>/<nonce>`.
 #[test]
 fn the_mac_file_loads_as_a_build_node_serving_its_provider_over_nfs() {
     let dir = scratch("lc-mac", &live_configs::MAC_KEYS);
@@ -92,7 +94,11 @@ fn the_mac_file_loads_as_a_build_node_serving_its_provider_over_nfs() {
     assert_eq!(provider.mountpoint, mount);
     assert_eq!(provider.socket, dir.path().join("run/provider.sock"));
     assert!(provider.served);
-    assert_eq!(node.put_ingest, Some(dir.path().join("put")));
+    let ingest = PutIngestConfig {
+        root: dir.path().join("put"),
+        prefixes: vec!["cas/b/".to_owned()],
+    };
+    assert_eq!(node.put_ingest, Some(ingest));
     assert!(node.handoff.is_none());
 }
 

@@ -788,6 +788,7 @@ const LOCAL_CACHE_KEYS: &[&str] = &[
     "fill_socket_concurrency",
     "fill_socket_wait",
     "put_ingest",
+    "put_ingest_prefixes",
     "path",
     "layout",
     "budget",
