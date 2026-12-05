@@ -25,7 +25,7 @@ use tierstore_journal::{BootId, FileKind};
 use tierstore_testkit::dir::TestDir;
 
 use super::super::testing::{FakeDisk, Quirk, Rig, wait_until};
-use super::stack::{self, Held, Stack, StackParts, overlap_budget};
+use super::stack::{self, Held, KEEP_OPEN, Stack, StackParts, overlap_budget};
 use super::testing::{
     LIMIT, MIB, build_node_file, cache_settings, generation, hot, object, pack_id,
 };
@@ -614,9 +614,6 @@ async fn after_the_hand_over_a_pass_lets_go_of_an_entry_once_it_is_not_in_use() 
     assert!(first.store().packs().is_empty());
 }
 
-/// The open entries a pass keeps when nothing uses them past it.
-const BOUND: usize = 1024;
-
 /// Asserts that a pass, with no hand-over, lets go of the entries nothing uses past the bound of
 /// the open entries, least recently used first, and keeps an entry in use however old: after
 /// more distinct packs than the bound were opened and let go of by their users, the open entries
@@ -629,7 +626,7 @@ async fn a_pass_lets_go_of_the_least_recently_used_entries_past_the_bound() {
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let upstream = holding(&[]);
     let stack = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
-    let opened = BOUND + 100;
+    let opened = KEEP_OPEN + 100;
     let packs: Vec<_> = (0..=opened)
         .map(|n| pack_id(&format!("k{n:05}"), generation(1)))
         .collect();
@@ -653,7 +650,7 @@ async fn a_pass_lets_go_of_the_least_recently_used_entries_past_the_bound() {
     let mut kept = stack.store().packs();
     kept.sort();
     let mut expected = vec![packs[0].clone()];
-    expected.extend_from_slice(&packs[opened - BOUND + 1..opened]);
+    expected.extend_from_slice(&packs[opened - KEEP_OPEN + 1..opened]);
     assert_eq!(
         kept, expected,
         "the oldest unused let go, the one in use kept"
@@ -662,13 +659,46 @@ async fn a_pass_lets_go_of_the_least_recently_used_entries_past_the_bound() {
     assert!(stack.pass().is_some());
     assert_eq!(
         stack.store().packs().len(),
-        BOUND,
+        KEEP_OPEN,
         "none let go at the bound"
     );
     drop(open(opened));
     assert!(stack.pass().is_some());
     let kept = stack.store().packs();
-    assert_eq!(kept.len(), BOUND);
+    assert_eq!(kept.len(), KEEP_OPEN);
     assert!(!kept.contains(&packs[0]), "let go once it was not in use");
     assert!(kept.contains(&packs[opened]));
+}
+
+/// Asserts that the let-go past a bound counts the entries it let go, and that an entry nothing
+/// uses whose journal cannot be folded (a directory where its new snapshot would be written) is
+/// let go all the same, as a crash leaves it, and counted as none: its data file is unlocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_let_go_past_the_bound_counts_and_lets_go_an_entry_whose_close_fails() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-bound-fail");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let upstream = holding(&[]);
+    let stack = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    let spec = |key: &str| EntrySpec {
+        pack: pack_id(key, generation(1)),
+        size: MIB,
+    };
+    drop(stack.store().open(&spec("a")).unwrap());
+    assert_eq!(stack.served().let_go_past(1), 0, "none past the bound");
+    assert_eq!(stack.served().let_go_past(0), 1);
+    drop(stack.store().open(&spec("b")).unwrap());
+    let blocker = stack
+        .store()
+        .entry(&spec("b").pack)
+        .unwrap()
+        .path(FileKind::SnapshotTemp);
+    std::fs::create_dir(&blocker).unwrap();
+    std::fs::write(blocker.join("x"), b"x").unwrap();
+    assert_eq!(
+        stack.served().let_go_past(0),
+        0,
+        "the failed close is counted as none"
+    );
+    assert!(stack.store().packs().is_empty());
+    std::fs::remove_dir_all(&blocker).unwrap();
 }
