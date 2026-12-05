@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 pub(crate) use answer::Http;
 pub use env::AwsEnv;
-pub(crate) use live::{Keys, Live, system_clock};
+pub(crate) use live::{Clock, Keys, Live, system_clock};
 
 /// The credentials requests are signed with. `Debug` never shows a secret.
 #[derive(Clone)]

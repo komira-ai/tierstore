@@ -151,7 +151,7 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::future;
 use futures::stream;
-use objstore_s3::s3::S3Store;
+use objstore_s3::s3::{OpTimes, RequestOp, S3Store};
 use objstore_s3::{
     BodyStream, KeyError, KeyPrefix, ObjectKey, ObjectStore, ObjectStoreError, PageSize,
 };
@@ -168,9 +168,11 @@ mod copy;
 mod digested;
 mod errors;
 mod list;
+mod listed;
 mod sha256;
 
 use errors::{map_error, service_code, upload_error};
+use listed::{open_of, part_of};
 
 pub use objstore_s3::Capabilities;
 pub use objstore_s3::s3::{
@@ -358,26 +360,6 @@ fn object_key(key: &str) -> Result<ObjectKey, Error> {
     })
 }
 
-/// An upload of a listing of the client as one of this crate.
-fn open_of(upload: objstore_s3::s3::OpenUpload) -> OpenUpload {
-    OpenUpload {
-        key: upload.key.as_str().to_owned(),
-        id: upload.upload_id,
-        initiated: upload.initiated_millis,
-    }
-}
-
-/// A part of a listing of the client as one of this crate: its tag is the `ETag` without quotes,
-/// as [`Backend::upload_part`] gives it.
-fn part_of(part: objstore_s3::s3::StoredPart) -> UploadedPart {
-    UploadedPart {
-        number: part.number,
-        tag: unquoted(&part.etag),
-        size: part.size,
-        modified: part.modified_millis,
-    }
-}
-
 /// The tag of an object or of a part as the other backends give it and the front names it:
 /// the `ETag` without its quotes.
 fn unquoted(etag: &str) -> String {
@@ -500,6 +482,11 @@ impl Backend for S3Backend {
     /// The `server.s3_single_put_max` of the store, kept to S3's limit for one PUT.
     fn single_put_max(&self) -> Option<u64> {
         Some(self.store.single_put_max())
+    }
+
+    /// The times of the requests of `op` the client has sent ([`S3Store::request_times`]).
+    fn request_times(&self, op: RequestOp) -> OpTimes {
+        self.store.request_times(op)
     }
 
     /// A directory bucket's tags are random, not the MD5 of the bytes ("not MD5 checksums").
