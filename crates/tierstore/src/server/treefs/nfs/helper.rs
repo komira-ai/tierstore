@@ -24,7 +24,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt as _;
-use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
@@ -224,14 +224,22 @@ impl Helper {
     }
 }
 
-impl Drop for Helper {
+impl Helper {
     /// Ends the helper: its input closed, and killed, so that the wait does not depend on its
     /// input's end reaching it (a program started meanwhile may hold a copy of the pipe's end until
-    /// it executes). No command is in flight: the runner's lock is held for a command's whole run.
-    fn drop(&mut self) {
+    /// it executes). How it ended. No command is in flight: the runner's lock is held for a
+    /// command's whole run.
+    fn end(&mut self) -> std::io::Result<ExitStatus> {
         drop(self.input.take());
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.wait()
+    }
+}
+
+impl Drop for Helper {
+    /// [`Helper::end`].
+    fn drop(&mut self) {
+        let _ = self.end();
     }
 }
 

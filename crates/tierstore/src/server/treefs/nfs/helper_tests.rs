@@ -251,6 +251,22 @@ fn a_helper_that_ended_fails_its_command_and_the_next_starts_another() {
     assert_ne!(helper_pid(&system), Some(first));
 }
 
+/// Asserts that a helper let go (as when its runner is dropped, at a stop or a hand-over) ends by
+/// itself at the end of its input, with status 0, and is not killed: a helper killed while it
+/// exits leaves what it writes at its exit half written, as the coverage profile of an
+/// instrumented build, whose merge then fails. Catches a let-go that kills the helper as soon as
+/// its input is closed.
+#[test]
+fn a_helper_let_go_ends_by_itself_at_the_end_of_its_input() {
+    let system = System::for_tests();
+    system
+        .run_within(&argv(&["/bin/echo", "one"]), AMPLE)
+        .unwrap();
+    let mut helper = system.helper.lock().unwrap().take().unwrap();
+    let ended = helper.end().unwrap();
+    assert_eq!(ended.code(), Some(0), "{ended:?}");
+}
+
 /// Asserts that a helper's answer of a failure is the runner's error: the system's error, by its
 /// number, as a program that is not there gives `NotFound`; or the helper's message when it names
 /// no number; and that an empty command is refused before any helper is asked.
