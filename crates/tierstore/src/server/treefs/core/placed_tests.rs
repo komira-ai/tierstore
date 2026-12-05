@@ -442,7 +442,7 @@ async fn an_open_of_a_span_the_node_holds_is_answered_at_once_in_process() {
         let Some(Ok(Opened::Cached(fh))) = core.open_now(tool, false) else {
             return None;
         };
-        let bytes = core.read(fh, 0, 10_000).unwrap();
+        let bytes = core.read(fh, 0, 10_000).unwrap().to_vec();
         core.release(fh);
         Some(bytes)
     };
