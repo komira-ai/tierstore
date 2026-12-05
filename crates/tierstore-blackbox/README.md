@@ -101,7 +101,7 @@ The two units of `switch` are what systemd gives `tierstore@.service` (`FileDesc
 of its instance, served by a thread that takes `FDSTORE=1` with `FDNAME=` (the descriptor is kept; a second one while the store is full is refused and closed, as systemd refuses it), `FDSTOREREMOVE=1` with `FDNAME=`, and
 `BARRIER=1` (the descriptor it carries is closed at once, which releases the node's wait), and ignores `READY=1` and the rest. An instance is started with the descriptor its store holds as systemd starts one: at descriptor 3, with `LISTEN_FDS=1`,
 `LISTEN_FDNAMES` and `LISTEN_PID` its own pid, by `/bin/sh` that takes the descriptor as its standard input and runs the program (no `unsafe` code); an instance whose store is empty has none of the three. A store lives across `restart` and `crash` and
-is dropped when its instance stops, by a force or by its exit in a hand-over. Both instances read the one node file. `hand-over` fails when the live instance does not exit with status 0 by itself within 30 s; `force` fails when no instance comes up (an instance that aborts is noted).
+is dropped when its instance stops, by a force or by its exit in a hand-over. Both instances read the one node file. With `--tierstore-from <binary> --tierstore-to <binary>` (given together; every other case still runs `--tierstore`) the two instances run two binaries: `tierstore@a`, which starts first, runs `--tierstore-from` at each of its starts and `tierstore@b` runs `--tierstore-to` at each of its own, on the same node file and cache directory, so `hand-over` switches from the first binary to the second and `force` starts both at once; a run with the two flags the other way round switches back. A binary a flag names that is not there is refused before any case runs, with exit status 2, naming the flag and the path. `hand-over` fails when the live instance does not exit with status 0 by itself within 30 s; `force` fails when no instance comes up (an instance that aborts is noted).
 
 Every case also fails when the node is not running at its end, and when it does not end as asked
 (status 0, or by the SIGTERM) when its rig stops it. Each call on the provider's socket waits as
@@ -162,7 +162,7 @@ the same `-c blackbox.tierstore_*` keys as `:released`. Against the released pac
 names its programs and its scratch, for a host that can mount:
 
 ```sh
-tierstore-blackbox --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> [--small-disk <fs>] [--case <name>]...
+tierstore-blackbox --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> [--tierstore-from <binary> --tierstore-to <binary>] [--small-disk <fs>] [--case <name>]...
 ```
 
 Each case's directory keeps the node file and the logs of both programs (`logs/tierstore.out`,

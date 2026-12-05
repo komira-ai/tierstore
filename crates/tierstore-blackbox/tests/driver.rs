@@ -194,6 +194,86 @@ fn the_driver_runs_as_the_stand_in_job_when_its_flag_comes_first() {
     );
 }
 
+/// Asserts that a binary named by a flag that is not there is refused before any case runs: the
+/// driver exits 2, names the flag and the path on standard error, reports no case and makes no
+/// case's directory; and that `--tierstore-from` without `--tierstore-to` exits 2 naming the
+/// missing flag. Catches a driver that starts a case on a binary that is not there.
+#[test]
+fn a_missing_binary_is_refused_by_name_and_no_case_runs() {
+    let dir = TestDir::under(std::env::temp_dir(), "driver-missing-binary");
+    let gone = dir.path().join("gone");
+    let gone = gone.to_str().unwrap();
+    let refused = driver(
+        dir.path(),
+        &[
+            "--case",
+            "switch",
+            "--tierstore-from",
+            support::FAKE_S3,
+            "--tierstore-to",
+            gone,
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(String::from_utf8(refused.stdout).unwrap(), "");
+    assert_eq!(
+        String::from_utf8(refused.stderr).unwrap(),
+        format!(
+            "tierstore-blackbox: --tierstore-to {gone}: No such file or directory (os error 2)\n"
+        )
+    );
+    assert!(!dir.path().join("switch").exists());
+
+    let half = driver(dir.path(), &["--case", "switch", "--tierstore-from", gone]);
+    assert_eq!(half.status.code(), Some(2));
+    let said = String::from_utf8(half.stderr).unwrap();
+    assert!(said.contains("--tierstore-to"), "{said}");
+}
+
+/// Asserts that with `--tierstore-from` and `--tierstore-to` the case `switch` starts its first
+/// unit, `tierstore-a`, with `--tierstore-from`, and the other cases keep `--tierstore`: here
+/// `--tierstore` is `fake-s3`, which refuses `--config`, so `t1-cycles` fails with that reason,
+/// and `--tierstore-from` is a file that cannot be executed, which `tierstore-a` cannot start.
+/// Catches a driver that runs the switch on `--tierstore` when the pair is given, or runs the
+/// other cases on the pair.
+#[test]
+fn the_switch_starts_its_first_unit_with_the_from_binary() {
+    let temp = std::env::temp_dir();
+    let (dir, _) = TestDir::for_socket(
+        &[temp.as_path(), Path::new(support::SCRATCH)],
+        "driver-pair",
+        "switch/notify-a.sock",
+    );
+    let plain = dir.path().join("plain");
+    std::fs::write(&plain, b"not a program").unwrap();
+    let ran = driver(
+        dir.path(),
+        &[
+            "--case",
+            "switch",
+            "--case",
+            "t1-cycles",
+            "--tierstore-from",
+            plain.to_str().unwrap(),
+            "--tierstore-to",
+            support::FAKE_S3,
+        ],
+    );
+    assert_eq!(ran.status.code(), Some(1));
+    let report = String::from_utf8(ran.stdout).unwrap();
+    let lines: Vec<&str> = report.lines().collect();
+    assert_eq!(lines.len(), 2, "{report}");
+    assert_eq!(
+        lines[0],
+        "FAIL t1-cycles: the rig did not start: tierstore ended before it printed its start line (exit status: 2); see tierstore.err: error: unexpected argument '--config' found (saw: )"
+    );
+    assert!(
+        lines[1]
+            .starts_with("FAIL switch: the rig did not start: tierstore-a could not be started: "),
+        "{report}"
+    );
+}
+
 /// The driver and `fake-s3` copied into `<dir>/<bin>`, beside each other as a `blackbox_test`'s
 /// driver has them (only the driver when `fake` is false): the driver's path. Each call is given
 /// a `bin` no earlier call used: a file that has been run may still be the executable image of a
