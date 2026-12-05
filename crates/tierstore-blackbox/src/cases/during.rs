@@ -167,7 +167,7 @@ async fn setup<R: Rig>(rig: &mut R, p: &Params, scenario: Scenario) -> Result<Se
         held.push(Holding { source, at, tree });
     }
     for n in 0..p.handover_trees {
-        let tree = made(&format!("fuse-many-{n}"), 1, p.load_file_bytes)?;
+        let tree = made(&format!("fuse-many-{n}"), 1, p.cycle_file_bytes)?;
         rig.put(&tree).await?;
         let source = source_of("fuse-many", n);
         let until = rig.now() + p.tree_wait;

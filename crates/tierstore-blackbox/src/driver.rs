@@ -520,7 +520,11 @@ pub fn main() -> ExitCode {
     ) {
         return into_namespaces(exe, given, rerun_here);
     }
-    let programs = match args.programs(std::env::current_exe()) {
+    // The nodes inherit the open files the unit gives them (`os::open_files`).
+    let programs = match os::open_files(None)
+        .map_err(|why| why.to_string())
+        .and_then(|_| args.programs(std::env::current_exe()))
+    {
         Ok(programs) => programs,
         Err(why) => {
             let _ = writeln!(std::io::stderr(), "tierstore-blackbox: {why}");

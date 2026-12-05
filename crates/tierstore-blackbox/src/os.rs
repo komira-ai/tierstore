@@ -1,6 +1,7 @@
 //! What the rig asks of the operating system: a program it starts and stops ([`Process`]), the
 //! resident memory of that process (`/proc/<pid>/status`), the size of a file system, and a file
-//! system filled to its last byte ([`fill`]).
+//! system filled to its last byte ([`fill`]), and the limit of open files the programs it starts
+//! inherit ([`open_files`]).
 //!
 //! A started program's standard output is copied to `<logs>/<name>.out` as it comes and its
 //! standard error goes to `<logs>/<name>.err`, so a failed run leaves both for a person to read.
@@ -15,7 +16,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Pid, Resource, Rlimit, Signal, getrlimit, kill_process, setrlimit};
 
 use crate::clock::Stopwatch;
 use crate::start_line::copy;
@@ -286,6 +287,30 @@ pub fn disk_bytes(path: &Path) -> Result<u64, OsError> {
             what: format!("statvfs of {}", path.display()),
             source: source.into(),
         })
+}
+
+/// Sets this process's soft limit of open files, which the programs it starts inherit, to `soft`,
+/// or to its hard limit when `soft` is `None`, as the node's unit sets `LimitNOFILE`: a node that
+/// holds many trees keeps descriptors for each, and a runner's soft limit (1024 in a container)
+/// would refuse the packs of the trees past a few hundred. The soft limit set.
+///
+/// # Errors
+/// [`OsError`]: `setrlimit` refused, as for a soft limit above the hard one.
+pub fn open_files(soft: Option<u64>) -> Result<Option<u64>, OsError> {
+    let hard = getrlimit(Resource::Nofile).maximum;
+    let soft = soft.or(hard);
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: soft,
+            maximum: hard,
+        },
+    )
+    .map(|()| soft)
+    .map_err(|source| OsError::Io {
+        what: format!("the soft limit of open files to {soft:?} of {hard:?}"),
+        source: source.into(),
+    })
 }
 
 /// Fills the file system that holds `path` by writing a new file there until no byte more fits:
