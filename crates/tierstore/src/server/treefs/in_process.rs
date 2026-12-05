@@ -7,14 +7,18 @@
 //!
 //! Only the process that holds the lock of the cache directory writes the cache. A request made
 //! while the cache is read-only waits for the write role (`LocalCache::watch_mode`), up to
-//! `fs.fetch_timeout`. The mode says read-write only after the tree store has read its directory
-//! again (`LocalCache::before_read_write`), so a request that waited finds every placement the
-//! process before this one made, also those made after this process opened its store: a lookup
-//! of the file's tree the process before opened is answered from it, not with `EIO`. A read of
-//! the directory that fails is said on stderr, and the store's next pass reads it again. A
-//! request still waiting for the write role at the end fails with [`AskError::ReadOnly`]. The
-//! reports do not wait: they reach the cache's metrics at once, with no queue and no thread of
-//! their own.
+//! `fs.fetch_timeout`. During a live update the wait has no such end: from the `ready` of a
+//! hand-over to this process until it takes the write role (at its predecessor's `written`, or at
+//! the end of the predecessor's process) a request waits for the hand-over, and its
+//! `fs.fetch_timeout` counts from the hand-over's end, so no request of the mount fails because the
+//! write role has not moved yet ([`write_role`]). The mode says read-write only after the tree
+//! store has read its directory again (`LocalCache::before_read_write`), so a request that waited
+//! finds every placement the process before this one made, also those made after this process
+//! opened its store: a lookup of the file's tree the process before opened is answered from it, not
+//! with `EIO`. A read of the directory that fails is said on stderr, and the store's next pass
+//! reads it again. A request still waiting for the write role at the end fails with
+//! [`AskError::ReadOnly`]. The reports do not wait: they reach the cache's metrics at once, with no
+//! queue and no thread of their own.
 //!
 //! # Threads
 //!
@@ -37,6 +41,7 @@ use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
 #[cfg(any(target_os = "linux", test))]
@@ -72,6 +77,43 @@ fn unasked(missed: &Missed, late: AskError) -> AskError {
     match missed {
         Missed::ReadOnly => AskError::ReadOnly,
         Missed::Late => late,
+    }
+}
+
+/// Waits for the write role of `cache`, whose mode `modes` watches, for a request that waits
+/// `wait` (module docs): whether the cache is read-write, and the end the request's answer is
+/// waited for by. While a hand-over to this process is under way (`LocalCache::is_promised`) the
+/// wait does not run out, and `wait` counts from the end of the hand-over: the cache is then
+/// read-write, or the take of the handed lock failed and the request waits as on any read-only
+/// cache. A request that began before the promise and finds it at the end of its `wait` waits on
+/// for the hand-over.
+async fn write_role(
+    cache: &LocalCache,
+    modes: &mut watch::Receiver<Mode>,
+    wait: Duration,
+) -> (bool, Instant) {
+    let mut end = Instant::now() + wait;
+    loop {
+        if cache.is_promised() {
+            // The borrow of the mode the wait ends with is let go here, before the work. The
+            // mode's sender is the cache's, which `cache` keeps: the wait ends by a change.
+            let handed = modes
+                .wait_for(|mode| *mode == Mode::ReadWrite || !cache.is_promised())
+                .await
+                .is_ok_and(|mode| *mode == Mode::ReadWrite);
+            if handed {
+                return (true, Instant::now() + wait);
+            }
+            // The take failed: the request waits as on any read-only cache, from now.
+            end = Instant::now() + wait;
+            continue;
+        }
+        let writable = modes.wait_for(|mode| *mode == Mode::ReadWrite);
+        match timeout_at(end, writable).await {
+            Ok(Ok(_)) => return (true, end),
+            Err(_) if cache.is_promised() => {}
+            Ok(Err(_)) | Err(_) => return (false, end),
+        }
     }
 }
 
@@ -130,10 +172,10 @@ impl InProcess {
     }
 
     /// The answer of `work`, run on the runtime as a task of its own once the cache is
-    /// read-write, waiting `wait` in all for the write role and for the answer. A `work` that
-    /// started goes on when its answer is not waited for; one that did not start never does. The
-    /// request watches the mode of the cache until its wait for the write role ends, not up to
-    /// its answer.
+    /// read-write, waiting `wait` in all for the write role and for the answer, past the wait for
+    /// a hand-over to this process ([`write_role`]). A `work` that started goes on when its answer
+    /// is not waited for; one that did not start never does. The request watches the mode of the
+    /// cache until its wait for the write role ends, not up to its answer.
     ///
     /// # Errors
     /// [`Missed::ReadOnly`] if the cache did not take the write role in `wait`; [`Missed::Late`]
@@ -144,14 +186,12 @@ impl InProcess {
         work: impl Future<Output = T> + Send + 'static,
     ) -> Result<T, Missed> {
         let mut modes = self.cache.watch_mode();
+        let cache = self.cache.clone();
         let (answer, answered) = sync_channel(1);
         // The task is dropped unrun on a runtime that is shutting down, and its end of the
         // channel with it.
         drop(self.runtime.spawn(async move {
-            let end = Instant::now() + wait;
-            let writable = modes.wait_for(|mode| *mode == Mode::ReadWrite);
-            // The borrow of the mode a wait ends with is let go here, before the work.
-            let writer = matches!(timeout_at(end, writable).await, Ok(Ok(_)));
+            let (writer, end) = write_role(&cache, &mut modes, wait).await;
             // And the receiver of the mode, so the request watches the mode only while it waits:
             // once its caller has the answer it is no watcher (`LocalCache::mode_watchers`).
             drop(modes);

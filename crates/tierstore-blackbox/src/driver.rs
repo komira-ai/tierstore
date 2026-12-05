@@ -110,6 +110,9 @@ struct Args {
     /// The case of errors: the seconds the upstream fails.
     #[arg(long, default_value_t = Params::defaults().errors_for.as_secs())]
     errors_secs: u64,
+    /// The case switch: the trees a job reads before the hand-over, each a pack of the cache.
+    #[arg(long, default_value_t = Params::defaults().handover_trees)]
+    handover_trees: usize,
     /// The seconds a sample of the memory is read every.
     #[arg(long, default_value_t = Params::defaults().sample.as_secs(), value_parser = clap::value_parser!(u64).range(1..))]
     sample_secs: u64,
@@ -136,6 +139,7 @@ impl Args {
             stall_files: self.stall_files,
             memory_bound: self.memory_bound_mib << 20,
             errors_for: Duration::from_secs(self.errors_secs),
+            handover_trees: self.handover_trees,
             sample: Duration::from_secs(self.sample_secs),
             ..defaults
         }

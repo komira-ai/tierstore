@@ -277,6 +277,7 @@ pub use scrub::{Every, SCRUB_MIN_ROUND, SCRUB_RATE, SCRUB_TICK, ScrubPass, Scrub
 pub use selfcheck::{LocalTierFailure, check_local};
 
 use fill::Pending;
+pub(super) use hold::SocketRole;
 use hold::{Hold, Standing};
 use index::Index;
 use keep::Sent;

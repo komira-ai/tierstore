@@ -1,6 +1,6 @@
 //! The provider on its socket: the four calls and a refusal over gRPC, the codes and the bound of a
-//! refusal's reason, a tree with no L2 sidecar refused, and when the socket is bound, rebound and
-//! removed.
+//! refusal's reason, a tree with no L2 sidecar refused, and when the socket is bound, rebound,
+//! kept through a hand-over and removed, and a call's wait for the cache's write role.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -17,11 +17,13 @@ use tokio::task::JoinHandle;
 use tonic::Code;
 
 use super::service::status_of;
-use super::testing::{AGENT, Client, READ_ONLY, Rig, attempt_of, member, source};
-use super::{MAX_REASON_BYTES, Provider, ProviderError, serve};
-use crate::server::local_cache::LocalCache;
-use crate::server::local_cache::Tick;
+use super::socket::{REBIND_PAUSE, bind_socket};
+use super::testing::{AGENT, Client, READ_ONLY, Rig, attempt_of, member, settings, source};
+use super::{
+    HANDED_OVER, MAX_REASON_BYTES, NO_WRITER, Provider, ProviderError, WRITER_WAIT, serve,
+};
 use crate::server::local_cache::testing::{until, wait_advancing};
+use crate::server::local_cache::{LocalCache, Mode, Tick};
 use crate::{Op, TreeList};
 
 /// The directory of a socket, and the path of the socket in it.
@@ -326,4 +328,170 @@ async fn a_socket_that_cannot_be_bound_is_tried_again() {
     served.stop().await;
     assert!(rig.provider.shared.turns.is_closed());
     until("the socket is gone", || !path.exists()).await;
+}
+
+/// A sweep that keeps nothing: a call any provider answers.
+fn sweep_all() -> SweepRequest {
+    SweepRequest {
+        agent: AGENT.into(),
+        keep: Vec::new(),
+        keep_attempts: Vec::new(),
+    }
+}
+
+/// The device and inode the name `path` leads to.
+fn identity(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    (meta.dev(), meta.ino())
+}
+
+/// Asserts that an instance that handed its writes over keeps its socket at the path, answering
+/// every call `UNAVAILABLE` with [`HANDED_OVER`] at once, through pauses of its look; that once
+/// another socket replaces its file it closes its socket and the connections it had; and that at
+/// its halt it leaves the newer file. The clock is paused and moves when every task waits. It
+/// would catch an old instance that removes the socket at `ready` (the path has none until the
+/// successor binds), that serves a call it can no longer answer, or that takes the successor's
+/// file at its halt.
+#[tokio::test(start_paused = true)]
+async fn a_handed_instance_answers_unavailable_until_its_successor_replaces_its_socket() {
+    let rig = Rig::new("prov-socket-linger").await;
+    let place = Place::new("prov-socket-linger");
+    let holder = rig.bench.rig.locked();
+    assert_eq!(holder.mode(), Mode::ReadWrite);
+    let provider = Provider::with(
+        rig.bench.store.clone(),
+        (holder.clone(), rig.served.trees.clone()),
+        settings(),
+    );
+    let served = Served::start(&provider, &holder, &place.path);
+    let mut client = Client::connect(&place.path).await;
+    let ours = identity(&place.path);
+    holder.hand_writes();
+    let refused = client
+        .call::<SweepResponse>("Sweep", &sweep_all())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::Unavailable);
+    assert_eq!(refused.message(), HANDED_OVER);
+    for _ in 0..3 {
+        tokio::time::advance(REBIND_PAUSE).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(identity(&place.path), ours, "the socket lingers");
+    let again = client
+        .call::<SweepResponse>("Sweep", &sweep_all())
+        .await
+        .unwrap_err();
+    assert_eq!(again.message(), HANDED_OVER);
+    // The successor's socket, as its bind makes it: renamed over the path.
+    let (_newer, newer_file) = bind_socket(&place.path).unwrap();
+    let newer = identity(&place.path);
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&closed);
+    let _watch = tokio::spawn(async move {
+        let _ = client
+            .try_call::<SweepResponse>("Sweep", &sweep_all())
+            .await;
+        // A connection the old instance closed gives no answer to the next call.
+        while client
+            .try_call::<SweepResponse>("Sweep", &sweep_all())
+            .await
+            .is_some()
+        {
+            tokio::task::yield_now().await;
+        }
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    wait_advancing(
+        "the handed instance closed its socket and its connections",
+        REBIND_PAUSE,
+        || closed.load(std::sync::atomic::Ordering::SeqCst),
+    )
+    .await;
+    served.stop().await;
+    assert_eq!(identity(&place.path), newer, "the newer file is left");
+    drop(newer_file);
+}
+
+/// Asserts that a read-only instance promised the write role at a hand-over's `ready` binds the
+/// socket at once, and that a call it is asked waits for the role and is answered once the
+/// cache takes it. It would catch a successor that leaves the path without a socket until it
+/// takes the role (the gap a live update had), or that answers a call before it can write.
+#[tokio::test]
+async fn a_promised_successor_binds_at_once_and_its_call_waits_for_the_write_role() {
+    let rig = Rig::new("prov-socket-promised").await;
+    let place = Place::new("prov-socket-promised");
+    let holder = rig.bench.rig.locked();
+    let waiting = rig.bench.rig.locked();
+    assert_eq!(waiting.mode(), Mode::ReadOnly);
+    waiting.promise_write_role();
+    let provider = Provider::with(
+        rig.bench.store.clone(),
+        (waiting.clone(), rig.served.trees.clone()),
+        settings(),
+    );
+    let served = Served::start(&provider, &waiting, &place.path);
+    let mut client = Client::connect(&place.path).await;
+    let watchers = waiting.mode_watchers();
+    let call =
+        tokio::spawn(async move { client.call::<SweepResponse>("Sweep", &sweep_all()).await });
+    until("the call waits for the write role", || {
+        waiting.mode_watchers() > watchers
+    })
+    .await;
+    assert!(!call.is_finished());
+    drop(holder);
+    assert_eq!(waiting.tick().unwrap(), Tick::Took);
+    let swept = call.await.unwrap().unwrap();
+    assert_eq!(swept.released, 0);
+    served.stop().await;
+}
+
+/// Asserts that a call waits [`WRITER_WAIT`] for the write role and no longer: on a paused clock it
+/// is still waiting a millisecond before, and is then answered `UNAVAILABLE` with [`NO_WRITER`],
+/// counted as `not_ready`; and that a cache that handed its writes over is answered with
+/// [`HANDED_OVER`] without a wait. It would catch a call that waits past the agent's bound for
+/// the role, or one that never ends.
+#[tokio::test(start_paused = true)]
+async fn a_call_waits_for_the_write_role_within_its_bound() {
+    let rig = Rig::new("prov-writer-wait").await;
+    let holder = rig.bench.rig.locked();
+    let waiting = rig.bench.rig.locked();
+    let provider = Provider::with(
+        rig.bench.store.clone(),
+        (waiting.clone(), rig.served.trees.clone()),
+        settings(),
+    );
+    let asked = provider.clone();
+    let watchers = waiting.mode_watchers();
+    let call = tokio::spawn(async move { asked.writer().await });
+    until("the call waits for the write role", || {
+        waiting.mode_watchers() > watchers
+    })
+    .await;
+    tokio::time::advance(WRITER_WAIT - Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert!(!call.is_finished(), "still waiting before its bound");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(
+        call.await.unwrap(),
+        Err(ProviderError::Unavailable(NO_WRITER.to_owned()))
+    );
+    assert!(
+        waiting
+            .metrics()
+            .contains("tierstore_provider_unavailable_total{reason=\"not_ready\"} 1"),
+        "counted as not_ready"
+    );
+    let handed = Provider::with(
+        rig.bench.store.clone(),
+        (holder.clone(), rig.served.trees.clone()),
+        settings(),
+    );
+    holder.hand_writes();
+    assert_eq!(
+        handed.writer().await,
+        Err(ProviderError::Unavailable(HANDED_OVER.to_owned()))
+    );
 }

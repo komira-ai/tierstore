@@ -24,10 +24,13 @@ use super::names::{SourceId, check_name, source_of};
 use super::prepare::{Job, run};
 use super::serving::{Mounted, mounted, released as forget_served};
 use super::timings::{Kept, Timings, keep, kept};
-use super::{MOUNT_WAIT, NOT_PREPARED_HERE, ProviderError, ProviderFlags};
+use super::{
+    HANDED_OVER, MOUNT_WAIT, NO_WRITER, NOT_PREPARED_HERE, ProviderError, ProviderFlags,
+    WRITER_WAIT,
+};
 use crate::server::local_cache::served::ServedTrees;
 use crate::server::local_cache::trees::{LifeError, PlacementId, PreparePrefetch, TreeStore};
-use crate::server::local_cache::{LocalCache, Preparations, ProviderLimits, Unavailable};
+use crate::server::local_cache::{LocalCache, Mode, Preparations, ProviderLimits, Unavailable};
 use crate::{MAX_TREE_LIST_BYTES, TreeDigest};
 
 /// What a `Mount` of a source whose tree is lost says after the cause.
@@ -214,6 +217,30 @@ impl Provider {
         }
         let why = no_fs(&self.shared.settings.mountpoint);
         Err(self.unavailable(Unavailable::NoFs, why))
+    }
+
+    /// Returns once the cache holds the write role, which each call of the socket waits for: at
+    /// once on a read-write cache; a cache promised the role at a hand-over's `ready` takes it
+    /// at its predecessor's `written`. `UNAVAILABLE` ([`NO_WRITER`]) when it did not within
+    /// [`WRITER_WAIT`], and at once ([`HANDED_OVER`]) from an instance that handed its writes
+    /// over, whose socket lingers until its successor's replaces it. Both count as
+    /// `not_ready`.
+    ///
+    /// # Errors
+    /// [`ProviderError::Unavailable`], as above.
+    pub(super) async fn writer(&self) -> Result<(), ProviderError> {
+        let cache = &self.shared.cache;
+        if cache.is_handed() {
+            return Err(self.unavailable(Unavailable::NotReady, HANDED_OVER.to_owned()));
+        }
+        let mut modes = cache.watch_mode();
+        let waited =
+            tokio::time::timeout(WRITER_WAIT, modes.wait_for(|mode| *mode == Mode::ReadWrite))
+                .await;
+        if matches!(waited, Ok(Ok(_))) {
+            return Ok(());
+        }
+        Err(self.unavailable(Unavailable::NotReady, NO_WRITER.to_owned()))
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<SourceId, Held>> {

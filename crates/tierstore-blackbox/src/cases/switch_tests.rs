@@ -1,7 +1,9 @@
 //! The case `switch` against the model of a node (`model.rs`): it passes against a node that ends
 //! every switch with a working mount or a `/readyz` that is not 200, and fails, saying what failed,
 //! against one that leaves a dead mount behind a 200, one that never serves again, one that loses
-//! the mount a job holds, and one that leaves more or fewer instances than one.
+//! the mount a job holds, and one that leaves more or fewer instances than one. During the
+//! hand-over it fails at the first look that finds the provider's socket missing or a read failed
+//! while `/readyz` says 200, and against a refusal that fails a job's start.
 
 use std::time::Duration;
 
@@ -10,8 +12,17 @@ use super::*;
 
 const DEAD: &str = "f0: Transport endpoint is not connected (os error 107)";
 
+/// The warm-up of the tests of one way or one failure: the default's 20,000 trees are read in
+/// [`a_node_that_ends_every_switch_with_a_working_mount_passes`] alone.
+const WARM: usize = 20;
+
+/// The case against `model` with the default numbers but a warm-up of [`WARM`] trees.
 async fn switched(model: &mut Model) -> Outcome {
-    run(Case::Switch, model, &Params::defaults()).await
+    let p = Params {
+        handover_trees: WARM,
+        ..Params::defaults()
+    };
+    run(Case::Switch, model, &p).await
 }
 
 fn switches(model: &Model) -> Vec<&str> {
@@ -28,7 +39,7 @@ fn switches(model: &Model) -> Vec<&str> {
 #[tokio::test]
 async fn a_node_that_ends_every_switch_with_a_working_mount_passes() {
     let mut model = Model::healthy();
-    let out = switched(&mut model).await;
+    let out = run(Case::Switch, &mut model, &Params::defaults()).await;
     assert!(out.passed(), "{:?}", out.failures);
     assert_eq!(
         switches(&model),
@@ -50,6 +61,169 @@ async fn a_node_that_ends_every_switch_with_a_working_mount_passes() {
     }
     // The hand-over moved the node to b; every way after it keeps the one live unit.
     assert_eq!(model.running, ['b']);
+    let during = [
+        "hand-over: 20000 trees read before it, each a pack the live instance holds",
+        "hand-over: the model started b",
+        // A look every 100 ms over the model's 3 s hand-over.
+        "hand-over: 30 look(s) during it: 30 Mount(s) answered and read, 0 answered unavailable",
+    ];
+    for note in during {
+        assert!(
+            out.notes.contains(&note.to_owned()),
+            "{note}: {:?}",
+            out.notes
+        );
+    }
+    let warmed = (model.calls.iter()).filter(|call| call.starts_with("Release js.switch-warm-"));
+    assert_eq!(
+        warmed.count(),
+        20_000,
+        "each tree before the hand-over is released"
+    );
+}
+
+/// The failures of the case against `model`, which hands over as `change` sets it.
+async fn handed(change: impl FnOnce(&mut Model)) -> (Outcome, Model) {
+    let mut model = Model::healthy();
+    change(&mut model);
+    let out = switched(&mut model).await;
+    (out, model)
+}
+
+/// Asserts that a hand-over during which the provider's socket takes no connection while
+/// `/readyz` says 200 (released tierstore: the old instance closes it at `ready` and the new one
+/// binds it only once it holds the cache's lock) fails the way at its first look, before any call
+/// of the look, and only it, and looks no more; the job after it still gets its tree.
+#[tokio::test]
+async fn a_hand_over_whose_socket_is_missing_fails_at_the_first_look() {
+    let (out, model) = handed(|model| model.handover_gap = true).await;
+    assert_eq!(
+        out.failures,
+        [
+            "hand-over: the provider's socket took no connection during the hand-over while /readyz said 200"
+        ]
+    );
+    assert!(
+        !model
+            .calls
+            .contains(&"Prepare js.switch-during-0".to_owned()),
+        "the first look failed before it asked: {:?}",
+        model.calls
+    );
+    assert!(
+        out.notes.contains(
+            &"hand-over: 1 look(s) during it: 0 Mount(s) answered and read, 0 answered unavailable"
+                .to_owned()
+        )
+    );
+}
+
+/// Asserts that a hand-over during which reads through the mount fail while `/readyz` says 200
+/// fails the way at once with the read of the source mounted before it, its error named.
+#[tokio::test]
+async fn a_read_that_fails_during_the_hand_over_behind_a_200_fails_at_once() {
+    let (out, _) = handed(|model| model.handover_read_fault = true).await;
+    assert_eq!(
+        out.failures,
+        [format!(
+            "hand-over: a read of the source mounted before it failed during the hand-over ({DEAD}) while /readyz said 200"
+        )]
+    );
+}
+
+/// Asserts that a read of the source the look itself mounted, failing behind a 200 while the
+/// source mounted before the switch could not be held, fails the way naming that read.
+#[tokio::test]
+async fn a_read_of_a_source_mounted_during_the_hand_over_that_fails_fails_at_once() {
+    let (out, _) = handed(|model| {
+        model.handover_read_fault = true;
+        let refusal = Refusal {
+            code: Code::FailedPrecondition,
+            message: "no".to_owned(),
+        };
+        model.next.push_back(("mount", "js.switch-0", refusal));
+    })
+    .await;
+    assert_eq!(
+        out.failures[0],
+        format!(
+            "hand-over: a read of a source mounted during the hand-over failed ({DEAD}) while /readyz said 200"
+        )
+    );
+}
+
+/// Asserts that while `/readyz` is not 200 neither a missing socket nor a failing read fails the
+/// hand-over: each look is counted as one the agent waits on, and the case passes.
+#[tokio::test]
+async fn a_node_that_says_it_is_not_ready_during_the_hand_over_is_waited_on() {
+    let (out, _) = handed(|model| {
+        model.ready = 503;
+        model.handover_gap = true;
+        model.handover_read_fault = true;
+    })
+    .await;
+    assert!(out.passed(), "{:?}", out.failures);
+    assert!(
+        out.notes.contains(
+            &"hand-over: 30 look(s) during it: 0 Mount(s) answered and read, 30 answered unavailable"
+                .to_owned()
+        ),
+        "{:?}",
+        out.notes
+    );
+}
+
+/// Asserts that a look's Mount answered "unavailable" is waited on, and that one answered with a
+/// refusal that fails a job's start fails the way at once, naming it.
+#[tokio::test]
+async fn a_look_waits_on_unavailable_and_fails_on_a_refusal_that_fails_the_start() {
+    let (out, _) = handed(|model| {
+        (model.next).push_back(("mount", "js.switch-during-0", unavailable("busy")));
+    })
+    .await;
+    assert!(out.passed(), "{:?}", out.failures);
+    assert!(out.notes.contains(
+        &"hand-over: 30 look(s) during it: 29 Mount(s) answered and read, 1 answered unavailable"
+            .to_owned()
+    ));
+
+    let (out, _) = handed(|model| {
+        let refusal = Refusal {
+            code: Code::FailedPrecondition,
+            message: "no".to_owned(),
+        };
+        model
+            .next
+            .push_back(("mount", "js.switch-during-0", refusal));
+    })
+    .await;
+    assert_eq!(
+        out.failures,
+        ["hand-over: during the hand-over: Mount: FailedPrecondition: no"]
+    );
+}
+
+/// Asserts that a job before the hand-over that fails fails the way, naming its tree, and ends
+/// the warm-up there; the hand-over still runs.
+#[tokio::test]
+async fn a_job_before_the_hand_over_that_fails_fails_the_way() {
+    let (out, model) = handed(|model| {
+        let refusal = Refusal {
+            code: Code::FailedPrecondition,
+            message: "no".to_owned(),
+        };
+        model.next.push_back(("mount", "js.switch-warm-3", refusal));
+    })
+    .await;
+    assert_eq!(
+        out.failures,
+        ["hand-over: the job of tree 3 before it: Mount: FailedPrecondition: no"]
+    );
+    assert!(!model.calls.contains(&"Prepare js.switch-warm-4".to_owned()));
+    assert!(
+        out.notes
+            .contains(&"hand-over: the model ran hand-over".to_owned())
+    );
 }
 
 /// Asserts that a force that leaves the mount dead while `/readyz` answers 200 (the released
@@ -116,7 +290,8 @@ async fn a_node_that_never_serves_again_fails_with_no_tree() {
 }
 
 /// Asserts that a node whose `/readyz` does not answer, and whose reads fail, fails each way with
-/// no tree, saying that `/readyz` gave no answer.
+/// no tree, saying that `/readyz` gave no answer; the hand-over's way also fails its first job
+/// before the hand-over, and still hands over.
 #[tokio::test]
 async fn a_node_with_no_readyz_answer_and_no_tree_is_named_as_such() {
     let mut model = Model::healthy();
@@ -126,11 +301,19 @@ async fn a_node_with_no_readyz_answer_and_no_tree_is_named_as_such() {
         why: "boom".to_owned(),
     });
     let out = switched(&mut model).await;
-    assert_eq!(out.failures.len(), 5, "{:?}", out.failures);
-    assert_eq!(
-        out.failures[0],
-        "hand-over: no tree within 120s after the switch; the last /readyz: no answer of /readyz: ready failed; the last answer: the read: f1: boom"
+    let no_tree = |how: &str| {
+        format!(
+            "{how}: no tree within 120s after the switch; the last /readyz: no answer of /readyz: ready failed; the last answer: the read: f1: boom"
+        )
+    };
+    let mut failures =
+        vec!["hand-over: the job of tree 0 before it: the read: f1: boom".to_owned()];
+    failures.extend(
+        ["hand-over", "restart", "crash", "force", "force-one"]
+            .iter()
+            .map(|how| no_tree(how)),
     );
+    assert_eq!(out.failures, failures);
 }
 
 /// Asserts that a hand-over, a restart and a crash that cut the source a job holds fail their
@@ -257,4 +440,51 @@ async fn a_release_that_fails_fails_the_way_only_for_the_jobs_source() {
         "{:?}",
         out.notes
     );
+}
+
+/// Asserts that a Release of the source asked for during the hand-over that fails is noted, and
+/// fails nothing: the way passes, and the note names the source and the refusal.
+#[tokio::test]
+async fn a_release_of_the_source_asked_during_the_hand_over_that_fails_is_noted() {
+    let (out, _) = handed(|model| {
+        let refusal = unavailable("gone");
+        model
+            .next
+            .push_back(("release", "js.switch-during-0", refusal));
+    })
+    .await;
+    assert!(out.passed(), "{:?}", out.failures);
+    let note = "hand-over: the Release of js.switch-during-0: Unavailable: gone".to_owned();
+    assert!(out.notes.contains(&note), "{:?}", out.notes);
+}
+
+/// Asserts the model's side of a hand-over and of its provider's socket: a hand-over from `b`
+/// starts `a` beside it; the socket takes a connection while the node lives and has its `fs`,
+/// outside a hand-over even when a hand-over would leave a gap, and none once it has no `fs` or
+/// is dead.
+#[tokio::test]
+async fn the_model_hands_over_from_either_unit_and_its_socket_listens_while_it_serves() {
+    use crate::rig::Rig as _;
+
+    let mut model = Model::healthy();
+    assert!(model.socket_listens());
+    model.handover_gap = true;
+    assert!(
+        model.socket_listens(),
+        "a gap shows only during a hand-over"
+    );
+    model.handover_gap = false;
+    model.running = vec!['b'];
+    assert_eq!(
+        model.begin_hand_over().await,
+        Ok("the model started a".to_owned())
+    );
+    assert_eq!(model.running, ['b', 'a']);
+    model.no_fs = true;
+    assert!(!model.socket_listens(), "no fs, no socket");
+    model.no_fs = false;
+    model.full_kills = true;
+    model.fill_disk().unwrap();
+    assert!(model.mount(&source_of("dies", 0)).await.is_err());
+    assert!(!model.socket_listens(), "a dead node has no socket");
 }

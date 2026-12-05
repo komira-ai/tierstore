@@ -112,6 +112,15 @@ pub(crate) struct Model {
     pub force_leaves: Option<Vec<char>>,
     /// A hand-over, a restart and a crash cut the sources mounted before them, as a force does.
     pub switch_cuts_held: bool,
+    /// How long a hand-over begun ([`Rig::begin_hand_over`]) runs, on the model's clock.
+    pub handover_takes: Duration,
+    /// The provider's socket takes no connection while a hand-over runs (released tierstore: the
+    /// old instance closes it at `ready`, the new one binds it once it holds the cache's lock).
+    pub handover_gap: bool,
+    /// A read through the mount fails while a hand-over runs.
+    pub handover_read_fault: bool,
+    /// The hand-over under way: when it ends, and the instance it ends with.
+    handing: Option<(Duration, char)>,
     /// Until when the mount is dead, and what `/readyz` answers meanwhile.
     dead: Option<(u16, Duration)>,
     /// The directories of the sources a switch has cut, until they are mounted again.
@@ -161,6 +170,10 @@ impl Model {
             force_dead: None,
             force_leaves: None,
             switch_cuts_held: false,
+            handover_takes: Duration::from_secs(3),
+            handover_gap: false,
+            handover_read_fault: false,
+            handing: None,
             dead: None,
             cut: BTreeSet::new(),
         }
@@ -291,7 +304,8 @@ impl Rig for Model {
         if let Some(fault) = &self.read_fault {
             return Err(fault.clone());
         }
-        if self.readiness().1 || self.cut.contains(at) {
+        let handing = self.handing.is_some() && self.handover_read_fault;
+        if handing || self.readiness().1 || self.cut.contains(at) {
             return Err(TreeFault::Unreadable {
                 path: "f0".to_owned(),
                 why: DEAD_READ.to_owned(),
@@ -365,6 +379,35 @@ impl Rig for Model {
             self.placed.clear();
         }
         Ok(())
+    }
+
+    async fn begin_hand_over(&mut self) -> Result<String, String> {
+        self.rig("switch")?;
+        self.calls.push("switch hand-over".to_owned());
+        let live = *self.running.first().ok_or("no instance runs")?;
+        let other = if live == 'a' { 'b' } else { 'a' };
+        self.running = vec![live, other];
+        self.handing = Some((self.now.saturating_add(self.handover_takes), other));
+        Ok(format!("the model started {other}"))
+    }
+
+    async fn hand_over_ended(&mut self) -> Option<Result<String, String>> {
+        let (until, other) = self.handing?;
+        if self.now < until {
+            return None;
+        }
+        self.handing = None;
+        self.running = vec![other];
+        if self.switch_cuts_held {
+            self.cut = (self.placed.iter())
+                .map(|run| PathBuf::from("/m").join(run))
+                .collect();
+        }
+        Some(Ok("the model ran hand-over".to_owned()))
+    }
+
+    fn socket_listens(&mut self) -> bool {
+        self.alive && !self.no_fs && !(self.handing.is_some() && self.handover_gap)
     }
 
     async fn switch(&mut self, how: Switch) -> Result<String, String> {

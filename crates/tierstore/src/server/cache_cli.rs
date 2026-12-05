@@ -53,7 +53,7 @@
 //! The running instance serves until this start says `ready`, then starts no cache write and says
 //! `written` once its writes in flight have ended, and this start's cache takes the write role with
 //! the lock it handed over then, rather than after that instance's drain, so that the mount's fills
-//! and the mount provider (bound while the cache is the writer) wait for that instance's last
+//! and the mount provider's calls (its socket bound from `ready`) wait for that instance's last
 //! writes and one scan of the cache only. Every build node's start then tells the
 //! service manager `READY=1` where one listens. The mount is served while the fronts drain and is
 //! left once they have, or once a successor has taken it; a mount that cannot be served on stops
@@ -617,6 +617,8 @@ pub(super) async fn serve_front(
     #[cfg(not(target_os = "linux"))]
     let ready_check = nfs_check;
     config.blocking = Some(Arc::clone(crate::blocking::slots()));
+    // The longest the instance a hand-over takes over from drains: then it has exited.
+    let promise_bound = fronts.lb_wait.saturating_add(config.drain_deadline);
     let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check, Source::own());
     let got = handed.map(|taken| Got::Taken(Box::new(taken))).or(sockets);
     let fronts_bound = async {
@@ -660,12 +662,16 @@ pub(super) async fn serve_front(
         drop(tokio::spawn(take_write_role(cache.clone(), received)));
     }
     // A lock handed over in the `ready` step is the cache's at the running instance's `written`;
-    // the connection is held, in this task, until this process ends.
+    // the connection is held, in this task, until this process ends. The predecessor serves the
+    // node no more: the mount provider's socket is this process's from here, and its calls wait
+    // for the write role.
     if let Some((predecessor, received)) = follow {
+        cache.promise_write_role();
         drop(tokio::spawn(handoff::follow(
             predecessor,
             received,
             cache.clone(),
+            promise_bound,
         )));
     }
     // The copies the drain does not close: the next image gets them.

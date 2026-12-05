@@ -162,6 +162,20 @@ pub(super) const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// gives the call.
 pub(super) const MOUNT_WAIT: Duration = Duration::from_secs(25);
 
+/// How long a call waits for the cache's write role before it answers `UNAVAILABLE`
+/// ([`Provider::writer`]): with [`MOUNT_WAIT`], below the 30 s the contract gives a `Mount`.
+pub(super) const WRITER_WAIT: Duration = Duration::from_secs(4);
+
+/// What a call of an instance that handed the node over to its successor is answered
+/// (`UNAVAILABLE`), at once.
+pub(super) const HANDED_OVER: &str =
+    "this instance handed the node over to the one that took over; ask again";
+
+/// What a call is answered (`UNAVAILABLE`) when the cache did not take the write role within
+/// [`WRITER_WAIT`].
+pub(super) const NO_WRITER: &str =
+    "the cache is being handed over and has not taken the write role yet; ask again";
+
 /// What a `Mount` of a source this process holds nothing of, and finds no placement of, is
 /// answered (`UNAVAILABLE`): after a `Release`, the proof that the source's placement is gone.
 pub(in crate::server) const NOT_PREPARED_HERE: &str = "the source is not prepared here";

@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use objstore_s3::s3::fake::FakeS3;
 use objstore_s3::{ByteRange as ObjectRange, ObjectKey, ObjectStore as _};
+use tierstore_trees_api::provider::v1::{SweepRequest, SweepResponse};
 use tokio::net::UnixStream;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -34,6 +35,7 @@ use crate::server::config_cache::CacheSettings;
 use crate::server::handoff::testing::{ask, identity, texts, within};
 use crate::server::local_cache::testing::until;
 use crate::server::lock::try_take;
+use crate::server::provider::testing::Client;
 use crate::server::treefs::fakedev::{self, FakeDevice};
 use crate::server::treefs::testing::FakeManager;
 use crate::{Backend, ByteRange, Error as StoreError, Listed, MemoryBackend, Meta};
@@ -295,10 +297,10 @@ fn offer_lines(
 /// and `lock <path>`, each with its descriptor (the sockets on those addresses, the device it
 /// serves, the control socket's listening socket, the lock of the mount, the lock file). At `ack` it reads the device no more and removes its
 /// socket's file; at `ready` it answers `bye`, has removed its descriptor store's entry, its cache
-/// starts no write (its mount provider, bound while it is the writer, closes) while it still
-/// drains, it says `written`, and it ends without unlocking the lock the taker holds. Catches an
-/// instance that offers its sockets alone, or keeps writing, serving the provider or holding the
-/// store entry past `ready`.
+/// starts no write (its mount provider keeps its socket, for the taker's to replace, and answers
+/// every call `UNAVAILABLE` at once) while it still drains, it says `written`, and it ends without
+/// unlocking the lock the taker holds. Catches an instance that offers its sockets alone, or keeps
+/// writing, serving the provider's calls or holding the store entry past `ready`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_running_one_process_instance_offers_sockets_mount_control_and_lock_on_the_handoff_socket()
  {
@@ -339,7 +341,32 @@ async fn a_running_one_process_instance_offers_sockets_mount_control_and_lock_on
     assert!(old.provider.exists(), "the old is the writer until ready");
     assert_eq!(texts(&ask(&taker, &["ready"]).await.lines), ["bye"]);
     told(&old.manager, &["READY=1", "FDSTOREREMOVE=1\nFDNAME=fuse"]);
-    until("the old closes the provider", || !old.provider.exists()).await;
+    let mut provider = within("the old's provider answers", async {
+        loop {
+            if let Some(client) = Client::try_connect(&old.provider).await {
+                return client;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let sweep = SweepRequest {
+        agent: "agent-1".to_owned(),
+        keep: Vec::new(),
+        keep_attempts: Vec::new(),
+    };
+    let refused = within(
+        "the old answers a call",
+        provider.try_call::<SweepResponse>("Sweep", &sweep),
+    )
+    .await
+    .expect("an answer")
+    .expect_err("UNAVAILABLE");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        refused.message(),
+        "this instance handed the node over to the one that took over; ask again"
+    );
     old.still_draining();
     let written = within("written", crate::server::handoff::wire::recv(&taker)).await;
     assert_eq!(texts(&written.unwrap().lines), ["written"]);
