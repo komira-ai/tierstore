@@ -161,25 +161,8 @@ impl Tree {
     /// [`TreeFault`]: a file, link or empty file that cannot be read, or that differs from the
     /// tree's.
     pub fn check(&self, root: &Path) -> Result<(), TreeFault> {
-        let unreadable = |path: &str| {
-            let path = path.to_owned();
-            move |why: std::io::Error| TreeFault::Unreadable {
-                path,
-                why: why.to_string(),
-            }
-        };
         for file in &self.files {
-            let bytes = std::fs::read(root.join(&file.path)).map_err(unreadable(&file.path))?;
-            if bytes.len() != self.file_bytes || TreeDigest::of(&bytes) != file.sha256 {
-                return Err(TreeFault::Differs {
-                    path: file.path.clone(),
-                    what: format!(
-                        "{} bytes that are not the tree's {}",
-                        bytes.len(),
-                        self.file_bytes
-                    ),
-                });
-            }
+            self.check_file(root, file)?;
         }
         let target = std::fs::read_link(root.join(LINK)).map_err(unreadable(LINK))?;
         if target != Path::new(&self.files[0].path) {
@@ -193,6 +176,38 @@ impl Tree {
             return Err(TreeFault::Differs {
                 path: EMPTY.to_owned(),
                 what: format!("{} bytes, not an empty file", empty.len()),
+            });
+        }
+        Ok(())
+    }
+
+    /// The path of file `n` of the tree's files, counted from 0 and from the first again after
+    /// the last.
+    #[must_use]
+    pub(crate) fn nth_path(&self, n: usize) -> &str {
+        &self.files[n % self.files.len()].path
+    }
+
+    /// Reads one file of the tree at `root`, a mount of it: file `n` of the tree's files, counted
+    /// from 0 and from the first again after the last.
+    ///
+    /// # Errors
+    /// [`TreeFault`]: the file cannot be read, or its bytes differ from the tree's.
+    pub(crate) fn check_nth(&self, root: &Path, n: usize) -> Result<(), TreeFault> {
+        self.check_file(root, &self.files[n % self.files.len()])
+    }
+
+    /// Reads `file` at `root` and compares its bytes to the tree's.
+    fn check_file(&self, root: &Path, file: &File) -> Result<(), TreeFault> {
+        let bytes = std::fs::read(root.join(&file.path)).map_err(unreadable(&file.path))?;
+        if bytes.len() != self.file_bytes || TreeDigest::of(&bytes) != file.sha256 {
+            return Err(TreeFault::Differs {
+                path: file.path.clone(),
+                what: format!(
+                    "{} bytes that are not the tree's {}",
+                    bytes.len(),
+                    self.file_bytes
+                ),
             });
         }
         Ok(())
@@ -288,6 +303,15 @@ pub enum TreeFault {
         /// What was read.
         what: String,
     },
+}
+
+/// The fault of the path `path` that an `io` call could not read, as the call's error.
+fn unreadable(path: &str) -> impl FnOnce(std::io::Error) -> TreeFault {
+    let path = path.to_owned();
+    move |why| TreeFault::Unreadable {
+        path,
+        why: why.to_string(),
+    }
 }
 
 /// The `len` bytes of file `n` of the tree `name`: `n`, then the name's bytes over and over.
