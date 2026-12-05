@@ -1,8 +1,9 @@
 //! The read path of `[cache]` ([`stack::start`]) over the fake upstream of `tierstore-fetch-api`,
 //! attached to a cache and read through the real S3 front: what it builds on disk, the overlap
-//! budget, the free space the evictor keeps, what it leaves alone, the evictor lock, the restart,
-//! the entries an earlier process left, and its families on `/metricz`. The evictor's and the
-//! committer's clock is injected and moved by hand; the engine's timers never fire in these tests.
+//! budget, the free space the evictor keeps, what it leaves alone, the evictor lock, the bound of
+//! the open entries, the restart, the entries an earlier process left, and its families on
+//! `/metricz`. The evictor's and the committer's clock is injected and moved by hand; the
+//! engine's timers never fire in these tests.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::{Request, StatusCode};
 use tierstore_entry::inproc::InProcStore;
 use tierstore_fetch_api::clock::ManualClock;
-use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
+use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::fake::{FakeObject, FakeUpstream};
 use tierstore_fetch_api::ids::PackKey;
 use tierstore_fetch_api::upstream::Location;
@@ -611,4 +612,63 @@ async fn after_the_hand_over_a_pass_lets_go_of_an_entry_once_it_is_not_in_use() 
     second.store().open(&spec).unwrap();
     assert!(first.pass().is_some());
     assert!(first.store().packs().is_empty());
+}
+
+/// The open entries a pass keeps when nothing uses them past it.
+const BOUND: usize = 1024;
+
+/// Asserts that a pass, with no hand-over, lets go of the entries nothing uses past the bound of
+/// the open entries, least recently used first, and keeps an entry in use however old: after
+/// more distinct packs than the bound were opened and let go of by their users, the open entries
+/// (each with its data file's descriptor and lock) fall back to the bound. A pass at the bound
+/// lets go of none, and the entry kept while in use is let go by the first pass past the bound
+/// after its use ended. 0.3.230 let go of none: a node kept every entry it ever opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_lets_go_of_the_least_recently_used_entries_past_the_bound() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-bound");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let upstream = holding(&[]);
+    let stack = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    let opened = BOUND + 100;
+    let packs: Vec<_> = (0..=opened)
+        .map(|n| pack_id(&format!("k{n:05}"), generation(1)))
+        .collect();
+    let open = |n: usize| {
+        let entry = stack
+            .store()
+            .open(&EntrySpec {
+                pack: packs[n].clone(),
+                size: MIB,
+            })
+            .unwrap();
+        entry.touch(1_000 + u64::try_from(n).unwrap(), 0);
+        entry
+    };
+    let in_use = open(0);
+    for n in 1..opened {
+        drop(open(n));
+    }
+    assert_eq!(stack.store().packs().len(), opened);
+    assert!(stack.pass().is_some());
+    let mut kept = stack.store().packs();
+    kept.sort();
+    let mut expected = vec![packs[0].clone()];
+    expected.extend_from_slice(&packs[opened - BOUND + 1..opened]);
+    assert_eq!(
+        kept, expected,
+        "the oldest unused let go, the one in use kept"
+    );
+    drop(in_use);
+    assert!(stack.pass().is_some());
+    assert_eq!(
+        stack.store().packs().len(),
+        BOUND,
+        "none let go at the bound"
+    );
+    drop(open(opened));
+    assert!(stack.pass().is_some());
+    let kept = stack.store().packs();
+    assert_eq!(kept.len(), BOUND);
+    assert!(!kept.contains(&packs[0]), "let go once it was not in use");
+    assert!(kept.contains(&packs[opened]));
 }
