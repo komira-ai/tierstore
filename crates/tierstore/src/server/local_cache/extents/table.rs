@@ -28,7 +28,7 @@ pub(in crate::server::local_cache) struct Partial {
     /// Told apart from an entry of the same name made after this one was removed.
     pub serial: u64,
     /// The fills that are writing to the file; the entry is not evicted while there are any.
-    filling: usize,
+    pub filling: usize,
     /// Whether the entry's manifest was seen to say what the entry says since it was made: false
     /// for an entry loaded from the saved index, whose ranges are not served before its manifest
     /// is read again (see `saved_index`).

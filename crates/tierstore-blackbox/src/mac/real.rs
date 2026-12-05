@@ -24,7 +24,9 @@ use tierstore_trees_api::provider::v1::Source;
 
 /// The real Mac.
 pub(crate) struct RealMac {
-    runtime: tokio::runtime::Runtime,
+    /// The runtime of the upstream and of the calls of the check ([`crate::mac::update`] makes
+    /// its own GETs on it).
+    pub(super) runtime: tokio::runtime::Runtime,
     upstream: FakeS3,
     began: Stopwatch,
     /// The client of the provider's socket, kept across calls as the agent keeps its connection.
@@ -291,9 +293,7 @@ impl Mac for RealMac {
     }
 
     fn read_tree(&mut self, tree: &Tree, dir: &Path) -> Result<(), String> {
-        tree.check_listing(dir)
-            .and_then(|()| tree.check(dir))
-            .map_err(|fault| format!("the tree at {}: {fault}", dir.display()))
+        read_whole(tree, dir)
     }
 
     fn now(&self) -> Duration {
@@ -303,6 +303,13 @@ impl Mac for RealMac {
     fn pause(&mut self, span: Duration) {
         std::thread::sleep(span);
     }
+}
+
+/// Lists every directory of `tree` at `dir`, a mount of it, and reads every file of it.
+pub(super) fn read_whole(tree: &Tree, dir: &Path) -> Result<(), String> {
+    tree.check_listing(dir)
+        .and_then(|()| tree.check(dir))
+        .map_err(|fault| format!("the tree at {}: {fault}", dir.display()))
 }
 
 #[cfg(test)]

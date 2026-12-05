@@ -119,6 +119,24 @@ pub trait Rig {
     /// Text: the switch could not be made, or no instance it started came up.
     async fn switch(&mut self, how: Switch) -> Result<String, String>;
 
+    /// Begins the hand-over of [`Switch::HandOver`] and returns while it runs: the other
+    /// instance started beside the live one, and what came of its start, in words. The case reads
+    /// and asks meanwhile, and looks for its end with [`Rig::hand_over_ended`].
+    ///
+    /// # Errors
+    /// Text: the other instance runs already, or did not come up.
+    async fn begin_hand_over(&mut self) -> Result<String, String>;
+
+    /// The end of the hand-over [`Rig::begin_hand_over`] began: none while the live instance still
+    /// runs within the rig's wait for its exit; then what came of it, in words, or why it failed
+    /// (the live instance did not exit by itself with status 0 within the wait, or the new one's
+    /// provider socket took no connection).
+    async fn hand_over_ended(&mut self) -> Option<Result<String, String>>;
+
+    /// Whether a connection to the node's provider socket is taken now: a socket file is at its
+    /// path and a process listens on it.
+    fn socket_listens(&mut self) -> bool;
+
     /// The letters of the instances that run (`a`, `b`), in order.
     fn running(&mut self) -> Vec<char>;
 

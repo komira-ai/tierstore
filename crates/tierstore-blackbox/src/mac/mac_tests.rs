@@ -71,3 +71,32 @@ fn a_program_is_ok_only_when_it_exits_0() {
     assert_eq!(Exit::Code(3).to_string(), "exited 3");
     assert_eq!(Exit::Signal(9).to_string(), "ended by signal 9");
 }
+
+/// Asserts that `update` as the first argument selects the update check, whose flags are its own,
+/// that any other first argument is the check of the release with its one root, and that what
+/// clap refuses is refused in either mode: no root, and a case that is none.
+#[test]
+fn the_first_argument_picks_the_mode() {
+    let argv = |words: &[&str]| -> Vec<OsString> {
+        words.iter().map(|word| OsString::from(*word)).collect()
+    };
+    let mode = parse(&argv(&["tierstore-mac-check", ROOT])).unwrap();
+    assert!(
+        matches!(&mode, Mode::Check(given) if given.root.as_path() == std::path::Path::new(ROOT))
+    );
+    let mode = parse(&argv(&[
+        "tierstore-mac-check",
+        "update",
+        "--case",
+        "switched",
+        ROOT,
+    ]))
+    .unwrap();
+    assert!(
+        matches!(&mode, Mode::Update(given) if given.root.as_path() == std::path::Path::new(ROOT) && given.cases.len() == 1)
+    );
+    assert!(parse(&argv(&["tierstore-mac-check"])).is_err());
+    assert!(parse(&argv(&["tierstore-mac-check", "update"])).is_err());
+    let nope = argv(&["tierstore-mac-check", "update", "--case", "nope", ROOT]);
+    assert!(parse(&nope).is_err());
+}
