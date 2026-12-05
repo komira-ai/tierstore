@@ -35,3 +35,10 @@ kind             = "s3"
 bucket           = "tierstore-cold"
 endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore/cold.credentials"
+
+# The folder tierstore stores its trees in by the content hash of their bytes
+# (crates/tierstore/docs/configuration.md, `[content_addressed]`): a private folder for a new
+# install. A file without the table means "cas/", the folder of the nodes installed before it.
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"

@@ -94,6 +94,12 @@ The marks bucket of the hot store, `hot_store.marks_bucket`, for an `s3:<bucket>
 
 Say that the credential the release before the markers uses has been rotated, so that a process of it that starts after `--activate-marks` cannot reach the store
 
+### `--hot-conditional-delete <BOOL>`
+
+One of `true`, `false`.
+
+The hot tier's `hot_store.conditional_delete`: `true` for an `s3:<bucket>` hot tier whose store enforces `If-Match` on a DELETE. With it, or over a `memory` hot tier, `--activate-marks` checks once, with a probe object in the marks bucket, that the store refuses a DELETE whose `If-Match` names another tag; `false` is refused for a `memory` or `dir:<path>` hot tier
+
 ### `--departed <ID>`
 
 The id of a registration whose process the operator has checked is not running; repeat the flag or separate ids by commas
@@ -251,32 +257,6 @@ The configuration file of the build node, whose `[local_cache]` names the direct
 ### `--apply`
 
 Remove the files; without it the verb says what it would remove and writes nothing
-
-## tierstore mcp
-
-A Model Context Protocol server of the node's mount provider
-
-```text
-Usage: tierstore mcp <COMMAND>
-```
-
-## tierstore mcp stdio
-
-Serve MCP on standard input and output, one JSON-RPC message per line, until the input ends
-
-```text
-Usage: tierstore mcp stdio [OPTIONS] --socket <SOCKET>
-```
-
-### `--socket <SOCKET>`
-
-Required.
-
-The mount provider's Unix socket: the `socket` of the node's `[[interface]]` with `type = "mount-provider"`
-
-### `--allow-writes`
-
-Offer the tools of the methods that change the provider's state (`Prepare`, `Release`, `Sweep`) too; without it only those that change nothing (`Mount`)
 
 ## tierstore update-hook
 

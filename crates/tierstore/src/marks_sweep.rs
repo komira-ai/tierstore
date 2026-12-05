@@ -4,11 +4,13 @@
 //! landed and its marker did not), and generalises "hot with no cold" to "hot with no marker and a
 //! cold that is not a copy".
 //!
-//! The sweep is a merge-join of two sorted listings, the hot tier's objects and the names in the
-//! marks bucket, a page of each at a time. A hot object older than `stray_grace` (by the hot
-//! tier's time of its last write against the wall clock, as the entry sweep counts it) and
-//! outside the reserved prefixes, with no marker, is looked up in the cold tier, one object per
-//! `1 / stray_rate` seconds on the sweep's own waiter. It is adopted when
+//! The sweep lists the hot tier a page at a time, in the hot tier's own order, each page resumed by
+//! the cursor of the one before: a directory bucket of S3 Express One Zone lists unsorted and
+//! refuses `start-after`, so the sweep takes no order from the keys and joins no two listings. A
+//! hot object older than `stray_grace` (by the hot tier's time of its last write against the wall
+//! clock, as the entry sweep counts it) and outside the reserved prefixes has its marker looked up
+//! in the marks bucket (one HEAD); one with no marker is looked up in the cold tier, one object
+//! per `1 / stray_rate` seconds on the sweep's own waiter. It is adopted when
 //!
 //! - the cold tier has no object, or one of another size, or
 //! - both tags are plain MD5s (32 hex digits) and differ, or
@@ -30,7 +32,6 @@
 //! a format that does not say `active-marks` at epoch 3 or later and name the marks bucket the
 //! sweep was given (the condition of a put and of the copier) it does nothing.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,7 +40,9 @@ use crate::entry::found;
 use crate::format::marks_run_in;
 use crate::journal::is_reserved;
 use crate::marks_evict::CopyRecords;
-use crate::{Backend, Clock, Creation, Error, Listed, MarkBirth, Markers, Meta, Sleeper};
+use crate::{
+    Backend, Clock, Creation, Error, ListCursor, Listed, MarkBirth, Markers, Meta, Sleeper,
+};
 
 /// The settings of the sweep: `stray_grace`, `stray_interval`, `stray_rate`,
 /// `abandoned_upload_after` and the size of a listing page of the design (section 9), with the
@@ -83,51 +86,6 @@ pub struct SweepReport {
     /// The calls that failed, in the order they did. A failed listing or lookup ends the sweep,
     /// which is due again at the next call.
     pub failed: Vec<Error>,
-}
-
-/// The sorted names of a bucket, a page at a time, read forward to the first one at or after a
-/// key.
-struct Names<'a> {
-    store: &'a dyn Backend,
-    page_size: usize,
-    after: Option<String>,
-    page: VecDeque<String>,
-    done: bool,
-}
-
-impl<'a> Names<'a> {
-    fn new(store: &'a dyn Backend, page_size: usize) -> Self {
-        Self {
-            store,
-            page_size,
-            after: None,
-            page: VecDeque::new(),
-            done: false,
-        }
-    }
-
-    /// Whether the bucket has a name equal to `key`. The calls must ask for ascending keys.
-    async fn has(&mut self, key: &str) -> Result<bool, Error> {
-        loop {
-            while let Some(front) = self.page.front() {
-                if front.as_str() < key {
-                    self.page.pop_front();
-                } else {
-                    return Ok(front == key);
-                }
-            }
-            if self.done {
-                return Ok(false);
-            }
-            let listing = self
-                .store
-                .list_page("", self.after.as_deref(), self.page_size)
-                .await?;
-            self.done = listing.len() < self.page_size;
-            self.after = listing.last().map(|object| object.key.clone());
-            self.page = listing.into_iter().map(|object| object.key).collect();
-        }
-    }
 }
 
 /// Whether `tag` is a plain MD5: 32 hex digits, which no multipart tag (`md5-N`) and no SHA-256
@@ -233,8 +191,8 @@ impl StraySweep {
         report
     }
 
-    /// The merge-join: each hot object old enough, outside the reserved prefixes and with no
-    /// marker is looked up in the cold tier and adopted if it is not a copy of it.
+    /// Each hot object old enough, outside the reserved prefixes and with no marker is looked up
+    /// in the cold tier and adopted if it is not a copy of it.
     async fn adopt_strays(&self, report: &mut SweepReport) -> Result<(), Error> {
         let page_size = self.config.page_size.max(1);
         let oldest = self
@@ -242,15 +200,14 @@ impl StraySweep {
             .clock
             .now()
             .saturating_sub(millis(self.config.stray_grace));
-        let mut names = Names::new(self.marks.as_ref(), page_size);
-        let mut after: Option<String> = None;
+        let mut from: Option<ListCursor> = None;
         loop {
-            let page = self.hot.list_page("", after.as_deref(), page_size).await?;
-            for object in &page {
+            let page = self.hot.list_from("", from.as_ref(), page_size).await?;
+            for object in &page.objects {
                 if is_reserved(&object.key) || object.modified > oldest {
                     continue;
                 }
-                if names.has(&object.key).await? {
+                if found(self.marks.head(&object.key).await)?.is_some() {
                     continue;
                 }
                 self.time.waiter.sleep(self.pause()).await;
@@ -263,10 +220,10 @@ impl StraySweep {
                     }
                 }
             }
-            if page.len() < page_size {
-                return Ok(());
+            match page.next {
+                Some(next) => from = Some(next),
+                None => return Ok(()),
             }
-            after = page.last().map(|object| object.key.clone());
         }
     }
 

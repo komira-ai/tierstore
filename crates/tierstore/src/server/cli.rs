@@ -796,6 +796,7 @@ async fn serve_until_signalled(cli: Cli) -> Result<(), Error> {
             line.push_str(&format!(" oci-listen={} ({mode})", joined(&bound.oci_all)));
         }
         super::build_info::stderr_log::answer(&format!("{line} commit={COMMIT}\n"));
+        super::config_load::content::say_default_note();
     };
     run_serving(&cli, stop, announce).await?;
     Ok(())
@@ -824,8 +825,8 @@ fn capabilities(args: &[OsString]) -> ExitCode {
 }
 
 /// The command line of the binary as clap describes it, for a reference made from it: the flags
-/// of a start ([`Args`]), then each verb that clap parses (`format-epoch`, `entries`, `attachments`,
-/// `gc` and `mcp`), each with the program name it is parsed under as its bin name
+/// of a start ([`Args`]), then each verb that clap parses (`format-epoch`, `entries`, `attachments`
+/// and `gc`), each with the program name it is parsed under as its bin name
 /// (`Command::get_bin_name`). The verbs read by hand (`update-hook`, `config-hook` and `fs`) are
 /// not among them.
 #[must_use]

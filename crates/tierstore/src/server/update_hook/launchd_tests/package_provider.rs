@@ -28,12 +28,21 @@ use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 
+use super::package::NODE_FILE;
+use crate::ContentAddressed;
+use crate::server::config_load::content::content_addressed_of;
 use crate::server::provider::check::{WITH_SIDECAR, WITHOUT_SIDECAR, pack, pack_key};
 use crate::server::provider::serve;
 use crate::server::provider::testing::Rig;
 use crate::server::treefs::NfsFront;
 use crate::server::update_hook::machine::{ProviderSocket, ProviderTimes};
 use crate::server::update_hook::{MountProvider, ProviderFault, ReadFault, TreeAt, TreeNode};
+
+/// The folder of the objects named by their hash that the Mac's file names, as a start of it
+/// reads it.
+pub(super) fn node_content() -> ContentAddressed {
+    content_addressed_of(NODE_FILE).expect("the Mac's file names a folder this release takes")
+}
 
 /// The provider's socket in the Mac's file.
 pub(super) const SOCKET: &str = "/usr/local/tierstore/run/provider.sock";
@@ -51,7 +60,7 @@ pub(super) enum Arranged {
     /// As a build service stores the objects, and the placements as the provider makes them.
     Built,
     /// The list of the tree without a sidecar left out of the store, so that the provider
-    /// refuses that tree (`no tree list at cas/l/<id>`).
+    /// refuses that tree (`no tree list at <prefix>l/<id>`).
     NoPlainList,
     /// The placements let go of in the tree store just before the hook reads them, so that the
     /// front finds no tree at the sources' paths.
@@ -79,14 +88,18 @@ impl PackageProvider {
             .expect("a runtime");
         let mount_path = PathBuf::from(mount);
         let (rig, front) = runtime.block_on(async {
-            let rig = Rig::mounted_under(name, &mount_path).await;
+            let content = node_content();
+            let rig = Rig::mounted_under(name, &mount_path, &content).await;
             let up = &rig.bench.rig;
             up.put(&pack_key(), &pack()).await;
-            up.put(&WITH_SIDECAR.key(), WITH_SIDECAR.list).await;
-            up.put(&WITH_SIDECAR.sidecar_key(), WITH_SIDECAR.sidecar.unwrap())
+            up.put(&WITH_SIDECAR.key_in(&content), WITH_SIDECAR.list)
+                .await;
+            let sidecar = WITH_SIDECAR.sidecar.unwrap();
+            up.put(&WITH_SIDECAR.sidecar_key_in(&content), sidecar)
                 .await;
             if arranged != Arranged::NoPlainList {
-                up.put(&WITHOUT_SIDECAR.key(), WITHOUT_SIDECAR.list).await;
+                up.put(&WITHOUT_SIDECAR.key_in(&content), WITHOUT_SIDECAR.list)
+                    .await;
             }
             let trees = (&rig.bench.rig.cache, &rig.bench.store);
             let front = NfsFront::over(name, trees, rig.bench.rig.config.path.clone()).await;

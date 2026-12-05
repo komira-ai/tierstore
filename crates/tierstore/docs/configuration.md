@@ -32,6 +32,10 @@ budget = "800GiB"
 [cold_store]
 kind = "dir"
 path = "/srv/tierstore/cold"
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
 ```
 
 The same with S3 buckets for the tiers, and every other key left at its default spelled out:
@@ -71,6 +75,10 @@ kind             = "s3"
 bucket           = "tierstore-cold"
 endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore/cold.credentials"
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
 ```
 
 `presign_key_files` and `gc_key_files` hold scoped keys: one signs presigned PUT URLs, the other lists and deletes under one prefix for garbage collection (see [keys](keys.md)). Leave both out if you do not use them. Start it with the file and nothing else:
@@ -112,6 +120,14 @@ credentials_file = "/etc/tierstore-cache/upstream-read.key"
 [[policy]]
 prefix = "cas/b/"
 cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
+cache  = true
 ```
 
 How the cache behaves is in [operations](operations.md#a-build-node). The file is started as a storage node's is, with `--config` and the flags of the run.
@@ -147,6 +163,14 @@ budget = "40GiB"
 
 [[policy]]
 prefix = "cas/b/"
+cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
 cache  = true
 ```
 
@@ -188,7 +212,7 @@ At least one entry has type `s3`. The entries of a type are served together: one
 
 | Key | Type, default | What |
 |---|---|---|
-| `interface.type` | `"s3"`, `"oci"`, `"mount-provider"` or `"fs"`, required | what the entry serves. `"s3"` is the S3 API, `/healthz`, `/readyz`, `/usagez` and `/metricz`. `"oci"` is the OCI registry front (read-only unless `params.require_auth` is true). `"mount-provider"` is jobscheduler's mount provider on a Unix socket, which makes a job's input tree local before the job starts ([operations](operations.md#the-mount-provider)); it is a build node's alone too, since it makes its trees in the node's tree store. `"fs"` is the trees as a file system, the settings of the virtual build file system in the node's own file, described under [the fs interface](configuration.md#the-fs-interface) below; it is a build node's alone too. Any other value is refused, and so is `"trees"`, the gRPC front of node-local trees of earlier releases, which was removed (a file of any shape that has such an entry is refused, with the message below the table) |
+| `interface.type` | `"s3"`, `"oci"`, `"mount-provider"` or `"fs"`, required | what the entry serves. `"s3"` is the S3 API, `/healthz`, `/readyz`, `/usagez` and `/metricz`. `"oci"` is the OCI registry front (read-only unless `params.require_auth` is true). `"mount-provider"` is the mount provider (gRPC, `tierstore.mount.v1`) on a Unix socket, which makes a job's input tree local before the job starts ([operations](operations.md#the-mount-provider)); it is a build node's alone too, since it makes its trees in the node's tree store. `"fs"` is the trees as a file system, the settings of the virtual build file system in the node's own file, described under [the fs interface](configuration.md#the-fs-interface) below; it is a build node's alone too. Any other value is refused, and so is `"trees"`, the gRPC front of node-local trees of earlier releases, which was removed (a file of any shape that has such an entry is refused, with the message below the table) |
 | `interface.params` | table, required in effect | the params of the entry, below. An `s3` or `oci` entry without `params.port` or `params.addresses` is refused |
 | `params.port` | port, 1 to 65535 | listen on this port on the IPv4 wildcard, `0.0.0.0:<port>`. For loopback, another address or IPv6, give `params.addresses` |
 | `params.addresses` | address or list of addresses | listen on exactly these. To listen on the wildcard of both families give `["0.0.0.0:<port>", "[::]:<port>"]`: an IPv6 address is bound for IPv6 only, so the two do not clash. A start that cannot bind every address is refused |
@@ -208,6 +232,7 @@ At least one entry has type `s3`. The entries of a type are served together: one
 | `params.fetch_timeout` | duration, `60s` (longer than zero), `mount-provider` and `fs` only | of a `mount-provider` entry: the longest one read of the store may take: the L2 sidecar of the tree a job names (or, for a tree with none, its list), and the bytes of one of its files. Of an `fs` entry: `fs.fetch_timeout` (1ms to 1h) |
 | `params.owner` | `"user:group"`, or a table `{ subids_of = "<user>", id = <n> }`, required, `fs` only | `"user:group"` is `fs.owner`. The table is the ids of id `id` of the user namespace a job runs in over the subordinate ids of the user `subids_of` (a name of this system, or a uid): the start of the user's first range of at least 65536 ids in `/etc/subuid`, plus `id`, as the user, and the same in `/etc/subgid` as the group. A line of those files names the user by name or by uid; the first such line with at least 65536 ids is the range, in the order of the file. Refused at load, naming the key: a user name the system does not have, a file that cannot be read, a user with no such range in one of the files, an `id` not inside the range, and an id past 4294967294. The table is read on every node from its own files, so one file serves every node of a group |
 | `params.client_group`, `params.runtime_dir`, `params.control_socket`, `params.threads`, `params.handoff_wait`, `params.recover_wait`, `params.reattach_concurrency`, `params.tree_idle_secs`, `params.tree_list_ram_bytes` | as the key of `fs` of the same name, `fs` only | the key of [fs](configuration.md#fs) of the same name, with its default and range: `fs.client_group`, `fs.runtime_dir`, `fs.control_socket`, `fs.threads`, `fs.handoff_wait`, `fs.recover_wait`, `fs.reattach_concurrency`, `fs.tree_idle_secs` and `fs.tree_list_ram_bytes` |
+| `params.read_buffers` | count, `fs` only | the key `fs.read_buffers` of [fs](configuration.md#fs), with its default and range |
 | `params.nfs`, `params.put` | table, `fs` only | the tables `fs.nfs` and `fs.put` of [fs](configuration.md#fs) (below), with the same keys; a key they do not have is refused as an unknown field, the hand-off keys an earlier release read in `nfs` (`handoff_socket`, `handoff_wait`, `handoff_ready_wait`) too |
 | `params.fill_socket`, `params.cache_path`, `params.handoff_socket` | refused | keys the two-process layout read that an `fs` entry does not take, each refused by name, whatever its value: the file system is served by the process that holds the cache, its cache directory is `local_cache.path` of the same file, and the process hands over on `server.handoff_socket` |
 
@@ -320,7 +345,6 @@ When the file has a `[local_cache]` table (a build node, or a storage node with 
 | `server.door_look` | duration, `10ms`, or `door_grace` if that is shorter (1ms to 10s, not over `door_grace`) | how far apart the two looks are that must both find no handshake in flight before the door closes |
 | `server.put_pieces_queued` | count, 4 (1 to 4096) | how many pieces of a streamed put's body wait for the backend to take them; with the piece in hand and the one the backend has, all a put holds between the client and the backend |
 | `server.oci_handshake_timeout` | duration, `10s` (1ms to 1h) | how long a client has to finish the TLS handshake with the OCI front before the connection is closed to free its slot |
-| `server.pin_verify_max_bytes` | size, `16GiB` (1 byte to 1TiB) | the longest blob the S3 front reads to verify a pin index entry (`pins/<kind>/<hex>`, [operations](operations.md#pin-index-entries)); an entry whose blob is longer is refused 409 `PinNotVerified` and not stored |
 | `server.max_connections` | count, 8192 (1 to 1000000) | the most connections of the S3 front open at once. At the bound the front accepts no more until one closes, so a new client waits in the listening socket's queue (`server.listen_backlog`), as for a busy process; nothing is refused. An idle connection holds some tens of KiB, so the default holds a few hundred MiB of them; keep it above the connections the clients of the node pool together. On `/metricz`, `tierstore_s3_connections_open` is the connections open now and `tierstore_s3_connections_limit` this value |
 | `server.max_concurrent_reads` | count, 512 (1 to 1000000) | the most GETs of objects whose answers the S3 front streams at once. Each holds up to two chunks of its read until its answer is over: on a build node two of `local_cache.fill_chunk` (8 MiB), so the default holds at most 8 GiB there. A GET over it is answered 503 `SlowDown` with `Retry-After: 1` before the object is opened, and counted in `tierstore_s3_reads_refused_total`. A HEAD takes none. On `/metricz`, `tierstore_s3_reads_in_flight` is the reads held now and `tierstore_s3_reads_limit` this value |
 | `server.max_blocking_threads` | count, 64 (16 to 4096) | the most blocking threads the process runs at once, where tokio's default is 512: the threads that read, write, hash and sync files for the requests, the fills and the cache's loops. A blocking call first takes a slot of one of two lanes: half the threads for a call that does its own work and waits for nothing else, a quarter for a call that waits for other work of the process while it holds its thread (a fill or a lookup of the NFS frontend, which waits for the cache; a write of a `dir` tier, which waits for the lock of its entry); the last quarter is for the calls `tokio::fs` makes and for a few calls made once at a start or a hand-over. A call past the slots of its lane waits for one, holding no thread, as long as its request, fill or loop waits: none is refused. 64 is the 32 reads and writes at once that keep an NVMe drive's queue as deep as it needs to give its full rate, with as many again for the other lanes; a process with more threads holds more idle memory (each thread may keep a malloc arena of its own). On `/metricz`, `tierstore_blocking_threads` is the blocking threads that run now and `tierstore_blocking_threads_limit` this value, and `tierstore_blocking_calls_running`, `tierstore_blocking_calls_waiting` and `tierstore_blocking_calls_limit` say the calls of each lane ([metrics](metrics.md#the-blocking-calls-of-the-process)) |
@@ -354,7 +378,7 @@ Both tables have `kind` and the keys it needs. `kind` is `memory` (no other key)
 | `cold_store.credentials_file` | path; for `s3`, required unless `cold_store.credential_source` names a source | the key file of the cold tier's store |
 | `cold_store.credential_source` | as `hot_store.credential_source` | where the cold tier's credentials come from |
 | `cold_store.credential_profile` | as `hot_store.credential_profile` | the profile of the shared AWS files for the cold tier |
-| `hot_store.conditional_delete` | boolean; `false` for `s3`, `true` for `memory` and `dir` | whether a conditional delete of the hot tier is sent as a DELETE with `If-Match` (`true`) or as a read of the tag before a plain DELETE (`false`). Set it `true` for a store that enforces `If-Match` on a DELETE, such as Amazon S3. `false` is refused for `memory` and `dir`, which delete conditionally in one atomic step. tierstore does not ask the store; see [operations](operations.md#conditional-delete) |
+| `hot_store.conditional_delete` | boolean; `false` for `s3`, `true` for `memory` and `dir` | whether a conditional delete of the hot tier is sent as a DELETE with `If-Match` (`true`) or as a read of the tag before a plain DELETE (`false`). Set it `true` for a store that enforces `If-Match` on a DELETE, such as Amazon S3. `false` is refused for `memory` and `dir`, which delete conditionally in one atomic step. tierstore does not ask the store at start; `format-epoch --activate-marks --hot-conditional-delete true` checks once that it refuses a wrong `If-Match` on a DELETE; see [operations](operations.md#conditional-delete) |
 | `cold_store.conditional_delete` | boolean; as for the hot tier | the same, for the cold tier |
 
 Only `[hot_store]` has these, since only a process with a hot tier has them:
@@ -396,7 +420,7 @@ Only `[hot_store]` has these, since only a process with a hot tier has them:
 | `hot_store.candidate_limit` | count, 10000 (1 to 10000000) | the most eviction candidates kept from one listing, the oldest |
 | `hot_store.tag_record_limit` | count, 100000 (1 to 100000000) | the most keys whose copy tags are remembered, so that the eviction can skip the compare |
 | `hot_store.proxy_usage_stale_after` | duration, `30s` (1ms to 1h) | how long a proxy lets the usage object stand unchanged before it ignores it; longer than `usage_interval`. Not `usage_stale_after`, which is the limit of `/usagez` |
-| `hot_store.format_refresh` | duration, `5s` (1ms to 1h) | how long a proxy uses the format object it read before it reads it again, so how soon a pause reaches a proxy that writes |
+| `hot_store.format_refresh` | duration, `5s` (1ms to 1h) | how long a proxy uses the format object it read: a running proxy reads it in the background every half of this, never on a request's path, so a pause reaches a proxy that writes within it |
 | `hot_store.entry_rounds` | count, 3 (1 to 100) | how many times a put or a delete looks again at an entry that vanished between its create and its read, before it answers 503 |
 | `hot_store.delete_wait` | duration, `30s` (1ms to 1h) | the most time a delete waits for the reconciler to release an entry, as the sum of its sleeps; keep it under the S3 request timeout of the clients |
 | `hot_store.delete_poll_min` | duration, `1s` (1ms to 1h) | the first sleep of that wait; each sleep after it is twice the one before; not above `delete_poll_max` or `delete_wait` |
@@ -458,6 +482,7 @@ The read cache of a build node, or of a storage node that keeps it in front of i
 | `local_cache.free_floor` | percent, 10 (0 to 99) | the share of the file system that is kept free: below it a pass evicts, even under the budget, and a fill that would leave less free (with the fills that are running) is skipped. The budget may not be above the size of the file system less this share |
 | `local_cache.max_concurrent_fills` | count, 4 (1 to 64) | the most fills that run at once; a miss that finds them all running is served from the upstream and kept nowhere |
 | `local_cache.max_concurrent_keeps` | count, 8 (1 to 64) | The most puts (create-only or plain) copied into the cache at once, apart from the fills; a put that finds them all running succeeds and is not kept. A process that does not hold the lock of the cache directory (see [operations](operations.md#the-cache-lock-and-read-only-mode)) keeps no put at all |
+| `local_cache.read_buffers` | count, 128 (2 to 65536) | the buffers of 1 MiB the S3 front reads the cells of large objects (served from `packs-v2/`, under the `[cache]` table below) into, taken from a pool and used again, so their memory is at most this many MiB (128 MiB by default). A read holds two from its first cell to its end (the piece being sent and the next); a read that finds fewer free waits for them, as long as it takes, and is never refused or given a buffer of its own. A read holds its two while it waits for a cell that is not in the cache yet, and while a slow client takes its bytes, so reads of objects the cache holds can wait behind reads of objects it does not. On `/metricz`, `tierstore_cache_read_buffers_in_use` is the buffers held now and `tierstore_cache_read_buffer_waits_total` the reads that waited. The default holds 64 reads at once; a node that serves more large reads at once sets more |
 | `local_cache.keep_wait` | duration, `0s` | The longest a put waits, once the upstream has the object, for its copy to land in the cache; `0s` does not wait: the put is answered when the upstream has answered. Past it the put is answered and the copy finishes in the background |
 | `local_cache.keep_deadline` | duration, `60s` (above 0, not below `keep_wait`) | The longest a copy takes in all, from the upstream's acknowledgement; a copy not done by then is abandoned and its stage file removed |
 | `local_cache.write_through` | boolean, `false` | `false`: the node refuses every write with 403. `true`: it takes the writes its keys may do and sends each to the upstream, which must then be read with a key that may write; the upstream is not tested at start. In a file with `[hot_store]` too it is `true` whether left out or given, and `false` is refused |
@@ -542,6 +567,7 @@ The params of the `fs` interface, the virtual build file system of a build node 
 | `fs.owner` | `"user:group"`, required | the user and group every entry of every tree reports: the host id of the user the jobs run as, so that a job may change what it copies up. Each side is a number or a name of this system, looked up as `fs.client_group`'s name is (`dscacheutil` on a Mac, `getent` elsewhere), so a Mac's file can say `_tierstore:_tierstore` whatever ids the package gave the account there; a name the system does not have is refused. The node's `tierstore --config <file> --check-config` loads the file as a start does, names included, and exits 0 printing nothing, or prints the refusal and exits 2 |
 | `fs.fetch_timeout` | duration, `60s` (1ms to 1h) | how long an answer of the node's cache is waited for, and, in whole seconds, how long a request that finds the cache not answering (the node's `tierstore` is being taken over by its successor) is retried before the open fails. The fills of one read of a tree's manifests (a lookup of `trees/<digest>`, an attach, a start) take at most 30 s together, whatever this is (see [operations](operations.md)) |
 | `fs.threads` | count, 16 (1 to 252) | the threads that serve the kernel's requests, which read one `/dev/fuse` descriptor between them; an open that waits for a fill holds none of them: it waits on one of as many threads of its own (the mount's fetches), so a node that does not answer fills leaves the readers free for the files the cache holds |
+| `fs.read_buffers` | count, 32 (1 to 4096) | the buffers the FUSE front replies to a READ of a file of the cache from, taken from a pool and used again: at most this many READs are answered at once, and their memory is this many times the largest READ (1 MiB on the farm's kernels, so 32 MiB by default). A READ that finds none free waits for one, as long as it takes, and is never refused or given a buffer of its own. The default is one for each thread that serves the kernel's requests and each thread of the opens that wait (`fs.threads` of each), so at the default `fs.threads` no READ waits; a node that raises `fs.threads` raises this with it. On `/metricz`, `tierstore_fs_read_buffers_in_use{mount}` is the buffers held at the mount's last report and `tierstore_fs_read_buffer_waits_total{mount}` the READs that waited |
 | `fs.handoff_wait` | duration, `120s` (1s to 1h) | how long a hand-over may last: for the new instance, from its connect to the running instance's `done`; for the running instance, the time it gives the new one to ask, to say `ack` and, once it has stopped, to say `ready` before it reads requests again. The wait for `ready` starts at `done` and covers the new instance's whole start (it makes its attachments again, reading the manifests through the fill socket), so set it above that time on a node with many attached trees: a new instance still starting when it ends is not the one that serves, and its `ready` fails |
 | `fs.reattach_concurrency` | integer, `16` (1 to 1024) | how many trees a start reads the manifests of at once when it makes the attachments in the `attachments` file again, before it serves (FUSE) or behind the serving (NFS, on a Mac: its clients' kernel marks the mount dead when nothing answers it for `fs.nfs.dead_timeout`); each tree is read once however many runs attach it, and 1 reads them one after the other. A fill that has to fetch from the store is one request of the fill socket, so a larger number shortens a start on a cold cache until the fill socket's own limit of fills is reached |
 | `fs.recover_wait` | duration, `30s` (1s to 1h) | after a restart on a kernel that cannot send requests again (before Linux 6.9): how long the connection is watched for requests no one answers before it is aborted, so that the jobs that wait on them fail. Set it above the longest time the node's builds keep the mount busy without a moment of rest, and not under `fs.fetch_timeout` |
@@ -669,6 +695,33 @@ How it behaves:
 
 The start refuses an `upstream` table whose password file others can read, that is missing or empty, whose `ca_file` holds no certificate, or whose address cannot work; `--check-config` reads the password file and the `ca_file` as the start does.
 
+## `[content_addressed]`
+
+tierstore stores its trees by the content hash of their bytes: a tree's manifest, and a file a manifest names by its hash and no pack, is the object `<prefix>l/<hex of the hash>`, and a tree's index of cells is `<prefix>l2/<hex>`. `[content_addressed]` names that folder and the hash. Clients may use this tree store: an object under `<prefix>l/` whose bytes do not hash to its name is never served from the cache as that name.
+
+A new install names a private folder, `.tierstore/`, as the example files at the top of this page, those of the configuring guide and of the examples, and the example files of the packages do; give a node that has a cache a `[[policy]]` with `cache = true` for that folder too, so that its trees are kept:
+
+```toml fragment
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+```
+
+| Key | Type, default | What |
+|---|---|---|
+| `content_addressed.prefix` | string, `".tierstore/"` in a new file; `"cas/"` when left out | the folder: one or more names, each ending in `/`; not under `_journal/`, `_tiering/` or `_entries/` |
+| `content_addressed.hash` | string, `"sha256"` | the hash that names the objects; `sha256` is the only value taken |
+
+Every shape of node takes the table and refuses a bad one; only a node with a cache uses it. On a build node (and a storage node with a cache) a key `<prefix>l/` and 64 lowercase hex digits is named by its bytes: the cache checks its bytes against the name when it fills it, keeps it under the name, and does not look at it upstream again after the fill (the check of an old hit, `local_cache.revalidate_after`, still does); the mount provider takes only such a key as the ref of a tree, and reads the tree's index of cells from `<prefix>l2/`. Every other key, `cas/l/<hex>` too when the folder is another, is an ordinary object: its bytes are not checked against its name, and it is looked at upstream again as any key that can change is.
+
+A file without the table means `prefix = "cas/"` and `hash = "sha256"`, the folder of the nodes installed before the table and what every release before it did, and a start from it says so once on stderr, after its start line:
+
+```message
+tierstore: the file has no [content_addressed] table: the objects named by their hash are under "cas/l/" and the hash is sha256, the defaults
+```
+
+`--check-config` does not print that line, and nor does a start refused before it serves. A release before the table warns of it as a key it does not know and ignores it, so a file whose table gives the defaults starts on that release as on this one. Changing the folder of a build node that has a cache leaves the entries the cache kept under the old folder's names; they are not served under the new folder's keys and are evicted as space is needed. The update hook reads the folder from the node's file for its check of the mount.
+
 ## `[[policy]]`
 
 `[[policy]]` has a `prefix` (empty for all the rest, or ending in `/`) and `cache`. Without `[local_cache]` a policy is read and checked and has no effect, and `policy.cache = true` is refused, since there is no cache. With `[local_cache]` (a build node, or a storage node with a cache) a key is kept if the longest prefix that holds it says `cache = true`, and at least one policy must say so. Two non-empty prefixes may not nest, a prefix may not be listed twice, and none may lie under `_journal/`, `_tiering/` or `_entries/`.
@@ -722,6 +775,7 @@ Each of these exits with status 2 and names the file and the key (a syntax error
 - an `s3` tier with both `endpoint` and `endpoints`, with an empty `endpoints` or with an address in it twice, a key a tier's `kind` does not take (`endpoints` included), a `dir` tier without `path`, an `s3` tier without `bucket`, `endpoint` (or `endpoints`) or `credentials_file` (with no `credential_source`, or `credential_source = "file"`), a `credentials_file` with a `credential_source` that names a source, a `credential_profile` with a `credential_source` other than `profile` or `auto`, and a key only one tier has in the other (`budget` and the reconciler's keys belong to `[hot_store]`, `skip_checks` to `[cold_store]`);
 - a water mark outside 1 to 100, and a budget, count or limit of zero;
 - an `[[interface]]` that breaks the rules of its section above: a type that is not `s3`, `oci`, `mount-provider` or `fs`, an entry of type `trees` (removed, see above), a `mount-provider` or `fs` entry in a file that is not a build node's, a second `mount-provider` or `fs` entry, an `fs` entry that breaks a rule of [the fs interface](configuration.md#the-fs-interface), a `mount-provider` entry without `params.socket`, neither `params.port` nor `params.addresses` or both, a port of zero, an address listened on twice, a param its type does not take, only one of the certificate and the key, `params.max_connections = 0`, `oci` entries that disagree, and a file with no `s3` entry;
+- a `content_addressed.hash` other than `sha256` (the message gives the key and not the value), and a `content_addressed.prefix` that is empty, does not end in `/`, has an empty name (it starts with `/` or has `//`) or lies under `_journal/`, `_tiering/` or `_entries/`;
 - a `[[policy]]` that breaks the rules above.
 
 ## Keys this release does not know

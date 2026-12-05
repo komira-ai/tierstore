@@ -63,6 +63,7 @@ const EXPORTERS = new Set([
   'server/bounds.rs',
   'server/build_info.rs',
   'server/front_counts.rs',
+  'server/heap.rs',
   'server/local_cache/attaches.rs',
   'server/local_cache/commits.rs',
   'server/local_cache/descriptors.rs',
@@ -86,6 +87,7 @@ const EXPORTERS = new Set([
   'server/oci/bounds.rs',
   'server/oci/metrics.rs',
   'server/process.rs',
+  'server/read_buffers.rs',
 ]);
 
 /** What in the source no longer matches the pages. Each problem names the pages to change. */

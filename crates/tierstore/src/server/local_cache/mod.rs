@@ -44,7 +44,7 @@
 //! The object is read from the upstream in chunks (ranged reads of `fill_chunk` bytes, so that a
 //! fill holds one chunk in memory whatever the object's size), each chunk written to a file in
 //! `<path>/.stage/` and hashed as it passes. The file is kept only if it is whole: the upstream
-//! gave every byte of the size it said, and a key named by its content (`cas/l/<sha256>`) has
+//! gave every byte of the size it said, and a key named by its content (`<prefix>l/<sha256>`) has
 //! bytes that hash to the name. Then the sidecar is renamed into place and the file is linked
 //! into `obj/` with a create-only link, so a name appears whole or not at all (layout:
 //! [`layout`]). A fill that fails is counted by reason and removed.
@@ -54,12 +54,12 @@
 //! The file system's core asks for blobs by calling the cache in this process
 //! (`treefs/in_process.rs`): `source` fills a blob that lies inside a larger
 //! upstream object, ranged, as the entry named by `<sha256>` (the entry of the object
-//! `cas/l/<sha256>`, of origin `span`), and a whole `cas/l/<sha256>`, with the same fetch as every
-//! fill. Those fills have their own permits (`fill_socket_concurrency`) and wait for one up to
-//! `fill_socket_wait`; they never take one of `max_concurrent_fills`, and the S3 path never takes
-//! theirs. There is one table of running fills for both paths: a request for a digest that has a
-//! fill running, whichever path started it, joins it and takes no permit. A cache that does not
-//! hold the lock fills nothing for the core.
+//! `<prefix>l/<sha256>`, of origin `span`), and a whole `<prefix>l/<sha256>`, with the same fetch
+//! as every fill. Those fills have their own permits (`fill_socket_concurrency`) and wait for one
+//! up to `fill_socket_wait`; they never take one of `max_concurrent_fills`, and the S3 path never
+//! takes theirs. There is one table of running fills for both paths: a request for a digest that
+//! has a fill running, whichever path started it, joins it and takes no permit. A cache that does
+//! not hold the lock fills nothing for the core.
 //!
 //! # A read of `get_stream`
 //!
@@ -181,6 +181,8 @@ pub mod trees;
 mod write;
 
 #[cfg(test)]
+mod content_addressed_tests;
+#[cfg(test)]
 mod copy_through_tests;
 #[cfg(test)]
 mod evict_tests;
@@ -281,9 +283,9 @@ use tokio::sync::Semaphore;
 use crate::journal::is_reserved;
 use crate::server::lock;
 use crate::{
-    Backend, BodyDigests, ByteRange, Clock, Error, Listed, Meta, OpenUpload, Opened, PartBody,
-    PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, StoreCopy, TreeDigest, UploadedPart,
-    UploadsAfter,
+    Backend, BodyDigests, ByteRange, Clock, ContentAddressed, Error, Listed, Meta, OpenUpload,
+    Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, StoreCopy, TreeDigest,
+    UploadedPart, UploadsAfter,
 };
 
 pub use disk::{Disk, Space, SystemDisk};
@@ -298,7 +300,7 @@ use fill::Pending;
 use hold::{Hold, Standing};
 use index::Index;
 use keep::Sent;
-use layout::{Name, name_of};
+use layout::{Name, name_in};
 use metrics::bump;
 pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
 pub(super) use queued_reads::QueuedReads;
@@ -395,6 +397,9 @@ pub struct CacheConfig {
     /// The most create-only puts that are copied to the stage directory at once, apart from the
     /// fills. A put that finds them all running is not kept. At least one (0 is read as 1).
     pub max_concurrent_keeps: usize,
+    /// The buffers of the pool the S3 front reads the present cells of a large object into
+    /// (`large.rs`): a read holds two, and waits while the pool has fewer free. At least two.
+    pub read_buffers: usize,
     /// The longest a put waits, after the upstream has the object, for its copy to be put in the
     /// cache; zero (the default) does not wait. Past it the put is answered and the keep goes on
     /// in the background; the object is at the upstream either way, so a read that misses costs
@@ -435,6 +440,11 @@ pub struct CacheConfig {
     /// holds after the whole body ([`Backend::refuses_held_key_after_body`]), which the HEAD spares
     /// the transfer of a blob it has; an S3 store refuses by `If-None-Match` and is not asked.
     pub head_before_put: Option<bool>,
+    /// The folder and hash of the objects named by their hash (`[content_addressed]`; `cas/` and
+    /// SHA-256 by default): a key `<prefix>l/<64 hex>` is filled only if its bytes hash to the
+    /// name, kept under the name, and served with no second look at the upstream; every other key
+    /// is an ordinary object.
+    pub content_addressed: ContentAddressed,
 }
 
 /// Refuses a read of a key that the proxy keeps for itself: the upstream may be a plain bucket
@@ -678,7 +688,9 @@ impl Inner {
             .iter()
             .filter(|(prefix, _)| key.starts_with(prefix.as_str()));
         let longest = holding.max_by_key(|(prefix, _)| prefix.len());
-        longest.is_some_and(|(_, keep)| *keep).then(|| name_of(key))
+        longest
+            .is_some_and(|(_, keep)| *keep)
+            .then(|| name_in(&self.config.content_addressed, key))
     }
 
     /// What the cache says of the object, if it holds it.
