@@ -12,7 +12,6 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 use serde::de::{self, DeserializeOwned, Deserializer, Error as _, Visitor};
 
-use super::ack::config_ack::OutboxTable;
 use super::config::{File, ServerTable, TierTable};
 use super::config_cache::LocalCacheTable;
 use super::config_cache::read_path::CacheTable;
@@ -20,6 +19,7 @@ use super::config_interface::OciTable;
 use super::config_load::content::ContentAddressedTable;
 use super::config_policy::Policy;
 use super::local_cache::trees::TreesTable;
+use super::ops::ack::config_ack::OutboxTable;
 
 /// A deserializer that is asked for a struct and answers with the names of its fields, which is
 /// all the derive of `Deserialize` tells a deserializer about it.

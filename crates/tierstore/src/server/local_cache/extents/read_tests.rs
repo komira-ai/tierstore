@@ -590,3 +590,18 @@ async fn fill_in(cache: &super::super::LocalCache, pack: &Pack, from: u64, to: u
     };
     cache.fill_range(&want).await.unwrap();
 }
+
+/// Asserts that a cache that does not hold the lock reads none of the entries by extents that the
+/// directory has (the holder owns them), counts nothing as discarded and removes no file, while
+/// the same directory read by a cache that holds the lock gives the entry.
+#[tokio::test]
+async fn a_cache_without_the_lock_reads_no_entry_by_extents() {
+    let rig = Rig::new("tsext-scan-not-writable");
+    let pack = pack_in(&rig).await;
+    fill(&rig, &pack, 1000, 3000).await.unwrap();
+    let counters = rig.cache.counters();
+    assert_eq!(super::read::scan(&rig.config, counters, &[], true).len(), 1);
+    assert!(super::read::scan(&rig.config, counters, &[], false).is_empty());
+    assert_eq!(counters.discarded_at_start(), 0);
+    assert!(data(&rig, &pack).is_file());
+}

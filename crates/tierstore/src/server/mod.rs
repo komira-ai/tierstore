@@ -270,10 +270,11 @@
 //! of its own (`OciDrain`, which the binary begins with this one). Its late requests are counted in
 //! `tierstore_oci_drain_late_requests_total`.
 
-mod ack;
 mod admission;
 #[cfg(test)]
 mod admission_server_tests;
+#[cfg(test)]
+mod allocations_testing;
 mod auth;
 #[cfg(test)]
 mod auth_tests;
@@ -454,6 +455,7 @@ mod presign_server_tests;
 mod process;
 mod provider;
 mod put_ingest;
+mod read_buffers;
 mod ready;
 #[cfg(test)]
 mod ready_tests;
@@ -967,9 +969,8 @@ impl Server {
             (None, Role::Full) => ops::Writes::Full,
             (None, _) => ops::Writes::Creates,
         };
-        let acked = ack::level_of(&self.config, parts, &target)?;
-        let answer = self.dispatch(parts, target, &query, reader, check, writes);
-        ack::answered(acked, answer).await
+        let dispatch = |target| self.dispatch(parts, target, &query, reader, check, writes);
+        ops::ack::answered(&self.config, parts, target, dispatch).await
     }
 
     /// The answer to a health or readiness probe, which are not signed.

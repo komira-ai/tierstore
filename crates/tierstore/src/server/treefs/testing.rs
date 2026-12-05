@@ -278,6 +278,7 @@ impl Rig {
             reattach_concurrency: 4,
             tree_idle: TREE_IDLE,
             tree_list_ram_bytes: TREE_LIST_RAM,
+            read_buffers: READ_BUFFERS,
             allow_other: false,
             nfs: crate::server::treefs::nfs::config::NfsSettings::default(),
             put: None,
@@ -335,6 +336,9 @@ pub(in crate::server) const TREE_IDLE: Duration = Duration::from_secs(60);
 /// The bytes of tree lists a rig keeps mapped, but where a test sets its own (`Rig::capped`).
 pub(in crate::server) const TREE_LIST_RAM: u64 = 512 << 20;
 
+/// The buffers of the pool the rig's FUSE reads take (`fs.read_buffers`).
+pub(in crate::server) const READ_BUFFERS: usize = 4;
+
 /// The owner every entry of the rigs reports.
 pub(in crate::server) const OWNER: (u32, u32) = (1234, 5678);
 
@@ -374,6 +378,7 @@ impl Rig {
                 count_lookups: false,
                 tree_idle: TREE_IDLE,
                 tree_list_ram_bytes: TREE_LIST_RAM,
+                read_buffers: READ_BUFFERS,
                 clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
             },
             self.asks(),
@@ -415,6 +420,7 @@ impl Rig {
                 count_lookups,
                 tree_idle: TREE_IDLE,
                 tree_list_ram_bytes: cap,
+                read_buffers: READ_BUFFERS,
                 clock: Arc::clone(&clock) as Arc<dyn Clock>,
             },
             asks,

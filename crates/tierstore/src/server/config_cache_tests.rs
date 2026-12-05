@@ -48,6 +48,7 @@ critical   = 97
 free_floor = 15
 max_concurrent_fills = 6
 max_concurrent_keeps = 3
+read_buffers = 16
 keep_wait  = "45s"
 keep_deadline = "5m"
 write_through = true
@@ -227,6 +228,7 @@ fn a_build_node_file_makes_a_cache() {
     assert_eq!((FILL_CHUNK, WHOLE_FILL_LIMIT), (8 << 20, 64 << 20));
     assert_eq!(config.max_concurrent_fills, 6);
     assert_eq!(config.max_concurrent_keeps, 3);
+    assert_eq!(config.read_buffers, 16);
     assert_eq!(config.keep_wait, Duration::from_secs(45));
     assert_eq!(config.keep_deadline, Duration::from_secs(300));
     assert!(config.write_through);
@@ -266,6 +268,7 @@ fn a_build_node_file_has_the_defaults_of_the_flags_and_of_the_cache() {
     );
     assert_eq!(config.max_concurrent_fills, 4);
     assert_eq!(config.max_concurrent_keeps, 8);
+    assert_eq!(config.read_buffers, 128);
     assert_eq!(config.keep_wait, Duration::ZERO);
     assert_eq!(config.keep_deadline, Duration::from_secs(60));
     assert!(
@@ -520,6 +523,8 @@ fn the_water_marks_are_judged_at_their_edges() {
         cache_with("max_concurrent_fills = 6", "max_concurrent_fills = 64"),
         cache_with("max_concurrent_keeps = 3", "max_concurrent_keeps = 1"),
         cache_with("max_concurrent_keeps = 3", "max_concurrent_keeps = 64"),
+        cache_with("read_buffers = 16", "read_buffers = 2"),
+        cache_with("read_buffers = 16", "read_buffers = 65536"),
         cache_with("keep_wait  = \"45s\"", "keep_wait  = \"0s\""),
         cache_with("keep_wait  = \"45s\"", "keep_wait  = \"1ms\""),
         cache_with("keep_wait  = \"45s\"", "keep_wait  = \"5m\""),
@@ -566,6 +571,14 @@ fn the_water_marks_are_judged_at_their_edges() {
         (
             cache_with("max_concurrent_keeps = 3", "max_concurrent_keeps = 65"),
             "local_cache.max_concurrent_keeps",
+        ),
+        (
+            cache_with("read_buffers = 16", "read_buffers = 1"),
+            "local_cache.read_buffers",
+        ),
+        (
+            cache_with("read_buffers = 16", "read_buffers = 65537"),
+            "local_cache.read_buffers",
         ),
         (
             // A value that is not a duration is refused naming its key and the kind of value, and
@@ -784,6 +797,7 @@ const LOCAL_CACHE_KEYS: &[&str] = &[
     "free_floor",
     "max_concurrent_fills",
     "max_concurrent_keeps",
+    "read_buffers",
     "keep_wait",
     "keep_deadline",
     "write_through",

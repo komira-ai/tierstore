@@ -25,10 +25,10 @@ use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::http::request::Parts;
 use serde::Deserialize;
 
-use super::ServerConfig;
-use super::local_cache::{CacheConfig, LocalCache};
-use super::reply::{Answer, S3Error};
-use super::request::Target;
+use crate::server::ServerConfig;
+use crate::server::local_cache::{CacheConfig, LocalCache};
+use crate::server::reply::{Answer, S3Error};
+use crate::server::request::Target;
 
 /// The header that asks for a level, and that names the level a write reached.
 const HEADER: &str = "x-tierstore-ack";
@@ -104,7 +104,7 @@ fn set_for(config: &CacheConfig, key: &str) -> Option<AckLevel> {
 /// # Errors
 /// 400 `InvalidArgument` for a header that is not a level or is given twice; 501 `NotImplemented`
 /// for a level above the one the node's writes reach.
-pub(super) fn level_of(
+fn level_of(
     config: &ServerConfig,
     parts: &Parts,
     target: &Target,
@@ -131,12 +131,23 @@ pub(super) fn level_of(
     Ok((asked.is_some() || set.is_some()).then_some(reached))
 }
 
-/// What `answer` answers, naming `level` in its header if there is one.
-pub(super) async fn answered(
-    level: Option<AckLevel>,
-    answer: impl Future<Output = Result<Answer, S3Error>>,
-) -> Result<Answer, S3Error> {
-    answer.await.map(|answer| stamped(answer, level))
+/// What `dispatch` answers to the request `parts` of `target` on a server with the settings
+/// `config`, naming in its header the level a write reached (`level_of`); a request whose level
+/// is refused is answered with the refusal, and `dispatch` is not called, so no body is read.
+///
+/// # Errors
+/// The refusal of `level_of`, or the error `dispatch` answers with.
+pub(in crate::server) async fn answered<F>(
+    config: &ServerConfig,
+    parts: &Parts,
+    target: Target,
+    dispatch: impl FnOnce(Target) -> F,
+) -> Result<Answer, S3Error>
+where
+    F: Future<Output = Result<Answer, S3Error>>,
+{
+    let level = level_of(config, parts, &target)?;
+    dispatch(target).await.map(|answer| stamped(answer, level))
 }
 
 /// `answer`, naming `level` in its header if there is one.

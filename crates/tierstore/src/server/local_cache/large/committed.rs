@@ -205,6 +205,10 @@ impl Entry for Committed<dyn Entry> {
         self.inner.read_cell(cell)
     }
 
+    fn read_cell_into(&self, cell: u32, buf: &mut [u8]) -> Result<usize, EntryError> {
+        self.inner.read_cell_into(cell, buf)
+    }
+
     fn fds(&self) -> Option<EntryFds<'_>> {
         self.inner.fds()
     }

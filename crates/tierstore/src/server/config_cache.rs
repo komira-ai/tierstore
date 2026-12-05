@@ -59,7 +59,7 @@
 //! `backend_check_wait`. With an `oci` interface it also refuses a front whose blobs (the keys under
 //! `<prefix>blobs/sha256/`) no `[[policy]]` with `cache = true` keeps. The keys of the levels of
 //! acknowledgement (`upstream_level`, `[local_cache.outbox]`, and a policy's `ack`, `writers` and
-//! `order`) are checked as [`config_ack`](super::ack::config_ack) says.
+//! `order`) are checked as [`config_ack`](super::ops::ack::config_ack) says.
 
 use std::fmt;
 use std::time::Duration;
@@ -67,8 +67,6 @@ use std::time::Duration;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use super::ack::AckLevel;
-use super::ack::config_ack::{OutboxTable, check_outbox, upstream_level};
 use super::cli::DEFAULT_OCI_PREFIX;
 use super::config::fs::fs_settings;
 use super::config::{
@@ -86,6 +84,8 @@ use super::front::FrontSettings;
 use super::handoff::Handoff;
 use super::local_cache::trees::TreesConfig;
 use super::local_cache::{CacheConfig, SCRUB_MIN_ROUND, SCRUB_RATE};
+use super::ops::ack::AckLevel;
+use super::ops::ack::config_ack::{OutboxTable, check_outbox, upstream_level};
 use super::provider::ProviderFlags;
 use super::provider::config::check_provider_socket;
 use super::put_ingest::config::put_ingest_of;
@@ -93,6 +93,9 @@ use super::treefs::FsSettings;
 
 /// The only layout of the cache directory.
 const LAYOUT: &str = "digest-v1";
+
+/// The most `local_cache.read_buffers` may be: 65,536 buffers of a cell, 64 GiB.
+const MOST_READ_BUFFERS: u32 = 1 << 16;
 
 /// A rate in the file: a size and `/s`, such as `50MiB/s`, or `off` (which is 0 bytes a second).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +159,10 @@ pub(super) struct LocalCacheTable {
     /// The most create-only puts that are copied into the cache at once (1 to 64, default 8).
     #[serde(default)]
     pub max_concurrent_keeps: Option<u8>,
+    /// The buffers of the pool the S3 front reads the cells of large objects into (2 to 65536,
+    /// default 128).
+    #[serde(default)]
+    pub read_buffers: Option<u32>,
     /// The longest a put waits for its copy to be put in the cache once the upstream has the
     /// object, such as `5s` (default `0s`: the put is answered when the upstream has answered).
     /// Past it the put is answered and the copy is finished in the background.
@@ -176,7 +183,8 @@ pub(super) struct LocalCacheTable {
     #[serde(default)]
     pub outbox: Option<OutboxTable>,
     /// The most an object may be for a ranged read of it to fill the whole of it (1 byte up to
-    /// the budget, default 64 MiB). A larger object is passed through and kept nowhere.
+    /// the budget, default 64 MiB). Of a larger object, a ranged read keeps the 1 MiB cells it
+    /// touches and the four after them.
     #[serde(default)]
     pub whole_fill_limit: Option<Size>,
     /// Whether the cache is on: `true`, the default. `false` is refused.
@@ -384,6 +392,10 @@ impl CachePart {
         if let Some(keeps) = table.max_concurrent_keeps {
             let keeps = within("local_cache", "max_concurrent_keeps", keeps, 1, 64)?;
             cache.max_concurrent_keeps = usize::from(keeps);
+        }
+        if let Some(buffers) = table.read_buffers {
+            let buffers = within("local_cache", "read_buffers", buffers, 2, MOST_READ_BUFFERS)?;
+            cache.read_buffers = buffers as usize;
         }
         if let Some(wait) = table.keep_wait {
             cache.keep_wait = wait.0;

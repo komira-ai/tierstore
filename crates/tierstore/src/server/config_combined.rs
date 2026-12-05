@@ -45,12 +45,12 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use super::ack::AckLevel;
 use super::cli::Cli;
 use super::config::{ConfigError, OciFlags, PerRun, ServerTable, TierTable, invalid, storage};
 use super::config_cache::{CachePart, LocalCacheTable, check_oci_is_kept};
 use super::config_interface::Interfaces;
 use super::config_policy::{Policy, check_policies, require_keeping};
+use super::ops::ack::AckLevel;
 use super::put_ingest::config::refuse_put_ingest;
 
 /// What a file with all three tables stands for.

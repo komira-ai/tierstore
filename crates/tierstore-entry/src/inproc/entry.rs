@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
@@ -86,6 +87,36 @@ pub(crate) fn io_err(pack: &PackId, op: &'static str) -> impl FnOnce(io::Error) 
 }
 
 impl InProcEntry {
+    /// Runs `read` on the data file, the offset of `cell` in it and its length, under the reader
+    /// protocol of [`Entry::read_cell`]; an error of `read` is that of a `pread`.
+    fn under_protocol<T>(
+        &self,
+        cell: u32,
+        read: impl FnOnce(&std::fs::File, u64, usize) -> io::Result<T>,
+    ) -> Result<T, EntryError> {
+        let slot = self.slot(cell)?;
+        let group = cell / GROUP_CELLS;
+        self.enter(group);
+        let byte = CellByte(slot.load(SEQ));
+        let result = match byte.state() {
+            Some(CellState::Recheck | CellState::Present) => {
+                let (offset, len) = self.byte_range(CellRun {
+                    first: cell,
+                    count: 1,
+                });
+                // A cell is at most 1 MiB.
+                read(self.data(), offset, len as usize).map_err(io_err(&self.pack, "pread"))
+            }
+            _ => Err(EntryError::NotReadable {
+                pack: self.pack.clone(),
+                cell,
+                state: byte,
+            }),
+        };
+        self.leave(group);
+        result
+    }
+
     /// Opens the entry `spec` in the directory `dir`, its files named `<stem>.pack` and so on, in
     /// boot `boot` (`None` when the boot id could not be read): opens the data file (creating
     /// it), locks it, gives it the pack's size if it has another (a power loss can lose an
@@ -447,30 +478,21 @@ impl Entry for InProcEntry {
     /// group's counter is raised, then the cell's state is loaded (`SeqCst` both); only a
     /// `recheck` or `present` cell is read; the counter is lowered after the read.
     fn read_cell(&self, cell: u32) -> Result<Vec<u8>, EntryError> {
-        let slot = self.slot(cell)?;
-        let group = cell / GROUP_CELLS;
-        self.enter(group);
-        let byte = CellByte(slot.load(SEQ));
-        let read = match byte.state() {
-            Some(CellState::Recheck | CellState::Present) => {
-                let (offset, len) = self.byte_range(CellRun {
-                    first: cell,
-                    count: 1,
-                });
-                // A cell is at most 1 MiB.
-                let mut bytes = vec![0u8; len as usize];
-                std::os::unix::fs::FileExt::read_exact_at(self.data(), &mut bytes, offset)
-                    .map(|()| bytes)
-                    .map_err(io_err(&self.pack, "pread"))
-            }
-            _ => Err(EntryError::NotReadable {
-                pack: self.pack.clone(),
-                cell,
-                state: byte,
-            }),
-        };
-        self.leave(group);
-        read
+        self.under_protocol(cell, |data, offset, len| {
+            let mut bytes = vec![0u8; len];
+            data.read_exact_at(&mut bytes, offset).map(|()| bytes)
+        })
+    }
+
+    /// [`Entry::read_cell`] into `buf`, under the same protocol, with no allocation.
+    fn read_cell_into(&self, cell: u32, buf: &mut [u8]) -> Result<usize, EntryError> {
+        self.under_protocol(cell, |data, offset, len| match buf.get_mut(..len) {
+            Some(into) => data.read_exact_at(into, offset).map(|()| len),
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the buffer is shorter than the cell's {len} bytes"),
+            )),
+        })
     }
 
     /// On Linux the read-only descriptor of the data file and the sealed state memfd, for

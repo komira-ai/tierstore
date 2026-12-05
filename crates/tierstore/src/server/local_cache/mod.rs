@@ -31,7 +31,8 @@
 //!   entry is older than it: then one HEAD checks the entry first (module `revalidate`).
 //! - A miss of the S3 front's GET ([`Backend::open_read`]) is one GET of the upstream, given to
 //!   the reader as it arrives; a whole read copies the bytes into the cache as they pass, a ranged
-//!   one fills the whole object (at most 64 MiB) once its range has arrived (module `tee`). A miss
+//!   one into a partial entry of the object, whose cells around the range (all of an object of at
+//!   most 64 MiB) are filled after the answer, each byte once (modules `tee`, `extents`). A miss
 //!   of [`Backend::get_stream`] fills the object, whole (a range: if at most 64 MiB), first. A HEAD
 //!   that misses goes to the upstream and fills nothing. With [`LocalCache::route_large`] (module
 //!   [`large`]), a front GET of an object over `whole_fill_limit` that misses is the engine's.
@@ -226,6 +227,8 @@ mod pin_set_tests;
 #[cfg(test)]
 mod pins_tests;
 #[cfg(test)]
+mod ranges_tests;
+#[cfg(test)]
 mod read_only_tasks_tests;
 #[cfg(test)]
 mod read_only_tests;
@@ -285,7 +288,7 @@ use crate::{
     UploadedPart, UploadsAfter,
 };
 
-pub use crate::server::ack::AckLevel;
+pub use crate::server::ops::ack::AckLevel;
 pub use disk::{Disk, Space, SystemDisk};
 pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
@@ -295,6 +298,7 @@ pub use scrub::{Every, SCRUB_MIN_ROUND, SCRUB_RATE, SCRUB_TICK, ScrubPass, Scrub
 pub use selfcheck::{LocalTierFailure, check_local};
 
 use fill::Pending;
+pub(super) use hold::SocketRole;
 use hold::{Hold, Standing};
 use index::Index;
 use keep::Sent;
@@ -379,7 +383,8 @@ pub struct CacheConfig {
     pub policies: Vec<(String, bool)>,
     /// The bytes a fill reads at a time.
     pub fill_chunk: u64,
-    /// The most an object may be for a ranged read of it to fill it.
+    /// The most an object may be for a ranged read of it to fill it whole; of a larger one the
+    /// read fills the cells around its range (`extents::front`).
     pub whole_limit: u64,
     /// The most fills that run at once. A miss that finds all of them running is served from
     /// the upstream and keeps nothing. At least one (0 is read as 1).
@@ -394,6 +399,9 @@ pub struct CacheConfig {
     /// The most create-only puts that are copied to the stage directory at once, apart from the
     /// fills. A put that finds them all running is not kept. At least one (0 is read as 1).
     pub max_concurrent_keeps: usize,
+    /// The buffers of the pool the S3 front reads the present cells of a large object into
+    /// (`large.rs`): a read holds two, and waits while the pool has fewer free. At least two.
+    pub read_buffers: usize,
     /// The longest a put waits, after the upstream has the object, for its copy to be put in the
     /// cache; zero (the default) does not wait. Past it the put is answered and the keep goes on
     /// in the background; the object is at the upstream either way, so a read that misses costs
@@ -415,7 +423,7 @@ pub struct CacheConfig {
     /// The level a write reaches once the upstream has acknowledged it
     /// (`local_cache.upstream_level`): `Hot` unless the upstream is the final store. The S3 front
     /// names it in the answer to a write that asks for a level, and refuses one that asks for more
-    /// (see `server::ack`).
+    /// (see `server::ops::ack`).
     pub upstream_level: AckLevel,
     /// The prefix of each policy and the level of acknowledgement it sets (`policy.ack`), if it
     /// sets one; the longest prefix that holds a key decides.

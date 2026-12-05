@@ -57,7 +57,7 @@ What they do not count:
 - A fill that the file system asks of the cache (see [operations](operations.md#fills-for-the-file-system)), in this process, is counted as any fill is: in `fills_total`, in `fill_failures_total` under its reason, in `fills_skipped_total` when it finds no room, and in `upstream_reads_total` and `upstream_bytes_read_total`. It is a read of no client, so it counts no hit, miss or bytes served.
 - A key the cache is not set to keep (outside every keep policy, or under a reserved prefix) is passed through to the upstream. It counts bytes under `bytes_served_upstream` and is neither a hit nor a miss.
 - A miss counts once for each reader. Readers that share one fill each count a miss, and the fill counts once.
-- A GET of the S3 front of a key that is not held counts its miss before its one GET of the upstream, whatever the upstream answers. A ranged GET of an object over the whole-object limit is passed through: it fills nothing and counts bytes under `bytes_served_upstream`. Any other GET of a key that is not held counts its miss before the fill starts, so a failed fill still shows as a miss. A file that could not be read from disk is a miss on the paths that count one.
+- A GET of the S3 front of a key that is not held counts its miss before its one GET of the upstream, whatever the upstream answers. A ranged GET that misses counts bytes under `bytes_served_upstream` and keeps its range in a partial entry, whose cells around it are filled after the answer (all of an object up to the whole-object limit): that fill counts under `extent_fills_total` and `extent_fill_bytes_total`, not `fills_total`. A later ranged GET whose first byte the entry holds is a hit. Any other GET of a key that is not held counts its miss before the fill starts, so a failed fill still shows as a miss. A file that could not be read from disk is a miss on the paths that count one.
 - A range past the end of an object the cache holds is an error of the client: it is neither a hit nor a miss.
 - A GET of the S3 front of a key the upstream does not have counts a miss: the miss is counted before the GET that answers 404. (Of `get_stream`, the OCI front's read, a ranged GET whose size HEAD fails counts none.)
 - Bytes are counted when the cache hands them to the front, so a client that disconnects while they are sent still has them counted.
@@ -349,6 +349,24 @@ line. The engine's GET counts, the bytes it fetched, the copies it found at
 another generation, and the budget's ceiling, parts in flight and reason are copied in each time
 the page is read; the evictor counts into its families as it runs. A family no part of this
 release counts into yet stays at 0.
+
+Before those families, the path shows its pool of read buffers: the buffers a GET of the S3 front
+reads the cells of a large object into from disk, `local_cache.read_buffers` of them (128 by
+default, two to a GET). A GET takes its two when it reads its first cell and gives them back when
+its body is done; a GET that finds fewer free waits for them, as long as it takes, and is never
+refused for want of one.
+
+| name | type | labels | what it says |
+|---|---|---|---|
+| `tierstore_cache_read_buffer_waits_total` | counter | none | the GETs that found too few buffers of the pool free and waited for theirs |
+| `tierstore_cache_read_buffers_in_use` | gauge | none | the buffers of the pool held now by GETs, at most `local_cache.read_buffers` |
+
+GETs that have waited for read buffers in the last ten minutes: raise `local_cache.read_buffers`
+if they are many and the node has the memory (1 MiB a buffer).
+
+```promql
+increase(tierstore_cache_read_buffer_waits_total[10m]) > 0
+```
 
 ### v1: changes in the next release
 
@@ -777,7 +795,7 @@ provider.
 
 | name | type | labels | what it says |
 |---|---|---|---|
-| `tierstore_provider_unavailable_total` | counter | `reason`: `no_fs`, `not_ready`, `not_prepared_here`, `tree_gone`, `read_failed`, `store_failed`, `not_released` | the provider's answers `UNAVAILABLE`: a `Prepare` or `Mount` of a provider whose mount no process serves (`no_fs`; a file with a mount provider and no `fs` interface is refused at load, so a node that started does not count it); a `Mount` whose tree was not placed within its wait (`not_ready`), of a source this process has no preparation and finds no placement of, as after a restart between the agent's `Prepare` and `Mount` (`not_prepared_here`), whose placement ended without a release (`tree_gone`), whose preparation could not read the tree's sidecar or list (`read_failed`) or whose tree the store could not make now, such as at `trees.max_placements` (`store_failed`); a `Release` or `Sweep` whose placement the store could not remove now (`not_released`). A `Prepare` refused at `trees.max_sources` is counted in `tierstore_provider_prepare_refused_total` instead |
+| `tierstore_provider_unavailable_total` | counter | `reason`: `no_fs`, `not_ready`, `not_prepared_here`, `tree_gone`, `read_failed`, `store_failed`, `not_released` | the provider's answers `UNAVAILABLE`: a `Prepare` or `Mount` of a provider whose mount no process serves (`no_fs`; a file with a mount provider and no `fs` interface is refused at load, so a node that started does not count it); a `Mount` whose tree was not placed within its wait, or a call during a live update asked of the instance that handed the node over or of a successor that did not take the cache's write role within the call's wait (`not_ready`), of a source this process has no preparation and finds no placement of, as after a restart between the agent's `Prepare` and `Mount` (`not_prepared_here`), whose placement ended without a release (`tree_gone`), whose preparation could not read the tree's sidecar or list (`read_failed`) or whose tree the store could not make now, such as at `trees.max_placements` (`store_failed`); a `Release` or `Sweep` whose placement the store could not remove now (`not_released`). A `Prepare` refused at `trees.max_sources` is counted in `tierstore_provider_prepare_refused_total` instead |
 
 What it does not count: a start the agent fails on its own look at the directory the provider
 answered (the agent's failure text says so), and the waits a `Mount` ends with its directory.
@@ -978,9 +996,9 @@ increase(tierstore_fs_tree_list_over_cap_total[1h]) > 0
 
 ### Build node: the maps and permits of the file system core
 
-`tierstore fs` bounds three more of what it keeps by construction: the directories above the fs
-locations that lookups found, the counts of the reads of each tree that its log line says, and the
-reads of trees of manifests that run at once. The mount reports them at each look for idle trees,
+`tierstore fs` bounds more of what it keeps by construction: the directories above the fs
+locations that lookups found, the buffers it reads the replies to READ into, the counts of the
+reads of each tree that its log line says, and the reads of trees of manifests that run at once. The mount reports them at each look for idle trees,
 with a `# TYPE` line on every process with a cache and no series until a mount reports; the node
 adds what each process's totals grew by since its previous report, as for the tree lists, and keeps
 at most 64 mounts. A report that was lost makes a gauge up to a minute old.
@@ -989,6 +1007,8 @@ at most 64 mounts. A report that was lost makes a gauge up to a minute old.
 |---|---|---|---|
 | `tierstore_fs_known_dirs` | gauge | `mount`: the mount's id | the directories above the fs locations the core holds the paths of, at most 65536 |
 | `tierstore_fs_known_dirs_cleared_total` | counter | `mount` | the times the map of directories was cleared at its bound; a path is found again from the locations there are |
+| `tierstore_fs_read_buffer_waits_total` | counter | `mount` | the READs of a file of the cache that found no buffer of the pool free and waited for one; a READ is never refused for want of one |
+| `tierstore_fs_read_buffers_in_use` | gauge | `mount` | the buffers of the pool held now by READs, from the read of the file to the reply, at most `fs.read_buffers` |
 | `tierstore_fs_tree_read_counts` | gauge | `mount` | the trees the core counts the reads of, at most 65536 |
 | `tierstore_fs_tree_read_counts_cleared_total` | counter | `mount` | the times the map of read counts was cleared at its bound; a tree whose count was cleared is said to be read for the first time |
 | `tierstore_fs_tree_reads_running` | gauge | `mount` | the reads of trees of manifests that run now, at most 32 |

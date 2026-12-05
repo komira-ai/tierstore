@@ -382,3 +382,135 @@ fails `mount taken away`: it looked at its mount once, at its start, and answere
 with no mount. The steps are tested against a model of a Mac and a node (`src/mac/model.rs`), which
 is each of those releases by a switch. The real Mac's parts are tested on any system
 (`src/mac/real_tests.rs`).
+
+## The Mac update check
+
+`tierstore-mac-check update` checks the update of tierstore on a Mac as hostkeeper's daemon does it
+(komira-ai/tierstore#643). It exists because of three incidents of the macOS update hook, whose
+own tests run against a stand-in `Mac`: 0.3.203 started the job of the old two-process layout,
+which a node served by one process had disabled; 0.3.212 read the volume from the step, which
+launchd gives no Full Disk Access; and 0.3.224 sent a signal to a process that was stopped
+and held the mount. Nothing had run the hook's steps as launchd jobs on a Mac.
+
+It is a second mode of the program of [The Mac check](#the-mac-check), chosen by its first
+argument:
+
+```text
+tierstore-mac-check update [--case <name>]... [--previous-pkg <path>] [--candidate-pkg <path>] \
+    [--manifest <path>] <root>
+```
+
+`<root>` is absolute. The three inputs are the files below it, `<root>/update/previous.pkg` (the
+release before the candidate), `<root>/update/candidate.pkg` and `<root>/update/manifest.json` (the
+hostkeeper manifest the candidate was published with), unless a flag names them. With no `--case`
+every case runs, in the order below.
+
+It plays hostkeeper on a whole Mac, so it runs as root, on a Mac whose own tierstore is not in
+service: a `system/tierstore` or `system/tierstore-fs` that is loaded refuses it, and so does a file
+of a node already on the Mac (the node's file, keys, cache and logs, the old layout's plist, the
+hook's state), since the check installs tierstore, takes its job and removes those files at the end
+of every case. It is a stand-in, not hostkeeper, and what it does is hostkeeper's
+(`src/mac/update/steps.rs` and `setup.rs`):
+
+- Both packages are staged as hostkeeper stages one: `pkgutil --expand-full`, the payload copied to
+  `/var/lib/tierstore-mac-check/releases/<version>/tree/`, owned by root and not writable by group
+  or others. A package is activated by `installer -pkg <package> -target /`: the candidate's
+  between `prepare` and `cutover`, the previous one's again before a `rollback` that follows it.
+- The hook's program is the candidate's own copy of it in the candidate's staged tree,
+  `<release dir>/tree/<path>`, for every step, the `rollback` included (hostkeeper's `hook_command`
+  maps it so, and starts each step with the candidate's hook; the previous release's is only the one
+  it falls back to when the candidate's cannot be started). A `prepare`, which runs before the
+  candidate's package is installed, is the candidate's own as well.
+- The params file is `/var/lib/tierstore-mac-check/params.toml`: the daemon's `updater.*` keys, then
+  every param of the manifest (text, integer and flag, each as the TOML value of its kind).
+- The node is always started on the farm's node file, which has an `fs` interface: since 0.3.210 a
+  mount provider with no `fs` interface is refused when the file is loaded, so a node of the old
+  layout cannot be started from its file. For the case `two-process` the file is replaced by the old
+  layout's once the node serves, which the hook reads at `prepare` and the process that serves does
+  not read again. The previous release is therefore one that accepts the farm's file (0.3.210 or
+  later; the farm pins v0.3.244).
+- Each step is a transient job of the system domain, as the daemon runs one: a plist with the label
+  `tierstore-mac-check.step.<step>.<n>`, the manifest's hook command, the step, the staged release
+  (for `prepare`) and `--params <file>`, run at load, its output in files below
+  `/var/run/tierstore-mac-check/<label>/`. It is looked at once a second with `launchctl print
+  system/<label>` until it has no process and shows `last exit code` or a terminating signal; a job
+  that is no longer loaded, or that runs past the manifest's `timeoutSecs` for the step (an hour for
+  `prepare`'s 0), has no exit code and fails the step. Its last non-blank line of output is its
+  report. Being a launchd job it has launchd's privacy grants and none of the check's own: this is
+  the condition 0.3.212's verify failed under.
+- What follows each step is hostkeeper's table (`next.rs` of `hostkeeper-hook`): `prepare`,
+  `cutover`, `verify`, `cleanup`; a step that fails is followed by `rollback`; a `verify` that
+  exits 75 is run again after the `retry_after_secs` of its report (60 s when it says none, at most
+  an hour) until the manifest's `verifyDeadlineSecs` after the cutover; a `cleanup` that fails is
+  run again `cleanupRetries` times.
+- An observer looks at every look of every step, and every second of the pause between two tries
+  of a `verify`: it asks `/readyz`, asks launchd whether the node's job exited 2 with no process
+  (the status a node gives a file it refuses), and reads one file of a tree through the mount, a
+  different file at each look. A read that fails, returns other bytes or is not answered within 60
+  s fails the case at once, as `a read ... through the mount failed during <step> (/readyz 200: a
+  dead mount behind a ready node)`: it is what a job that reads through the mount sees of the
+  update. While a case holds the node's process stopped, reads are not required. The request to
+  `/readyz` is given up after 10 s, a stat or a read of the mount after 60 s, and the read of a whole
+  tree after 600 s: a node that is stopped accepts connections and answers none, and a read through
+  the mount of a node that hangs blocks for as long as it hangs.
+
+Its cases, each from a clean Mac (the previous release installed, a fresh node file, its job booted
+in and its mount listed), each printing `PASS <case>/<step>: ...` or `FAIL <case>/<step>: ...`; a
+failure ends the case, followed by the last 20 lines of the node's standard error (`LOG ...`), and
+the next case runs. Every case ends with a teardown: a process the case stopped is continued, the
+jobs (the node's, the old layout's, a step's that is left) are booted out and enabled, the mount is
+unmounted, and the files of the node and of the check are removed. The installed package, the account
+`_tierstore` and the directories the package made stay:
+
+| case | the node | what it does | fails when |
+|---|---|---|---|
+| `switched` (0.3.203) | one process serving the mount; the job `tierstore-fs` of the old layout is on the Mac, disabled | the whole update, the observer reading a tree at every look; then the build, the process, the mount, a tree placed and read, and the old job | any step fails (0.3.203's cutover bootstraps the disabled job: `launchctl bootstrap` exits 5 and the step fails `unit_failed`); the node's process is not the one of before (a hand-over keeps it); `/metricz` does not name the candidate; the mount is not tierstore's or `trees` is not a directory; a tree cannot be read; `tierstore-fs` is loaded or enabled |
+| `two-process` (0.3.203) | a node file with a mount provider and no `fs` interface, put in place once the node serves; the old job on the Mac | `prepare`, which must either refuse with `mode_unsupported` (then the rollback, the process of before kept and the previous release served) or succeed, and the update goes on to a tree | a `prepare` that fails otherwise; the rollback after a refusal fails; the process is not the one of before; a look finds the node's job exited 2 |
+| `nfs-large-tree` (0.3.212) | one process; a tree of 2048 files of 64 KiB read through the mount at every look | the whole update, then every file of the tree once | a `verify` whose report says the volume could not be read (`Operation not permitted`: the step has no Full Disk Access), even when it defers; any step fails; the build or mount is wrong; a file is not the tree's |
+| `stopped-hand-over` (0.3.224) | one process, stopped with `SIGSTOP` just before the `cutover` | the whole update with no read required while the process holds the mount; after a cutover that passed, the tree placed again through the process that replaced the stopped one and read (`tree again`), since the stopped process's mount is gone with it | the cutover signals the stopped process and does not replace it (it looks 1000 times and fails `not_ready`); the stopped process is still there after; the tree cannot be placed or read again; the build, mount or a tree is wrong |
+| `forced-rollback` (0.3.224) | one process | the update to the end of `verify`, the process stopped, the previous package activated again, `rollback` | the rollback signals the stopped process instead of replacing it; the process is not replaced; the previous release is not served after; the mount or a tree is wrong |
+
+It exits 0 when every case passed, 1 when a case failed, and 2 when it is refused: a root that is
+not absolute, an account that is not root, an input that is not there or a manifest that is not a
+hostkeeper manifest, a `system/tierstore` or `system/tierstore-fs` that is loaded, or a file of a
+node that is on the Mac.
+
+### The releases of the incidents
+
+The tests of `src/mac/update` run each case against a model of a Mac (`model.rs`: launchd's system
+domain, the installer, the node, its mount and `/readyz`) whose candidate release's hook is
+today's, or the hook of one of these releases by a switch, and assert the exact lines each case
+prints for it. The real releases are what the pins below are for. The manifest of 0.3.203, which
+names `fs_launchd_label`, and today's are in `src/mac/update/manifests/`.
+
+| the update | case | the release's `.pkg` (size, SHA-256) |
+|---|---|---|
+| 0.3.202 to 0.3.203 | `switched` | 0.3.202: 7948227, `db97ea42caa4ce116a407cee485152d7e50f5ad689743fb81bc1b90546a17cab`; 0.3.203: 7950527, `092b6ec04a562bdb24696b4b470f7af0b028be51b30f2bbb20cc471e9597f3ce` |
+| 0.3.211 to 0.3.212 | `nfs-large-tree` | 0.3.211: 8021298, `d2d9f7bcaa8dd1d678e37d6ddba175d9b5e786602c170e0b7897181fb644f12e`; 0.3.212: 8018730, `13a6947b7b683e0facdca53f666ac0c6b32cb510142fb56f4fb668919bf65e0a` |
+| 0.3.223 to 0.3.224 | `stopped-hand-over`, `forced-rollback` | 0.3.223: 7984801, `a0108216c85a3d6b6d41f67550bc7747707241fe4cece4aa1ec812f04e3060fb`; 0.3.224: 7971173, `d46b8bee3be60030756b9e0cf624be0009bfcfd3ba33928201c7c01573d4d990` |
+
+Each is the release's asset `tierstore-<version>-macos-arm64.pkg`, at
+`https://github.com/komira-ai/tierstore/releases/download/v<version>/`.
+
+Both 0.3.223 and 0.3.224 hold the defect of `stopped-hand-over` and `forced-rollback` (the hook signals a process that is stopped); the fix
+is 0.3.225. A run of the two cases on the pair above is therefore a red run: each case looks
+1001 times, a second apart, at a node that does not answer, so it takes more than 1000 s before it
+fails `not_ready`. An update to 0.3.225 or later passes them.
+
+### On the farm
+
+`//crates/tierstore-blackbox:update_macos_arm64` is the `blackbox_test` of it: the check's archive,
+the previous release's `.pkg` (pinned to v0.3.244), the release's `.pkg` and its manifest
+(`-c blackbox.tierstore_macos_pkg_url/_sha256/_size` and `-c
+blackbox.tierstore_macos_pkg_manifest_url/_sha256/_size`, as `released_macos_arm64`'s files are
+given). It is incompatible, and in no workflow, because the farm does not yet offer what it needs:
+
+- a Mac job that runs as root, in the system launchd domain, on a Mac whose own tierstore is not in
+  service, with the farm's privacy profile (Full Disk Access for the job, and none for the jobs
+  launchd starts for it);
+- the two packages and the manifest placed as files, not unpacked as archives; and
+- the driver's first argument `update`: the runner passes the root alone.
+
+`:waiting_on_mac_root_jobs_package`, which no platform satisfies, is the marker of that; it and the
+lines it stands for come out of the target's `packages` when the farm has them. Until then the
+check is run by hand on a Mac that meets those conditions.
