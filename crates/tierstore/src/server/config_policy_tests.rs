@@ -3,10 +3,10 @@
 
 use std::time::Duration;
 
-use super::config::settings_from_text;
-use super::config_cache::CacheSettings;
-use super::config_testing::DEFAULTS;
-use super::local_cache::CacheConfig;
+use super::super::config::settings_from_text;
+use super::super::config_cache::CacheSettings;
+use super::super::config_testing::DEFAULTS;
+use super::super::local_cache::CacheConfig;
 
 /// A build node's file without `[[policy]]` tables: each test adds its own.
 const NODE: &str = r#"

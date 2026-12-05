@@ -449,7 +449,7 @@ impl LocalCache {
             return inner.passed(key, span, None).await;
         };
         if inner.holds_entry(&name) {
-            return crate::backend::open_by_head(self, key, span).await;
+            return self.open_hit(key, span).await;
         }
         // One miss for each read of a kept key that the cache does not hold, counted before any
         // call to the upstream, whatever comes of the read.

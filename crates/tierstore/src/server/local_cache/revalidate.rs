@@ -82,7 +82,7 @@ impl Inner {
     /// Checks the hit of `key` against the upstream if it is due (see the module). The entry is
     /// dropped for [`Verdict::Changed`] and [`Verdict::Gone`], so that a read goes on as a miss.
     pub(super) async fn revalidate(&self, key: &str, name: &Name) -> Verdict {
-        let Some(after) = self.config.revalidate_after else {
+        let Some(after) = self.config.revalidate_after_of(key, name) else {
             return Verdict::Serve;
         };
         let now = self.clock.now();

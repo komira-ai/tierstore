@@ -29,8 +29,8 @@
 //!   and count the object's bytes once however many trees pin it) pins an entry by extents for
 //!   the bytes it has filled, and the pin grows when the entry does.
 //! - An ordinary ranged read of the pack's key is served from the entry if the range is held
-//!   (and no `revalidate_after` is set for the key), and is otherwise a miss, filled or passed through as it
-//!   is today; the entry is never read for a range it does not hold.
+//!   (and no `revalidate_after` is set for the key), and is otherwise a miss, filled or passed
+//!   through as it is today; the entry is never read for a range it does not hold.
 //! - An entry that is filled whole is moved into `obj/` under the same name, as an ordinary
 //!   object: the file is hashed once, hard-linked and its name in `extents-v1/` removed. A
 //!   pin of the entry stays.

@@ -75,3 +75,7 @@ pub(super) fn require_keeping(policies: &[Policy]) -> Result<(), ConfigError> {
     let why = "no policy has cache = true, so nothing would be kept";
     Err(invalid("policy", why))
 }
+
+#[cfg(test)]
+#[path = "config_policy_tests.rs"]
+mod tests;

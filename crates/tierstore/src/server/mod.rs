@@ -345,8 +345,6 @@ mod config_interface;
 mod config_io;
 mod config_load;
 mod config_policy;
-#[cfg(test)]
-mod config_policy_tests;
 mod config_reconcile;
 mod config_syntax;
 #[cfg(test)]
