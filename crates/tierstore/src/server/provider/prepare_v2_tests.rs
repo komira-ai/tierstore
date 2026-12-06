@@ -40,6 +40,7 @@ fn job(run: &str, key: &str, released: bool) -> (Job, watch::Receiver<Stage>) {
         released: Arc::new(AtomicBool::new(released)),
         began_ms: 0,
         timings: Default::default(),
+        rooted: Default::default(),
     };
     (job, seen)
 }
