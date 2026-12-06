@@ -374,3 +374,93 @@ fn a_bad_repository_run_commit_or_job_is_a_usage_error() {
         "nothing is read before the arguments pass"
     );
 }
+
+/// What the issue and the run's log say when the Mac check is red, exactly.
+const MAC_HELD: &str = "The Mac check (`check-mac`) did not pass, so this release was not set for the Mac host group: the Macs keep the version they have. The Linux deploy does not wait for it.";
+
+/// A release run whose Mac check ended `conclusion` while the Linux deploy passed.
+fn mac_check_red(conclusion: &str) -> Value {
+    run_of(vec![
+        job("deploy / set-desired", json!("success")),
+        job("check-mac / check", json!(conclusion)),
+        job("deploy-mac", json!("skipped")),
+        job("red", json!("success")),
+    ])
+}
+
+/// What the issue or comment says of a release run whose one red job is the Mac check.
+fn mac_check_body(conclusion: &str) -> String {
+    format!(
+        "RELEASE-RED: tierstore release failed at {COMMIT}.\n\nRun: {RUN_URL}\n\n| job | conclusion |\n|---|---|\n| [check-mac / check](https://github.com/example/tierstore/actions/runs/42/job/17) | {conclusion} |\n\n{MAC_HELD}\n"
+    )
+}
+
+#[test]
+fn a_red_mac_check_says_the_mac_host_group_keeps_its_version() {
+    // Asserts: when the Mac check failed, was cancelled or timed out, the issue says, after the
+    // table, that the Mac host group was not sent the release and keeps its version while the
+    // Linux deploy went on, and the run's log says it too (the verb's second line).
+    for conclusion in ["failure", "cancelled", "timed_out"] {
+        let mut f = fake(mac_check_red(conclusion), vec![]);
+        let out = sync(&mut f, &args(Stage::Release, true)).expect("sync");
+        assert_eq!(
+            out,
+            [
+                format!("RELEASE-RED: tierstore release: opened {ISSUE_URL}"),
+                MAC_HELD.to_owned(),
+            ],
+            "{conclusion}"
+        );
+        let body = f.writes()[0].body.clone().expect("body");
+        assert_eq!(body["body"], mac_check_body(conclusion), "{conclusion}");
+    }
+    let mut f = fake(
+        mac_check_red("failure"),
+        vec![issue(7, "RELEASE-RED: tierstore release")],
+    );
+    let out = sync(&mut f, &args(Stage::Release, true)).expect("sync");
+    assert_eq!(
+        out,
+        [
+            "RELEASE-RED: tierstore release: commented on issue #7".to_owned(),
+            MAC_HELD.to_owned(),
+        ]
+    );
+    assert_eq!(
+        f.writes()[0].body,
+        Some(json!({ "body": mac_check_body("failure") }))
+    );
+}
+
+#[test]
+fn a_passed_mac_check_or_a_job_only_named_like_it_says_nothing_of_the_macs() {
+    // Asserts: a run whose Mac check passed or was skipped, and a red job whose name only
+    // starts like the Mac check's (`check-macos`), add no line about the Mac host group.
+    for conclusion in ["success", "skipped"] {
+        let run = run_of(vec![
+            job("check-mac / check", json!(conclusion)),
+            job("arm64", json!("failure")),
+        ]);
+        let mut f = fake(run, vec![]);
+        let out = sync(&mut f, &args(Stage::Release, true)).expect("sync");
+        assert_eq!(
+            out,
+            [format!(
+                "RELEASE-RED: tierstore release: opened {ISSUE_URL}"
+            )]
+        );
+        let body = f.writes()[0].body.clone().expect("body");
+        assert_eq!(body["body"], arm64_body("release"), "{conclusion}");
+    }
+    let run = run_of(vec![job("check-macos", json!("failure"))]);
+    let mut f = fake(run, vec![]);
+    let out = sync(&mut f, &args(Stage::Release, true)).expect("sync");
+    assert_eq!(out.len(), 1, "{out:?}");
+    let body = f.writes()[0].body.clone().expect("body");
+    assert!(
+        !body["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Mac host group")
+    );
+}

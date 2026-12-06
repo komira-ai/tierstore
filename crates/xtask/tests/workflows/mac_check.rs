@@ -23,6 +23,10 @@
 //!   one step that makes the test's arguments from the release's files, its values read from
 //!   `env`), and `buck2 kill`; or a `run:` holds an expression (`${{ }}`): a value in a command is
 //!   read by the shell;
+//! - the `env` of that step is not exactly [`ARGS_ENV`]; in particular, the Unix sockets and the
+//!   mount the test needs on a Mac are asked for by anything but the farm's own properties
+//!   [`LOOPBACK`] and [`MOUNT`] written in the file (a variable that is unset makes the verb
+//!   refuse, the check fail before it starts, and `deploy-mac` skip every release);
 //! - it uses an action other than checkout, farm-connect, the download and buck2-farm; the first
 //!   checkout is not of `inputs.commit` with no credentials kept; komira's sources are not
 //!   checked out as farm.yml checks them out; farm-connect is used other than once with
@@ -216,8 +220,15 @@ pub const TOOL_RUN: &str = farm_lane::TOOL_RUN;
 pub const ARGS_RUN: &str = "cargo xtask release mac-check-args --dist dist --repository \"$GITHUB_REPOSITORY\" --tag \"$TAG\" --commit \"$COMMIT\" --macos-properties \"$MACOS_PROPERTIES\" --loopback-properties \"$LOOPBACK_PROPERTIES\" --mount-properties \"$MOUNT_PROPERTIES\" --output \"$GITHUB_OUTPUT\"";
 /// The stop of the buck2 daemon.
 pub const KILL_RUN: &str = "\"$RUNNER_TEMP/bin/buck2\" kill";
-/// The `env` of the arguments step, exactly: the release's tag and commit, and the three property
-/// sets from the repository's variables.
+/// The farm's platform property that gives a Mac job Unix sockets below its own directory (kbf's
+/// `kbf-network`), as the arguments step hands it on.
+pub const LOOPBACK: &str = "kbf-network=loopback";
+/// The farm's platform property that lets a Mac job mount a file system below its own directory
+/// (kbf's `kbf-mount`), as the arguments step hands it on.
+pub const MOUNT: &str = "kbf-mount=local";
+/// The `env` of the arguments step, exactly: the release's tag and commit, the Mac workers' set
+/// from the organisation's variable, and the two requests ([`LOOPBACK`], [`MOUNT`]) as they are,
+/// so no release waits on a variable being set before its Mac check can start.
 pub const ARGS_ENV: [(&str, &str); 5] = [
     ("TAG", "${{ inputs.tag }}"),
     ("COMMIT", "${{ inputs.commit }}"),
@@ -225,14 +236,8 @@ pub const ARGS_ENV: [(&str, &str); 5] = [
         "MACOS_PROPERTIES",
         "${{ vars.FARM_DARWIN_ARM64_PROPERTIES }}",
     ),
-    (
-        "LOOPBACK_PROPERTIES",
-        "${{ vars.FARM_MACOS_LOOPBACK_PROPERTIES }}",
-    ),
-    (
-        "MOUNT_PROPERTIES",
-        "${{ vars.FARM_MACOS_MOUNT_PROPERTIES }}",
-    ),
+    ("LOOPBACK_PROPERTIES", LOOPBACK),
+    ("MOUNT_PROPERTIES", MOUNT),
 ];
 /// The `with:` of the buck2-farm step, exactly: the arguments the arguments step wrote.
 pub const TEST_INPUTS: [(&str, &str); 3] = [
@@ -434,6 +439,17 @@ fn use_problems(name: &str, job: &Node, all: &[Node], farm_steps: &[Node]) -> Ve
         ));
     }
     let args = all.iter().find(|s| at(s, &["id"]) == Some(ARGS_ID));
+    for (key, want) in [
+        ("LOOPBACK_PROPERTIES", LOOPBACK),
+        ("MOUNT_PROPERTIES", MOUNT),
+    ] {
+        let got = args.and_then(|s| at(s, &["env", key]));
+        if got != Some(want) {
+            problems.push(format!(
+                "{name}: {key} of the step `{ARGS_ID}` is {got:?}, not the farm's `{want}`: the Mac check cannot start without it, and the Mac host group is then never sent a release"
+            ));
+        }
+    }
     if args.map(|s| pairs(entry(s, "env"))) != Some(ARGS_ENV.to_vec())
         || args.and_then(|s| at(s, &["run"])).map(str::trim_end) != Some(ARGS_RUN)
     {

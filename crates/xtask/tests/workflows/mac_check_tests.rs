@@ -6,11 +6,11 @@
 use super::desired_tests::deploy;
 use super::lint::{RELEASE_IF, entries, entry, lint, release_problems};
 use super::mac_check::{
-    ARGS_RUN, CALL, CALLER, COMMANDS, FILE, JOB, KILL_RUN, caller_problems, local_call_allowed,
-    problems,
+    ARGS_RUN, CALL, CALLER, COMMANDS, FILE, JOB, KILL_RUN, LOOPBACK, MOUNT, caller_problems,
+    local_call_allowed, problems,
 };
 use super::macos_farm::{assets_step_problems, hosted_commands};
-use super::platforms::pull_request_runner_problems;
+use super::platforms::{at, pull_request_runner_problems, steps as job_steps};
 use super::platforms_tests::{artifacts_problems_of, in_job, release_problems_of};
 use super::{text_of, yaml};
 use xtask::release::macos_assets::{Step, steps};
@@ -189,8 +189,8 @@ const FILE_DEFECTS: &[(&str, &str, &str)] = &[
         "mac-check.yml check: the buck2-farm step's `with:` is not exactly",
     ),
     (
-        "          MOUNT_PROPERTIES: ${{ vars.FARM_MACOS_MOUNT_PROPERTIES }}\n",
-        "          MOUNT_PROPERTIES: ${{ vars.FARM_MACOS_LOOPBACK_PROPERTIES }}\n",
+        "          MOUNT_PROPERTIES: kbf-mount=local\n",
+        "          MOUNT_PROPERTIES: kbf-network=loopback\n",
         "mac-check.yml check: the step `args` does not run",
     ),
     (
@@ -234,6 +234,76 @@ const FILE_DEFECTS: &[(&str, &str, &str)] = &[
         "has continue-on-error",
     ),
 ];
+
+#[test]
+fn the_mac_check_asks_the_farm_for_unix_sockets_and_a_mount_by_properties_written_in_the_file() {
+    // Asserts: the arguments step of mac-check.yml hands the test the farm's own requests for
+    // Unix sockets and a mount on a Mac, `kbf-network=loopback` and `kbf-mount=local`, as they
+    // are, so a release's Mac check starts without a variable being set; and that the Mac
+    // workers' set is still the organisation's variable.
+    let doc = yaml::load(&text_of(FILE)).expect("mac-check.yml");
+    let job = entry(&doc, "jobs")
+        .and_then(|j| entry(j, JOB))
+        .expect("job");
+    let args = job_steps(Some(job))
+        .iter()
+        .find(|s| at(s, &["id"]) == Some("args"))
+        .expect("the step `args`");
+    let env = |key: &str| at(args, &["env", key]);
+    assert_eq!(env("LOOPBACK_PROPERTIES"), Some(LOOPBACK));
+    assert_eq!(env("MOUNT_PROPERTIES"), Some(MOUNT));
+    assert_eq!(LOOPBACK, "kbf-network=loopback");
+    assert_eq!(MOUNT, "kbf-mount=local");
+    assert_eq!(
+        env("MACOS_PROPERTIES"),
+        Some("${{ vars.FARM_DARWIN_ARM64_PROPERTIES }}")
+    );
+}
+
+/// Ways of asking for the Mac's Unix sockets or its mount other than by the farm's own property:
+/// the text replaced once, its replacement, and the problem, exactly.
+const REQUEST_DEFECTS: &[(&str, &str, &str)] = &[
+    (
+        "          LOOPBACK_PROPERTIES: kbf-network=loopback\n",
+        "          LOOPBACK_PROPERTIES: ${{ vars.FARM_MACOS_LOOPBACK_PROPERTIES }}\n",
+        "mac-check.yml check: LOOPBACK_PROPERTIES of the step `args` is Some(\"${{ vars.FARM_MACOS_LOOPBACK_PROPERTIES }}\"), not the farm's `kbf-network=loopback`: the Mac check cannot start without it, and the Mac host group is then never sent a release",
+    ),
+    (
+        "          MOUNT_PROPERTIES: kbf-mount=local\n",
+        "          MOUNT_PROPERTIES: ${{ vars.FARM_MACOS_MOUNT_PROPERTIES }}\n",
+        "mac-check.yml check: MOUNT_PROPERTIES of the step `args` is Some(\"${{ vars.FARM_MACOS_MOUNT_PROPERTIES }}\"), not the farm's `kbf-mount=local`: the Mac check cannot start without it, and the Mac host group is then never sent a release",
+    ),
+    (
+        "          LOOPBACK_PROPERTIES: kbf-network=loopback\n",
+        "          LOOPBACK_PROPERTIES: kbf-network=allow\n",
+        "mac-check.yml check: LOOPBACK_PROPERTIES of the step `args` is Some(\"kbf-network=allow\"), not the farm's `kbf-network=loopback`: the Mac check cannot start without it, and the Mac host group is then never sent a release",
+    ),
+    (
+        "          MOUNT_PROPERTIES: kbf-mount=local\n",
+        "          MOUNT_PROPERTIES: \"\"\n",
+        "mac-check.yml check: MOUNT_PROPERTIES of the step `args` is Some(\"\"), not the farm's `kbf-mount=local`: the Mac check cannot start without it, and the Mac host group is then never sent a release",
+    ),
+    (
+        "          LOOPBACK_PROPERTIES: kbf-network=loopback\n",
+        "",
+        "mac-check.yml check: LOOPBACK_PROPERTIES of the step `args` is None, not the farm's `kbf-network=loopback`: the Mac check cannot start without it, and the Mac host group is then never sent a release",
+    ),
+];
+
+#[test]
+fn a_mac_check_that_waits_on_a_variable_for_its_sockets_or_its_mount_is_refused() {
+    // Asserts: each request for the Mac's Unix sockets or mount that is a variable (unset, the
+    // check fails before it starts and the Mac host group is never set), another value, an empty
+    // one or none, is named by its exact problem.
+    let text = text_of(FILE);
+    for (from, to, says) in REQUEST_DEFECTS {
+        let found = file_problems_of(&once(&text, from, to));
+        assert!(
+            found.iter().any(|p| p == says),
+            "{from:?} -> {to:?} must say {says:?}: {found:?}"
+        );
+    }
+}
 
 #[test]
 fn each_way_of_weakening_mac_check_yml_is_named() {
