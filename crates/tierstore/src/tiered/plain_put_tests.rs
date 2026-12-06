@@ -216,10 +216,38 @@ impl Rig {
         Self::over(MARKS_FORMAT, true, |_| {}, |hot| hot).await
     }
 
+    /// As [`Rig::new`], over a hot tier that says it does not judge the tag of a conditional
+    /// delete itself ([`FaultyBackend::without_conditional_delete`]): the proxy's plain put is the
+    /// locked one of `docs/design/put-without-lock.md`, 5.3, and not the one-wave put.
+    pub(super) async fn locked() -> Self {
+        Self::locked_with(MARKS_FORMAT, |_| {}).await
+    }
+
+    /// As [`Rig::with`], over a hot tier as [`Rig::locked`]'s.
+    pub(super) async fn locked_with(format: &str, tune: impl FnOnce(&mut ProxyConfig)) -> Self {
+        Self::over_hot(format, false, true, tune, |hot| hot).await
+    }
+
+    /// As [`Rig::timed`], over a hot tier as [`Rig::locked`]'s.
+    pub(super) async fn locked_timed() -> Self {
+        Self::over_hot(MARKS_FORMAT, true, true, |_| {}, |hot| hot).await
+    }
+
     /// As [`Rig::with`], for a proxy whose hot tier is the rig's gate seen through `wrap`.
     pub(super) async fn over(
         format: &str,
         timed: bool,
+        tune: impl FnOnce(&mut ProxyConfig),
+        wrap: impl FnOnce(Arc<GateBackend>) -> Arc<dyn Backend>,
+    ) -> Self {
+        Self::over_hot(format, timed, false, tune, wrap).await
+    }
+
+    /// As [`Rig::over`], the hot tier saying it does not judge a conditional delete if `locked`.
+    async fn over_hot(
+        format: &str,
+        timed: bool,
+        locked: bool,
         tune: impl FnOnce(&mut ProxyConfig),
         wrap: impl FnOnce(Arc<GateBackend>) -> Arc<dyn Backend>,
     ) -> Self {
@@ -231,7 +259,12 @@ impl Rig {
         if !format.is_empty() {
             hot_mem.put(FORMAT_KEY, body(format)).await.unwrap();
         }
-        let hot_faults = Arc::new(FaultyBackend::new(hot_mem.clone()));
+        let hot_faults = FaultyBackend::new(hot_mem.clone());
+        let hot_faults = Arc::new(if locked {
+            hot_faults.without_conditional_delete()
+        } else {
+            hot_faults
+        });
         let hot = Arc::new(GateBackend::new(hot_faults.clone()));
         let marks_faults = Arc::new(FaultyBackend::new(marks_mem.clone()));
         let marks = Arc::new(GateBackend::new(marks_faults.clone()));

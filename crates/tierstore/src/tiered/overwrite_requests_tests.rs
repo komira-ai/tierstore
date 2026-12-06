@@ -28,7 +28,7 @@ fn log(calls: &[(Op, &str)]) -> Vec<(Op, String)> {
 async fn a_plain_put_of_a_new_key_asks_hot_once_then_writes_the_object_and_the_marker_and_never_cold()
  {
     for stream in [false, true] {
-        let rig = Rig::new().await;
+        let rig = Rig::locked().await;
         rig.put_kind("new", "v", stream).await.unwrap();
         let hot = log(&[(Op::Head, "new"), (Op::Put, "new")]);
         assert_eq!(rig.hot_log(), hot, "stream {stream}");
@@ -41,7 +41,7 @@ async fn a_plain_put_of_a_new_key_asks_hot_once_then_writes_the_object_and_the_m
 /// HEAD and nothing else: it reads no marker, since it locks nothing and writes nothing.
 #[tokio::test]
 async fn a_same_bytes_put_asks_one_head_and_reads_no_marker() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "same").await;
     let claim = PutClaim {
         tags: vec![rig.hot_tag("k").await],
@@ -61,7 +61,7 @@ async fn a_same_bytes_put_asks_one_head_and_reads_no_marker() {
 /// swapped and not created over.
 #[tokio::test]
 async fn an_overwrite_reads_the_marker_after_the_head_has_found_the_object() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let head = rig.hot.gate(Op::Head, "k", Phase::Pre);
     let mut put = Box::pin(rig.put("k", "new"));
@@ -78,7 +78,7 @@ async fn an_overwrite_reads_the_marker_after_the_head_has_found_the_object() {
 /// lock to end (the pause of the first poll) and then takes the lock and replaces the object.
 #[tokio::test]
 async fn a_lost_swap_that_finds_the_marker_locked_waits_for_the_lock() {
-    let rig = Rig::with(MARKS_FORMAT, |config| config.entry_rounds = 1).await;
+    let rig = Rig::locked_with(MARKS_FORMAT, |config| config.entry_rounds = 1).await;
     rig.seed_hot("k", "old").await;
     rig.seed_marker(&marker("k", MarkerState::Dirty, false, None))
         .await;
@@ -128,7 +128,7 @@ fn locked_by(guard: &Mutex<Vec<usize>>) -> MutexGuard<'_, Vec<usize>> {
 async fn eight_overlapping_overwrites_from_two_proxies_are_all_acknowledged_and_the_last_one_wins()
 {
     for marked in [true, false] {
-        let rig = Rig::timed().await;
+        let rig = Rig::locked_timed().await;
         let other = rig.another_proxy("p2").await;
         rig.seed_hot("k", "v").await;
         if marked {
