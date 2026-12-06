@@ -75,6 +75,11 @@ pub const BUCKET: &str = "tier-bucket";
 /// The time, in milliseconds, of a server whose clock is set by hand: `signer::FIXED_STAMP`.
 pub const FIXED_MILLIS: u64 = 1_800_000_000_000;
 
+/// A listener on a fresh loopback port.
+async fn loopback() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.expect("bound")
+}
+
 /// A running server and its tiers.
 pub struct Harness {
     pub addr: SocketAddr,
@@ -93,13 +98,22 @@ pub struct Harness {
 impl Harness {
     /// A server that tells the time by the clock of the machine, as an `S3Store` client does.
     pub async fn start(change: impl FnOnce(&mut ServerConfig)) -> Self {
-        Self::start_with(Arc::new(SystemClock), None, change).await
+        Self::start_with(Arc::new(SystemClock), None, loopback().await, change).await
     }
 
     /// A server whose clock stands at `FIXED_MILLIS`, so that a request can be signed for it
     /// without reading the time.
     pub async fn start_fixed(change: impl FnOnce(&mut ServerConfig)) -> Self {
-        Self::start_with(fixed(), None, change).await
+        Self::start_fixed_on(loopback().await, change).await
+    }
+
+    /// As [`Harness::start_fixed`], serving the connections of `listener`: a test that keeps
+    /// another descriptor of that socket keeps its port once the server has dropped its own.
+    pub async fn start_fixed_on(
+        listener: TcpListener,
+        change: impl FnOnce(&mut ServerConfig),
+    ) -> Self {
+        Self::start_with(fixed(), None, listener, change).await
     }
 
     /// As [`Harness::start_fixed`], over a store whose format object says `active-marks`: the proxy
@@ -110,12 +124,13 @@ impl Harness {
         change: impl FnOnce(&mut ServerConfig),
     ) -> Self {
         let tune: Tune = Box::new(tune);
-        Self::start_with(fixed(), Some(tune), change).await
+        Self::start_with(fixed(), Some(tune), loopback().await, change).await
     }
 
     async fn start_with(
         clock: Arc<dyn Clock>,
         marks: Option<Tune>,
+        listener: TcpListener,
         change: impl FnOnce(&mut ServerConfig),
     ) -> Self {
         let hot_mem = Arc::new(MemoryBackend::new());
@@ -141,7 +156,6 @@ impl Harness {
         config.drain_deadline = Duration::from_secs(10);
         change(&mut config);
         let server = Server::new(Arc::new(opened.expect("a proxy")), config);
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bound");
         let addr = listener.local_addr().expect("an address");
         let serving = Arc::clone(&server);
         let served = tokio::spawn(async move { serving.serve(listener).await });
@@ -173,7 +187,7 @@ impl Harness {
         config.drain_lb_wait = Duration::from_millis(100);
         config.drain_deadline = Duration::from_secs(10);
         let server = Server::new(Arc::new(opened.expect("a proxy")), config);
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bound");
+        let listener = loopback().await;
         let addr = listener.local_addr().expect("an address");
         let serving = Arc::clone(&server);
         let served = tokio::spawn(async move { serving.serve(listener).await });
