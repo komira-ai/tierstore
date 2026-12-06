@@ -6,12 +6,13 @@ use std::collections::BTreeSet;
 
 use super::GRACE_MS;
 use super::ledger::{FileId, Ledger, Verdict};
-use super::names::JobDir;
+use super::testing::put_dir;
 use crate::TreeDigest;
+use crate::server::treefs::PutDir;
 
-/// The directory of `build`.
-fn dir(build: &str) -> JobDir {
-    JobDir::new(build, "n1").unwrap()
+/// The directory `cas/b/<build>/n1`.
+fn dir(build: &str) -> PutDir {
+    put_dir(&format!("cas/b/{build}/n1"))
 }
 
 /// The file `name` of the directory of `build`.
