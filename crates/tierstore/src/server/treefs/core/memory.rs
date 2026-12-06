@@ -44,9 +44,10 @@
 //! (`core/lists.rs`, [`Core::say_memory`]). A tree that is a list also leaves memory before it is
 //! idle when the cap needs its room (`Core::make_room`), with the steps of [`Core::drop_idle`].
 //!
-//! The idle trees together keep at most `MOST_IDLE_TREE_BYTES` of heap: after a read of a tree
-//! and at each sweep, the idle tree named longest ago leaves first until they fit, and an
-//! attached tree or one a request is on never leaves for it (`core/idle_cap.rs`).
+//! The idle trees (those a lookup attached included) together keep at most `MOST_IDLE_TREE_BYTES`
+//! of heap: after a read of a tree and at each sweep, the tree named longest ago leaves first until
+//! they fit, and one a run has attached or a request is on never leaves for it
+//! (`core/idle_cap.rs`).
 //!
 //! Every read of a tree after the first in this process is said on stderr at info, with its
 //! entries, its time, and the requests that waited for it. A read that took

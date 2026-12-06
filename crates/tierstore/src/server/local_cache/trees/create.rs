@@ -10,6 +10,7 @@ use bytes::Bytes;
 
 use super::super::PinAnswer;
 use super::TreeStore;
+use super::budget::records_heap;
 use super::files::{
     At, IMAGE, PlacementFile, READY, RECORDS, SOURCES, STAGING, Source, Sources, encode_records,
     image_path, placement_file, tree_dir, trees_dir, write_new,
@@ -152,6 +153,19 @@ pub enum CreateError {
     /// `trees.max_placements` placements are alive.
     #[error("too many placements: {0} are alive")]
     TooMany(usize),
+    /// The tree of records is new to the store, and the trees of records the store holds, with
+    /// it, would hold more than the budget of the version 1 trees (`budget.rs`).
+    #[error(
+        "too many trees of records held: {held} bytes are held and this tree needs {need}, at most {max}"
+    )]
+    RecordsFull {
+        /// The estimated bytes the trees of records hold now.
+        held: u64,
+        /// The estimated bytes this tree holds.
+        need: u64,
+        /// The budget.
+        max: u64,
+    },
     /// A file could not be written.
     #[error("writing the tree: {0}")]
     Io(String),
@@ -528,6 +542,11 @@ impl TreeStore {
         let new_tree = !state.trees.contains_key(&root);
         let mut pins = PinAnswer::default();
         if new_tree {
+            // A tree of records the store does not hold yet must fit the budget of the version 1
+            // trees; an image, and a tree the store holds already, add none.
+            if let NewTree::Built(built, sources) = &tree {
+                shared.admit_records(state, records_heap(built.records.len(), sources))?;
+            }
             let content = shared.write_new_tree(tree, ready)?;
             let info = TreeInfo {
                 root,
@@ -537,6 +556,7 @@ impl TreeStore {
             };
             pins = shared.pin(&info);
             state.trees.insert(root, Arc::new(info));
+            shared.account(state);
         } else {
             state
                 .trees

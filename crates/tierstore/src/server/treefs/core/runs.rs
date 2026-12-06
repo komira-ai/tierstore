@@ -111,8 +111,14 @@ impl Core {
         }
         let (added, snapshot) = {
             let mut state = self.state();
-            let added = state.attachments.add(run, number, digest);
-            (added, state.attachments.snapshot())
+            match state.attachments.add(run, number, digest) {
+                Ok(added) => (added, state.attachments.snapshot()),
+                Err(full) => {
+                    drop(state);
+                    self.report_attachments();
+                    return Err(AttachError::Attachments(full.most));
+                }
+            }
         };
         if let Err(error) = self.write_attachments(&snapshot) {
             if added {

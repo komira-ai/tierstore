@@ -112,3 +112,51 @@ fn a_try_waits_for_its_answer_no_longer_than_the_deadline_leaves() {
     assert_eq!(rig.puts.count(), 1);
     rig.puts.let_go();
 }
+
+/// Asserts that an uploader that reports as no mount tells the node nothing of a holder, so that
+/// the holder lines of `/metricz` are the same after it, and that one reporting as a mount tells the node the held,
+/// limit and refused values it was given under that mount.
+#[test]
+fn an_uploader_tells_the_node_of_a_holder_only_when_it_reports_as_a_mount() {
+    use crate::server::local_cache::fs_holders::Holder;
+
+    let rig = super::super::testing::SpaceRig::new("put-upload-holder");
+    let uploader = || {
+        super::Uploader::new(
+            rig.puts.asks(),
+            Duration::from_secs(30),
+            rig.rig.clock.clone(),
+            std::sync::Arc::new(|_| {}),
+        )
+    };
+    let holders = || -> Vec<String> {
+        rig.puts
+            .metrics()
+            .lines()
+            .filter(|line| line.starts_with("tierstore_fs_holder_"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let before = holders();
+    uploader().report_holder(Holder::PutStaged, (3, 10), 2);
+    assert_eq!(holders(), before);
+
+    uploader()
+        .reporting_as("mount-upload")
+        .report_holder(Holder::PutStaged, (3, 10), 2);
+    let text = rig.puts.metrics();
+    let shown = |family: &str| {
+        let prefix = format!("{family}{{mount=\"mount-upload\",holder=\"put_staged\"}} ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+            .unwrap_or_else(|| panic!("no {prefix}"))
+    };
+    assert_eq!(
+        [
+            shown("tierstore_fs_holder_held"),
+            shown("tierstore_fs_holder_limit"),
+            shown("tierstore_fs_holder_refused_total"),
+        ],
+        ["3", "10", "2"]
+    );
+}

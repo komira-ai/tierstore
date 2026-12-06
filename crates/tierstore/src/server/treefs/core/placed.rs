@@ -240,6 +240,11 @@ impl Core {
     /// which a fill of a manifest after it is given what is left of (a manifest the cache holds
     /// is read whatever the time).
     ///
+    /// A placed tree that is not a version 2 image is flattened by the node's tree store and copied
+    /// here, so it takes one of the same permits before it is flattened and holds it until the copy
+    /// is made (the wait is not counted by [`TREE_READ`], which a placed read has no part of, and no
+    /// read is refused for it); an image takes none.
+    ///
     /// A root whose file begins as a version 2 tree list is that list, the whole tree: the read
     /// stops at it, with no manifest read, and the tree is the list, mapped from the cache's file
     /// of the object and walked for its shape, not hashed again (the fill checked it against the
@@ -256,7 +261,13 @@ impl Core {
     ) -> Result<Tree, Unread> {
         if let Some((id, hash)) = placement_of(digest) {
             let gone = || Unread::Gone(format!("no placement {id} at that location"));
-            let placed = match self.fills.image(&id) {
+            // A tree that is not an image is flattened by the node's tree store (every entry of
+            // it, about 225 bytes each) and then copied as a tree of the mount: it takes one of
+            // the permits of the reads of trees before it is flattened, and holds it until the copy
+            // is made and the flat tree dropped (`_permit` is dropped after `flat`). An image
+            // takes none.
+            let (placed, _permit) = match self.fills.image_holding(&id, || self.tree_reads.enter())
+            {
                 Ok(placed) => placed,
                 Err(answer) if answer == "none" => return Err(gone()),
                 Err(answer) => return Err(Unread::Failed(answer)),
@@ -269,7 +280,13 @@ impl Core {
             let path = path.cloned().ok_or_else(gone)?;
             return match placed {
                 PlacedTree::Image { tree, .. } => self.image_of(&tree, path),
-                PlacedTree::Flat(flat) => tree_of(&flat, path).map_err(Unread::Failed),
+                PlacedTree::Flat(flat) => {
+                    #[cfg(test)]
+                    if let Some(hook) = super::locked(&self.hooks.flattened).as_ref() {
+                        hook(self);
+                    }
+                    tree_of(&flat, path).map_err(Unread::Failed)
+                }
             };
         }
         let until = Until {
@@ -621,6 +638,10 @@ mod flat_tests;
 #[cfg(test)]
 #[path = "placed_image_tests.rs"]
 mod image_tests;
+
+#[cfg(test)]
+#[path = "placed_permit_tests.rs"]
+mod permit_tests;
 
 #[cfg(test)]
 #[path = "placed_release_tests.rs"]
