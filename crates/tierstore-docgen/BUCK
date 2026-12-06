@@ -29,6 +29,8 @@ cargo_package(
         "//crates/tierstore-entry:src",
         "//crates/tierstore-evict:manifest",
         "//crates/tierstore-evict:src",
+        "//crates/tierstore-examples:manifest",
+        "//crates/tierstore-examples:src",
         "//crates/tierstore-fetch-api:manifest",
         "//crates/tierstore-fetch-api:src",
         "//crates/tierstore-fetch:manifest",
