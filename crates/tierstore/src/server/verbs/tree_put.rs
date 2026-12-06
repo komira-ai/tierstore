@@ -22,7 +22,16 @@
 //! written by someone else. An answer 409 (a conditional write of the key in flight), 5xx, or a
 //! request that failed in transport is tried again after a wait that doubles from 100 ms to at
 //! most 5 s, while the key's first failure is less than [`BUDGET`] ago on the put's clock; any
-//! other answer fails the put, naming the key. A put of this release takes no lock.
+//! other answer fails the put, naming the key.
+//!
+//! **The lock** ([`tree_lock`](super::tree_lock)). The verb takes the put's lock before step 1 and
+//! holds it to the end. A put whose lock has lapsed when it is about to write the list, the
+//! manifest or the root takes the lock again and goes back to step 2, with no trust in a manifest:
+//! it looks at every object again and sends what is missing, so a manifest is written only under a
+//! lock that has counted all the time since its objects were last looked at.
+//!
+//! The requests of a collection and of a delete are a [`Sender`]'s too: the same tries, through
+//! the same [`TreeStore`].
 
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -36,11 +45,12 @@ use bytes::Bytes;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use objstore_s3::s3::S3Store;
 use objstore_s3::{
-    BodyStream, KeyError, KeyPrefix, ListPage, ListToken, ObjectKey, ObjectStore as _,
+    BodyStream, ByteRange, KeyError, KeyPrefix, ListPage, ListToken, ObjectKey, ObjectStore as _,
     ObjectStoreError, PageSize,
 };
 use sha2::{Digest as _, Sha256};
 
+use super::tree_lock::Holder;
 use crate::{Clock, ContentAddressed, FolderTree, PlannedFile, PlannedObject, Sleeper, TreeDigest};
 
 /// The most packs and whole files sent at once.
@@ -61,9 +71,10 @@ const READ_BYTES: usize = 1 << 20;
 /// The name of the root that keeps a tree until it is deleted.
 const NEVER: &str = "never";
 
-/// What a put asks of the store: the S3 front of the node ([`S3Store`]), or a store of a test.
+/// What a put, a collection and a delete ask of the store: the S3 front of the node
+/// ([`S3Store`]), or a store of a test.
 #[async_trait]
-pub(super) trait PutStore: Send + Sync {
+pub(super) trait TreeStore: Send + Sync {
     /// The length of the object at `key`, or `None` when there is none: a HEAD.
     async fn length(&self, key: &ObjectKey) -> Result<Option<u64>, ObjectStoreError>;
 
@@ -86,10 +97,13 @@ pub(super) trait PutStore: Send + Sync {
         prefix: &KeyPrefix,
         after: Option<&ListToken>,
     ) -> Result<ListPage, ObjectStoreError>;
+
+    /// The bytes of the object at `key`, or `None` when there is none.
+    async fn read(&self, key: &ObjectKey) -> Result<Option<Bytes>, ObjectStoreError>;
 }
 
 #[async_trait]
-impl PutStore for S3Store {
+impl TreeStore for S3Store {
     async fn length(&self, key: &ObjectKey) -> Result<Option<u64>, ObjectStoreError> {
         self.len(key).await
     }
@@ -116,6 +130,16 @@ impl PutStore for S3Store {
         after: Option<&ListToken>,
     ) -> Result<ListPage, ObjectStoreError> {
         self.list(prefix, after, PageSize::MAX).await
+    }
+
+    async fn read(&self, key: &ObjectKey) -> Result<Option<Bytes>, ObjectStoreError> {
+        let Some(len) = self.len(key).await? else {
+            return Ok(None);
+        };
+        match ByteRange::new(0, len) {
+            Some(range) => self.get_range(key, range).await.map(Some),
+            None => Ok(Some(Bytes::new())),
+        }
     }
 }
 
@@ -172,6 +196,9 @@ pub(super) enum PutError {
         /// The length the put writes.
         expected: u64,
     },
+    /// The system's random source, which names a lock, failed.
+    #[error("the system's random source failed")]
+    Random,
 }
 
 /// Until when a put keeps its tree: the name of its root. The mount provider names the roots it
@@ -469,16 +496,21 @@ impl Written {
     }
 }
 
-/// A put of trees to a store, by a clock and a sleeper.
+/// The requests of a put, a collection or a delete to a store, by a clock and a sleeper; a put's
+/// held under its lock when it has one.
+#[derive(Clone, Copy)]
 pub(super) struct Sender<'a> {
     /// The store.
-    pub store: &'a dyn PutStore,
+    pub store: &'a dyn TreeStore,
     /// The clock of the tries and of the root's time.
     pub clock: &'a dyn Clock,
     /// The waits between tries.
     pub sleeper: &'a dyn Sleeper,
     /// The private folder of the store, whose keys the tree names.
     pub folder: &'a ContentAddressed,
+    /// The put's lock, which it holds while it runs; none for a put the caller keeps from a
+    /// collection by other means, and for the requests of a lock itself.
+    pub lock: Option<&'a Holder<'a>>,
 }
 
 impl Sender<'_> {
@@ -496,60 +528,133 @@ impl Sender<'_> {
     ) -> Result<Done, PutError> {
         let id = tree.id.to_string();
         let manifest = self.folder.cell_index_key(&tree.id);
+        let list = self.folder.object_key(&id);
         let written = Written::default();
-        if !self.whole(&manifest, &id).await? {
-            let written = &written;
-            stream::iter(tree.objects.iter().map(Ok::<_, PutError>))
-                .try_for_each_concurrent(AT_ONCE, |object| async move {
+        // Only the first pass trusts a manifest of a tree in use: a pass after the lock lapsed
+        // looks at every object.
+        let mut trust = true;
+        let expiry = 'pass: loop {
+            let whole = trust && self.whole(&manifest, &id).await?;
+            trust = false;
+            if !whole {
+                self.send(root, tree, &written).await?;
+                for (key, bytes) in [(&list, &tree.list), (&manifest, &tree.manifest)] {
+                    if self.lapsed().await? {
+                        continue 'pass;
+                    }
+                    let size = bytes.len() as u64;
                     let write = Write {
-                        key: object.key.clone(),
-                        size: object.size,
-                        sha256: *object.sha256.as_bytes(),
-                        source: Source::Files { root, object },
-                        look_first: true,
+                        key: key.clone(),
+                        size,
+                        sha256: *TreeDigest::of(bytes).as_bytes(),
+                        source: Source::Held(Bytes::copy_from_slice(bytes)),
+                        look_first: false,
                     };
                     if self.write(write).await? {
-                        written.add(object.size);
+                        written.add(size);
                     }
-                    Ok(())
-                })
-                .await?;
-            let list = self.folder.object_key(&id);
-            for (key, bytes) in [(list, &tree.list), (manifest, &tree.manifest)] {
-                let size = bytes.len() as u64;
-                let write = Write {
-                    key,
-                    size,
-                    sha256: *TreeDigest::of(bytes).as_bytes(),
-                    source: Source::Held(Bytes::copy_from_slice(bytes)),
-                    look_first: false,
-                };
-                if self.write(write).await? {
-                    written.add(size);
                 }
             }
-        }
-        let expiry = match ttl {
-            None => Expiry::Never,
-            Some(ttl) => {
-                let millis = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
-                Expiry::At(self.clock.now().saturating_add(millis))
+            if self.lapsed().await? {
+                continue 'pass;
             }
+            let expiry = match ttl {
+                None => Expiry::Never,
+                Some(ttl) => {
+                    let millis = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+                    Expiry::At(self.clock.now().saturating_add(millis))
+                }
+            };
+            let root_key = format!("{}roots/{id}/{}", self.folder.prefix(), expiry.name());
+            self.create_empty(&root_key).await?;
+            break expiry;
         };
-        let root_key = format!("{}roots/{id}/{}", self.folder.prefix(), expiry.name());
-        let write = Write {
-            key: root_key,
-            size: 0,
-            sha256: *TreeDigest::of(&[]).as_bytes(),
-            source: Source::Held(Bytes::new()),
-            look_first: false,
-        };
-        self.write(write).await?;
         Ok(Done {
             bytes: written.bytes.load(Ordering::Relaxed),
             objects: written.objects.load(Ordering::Relaxed),
             expiry,
         })
+    }
+
+    /// Sends each pack and whole file of `tree`, made of the folder `root`, that the store does not
+    /// hold with its length, at most [`AT_ONCE`] at a time, counting what it writes in `written`.
+    async fn send(
+        &self,
+        root: &Path,
+        tree: &FolderTree,
+        written: &Written,
+    ) -> Result<(), PutError> {
+        stream::iter(tree.objects.iter().map(Ok::<_, PutError>))
+            .try_for_each_concurrent(AT_ONCE, |object| async move {
+                let write = Write {
+                    key: object.key.clone(),
+                    size: object.size,
+                    sha256: *object.sha256.as_bytes(),
+                    source: Source::Files { root, object },
+                    look_first: true,
+                };
+                if self.write(write).await? {
+                    written.add(object.size);
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Whether the put's lock had lapsed: then it has taken it again.
+    ///
+    /// # Errors
+    /// The lock could not be taken again.
+    async fn lapsed(&self) -> Result<bool, PutError> {
+        match self.lock {
+            Some(lock) if lock.lapsed() => lock.acquire().await.map(|_| true),
+            _ => Ok(false),
+        }
+    }
+
+    /// Writes the empty object `key` create-only: written, or there already.
+    ///
+    /// # Errors
+    /// The write failed, or the object there is not empty.
+    pub(super) async fn create_empty(&self, key: &str) -> Result<(), PutError> {
+        let write = Write {
+            key: key.to_owned(),
+            size: 0,
+            sha256: *TreeDigest::of(&[]).as_bytes(),
+            source: Source::Held(Bytes::new()),
+            look_first: false,
+        };
+        self.write(write).await.map(drop)
+    }
+
+    /// Deletes the object at `key`, tried again as a write is; an absent key is deleted.
+    ///
+    /// # Errors
+    /// The delete failed.
+    pub(super) async fn remove(&self, key: &str) -> Result<(), PutError> {
+        let object = key_of(key)?;
+        let mut tries = Tries::new(self, key);
+        loop {
+            match self.store.remove(&object).await {
+                Ok(()) => return Ok(()),
+                Err(error) => tries.failed(error).await?,
+            }
+        }
+    }
+
+    /// The bytes of the object at `key`, or `None` when there is none, tried again as a write is.
+    ///
+    /// # Errors
+    /// The read failed.
+    pub(super) async fn read(&self, key: &str) -> Result<Option<Bytes>, PutError> {
+        let object = key_of(key)?;
+        let mut tries = Tries::new(self, key);
+        loop {
+            match self.store.read(&object).await {
+                Ok(found) => return Ok(found),
+                Err(error) => tries.failed(error).await?,
+            }
+        }
     }
 
     /// Whether the tree `id`, whose manifest is at `manifest`, is whole in the store: its
@@ -568,8 +673,11 @@ impl Sender<'_> {
         Ok(roots.is_empty() || roots.iter().any(|&expiry| expiry >= now))
     }
 
-    /// The length of the object at `key`, tried again as a write is.
-    async fn look(&self, key: &str) -> Result<Option<u64>, PutError> {
+    /// The length of the object at `key`, or `None` when there is none, tried again as a write is.
+    ///
+    /// # Errors
+    /// The HEAD failed.
+    pub(super) async fn look(&self, key: &str) -> Result<Option<u64>, PutError> {
         let object = key_of(key)?;
         let mut tries = Tries::new(self, key);
         loop {
@@ -581,7 +689,10 @@ impl Sender<'_> {
     }
 
     /// Every key under `prefix`, every page read, each page tried again as a write is.
-    async fn names(&self, prefix: &str) -> Result<Vec<String>, PutError> {
+    ///
+    /// # Errors
+    /// A page could not be read.
+    pub(super) async fn names(&self, prefix: &str) -> Result<Vec<String>, PutError> {
         let under = KeyPrefix::new(prefix).map_err(|source| PutError::Key {
             key: prefix.to_owned(),
             source,

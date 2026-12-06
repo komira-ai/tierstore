@@ -1,6 +1,8 @@
-//! The verb `tierstore tree put` against the S3 front of a node over a store in memory: what it
-//! prints and writes, its roots, the keys it signs with, a cut object, a file that changes while
-//! it goes up in parts, the limits it warns of, the node files it reads, and its command line.
+//! The verb `tierstore tree` against the S3 front of a node over a store in memory: what a put
+//! prints and writes, its roots and its lock, the keys it signs with, a cut object, a file that
+//! changes while it goes up in parts, the limits it warns of, the node files it reads, and its
+//! command line; what `tree delete` and `tree gc` print, write and delete, the locks they wait for,
+//! and a collection that cannot read a manifest.
 
 use std::fs::Permissions;
 use std::future::Future;
@@ -10,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store, S3Tuning};
 use objstore_s3::{Capabilities, KeyPrefix, ObjectStore as _, PageSize};
@@ -17,7 +20,9 @@ use tierstore_testkit::dir::TestDir;
 use tokio::sync::oneshot;
 
 use super::super::testing::{args, status};
+use super::super::tree_lock::{AHEAD, COUNTS_PAST, Kind, RENEW, lock_name};
 use super::super::tree_put::Sender;
+use super::super::tree_testing::Counter;
 use super::{Knobs, Limits, Node, config_path, loopback, parse_ttl, passed, run, run_with, shape};
 use crate::server::cli::Addresses;
 use crate::server::cli_serve::cold::serve_cold;
@@ -26,7 +31,7 @@ use crate::server::config::settings_from_text;
 use crate::server::config_testing::{GOLDEN, MINIMAL};
 use crate::{
     Backend, ContentAddressed, ContentHash, FaultyBackend, MemoryBackend, Op, RecordingSleeper,
-    TestClock, tree_from_folder,
+    Sleeper, TestClock, tree_from_folder,
 };
 
 const BUCKET: &str = "tier-bucket";
@@ -183,16 +188,32 @@ const PLAIN: Setup = Setup {
     full_out: false,
 };
 
+/// A sleeper that moves the clock by each wait at once, but never ends the wait between two
+/// renewals of a lock: a run of a verb here is over before its lock would be renewed.
+struct Clocked<'c>(&'c TestClock);
+
+#[async_trait]
+impl Sleeper for Clocked<'_> {
+    async fn sleep(&self, duration: Duration) {
+        if duration == RENEW {
+            std::future::pending::<()>().await;
+        }
+        self.0.advance(u64::try_from(duration.as_millis()).unwrap());
+    }
+}
+
 /// Runs `tierstore tree <words>` as `setup` says, off the runtime the front is served on.
 async fn verb(words: &[&str], setup: Setup) -> Ran {
     let words: Vec<String> = words.iter().map(|&word| word.to_owned()).collect();
     tokio::task::spawn_blocking(move || {
         let clock = TestClock::new();
         clock.set(setup.now);
-        let sleeper = RecordingSleeper::new();
+        let sleeper = Clocked(&clock);
+        let dice = Counter::from(1);
         let knobs = Knobs {
             clock: &clock,
             sleeper: &sleeper,
+            dice: &dice,
             limits: setup.limits,
             tuning: S3Tuning::default(),
         };
@@ -329,8 +350,9 @@ async fn a_first_put_sends_every_byte_and_a_second_sends_nothing() {
 
 /// Asserts that a put without `--ttl` writes the root `never` and says `kept until deleted`;
 /// that one with `--ttl 7d` writes the root of the clock's time plus seven days in milliseconds
-/// and says that time; and that the second put writes that root and no other object. It would
-/// catch a time to live taken in other units, or a second put that writes its objects again.
+/// and says that time; and that the second put writes its lock, that root, and deletes its lock,
+/// and writes no other object. It would catch a time to live taken in other units, a second put
+/// that writes its objects again, or a put that leaves its lock.
 #[tokio::test]
 async fn a_put_writes_a_root_never_or_of_its_time_to_live() {
     let rig = &Rig::new("tree-verb-ttl");
@@ -354,25 +376,27 @@ async fn a_put_writes_a_root_never_or_of_its_time_to_live() {
         let mut both = vec![expiry.clone(), format!("{roots}never")];
         both.sort();
         assert_eq!(rig.keys(&roots).await, both);
-        assert_eq!(written(&rig.cold.call_log(), before), [expiry]);
+        let lock = lock_name(Kind::Put, at.now + AHEAD, 1);
+        let lock = format!("{FOLDER}locks/{lock}");
+        let changed = written(&rig.cold.call_log(), before);
+        assert_eq!(changed, [lock.clone(), expiry, lock]);
     })
     .await;
 }
 
 /// Asserts that a put signed by a scoped key that may read the folder but not write it fails
-/// with the front's 403, naming the key it could not write, and writes nothing. It would catch a
-/// refusal tried again, or one reported without its key.
+/// with the front's 403, naming the key it could not write (its lock, the first key a put writes),
+/// and writes nothing. It would catch a refusal tried again, or one reported without its key.
 #[tokio::test]
 async fn a_key_that_may_not_write_the_folder_fails_with_403_naming_the_key() {
     let rig = &Rig::new("tree-verb-scoped");
     let dir = small("tree-verb-scoped-folder");
-    let planned = tree_from_folder(dir.path(), &folder()).unwrap();
-    let key = planned.objects[0].key.clone();
     let no_write = rig.no_write.clone();
     rig.serving(|file, _| async move {
         let flag = no_write.to_str().unwrap();
         let ran = verb(&put_words(&file, &["--key-file", flag], dir.path()), PLAIN).await;
         assert_eq!(ran.code, status(1), "{ran:?}");
+        let key = format!("{FOLDER}locks/{}", lock_name(Kind::Put, AHEAD, 1));
         let lead = format!("tierstore tree put: {key}: store answered 403");
         assert!(ran.err.starts_with(&lead), "{ran:?}");
         assert!(ran.out.is_empty(), "{ran:?}");
@@ -442,6 +466,7 @@ async fn a_file_changed_while_it_goes_up_in_parts_fails_the_put() {
             clock: &clock,
             sleeper: &RecordingSleeper::new(),
             folder: &node.folder,
+            lock: None,
         };
         let why = sender.put(dir.path(), &tree, None).await.unwrap_err();
         let said = format!(
@@ -621,6 +646,134 @@ async fn the_command_line_and_what_it_names_are_checked() {
         assert_eq!(ran.code, status(1), "{ran:?}");
         assert!(ran.err.starts_with("tierstore tree put: "), "{ran:?}");
         assert!(rig.keys(FOLDER).await.is_empty());
+    })
+    .await;
+}
+
+/// Two hours, in milliseconds: past an hour after the root of the time 0.
+const TWO_HOURS: u64 = 7_200_000;
+
+/// Asserts the delete and the collection of a put tree through the front: `tree delete` says the
+/// tree has expired and leaves its root of the time 0 alone; `tree gc` without `--apply` prints the
+/// pack, the list, the manifest and the root, says it would delete them and changes nothing; with
+/// `--apply` it prints and deletes them, and the folder is empty. It would catch a held collection
+/// that deletes, or a delete that leaves the tree in use.
+#[tokio::test]
+async fn tree_delete_then_tree_gc_delete_a_tree_and_without_apply_change_nothing() {
+    let rig = &Rig::new("tree-verb-gc");
+    let dir = small("tree-verb-gc-folder");
+    let tree = tree_from_folder(dir.path(), &folder()).unwrap();
+    let id = tree.id.to_string();
+    rig.serving(|file, _| async move {
+        let config = file.to_str().unwrap();
+        let put = verb(&put_words(&file, &[], dir.path()), PLAIN).await;
+        assert_eq!(put.code, status(0), "{put:?}");
+        let later = Setup {
+            now: TWO_HOURS,
+            ..PLAIN
+        };
+        let deleted = verb(&["delete", "--config", config, &id], later).await;
+        assert_eq!(deleted.code, status(0), "{deleted:?}");
+        let said = format!("tree {id} has expired; the next tree gc --apply deletes it\n");
+        assert_eq!(deleted.err, said);
+        assert!(deleted.out.is_empty());
+        let roots = format!("{FOLDER}roots/{id}/");
+        let zero = format!("{roots}00000000000000000000");
+        assert_eq!(rig.keys(&roots).await, [zero.clone()]);
+        let keys = [
+            tree.objects[0].key.clone(),
+            format!("{FOLDER}l/{id}"),
+            format!("{FOLDER}l2/{id}"),
+            zero,
+        ];
+        let printed = format!("{}\n", keys.join("\n"));
+        let before = rig.keys(FOLDER).await;
+        let dry = verb(&["gc", "--config", config], later).await;
+        assert_eq!(dry.code, status(0), "{dry:?}");
+        assert_eq!(dry.out, printed);
+        let would = "trees 1, in use 0, expired 1; would delete 4 keys; nothing was deleted, --apply deletes them\n";
+        assert_eq!(dry.err, would);
+        assert_eq!(rig.keys(FOLDER).await, before);
+        let applied = verb(&["gc", "--config", config, "--apply"], later).await;
+        assert_eq!(applied.code, status(0), "{applied:?}");
+        assert_eq!(applied.out, printed);
+        assert_eq!(applied.err, "trees 1, in use 0, expired 1; deleted 4 keys\n");
+        assert!(rig.keys(FOLDER).await.is_empty());
+    })
+    .await;
+}
+
+/// Asserts that a put that finds a collection's lock says `waiting for a collection` once and
+/// then puts the tree, and that a collection that finds a put's lock says `waiting for a put` once
+/// and then deletes it, the lock having stopped counting during the wait. It would catch a wait
+/// that says nothing, or a lock still waited for once it no longer counts.
+#[tokio::test]
+async fn a_put_and_a_collection_say_when_the_others_lock_makes_them_wait() {
+    let rig = &Rig::new("tree-verb-waits");
+    let dir = small("tree-verb-waits-folder");
+    // A lock that counts now and no longer after the shortest wait of either.
+    let expiry = TWO_HOURS - COUNTS_PAST + 10_000;
+    let gc_lock = format!("{FOLDER}locks/{}", lock_name(Kind::Gc, expiry, 9));
+    let put_lock = format!("{FOLDER}locks/{}", lock_name(Kind::Put, expiry, 9));
+    rig.serving(|file, _| async move {
+        let config = file.to_str().unwrap();
+        let later = Setup {
+            now: TWO_HOURS,
+            ..PLAIN
+        };
+        rig.cold.put(&gc_lock, Bytes::new()).await.unwrap();
+        let put = verb(&put_words(&file, &[], dir.path()), later).await;
+        assert_eq!(put.code, status(0), "{put:?}");
+        assert!(
+            put.err
+                .starts_with("tierstore tree put: waiting for a collection\nfiles 2,"),
+            "{put:?}"
+        );
+        rig.cold.delete(&gc_lock).await.unwrap();
+        rig.cold.put(&put_lock, Bytes::new()).await.unwrap();
+        let gc = verb(&["gc", "--config", config, "--apply"], later).await;
+        assert_eq!(gc.code, status(0), "{gc:?}");
+        assert_eq!(gc.out, format!("{put_lock}\n"));
+        let said =
+            "tierstore tree gc: waiting for a put\ntrees 1, in use 1, expired 0; deleted 1 keys\n";
+        assert_eq!(gc.err, said);
+        assert!(rig.keys(&format!("{FOLDER}locks/")).await.is_empty());
+    })
+    .await;
+}
+
+/// Asserts that a collection that finds a manifest it cannot open exits 1, naming the tree, and
+/// deletes none of its objects; and that `tree delete` of a tree not in the store exits 1 naming
+/// it, and of an id that is not one exits 2. It would catch a collection that skips a manifest it
+/// cannot read, or a usage error reported as a failure.
+#[tokio::test]
+async fn a_collection_that_cannot_open_a_manifest_and_a_delete_of_no_tree_exit_1() {
+    let rig = &Rig::new("tree-verb-gc-fails");
+    let dir = small("tree-verb-gc-fails-folder");
+    let tree = tree_from_folder(dir.path(), &folder()).unwrap();
+    let id = tree.id.to_string();
+    rig.serving(|file, _| async move {
+        let config = file.to_str().unwrap();
+        let put = verb(&put_words(&file, &[], dir.path()), PLAIN).await;
+        assert_eq!(put.code, status(0), "{put:?}");
+        let manifest = format!("{FOLDER}l2/{id}");
+        let junk = Bytes::from_static(b"not a manifest");
+        rig.cold.put(&manifest, junk).await.unwrap();
+        let before = rig.keys(FOLDER).await;
+        let gc = verb(&["gc", "--config", config, "--apply"], PLAIN).await;
+        assert_eq!(gc.code, status(1), "{gc:?}");
+        let lead = format!("tierstore tree gc: the manifest of tree {id}: {manifest}: ");
+        assert!(gc.err.starts_with(&lead), "{gc:?}");
+        assert!(gc.out.is_empty(), "{gc:?}");
+        assert_eq!(rig.keys(FOLDER).await, before);
+        let other = "0".repeat(64);
+        let ran = verb(&["delete", "--config", config, &other], PLAIN).await;
+        assert_eq!(ran.code, status(1), "{ran:?}");
+        let said = format!("tierstore tree delete: no tree {other} in this store\n");
+        assert_eq!(ran.err, said);
+        let ran = verb(&["delete", "--config", config, "xyz"], PLAIN).await;
+        assert_eq!(ran.code, status(2), "{ran:?}");
+        assert!(ran.err.contains("not a tree id: xyz"), "{ran:?}");
     })
     .await;
 }

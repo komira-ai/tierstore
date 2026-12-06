@@ -286,6 +286,48 @@ Required.
 
 The folder to put; links in it are kept as links and not followed
 
+## tierstore tree delete
+
+Make a tree expired, so that the next `tree gc --apply` deletes it: write its root of the time 0, then delete its other roots
+
+```text
+Usage: tierstore tree delete [OPTIONS] <ID>
+```
+
+### `--config <PATH>`
+
+The node's configuration file, whose `s3` interface, `[server]` bucket, region and key and `[content_addressed]` folder the delete uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS
+
+### `--key-file <PATH>`
+
+The key file the requests are signed with, in place of the node's own key (`server.access_key_file`): the key needs to read, write and delete in the folder
+
+### `<ID>`
+
+Required.
+
+The tree's id: 64 lower-case hex digits
+
+## tierstore tree gc
+
+Delete the objects that only expired trees name, then their lists, manifests and roots; without --apply, print what would be deleted and delete nothing
+
+```text
+Usage: tierstore tree gc [OPTIONS]
+```
+
+### `--config <PATH>`
+
+The node's configuration file, whose `s3` interface, `[server]` bucket, region and key and `[content_addressed]` folder the collection uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS
+
+### `--key-file <PATH>`
+
+The key file the requests are signed with, in place of the node's own key (`server.access_key_file`): the key needs to list, read, write and delete in the folder
+
+### `--apply`
+
+Delete: without it the collection prints what it would delete, and writes and deletes nothing
+
 ## tierstore update-hook
 
 The command line of the hook: `tierstore update-hook <step> [<artifact>] --params <file>`, and of its one other form, `tierstore update-hook install-binary [--release <dir>] [--run-as <account> -- <program> <args>...]` (`InstallBinary`).

@@ -10,6 +10,8 @@
 //! tierstore fs [...]
 //! tierstore gc legacy --config <file> [--apply]
 //! tierstore tree put [--config <node file>] [--key-file <key file>] [--ttl <duration>] <dir>
+//! tierstore tree delete [--config <node file>] [--key-file <key file>] <id>
+//! tierstore tree gc [--config <node file>] [--key-file <key file>] [--apply]
 //! tierstore command-helper
 //! ```
 //!
@@ -19,7 +21,7 @@
 //!
 //! `attachments` ([`attachments`]) lists the attachments of the virtual build file system, asking
 //! the control socket of the `fs` interface of the node's file; it serves nothing. `fs` ([`fs`]) is
-//! the verb of the two-process layout, gone: it exits 2 and names the interface. `gc legacy` ([`gc_legacy`]) removes the `digest-v1` layout of a cache node's cache directory and never `packs-v2/`; it is held too. `tree put` ([`tree`]) puts a folder into the node's store as a tree, through the node's own S3 front, and prints its id. `update-hook` is [`update_hook`], and `config-hook`, the hook of a package of the node's configuration files, is [`update_hook::config_hook`]. `format-epoch` ([`format_epoch`]) and `entries`
+//! the verb of the two-process layout, gone: it exits 2 and names the interface. `gc legacy` ([`gc_legacy`]) removes the `digest-v1` layout of a cache node's cache directory and never `packs-v2/`; it is held too. `tree put` ([`tree`]) puts a folder into the node's store as a tree, through the node's own S3 front, and prints its id; `tree delete` makes a tree expired, and `tree gc` deletes the objects that only expired trees name, held like `gc legacy`. `update-hook` is [`update_hook`], and `config-hook`, the hook of a package of the node's configuration files, is [`update_hook::config_hook`]. `format-epoch` ([`format_epoch`]) and `entries`
 //! ([`entries`]) are the operator's: they read and write only tierstore's own objects in the hot
 //! tier (`_tiering/format`, `_tiering/proxies/`, `_entries/`) and never ask a store how it behaves.
 //! Both take the hot tier by the flags of the server that name it (`--hot`, `--hot-endpoint`,
@@ -33,6 +35,9 @@ mod fs;
 mod gc_legacy;
 mod registrations;
 mod tree;
+mod tree_delete;
+mod tree_gc;
+mod tree_lock;
 mod tree_put;
 
 use std::ffi::OsString;
@@ -295,3 +300,5 @@ mod testing;
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod tree_testing;
