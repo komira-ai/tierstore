@@ -24,7 +24,10 @@ path   = "/c"
 budget = 1000
 
 [cold_store]
-kind = "memory"
+kind             = "s3"
+bucket           = "tier-cold"
+endpoint         = "http://127.0.0.1:9"
+credentials_file = "/k"
 "#;
 
 /// The cache that `NODE` with `extra` (a `[local_cache]` key or more tables) after it makes.
