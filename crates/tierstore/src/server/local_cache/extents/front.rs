@@ -404,7 +404,7 @@ impl Inner {
             return Ok(None);
         }
         let first = ByteRange::new(start, held - start);
-        let opened = self.open_extent(name, Some(first)).await?;
+        let opened = self.open_extent(key, name, Some(first)).await?;
         // The file opened is the entry's if the entry is still the one of its serial: one made
         // after it has a serial of its own.
         let current = locked(&self.index)

@@ -152,6 +152,17 @@ pub trait Backend: Send + Sync {
         false
     }
 
+    /// Whether the store itself judges the tag of [`Backend::delete_if_match`] in the one step
+    /// that deletes, so that an object put after the caller read the tag is never removed by it:
+    /// `true` for the in-memory backend, and for the S3 backend whose tier's `conditional_delete`
+    /// setting is on (it sends `If-Match` with the DELETE and trusts the store to enforce it). The
+    /// default is `false`: the tag is read before a plain DELETE, or the call is refused. The
+    /// proxy puts a plain put's object without a lock only over a hot tier that says `true`
+    /// (`docs/design/hot-tier-at-store-speed.md`, 4.1 and 4.3).
+    fn deletes_conditionally(&self) -> bool {
+        false
+    }
+
     /// The longest object, in bytes, that the backend writes with one request; it writes a longer
     /// one in several (an S3 multipart upload, whose completion is what a create-only write
     /// is refused at, after every part is sent). `None` for a backend with no such limit, which is

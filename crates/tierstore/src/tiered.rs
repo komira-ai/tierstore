@@ -71,6 +71,8 @@ mod marks_delete;
 mod marks_delete_failure_tests;
 #[cfg(test)]
 pub(crate) mod marks_delete_tests;
+#[cfg(test)]
+mod one_wave_put_tests;
 mod overwrite;
 #[cfg(test)]
 mod overwrite_requests_tests;
@@ -320,8 +322,9 @@ fn refuse_reserved(key: &str) -> Result<(), Error> {
 ///   retries it; a key that exists is [`Error::AlreadyExists`]. A cold tier that cannot be asked
 ///   whether it holds the key is [`Error::Unavailable`]: a new key is not accepted while it is down.
 /// - **Plain put** ([`Proxy::put_plain`]) and **landing in cold** ([`Proxy::land_in_cold`]) are
-///   made only under the format `active-marks` (`plain_put.rs`): a plain put of a key the hot tier
-///   holds replaces the object under a lock on the key's marker, and a put the hot tier refused
+///   made only under the format `active-marks` (`plain_put.rs`): a plain put writes its object
+///   and its marker in one wave over a hot tier that judges `If-Match` on a DELETE and keeps
+///   write tokens, and otherwise replaces a key hot holds under a lock on its marker; a put refused
 ///   with [`Error::Full`] before it took a byte lands in the cold tier if
 ///   [`ProxyConfig::emergency_cold_landing`] is set. Under any other format they are answered
 ///   [`Error::Unavailable`] without a request. [`Backend::put_stream_replacing`] and

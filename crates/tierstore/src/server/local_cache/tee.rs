@@ -9,7 +9,9 @@
 //! only an answer over `whole_fill_limit`, of an object the cache keeps, is dropped for the
 //! engine's read (after a `LOCATE`), and gives its place and permit back unused.
 //!
-//! - **A hit** is read as before: the index's meta, then the file (`open_kept`).
+//! - **A hit** is read as before: the index's meta, then the file (`open_kept`). An old hit is
+//!   checked once, by the cache's HEAD that gives the meta (module `revalidate`), and the read of
+//!   the file is not checked again.
 //! - **A whole read that misses** takes a permit of `max_concurrent_fills` (not waited for: with
 //!   none free, the read only passes through, counted in `fills_skipped_busy`) and the key's place
 //!   in the table of the fills, sends the GET, reserves the object's size, and gives the body to
@@ -79,7 +81,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::{Error, Meta, Opened, ReadBody, Span, Window};
+use crate::{Backend as _, ByteRange, Error, Meta, Opened, ReadBody, Span, Window};
 
 use super::extents::RangeTee;
 use super::fill::{Ended, Filled, Flight, Launch, Reserved, Staged, Stop, not_its_name, tagged};
@@ -464,7 +466,7 @@ impl LocalCache {
         // A whole object is read as a hit is; so is a whole read of a key with a partial entry,
         // which a range that misses is not: it tees into the entry.
         if inner.holds_entry(&name, span.is_none()) {
-            return crate::backend::open_by_head(self, key, span).await;
+            return self.open_hit(key, span).await;
         }
         // One miss for each read of a kept key that the cache does not hold, counted before any
         // call to the upstream, whatever comes of the read.
@@ -475,6 +477,70 @@ impl LocalCache {
         match span {
             None => inner.tee(key, &name).await,
             Some(_) => inner.passed(key, span, Some(name)).await,
+        }
+    }
+
+    /// A front GET of a key the cache holds: its HEAD ([`Backend::head`](crate::Backend::head),
+    /// which checks an old hit against the upstream, module `revalidate`) gives the size the
+    /// window is cut from, and the read after it is not checked again, so that a hit costs one
+    /// check also where every hit is due (`revalidate_after = "0s"`).
+    async fn open_hit(&self, key: &str, span: Option<Span>) -> Result<Opened, Error> {
+        let meta = self.head(key).await?;
+        let window = Window::of(span, meta.size);
+        let body = match window {
+            Window::Whole => self.read_kept(key, None, false).await?,
+            Window::Part(range) => self.read_kept(key, Some(range), false).await?,
+            Window::Unsatisfiable => stream::empty().boxed(),
+        };
+        Ok(Opened { meta, window, body })
+    }
+
+    /// The cache's [`Backend::get_stream`](crate::Backend::get_stream): `check` says whether an
+    /// old hit is checked against the upstream first, which a caller that has just checked it with
+    /// a HEAD does not ask for.
+    pub(super) async fn read_kept(
+        &self,
+        key: &str,
+        range: Option<ByteRange>,
+        check: bool,
+    ) -> Result<ReadBody, Error> {
+        refuse_reserved(key)?;
+        let inner = &self.inner;
+        let passed = |range: Option<ByteRange>| {
+            let offset = range.map_or(0, ByteRange::offset);
+            eager(inner.chunked(key, (offset, range.map(ByteRange::size)), None, None))
+        };
+        let Some(name) = inner.cacheable(key) else {
+            return passed(range).await;
+        };
+        // An old hit is checked first, unless the caller has just checked it. An entry that is
+        // not the upstream's any more is dropped by the check, and the read below is a miss.
+        if check {
+            drop(inner.revalidate(key, &name).await);
+        }
+        if let Some(body) = inner.open_kept(key, &name, range, true).await? {
+            return Ok(body);
+        }
+        // A read of a kept key that the cache does not serve is one miss, counted here, before
+        // any call to the upstream, whatever comes of the read.
+        bump(&inner.counters.misses);
+        if !inner.read_write() {
+            // A read-only cache fills nothing: the miss goes straight to the upstream.
+            return passed(range).await;
+        }
+        if let Some(wanted) = range {
+            let meta = inner.upstream_head(key).await?;
+            if meta.size > inner.config.whole_limit {
+                return passed(Some(wanted)).await;
+            }
+        }
+        match inner.join_or_start(key, &name) {
+            Ok(pending) => eager(inner.follow(key, range, pending)).await,
+            Err(Filled::Kept) => match inner.open_kept(key, &name, range, false).await? {
+                Some(body) => Ok(body),
+                None => passed(range).await,
+            },
+            Err(Filled::Skipped | Filled::Changed) => passed(range).await,
         }
     }
 }

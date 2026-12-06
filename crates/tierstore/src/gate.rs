@@ -207,6 +207,10 @@ impl Backend for GateBackend {
         self.inner.keeps_write_tokens()
     }
 
+    fn deletes_conditionally(&self) -> bool {
+        self.inner.deletes_conditionally()
+    }
+
     fn single_put_max(&self) -> Option<u64> {
         self.inner.single_put_max()
     }

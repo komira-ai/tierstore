@@ -14,7 +14,8 @@
 //!   `fill_socket_concurrency` (waited for up to `fill_socket_wait`) and never one of
 //!   `max_concurrent_fills`.
 //! - An ordinary ranged read of the key is served from the entry if the range is held (and
-//!   `revalidate_after` is not set); the entry is never read for a range it does not hold.
+//!   no `revalidate_after` is set for the key); the entry is never read for a range it does not
+//!   hold.
 //! - An entry that is filled whole is moved into `obj/` under the same name, as an ordinary
 //!   object: the file is hashed once, hard-linked and its name in `extents-v1/` removed.
 //! - The entries count, by the bytes they have filled, in the cache's bytes: in the budget, in

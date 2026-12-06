@@ -88,7 +88,6 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--beats",
     "--poll",
     "--hot",
-    "--hot-conditional-delete",
     "--hot-endpoint",
     "--hot-region",
     "--hot-credentials-file",

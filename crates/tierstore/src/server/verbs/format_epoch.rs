@@ -6,7 +6,7 @@
 //! tierstore format-epoch --drain    --hot <tier> [--departed <id>]... [--apply]
 //! tierstore format-epoch --cancel   --hot <tier> [--apply]
 //! tierstore format-epoch --activate --hot <tier> [--departed <id>]... [--apply]
-//! tierstore format-epoch --activate-marks  --hot <tier> [--marks-bucket <name>] [--hot-conditional-delete <bool>] --old-release-fenced [--apply]
+//! tierstore format-epoch --activate-marks  --hot <tier> [--marks-bucket <name>] --old-release-fenced [--apply]
 //! tierstore format-epoch --restore-entries --hot <tier> [--marks-bucket <name>] [--apply]
 //! ```
 //!
@@ -96,13 +96,6 @@ pub(super) struct Cli {
     /// process of it that starts after `--activate-marks` cannot reach the store.
     #[arg(long)]
     old_release_fenced: bool,
-    /// The hot tier's `hot_store.conditional_delete`: `true` for an `s3:<bucket>` hot tier whose
-    /// store enforces `If-Match` on a DELETE. With it, or over a `memory` hot tier,
-    /// `--activate-marks` checks once, with a probe object in the marks bucket, that the store
-    /// refuses a DELETE whose `If-Match` names another tag; `false` is refused for a `memory` or
-    /// `dir:<path>` hot tier.
-    #[arg(long, value_name = "BOOL")]
-    hot_conditional_delete: Option<bool>,
     /// The id of a registration whose process the operator has checked is not running; repeat the
     /// flag or separate ids by commas.
     #[arg(long, value_name = "ID", value_delimiter = ',')]
@@ -169,11 +162,11 @@ pub(super) fn run(
         Ok(cli) => cli,
         Err(status) => return status,
     };
-    let conditional = cli.hot_conditional_delete;
     let opened = cli.hot.source().and_then(|source| {
-        let hot = cli.hot.open(source.as_ref(), conditional)?;
-        let named = cli.marks_bucket.as_deref();
-        let marks = cli.hot.open_marks(source.as_ref(), named, conditional)?;
+        let hot = cli.hot.open(source.as_ref())?;
+        let marks = cli
+            .hot
+            .open_marks(source.as_ref(), cli.marks_bucket.as_deref())?;
         Ok((hot, marks))
     });
     let result = match opened {

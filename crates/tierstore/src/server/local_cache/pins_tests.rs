@@ -188,8 +188,10 @@ async fn a_scrub_removes_a_pinned_entry_with_bad_bytes() {
     assert_eq!(unpin(&rig.cache, "t"), 0);
 }
 
-/// Asserts that a revalidation that finds the object gone, and a write-through delete, remove a
-/// pinned entry and its pins, and that the blob read again is not pinned.
+/// Asserts that a revalidation that finds an ordinary object gone removes its pinned entry and its
+/// pins, that a pinned blob named by its hash is never revalidated (it stays served and pinned
+/// after it is deleted upstream), that a write-through delete removes a pinned entry and its pins,
+/// and that the blob read again is not pinned.
 #[tokio::test]
 async fn a_revalidation_and_a_write_through_delete_remove_a_pinned_entry() {
     let rig = Rig::with("tscache-pin-remove", |config| {
@@ -198,12 +200,26 @@ async fn a_revalidation_and_a_write_through_delete_remove_a_pinned_entry() {
     });
     let blobs = filled(&rig, 2, 100).await;
     let key = |n: usize| format!("cas/l/{}", blobs[n]);
-    assert_eq!(pin(&rig.cache, "t", &blobs).unwrap().pinned, 2);
-    assert_eq!(rig.cache.pinned_bytes(), 200);
+    rig.put("cas/b/obj", &pattern(50)).await;
+    assert_eq!(rig.get("cas/b/obj").await.unwrap().len(), 50);
+    let ordinary = layout::name_of("cas/b/obj").hex;
+    let mut pinned = blobs.clone();
+    pinned.push(ordinary.clone());
+    assert_eq!(pin(&rig.cache, "t", &pinned).unwrap().pinned, 3);
+    assert_eq!(rig.cache.pinned_bytes(), 250);
 
+    rig.tamper.delete("cas/b/obj").await.unwrap();
     rig.tamper.delete(&key(0)).await.unwrap();
     rig.clock.advance(1001);
-    assert!(matches!(rig.get(&key(0)).await, Err(Error::NotFound(_))));
+    assert!(matches!(
+        rig.get("cas/b/obj").await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(!rig.has_file("cas/b/obj"));
+    assert_eq!(rig.get(&key(0)).await.unwrap().len(), 100);
+    assert!(has(&rig, &blobs[0]));
+    assert_eq!(rig.cache.pinned_bytes(), 200);
+    assert_eq!(rig.cache.delete(&key(0)).await, Ok(()));
     assert!(!has(&rig, &blobs[0]));
     assert_eq!(rig.cache.pinned_bytes(), 100);
 

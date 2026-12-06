@@ -305,7 +305,7 @@ A hot tier that has no format object is new, and the first start makes it: after
 
 A cache node or a node with a cache keeps a key only if the longest `[[policy]]` prefix that holds it says `cache = true`, and at least one policy must say so.
 
-Put `cache = true` only on prefixes of content-addressed data: objects whose key is their digest, which are never rewritten. A kept object is never checked against the upstream again, so a key that is overwritten would be served stale for as long as the cache holds it. (`local_cache.revalidate_after` adds a check of the tag for hits older than a time; it is not in a release yet, see [limits](limits.md).) Leave the mutable prefixes (a ref, an index, a latest pointer) out; a prefix with no `cache = true` is read through to the upstream every time.
+Put `cache = true` only on prefixes of content-addressed data: objects whose key is their digest, which are never rewritten. A kept object is never checked against the upstream again, so a key that is overwritten would be served stale for as long as the cache holds it. (`local_cache.revalidate_after`, or a policy's own `revalidate_after`, adds a check of the tag for hits older than a time, `0s` for every hit; an object named by its hash is never checked. It is not in a release yet, see [limits](limits.md).) Leave the mutable prefixes (a ref, an index, a latest pointer) out; a prefix with no `cache = true` is read through to the upstream every time.
 
 ```toml fragment
 [[policy]]
