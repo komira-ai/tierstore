@@ -180,6 +180,8 @@ pub(in crate::server) mod testing;
 #[cfg(test)]
 pub(in crate::server) mod testing_image;
 #[cfg(test)]
+pub(in crate::server) mod testing_records;
+#[cfg(test)]
 pub(in crate::server) mod testing_upstream;
 
 #[cfg(test)]

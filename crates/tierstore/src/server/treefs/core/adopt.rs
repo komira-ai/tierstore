@@ -10,7 +10,6 @@
 
 use super::super::backing::{Adopted, Guard, Saved};
 use super::super::handle;
-use super::super::ino;
 use super::{Core, Errno, Handle};
 use crate::server::local_cache::opens::Source;
 use crate::server::read_buffers::ReadBuffer;
@@ -74,9 +73,7 @@ impl Core {
 
     /// The cached open of the file `ino`, as an open of it would make it.
     fn reopen(&self, ino: u64) -> Result<Handle, Errno> {
-        let (number, index) = ino::split(ino);
-        let loaded = self.tree(number)?;
-        let entry = loaded.tree.entry(index).ok_or(Errno::NoEnt)?;
+        let (loaded, number, entry) = self.entry_at(ino)?;
         match &entry.kind {
             EntryKind::File { size: 0, .. } => Ok(Handle::Empty),
             EntryKind::File {

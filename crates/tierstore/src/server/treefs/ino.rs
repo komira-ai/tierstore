@@ -14,6 +14,12 @@
 //! directories the mount passes through above the locations (`jobs/` of `jobs/1f3a/root`) are
 //! numbered by the hash of their path, in the range whose top two bits are `0b10`: the part of the
 //! range of the views that the put directory left.
+//!
+//! A tree of TSTR folder records read lazily (`core/lazy.rs`) has its root at index 0 of its tree
+//! number, as every tree has; every entry below the root is numbered in the range whose top two
+//! bits are `0b01`, which no tree number reaches ([`MOST_TREES`]), by its node number in the tree
+//! (a function of its path, `tierstore::NodeNumber`) mixed with the tree number ([`lazy`]). The
+//! number does not say the entry: the core knows it from the lookup or listing that gave it.
 
 /// The bits of an index, below the tree number.
 const INDEX_BITS: u32 = 24;
@@ -46,6 +52,24 @@ const PLACED_RANGE: u64 = 0b10 << 62;
 
 /// The bits below the top two: a directory's hash.
 const LOW_62: u64 = (1 << 62) - 1;
+
+/// The top two bits of the inode number of an entry below the root of a tree read lazily.
+const LAZY_RANGE: u64 = 0b01 << 62;
+
+/// What a tree number is multiplied by before it is mixed into the numbers of its lazy entries:
+/// the odd 64-bit constant of Fibonacci hashing, so that two trees' numbers differ in every part.
+const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// The inode number of the entry numbered `node` (`tierstore::NodeNumber`) below the root of the
+/// tree `tree` read lazily: a function of the tree number and the entry's path alone.
+pub(super) fn lazy(tree: u64, node: u64) -> u64 {
+    LAZY_RANGE | ((node ^ tree.wrapping_mul(MIX)) & LOW_62)
+}
+
+/// Whether `ino` is the number of an entry below the root of a tree read lazily.
+pub(super) fn is_lazy(ino: u64) -> bool {
+    ino & PUT_RANGE == LAZY_RANGE
+}
 
 /// The inode number of the directory above the fs locations whose path hashes to `hash`.
 pub(super) fn placed_dir(hash: u64) -> u64 {
@@ -96,9 +120,10 @@ pub(super) fn put_of(ino: u64) -> Option<PutIno> {
     }
 }
 
-/// The tree numbers there are room for in the top bits of the inode numbers whose top bit is
-/// clear (the ranges of the views are above them).
-pub(super) const MOST_TREES: u64 = (1 << 39) - 1;
+/// The tree numbers there are room for in the top bits of the inode numbers whose top two bits
+/// are clear (the entries of trees read lazily are above them, and the ranges of the views above
+/// those).
+pub(super) const MOST_TREES: u64 = (1 << 38) - 1;
 
 /// The inode number of entry `index` of tree `tree`.
 pub(super) fn of(tree: u64, index: u32) -> u64 {

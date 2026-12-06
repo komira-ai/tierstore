@@ -103,6 +103,7 @@ fn status(errno: Errno) -> nfsstat3 {
         Errno::IsDir => nfsstat3::NFS3ERR_ISDIR,
         Errno::Inval => nfsstat3::NFS3ERR_INVAL,
         Errno::Io => nfsstat3::NFS3ERR_IO,
+        Errno::Stale => nfsstat3::NFS3ERR_STALE,
         #[cfg(any(target_os = "linux", test))]
         Errno::RoFs => nfsstat3::NFS3ERR_ROFS,
     }
@@ -264,11 +265,29 @@ impl TreeNfs {
     /// a path is among the placements (`core/placed.rs`), so it runs on a blocking thread of the
     /// wait lane (`blocking.rs`), as a fill for a read does, and holds up no other request.
     async fn looked(&self, dirid: fileid3, name: &str) -> Result<Looked, Errno> {
-        if !namespace(dirid) {
+        // A lookup in a directory of a tree read lazily may fill folder records.
+        if !namespace(dirid) && !self.core.reads_lazily(dirid) {
             return self.core.lookup(dirid, name);
         }
         let (core, name) = (Arc::clone(&self.core), name.to_owned());
         crate::blocking::wait(move || core.lookup(dirid, &name))
+            .await
+            .unwrap_or(Err(Errno::Io))
+    }
+
+    /// What `call` of the core answers for `id`: on a blocking thread of the wait lane if `id` is
+    /// of a tree read lazily, whose stats and listings may fill folder records (`core/lazy.rs`),
+    /// and here for any other inode.
+    async fn lazily<T: Send + 'static>(
+        &self,
+        id: fileid3,
+        call: impl FnOnce(&Core) -> Result<T, Errno> + Send + 'static,
+    ) -> Result<T, Errno> {
+        if !self.core.reads_lazily(id) {
+            return call(&*self.core);
+        }
+        let core = Arc::clone(&self.core);
+        crate::blocking::wait(move || call(&*core))
             .await
             .unwrap_or(Err(Errno::Io))
     }
@@ -450,12 +469,14 @@ impl NFSFileSystem for TreeNfs {
     }
 
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
-        self.timed(RequestKind::Getattr, || {
-            self.core
-                .getattr(id)
-                .map(|entry| fattr(&entry.attr))
-                .map_err(handled)
-        })
+        let arrival = self.core.request_begins();
+        let got = self
+            .lazily(id, move |core| core.getattr(id))
+            .await
+            .map(|entry| fattr(&entry.attr))
+            .map_err(handled);
+        self.core.request_ends(arrival, RequestKind::Getattr);
+        got
     }
 
     async fn setattr(&self, _id: fileid3, _setattr: sattr3) -> Result<fattr3, nfsstat3> {
@@ -522,28 +543,15 @@ impl NFSFileSystem for TreeNfs {
         start_after: fileid3,
         max_entries: usize,
     ) -> Result<ReadDirResult, nfsstat3> {
-        self.timed(
-            RequestKind::Readdir,
-            || -> Result<ReadDirResult, nfsstat3> {
-                let mut entries = Vec::new();
-                let mut end = true;
-                self.core
-                    .readdir_after(dirid, start_after, &mut |item| {
-                        if entries.len() >= page_len(max_entries) {
-                            end = false;
-                            return false;
-                        }
-                        entries.push(DirEntry {
-                            fileid: item.entry.attr.ino,
-                            name: item.name.into_bytes().into(),
-                            attr: fattr(&item.entry.attr),
-                        });
-                        true
-                    })
-                    .map_err(handled)?;
-                Ok(ReadDirResult { entries, end })
-            },
-        )
+        let arrival = self.core.request_begins();
+        let listed = self
+            .lazily(dirid, move |core| {
+                listing(core, dirid, start_after, max_entries)
+            })
+            .await
+            .map_err(handled);
+        self.core.request_ends(arrival, RequestKind::Readdir);
+        listed
     }
 
     async fn symlink(
@@ -605,6 +613,31 @@ impl NFSFileSystem for TreeNfs {
     }
 }
 
+/// The entries of the directory `dirid` after the one numbered `start_after`, a page of at most
+/// `max_entries` of them, and whether it is the last.
+fn listing(
+    core: &Core,
+    dirid: fileid3,
+    start_after: fileid3,
+    max_entries: usize,
+) -> Result<ReadDirResult, Errno> {
+    let mut entries = Vec::new();
+    let mut end = true;
+    core.readdir_after(dirid, start_after, &mut |item| {
+        if entries.len() >= page_len(max_entries) {
+            end = false;
+            return false;
+        }
+        entries.push(DirEntry {
+            fileid: item.entry.attr.ino,
+            name: item.name.into_bytes().into(),
+            attr: fattr(&item.entry.attr),
+        });
+        true
+    })?;
+    Ok(ReadDirResult { entries, end })
+}
+
 /// Whether `id` is a directory of the namespace: the mount's root, `trees/`, or a directory above
 /// the fs locations of the placements.
 fn namespace(id: fileid3) -> bool {
@@ -614,6 +647,10 @@ fn namespace(id: fileid3) -> bool {
 #[cfg(test)]
 #[path = "engine_read_tests.rs"]
 mod engine_read_tests;
+
+#[cfg(test)]
+#[path = "lazy_tests.rs"]
+mod lazy_tests;
 
 #[cfg(test)]
 #[path = "fs_tests.rs"]

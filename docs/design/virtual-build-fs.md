@@ -512,11 +512,12 @@ passthrough and the mount declares no `max_stack_depth` (6.4). On macOS the moun
 
 **Inode numbers are derivable (invariant I1).** The kernel names every inode by a 64-bit number it got from a lookup
 reply (an NFS client by the handle it got), and keeps using it until it sends `FORGET` (NFS never does). The 64 bits are
-split by their top bits into three ranges that cannot meet:
+split by their top bits into ranges that cannot meet:
 
 | Top bits | What | Layout |
 |---|---|---|
-| `0` | tree inodes, and the namespace | `tree_number << 24 \| index`, tree numbers below 2^39 |
+| `00` | tree inodes, and the namespace | `tree_number << 24 \| index`, tree numbers below 2^38 |
+| `01` | entries below the root of a tree of folder records mounted lazily (the root is in `00`) | the low 62 bits of the entry's number in the tree (a function of its path) xor the tree number times an odd constant |
 | `10` | a view's entries that are still the tree's (6.6) | `view_number << 24 \| index`, view numbers below 2^38 |
 | `11` | entries a view's run created or copied up (6.6) | `view_number << 24 \| id`, ids below 2^24 per view |
 

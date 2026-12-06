@@ -432,7 +432,7 @@ impl Core {
         if reason.starts_with(NO_DESCRIPTOR) {
             let _ = self.open_files.short.fetch_add(1, Ordering::AcqRel);
         }
-        let failure = self.failed((loaded, number), entry.index, blob.0, reason);
+        let failure = self.failed((loaded, number), entry, blob.0, reason);
         let unsaid = self
             .lines
             .failed((number, Failing::Open), Some(&loaded.digest), self.now());
@@ -492,17 +492,22 @@ impl Core {
         Errno::Io
     }
 
-    /// Records that the blob of the entry `index` of the tree `number` could not be had, on every
-    /// attachment of the tree; the failure.
+    /// Records that the blob of the entry `entry` of the tree `number` could not be had, on every
+    /// attachment of the tree; the failure. The entry of a lazy tree is named by its path
+    /// (`core/lazy.rs`).
     pub(super) fn failed(
         &self,
         (loaded, number): (&Loaded, u64),
-        index: u32,
+        entry: &TreeEntry,
         digest: &TreeDigest,
         reason: String,
     ) -> Failure {
+        let path = match loaded.tree.lazily() {
+            Some(_) => entry.name.to_string(),
+            None => path_of(&loaded.tree, entry.index),
+        };
         let failure = Failure {
-            path: path_of(&loaded.tree, index),
+            path,
             digest: digest.to_string(),
             reason,
         };

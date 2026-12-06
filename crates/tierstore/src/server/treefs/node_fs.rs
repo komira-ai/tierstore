@@ -84,6 +84,8 @@ const EISDIR: Errno = Errno(21);
 const EINVAL: Errno = Errno(22);
 /// `EROFS`.
 const EROFS: Errno = Errno(30);
+/// `ESTALE`.
+const ESTALE: Errno = Errno(116);
 
 /// `S_IFDIR`, `S_IFREG` and `S_IFLNK`: the type bits of `st_mode`.
 const S_IFDIR: u32 = 0o040_000;
@@ -116,6 +118,7 @@ fn errno(error: core::Errno) -> Errno {
         core::Errno::IsDir => EISDIR,
         core::Errno::Inval => EINVAL,
         core::Errno::Io => Errno::EIO,
+        core::Errno::Stale => ESTALE,
         core::Errno::RoFs => EROFS,
     }
 }
@@ -193,10 +196,11 @@ fn request_kind(op: &Operation<'_>) -> RequestKind {
 }
 
 /// Whether a LOOKUP of `name` in `parent` may ask the node's cache: one in the namespace (a tree
-/// of `trees/` resolved, a placement looked up), but that of `trees` in the root.
-fn lookup_asks(parent: u64, name: &[u8]) -> bool {
+/// of `trees/` resolved, a placement looked up), but that of `trees` in the root, and one in a
+/// directory of a tree read lazily, which may fill folder records (`Core::reads_lazily`).
+fn lookup_asks(core: &Core, parent: u64, name: &[u8]) -> bool {
     let namespace = ino::split(parent).0 == 0 || ino::is_placed_dir(parent);
-    namespace && !(parent == ino::ROOT && name == b"trees")
+    (namespace && !(parent == ino::ROOT && name == b"trees")) || core.reads_lazily(parent)
 }
 
 /// LOOKUP of `name` in `parent`, answered from `core`.
@@ -437,7 +441,7 @@ impl Fs for NodeFs {
         };
         let kind = request_kind(&op);
         match op {
-            Operation::Lookup { name } if lookup_asks(node, name) => {
+            Operation::Lookup { name } if lookup_asks(&self.core, node, name) => {
                 let name = name.to_vec();
                 return self.park(move |core| {
                     lookup(core, node, &name, replier);

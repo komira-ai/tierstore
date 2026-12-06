@@ -287,6 +287,24 @@ impl InProcess {
         )
     }
 
+    /// Puts the TSTR folder record `trees/<digest>` in the cache, checked against the digest,
+    /// answered by `until`; the path of its file.
+    ///
+    /// # Errors
+    /// As [`InProcess::fill_manifest`].
+    pub(super) fn fill_record(
+        &self,
+        digest: &TreeDigest,
+        until: Until<'_>,
+    ) -> Result<PathBuf, FillFailure> {
+        let (wait, late) = self.wait(Some(until)).map_err(|spent| spent.to_string())?;
+        let (cache, digest) = (self.cache.clone(), *digest);
+        match self.call(wait, async move { cache.fill_record(&digest).await }) {
+            Ok(filled) => filled.map_err(|why| why.to_string()),
+            Err(missed) => Err(unfilled(&missed, late)),
+        }
+    }
+
     /// Puts the new manifests of the tree whose root manifest is `root` in the cache, the cache
     /// going down the tree itself, within the time this request waits. The answer is never an
     /// error: a cache that did not fill them all leaves the rest to the reader, which fills them
