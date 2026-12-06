@@ -761,9 +761,8 @@ impl Backend for S3Backend {
     ) -> Result<String, Error> {
         let object = object_key(key)?;
         let etag = if_match.map(quoted);
-        let put = self
-            .store
-            .put_stub(&object, &stub.encode(), etag.as_deref());
+        let meta = stub.encode();
+        let put = self.store.put_stub(&object, &meta, etag.as_deref());
         let tag = put.await.map_err(|e| map_error(e, key))?;
         Ok(unquoted(&tag))
     }
