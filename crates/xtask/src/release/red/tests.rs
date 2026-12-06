@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::advisories::Method;
+use crate::testdir::TestDir;
 
 const REPO: &str = "example/tierstore";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -77,6 +78,7 @@ fn args(stage: Stage, complete: bool) -> Args {
         job: "red".to_owned(),
         commit: COMMIT.to_owned(),
         complete,
+        summary: None,
         gh: PathBuf::from("gh"),
     }
 }
@@ -463,4 +465,71 @@ fn a_passed_mac_check_or_a_job_only_named_like_it_says_nothing_of_the_macs() {
             .unwrap_or_default()
             .contains("Mac host group")
     );
+}
+
+fn scratch(name: &str) -> TestDir {
+    let beside = std::env::current_exe().expect("test binary");
+    TestDir::under(beside.parent().expect("deps").join("xtask-red-unit"), name)
+}
+
+/// The release's arguments with the run's summary at `summary`.
+fn with_summary(summary: &Path) -> Args {
+    Args {
+        summary: Some(summary.to_path_buf()),
+        ..args(Stage::Release, true)
+    }
+}
+
+#[test]
+fn a_red_mac_check_appends_a_section_to_the_runs_summary() {
+    // Asserts: with `--summary`, a red Mac check appends exactly the section that says the Mac
+    // host group was not sent the release after what the summary already held, and makes the
+    // file when the run has none yet.
+    let dir = scratch("appends");
+    let summary = dir.join("summary.md");
+    std::fs::write(&summary, "earlier step\n").expect("write");
+    let mut f = fake(mac_check_red("failure"), vec![]);
+    sync(&mut f, &with_summary(&summary)).expect("sync");
+    let section = format!("## The Macs were not sent this release\n\n{MAC_HELD}\n");
+    assert_eq!(
+        std::fs::read_to_string(&summary).expect("read"),
+        format!("earlier step\n{section}")
+    );
+    let fresh = dir.join("fresh.md");
+    let mut f = fake(mac_check_red("timed_out"), vec![]);
+    sync(&mut f, &with_summary(&fresh)).expect("sync");
+    assert_eq!(std::fs::read_to_string(&fresh).expect("read"), section);
+}
+
+#[test]
+fn a_run_whose_mac_check_is_not_red_leaves_the_summary_alone() {
+    // Asserts: a passed Mac check beside another red job, and a green run, do not touch the
+    // summary file (it is not made).
+    let dir = scratch("alone");
+    let summary = dir.join("summary.md");
+    let other = run_of(vec![
+        job("check-mac / check", json!("success")),
+        job("arm64", json!("failure")),
+    ]);
+    for run in [other, run_of(vec![job("test", json!("success"))])] {
+        let mut f = fake(run, vec![]);
+        sync(&mut f, &with_summary(&summary)).expect("sync");
+        assert!(!summary.exists());
+    }
+}
+
+#[test]
+fn a_summary_that_cannot_be_written_fails_before_github_is_written() {
+    // Asserts: a summary path that cannot be opened (a directory) fails the verb naming it, and
+    // nothing is written to GitHub, so the next run reports again.
+    let dir = scratch("unwritable");
+    let mut f = fake(mac_check_red("failure"), vec![]);
+    let found = failure(sync(&mut f, &with_summary(&dir)));
+    match found {
+        Error::Spawn { what, .. } => {
+            assert_eq!(what, format!("the run's summary {}", dir.display()));
+        }
+        other => panic!("expected the summary named, got {other:?}"),
+    }
+    assert!(f.writes().is_empty());
 }

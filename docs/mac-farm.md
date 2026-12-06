@@ -172,7 +172,8 @@ platform properties names them. buildrules adds each set to the test's executor 
 job only on a Mac whose agent reports it can give them. Nothing in this repository holds their values.
 
 While either of the two last is unset, `check-mac` fails (an empty property is refused, never passed on
-to Buck2), `deploy-mac` is skipped and the build nodes' `deploy` is not held: the failure is in the issue
-`RELEASE-RED: tierstore release`. Every step of the job has a time limit of its own (docs/farm.md,
-"Time limits"), and the workflow lint holds the file, its call and its pins to `farm.yml`'s
-(crates/xtask/tests/workflows/mac_check.rs).
+to Buck2), `deploy-mac` is skipped and the build nodes' `deploy` is not held: the run is red, and the
+failure is in the issue `RELEASE-RED: tierstore release`, whose text, like the run's summary, says
+that the Macs were not sent the release and keep the version they have. Every step of the job has a
+time limit of its own (docs/farm.md, "Time limits"), and the workflow lint holds the file, its call
+and its pins to `farm.yml`'s (crates/xtask/tests/workflows/mac_check.rs).

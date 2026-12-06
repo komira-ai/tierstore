@@ -15,6 +15,14 @@
 //! | none | yes | false | leaves it open: the run did not do the whole stage (it released nothing) |
 //! | none | none | any | nothing |
 //!
+//! When the Mac check of `release.yml` (`check-mac`, as GitHub names its job `check-mac / check`)
+//! is red, `deploy-mac` did not run, so the Mac host group keeps the version it has while the
+//! Linux deploy, which does not wait for the Mac check, went on. The verb then says so three
+//! times: it appends a section with `MAC_HELD` to the run's summary (`--summary`, written
+//! before GitHub is called, so a GitHub error does not lose it), ends the issue's text with it,
+//! and prints it as a second line in the job's log. The run itself is already red: the Mac check
+//! failed.
+//!
 //! A job is red when its conclusion is `failure`, `cancelled` or `timed_out`; success, skipped,
 //! neutral and a job still running (no conclusion) are not. The job named by `--job` (the one
 //! that runs this verb) is never counted. The verb exits 0 in every row, so the red job does
@@ -22,12 +30,16 @@
 //! are read with one page (100) of `repos/<repo>/actions/runs/<run>/jobs`; a run with more is
 //! refused rather than half read.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use crate::advisories::{Call, Github, cell, check_repo, gh_api, open_issue, write};
 use crate::{Error, build_commit};
+
+/// What the issue and the run's log say when the Mac check is red.
+const MAC_HELD: &str = "The Mac check (`check-mac`) did not pass, so this release was not set for the Mac host group: the Macs keep the version they have. The Linux deploy does not wait for it.";
 
 /// The stage whose failure is reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -70,6 +82,10 @@ pub struct Args {
     /// the issue.
     #[arg(long, action = clap::ArgAction::Set)]
     pub complete: bool,
+    /// The run's summary file (on Actions, `$GITHUB_STEP_SUMMARY`), to which a section saying
+    /// the Mac host group was not sent the release is appended when the Mac check is red.
+    #[arg(long)]
+    pub summary: Option<PathBuf>,
     /// The `gh` program.
     #[arg(long, default_value = "gh")]
     pub gh: PathBuf,
@@ -89,7 +105,8 @@ pub fn run(args: &Args) -> Result<Vec<String>, Error> {
     sync(&mut GhProgram(&args.gh), args)
 }
 
-/// Check the arguments, read the run's jobs and bring the stage's issue to match them.
+/// Check the arguments, read the run's jobs, write the Mac section to the run's summary when the
+/// Mac check is red, and bring the stage's issue to match them.
 pub fn sync(github: &mut impl Github, args: &Args) -> Result<Vec<String>, Error> {
     check_repo(&args.repo)?;
     if args.run.is_empty() || !args.run.bytes().all(|b| b.is_ascii_digit()) {
@@ -102,14 +119,52 @@ pub fn sync(github: &mut impl Github, args: &Args) -> Result<Vec<String>, Error>
     if args.job.is_empty() {
         return Err(Error::Usage("--job must not be empty".to_owned()));
     }
-    let (repo, run, commit) = (&args.repo, &args.run, &args.commit);
+    let (repo, run) = (&args.repo, &args.run);
     let red = red_jobs(github, repo, run, &args.job)?;
     let title = format!("RELEASE-RED: tierstore {}", args.stage.name());
     let open = open_issue(github, repo, &title)?;
     let run_url = format!("https://github.com/{repo}/actions/runs/{run}");
+    let mac_held = red.iter().any(Red::is_mac_check);
+    if let (true, Some(summary)) = (mac_held, &args.summary) {
+        append_summary(summary)?;
+    }
+    let mut lines = sync_issue(github, args, &title, open, &run_url, &red)?;
+    if mac_held {
+        lines.push(MAC_HELD.to_owned());
+    }
+    Ok(lines)
+}
+
+/// Append the section that says the Mac host group was not sent the release to the run's summary
+/// file `path`, made when it is missing.
+fn append_summary(path: &Path) -> Result<(), Error> {
+    let what = format!("the run's summary {}", path.display());
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .map_err(Error::spawn(what.clone()))?;
+    write!(
+        file,
+        "## The Macs were not sent this release\n\n{MAC_HELD}\n"
+    )
+    .map_err(Error::spawn(what))
+}
+
+/// Open, comment on or close the issue `title` (`open` is its number, when one is open) as the
+/// table at the head of the module says, for the red jobs `red` of the run at `run_url`.
+fn sync_issue(
+    github: &mut impl Github,
+    args: &Args,
+    title: &str,
+    open: Option<u64>,
+    run_url: &str,
+    red: &[Red],
+) -> Result<Vec<String>, Error> {
+    let (repo, commit) = (&args.repo, &args.commit);
     match (red.is_empty(), open) {
         (false, None) => {
-            let body = render(args.stage, commit, &run_url, &red);
+            let body = render(args.stage, commit, run_url, red);
             let made = write(
                 github,
                 Call::post(
@@ -121,7 +176,7 @@ pub fn sync(github: &mut impl Github, args: &Args) -> Result<Vec<String>, Error>
             Ok(vec![format!("{title}: opened {url}")])
         }
         (false, Some(number)) => {
-            let body = render(args.stage, commit, &run_url, &red);
+            let body = render(args.stage, commit, run_url, red);
             write(
                 github,
                 Call::post(
@@ -154,6 +209,14 @@ struct Red {
     name: String,
     url: Option<String>,
     conclusion: String,
+}
+
+impl Red {
+    /// Whether the job is the one of mac-check.yml that release.yml's `check-mac` calls, which
+    /// GitHub names `check-mac / <job>`.
+    fn is_mac_check(&self) -> bool {
+        self.name.starts_with("check-mac / ")
+    }
 }
 
 /// The red jobs of run `run`, other than `own`, in the order GitHub lists them.
@@ -207,6 +270,9 @@ fn render(stage: Stage, commit: &str, run_url: &str, red: &[Red]) -> String {
             None => name,
         };
         body.push_str(&format!("| {link} | {} |\n", job.conclusion));
+    }
+    if red.iter().any(Red::is_mac_check) {
+        body.push_str(&format!("\n{MAC_HELD}\n"));
     }
     body
 }
