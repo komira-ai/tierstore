@@ -94,12 +94,6 @@ The marks bucket of the hot store, `hot_store.marks_bucket`, for an `s3:<bucket>
 
 Say that the credential the release before the markers uses has been rotated, so that a process of it that starts after `--activate-marks` cannot reach the store
 
-### `--hot-conditional-delete <BOOL>`
-
-One of `true`, `false`.
-
-The hot tier's `hot_store.conditional_delete`: `true` for an `s3:<bucket>` hot tier whose store enforces `If-Match` on a DELETE. With it, or over a `memory` hot tier, `--activate-marks` checks once, with a probe object in the marks bucket, that the store refuses a DELETE whose `If-Match` names another tag; `false` is refused for a `memory` or `dir:<path>` hot tier
-
 ### `--departed <ID>`
 
 The id of a registration whose process the operator has checked is not running; repeat the flag or separate ids by commas
