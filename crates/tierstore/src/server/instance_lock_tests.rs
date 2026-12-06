@@ -179,10 +179,10 @@ fn a_node_with_a_cache_locks_its_hot_directory_and_nothing_locks_a_cold_one() {
     drop((one, two));
 }
 
-/// Asserts that a build node and a node over the cold tier alone have no hot tier and take no
+/// Asserts that a cache node and a node over the cold tier alone have no hot tier and take no
 /// lock.
 #[test]
-fn a_build_node_and_a_cold_node_take_no_hot_lock() {
+fn a_cache_node_and_a_cold_node_take_no_hot_lock() {
     let build = CacheNode::new("instance-lock-build");
     let cache = settings_from_text(&build.text("", ""), QUICK).unwrap();
     assert!(matches!(cache, Settings::Cache(_)));

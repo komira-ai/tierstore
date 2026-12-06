@@ -57,7 +57,7 @@ fn the_queues_are_idle_when_every_gauge_is_zero() {
     );
 }
 
-/// Asserts that the `/metricz` page of a build node's cache, as the node renders it, shows every
+/// Asserts that the `/metricz` page of a cache node's cache, as the node renders it, shows every
 /// gauge the harness reads, each 0 while nothing is queued, so a fresh node is idle. It catches a
 /// harness that waits for a gauge the node no longer shows (it would call such a node busy for
 /// ever, with `<name> not shown`), and a node that stops showing one the harness reads.

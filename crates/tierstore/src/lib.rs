@@ -118,7 +118,7 @@
 //!   written.
 //!   [`read_folder_record`] reads one directory's record by its digest and refuses an object that
 //!   does not hash to it.
-//! - [`input_tree`] makes the input tree of a job from a tree of those records: the version 2
+//! - [`input_tree`] makes the input tree of one reader from a tree of those records: the version 2
 //!   list of the paths asked for, the directories above them and the [`ExtraBlob`]s, reading the
 //!   record of each directory on a path (and below a path that is a directory) and no other. It
 //!   writes nothing: the caller stores the bytes create-only under [`InputTree::key`].

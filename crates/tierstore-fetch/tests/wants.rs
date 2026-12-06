@@ -24,9 +24,9 @@ use tierstore_fetch::{EngineConfig, MOST_WANTS};
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::Engine;
 use tierstore_fetch_api::fake::MemEntryStore;
-use tierstore_fetch_api::ids::{CellRun, Class, JobId, Rank};
+use tierstore_fetch_api::ids::{CellRun, Class, ClientId, Rank};
 
-const JOB: JobId = JobId(1);
+const CLIENT: ClientId = ClientId(1);
 
 /// An engine whose publishes wait on the returned gate, with a bound of `most` wants.
 fn gated(most: u64) -> (Rig, Arc<PublishGate>) {
@@ -51,7 +51,7 @@ fn pack_on(rig: &Rig, key: &str, cells: u64, seed: u8) -> Pack {
 
 fn ask(rig: &Rig, pack: &Pack, first: u32, count: u32, class: Class) {
     rig.engine
-        .ensure(&pack.spec, &[CellRun { first, count }], class, JOB, Rank(0));
+        .ensure(&pack.spec, &[CellRun { first, count }], class, CLIENT, Rank(0));
 }
 
 /// The wants held, the bound, the wants declined and the fills held, now.

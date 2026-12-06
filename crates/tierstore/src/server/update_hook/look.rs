@@ -14,7 +14,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How many looks a step gives a release it started to answer: `/readyz`, and, after a start,
 /// the build gauge naming the release. A new instance answers only once it has opened its local
 /// cache, and in a hand-over the old instance answers until then, so this is the bound of the
-/// start itself. A build node's read-only open of its cache took up to 664 s (161457 objects on
+/// start itself. A cache node's read-only open of its cache took up to 664 s (161457 objects on
 /// a SATA SSD under constant I/O pressure) and 89 s on the other nodes of the lab; 1000 looks of
 /// a second leave a margin of half again over the slowest. The manifest's `cutover`, `rollback`
 /// and `cleanup` bounds are above this and [`PROBE_ATTEMPTS`] together
@@ -157,7 +157,7 @@ impl Look<'_> {
     }
 }
 
-/// `mode` when the new release may be verified in it before the commit; a build node whose cache
+/// `mode` when the new release may be verified in it before the commit; a cache node whose cache
 /// is still read-only (it has not taken the write role from the instance it took over from) defers
 /// `verify` with `not_ready` and `retry_secs` instead: `what` serves, but its node's jobs cannot
 /// fill their trees or reach the mount provider yet, so hostkeeper keeps the node in its update
@@ -177,7 +177,7 @@ pub(super) fn writable(mode: CacheMode, what: &str, retry_secs: u64) -> Result<C
     Ok(mode)
 }
 
-/// The success of a `verify` that observed the new release in `mode`: a build node that still
+/// The success of a `verify` that observed the new release in `mode`: a cache node that still
 /// serves read-only (it has not taken the cache lock yet; only after the commit, as [`writable`]
 /// defers it before) says `promotion_pending`, and hostkeeper runs `verify` again until it does
 /// not, within its promotion ceiling.

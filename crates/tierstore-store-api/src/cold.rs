@@ -6,7 +6,7 @@
 
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use tierstore_fetch_api::ids::{ByteRange, JobId, Rank};
+use tierstore_fetch_api::ids::{ByteRange, ClientId, Rank};
 use tierstore_fetch_api::upstream::DriveSignals;
 use tierstore_format::footer::ShardFooter;
 use tierstore_format::free::StripeFree;
@@ -63,8 +63,8 @@ pub struct RangeRead {
     pub range: ByteRange,
     /// The class.
     pub class: DriveClass,
-    /// The job.
-    pub job: JobId,
+    /// The client.
+    pub client: ClientId,
     /// The rank.
     pub rank: Rank,
 }
@@ -91,8 +91,8 @@ pub struct DegradedRead {
     pub sources: Vec<DegradedSource>,
     /// The class.
     pub class: DriveClass,
-    /// The job.
-    pub job: JobId,
+    /// The client.
+    pub client: ClientId,
     /// The rank.
     pub rank: Rank,
 }

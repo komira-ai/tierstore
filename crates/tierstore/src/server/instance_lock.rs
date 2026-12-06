@@ -83,7 +83,7 @@ fn handoff_in(settings: &Settings) -> Option<&Handoff> {
 }
 
 /// The hot tier of the node `settings` describe: a storage node's and a node with a local
-/// cache's own; a build node and a node over the cold tier alone have none.
+/// cache's own; a cache node and a node over the cold tier alone have none.
 fn hot_of(settings: &Settings) -> Option<&str> {
     match settings {
         Settings::Storage(cli) => Some(&cli.hot),

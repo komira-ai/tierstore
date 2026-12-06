@@ -1,4 +1,4 @@
-//! The local cache of a build node: a read-through disk cache in front of one upstream.
+//! The local cache of a cache node: a read-through disk cache in front of one upstream.
 //!
 //! A [`LocalCache`] is a [`Backend`] over an upstream [`Backend`] (an S3 endpoint, in the
 //! binary: any S3 store, such as a bucket of MinIO or a storage node's tierstore). By default the S3 front serves it as a read cache and

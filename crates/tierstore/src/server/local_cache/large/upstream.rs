@@ -1,4 +1,4 @@
-//! The upstream of the read path: the S3 cold store a build node is configured with
+//! The upstream of the read path: the S3 cold store a cache node is configured with
 //! (`[cold_store] kind = "s3"`), as the fetch engine's [`Upstream`] (section 9 of
 //! `docs/design/fetch-cache-serve.md`). `LOCATE` is one HEAD of the key; a part is one ranged
 //! GET that carries `If-Match` with the object's entity tag, so no part reads another object

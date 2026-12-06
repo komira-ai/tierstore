@@ -38,7 +38,7 @@ On a Mac the same three steps run, with the daemon's loopback tierstore and the 
 
 ## 2. The problem
 
-Each blob an action reads that misses the build node's cache waits for a fill from the hot or cold tier, on the action's clock. Measured: 21.8% of 204,111 actions had a node-cache miss; fetched bytes per missing action are p50 166 kB, p90 5.0 MB, p99 29.4 MB; the cold first fetcher of a toolchain fetches 518 to 555 MB (81 to 89 misses) and opens 68% of it, the first open of a 150 to 190 MB executable waiting for the whole blob. The steady state is mostly warm, so a list call must be cheap when everything is present; the tail is a few hundred MB that a fill started at placement can overlap with the container start and the walk.
+Each blob an action reads that misses the cache node's cache waits for a fill from the hot or cold tier, on the action's clock. Measured: 21.8% of 204,111 actions had a node-cache miss; fetched bytes per missing action are p50 166 kB, p90 5.0 MB, p99 29.4 MB; the cold first fetcher of a toolchain fetches 518 to 555 MB (81 to 89 misses) and opens 68% of it, the first open of a 150 to 190 MB executable waiting for the whole blob. The steady state is mostly warm, so a list call must be cheap when everything is present; the tail is a few hundred MB that a fill started at placement can overlap with the container start and the walk.
 
 Two things make a prefetch that only queues fills not enough, and they are the heart of the owner's direction:
 

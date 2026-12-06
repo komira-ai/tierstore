@@ -88,7 +88,7 @@ use std::time::Duration;
 use futures::stream::{self, StreamExt as _};
 use tierstore_fetch_api::engine::{Engine, PackSpec};
 use tierstore_fetch_api::entry::EntryStore;
-use tierstore_fetch_api::ids::{HolderId, JobId, PackId, PackKey, PackRoot};
+use tierstore_fetch_api::ids::{ClientId, HolderId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::page::CELL_SHIFT;
 use tierstore_fetch_api::upstream::{Located, Upstream};
 use tierstore_format::ids::Generation;
@@ -122,9 +122,9 @@ pub(crate) const AHEAD_CELLS: u32 = 64;
 /// How long a definitive miss is answered `404` without asking again (10.6 step 4).
 pub(crate) const MISS_TTL: Duration = Duration::from_secs(5);
 
-/// The bit every job of the S3 front has set, so that none of its jobs is a mount's (4.5: the
-/// deficit round robin runs across jobs).
-pub(crate) const S3_JOB: u64 = 1 << 63;
+/// The bit every client of the S3 front has set, so that none of its clients is a mount's (4.5: the
+/// deficit round robin runs across clients).
+pub(crate) const S3_CLIENT: u64 = 1 << 63;
 
 /// How many times a cell is waited for when it went away between its wait and its read.
 const READ_TRIES: u32 = 3;
@@ -228,7 +228,7 @@ fn bump(counter: &AtomicU64) {
 pub struct LargeObjects {
     parts: LargeParts,
     book: Mutex<Book>,
-    jobs: AtomicU64,
+    clients: AtomicU64,
     counters: LargeCounters,
     /// The buffers the reads of present cells take ([`Self::with_read_buffers`]).
     buffers: Arc<ReadBuffers>,
@@ -253,7 +253,7 @@ impl LargeObjects {
         Self {
             parts,
             book: Mutex::new(Book::new(limit)),
-            jobs: AtomicU64::new(0),
+            clients: AtomicU64::new(0),
             counters: LargeCounters::default(),
             buffers: ReadBuffers::new(READ_BUFFERS),
             exported: std::sync::OnceLock::new(),
@@ -302,9 +302,9 @@ impl LargeObjects {
         &self.counters
     }
 
-    /// A job of its own for one read (4.5).
-    fn job(&self) -> JobId {
-        JobId(S3_JOB | self.jobs.fetch_add(1, Ordering::Relaxed))
+    /// A client of its own for one read (4.5).
+    fn client(&self) -> ClientId {
+        ClientId(S3_CLIENT | self.clients.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Forgets what the book knows of `key`: its generation, and a miss.
@@ -443,7 +443,7 @@ impl LargeObjects {
         locked(&self.book).learn_at(key, known.clone(), epoch);
         let body: ReadBody = match range {
             Some(range) => {
-                let cells = Cells::new(self.clone(), known.spec(key), range, self.job());
+                let cells = Cells::new(self.clone(), known.spec(key), range, self.client());
                 eager(cells.stream()).await?
             }
             None => stream::empty().boxed(),

@@ -1,6 +1,6 @@
 //! The count of the cells the engine's fills want, and its bound.
 //!
-//! A want is one map entry of a fill (a cell, with its class, job and rank, about 40 bytes with
+//! A want is one map entry of a fill (a cell, with its class, client and rank, about 40 bytes with
 //! the map's own cost). It is kept from the `ensure` that made it until its cell is published or
 //! the fill fails or is lost, so the wants of the engine grow with what mount `Prepare` asks for
 //! (every cell of a plan) and nothing else removes them.

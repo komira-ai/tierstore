@@ -10,7 +10,7 @@ use futures::future::{BoxFuture, Shared};
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::PackSpec;
 use tierstore_fetch_api::entry::{Entry, StateView};
-use tierstore_fetch_api::ids::{Class, JobId, PackRoot, Rank};
+use tierstore_fetch_api::ids::{Class, ClientId, PackRoot, Rank};
 use tierstore_fetch_api::upstream::{Location, Source};
 use tierstore_format::ids::Generation;
 use tokio::sync::watch;
@@ -73,7 +73,7 @@ impl Fill {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Want {
     pub class: Class,
-    pub job: JobId,
+    pub client: ClientId,
     pub rank: Rank,
 }
 
@@ -190,7 +190,7 @@ impl FillSched {
         }
     }
 
-    /// Records that `job` wants `cells` at `class` and `rank`; whether any want changed. A cell
+    /// Records that `client` wants `cells` at `class` and `rank`; whether any want changed. A cell
     /// nobody wants yet is left unwanted when the engine's count of wants is at its bound and
     /// the want is not `demand` (`crate::wants`).
     pub(crate) fn want(&mut self, cells: impl Iterator<Item = u32>, w: Want) -> bool {
@@ -298,11 +298,11 @@ impl FillSched {
             .copied()
             .unwrap_or(Want {
                 class,
-                job: JobId::default(),
+                client: ClientId::default(),
                 rank: Rank::default(),
             });
         Queued {
-            job: w.job,
+            client: w.client,
             rank: w.rank,
             offset: self.fill.cell_range(first).0,
             size: self.fill.bytes_of(cells),

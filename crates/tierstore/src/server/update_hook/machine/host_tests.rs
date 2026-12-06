@@ -340,7 +340,7 @@ fn a_check_exiting_2_refuses_and_any_other_end_is_an_error() {
     let (_guard, root) = scratch("host-check-ends");
     release_with(&root, 0o755);
     let config = Path::new("/etc/tierstore/config.toml");
-    let line = "tierstore: config file x: server.handoff_socket: a build node does not hand off";
+    let line = "tierstore: config file x: server.handoff_socket: a cache node does not hand off";
     let runner = FakeRunner::replying(vec![
         exit(2, "", &format!("{line}\n")),
         exit(1, "", "boom"),

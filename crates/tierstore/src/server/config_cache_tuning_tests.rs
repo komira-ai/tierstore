@@ -11,7 +11,7 @@ use super::super::local_cache::{
     CacheConfig, FILL_CHUNK, FORGET_LIMIT, LOCK_INTERVAL, PASS_INTERVAL, SCRUB_TICK,
 };
 
-/// The least a build node's file can say, with `more` lines in `[local_cache]`.
+/// The least a cache node's file can say, with `more` lines in `[local_cache]`.
 fn file(more: &str) -> String {
     format!(
         r#"

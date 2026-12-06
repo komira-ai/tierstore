@@ -28,11 +28,11 @@ use tierstore_fetch::TimerKind;
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::{Engine, PackDigests, WaitOutcome};
 use tierstore_fetch_api::entry::{EntrySpec, EntryStore};
-use tierstore_fetch_api::ids::{ByteRange, JobId, PackKey};
+use tierstore_fetch_api::ids::{ByteRange, ClientId, PackKey};
 use tierstore_fetch_api::upstream::{DeviceRef, Report, Source, UpstreamError};
 use tierstore_format::ids::NodeId;
 
-const JOB: JobId = JobId(1);
+const CLIENT: ClientId = ClientId(1);
 const H1: DeviceRef = DeviceRef::Hot(NodeId(1));
 const H2: DeviceRef = DeviceRef::Hot(NodeId(2));
 /// A byte inside cell 2.
@@ -87,7 +87,7 @@ async fn a_corrupt_cell_is_refetched_once_from_the_other_hot_replica() {
     );
     rig.upstream.script(H1, Script::Corrupt(BAD_AT));
     let (out, seen) = tokio::join!(
-        rig.engine.wait(&pack.spec, pack.all(), JOB),
+        rig.engine.wait(&pack.spec, pack.all(), CLIENT),
         reports(&rig.upstream, 1)
     );
     assert_eq!(out, WaitOutcome::Ready);
@@ -131,7 +131,7 @@ async fn a_corrupt_cell_from_a_cold_source_is_refetched_by_a_degraded_read() {
     );
     rig.upstream.script(drive(1, 1), Script::Corrupt(BAD_AT));
     let (out, seen) = tokio::join!(
-        rig.engine.wait(&pack.spec, pack.all(), JOB),
+        rig.engine.wait(&pack.spec, pack.all(), CLIENT),
         reports(&rig.upstream, 1)
     );
     assert_eq!(out, WaitOutcome::Ready);
@@ -156,7 +156,7 @@ async fn single_copy_corrupt_twice() -> (Rig, Pack, WaitOutcome) {
         .add(&pack, location(generation(1), size, vec![hot(1, size)]));
     rig.upstream.script(H1, Script::Corrupt(BAD_AT));
     rig.upstream.script(H1, Script::Corrupt(BAD_AT));
-    let out = rig.engine.wait(&pack.spec, pack.all(), JOB).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), CLIENT).await;
     rig.until(|s| s.cells_published == 3).await;
     (rig, pack, out)
 }
@@ -187,15 +187,15 @@ async fn a_second_corruption_with_no_alternative_marks_only_that_cell_bad() {
     let before = rig.upstream.gets().len();
     let first = rig
         .engine
-        .wait(&pack.spec, pack.range(0, 2 * MIB), JOB)
+        .wait(&pack.spec, pack.range(0, 2 * MIB), CLIENT)
         .await;
     let last = rig
         .engine
-        .wait(&pack.spec, pack.range(3 * MIB, MIB), JOB)
+        .wait(&pack.spec, pack.range(3 * MIB, MIB), CLIENT)
         .await;
     let bad = rig
         .engine
-        .wait(&pack.spec, pack.range(2 * MIB, MIB), JOB)
+        .wait(&pack.spec, pack.range(2 * MIB, MIB), CLIENT)
         .await;
     assert_eq!(first, WaitOutcome::Ready);
     assert_eq!(last, WaitOutcome::Ready);
@@ -220,7 +220,7 @@ async fn a_cell_corrupt_on_both_replicas_is_reported_against_each_and_marked_bad
     rig.upstream.script(H1, Script::Corrupt(BAD_AT));
     rig.upstream.script(H2, Script::Corrupt(BAD_AT));
     let (out, seen) = tokio::join!(
-        rig.engine.wait(&pack.spec, pack.all(), JOB),
+        rig.engine.wait(&pack.spec, pack.all(), CLIENT),
         reports(&rig.upstream, 2)
     );
     assert_eq!(out, WaitOutcome::Eio { cell: 2 });
@@ -244,7 +244,7 @@ async fn a_bad_cell_is_absent_again_after_the_bad_cell_time_and_a_new_wait_refet
     assert_eq!(rig.cells(&pack)[2], CellState::Absent);
     let out = rig
         .engine
-        .wait(&pack.spec, pack.range(2 * MIB, MIB), JOB)
+        .wait(&pack.spec, pack.range(2 * MIB, MIB), CLIENT)
         .await;
     assert_eq!(out, WaitOutcome::Ready);
     assert_eq!(
@@ -272,7 +272,7 @@ async fn a_crc_failure_reported_by_the_node_for_a_digest_none_object_goes_to_the
     );
     rig.upstream.script(H1, corrupt(&pack, H1));
     let (out, seen) = tokio::join!(
-        rig.engine.wait(&pack.spec, pack.all(), JOB),
+        rig.engine.wait(&pack.spec, pack.all(), CLIENT),
         reports(&rig.upstream, 1)
     );
     assert_eq!(out, WaitOutcome::Ready);
@@ -310,7 +310,7 @@ async fn a_crc_failure_on_a_cold_digest_none_object_is_served_by_degraded_read()
     );
     rig.upstream
         .script(drive(1, 1), corrupt(&pack, drive(1, 1)));
-    let out = rig.engine.wait(&pack.spec, pack.all(), JOB).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), CLIENT).await;
     assert_eq!(out, WaitOutcome::Ready);
     let gets = rig.upstream.gets();
     assert_eq!(gets.len(), 2);
@@ -329,7 +329,7 @@ async fn a_digest_none_cell_the_node_reports_corrupt_twice_is_bad_and_the_others
         .add(&pack, location(generation(7), size, vec![hot(1, size)]));
     rig.upstream.script(H1, corrupt(&pack, H1));
     rig.upstream.script(H1, corrupt(&pack, H1));
-    let out = rig.engine.wait(&pack.spec, pack.all(), JOB).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), CLIENT).await;
     assert_eq!(out, WaitOutcome::Eio { cell: 2 });
     rig.until(|s| s.cells_published == 3).await;
     assert_eq!(
@@ -370,7 +370,10 @@ async fn a_recheck_cell_with_matching_bytes_becomes_present_without_a_get() {
     rig.upstream
         .add(&pack, location(generation(1), size, vec![hot(1, size)]));
     restore_recheck(&rig, &pack, &pack.bytes[..MIB as usize]);
-    let out = rig.engine.wait(&pack.spec, pack.range(0, MIB), JOB).await;
+    let out = rig
+        .engine
+        .wait(&pack.spec, pack.range(0, MIB), CLIENT)
+        .await;
     assert_eq!(out, WaitOutcome::Ready);
     assert_eq!(
         rig.cells(&pack),
@@ -392,7 +395,10 @@ async fn a_recheck_cell_with_wrong_bytes_is_fetched_again() {
     rig.upstream
         .add(&pack, location(generation(1), size, vec![hot(1, size)]));
     restore_recheck(&rig, &pack, &pattern(MIB, 200));
-    let out = rig.engine.wait(&pack.spec, pack.range(0, MIB), JOB).await;
+    let out = rig
+        .engine
+        .wait(&pack.spec, pack.range(0, MIB), CLIENT)
+        .await;
     assert_eq!(out, WaitOutcome::Ready);
     assert_eq!(gets_of(&rig, &pack), vec![(H1, 0, MIB)]);
     assert_eq!(
@@ -414,7 +420,10 @@ async fn a_recheck_cell_of_a_digest_none_pack_is_fetched_again() {
     rig.upstream
         .add(&pack, location(generation(7), size, vec![hot(1, size)]));
     restore_recheck(&rig, &pack, &pack.bytes[..MIB as usize]);
-    let out = rig.engine.wait(&pack.spec, pack.range(0, MIB), JOB).await;
+    let out = rig
+        .engine
+        .wait(&pack.spec, pack.range(0, MIB), CLIENT)
+        .await;
     assert_eq!(out, WaitOutcome::Ready);
     assert_eq!(gets_of(&rig, &pack), vec![(H1, 0, MIB)]);
     assert_eq!(
@@ -446,8 +455,10 @@ async fn a_cell_the_list_has_no_digest_for_fails_verification() {
     rig.upstream
         .add(&pack, location(generation(1), size, vec![hot(1, size)]));
     let (two, three) = tokio::join!(
-        rig.engine.wait(&pack.spec, pack.range(2 * MIB, MIB), JOB),
-        rig.engine.wait(&pack.spec, pack.range(3 * MIB, MIB), JOB)
+        rig.engine
+            .wait(&pack.spec, pack.range(2 * MIB, MIB), CLIENT),
+        rig.engine
+            .wait(&pack.spec, pack.range(3 * MIB, MIB), CLIENT)
     );
     assert_eq!(two, WaitOutcome::Eio { cell: 2 });
     assert_eq!(three, WaitOutcome::Eio { cell: 3 });

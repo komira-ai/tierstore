@@ -35,7 +35,7 @@ impl Shared {
     }
 }
 
-/// The budget of a build node (4.3).
+/// The budget of a cache node (4.3).
 ///
 /// Every time it reads comes from the injected timer: the hint's age, the windows, the
 /// cooldowns and the pacing gap. Nothing it does depends on the machine's clock.
@@ -93,7 +93,7 @@ impl ClientBudget {
         })
     }
 
-    /// The quantities of 4.3 now: at the active clients (the jobscheduler's hint while fresh,
+    /// The quantities of 4.3 now: at the active clients (the hint of active clients a scheduler sends, while fresh,
     /// else `N`) and the current `P` of the largest size class.
     #[must_use]
     pub fn quantities(&self) -> Quantities {

@@ -62,11 +62,11 @@ async fn the_former_call_paths_outside_the_bucket_answer_404_no_such_bucket() {
     }
 }
 
-/// Asserts that on a build node (a cache that takes no writes), the same signed POSTs are refused
+/// Asserts that on a cache node (a cache that takes no writes), the same signed POSTs are refused
 /// as every write is, 403 `AccessDenied`, before the path is read: the paths are no longer calls
 /// there either, and a POST of any other path outside the bucket gets the same answer.
 #[tokio::test]
-async fn the_former_call_paths_on_a_build_node_are_refused_as_any_write() {
+async fn the_former_call_paths_on_a_cache_node_are_refused_as_any_write() {
     let (rig, _cache) = cached("retired-paths-reads", false).await;
     for path in [
         "/_tierstore/v1/hydrate",

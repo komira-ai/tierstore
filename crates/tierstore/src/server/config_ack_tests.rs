@@ -6,7 +6,7 @@ use crate::server::config::settings_from_text;
 use crate::server::config_testing::{DEFAULTS, MINIMAL};
 use crate::server::config_unknown::unknown_key_warnings;
 
-/// A build node's file that writes through, with a policy that keeps `cas/` (`policy[0]`).
+/// A cache node's file that writes through, with a policy that keeps `cas/` (`policy[0]`).
 const BUILD: &str = r#"
 [[interface]]
 type   = "s3"
@@ -30,7 +30,7 @@ prefix = "cas/"
 cache  = true
 "#;
 
-/// The four shapes, each with the index the policy appended to it gets: a build node (A), a
+/// The four shapes, each with the index the policy appended to it gets: a cache node (A), a
 /// storage node (B), a storage node with a cache (C) and a node over the cold tier alone (D).
 fn shapes() -> [(&'static str, String, usize); 4] {
     let combined = format!(
@@ -40,7 +40,7 @@ fn shapes() -> [(&'static str, String, usize); 4] {
     let cold = MINIMAL.replacen("[hot_store]\nkind   = \"memory\"\nbudget = 1000\n", "", 1);
     assert_ne!(cold, MINIMAL);
     [
-        ("build node", BUILD.to_owned(), 1),
+        ("cache node", BUILD.to_owned(), 1),
         ("storage node", MINIMAL.to_owned(), 0),
         ("storage node with a cache", combined, 1),
         ("cold tier alone", cold, 0),
@@ -75,7 +75,7 @@ fn loads(text: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// The settings of the cache of a build node's file, as their debug text: the fields a test reads.
+/// The settings of the cache of a cache node's file, as their debug text: the fields a test reads.
 fn cache_settings(text: &str) -> String {
     let settings = settings_from_text(text, DEFAULTS).unwrap();
     format!("{:?}", settings.into_cache().unwrap().cache)
@@ -140,7 +140,7 @@ fn writers_node_is_refused_while_no_prefix_is_open_to_write_behind() {
     }
 }
 
-/// Asserts which `ack` of a policy each shape takes: `hot` everywhere; `cold` only on a build node
+/// Asserts which `ack` of a policy each shape takes: `hot` everywhere; `cold` only on a cache node
 /// whose `upstream_level` says its upstream is the final store, and elsewhere a refusal naming the
 /// policy's `ack` and the level the node's writes reach; and a value that is not a level is a
 /// syntax error naming the key.
@@ -158,7 +158,7 @@ fn a_level_the_node_cannot_confirm_is_refused_at_load() {
             "{shape}: {why}"
         );
         let cold = refusal(&with_policy(&text, "ack = \"cold\""));
-        let reached = if shape.starts_with("storage node with") || shape == "build node" {
+        let reached = if shape.starts_with("storage node with") || shape == "cache node" {
             "\"cold\" is more than this node confirms: its writes are answered when its upstream has them, which counts as \"hot\""
         } else {
             "\"cold\" is more than a node without [local_cache] confirms: its writes are answered when its hot tier has them"
@@ -169,11 +169,11 @@ fn a_level_the_node_cannot_confirm_is_refused_at_load() {
     assert_eq!(loads(&with_policy(&final_store, "ack = \"cold\"")), Ok(()));
 }
 
-/// Asserts that the levels of a build node's file reach the settings of its cache: the level of
+/// Asserts that the levels of a cache node's file reach the settings of its cache: the level of
 /// the upstream (`Hot` when left out) and, for each policy in its order, its prefix and the level
 /// it sets, if any; and that a file without the keys has the levels a node had before them.
 #[test]
-fn the_levels_of_a_build_node_file_reach_its_cache() {
+fn the_levels_of_a_cache_node_file_reach_its_cache() {
     let plain = cache_settings(BUILD);
     assert!(plain.contains("upstream_level: Hot"), "{plain}");
     assert!(plain.contains("acks: [(\"cas/\", None)]"), "{plain}");
@@ -239,7 +239,7 @@ fn an_order_names_a_group_and_may_not_be_empty() {
     }
 }
 
-/// Asserts what `[local_cache.outbox]` needs: `write_through = true` (a build node that does not
+/// Asserts what `[local_cache.outbox]` needs: `write_through = true` (a cache node that does not
 /// take writes is refused naming the table; a storage node with a cache takes writes whether or
 /// not it says so), a `path` and a `budget`, a budget above zero, and an absolute path that is not
 /// the cache directory, inside it or around it; and that a table with all of them loads, as it
@@ -288,7 +288,7 @@ fn an_outbox_needs_write_through_a_path_apart_from_the_cache_and_a_budget() {
     }
     let beside = "path = \"/cache-outbox\"\nbudget = 10";
     assert_eq!(loads(&with_outbox(BUILD, beside)), Ok(()));
-    // A build node may name its cache directory relative to where it starts, which no absolute
+    // A cache node may name its cache directory relative to where it starts, which no absolute
     // outbox path can be compared with: the table is taken, even with the path the cache would
     // have from the root.
     let relative = BUILD.replacen("path          = \"/c\"", "path          = \"c\"", 1);
