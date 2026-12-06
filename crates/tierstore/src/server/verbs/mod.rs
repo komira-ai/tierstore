@@ -9,6 +9,7 @@
 //! tierstore attachments --config <node file>
 //! tierstore fs [...]
 //! tierstore gc legacy --config <file> [--apply]
+//! tierstore tree put [--config <node file>] [--key-file <key file>] [--ttl <duration>] <dir>
 //! tierstore command-helper
 //! ```
 //!
@@ -18,7 +19,7 @@
 //!
 //! `attachments` ([`attachments`]) lists the attachments of the virtual build file system, asking
 //! the control socket of the `fs` interface of the node's file; it serves nothing. `fs` ([`fs`]) is
-//! the verb of the two-process layout, gone: it exits 2 and names the interface. `gc legacy` ([`gc_legacy`]) removes the `digest-v1` layout of a cache node's cache directory and never `packs-v2/`; it is held too. `update-hook` is [`update_hook`], and `config-hook`, the hook of a package of the node's configuration files, is [`update_hook::config_hook`]. `format-epoch` ([`format_epoch`]) and `entries`
+//! the verb of the two-process layout, gone: it exits 2 and names the interface. `gc legacy` ([`gc_legacy`]) removes the `digest-v1` layout of a cache node's cache directory and never `packs-v2/`; it is held too. `tree put` ([`tree`]) puts a folder into the node's store as a tree, through the node's own S3 front, and prints its id. `update-hook` is [`update_hook`], and `config-hook`, the hook of a package of the node's configuration files, is [`update_hook::config_hook`]. `format-epoch` ([`format_epoch`]) and `entries`
 //! ([`entries`]) are the operator's: they read and write only tierstore's own objects in the hot
 //! tier (`_tiering/format`, `_tiering/proxies/`, `_entries/`) and never ask a store how it behaves.
 //! Both take the hot tier by the flags of the server that name it (`--hot`, `--hot-endpoint`,
@@ -31,6 +32,8 @@ mod format_epoch;
 mod fs;
 mod gc_legacy;
 mod registrations;
+mod tree;
+mod tree_put;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -229,6 +232,7 @@ pub(super) fn commands() -> Vec<clap::Command> {
         (ENTRIES, entries::Cli::command()),
         (ATTACHMENTS, attachments::Args::command()),
         (gc_legacy::VERB, gc_legacy::Args::command()),
+        (tree::VERB, tree::Args::command()),
     ]
     .into_iter()
     .map(|(verb, command)| command.bin_name(format!("tierstore {verb}")))
@@ -276,6 +280,7 @@ pub(super) fn answer(args: &[OsString]) -> Option<ExitCode> {
         Some(FS) => Some(fs::run(args, &mut out, &mut err)),
         Some(command_helper::VERB) => Some(command_helper::main()),
         Some(gc_legacy::VERB) => Some(gc_legacy::run(args, &mut out, &mut err)),
+        Some(tree::VERB) => Some(tree::run(args, &mut out, &mut err)),
         _ => None,
     }
 }
