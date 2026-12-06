@@ -25,7 +25,7 @@ use tierstore_journal::{BootId, FileKind};
 use tierstore_testkit::dir::TestDir;
 
 use super::super::testing::{FakeDisk, Quirk, Rig, wait_until};
-use super::stack::{self, Held, KEEP_OPEN, Stack, StackParts, overlap_budget};
+use super::stack::{self, Held, KEEP_OPEN, LET_GO_PER_PASS, Stack, StackParts, overlap_budget};
 use super::testing::{
     LIMIT, MIB, build_node_file, cache_settings, generation, hot, object, pack_id,
 };
@@ -615,11 +615,12 @@ async fn after_the_hand_over_a_pass_lets_go_of_an_entry_once_it_is_not_in_use() 
 }
 
 /// Asserts that a pass, with no hand-over, lets go of the entries nothing uses past the bound of
-/// the open entries, least recently used first, and keeps an entry in use however old: after
-/// more distinct packs than the bound were opened and let go of by their users, the open entries
-/// (each with its data file's descriptor and lock) fall back to the bound. A pass at the bound
-/// lets go of none, and the entry kept while in use is let go by the first pass past the bound
-/// after its use ended. 0.3.230 let go of none: a node kept every entry it ever opened.
+/// the open entries, least recently used first and at most its cap a pass, and keeps an entry in
+/// use however old: after more distinct packs than the bound were opened and let go of by their
+/// users, one pass closes the cap's worth of the oldest, and the next brings the open entries
+/// (each with its data file's descriptor and lock) back to the bound. A pass at the bound lets go
+/// of none, and the entry kept while in use is let go by the first pass past the bound after its
+/// use ended. 0.3.230 let go of none: a node kept every entry it ever opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pass_lets_go_of_the_least_recently_used_entries_past_the_bound() {
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-bound");
@@ -646,6 +647,15 @@ async fn a_pass_lets_go_of_the_least_recently_used_entries_past_the_bound() {
         drop(open(n));
     }
     assert_eq!(stack.store().packs().len(), opened);
+    assert!(stack.pass().is_some());
+    let mut kept = stack.store().packs();
+    kept.sort();
+    let mut expected = vec![packs[0].clone()];
+    expected.extend_from_slice(&packs[1 + LET_GO_PER_PASS..opened]);
+    assert_eq!(
+        kept, expected,
+        "the cap's worth of the oldest unused let go"
+    );
     assert!(stack.pass().is_some());
     let mut kept = stack.store().packs();
     kept.sort();

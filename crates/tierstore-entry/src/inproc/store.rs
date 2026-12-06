@@ -134,7 +134,6 @@ impl InProcStore {
     /// # Errors
     /// The first error of a close, as [`Self::let_go_unused`].
     pub fn let_go_unused_past(&self, keep: usize, most: usize) -> Result<usize, EntryError> {
-        let _ = most;
         let mut entries = lock(&self.entries);
         let past = entries.len().saturating_sub(keep);
         let mut unused: Vec<(u64, PackId)> = entries
@@ -143,7 +142,7 @@ impl InProcStore {
             .map(|(pack, e)| (e.last_use(), pack.clone()))
             .collect();
         unused.sort();
-        unused.truncate(past);
+        unused.truncate(past.min(most));
         let let_go: Vec<Arc<InProcEntry>> = unused
             .iter()
             .filter_map(|(_, pack)| entries.remove(pack))
