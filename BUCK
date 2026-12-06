@@ -42,5 +42,6 @@ filegroup(
     name = "mojo",
     srcs = [
         "//src/tierstore_cache:tierstore_cache",
+        "//src/tierstore_config:tierstore_config",
     ],
 )

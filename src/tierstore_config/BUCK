@@ -1,0 +1,48 @@
+load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
+
+# The node file of the Mojo tierstore and its `--check-config` (docs/design/mojo-tierstore.md, sections 5.2,
+# 5.3 and step T2 of 6.2): the file is read with komira's `toml`, checked as the Rust release checks it, and
+# loaded to its settings.
+#
+# `buck2 build //src/tierstore_config:tierstore_config` runs every test of `test_srcs` and the examples of
+# README.md, and makes the package only once they all pass.
+mojo_library(
+    name = "tierstore_config",
+    srcs = glob(["tierstore_config/*.mojo"]),
+    # Nothing publishes this package: it is built into the tierstore binary of this repository.
+    conda = False,
+    # The full closure: toml needs encoding, json, proto_codec and protobuf.
+    deps = [
+        "komira//src/encoding:encoding",
+        "komira//src/host_probe:host_probe",
+        "komira//src/json:json",
+        "komira//src/proto_codec:proto_codec",
+        "komira//src/protobuf:protobuf",
+        "komira//src/toml:toml",
+    ],
+    test_data = {
+        # The farm's node files that the Rust release's crates/tierstore/tests/live_configs.rs checks, at their
+        # path in the repository: both releases are held to the same files.
+        "tests/test_check_config_runs.mojo": {
+            "crates/tierstore/tests/live_configs/linux-build-node.toml": "//crates/tierstore:tests/live_configs/linux-build-node.toml",
+            "crates/tierstore/tests/live_configs/mac-build-node-before-switch.toml": "//crates/tierstore:tests/live_configs/mac-build-node-before-switch.toml",
+            "crates/tierstore/tests/live_configs/mac-build-node.toml": "//crates/tierstore:tests/live_configs/mac-build-node.toml",
+        },
+    },
+    test_srcs = [
+        "tests/test_cache_tables.mojo",
+        "tests/test_check_config_runs.mojo",
+        "tests/test_fs_interface.mojo",
+        "tests/test_interfaces.mojo",
+        "tests/test_key_files.mojo",
+        "tests/test_memory_limit.mojo",
+        "tests/test_not_served.mojo",
+        "tests/test_old_and_new_names.mojo",
+        "tests/test_runs.mojo",
+        "tests/test_secret_keys.mojo",
+        "tests/test_server_table.mojo",
+        "tests/test_units.mojo",
+        "tests/test_unknown_keys.mojo",
+    ],
+    visibility = ["PUBLIC"],
+)

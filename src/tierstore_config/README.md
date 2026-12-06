@@ -1,0 +1,68 @@
+# tierstore_config
+
+The node file of the Mojo tierstore and its `--check-config`
+(docs/design/mojo-tierstore.md, sections 5.2 and 5.3, step T2 of 6.2). A node
+file is read with komira's `toml` and checked as the Rust release checks it:
+the same keys, the same defaults, the same old names, and the same line on a
+refusal.
+
+- `load_config(path, host, flags)` reads the file at `path` to its
+  `Settings`, in a `Loaded` with the lines to print on standard error (a note
+  for an ignored setting, a warning for each key no release knows). A file it
+  refuses raises the line `tierstore` prints after its name:
+  `config file {path}: {key}: {why}`, or `reading the config file {path}: {why}`.
+- `check_config_run(args, host)` is the whole run of
+  `tierstore --config <file> --check-config`: a `CheckRun` with its exit
+  status (0, or 2 for a refusal) and what it prints. After the load it makes
+  the checks the Rust release makes before it starts: the key files of
+  `[server]` (owned by the user the server runs as, mode 0600, of the right
+  form), distinct key ids, the shortest secret, the bucket's name.
+- `HostFacts` is what the checks read of the host: the user the process runs
+  as, the memory, `STATE_DIRECTORY`, and the user and group names.
+  `HostFacts.read` reads them from this host; a test builds its own.
+- `RunFlags` holds the drain flags of the release before
+  (`--drain-lb-wait`, `--drain-deadline`).
+
+What this release serves, and so what it accepts, is a cache node:
+`[local_cache]` over an s3 `[cold_store]`, with s3, mount-provider and fs
+interfaces. A part of the Rust release it does not serve (`[hot_store]`,
+`[oci]`, `[cache]`, a `dir` or `memory` cold tier, the outbox, TLS, a node
+with no `[local_cache]`) is refused by name, so a node whose file has it stays
+on the Rust release.
+
+Beside the Rust release's checks, the memory the file asks for is added up
+(section 3.4: the pools of reads, cache buffers, connections and the fs
+interface) and refused above `server.memory_limit` or the host's memory.
+
+A file that cannot be read is refused with its path, and so is a run
+without `--check-config`, since this release serves no node yet:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_config import HostFacts, check_config_run
+
+var args = List[String]()
+args.append("--config")
+args.append("no-such-node.toml")
+args.append("--check-config")
+var run = check_config_run(args, HostFacts(euid=0, memory_bytes=0))
+assert_equal(run.status, 2)
+assert_equal(
+    run.stderr,
+    "tierstore: reading the config file no-such-node.toml: No such file or directory (os error 2)\n",
+)
+```
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_config import HostFacts, check_config_run
+
+var args = List[String]()
+args.append("--config=node.toml")
+var run = check_config_run(args, HostFacts(euid=0, memory_bytes=0))
+assert_equal(run.status, 2)
+assert_equal(
+    run.stderr,
+    "tierstore: this release checks a node file and serves none yet: give --check-config with --config\n",
+)
+```
