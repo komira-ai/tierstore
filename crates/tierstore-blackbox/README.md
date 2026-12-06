@@ -27,7 +27,21 @@ A cache node of the farm's shape (`src/config.rs`): a local cache over an S3 ups
 the S3 front on a free loopback port. It has the rig's own paths, user and group, and no name,
 address or key of the farm. Every key of `[trees]` is the node's default, but `max_placements` in
 `t2-placements` (set to the value the case holds, 1,024 by default, the node's own default too) and
-in `t3-stall` (above the Prepares that arrive, so that every one is placed).
+in `t3-stall` (above the Prepares that arrive, so that every one is placed) and in `release-burst`
+(the value it holds, as `t2-placements`).
+
+The cases `node-file` and `presentation` start the node on the farm's own file instead: the Linux
+build node's `config.toml`, as `crates/tierstore/tests/live_configs/linux-build-node.toml` keeps it,
+moved onto the case's directory (`src/farm.rs`). Each change replaces a literal that the file has a
+stated number of times: every path below the case's directory (the provider's and the hand-over's
+sockets and the mount point at the rig's own paths, the cache at `cache/build-cas`, the key files
+and hostkeeper's facts file), the S3 front on a free loopback port, the cold store at the rig's
+`fake-s3`, `fs.owner` and `client_group` the rig's own ids, the cache's budget the case's, and the put
+directory's floor of free bytes 1 MiB. Every other key is the farm's; a farm file that gains or loses
+one of those literals fails the case rather than starting a node on a file that is not the farm's.
+A test (`src/farm_tests.rs`) holds every file `live_configs/sources.sha256` names to what runs it:
+the Linux build node's file this driver, the Mac's the Mac check (below), the Mac's before its
+switch nothing (every release refuses it), and `mac-fs.toml` nothing (no node's file).
 
 The mount is made with `allow_other`, which tierstore always asks for and which a user other than
 root gets only by `/etc/fuse.conf`, so a case that mounts needs `/dev/fuse` and a right to mount
@@ -40,15 +54,23 @@ What each case needs of the host it runs on:
 | case | mount (`/dev/fuse`, and `CAP_SYS_ADMIN` or a setuid `fusermount3` with `user_allow_other`) | more |
 |---|---|---|
 | `start-without-fs` | no | nothing: an ordinary user, the package unpacked |
-| `t1-cycles`, `t2-placements` | yes | - |
-| `t3-stall`, `upstream-errors` | yes | the node's pid, for its resident memory |
+| `node-file` | yes | - |
+| `presentation` | yes | `unshare` of util-linux 2.38 or later in the namespace of the run, for the stand-in job's namespace (below) |
+| `t1-cycles`, `t2-placements`, `t3-stall` | yes | - |
+| `release-burst` | yes | as many open files as `max_placements` and its own (it raises its limit to the hard one) |
+| `upstream-errors` | yes | the node's pid, for its resident memory |
 | `restart` | yes | to kill the node and start it again on the same files |
+| `restart-held` | yes | as `switch` |
 | `disk-full` | yes | a small file system of its own for the cache (`--small-disk`) |
 | `switch` | yes | `/bin/sh` and a free loopback port; the node file names `server.handoff_socket` and a fixed port for the S3 front, and the rig serves each of the two units a notify socket (below) |
 
 A run that is not root and selects a case that mounts runs itself again in a user namespace and a mount namespace of its own, where its user and group are root's, with `unshare --user --map-root-user --mount` (util-linux) and the same arguments
 plus the hidden flag `--in-namespace`; the node opens `/dev/fuse` and mounts there, with the ids it writes into its node file (`owner`, `client_group`) read from inside the namespace, and nothing outside sees its mount.
 A run that is root, or has the flag, runs the cases where it is. A host needs unprivileged user namespaces for that, and a farm job needs `/dev/fuse`.
+
+The stand-in job of `presentation` (`src/job.rs`) is the driver run again with the hidden flag `--stand-in-job` and its arguments, under `unshare --user --map-user=1000 --map-group=1000`: a user namespace of its own, inside the run's, whose uid and gid 1000
+are the ids the node's namespace serves the mount to. So it is uid 1000 of a container over the ids `fs.owner` names, as a farm job is over the subordinate ids of the farm's file. It looks at its tree's directory and its put directory, reads a file of its tree,
+commits a file to its put directory (the `.part` written and renamed) and prints what it saw, which the rig reads back.
 
 ## The cases
 
@@ -63,10 +85,14 @@ later, by a Prepare and a Mount again, for at most the agent's budget for a tree
 | case | what it does | passes when | the failure it is the test of |
 |---|---|---|---|
 | `start-without-fs` | a node with no `fs` interface and no mount provider, started first: its `/readyz`, a read through its S3 front of a pack in the upstream, then a Prepare | `/readyz` answers 200; the front serves the pack's bytes from the upstream; the Prepare has no answer | a package that cannot start, or serve its cache, as an ordinary user without its mount |
+| `node-file` | the node on the farm's own Linux build node file (above). The update check of `tierstore update-hook verify`: its two trees (one with its L2 sidecar, one with its list alone), the sources 0 and 1 of the run `js.tierstore-verify` of the agent `tierstore-verify`, each prepared, mounted, read and released; then three trees of jobs written into the cold store, one with its sidecar, one with its list alone (no sidecar) and one of 16,384 files of 1 KiB, each asked for as the agent asks, read and released | the check's trees read byte-exact, and the cold store had no request for any of their five keys (two lists, two sidecar keys, the pack), which the node serves itself; each tree of a job reads byte-exact; no placement is left 60 s after the last Release | a node whose update check reads its trees from the cold store, which fails every update of a host whose cold store does not hold them; a tree without its sidecar refused |
+| `presentation` | the node on the farm's file; two sources of one tree, one naming no attempt and one its attempt 2, each asked for as the agent asks; for each, the stand-in job (above) with the tree's directory and the put directory `<mountpoint>/put/cas/b/blackbox/n<n>` | each Mount answers the documented directory, `<mountpoint>/mount-provider/<agent hex>/<run hex>/<index>` or `.../a<attempt>/<index>` (`crates/tierstore/docs/configuration.md`, `params.mountpoint`); the job, uid and gid 1000, sees its tree's directory as a directory of its own ids, mode 0755, reads its file byte-exact, sees its put directory as a directory of its own ids, mode 0700, and commits its file, which reaches the cold store as `cas/b/blackbox/n<n>/out`; no placement is left 60 s after the last Release | a path of another shape, which the agent's jobs do not find; a tree or put directory presented as another owner's or with another mode, which a job of uid 1000 cannot use |
 | `t1-cycles` (T1) | 2,100 cycles, one after another, of Prepare, Mount, read, Release of a tree of 16 files of 4 KiB, at the node's defaults | every step of every cycle succeeds at its first ask; no placement is left 60 s after the last Release | placements that a Release does not free: the cycle after `trees.max_placements` (1,025) is refused |
 | `t2-placements` (T2) | 1,024 sources prepared, mounted and read (held, as running jobs hold their trees), then a burst of 64 more Prepares, a Mount of each, then the Releases of the held 1,024 | each Mount of the burst is "unavailable" for too many placements (none succeeds, none is a refusal that fails the job); within 60 s of the Releases every source of the burst has its tree; no placement is left 60 s after | a Release that leaves the place counted while the mount holds the tree (komira-ai/tierstore#619) |
-| `t3-stall` (T3) | the reads of every pack stalled for 300 s while 3,000 Prepares of new sources of one tree of 16,384 files arrive evenly over the first 60 s; the lists and sidecars are served, so the node places each tree and queues its reads | the resident memory, read every 5 s, is under its idle size plus 1 GiB at every sample and grows by at most 32 MiB over the stall's last 60 s; the stall held requests of the node; the queue gauges (`tierstore_provider_prefetch_queued_bytes`, `tierstore_provider_preparing`) are 0 within 120 s of the stall's end | no bound on the heap of the reads queued while the upstream stalls (komira-ai/tierstore#613) |
+| `release-burst` | 1,024 sources (`max_placements`) prepared and mounted, a file of each held open, as a running job's process holds its input; every one released while its file is held; then a burst of 64 new sources, each asked for as the agent asks; then the files closed and the burst released | every source of the burst gets its tree, read as the tree, within the agent's budget (a count, no time is judged); no placement is left 60 s after the last Release | held trees whose places their Releases do not free, so that a burst after them is refused for too many placements |
+| `t3-stall` (T3) | the reads of every pack stalled for 300 s while 3,000 Prepares of new sources of one tree of 16,384 files arrive evenly over the first 60 s; the lists and sidecars are served, so the node places each tree and queues its reads | every 5 s under the stall, each bounded gauge the node shows is within the limit it shows beside it (`tierstore_provider_prefetch_queued_bytes`, `tierstore_provider_preparing`, `tierstore_provider_sources`, `tierstore_blocking_threads`, each with `<gauge>_limit`); the stall held requests of the node; the queue gauges are 0 within 120 s of the stall's end; once every source is released `tierstore_provider_sources` is 0, no bound is over its limit and no placement is left. No resident memory is judged: what the allocator keeps is not a bound of the node | no bound on the heap of the reads queued while the upstream stalls (komira-ai/tierstore#613); a release that does not show a bound, which cannot be held to it |
 | `restart` | the node killed (SIGKILL) right after a Prepare's answer, and again after a second source's placement is on disk, each time started again on the same files | each source, asked again as the agent asks, gets its tree, read as the tree, within the agent's budget | a node that forgets or refuses a source it was asked to prepare before a crash |
+| `restart-held` | the node run as the two units of `switch`; 4 sources asked for and a file of each held open; then the node restarted (`systemctl restart`), and then crashed and started again, each with the descriptor its store kept | after each, every held file reads as its tree through the descriptor held, and a Prepare and a Mount of each source again (the agent asking as it does when its provider comes back, with no restart of the agent) get its tree within the agent's budget; no placement is left 60 s after the last Release | a node that, after a restart, loses the mounts a client holds or refuses the sources the client asks for again |
 | `switch` | the node run as the two units `tierstore@a` and `tierstore@b` of `packaging/hostkeeper/units/tierstore@.service` (below), switched by each way, in this order: `hand-over` (the update hook: the other instance started while the live one runs, which hands its sockets and mount over and exits 0 by itself), `restart` (SIGTERM, the wait, the same instance started with the descriptor its store kept), `crash` (SIGKILL, the same), `force` (each running instance stopped, which drops its store, then both instances started at once, as hostkeeper's force does when both markers exist) and `force-one` (the same with only the live instance started). Before each, a source is mounted and read and kept; after it a job asks as the agent does (Prepare, Mount, a read of the tree through the mount, `/readyz` read at each attempt) | a tree is read through the mount within the agent's budget after each way; a read that fails while `/readyz` is not 200 is noted and asked again; the source kept from before reads again after `hand-over`, `restart` and `crash` (after a force it is cut, which is noted); exactly one instance runs at the end of each way | a switch that leaves a dead mount behind a node that says it is ready: released tierstore, with both instances started at once, aborts the second start, which detaches the first one's mount, and answers `/readyz` 200 while every lookup answers ENOTCONN (os error 107) |
 | `upstream-errors` | every request to the upstream answered 503 for 60 s, while 8 sources ask for a tree not yet in the cache once a second | every answer meanwhile is "unavailable" with a reason (the start waits): never a tree, never a refusal that fails the job; the resident memory stays under idle plus 1 GiB; once the upstream serves, every source gets its tree | an upstream failure turned into a failed job, or into memory that grows while the starts wait |
 | `disk-full` | the cache on a file system of its own (`--small-disk`), filled to its last byte by a ballast file; 5 cycles of a tree not in the cache; the ballast removed; one more source | each answer is a tree read as the tree, a read that fails as the job sees it (an error of the mount, never other bytes), or a refusal with its reason; each Release succeeds; the node lives through it; once the disk has room, the new source gets its tree | a full disk that crashes the node, answers nothing, or serves wrong bytes |
@@ -81,14 +107,23 @@ Every case also fails when the node is not running at its end, and when it does 
 (status 0, or by the SIGTERM) when its rig stops it. Each call on the provider's socket waits as
 long as the agent's does (Prepare 10 s, Mount 30 s, Release 5 s) and is "no answer" after that; a
 node gets 60 s for its start line. A tree that comes after its case's deadline fails the case as
-one that does not come. `t3-stall` reads the two queue gauges, which a release without them
-fails. Each wait is a bound on a condition
-the case looks for (once a second, or every 5 s for the memory), never a pause whose length is the
+one that does not come. `t3-stall` reads the bounded gauges and their limits, which a release
+without them fails. Each wait is a bound on a condition
+the case looks for (once a second, or every 5 s for the memory or the gauges), never a pause whose length is the
 test.
 
 The numbers are the plan's; the flags `--cycles`, `--max-placements`, `--burst`, `--prepares`,
 `--arrival-secs`, `--stall-secs`, `--stall-files`, `--memory-bound-mib`, `--errors-secs` and
 `--sample-secs` change them, for a quick run by hand.
+
+### The contract cases
+
+`node-file`, `presentation`, `t3-stall`, `release-burst` and `restart-held` are the mount
+provider's contract as the farm's job agent holds it. `//crates/tierstore-blackbox:contract` runs
+them on the farm (`:contract_driver` is `:driver` with those five `--case` flags) against the
+package's pin, the latest release's `.deb` (v0.3.244), with `devices = ["fuse"]`, as `:switch`
+does, and it waits on the farm as `:switch` does (below). Each case is shown to fail against the
+model of a node that does what the release of its incident did (`src/cases/contract_tests.rs`).
 
 ## Running it
 
@@ -120,7 +155,7 @@ buck2 test //crates/tierstore-blackbox:released \
 A farm job is an ordinary user with no capabilities, no `/dev/fuse` and no network but loopback, so
 `:released` runs `start-without-fs` alone. The cases that mount (every other case of the table
 above) wait for `blackbox_test` to offer `/dev/fuse` and a right to mount on the farm; until then
-nothing runs them but `:switch`, and their code is tested against the model of a node. `:switch` runs the case `switch` alone
+nothing runs them but `:switch` and `:contract` (each red on the farm for that reason), and their code is tested against the model of a node. `:switch` runs the case `switch` alone
 against the package's pin, the latest release's `.deb` (`:switch_driver` is `:driver` with `--case switch`), with `devices = ["fuse"]`, which asks the farm for `/dev/fuse`; the driver makes its own namespaces
 for the node (above). The farm does not pass `/dev/fuse` to a job yet (buildrules' `rules/blackbox` README, "A FUSE mount"), so until it does `:switch` is red on the farm for that reason; it is in no workflow, and it takes a release's package by
 the same `-c blackbox.tierstore_*` keys as `:released`. Against the released package it fails `force`. The driver's other form
