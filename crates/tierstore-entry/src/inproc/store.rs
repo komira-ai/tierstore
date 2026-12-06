@@ -18,6 +18,8 @@ use tierstore_fetch_api::ids::{HolderId, PackId};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_journal::{BootId, DirFiles, EntryFiles, FileKind};
 
+#[cfg(test)]
+use super::fold_hooks::FoldHooks;
 use super::{InProcEntry, lock};
 use crate::layout::{StoreError, entry_dir, packs_dir, region_end, unlink};
 
@@ -53,6 +55,8 @@ pub struct InProcStore {
     punch: bool,
     entries: Mutex<BTreeMap<PackId, Arc<InProcEntry>>>,
     holders: Mutex<BTreeMap<HolderId, Arc<dyn HolderCounters>>>,
+    #[cfg(test)]
+    hooks: FoldHooks,
 }
 
 impl InProcStore {
@@ -70,6 +74,8 @@ impl InProcStore {
             punch,
             entries: Mutex::new(BTreeMap::new()),
             holders: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            hooks: FoldHooks::default(),
         })
     }
 
@@ -149,6 +155,8 @@ impl InProcStore {
             .collect();
         let mut first = Ok(());
         for entry in &let_go {
+            #[cfg(test)]
+            self.hooks.before_fold(entry.pack());
             let closed = entry.close();
             if first.is_ok() {
                 first = closed;
@@ -180,6 +188,18 @@ impl InProcStore {
     pub(crate) fn without_punch(mut self) -> Self {
         self.punch = false;
         self
+    }
+
+    /// The test hooks of the let-go.
+    #[cfg(test)]
+    pub(crate) fn hooks(&self) -> &FoldHooks {
+        &self.hooks
+    }
+
+    /// Whether the map of entries is unlocked now, which a test checks while a fold is held.
+    #[cfg(test)]
+    pub(crate) fn map_is_free(&self) -> bool {
+        self.entries.try_lock().is_ok()
     }
 }
 
