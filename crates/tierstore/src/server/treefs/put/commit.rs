@@ -108,6 +108,7 @@ impl Commit<'_> {
             let _ = table.take(earlier);
             table.note(&Record::Remove { id: earlier });
         }
+        table.make_room_for_committed();
         let ms = store.clock.now();
         table.note(&Record::Commit {
             id: self.id,

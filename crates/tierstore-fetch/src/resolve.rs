@@ -193,7 +193,7 @@ fn reset(fs: &mut FillSched) {
 fn lose(fs: &mut FillSched) {
     reset(fs);
     fs.phase = Phase::Lost;
-    fs.wants.clear();
+    fs.clear_wants();
 }
 
 /// The fill failed for its waiters (EIO), and the next request starts a new life.

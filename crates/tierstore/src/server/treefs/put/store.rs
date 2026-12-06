@@ -152,6 +152,16 @@ pub(super) struct Table {
     /// While the journal is being rewritten outside the lock: the records appended since the
     /// snapshot the rewrite began from, which the new journal ends with.
     pub captured: Option<Vec<Record>>,
+    /// The most staged files (`bounds::MOST_STAGED`; a test lowers it).
+    pub most_staged: usize,
+    /// The creates refused for it since the start.
+    pub staged_refused: u64,
+    /// The most committed names (`bounds::MOST_COMMITTED`; a test lowers it).
+    pub most_committed: usize,
+    /// The committed names, by the time of the commit and the number, oldest first.
+    pub committed_order: BTreeSet<(u64, u64)>,
+    /// The committed names evicted for the bound since the start.
+    pub committed_evicted: u64,
 }
 
 impl Table {
@@ -161,6 +171,8 @@ impl Table {
         use_.files += 1;
         if entry.committed.is_none() {
             use_.bytes += entry.size;
+        } else {
+            let _ = self.committed_order.insert((entry.ms, id));
         }
         let _ = self
             .names
@@ -182,6 +194,8 @@ impl Table {
         use_.files -= 1;
         if entry.committed.is_none() {
             use_.bytes -= entry.size;
+        } else {
+            let _ = self.committed_order.remove(&(entry.ms, id));
         }
         if use_.files == 0 {
             let _ = self.dirs.remove(&entry.dir);
@@ -343,7 +357,8 @@ impl StagedStore {
     /// - [`PutError::InvalidName`], [`PutError::NameTooLong`]: not a name.
     /// - [`PutError::NotPermitted`]: the name does not end in `.part`.
     /// - [`PutError::Exists`]: the name is taken in `dir`.
-    /// - [`PutError::Quota`]: `dir` holds `max_dir_files` names.
+    /// - [`PutError::Quota`]: `dir` holds `max_dir_files` names, or the store holds
+    ///   `MOST_STAGED` (`bounds.rs`) staged files.
     /// - [`PutError::NoSpace`]: the stage's volume has less than `min_free_bytes` free.
     /// - [`PutError::Io`]: the free space, the staged file or the journal could not be had.
     pub(in crate::server) fn create(&self, dir: &PutDir, name: &str) -> Result<Handle, PutError> {
@@ -359,6 +374,9 @@ impl StagedStore {
         let files = table.dirs.get(dir.as_str()).map_or(0, |use_| use_.files);
         if self.settings.max_dir_files.is_some_and(|max| files >= max) {
             return Err(PutError::Quota("files"));
+        }
+        if table.staged_full() {
+            return Err(PutError::Quota("staged files in all"));
         }
         if let Some(min) = self.settings.min_free_bytes {
             let free = self.disk.space(&self.stage)?.free;
@@ -661,22 +679,36 @@ impl StagedStore {
         table.entries.get(&id).map(|entry| (id, attr(entry)))
     }
 
-    /// The names of `dir`, each with its number and its attributes, in the order of their bytes.
-    pub(in crate::server) fn list_numbered(&self, dir: &PutDir) -> Vec<(String, u64, Attr)> {
+    /// At most `take` of the names of `dir` after the first `skip`, each with its number and its
+    /// attributes, in the order of their bytes: a page of a listing, cut under the lock, so that no
+    /// call copies more than it gives.
+    pub(in crate::server) fn list_numbered_page(
+        &self,
+        dir: &PutDir,
+        (skip, take): (usize, usize),
+    ) -> Vec<(String, u64, Attr)> {
         let table = locked(&self.table);
         let from = (dir.as_str().to_owned(), String::new());
         table
             .names
             .range(from..)
             .take_while(|((of, _), _)| of == dir.as_str())
+            .skip(skip)
+            .take(take)
             .filter_map(|((_, name), id)| Some((name.clone(), *id, attr(table.entries.get(id)?))))
             .collect()
     }
 
+    /// The names of `dir`, each with its number and its attributes, in the order of their bytes.
+    #[cfg(test)]
+    pub(in crate::server) fn list_numbered(&self, dir: &PutDir) -> Vec<(String, u64, Attr)> {
+        self.list_numbered_page(dir, (0, usize::MAX))
+    }
+
     /// The names of `dir` and their attributes, in the order of their bytes (a frontend asks
-    /// [`list_numbered`], which gives the numbers too).
+    /// [`list_numbered_page`], which gives the numbers too).
     ///
-    /// [`list_numbered`]: StagedStore::list_numbered
+    /// [`list_numbered_page`]: StagedStore::list_numbered_page
     #[cfg(test)]
     pub(in crate::server) fn list(&self, dir: &PutDir) -> Vec<(String, Attr)> {
         self.list_numbered(dir)

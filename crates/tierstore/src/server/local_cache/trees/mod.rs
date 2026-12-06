@@ -65,6 +65,7 @@
 //! opens and reads, the provider, the fill socket) finds every placement the holder made, also
 //! those it made after this store was opened. The loop reads it again if that read failed.
 
+mod budget;
 mod config;
 mod create;
 mod fetch;
@@ -79,6 +80,8 @@ mod start;
 mod state;
 mod table;
 
+#[cfg(test)]
+mod budget_tests;
 #[cfg(test)]
 mod create_tests;
 #[cfg(test)]
@@ -112,6 +115,7 @@ use std::io;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
+pub(in crate::server::local_cache) use budget::RecordBudget;
 pub use config::{Prefetch, PreparePrefetch, TreesConfig};
 pub use create::{CreateError, CreateRequest, Created, ImageRequest, StagedImage};
 pub use fetch::{FetchError, OpenFile};
