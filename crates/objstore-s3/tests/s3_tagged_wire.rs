@@ -192,6 +192,7 @@ async fn a_head_reads_the_size_the_tag_and_the_time_from_the_headers() {
         size: 7,
         etag: "\"abc\"".to_owned(),
         modified_millis: 784_111_777_000,
+        write_token: None,
     };
     assert_eq!(head, want);
     let heads = seen.lock().unwrap();

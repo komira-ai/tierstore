@@ -56,7 +56,8 @@ async fn the_reads_of_the_check_objects_are_answered_from_memory() {
         Meta {
             size: pack.len() as u64,
             tag,
-            modified: 0
+            modified: 0,
+            write_token: None,
         }
     );
     let span = Span::From {
@@ -377,6 +378,7 @@ async fn every_other_call_reaches_the_upstream_as_itself() {
         size: 1,
         tag: tag.to_owned(),
         modified: 0,
+        write_token: None,
     };
     assert!(up.same_version(&meta("a"), &meta("b")));
     assert!(!up.tags_are_md5());

@@ -2,6 +2,12 @@
 //! 5.9). One call here is the work on one marker `a`, as the GET of the pass read it (its version
 //! is `a.tag`), and it ends in one of the verdicts of [`Marked`]:
 //!
+//! - **Hot has the key, and the marker names a put whose object it does not hold** (the marker's
+//!   `put` is not the write token the HEAD gives): the put's object may still land with no
+//!   further write of the marker, so nothing is copied and the marker is left as it is, until it
+//!   has stood unchanged for `orphan_after` (the wait of an orphan, below); then hot is copied as
+//!   it is, as in the next case. A marker that names the object hot holds, or names none, is
+//!   copied at once.
 //! - **Hot has the key** (whatever `gone` says): cold is asked for its tag. If the two tags are
 //!   plain MD5s (S3's, 32 hex digits) and equal and the sizes are equal, or this leader copied the
 //!   key and both tags are the ones it recorded, there is nothing to copy. Otherwise the marker is
@@ -33,6 +39,16 @@ use crate::deadline::millis;
 use crate::entry::found;
 use crate::{Error, MarkMove, MarkSeen, Meta, Outcome};
 
+/// Whether the marker `a` names the object of a put (`put`) that hot, as `hot` shows it, does not
+/// hold: another write's object, or one written with no token. That put's object may still land
+/// with no further write of the marker, so a copy of what hot holds now must not clear it.
+fn awaits_its_object(a: &MarkSeen, hot: &Meta) -> bool {
+    a.marker
+        .put
+        .as_ref()
+        .is_some_and(|put| hot.write_token.as_ref() != Some(put))
+}
+
 /// Whether `tag` is that of an S3 object put in one piece: the 32 hex digits of an MD5. A multipart
 /// object's tag has a dash, and the other tiers' tags (SHA-256) are longer, and neither says the
 /// bytes are the same when it equals another.
@@ -51,6 +67,10 @@ impl EntryReconciler {
     ) -> Result<Marked, Error> {
         let key = a.marker.key.as_str();
         match found(self.hot.head(key).await)? {
+            Some(hot) if awaits_its_object(a, &hot) && !look.stale => {
+                self.tally.lags(key, hot.size);
+                Ok(Marked::Pinned)
+            }
             Some(hot) => self.mark_copy(side, a, &hot, look, now).await,
             None if a.marker.gone => {
                 self.tally.caught_up(key);

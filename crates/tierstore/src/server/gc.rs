@@ -7,7 +7,7 @@
 //! itself and owned by the user the server runs as):
 //!
 //! ```json
-//! {"access_key_id": "pack-gc", "secret_access_key": "...", "prefix": "cas/b/"}
+//! {"access_key_id": "uploads-gc", "secret_access_key": "...", "prefix": "uploads/"}
 //! ```
 //!
 //! All three fields are required and no other is allowed. The prefix ends in `/` and is not
@@ -21,9 +21,9 @@
 //!
 //! A delete through the proxy removes the object from the cold tier and finishes it on the entry
 //! of the key, as for any key; through a cache with `write_through` it drops the cache's copy of the object and then
-//! deletes it at the upstream (there is no entry). **A delete by a GC key is not create-only: it is the only way an object leaves
-//! `cas/b/`**, since the presigning key can only create, and the full key is not meant for the
-//! frontend.
+//! deletes it at the upstream (there is no entry). **A delete by a GC key is not create-only: it is how objects leave a prefix
+//! that presigned `PUT`s write (`uploads/` above)**, since the presigning key can only
+//! create, and the full key is not meant for the clients that write there.
 
 use std::fmt;
 use std::path::{Path, PathBuf};

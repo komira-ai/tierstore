@@ -358,8 +358,7 @@ fn a_close_that_fails_on_one_entry_still_closes_the_others_and_returns_the_error
 }
 
 /// Asserts that the let-go past a bound closes at most its cap of entries in one call, least
-/// recently used first, so that a backlog is let go over calls and no call holds the map of
-/// entries, which every open waits for, while it folds all of them; and that repeated calls bring
+/// recently used first, so that a backlog is let go over calls; and that repeated calls bring
 /// the open entries down to the bound, and then let none go.
 #[test]
 fn letting_go_past_a_bound_closes_at_most_its_cap_in_one_call() {

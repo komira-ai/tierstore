@@ -103,7 +103,7 @@ impl S3Store {
             return self.put_whole_with(key, len, body, headers, true).await;
         }
         let rule = Rule::Create;
-        let etag = multipart::put(&self.conn, key, len, body, rule, Some(sha256)).await?;
+        let etag = multipart::put(&self.conn, key, len, body, rule, (Some(sha256), None)).await?;
         Ok(PutAnswer {
             etag,
             modified_millis: None,

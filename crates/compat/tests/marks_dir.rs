@@ -31,6 +31,7 @@ fn marker(st: MarkerState, nonce: usize) -> Bytes {
         why: None,
         owner: None,
         nonce: format!("{nonce:032x}"),
+        put: None,
         extra: Default::default(),
     })
 }

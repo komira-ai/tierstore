@@ -112,10 +112,11 @@ pub(crate) const FRONT: HolderId = HolderId(1);
 /// past the bound after its use ends.
 pub(crate) const KEEP_OPEN: usize = 1024;
 
-/// The most entries one pass lets go of past [`KEEP_OPEN`]: each is a fold of its journal under
-/// the map of entries that every open of the read path waits for, so a backlog (thousands of
-/// entries let go of at once by their users) is let go over passes, and no pass holds the opens
-/// for more than this many folds.
+/// The most entries one pass lets go of past [`KEEP_OPEN`]: each is a fold of its journal (a
+/// snapshot written and synced), run out of the map of entries, so no open of the read path waits
+/// for it but an open of that same pack; the cap bounds the time a pass spends on folds before its
+/// commit and its eviction, so a backlog (thousands of entries let go of at once by their users)
+/// is let go over passes.
 pub(crate) const LET_GO_PER_PASS: usize = 64;
 
 /// How often the evictor's loop runs a pass.
@@ -684,10 +685,9 @@ impl Evicting {
     /// an entry the pass removed, which would be left without its data.
     ///
     /// Before the hand-over the pass keeps [`KEEP_OPEN`] entries rather than none: each let-go is
-    /// a fold of the entry's journal (a snapshot written and synced) under the map of entries,
-    /// which every open of the read path waits for, and the next use of the pack opens it again
-    /// and replays its journal; a pack in use now and then would be closed and opened again
-    /// every second.
+    /// a fold of the entry's journal (a snapshot written and synced), and the next use of the pack
+    /// opens it again and replays its journal; a pack in use now and then would be closed and
+    /// opened again every second.
     fn pass(&self) -> Option<EvictReport> {
         if self.served.is_handed() {
             self.served.let_go();

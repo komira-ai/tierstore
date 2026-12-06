@@ -107,6 +107,7 @@ use super::process::Source;
 use super::provider::check::CheckUpstream;
 use super::provider::{self, Provider, ProviderFlags};
 use super::put_ingest::PutIngest;
+use super::put_ingest::config::PutIngestConfig;
 use super::start_times::StartTimes;
 use super::stop_watcher::{oci_cut_note, serve_fronts, serve_oci, stop_watcher};
 #[cfg(any(target_os = "macos", test))]
@@ -377,7 +378,7 @@ pub(super) async fn serve_cache_on(
             .provider
             .as_ref()
             .map(|flags| (flags, read_trees.clone())),
-        put_ingest: settings.put_ingest.as_deref(),
+        put_ingest: settings.put_ingest.as_ref(),
         system,
         imaging,
         times,
@@ -421,9 +422,10 @@ pub(super) struct Fronts<'a> {
     /// that serves its trees: served over the node's trees, while the cache holds the lock of its
     /// directory (see [`provider`](super::provider)).
     pub(super) provider: Option<(&'a ProviderFlags, Arc<ServedTrees>)>,
-    /// The root of the put ingest (`local_cache.put_ingest`), ingested while the cache holds the
-    /// lock of its directory (see [`put_ingest`](super::put_ingest)); none for a node without one.
-    pub(super) put_ingest: Option<&'a std::path::Path>,
+    /// The put ingest (`local_cache.put_ingest`): its root, ingested while the cache holds the lock
+    /// of its directory (see [`put_ingest`](super::put_ingest)), and its prefixes; none for a node
+    /// without one.
+    pub(super) put_ingest: Option<&'a PutIngestConfig>,
     /// What the node gets from its system: the service manager, and the mount of the `fs`
     /// interface, which is got before the sockets of the fronts and left after they drain.
     pub(super) system: OnSystem,
@@ -780,8 +782,8 @@ pub(super) async fn serve_front(
         }
     };
     let ingesting = async {
-        if let Some(root) = fronts.put_ingest {
-            let ingest = PutIngest::new(cache.clone(), root.to_owned());
+        if let Some(config) = fronts.put_ingest {
+            let ingest = PutIngest::new(cache.clone(), config.root.clone(), &config.prefixes);
             ingest.serve(ingest_halt).await;
             tracing::debug!("tierstore: put ingest ended");
         }

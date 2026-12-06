@@ -11,14 +11,17 @@
 //! `marks_copy_back`, `marks_sweep`), which the `EntryReconciler` step runs
 //! (`entry_reconciler/passes.rs`) under the same format.
 //!
-//! - [`MarkBirth`] is the marker a create-only write makes where none exists (M1, M3, M10, M12).
+//! - [`MarkBirth`] is the marker a create-only write makes where none exists (M1, M3, M10, M12);
+//!   the create a put sends beside its object names that object by its write token
+//!   ([`MarkBirth::Put`], the marker's `put`), and only that create sets it.
 //! - [`MarkMove`] is a transition of a marker that exists (M2, M4, M4', M5 to M7, M9, M11, M13 and
 //!   M14). [`MarkMove::apply`] is the guard: it says what a marker in a given shape becomes under
 //!   the move, or that the move does not apply to it, and the table of 4.3 is the definition of
 //!   it. A move that does not apply makes no store call and is [`Outcome::Refused`]. `none`,
 //!   `DIRTY` and `WANT` are written by anyone; `LOCK` and `CLEARING` are written only by their
 //!   owner, or by the leader reaping a lock whose owner has departed or whose lease ran out.
-//!   Nobody else writes them: a writer who finds one waits ([`Markers::wait`]).
+//!   Nobody else writes them: a writer who finds one waits ([`Markers::wait`]). Every move keeps
+//!   the object the marker names (`put`) but the copier's to `CLEARING`, which drops it.
 //! - [`Markers::create`], [`Markers::advance`] (an `If-Match` write on the content tag the marker
 //!   was read at, which is its version), [`Markers::remove`] and [`Markers::read`] are the store
 //!   calls. A writer that lost a race gets [`Creation::Exists`] or [`Outcome::Lost`] and reads
@@ -206,6 +209,8 @@ pub(crate) struct Next {
     pub(crate) dirty: bool,
     pub(crate) why: Option<MarkerWhy>,
     pub(crate) owner: Option<String>,
+    /// The write token of the object the marker names ([`Marker::put`]).
+    pub(crate) put: Option<String>,
 }
 
 impl Next {
@@ -217,6 +222,7 @@ impl Next {
             dirty: true,
             why: None,
             owner: None,
+            put: None,
         }
     }
 
@@ -228,6 +234,7 @@ impl Next {
             dirty: false,
             why: None,
             owner: Some(me.to_owned()),
+            put: None,
         }
     }
 
@@ -239,6 +246,7 @@ impl Next {
             dirty,
             why: Some(why),
             owner: Some(me.to_owned()),
+            put: None,
         }
     }
 
@@ -257,8 +265,13 @@ impl Next {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarkBirth {
     /// `DIRTY`, `gone = false`: a put in flight, or hot holding a change cold lacks (M1, and M12
-    /// of the stray sweep).
+    /// of the stray sweep). It names no object: what it marks has landed, or is not one put's.
     Dirty,
+    /// As [`MarkBirth::Dirty`], naming the object of the put whose create-only write of the marker
+    /// is sent beside it, by the write token that object is written with ([`Marker::put`]): the
+    /// copier clears it only once hot holds that object, or the marker has stood for
+    /// `orphan_after`.
+    Put(String),
     /// `WANT`: cold holds the truth and a read asked for a copy into hot (M10).
     Want,
     /// `LOCK` for the reason, owned by the writer, `gone = false` (M3). The lock owes cold a copy
@@ -270,12 +283,17 @@ impl MarkBirth {
     pub(crate) fn shape(self, me: &str) -> Next {
         match self {
             Self::Dirty => Next::dirty(false),
+            Self::Put(token) => Next {
+                put: Some(token),
+                ..Next::dirty(false)
+            },
             Self::Want => Next {
                 st: MarkerState::Want,
                 gone: false,
                 dirty: false,
                 why: None,
                 owner: None,
+                put: None,
             },
             Self::Lock(why) => {
                 let dirty = why.owes_cold_a_copy();
@@ -327,9 +345,14 @@ pub enum MarkMove {
 
 impl MarkMove {
     /// What `from` becomes under this move for the actor `me`, or `None` when the move does not
-    /// apply to a marker in that shape.
+    /// apply to a marker in that shape. The object `from` names ([`Marker::put`]) is named by what
+    /// it becomes, unless the move is the copier's to `CLEARING` ([`MarkMove::Clear`],
+    /// [`MarkMove::ClearOrphan`]): a put whose create met this marker changes it only after its
+    /// own object landed, and dropping the name of another put still in flight would let the
+    /// copier clear before that put's object lands.
     #[must_use]
     pub(crate) fn apply(self, from: &Marker, me: &str) -> Option<Next> {
+        let keeps_put = !matches!(self, Self::Clear | Self::ClearOrphan);
         let free = matches!(from.st, MarkerState::Dirty | MarkerState::Want);
         let own_lock = from.st == MarkerState::Lock && from.owner.as_deref() == Some(me);
         let next = match self {
@@ -349,6 +372,7 @@ impl MarkMove {
                 dirty: from.dirty,
                 why: from.why.clone(),
                 owner: from.owner.clone(),
+                put: None,
             },
             Self::Clear if from.st == MarkerState::Dirty => Next::clearing(from.gone, me),
             Self::ClearOrphan if from.st == MarkerState::Dirty && !from.gone => {
@@ -358,12 +382,18 @@ impl MarkMove {
             Self::Reap if matches!(from.st, MarkerState::Other(_)) => Next::dirty(from.gone),
             _ => return None,
         };
-        Some(next)
+        let put = if keeps_put { from.put.clone() } else { None };
+        Some(Next { put, ..next })
     }
 }
 
 /// How a [`Markers::create`] ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a creation's answer is matched once by its caller and dropped; boxing the marker \
+              written would add an allocation to every create for no saving"
+)]
 pub enum Creation {
     /// The caller made the marker.
     Made(Written),
@@ -470,6 +500,7 @@ impl Markers {
             why: next.why,
             owner: next.owner,
             nonce: self.nonce(),
+            put: next.put,
             extra,
         }
     }
