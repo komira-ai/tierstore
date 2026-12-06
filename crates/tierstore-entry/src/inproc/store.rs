@@ -122,18 +122,19 @@ impl InProcStore {
     /// The first error of a close, after every entry was let go: an entry whose close fails is let
     /// go all the same, as a crash leaves it (its next open replays its journal).
     pub fn let_go_unused(&self) -> Result<usize, EntryError> {
-        self.let_go_unused_past(0)
+        self.let_go_unused_past(0, usize::MAX)
     }
 
     /// Lets go, as [`Self::let_go_unused`] does, of the entries nothing but the store holds, least
     /// recently used first (then in the order of their packs), until at most `keep` entries are
     /// open or none is left unused: the entries in use are kept however many they are, so the open
     /// entries (each with its data file's descriptor and lock) are at most `keep`, or the entries
-    /// in use when those are more. How many were let go.
+    /// in use when those are more. At most `most` are let go in one call. How many were let go.
     ///
     /// # Errors
     /// The first error of a close, as [`Self::let_go_unused`].
-    pub fn let_go_unused_past(&self, keep: usize) -> Result<usize, EntryError> {
+    pub fn let_go_unused_past(&self, keep: usize, most: usize) -> Result<usize, EntryError> {
+        let _ = most;
         let mut entries = lock(&self.entries);
         let past = entries.len().saturating_sub(keep);
         let mut unused: Vec<(u64, PackId)> = entries

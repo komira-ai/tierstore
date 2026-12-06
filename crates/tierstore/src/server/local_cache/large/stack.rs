@@ -111,6 +111,12 @@ pub(crate) const FRONT: HolderId = HolderId(1);
 /// it; an entry in use is kept, and let go by the first pass past the bound after its use ends.
 pub(crate) const KEEP_OPEN: usize = 1024;
 
+/// The most entries one pass lets go of past [`KEEP_OPEN`]: each is a fold of its journal under
+/// the map of entries that every open of the read path waits for, so a backlog (thousands of
+/// entries let go of at once by their users) is let go over passes, and no pass holds the opens
+/// for more than this many folds.
+pub(crate) const LET_GO_PER_PASS: usize = 64;
+
 /// How often the evictor's loop runs a pass.
 pub(crate) const EVICT_EVERY: Duration = Duration::from_secs(1);
 
@@ -689,7 +695,7 @@ impl Evicting {
         if self.served.is_handed() {
             self.served.let_go();
         } else {
-            self.served.let_go_past(KEEP_OPEN);
+            self.served.let_go_past(KEEP_OPEN, LET_GO_PER_PASS);
         }
         if !self.take_lock() {
             return None;

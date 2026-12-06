@@ -684,8 +684,12 @@ async fn the_let_go_past_the_bound_counts_and_lets_go_an_entry_whose_close_fails
         size: MIB,
     };
     drop(stack.store().open(&spec("a")).unwrap());
-    assert_eq!(stack.served().let_go_past(1), 0, "none past the bound");
-    assert_eq!(stack.served().let_go_past(0), 1);
+    assert_eq!(
+        stack.served().let_go_past(1, usize::MAX),
+        0,
+        "none past the bound"
+    );
+    assert_eq!(stack.served().let_go_past(0, usize::MAX), 1);
     drop(stack.store().open(&spec("b")).unwrap());
     let blocker = stack
         .store()
@@ -695,7 +699,7 @@ async fn the_let_go_past_the_bound_counts_and_lets_go_an_entry_whose_close_fails
     std::fs::create_dir(&blocker).unwrap();
     std::fs::write(blocker.join("x"), b"x").unwrap();
     assert_eq!(
-        stack.served().let_go_past(0),
+        stack.served().let_go_past(0, usize::MAX),
         0,
         "the failed close is counted as none"
     );

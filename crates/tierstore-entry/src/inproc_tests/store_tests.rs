@@ -357,6 +357,24 @@ fn a_close_that_fails_on_one_entry_still_closes_the_others_and_returns_the_error
     assert_eq!(open(&s, "b", MIB).last_use(), 77_000);
 }
 
+/// Asserts that the let-go past a bound closes at most its cap of entries in one call, least
+/// recently used first, so that a backlog is let go over calls and no call holds the map of
+/// entries, which every open waits for, while it folds all of them; and that repeated calls bring
+/// the open entries down to the bound, and then let none go.
+#[test]
+fn letting_go_past_a_bound_closes_at_most_its_cap_in_one_call() {
+    let dir = scratch("inproc-let-go-cap");
+    let s = store(&dir, Some(BOOT));
+    for n in 0..10_u64 {
+        open(&s, &format!("e{n}"), MIB).touch(1_000 + n, 0);
+    }
+    let counts: Vec<usize> = (0..4)
+        .map(|_| s.let_go_unused_past(2, 3).unwrap())
+        .collect();
+    assert_eq!(counts, [3, 3, 2, 0]);
+    assert_eq!(s.packs(), vec![pack("e8"), pack("e9")]);
+}
+
 /// Asserts that the let-go past a bound of open entries lets go of none at or under it, of the
 /// least recently used past it (ties in the order of their packs), and never of an entry in use
 /// however old: the entries in use are kept past a bound they alone exceed.
@@ -368,19 +386,23 @@ fn letting_go_past_a_bound_lets_go_of_the_least_recently_used_and_keeps_those_in
         open(&s, name, MIB).touch(at, 0);
     }
     let in_use = open(&s, "e", MIB);
-    assert_eq!(s.let_go_unused_past(5).unwrap(), 0, "none at the bound");
-    assert_eq!(s.let_go_unused_past(3).unwrap(), 2);
+    assert_eq!(
+        s.let_go_unused_past(5, usize::MAX).unwrap(),
+        0,
+        "none at the bound"
+    );
+    assert_eq!(s.let_go_unused_past(3, usize::MAX).unwrap(), 2);
     assert_eq!(s.packs(), vec![pack("a"), pack("c"), pack("e")]);
-    assert_eq!(s.let_go_unused_past(2).unwrap(), 1);
+    assert_eq!(s.let_go_unused_past(2, usize::MAX).unwrap(), 1);
     assert_eq!(s.packs(), vec![pack("a"), pack("e")]);
-    assert_eq!(s.let_go_unused_past(0).unwrap(), 1);
+    assert_eq!(s.let_go_unused_past(0, usize::MAX).unwrap(), 1);
     assert_eq!(
         s.packs(),
         vec![pack("e")],
         "the entry in use is kept past the bound"
     );
     drop(in_use);
-    assert_eq!(s.let_go_unused_past(0).unwrap(), 1);
+    assert_eq!(s.let_go_unused_past(0, usize::MAX).unwrap(), 1);
     assert!(s.packs().is_empty());
 }
 

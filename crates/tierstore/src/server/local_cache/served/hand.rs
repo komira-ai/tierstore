@@ -126,12 +126,12 @@ impl ServedTrees {
         }
     }
 
-    /// Lets the store go of the entries nothing uses past `keep` open entries, least recently used
-    /// first ([`tierstore_entry::inproc::InProcStore::let_go_unused_past`]), as every pass of the
+    /// Lets the store go of the entries nothing uses past `keep` open entries, at most `most` of
+    /// them, least recently used first ([`tierstore_entry::inproc::InProcStore::let_go_unused_past`]), as every pass of the
     /// evictor's loop does before the hand-over (`large/stack.rs`): how many. Blocks for the
     /// closes' file work, a fold of each entry's journal.
-    pub(in crate::server) fn let_go_past(&self, keep: usize) -> usize {
-        match self.store.let_go_unused_past(keep) {
+    pub(in crate::server) fn let_go_past(&self, keep: usize, most: usize) -> usize {
+        match self.store.let_go_unused_past(keep, most) {
             Ok(count) => count,
             Err(why) => {
                 tracing::warn!(
