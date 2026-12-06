@@ -1,4 +1,4 @@
-//! The start of a build node whose file has an `fs` interface, on Linux: the mount and the S3 and
+//! The start of a cache node whose file has an `fs` interface, on Linux: the mount and the S3 and
 //! OCI sockets of a running instance, got before any socket of a front is bound
 //! (`docs/design/one-service.md` sections 2.3 and 3.1), and the mount offered in its turn.
 //!

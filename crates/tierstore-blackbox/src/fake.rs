@@ -20,6 +20,7 @@
 //! | `stall [<prefix>]` | `ok` | a request whose key starts with the prefix is held unanswered until another command; no prefix holds every request |
 //! | `fail <status> [<prefix>]` | `ok` | such a request is answered with the HTTP status (400 to 599) and S3's error body |
 //! | `stats` | `stalled=<n> begun=<n> requests_get=<n> requests_head=<n> requests_put=<n> requests_post=<n> requests_delete=<n> requests_other=<n>` | the requests a stall has held so far, every request the service has read, and the requests it has handled (not those a stall holds or a failure answers) by method |
+//! | `seen <key>` | `seen=<n>` | the requests it has handled, of any method and in any bucket, whose path names the object `key` |
 //! | `stop` | `ok` | the program then exits 0 |
 //!
 //! Anything else is answered `refused: <why>`. A wrong flag exits 2, a control socket or an address
@@ -78,6 +79,7 @@ enum FakeError {
 enum Command {
     Serve(Serving),
     Stats,
+    Seen(String),
     Stop,
 }
 
@@ -163,6 +165,7 @@ async fn converse(stream: UnixStream, s3: &FakeS3) -> bool {
                 ),
                 false,
             ),
+            Ok(Command::Seen(key)) => (format!("seen={}", seen(&s3.requests(), &key)), false),
             Ok(Command::Stop) => ("ok".to_owned(), true),
             Err(why) => (format!("refused: {why}"), false),
         };
@@ -196,6 +199,17 @@ fn counts(requests: &[String]) -> String {
     words
 }
 
+/// The requests of `requests` (`METHOD /<bucket>/<key>?query`) whose path names the object `key`.
+fn seen(requests: &[String], key: &str) -> usize {
+    let names = |request: &&String| {
+        let target = request.split(' ').nth(1).unwrap_or_default();
+        let path = target.split('?').next().unwrap_or_default();
+        let object = path.trim_start_matches('/').split_once('/');
+        object.is_some_and(|(_, object)| object == key)
+    };
+    requests.iter().filter(names).count()
+}
+
 /// The command of one control line, or why it is none.
 fn parse(line: &str) -> Result<Command, String> {
     let mut words = line.split_whitespace();
@@ -217,6 +231,7 @@ fn parse(line: &str) -> Result<Command, String> {
             })
         }
         Some("stats") => Command::Stats,
+        Some("seen") => Command::Seen(words.next().ok_or("seen needs a key")?.to_owned()),
         Some("stop") => Command::Stop,
         Some(other) => return Err(format!("unknown command {other:?}")),
         None => return Err("an empty line".to_owned()),

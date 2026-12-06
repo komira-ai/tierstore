@@ -35,7 +35,7 @@ test('the home page is in plain words: none of the code\'s own terms for how a w
   // (The Examples band has a cache that is an LRU, as the cards say; the claim is about the rest of the page.)
   const rest = text(home.replace(/<section class="band" id="examples">[\s\S]*?<\/section>/, ''));
   assert.doesNotMatch(rest, /\bLRU\b|least recently/i, 'the hot tier evicts the oldest written, it is not an LRU');
-  assert.match(words, /a build node, file only/);
+  assert.match(words, /a cache node, file only/);
   assert.match(words, /written longest ago/);
 });
 

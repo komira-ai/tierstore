@@ -1,5 +1,5 @@
-//! The input tree of one job, made from a tree of TSTR records: the version 2 tree list (`TSTREE`)
-//! of the paths the job reads and of the blobs it is given that are not in the tree, and the key
+//! The input tree of one reader, made from a tree of TSTR records: the version 2 tree list (`TSTREE`)
+//! of the paths a client reads and of the blobs it is given that are not in the tree, and the key
 //! its caller writes it under.
 //!
 //! [`input_tree`] walks from the root to each path, reading the record of each directory on the
@@ -10,7 +10,7 @@
 //! (with the modes of their records) and the extra blobs; [`TreeList::encode_v2`] lays them out.
 //!
 //! Nothing is written here: the caller stores [`InputTree::bytes`] create-only under
-//! [`InputTree::key`] (`cas/l/<SHA-256 of the bytes>`), which is the ref of the job's input tree.
+//! [`InputTree::key`] (`cas/l/<SHA-256 of the bytes>`), which is the ref of the reader's input tree.
 //! `crates/tierstore/docs/tree-manifest.md` ("Making an input tree from a TSTR tree") is the
 //! reference.
 
@@ -26,7 +26,7 @@ use crate::tree_manifest::{BlobSource, TreeDigest, is_valid_name};
 use crate::tree_record::{Mode, RecordChild, TreeRecord};
 use crate::tree_record_store::{ContentStore, TreeStoreError, read_folder_record};
 
-/// A file of the input tree that is not in the TSTR tree, such as the output of a dependency.
+/// A file of the input tree that is not in the TSTR tree, such as a file another run produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtraBlob {
     /// The `/`-separated names from the root.

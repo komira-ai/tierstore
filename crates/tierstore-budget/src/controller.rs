@@ -57,7 +57,7 @@ pub(crate) struct Waiting {
 #[derive(Debug)]
 pub(crate) struct Controller {
     cfg: BudgetConfig,
-    /// The jobscheduler's hint and when it came.
+    /// The hint of active clients a scheduler sent and when it came.
     hint: Option<(u32, u64)>,
     client: Level,
     nodes: BTreeMap<NodeId, Level>,

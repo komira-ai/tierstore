@@ -1,4 +1,4 @@
-//! The mount of a build node's `fs` interface, made by the one process under systemd: `tierstore
+//! The mount of a cache node's `fs` interface, made by the one process under systemd: `tierstore
 //! --config <file>` whose file has an `[[interface]]` of type `fs`, started as a transient unit with
 //! the service options of the unit that runs it
 //! (`packaging/hostkeeper/units/tierstore@.service`: `CAP_SYS_ADMIN` as its one capability, and
@@ -123,7 +123,7 @@ impl Drop for Started {
     }
 }
 
-/// The file of a build node in `dir` with an `fs` interface whose mount point is `mountpoint`.
+/// The file of a cache node in `dir` with an `fs` interface whose mount point is `mountpoint`.
 fn node_file(dir: &Path, mountpoint: &Path) -> PathBuf {
     let (uid, gid) = (
         rustix::process::geteuid().as_raw(),

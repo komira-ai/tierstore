@@ -1,5 +1,5 @@
 //! The `fs` interface of the one process (`docs/design/one-service.md`, sections 2.3 and 3.5):
-//! the mount a build node's `tierstore` serves itself when its file has an `[[interface]]` of type
+//! the mount a cache node's `tierstore` serves itself when its file has an `[[interface]]` of type
 //! `fs`, with a core that calls the node's cache and tree store (`in_process.rs`) instead of
 //! asking another process. Linux only: the mount is a FUSE mount; macOS serves the same interface by
 //! its NFS front (`nfs/interface.rs`).
@@ -73,7 +73,7 @@ use super::sd::Manager;
 use super::start::StartError;
 use super::steps::Steps;
 
-/// What the start of a build node asks of the platform: its service manager, and the `fs`
+/// What the start of a cache node asks of the platform: its service manager, and the `fs`
 /// interface of its file, if any.
 pub(in crate::server) struct Service {
     fs: Option<FsSettings>,
@@ -467,7 +467,7 @@ struct Mount {
     health: Arc<Health>,
 }
 
-/// What a start of a build node got from the platform: the service manager, and the mount of the
+/// What a start of a cache node got from the platform: the service manager, and the mount of the
 /// `fs` interface, if the file has one.
 pub(in crate::server) struct Served {
     manager: Manager,

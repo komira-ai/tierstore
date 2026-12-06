@@ -13,7 +13,7 @@ use futures::stream::{self, StreamExt as _};
 use tierstore_fetch_api::cell::CellByte;
 use tierstore_fetch_api::engine::{PackSpec, WaitOutcome};
 use tierstore_fetch_api::entry::Entry;
-use tierstore_fetch_api::ids::{ByteRange as PackRange, CellRun, Class, JobId, Rank};
+use tierstore_fetch_api::ids::{ByteRange as PackRange, CellRun, Class, ClientId, Rank};
 
 use super::{AHEAD_CELLS, CELL, CELL_SHIFT, LargeObjects, READ_TRIES, bump};
 use crate::server::read_buffers::Lane;
@@ -27,7 +27,7 @@ pub(super) const LANE: usize = 2;
 pub(super) struct Cells {
     large: Arc<LargeObjects>,
     spec: PackSpec,
-    job: JobId,
+    client: ClientId,
     /// The next byte to give.
     next: u64,
     /// The end of the read (exclusive).
@@ -48,18 +48,18 @@ fn cell_of(offset: u64) -> u32 {
 }
 
 impl Cells {
-    /// The read `start..end` (not empty) of `spec`, for `job`: its first window is ensured now.
+    /// The read `start..end` (not empty) of `spec`, for `client`: its first window is ensured now.
     pub fn new(
         large: Arc<LargeObjects>,
         spec: PackSpec,
         (start, end): (u64, u64),
-        job: JobId,
+        client: ClientId,
     ) -> Self {
         let first = cell_of(start);
         let mut cells = Self {
             large,
             spec,
-            job,
+            client,
             next: start,
             end,
             ensured: first,
@@ -104,7 +104,7 @@ impl Cells {
         }
         if !runs.is_empty() {
             let engine = &self.large.parts.engine;
-            engine.ensure(&self.spec, &runs, Class::Demand, self.job, Rank(0));
+            engine.ensure(&self.spec, &runs, Class::Demand, self.client, Rank(0));
         }
     }
 
@@ -145,7 +145,7 @@ impl Cells {
             // A present cell is read at once; any other is waited for (a `demand` of it).
             if !self.present(cell) {
                 let engine = self.large.parts.engine.clone();
-                match engine.wait(&self.spec, range, self.job).await {
+                match engine.wait(&self.spec, range, self.client).await {
                     WaitOutcome::Ready => {}
                     WaitOutcome::Eio { cell } => {
                         return Some(Err(self.failed(&format!("cell {cell} failed"))));

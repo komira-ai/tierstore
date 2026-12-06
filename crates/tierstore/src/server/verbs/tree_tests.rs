@@ -514,7 +514,7 @@ fn read_node(dir: &TestDir, text: &str) -> Result<Node, String> {
     Node::read(&path)
 }
 
-/// Asserts the front a put reads from a node file of each shape (a storage node, a build node, a
+/// Asserts the front a put reads from a node file of each shape (a storage node, a cache node, a
 /// storage node with a cache, a node over the cold tier), a wildcard address reached on loopback,
 /// and the default folder `cas/` of a file without the table. It would catch a shape whose front
 /// is not found, or a put sent to a wildcard address.

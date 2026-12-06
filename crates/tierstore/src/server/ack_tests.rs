@@ -1,5 +1,5 @@
 //! The levels of acknowledgement at the S3 front: the header `x-tierstore-ack` of a `PUT` or a
-//! `DELETE`, the level a node's writes reach, and the answer that names it, on a build node made
+//! `DELETE`, the level a node's writes reach, and the answer that names it, on a cache node made
 //! from its file and on a storage node.
 
 use std::io;
@@ -32,9 +32,9 @@ const NOT_A_LEVEL: &str = "x-tierstore-ack must be one of page, disk, hot and co
 const NOT_CONFIRMED: &str =
     "x-tierstore-ack: cold is more than this node confirms; its writes are answered at hot";
 
-/// A build node's file that writes through and keeps `cas/`, with `cache_extra` in
+/// A cache node's file that writes through and keeps `cas/`, with `cache_extra` in
 /// `[local_cache]` and the tables `more` after it.
-fn build_node(cache_extra: &str, more: &str) -> String {
+fn cache_node(cache_extra: &str, more: &str) -> String {
     format!(
         r#"
 [[interface]]
@@ -132,7 +132,7 @@ fn refusal(reply: &Reply) -> (u16, String, String) {
     (reply.status.as_u16(), reply.code(), message)
 }
 
-/// A server in front of the cache of a build node made from `text`.
+/// A server in front of the cache of a cache node made from `text`.
 struct Front {
     rig: Rig,
     server: Arc<Server>,
@@ -222,7 +222,7 @@ impl Front {
 /// sets `ack = "hot"` alike; and that a delete that asks for `page` is answered the same way.
 #[tokio::test]
 async fn a_write_behind_put_outside_an_open_prefix_is_answered_at_the_policy_level() {
-    let text = build_node("", "[[policy]]\nprefix = \"tables/\"\nack = \"hot\"\n");
+    let text = cache_node("", "[[policy]]\nprefix = \"tables/\"\nack = \"hot\"\n");
     let front = Front::of("ack-outside-open", &text);
     for (key, level) in [
         ("cas/a", "disk"),
@@ -248,7 +248,7 @@ async fn a_write_behind_put_outside_an_open_prefix_is_answered_at_the_policy_lev
 /// node, which has no local cache and answers when its hot tier has a write, refuses it too.
 #[tokio::test]
 async fn a_cold_request_the_node_cannot_confirm_is_501_before_the_body() {
-    let front = Front::of("ack-cold-501", &build_node("", ""));
+    let front = Front::of("ack-cold-501", &cache_node("", ""));
     let before = front.upstream_calls();
     let extra = [("if-none-match", "*"), (ACK, "cold")];
     let (reply, read) = front.send("PUT", "cas/a", &extra, b"never read").await;
@@ -284,7 +284,7 @@ async fn a_cold_request_the_node_cannot_confirm_is_501_before_the_body() {
 /// the upstream.
 #[tokio::test]
 async fn an_unknown_level_is_400() {
-    let front = Front::of("ack-unknown-400", &build_node("", ""));
+    let front = Front::of("ack-unknown-400", &cache_node("", ""));
     let wanted = (400, "InvalidArgument".to_owned(), NOT_A_LEVEL.to_owned());
     let before = front.upstream_calls();
     for value in ["warm", "HOT", "Hot", " hot", "hot,cold", "", "none"] {
@@ -322,8 +322,8 @@ async fn a_put_with_no_level_is_exactly_todays_put() {
         "\n[local_cache.outbox]\npath = \"{}\"\nbudget = \"1GiB\"\n",
         outbox.display()
     );
-    let with = build_node("", &table);
-    let without = build_node("", "");
+    let with = cache_node("", &table);
+    let without = cache_node("", "");
     let made = |text: &str| {
         let settings = settings_from_text(text, DEFAULTS).unwrap();
         format!("{:?}", settings.into_cache().unwrap())
@@ -353,13 +353,13 @@ async fn a_put_with_no_level_is_exactly_todays_put() {
     assert!(!outbox.exists(), "the start made the outbox directory");
 }
 
-/// Asserts that on a build node whose `upstream_level` says the upstream is the final store, a
+/// Asserts that on a cache node whose `upstream_level` says the upstream is the final store, a
 /// `cold` header is taken and answered `cold`, and so is every weaker one, on a put and on a
 /// delete; and that a policy with `ack = "cold"` names `cold` in the answer to a write that asks
 /// nothing.
 #[tokio::test]
 async fn a_cold_put_through_an_upstream_that_is_the_final_store_is_answered_cold() {
-    let text = build_node(
+    let text = cache_node(
         "upstream_level = \"cold\"",
         "[[policy]]\nprefix = \"tables/\"\nack = \"cold\"\n",
     );
@@ -388,7 +388,7 @@ async fn a_cold_put_through_an_upstream_that_is_the_final_store_is_answered_cold
 /// level; and that a read with the header is neither refused nor answered with one.
 #[tokio::test]
 async fn a_policy_level_is_named_by_the_longest_prefix_and_reads_ignore_the_header() {
-    let text = build_node("", "[[policy]]\nprefix = \"\"\nack = \"hot\"\n");
+    let text = cache_node("", "[[policy]]\nprefix = \"\"\nack = \"hot\"\n");
     let front = Front::of("ack-policy-longest", &text);
     let create = [("if-none-match", "*")];
     let (reply, _) = front.send("PUT", "other/a", &create, b"o").await;

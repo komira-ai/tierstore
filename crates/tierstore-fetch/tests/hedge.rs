@@ -30,12 +30,12 @@ use std::sync::Arc;
 use support::{MIB, Pack, Rig, Script, cold, degraded, drive, generation, hot, location};
 use tierstore_fetch::{EngineConfig, GetKind, TimerKind};
 use tierstore_fetch_api::engine::{Engine, WaitOutcome};
-use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, JobId, Rank};
+use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, Rank};
 use tierstore_fetch_api::upstream::{DeviceRef, DriveSignals, Location, UpstreamError};
 use tierstore_format::ids::NodeId;
 use tokio::sync::Semaphore;
 
-const JOB: JobId = JobId(1);
+const CLIENT: ClientId = ClientId(1);
 
 fn hot_dev(node: u8) -> DeviceRef {
     DeviceRef::Hot(NodeId(node))
@@ -88,7 +88,7 @@ async fn wait_beside(
     range: ByteRange,
     driver: impl Future<Output = ()>,
 ) -> WaitOutcome {
-    let (outcome, ()) = tokio::join!(rig.engine.wait(&pack.spec, range, JOB), driver);
+    let (outcome, ()) = tokio::join!(rig.engine.wait(&pack.spec, range, CLIENT), driver);
     outcome
 }
 
@@ -187,7 +187,7 @@ async fn a_prepare_part_is_never_hedged() {
         &pack.spec,
         &demand_cell(0),
         Class::Prepare,
-        JOB,
+        CLIENT,
         Rank::default(),
     );
     rig.until(|s| s.total_gets() == 1 && s.armed(TimerKind::FirstByte) == 1)
@@ -307,7 +307,7 @@ async fn one_device_answers_503_while_a_part_is_silent(busy_node: u8) -> (Rig, W
             &b.spec,
             &demand_cell(0),
             Class::Demand,
-            JOB,
+            CLIENT,
             Rank::default(),
         );
         rig.until(|s| s.armed(TimerKind::Backoff) == 1).await;
@@ -370,8 +370,8 @@ async fn two_stalled_demand_parts_at_once_make_exactly_one_hedge_get() {
         gate.add_permits(3);
     };
     let (oa, ob, ()) = tokio::join!(
-        rig.engine.wait(&a.spec, a.range(0, MIB), JOB),
-        rig.engine.wait(&b.spec, b.range(0, MIB), JOB),
+        rig.engine.wait(&a.spec, a.range(0, MIB), CLIENT),
+        rig.engine.wait(&b.spec, b.range(0, MIB), CLIENT),
         driver
     );
     assert_eq!((oa, ob), (WaitOutcome::Ready, WaitOutcome::Ready));
