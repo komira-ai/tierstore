@@ -19,10 +19,11 @@ use std::sync::Arc;
 use super::Inner;
 use super::Proxy;
 use super::entry_put::{landing, retry};
+use super::marked_put::Naming;
 use super::overwrite::{PlainPut, PutBody, PutClaim};
 use super::pause::{WriteRoute, Writing};
 use super::put::Offered;
-use crate::{Error, Markers, PartBody, PutAnswer};
+use crate::{BodyDigests, Error, Markers, PartBody, PutAnswer, PutKind};
 use bytes::Bytes;
 
 impl Proxy {
@@ -158,7 +159,8 @@ impl Inner {
             .land_marked(
                 markers,
                 key,
-                || async {
+                Naming::None,
+                |_| async {
                     let written = self.hot.put_tagged(key, bytes.clone()).await;
                     written.map_err(landing)
                 },
@@ -195,16 +197,24 @@ impl Inner {
             .land_marked(
                 markers,
                 key,
-                || async {
-                    let written = self.hot.put_stream_tagged(key, len, offered.view()).await;
-                    written.map_err(|error| self.sort(&offered, error))
+                Naming::Token,
+                |write_token| async move {
+                    let digests = BodyDigests {
+                        write_token,
+                        ..BodyDigests::default()
+                    };
+                    let kind = PutKind::Creates;
+                    let written =
+                        self.hot
+                            .put_stream_digested(key, len, offered.view(), kind, digests);
+                    written.await.map_err(|error| self.sort(&offered, error))
                 },
                 false,
             )
             .await;
         match landed {
-            Ok(tag) => Ok(PlainPut {
-                tag: Some(tag),
+            Ok(answer) => Ok(PlainPut {
+                tag: answer.map(|answer| answer.tag),
                 wrote: true,
             }),
             Err(Error::AlreadyExists(_)) => Err(retry(

@@ -50,10 +50,11 @@ fn the_layout_is_below_the_checks_directory() {
 
 /// Asserts that the file is the farm's with exactly the listed keys changed, each to its value:
 /// the paths moved below the directory, the sockets' places shortened, the fronts on ports of the
-/// system's choosing, the upstream, the proxy id, the account and the budget; every other table
-/// and key is the farm's, value for value.
+/// system's choosing, the upstream, the proxy id, the S3 front's bound of connections and their
+/// idle wait, the account and the budget; every other table and key is the farm's, value for
+/// value.
 #[test]
-fn only_the_paths_ports_upstream_proxy_id_account_and_budget_change() {
+fn only_the_paths_ports_upstream_proxy_id_connections_account_and_budget_change() {
     let (text, _) = derive(FARM, &place(Path::new(DIR)), "3GiB").unwrap();
     let mut started: Table = text.parse().unwrap();
     let mut farm: Table = FARM.parse().unwrap();
@@ -74,6 +75,8 @@ fn only_the_paths_ports_upstream_proxy_id_account_and_budget_change() {
     let server = &started["server"];
     assert_eq!(server["proxy_id"].as_str(), Some(PROXY_ID));
     assert!(server.get("proxy_id_from_facts").is_none());
+    assert_eq!(server["max_connections"].as_integer(), Some(16384));
+    assert_eq!(server["header_timeout"].as_str(), Some("1h"));
     assert_eq!(
         server["access_key_file"].as_str(),
         Some(&*format!("{DIR}/etc/access.key"))
@@ -120,6 +123,8 @@ fn only_the_paths_ports_upstream_proxy_id_account_and_budget_change() {
             ("cold_store", "credentials_file"),
             ("server", "proxy_id"),
             ("server", "proxy_id_from_facts"),
+            ("server", "max_connections"),
+            ("server", "header_timeout"),
             ("server", "access_key_file"),
             ("server", "read_only_key_files"),
             ("local_cache", "budget"),

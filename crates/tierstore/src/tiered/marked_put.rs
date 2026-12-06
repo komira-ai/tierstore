@@ -22,7 +22,11 @@
 //!    [`Error::AlreadyExists`].
 //! 4. **Wave 2**, in parallel: the object (create-only, to the hot tier alone, whatever the level:
 //!    a hot tier that answers [`Error::Full`] is a 503) and the marker (`DIRTY`, `gone = false`,
-//!    create-only). The put is acknowledged when the object landed and the marker is `DIRTY`,
+//!    create-only). A streamed put over a hot tier that keeps write tokens
+//!    ([`Backend::keeps_write_tokens`]) draws a token, writes its object with it and names it in
+//!    the marker (`put`), so that the copier clears the marker only once hot holds that object
+//!    (or the marker has stood for `orphan_after`); a put whose write carries no token (a held
+//!    body, a completed upload) names none. The put is acknowledged when the object landed and the marker is `DIRTY`,
 //!    ours or another writer's, after the table of 5.1:
 //!    - the marker exists: the put reads it. None now: it creates it. `DIRTY` or `WANT`: it moves
 //!      it to `DIRTY` keeping `gone` (a compare-and-swap, after the object landed by
@@ -56,8 +60,8 @@ use super::put::Offered;
 use super::uploads::{Route as UploadRoute, route};
 use crate::deadline::millis;
 use crate::{
-    Creation, Error, MarkBirth, MarkMove, MarkSeen, MarkerState, MarkerWhy, Markers, MarkersConfig,
-    Outcome, PartBody, PutAnswer, Waited, Written,
+    BodyDigests, Creation, Error, MarkBirth, MarkMove, MarkSeen, MarkerState, MarkerWhy, Markers,
+    MarkersConfig, Outcome, PartBody, PutAnswer, PutKind, Waited, Written,
 };
 
 /// The settings of the puts made on markers: the waits of a lock (`lock_wait`, `lock_poll_*`,
@@ -118,6 +122,16 @@ impl Default for MarkedPutConfig {
     }
 }
 
+/// Whether the object write of a put carries the write token it is given, so that the put's
+/// marker can name its object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Naming {
+    /// The write carries the token (a streamed write, `Backend::put_stream_digested`).
+    Token,
+    /// The write carries none (a held body, a completed upload): the marker names nothing.
+    None,
+}
+
 /// How one look at the marker after the object landed ended.
 enum Step {
     /// The marker is `DIRTY`, or the put is known to have come before a delete.
@@ -139,7 +153,7 @@ impl Inner {
         key: &str,
         body: Bytes,
     ) -> Result<(), Error> {
-        self.put_marked(markers, key, || async move {
+        self.put_marked(markers, key, Naming::None, |_| async move {
             self.hot.put(key, body).await.map_err(landing)
         })
         .await
@@ -156,10 +170,14 @@ impl Inner {
         body: PartBody<'_>,
     ) -> Result<Option<PutAnswer>, Error> {
         let offered = Offered::new(body);
-        self.put_marked(markers, key, || async {
+        self.put_marked(markers, key, Naming::Token, |write_token| async move {
+            let digests = BodyDigests {
+                write_token,
+                ..BodyDigests::default()
+            };
             let written = self
                 .hot
-                .put_stream_answered(key, len, offered.view(), false)
+                .put_stream_digested(key, len, offered.view(), PutKind::Creates, digests)
                 .await;
             written.map_err(|error| self.sort(&offered, error))
         })
@@ -179,7 +197,7 @@ impl Inner {
         let UploadRoute::Hot(inner) = route(id) else {
             return Err(cold_upload(key));
         };
-        self.put_marked(markers, key, || async move {
+        self.put_marked(markers, key, Naming::None, |_| async move {
             let made = self.hot.complete_upload(key, inner, parts).await;
             made.map_err(landing)
         })
@@ -187,32 +205,56 @@ impl Inner {
     }
 
     /// The put of `key` whose object `land` writes to the hot tier create-only, with its marker.
-    async fn put_marked<T, F, Fut>(&self, markers: &Markers, key: &str, land: F) -> Result<T, Error>
+    async fn put_marked<T, F, Fut>(
+        &self,
+        markers: &Markers,
+        key: &str,
+        naming: Naming,
+        land: F,
+    ) -> Result<T, Error>
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(Option<[u8; 16]>) -> Fut,
         Fut: Future<Output = Result<T, Failed>>,
     {
         self.require_live(key)?;
         self.require_absent(markers, key).await?;
-        self.land_marked(markers, key, land, true).await
+        self.land_marked(markers, key, naming, land, true).await
+    }
+
+    /// The token a put that names its object as `naming` says writes its object with, and the
+    /// creation of its marker: with [`Naming::Token`] over a hot tier that keeps write tokens, a
+    /// drawn token and the `DIRTY` marker naming it; otherwise none and a plain `DIRTY`. Apart
+    /// from `land_marked`, which is generic over its landing, so that every put takes this
+    /// choice in one place.
+    fn naming(&self, naming: Naming) -> (Option<[u8; 16]>, MarkBirth) {
+        let named = naming == Naming::Token && self.hot.keeps_write_tokens();
+        let token = named.then(crate::lease::new_bits);
+        let birth = token.map_or(MarkBirth::Dirty, |token| MarkBirth::Put(hex::encode(token)));
+        (token, birth)
     }
 
     /// Wave 2 of 5.1 and what follows it: the object `land` writes create-only and the marker,
     /// together. A refused creation is answered by the re-check of step 2 for a create-only put
     /// (`create_only`), and as [`Error::AlreadyExists`] for a plain put, which goes on as an
     /// overwrite (`plain_put.rs`).
+    ///
+    /// With [`Naming::Token`] over a hot tier that keeps write tokens, a token is drawn: `land` is
+    /// given it to write its object with, and the marker names it (`put`). Otherwise `land` is
+    /// given none and the marker names nothing.
     pub(super) async fn land_marked<T, F, Fut>(
         &self,
         markers: &Markers,
         key: &str,
+        naming: Naming,
         land: F,
         create_only: bool,
     ) -> Result<T, Error>
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(Option<[u8; 16]>) -> Fut,
         Fut: Future<Output = Result<T, Failed>>,
     {
-        let (object, marker) = futures::join!(land(), markers.create(key, MarkBirth::Dirty));
+        let (token, birth) = self.naming(naming);
+        let (object, marker) = futures::join!(land(token), markers.create(key, birth));
         match object {
             Ok(value) => {
                 self.mark_landed(markers, key, marker).await?;

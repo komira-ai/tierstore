@@ -1,22 +1,20 @@
-//! The names of the put ingest: which strings are one component of a key, the directory of a job
-//! and its key, where a path under the root is, and what a file's name says.
+//! The names of the put ingest: which strings are one component of a key, which directories under
+//! the root are put directories (under the configured prefixes, at any depth up to 32 components)
+//! and which are watched, where a file is and its key, which directories are never removed, and
+//! what a file's name says.
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
-use super::names::{JobDir, Name, Place, is_component, name_of, place};
+use super::names::{Layout, Name, is_component, key_of, name_of};
 use crate::TreeDigest;
+use crate::server::treefs::PutDir;
 
 /// 64 lower-case hex digits and the digest they spell.
 fn digest() -> (String, TreeDigest) {
     let sha = TreeDigest::of(b"names");
     (sha.to_string(), sha)
-}
-
-/// The directory of `build` and `nonce`, which are components.
-fn job(build: &str, job_name: &str) -> JobDir {
-    JobDir::new(build, job_name).unwrap()
 }
 
 /// Asserts that an ordinary name, a name of one byte, and names with dots and unicode letters
@@ -77,107 +75,176 @@ fn a_component_has_at_most_255_bytes() {
     assert!(!is_component(&"\u{e9}".repeat(128)));
 }
 
-/// Asserts that a job directory is made of a build and a nonce that are both components, and that
-/// either one that is not refuses it.
-#[test]
-fn a_job_dir_refuses_a_build_or_nonce_that_is_not_a_component() {
-    assert!(JobDir::new("b", "n").is_some());
-    assert!(JobDir::new("", "n").is_none());
-    assert!(JobDir::new("b", "").is_none());
-    assert!(JobDir::new("a/b", "n").is_none());
-    assert!(JobDir::new("b", "..").is_none());
-    assert!(JobDir::new("b", "n n").is_none());
+/// The layout of the prefixes `cas/b/` and `data/in/`.
+fn layout() -> Layout {
+    Layout::new(&["cas/b/".to_owned(), "data/in/".to_owned()])
 }
 
-/// Asserts that a job directory names `cas/b/<build>` as its build directory,
-/// `cas/b/<build>/<nonce>` as its relative path, and prints as that path with slashes.
-#[test]
-fn a_job_dir_has_its_build_dir_relative_path_and_display() {
-    let dir = job("b1", "n1");
-    assert_eq!(dir.build_dir(), PathBuf::from("cas/b/b1"));
-    assert_eq!(dir.rel(), PathBuf::from("cas/b/b1/n1"));
-    assert_eq!(dir.to_string(), "cas/b/b1/n1");
+/// The put directory `path` under the prefixes of [`layout`].
+fn dir(path: &str) -> PutDir {
+    PutDir::new(path, &["cas/b/".to_owned(), "data/in/".to_owned()]).unwrap()
 }
 
-/// Asserts that the key of a file is `cas/b/<build>/<nonce>/<name>`, and that the longest one
-/// three components make (each 255 bytes) is 773 bytes, within the 1024 of an S3 key.
-#[test]
-fn a_key_is_the_files_path_and_the_longest_fits_a_key() {
-    assert_eq!(job("b1", "n1").key("pack"), "cas/b/b1/n1/pack");
-    let long = "x".repeat(255);
-    let key = job(&long, &long).key(&long);
-    assert_eq!(key.len(), 773);
-    assert!(key.len() <= 1024);
+/// `path` with the directories `d<n>` added under it until it has `depth` components.
+fn deep(path: &str, depth: usize) -> String {
+    let mut parts: Vec<String> = path.split('/').map(str::to_owned).collect();
+    let mut next = parts.len();
+    while parts.len() < depth {
+        next += 1;
+        parts.push(format!("d{next}"));
+    }
+    parts.join("/")
 }
 
-/// Asserts that a path with fewer than four components is above the jobs' directories and
-/// carries its number of components.
+/// Asserts that a put directory is the directory of a prefix or any directory under one, at any
+/// depth: `cas/b`, `cas/b/<build>/<nonce>` and deeper, and `data/in/x/y/z`, which is no layout
+/// of a build.
 #[test]
-fn paths_down_to_a_build_dir_are_above_the_jobs() {
-    assert_eq!(place(Path::new("")), Place::Above(0));
-    assert_eq!(place(Path::new("cas")), Place::Above(1));
-    assert_eq!(place(Path::new("cas/b")), Place::Above(2));
-    assert_eq!(place(Path::new("cas/b/b1")), Place::Above(3));
-}
-
-/// Asserts that a path of four components is a job's directory and one of five is a file in it.
-#[test]
-fn a_job_dir_and_its_file_are_placed() {
-    assert_eq!(place(Path::new("cas/b/b1/n1")), Place::Job(job("b1", "n1")));
-    assert_eq!(
-        place(Path::new("cas/b/b1/n1/pack")),
-        Place::File(job("b1", "n1"), "pack".to_owned())
-    );
-}
-
-/// Asserts that a path whose first components are not `cas` and `b` is elsewhere, at every depth.
-#[test]
-fn a_path_with_the_wrong_prefix_is_elsewhere() {
+fn a_put_directory_is_at_or_under_a_prefix_at_any_depth() {
+    let layout = layout();
     for path in [
-        "x",
-        "cas/x",
-        "x/b",
-        "x/b/b1",
-        "cas/x/b1/n1",
-        "x/b/b1/n1/pack",
-        "b/cas",
+        "cas/b",
+        "cas/b/b1",
+        "cas/b/b1/n1",
+        "cas/b/b1/n1/sub/more",
+        "data/in",
+        "data/in/x",
+        "data/in/x/y/z",
     ] {
-        assert_eq!(place(Path::new(path)), Place::Elsewhere, "{path}");
+        assert_eq!(layout.dir(Path::new(path)), Some(dir(path)), "{path}");
     }
 }
 
-/// Asserts that a path deeper than a job's files is elsewhere.
+/// Asserts that the root, a directory that only leads to a prefix, a directory beside a prefix
+/// whose name starts as its does, and one under no prefix are no put directory.
 #[test]
-fn a_path_deeper_than_a_file_is_elsewhere() {
-    assert_eq!(place(Path::new("cas/b/b1/n1/pack/more")), Place::Elsewhere);
-    assert_eq!(place(Path::new("cas/b/b1/n1/a/b/c")), Place::Elsewhere);
+fn a_directory_above_beside_or_outside_the_prefixes_is_no_put_directory() {
+    let layout = layout();
+    for path in [
+        "",
+        "cas",
+        "data",
+        "cas/bx",
+        "cas/bx/b1",
+        "data/inx/y",
+        "x",
+        "x/b/b1/n1",
+        "b/cas",
+    ] {
+        assert_eq!(layout.dir(Path::new(path)), None, "{path}");
+    }
 }
 
-/// Asserts that `..`, an absolute path and a component that is not a key component make the path
-/// elsewhere, wherever they are.
+/// Asserts that a put directory has at most 32 components: one of 32 is a put directory, one of
+/// 33 is not, and is not watched either.
 #[test]
-fn a_path_with_a_parent_root_or_bad_component_is_elsewhere() {
+fn a_put_directory_has_at_most_32_components() {
+    let layout = layout();
+    let most = deep("cas/b", 32);
+    assert_eq!(layout.dir(Path::new(&most)), Some(dir(&most)));
+    assert!(layout.watched(Path::new(&most)));
+    let over = format!("{most}/d33");
+    assert_eq!(layout.dir(Path::new(&over)), None);
+    assert!(!layout.watched(Path::new(&over)));
+}
+
+/// Asserts that the root, the directories that lead to a prefix and the put directories are
+/// watched, and that a directory beside or outside the prefixes is not.
+#[test]
+fn the_root_the_ways_to_a_prefix_and_the_put_directories_are_watched() {
+    let layout = layout();
+    for path in ["", "cas", "data", "cas/b", "cas/b/b1/n1/sub", "data/in/x"] {
+        assert!(layout.watched(Path::new(path)), "{path}");
+    }
+    for path in ["x", "cas/x", "cas/bx", "data/x", "x/b"] {
+        assert!(!layout.watched(Path::new(path)), "{path}");
+    }
+}
+
+/// Asserts that a file directly in a put directory is placed there by its name, the directory of a
+/// prefix included, and that its key is its path under the root.
+#[test]
+fn a_file_of_a_put_directory_is_placed_and_keyed_by_its_path() {
+    let layout = layout();
+    for (path, parent, name) in [
+        ("cas/b/b1/n1/pack", "cas/b/b1/n1", "pack"),
+        ("cas/b/pack", "cas/b", "pack"),
+        ("data/in/x/y/z/pack", "data/in/x/y/z", "pack"),
+    ] {
+        let id = layout.file(Path::new(path)).unwrap();
+        assert_eq!(id, (dir(parent), name.to_owned()), "{path}");
+        assert_eq!(key_of(&id), path);
+    }
+}
+
+/// Asserts that a file in no put directory (the root, a directory that leads to a prefix, one
+/// outside the prefixes), an empty path, and a path that ends in `..` are placed nowhere.
+#[test]
+fn a_file_outside_the_put_directories_is_placed_nowhere() {
+    let layout = layout();
+    for path in [
+        "",
+        "pack",
+        "cas/pack",
+        "data/pack",
+        "x/b/b1/n1/pack",
+        "cas/b/..",
+    ] {
+        assert_eq!(layout.file(Path::new(path)), None, "{path:?}");
+    }
+}
+
+/// Asserts that a file whose key would be over the 1024 bytes of a key is placed nowhere, and that
+/// one whose key is exactly 1024 bytes is placed.
+#[test]
+fn a_file_whose_key_is_over_1024_bytes_is_placed_nowhere() {
+    let layout = layout();
+    let parent = format!(
+        "cas/b/{}/{}/{}",
+        "a".repeat(255),
+        "b".repeat(255),
+        "c".repeat(255)
+    );
+    let fits = "n".repeat(1024 - parent.len() - 1);
+    let path = format!("{parent}/{fits}");
+    assert_eq!(path.len(), 1024);
+    let id = layout.file(Path::new(&path)).unwrap();
+    assert_eq!(key_of(&id), path);
+    let over = format!("{path}x");
+    assert_eq!(layout.file(Path::new(&over)), None);
+}
+
+/// Asserts that `..`, `.` in the middle, an absolute path and a component that is not a key
+/// component make a path no put directory, not watched and no file, wherever they are.
+#[test]
+fn a_path_with_a_parent_root_or_bad_component_is_placed_nowhere() {
+    let layout = layout();
     for path in [
         "..",
         "../cas",
         "cas/../b",
         "cas/b/b1/../n1",
-        "cas/b/b1/n1/..",
         "/",
         "/cas/b/b1/n1",
         "cas/b/b 1/n1",
         "cas/b/b1/n\t1",
         "cas/b/b1/n1/a\nb",
     ] {
-        assert_eq!(place(Path::new(path)), Place::Elsewhere, "{path:?}");
+        let path = Path::new(path);
+        assert_eq!(layout.dir(path), None, "{path:?}");
+        assert!(!layout.watched(path), "{path:?}");
+        assert_eq!(layout.file(&path.join("pack")), None, "{path:?}");
     }
     let long = format!("cas/b/b1/n1/{}", "a".repeat(256));
-    assert_eq!(place(Path::new(&long)), Place::Elsewhere);
+    assert_eq!(layout.dir(Path::new(&long)), None);
+    assert_eq!(layout.file(Path::new(&long)), None);
 }
 
-/// Asserts that a component that is not valid UTF-8 makes the path elsewhere, at any depth.
+/// Asserts that a component that is not valid UTF-8 makes the path placed nowhere, at any depth,
+/// as a directory and as a file.
 #[test]
-fn a_component_that_is_not_utf8_is_elsewhere() {
+fn a_component_that_is_not_utf8_is_placed_nowhere() {
+    let layout = layout();
     let bad = OsStr::from_bytes(b"p\xffck");
     for depth in 0..5 {
         let mut path = PathBuf::new();
@@ -185,7 +252,24 @@ fn a_component_that_is_not_utf8_is_elsewhere() {
             path.push(part);
         }
         path.push(bad);
-        assert_eq!(place(&path), Place::Elsewhere, "{path:?}");
+        assert_eq!(layout.dir(&path), None, "{path:?}");
+        assert!(!layout.watched(&path), "{path:?}");
+        assert_eq!(layout.file(&path), None, "{path:?}");
+    }
+}
+
+/// Asserts that the directory of a prefix and a put directory that leads to another prefix hold a
+/// prefix (the ingest never removes them), and that the put directories under them do not.
+#[test]
+fn the_directory_of_a_prefix_and_one_that_leads_to_one_hold_a_prefix() {
+    let prefixes = ["cas/b/".to_owned(), "a/".to_owned(), "a/b/c/".to_owned()];
+    let layout = Layout::new(&prefixes);
+    let put = |path: &str| PutDir::new(path, &prefixes).unwrap();
+    for path in ["cas/b", "a", "a/b", "a/b/c"] {
+        assert!(layout.holds_prefix(&put(path)), "{path}");
+    }
+    for path in ["cas/b/b1", "cas/b/b1/n1", "a/x", "a/b/x", "a/b/c/d"] {
+        assert!(!layout.holds_prefix(&put(path)), "{path}");
     }
 }
 

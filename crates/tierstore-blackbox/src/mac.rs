@@ -40,13 +40,18 @@
 //! 7. Another file system put on the mount point (a disk image): `/readyz` must answer 503 `not
 //!    tierstore's mount: ...` while it is there, within [`check::NOTICED_WITHIN`]; once it is
 //!    removed, the mount must come back as in 6, and the node serve.
-//! 8. The stop: `SIGTERM`; the node must end with status 0 within [`check::STOP_WITHIN`] and
+//! 8. The mount taken away (`umount -f`) while the node holds more than 10240 descriptors, the
+//!    number from which macOS refuses to start a program with one (the check holds 10,400 idle
+//!    connections to its S3 front, and `/metricz`'s `process_open_fds` must count more than
+//!    10240): the node must mount it again and answer `/readyz` 200 within
+//!    [`check::BACK_WITHIN`], and a tree be read through it, while they are held.
+//! 9. The stop: `SIGTERM`; the node must end with status 0 within [`check::STOP_WITHIN`] and
 //!    leave nothing mounted at its mount point.
-//! 9. A start whose mount cannot be made: a second node whose mount point is a directory of
-//!    root's; it must print its start line, answer `/readyz` 503 `not mounted: <point> (<why>)`
-//!    at each of three minutes of looks with the process still running, and stop with status 0.
+//! 10. A start whose mount cannot be made: a second node whose mount point is a directory of
+//!     root's; it must print its start line, answer `/readyz` 503 `not mounted: <point> (<why>)`
+//!     at each of three minutes of looks with the process still running, and stop with status 0.
 //!
-//! Steps 5, 6 and 9 are in `mac/lifecycle.rs`.
+//! Steps 5, 6 and 10 are in `mac/lifecycle.rs`, step 8 in `mac/descriptors.rs`.
 //!
 //! Each line it prints is `PASS <step>: ...` or `FAIL <step>: ...`; the first failure ends the run
 //! (the steps build on each other), followed by the last lines of the node's standard error
@@ -244,6 +249,13 @@ pub(crate) trait Mac {
     /// Stops the readers, each at the end of the pass it is in (none is waited for: a read of a
     /// mount whose server does not answer may never end): what they read.
     fn stop_readers(&mut self) -> Reads;
+    /// Opens `count` connections to the TCP service at `address` and holds them, idle, until
+    /// [`Mac::let_go_connections`]: each at a descriptor of the check's numbered 10240 or more, so
+    /// that the descriptors the check starts its own programs with stay below it. Connections
+    /// held before are let go first.
+    fn hold_connections(&mut self, address: &str, count: usize) -> Result<(), String>;
+    /// Closes the connections [`Mac::hold_connections`] holds.
+    fn let_go_connections(&mut self);
     /// The time since the check began.
     fn now(&self) -> Duration;
     /// Waits `span`.

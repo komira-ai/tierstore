@@ -23,6 +23,7 @@ fn marker(
         why,
         owner: owner.map(str::to_owned),
         nonce: "n".to_owned(),
+        put: None,
         extra: serde_json::Map::new(),
     }
 }
@@ -52,6 +53,7 @@ fn shape(
         dirty,
         why,
         owner: owner.map(str::to_owned),
+        put: None,
     }
 }
 
@@ -421,4 +423,23 @@ fn a_copy_back_walks_want_lock_clearing() {
         released,
         marker(MarkerState::Clearing, false, false, None, Some(ME))
     );
+}
+
+/// Asserts that the create a put sends beside its object makes the `DIRTY` marker of M1 naming
+/// that object by its write token, and that every other creation names none.
+#[test]
+fn the_create_beside_a_put_names_its_object_and_no_other_creation_does() {
+    let named = MarkBirth::Put("t".to_owned()).shape(ME);
+    let want = Next {
+        put: Some("t".to_owned()),
+        ..shape(MarkerState::Dirty, false, true, None, None)
+    };
+    assert_eq!(named, want);
+    for birth in [
+        MarkBirth::Dirty,
+        MarkBirth::Want,
+        MarkBirth::Lock(MarkerWhy::Delete),
+    ] {
+        assert_eq!(birth.clone().shape(ME).put, None, "{birth:?}");
+    }
 }

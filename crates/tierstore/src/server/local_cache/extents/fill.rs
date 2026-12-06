@@ -808,6 +808,7 @@ pub(super) fn meta_of(object: &Object) -> Meta {
         size: object.size,
         tag: object.tag.clone(),
         modified: object.modified,
+        write_token: None,
     }
 }
 
