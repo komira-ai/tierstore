@@ -1,12 +1,13 @@
 //! The cache's side of the hand-over of its lock: the offer of the descriptor, the end of the
 //! writes at `ready`, the wait for the writes in flight, the unlock when the successor is gone,
-//! and the successor's take of the write role.
+//! the successor's take of the write role, and which of the two serves the mount provider's
+//! socket.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::super::super::testing::{Rig, age, tree, wait_until};
-use super::super::super::{Mode, Tick};
+use super::super::super::{Mode, SocketRole, Tick};
 use crate::Backend as _;
 use crate::server::lock::{Received, try_take};
 
@@ -241,4 +242,36 @@ async fn only_a_handed_lock_is_unlocked() {
         Tick::Waiting,
         "a lockless one too"
     );
+}
+
+/// Asserts what each cache of a hand-over does with the mount provider's socket: one that takes
+/// no lock, or holds it, serves it; one that waits for the lock serves none until it is promised
+/// the write role (the successor at `ready`), and then serves it, read-only as it still is; the
+/// one that handed its writes over lingers (keeps the socket it has, binds none), and is the
+/// only one handed; the promise ends once the successor is read-write. It would catch a successor
+/// that leaves the path without a socket until it takes the role, and an old instance that binds
+/// the socket again, or drops it at once.
+#[tokio::test]
+async fn the_socket_is_served_by_the_writer_or_the_promised_successor_and_lingers_on_the_old() {
+    let rig = Rig::new("tscache-hand-socket");
+    assert_eq!(rig.cache.provider_socket(), SocketRole::Serve, "takes none");
+    let holder = rig.locked();
+    let waiter = rig.locked();
+    assert_eq!(holder.provider_socket(), SocketRole::Serve);
+    assert_eq!(waiter.provider_socket(), SocketRole::Off);
+    waiter.promise_write_role();
+    assert_eq!(waiter.mode(), Mode::ReadOnly);
+    assert_eq!(waiter.provider_socket(), SocketRole::Serve);
+    assert!(!holder.is_handed());
+    holder.hand_writes();
+    assert!(holder.is_handed());
+    assert!(!waiter.is_handed());
+    assert_eq!(holder.provider_socket(), SocketRole::Linger);
+    // A handed cache lingers even once the lock is free again.
+    holder.unlock_handed().unwrap();
+    assert_eq!(holder.provider_socket(), SocketRole::Linger);
+    // The promise ends when the successor is read-write.
+    assert_eq!(waiter.tick().unwrap(), Tick::Took);
+    assert_eq!(waiter.provider_socket(), SocketRole::Serve);
+    assert!(!waiter.inner.hold.promised.load(Ordering::SeqCst));
 }

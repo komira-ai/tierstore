@@ -1,20 +1,31 @@
 //! The flags of `tierstore-bench` and the programs and directory they name.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
+use super::heap::Heap;
 use super::plan::Plan;
 use crate::driver::PACKAGED_BINARY;
 
 /// The scratch directory under the root of the first form.
 const ROOT_SCRATCH: &str = "var/tmp/tierstore-bench";
 
+/// What a run does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Pass {
+    /// The passes of the passthrough bench: a client through the node and straight to the upstream.
+    Passthrough,
+    /// The heap pass: reads replayed over a warm cache for a long time, the node's memory sampled.
+    Heap,
+}
+
 /// The flags of `tierstore-bench`.
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "tierstore-bench",
-    about = "The passthrough bench: a client through a tierstore node and the same client straight to its upstream, on one machine"
+    about = "The passthrough bench: a client through a tierstore node and the same client straight to its upstream, on one machine; with --pass heap, reads replayed over a warm cache with the node's memory sampled"
 )]
 pub struct Args {
     /// The root the package under test was unpacked onto, in place of the three flags below.
@@ -50,6 +61,27 @@ pub struct Args {
     /// The milliseconds `fake-s3` holds each answer: an upstream's first-byte time.
     #[arg(long, default_value_t = 10)]
     upstream_delay_ms: u64,
+    /// What the run does: the passthrough passes, or the heap pass (the flags below it).
+    #[arg(long, value_enum, default_value_t = Pass::Passthrough)]
+    pass: Pass,
+    /// The minutes the heap pass replays reads for (0: the baseline sample only).
+    #[arg(long, default_value_t = 24)]
+    heap_minutes: u32,
+    /// The seconds of rest after each wave of the heap pass: longer than the node's blocking
+    /// threads live idle (10 s), so that they end and the next wave makes new ones.
+    #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u32).range(1..))]
+    heap_idle_secs: u32,
+    /// The seconds between the samples of the node's memory in the heap pass.
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+    sample_secs: u32,
+    /// The readers of each wave of the heap pass, comma-separated: the waves take them in turn.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_values_t = [64u32, 256, 512, 128],
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    heap_readers: Vec<u32>,
 }
 
 /// The programs a run starts and its directory.
@@ -64,16 +96,38 @@ pub struct Programs {
 }
 
 impl Args {
-    /// What the run does.
+    /// What the run does. The heap pass puts and misses nothing, reads no round of its own and
+    /// can do with one object, so its plan is the objects alone, which a small cache cuts.
     pub(super) fn plan(&self) -> Plan {
-        Plan {
-            put_count: self.put_count,
-            miss_count: self.miss_count,
-            objects: self.objects,
-            readers: self.readers,
-            hit_rounds: self.hit_rounds,
-            object_bytes: u64::from(self.object_mib) << 20,
+        let object_bytes = u64::from(self.object_mib) << 20;
+        match self.pass {
+            Pass::Passthrough => Plan {
+                put_count: self.put_count,
+                miss_count: self.miss_count,
+                objects: self.objects,
+                readers: self.readers,
+                hit_rounds: self.hit_rounds,
+                object_bytes,
+            },
+            Pass::Heap => Plan {
+                put_count: 0,
+                miss_count: 0,
+                objects: self.objects,
+                readers: 1,
+                hit_rounds: 0,
+                object_bytes,
+            },
         }
+    }
+
+    /// The heap pass's tunables; none when the run is the passthrough passes.
+    pub(super) fn heap(&self) -> Option<Heap> {
+        (self.pass == Pass::Heap).then(|| Heap {
+            minutes: self.heap_minutes,
+            idle: Duration::from_secs(u64::from(self.heap_idle_secs)),
+            sample: Duration::from_secs(u64::from(self.sample_secs)),
+            readers: self.heap_readers.clone(),
+        })
     }
 
     /// The milliseconds `fake-s3` holds each answer.

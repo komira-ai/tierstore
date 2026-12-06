@@ -50,10 +50,11 @@ fn the_layout_is_below_the_checks_directory() {
 
 /// Asserts that the file is the farm's with exactly the listed keys changed, each to its value:
 /// the paths moved below the directory, the sockets' places shortened, the fronts on ports of the
-/// system's choosing, the upstream, the proxy id, the account and the budget; every other table
-/// and key is the farm's, value for value.
+/// system's choosing, the upstream, the proxy id, the S3 front's bound of connections and their
+/// idle wait, the account and the budget; every other table and key is the farm's, value for
+/// value.
 #[test]
-fn only_the_paths_ports_upstream_proxy_id_account_and_budget_change() {
+fn only_the_paths_ports_upstream_proxy_id_connections_account_and_budget_change() {
     let (text, _) = derive(FARM, &place(Path::new(DIR)), "3GiB").unwrap();
     let mut started: Table = text.parse().unwrap();
     let mut farm: Table = FARM.parse().unwrap();
@@ -74,6 +75,8 @@ fn only_the_paths_ports_upstream_proxy_id_account_and_budget_change() {
     let server = &started["server"];
     assert_eq!(server["proxy_id"].as_str(), Some(PROXY_ID));
     assert!(server.get("proxy_id_from_facts").is_none());
+    assert_eq!(server["max_connections"].as_integer(), Some(16384));
+    assert_eq!(server["header_timeout"].as_str(), Some("1h"));
     assert_eq!(
         server["access_key_file"].as_str(),
         Some(&*format!("{DIR}/etc/access.key"))
@@ -120,6 +123,8 @@ fn only_the_paths_ports_upstream_proxy_id_account_and_budget_change() {
             ("cold_store", "credentials_file"),
             ("server", "proxy_id"),
             ("server", "proxy_id_from_facts"),
+            ("server", "max_connections"),
+            ("server", "header_timeout"),
             ("server", "access_key_file"),
             ("server", "read_only_key_files"),
             ("local_cache", "budget"),
@@ -303,4 +308,56 @@ fn a_file_whose_changed_table_is_not_a_table_is_refused() {
     let (text, _) = derived(&without).unwrap();
     let started: Table = text.parse().unwrap();
     assert!(started["interface"][2]["params"].get("nfs").is_none());
+}
+
+/// Asserts that the node file with another mount point has it at both the `fs` interface and the
+/// mount provider, every other key as it was, and a layout with that mount point and without the
+/// old one among the directories the check makes; and that a file that is not TOML, or has not
+/// both interfaces, is refused naming it.
+#[test]
+fn a_file_with_another_mount_point_moves_both_interfaces() {
+    let (text, layout) = derived(FARM).unwrap();
+    let point = Path::new("/private/var/empty");
+    let (moved, moved_layout) = with_mount_point(&text, &layout, point).unwrap();
+    let mut file: Table = moved.parse().unwrap();
+    let mut was: Table = text.parse().unwrap();
+    for n in 1..3 {
+        assert_eq!(
+            file["interface"][n]["params"]["mountpoint"].as_str(),
+            Some("/private/var/empty")
+        );
+        let params = |table: &mut Table| {
+            table["interface"][n]["params"]
+                .as_table_mut()
+                .unwrap()
+                .remove("mountpoint")
+        };
+        params(&mut file);
+        params(&mut was);
+    }
+    assert_eq!(file, was);
+    assert_eq!(
+        moved_layout,
+        Layout {
+            mountpoint: point.to_owned(),
+            dirs: layout.dirs[1..].to_vec(),
+            ..layout.clone()
+        }
+    );
+
+    assert_eq!(
+        with_mount_point("[[x", &layout, point).unwrap_err(),
+        "the node file is not TOML: unclosed array table, expected `]]`"
+    );
+    let without = "[[interface]]\ntype = \"fs\"\n[interface.params]\nmountpoint = \"/m\"\n[[interface]]\ntype = \"s3\"\n";
+    assert_eq!(
+        with_mount_point(without, &layout, point).unwrap_err(),
+        "the node file has no [[interface]] of type \"fs\" and \"mount-provider\" with params"
+    );
+    // A mount provider with no params is not moved, so the file has one interface moved.
+    let bare = "[[interface]]\ntype = \"fs\"\n[interface.params]\nmountpoint = \"/m\"\n[[interface]]\ntype = \"mount-provider\"\n";
+    assert_eq!(
+        with_mount_point(bare, &layout, point).unwrap_err(),
+        "the node file has no [[interface]] of type \"fs\" and \"mount-provider\" with params"
+    );
 }

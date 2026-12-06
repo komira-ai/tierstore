@@ -234,7 +234,7 @@ The node's configuration file, which has an `[[interface]]` with `type = "fs"` (
 
 ## tierstore gc
 
-Garbage collection of a build node's cache directory
+Garbage collection of a cache node's cache directory
 
 ```text
 Usage: tierstore gc <COMMAND>
@@ -252,37 +252,11 @@ Usage: tierstore gc legacy [OPTIONS] --config <CONFIG>
 
 Required.
 
-The configuration file of the build node, whose `[local_cache]` names the directory
+The configuration file of the cache node, whose `[local_cache]` names the directory
 
 ### `--apply`
 
 Remove the files; without it the verb says what it would remove and writes nothing
-
-## tierstore mcp
-
-A Model Context Protocol server of the node's mount provider
-
-```text
-Usage: tierstore mcp <COMMAND>
-```
-
-## tierstore mcp stdio
-
-Serve MCP on standard input and output, one JSON-RPC message per line, until the input ends
-
-```text
-Usage: tierstore mcp stdio [OPTIONS] --socket <SOCKET>
-```
-
-### `--socket <SOCKET>`
-
-Required.
-
-The mount provider's Unix socket: the `socket` of the node's `[[interface]]` with `type = "mount-provider"`
-
-### `--allow-writes`
-
-Offer the tools of the methods that change the provider's state (`Prepare`, `Release`, `Sweep`) too; without it only those that change nothing (`Mount`)
 
 ## tierstore update-hook
 

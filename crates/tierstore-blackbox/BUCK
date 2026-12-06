@@ -1,15 +1,18 @@
 load("@buildrules//rules/blackbox:defs.bzl", "blackbox_test")
 load("//:buildrules.bzl", "cargo_package")
-load("@buildrules//rules/core:pinned_file.bzl", "pinned_file")
 load(":blackbox.bzl", "bench_deb", "blackbox_driver", "release_file")
-load(":skill.bzl", "skill_check", "tierstore_bin")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
-# declared: the farm's Mac node file, which the tests of `tierstore-mac-check` (src/mac) install.
+# declared: the farm's Mac node file, which the tests of `tierstore-mac-check` (src/mac) install;
+# the farm's Linux build node file and the list of the farm's files, which the driver runs its
+# node on (src/farm.rs); and the update check's trees, which src/tree.rs holds its own to.
 cargo_package(
     path = ".",
     extra_srcs = [
+        "//crates/tierstore:src/server/provider/check",
+        "//crates/tierstore:tests/live_configs/linux-build-node.toml",
         "//crates/tierstore:tests/live_configs/mac-build-node.toml",
+        "//crates/tierstore:tests/live_configs/sources.sha256",
     ],
 )
 
@@ -65,6 +68,26 @@ blackbox_test(
     driver = ":bench_driver",
 )
 
+# The driver of `:heap_bench`: the bench's two programs, run with `--pass heap` (the root the runner appends comes after the flags).
+blackbox_driver(
+    name = "heap_bench_driver",
+    bins = ":release",
+    programs = ["tierstore-bench", "fake-s3"],
+    main = "tierstore-bench",
+    flags = ["--pass", "heap"],
+)
+
+# The heap bench on the farm (README.md, "The heap bench"): the node built from this commit, a warm cache read again and again in waves of readers (24 minutes
+# by default) with the node's `RssAnon` printed as `HEAP` lines, to see whether it ratchets from wave to wave as the allocator keeps what the reads freed.
+# Run by hand with `buck2 test //crates/tierstore-blackbox:heap_bench`; not scheduled and in no workflow (it has no labels), and it judges no number: it passes
+# when every request was answered right.
+blackbox_test(
+    name = "heap_bench",
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [":tierstore_node_deb"],
+    driver = ":heap_bench_driver",
+)
+
 # The driver of `:switch`: the same two programs, the one case `switch` (`--case switch`, then the root the runner appends).
 blackbox_driver(
     name = "switch_driver",
@@ -97,6 +120,43 @@ blackbox_test(
     driver = ":switch_driver",
 )
 
+# The driver of `:contract`: the same two programs, the cases of the mount provider's contract (README.md, "The contract cases").
+blackbox_driver(
+    name = "contract_driver",
+    bins = ":bin",
+    cases = [
+        "node-file",
+        "presentation",
+        "release-burst",
+        "restart-held",
+        "t3-stall",
+    ],
+)
+
+# The mount provider's contract as the farm's job agent holds it (README.md, "The contract cases"): the released binary on the farm's own Linux build
+# node file over a stand-in S3 cold store, the update check's trees served without a request of the cold store and trees with and without a sidecar
+# read byte-exact (`node-file`); the documented path of a source and a stand-in job of uid 1000 that sees its tree and put directory as its own and
+# commits to the cold store (`presentation`); the bounded gauges within their limits while the cold store stalls (`t3-stall`); a burst served after
+# the Releases of `max_placements` held mounts (`release-burst`); and mounts held across a restart and a crash (`restart-held`). Every case mounts,
+# so the job needs /dev/fuse (`devices = ["fuse"]`), which the farm does not yet pass to a job (as `:switch`): until it does this target waits on
+# the farm and is red there for that reason alone, and it is in no workflow. Its pin is the latest release's .deb (v0.3.244); a release passes its
+# own package with `-c blackbox.tierstore_url=... -c blackbox.tierstore_sha256=... -c blackbox.tierstore_size=...`.
+blackbox_test(
+    name = "contract",
+    # The farm's one base image, as `released` has it.
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [
+        {
+            "url": "https://github.com/komira-ai/tierstore/releases/download/v0.3.244/tierstore_0.3.244_amd64.deb",
+            "sha256": "e69e8efbfef8c461aa5cf9be2721140871bd6e509b4384d0c73bf5be79ff4fea",
+            "size": 9385434,
+            "candidate": "tierstore",
+        },
+    ],
+    devices = ["fuse"],
+    driver = ":contract_driver",
+)
+
 # The release's macOS build as a black-box test on a farm Mac (`buck2 test`; README.md, "The Mac check"): the release's macOS tarball (`tierstore`)
 # and the archive of the check (`tierstore-mac-check/tierstore-mac-check`) put onto a fresh root in the job's directory, and the check run from
 # it with that root, as the job's account (not root), with Unix sockets and mounts below the job's directory. release.yml's `check-mac` runs it
@@ -115,6 +175,37 @@ blackbox_test(
     driver_in_package = "tierstore-mac-check/tierstore-mac-check",
 )
 
+# The release's update of a Mac as hostkeeper's daemon does it (`tierstore-mac-check update`; README.md, "The Mac update check"): the previous release's .pkg
+# (v0.3.244, pinned) installed through `installer`, its job booted in, and the release's own update-hook steps run as launchd jobs of the system domain with
+# the manifest the release published, a node reading through its mount at every look. The check's own archive, the release's `.pkg` and its hostkeeper manifest
+# come from `-c blackbox.tierstore_mac_check_macos_url=...`, `-c blackbox.tierstore_macos_pkg_url=...` and `-c blackbox.tierstore_macos_pkg_manifest_url=...` (and the
+# `_sha256` and `_size` of each), as `released_macos_arm64`'s files do. The test is incompatible, and in no workflow (it has no labels), until the farm offers
+# what it needs, which it does not yet:
+# - a Mac job that runs as root (`installer`, `launchctl bootstrap system`, a node file at `/usr/local/tierstore/etc` and the mount below `/private/var`), in the
+#   system launchd domain, on a Mac whose own tierstore is not in service (the check refuses to run on a loaded `system/tierstore` or `system/tierstore-fs`, or with a node's files there), whose privacy profile gives
+#   the job Full Disk Access and the launchd jobs it starts none, as the farm's Macs have (the check's step jobs meet the Mac as hostkeeper's meet it);
+# - the two `.pkg` files and the manifest put onto the root as the files they are (`update/previous.pkg`, `update/candidate.pkg`, `update/manifest.json`), not
+#   unpacked as an archive; and
+# - the driver's first argument `update`: the runner appends the root alone.
+# `:waiting_on_mac_root_jobs_package` is the marker of that: take it and the lines it stands for out of `packages` when the farm has them.
+blackbox_test(
+    name = "update_macos_arm64",
+    platform = "macos-arm64",
+    access = ["loopback", "mount"],
+    packages = [
+        ":tierstore_mac_check_macos",
+        {
+            "url": "https://github.com/komira-ai/tierstore/releases/download/v0.3.244/tierstore-0.3.244-macos-arm64.pkg",
+            "sha256": "f59b38ad6944fcf54c9fa07a00f7be5e0e2a06aab81001e17b7977521880615b",
+            "size": 9634521,
+        },
+        ":tierstore_macos_pkg",
+        ":tierstore_macos_pkg_manifest",
+        ":waiting_on_mac_root_jobs_package",
+    ],
+    driver_in_package = "tierstore-mac-check/tierstore-mac-check",
+)
+
 # The release's `tierstore-<commit>-macos-arm64.tar.gz`: `tierstore` and `THIRD-PARTY-LICENSES.txt` at its top.
 release_file(
     name = "tierstore_macos",
@@ -129,6 +220,20 @@ release_file(
     waiting = ":waiting_on_release_keys",
 )
 
+# The release's `tierstore-<version>-macos-arm64.pkg`: the package `update_macos_arm64` activates and whose update-hook it runs.
+release_file(
+    name = "tierstore_macos_pkg",
+    candidate = "tierstore_macos_pkg",
+    waiting = ":waiting_on_release_keys",
+)
+
+# The hostkeeper manifest of that package (`cargo xtask release macos-pkg` writes it beside the package): its hook's command, the bounds of its steps and its params.
+release_file(
+    name = "tierstore_macos_pkg_manifest",
+    candidate = "tierstore_macos_pkg_manifest",
+    waiting = ":waiting_on_release_keys",
+)
+
 # The constraint no platform has, which a `release_file` without its keys requires.
 constraint_setting(name = "release_keys")
 
@@ -137,33 +242,19 @@ constraint_value(
     constraint_setting = ":release_keys",
 )
 
-# The check of the agent skill (`.agents/skills/tierstore/SKILL.md`): its script, verify.sh, run with busybox against the `tierstore` this tree
-# builds, on the farm like every action (skill.bzl). It starts a storage node and a build node on loopback ports the system picks, puts and gets
-# through the S3 front with curl, reads `/metricz`, checks the refusals the skill lists and asks `tierstore mcp stdio` for its tools; it fails at
-# the first answer that is not the skill's. Run it with `buck2 build //crates/tierstore-blackbox:skill`.
-skill_check(
-    name = "skill",
-    script = "//:skill_verify",
-    tierstore = tierstore_bin(),
-    busybox = ":busybox",
-    curl_archive = ":curl_archive",
+# The constraint no platform has, which `update_macos_arm64` requires until the farm has a Mac job that runs as root (see that test).
+constraint_setting(name = "mac_root_jobs")
+
+constraint_value(
+    name = "waiting_on_mac_root_jobs",
+    constraint_setting = ":mac_root_jobs",
 )
 
-# busybox 1.35.0, static musl, the file buildrules pins for its own actions (the same URL, sha256 and size).
-pinned_file(
-    name = "busybox",
-    url = "https://github.com/komira-ai/buildrules/releases/download/mirror-busybox-1.35.0/busybox",
-    sha256 = "6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348",
-    size_bytes = 1131168,
-    executable = True,
-)
-
-# curl 8.23.0 built as one static musl binary (the curl licence), from the releases of the static-curl project.
-pinned_file(
-    name = "curl_archive",
-    url = "https://github.com/stunnel/static-curl/releases/download/8.23.0-1/curl-linux-x86_64-musl-8.23.0-1.tar.xz",
-    sha256 = "2e0c54ba696afd0df1e899e4344fa63d53d73107f9ac08173314d9be85bc76fd",
-    size_bytes = 4209788,
+# An empty package that requires it: a test that takes it is incompatible.
+filegroup(
+    name = "waiting_on_mac_root_jobs_package",
+    srcs = [],
+    target_compatible_with = [":waiting_on_mac_root_jobs"],
 )
 
 # Read by the tests of tierstore-docgen, which make the generated reference (the crate graph from the

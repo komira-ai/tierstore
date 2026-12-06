@@ -1,4 +1,4 @@
-//! The mount provider of a build node: the `MountProvider` protocol (`tierstore.mount.v1`, in
+//! The mount provider of a cache node: the `MountProvider` protocol (`tierstore.mount.v1`, in
 //! `tierstore-trees-api`, also answered under the name it was first served under,
 //! `jobscheduler.provider.v1`, see `listener.rs`) on a Unix socket, the `mount-provider` interface.
 //! The design is jobscheduler's `docs/design/mount-providers.md`
@@ -9,11 +9,11 @@
 //! job, and the provider makes the source's tree local while the agent readies the container:
 //!
 //! - **`Prepare(source, ref)`** checks the ref, which must be the key of a tree list
-//!   (`cas/l/<64 hex>`, `<id>` the tree id), and answers at once. In the background it reads the
-//!   tree's L2 sidecar `cas/l2/<id>` (`docs/design/fetch-cache-serve.md`, 3.5) through the cache,
-//!   checks it whole and that its version 2 projection hashes to the id, keeps that list as the
-//!   tree of exactly its entries, and places it in the tree store at the path of the source under
-//!   the mount of `tierstore fs` (module `names`). A sidecar of a version it does not read is
+//!   (`<prefix>l/<64 hex>`, `<id>` the tree id), and answers at once. In the background it reads
+//!   the tree's L2 sidecar `<prefix>l2/<id>` (`docs/design/fetch-cache-serve.md`, 3.5) through the
+//!   cache, checks it whole and that its version 2 projection hashes to the id, keeps that list as
+//!   the tree of exactly its entries, and places it in the tree store at the path of the source
+//!   under the mount of `tierstore fs` (module `names`). A sidecar of a version it does not read is
 //!   refused with `ListVersionUnsupported` (`tree list not supported: <reason>`) and counted. A
 //!   tree with no sidecar is placed from the list at the ref, as the release before the sidecar
 //!   placed every tree (version 1, [`parse_tree_list`](crate::parse_tree_list), or version 2,
@@ -30,7 +30,9 @@
 //!   of it (`MountResponse.prepare_ms` and `prepare_steps`, module `timings`; none for a tree this
 //!   process did not place), or `UNAVAILABLE` "not ready" after [`MOUNT_WAIT`], and the agent asks
 //!   again; a ref the provider cannot use (a sidecar refused, no sidecar and no list or a list
-//!   refused, a tree the store refuses) is `FAILED_PRECONDITION` with the reason.
+//!   refused, a tree the store refuses) is `FAILED_PRECONDITION` with the reason. A `Mount` that
+//!   answers the directory renews the placement's lease to `trees.ttl_max` from then, so a source
+//!   mounted again within its lease stays placed, also while idle.
 //! - **`Release(source)`** stops the source's reads and removes its placement at once, ending
 //!   the hold `tierstore fs`'s mount took on it at a lookup, so that it no longer counts toward
 //!   `trees.max_placements`. A tree in the mount's memory keeps serving its open files and
@@ -56,7 +58,7 @@
 //! `tierstore_prepare_seconds` and `tierstore_prepare_step_seconds{step}`
 //! (`local_cache/prepare_times.rs`).
 //!
-//! On a build node with a read path (over an S3 cold store, `[cache]`'s or its local cache's), a
+//! On a cache node with a read path (over an S3 cold store, `[cache]`'s or its local cache's), a
 //! tree placed from its L2 sidecar
 //! is served from it instead of the reads above (module `serving`, `local_cache::served`): its
 //! packs are held (through the mount protocol on Linux, in this process for the NFS front on
@@ -84,8 +86,8 @@
 //! Every call is idempotent by its source. Every read of the store has a bound,
 //! `params.fetch_timeout`; a read that passes it fails that file (an open reads it again) or, for
 //! the sidecar or the list, the preparation, which the next `Mount` starts again. A placement lasts
-//! `trees.ttl_max` from its preparation unless it is released, so a source an agent never released
-//! goes in its turn.
+//! `trees.ttl_max` from its preparation, or from the last `Mount` that answered its directory,
+//! unless it is released, so a source an agent never released goes in its turn.
 
 pub(in crate::server) mod check;
 pub(super) mod config;
@@ -109,6 +111,8 @@ mod check_objects_tests;
 mod check_tests;
 #[cfg(test)]
 mod check_upstream_tests;
+#[cfg(test)]
+mod content_addressed_tests;
 #[cfg(test)]
 mod groups_tests;
 #[cfg(test)]
@@ -141,6 +145,8 @@ mod prepare_turns_tests;
 mod prepare_v2_tests;
 #[cfg(test)]
 mod release_tests;
+#[cfg(test)]
+mod renew_tests;
 #[cfg(test)]
 mod serve_tests;
 #[cfg(all(test, target_os = "linux"))]
@@ -175,6 +181,20 @@ pub(super) const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a `Mount` waits for its tree before it answers "not ready": below the 30 s the contract
 /// gives the call.
 pub(super) const MOUNT_WAIT: Duration = Duration::from_secs(25);
+
+/// How long a call waits for the cache's write role before it answers `UNAVAILABLE`
+/// ([`Provider::writer`]): with [`MOUNT_WAIT`], below the 30 s the contract gives a `Mount`.
+pub(super) const WRITER_WAIT: Duration = Duration::from_secs(4);
+
+/// What a call of an instance that handed the node over to its successor is answered
+/// (`UNAVAILABLE`), at once.
+pub(super) const HANDED_OVER: &str =
+    "this instance handed the node over to the one that took over; ask again";
+
+/// What a call is answered (`UNAVAILABLE`) when the cache did not take the write role within
+/// [`WRITER_WAIT`].
+pub(super) const NO_WRITER: &str =
+    "the cache is being handed over and has not taken the write role yet; ask again";
 
 /// What a `Mount` of a source this process holds nothing of, and finds no placement of, is
 /// answered (`UNAVAILABLE`): after a `Release`, the proof that the source's placement is gone.

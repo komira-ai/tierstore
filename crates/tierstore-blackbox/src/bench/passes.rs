@@ -48,7 +48,7 @@ impl Arm {
 }
 
 /// An object of the upstream: its key and the seed of its bytes.
-type Seeded = (ObjectKey, u64);
+pub(super) type Seeded = (ObjectKey, u64);
 
 /// What the passes run against.
 pub(super) struct Targets {
@@ -71,7 +71,7 @@ impl Targets {
 
     /// Writes the `count` objects `cas/bench/<kind>/<i>` straight into the upstream: they and
     /// their seeds.
-    async fn seed(&self, kind: &str, count: u32) -> Result<Vec<Seeded>, String> {
+    pub(super) async fn seed(&self, kind: &str, count: u32) -> Result<Vec<Seeded>, String> {
         let mut seeded = Vec::new();
         for i in 0..count {
             let name = format!("cas/bench/{kind}/{i}");
@@ -203,7 +203,7 @@ async fn round(
 
 /// The outcome of the task or thread `work`, or that it `what` ended without one (it panicked or
 /// was cancelled).
-async fn joined<T>(
+pub(super) async fn joined<T>(
     work: tokio::task::JoinHandle<Result<T, String>>,
     what: &str,
 ) -> Result<T, String> {
@@ -378,7 +378,7 @@ async fn sampled(
 }
 
 /// Writes each of `lines` to `out`.
-fn emit(out: &mut impl Write, lines: &[String]) -> Result<(), String> {
+pub(super) fn emit(out: &mut impl Write, lines: &[String]) -> Result<(), String> {
     for line in lines {
         writeln!(out, "{line}").map_err(|why| format!("the report: {why}"))?;
     }

@@ -1,7 +1,7 @@
 //! The quantities of 4.3 (section 14 row "Budget: floor, share, ceiling and bytes in flight equal
 //! the table of 4.3 for (D, N, s*, P) and are recomputed when P changes; share is at least one
 //! part at every P"), for both deployment profiles of section 21, with and without the
-//! jobscheduler's hint.
+//! a scheduler's hint.
 //!
 //! Catches:
 //! - a share, floor, ceiling or bytes-in-flight figure that differs from the table;
@@ -135,7 +135,7 @@ fn the_demand_reserve_is_a_quarter_of_the_ceiling_and_at_least_one_part() {
 }
 
 #[test]
-fn the_jobscheduler_hint_divides_the_share_while_fresh() {
+fn the_hint_of_active_clients_divides_the_share_while_fresh() {
     let rig = Rig::later();
     assert_eq!(rig.budget.quantities().clients_active, 31, "no hint: N");
     rig.observe(Observation::ClientsActive(10));

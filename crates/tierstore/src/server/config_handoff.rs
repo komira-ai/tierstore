@@ -7,12 +7,12 @@
 //! has): the socket is then [`DEFAULT_SOCKET_NAME`] in it, so that a node's file need not name it.
 //! With neither the start binds its sockets itself and makes no control socket, as it did before
 //! the keys existed. Every shape of node reads them: a storage
-//! node serves through [`run_handing`](super::cli::run_handing), and a build node and a storage
+//! node serves through [`run_handing`](super::cli::run_handing), and a cache node and a storage
 //! node with `[local_cache]` get their sockets through the same hand-off (`bind_fronts`). A build
 //! node has no `hot_store.lock_file`, so only the other checks apply to it. The keys are in
 //! `[server]`, a table that the releases before them read and warn of the keys they do not know
 //! (see `config_unknown`), so a storage node's file with these keys still starts on a release
-//! that predates them, without a hand-off; v0.3.47 refuses them on a build node and on a storage
+//! that predates them, without a hand-off; v0.3.47 refuses them on a cache node and on a storage
 //! node with `[local_cache]`.
 
 use std::path::Path;
@@ -93,7 +93,7 @@ pub(super) fn handoff_of(
     }))
 }
 
-/// Refuses a build node's cache directory that holds the control socket of `handoff` (a storage
+/// Refuses a cache node's cache directory that holds the control socket of `handoff` (a storage
 /// node with `[local_cache]` refuses it with its other files, in `config_combined`): the cache's
 /// files are not a place for it, and the offer replaces the file at its path, which could be the
 /// directory's `.lock`.

@@ -77,10 +77,10 @@ fn a_start_and_a_check_make_the_proxy_id_from_the_prefix_and_the_host_id_of_the_
     );
 }
 
-/// Asserts that a build node's file (the shape `[local_cache]` and `[cold_store]` make) takes its
+/// Asserts that a cache node's file (the shape `[local_cache]` and `[cold_store]` make) takes its
 /// id from the facts file too, and that an empty prefix makes the host id the id.
 #[test]
-fn a_build_nodes_file_takes_its_proxy_id_from_the_facts_file_and_the_prefix_may_be_empty() {
+fn a_cache_nodes_file_takes_its_proxy_id_from_the_facts_file_and_the_prefix_may_be_empty() {
     let dir = TestDir::under(std::env::temp_dir(), "tierstore-facts-cache");
     let facts = dir.path().join("facts.json");
     std::fs::write(&facts, r#"{"schema":1,"host_id":"mac-7"}"#).unwrap();

@@ -1,4 +1,4 @@
-//! The budget of a build node (`docs/design/fetch-cache-serve.md`, 4.3), the implementation of
+//! The budget of a cache node (`docs/design/fetch-cache-serve.md`, 4.3), the implementation of
 //! the frozen [`tierstore_fetch_api::budget::Budget`] (section 18, row T4).
 //!
 //! The budget is flow control against what each device and each storage node advertise, not a
@@ -18,7 +18,7 @@
 //! A degraded read is charged `k` parts against the ceiling and its node and one permit on each
 //! source drive. The demand reserve (`max(1 part, 25%)` of the ceiling) is held back from
 //! `prepare` and `background`, and one permit of a drive is held for `demand` while demand waits
-//! for it. The jobscheduler's hint of active clients (`Observation::ClientsActive`) divides the
+//! for it. The hint of active clients a scheduler sends (`Observation::ClientsActive`) divides the
 //! share while it is fresh (10 s); without it the share divides by `N`.
 //!
 //! A client sends no pings: every signal arrives on an answer to a request it made, and a device

@@ -31,6 +31,7 @@ tierstore_model["tierstore-model"]
 tierstore_mount_client["tierstore-mount-client"]
 tierstore_mount_server["tierstore-mount-server"]
 tierstore_node["tierstore-node"]
+tierstore_outbox_index["tierstore-outbox-index"]
 tierstore_plan["tierstore-plan"]
 tierstore_store_api["tierstore-store-api"]
 tierstore_testkit["tierstore-testkit"]
@@ -176,7 +177,7 @@ A library and binary in `crates/tierstore-blackbox`.
 
 ## tierstore-budget
 
-The budget of a build node (`docs/design/fetch-cache-serve.md`, 4.3), the implementation of the frozen `tierstore_fetch_api::budget::Budget` (section 18, row T4).
+The budget of a cache node (`docs/design/fetch-cache-serve.md`, 4.3), the implementation of the frozen `tierstore_fetch_api::budget::Budget` (section 18, row T4).
 
 A library in `crates/tierstore-budget`.
 
@@ -216,7 +217,7 @@ A library in `crates/tierstore-evict`.
 
 ## tierstore-fetch
 
-The fetch engine of a build node (`docs/design/fetch-cache-serve.md`, section 4), the implementation of the frozen `tierstore_fetch_api::engine::Engine` (section 18, row T3).
+The fetch engine of a cache node (`docs/design/fetch-cache-serve.md`, section 4), the implementation of the frozen `tierstore_fetch_api::engine::Engine` (section 18, row T3).
 
 A library in `crates/tierstore-fetch`.
 
@@ -226,7 +227,7 @@ A library in `crates/tierstore-fetch`.
 
 ## tierstore-fetch-api
 
-The interfaces of the read path on a build node, as sections 2 to 9 of `docs/design/fetch-cache-serve.md` (revision 7) state them, frozen by the interface-freeze change (section 18, row T-I), with in-tree fakes so every task of section 18 can run against them before the real implementations land.
+The interfaces of the read path on a cache node, as sections 2 to 9 of `docs/design/fetch-cache-serve.md` (revision 7) state them, frozen by the interface-freeze change (section 18, row T-I), with in-tree fakes so every task of section 18 can run against them before the real implementations land.
 
 A library in `crates/tierstore-fetch-api`.
 
@@ -256,7 +257,7 @@ A library in `crates/tierstore-harness`.
 
 ## tierstore-hashpool
 
-The hash pool of the read path on a build node (`docs/design/fetch-cache-serve.md`, 3.3 and 4.7; task T2 of section 18): the implementation of `Verifier` that every fill and every `recheck` cell is verified by.
+The hash pool of the read path on a cache node (`docs/design/fetch-cache-serve.md`, 3.3 and 4.7; task T2 of section 18): the implementation of `Verifier` that every fill and every `recheck` cell is verified by.
 
 A library in `crates/tierstore-hashpool`.
 
@@ -346,11 +347,21 @@ A library in `crates/tierstore-mount-server`.
 
 ## tierstore-node
 
-The `tierstore` node with the `server` feature on (Cargo.toml says why this crate exists): forwards to the entry point of `crates/tierstore`.
+The `tierstore` node with the `server` feature on (Cargo.toml says why this crate exists): forwards to the entry point of `crates/tierstore`, with its global allocator (`tierstore::server::heap`).
 
 A binary in `crates/tierstore-node`.
 
 - Depends on: `tierstore`
+- Its tests also depend on: none
+- Used by: none
+
+## tierstore-outbox-index
+
+The write-behind outbox's index (`docs/design/ack-levels.md`, sections 6.3 and 7.3; slice 2 of section 16): the outbox's records that have not passed, in memory and ordered by key, with tombstones, the `max_records` bound, and which lane files are freed and which are compacted.
+
+A library in `crates/tierstore-outbox-index`.
+
+- Depends on: none
 - Its tests also depend on: none
 - Used by: none
 

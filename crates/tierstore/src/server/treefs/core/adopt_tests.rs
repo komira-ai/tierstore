@@ -258,7 +258,7 @@ async fn a_foreign_handle_of_a_placed_file_is_made_again_as_its_span() {
 /// Asserts that the process that takes the mount over reads a file the process before it opened,
 /// under a placement made after the successor's tree store was opened, as soon as its cache takes
 /// the write role it was handed: the read is the file's bytes, not `EIO`. The successor reaches
-/// its own cache and tree store in process, as the one process of a build node does; its store
+/// its own cache and tree store in process, as the one process of a cache node does; its store
 /// read the directory at its start, before the placement was made, while the cache was read-only.
 /// It would catch a successor that answers such a read from the store as it read it at its start
 /// until its loop reads the directory again, which is how the jobs that mapped their input files
@@ -298,7 +298,10 @@ async fn a_file_opened_before_the_hand_over_under_a_newer_placement_is_read_by_t
     let read = tokio::task::spawn_blocking(move || next.read_open(ino, fh, 0, u32::MAX))
         .await
         .unwrap();
-    assert_eq!(read, Ok(live.bench.pack.content(1).to_vec()));
+    assert_eq!(
+        read.map(|bytes| bytes.to_vec()),
+        Ok(live.bench.pack.content(1).to_vec())
+    );
 }
 
 /// Asserts that the handles of the other kinds of member of a placed tree that an earlier process
@@ -326,7 +329,7 @@ async fn a_foreign_handle_of_a_placed_empty_file_or_link_is_as_for_a_manifest_tr
     })
     .await
     .unwrap();
-    assert_eq!(empty, Ok(Vec::new()));
+    assert_eq!(empty.map(|bytes| bytes.to_vec()), Ok(Vec::new()));
     assert_eq!(linked, Err(Errno::Inval));
 }
 

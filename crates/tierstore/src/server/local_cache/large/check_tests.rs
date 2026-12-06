@@ -1,4 +1,4 @@
-//! What the read path of a build node needs of the file system before it starts
+//! What the read path of a cache node needs of the file system before it starts
 //! ([`stack::check`]), which `--check-config` checks too: `packs-v2/` can be made and written
 //! under `cache.root` (or `local_cache.path` without `[cache]`), and the budgets fit the file
 //! system, summed when `local_cache.path` shares it with a `[cache]` budget, and not judged again
@@ -15,7 +15,7 @@ use tracing::Level;
 use tracing::subscriber::with_default;
 
 use super::stack::{self, budgets};
-use super::testing::{build_node_file, cache_settings};
+use super::testing::{cache_node_file, cache_settings};
 use crate::server::boot_source::BootSource;
 use crate::server::build_info::stderr_log::LineLog;
 use crate::server::cli::checked;
@@ -50,10 +50,10 @@ impl Write for Stderr {
     }
 }
 
-/// The settings of a build node under `dir` whose `[cache]` root is `root`, with `budget`.
+/// The settings of a cache node under `dir` whose `[cache]` root is `root`, with `budget`.
 fn node(dir: &TestDir, root: &Path, budget: &str) -> CacheSettings {
     let table = format!("root = \"{}\"\nbudget = \"{budget}\"", root.display());
-    cache_settings(&build_node_file(
+    cache_settings(&cache_node_file(
         dir.path(),
         "http://192.0.2.1:9000",
         &table,
@@ -160,7 +160,7 @@ fn budgets_on_one_file_system_that_do_not_fit_it_are_refused() {
     stack::check(&fits, &farm).unwrap();
 }
 
-/// Asserts that a build node without `[cache]` has one budget, which its read path shares with the
+/// Asserts that a cache node without `[cache]` has one budget, which its read path shares with the
 /// local cache: with the farm's 185 GiB of `local_cache.budget` on one file system of 210 GiB
 /// (where a `[cache]` of 185 GiB beside it is refused, above), the check passes and says nothing,
 /// for the local cache's start judges that one budget against the file system; and that
@@ -169,7 +169,7 @@ fn budgets_on_one_file_system_that_do_not_fit_it_are_refused() {
 #[test]
 fn one_budget_shared_with_the_local_cache_is_not_summed() {
     let dir = TestDir::under(std::env::temp_dir(), "tscheck-shared");
-    let mut settings = cache_settings(&build_node_file(dir.path(), "http://192.0.2.1:9000", ""));
+    let mut settings = cache_settings(&cache_node_file(dir.path(), "http://192.0.2.1:9000", ""));
     settings.cache.budget = 185 * GIB;
     let read = settings.read_path.clone().unwrap();
     assert!(read.shared);

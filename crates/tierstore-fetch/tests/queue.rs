@@ -1,13 +1,13 @@
-//! Proves the queue of one class (design 4.5): deficit round robin across jobs with a quantum in
-//! bytes, oldest job first, `(rank, offset)` order within a job, replacing a fill's items, and
+//! Proves the queue of one class (design 4.5): deficit round robin across clients with a quantum in
+//! bytes, oldest client first, `(rank, offset)` order within a client, replacing a fill's items, and
 //! the active-pack window.
 //!
-//! Catches: jobs that do not alternate at equal size; a quantum counted in items instead of
-//! bytes; an item larger than the quantum that is never picked; a newer job picked before the
+//! Catches: clients that do not alternate at equal size; a quantum counted in items instead of
+//! bytes; an item larger than the quantum that is never picked; a newer client picked before the
 //! oldest; a higher rank or a lower offset picked out of order; stale items of a replaced fill
 //! still picked; a window that lets a fourth fill start, that blocks the items of active fills,
-//! that does not reopen on deactivate, or that blocks when unbounded; a blocked job that stalls
-//! the other jobs; a pick that spins forever on a zero quantum.
+//! that does not reopen on deactivate, or that blocks when unbounded; a blocked client that stalls
+//! the other clients; a pick that spins forever on a zero quantum.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,14 +16,14 @@
 )]
 
 use tierstore_fetch::queue::{ClassQueue, ItemRef, Queued};
-use tierstore_fetch_api::ids::{JobId, Rank};
+use tierstore_fetch_api::ids::{ClientId, Rank};
 
-const A: JobId = JobId(1);
-const B: JobId = JobId(2);
+const A: ClientId = ClientId(1);
+const B: ClientId = ClientId(2);
 
-fn item(job: JobId, rank: u32, offset: u64, size: u64, fill: u64, n: u64) -> Queued {
+fn item(client: ClientId, rank: u32, offset: u64, size: u64, fill: u64, n: u64) -> Queued {
     Queued {
-        job,
+        client,
         rank: Rank(rank),
         offset,
         size,
@@ -31,48 +31,48 @@ fn item(job: JobId, rank: u32, offset: u64, size: u64, fill: u64, n: u64) -> Que
     }
 }
 
-/// Items `0..count` of `fill` for `job`, all of `size` bytes, at rank 0, offsets in item order.
-fn items(job: JobId, fill: u64, count: u64, size: u64) -> Vec<Queued> {
+/// Items `0..count` of `fill` for `client`, all of `size` bytes, at rank 0, offsets in item order.
+fn items(client: ClientId, fill: u64, count: u64, size: u64) -> Vec<Queued> {
     (0..count)
-        .map(|n| item(job, 0, n * 100, size, fill, n))
+        .map(|n| item(client, 0, n * 100, size, fill, n))
         .collect()
 }
 
-/// Picks until nothing is left; each pick as (job, fill, item).
+/// Picks until nothing is left; each pick as (client, fill, item).
 fn drain(q: &mut ClassQueue, quantum: u64) -> Vec<(u64, u64, u64)> {
     let mut out = Vec::new();
     while let Some(p) = q.pick(quantum) {
-        out.push((p.job.0, p.what.fill, p.what.item));
+        out.push((p.client.0, p.what.fill, p.what.item));
     }
     out
 }
 
-fn jobs_of(picks: &[(u64, u64, u64)]) -> Vec<u64> {
+fn clients_of(picks: &[(u64, u64, u64)]) -> Vec<u64> {
     picks.iter().map(|p| p.0).collect()
 }
 
-/// Two jobs with equal-size items at equal rank alternate A, B, A, B.
+/// Two clients with equal-size items at equal rank alternate A, B, A, B.
 #[test]
-fn two_jobs_with_equal_items_alternate() {
+fn two_clients_with_equal_items_alternate() {
     let mut q = ClassQueue::new(usize::MAX);
     q.set_fill(1, &items(A, 1, 3, 4));
     q.set_fill(2, &items(B, 2, 3, 4));
     let picks = drain(&mut q, 4);
-    assert_eq!(jobs_of(&picks), vec![1, 2, 1, 2, 1, 2]);
+    assert_eq!(clients_of(&picks), vec![1, 2, 1, 2, 1, 2]);
     assert!(q.is_empty());
 }
 
-/// The quantum is in bytes: a job with items of a quarter of the quantum gets four picks per turn.
+/// The quantum is in bytes: a client with items of a quarter of the quantum gets four picks per turn.
 #[test]
-fn a_job_with_quarter_quantum_items_gets_four_picks_per_turn() {
+fn a_client_with_quarter_quantum_items_gets_four_picks_per_turn() {
     let mut q = ClassQueue::new(usize::MAX);
     q.set_fill(1, &items(A, 1, 8, 1));
     q.set_fill(2, &items(B, 2, 2, 4));
     let picks = drain(&mut q, 4);
-    assert_eq!(jobs_of(&picks), vec![1, 1, 1, 1, 2, 1, 1, 1, 1, 2]);
+    assert_eq!(clients_of(&picks), vec![1, 1, 1, 1, 2, 1, 1, 1, 1, 2]);
 }
 
-/// An item larger than the quantum is picked after enough rounds, and a small item of another job
+/// An item larger than the quantum is picked after enough rounds, and a small item of another client
 /// goes first meanwhile.
 #[test]
 fn an_item_larger_than_the_quantum_is_picked_after_enough_rounds() {
@@ -83,14 +83,14 @@ fn an_item_larger_than_the_quantum_is_picked_after_enough_rounds() {
     assert_eq!(picks, vec![(2, 2, 0), (1, 1, 0)]);
 }
 
-/// A lone job's item larger than the quantum is still returned by one pick.
+/// A lone client's item larger than the quantum is still returned by one pick.
 #[test]
 fn a_lone_item_larger_than_the_quantum_is_picked() {
     let mut q = ClassQueue::new(usize::MAX);
     q.set_fill(1, &items(A, 1, 1, 1000));
     let got = q.pick(3).unwrap();
     assert_eq!(
-        (got.job, got.size, got.what),
+        (got.client, got.size, got.what),
         (A, 1000, ItemRef { fill: 1, item: 0 })
     );
     assert!(q.is_empty());
@@ -104,31 +104,31 @@ fn a_zero_quantum_still_picks() {
     assert_eq!(q.pick(0).unwrap().what, ItemRef { fill: 1, item: 0 });
 }
 
-/// The job that queued first is picked first, whatever the job ids.
+/// The client that queued first is picked first, whatever the client ids.
 #[test]
-fn the_oldest_job_is_picked_first_on_a_tie() {
+fn the_oldest_client_is_picked_first_on_a_tie() {
     let mut q = ClassQueue::new(usize::MAX);
-    q.set_fill(1, &items(JobId(9), 1, 1, 4));
-    q.set_fill(2, &items(JobId(1), 2, 1, 4));
-    assert_eq!(q.pick(100).unwrap().job, JobId(9));
-    assert_eq!(q.pick(100).unwrap().job, JobId(1));
+    q.set_fill(1, &items(ClientId(9), 1, 1, 4));
+    q.set_fill(2, &items(ClientId(1), 2, 1, 4));
+    assert_eq!(q.pick(100).unwrap().client, ClientId(9));
+    assert_eq!(q.pick(100).unwrap().client, ClientId(1));
 }
 
-/// A job that emptied and came back joins at the back of the round.
+/// A client that emptied and came back joins at the back of the round.
 #[test]
-fn a_job_that_comes_back_joins_behind_the_others() {
+fn a_client_that_comes_back_joins_behind_the_others() {
     let mut q = ClassQueue::new(usize::MAX);
     q.set_fill(1, &items(A, 1, 1, 4));
     q.set_fill(2, &items(B, 2, 1, 4));
     q.set_fill(1, &[]);
     q.set_fill(3, &items(A, 3, 1, 4));
-    assert_eq!(jobs_of(&drain(&mut q, 100)), vec![2, 1]);
+    assert_eq!(clients_of(&drain(&mut q, 100)), vec![2, 1]);
 }
 
-/// Within a job, items go by rank, then by offset: a lower rank of a later offset goes before a
+/// Within a client, items go by rank, then by offset: a lower rank of a later offset goes before a
 /// higher rank.
 #[test]
-fn within_a_job_items_go_by_rank_then_offset() {
+fn within_a_client_items_go_by_rank_then_offset() {
     let mut q = ClassQueue::new(usize::MAX);
     q.set_fill(
         1,
@@ -143,9 +143,9 @@ fn within_a_job_items_go_by_rank_then_offset() {
     assert_eq!(picks, vec![(1, 1, 3), (1, 1, 2), (1, 1, 1), (1, 1, 0)]);
 }
 
-/// Rank and offset order holds across fills of the same job.
+/// Rank and offset order holds across fills of the same client.
 #[test]
-fn within_a_job_the_order_holds_across_fills() {
+fn within_a_client_the_order_holds_across_fills() {
     let mut q = ClassQueue::new(usize::MAX);
     q.set_fill(1, &[item(A, 2, 0, 1, 1, 0)]);
     q.set_fill(2, &[item(A, 1, 0, 1, 2, 0)]);
@@ -162,10 +162,10 @@ fn set_fill_replaces_the_items_of_a_fill() {
     assert_eq!(drain(&mut q, 4), vec![(1, 1, 7)]);
 }
 
-/// Replacing a fill leaves the items of other fills of the same job alone, and may move the fill
-/// to another job.
+/// Replacing a fill leaves the items of other fills of the same client alone, and may move the fill
+/// to another client.
 #[test]
-fn set_fill_leaves_other_fills_and_may_change_the_job() {
+fn set_fill_leaves_other_fills_and_may_change_the_client() {
     let mut q = ClassQueue::new(usize::MAX);
     q.set_fill(1, &items(A, 1, 1, 4));
     q.set_fill(2, &items(A, 2, 1, 4));
@@ -221,9 +221,9 @@ fn items_of_active_fills_are_picked_with_the_window_full() {
     assert_eq!(q.len(), 1);
 }
 
-/// A blocked item of a lower rank does not hold back an eligible item of the same job.
+/// A blocked item of a lower rank does not hold back an eligible item of the same client.
 #[test]
-fn a_blocked_item_does_not_hold_back_an_eligible_item_of_its_job() {
+fn a_blocked_item_does_not_hold_back_an_eligible_item_of_its_client() {
     let mut q = ClassQueue::new(1);
     q.activate(2);
     q.set_fill(4, &[item(A, 0, 0, 4, 4, 0)]);
@@ -231,14 +231,14 @@ fn a_blocked_item_does_not_hold_back_an_eligible_item_of_its_job() {
     assert_eq!(q.pick(4).unwrap().what.fill, 2);
 }
 
-/// A job whose items are all blocked does not hold back another job's items.
+/// A client whose items are all blocked does not hold back another client's items.
 #[test]
-fn a_job_with_only_blocked_items_does_not_hold_back_another_job() {
+fn a_client_with_only_blocked_items_does_not_hold_back_another_client() {
     let mut q = ClassQueue::new(1);
     q.activate(2);
     q.set_fill(4, &items(A, 4, 1, 4));
     q.set_fill(2, &items(B, 2, 1, 4));
-    assert_eq!(q.pick(4).unwrap().job, B);
+    assert_eq!(q.pick(4).unwrap().client, B);
     assert_eq!(q.pick(4), None);
 }
 
@@ -309,7 +309,7 @@ fn an_empty_queue_picks_none() {
     assert!(q.is_empty());
 }
 
-/// len counts the queued items of all jobs and falls with each pick.
+/// len counts the queued items of all clients and falls with each pick.
 #[test]
 fn len_counts_the_queued_items_and_falls_with_each_pick() {
     let mut q = ClassQueue::new(usize::MAX);
@@ -318,6 +318,6 @@ fn len_counts_the_queued_items_and_falls_with_each_pick() {
     assert_eq!(q.len(), 5);
     assert!(!q.is_empty());
     let first = q.pick(4).unwrap();
-    assert_eq!((first.job, first.size), (A, 4));
+    assert_eq!((first.client, first.size), (A, 4));
     assert_eq!(q.len(), 4);
 }

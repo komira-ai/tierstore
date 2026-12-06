@@ -9,7 +9,7 @@ Build machines that read the same files again and again from a shared store. The
 ```diagram
 alt: Clients read from tierstore on the build machine. A read the local cache holds is answered from its disk. On a miss tierstore reads the remote S3-compatible store and the cache keeps a copy. When the cache fills it evicts the least recently used objects.
 node clients 0 1 "Clients" "build jobs"
-node tierstore 1 1 "tierstore" "build node" main
+node tierstore 1 1 "tierstore" "cache node" main
 node cache 2 0.5 "local cache" "disk, LRU" hot
 node store 2 1.5 "S3 store" "MinIO, RustFS" remote
 edge clients tierstore "read"
@@ -42,6 +42,14 @@ credentials_file = "/etc/tierstore-cache/upstream-read.key"
 
 [[policy]]
 prefix = "cas/b/"
+cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
 cache  = true
 ```
 

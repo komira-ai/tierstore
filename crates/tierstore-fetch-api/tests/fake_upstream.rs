@@ -17,7 +17,7 @@
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
 use tierstore_fetch_api::fake::{FakeObject, FakeUpstream, PartScript};
-use tierstore_fetch_api::ids::{ByteRange, Class, JobId, PackKey, Rank};
+use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
     DeviceRef, DriveSignals, DriveState, GetRequest, Located, Location, NotDefinitive,
     PartResponse, Report, Source, SourceKind, Upstream, UpstreamError,
@@ -76,7 +76,7 @@ fn req(offset: u64, len: u64, g: Generation) -> GetRequest {
         range: ByteRange { offset, len },
         generation: g,
         class: Class::Demand,
-        job: JobId(3),
+        client: ClientId(3),
         rank: Rank(4),
     }
 }

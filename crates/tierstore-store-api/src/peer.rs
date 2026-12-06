@@ -121,7 +121,7 @@ pub struct PeerGet {
     pub target: GetTarget,
     /// `Range`: bytes of the file (hot, cold) or of the block (degraded).
     pub range: ByteRange,
-    /// `If-Match`, class, job, rank.
+    /// `If-Match`, class, client, rank.
     pub headers: GetHeaders,
     /// `x-ts-report` about an earlier response of the same range, if any.
     pub report: Option<Report>,

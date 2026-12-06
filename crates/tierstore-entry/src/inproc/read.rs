@@ -9,7 +9,7 @@ use tierstore_fetch_api::cell::{CellByte, CellState};
 use tierstore_fetch_api::clock::Clock;
 use tierstore_fetch_api::engine::{Engine, PackSpec, WaitOutcome};
 use tierstore_fetch_api::entry::{Entry, EntryError, ReaderCounters, StateView};
-use tierstore_fetch_api::ids::{ByteRange, CellRun, JobId, PackId};
+use tierstore_fetch_api::ids::{ByteRange, CellRun, ClientId, PackId};
 use tierstore_fetch_api::page::{CELL_SHIFT, groups_of};
 
 use super::InProcEntry;
@@ -163,7 +163,7 @@ pub async fn read(
     clock: &dyn Clock,
     offset: u64,
     len: usize,
-    job: JobId,
+    client: ClientId,
 ) -> Result<Vec<u8>, ReadError> {
     let pack = entry.pack();
     let mut buf = vec![0u8; len];
@@ -191,7 +191,7 @@ pub async fn read(
             offset,
             len: len as u64,
         };
-        match engine.wait(spec, range, job).await {
+        match engine.wait(spec, range, client).await {
             WaitOutcome::Ready => {}
             WaitOutcome::Eio { cell } => {
                 return Err(ReadError::Eio {

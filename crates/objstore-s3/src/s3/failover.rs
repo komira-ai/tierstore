@@ -7,9 +7,12 @@ use std::future::Future;
 use std::sync::Arc;
 
 use reqwest::Response;
+use tokio::time::Instant;
 
 use super::credentials::Keys;
 use super::endpoint::Target;
+use super::express::Scheme;
+use super::timed::RequestOp;
 use super::{Conn, Failed};
 use crate::ObjectStoreError;
 
@@ -25,10 +28,13 @@ impl Conn {
     /// last in turn. With one endpoint the next send after a failed connect is to the same
     /// address on a new connection, and a stall is the error. The keys are had again for each
     /// send, so a send never signs with keys that expired; when none can be had, nothing is
-    /// sent and the error is [`ObjectStoreError::Credentials`]. An answer, of any status, also
-    /// begins a pass over the aborts that failed (`cleanup.rs`).
+    /// sent and the error is [`ObjectStoreError::Credentials`] (for a directory bucket, the error
+    /// of the CreateSession that failed last, `express.rs`). An answer, of any status, also
+    /// begins a pass over the aborts that failed (`cleanup.rs`). Each send's time is counted
+    /// under `op` (`timed.rs`).
     pub(super) async fn failing_over<F, Fut>(
         &self,
+        op: RequestOp,
         idempotent: bool,
         attempt: F,
     ) -> Result<Response, ObjectStoreError>
@@ -36,7 +42,7 @@ impl Conn {
         F: FnMut(Arc<Keys>, &Target) -> Fut,
         Fut: Future<Output = Result<Response, Failed>>,
     {
-        self.failing_over_marked(idempotent, attempt)
+        self.failing_over_marked(op, idempotent, attempt)
             .await
             .map_err(|failed| failed.error)
     }
@@ -46,6 +52,24 @@ impl Conn {
     /// for want of keys.
     pub(super) async fn failing_over_marked<F, Fut>(
         &self,
+        op: RequestOp,
+        idempotent: bool,
+        attempt: F,
+    ) -> Result<Response, Failed>
+    where
+        F: FnMut(Arc<Keys>, &Target) -> Fut,
+        Fut: Future<Output = Result<Response, Failed>>,
+    {
+        self.failing_over_as(self.scheme(), op, idempotent, attempt)
+            .await
+    }
+
+    /// [`failing_over_marked`](Self::failing_over_marked) with the keys of `scheme`: a session's
+    /// for [`Scheme::Session`], the store's own credentials' for the others.
+    pub(super) async fn failing_over_as<F, Fut>(
+        &self,
+        scheme: Scheme,
+        op: RequestOp,
         idempotent: bool,
         mut attempt: F,
     ) -> Result<Response, Failed>
@@ -55,13 +79,16 @@ impl Conn {
     {
         let mut sends = 1;
         loop {
-            let keys = self.credentials.keys().await.map_err(|e| Failed {
-                error: ObjectStoreError::Credentials(e),
+            let keys = self.keys_of(scheme).await.map_err(|error| Failed {
+                error,
                 unsent: true,
                 stalled: false,
             })?;
             let index = self.pick();
-            let failed = match attempt(keys, &self.targets[index]).await {
+            let began = Instant::now();
+            let sent = attempt(keys, &self.targets[index]).await;
+            self.times.record(op, began.elapsed());
+            let failed = match sent {
                 Ok(resp) => {
                     self.answered(index);
                     self.cleaner.answered();
@@ -82,6 +109,14 @@ impl Conn {
             };
             tracing::warn!(error = %failed.error, sends, "{why}");
             sends += 1;
+        }
+    }
+
+    /// The keys a request signed as `scheme` is signed with.
+    async fn keys_of(&self, scheme: Scheme) -> Result<Arc<Keys>, ObjectStoreError> {
+        match (scheme, &self.express) {
+            (Scheme::Session, Some(sessions)) => sessions.keys().await,
+            _ => (self.credentials.keys().await).map_err(ObjectStoreError::Credentials),
         }
     }
 }

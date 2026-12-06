@@ -1,7 +1,7 @@
 // The statements of the pages about what tierstore does not do, and the strings of the demo, held to the code.
 //
 // Catches: a page that says "not built" about something the code now does, and a demo line that is no longer what the
-// program prints. The site says the per-node cache is a build node (`[local_cache]` with `[cold_store]`),
+// program prints. The site says the per-node cache is a cache node (`[local_cache]` with `[cold_store]`),
 // that the only counters `/metricz` has are the OCI front's and the cache's, and that the binary does not use `CachedStore`; the demo quotes the bodies of the
 // probes. Each of those is read from the crate's source here, so when the code changes the test fails and says which
 // page to update. The crate's source is the directory above the site's (crates/tierstore/src, and src/ once the
@@ -63,6 +63,7 @@ const EXPORTERS = new Set([
   'server/bounds.rs',
   'server/build_info.rs',
   'server/front_counts.rs',
+  'server/heap.rs',
   'server/local_cache/attaches.rs',
   'server/local_cache/commits.rs',
   'server/local_cache/descriptors.rs',
@@ -86,6 +87,7 @@ const EXPORTERS = new Set([
   'server/oci/bounds.rs',
   'server/oci/metrics.rs',
   'server/process.rs',
+  'server/read_buffers.rs',
 ]);
 
 /** What in the source no longer matches the pages. Each problem names the pages to change. */
@@ -93,12 +95,12 @@ export function staleClaims(src: ReadonlyMap<string, string>): string[] {
   const out: string[] = [];
   const all = [...src.entries()];
   const config = src.get('server/config.rs') ?? '';
-  if (!/build-node shape/.test(config) || !/\[local_cache\]/.test(config)) {
-    out.push('config.rs no longer reads a build node ([local_cache] with [cold_store]): update docs/configuration.md, docs/operations.md ("A build node"), docs/index.md and content/index.html (the status table)');
+  if (!/cache-node shape/.test(config) || !/\[local_cache\]/.test(config)) {
+    out.push('config.rs no longer reads a cache node ([local_cache] with [cold_store]): update docs/configuration.md, docs/operations.md ("A cache node"), docs/index.md and content/index.html (the status table)');
   }
   for (const [name, text] of all) {
     if (!EXPORTERS.has(name) && /# TYPE |tierstore_cache_\{/.test(text)) out.push(`${name} exports metrics: the counters of the OCI front, the cache and the tiers (EXPORTERS) were the only ones; update docs/operations.md ("Metrics") and docs/metrics.md`);
-    if (/\bCachedStore\b/.test(text)) out.push(`${name} uses CachedStore: the binary has a cache now; update docs/operations.md ("A build node"), docs/examples/cache-in-front-of-s3.md and content/index.html`);
+    if (/\bCachedStore\b/.test(text)) out.push(`${name} uses CachedStore: the binary has a cache now; update docs/operations.md ("A cache node"), docs/examples/cache-in-front-of-s3.md and content/index.html`);
   }
   const routes = new Set([...(src.get('server/mod.rs') ?? '').matchAll(/\(true, "(\/[a-z]+)"/g)].map((m) => m[1]));
   const want = ['/healthz', '/metricz', '/readyz', '/usagez'];
@@ -147,8 +149,8 @@ const page = (name: string): string => read(SITE, 'content', `${name}.html`);
 
 test('the pages say what they say about the cache and metrics, so the code check below is not vacuous', () => {
   assert.match(read(DOCS, 'operations.md'), /the counters of the OCI read front/);
-  assert.match(read(DOCS, 'configuration.md'), /A file for a build node[\s\S]*?The file has `\[local_cache\]` and `\[cold_store\]` and no `\[hot_store\]`/);
-  assert.match(page('index'), /a build node, file only/);
+  assert.match(read(DOCS, 'configuration.md'), /A file for a cache node[\s\S]*?The file has `\[local_cache\]` and `\[cold_store\]` and no `\[hot_store\]`/);
+  assert.match(page('index'), /a cache node, file only/);
   // The metric names the page gives exist in the source, and the demo says what the drain does.
   // (that they are printed by the program, not only named in a comment, is staleClaims' check.)
   for (const name of ['tierstore_build_info', 'tierstore_drain_late_requests_total']) assert.match(read(DOCS, 'metrics.md'), new RegExp(`\`${name}\``));
@@ -160,14 +162,14 @@ test('the code still matches those statements', () => {
   assert.deepEqual(staleClaims(binarySource()), []);
 });
 
-test('the check can fail: a second metrics exporter, a CachedStore use and a dropped build-node shape are each reported with the page to change', () => {
+test('the check can fail: a second metrics exporter, a CachedStore use and a dropped cache-node shape are each reported with the page to change', () => {
   const real = binarySource();
   const with_ = (name: string, f: (s: string) => string): Map<string, string> => new Map([...real].map(([k, v]) => [k, k === name ? f(v) : v]));
   // Planted in a file that is no exporter, so a file added to EXPORTERS later does not hide it.
   const planted = new Map([...real, ['server/planted.rs', '# TYPE x counter']]);
   assert.match(staleClaims(planted).join('\n'), /server\/planted\.rs exports metrics.*docs\/operations\.md/);
   assert.match(staleClaims(with_('main.rs', (s) => s + '\nuse tierstore::CachedStore;')).join('\n'), /uses CachedStore.*docs\/operations\.md/);
-  assert.match(staleClaims(with_('server/config.rs', (s) => s.replace('build-node shape', 'ok'))).join('\n'), /no longer reads a build node.*docs\/configuration\.md/);
+  assert.match(staleClaims(with_('server/config.rs', (s) => s.replace('cache-node shape', 'ok'))).join('\n'), /no longer reads a cache node.*docs\/configuration\.md/);
   assert.match(staleClaims(with_('server/mod.rs', (s) => s.replace('"/usagez"', '"/usagez2"'))).join('\n'), /probe routes/);
 });
 

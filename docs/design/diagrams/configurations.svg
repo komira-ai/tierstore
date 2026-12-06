@@ -17,7 +17,7 @@ text{fill:#1E1E1D;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font
 </style>
 <rect x="0" y="0" width="960" height="900" fill="#FFFFFF"/>
 <text x="20" y="28" class="b" font-size="16" text-anchor="start">Three configurations, each a tierstore process (the box) over its stores</text>
-<text x="20" y="56" class="b" font-size="14" text-anchor="start">A   build node: local_cache + cold_store</text>
+<text x="20" y="56" class="b" font-size="14" text-anchor="start">A   cache node: local_cache + cold_store</text>
 <rect x="20" y="101.0" width="150" height="64" rx="5" class="box-b"/>
 <text x="95.0" y="123.0" class="b" text-anchor="middle">Clients</text>
 <text x="95.0" y="141.0" class="t-m" text-anchor="middle">S3: s3 interface</text>

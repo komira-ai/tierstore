@@ -5,7 +5,7 @@
 //! Catches:
 //! - a released permit that wakes no waiter;
 //! - a pacing gap whose end wakes no waiter;
-//! - a raised ceiling (the jobscheduler's hint) that wakes no waiter.
+//! - a raised ceiling (a scheduler's hint) that wakes no waiter.
 
 #![allow(
     clippy::unwrap_used,

@@ -288,11 +288,11 @@ fn a_binary_without_the_hand_over_refuses_the_config_update_of_a_mac_that_serves
     assert_eq!(node.fake.record(), Record::idle(None));
 }
 
-/// Asserts that a Mac whose files are a build node's with no `fs` interface (no mount to keep)
+/// Asserts that a Mac whose files are a cache node's with no `fs` interface (no mount to keep)
 /// takes a change the next image takes over by the hand-over too, and one it could not (another
 /// cache path) by a restart, not a refusal. Catches a refusal on a node that holds no mount.
 #[test]
-fn a_build_node_without_a_mount_hands_over_or_restarts() {
+fn a_cache_node_without_a_mount_hands_over_or_restarts() {
     let plain = "[[interface]]\ntype = \"s3\"\nparams = { addresses = [\"127.0.0.1:9300\"] }\n\n\
                  [server]\nbucket = \"b\"\n\n[local_cache]\npath = \"/c\"\nbudget = \"1GiB\"\n\n\
                  [cold_store]\nkind = \"memory\"\n";

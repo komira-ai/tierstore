@@ -10,6 +10,7 @@ use tokio::sync::Notify;
 use super::super::evict::joined;
 use super::super::{PinAnswer, locked};
 use super::TreeStore;
+use super::create::millis;
 use super::files::{READY, placement_file, tree_dir};
 use super::location::{Location, PlacementId};
 use super::state::{Placement, Shared, State};
@@ -181,6 +182,35 @@ impl TreeStore {
         let _ = std::fs::remove_file(placement_file(&shared.root, id));
         shared.purge(state, now);
         Ok(())
+    }
+
+    /// Renews the lease of the placement: it ends `ttl` from now (at most `trees.ttl_max`), or
+    /// later if it ended later already. The placement's file says so, so that a restart keeps it;
+    /// a file that cannot be written leaves the renewal in memory, and the log says so. The mount
+    /// provider's `Mount` of a placed source renews it. Answers when the lease ends.
+    ///
+    /// # Errors
+    /// [`LifeError::UnknownPlacement`] for a placement that is not alive, or is released;
+    /// [`LifeError::ReadOnly`] if the cache holds no lock.
+    pub(in crate::server) fn renew(
+        &self,
+        id: &PlacementId,
+        ttl: Duration,
+    ) -> Result<u64, LifeError> {
+        let shared = &self.shared;
+        let mut state = shared.lock();
+        if !shared.writable(&state) {
+            return Err(LifeError::ReadOnly);
+        }
+        let now = shared.now();
+        let alive = state.placements.get_mut(id).filter(|p| p.locatable(now));
+        let placement = alive.ok_or(LifeError::UnknownPlacement)?;
+        let end = now.saturating_add(millis(ttl.min(shared.config.ttl_max)));
+        placement.expires_ms = placement.expires_ms.max(end);
+        if let Err(why) = shared.write_placement(placement) {
+            tracing::warn!("tierstore: trees: the renewed lease of {id} was not written: {why}");
+        }
+        Ok(placement.expires_ms)
     }
 
     /// The placement `id`, held by the run `run` of the mount until [`detach`](Self::detach). A run

@@ -181,6 +181,65 @@ fn a_tree_is_listed_and_read() {
     );
 }
 
+/// Asserts that readers read every tree they were given, again and again, every pass whole and
+/// counted per reader, until they are stopped, which gives what they read and leaves none; that
+/// a reader of a directory that is not its tree fails every pass, naming the first failure; that
+/// readers started again stop the ones before; that a check that ends with readers reading stops
+/// them; and that the upstream made slow, and fast again, still takes the trees' objects.
+#[test]
+fn readers_read_the_trees_until_they_are_stopped() {
+    let dir = TestDir::under(std::env::temp_dir(), "mac-check-readers");
+    let mut mac = mac();
+    let (one, two) = (
+        Tree::new("mac-check-a", 4, 64).unwrap(),
+        Tree::new("mac-check-b", 3, 64).unwrap(),
+    );
+    let (at_one, at_two) = (dir.path().join("a"), dir.path().join("b"));
+    one.lay_out(&at_one);
+    two.lay_out(&at_two);
+    assert_eq!(mac.reads(), Reads::default());
+    assert_eq!(mac.stop_readers(), Reads::default());
+
+    let trees = [(one.clone(), at_one.clone()), (two, at_two)];
+    mac.start_readers(&trees, 3);
+    let none = Reads::default();
+    // Waited for by the passes the readers count, never by a time.
+    while !mac.reads().again_since(&none, 2) {
+        std::thread::yield_now();
+    }
+    let reads = mac.stop_readers();
+    assert!(reads.again_since(&none, 2), "{reads:?}");
+    assert_eq!(reads.passes.len(), 3);
+    assert_eq!(reads.passes, reads.clean);
+    assert_eq!((reads.failed, reads.first_failure), (0, None));
+    assert_eq!(mac.reads(), Reads::default());
+
+    let missing = dir.path().join("missing");
+    mac.start_readers(&[(one.clone(), missing.clone())], 2);
+    while mac.reads().failed < 4 {
+        std::thread::yield_now();
+    }
+    let failing = mac.reads();
+    assert_eq!(failing.clean, [0, 0]);
+    let first = failing.first_failure.unwrap();
+    assert!(
+        first.starts_with(&format!("the tree at {}: ", missing.display())),
+        "{first}"
+    );
+    // Started again: the readers before are stopped, and the new ones count from nothing.
+    mac.start_readers(&[(one, at_one)], 1);
+    let fresh = mac.reads();
+    assert_eq!(fresh.failed, 0);
+    assert_eq!(fresh.passes.len(), 1);
+
+    mac.slow_upstream(Duration::from_millis(1));
+    mac.put("build-cas", "cas/slow", b"bytes").unwrap();
+    mac.slow_upstream(Duration::ZERO);
+    mac.put("build-cas", "cas/fast", b"bytes").unwrap();
+    // The check ends with the reader reading: it is stopped.
+    drop(mac);
+}
+
 /// Asserts that the ids are the process's effective user and group, and that the clock moves
 /// forward and a pause of nothing returns.
 #[test]
@@ -240,6 +299,7 @@ fn a_node_is_started_signalled_and_stopped() {
             line: "tierstore 0.3.230 listen=127.0.0.1:49152 mode=read-cache args=--config /c.toml"
                 .to_owned(),
             front: "127.0.0.1:49152".to_owned(),
+            pid: mac.node.as_ref().unwrap().id(),
         }
     );
     assert_eq!(mac.ended(), None);
@@ -378,4 +438,109 @@ fn a_tail_is_the_last_lines() {
     assert_eq!(mac.tail(&path, 2), ["two", "three"]);
     assert_eq!(mac.tail(&path, 20), ["one", "two", "three"]);
     assert!(mac.tail(&dir.path().join("none"), 2).is_empty());
+}
+
+/// Asserts the check's descriptor limit: raised to [`FILES`] as far as the hard limit lets it,
+/// a higher soft limit (or none) kept, and the hard limit never changed.
+#[test]
+fn the_descriptor_limit_is_raised_as_far_as_the_hard_limit_lets_it() {
+    let limit = |current, maximum| Rlimit { current, maximum };
+    let both = |rlimit: Rlimit| (rlimit.current, rlimit.maximum);
+    assert_eq!(both(raised(limit(Some(256), None))), (Some(FILES), None));
+    assert_eq!(
+        both(raised(limit(Some(256), Some(20_000)))),
+        (Some(20_000), Some(20_000))
+    );
+    assert_eq!(
+        both(raised(limit(Some(65_536), Some(1_048_576)))),
+        (Some(65_536), Some(1_048_576))
+    );
+    assert_eq!(both(raised(limit(None, None))), (None, None));
+}
+
+/// Asserts that the connections held are open to the service, each at a descriptor numbered
+/// 10240 or more, so that the check's own programs are started with numbers below it; that a
+/// program still runs while they are held; and that letting them go closes them. Catches held
+/// connections at the lowest free numbers, which would make every program the check starts
+/// fail on macOS as the node's did.
+///
+/// A system that gives a process no descriptor numbered 10240 or more, whatever its limit (macOS
+/// caps them at `kern.maxfilesperproc`, 10240 on a hosted runner, and `F_DUPFD` above it is
+/// `EINVAL`), cannot hold them: there the test asserts that the check fails naming why, with none
+/// held, and says on stderr that the holding itself was not run. The holding is run on Linux, and
+/// by the check's own step on the Macs of the farm, whose limit lets the node hold more.
+#[test]
+fn connections_are_held_above_10240_and_let_go() {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    let mut mac = mac();
+    let hard = getrlimit(Resource::Nofile).maximum;
+    assert!(
+        hard.is_none_or(|most| most > 10_250),
+        "the hard limit of descriptors, {hard:?}, leaves no room above 10240: raise it where the test runs"
+    );
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = service.local_addr().unwrap().to_string();
+    if let Err(refused) = rustix::io::fcntl_dupfd_cloexec(&service, HELD_FROM) {
+        let failed = mac.hold_connections(&address, 3).unwrap_err();
+        assert_eq!(
+            failed,
+            format!(
+                "connection 1 of 3 to {address}: {refused} (the soft limit of the check's descriptors is {:?})",
+                getrlimit(Resource::Nofile).current
+            )
+        );
+        assert!(mac.held.is_empty());
+        std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!(
+                "skipped holding connections above 10240: this system gives no descriptor numbered {HELD_FROM} or more ({refused})\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        return;
+    }
+    mac.hold_connections(&address, 3).unwrap();
+    assert_eq!(mac.held.len(), 3);
+    assert!(
+        mac.held.iter().all(|fd| fd.as_raw_fd() >= HELD_FROM),
+        "{:?}",
+        mac.held
+    );
+    let mut accepted: Vec<_> = (0..3).map(|_| service.accept().unwrap().0).collect();
+    let ran = mac.run("/bin/echo", &["still"]).unwrap();
+    assert_eq!(ran.stdout, "still\n");
+    mac.let_go_connections();
+    assert!(mac.held.is_empty());
+    for stream in &mut accepted {
+        let mut rest = Vec::new();
+        assert_eq!(stream.read_to_end(&mut rest).unwrap(), 0);
+    }
+}
+
+/// Asserts that connections that cannot be made are an error naming the connection, the
+/// address, why and the check's limit, with none held; and that an address that is not one is
+/// named.
+#[test]
+fn connections_that_cannot_be_made_are_named() {
+    let mut mac = mac();
+    let dead = dead_addr().to_string();
+    let refused = mac.hold_connections(&dead, 2).unwrap_err();
+    assert!(
+        refused.starts_with(&format!("connection 1 of 2 to {dead}: Connection refused")),
+        "{refused}"
+    );
+    assert!(
+        refused.ends_with(&format!(
+            "(the soft limit of the check's descriptors is {:?})",
+            getrlimit(Resource::Nofile).current
+        )),
+        "{refused}"
+    );
+    assert!(mac.held.is_empty());
+    assert_eq!(
+        mac.hold_connections("nowhere", 1).unwrap_err(),
+        "the address nowhere: invalid socket address syntax"
+    );
 }

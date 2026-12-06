@@ -1,4 +1,4 @@
-//! The settings of the file system: the params of the `fs` interface of a build node's file, which
+//! The settings of the file system: the params of the `fs` interface of a cache node's file, which
 //! `config_fs.rs` reads and which [`FsSettings::of_interface`] checks and completes.
 //!
 //! | param | meaning | default |
@@ -15,6 +15,7 @@
 //! | `reattach_concurrency` | how many trees a start reads the manifests of at once when it makes the attachments again, before it serves on Linux and behind the serving on a Mac (1 reads them one after the other) | `16` |
 //! | `recover_wait` | after a restart on a kernel without resend: how long the connection may show requests no one answers before it is aborted | `30s` |
 //! | `tree_idle_secs` | how long, in seconds, a tree a lookup attached stays attached with no request naming it | `900` |
+//! | `read_buffers` | the buffers of the pool the FUSE front replies to a READ of a cache file from (`server/read_buffers.rs`), 1 to 4096 | `32` |
 //! | `tree_list_ram_bytes` | the most bytes of version 2 tree lists the mount keeps mapped before it releases those no run attaches and no request reads (`core/lists.rs`); at least a page, 4096 | `536870912` (512 MiB) |
 //! | `put` | the put directory, `<mountpoint>/put/`, see `put/config.rs` | not served |
 //!
@@ -112,6 +113,14 @@ pub(in crate::server) const DEFAULT_TREE_LIST_RAM_BYTES: u64 = 512 << 20;
 /// control socket holds a value it sets to the same bound (`control.rs`).
 pub(super) const LEAST_TREE_LIST_RAM_BYTES: u64 = 4096;
 
+/// The buffers the FUSE front's READs of cache files take when the file leaves out
+/// `fs.read_buffers`: one for each reader and each thread of the opens that wait, at the default
+/// [`DEFAULT_THREADS`] of each, so that no READ waits for one there.
+pub(in crate::server) const DEFAULT_READ_BUFFERS: u32 = 2 * DEFAULT_THREADS;
+
+/// The most `fs.read_buffers` may be: 4096 READs of 1 MiB, 4 GiB.
+const MOST_READ_BUFFERS: u32 = 4096;
+
 /// The params of an `fs` interface (`config_fs.rs` refuses `fill_socket`, `cache_path` and
 /// `handoff_socket` by name).
 #[derive(Debug, Default, Deserialize)]
@@ -129,10 +138,11 @@ pub(in crate::server) struct FsTable {
     pub(in crate::server) reattach_concurrency: Option<u32>,
     pub(in crate::server) tree_idle_secs: Option<u64>,
     pub(in crate::server) tree_list_ram_bytes: Option<u64>,
+    pub(in crate::server) read_buffers: Option<u32>,
     pub(in crate::server) put: Option<PutTable>,
 }
 
-/// What the file system runs with: the `fs` interface of a build node's file.
+/// What the file system runs with: the `fs` interface of a cache node's file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::server) struct FsSettings {
     pub mountpoint: PathBuf,
@@ -157,6 +167,8 @@ pub(in crate::server) struct FsSettings {
     pub tree_idle: Duration,
     /// The most bytes of tree lists the mount keeps mapped (`fs.tree_list_ram_bytes`).
     pub tree_list_ram_bytes: u64,
+    /// The buffers of the pool the FUSE front's READs of cache files take (`fs.read_buffers`).
+    pub read_buffers: usize,
     /// Whether users other than the one who mounts may use the mount: always, but in the tests,
     /// where the mounting user is not root and `fusermount3` allows it only by `/etc/fuse.conf`.
     pub allow_other: bool,
@@ -241,7 +253,7 @@ fn not_two_parts(key: &str, text: &str) -> ConfigError {
 
 impl FsSettings {
     /// The settings of `table`, the params at `place` (`interface[2].params`) of an `fs`
-    /// interface of a build node whose cache directory is `cache_path`; `lookup` looks a group or
+    /// interface of a cache node whose cache directory is `cache_path`; `lookup` looks a group or
     /// user name up. The table has no `fill_socket`, `cache_path` or `handoff_socket` (the
     /// interface refuses them as params).
     ///
@@ -318,6 +330,13 @@ impl FsSettings {
             LEAST_TREE_LIST_RAM_BYTES,
             u64::MAX,
         )?;
+        let read_buffers = within(
+            place,
+            "read_buffers",
+            table.read_buffers.unwrap_or(DEFAULT_READ_BUFFERS),
+            1,
+            MOST_READ_BUFFERS,
+        )?;
         let group = require(place, "client_group", table.client_group)?;
         let owner = require(place, "owner", table.owner)?;
         let mountpoint = absolute(&key("mountpoint"), mountpoint)?;
@@ -339,6 +358,7 @@ impl FsSettings {
             reattach_concurrency: reattach_concurrency as usize,
             tree_idle: Duration::from_secs(tree_idle_secs),
             tree_list_ram_bytes,
+            read_buffers: read_buffers as usize,
             allow_other: true,
             nfs: NfsSettings::of(place, table.nfs, timeout)?,
             put: put_config::of(&key("put"), table.put)?,

@@ -237,6 +237,35 @@ async fn a_crash_between_clearing_and_the_marker_delete_is_finished_by_the_succe
     assert_eq!(rig.shape("c").await, None);
 }
 
+/// Asserts that a `CLEARING` whose owner lives (its registration changes with every beat) but
+/// never finishes the delete is removed by the leader once it has stood unchanged for `lock_lease`
+/// (120 s) on the leader's clock, and not a millisecond before.
+#[tokio::test]
+async fn a_clearing_whose_owner_lives_but_does_not_finish_is_removed_after_lock_lease() {
+    let rig = Rig::new();
+    rig.activate().await;
+    rig.register("p1").await;
+    let mut clearing = marker("k", MarkerState::Clearing, false, false);
+    clearing.owner = Some("p1".to_owned());
+    rig.plant(clearing).await;
+    let mut leader = rig.leader("r1");
+    assert_eq!(leader.step().await, report(0, 1));
+    for _ in 0..3 {
+        rig.beat("p1", Duration::from_secs(30)).await;
+        assert_eq!(leader.step().await, report(0, 1));
+    }
+    rig.beat("p1", Duration::from_secs(30) - Duration::from_millis(1))
+        .await;
+    assert_eq!(leader.step().await, report(0, 1));
+    assert_eq!(
+        rig.shape("k").await,
+        Some((MarkerState::Clearing, false, false))
+    );
+    rig.beat("p1", Duration::from_millis(1)).await;
+    assert_eq!(leader.step().await, report(1, 0));
+    assert_eq!(rig.shape("k").await, None);
+}
+
 /// Asserts that a leader that crashed after it wrote the cold object and before it cleared the
 /// marker leaves the work to its successor, which finds cold with the same plain MD5 tag and
 /// size, copies nothing, and clears the marker.

@@ -9,12 +9,16 @@
 //! tierstore attachments --config <node file>
 //! tierstore fs [...]
 //! tierstore gc legacy --config <file> [--apply]
-//! tierstore mcp stdio --socket <provider socket> [--allow-writes]
+//! tierstore command-helper
 //! ```
+//!
+//! `command-helper` is the node's own, not an operator's: the process that runs the commands of
+//! the mount of the `fs` interface for a node on macOS (`treefs/nfs/helper.rs`), reading requests
+//! on its standard input until it ends.
 //!
 //! `attachments` ([`attachments`]) lists the attachments of the virtual build file system, asking
 //! the control socket of the `fs` interface of the node's file; it serves nothing. `fs` ([`fs`]) is
-//! the verb of the two-process layout, gone: it exits 2 and names the interface. `mcp stdio` ([`mcp`]) is a Model Context Protocol server, on standard input and output, whose tools call the node's mount provider. `gc legacy` ([`gc_legacy`]) removes the `digest-v1` layout of a build node's cache directory and never `packs-v2/`; it is held too. `update-hook` is [`update_hook`], and `config-hook`, the hook of a package of the node's configuration files, is [`update_hook::config_hook`]. `format-epoch` ([`format_epoch`]) and `entries`
+//! the verb of the two-process layout, gone: it exits 2 and names the interface. `gc legacy` ([`gc_legacy`]) removes the `digest-v1` layout of a cache node's cache directory and never `packs-v2/`; it is held too. `update-hook` is [`update_hook`], and `config-hook`, the hook of a package of the node's configuration files, is [`update_hook::config_hook`]. `format-epoch` ([`format_epoch`]) and `entries`
 //! ([`entries`]) are the operator's: they read and write only tierstore's own objects in the hot
 //! tier (`_tiering/format`, `_tiering/proxies/`, `_entries/`), and ask a store how it behaves at
 //! one place only: `format-epoch --activate-marks`, over a hot tier that deletes conditionally,
@@ -29,8 +33,6 @@ mod entries;
 mod format_epoch;
 mod fs;
 mod gc_legacy;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(in crate::server) mod mcp;
 mod registrations;
 
 use std::ffi::OsString;
@@ -45,6 +47,7 @@ use clap::{Args, CommandFactory, Parser};
 use super::cli::{S3Flags, check_conditional_delete, open_tier, parse_duration};
 use super::config_tier::{SourceName, SourceSetting};
 use super::config_tuning::S3Client;
+use super::treefs::command_helper;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::update_hook;
 use crate::{Backend, SystemClock, TokioSleeper};
@@ -249,7 +252,6 @@ pub(super) fn commands() -> Vec<clap::Command> {
         (ENTRIES, entries::Cli::command()),
         (ATTACHMENTS, attachments::Args::command()),
         (gc_legacy::VERB, gc_legacy::Args::command()),
-        (mcp::VERB, mcp::Args::command()),
     ]
     .into_iter()
     .map(|(verb, command)| command.bin_name(format!("tierstore {verb}")))
@@ -295,9 +297,8 @@ pub(super) fn answer(args: &[OsString]) -> Option<ExitCode> {
         Some(ENTRIES) => Some(entries::run(args, &mut out, &mut err, &SystemClock)),
         Some(ATTACHMENTS) => Some(attachments::run(args, &mut out, &mut err)),
         Some(FS) => Some(fs::run(args, &mut out, &mut err)),
+        Some(command_helper::VERB) => Some(command_helper::main()),
         Some(gc_legacy::VERB) => Some(gc_legacy::run(args, &mut out, &mut err)),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Some(mcp::VERB) => Some(mcp::run(args, &mut out, &mut err)),
         _ => None,
     }
 }

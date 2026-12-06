@@ -31,12 +31,12 @@ use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::engine::{Engine, WaitOutcome};
 use tierstore_fetch_api::entry::{ClaimedCell, Entry, EvictStep};
 use tierstore_fetch_api::fake::MemEntryStore;
-use tierstore_fetch_api::ids::{CellRun, Class, JobId, Rank};
+use tierstore_fetch_api::ids::{CellRun, Class, ClientId, Rank};
 use tierstore_fetch_api::upstream::{DeviceRef, DriveSignals, DriveState};
 use tierstore_format::ids::NodeId;
 use tokio::sync::Semaphore;
 
-const JOB: JobId = JobId(1);
+const CLIENT: ClientId = ClientId(1);
 
 fn node(n: u8) -> DeviceRef {
     DeviceRef::Hot(NodeId(n))
@@ -71,7 +71,10 @@ fn get_devices(rig: &Rig) -> Vec<DeviceRef> {
 #[tokio::test]
 async fn a_wait_on_an_empty_range_is_ready_without_a_fill() {
     let (rig, pack) = rig_with("empty-range", 3 * MIB);
-    let outcome = rig.engine.wait(&pack.spec, pack.range(MIB, 0), JOB).await;
+    let outcome = rig
+        .engine
+        .wait(&pack.spec, pack.range(MIB, 0), CLIENT)
+        .await;
     assert_eq!(outcome, WaitOutcome::Ready);
     let stats = rig.engine.stats();
     assert_eq!((stats.fills, stats.locates, stats.total_gets()), (0, 0, 0));
@@ -84,11 +87,11 @@ async fn a_wait_on_a_range_starting_past_the_pack_is_eio_on_its_first_cell() {
     let (rig, pack) = rig_with("past-the-pack", 3 * MIB);
     let at_end = rig
         .engine
-        .wait(&pack.spec, pack.range(3 * MIB, 1), JOB)
+        .wait(&pack.spec, pack.range(3 * MIB, 1), CLIENT)
         .await;
     let beyond = rig
         .engine
-        .wait(&pack.spec, pack.range(7 * MIB + 5, MIB), JOB)
+        .wait(&pack.spec, pack.range(7 * MIB + 5, MIB), CLIENT)
         .await;
     assert_eq!(at_end, WaitOutcome::Eio { cell: 3 });
     assert_eq!(beyond, WaitOutcome::Eio { cell: 7 });
@@ -103,7 +106,7 @@ async fn a_wait_on_a_range_ending_past_the_pack_is_clipped_to_the_pack() {
     let (rig, pack) = rig_with("clipped", 3 * MIB);
     let outcome = rig
         .engine
-        .wait(&pack.spec, pack.range(2 * MIB, 10 * MIB), JOB)
+        .wait(&pack.spec, pack.range(2 * MIB, 10 * MIB), CLIENT)
         .await;
     assert_eq!(outcome, WaitOutcome::Ready);
     assert_eq!(rig.get_ranges(&pack), vec![(2 * MIB, MIB)]);
@@ -122,13 +125,13 @@ async fn a_wait_on_a_range_ending_past_the_pack_is_clipped_to_the_pack() {
 #[tokio::test]
 async fn a_pack_of_no_bytes_has_no_cell_to_wait_for_or_fetch() {
     let (rig, pack) = rig_with("no-bytes", 0);
-    let empty = rig.engine.wait(&pack.spec, pack.range(0, 0), JOB).await;
-    let first = rig.engine.wait(&pack.spec, pack.range(0, 1), JOB).await;
+    let empty = rig.engine.wait(&pack.spec, pack.range(0, 0), CLIENT).await;
+    let first = rig.engine.wait(&pack.spec, pack.range(0, 1), CLIENT).await;
     rig.engine.ensure(
         &pack.spec,
         &[CellRun { first: 0, count: 1 }],
         Class::Prepare,
-        JOB,
+        CLIENT,
         Rank(0),
     );
     rig.until(|s| s.locates == 1).await;
@@ -144,12 +147,12 @@ async fn a_pack_of_no_bytes_has_no_cell_to_wait_for_or_fetch() {
 async fn a_wait_on_an_evicting_cell_polls_and_is_ready_after_the_eviction_aborts() {
     let (rig, pack) = rig_with("evict-abort", 3 * MIB);
     assert_eq!(
-        rig.engine.wait(&pack.spec, pack.all(), JOB).await,
+        rig.engine.wait(&pack.spec, pack.all(), CLIENT).await,
         WaitOutcome::Ready
     );
     let entry = rig.store.mem_entry(&pack.spec.id).expect("entry");
     assert!(entry.evict_cell_cas(1, EvictStep::Begin));
-    let wait = rig.engine.wait(&pack.spec, pack.range(MIB, MIB), JOB);
+    let wait = rig.engine.wait(&pack.spec, pack.range(MIB, MIB), CLIENT);
     let evictor = async {
         let stats = rig.until(|s| s.armed(TimerKind::EvictPoll) == 1).await;
         assert_eq!(stats.total_gets(), 1);
@@ -168,12 +171,12 @@ async fn a_wait_on_an_evicting_cell_polls_and_is_ready_after_the_eviction_aborts
 async fn a_wait_on_a_cell_whose_eviction_finishes_fetches_the_cell_again() {
     let (rig, pack) = rig_with("evict-finish", 3 * MIB);
     assert_eq!(
-        rig.engine.wait(&pack.spec, pack.all(), JOB).await,
+        rig.engine.wait(&pack.spec, pack.all(), CLIENT).await,
         WaitOutcome::Ready
     );
     let entry = rig.store.mem_entry(&pack.spec.id).expect("entry");
     assert!(entry.evict_cell_cas(1, EvictStep::Begin));
-    let wait = rig.engine.wait(&pack.spec, pack.range(MIB, MIB), JOB);
+    let wait = rig.engine.wait(&pack.spec, pack.range(MIB, MIB), CLIENT);
     let evictor = async {
         rig.until(|s| s.armed(TimerKind::EvictPoll) == 1).await;
         assert!(entry.evict_cell_cas(1, EvictStep::Finish));
@@ -207,7 +210,7 @@ async fn the_debug_of_the_engine_and_its_parts_prints_only_their_names() {
 async fn dropping_the_engine_stops_its_loops_and_releases_its_parts() {
     let (rig, pack) = rig_with("drop", 2 * MIB);
     assert_eq!(
-        rig.engine.wait(&pack.spec, pack.all(), JOB).await,
+        rig.engine.wait(&pack.spec, pack.all(), CLIENT).await,
         WaitOutcome::Ready
     );
     let Rig { engine, budget, .. } = rig;
@@ -224,7 +227,7 @@ async fn the_counters_of_a_finished_fill_agree_with_the_size_of_the_pack() {
     let size = 3 * MIB + 100;
     let (rig, pack) = rig_with("counters", size);
     assert_eq!(
-        rig.engine.wait(&pack.spec, pack.all(), JOB).await,
+        rig.engine.wait(&pack.spec, pack.all(), CLIENT).await,
         WaitOutcome::Ready
     );
     let stats = rig.until(|s| s.cells_published == 4).await;
@@ -265,12 +268,12 @@ async fn observed_signals_change_which_copy_serves_a_part() {
     };
     rig.engine.observe_signals(node(1), state(DriveState::Down));
     assert_eq!(
-        rig.engine.wait(&first.spec, first.all(), JOB).await,
+        rig.engine.wait(&first.spec, first.all(), CLIENT).await,
         WaitOutcome::Ready
     );
     rig.engine.observe_signals(node(1), state(DriveState::Up));
     assert_eq!(
-        rig.engine.wait(&second.spec, second.all(), JOB).await,
+        rig.engine.wait(&second.spec, second.all(), CLIENT).await,
         WaitOutcome::Ready
     );
     assert_eq!(get_devices(&rig), vec![node(2), node(1)]);
@@ -287,10 +290,13 @@ async fn a_failed_publish_fails_its_cell_and_leaves_the_others_ready() {
         &pack.spec,
         &[all_cells(&pack)],
         Class::Prepare,
-        JOB,
+        CLIENT,
         Rank(0),
     );
-    let cell = |c: u64| rig.engine.wait(&pack.spec, pack.range(c * MIB, MIB), JOB);
+    let cell = |c: u64| {
+        rig.engine
+            .wait(&pack.spec, pack.range(c * MIB, MIB), CLIENT)
+    };
     let saboteur = async {
         rig.until(|s| s.total_gets() == 1).await;
         let entry = rig.store.mem_entry(&pack.spec.id).expect("entry");
@@ -315,11 +321,11 @@ async fn a_failed_publish_fails_its_cell_and_leaves_the_others_ready() {
 async fn a_fill_with_nothing_wanted_is_forgotten_and_a_later_wait_starts_a_new_one() {
     let (rig, pack) = rig_with("forgotten", 2 * MIB);
     rig.engine
-        .ensure(&pack.spec, &[], Class::Background, JOB, Rank(0));
+        .ensure(&pack.spec, &[], Class::Background, CLIENT, Rank(0));
     let stats = rig.until(|s| s.locates == 1).await;
     assert_eq!((stats.fills, stats.total_gets()), (1, 0));
     assert_eq!(
-        rig.engine.wait(&pack.spec, pack.all(), JOB).await,
+        rig.engine.wait(&pack.spec, pack.all(), CLIENT).await,
         WaitOutcome::Ready
     );
     let stats = rig.engine.stats();

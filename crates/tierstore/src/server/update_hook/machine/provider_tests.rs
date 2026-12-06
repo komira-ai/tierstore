@@ -2,13 +2,20 @@
 //! over it, and the read of a tree through `std::fs`.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::stream;
+use http_body_util::{BodyExt as _, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::service::service_fn;
+use hyper::{HeaderMap, Request, Response};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tierstore_testkit::dir::TestDir;
 use tierstore_trees_api::provider::v1::MountResponse;
 use tokio::sync::Notify;
@@ -26,7 +33,6 @@ use crate::server::local_cache::trees::{TreeStore, TreesConfig};
 use crate::server::provider::check::{TREES, WITH_SIDECAR, WITHOUT_SIDECAR, pack, pack_key};
 use crate::server::provider::testing::{Rig, listening};
 use crate::server::provider::{NOT_PREPARED_HERE, serve};
-use crate::server::verbs::mcp::testing::{Reply, frame, provider};
 
 /// The mount the test provider answers directories under.
 const MOUNT: &str = "/run/tierstore/fs";
@@ -77,6 +83,7 @@ impl Served {
             socket: self.socket.clone(),
             mountpoint: PathBuf::from(MOUNT),
             nfs: None,
+            content: crate::ContentAddressed::default(),
         }
     }
 }
@@ -708,7 +715,7 @@ async fn a_node_whose_read_ahead_queue_is_full_passes_the_check() {
 /// was first served under, which a provider answers only until that name is dropped.
 #[tokio::test]
 async fn the_hooks_calls_name_the_tierstore_package() {
-    let (_dir, socket, calls) = provider(Reply::Ok(frame(&[])));
+    let (_dir, socket, paths) = provider(framed(&MountResponse::default()).unwrap());
     let answers = tokio::task::spawn_blocking(move || {
         let client = ProviderSocket::new("/".into(), ProviderTimes::default());
         (
@@ -720,12 +727,7 @@ async fn the_hooks_calls_name_the_tierstore_package() {
     .await
     .unwrap();
     assert_eq!(answers, (Ok(()), Ok(PathBuf::new()), Ok(())));
-    let paths: Vec<String> = calls
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(path, _)| path.clone())
-        .collect();
+    let paths: Vec<String> = paths.lock().unwrap().clone();
     assert_eq!(
         paths,
         [
@@ -734,4 +736,62 @@ async fn the_hooks_calls_name_the_tierstore_package() {
             "/tierstore.mount.v1.MountProvider/Release",
         ]
     );
+}
+
+/// The paths of the calls a stand-in provider was sent, in the order they came.
+type Paths = Arc<Mutex<Vec<String>>>;
+
+/// A stand-in provider listening on `provider.sock` in a new directory, which answers every call
+/// with `answer` (a whole gRPC answer, frame and all) and status OK in the trailers: the directory
+/// (which removes the socket with it), the socket and the paths of the calls it is sent.
+fn provider(answer: Bytes) -> (TestDir, PathBuf, Paths) {
+    let (dir, socket) = TestDir::for_socket(
+        &[
+            &std::env::temp_dir(),
+            Path::new(tierstore_testkit::dir::SHORT_ROOT),
+        ],
+        "hook-provider",
+        "provider.sock",
+    );
+    let listener = tokio::net::UnixListener::bind(&socket).expect("the stand-in provider binds");
+    let paths = Paths::default();
+    let kept = Arc::clone(&paths);
+    drop(tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.expect("a connection");
+            let (answer, kept) = (answer.clone(), Arc::clone(&kept));
+            let service = service_fn(move |request: Request<Incoming>| {
+                answered(request, answer.clone(), Arc::clone(&kept))
+            });
+            drop(tokio::spawn(
+                hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service),
+            ));
+        }
+    }));
+    (dir, socket, paths)
+}
+
+/// The frames of an answer of the stand-in provider.
+type Frames = stream::Iter<std::vec::IntoIter<Result<Frame<Bytes>, Infallible>>>;
+
+/// The stand-in provider's answer to `request`, whose path it keeps in `paths`: `answer`, then
+/// status OK in the trailers.
+async fn answered(
+    request: Request<Incoming>,
+    answer: Bytes,
+    paths: Paths,
+) -> Result<Response<StreamBody<Frames>>, Infallible> {
+    let path = request.uri().path().to_owned();
+    let _ = request.into_body().collect().await.expect("a body");
+    paths.lock().expect("paths").push(path);
+    let mut trailers = HeaderMap::new();
+    let _ = trailers.insert("grpc-status", "0".parse().expect("a header"));
+    let frames = vec![Ok(Frame::data(answer)), Ok(Frame::trailers(trailers))];
+    let mut response = Response::new(StreamBody::new(stream::iter(frames)));
+    let _ = response.headers_mut().insert(
+        "content-type",
+        "application/grpc".parse().expect("a header"),
+    );
+    Ok(response)
 }

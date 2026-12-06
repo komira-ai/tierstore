@@ -96,10 +96,11 @@
 //!   a whole tree depth first, the root being 0, and refuses a tree over [`MAX_ENTRIES`],
 //!   [`MAX_DEPTH`] or [`MAX_MANIFEST_BYTES`] by name. `docs/tree-manifest.md` is the reference.
 //! - [`parse_tree_list`] reads, and [`TreeList::encode`] writes, a tree list: every entry of a
-//!   tree in one object, a JSON line each, named `cas/l/<sha256 of its bytes>`
-//!   ([`tree_list_key`]), which a client writes before it asks a node's mount provider for the
-//!   tree. [`TreeList::into_entries`] gives the entries [`build_tree`] makes the tree of. The same
-//!   page is the reference.
+//!   tree in one object, a JSON line each, named `<prefix>l/<sha256 of its bytes>` under the
+//!   folder of the objects named by their hash ([`ContentAddressed::manifest_key`]; `cas/l/` by
+//!   default, [`tree_list_key`]), which a client writes before it asks a node's mount provider for
+//!   the tree. [`TreeList::into_entries`] gives the entries [`build_tree`] makes the tree of. The
+//!   same page is the reference.
 //! - [`TreeListV2`] reads, and [`TreeList::encode_v2`] writes, version 2 of the tree list (the
 //!   `TSTREE` format): the same entries as fixed 32-byte little-endian records in breadth-first
 //!   order, with tables of their digests and pack keys, a blob of names and the ranges to read,
@@ -117,10 +118,14 @@
 //!   written.
 //!   [`read_folder_record`] reads one directory's record by its digest and refuses an object that
 //!   does not hash to it.
-//! - [`input_tree`] makes the input tree of a job from a tree of those records: the version 2
+//! - [`input_tree`] makes the input tree of one reader from a tree of those records: the version 2
 //!   list of the paths asked for, the directories above them and the [`ExtraBlob`]s, reading the
 //!   record of each directory on a path (and below a path that is a directory) and no other. It
 //!   writes nothing: the caller stores the bytes create-only under [`InputTree::key`].
+//! - `tree_from_folder` (`server`) makes the tree of a folder on disk, as `tierstore tree put`
+//!   stores it (`docs/design/trees-for-users.md`, sections 3.1 and 3.2): its version 2 list, its
+//!   id, its manifest (the L2 list) and the packs and whole files that hold its files' bytes,
+//!   with no network. It only reads the folder.
 //!
 //! The keys under `_journal/` (the per-node journals of the releases before the entries, which
 //! this release does not apply; their formats stay readable as bytes, see [`decode_journal`]), `_entries/` and `_tiering/` belong to the proxy and the
@@ -159,6 +164,9 @@ mod cache;
 mod clock;
 #[cfg(test)]
 mod clock_tests;
+mod content_addressed;
+#[cfg(test)]
+mod content_addressed_tests;
 mod deadline;
 #[cfg(test)]
 mod deadline_tests;
@@ -175,6 +183,11 @@ mod error;
 mod faulty;
 #[cfg(test)]
 mod faulty_tests;
+#[cfg(feature = "server")]
+mod folder_tree;
+#[cfg(feature = "server")]
+#[cfg(test)]
+mod folder_tree_tests;
 mod format;
 #[cfg(test)]
 mod format_tests;
@@ -240,6 +253,8 @@ mod sleeper_tests;
 mod store_copy;
 #[cfg(test)]
 mod store_copy_tests;
+#[cfg(feature = "s3")]
+mod store_requests;
 mod tiered;
 mod tree_image;
 #[cfg(feature = "server")]
@@ -271,6 +286,9 @@ pub use backend::{
 pub use bounded::Bounded;
 pub use cache::CachedStore;
 pub use clock::{Clock, Mono, MonotonicClock, SystemClock};
+pub use content_addressed::{
+    ContentAddressed, ContentHash, ContentPrefixError, DEFAULT_CONTENT_PREFIX,
+};
 pub use deadline::Deadline;
 pub use dir::DirBackend;
 pub use entry::{
@@ -280,6 +298,10 @@ pub use entry::{
 pub use entry_reconciler::{EntryReconciler, EntryReconcilerConfig, StepReport};
 pub use error::Error;
 pub use faulty::{FaultyBackend, Op};
+#[cfg(feature = "server")]
+pub use folder_tree::{
+    FolderTree, FolderTreeError, ObjectKind, PlannedFile, PlannedObject, tree_from_folder,
+};
 pub use gate::{Gate, GateBackend, Phase};
 pub use input_tree::{ExtraBlob, InputTree, InputTreeError, input_tree};
 pub use journal::{

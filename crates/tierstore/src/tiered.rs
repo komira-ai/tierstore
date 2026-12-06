@@ -12,6 +12,8 @@ use tokio::time::Instant;
 
 use crate::journal::{USAGE_KEY, Usage, is_reserved, proxy_key};
 use crate::metrics::{Counters, Read, Tier};
+#[cfg(feature = "s3")]
+use crate::store_requests;
 use crate::{
     Backend, ByteRange, Clock, Entries, Error, Listed, Markers, Meta, MonotonicClock, OpenUpload,
     Opened, PartBody, PutAnswer, ReadBody, Sleeper, Span, TokioSleeper, UploadedPart, UploadsAfter,
@@ -88,6 +90,8 @@ mod put;
 mod read;
 #[cfg(test)]
 mod restart_tests;
+#[cfg(test)]
+mod tags_md5_tests;
 mod uploads;
 #[cfg(test)]
 mod uploads_tests;
@@ -350,7 +354,7 @@ fn refuse_reserved(key: &str) -> Result<(), Error> {
 ///   next). A get (also an open or streamed read), a head, a put, a delete and every
 ///   multipart call of a key under a reserved prefix is refused with [`Error::Reserved`]; any
 ///   other key, `_uploads/x` or `_entries` (no slash) for one, is an ordinary key. The S3
-///   front and the local cache of a build node refuse those keys as well, each for itself.
+///   front and the local cache of a cache node refuse those keys as well, each for itself.
 /// - **Multipart uploads** (`create_upload`, `upload_part`, `complete_upload`, `abort_upload`)
 ///   are made in the hot tier whenever it has room and in the cold tier only when it is full
 ///   (`uploads.rs`): the tier is chosen at `create_upload`, as a put's is, and is named in the id
@@ -505,16 +509,32 @@ impl Proxy {
 
     /// What this proxy has counted of its reads since it started, in the Prometheus text
     /// format: hits, misses and errors of each tier, the bytes each served and read, and the
-    /// copies into the hot tier that cold reads made. Every sample is a counter
-    /// whose labels have a few fixed values; the names and their meaning are in the README of
-    /// the crate.
+    /// copies into the hot tier that cold reads made, each a counter whose labels have a few
+    /// fixed values; then, with the feature `s3`, the time of each request its stores sent, by
+    /// store and operation (`store_requests.rs`). The names and their meaning are in
+    /// `docs/metrics.md`.
     #[must_use]
     pub fn metrics(&self) -> String {
-        self.inner.counters.render()
+        let text = self.inner.counters.render();
+        #[cfg(feature = "s3")]
+        let text = text + &store_requests::render(&self.inner.stores());
+        text
     }
 }
 
 impl Inner {
+    /// The stores of the proxy, each with the value of its `tier` label: the hot and the cold
+    /// store, and the marks bucket of the hot store if the proxy has one.
+    #[cfg(feature = "s3")]
+    fn stores(&self) -> Vec<(&str, &dyn Backend)> {
+        let mut stores: Vec<(&str, &dyn Backend)> =
+            vec![("hot", &*self.hot), ("cold", &*self.cold)];
+        if let Some(marks) = &self.config.marks {
+            stores.push(("marks", &**marks));
+        }
+        stores
+    }
+
     fn latch_full(&self) {
         let until = Instant::now() + self.config.usage_refresh;
         locked(&self.capacity).full_until = Some(until);
@@ -849,11 +869,17 @@ impl Backend for Proxy {
     /// The tag of an object is the tag of the tier that answers, and moves when the proxy copies
     /// the object from one tier to the other, so versions are told apart by size alone: the proxy
     /// never replaces an object. Limit: a key that is deleted and put again with a body of the
-    /// same size between two HEADs is not seen. A key named by its content (`cas/l/<digest>`) is
-    /// not affected, as its bytes are checked against the digest. The check of an old hit in the
+    /// same size between two HEADs is not seen. A key named by its content (`<prefix>l/<digest>`)
+    /// is not affected, as its bytes are checked against the digest. The check of an old hit in the
     /// local cache (`local_cache.revalidate_after`) does not ask this: it compares the tag as well.
     fn same_version(&self, a: &Meta, b: &Meta) -> bool {
         a.size == b.size
+    }
+
+    /// The tag of an object is the tag of the tier that answers, so a tag of the form of an MD5 is
+    /// one only if both tiers' are: `false` over an S3 Express One Zone hot tier.
+    fn tags_are_md5(&self) -> bool {
+        self.inner.hot.tags_are_md5() && self.inner.cold.tags_are_md5()
     }
 
     async fn delete(&self, key: &str) -> Result<(), Error> {

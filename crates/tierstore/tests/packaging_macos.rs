@@ -1,4 +1,4 @@
-//! The build-node file of a Mac (`packaging/macos/tierstore.toml`) against the binary and the
+//! The cache-node file of a Mac (`packaging/macos/tierstore.toml`) against the binary and the
 //! launchd plist of hostkeeper's package (`packaging/hostkeeper/units/tierstore.plist`): the plist
 //! names the file, the binary accepts that command line and that
 //! file, and the file serves `[local_cache]` on loopback only, on the port the update hook probes.
@@ -136,7 +136,7 @@ fn flag(flag: &str) -> String {
     flag_in(&arguments(), flag)
 }
 
-/// The build-node file.
+/// The cache-node file.
 fn config() -> toml::Table {
     read("tierstore.toml").parse().expect("TOML")
 }
@@ -175,7 +175,7 @@ fn table<'a>(table: &'a toml::Table, key: &str) -> &'a toml::Table {
 /// Asserts that the plist's serving command line (after the install step's `--`) is `--config` with the file's place
 /// of the drain, each once and nothing else (a start refuses any other flag beside a file; the
 /// test below runs the binary on it), and that no key of the file holds a secret (each names a
-/// file); and that the file is a build node that serves on loopback only: `[local_cache]` and `[cold_store]` and no
+/// file); and that the file is a cache node that serves on loopback only: `[local_cache]` and `[cold_store]` and no
 /// `[hot_store]`, one `s3` interface at exactly `127.0.0.1:9300`, and `slot` the same port (the port the update hook probes; it does not read `slot`). It would catch a
 /// Mac that serves the network, or that runs a storage node instead of a cache.
 #[test]
@@ -190,7 +190,7 @@ fn the_plist_runs_a_local_cache_on_loopback_from_its_file() {
     let flags: Vec<&String> = words.iter().filter(|w| w.starts_with("--")).collect();
     assert_eq!(flags, ["--config"]);
     let file = config();
-    assert!(file.contains_key("local_cache"), "a build node");
+    assert!(file.contains_key("local_cache"), "a cache node");
     assert!(file.contains_key("cold_store"));
     assert!(!file.contains_key("hot_store"), "not a storage node");
     let server = table(&file, "server");
@@ -222,9 +222,11 @@ fn the_plist_runs_a_local_cache_on_loopback_from_its_file() {
 /// hostkeeper writes, with the prefix `tierstore-cache-` (and no literal `proxy_id`); there is no
 /// hot tier, no `handoff_socket` and no `[oci]` or `[trees]` role; `[local_cache]` fills whole
 /// objects up to 128MiB; `[cold_store]` is the `s3` store of the six storage nodes' S3 servers
-/// (six distinct documentation addresses at port 9300, tried in turn); and the one policy is
-/// `cas/`, cached. It would catch a Mac that took a storage node's role, a proxy id that two Macs
-/// share, or a cache that reaches only one storage node.
+/// (six distinct documentation addresses at port 9300, tried in turn); the folder of the objects
+/// named by their hash is `.tierstore/`, a new install's, with SHA-256; and the two policies,
+/// `cas/` (the put ingest's objects) and `.tierstore/`, are cached. It would catch a Mac that took
+/// a storage node's role, a proxy id that two Macs share, a cache that reaches only one storage
+/// node, or one that does not keep the trees of its folder.
 #[test]
 fn the_file_is_a_cache_of_the_storage_nodes_with_a_proxy_id_from_the_facts_file() {
     let file = config();
@@ -258,10 +260,21 @@ fn the_file_is_a_cache_of_the_storage_nodes_with_a_proxy_id_from_the_facts_file(
     for (at, endpoint) in endpoints.iter().enumerate() {
         assert_eq!(*endpoint, format!("http://192.0.2.{}:9300", at + 1));
     }
+    let content = table(&file, "content_addressed");
+    assert_eq!(content["prefix"].as_str(), Some(".tierstore/"));
+    assert_eq!(content["hash"].as_str(), Some("sha256"));
     let policies = file["policy"].as_array().expect("[[policy]]");
-    assert_eq!(policies.len(), 1);
-    assert_eq!(policies[0]["prefix"].as_str(), Some("cas/"));
-    assert_eq!(policies[0]["cache"].as_bool(), Some(true));
+    let kept: Vec<(Option<&str>, Option<bool>)> = policies
+        .iter()
+        .map(|policy| (policy["prefix"].as_str(), policy["cache"].as_bool()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (Some("cas/"), Some(true)),
+            (Some(".tierstore/"), Some(true))
+        ]
+    );
 }
 
 /// Asserts that the Mac runs the mount provider jobscheduler's agent asks for a job's tree: one

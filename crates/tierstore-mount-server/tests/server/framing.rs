@@ -13,7 +13,7 @@ use std::os::fd::AsFd;
 
 use crate::common::{Fixture, MountProc, send_raw};
 use rustix::net::{Shutdown, shutdown};
-use tierstore_fetch_api::ids::{ByteRange, JobId};
+use tierstore_fetch_api::ids::{ByteRange, ClientId};
 use tierstore_fetch_api::wire::{Epoch, FRAME_HEADER_LEN, Frame, MAX_BODY, Message, PackHandle};
 
 fn frame(id: u64, message: Message) -> Vec<u8> {
@@ -145,7 +145,7 @@ async fn a_peer_that_stopped_reading_ends_only_the_writer() {
     let wait = Message::Wait {
         pack: PackHandle(1),
         range: ByteRange { offset: 0, len: 1 },
-        job: JobId(0),
+        client: ClientId(0),
     };
     // Refused, and the refusal cannot be written: the writer stops.
     conn.send(wait.clone(), &[]).await;

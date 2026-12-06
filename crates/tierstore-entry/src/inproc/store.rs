@@ -122,15 +122,30 @@ impl InProcStore {
     /// The first error of a close, after every entry was let go: an entry whose close fails is let
     /// go all the same, as a crash leaves it (its next open replays its journal).
     pub fn let_go_unused(&self) -> Result<usize, EntryError> {
+        self.let_go_unused_past(0, usize::MAX)
+    }
+
+    /// Lets go, as [`Self::let_go_unused`] does, of the entries nothing but the store holds, least
+    /// recently used first (then in the order of their packs), until at most `keep` entries are
+    /// open or none is left unused: the entries in use are kept however many they are, so the open
+    /// entries (each with its data file's descriptor and lock) are at most `keep`, or the entries
+    /// in use when those are more. At most `most` are let go in one call. How many were let go.
+    ///
+    /// # Errors
+    /// The first error of a close, as [`Self::let_go_unused`].
+    pub fn let_go_unused_past(&self, keep: usize, most: usize) -> Result<usize, EntryError> {
         let mut entries = lock(&self.entries);
-        let unused: Vec<PackId> = entries
+        let past = entries.len().saturating_sub(keep);
+        let mut unused: Vec<(u64, PackId)> = entries
             .iter()
             .filter(|(_, e)| Arc::strong_count(e) == 1 && e.holders() == 0)
-            .map(|(pack, _)| pack.clone())
+            .map(|(pack, e)| (e.last_use(), pack.clone()))
             .collect();
+        unused.sort();
+        unused.truncate(past.min(most));
         let let_go: Vec<Arc<InProcEntry>> = unused
             .iter()
-            .filter_map(|pack| entries.remove(pack))
+            .filter_map(|(_, pack)| entries.remove(pack))
             .collect();
         let mut first = Ok(());
         for entry in &let_go {
@@ -140,6 +155,24 @@ impl InProcStore {
             }
         }
         first.map(|()| let_go.len())
+    }
+
+    /// Drops every entry nothing but the store holds (the entries [`Self::let_go_unused`] lets
+    /// go), without closing them: no journal is folded, so the call does no file work but the
+    /// closing of each entry's descriptors, which unlocks its data file. It is what a crash
+    /// leaves: the next open of a pack replays its journal, whose committed cells come back, and
+    /// folds it then. The process an update takes over from calls it while its successor waits
+    /// for the node's writes to end; a fold per entry, of thousands, is minutes of `fdatasync`
+    /// there. What a fold would have recorded and the journal does not is lost: the entry's
+    /// last use since its last fold, and a failed recheck, which is checked again. How many
+    /// were dropped.
+    ///
+    /// Under the map of entries, as [`Self::let_go_unused`] is.
+    pub fn drop_unused(&self) -> usize {
+        let mut entries = lock(&self.entries);
+        let before = entries.len();
+        entries.retain(|_, e| Arc::strong_count(e) > 1 || e.holders() > 0);
+        before - entries.len()
     }
 
     /// The store with eviction by punch turned off, as on a volume that cannot punch.

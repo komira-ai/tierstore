@@ -41,6 +41,7 @@ fn the_needed_keys_alone_give_the_defaults() {
         reattach_concurrency: 16,
         tree_idle: Duration::from_secs(900),
         tree_list_ram_bytes: 536_870_912,
+        read_buffers: 32,
         allow_other: true,
         nfs: crate::server::treefs::nfs::config::NfsSettings::default(),
         put: None,
@@ -94,6 +95,15 @@ fn tree_list_ram_bytes_reads_2_gib() {
     assert_eq!(page.tree_list_ram_bytes, 4096);
 }
 
+/// Asserts that `read_buffers` is read as it is set, at its least and its most.
+#[test]
+fn read_buffers_reads_as_set() {
+    for (value, want) in [("1", 1), ("4096", 4096)] {
+        let got = from_params(&fs(&format!("read_buffers = {value}\n")), &builders).unwrap();
+        assert_eq!(got.read_buffers, want, "{value}");
+    }
+}
+
 /// Asserts that `tree_list_ram_bytes` under a page is refused at start, by name, and nothing is
 /// taken of the file.
 #[test]
@@ -124,6 +134,8 @@ fn every_refusal_names_its_key() {
         (fs("handoff_wait = \"2h\"\n"), "handoff_wait"),
         (fs("reattach_concurrency = 0\n"), "reattach_concurrency"),
         (fs("reattach_concurrency = 1025\n"), "reattach_concurrency"),
+        (fs("read_buffers = 0\n"), "read_buffers"),
+        (fs("read_buffers = 4097\n"), "read_buffers"),
         (fs("tree_idle_secs = 0\n"), "tree_idle_secs"),
         (fs("tree_idle_secs = 604801\n"), "tree_idle_secs"),
         (fs("recover_wait = \"0s\"\n"), "recover_wait"),

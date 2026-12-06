@@ -29,13 +29,29 @@
 //!    new file at the node's `--config` path, then `SIGUSR2` (the hand-over to the next image of
 //!    the program); the node must go on running and its `/metricz` name the digest of the new file;
 //!    then it serves again.
-//! 5. The mount taken away (`umount -f`), as 0.3.215 lost it after a config update: the node must
-//!    mount it again and answer `/readyz` 200, within [`check::BACK_WITHIN`], and serve.
-//! 6. Another file system put on the mount point (a disk image): `/readyz` must answer 503 `not
+//! 5. A config update under load: twenty trees mounted and read by eight readers through an
+//!    upstream that holds each answer, then `SIGUSR2`; tierstore's mount must be listed and no
+//!    read fail at every look until each reader read every tree again; then it serves.
+//! 6. The mount taken away (`umount -f`) while readers read, as 0.3.215 lost it after a config
+//!    update, and its mount point held by a file: `/readyz` must say `not mounted: ...` within
+//!    [`check::NOTICED_WITHIN`] and stay not 200; once the directory is back the node must mount
+//!    it again and answer `/readyz` 200, within [`check::BACK_WITHIN`], the readers read again,
+//!    and the node serve.
+//! 7. Another file system put on the mount point (a disk image): `/readyz` must answer 503 `not
 //!    tierstore's mount: ...` while it is there, within [`check::NOTICED_WITHIN`]; once it is
-//!    removed, the mount must come back as in 5, and the node serve.
-//! 7. The stop: `SIGTERM`; the node must end with status 0 within [`check::STOP_WITHIN`] and
+//!    removed, the mount must come back as in 6, and the node serve.
+//! 8. The mount taken away (`umount -f`) while the node holds more than 10240 descriptors, the
+//!    number from which macOS refuses to start a program with one (the check holds 10,400 idle
+//!    connections to its S3 front, and `/metricz`'s `process_open_fds` must count more than
+//!    10240): the node must mount it again and answer `/readyz` 200 within
+//!    [`check::BACK_WITHIN`], and a tree be read through it, while they are held.
+//! 9. The stop: `SIGTERM`; the node must end with status 0 within [`check::STOP_WITHIN`] and
 //!    leave nothing mounted at its mount point.
+//! 10. A start whose mount cannot be made: a second node whose mount point is a directory of
+//!     root's; it must print its start line, answer `/readyz` 503 `not mounted: <point> (<why>)`
+//!     at each of three minutes of looks with the process still running, and stop with status 0.
+//!
+//! Steps 5, 6 and 10 are in `mac/lifecycle.rs`, step 8 in `mac/descriptors.rs`.
 //!
 //! Each line it prints is `PASS <step>: ...` or `FAIL <step>: ...`; the first failure ends the run
 //! (the steps build on each other), followed by the last lines of the node's standard error
@@ -45,6 +61,12 @@
 //!
 //! The machine's programs, the node's process and sockets, and the clock are behind [`Mac`], so the
 //! tests run the steps against a model of a Mac and a node (`check_tests.rs`); [`real`] is the Mac.
+//!
+//! The program has a second mode, `tierstore-mac-check update [--case <name>]... <root>`: the
+//! update of tierstore on a Mac, as hostkeeper's daemon does it, checked from outside
+//! (komira-ai/tierstore#643; [`update`]). It runs as root on a Mac whose own tierstore is not in
+//! service, installs the previous release through its `.pkg`, boots the `tierstore` job in, and
+//! runs the candidate release's update-hook steps as launchd jobs of the system domain.
 
 mod check;
 mod listing;
@@ -52,7 +74,9 @@ mod listing;
 mod model;
 mod node;
 mod real;
+mod update;
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -71,7 +95,7 @@ pub(crate) const FARM: &str =
 #[derive(Debug, Parser)]
 #[command(
     name = "tierstore-mac-check",
-    about = "Starts the release's macOS tierstore below <root> as this account, applies a config update, and checks the node's NFS mount, /readyz and a tree read through the mount"
+    about = "Starts the release's macOS tierstore below <root> as this account, applies a config update, and checks the node's NFS mount, /readyz and a tree read through the mount. With `update` as its first argument it is the update check instead (`tierstore-mac-check update --help`)"
 )]
 pub(crate) struct Args {
     /// The root the black-box runner put the packages onto: the release's `tierstore` is
@@ -131,6 +155,39 @@ pub(crate) struct Started {
     pub line: String,
     /// That word's address: the S3 front (`/readyz`, `/metricz`).
     pub front: String,
+    /// The process id of the node: the check starts it once, and nothing starts it again.
+    pub pid: u32,
+}
+
+/// What the readers of [`Mac::start_readers`] read so far: one pass of a reader is every tree it
+/// was given read once, listed and every byte checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reads {
+    /// Per reader, the passes it ended.
+    pub passes: Vec<u64>,
+    /// Per reader, the passes it ended since its last one that failed.
+    pub clean: Vec<u64>,
+    /// The passes that failed, of every reader.
+    pub failed: u64,
+    /// What the first pass that failed met.
+    pub first_failure: Option<String>,
+}
+
+impl Reads {
+    /// Whether every reader ended at least `more` passes since `before` and its last one was
+    /// whole: with `more` at least 2, the last began after `before` was taken.
+    pub(crate) fn again_since(&self, before: &Self, more: u64) -> bool {
+        !self.passes.is_empty()
+            && self.passes.iter().enumerate().all(|(n, passes)| {
+                let was = before.passes.get(n).copied().unwrap_or(0);
+                *passes >= was + more && self.clean.get(n).is_some_and(|clean| *clean > 0)
+            })
+    }
+
+    /// The passes every reader ended, in all.
+    pub(crate) fn total(&self) -> u64 {
+        self.passes.iter().sum()
+    }
 }
 
 /// The Mac the check runs on, and the node it starts there: everything the check does outside
@@ -180,6 +237,25 @@ pub(crate) trait Mac {
     fn release(&mut self, socket: &Path, source: &Source) -> Result<(), Asked>;
     /// Lists every directory below `dir` and reads every file, against `tree`.
     fn read_tree(&mut self, tree: &Tree, dir: &Path) -> Result<(), String>;
+    /// From now on the upstream holds each of its answers `delay` before it gives it (zero: none):
+    /// every fill of the node is slow.
+    fn slow_upstream(&mut self, delay: Duration);
+    /// Starts `readers` readers, each of which reads every tree of `trees` (a tree and the
+    /// directory it is mounted at) again and again, as [`Mac::read_tree`] reads one, until
+    /// [`Mac::stop_readers`]; readers started before are stopped.
+    fn start_readers(&mut self, trees: &[(Tree, PathBuf)], readers: usize);
+    /// What the readers read so far; nothing when none were started.
+    fn reads(&mut self) -> Reads;
+    /// Stops the readers, each at the end of the pass it is in (none is waited for: a read of a
+    /// mount whose server does not answer may never end): what they read.
+    fn stop_readers(&mut self) -> Reads;
+    /// Opens `count` connections to the TCP service at `address` and holds them, idle, until
+    /// [`Mac::let_go_connections`]: each at a descriptor of the check's numbered 10240 or more, so
+    /// that the descriptors the check starts its own programs with stay below it. Connections
+    /// held before are let go first.
+    fn hold_connections(&mut self, address: &str, count: usize) -> Result<(), String>;
+    /// Closes the connections [`Mac::hold_connections`] holds.
+    fn let_go_connections(&mut self);
     /// The time since the check began.
     fn now(&self) -> Duration;
     /// Waits `span`.
@@ -204,10 +280,35 @@ impl std::fmt::Display for Asked {
     }
 }
 
-/// The program: the argument, then the check on this Mac.
+/// What the command line asks for.
+#[derive(Debug)]
+pub(crate) enum Mode {
+    /// The check of the release's build, started below the root as the job's account.
+    Check(Args),
+    /// The update check, as root on a whole Mac.
+    Update(update::UpdateArgs),
+}
+
+/// The mode `argv` (the program's name, then its arguments) asks for: `update` as the first
+/// argument is the update check, and anything else is the check of the release.
+///
+/// # Errors
+/// What clap refuses: the text it prints, and that is status 2.
+pub(crate) fn parse(argv: &[OsString]) -> Result<Mode, clap::Error> {
+    if argv.get(1).is_some_and(|first| first == "update") {
+        let name = OsString::from("tierstore-mac-check update");
+        let rest = std::iter::once(name).chain(argv[2..].iter().cloned());
+        update::UpdateArgs::try_parse_from(rest).map(Mode::Update)
+    } else {
+        Args::try_parse_from(argv).map(Mode::Check)
+    }
+}
+
+/// The program: the arguments, then the check on this Mac.
 pub fn main() -> ExitCode {
-    let args = match Args::try_parse() {
-        Ok(args) => args,
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    let mode = match parse(&argv) {
+        Ok(mode) => mode,
         Err(refused) => {
             let _ = refused.print();
             return ExitCode::from(2);
@@ -215,7 +316,10 @@ pub fn main() -> ExitCode {
     };
     let mut out = std::io::stdout();
     match real::RealMac::start() {
-        Ok(mut mac) => run(&args, &mut mac, &mut out),
+        Ok(mut mac) => match mode {
+            Mode::Check(args) => run(&args, &mut mac, &mut out),
+            Mode::Update(args) => update::run(&args, &mut mac, &mut out),
+        },
         Err(why) => {
             let _ = writeln!(out, "FAIL upstream: {why}");
             ExitCode::from(1)

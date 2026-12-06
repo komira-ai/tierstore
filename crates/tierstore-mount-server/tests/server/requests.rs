@@ -4,7 +4,7 @@
 //! a fill do not hold up other requests, and replies leave in the order they complete; at the
 //! in-flight bound the server reads no further request until one is answered; a `wait` is clamped
 //! to the pack and one wholly past its end is ready without the engine; an `ensure` reaches the
-//! engine with its class, job and rank and its runs clipped to the pack, and not at all when none
+//! engine with its class, client and rank and its runs clipped to the pack, and not at all when none
 //! is inside; every refusal of `open-pack` has its exact code (unknown tree, a list that is not L2,
 //! no such pack, another cell size, a bad or changed region, an entry that cannot be opened or has
 //! no descriptors, another holder) and takes no hold; another holder's handle is refused; two
@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 
 use crate::common::{Conn, FakeList, Fixture, MountProc, PACKS, pack_id, region, tree, until};
 use tierstore_fetch_api::engine::WaitOutcome;
-use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, JobId, Rank, TreeRef};
+use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, Rank, TreeRef};
 use tierstore_fetch_api::list::{ListVersionUnsupported, Refusal};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_fetch_api::wire::{Message, PackHandle, RefusalCode};
@@ -32,7 +32,7 @@ fn wait(pack: PackHandle, offset: u64, len: u64) -> Message {
     Message::Wait {
         pack,
         range: ByteRange { offset, len },
-        job: JobId(4),
+        client: ClientId(4),
     }
 }
 
@@ -70,7 +70,7 @@ async fn a_wait_ends_with_the_engine_outcome() {
     assert!(
         waits
             .iter()
-            .all(|w| *w == (pack_id(1), ByteRange { offset: 0, len: 10 }, JobId(4)))
+            .all(|w| *w == (pack_id(1), ByteRange { offset: 0, len: 10 }, ClientId(4)))
     );
 }
 
@@ -89,7 +89,7 @@ async fn parked_waits_do_not_hold_up_other_requests() {
                 pack: other,
                 runs: vec![CellRun { first: 0, count: 2 }],
                 class: Class::Prepare,
-                job: JobId(4),
+                client: ClientId(4),
                 rank: Rank(1),
             },
             &[],
@@ -126,7 +126,7 @@ async fn at_the_in_flight_bound_no_further_request_is_read() {
                     pack: other,
                     runs: vec![CellRun { first: 0, count: 1 }],
                     class: Class::Demand,
-                    job: JobId(4),
+                    client: ClientId(4),
                     rank: Rank(0),
                 },
                 &[],
@@ -171,7 +171,7 @@ async fn a_wait_is_clamped_to_the_pack() {
                 offset: size - 10,
                 len: 10
             },
-            JobId(4)
+            ClientId(4)
         )]
     );
     // At or past the end, and an empty range: ready, the engine not asked.
@@ -191,7 +191,7 @@ async fn an_ensure_reaches_the_engine_with_its_runs_clipped_to_the_pack() {
         pack: h,
         runs,
         class: Class::Background,
-        job: JobId(8),
+        client: ClientId(8),
         rank: Rank(5),
     };
     let r = |first, count| CellRun { first, count };
@@ -204,12 +204,12 @@ async fn an_ensure_reaches_the_engine_with_its_runs_clipped_to_the_pack() {
     assert_eq!(ensures.len(), 1);
     let e = &ensures[0];
     assert_eq!(
-        (&e.pack, &e.runs, e.class, e.job, e.rank),
+        (&e.pack, &e.runs, e.class, e.client, e.rank),
         (
             &pack_id(1),
             &vec![r(0, 1), r(2, 2)],
             Class::Background,
-            JobId(8),
+            ClientId(8),
             Rank(5)
         )
     );
@@ -309,7 +309,7 @@ async fn another_holder_handle_is_refused() {
                 pack: h,
                 runs: vec![CellRun { first: 0, count: 1 }],
                 class: Class::Demand,
-                job: JobId(1),
+                client: ClientId(1),
                 rank: Rank(0),
             },
             &[],
