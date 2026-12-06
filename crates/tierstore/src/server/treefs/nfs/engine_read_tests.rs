@@ -439,12 +439,14 @@ async fn a_served_read_that_outwaits_the_patience_is_jukebox_and_the_next_answer
     assert_eq!(fills(&rig.live.cache), 0);
 }
 
-/// Asserts that a file of a tree whose L2 list is known but whose session was never opened (a
-/// tree prepared with `prepare_prefetch = "none"`, not yet mounted) is `NFS3ERR_IO` to read: the
-/// file of a tree is read only through a session, and the cache is not asked for its bytes, with no
-/// entry of the read path's store opened and no wait on the engine.
+/// Asserts that a READ of a file of a tree whose L2 list is known but whose session was never
+/// opened (a tree prepared with `prepare_prefetch = "none"`, not yet mounted) opens the session,
+/// with no read of the sidecar: the entry of the tree's pack is opened in the read path's store,
+/// the READ waits on the engine for the file's cell, and is answered with the file's bytes once
+/// the cell lands; the cache is not asked for the bytes. Catches a READ that fails `NFS3ERR_IO`
+/// while the tree could be served.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_of_a_tree_with_no_open_session_is_nfs3err_io() {
+async fn a_file_of_a_tree_with_no_open_session_opens_the_session_at_the_read() {
     let live = Live::new("nfs-engine-no-session").await;
     let served = Served::in_process("nfs-engine-no-session-served", 1 << 30, 1 << 40);
     assert!(live.cache.serve_trees(served.trees.clone()));
@@ -452,15 +454,33 @@ async fn a_file_of_a_tree_with_no_open_session_is_nfs3err_io() {
     let digest = request.digest;
     live.bench.store.create_image(request).expect("placed");
     let v2 = live.bench.image_bytes();
-    let list = TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).unwrap();
-    served.trees.known(digest, "jobs", Arc::new(list));
-    let fs = fs_over(Arc::clone(&live.core), endless());
+    let list = Arc::new(TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).unwrap());
+    served.trees.known(digest, "jobs", Arc::clone(&list));
+    assert!(served.trees.at("jobs").is_none(), "no session is open");
+    let pack = PackId {
+        key: list.pack_record(0).unwrap().key,
+        root: list.pack_root(0).unwrap(),
+    };
+    served.engine.park(pack.clone());
+    let fs = Arc::new(fs_over(Arc::clone(&live.core), endless()));
     let mut here = ino::ROOT;
     for part in ["jobs", "bin", "tool"] {
         here = fs.lookup(here, &part.as_bytes().into()).await.unwrap();
     }
-    assert!(is_io(&fs.read(here, 0, 4096).await.unwrap_err()));
-    assert!(served.store.packs().is_empty());
-    assert!(served.engine.waits().is_empty());
+    let reading = tokio::spawn({
+        let fs = Arc::clone(&fs);
+        async move { fs.read(here, 0, 1 << 16).await }
+    });
+    until(|| served.engine.parked(&pack) == 1);
+    assert!(served.trees.at("jobs").is_some(), "the session is open");
+    assert_eq!(served.store.packs(), vec![pack.clone()]);
+    let entry = served.store.entry(&pack).expect("the pack's entry");
+    for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+        entry.publish(cell, live.bench.pack.bytes()).unwrap();
+    }
+    assert_eq!(served.engine.complete(&pack, WaitOutcome::Ready), 1);
+    let (data, eof) = reading.await.unwrap().unwrap();
+    assert_eq!(data, live.bench.pack.content(0).to_vec());
+    assert!(eof);
     assert_eq!(fills(&live.cache), 0);
 }
