@@ -14,7 +14,7 @@ use tierstore_fetch_api::upstream::{DeviceRef, Located, Location, NotDefinitive,
 use tierstore_format::ids::{Generation, NodeId};
 
 use super::testing::{HOLDER, LIMIT, LargeRig, MIB, collect, generation, hot, object, span};
-use super::{LargeCounts, LargeObjects, LargeParts, MISS_TTL, S3_JOB, TagOf};
+use super::{LargeCounts, LargeObjects, LargeParts, MISS_TTL, S3_CLIENT, TagOf};
 use crate::server::local_cache::metrics::read as counter;
 use crate::server::local_cache::testing::{Rig, pattern, settled};
 use crate::{Backend as _, Error, Op};
@@ -406,11 +406,11 @@ async fn a_cache_with_no_large_path_serves_a_ranged_read_as_before() {
     assert_eq!(got, bytes[100..200].to_vec());
 }
 
-/// Asserts that each read is a job of its own with the S3 bit set: the GETs of two large stored
-/// objects carry different jobs, each with bit 63, and all the GETs of one read carry one job.
+/// Asserts that each read is a client of its own with the S3 bit set: the GETs of two large stored
+/// objects carry different clients, each with bit 63, and all the GETs of one read carry one client.
 #[tokio::test]
-async fn every_read_is_its_own_job_with_the_s3_bit() {
-    let rig = LargeRig::new("routing-jobs");
+async fn every_read_is_its_own_client_with_the_s3_bit() {
+    let rig = LargeRig::new("routing-clients");
     for (key, seed) in [("cas/j1", 14), ("cas/j2", 15), ("cas/j3", 16)] {
         let bytes = object(2 * MIB, seed);
         rig.stored(key, &bytes, generation(seed));
@@ -418,19 +418,23 @@ async fn every_read_is_its_own_job_with_the_s3_bit() {
     }
     let gets = rig.gets();
     assert!(gets.len() >= 3);
-    assert!(gets.iter().all(|get| get.job.0 & S3_JOB == S3_JOB));
-    let job_of = |key: &str| {
-        let jobs: Vec<u64> = gets
+    assert!(gets.iter().all(|get| get.client.0 & S3_CLIENT == S3_CLIENT));
+    let client_of = |key: &str| {
+        let clients: Vec<u64> = gets
             .iter()
             .filter(|get| get.key.0 == key)
-            .map(|get| get.job.0)
+            .map(|get| get.client.0)
             .collect();
-        assert!(!jobs.is_empty(), "no GET of {key}");
-        assert!(jobs.windows(2).all(|pair| pair[0] == pair[1]));
-        jobs[0]
+        assert!(!clients.is_empty(), "no GET of {key}");
+        assert!(clients.windows(2).all(|pair| pair[0] == pair[1]));
+        clients[0]
     };
-    let jobs = [job_of("cas/j1"), job_of("cas/j2"), job_of("cas/j3")];
-    assert!(jobs[0] != jobs[1] && jobs[1] != jobs[2] && jobs[0] != jobs[2]);
+    let clients = [
+        client_of("cas/j1"),
+        client_of("cas/j2"),
+        client_of("cas/j3"),
+    ];
+    assert!(clients[0] != clients[1] && clients[1] != clients[2] && clients[0] != clients[2]);
 }
 
 /// Asserts that a delete through the cache while a read's `LOCATE` is out (asked after the read's
@@ -496,6 +500,26 @@ async fn a_put_during_a_locate_keeps_its_miss_out_of_the_book() {
     assert_eq!(served, bytes.to_vec());
     assert_eq!(asked(&rig), 2);
     assert_eq!(counts(&rig).routed, 1);
+}
+
+/// Asserts that a key held by an entry by extents (a range of an object that a fill of cells
+/// kept) is not routed to the engine: a read inside that range asks no `LOCATE`, counts nothing
+/// in the path, and is served from the extent with no GET of the cache's upstream.
+#[tokio::test]
+async fn a_key_held_by_an_entry_by_extents_is_not_located() {
+    let rig = LargeRig::new("routing-extents");
+    let bytes = object(3 * MIB, 16);
+    rig.stored(BIG, &bytes, generation(16));
+    rig.rig
+        .cache
+        .put_partial(BIG, (&bytes[..], "held"), &[(0, 1000)])
+        .await;
+    let gets = rig.rig.calls(Op::Get);
+    let (_, _, served) = rig.read(BIG, span(100, 199)).await.unwrap();
+    assert_eq!(served, bytes[100..200]);
+    assert_eq!(rig.rig.calls(Op::Get), gets);
+    assert_eq!(counts(&rig), LargeCounts::default());
+    assert_eq!(rig.locates(), 0);
 }
 
 /// Asserts that `whole_fill_limit` is the last size of the path of `obj/`: an object of exactly

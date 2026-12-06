@@ -1,4 +1,4 @@
-//! The mount of a build node's `fs` interface, made by the one process under systemd: `tierstore
+//! The mount of a cache node's `fs` interface, made by the one process under systemd: `tierstore
 //! --config <file>` whose file has an `[[interface]]` of type `fs`, started as a transient unit with
 //! the service options of the unit that runs it
 //! (`packaging/hostkeeper/units/tierstore@.service`: `CAP_SYS_ADMIN` as its one capability, and
@@ -124,7 +124,7 @@ impl Drop for Started {
     }
 }
 
-/// A loopback fake S3 on a runtime of its own: the cold store of a build node started as a
+/// A loopback fake S3 on a runtime of its own: the cold store of a cache node started as a
 /// process, which is an S3 bucket and nothing else.
 struct Upstream {
     fake: FakeS3,
@@ -158,7 +158,7 @@ impl Upstream {
 /// The lines the fake's key file holds.
 const COLD_KEY: &str = "cold-key\ncold-secret\n";
 
-/// The file of a build node in `dir` with an `fs` interface whose mount point is `mountpoint`,
+/// The file of a cache node in `dir` with an `fs` interface whose mount point is `mountpoint`,
 /// over the cold store of `upstream`.
 fn node_file(dir: &Path, mountpoint: &Path, upstream: &Upstream) -> PathBuf {
     let (uid, gid) = (

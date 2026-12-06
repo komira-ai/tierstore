@@ -1,4 +1,4 @@
-//! A build node's hand-over to its next image: the cache's writes in flight end before the offer
+//! A cache node's hand-over to its next image: the cache's writes in flight end before the offer
 //! is made, the next image takes the write role with the handed lock before it writes, and a
 //! whole hand-over of a node in this process, from the drain of the old image to the next image
 //! serving on its sockets (the exec between them is the one step not made: a test cannot replace
@@ -197,14 +197,14 @@ async fn read_write_at(addr: SocketAddr) {
     .await;
 }
 
-/// Asserts a build node's whole hand-over to its next image, in this process: the old image, told
+/// Asserts a cache node's whole hand-over to its next image, in this process: the old image, told
 /// that its stop is a hand-over, drains and gives the offer; a client that connects meanwhile is
 /// queued on the socket the offer holds, not refused; the next image, started from the offer,
 /// serves on the same address (the queued client is answered by it), takes the write role with the
 /// handed lock (it says `ready`, read-write) and fills its cache: the test waits for the node's
 /// count of kept objects to say the fill is done, then looks for the file.
 #[tokio::test]
-async fn a_build_node_hands_its_sockets_and_lock_to_the_next_image() {
+async fn a_cache_node_hands_its_sockets_and_lock_to_the_next_image() {
     let fake = FakeS3::start().await;
     let node = Node::new("next-image-node").over(fake.endpoint());
     // No floor of free space, so that the disk of the machine cannot refuse the fill.

@@ -22,7 +22,7 @@ use support::{MIB, Pack, Rig, Script, cold, degraded, drive, generation, hot, lo
 use tierstore_fetch::{GetKind, TimerKind};
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::Engine;
-use tierstore_fetch_api::ids::{CellRun, Class, JobId, Rank};
+use tierstore_fetch_api::ids::{CellRun, Class, ClientId, Rank};
 use tierstore_fetch_api::upstream::{DeviceRef, DriveSignals, UpstreamError};
 use tierstore_format::ids::NodeId;
 
@@ -34,7 +34,7 @@ fn prepare(rig: &Rig, pack: &Pack) -> u64 {
         &pack.spec,
         &[CellRun { first: 0, count }],
         Class::Prepare,
-        JobId(1),
+        ClientId(1),
         Rank(0),
     );
     cells

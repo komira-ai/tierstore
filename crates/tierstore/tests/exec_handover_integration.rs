@@ -1,4 +1,4 @@
-//! A build node of a Mac handed over to the next image of its program by SIGUSR2
+//! A cache node of a Mac handed over to the next image of its program by SIGUSR2
 //! (`docs/design/one-service.md` section 3.4): the process executes itself, keeps its pid, and the
 //! new image serves on the same address with the cache's lock. Once as a child of the test, and
 //! once as a launchd job sent `launchctl kill SIGUSR2`: launchd keeps the job and its pid, and does
@@ -29,7 +29,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_tierstore");
 /// The key file's lines: an access key id and its secret.
 const KEY: &str = "ID1\nsecret-0123456789abcdef\n";
 
-/// A loopback fake S3 on a runtime of its own: the cold store of a build node started as a
+/// A loopback fake S3 on a runtime of its own: the cold store of a cache node started as a
 /// process, which is an S3 bucket and nothing else.
 struct Upstream {
     fake: FakeS3,
@@ -63,7 +63,7 @@ impl Upstream {
 /// The lines the fake's key file holds.
 const COLD_KEY: &str = "cold-key\ncold-secret\n";
 
-/// The file of a build node over the upstream whose `[cold_store]` lines are `cold`, its cache in
+/// The file of a cache node over the upstream whose `[cold_store]` lines are `cold`, its cache in
 /// `dir/cache`, its key file `key`, serving on a loopback port the system picks.
 fn node_file(dir: &Path, key: &Path, cold: &str) -> String {
     format!(
@@ -113,12 +113,12 @@ fn read_write_at(addr: SocketAddr) {
     panic!("{addr} never said ready read-write; last: {said:?}");
 }
 
-/// Asserts that a build node sent SIGUSR2 executes the next image of its program in the same
+/// Asserts that a cache node sent SIGUSR2 executes the next image of its program in the same
 /// process: the child the test started is still running (the same pid), the new image says its
 /// start line on the same standard output, serves on the same address, and holds the cache's lock
 /// (`ready read-write`), without a restart; and that SIGTERM then ends it with status 0.
 #[test]
-fn a_build_node_sent_sigusr2_serves_again_from_the_same_pid() {
+fn a_cache_node_sent_sigusr2_serves_again_from_the_same_pid() {
     let dir = TestDir::under(env!("CARGO_TARGET_TMPDIR"), "exec-handover");
     let key = dir.path().join("key");
     std::fs::write(&key, KEY).unwrap();

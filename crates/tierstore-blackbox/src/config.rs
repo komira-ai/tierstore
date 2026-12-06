@@ -1,4 +1,4 @@
-//! The node file the rig starts the node with: the farm's shape, a build node (a local cache over
+//! The node file the rig starts the node with: the farm's shape, a cache node (a local cache over
 //! an S3 upstream) that serves the mount provider and, but in the case of a node without it, the
 //! `fs` mount, with the rig's own paths, its
 //! own user and group, and none of the farm's names, addresses or keys. The upstream is
@@ -137,7 +137,7 @@ owner        = "{uid}:{gid}"
     pub(crate) fn text(&self, paths: &Paths) -> String {
         let dir = paths.dir.display();
         let mut text = format!(
-            r#"# The node file of tierstore's black-box test: a build node of the farm's shape.
+            r#"# The node file of tierstore's black-box test: a cache node of the farm's shape.
 [[interface]]
 type   = "s3"
 params = {{ addresses = ["127.0.0.1:{port}"] }}

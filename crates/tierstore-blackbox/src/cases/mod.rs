@@ -4,14 +4,28 @@
 //! - [`Case::NoFs`]: the node started without its `fs` interface and its mount provider, as a farm
 //!   job can run it (an ordinary user, no capability, no FUSE device): it serves through its S3
 //!   front, and a Prepare has no answer.
+//! - [`Case::NodeFile`]: the node started on the farm's own Linux build node file: the update
+//!   check's tree served from the node itself, the cold store asked for none of its keys, a tree
+//!   with its sidecar and a large one each read byte-exact through the mount, and a tree with its
+//!   list alone refused.
+//! - [`Case::Presentation`]: on the farm's file, a Mount answers the documented path
+//!   (`mount-provider/<agent>/<run>/[a<attempt>/]<index>`), and a stand-in job of uid 1000 sees its
+//!   tree's directory and its put directory owned by it (0755 and 0700), reads its tree and
+//!   commits a file to the cold store.
 //! - [`Case::Cycles`] (T1): Prepare, Mount, read and Release, over and over, at the node's
 //!   defaults: every cycle succeeds, and no placement is left a while after the last Release.
 //! - [`Case::Placements`] (T2): a burst of Prepares past `trees.max_placements`: each Mount past it
 //!   is refused "unavailable" with its reason, and the places free soon after the Releases.
-//! - [`Case::Stall`] (T3): the upstream stalled while Prepares arrive: the node's resident memory
-//!   stays under its idle size plus a bound and levels off, and its queues are idle soon after.
+//! - [`Case::ReleaseBurst`]: `max_placements` mounts held open, by a file of each, and
+//!   released while held: a burst of Prepares and Mounts then gets every one of its trees.
+//! - [`Case::Stall`] (T3): the upstream stalled while Prepares arrive: every bounded gauge the
+//!   node shows stays within the limit it shows, and its preparations are idle and it
+//!   holds no source soon after.
 //! - [`Case::Restart`]: the node killed between a Prepare and its Mount, and started again: the
 //!   agent, asking again, gets its tree.
+//! - [`Case::RestartHeld`]: mounts held open across a restart and a crash of the node (its
+//!   descriptor store keeping the mount): the held files read as their trees, and a Prepare and a
+//!   Mount of each source again get its tree, with no restart of the agent.
 //! - [`Case::Errors`]: the upstream answering only errors for a while: every start waits
 //!   (unavailable, never a refusal), the memory stays bounded, and the trees come after.
 //! - [`Case::Disk`]: the disk of the cache full: each answer is a success or a refusal with its
@@ -24,7 +38,7 @@
 //! by a Prepare and a Mount again, until the agent's budget for a tree is spent. Every wait of a
 //! case is a bound on a condition it looks for, read on the rig's clock.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tierstore_trees_api::provider::v1::Source;
@@ -36,9 +50,13 @@ use crate::tree::{Tree, TreeFault};
 mod cycles;
 mod disk;
 mod errors;
+mod node_file;
 mod nofs;
 mod placements;
+mod presentation;
+mod release_burst;
 mod restart;
+mod restart_held;
 mod stall;
 mod switch;
 
@@ -49,10 +67,14 @@ pub(crate) const AGENT: &str = "blackbox-agent";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Case {
     NoFs,
+    NodeFile,
+    Presentation,
     Cycles,
     Placements,
+    ReleaseBurst,
     Stall,
     Restart,
+    RestartHeld,
     Errors,
     Disk,
     Switch,
@@ -60,12 +82,16 @@ pub(crate) enum Case {
 
 impl Case {
     /// Every case, in the order the driver runs them.
-    pub(crate) const ALL: [Case; 8] = [
+    pub(crate) const ALL: [Case; 12] = [
         Case::NoFs,
+        Case::NodeFile,
+        Case::Presentation,
         Case::Cycles,
         Case::Placements,
+        Case::ReleaseBurst,
         Case::Stall,
         Case::Restart,
+        Case::RestartHeld,
         Case::Errors,
         Case::Disk,
         Case::Switch,
@@ -75,10 +101,14 @@ impl Case {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Case::NoFs => "start-without-fs",
+            Case::NodeFile => "node-file",
+            Case::Presentation => "presentation",
             Case::Cycles => "t1-cycles",
             Case::Placements => "t2-placements",
+            Case::ReleaseBurst => "release-burst",
             Case::Stall => "t3-stall",
             Case::Restart => "restart",
+            Case::RestartHeld => "restart-held",
             Case::Errors => "upstream-errors",
             Case::Disk => "disk-full",
             Case::Switch => "switch",
@@ -89,6 +119,30 @@ impl Case {
     /// `/dev/fuse` and a right to mount; `start-without-fs` alone has none.
     pub(crate) fn mounts(self) -> bool {
         self != Case::NoFs
+    }
+
+    /// Whether the case's node runs on the farm's own node file (`crate::farm`).
+    pub(crate) fn farm_file(self) -> bool {
+        matches!(self, Case::NodeFile | Case::Presentation)
+    }
+
+    /// Whether the case's node runs as the two units of a switch.
+    pub(crate) fn switches(self) -> bool {
+        matches!(self, Case::Switch | Case::RestartHeld)
+    }
+
+    /// The `trees.max_placements` the case's node is given, when it sets one: T2's and the burst's
+    /// limit, and room for every source of T3.
+    pub(crate) fn max_placements(self, params: &Params) -> Option<u32> {
+        match self {
+            Case::Placements | Case::ReleaseBurst => Some(params.max_placements),
+            Case::Stall => Some(
+                u32::try_from(params.prepares)
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(1024),
+            ),
+            _ => None,
+        }
     }
 
     /// The case named `name`.
@@ -103,26 +157,29 @@ pub(crate) struct Params {
     /// How soon the placements must be gone after the last Release, and the places free after
     /// the Releases of the held sources (T1, T2).
     pub settle: Duration,
-    /// How soon the queues must be idle after the stall ends (T3).
+    /// How soon the preparations must be idle after the stall ends (T3).
     pub drain: Duration,
     /// The agent's budget for a tree: how long it asks again (`--mount-provider-wait`).
     pub tree_wait: Duration,
     /// The pause between two looks at a condition, and between two asks of the agent.
     pub look: Duration,
-    /// How often the resident memory is read.
+    /// How often the resident memory (the case of errors) and the gauges (T3) are read.
     pub sample: Duration,
-    /// The most the resident memory may be above its idle size.
+    /// The most the resident memory may be above its idle size (the case of errors).
     pub memory_bound: u64,
-    /// The end of the stall over which the memory must level off, and the most it may grow there.
-    pub level_window: Duration,
-    pub level_growth: u64,
     /// T1: the cycles, and the shape of the tree.
     pub cycles: usize,
     pub cycle_files: usize,
     pub cycle_file_bytes: usize,
-    /// T2: the node's `trees.max_placements`, and the Prepares past it.
+    /// T2 and the burst after the Releases: the node's `trees.max_placements`, and the Prepares
+    /// past it.
     pub max_placements: u32,
     pub burst: usize,
+    /// The node's file: the shape of its large tree.
+    pub large_files: usize,
+    pub large_file_bytes: usize,
+    /// A restart with mounts held: the sources held.
+    pub held_sources: usize,
     /// T3: the Prepares, the time they arrive over, how long the upstream stalls, the tree.
     pub prepares: usize,
     pub arrival: Duration,
@@ -147,9 +204,9 @@ pub(crate) struct Params {
 
 impl Params {
     /// The numbers of the plan of the black-box tests (README.md): T1's 2,100 cycles, T2's burst
-    /// past the default 1,024 placements, T3's 3,000 Prepares in 60 s over a stall of 300 s with
-    /// resident memory under idle plus 1 GiB and growth under 32 MiB over the stall's last 60 s,
-    /// queues idle within 120 s, places free within 60 s, and the agent's budget for a tree of
+    /// of 64 past the default 1,024 placements, T3's 3,000 Prepares of a tree of 16,384 files in
+    /// 60 s over a stall of 300 s, preparations idle within 120 s, places free within 60 s, the
+    /// case of errors' resident memory under idle plus 1 GiB, and the agent's budget for a tree of
     /// 120 s (`--mount-provider-wait`'s default).
     pub(crate) fn defaults() -> Self {
         Self {
@@ -159,13 +216,14 @@ impl Params {
             look: Duration::from_secs(1),
             sample: Duration::from_secs(5),
             memory_bound: 1 << 30,
-            level_window: Duration::from_secs(60),
-            level_growth: 32 << 20,
             cycles: 2100,
             cycle_files: 16,
             cycle_file_bytes: 4096,
             max_placements: 1024,
             burst: 64,
+            large_files: 16_384,
+            large_file_bytes: 1024,
+            held_sources: 4,
             prepares: 3000,
             arrival: Duration::from_secs(60),
             stall: Duration::from_secs(300),
@@ -210,10 +268,14 @@ pub(crate) async fn run<R: Rig>(case: Case, rig: &mut R, params: &Params) -> Out
     let mut out = Outcome::default();
     let ran = match case {
         Case::NoFs => nofs::run(rig, params, &mut out).await,
+        Case::NodeFile => node_file::run(rig, params, &mut out).await,
+        Case::Presentation => presentation::run(rig, params, &mut out).await,
         Case::Cycles => cycles::run(rig, params, &mut out).await,
         Case::Placements => placements::run(rig, params, &mut out).await,
+        Case::ReleaseBurst => release_burst::run(rig, params, &mut out).await,
         Case::Stall => stall::run(rig, params, &mut out).await,
         Case::Restart => restart::run(rig, params, &mut out).await,
+        Case::RestartHeld => restart_held::run(rig, params, &mut out).await,
         Case::Errors => errors::run(rig, params, &mut out).await,
         Case::Disk => disk::run(rig, params, &mut out).await,
         Case::Switch => switch::run(rig, params, &mut out).await,
@@ -230,6 +292,48 @@ pub(crate) async fn run<R: Rig>(case: Case, rig: &mut R, params: &Params) -> Out
 /// The source `n` of the case `case`: run `js.<case>-<n>`, index 0.
 fn source_of(case: &str, n: usize) -> Source {
     source(AGENT, &format!("js.{case}-{n}"), 0)
+}
+
+/// The directory tierstore's documentation says a Mount of `source` answers under the mount at
+/// `mountpoint` (`params.mountpoint` of crates/tierstore/docs/configuration.md):
+/// `<mountpoint>/mount-provider/<agent>/<run>/<index>`, or `.../<run>/a<attempt>/<index>` for a
+/// source that names its attempt, the agent and the run in lowercase hex of their bytes.
+pub(crate) fn documented(mountpoint: &Path, source: &Source) -> PathBuf {
+    let run = mountpoint
+        .join("mount-provider")
+        .join(hex::encode(&source.agent))
+        .join(hex::encode(&source.run));
+    let run = if source.attempt == 0 {
+        run
+    } else {
+        run.join(format!("a{}", source.attempt))
+    };
+    run.join(source.index.to_string())
+}
+
+/// Releases each of `sources`, failing the case for each Release refused, then waits for the
+/// node to keep no placement, at most `settle`.
+async fn release_all<R: Rig>(
+    rig: &mut R,
+    sources: &[Source],
+    p: &Params,
+    out: &mut Outcome,
+) -> Result<(), String> {
+    for source in sources {
+        if let Err(refusal) = rig.release(source).await {
+            out.fail(format!("the Release of {}: {refusal}", source.run));
+        }
+    }
+    match drained(rig, p.settle, p.look).await? {
+        Ok(waited) => out.note(format!(
+            "no placement left {waited:?} after the last Release"
+        )),
+        Err(left) => out.fail(format!(
+            "{left} placements left {:?} after the last Release",
+            p.settle
+        )),
+    }
+    Ok(())
 }
 
 /// A step of a cycle that did not succeed.
@@ -387,17 +491,6 @@ impl Memory {
             .collect()
     }
 
-    /// The growth over the samples from `from` on: the largest of them less the first.
-    fn growth_from(&self, from: Duration) -> u64 {
-        let mut late = self
-            .samples
-            .iter()
-            .filter(|(at, _)| *at >= from)
-            .map(|(_, r)| *r);
-        let first = late.next().unwrap_or_default();
-        late.max().map_or(0, |most| most.saturating_sub(first))
-    }
-
     /// The largest sample.
     fn peak(&self) -> u64 {
         self.samples
@@ -413,6 +506,8 @@ fn waits(refusal: &Refusal) -> bool {
     refusal.code == Code::Unavailable && !refusal.message.is_empty()
 }
 
+#[cfg(test)]
+mod contract_tests;
 #[cfg(test)]
 pub(crate) mod model;
 #[cfg(test)]

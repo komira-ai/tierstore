@@ -6,8 +6,8 @@
 |---|---|---|
 | 0 | a clean drain, or `--help` done | stays stopped |
 | 1 | a start that failed: an address in use, a key file refused after parsing, the settings that depend on each other (see "Messages at start"), and a hot tier that cannot be reached when the proxy is opened (`opening the proxy: ...`). A cold store that cannot be reached is not one: tierstore does not test its stores | restarts after 2 seconds, with a wait that grows to 60 seconds and no start limit |
-| 2 | a flag the parser refused (or a flag of the data path that went, which the message answers with its key), a start without `--config`, a file that does not load (`conditional_delete = false` for a `memory` or `dir` tier among it), a limit of the OCI front (its prefix, its certificate and key, see "OCI front"), a local cache budget the file system cannot hold (see "Build-node cache"), or two keys with one id | restarts like status 1: a mended file is picked up by the next start (`--check-config` runs before the process, so the start fails before it serves) |
-| 3 | the cache directory, once opened, could not be probed or its file system failed the cache check (a build node, or a node with `[local_cache]`) | does not restart: the same file system would answer the same way |
+| 2 | a flag the parser refused (or a flag of the data path that went, which the message answers with its key), a start without `--config`, a file that does not load (`conditional_delete = false` for a `memory` or `dir` tier among it), a limit of the OCI front (its prefix, its certificate and key, see "OCI front"), a local cache budget the file system cannot hold (see "Cache-node cache"), or two keys with one id | restarts like status 1: a mended file is picked up by the next start (`--check-config` runs before the process, so the start fails before it serves) |
+| 3 | the cache directory, once opened, could not be probed or its file system failed the cache check (a cache node, or a node with `[local_cache]`) | does not restart: the same file system would answer the same way |
 | 4 | a `dir` hot tier held by another instance (`<dir>/.instance.lock`): the other instance serves | does not restart: check which instance serves (`systemctl status tierstore@a tierstore@b`) |
 
 Messages go to stderr, prefixed `tierstore: `, and so to the journal: `journalctl -u tierstore`. None carries a secret.
@@ -46,7 +46,7 @@ The configuration file:
 --config is needed: the settings are in a file (docs/configuration.md), and tierstore takes no flag for them
 --<flag> was removed: the file given with --config holds it; <instead>
 <key>: a node without [local_cache] keeps no cache: give it [local_cache]
-<key>: the file needs [cold_store]: with [hot_store] (the storage-node shape), with [local_cache] (the build-node shape), with both, or alone (a node over the cold tier)
+<key>: the file needs [cold_store]: with [hot_store] (the storage-node shape), with [local_cache] (the cache-node shape), with both, or alone (a node over the cold tier)
 <key>: a node that owns the data takes writes, and they pass through the cache so that its entries stay right: leave it out or give true
 <key>: must not be the directory of <tier>, inside it or around it: the tier would list the cache's files as objects
 <key>: must be an absolute path (it is compared with the directories of the tiers)
@@ -56,7 +56,7 @@ The configuration file:
 <key>: the blobs under <prefix> are covered by the [[policy]] with prefix <prefix>, which has cache = false, so every pull would go to the upstream; give a [[policy]] with prefix = <prefix> and cache = true
 ```
 
-Move the setting into the file as a path; give the file one of the four shapes, each with `[cold_store]`: a storage node's, a build node's, a storage node's with a `[local_cache]` in front of it (all three tables), or a front's over the cold tier (`[cold_store]` alone). A cache needs a `[[policy]]` with `cache = true`, a `write_through` that is not `false` when the node has a hot store, and a `path` that is absolute and is not a tier's directory, inside it or around it (a `dir` tier's directory is absolute too). A message of a syntax error reads `line <N>, column <M>: <key>: ...` and never repeats the value.
+Move the setting into the file as a path; give the file one of the four shapes, each with `[cold_store]`: a storage node's, a cache node's, a storage node's with a `[local_cache]` in front of it (all three tables), or a front's over the cold tier (`[cold_store]` alone). A cache needs a `[[policy]]` with `cache = true`, a `write_through` that is not `false` when the node has a hot store, and a `path` that is absolute and is not a tier's directory, inside it or around it (a `dir` tier's directory is absolute too). A message of a syntax error reads `line <N>, column <M>: <key>: ...` and never repeats the value.
 
 The tiers:
 
@@ -101,7 +101,7 @@ tierstore: oci: <peer>: TLS handshake took too long
 
 The first is a client that does not trust the certificate, speaks plain HTTP to an HTTPS front, or sends garbage: the `<error>` says which. The second is a connection that did not finish the handshake in `server.oci_handshake_timeout` (10 seconds by default) (a port scan, a stalled client, or a path that drops packets); the connection is closed to free its slot. Neither needs a restart.
 
-### Build-node cache
+### Cache-node cache
 
 A `[local_cache]` is checked at start against its file system:
 

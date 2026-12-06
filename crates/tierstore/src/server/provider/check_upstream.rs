@@ -1,4 +1,4 @@
-//! [`CheckUpstream`]: the upstream of a build node with a mount provider, which answers the reads of
+//! [`CheckUpstream`]: the upstream of a cache node with a mount provider, which answers the reads of
 //! the update check's objects itself.
 //!
 //! A read (`get`, `get_tagged`, `get_stream`, `open_read`, `head`) of the key of the check's pack,
@@ -214,6 +214,10 @@ impl Backend for CheckUpstream {
 
     fn same_version(&self, a: &Meta, b: &Meta) -> bool {
         self.inner.same_version(a, b)
+    }
+
+    fn tags_are_md5(&self) -> bool {
+        self.inner.tags_are_md5()
     }
 
     async fn open_read(&self, key: &str, span: Option<Span>) -> Result<Opened, Error> {

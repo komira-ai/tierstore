@@ -1,4 +1,4 @@
-//! A `mount-provider` interface: the mount provider of a build node (see
+//! A `mount-provider` interface: the mount provider of a cache node (see
 //! [`provider`](super)), jobscheduler's `MountProvider` protocol on a Unix socket.
 //!
 //! ```toml
@@ -16,7 +16,7 @@
 //! answers every `Prepare` and `Mount` `UNAVAILABLE` (see [`provider`](super)). `params.fetch_timeout` bounds one
 //! read of the store (a tree's L2 sidecar): longer than zero, `60s` if left out.
 //! The interface listens on no address and takes no other param; a file has at most one, and only
-//! a build node's file has one, since the provider makes its trees in the node's tree store.
+//! a cache node's file has one, since the provider makes its trees in the node's tree store.
 
 use std::path::Path;
 

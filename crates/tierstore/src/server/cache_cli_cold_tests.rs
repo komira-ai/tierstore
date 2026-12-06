@@ -1,4 +1,4 @@
-//! The cold store of a build node under test: a fake S3 and the helpers that put into its bucket.
+//! The cold store of a cache node under test: a fake S3 and the helpers that put into its bucket.
 
 use std::sync::Arc;
 
@@ -8,8 +8,8 @@ use objstore_s3::s3::fake::FakeS3;
 
 use crate::Backend;
 
-/// The bucket of `fake` as a backend: the cold store a build node's file names. The read path of a
-/// build node over it locates a key it does not hold there (`local_cache::large`), so a test that
+/// The bucket of `fake` as a backend: the cold store a cache node's file names. The read path of a
+/// cache node over it locates a key it does not hold there (`local_cache::large`), so a test that
 /// gives the node an upstream of its own puts the objects the upstream holds in this bucket too,
 /// or makes this bucket the upstream.
 fn cold_bucket(fake: &FakeS3) -> crate::S3Backend {
@@ -26,7 +26,7 @@ pub(in crate::server) async fn cold_put(fake: &FakeS3, key: &str, body: &[u8]) {
     cold_bucket(fake).put(key, body).await.unwrap();
 }
 
-/// A fake S3 on a runtime of its own: the cold store of a build node in a test that counts the
+/// A fake S3 on a runtime of its own: the cold store of a cache node in a test that counts the
 /// tasks of its own runtime, which the fake's server is none of.
 pub(in crate::server) struct ColdFake {
     runtime: Option<tokio::runtime::Runtime>,

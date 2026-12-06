@@ -2,8 +2,9 @@
 //!
 //! ```text
 //! tierstore-blackbox --tierstore <binary> --fake-s3 <binary> --scratch <dir>
+//!     [--tierstore-from <binary> --tierstore-to <binary>]
 //!     [--case <name>]... [--small-disk <dir>] [the numbers of the cases]
-//! tierstore-blackbox <root> [--case <name>]...
+//! tierstore-blackbox <root> [--tierstore-from <binary> --tierstore-to <binary>] [--case <name>]...
 //! ```
 //!
 //! A case that mounts needs a user and a mount namespace in which the program is root, to open
@@ -26,6 +27,19 @@
 //! tmpfs of a few hundred MiB) for the case `disk-full`, which fills it; that case is refused
 //! without it. With no `--case`, every case runs.
 //!
+//! A case that runs a stand-in job in the mount (`presentation`) runs this program again with the
+//! hidden flag `--stand-in-job` and the job's arguments, as uid 1000 of a user namespace of its
+//! own ([`stand_in_job`], `crate::job`); that run is the job, and does nothing else.
+//!
+//! `--tierstore-from` and `--tierstore-to`, given together, are the two binaries of the case
+//! `switch`: its unit `a`, which starts first, runs `--tierstore-from` and its unit `b` runs
+//! `--tierstore-to`, so its hand-over switches from the one to the other on the same node file and
+//! cache directory, and its force starts both at once. Every other case runs `--tierstore` (or the
+//! root's binary). Without them, both units of `switch` run `--tierstore`.
+//!
+//! A binary a flag names (`--tierstore`, `--tierstore-from`, `--tierstore-to`) that is not there is
+//! refused before any case runs, naming the flag and the path.
+//!
 //! It prints one line per case, `PASS <case>: <what it saw>` or `FAIL <case>: <what failed>`,
 //! and exits 0 when every case passed, 1 when one failed, and 2 when its flags are refused.
 
@@ -38,9 +52,9 @@ use std::time::Duration;
 use clap::Parser;
 
 use crate::cases::{self, Case, Outcome, Params};
-use crate::live::{HANDOVER_WAIT, Live, Setup};
-use crate::os;
+use crate::live::{HANDOVER_WAIT, Live, NodeCommand, Setup};
 use crate::rig::Rig;
+use crate::{job, os};
 
 /// How long a node may take to serve its provider's socket after its start line.
 const SOCKET_WAIT: Duration = Duration::from_secs(60);
@@ -72,8 +86,14 @@ struct Args {
     /// The directory of the cases' directories.
     #[arg(long, required_unless_present = "root")]
     scratch: Option<PathBuf>,
-    /// A case to run (start-without-fs, t1-cycles, t2-placements, t3-stall, restart,
-    /// upstream-errors, disk-full, switch);
+    /// The binary unit `a` of the case switch runs, the one switched from; with --tierstore-to.
+    #[arg(long, requires = "tierstore_to")]
+    tierstore_from: Option<PathBuf>,
+    /// The binary unit `b` of the case switch runs, the one switched to; with --tierstore-from.
+    #[arg(long, requires = "tierstore_from")]
+    tierstore_to: Option<PathBuf>,
+    /// A case to run (start-without-fs, node-file, presentation, t1-cycles, t2-placements,
+    /// release-burst, t3-stall, restart, restart-held, upstream-errors, disk-full, switch);
     /// again for more. Every case when none is named.
     #[arg(long = "case", value_parser = case_of)]
     cases: Vec<Case>,
@@ -104,7 +124,7 @@ struct Args {
     /// T3: the files of its tree.
     #[arg(long, default_value_t = Params::defaults().stall_files)]
     stall_files: usize,
-    /// T3 and the case of errors: the MiB the resident memory may be above its idle size.
+    /// The case of errors: the MiB the resident memory may be above its idle size.
     #[arg(long, default_value_t = Params::defaults().memory_bound >> 20)]
     memory_bound_mib: u64,
     /// The case of errors: the seconds the upstream fails.
@@ -113,7 +133,7 @@ struct Args {
     /// The case switch: the trees a job reads before the hand-over, each a pack of the cache.
     #[arg(long, default_value_t = Params::defaults().handover_trees)]
     handover_trees: usize,
-    /// The seconds a sample of the memory is read every.
+    /// The seconds a sample of the memory (the case of errors) or of the gauges (T3) is read every.
     #[arg(long, default_value_t = Params::defaults().sample.as_secs(), value_parser = clap::value_parser!(u64).range(1..))]
     sample_secs: u64,
 }
@@ -209,6 +229,8 @@ struct Programs {
     tierstore: PathBuf,
     fake_s3: PathBuf,
     scratch: PathBuf,
+    /// The binaries of the units `a` and `b` of the case `switch`, when two are given.
+    switch: Option<(PathBuf, PathBuf)>,
 }
 
 /// Where the binary of the package is under the root it was unpacked onto.
@@ -218,6 +240,27 @@ pub(crate) const PACKAGED_BINARY: &str = "usr/libexec/tierstore/tierstore";
 const ROOT_SCRATCH: &str = "var/tmp/tierstore-blackbox";
 
 impl Args {
+    /// The binaries of the case `switch`, when both flags are given.
+    fn pair(&self) -> Option<(PathBuf, PathBuf)> {
+        self.tierstore_from.clone().zip(self.tierstore_to.clone())
+    }
+
+    /// Refuses the first binary a flag names that is not there, naming the flag and the path.
+    fn binaries(&self) -> Result<(), String> {
+        let named = [
+            ("--tierstore", &self.tierstore),
+            ("--tierstore-from", &self.tierstore_from),
+            ("--tierstore-to", &self.tierstore_to),
+        ];
+        for (flag, path) in named {
+            if let Some(path) = path {
+                std::fs::metadata(path)
+                    .map_err(|why| format!("{flag} {}: {why}", path.display()))?;
+            }
+        }
+        Ok(())
+    }
+
     /// The programs and the scratch directory: the flags', or, under a root, the package's binary,
     /// the `fake-s3` beside `driver` (the path of this program) and the root's scratch directory,
     /// made if it is not there.
@@ -228,6 +271,7 @@ impl Args {
                     tierstore: tierstore.clone(),
                     fake_s3: fake_s3.clone(),
                     scratch: scratch.clone(),
+                    switch: self.pair(),
                 }),
                 _ => {
                     Err("--tierstore, --fake-s3 and --scratch are needed without a root".to_owned())
@@ -244,6 +288,7 @@ impl Args {
             tierstore: root.join(PACKAGED_BINARY),
             fake_s3: beside.join("fake-s3"),
             scratch,
+            switch: self.pair(),
         })
     }
 }
@@ -260,6 +305,8 @@ pub(crate) trait Rigs {
 struct Nodes<'a> {
     args: &'a Args,
     programs: &'a Programs,
+    /// The command that runs a stand-in job ([`stand_in_job`]).
+    job: Vec<OsString>,
 }
 
 impl Rigs for Nodes<'_> {
@@ -274,37 +321,62 @@ impl Rigs for Nodes<'_> {
         let cache_on = small_disk.as_deref().unwrap_or(&self.programs.scratch);
         let size = os::disk_bytes(cache_on).map_err(|e| e.to_string())?;
         let budget_mib = budget_mib(size, small_disk.is_some());
-        let max_placements = match case {
-            Case::Placements => Some(params.max_placements),
-            Case::Stall => Some(
-                u32::try_from(params.prepares)
-                    .unwrap_or(u32::MAX)
-                    .saturating_add(1024),
-            ),
-            _ => None,
-        };
         let setup = Setup {
             dir,
             fake_s3: self.programs.fake_s3.clone(),
             small_disk,
             budget_mib,
-            max_placements,
+            max_placements: case.max_placements(params),
             write_through: false,
             max_concurrent_fills: None,
             answer_delay_ms: 0,
             fs: case.mounts(),
             socket_wait: SOCKET_WAIT,
-            switching: case == Case::Switch,
+            switching: case.switches(),
             handover_wait: HANDOVER_WAIT,
+            farm: case.farm_file(),
+            job: self.job.clone(),
         };
-        let tierstore = self.programs.tierstore.clone();
-        let command = Box::new(move |file: &Path| {
-            let mut command = Command::new(&tierstore);
-            command.arg("--config").arg(file);
-            command
-        });
-        Live::start(setup, command).await
+        match (&self.programs.switch, case) {
+            (Some((from, to)), Case::Switch) => {
+                Live::start_two(setup, node_command(from), node_command(to)).await
+            }
+            _ => Live::start(setup, node_command(&self.programs.tierstore)).await,
+        }
     }
+}
+
+/// The ids a stand-in job runs as: those of a farm job's process in its container.
+const JOB_IDS: &str = "1000";
+
+/// The command that runs a stand-in job ([`crate::job`]): this program at `exe` with the job's
+/// flag, in a user namespace of its own (`unshare` of util-linux) whose uid and gid 1000 are the
+/// ids of the run's own namespace, the owner its node's mount is served as. So the job is uid
+/// 1000 of a container, as a farm job is, over the ids `fs.owner` names.
+fn stand_in_job(exe: &Path) -> Vec<OsString> {
+    vec![
+        "unshare".into(),
+        "--user".into(),
+        format!("--map-user={JOB_IDS}").into(),
+        format!("--map-group={JOB_IDS}").into(),
+        exe.into(),
+    ]
+}
+
+/// The path of this program, or its name when that cannot be had (the job then fails, saying
+/// so).
+fn exe_or_name(exe: std::io::Result<PathBuf>) -> PathBuf {
+    exe.unwrap_or_else(|_| PathBuf::from("tierstore-blackbox"))
+}
+
+/// The command that runs the node `binary` with the node file at a path: `<binary> --config <file>`.
+fn node_command(binary: &Path) -> NodeCommand {
+    let binary = binary.to_owned();
+    Box::new(move |file: &Path| {
+        let mut command = Command::new(&binary);
+        command.arg("--config").arg(file);
+        command
+    })
 }
 
 /// The budget, in MiB, of a cache on a file system of `size` bytes: a share of it, and at most
@@ -397,6 +469,10 @@ fn rerun_here(command: &mut Command) -> ExitCode {
 
 /// The program: the flags, then every case.
 pub fn main() -> ExitCode {
+    let given: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if given.first().is_some_and(|first| first == job::FLAG) {
+        return job::main(&given[1..], &mut std::io::stdout(), &mut std::io::stderr());
+    }
     let args = match Args::try_parse() {
         Ok(args) => args,
         Err(refused) => {
@@ -422,6 +498,10 @@ pub fn main() -> ExitCode {
             rerun_here,
         );
     }
+    if let Err(why) = args.binaries() {
+        let _ = writeln!(std::io::stderr(), "tierstore-blackbox: {why}");
+        return ExitCode::from(2);
+    }
     let programs = match args.programs(std::env::current_exe()) {
         Ok(programs) => programs,
         Err(why) => {
@@ -433,6 +513,7 @@ pub fn main() -> ExitCode {
     let mut nodes = Nodes {
         args: &args,
         programs: &programs,
+        job: stand_in_job(&exe_or_name(std::env::current_exe())),
     };
     let ran = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

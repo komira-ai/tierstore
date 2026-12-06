@@ -1,4 +1,4 @@
-//! A build node started from its file, with `[cache]` or without it, over the loopback S3 service
+//! A cache node started from its file, with `[cache]` or without it, over the loopback S3 service
 //! as its cold store: a GET of a large object through its S3 front goes through the read path the
 //! start built (`local_cache::large::stack`), after the front's own first GET (ranged, with no
 //! `If-Match`, dropped once its answer says the object is large) every part of it a ranged GET with
@@ -23,7 +23,7 @@ use crate::server::cache_cli::run_cache;
 use crate::server::cache_cli_tests::probe;
 use crate::server::cli::{Addresses, exit_status};
 use crate::server::config_cache::CacheSettings;
-use crate::server::local_cache::large::testing::{MIB, build_node_file, cache_settings, object};
+use crate::server::local_cache::large::testing::{MIB, cache_node_file, cache_settings, object};
 use crate::server::testing::{BUCKET, KEY_ID, SECRET};
 
 /// A client of the S3 front at `addr`, signing with the key of the node's file.
@@ -43,15 +43,15 @@ fn front(addr: SocketAddr) -> S3Store {
     S3Store::new(config).unwrap()
 }
 
-/// The settings of a build node under `dir` over `fake`, whose `[cache]` root is `root`, with a
+/// The settings of a cache node under `dir` over `fake`, whose `[cache]` root is `root`, with a
 /// boot id file of its own and no free floor, so that what is free on the machine's file system
 /// does not make the evictor remove what a test reads.
 fn with_cache(dir: &TestDir, fake: &FakeS3, root: &Path) -> CacheSettings {
     let table = format!("root = \"{}\"\nbudget = \"64MiB\"", root.display());
-    on_own_boot(dir, &build_node_file(dir.path(), fake.endpoint(), &table))
+    on_own_boot(dir, &cache_node_file(dir.path(), fake.endpoint(), &table))
 }
 
-/// The settings of the build node's file `text`, whose read path reads a boot id file under `dir`,
+/// The settings of the cache node's file `text`, whose read path reads a boot id file under `dir`,
 /// with no free floor.
 fn on_own_boot(dir: &TestDir, text: &str) -> CacheSettings {
     let mut settings = cache_settings(text);
@@ -176,7 +176,7 @@ async fn a_file_without_a_cache_table_serves_through_the_local_caches_read_path(
     let bytes = object(3 * MIB, 2);
     direct.put_new(&key, bytes.clone(), None).await.unwrap();
     let etag = direct.head(&key).await.unwrap().etag;
-    let settings = on_own_boot(&dir, &build_node_file(dir.path(), fake.endpoint(), ""));
+    let settings = on_own_boot(&dir, &cache_node_file(dir.path(), fake.endpoint(), ""));
     let cache = settings.cache.path.clone();
     assert_eq!(cache, dir.path().join("cache"));
     let (stop, stopped) = oneshot::channel::<()>();

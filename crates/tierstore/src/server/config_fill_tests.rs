@@ -1,11 +1,12 @@
 //! The keys the fill socket had in `[local_cache]`: `fill_socket`, read and ignored with its line
-//! on stderr whatever its value, the two keys that sized the pool of the file system's fills,
-//! which a file may still set and are warned about by name, and a storage node with a cache, which
+//! on stderr whatever its value, the two keys that size the pool of the fills of the S3 front's partial
+//! entries (their defaults and ranges), and a storage node with a cache, which
 //! loads a file that sets the keys of the removed prefetch queue.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tracing::Level;
 use tracing::subscriber::with_default;
@@ -15,9 +16,10 @@ use super::super::config::{PerRun, Settings, settings_from_text};
 use super::super::config_cache::CacheSettings;
 use super::super::config_testing::DEFAULTS;
 use super::super::config_unknown::unknown_key_warnings;
+use super::super::local_cache::{FILL_SOCKET_CONCURRENCY, FILL_SOCKET_WAIT};
 use super::IGNORED_FILL_SOCKET;
 
-/// A build node's file with `more` lines in `[local_cache]` and `server` in `[server]`.
+/// A cache node's file with `more` lines in `[local_cache]` and `server` in `[server]`.
 fn file(server: &str, more: &str) -> String {
     format!(
         r#"
@@ -61,6 +63,10 @@ fn cache_of(text: &str, run: PerRun) -> CacheSettings {
     settings_from_text(text, run).unwrap().into_cache().unwrap()
 }
 
+fn refusal(text: &str, run: PerRun) -> String {
+    settings_from_text(text, run).unwrap_err().to_string()
+}
+
 /// A writer whose bytes the test reads back: the operator's stderr.
 #[derive(Clone, Default)]
 struct Stderr(Arc<Mutex<Vec<u8>>>);
@@ -93,7 +99,7 @@ fn loaded(text: &str, run: PerRun) -> (Settings, String) {
     (settings.expect("the file loads"), stderr.text())
 }
 
-/// Asserts that a build node's file with `local_cache.fill_socket` loads, whatever the path (one
+/// Asserts that a cache node's file with `local_cache.fill_socket` loads, whatever the path (one
 /// a release that served the socket took, a relative one, one longer than a Unix socket's
 /// address, the hand-off socket's, one inside the cache directory: each refused by such a
 /// release), and says once on stderr, word for word, that the key is ignored; that the settings
@@ -130,41 +136,49 @@ fn a_file_with_local_cache_fill_socket_starts_and_says_it_is_ignored() {
     }
 }
 
-/// Asserts that a build node's file that sets `fill_socket_concurrency` and `fill_socket_wait`, at
-/// values the release that read them took and at values it refused, loads: the settings of the
-/// cache are those of the file without them, and each key is warned about by name, once, in the
-/// order of the names, as a key this release does not know and ignores.
+/// Asserts the pool's keys: their defaults are the constants, a value reaches the cache, and a
+/// value out of range is refused naming the key and the range, the ends being taken.
 #[test]
-fn a_file_with_the_fill_socket_pool_keys_loads_with_a_warning_for_each() {
-    let plain = cache_of(&file("", ""), DEFAULTS);
-    for given in [
-        "fill_socket_concurrency = 3\nfill_socket_wait = \"7s\"",
-        "fill_socket_concurrency = 0\nfill_socket_wait = \"0s\"",
-        "fill_socket_concurrency = 1025\nfill_socket_wait = \"2h\"",
-    ] {
-        let text = file("", given);
-        let settings = cache_of(&text, DEFAULTS);
-        assert_eq!(
-            format!("{:?}", settings.cache),
-            format!("{:?}", plain.cache),
-            "{given}"
+fn the_pool_of_the_socket_has_defaults_and_ranges() {
+    let cache = cache_of(&file("", ""), DEFAULTS).cache;
+    assert_eq!(cache.fill_socket_concurrency, FILL_SOCKET_CONCURRENCY);
+    assert_eq!(cache.fill_socket_wait, FILL_SOCKET_WAIT);
+    assert_eq!(
+        (FILL_SOCKET_CONCURRENCY, FILL_SOCKET_WAIT),
+        (16, Duration::from_secs(60))
+    );
+    let given = "fill_socket_concurrency = 3\nfill_socket_wait = \"7s\"";
+    let cache = cache_of(&file("", given), DEFAULTS).cache;
+    assert_eq!(cache.fill_socket_concurrency, 3);
+    assert_eq!(cache.fill_socket_wait, Duration::from_secs(7));
+    for (value, bad) in [(0, "0"), (1025, "1025")] {
+        let why = refusal(
+            &file("", &format!("fill_socket_concurrency = {value}")),
+            DEFAULTS,
         );
-        let table: toml::Table = toml::from_str(&text).unwrap();
         assert_eq!(
-            unknown_key_warnings(&table),
-            [
-                "tierstore: config key local_cache.fill_socket_concurrency is not known to this release and is ignored",
-                "tierstore: config key local_cache.fill_socket_wait is not known to this release and is ignored",
-            ],
-            "{given}"
+            why,
+            format!("local_cache.fill_socket_concurrency: {bad} is not between 1 and 1024")
         );
     }
+    for value in [1, 1024] {
+        let cache = cache_of(
+            &file("", &format!("fill_socket_concurrency = {value}")),
+            DEFAULTS,
+        );
+        assert_eq!(cache.cache.fill_socket_concurrency, value);
+    }
+    let why = refusal(&file("", "fill_socket_wait = \"0s\""), DEFAULTS);
+    assert_eq!(
+        why,
+        "local_cache.fill_socket_wait: 0ms is not between 1ms and 3600000ms"
+    );
 }
 
 /// Asserts that a storage node with a cache in front of its proxy, whose file sets the eight keys
 /// of the removed prefetch queue (an earlier release refused them there), loads: the node is
 /// made, and the keys are warned about by name, in the order of the names, and ignored; and that
-/// its `local_cache.fill_socket` is read and ignored with its line on stderr, as a build node's is.
+/// its `local_cache.fill_socket` is read and ignored with its line on stderr, as a cache node's is.
 #[test]
 fn a_storage_node_with_a_cache_loads_a_file_that_sets_the_removed_queue_keys() {
     let node = r#"

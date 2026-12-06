@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::Meta;
 
+use super::extents::ExtentTable;
 use super::layout::Whole;
 use super::pin_set::PinSet;
 
@@ -54,9 +55,11 @@ pub(super) struct Index {
     pub(super) touched: HashMap<String, u64>,
     /// The trees that pin objects (see `pins`).
     pub(super) pins: PinSet,
-    /// The changes of the entries: each one added, removed, grown or found to be other than
-    /// loaded (a use is not a change). What says whether the index changed since it was saved
-    /// (`saved_index`).
+    /// The entries by extents (see `extents`): they are not objects, and `get` never gives one.
+    pub(super) partials: ExtentTable,
+    /// The changes of the entries, whole or by extents: each one added, removed, grown or found
+    /// to be other than loaded (a use is not a change). What says whether the index changed since
+    /// it was saved (`saved_index`).
     pub(super) changes: u64,
     /// The names removed while a check of the directory runs (`reconcile`), which it does not put
     /// back: none while no check runs.
@@ -64,9 +67,9 @@ pub(super) struct Index {
 }
 
 impl Index {
-    /// The bytes of all the objects.
+    /// The bytes of all the objects, and the filled bytes of the entries by extents.
     pub(super) fn bytes(&self) -> u64 {
-        self.bytes
+        self.bytes + self.partials.bytes()
     }
 
     /// The number of objects.
@@ -189,10 +192,13 @@ impl Index {
         self.changes += u64::from(changed);
     }
 
-    /// The names of the objects loaded from the saved index and not checked since.
+    /// The names of the objects and of the entries by extents loaded from the saved index and not
+    /// checked since.
     pub(super) fn unverified_names(&self) -> Vec<String> {
         let wholes = self.entries.iter().filter(|(_, entry)| !entry.verified);
-        wholes.map(|(hex, _)| hex.clone()).collect()
+        let mut names: Vec<String> = wholes.map(|(hex, _)| hex.clone()).collect();
+        names.extend(self.partials.unverified_names());
+        names
     }
 
     /// Every object, with its place in the order: what the saved index holds of them, with the
@@ -293,12 +299,22 @@ impl Index {
     }
 
     /// The names and sizes of the objects, the least recently used first.
+    #[cfg(test)]
     pub(super) fn oldest_first(&self) -> Vec<(String, u64)> {
         let size = |hex: &String| self.entries.get(hex).map_or(0, |entry| entry.size);
         self.order
             .values()
             .map(|hex| (hex.clone(), size(hex)))
             .collect()
+    }
+
+    /// The place in the order of use and the name, size and kind of each object.
+    pub(super) fn order_with_used(&self) -> impl Iterator<Item = (u64, (String, u64, bool))> + '_ {
+        let entries = &self.entries;
+        self.order.iter().map(move |(used, hex)| {
+            let size = entries.get(hex).map_or(0, |entry| entry.size);
+            (*used, (hex.clone(), size, false))
+        })
     }
 
     /// The objects used since the last call, with the time of the last use of each.

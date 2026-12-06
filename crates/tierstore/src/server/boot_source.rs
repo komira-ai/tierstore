@@ -1,7 +1,7 @@
 //! Where the identity of the machine's boot is read from: the file Linux keeps it in, or, where
 //! there is no such file (macOS), what `sysctl -n kern.bootsessionuuid` prints. The NFS front
 //! hashes it into the epoch of its table of tree numbers (`treefs/nfs/boot.rs`); the read path
-//! of a build node reads it as the [`BootId`] its journals carry (section 8 of
+//! of a cache node reads it as the [`BootId`] its journals carry (section 8 of
 //! `docs/design/fetch-cache-serve.md`), so that a restart in the same boot trusts the cells its
 //! journals say were committed, on a Mac as on Linux.
 

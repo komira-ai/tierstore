@@ -1,4 +1,4 @@
-//! The registry front of a build node, in the `tierstore` process: a manifest and a blob that sit
+//! The registry front of a cache node, in the `tierstore` process: a manifest and a blob that sit
 //! in the upstream are pulled by digest over plain HTTP, the second read of a blob is answered
 //! from the cache's disk, a blob larger than `whole_fill_limit` is passed through and still
 //! checked against its digest, the front drains as the S3 front does, and a start whose OCI
@@ -117,7 +117,7 @@ impl Launch {
     }
 }
 
-/// A build node in a process, over the fake upstream, with the OCI front on plain HTTP.
+/// A cache node in a process, over the fake upstream, with the OCI front on plain HTTP.
 pub(crate) struct Node<'a> {
     fake: &'a FakeS3,
     child: Reaped,
@@ -330,14 +330,14 @@ pub(crate) async fn pull_whole_at(at: SocketAddr, hex: &str, want: &[u8]) {
     assert_eq!(hex_of(&body), hex);
 }
 
-/// Asserts that a build node with an `[oci]` table, over an upstream that holds a manifest and a
+/// Asserts that a cache node with an `[oci]` table, over an upstream that holds a manifest and a
 /// blob, serves the manifest and the blob by digest over plain HTTP with the bytes and the digest
 /// the upstream has; that the first blob read is a miss that fills the cache from the upstream;
 /// that the second read of the blob is a hit on the disk, with the hit counter up, no new fill
 /// and no new GET at the upstream; that `/metricz` has the OCI block and the cache block; and
 /// that the process exits with status 0 on SIGTERM.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_build_node_serves_the_registry_from_its_cache() {
+async fn a_cache_node_serves_the_registry_from_its_cache() {
     let fake = FakeS3::start().await;
     let blob = pattern(300_000);
     let blob_hex = hex_of(&blob);
@@ -389,12 +389,12 @@ async fn a_build_node_serves_the_registry_from_its_cache() {
     assert_eq!(node.stop().await, Some(0));
 }
 
-/// Asserts that the registry front of a build node drains as its S3 front does: once SIGTERM has
+/// Asserts that the registry front of a cache node drains as its S3 front does: once SIGTERM has
 /// begun the drain (`/readyz` on the S3 listener says 503), an answer of the OCI front, on a
 /// connection that was served without it before, carries `Connection: close` and the connection
 /// then ends with a clean end of stream; and that the process exits with status 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_build_node_says_connection_close_on_the_registry_front_in_the_drain() {
+async fn a_cache_node_says_connection_close_on_the_registry_front_in_the_drain() {
     let fake = FakeS3::start().await;
     // Long enough for the requests below to be made within it.
     let node = Node::start_with_settle(&fake, "oci-cache-node-drain", "", "5s");

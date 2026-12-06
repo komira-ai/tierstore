@@ -56,7 +56,7 @@ pub fn bootstrap_args(plist: &str) -> Vec<String> {
     vec!["bootstrap".to_owned(), DOMAIN.to_owned(), plist.to_owned()]
 }
 
-/// The signal that tells a build node to hand over to the next image of its program.
+/// The signal that tells a cache node to hand over to the next image of its program.
 pub const NEXT_IMAGE_SIGNAL: &str = "SIGUSR2";
 
 /// `kill SIGUSR2 system/<label>`: tells the job's process to hand over to the next image of its

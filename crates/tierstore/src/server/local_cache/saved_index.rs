@@ -8,17 +8,17 @@
 //!
 //! The first line is `{"format":"tierstore-cache-index","version":1}`. Each line after it is one
 //! entry, the least recently used first: `{"whole":{...}}` for an object of `obj/` (`hex`, `size`,
-//! `tag`, `modified`, and `seed`, the time of its data file when a scan found it). The last line is
+//! `tag`, `modified`, and `seed`, the time of its data file when a scan found it), or
+//! `{"extents":{...}}` for an entry by extents (`hex`, `key`, `size`, `tag`, `modified` and
+//! `extents`, the filled ranges as `[offset, length]` pairs). The last line is
 //! `{"end":{"entries":<n>,"sha256":"<hex>"}}`: the number of entry lines and the SHA-256 of every
 //! byte before the end line. A line of a kind this release does not know is passed over, and a
 //! field it does not know is ignored, so a later release can add either.
 //!
-//! An earlier release also wrote `{"extents":{...}}` lines (an entry by ranges of an object) and
-//! the field `origin` of a whole line, `span` for the bytes it cut out of a pack. This release
-//! writes neither and reads the file the earlier one wrote: an `extents` line is a kind it does
-//! not know and is passed over (it counts as a line of the end line), and a whole line of origin
-//! `span` is an entry that is no more kept, which the scan of the directory discards as well
-//! (`layout::scan`), so it is passed over too and the files it names are left to that scan.
+//! An earlier release also wrote the field `origin` of a whole line, `span` for the bytes it cut
+//! out of a pack. This release writes no such line and reads the field only to pass over a whole
+//! line of origin `span`, an entry that is no more kept, which the scan of the directory discards
+//! as well (`layout::scan`); the files it names are left to that scan.
 //!
 //! The header also holds `stage`, the stamp of `.stage/` (device, inode, and the seconds and
 //! nanoseconds of its last change) read before the entries were taken from the index. Every fill
@@ -44,12 +44,13 @@
 //! A cache that holds the directory loads the file at its start, or at its take of the write role,
 //! if the file is whole, of version 1, every line of it reads, and `.stage/` has the stamp it says
 //! (looked at before `.stage/` is emptied); else it reads the directory as before (`layout::scan`,
-//! or what changed since a read-only open, `rescan`). A cache that waits for the lock loads the
-//! file whatever the stamp: the holder keeps changing the directory, and a read-only cache checks
-//! every hit against the files anyway (`stream::open_believed`). An entry loaded is not trusted
-//! before its first use checks it against its files (`loaded`), and a check of the whole directory
-//! runs behind the serving after a load (`reconcile`): an object that the file does not hold is
-//! added there, and a loaded entry that no use checked yet is checked. A release that does not know the
+//! `extents::scan`, or what changed since a read-only open, `rescan`). A cache that waits for the
+//! lock loads the file whatever the stamp, without its entries by extents (it reads none): the
+//! holder keeps changing the directory, and a read-only cache checks every hit against the files
+//! anyway (`stream::open_believed`). An entry loaded is not trusted before its first use checks it
+//! against its files (`loaded`), and a check of the whole directory runs behind the serving after
+//! a load (`reconcile`): an object or an entry by extents that the file does not hold is added
+//! there, and a loaded entry that no use checked yet is checked. A release that does not know the
 //! file reads the directory as it always did and leaves the file where it is.
 //!
 //! [`LocalCache::hold`]: super::LocalCache::hold
@@ -61,6 +62,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::extents::map::ExtentMap;
+use super::extents::table::Object;
 use super::index::Index;
 use super::layout::{Origin, Whole, is_digest, stage_dir};
 use super::{Inner, locked};
@@ -128,6 +131,17 @@ fn is_object(origin: &Origin) -> bool {
     *origin == Origin::Object
 }
 
+/// An entry by extents, as a line holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ExtentsLine {
+    hex: String,
+    key: String,
+    size: u64,
+    tag: String,
+    modified: u64,
+    extents: Vec<[u64; 2]>,
+}
+
 /// The last line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct End {
@@ -141,7 +155,35 @@ struct Line {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     whole: Option<WholeLine>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    extents: Option<ExtentsLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     end: Option<End>,
+}
+
+/// One entry of the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Saved {
+    /// An object of `obj/`.
+    Whole(Whole),
+    /// An entry by extents.
+    Extents {
+        hex: String,
+        object: Object,
+        map: ExtentMap,
+    },
+}
+
+/// The name of the entry `saved`.
+pub(super) fn name_of(saved: &Saved) -> &str {
+    match saved {
+        Saved::Whole(whole) => &whole.hex,
+        Saved::Extents { hex, .. } => hex,
+    }
+}
+
+/// Whether `saved` is an object of `obj/`.
+pub(super) fn is_whole(saved: &Saved) -> bool {
+    matches!(saved, Saved::Whole(_))
 }
 
 /// A file that reads whole.
@@ -150,7 +192,7 @@ pub(super) struct File {
     /// The stamp of `.stage/` it was written with.
     pub stage: Option<DirStamp>,
     /// Its entries, the least recently used first.
-    pub entries: Vec<Whole>,
+    pub entries: Vec<Saved>,
 }
 
 /// What a read of the file found.
@@ -166,28 +208,54 @@ pub(super) enum Loaded {
 
 /// The entries of `index`, each with its place in the order of use, in no order: what is taken
 /// under the lock of the index ([`in_order`] sorts them outside it).
-pub(super) fn entries_of(index: &Index) -> Vec<(u64, Whole)> {
-    index.saved_wholes()
+pub(super) fn entries_of(index: &Index) -> Vec<(u64, Saved)> {
+    let wholes = index.saved_wholes();
+    let partials = index.extents_in_order();
+    let mut all: Vec<(u64, Saved)> = Vec::with_capacity(wholes.len() + partials.len());
+    all.extend(
+        wholes
+            .into_iter()
+            .map(|(used, whole)| (used, Saved::Whole(whole))),
+    );
+    all.extend(
+        partials
+            .into_iter()
+            .map(|(used, hex, object, map)| (used, Saved::Extents { hex, object, map })),
+    );
+    all
 }
 
 /// `entries`, the least recently used first.
-pub(super) fn in_order(mut entries: Vec<(u64, Whole)>) -> Vec<Whole> {
+pub(super) fn in_order(mut entries: Vec<(u64, Saved)>) -> Vec<Saved> {
     entries.sort_by_key(|(used, _)| *used);
-    entries.into_iter().map(|(_, whole)| whole).collect()
+    entries.into_iter().map(|(_, saved)| saved).collect()
 }
 
 /// The line of one entry.
-fn line_of(whole: &Whole) -> Line {
-    Line {
-        whole: Some(WholeLine {
-            hex: whole.hex.clone(),
-            size: whole.size,
-            tag: whole.tag.clone(),
-            modified: whole.modified,
-            origin: Origin::Object,
-            seed: whole.used,
-        }),
-        ..Line::default()
+fn line_of(saved: &Saved) -> Line {
+    match saved {
+        Saved::Whole(whole) => Line {
+            whole: Some(WholeLine {
+                hex: whole.hex.clone(),
+                size: whole.size,
+                tag: whole.tag.clone(),
+                modified: whole.modified,
+                origin: Origin::Object,
+                seed: whole.used,
+            }),
+            ..Line::default()
+        },
+        Saved::Extents { hex, object, map } => Line {
+            extents: Some(ExtentsLine {
+                hex: hex.clone(),
+                key: object.key.clone(),
+                size: object.size,
+                tag: object.tag.clone(),
+                modified: object.modified,
+                extents: map.pairs(),
+            }),
+            ..Line::default()
+        },
     }
 }
 
@@ -195,7 +263,7 @@ fn line_of(whole: &Whole) -> Line {
 ///
 /// # Errors
 /// What the encoder said (it says nothing of these types).
-pub(super) fn encode(stage: Option<DirStamp>, entries: &[Whole]) -> io::Result<Vec<u8>> {
+pub(super) fn encode(stage: Option<DirStamp>, entries: &[Saved]) -> io::Result<Vec<u8>> {
     let mut text = Vec::new();
     let header = Header {
         format: FORMAT.to_owned(),
@@ -204,8 +272,8 @@ pub(super) fn encode(stage: Option<DirStamp>, entries: &[Whole]) -> io::Result<V
     };
     serde_json::to_writer(&mut text, &header).map_err(io::Error::other)?;
     text.push(b'\n');
-    for whole in entries {
-        serde_json::to_writer(&mut text, &line_of(whole)).map_err(io::Error::other)?;
+    for saved in entries {
+        serde_json::to_writer(&mut text, &line_of(saved)).map_err(io::Error::other)?;
         text.push(b'\n');
     }
     let end = Line {
@@ -321,8 +389,8 @@ fn file_in(text: &[u8]) -> Result<File, String> {
     for text in lines.filter(|line| !line.is_empty()) {
         counted += 1;
         let line: Line = serde_json::from_slice(text).map_err(|_| "a line does not read")?;
-        if let Some(whole) = whole_of(line)? {
-            entries.push(whole);
+        if let Some(saved) = saved_of(line)? {
+            entries.push(saved);
         }
     }
     if counted != end.entries {
@@ -337,33 +405,62 @@ fn file_in(text: &[u8]) -> Result<File, String> {
     })
 }
 
-/// The object a line holds; none for a line of a kind this release does not know (a line of
-/// entry by extents, which an earlier release wrote, is one) and for an object of origin `span`,
-/// which is no more kept.
-fn whole_of(line: Line) -> Result<Option<Whole>, String> {
-    let Some(whole) = line.whole else {
-        return Ok(None);
-    };
-    if !is_digest(&whole.hex) {
-        return Err(format!("{:?} is not the name of an object", whole.hex));
+/// The entry a line holds; none for a line of a kind this release does not know and for an object
+/// of origin `span`, which is no more kept.
+fn saved_of(line: Line) -> Result<Option<Saved>, String> {
+    if let Some(whole) = line.whole {
+        if !is_digest(&whole.hex) {
+            return Err(format!("{:?} is not the name of an object", whole.hex));
+        }
+        if whole.origin == Origin::Span {
+            return Ok(None);
+        }
+        return Ok(Some(Saved::Whole(Whole {
+            hex: whole.hex,
+            size: whole.size,
+            tag: whole.tag,
+            modified: whole.modified,
+            used: whole.seed,
+        })));
     }
-    if whole.origin == Origin::Span {
-        return Ok(None);
+    if let Some(line) = line.extents {
+        let map = ExtentMap::from_pairs(&line.extents, line.size).filter(|map| !map.is_empty());
+        let (Some(map), true) = (map, is_digest(&line.hex)) else {
+            return Err(format!("the entry by extents {:?} does not read", line.hex));
+        };
+        let object = Object {
+            key: line.key,
+            size: line.size,
+            tag: line.tag,
+            modified: line.modified,
+        };
+        return Ok(Some(Saved::Extents {
+            hex: line.hex,
+            object,
+            map,
+        }));
     }
-    Ok(Some(Whole {
-        hex: whole.hex,
-        size: whole.size,
-        tag: whole.tag,
-        modified: whole.modified,
-        used: whole.seed,
-    }))
+    Ok(None)
 }
 
-/// The index of `entries`, in their order, each unverified (see `loaded`).
-pub(super) fn index_of(entries: Vec<Whole>) -> Index {
+/// The index of `entries`, in their order, each unverified (see `loaded`): `partials` says whether
+/// the entries by extents are kept (a read-only cache keeps none, as its scan reads none).
+pub(super) fn index_of(entries: Vec<Saved>, partials: bool) -> Index {
     let mut index = Index::default();
-    for whole in entries {
-        index.insert_loaded(whole);
+    for saved in entries {
+        match saved {
+            Saved::Whole(whole) => {
+                // An entry by extents of the name is not kept beside the whole object, as the
+                // scan keeps none.
+                drop(index.extent_take(&whole.hex));
+                index.insert_loaded(whole);
+            }
+            Saved::Extents { hex, object, map } => {
+                if partials && index.get(&hex).is_none() {
+                    index.extent_loaded(&hex, object, map);
+                }
+            }
+        }
     }
     index
 }
@@ -371,7 +468,7 @@ pub(super) fn index_of(entries: Vec<Whole>) -> Index {
 /// What a cache that holds the directory loads at its start or its take of the write role: the
 /// entries of the file, if it reads whole and `.stage/` has the stamp `stage` it says (`stage` is
 /// read before `.stage/` is emptied); else why it is not loaded.
-pub(super) fn load_held(root: &Path, stage: Option<DirStamp>) -> Result<Vec<Whole>, String> {
+pub(super) fn load_held(root: &Path, stage: Option<DirStamp>) -> Result<Vec<Saved>, String> {
     match read(root) {
         Loaded::Absent => Err("there is none".to_owned()),
         Loaded::Ignored(why) => Err(why),

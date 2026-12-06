@@ -8,7 +8,7 @@ use crate::server::config_cache::CacheSettings;
 use crate::server::config_testing::{DEFAULTS, MINIMAL};
 use crate::server::config_unknown::{fields_of, unknown_key_warnings};
 
-/// A build node's file with `more` after its tables.
+/// A cache node's file with `more` after its tables.
 fn file(more: &str) -> String {
     format!(
         r#"
@@ -54,10 +54,10 @@ fn trees(more: &str) -> TreesConfig {
     cache_of(&file(&format!("[trees]\n{more}"))).trees
 }
 
-/// Asserts that a build node's file with no `[trees]` has the defaults the design lists, and that
+/// Asserts that a cache node's file with no `[trees]` has the defaults the design lists, and that
 /// an empty `[trees]` table has the same.
 #[test]
-fn a_build_node_has_the_default_trees_with_no_table_and_with_an_empty_one() {
+fn a_cache_node_has_the_default_trees_with_no_table_and_with_an_empty_one() {
     let default = TreesConfig::default();
     assert_eq!(cache_of(&file("")).trees, default);
     assert_eq!(trees(""), default);
@@ -208,17 +208,17 @@ fn a_value_of_the_wrong_kind_is_refused_and_not_shown() {
     }
 }
 
-/// Asserts that the table is the build node's: a storage node and a storage node with a cache are
+/// Asserts that the table is the cache node's: a storage node and a storage node with a cache are
 /// refused it, and a key of the table that this release does not know is warned about, not
 /// refused.
 #[test]
-fn only_a_build_node_has_the_table_and_an_unknown_key_is_a_warning() {
+fn only_a_cache_node_has_the_table_and_an_unknown_key_is_a_warning() {
     let storage = format!("{MINIMAL}\n[trees]\nttl = \"1h\"\n");
-    assert!(refusal(&storage).starts_with("trees: only a build node has trees"));
+    assert!(refusal(&storage).starts_with("trees: only a cache node has trees"));
     let combined = format!(
         "{MINIMAL}\n[local_cache]\npath = \"/c\"\nbudget = 1000\n[[policy]]\nprefix = \"cas/\"\ncache = true\n[trees]\n"
     );
-    assert!(refusal(&combined).starts_with("trees: only a build node has trees"));
+    assert!(refusal(&combined).starts_with("trees: only a cache node has trees"));
     let known = fields_of::<TreesTable>();
     assert_eq!(known.len(), 15);
     let table: toml::Table = toml::from_str("[trees]\nttl = \"1h\"\nnew_knob = 1\n").unwrap();

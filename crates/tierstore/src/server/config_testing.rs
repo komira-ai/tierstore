@@ -126,7 +126,7 @@ impl Settings {
         }
     }
 
-    /// The settings of a build node, if that is what these are.
+    /// The settings of a cache node, if that is what these are.
     pub(super) fn into_cache(self) -> Option<CacheSettings> {
         match self {
             Settings::Storage(_) | Settings::Combined(_) | Settings::Cold(_) => None,

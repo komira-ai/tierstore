@@ -105,10 +105,10 @@ fn the_param_is_for_oci_and_is_shared_by_its_entries() {
     assert!(from_text(&same, DEFAULTS).is_ok());
 }
 
-/// Asserts a build node's file is refused with an upstream: it takes no writes, and a pull is
+/// Asserts a cache node's file is refused with an upstream: it takes no writes, and a pull is
 /// stored.
 #[test]
-fn a_build_node_file_is_refused_with_an_upstream() {
+fn a_cache_node_file_is_refused_with_an_upstream() {
     let text = format!(
         r#"
 [[interface]]
@@ -140,6 +140,6 @@ cache  = true
         )
     );
     let why = settings_from_text(&text, DEFAULTS).unwrap_err().to_string();
-    let wanted = "oci interface params.upstream: a pull is stored, and a build node takes no writes: use a storage node's file";
+    let wanted = "oci interface params.upstream: a pull is stored, and a cache node takes no writes: use a storage node's file";
     assert!(why.contains(wanted), "{why}");
 }

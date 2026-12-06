@@ -2,12 +2,13 @@
 
 use std::path::Path;
 
+use super::extents::files as extent_files;
 use super::index::Index;
 use super::layout::{self, Origin, Sidecar, data_path, is_digest, meta_path, name_of, stage_dir};
 use super::metrics::read;
 use super::testing::{Quirk, Rig, digest, pattern, tree};
-use super::{CacheConfig, Disk, LocalCache, SystemDisk};
-use crate::{Backend, Op};
+use super::{CacheConfig, Disk, LocalCache, Mode, SystemDisk};
+use crate::{Backend, ByteRange, Op};
 use std::sync::atomic::Ordering;
 
 /// A 64-digit name that starts with `first`.
@@ -104,44 +105,111 @@ async fn the_scan_keeps_whole_objects_and_deletes_the_rest() {
     }
 }
 
-/// Asserts that the directory `extents-v1/` that a release before this one made (an entry's
-/// sparse data file and its `.ext` sidecar, for a key the cache is also asked for) is ignored at
-/// start by a cache that takes no lock and by one that holds it: neither indexes the entry, counts
-/// it as discarded, removes or rewrites a file under it, and a read of its key is a miss that
-/// fills the whole object into `obj/`.
-#[tokio::test]
-async fn an_extents_directory_is_ignored_at_start_and_left_on_disk() {
-    let rig = Rig::new("tscache-start-extents");
-    let (kept, key) = ("cas/b/kept", "cas/b/ranged");
-    rig.put(kept, &pattern(30)).await;
-    let _ = rig.get(kept).await.unwrap();
+/// Writes the files of an entry by extents of `key`, in the format of the release before this one:
+/// a sparse data file of `size` bytes with `bytes` at `offset`, and its `.ext` sidecar saying that
+/// range. Gives the name of the entry.
+fn write_entry(rig: &Rig, key: &str, size: u64, (offset, bytes): (u64, &[u8])) -> String {
     let hex = name_of(key).hex;
-    let dir = rig
-        .config
-        .path
-        .join("extents-v1")
-        .join(&hex[..2])
-        .join(&hex[2..4]);
-    write(&dir.join(&hex), b"\0\0\0\0abcde\0\0\0\0\0\0\0");
+    let root = &rig.config.path;
+    let mut data = vec![0_u8; usize::try_from(size).unwrap()];
+    let at = usize::try_from(offset).unwrap();
+    data[at..at + bytes.len()].copy_from_slice(bytes);
+    write(&extent_files::data_of(root, &hex), &data);
     let sidecar = format!(
-        "{{\"key\":\"{key}\",\"size\":16,\"tag\":\"t\",\"modified\":1,\"extents\":[[4,5]]}}"
+        "{{\"key\":\"{key}\",\"size\":{size},\"tag\":\"t\",\"modified\":1,\"extents\":[[{offset},{}]]}}",
+        bytes.len()
     );
-    write(&dir.join(format!("{hex}.ext")), sidecar.as_bytes());
+    write(&extent_files::meta_of(root, &hex), sidecar.as_bytes());
+    hex
+}
+
+/// Asserts that an entry by extents made before a restart (the ranges of an object a read of a
+/// range kept) is read back at start by a cache that holds its directory, with its ranges, with
+/// nothing discarded, and serves a range it holds with no call to the upstream.
+#[tokio::test]
+async fn an_entry_by_extents_made_before_a_restart_serves_a_range_without_the_upstream() {
+    let rig = Rig::new("tscache-start-extents-made");
+    let key = "cas/b/ranged";
+    let bytes = pattern(4000);
+    rig.put(key, &bytes).await;
+    let tag = rig.upstream.head(key).await.unwrap().tag;
+    rig.cache
+        .put_partial(key, (&bytes, &tag), &[(0, 1000), (3000, 4000)])
+        .await;
+    let calls = (rig.calls(Op::Get), rig.calls(Op::Head));
+
+    let again = rig.reopen();
+    assert_eq!(again.extents_held(), (1, 2000));
+    // The bytes the entry holds count in the cache's held bytes; no whole object is held.
+    assert_eq!(again.held(), (2000, 0));
+    assert_eq!(again.counters().discarded_at_start(), 0);
+    let held = again
+        .get(key, Some(ByteRange::new(3200, 300)))
+        .await
+        .unwrap();
+    assert_eq!(&held[..], &bytes[3200..3500]);
+    assert_eq!((rig.calls(Op::Get), rig.calls(Op::Head)), calls);
+}
+
+/// Asserts that an entry by extents in the format of the release before this one (a sparse data
+/// file and its `.ext` sidecar, for a key the upstream does not hold) is indexed at start by a
+/// cache that holds its directory, with nothing removed, rewritten or counted as discarded, and
+/// that a read of its range is served from the file with no call to the upstream.
+#[tokio::test]
+async fn an_entry_by_extents_in_the_earlier_format_is_read_at_start_and_serves_its_range() {
+    let rig = Rig::new("tscache-start-extents-format");
+    let key = "cas/b/ranged";
+    let hex = write_entry(&rig, key, 16, (4, b"abcde"));
     let extents = rig.config.path.join("extents-v1");
     let before = tree(&extents);
 
-    let again = rig.reopen();
-    assert_eq!(again.held(), (30, 1));
-    assert_eq!(again.counters().discarded_at_start(), 0);
-    assert_eq!(tree(&extents), before);
     let holder = rig.locked();
-    assert_eq!(holder.held(), (30, 1));
+    assert_eq!(holder.extents_held(), (1, 5));
+    assert_eq!(holder.held(), (5, 0));
     assert_eq!(holder.counters().discarded_at_start(), 0);
     assert_eq!(tree(&extents), before);
+    let got = holder.get(key, Some(ByteRange::new(5, 3))).await.unwrap();
+    assert_eq!(&got[..], b"bcd");
+    assert_eq!((rig.calls(Op::Get), rig.calls(Op::Head)), (0, 0));
+    assert!(extent_files::data_of(&rig.config.path, &hex).is_file());
+}
 
-    rig.put(key, &pattern(16)).await;
-    assert_eq!(holder.get(key, None).await.unwrap(), pattern(16));
-    assert_eq!(holder.held(), (46, 2));
+/// Asserts that a start removes and counts the files of an entry by extents that is not usable: a
+/// data file of another size than its sidecar says, and a sidecar with no data file; and that it
+/// keeps no entry of them.
+#[tokio::test]
+async fn a_start_discards_the_files_of_an_entry_by_extents_that_is_not_usable() {
+    let rig = Rig::new("tscache-start-extents-bad");
+    let short = write_entry(&rig, "cas/b/short", 16, (4, b"abcde"));
+    write(&extent_files::data_of(&rig.config.path, &short), b"abcd");
+    let lone = write_entry(&rig, "cas/b/lone", 16, (4, b"abcde"));
+    std::fs::remove_file(extent_files::data_of(&rig.config.path, &lone)).unwrap();
+
+    let again = rig.reopen();
+    assert_eq!(again.extents_held(), (0, 0));
+    assert_eq!(again.counters().discarded_at_start(), 2);
+    for hex in [&short, &lone] {
+        assert!(!extent_files::data_of(&rig.config.path, hex).exists());
+        assert!(!extent_files::meta_of(&rig.config.path, hex).exists());
+    }
+}
+
+/// Asserts that a cache that waits for the lock of its directory reads no entry by extents (the
+/// holder owns them) and removes or rewrites no file under `extents-v1/`, while the holder reads
+/// the entry.
+#[tokio::test]
+async fn a_cache_that_waits_for_the_lock_reads_no_entry_by_extents_and_leaves_its_files() {
+    let rig = Rig::new("tscache-start-extents-waiting");
+    write_entry(&rig, "cas/b/ranged", 16, (4, b"abcde"));
+    let extents = rig.config.path.join("extents-v1");
+    let before = tree(&extents);
+
+    let holder = rig.locked();
+    let reader = rig.locked();
+    assert_eq!(reader.mode(), Mode::ReadOnly);
+    assert_eq!(holder.extents_held(), (1, 5));
+    assert_eq!(reader.extents_held(), (0, 0));
+    assert_eq!(reader.counters().discarded_at_start(), 0);
     assert_eq!(tree(&extents), before);
 }
 

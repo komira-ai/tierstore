@@ -1,7 +1,7 @@
 //! One cache directory shared by this branch's tree store and the tree store of the release before
 //! it (`tierstore_trees_prev`, the real `tierstore` library of that release's commit): the trees
 //! and placements one wrote, `trees/<T>/` and `placements/<id>`, are read by the other. That is
-//! what happens on every hand-over of a build node, where the trees the mount provider placed are
+//! what happens on every hand-over of a cache node, where the trees the mount provider placed are
 //! in the directory when a process of the other release starts over it.
 //!
 //! Each release writes the two kinds of tree: a tree of records (`records` and `sources`, what a
@@ -13,8 +13,8 @@
 //! previous release reads the directory with an upstream that holds nothing, so every byte it
 //! serves is one the writer left in the cache directory. This release reads the bytes of a file
 //! through its read of the pack's key (`OpenFile::body`), which checks them against the file's
-//! SHA-256 as they stream, so its upstream holds the pack; what the previous release left in
-//! `extents-v1/` is not read.
+//! SHA-256 as they stream, so its upstream holds the pack; a range of it that the previous release
+//! left in `extents-v1/` may be served from there, checked the same way.
 //!
 //! What a release does over the directory is one macro (`release!`), expanded once with each
 //! release's crate, and the tests are another (`direction!`), expanded once for each direction, so

@@ -1,5 +1,5 @@
-//! The binary started as the next image of a build node that handed over to it (`--handed 0`, as
-//! a Mac's build node executes itself on SIGUSR2; `docs/design/one-service.md` section 3.4): the
+//! The binary started as the next image of a cache node that handed over to it (`--handed 0`, as
+//! a Mac's cache node executes itself on SIGUSR2; `docs/design/one-service.md` section 3.4): the
 //! offer of the listening socket and of the cache lock is on its standard input, written here by
 //! hand as the image before would have left it. The exec itself is made only on macOS, by the
 //! integration test of `tests/exec_handover_integration.rs`.
@@ -21,7 +21,7 @@ use crate::files::Files;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tierstore");
 
-/// The file of a build node over the upstream at `endpoint` (a fake S3), its cache in `cache`,
+/// The file of a cache node over the upstream at `endpoint` (a fake S3), its cache in `cache`,
 /// serving S3 on loopback.
 fn node_file(files: &Files, cache: &std::path::Path, endpoint: &str) -> String {
     let text = format!(
@@ -74,13 +74,13 @@ async fn readyz(addr: &str) -> String {
     reply.text().await.unwrap()
 }
 
-/// Asserts that a build node started with `--handed 0` serves on the listening socket of the offer
+/// Asserts that a cache node started with `--handed 0` serves on the listening socket of the offer
 /// on its standard input (its start line names that socket's address, and a client that connected
 /// to it before the start is answered), and becomes the cache's writer with the lock of the offer,
 /// which no tick of its own could have taken while the offer held it: `/readyz` says
 /// `ready read-write`. Then SIGTERM ends it with status 0.
 #[tokio::test]
-async fn a_build_node_handed_an_offer_serves_its_socket_and_takes_its_lock() {
+async fn a_cache_node_handed_an_offer_serves_its_socket_and_takes_its_lock() {
     let files = Files::new("bin-handed");
     let fake = FakeS3::start().await;
     let cache = files.key.with_file_name("cache");
@@ -151,11 +151,11 @@ async fn a_build_node_handed_an_offer_serves_its_socket_and_takes_its_lock() {
     assert_eq!(status.code(), Some(0));
 }
 
-/// Asserts that a build node handed an offer whose sockets are not the ones its file names (two
+/// Asserts that a cache node handed an offer whose sockets are not the ones its file names (two
 /// where it serves one address) refuses it: the start fails with status 1 and says why (the start
 /// that launchd makes next binds the address itself).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_build_node_refuses_an_offer_of_other_sockets_with_status_1() {
+async fn a_cache_node_refuses_an_offer_of_other_sockets_with_status_1() {
     let files = Files::new("bin-handed-refused");
     let fake = FakeS3::start().await;
     let cache = files.key.with_file_name("cache");
@@ -176,11 +176,11 @@ async fn a_build_node_refuses_an_offer_of_other_sockets_with_status_1() {
     assert!(err.contains("the running instance listens on"), "{err}");
 }
 
-/// Asserts that `--handed` names descriptor 0 alone, and that only a build node takes it: another
+/// Asserts that `--handed` names descriptor 0 alone, and that only a cache node takes it: another
 /// number is a usage error, and a storage node's file is refused; both with status 2 and nothing
 /// started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn handed_is_descriptor_0_of_a_build_node_or_refused_with_status_2() {
+async fn handed_is_descriptor_0_of_a_cache_node_or_refused_with_status_2() {
     let files = Files::new("bin-handed-usage");
     let fake = FakeS3::start().await;
     let cache = files.key.with_file_name("cache");
@@ -191,7 +191,7 @@ async fn handed_is_descriptor_0_of_a_build_node_or_refused_with_status_2() {
     let (code, out, err) = run(&files.flags(&["--handed", "0"]));
     assert_eq!((code, out.as_str()), (2, ""), "{err}");
     assert!(
-        err.contains("--handed: only a build node (a file with [local_cache] and [cold_store])"),
+        err.contains("--handed: only a cache node (a file with [local_cache] and [cold_store])"),
         "{err}"
     );
 }

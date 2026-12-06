@@ -2,7 +2,7 @@
 //! a client that commits with a create-only put and reads the tag back (LanceDB, delta-rs and
 //! SlateDB, through `object_store`) uses it: a put with `PutMode::Create`, the `e_tag` of its
 //! result, then a write conditioned on that tag (`PutMode::Update`). Against a proxy of two tiers,
-//! which does not replace on a tag, and against the `tierstore` binary as a build node that writes
+//! which does not replace on a tag, and against the `tierstore` binary as a cache node that writes
 //! through its cache to one S3 bucket (the loopback S3 service), which does.
 
 use object_store::aws::{AmazonS3, AmazonS3Builder};
@@ -130,7 +130,7 @@ async fn object_store_reads_the_etag_of_a_create_and_conditions_an_update_on_it(
 }
 
 /// Asserts the round trip of a client that commits with `object_store`, through the `tierstore`
-/// binary as a build node that writes through its cache to one S3 bucket: a put with
+/// binary as a cache node that writes through its cache to one S3 bucket: a put with
 /// `PutMode::Create` gives an `e_tag`, the one a HEAD gives; an update conditioned on it replaces
 /// the object and gives the new `e_tag`, which differs and which a HEAD and a GET then give with
 /// the new bytes; an update conditioned on a stale tag, and on the tag that was current before,

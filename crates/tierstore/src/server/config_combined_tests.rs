@@ -220,7 +220,7 @@ fn the_cache_path_is_compared_by_component_and_only_against_directory_tiers() {
 }
 
 /// Asserts that the settings of a storage node cannot hold the file of a node with a cache, and
-/// say so, and that it is not the file of a storage node or of a build node.
+/// say so, and that it is not the file of a storage node or of a cache node.
 #[test]
 fn a_combined_file_is_not_the_settings_of_a_storage_node() {
     let why = from_text(&text(), DEFAULTS).unwrap_err().to_string();
@@ -244,16 +244,19 @@ fn with_cache_line(line: &str) -> String {
     )
 }
 
-/// Asserts that the keys that sized the pool of the file system's fills (`fill_socket_concurrency`
-/// and `fill_socket_wait`) and a `local_cache.fill_socket` line, whatever its value, do not change
-/// the cache of the combined node they load.
+/// Asserts that `fill_socket_concurrency` and `fill_socket_wait` size the pool of a combined
+/// node's cache, and that a `local_cache.fill_socket` line, whatever its value, does not change the
+/// node it loads.
 #[test]
-fn a_combined_node_ignores_the_fill_socket_keys() {
-    let plain = format!("{:?}", combined(&text()).cache.config);
+fn a_combined_node_sizes_its_fill_pool_and_ignores_a_fill_socket_line() {
+    use std::time::Duration;
     let sized = with_cache_line("fill_socket_concurrency = 4\nfill_socket_wait = \"5s\"");
-    assert_eq!(format!("{:?}", combined(&sized).cache.config), plain);
+    let cache = combined(&sized).cache;
+    assert_eq!(cache.config.fill_socket_concurrency, 4);
+    assert_eq!(cache.config.fill_socket_wait, Duration::from_secs(5));
     for value in ["/run/tierstore/fill.sock", "fill.sock"] {
         let named = with_cache_line(&format!("fill_socket = \"{value}\""));
-        assert_eq!(format!("{:?}", combined(&named).cache.config), plain);
+        let cache = combined(&named).cache;
+        assert_eq!(cache.config.fill_socket_concurrency, 16);
     }
 }

@@ -58,6 +58,7 @@ use tokio::sync::{Notify, watch};
 use crate::server::lock::{self, LockFile};
 
 use super::evict::joined;
+use super::extents;
 use super::index::Index;
 use super::layout::Whole;
 use super::metrics::add;
@@ -162,11 +163,11 @@ impl Forgotten {
     }
 }
 
-/// What a take of the write role read of the directory: the saved index, or the objects listed,
-/// with why the saved index was not loaded.
+/// What a take of the write role read of the directory: the saved index, or the objects listed
+/// and the entries by extents scanned, with why the saved index was not loaded.
 enum Read {
-    Loaded(Vec<Whole>),
-    Listed(Box<(Listing, Vec<Whole>, String)>),
+    Loaded(Vec<saved_index::Saved>),
+    Listed(Box<(Listing, Vec<Whole>, Vec<extents::files::Found>, String)>),
 }
 
 /// What a take says of how it read the directory: the saved index loaded, or what it listed and
@@ -177,33 +178,45 @@ impl Read {
     /// Keeps the entries of the names `keep` says yes to, and leaves out the others.
     fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         match self {
-            Read::Loaded(entries) => entries.retain(|whole| keep(&whole.hex)),
+            Read::Loaded(entries) => entries.retain(|saved| keep(saved_index::name_of(saved))),
             Read::Listed(listed) => listed.1.retain(|found| keep(&found.hex)),
         }
     }
 
-    /// Whether no object is left.
+    /// Whether no object is left (entries by extents are not counted, as the take never counted
+    /// them).
     fn is_empty(&self) -> bool {
         match self {
-            Read::Loaded(entries) => entries.is_empty(),
+            Read::Loaded(entries) => !entries.iter().any(saved_index::is_whole),
             Read::Listed(listed) => listed.1.is_empty(),
         }
     }
 
-    /// The index the take makes of what it read, and what it says.
-    fn index(self, inner: &Inner, removed: u64) -> (Index, Said) {
+    /// The index the take makes of what it read, without what `distrust` says no to (the files of
+    /// such an entry by extents are removed); and what it says.
+    fn index(self, inner: &Inner, removed: u64, distrust: &dyn Fn(&str) -> bool) -> (Index, Said) {
+        let root = &inner.config.path;
         match self {
             Read::Loaded(entries) => {
+                let (gone, entries): (Vec<_>, Vec<_>) = entries
+                    .into_iter()
+                    .partition(|saved| distrust(saved_index::name_of(saved)));
+                for saved in gone {
+                    extents::files::remove(root, saved_index::name_of(&saved));
+                }
                 add(&inner.counters.discarded_at_start, removed);
-                (saved_index::index_of(entries), Ok(()))
+                (saved_index::index_of(entries, true), Ok(()))
             }
             Read::Listed(listed) => {
-                let (listing, found, why) = *listed;
+                let (listing, found, partials, why) = *listed;
                 add(
                     &inner.counters.discarded_at_start,
                     listing.discarded + removed,
                 );
-                (Index::of_found(found), Err((listing, why)))
+                (
+                    extents::build_index(root, found, partials, distrust),
+                    Err((listing, why)),
+                )
             }
         }
     }
@@ -420,7 +433,7 @@ impl Inner {
     /// (`saved_index`); else it lists the whole objects of `obj/`, deleting what is not whole: the
     /// first take after a read-only open reads again only the directories that changed since the
     /// open and takes the objects of the others from the index (`rescan`); any other take reads
-    /// every directory. `extents-v1/` is neither read nor touched. Then it removes the files of the
+    /// every directory. It reads `extents-v1/` with deletes. Then it removes the files of the
     /// objects a delete or put through this cache, while it was read-only, said are gone or
     /// replaced at the upstream, and leaves them out of the index; if more were noted than the
     /// limit holds, it removes every object and the index starts empty. Nothing is trusted that
@@ -448,7 +461,8 @@ impl Inner {
                     None => Listing::of(layout::scan(root)?),
                 };
                 let found = std::mem::take(&mut listing.listed);
-                Read::Listed(Box::new((listing, found, why)))
+                let partials = extents::scan(&self.config, &self.counters, &found, true);
+                Read::Listed(Box::new((listing, found, partials, why)))
             }
         };
         drop(snapshot);
@@ -467,8 +481,9 @@ impl Inner {
             let mut forgotten = locked(&self.hold.forgotten);
             // Nothing noted, or nothing left that a note could be about: flip.
             if forgotten.is_empty() || read.is_empty() {
-                let (index, said) = read.index(self, removed);
-                let held = index.len();
+                let distrust = |hex: &str| pending.overflowed || pending.names.contains(hex);
+                let (index, said) = read.index(self, removed, &distrust);
+                let held = (index.len(), index.partials.len());
                 let loaded = said.is_ok();
                 let stood = loaded.then_some(stage);
                 *locked(&self.saved) = rescan::written_after(&index, stood, self.clock.now());
@@ -529,10 +544,10 @@ impl Inner {
         Ok(())
     }
 
-    /// Says on stderr what the take read and how long it took: `held` objects in the index it
-    /// made, and the clock when it began and when it had listed them (the rest is the calls
-    /// before the cache said read-write).
-    fn say_taken(&self, said: &Said, held: usize, (started, listed): (u64, u64)) {
+    /// Says on stderr what the take read and how long it took: `held` objects and entries by
+    /// extents in the index it made, and the clock when it began and when it had listed them
+    /// (the rest is the calls before the cache said read-write).
+    fn say_taken(&self, said: &Said, held: (usize, usize), (started, listed): (u64, u64)) {
         let now = self.clock.now();
         let (took, beside) = (now.saturating_sub(started), now.saturating_sub(listed));
         let path = self.config.path.display();
@@ -540,8 +555,10 @@ impl Inner {
             Ok(()) => {
                 tracing::info!(
                     "tierstore: local cache at {path}: took the write role in {took} ms: loaded \
-                     the saved index, {held} objects; the stores beside it read the directory in \
-                     {beside} ms of that",
+                     the saved index, {} objects, {} entries by extents; the stores beside it \
+                     read the directory in {beside} ms of that",
+                    held.0,
+                    held.1,
                 );
                 return;
             }
@@ -557,13 +574,15 @@ impl Inner {
             });
         }
         tracing::info!(
-            "tierstore: local cache at {path}: took the write role in {took} ms: {held} objects, {} \
-             of them read from {} of {} directories of objects (the rest as the open read them); \
-             the stores beside it read the directory in {beside} ms of that; the saved index was \
-             not loaded: {why}",
+            "tierstore: local cache at {path}: took the write role in {took} ms: {} objects, {} of \
+             them read from {} of {} directories of objects (the rest as the open read them), {} \
+             entries by extents; the stores beside it read the directory in {beside} ms of that; \
+             the saved index was not loaded: {why}",
+            held.0,
             listing.read_objects,
             listing.read_dirs,
             listing.dirs,
+            held.1,
         );
     }
 

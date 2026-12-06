@@ -1,4 +1,4 @@
-//! The provider's side of the trees served from the read path of a build node over an S3 cold store
+//! The provider's side of the trees served from the read path of a cache node over an S3 cold store
 //! (`[cache]`'s or its local cache's; `local_cache::served`; `docs/design/fetch-cache-serve.md`,
 //! 4.6, 5.3, 5.6, 6 and 7), on Linux and macOS alike.
 //!

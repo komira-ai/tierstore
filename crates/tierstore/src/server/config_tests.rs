@@ -388,13 +388,13 @@ fn a_hot_store_with_a_local_cache_needs_what_a_cache_needs_and_other_shapes_are_
     );
     let no_cold = minimal_with("[cold_store]\nkind = \"memory\"\n", "");
     let shapes = "hot_store, cold_store, local_cache: the file needs [cold_store]: with [hot_store] \
-                  (the storage-node shape), with [local_cache] (the build-node shape), with both, \
+                  (the storage-node shape), with [local_cache] (the cache-node shape), with both, \
                   or alone (a node over the cold tier)";
     assert_eq!(refusal(&only_cache), shapes);
     assert_eq!(
         refusal(&no_cold),
         "hot_store, cold_store, local_cache: the file needs [cold_store]: with [hot_store] (the \
-         storage-node shape), with [local_cache] (the build-node shape), with both, or alone (a \
+         storage-node shape), with [local_cache] (the cache-node shape), with both, or alone (a \
          node over the cold tier)"
     );
     let no_hot = minimal_with("[hot_store]\nkind   = \"memory\"\nbudget = 1000\n", "");
@@ -849,7 +849,7 @@ fn retired_keys_names_each_retired_key_a_hot_store_sets() {
 }
 
 /// Asserts that a storage node's settings are made of the text with `Cli::from_config_text`, and
-/// that the file of a build node is refused there with the shape named.
+/// that the file of a cache node is refused there with the shape named.
 #[test]
 fn the_settings_of_a_storage_node_are_made_of_the_text() {
     assert_eq!(
@@ -858,7 +858,7 @@ fn the_settings_of_a_storage_node_are_made_of_the_text() {
     );
     let cache = "[[interface]]\ntype = \"s3\"\nparams = { port = 9300 }\n\n[server]\nproxy_id = \"c\"\nbucket = \"b\"\naccess_key_file = \"k\"\n\n[local_cache]\npath = \"/c\"\nbudget = 1\n\n[cold_store]\nkind = \"s3\"\nbucket = \"b\"\nendpoint = \"http://x\"\ncredentials_file = \"/k\"\n\n[[policy]]\nprefix = \"a/\"\ncache = true\n";
     let why = Cli::from_config_text(cache).unwrap_err().to_string();
-    assert!(why.contains("the file of a build node"), "{why}");
+    assert!(why.contains("the file of a cache node"), "{why}");
 }
 
 /// Asserts that `server.min_secret_bytes`, a number whose name holds the word `secret`, is read

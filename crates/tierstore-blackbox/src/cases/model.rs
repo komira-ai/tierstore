@@ -10,6 +10,18 @@
 //! placements, as the node keeps them on disk. A switch ends with the instances the model has
 //! running; a force can leave the mount dead for a time, with `/readyz` as the model has it say,
 //! and any switch can cut the sources mounted before it.
+//!
+//! A Mount answers the directory where the documentation puts a source's (`documented`), under
+//! the model's mount point. A stand-in job sees its tree and put directory owned by uid and gid
+//! 1000, the tree's directory mode 0755 and the put directory's 0700, and its commit reach the
+//! upstream as the key below `put/`. A Mount of a tree written without its manifest is refused
+//! (`FAILED_PRECONDITION`), as the node refuses one. The gauges show each bounded gauge beside
+//! its limit. The model's switches for the contract cases change each of those as a release once
+//! did, or would: the shape of the path, the owner or mode the job sees, a commit that fails or
+//! never reaches the upstream, a tree without its manifest served, the update check's tree read
+//! from the upstream, gauges a release does not show, a place kept while a file of it is held
+//! open after its Release, and a Prepare refused after a restart for a source the agent held
+//! across it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -18,10 +30,26 @@ use std::time::Duration;
 use objstore_s3::s3::fake::Serving;
 use tierstore_trees_api::provider::v1::Source;
 
-use crate::metrics::Gauges;
+use crate::job::{CONTAINER_IDS, Job, Seen, Stat};
+use crate::metrics::{Bounded, Gauges};
 use crate::provider::{Code, Refusal};
 use crate::rig::{Rig, Switch};
 use crate::tree::{Tree, TreeFault};
+
+use super::documented;
+
+/// The model's mount point.
+pub(crate) const MOUNTPOINT: &str = "/n/fs";
+
+/// The limits the model shows beside the gauges of `crate::metrics::BOUNDED`, in that order:
+/// 8 preparations, 16,384 sources, 64 blocking threads.
+pub(crate) const LIMITS: [u64; 3] = [8, 16_384, 64];
+
+/// The preparations the model shows when it shows more than its limit.
+const PREPARING_OVER: u64 = 9;
+
+/// The blocking threads the model shows.
+const THREADS: u64 = 4;
 
 /// What a Prepare or a Mount of a node with no mount provider has for an answer.
 pub(crate) const NO_PROVIDER: &str = "/s/provider.sock: No such file or directory (os error 2)";
@@ -48,8 +76,8 @@ const DEAD_READ: &str = "Transport endpoint is not connected (os error 107)";
 #[derive(Debug)]
 pub(crate) struct Model {
     pub now: Duration,
-    sources: BTreeMap<String, String>,
-    placed: BTreeSet<String>,
+    sources: BTreeMap<PathBuf, String>,
+    placed: BTreeSet<PathBuf>,
     lingering: usize,
     pub max_placements: usize,
     serving: Serving,
@@ -64,6 +92,8 @@ pub(crate) struct Model {
     pub stall_unreached: bool,
     /// The preparations stay under way after a stall.
     pub preparations_stuck: bool,
+    /// The node shows more preparations than the limit it shows beside them.
+    pub preparations_over_limit: bool,
     /// How a Mount is answered while the upstream fails.
     pub failing_answer: Refusal,
     /// How a Prepare and a Mount are answered with the disk full; none: the tree is served.
@@ -125,6 +155,35 @@ pub(crate) struct Model {
     dead: Option<(u16, Duration)>,
     /// The directories of the sources a switch has cut, until they are mounted again.
     cut: BTreeSet<PathBuf>,
+    /// A Mount answers `<mountpoint>/<run>`, not the documented path.
+    pub shape_wrong: bool,
+    /// The owner and group a job sees its tree and put directory owned by, and the mode of each.
+    pub owner: (u32, u32),
+    pub tree_mode: u32,
+    pub put_mode: u32,
+    /// A job's commit fails, saying this.
+    pub commit_fails: Option<String>,
+    /// A job's commit succeeds and never reaches the upstream.
+    pub commit_unsent: bool,
+    /// A Mount of a tree written without its manifest is served, not refused.
+    pub list_only_served: bool,
+    /// The update check's trees (any tree not put into the upstream) are read from the upstream.
+    pub check_reads_upstream: bool,
+    /// The node shows none of the bounded gauges and limits.
+    pub gauges_unshown: bool,
+    /// A Release of a source whose file is held open keeps its place until the file is closed.
+    pub release_keeps_held: bool,
+    /// A Prepare of a source the model knew before the last switch is answered so.
+    pub reprepare_answer: Option<Refusal>,
+    /// The trees put into the upstream, by key: whether each has its sidecar there.
+    trees: BTreeMap<String, bool>,
+    /// The upstream's requests, by key.
+    requests: BTreeMap<String, u64>,
+    /// The directories of the files held open, and of those whose places their Releases kept.
+    held: Vec<PathBuf>,
+    kept: BTreeSet<PathBuf>,
+    /// The sources known at the last switch.
+    switched: BTreeSet<PathBuf>,
 }
 
 impl Model {
@@ -144,6 +203,7 @@ impl Model {
             release_keeps_place: false,
             stall_unreached: false,
             preparations_stuck: false,
+            preparations_over_limit: false,
             failing_answer: unavailable("the read of cas/l/... failed: 503 SlowDown"),
             full_answer: Some(unavailable(
                 "the tree was not made: No space left on device (os error 28)",
@@ -176,7 +236,37 @@ impl Model {
             handing: None,
             dead: None,
             cut: BTreeSet::new(),
+            shape_wrong: false,
+            owner: CONTAINER_IDS,
+            tree_mode: 0o755,
+            put_mode: 0o700,
+            commit_fails: None,
+            commit_unsent: false,
+            list_only_served: false,
+            check_reads_upstream: false,
+            gauges_unshown: false,
+            release_keeps_held: false,
+            reprepare_answer: None,
+            trees: BTreeMap::new(),
+            requests: BTreeMap::new(),
+            held: Vec::new(),
+            kept: BTreeSet::new(),
+            switched: BTreeSet::new(),
         }
+    }
+
+    /// The directory the model answers for `source`.
+    fn dir_of(&self, source: &Source) -> PathBuf {
+        if self.shape_wrong {
+            Path::new(MOUNTPOINT).join(&source.run)
+        } else {
+            documented(Path::new(MOUNTPOINT), source)
+        }
+    }
+
+    /// Counts a request of the upstream for `key`.
+    fn request(&mut self, key: &str) {
+        *self.requests.entry(key.to_owned()).or_default() += 1;
     }
 
     fn count(&self) -> usize {
@@ -198,8 +288,8 @@ impl Model {
         Ok(())
     }
 
-    /// Places `run` if the node can now: none, or why it cannot.
-    fn place(&mut self, run: &str) -> Result<(), Refusal> {
+    /// Places the source at `run` if the node can now: none, or why it cannot.
+    fn place(&mut self, run: &Path) -> Result<(), Refusal> {
         if matches!(self.serving, Serving::Failing { .. }) && !self.failing_serves {
             return Err(self.failing_answer.clone());
         }
@@ -219,7 +309,7 @@ impl Model {
                 ))
             }));
         }
-        self.placed.insert(run.to_owned());
+        self.placed.insert(run.to_path_buf());
         Ok(())
     }
 
@@ -251,56 +341,9 @@ impl Model {
             })
         }
     }
-}
 
-impl Rig for Model {
-    async fn prepare(&mut self, source: &Source, tree: &str) -> Result<(), Refusal> {
-        self.calls.push(format!("Prepare {}", source.run));
-        self.alive_or()?;
-        self.scripted("prepare", &source.run)?;
-        self.no_fs_or()?;
-        self.sources.insert(source.run.clone(), tree.to_owned());
-        if matches!(self.serving, Serving::Stalled { .. }) && !self.stall_unreached {
-            self.stalled += 1;
-        }
-        // A preparation that cannot place the tree now is no answer of the Prepare's.
-        let _ = self.place(&source.run);
-        Ok(())
-    }
-
-    async fn mount(&mut self, source: &Source) -> Result<PathBuf, Refusal> {
-        self.calls.push(format!("Mount {}", source.run));
-        self.now += self.mount_takes;
-        self.alive_or()?;
-        self.scripted("mount", &source.run)?;
-        if self.disk_full && self.full_kills {
-            self.alive = false;
-            return self.alive_or().map(|()| PathBuf::new());
-        }
-        let known = self.sources.contains_key(&source.run);
-        if !known && !self.placed.contains(&source.run) {
-            return Err(unavailable("the source is not prepared here"));
-        }
-        if known {
-            self.place(&source.run)?;
-        }
-        let at = PathBuf::from("/m").join(&source.run);
-        self.cut.remove(&at);
-        Ok(at)
-    }
-
-    async fn release(&mut self, source: &Source) -> Result<(), Refusal> {
-        self.calls.push(format!("Release {}", source.run));
-        self.alive_or()?;
-        self.scripted("release", &source.run)?;
-        self.sources.remove(&source.run);
-        if self.placed.remove(&source.run) && self.release_keeps_place {
-            self.lingering += 1;
-        }
-        Ok(())
-    }
-
-    async fn read(&mut self, at: &Path, _tree: &Tree) -> Result<(), TreeFault> {
+    /// How a read of the tree at `at` is answered.
+    fn read_at(&self, at: &Path) -> Result<(), TreeFault> {
         if let Some(fault) = &self.read_fault {
             return Err(fault.clone());
         }
@@ -316,6 +359,82 @@ impl Rig for Model {
             _ => Ok(()),
         }
     }
+}
+
+impl Rig for Model {
+    async fn prepare(&mut self, source: &Source, tree: &str) -> Result<(), Refusal> {
+        self.calls.push(format!("Prepare {}", source.run));
+        self.alive_or()?;
+        self.scripted("prepare", &source.run)?;
+        self.no_fs_or()?;
+        let at = self.dir_of(source);
+        if let Some(refusal) = &self.reprepare_answer
+            && self.switched.contains(&at)
+        {
+            return Err(refusal.clone());
+        }
+        if self.check_reads_upstream && !self.trees.contains_key(tree) {
+            self.request(tree);
+        }
+        self.sources.insert(at.clone(), tree.to_owned());
+        if matches!(self.serving, Serving::Stalled { .. }) && !self.stall_unreached {
+            self.stalled += 1;
+        }
+        // A preparation that cannot place the tree now is no answer of the Prepare's.
+        let _ = self.place(&at);
+        Ok(())
+    }
+
+    async fn mount(&mut self, source: &Source) -> Result<PathBuf, Refusal> {
+        self.calls.push(format!("Mount {}", source.run));
+        self.now += self.mount_takes;
+        self.alive_or()?;
+        self.scripted("mount", &source.run)?;
+        if self.disk_full && self.full_kills {
+            self.alive = false;
+            return self.alive_or().map(|()| PathBuf::new());
+        }
+        let at = self.dir_of(source);
+        let tree = self.sources.get(&at).cloned();
+        if tree.is_none() && !self.placed.contains(&at) {
+            return Err(unavailable("the source is not prepared here"));
+        }
+        if let Some(key) = tree.as_ref()
+            && self.trees.get(key) == Some(&false)
+            && !self.list_only_served
+        {
+            return Err(Refusal {
+                code: Code::FailedPrecondition,
+                message: format!("the tree {key} has no manifest"),
+            });
+        }
+        if tree.is_some() {
+            self.place(&at)?;
+        }
+        self.cut.remove(&at);
+        Ok(at)
+    }
+
+    async fn release(&mut self, source: &Source) -> Result<(), Refusal> {
+        self.calls.push(format!("Release {}", source.run));
+        self.alive_or()?;
+        self.scripted("release", &source.run)?;
+        let at = self.dir_of(source);
+        self.sources.remove(&at);
+        if self.placed.remove(&at) {
+            if self.release_keeps_held && self.held.contains(&at) {
+                self.lingering += 1;
+                self.kept.insert(at);
+            } else if self.release_keeps_place {
+                self.lingering += 1;
+            }
+        }
+        Ok(())
+    }
+
+    async fn read(&mut self, at: &Path, _tree: &Tree) -> Result<(), TreeFault> {
+        self.read_at(at)
+    }
 
     fn placements(&mut self) -> Result<usize, String> {
         self.rig("placements")?;
@@ -330,14 +449,35 @@ impl Rig for Model {
 
     async fn gauges(&mut self) -> Result<Gauges, String> {
         self.rig("gauges")?;
+        let values = [
+            if self.preparations_over_limit {
+                PREPARING_OVER
+            } else {
+                0
+            },
+            (self.sources.len() + self.lingering) as u64,
+            THREADS,
+        ];
+        let mut bounded = [Bounded::default(); 3];
+        if !self.gauges_unshown {
+            for (at, value) in values.into_iter().enumerate() {
+                bounded[at] = Bounded {
+                    value: Some(value),
+                    limit: Some(LIMITS[at]),
+                };
+            }
+        }
         Ok(Gauges {
             preparing: Some(u64::from(self.preparations_stuck)),
+            bounded,
         })
     }
 
     async fn put(&mut self, tree: &Tree) -> Result<(), String> {
         self.rig("put")?;
         self.objects.extend(tree.objects().iter().cloned());
+        let sidecar = self.objects.contains_key(tree.sidecar_key());
+        self.trees.insert(tree.key().to_owned(), sidecar);
         Ok(())
     }
 
@@ -371,6 +511,60 @@ impl Rig for Model {
         Ok(self.stalled)
     }
 
+    async fn requests_of(&mut self, key: &str) -> Result<u64, String> {
+        self.rig("requests_of")?;
+        Ok(self.requests.get(key).copied().unwrap_or_default())
+    }
+
+    fn mountpoint(&self) -> PathBuf {
+        PathBuf::from(MOUNTPOINT)
+    }
+
+    async fn job(&mut self, job: &Job) -> Result<Seen, String> {
+        self.rig("job")?;
+        let (uid, gid) = self.owner;
+        let stat = |mode| Stat {
+            uid,
+            gid,
+            mode,
+            dir: true,
+        };
+        let commit = self.commit_fails.clone().map_or(Ok(()), Err);
+        if commit.is_ok() && !self.commit_unsent {
+            let below = job.put.strip_prefix(Path::new(MOUNTPOINT).join("put"));
+            let dir = below.map_err(|_| format!("{} is no put directory", job.put.display()))?;
+            self.request(&format!("{}/{}", dir.display(), job.name));
+        }
+        let read = self.read_at(&job.tree).map_err(|fault| fault.to_string());
+        Ok(Seen {
+            ids: CONTAINER_IDS,
+            tree: Ok(stat(self.tree_mode)),
+            read,
+            put: Ok(stat(self.put_mode)),
+            commit,
+        })
+    }
+
+    fn hold(&mut self, at: &Path, _tree: &Tree) -> Result<(), String> {
+        self.rig("hold")?;
+        self.held.push(at.to_path_buf());
+        Ok(())
+    }
+
+    async fn read_held(&mut self) -> Vec<String> {
+        let dead = self.readiness().1;
+        (self.held.iter())
+            .filter(|at| dead || self.cut.contains(*at))
+            .map(|at| format!("the held {}/f0: {DEAD_READ}", at.display()))
+            .collect()
+    }
+
+    fn let_go(&mut self) {
+        self.held.clear();
+        self.lingering -= self.kept.len();
+        self.kept.clear();
+    }
+
     async fn restart(&mut self) -> Result<(), String> {
         self.rig("restart")?;
         self.calls.push("restart".to_owned());
@@ -399,9 +593,7 @@ impl Rig for Model {
         self.handing = None;
         self.running = vec![other];
         if self.switch_cuts_held {
-            self.cut = (self.placed.iter())
-                .map(|run| PathBuf::from("/m").join(run))
-                .collect();
+            self.cut = self.placed.clone();
         }
         Some(Ok("the model ran hand-over".to_owned()))
     }
@@ -432,10 +624,9 @@ impl Rig for Model {
             self.dead = Some((dead.ready, until));
         }
         if !how.keeps_the_mount() || self.switch_cuts_held {
-            self.cut = (self.placed.iter())
-                .map(|run| PathBuf::from("/m").join(run))
-                .collect();
+            self.cut = self.placed.clone();
         }
+        self.switched = (self.sources.keys()).chain(&self.placed).cloned().collect();
         Ok(format!("the model ran {}", how.name()))
     }
 

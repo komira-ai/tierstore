@@ -1,4 +1,4 @@
-//! The local cache of a build node: a read-through disk cache in front of one upstream.
+//! The local cache of a cache node: a read-through disk cache in front of one upstream.
 //!
 //! A [`LocalCache`] is a [`Backend`] over an upstream [`Backend`] (an S3 endpoint, in the
 //! binary: any S3 store, such as a bucket of MinIO or a storage node's tierstore). By default the S3 front serves it as a read cache and
@@ -31,7 +31,8 @@
 //!   entry is older than it: then one HEAD checks the entry first (module `revalidate`).
 //! - A miss of the S3 front's GET ([`Backend::open_read`]) is one GET of the upstream, given to
 //!   the reader as it arrives; a whole read copies the bytes into the cache as they pass, a ranged
-//!   one fills the whole object (at most 64 MiB) once its range has arrived (module `tee`). A miss
+//!   one into a partial entry of the object, whose cells around the range (all of an object of at
+//!   most 64 MiB) are filled after the answer, each byte once (modules `tee`, `extents`). A miss
 //!   of [`Backend::get_stream`] fills the object, whole (a range: if at most 64 MiB), first. A HEAD
 //!   that misses goes to the upstream and fills nothing. With [`LocalCache::route_large`] (module
 //!   [`large`]), a front GET of an object over `whole_fill_limit` that misses is the engine's.
@@ -84,21 +85,24 @@
 //! only passes the upstream's bytes on (a range excepted: see the module `stream`). A hit is not
 //! hashed again: the scrub does that.
 //!
-//! At most `max_concurrent_fills` fills run at once, each holding one chunk (`fill_chunk`, 8 MiB) in memory at a time,
+//! At most [`MAX_CONCURRENT_FILLS`] fills run at once, each holding one chunk (`fill_chunk`, 8 MiB) in memory at a time,
 //! so the fills hold at most that many chunks. A miss of a key that has no fill running, when every permit is taken,
 //! does not wait for one: it is served from the upstream as a pass-through, keeps nothing and is counted in
 //! `fills_skipped` and `fills_skipped_busy`. The copy of a whole read of the S3 front gives its permit back when the
 //! reader's body ends (before the front gives the reader its last chunk), or once its last queued bytes are written, not when it is
-//! kept (module `tee`): a client that reads its objects one after the other on each of `max_concurrent_fills`
+//! kept (module `tee`): a client that reads its objects one after the other on each of [`MAX_CONCURRENT_FILLS`]
 //! connections finds a permit free for each miss. The `get_stream` readers of a key that has a fill running share it, no permit.
 //! A fill that panics or is cancelled frees its key and its permit, and the readers that waited for it get an error
 //! (`Unavailable`, counted as a failed fill with the reason `aborted`).
 //!
-//! # The directory `extents-v1/`
+//! # Entries by extents
 //!
-//! A release before this one kept the ranges of a pack that a tree used in `extents-v1/` beside `obj/`.
-//! This release neither reads nor writes it: the start does not list it, and it stays on disk until
-//! `tierstore gc legacy` removes it.
+//! The S3 front's partial entries of objects read by ranges are kept as entries by extents, in
+//! `extents-v1/` beside `obj/`: see the module `extents`. The cells of an entry are filled by
+//! ranged reads of `fill_chunk` bytes, at most `fill_socket_concurrency` at once (a fill that finds
+//! them all running waits up to `fill_socket_wait` for one, and fills no cell if none is free);
+//! they never take a permit of the whole fills. A mounted tree is read through the read path and
+//! never from this directory.
 //!
 //! # Eviction
 //!
@@ -132,6 +136,7 @@ mod cache_config;
 mod calls;
 mod disk;
 mod evict;
+mod extents;
 mod fill;
 pub(super) mod fs_bounds;
 pub(super) mod fs_holders;
@@ -212,6 +217,8 @@ mod pin_set_tests;
 #[cfg(test)]
 mod pins_tests;
 #[cfg(test)]
+mod ranges_tests;
+#[cfg(test)]
 mod read_only_tasks_tests;
 #[cfg(test)]
 mod read_only_tests;
@@ -269,6 +276,7 @@ use crate::{
     UploadedPart, UploadsAfter,
 };
 
+pub use crate::server::ops::ack::AckLevel;
 pub use disk::{Disk, Space, SystemDisk};
 pub use hold::{Mode, Tick};
 pub use metrics::Counters;
@@ -292,8 +300,7 @@ use stream::eager;
 /// The most an uncached object may be, for a ranged read of it to fill the whole of it.
 pub const WHOLE_FILL_LIMIT: u64 = 64 << 20;
 
-/// The bytes a fill reads from the upstream at a time: no key of the file sets it (the
-/// `local_cache.fill_chunk` of the release before is warned about and ignored).
+/// The bytes a fill reads from the upstream at a time.
 pub const FILL_CHUNK: u64 = 8 << 20;
 
 /// The fills that may run at once: no key of the file sets it (the
@@ -311,6 +318,13 @@ pub const PASS_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a cache waits between two tries of the lock of its directory, unless the settings say
 /// otherwise.
 pub const LOCK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The fills of the cells of the S3 front's partial entries that may run at once, unless the
+/// settings say otherwise.
+pub const FILL_SOCKET_CONCURRENCY: usize = 16;
+
+/// How long a fill of cells waits for a permit of its pool, unless the settings say otherwise.
+pub const FILL_SOCKET_WAIT: Duration = Duration::from_secs(60);
 
 /// The keeps of a put that may run at once, unless the settings say otherwise.
 pub const MAX_CONCURRENT_KEEPS: usize = 8;
@@ -354,11 +368,19 @@ pub struct CacheConfig {
     pub policies: Vec<(String, bool)>,
     /// The bytes a fill reads at a time.
     pub fill_chunk: u64,
-    /// The most an object may be for a ranged read of it to fill it.
+    /// The most an object may be for a ranged read of it to fill it whole; of a larger one the
+    /// read fills the cells around its range (`extents::front`).
     pub whole_limit: u64,
     /// The most fills that run at once. A miss that finds all of them running is served from
     /// the upstream and keeps nothing. At least one (0 is read as 1).
     pub max_concurrent_fills: usize,
+    /// The most fills of the cells of the S3 front's partial entries that run at once (module
+    /// `extents`): a pool of their own, which `max_concurrent_fills` never draws on. A fill that
+    /// finds them all running waits for one (see `fill_socket_wait`). At least one (0 is read as
+    /// 1).
+    pub fill_socket_concurrency: usize,
+    /// The longest a fill of cells waits for a permit of its pool before it keeps nothing.
+    pub fill_socket_wait: Duration,
     /// The most create-only puts that are copied to the stage directory at once, apart from the
     /// fills. A put that finds them all running is not kept. At least one (0 is read as 1).
     pub max_concurrent_keeps: usize,
@@ -383,6 +405,14 @@ pub struct CacheConfig {
     /// `Unsupported`. The binary sets the front's `cache_writes` from the same setting, so that
     /// the front does not refuse the writes either.
     pub write_through: bool,
+    /// The level a write reaches once the upstream has acknowledged it
+    /// (`local_cache.upstream_level`): `Hot` unless the upstream is the final store. The S3 front
+    /// names it in the answer to a write that asks for a level, and refuses one that asks for more
+    /// (see `server::ops::ack`).
+    pub upstream_level: AckLevel,
+    /// The prefix of each policy and the level of acknowledgement it sets (`policy.ack`), if it
+    /// sets one; the longest prefix that holds a key decides.
+    pub acks: Vec<(String, Option<AckLevel>)>,
     /// The most keys a read-only cache remembers it deleted or replaced through the upstream
     /// (see the module `hold`). Past it the cache is emptied when it takes the lock.
     pub forget_limit: usize,
@@ -461,8 +491,12 @@ pub(super) struct Inner {
     /// One permit for each fill that may run; a fill holds one until it ends, and the copy of a
     /// front GET until its body ends and its bytes are written (module `tee`).
     permits: Arc<Semaphore>,
+    /// One permit for each fill of the cells of a partial entry that may run (module `extents`).
+    range_permits: Arc<Semaphore>,
     /// One permit for each put that may be copied to the stage directory; held until it ends.
     keeps: Arc<Semaphore>,
+    /// The fills of the cells of partial entries, and their counters (see `extents`).
+    extents: extents::ExtentState,
     /// Called after a keep has put its object in the index.
     observer: Option<KeepObserver>,
     /// Run by a test just before a kept object is put in the index (see `keep`).
@@ -574,6 +608,7 @@ impl LocalCache {
         let opened = rescan::open_index(&config, &counters, &*clock, writable)?;
         let permits = Arc::new(Semaphore::new(config.max_concurrent_fills.max(1)));
         let keeps = Arc::new(Semaphore::new(config.max_concurrent_keeps.max(1)));
+        let range_permits = Arc::new(Semaphore::new(config.fill_socket_concurrency.max(1)));
         let inner = Inner {
             upstream,
             disk,
@@ -588,7 +623,9 @@ impl LocalCache {
             stage_prefix: layout::stage_prefix(),
             reserved: AtomicU64::new(0),
             permits,
+            range_permits,
             keeps,
+            extents: extents::ExtentState::default(),
             observer,
             #[cfg(test)]
             before_insert: Mutex::new(None),
@@ -665,6 +702,11 @@ impl Backend for LocalCache {
 
     fn same_version(&self, a: &Meta, b: &Meta) -> bool {
         self.inner.same_version(a, b)
+    }
+
+    /// The cache's tags are its upstream's.
+    fn tags_are_md5(&self) -> bool {
+        self.inner.upstream.tags_are_md5()
     }
 
     async fn put(&self, key: &str, body: Bytes) -> Result<(), Error> {

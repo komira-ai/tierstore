@@ -1,5 +1,5 @@
 //! The `fs` interface of the one process on macOS (`docs/design/one-service.md`, sections 2.3, 3.4
-//! and 3.5): the NFS front a build node's `tierstore` serves itself when its file has an
+//! and 3.5): the NFS front a cache node's `tierstore` serves itself when its file has an
 //! `[[interface]]` of type `fs`, with a core that calls the node's cache and tree store
 //! (`in_process.rs`) instead of asking another process. Linux serves the same interface by FUSE
 //! (`interface.rs` of the parent).
@@ -53,7 +53,7 @@ use crate::server::local_cache::trees::TreeStore;
 use crate::server::treefs::config::FsSettings;
 use crate::server::treefs::fills::Calls;
 
-/// The `fs` interface of a build node's file, and what its NFS front runs on: the commands of the
+/// The `fs` interface of a cache node's file, and what its NFS front runs on: the commands of the
 /// mount, the user of the process, the boot, the server of the protocol, and the period of the
 /// watch of the mount (none: no watch).
 pub(in crate::server) struct NfsService {
@@ -71,7 +71,7 @@ impl NfsService {
     pub(in crate::server) fn of_process(settings: FsSettings) -> Self {
         Self {
             settings,
-            runner: Arc::new(super::mount::System),
+            runner: Arc::new(super::mount::System::of_process()),
             euid: rustix::process::geteuid().as_raw(),
             boot: BootSource::system(),
             serve: super::run::handle,

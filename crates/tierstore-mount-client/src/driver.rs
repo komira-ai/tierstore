@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tierstore_fetch_api::engine::WaitOutcome;
 use tierstore_fetch_api::entry::StateView;
-use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, HolderId, JobId, PackId, Rank};
+use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, HolderId, PackId, Rank};
 use tierstore_fetch_api::page::{CELL_SHIFT, StatePageLayout};
 use tierstore_fetch_api::wire::{
     Epoch, Frame, Message, PROTOCOL_VERSION, PackHandle, RefusalCode, WireError,
@@ -61,7 +61,7 @@ pub(crate) enum Command {
     Wait {
         pack: PackId,
         parts: Vec<(u32, CellRun, CellRun)>,
-        job: JobId,
+        client: ClientId,
         read: Arc<ReadWait>,
     },
     /// Prefetch runs of an open pack.
@@ -69,7 +69,7 @@ pub(crate) enum Command {
         pack: PackId,
         runs: Vec<CellRun>,
         class: Class,
-        job: JobId,
+        client: ClientId,
         rank: Rank,
     },
     /// Release the holder.
@@ -104,11 +104,11 @@ impl Commands {
     }
 }
 
-/// Who a part of a read reports to, and the job it reads for.
+/// Who a part of a read reports to, and the client it reads for.
 #[derive(Debug, Clone)]
 struct Joiner {
     read: Arc<ReadWait>,
-    job: JobId,
+    client: ClientId,
 }
 
 /// A request in flight on the current connection.
@@ -412,16 +412,16 @@ impl Driver {
             Command::Wait {
                 pack,
                 parts,
-                job,
+                client,
                 read,
-            } => self.wait(&pack, parts, job, &read),
+            } => self.wait(&pack, parts, client, &read),
             Command::Ensure {
                 pack,
                 runs,
                 class,
-                job,
+                client,
                 rank,
-            } => self.ensure(&pack, runs, class, job, rank),
+            } => self.ensure(&pack, runs, class, client, rank),
             Command::Release { answer } => self.release(answer),
         }
     }
@@ -498,7 +498,7 @@ impl Driver {
         &mut self,
         pack: &PackId,
         parts: Vec<(u32, CellRun, CellRun)>,
-        job: JobId,
+        client: ClientId,
         read: &Arc<ReadWait>,
     ) {
         // A pack exists only once its slot does, and a slot is removed only before its pack
@@ -518,7 +518,7 @@ impl Driver {
         for (window, need, cover) in parts {
             let joiner = Joiner {
                 read: read.clone(),
-                job,
+                client,
             };
             match slot.windows.add(Part {
                 window,
@@ -540,7 +540,14 @@ impl Driver {
         }
     }
 
-    fn ensure(&mut self, pack: &PackId, runs: Vec<CellRun>, class: Class, job: JobId, rank: Rank) {
+    fn ensure(
+        &mut self,
+        pack: &PackId,
+        runs: Vec<CellRun>,
+        class: Class,
+        client: ClientId,
+        rank: Rank,
+    ) {
         let handle = self.slots.get(pack).and_then(|s| s.handle);
         // Every slot loses its handle when the client ends.
         let sent = match handle {
@@ -549,7 +556,7 @@ impl Driver {
                     pack: handle,
                     runs,
                     class,
-                    job,
+                    client,
                     rank,
                 };
                 // Too many runs for one frame is dropped as a hint is.
@@ -628,7 +635,7 @@ impl Driver {
                 offset: u64::from(w.cells.first) << CELL_SHIFT,
                 len: u64::from(w.cells.count) << CELL_SHIFT,
             },
-            job: w.first().map_or(JobId::default(), |j| j.job),
+            client: w.first().map_or(ClientId::default(), |j| j.client),
         };
         // A wait's body is fixed and small: it always encodes; the pack has a handle only while
         // the connection is up.

@@ -1,14 +1,16 @@
 //! The mount of the export, and its unmount, by the commands of macOS (`mount_nfs`, `umount`,
 //! `diskutil`), run as the user the mount is made as. The commands go through a [`Runner`], so that
-//! a test runs none.
+//! a test runs none; the runner of the process ([`System`]) has them run by the process's helper
+//! (`helper.rs`), whose few descriptors, not the node's many, are what a command is started with.
 //!
 //! Every command has a limit, `fs.nfs.unmount_wait`: one that has not ended by then is killed with
 //! its process group, and counts as failed, so that no command keeps the process waiting (a command
 //! that touches a mount whose server does not answer can wait in the kernel for ever).
 //!
-//! The mount is `hard` with `deadtimeout` and `mutejukebox`: a server that restarts is waited for,
-//! a mount whose server has not answered for `fs.nfs.dead_timeout` is marked dead by the kernel,
-//! after which every call on it fails (`ENXIO`) instead of waiting, and a read the server answers
+//! The mount is `hard` with `deadtimeout`, `intr` and `mutejukebox`: a server that restarts is
+//! waited for, a mount whose server has not answered for `fs.nfs.dead_timeout` is marked dead by
+//! the kernel, after which every call on it fails (`ENXIO`) instead of waiting, a process waiting
+//! for a server that does not answer can be killed, and a read the server answers
 //! `NFS3ERR_JUKEBOX` (a fill it waits for) is not counted as a server that does not answer.
 //!
 //! A mount point that `mount_nfs` refuses with `Resource busy` while the listing of the mounts has
@@ -76,9 +78,14 @@ const SUDO: &str = "/usr/bin/sudo";
 /// wait for fills one after another under load keep it so for longer than `deadtimeout`: the
 /// kernel then marks the mount dead while the server answers every request (`nfs_down` and
 /// `nfs_request_finish`, `kext/nfs_socket.c` of apple-oss-distributions/NFS). With it, only a
-/// server that answers nothing makes the mount unresponsive. `deadtimeout`, `port` and
-/// `mountport` are added.
-const OPTIONS: &str = "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,mutejukebox";
+/// server that answers nothing makes the mount unresponsive. `intr`, so that a request waiting
+/// for a server that does not answer ends (`EINTR`) when its process is sent a termination signal:
+/// without it a job reading a mount whose server is stalled cannot be killed until the server
+/// answers or the kernel marks the mount dead, and a forced unmount waits for it
+/// (`nfs_sigintr` and `nfs_wait_reply`, `kext/nfs_socket.c`, look at the mount's `NFSMNT_INT`).
+/// A wait below the NFS requests, in the kernel's buffer cache, is not one of them: no option
+/// ends it. `deadtimeout`, `port` and `mountport` are added.
+const OPTIONS: &str = "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,intr,mutejukebox";
 
 /// How long a command killed at its limit is waited for once more, to be collected. A command
 /// asleep in the kernel ends only when it wakes: its thread is left to collect it.
@@ -98,8 +105,8 @@ pub(super) enum AtPoint {
     Other(String),
 }
 
-/// What a command said.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a command said (as the helper answers it, `helper.rs`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Ran {
     /// Whether it exited with status 0.
     pub success: bool,
@@ -131,12 +138,13 @@ pub(super) trait Runner: Send + Sync {
     fn pause(&self, how_long: Duration);
 }
 
-/// The commands of this machine.
-pub(super) struct System;
+/// The commands of this machine, run by the helper (`helper.rs`), and the `unmount(2)` of this
+/// process.
+pub(super) use super::helper::System;
 
 impl Runner for System {
     fn run_within(&self, argv: &[String], limit: Duration) -> std::io::Result<Ran> {
-        run_noting(argv, limit, |_| {})
+        self.run(argv, limit)
     }
 
     fn force_unmount(&self, path: &Path, limit: Duration) -> std::io::Result<()> {
@@ -153,7 +161,11 @@ impl Runner for System {
 /// `limit` for it to end and to close its output; past that, kills its process group (with
 /// whatever it started that keeps its output open), waits [`REAP_WAIT`] for it to be collected,
 /// and says it timed out.
-fn run_noting(argv: &[String], limit: Duration, spawned: impl FnOnce(u32)) -> std::io::Result<Ran> {
+pub(super) fn run_noting(
+    argv: &[String],
+    limit: Duration,
+    spawned: impl FnOnce(u32),
+) -> std::io::Result<Ran> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
@@ -646,6 +658,10 @@ impl Ran {
 #[cfg(test)]
 #[path = "mount_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "spawn_fds_tests.rs"]
+mod spawn_fds_tests;
 
 #[cfg(test)]
 #[path = "set_aside_tests.rs"]

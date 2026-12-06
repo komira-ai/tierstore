@@ -39,7 +39,7 @@ pub const RELEASE_VERSION: &str = concat!(
 /// (`update_hook::HANDOFF_CAPABILITY`, the same constant) and records a hand-over only when both
 /// list it.
 ///
-/// [`HANDOFF_CACHE_CAPABILITY`] says the same of a build node and of a storage node with
+/// [`HANDOFF_CACHE_CAPABILITY`] says the same of a cache node and of a storage node with
 /// `[local_cache]`. `prepare` needs both releases to list it too when the node's configuration has
 /// `[local_cache]`: a release with only `handoff-socket-v1` refuses the key in that shape, so its
 /// instance has no control socket to take from.
@@ -48,12 +48,12 @@ pub const RELEASE_VERSION: &str = concat!(
 /// a state directory. `prepare` needs both releases to list it when the node's configuration
 /// leaves the key out: the running release would otherwise have no control socket to take from.
 ///
-/// [`HANDOFF_SERVICE_CAPABILITY`], in the builds for Linux only, says a build node whose file has
+/// [`HANDOFF_SERVICE_CAPABILITY`], in the builds for Linux only, says a cache node whose file has
 /// an `fs` interface hands its mount over to a successor with its sockets, and takes them from the
 /// processes that run (`docs/design/one-service.md` sections 3.1 and 4.2). The hook hands such a
 /// node over only when both releases list it, and refuses the update otherwise.
 ///
-/// [`HANDOFF_EXEC_CAPABILITY`], in the builds for macOS only, says a build node hands over to the
+/// [`HANDOFF_EXEC_CAPABILITY`], in the builds for macOS only, says a cache node hands over to the
 /// next image of its program on SIGUSR2.
 ///
 /// This list is all `--capabilities` prints.
@@ -74,7 +74,7 @@ pub const CAPABILITIES: &[&str] = &[
 /// the running instance is `server.handoff_wait`.
 pub const HANDOFF_SOCKET_CAPABILITY: &str = "handoff-socket-v1";
 
-/// `handoff-cache-v1`: a build node and a storage node with `[local_cache]` read
+/// `handoff-cache-v1`: a cache node and a storage node with `[local_cache]` read
 /// `server.handoff_socket` and `server.handoff_wait` and hand their listening sockets over as a
 /// storage node does (see [`HANDOFF_SOCKET_CAPABILITY`]); the cache directory lock keeps the new
 /// instance read-only until the old one has exited.
@@ -86,7 +86,7 @@ pub const HANDOFF_CACHE_CAPABILITY: &str = "handoff-cache-v1";
 /// before.
 pub const HANDOFF_STATE_DIR_CAPABILITY: &str = "handoff-state-dir-v1";
 
-/// `handoff-service-v1` (Linux builds only): a build node whose file has an `fs` interface serves
+/// `handoff-service-v1` (Linux builds only): a cache node whose file has an `fs` interface serves
 /// the mount itself and hands it over with its sockets. Its start takes the mount, the sockets and
 /// the cache lock from the instance that runs: it asks the instance on `server.handoff_socket` for
 /// all of them in one conversation (`take 1`, `ready`, `mount`), and from an instance that holds
@@ -100,7 +100,7 @@ pub const HANDOFF_STATE_DIR_CAPABILITY: &str = "handoff-state-dir-v1";
 /// it.
 pub const HANDOFF_SERVICE_CAPABILITY: &str = "handoff-service-v1";
 
-/// `handoff-exec-v1` (macOS builds only): a build node sent SIGUSR2 hands over to the next image of
+/// `handoff-exec-v1` (macOS builds only): a cache node sent SIGUSR2 hands over to the next image of
 /// its own program, the process keeping its pid: it drains as on a stop with its listening
 /// sockets kept open, lets its cache writes end, and executes its program path with the offer of
 /// the sockets and the cache lock on its standard input (`--handed 0`), which the new image takes

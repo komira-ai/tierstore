@@ -15,7 +15,7 @@ use super::super::testing::{Rig, digest, pattern, until, wait_advancing};
 use super::super::{LocalCache, Mode, Tick, locked};
 use super::Reconciled;
 use crate::server::lock::Received;
-use crate::{Backend as _, Op};
+use crate::{Backend as _, ByteRange, Op};
 
 /// Waits until the fills of `cache` have left nothing in the stage of `rig`, then has `cache` write
 /// its saved index (the first tick after a start that read the directory writes it).
@@ -52,6 +52,11 @@ fn write_files_of(rig: &Rig, key: &str, body: &[u8], origin: Origin) {
     };
     std::fs::write(meta_path(root, &hex), serde_json::to_vec(&sidecar).unwrap()).unwrap();
     std::fs::write(data_path(root, &hex), body).unwrap();
+}
+
+/// The bytes the entries by extents of `cache` have filled.
+fn held_by_extents(cache: &LocalCache) -> u64 {
+    locked(&cache.inner.index).partials.bytes()
 }
 
 /// Whether `cache`'s index has `key` whole.
@@ -118,23 +123,52 @@ async fn the_check_deletes_no_file_and_drops_a_loaded_entry_that_is_gone() {
 
 /// Asserts that an entry the release before this one made of a pack's bytes (a manifest of origin
 /// `span`) is not put in the index by the check, as the scan does not keep it, and that the check
-/// deletes no file of it; and that the directory `extents-v1/` of that release is neither read nor
-/// changed.
+/// deletes no file of it.
 #[tokio::test]
-async fn the_check_does_not_add_an_entry_of_origin_span_and_leaves_the_extents_directory() {
+async fn the_check_does_not_add_an_entry_of_origin_span() {
     let rig = Rig::new("tscache-reconcile-span");
     save(&rig, &rig.cache).await;
     write_files_of(&rig, "cas/b/span", &pattern(20), Origin::Span);
     let root = rig.config.path.clone();
-    let extents = root.join("extents-v1").join("aa").join("bb");
-    std::fs::create_dir_all(&extents).unwrap();
-    std::fs::write(extents.join("entry"), b"bytes").unwrap();
     let again = rig.reopen();
     assert_eq!(again.inner.reconcile(), Reconciled::default());
     assert!(!indexed(&again, "cas/b/span"));
     assert!(data_path(&root, &name_of("cas/b/span").hex).exists());
     assert!(meta_path(&root, &name_of("cas/b/span").hex).exists());
-    assert_eq!(std::fs::read(extents.join("entry")).unwrap(), b"bytes");
+}
+
+/// Asserts that an entry by extents a range fill made after the last write of the saved index (a
+/// range fill does not pass through `.stage/`, so the file is loaded) is put in the index by the
+/// check, with its ranges, and serves a range it holds after it with no call upstream; that a data
+/// file of an entry with no manifest is passed over and left; and that a second check adds
+/// nothing.
+#[tokio::test]
+async fn the_check_adds_an_entry_by_extents_the_saved_index_does_not_hold() {
+    let rig = Rig::new("tscache-reconcile-extents");
+    save(&rig, &rig.cache).await;
+    let key = "cas/b/ranged";
+    let bytes = pattern(3000);
+    rig.put(key, &bytes).await;
+    let tag = rig.upstream.head(key).await.unwrap().tag;
+    rig.cache
+        .put_partial(key, (&bytes, &tag), &[(0, 1000)])
+        .await;
+    // A data file of an entry by extents with no manifest is not one: it is passed over.
+    let stray =
+        super::super::extents::files::data_of(&rig.config.path, &name_of("cas/b/stray").hex);
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    std::fs::write(&stray, b"no manifest").unwrap();
+    let again = rig.reopen();
+    assert_eq!(held_by_extents(&again), 0);
+    assert_eq!(again.inner.reconcile().added_extents, 1);
+    assert_eq!(held_by_extents(&again), 1000);
+    let gets = rig.calls(Op::Get);
+    let range = again.get(key, Some(ByteRange::new(0, 500))).await.unwrap();
+    assert_eq!(&range[..], &bytes[..500]);
+    assert_eq!(rig.calls(Op::Get), gets);
+    // A second check finds it in the index and adds nothing.
+    assert_eq!(again.inner.reconcile(), Reconciled::default());
+    assert!(stray.exists());
 }
 
 /// Asserts (T13) that the check puts back nothing removed since it began, even a name the index
@@ -160,6 +194,24 @@ async fn the_check_puts_back_nothing_removed_and_stops_when_the_directory_is_los
     locked(&again.inner.index).removed_since = Some(HashSet::new());
     assert!(again.inner.add_found(found.clone()));
     assert!(!again.inner.add_found(found.clone()));
+    // Neither kind is put over an entry of the other kind of the same name.
+    let key = "cas/b/ranged";
+    let bytes = pattern(1000);
+    rig.put(key, &bytes).await;
+    let tag = rig.upstream.head(key).await.unwrap().tag;
+    again.put_partial(key, (&bytes, &tag), &[(0, 500)]).await;
+    let hex = name_of(key).hex;
+    let as_whole = Whole {
+        hex: hex.clone(),
+        ..found
+    };
+    assert!(!again.inner.add_found(as_whole));
+    let entry = super::super::extents::files::found_at(&rig.config.path, &hex).unwrap();
+    assert!(!again.inner.add_extents(entry));
+    let entry = super::super::extents::files::found_at(&rig.config.path, &hex).unwrap();
+    locked(&again.inner.index).removed_since = Some([hex.clone()].into());
+    drop(locked(&again.inner.index).extent_drop(&hex));
+    assert!(!again.inner.add_extents(entry));
     locked(&again.inner.index).removed_since = None;
 
     let calls = Cell::new(0);

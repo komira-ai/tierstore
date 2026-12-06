@@ -1,9 +1,10 @@
 //! The cases against the model of a node (`model.rs`): each passes against a healthy node, and
 //! fails, saying what failed, against a node with the defect it is the test of.
 
+use std::path::Path;
 use std::time::Duration;
 
-use super::model::{Model, NO_PROVIDER, unavailable};
+use super::model::{MOUNTPOINT, Model, NO_PROVIDER, unavailable};
 use super::*;
 
 fn refusal(code: Code, message: &str) -> Refusal {
@@ -39,10 +40,14 @@ fn every_case_has_its_name() {
         names,
         [
             "start-without-fs",
+            "node-file",
+            "presentation",
             "t1-cycles",
             "t2-placements",
+            "release-burst",
             "t3-stall",
             "restart",
+            "restart-held",
             "upstream-errors",
             "disk-full",
             "switch"
@@ -82,7 +87,6 @@ async fn every_case_passes_against_a_healthy_node() {
         &"64 of 64 Mounts past 1024 placements were unavailable for too many placements".to_owned()
     ));
     let stall = notes(Case::Stall).await;
-    assert_eq!(stall[0], "the idle resident memory: 200 MiB");
     assert!(
         stall.contains(&"the stall held 3000 requests of the node".to_owned()),
         "{stall:?}"
@@ -92,7 +96,9 @@ async fn every_case_passes_against_a_healthy_node() {
         "{stall:?}"
     );
     assert!(
-        stall.contains(&"the peak resident memory: 200 MiB over 61 samples".to_owned()),
+        stall.contains(
+            &"61 samples of the gauges under the stall; the most sources held: 3000".to_owned()
+        ),
         "{stall:?}"
     );
     assert!(
@@ -163,7 +169,10 @@ async fn t2_fails_a_burst_mount_that_is_not_refused_unavailable_for_too_many() {
     let out = against(Case::Placements, &mut roomy).await;
     assert_eq!(
         out.failures[0],
-        "the burst's Mount of js.t2-burst-0 past 1024 placements answered /m/js.t2-burst-0"
+        format!(
+            "the burst's Mount of js.t2-burst-0 past 1024 placements answered {}",
+            documented(Path::new(MOUNTPOINT), &source_of("t2-burst", 0)).display()
+        )
     );
     assert!(out.notes.contains(
         &"0 of 64 Mounts past 1024 placements were unavailable for too many placements".to_owned()
@@ -266,43 +275,24 @@ async fn t1_names_the_cycle_and_the_step_that_failed() {
     );
 }
 
-/// Catches a node whose memory grows without a bound while the upstream stalls: its resident
-/// memory passes idle plus 1 GiB.
+/// Catches a node whose preparations pass the limit it shows beside them while the upstream
+/// stalls: the gauge and its limit are named once under the stall, and once after the Releases.
 #[tokio::test]
-async fn t3_fails_a_node_whose_memory_grows_without_a_bound_under_the_stall() {
+async fn t3_fails_a_node_whose_preparations_pass_their_limit() {
     let mut model = Model::healthy();
-    model.leak_per_read = 50 << 20;
+    model.preparations_over_limit = true;
     let out = against(Case::Stall, &mut model).await;
-    assert!(!out.passed());
-    assert!(
-        out.failures[0].ends_with("MiB, over the idle 250 MiB and 1024 MiB"),
-        "{:?}",
-        out.failures
-    );
-    assert!(out.failures[0].starts_with("at "), "{:?}", out.failures);
-}
-
-/// Catches a memory that keeps growing to the end of the stall, under the bound: the growth over
-/// the stall's last minute passes 32 MiB.
-#[tokio::test]
-async fn t3_fails_a_memory_that_does_not_level_off() {
-    let mut model = Model::healthy();
-    model.leak_per_read = 5 << 20;
-    let out = against(Case::Stall, &mut model).await;
-    // The model's memory grows by 5 MiB at each read, and it is read every 5 s from the idle read
-    // (205 MiB) on: 450 MiB at 240 s, where the last 60 s of the 300 s stall begin, to 510 MiB at
-    // 300 s.
     assert_eq!(
         out.failures,
         [
-            "the resident memory grew 60 MiB over the last 60s of the stall, over 32 MiB: it did not level off"
+            "under the stall: tierstore_provider_preparing 9, over its limit 8",
+            "after the Releases: tierstore_provider_preparing 9, over its limit 8",
         ]
     );
 }
 
 /// Asserts that T3 proves nothing, and says so, when the stall held no request of the node; and
-/// that it fails when the preparations are not idle 120 s after the stall, or a Prepare is
-/// refused.
+/// that it fails when the preparations are not idle 120 s after the stall, or a Prepare is refused.
 #[tokio::test]
 async fn t3_fails_an_unreached_stall_busy_queues_and_refused_prepares() {
     let mut model = Model::healthy();
@@ -338,7 +328,8 @@ async fn t3_fails_an_unreached_stall_busy_queues_and_refused_prepares() {
             "Prepare 5 under the stall: Unavailable: full",
             "2 of 3000 Prepares refused under the stall",
             "the Release of js.t3-0: Unavailable: later",
-            "1024 placements left 60s after the last Release",
+            "1 placements left 60s after the last Release",
+            "tierstore_provider_sources 1 once every source was released",
         ]
     );
 }
@@ -415,7 +406,10 @@ async fn the_case_of_errors_fails_a_start_that_would_not_wait() {
     let out = against(Case::Errors, &mut model).await;
     assert_eq!(
         out.failures,
-        ["js.errors-0 got a tree at /m/js.errors-0 while every read of the upstream failed"]
+        [format!(
+            "js.errors-0 got a tree at {} while every read of the upstream failed",
+            documented(Path::new(MOUNTPOINT), &source_of("errors", 0)).display()
+        )]
     );
 
     let mut model = Model::healthy();
@@ -537,7 +531,6 @@ async fn a_failure_of_the_rig_fails_the_case() {
     for (case, call) in [
         (Case::Cycles, "put"),
         (Case::Cycles, "placements"),
-        (Case::Stall, "resident"),
         (Case::Stall, "serve_as"),
         (Case::Stall, "stalled"),
         (Case::Stall, "gauges"),
@@ -552,15 +545,13 @@ async fn a_failure_of_the_rig_fails_the_case() {
     }
 }
 
-/// Asserts what the memory makes of its samples: the growth from a time on is the largest sample
-/// then less the first, 0 with no sample; the peak is the idle size with no sample.
+/// Asserts what the memory makes of its samples: the peak is the idle size with no sample.
 #[test]
 fn the_memory_judges_its_samples() {
     let mut memory = Memory {
         idle: 10,
         samples: Vec::new(),
     };
-    assert_eq!(memory.growth_from(Duration::ZERO), 0);
     assert_eq!(memory.peak(), 10);
     let second = Duration::from_secs(1);
     memory.samples = vec![
@@ -569,8 +560,6 @@ fn the_memory_judges_its_samples() {
         (3 * second, 70),
         (4 * second, 60),
     ];
-    assert_eq!(memory.growth_from(2 * second), 30);
-    assert_eq!(memory.growth_from(5 * second), 0);
     assert_eq!(memory.peak(), 70);
     assert_eq!(
         memory.over(55),

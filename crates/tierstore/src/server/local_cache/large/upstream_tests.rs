@@ -13,7 +13,7 @@ use futures::StreamExt as _;
 use objstore_s3::s3::fake::{Failure, FakeRead, FakeS3};
 use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store};
 use objstore_s3::{Capabilities, ObjectKey, ObjectStore as _};
-use tierstore_fetch_api::ids::{ByteRange as PackRange, Class, JobId, PackKey, Rank};
+use tierstore_fetch_api::ids::{ByteRange as PackRange, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
     DriveSignals, GetRequest, Located, Location, PartResponse, Report, Source, SourceKind,
     Upstream, UpstreamError,
@@ -100,7 +100,7 @@ fn part(name: &str, generation: Generation, offset: u64, len: u64) -> GetRequest
         range: PackRange { offset, len },
         generation,
         class: Class::Demand,
-        job: JobId(1),
+        client: ClientId(1),
         rank: Rank(0),
     }
 }

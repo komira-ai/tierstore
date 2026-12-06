@@ -1,8 +1,8 @@
-//! The read path of a build node: the root and the budget of the new cache, `packs-v2/` (sections
+//! The read path of a cache node: the root and the budget of the new cache, `packs-v2/` (sections
 //! 7, 8 and 13 of `docs/design/fetch-cache-serve.md`), whose read path the node builds at its
 //! start and attaches to the S3 front's large objects (see `local_cache::large::stack`).
 //!
-//! A build node (a file with `[local_cache]` and `[cold_store]` and no `[hot_store]`) over a cold
+//! A cache node (a file with `[local_cache]` and `[cold_store]` and no `[hot_store]`) over a cold
 //! store of kind `s3` has one whether or not its file has `[cache]`:
 //! - **Without the table**, the read path is the local cache's: `packs-v2/` is made in
 //!   `local_cache.path`, and `local_cache.budget` is the one budget of both (the read path's
@@ -15,7 +15,7 @@
 //! budget = "185GiB"                     # what packs-v2 holds; half of it while digest-v1 files remain
 //! ```
 //!
-//! The table is a build node's alone. A build node's cold store is of kind `s3`, with or without
+//! The table is a cache node's alone. A cache node's cold store is of kind `s3`, with or without
 //! the table, and a file whose cold store is `memory` or `dir` is refused at load
 //! (`over_upstream`): the engine reads the parts of a large object with ranged GETs that carry
 //! `If-Match`, which only that kind is read with. Both keys are required: `root` an absolute path,
@@ -48,7 +48,7 @@ pub(in crate::server) struct CacheTable {
     pub budget: Option<Size>,
 }
 
-/// The read path of a build node: what `[cache]` stands for, or, without it, the local cache's.
+/// The read path of a cache node: what `[cache]` stands for, or, without it, the local cache's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::server) struct ReadPath {
     /// The directory `packs-v2/` is made in (`cache.root`, or `local_cache.path`).
@@ -64,21 +64,21 @@ pub(in crate::server) struct ReadPath {
     pub boot: BootSource,
 }
 
-/// The read path of the table `table` of a file whose shape is a build node's if `build_node`;
-/// none without the table (a build node's default is made by [`over_upstream`]).
+/// The read path of the table `table` of a file whose shape is a cache node's if `cache_node`;
+/// none without the table (a cache node's default is made by [`over_upstream`]).
 ///
 /// # Errors
 /// [`ConfigError::Invalid`] naming the key: the table in a file of another shape (`cache`), a
 /// missing or relative `cache.root`, a missing or zero `cache.budget`.
 pub(in crate::server) fn read_path_of(
     table: Option<CacheTable>,
-    build_node: bool,
+    cache_node: bool,
 ) -> Result<Option<ReadPath>, ConfigError> {
     let Some(table) = table else {
         return Ok(None);
     };
-    if !build_node {
-        let why = "the new cache is a build node's: a file with [local_cache] and [cold_store] \
+    if !cache_node {
+        let why = "the new cache is a cache node's: a file with [local_cache] and [cold_store] \
                    and no [hot_store]";
         return Err(invalid(TABLE, why));
     }
@@ -96,9 +96,9 @@ pub(in crate::server) fn read_path_of(
     }))
 }
 
-/// The read path of a build node whose cold store is `upstream` and whose local cache is `cache`:
+/// The read path of a cache node whose cold store is `upstream` and whose local cache is `cache`:
 /// `read`, the one of its `[cache]` table, or, without the table, the local cache's (see the
-/// module). A build node reads its cold store with ranged GETs that carry `If-Match`, so the cold
+/// module). A cache node reads its cold store with ranged GETs that carry `If-Match`, so the cold
 /// store is of kind `s3` whether or not the file has `[cache]`.
 ///
 /// # Errors
@@ -112,7 +112,7 @@ pub(in crate::server) fn over_upstream(
     let kind = upstream.spec.split(':').next().unwrap_or_default();
     if kind != "s3" {
         let why = format!(
-            "a build node reads its cold store with ranged GETs that carry If-Match: it needs \
+            "a cache node reads its cold store with ranged GETs that carry If-Match: it needs \
              kind = \"s3\", not \"{kind}\""
         );
         return Err(invalid("cold_store.kind", why));

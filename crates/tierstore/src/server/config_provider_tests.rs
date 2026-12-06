@@ -9,9 +9,9 @@ use super::super::config_interface::NO_FS;
 use super::super::config_testing::DEFAULTS;
 use super::super::provider::ProviderFlags;
 
-/// The tables of a build node, without its interfaces; `local` goes in `[local_cache]` and
+/// The tables of a cache node, without its interfaces; `local` goes in `[local_cache]` and
 /// `server` in `[server]`.
-fn build_node(server: &str, local: &str) -> String {
+fn cache_node(server: &str, local: &str) -> String {
     format!(
         r#"
 [server]
@@ -115,10 +115,10 @@ fn provider_with_fs(entries: &[String], fs_params: &str) -> Option<ProviderFlags
         "{}{}{}",
         entries.concat(),
         fs(fs_params),
-        build_node("", "")
+        cache_node("", "")
     );
-    let settings = settings_from_text(&text, DEFAULTS).expect("a build node");
-    settings.into_cache().expect("a build node").provider
+    let settings = settings_from_text(&text, DEFAULTS).expect("a cache node");
+    settings.into_cache().expect("a cache node").provider
 }
 
 fn refusal(node: &str, entries: &[String]) -> String {
@@ -166,7 +166,7 @@ fn the_params_of_a_mount_provider_interface_are_the_provider() {
 /// absolute, a bound of zero, and a second interface of the type.
 #[test]
 fn a_mount_provider_interface_is_refused_for_a_param_that_is_wrong() {
-    let check = |entry: String| refusal(&build_node("", ""), &[s3(), entry]);
+    let check = |entry: String| refusal(&cache_node("", ""), &[s3(), entry]);
     assert_eq!(
         check(provider("")),
         "interface[1].params.socket: it is needed"
@@ -197,7 +197,7 @@ fn a_mount_provider_interface_is_refused_for_a_param_that_is_wrong() {
         "interface[1].params.fetch_timeout: it must be longer than zero"
     );
     let twice = refusal(
-        &build_node("", ""),
+        &cache_node("", ""),
         &[s3(), with_socket(""), with_socket("")],
     );
     assert_eq!(
@@ -227,7 +227,7 @@ fn the_params_of_the_other_types_are_not_the_providers() {
     ] {
         let name = param.split(' ').next().expect("a name");
         let why = refusal(
-            &build_node("", ""),
+            &cache_node("", ""),
             &[s3(), with_socket(&format!(", {param}"))],
         );
         assert_eq!(
@@ -253,7 +253,7 @@ fn the_providers_params_are_not_the_other_types() {
         ] {
             let name = param.split(' ').next().expect("a name");
             let entries = [s3(), entry(kind, &format!("{listen}, {param}"))];
-            let why = refusal(&build_node("", ""), &entries);
+            let why = refusal(&cache_node("", ""), &entries);
             assert_eq!(
                 why,
                 format!("interface[1].params.{name}: not for type \"{kind}\"")
@@ -262,14 +262,14 @@ fn the_providers_params_are_not_the_other_types() {
     }
 }
 
-/// Asserts a mount provider is a build node's alone: a storage node, with or without a cache, has
+/// Asserts a mount provider is a cache node's alone: a storage node, with or without a cache, has
 /// no tree store, and is refused with the exact words naming what it is (the file has the `fs`
 /// interface a provider needs, so that this is the refusal it reaches); and that the provider of
 /// such a node with no `fs` interface is refused for that first, as a file's interfaces are read
 /// before its node is known.
 #[test]
-fn a_mount_provider_interface_needs_a_build_node() {
-    let tail = "has no tree store: a mount-provider interface needs a build node ([local_cache] and [cold_store] without [hot_store]), whose [trees] keep the trees";
+fn a_mount_provider_interface_needs_a_cache_node() {
+    let tail = "has no tree store: a mount-provider interface needs a cache node ([local_cache] and [cold_store] without [hot_store]), whose [trees] keep the trees";
     let why = refusal(COMBINED_NODE, &[s3(), with_socket(""), fs("")]);
     assert_eq!(
         why,
@@ -289,7 +289,7 @@ fn a_mount_provider_interface_needs_a_build_node() {
 /// clash with.
 #[test]
 fn the_providers_socket_is_not_another_socket_of_the_node() {
-    let handoff = build_node(&format!("handoff_socket = \"{SOCKET}\""), "");
+    let handoff = cache_node(&format!("handoff_socket = \"{SOCKET}\""), "");
     assert_eq!(
         refusal(&handoff, &[s3(), with_socket(""), fs("")]),
         format!(
@@ -298,13 +298,13 @@ fn the_providers_socket_is_not_another_socket_of_the_node() {
     );
     let inside = provider("socket = \"/var/lib/tierstore-cache/provider.sock\"");
     assert_eq!(
-        refusal(&build_node("", ""), &[s3(), inside, fs("")]),
+        refusal(&cache_node("", ""), &[s3(), inside, fs("")]),
         "mount-provider interface params.socket: \"/var/lib/tierstore-cache/provider.sock\" is inside local_cache.path: it is not a place for the cache's files"
     );
-    let apart = build_node("", "fill_socket = \"/var/lib/tierstore/fill.sock\"");
+    let apart = cache_node("", "fill_socket = \"/var/lib/tierstore/fill.sock\"");
     let text = format!("{}{}{}{apart}", s3(), with_socket(""), fs(""));
     assert!(settings_from_text(&text, DEFAULTS).is_ok());
-    let same = build_node("", &format!("fill_socket = \"{SOCKET}\""));
+    let same = cache_node("", &format!("fill_socket = \"{SOCKET}\""));
     let text = format!("{}{}{}{same}", s3(), with_socket(""), fs(""));
     assert!(settings_from_text(&text, DEFAULTS).is_ok());
 }

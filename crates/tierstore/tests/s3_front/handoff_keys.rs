@@ -415,9 +415,9 @@ mod linux {
         assert!(!socket.exists());
     }
 
-    /// The file of a build node over the upstream at `endpoint` (a fake S3), with its cache in
+    /// The file of a cache node over the upstream at `endpoint` (a fake S3), with its cache in
     /// `cache_dir` and the control socket at `socket`.
-    fn build_node_file(files: &Files, cache_dir: &Path, socket: &Path, endpoint: &str) -> String {
+    fn cache_node_file(files: &Files, cache_dir: &Path, socket: &Path, endpoint: &str) -> String {
         let text = format!(
             r#"
 [[interface]]
@@ -449,18 +449,18 @@ cache  = true
         files.secret("node.toml", &text).display().to_string()
     }
 
-    /// Asserts that the binary started from the file of a build node with `server.handoff_socket`
+    /// Asserts that the binary started from the file of a cache node with `server.handoff_socket`
     /// starts (it is not refused with status 2), serves `/healthz`, makes the control socket
-    /// while it runs, removes it on SIGTERM and exits with status 0. Catches a build node that
+    /// while it runs, removes it on SIGTERM and exits with status 0. Catches a cache node that
     /// refuses the key.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_build_node_binary_with_the_socket_key_makes_the_control_socket() {
+    async fn a_cache_node_binary_with_the_socket_key_makes_the_control_socket() {
         use rustix::process::Signal;
         let files = Files::new("handoff-keys-binary");
         let (dir, socket) = state();
         let cache_dir = dir.path().join("cache");
         let fake = FakeS3::start().await;
-        let config = build_node_file(&files, &cache_dir, &socket, fake.endpoint());
+        let config = cache_node_file(&files, &cache_dir, &socket, fake.endpoint());
         let args = ["--config", config.as_str(), "--drain-lb-wait", "50ms"]
             .map(str::to_owned)
             .to_vec();

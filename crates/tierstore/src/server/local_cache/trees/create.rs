@@ -267,7 +267,7 @@ fn io_error(why: &std::io::Error) -> CreateError {
 }
 
 /// The milliseconds of `ttl`, which a clock in milliseconds cannot pass.
-fn millis(ttl: Duration) -> u64 {
+pub(super) fn millis(ttl: Duration) -> u64 {
     u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -338,7 +338,7 @@ impl Shared {
     }
 
     /// Writes the file of a placement.
-    fn write_placement(&self, placement: &Placement) -> Result<(), CreateError> {
+    pub(super) fn write_placement(&self, placement: &Placement) -> Result<(), CreateError> {
         let file = PlacementFile {
             v: 1,
             tree: placement.tree.to_string(),

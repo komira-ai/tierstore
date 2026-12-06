@@ -22,12 +22,26 @@ Four programs:
 
 ## The node
 
-A build node of the farm's shape (`src/config.rs`): a local cache over an S3 upstream, the
+A cache node of the farm's shape (`src/config.rs`): a local cache over an S3 upstream, the
 `mount-provider` interface and the `fs` interface (the FUSE mount, served in the node's process),
 the S3 front on a free loopback port. It has the rig's own paths, user and group, and no name,
 address or key of the farm. Every key of `[trees]` is the node's default, but `max_placements` in
 `t2-placements` (set to the value the case holds, 1,024 by default, the node's own default too) and
-in `t3-stall` (above the Prepares that arrive, so that every one is placed).
+in `t3-stall` (above the Prepares that arrive, so that every one is placed) and in `release-burst`
+(the value it holds, as `t2-placements`).
+
+The cases `node-file` and `presentation` start the node on the farm's own file instead: the Linux
+build node's `config.toml`, as `crates/tierstore/tests/live_configs/linux-build-node.toml` keeps it,
+moved onto the case's directory (`src/farm.rs`). Each change replaces a literal that the file has a
+stated number of times: every path below the case's directory (the provider's and the hand-over's
+sockets and the mount point at the rig's own paths, the cache at `cache/build-cas`, the key files
+and hostkeeper's facts file), the S3 front on a free loopback port, the cold store at the rig's
+`fake-s3`, `fs.owner` and `client_group` the rig's own ids, the cache's budget the case's, and the put
+directory's floor of free bytes 1 MiB. Every other key is the farm's; a farm file that gains or loses
+one of those literals fails the case rather than starting a node on a file that is not the farm's.
+A test (`src/farm_tests.rs`) holds every file `live_configs/sources.sha256` names to what runs it:
+the Linux build node's file this driver, the Mac's the Mac check (below), the Mac's before its
+switch nothing (every release refuses it), and `mac-fs.toml` nothing (no node's file).
 
 The mount is made with `allow_other`, which tierstore always asks for and which a user other than
 root gets only by `/etc/fuse.conf`, so a case that mounts needs `/dev/fuse` and a right to mount
@@ -40,15 +54,23 @@ What each case needs of the host it runs on:
 | case | mount (`/dev/fuse`, and `CAP_SYS_ADMIN` or a setuid `fusermount3` with `user_allow_other`) | more |
 |---|---|---|
 | `start-without-fs` | no | nothing: an ordinary user, the package unpacked |
-| `t1-cycles`, `t2-placements` | yes | - |
-| `t3-stall`, `upstream-errors` | yes | the node's pid, for its resident memory |
+| `node-file` | yes | - |
+| `presentation` | yes | `unshare` of util-linux 2.38 or later in the namespace of the run, for the stand-in job's namespace (below) |
+| `t1-cycles`, `t2-placements`, `t3-stall` | yes | - |
+| `release-burst` | yes | as many open files as `max_placements` and its own (it raises its limit to the hard one) |
+| `upstream-errors` | yes | the node's pid, for its resident memory |
 | `restart` | yes | to kill the node and start it again on the same files |
+| `restart-held` | yes | as `switch` |
 | `disk-full` | yes | a small file system of its own for the cache (`--small-disk`) |
 | `switch` | yes | `/bin/sh` and a free loopback port; the node file names `server.handoff_socket` and a fixed port for the S3 front, and the rig serves each of the two units a notify socket (below) |
 
 A run that is not root and selects a case that mounts runs itself again in a user namespace and a mount namespace of its own, where its user and group are root's, with `unshare --user --map-root-user --mount` (util-linux) and the same arguments
 plus the hidden flag `--in-namespace`; the node opens `/dev/fuse` and mounts there, with the ids it writes into its node file (`owner`, `client_group`) read from inside the namespace, and nothing outside sees its mount.
 A run that is root, or has the flag, runs the cases where it is. A host needs unprivileged user namespaces for that, and a farm job needs `/dev/fuse`.
+
+The stand-in job of `presentation` (`src/job.rs`) is the driver run again with the hidden flag `--stand-in-job` and its arguments, under `unshare --user --map-user=1000 --map-group=1000`: a user namespace of its own, inside the run's, whose uid and gid 1000
+are the ids the node's namespace serves the mount to. So it is uid 1000 of a container over the ids `fs.owner` names, as a farm job is over the subordinate ids of the farm's file. It looks at its tree's directory and its put directory, reads a file of its tree,
+commits a file to its put directory (the `.part` written and renamed) and prints what it saw, which the rig reads back.
 
 ## The cases
 
@@ -63,10 +85,14 @@ later, by a Prepare and a Mount again, for at most the agent's budget for a tree
 | case | what it does | passes when | the failure it is the test of |
 |---|---|---|---|
 | `start-without-fs` | a node with no `fs` interface and no mount provider, started first: its `/readyz`, a read through its S3 front of a pack in the upstream, then a Prepare | `/readyz` answers 200; the front serves the pack's bytes from the upstream; the Prepare has no answer | a package that cannot start, or serve its cache, as an ordinary user without its mount |
+| `node-file` | the node on the farm's own Linux build node file (above). The update check of `tierstore update-hook verify`: its tree, with its manifest, the source 0 of the run `js.tierstore-verify` of the agent `tierstore-verify`, prepared, mounted, read and released; then three trees of jobs written into the cold store, one with its manifest, one of 16,384 files of 1 KiB, and one with its list alone (an older manifest format, no manifest), each asked for as the agent asks and released | the check's tree reads byte-exact, and the cold store had no request for any of its three keys (the list, the manifest key, the pack), which the node serves itself; each tree of a job with its manifest reads byte-exact; the tree with its list alone is refused (`FAILED_PRECONDITION`); no placement is left 60 s after the last Release | a node whose update check reads its tree from the cold store, which fails every update of a host whose cold store does not hold it; a tree without its manifest served |
+| `presentation` | the node on the farm's file; two sources of one tree, one naming no attempt and one its attempt 2, each asked for as the agent asks; for each, the stand-in job (above) with the tree's directory and the put directory `<mountpoint>/put/cas/b/blackbox/n<n>` | each Mount answers the documented directory, `<mountpoint>/mount-provider/<agent hex>/<run hex>/<index>` or `.../a<attempt>/<index>` (`crates/tierstore/docs/configuration.md`, `params.mountpoint`); the job, uid and gid 1000, sees its tree's directory as a directory of its own ids, mode 0755, reads its file byte-exact, sees its put directory as a directory of its own ids, mode 0700, and commits its file, which reaches the cold store as `cas/b/blackbox/n<n>/out`; no placement is left 60 s after the last Release | a path of another shape, which the agent's jobs do not find; a tree or put directory presented as another owner's or with another mode, which a job of uid 1000 cannot use |
 | `t1-cycles` (T1) | 2,100 cycles, one after another, of Prepare, Mount, read, Release of a tree of 16 files of 4 KiB, at the node's defaults | every step of every cycle succeeds at its first ask; no placement is left 60 s after the last Release | placements that a Release does not free: the cycle after `trees.max_placements` (1,025) is refused |
 | `t2-placements` (T2) | 1,024 sources prepared, mounted and read (held, as running jobs hold their trees), then a burst of 64 more Prepares, a Mount of each, then the Releases of the held 1,024 | each Mount of the burst is "unavailable" for too many placements (none succeeds, none is a refusal that fails the job); within 60 s of the Releases every source of the burst has its tree; no placement is left 60 s after | a Release that leaves the place counted while the mount holds the tree (komira-ai/tierstore#619) |
-| `t3-stall` (T3) | the reads of every pack stalled for 300 s while 3,000 Prepares of new sources of one tree of 16,384 files arrive evenly over the first 60 s; the manifests are served, so the node places each tree and asks for its packs | the resident memory, read every 5 s, is under its idle size plus 1 GiB at every sample and grows by at most 32 MiB over the stall's last 60 s; the stall held requests of the node; the gauge of the preparations under way (`tierstore_provider_preparing`) is 0 within 120 s of the stall's end | memory that grows while the upstream stalls (komira-ai/tierstore#613) |
+| `release-burst` | 1,024 sources (`max_placements`) prepared and mounted, a file of each held open, as a running job's process holds its input; every one released while its file is held; then a burst of 64 new sources, each asked for as the agent asks; then the files closed and the burst released | every source of the burst gets its tree, read as the tree, within the agent's budget (a count, no time is judged); no placement is left 60 s after the last Release | held trees whose places their Releases do not free, so that a burst after them is refused for too many placements |
+| `t3-stall` (T3) | the reads of every pack stalled for 300 s while 3,000 Prepares of new sources of one tree of 16,384 files arrive evenly over the first 60 s; the manifests are served, so the node places each tree and asks for its packs | every 5 s under the stall, each bounded gauge the node shows is within the limit it shows beside it (`tierstore_provider_preparing`, `tierstore_provider_sources`, `tierstore_blocking_threads`, each with `<gauge>_limit`); the stall held requests of the node; the gauge of the preparations under way is 0 within 120 s of the stall's end; once every source is released `tierstore_provider_sources` is 0, no bound is over its limit and no placement is left. No resident memory is judged: what the allocator keeps is not a bound of the node | a node whose preparations, sources or blocking threads pass the bound it shows, and a release that does not show a bound, which cannot be held to it |
 | `restart` | the node killed (SIGKILL) right after a Prepare's answer, and again after a second source's placement is on disk, each time started again on the same files | each source, asked again as the agent asks, gets its tree, read as the tree, within the agent's budget | a node that forgets or refuses a source it was asked to prepare before a crash |
+| `restart-held` | the node run as the two units of `switch`; 4 sources asked for and a file of each held open; then the node restarted (`systemctl restart`), and then crashed and started again, each with the descriptor its store kept | after each, every held file reads as its tree through the descriptor held, and a Prepare and a Mount of each source again (the agent asking as it does when its provider comes back, with no restart of the agent) get its tree within the agent's budget; no placement is left 60 s after the last Release | a node that, after a restart, loses the mounts a client holds or refuses the sources the client asks for again |
 | `switch` | the node run as the two units `tierstore@a` and `tierstore@b` of `packaging/hostkeeper/units/tierstore@.service` (below), switched by each way, in this order: `hand-over` (the update hook: the other instance started while the live one runs, which hands its sockets and mount over and exits 0 by itself), `restart` (SIGTERM, the wait, the same instance started with the descriptor its store kept), `crash` (SIGKILL, the same), `force` (each running instance stopped, which drops its store, then both instances started at once, as hostkeeper's force does when both markers exist) and `force-one` (the same with only the live instance started). Before each, a source is mounted and read and kept; after it a job asks as the agent does (Prepare, Mount, a read of the tree through the mount, `/readyz` read at each attempt) | a tree is read through the mount within the agent's budget after each way; a read that fails while `/readyz` is not 200 is noted and asked again; the source kept from before reads again after `hand-over`, `restart` and `crash` (after a force it is cut, which is noted); exactly one instance runs at the end of each way | a switch that leaves a dead mount behind a node that says it is ready: released tierstore, with both instances started at once, aborts the second start, which detaches the first one's mount, and answers `/readyz` 200 while every lookup answers ENOTCONN (os error 107) |
 | `upstream-errors` | every request to the upstream answered 503 for 60 s, while 8 sources ask for a tree not yet in the cache once a second | every answer meanwhile is "unavailable" with a reason (the start waits): never a tree, never a refusal that fails the job; the resident memory stays under idle plus 1 GiB; once the upstream serves, every source gets its tree | an upstream failure turned into a failed job, or into memory that grows while the starts wait |
 | `disk-full` | the cache on a file system of its own (`--small-disk`), filled to its last byte by a ballast file; 5 cycles of a tree not in the cache; the ballast removed; one more source | each answer is a tree read as the tree, a read that fails as the job sees it (an error of the mount, never other bytes), or a refusal with its reason; each Release succeeds; the node lives through it; once the disk has room, the new source gets its tree | a full disk that crashes the node, answers nothing, or serves wrong bytes |
@@ -75,20 +101,29 @@ The two units of `switch` are what systemd gives `tierstore@.service` (`FileDesc
 of its instance, served by a thread that takes `FDSTORE=1` with `FDNAME=` (the descriptor is kept; a second one while the store is full is refused and closed, as systemd refuses it), `FDSTOREREMOVE=1` with `FDNAME=`, and
 `BARRIER=1` (the descriptor it carries is closed at once, which releases the node's wait), and ignores `READY=1` and the rest. An instance is started with the descriptor its store holds as systemd starts one: at descriptor 3, with `LISTEN_FDS=1`,
 `LISTEN_FDNAMES` and `LISTEN_PID` its own pid, by `/bin/sh` that takes the descriptor as its standard input and runs the program (no `unsafe` code); an instance whose store is empty has none of the three. A store lives across `restart` and `crash` and
-is dropped when its instance stops, by a force or by its exit in a hand-over. Both instances read the one node file. `hand-over` fails when the live instance does not exit with status 0 by itself within 30 s; `force` fails when no instance comes up (an instance that aborts is noted).
+is dropped when its instance stops, by a force or by its exit in a hand-over. Both instances read the one node file. With `--tierstore-from <binary> --tierstore-to <binary>` (given together; every other case still runs `--tierstore`) the two instances run two binaries: `tierstore@a`, which starts first, runs `--tierstore-from` at each of its starts and `tierstore@b` runs `--tierstore-to` at each of its own, on the same node file and cache directory, so `hand-over` switches from the first binary to the second and `force` starts both at once; a run with the two flags the other way round switches back. A binary a flag names that is not there is refused before any case runs, with exit status 2, naming the flag and the path. `hand-over` fails when the live instance does not exit with status 0 by itself within 30 s; `force` fails when no instance comes up (an instance that aborts is noted).
 
 Every case also fails when the node is not running at its end, and when it does not end as asked
 (status 0, or by the SIGTERM) when its rig stops it. Each call on the provider's socket waits as
 long as the agent's does (Prepare 10 s, Mount 30 s, Release 5 s) and is "no answer" after that; a
 node gets 60 s for its start line. A tree that comes after its case's deadline fails the case as
-one that does not come. `t3-stall` reads the two queue gauges, which a release without them
-fails. Each wait is a bound on a condition
-the case looks for (once a second, or every 5 s for the memory), never a pause whose length is the
+one that does not come. `t3-stall` reads the bounded gauges and their limits, which a release
+without them fails. Each wait is a bound on a condition
+the case looks for (once a second, or every 5 s for the memory or the gauges), never a pause whose length is the
 test.
 
 The numbers are the plan's; the flags `--cycles`, `--max-placements`, `--burst`, `--prepares`,
 `--arrival-secs`, `--stall-secs`, `--stall-files`, `--memory-bound-mib`, `--errors-secs` and
 `--sample-secs` change them, for a quick run by hand.
+
+### The contract cases
+
+`node-file`, `presentation`, `t3-stall`, `release-burst` and `restart-held` are the mount
+provider's contract as the farm's job agent holds it. `//crates/tierstore-blackbox:contract` runs
+them on the farm (`:contract_driver` is `:driver` with those five `--case` flags) against the
+package's pin, the latest release's `.deb` (v0.3.244), with `devices = ["fuse"]`, as `:switch`
+does, and it waits on the farm as `:switch` does (below). Each case is shown to fail against the
+model of a node that does what the release of its incident did (`src/cases/contract_tests.rs`).
 
 ## Running it
 
@@ -120,14 +155,14 @@ buck2 test //crates/tierstore-blackbox:released \
 A farm job is an ordinary user with no capabilities, no `/dev/fuse` and no network but loopback, so
 `:released` runs `start-without-fs` alone. The cases that mount (every other case of the table
 above) wait for `blackbox_test` to offer `/dev/fuse` and a right to mount on the farm; until then
-nothing runs them but `:switch`, and their code is tested against the model of a node. `:switch` runs the case `switch` alone
+nothing runs them but `:switch` and `:contract` (each red on the farm for that reason), and their code is tested against the model of a node. `:switch` runs the case `switch` alone
 against the package's pin, the latest release's `.deb` (`:switch_driver` is `:driver` with `--case switch`), with `devices = ["fuse"]`, which asks the farm for `/dev/fuse`; the driver makes its own namespaces
 for the node (above). The farm does not pass `/dev/fuse` to a job yet (buildrules' `rules/blackbox` README, "A FUSE mount"), so until it does `:switch` is red on the farm for that reason; it is in no workflow, and it takes a release's package by
 the same `-c blackbox.tierstore_*` keys as `:released`. Against the released package it fails `force`. The driver's other form
 names its programs and its scratch, for a host that can mount:
 
 ```sh
-tierstore-blackbox --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> [--small-disk <fs>] [--case <name>]...
+tierstore-blackbox --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> [--tierstore-from <binary> --tierstore-to <binary>] [--small-disk <fs>] [--case <name>]...
 ```
 
 Each case's directory keeps the node file and the logs of both programs (`logs/tierstore.out`,
@@ -312,7 +347,11 @@ forwards nothing.
 `tierstore-mac-check` checks the release's macOS build on a farm Mac before any farm Mac is given the
 release (komira-ai/tierstore#643). It exists because 0.3.215 reached every farm Mac at once and left
 two of them without their NFS mount, and nothing in the release had started the Mac binary on a
-Mac.
+Mac. Its steps hold the node to what it promises over its mount's life: a mount that cannot be
+made keeps the process up, answering `/readyz` 503 with the reason (0.3.226 and 0.3.227 ended
+and were started again by launchd about once a minute, komira-ai/tierstore#697); a mount taken
+away is reported not ready and made again (komira-ai/tierstore#656); and a hand-over under load,
+with slow fills, never leaves the mount missing (komira-ai/tierstore#658).
 
 It is the driver of `//crates/tierstore-blackbox:released_macos_arm64`, a `blackbox_test` of
 buildrules with `platform = "macos-arm64"` and `access = ["loopback", "mount"]`. `buck2 test` of it
@@ -350,7 +389,15 @@ compiled into the program) moved below `<root>/n` (`src/mac/node.rs`):
 - the S3 front and the NFS front listen on ports of the system's choosing, since the jobs of a Mac
   share its loopback;
 - the upstream, the proxy id, the account (`owner`, `client_group`: the job's own ids) and the cache
-  budget are the check's.
+  budget are the check's;
+- the S3 front takes 16384 connections at once and keeps an idle one an hour
+  (`server.max_connections`, `server.header_timeout`; the farm's file has the defaults, 8192 and
+  60 s), so that it takes and keeps the connections the step with more than 10240 descriptors
+  holds.
+
+The check raises its own soft limit of descriptors to 32768, as far as its hard limit lets it,
+before it starts the node, which takes it over (the package's launchd job gives the node
+1,048,576).
 
 A path in the file that the check does not move fails it rather than send the node outside the
 job's directory. The config update is applied as the config hook applies one to the process on a
@@ -368,17 +415,161 @@ the node is stopped:
 | `serves after the start` | the mount listing at the mount point, `<mount point>/trees`, `/readyz`, and a tree prepared and mounted on the provider's socket, listed and read through the mount, then released | the mount is not listed, is not tierstore's (`127.0.0.1:/ on <point> (nfs`) or is not alone; `trees` is not a directory; `/readyz` is not 200; the provider refuses, answers "not now" for 120 s, or answers a directory outside the mount; the listing or a file is not the tree's |
 | `config update` | the file with another cache budget written at the node's `--config`, then `SIGUSR2` | the node ends; `/metricz` does not name the digest of the new file within 180 s |
 | `serves after the config update` | as after the start | as after the start: a hand-over that lost the mount |
-| `mount taken away` | `umount -f` of the mount, as 0.3.215 lost it | tierstore's mount is not back with `/readyz` 200 within 180 s |
+| `config update under load` | 20 trees of 32 files (more than the 16 a start makes again at once) put into the upstream, which then holds each answer 250 ms, so every first read waits for a slow fill; each prepared and mounted under a source of its own; 8 readers reading them all, again and again; then the file with another budget and `SIGUSR2`; the upstream set back once each reader read every tree again; the 20 sources released | at any look from `SIGUSR2` until every reader read every tree again, tierstore's mount is not listed at the mount point (the line names `/readyz`'s answer) or a read through the mount failed; `/metricz` does not name the new file within 180 s; a reader does not read every tree again within 300 s; `/readyz` is not 200 after it |
+| `serves after the config update under load` | as after the start | as after the start |
+| `mount taken away` | 2 readers reading a tree through the mount; `umount -f`, the mount point's directory set aside (`mv` to `<point>.away`; tried again, at most 3 times, when tierstore's watch mounted first) and an empty file put in its place, so no mount can be made there; once `/readyz` says so and has stayed not 200 for 12 looks more (two looks of tierstore's watch), the file removed and the directory put back | `/readyz` is not non-200 `not mounted: <point>...` within 60 s, or answers 200 at one of the 12 looks; the mount is not back with `/readyz` 200 within 180 s of the directory's return; a reader does not read the tree whole again within 120 s of it |
 | `serves after the mount came back` | as after the start | as after the start |
 | `another file system at the mount point` | a disk image attached at the mount point (tried again when tierstore's watch mounted first) | `/readyz` is not 503 `not tierstore's mount: ...` within 60 s; the mount is not back with 200 within 180 s of the image's detach |
 | `serves after the other file system left` | as after the start | as after the start |
+| `mount taken away while the node holds more than 10240 descriptors` | 10,400 idle connections to the node's S3 front, each held by the check at a descriptor numbered 10240 or more (so that its own commands start); once `/metricz`'s `process_open_fds` counts more than 10240, `umount -f`; once the mount is back, a tree prepared, mounted, read through it and released; the connections let go | a connection cannot be made (the line names the check's limit); `/metricz` does not count more than 10240 descriptors within 60 s; the mount is not back with `/readyz` 200 within 180 s; the tree is not read as after the start |
 | `stop` | `SIGTERM` | the node does not end within 210 s (launchd's `ExitTimeOut`), ends with another status than 0, or leaves something mounted at its mount point |
+| `a start whose mount cannot be made` | a second node, its files below `<root>/u` and its mount point (of the `fs` interface and the mount provider) `/private/var/empty`: a directory of root's on every Mac, outside the job's directory, which no other account may mount on and which tierstore refuses before `mount_nfs` (the mount point is not the mount user's); then 180 looks a second apart; then `SIGTERM` | the node prints no start line within 60 s (no front bound), or ends first; at a look the process the check started has ended, `/readyz` is not 503 `not mounted: /private/var/empty (<why>)` (after the first look the reason without its why also passes: a look of tierstore's watch sets it while it tries the mount), or tierstore's mount is listed there; the stop fails as `stop` does |
 
 It exits 0 when every step passed, 1 when one failed, and 2 when its one argument (the root,
 absolute) is refused or it runs as root.
 
 A release whose Mac binary cannot mount fails `start`. A release before komira-ai/tierstore#656
 fails `mount taken away`: it looked at its mount once, at its start, and answered `/readyz` 200
-with no mount. The steps are tested against a model of a Mac and a node (`src/mac/model.rs`), which
+with no mount. 0.3.230 fails `mount taken away while the node holds more than 10240 descriptors`:
+macOS starts no program with a descriptor numbered 10240 or more, and it started the commands of
+its watch itself, so with that many held it could list the mounts no more and never made its mount
+again; a release since starts them from a helper process whose descriptors are few
+(`tierstore command-helper`). 0.3.226 and 0.3.227 fail `a start whose mount cannot be made`: they ended with
+status 1 before their start line. A hand-over that leaves the mount unanswered under load until
+the kernel marks it dead fails `config update under load`, at the look that finds the mount gone
+or a read failed. Every wait is a bound on a state the check looks at once a second; no step
+passes because time went by. The steps are tested against a model of a Mac and a node (`src/mac/model.rs`), which
 is each of those releases by a switch. The real Mac's parts are tested on any system
 (`src/mac/real_tests.rs`).
+
+## The Mac update check
+
+`tierstore-mac-check update` checks the update of tierstore on a Mac as hostkeeper's daemon does it
+(komira-ai/tierstore#643). It exists because of three incidents of the macOS update hook, whose
+own tests run against a stand-in `Mac`: 0.3.203 started the job of the old two-process layout,
+which a node served by one process had disabled; 0.3.212 read the volume from the step, which
+launchd gives no Full Disk Access; and 0.3.224 sent a signal to a process that was stopped
+and held the mount. Nothing had run the hook's steps as launchd jobs on a Mac.
+
+It is a second mode of the program of [The Mac check](#the-mac-check), chosen by its first
+argument:
+
+```text
+tierstore-mac-check update [--case <name>]... [--previous-pkg <path>] [--candidate-pkg <path>] \
+    [--manifest <path>] <root>
+```
+
+`<root>` is absolute. The three inputs are the files below it, `<root>/update/previous.pkg` (the
+release before the candidate), `<root>/update/candidate.pkg` and `<root>/update/manifest.json` (the
+hostkeeper manifest the candidate was published with), unless a flag names them. With no `--case`
+every case runs, in the order below.
+
+It plays hostkeeper on a whole Mac, so it runs as root, on a Mac whose own tierstore is not in
+service: a `system/tierstore` or `system/tierstore-fs` that is loaded refuses it, and so does a file
+of a node already on the Mac (the node's file, keys, cache and logs, the old layout's plist, the
+hook's state), since the check installs tierstore, takes its job and removes those files at the end
+of every case. It is a stand-in, not hostkeeper, and what it does is hostkeeper's
+(`src/mac/update/steps.rs` and `setup.rs`):
+
+- Both packages are staged as hostkeeper stages one: `pkgutil --expand-full`, the payload copied to
+  `/var/lib/tierstore-mac-check/releases/<version>/tree/`, owned by root and not writable by group
+  or others. A package is activated by `installer -pkg <package> -target /`: the candidate's
+  between `prepare` and `cutover`, the previous one's again before a `rollback` that follows it.
+- The hook's program is the candidate's own copy of it in the candidate's staged tree,
+  `<release dir>/tree/<path>`, for every step, the `rollback` included (hostkeeper's `hook_command`
+  maps it so, and starts each step with the candidate's hook; the previous release's is only the one
+  it falls back to when the candidate's cannot be started). A `prepare`, which runs before the
+  candidate's package is installed, is the candidate's own as well.
+- The params file is `/var/lib/tierstore-mac-check/params.toml`: the daemon's `updater.*` keys, then
+  every param of the manifest (text, integer and flag, each as the TOML value of its kind).
+- The node is always started on the farm's node file, which has an `fs` interface: since 0.3.210 a
+  mount provider with no `fs` interface is refused when the file is loaded, so a node of the old
+  layout cannot be started from its file. For the case `two-process` the file is replaced by the old
+  layout's once the node serves, which the hook reads at `prepare` and the process that serves does
+  not read again. The previous release is therefore one that accepts the farm's file (0.3.210 or
+  later; the farm pins v0.3.244).
+- Each step is a transient job of the system domain, as the daemon runs one: a plist with the label
+  `tierstore-mac-check.step.<step>.<n>`, the manifest's hook command, the step, the staged release
+  (for `prepare`) and `--params <file>`, run at load, its output in files below
+  `/var/run/tierstore-mac-check/<label>/`. It is looked at once a second with `launchctl print
+  system/<label>` until it has no process and shows `last exit code` or a terminating signal; a job
+  that is no longer loaded, or that runs past the manifest's `timeoutSecs` for the step (an hour for
+  `prepare`'s 0), has no exit code and fails the step. Its last non-blank line of output is its
+  report. Being a launchd job it has launchd's privacy grants and none of the check's own: this is
+  the condition 0.3.212's verify failed under.
+- What follows each step is hostkeeper's table (`next.rs` of `hostkeeper-hook`): `prepare`,
+  `cutover`, `verify`, `cleanup`; a step that fails is followed by `rollback`; a `verify` that
+  exits 75 is run again after the `retry_after_secs` of its report (60 s when it says none, at most
+  an hour) until the manifest's `verifyDeadlineSecs` after the cutover; a `cleanup` that fails is
+  run again `cleanupRetries` times.
+- An observer looks at every look of every step, and every second of the pause between two tries
+  of a `verify`: it asks `/readyz`, asks launchd whether the node's job exited 2 with no process
+  (the status a node gives a file it refuses), and reads one file of a tree through the mount, a
+  different file at each look. A read that fails, returns other bytes or is not answered within 60
+  s fails the case at once, as `a read ... through the mount failed during <step> (/readyz 200: a
+  dead mount behind a ready node)`: it is what a job that reads through the mount sees of the
+  update. While a case holds the node's process stopped, reads are not required. The request to
+  `/readyz` is given up after 10 s, a stat or a read of the mount after 60 s, and the read of a whole
+  tree after 600 s: a node that is stopped accepts connections and answers none, and a read through
+  the mount of a node that hangs blocks for as long as it hangs.
+
+Its cases, each from a clean Mac (the previous release installed, a fresh node file, its job booted
+in and its mount listed), each printing `PASS <case>/<step>: ...` or `FAIL <case>/<step>: ...`; a
+failure ends the case, followed by the last 20 lines of the node's standard error (`LOG ...`), and
+the next case runs. Every case ends with a teardown: a process the case stopped is continued, the
+jobs (the node's, the old layout's, a step's that is left) are booted out and enabled, the mount is
+unmounted, and the files of the node and of the check are removed. The installed package, the account
+`_tierstore` and the directories the package made stay:
+
+| case | the node | what it does | fails when |
+|---|---|---|---|
+| `switched` (0.3.203) | one process serving the mount; the job `tierstore-fs` of the old layout is on the Mac, disabled | the whole update, the observer reading a tree at every look; then the build, the process, the mount, a tree placed and read, and the old job | any step fails (0.3.203's cutover bootstraps the disabled job: `launchctl bootstrap` exits 5 and the step fails `unit_failed`); the node's process is not the one of before (a hand-over keeps it); `/metricz` does not name the candidate; the mount is not tierstore's or `trees` is not a directory; a tree cannot be read; `tierstore-fs` is loaded or enabled |
+| `two-process` (0.3.203) | a node file with a mount provider and no `fs` interface, put in place once the node serves; the old job on the Mac | `prepare`, which must either refuse with `mode_unsupported` (then the rollback, the process of before kept and the previous release served) or succeed, and the update goes on to a tree | a `prepare` that fails otherwise; the rollback after a refusal fails; the process is not the one of before; a look finds the node's job exited 2 |
+| `nfs-large-tree` (0.3.212) | one process; a tree of 2048 files of 64 KiB read through the mount at every look | the whole update, then every file of the tree once | a `verify` whose report says the volume could not be read (`Operation not permitted`: the step has no Full Disk Access), even when it defers; any step fails; the build or mount is wrong; a file is not the tree's |
+| `stopped-hand-over` (0.3.224) | one process, stopped with `SIGSTOP` just before the `cutover` | the whole update with no read required while the process holds the mount; after a cutover that passed, the tree placed again through the process that replaced the stopped one and read (`tree again`), since the stopped process's mount is gone with it | the cutover signals the stopped process and does not replace it (it looks 1000 times and fails `not_ready`); the stopped process is still there after; the tree cannot be placed or read again; the build, mount or a tree is wrong |
+| `forced-rollback` (0.3.224) | one process | the update to the end of `verify`, the process stopped, the previous package activated again, `rollback` | the rollback signals the stopped process instead of replacing it; the process is not replaced; the previous release is not served after; the mount or a tree is wrong |
+
+It exits 0 when every case passed, 1 when a case failed, and 2 when it is refused: a root that is
+not absolute, an account that is not root, an input that is not there or a manifest that is not a
+hostkeeper manifest, a `system/tierstore` or `system/tierstore-fs` that is loaded, or a file of a
+node that is on the Mac.
+
+### The releases of the incidents
+
+The tests of `src/mac/update` run each case against a model of a Mac (`model.rs`: launchd's system
+domain, the installer, the node, its mount and `/readyz`) whose candidate release's hook is
+today's, or the hook of one of these releases by a switch, and assert the exact lines each case
+prints for it. The real releases are what the pins below are for. The manifest of 0.3.203, which
+names `fs_launchd_label`, and today's are in `src/mac/update/manifests/`.
+
+| the update | case | the release's `.pkg` (size, SHA-256) |
+|---|---|---|
+| 0.3.202 to 0.3.203 | `switched` | 0.3.202: 7948227, `db97ea42caa4ce116a407cee485152d7e50f5ad689743fb81bc1b90546a17cab`; 0.3.203: 7950527, `092b6ec04a562bdb24696b4b470f7af0b028be51b30f2bbb20cc471e9597f3ce` |
+| 0.3.211 to 0.3.212 | `nfs-large-tree` | 0.3.211: 8021298, `d2d9f7bcaa8dd1d678e37d6ddba175d9b5e786602c170e0b7897181fb644f12e`; 0.3.212: 8018730, `13a6947b7b683e0facdca53f666ac0c6b32cb510142fb56f4fb668919bf65e0a` |
+| 0.3.223 to 0.3.224 | `stopped-hand-over`, `forced-rollback` | 0.3.223: 7984801, `a0108216c85a3d6b6d41f67550bc7747707241fe4cece4aa1ec812f04e3060fb`; 0.3.224: 7971173, `d46b8bee3be60030756b9e0cf624be0009bfcfd3ba33928201c7c01573d4d990` |
+
+Each is the release's asset `tierstore-<version>-macos-arm64.pkg`, at
+`https://github.com/komira-ai/tierstore/releases/download/v<version>/`.
+
+Both 0.3.223 and 0.3.224 hold the defect of `stopped-hand-over` and `forced-rollback` (the hook signals a process that is stopped); the fix
+is 0.3.225. A run of the two cases on the pair above is therefore a red run: each case looks
+1001 times, a second apart, at a node that does not answer, so it takes more than 1000 s before it
+fails `not_ready`. An update to 0.3.225 or later passes them.
+
+### On the farm
+
+`//crates/tierstore-blackbox:update_macos_arm64` is the `blackbox_test` of it: the check's archive,
+the previous release's `.pkg` (pinned to v0.3.244), the release's `.pkg` and its manifest
+(`-c blackbox.tierstore_macos_pkg_url/_sha256/_size` and `-c
+blackbox.tierstore_macos_pkg_manifest_url/_sha256/_size`, as `released_macos_arm64`'s files are
+given). It is incompatible, and in no workflow, because the farm does not yet offer what it needs:
+
+- a Mac job that runs as root, in the system launchd domain, on a Mac whose own tierstore is not in
+  service, with the farm's privacy profile (Full Disk Access for the job, and none for the jobs
+  launchd starts for it);
+- the two packages and the manifest placed as files, not unpacked as archives; and
+- the driver's first argument `update`: the runner passes the root alone.
+
+`:waiting_on_mac_root_jobs_package`, which no platform satisfies, is the marker of that; it and the
+lines it stands for come out of the target's `packages` when the farm has them. Until then the
+check is run by hand on a Mac that meets those conditions.

@@ -1,4 +1,4 @@
-//! The read path of a build node's file: the root and the budget `[cache]` gives, the local
+//! The read path of a cache node's file: the root and the budget `[cache]` gives, the local
 //! cache's without it, a refusal of a cold store not of kind `s3`, and each refusal, which names
 //! its key.
 
@@ -11,7 +11,7 @@ use crate::server::boot_source::BootSource;
 use crate::server::cache_cli_tests::QUICK;
 use crate::server::config::settings_from_text;
 use crate::server::config_unknown::{fields_of, unknown_key_warnings};
-use crate::server::local_cache::large::testing::{build_node_file, cache_settings};
+use crate::server::local_cache::large::testing::{cache_node_file, cache_settings};
 
 /// The message of the refusal of the file `text`.
 fn refusal(text: &str) -> String {
@@ -21,9 +21,9 @@ fn refusal(text: &str) -> String {
     }
 }
 
-/// A build node's file under `dir` over an S3 cold store, with `cache` as its `[cache]` table.
+/// A cache node's file under `dir` over an S3 cold store, with `cache` as its `[cache]` table.
 fn file(dir: &TestDir, cache: &str) -> String {
-    build_node_file(dir.path(), "http://192.0.2.1:9000", cache)
+    cache_node_file(dir.path(), "http://192.0.2.1:9000", cache)
 }
 
 /// Asserts that `[cache]` gives its root and its budget, as a budget of its own (not shared with
@@ -45,7 +45,7 @@ fn a_cache_table_gives_the_root_and_the_budget() {
     assert_eq!(one.read_path.budget, 1);
 }
 
-/// Asserts that a build node's file without `[cache]`, over an S3 cold store, has the read path of
+/// Asserts that a cache node's file without `[cache]`, over an S3 cold store, has the read path of
 /// its local cache: `packs-v2/` in `local_cache.path`, and `local_cache.budget` as the one budget
 /// the two share.
 #[test]
@@ -93,18 +93,18 @@ fn with_cold_store(text: &str, body: &str) -> String {
     format!("{}[cold_store]\n{body}{}", &text[..start], &text[end..])
 }
 
-/// The refusal of a build node over a cold store of kind `kind`.
+/// The refusal of a cache node over a cold store of kind `kind`.
 fn not_s3(kind: &str) -> String {
     format!(
-        "cold_store.kind: a build node reads its cold store with ranged GETs that carry If-Match: \
+        "cold_store.kind: a cache node reads its cold store with ranged GETs that carry If-Match: \
          it needs kind = \"s3\", not \"{kind}\""
     )
 }
 
-/// Asserts that a build node over a cold store of kind `memory` and one of kind `dir` is each
+/// Asserts that a cache node over a cold store of kind `memory` and one of kind `dir` is each
 /// refused at load, naming `cold_store.kind` and the kind given, with `[cache]` and without it.
 #[test]
-fn a_build_node_over_a_cold_store_not_s3_is_refused() {
+fn a_cache_node_over_a_cold_store_not_s3_is_refused() {
     let dir = TestDir::under(std::env::temp_dir(), "tsreadpath-shape");
     let root = dir.path().join("cold");
     let dir_body = format!("kind = \"dir\"\npath = \"{}\"", root.display());
@@ -124,9 +124,9 @@ fn a_build_node_over_a_cold_store_not_s3_is_refused() {
     }
 }
 
-/// Asserts that a build node over a cold store of kind `s3` loads, with and without `[cache]`.
+/// Asserts that a cache node over a cold store of kind `s3` loads, with and without `[cache]`.
 #[test]
-fn a_build_node_over_a_cold_store_s3_loads() {
+fn a_cache_node_over_a_cold_store_s3_loads() {
     let dir = TestDir::under(std::env::temp_dir(), "tsreadpath-s3");
     let with = cache_settings(&file(&dir, "root = \"/srv/cache\"\nbudget = \"1GiB\""));
     assert!(!with.read_path.shared);
@@ -139,10 +139,10 @@ fn a_build_node_over_a_cold_store_s3_loads() {
     assert!(without.read_path.shared);
 }
 
-/// Asserts that the table is refused, naming `cache`, in a file that is not a build node's (a
+/// Asserts that the table is refused, naming `cache`, in a file that is not a cache node's (a
 /// storage node's).
 #[test]
-fn the_table_is_refused_outside_a_build_node() {
+fn the_table_is_refused_outside_a_cache_node() {
     let dir = TestDir::under(std::env::temp_dir(), "tsreadpath-storage");
     let table = "root = \"/srv/cache\"\nbudget = \"1GiB\"";
     let memory = with_cold_store(&file(&dir, table), "kind = \"memory\"");
@@ -153,7 +153,7 @@ fn the_table_is_refused_outside_a_build_node() {
     );
     let why = refusal(&storage);
     assert!(
-        why.starts_with("cache: the new cache is a build node's"),
+        why.starts_with("cache: the new cache is a cache node's"),
         "{why}"
     );
 }

@@ -1,4 +1,4 @@
-//! The mount provider of a build node: the `MountProvider` protocol (`tierstore.mount.v1`, in
+//! The mount provider of a cache node: the `MountProvider` protocol (`tierstore.mount.v1`, in
 //! `tierstore-trees-api`, also answered under the name it was first served under,
 //! `jobscheduler.provider.v1`, see `listener.rs`) on a Unix socket, the `mount-provider` interface.
 //! The design is jobscheduler's `docs/design/mount-providers.md`
@@ -24,7 +24,9 @@
 //!   of it (`MountResponse.prepare_ms` and `prepare_steps`, module `timings`; none for a tree this
 //!   process did not place), or `UNAVAILABLE` "not ready" after [`MOUNT_WAIT`], and the agent asks
 //!   again; a ref the provider cannot use (a sidecar refused or not there, a tree the store
-//!   refuses) is `FAILED_PRECONDITION` with the reason.
+//!   refuses) is `FAILED_PRECONDITION` with the reason. A `Mount` that answers the directory
+//!   renews the placement's lease to `trees.ttl_max` from then, so a source mounted again within
+//!   its lease stays placed, also while idle.
 //! - **`Release(source)`** stops the source's preparation and removes its placement at once, ending
 //!   the hold `tierstore fs`'s mount took on it at a lookup, so that it no longer counts toward
 //!   `trees.max_placements`. A tree in the mount's memory keeps serving its open files and
@@ -60,7 +62,7 @@
 //! `UNAVAILABLE` with, and the source is prepared again. A tree the evictor's admission refuses, or
 //! whose session cannot be opened, is not served: its `Mount` answers `UNAVAILABLE` with the
 //! reason, and the next `Mount` tries again. The provider is made over the read path of its node
-//! (`Provider::new` takes it), which every build node has.
+//! (`Provider::new` takes it), which every cache node has.
 //!
 //! The trees are served by the `fs` interface of the node's file, in this process, and the load
 //! refuses a file with a `mount-provider` entry and no `fs` entry (`tierstore fs` is no longer a
@@ -75,8 +77,8 @@
 //! Every call is idempotent by its source. The read of the store has a bound,
 //! `params.fetch_timeout`; a read of the sidecar that passes it fails the preparation, which the
 //! next `Mount` starts again. A placement lasts
-//! `trees.ttl_max` from its preparation unless it is released, so a source an agent never released
-//! goes in its turn.
+//! `trees.ttl_max` from its preparation, or from the last `Mount` that answered its directory,
+//! unless it is released, so a source an agent never released goes in its turn.
 
 pub(in crate::server) mod check;
 pub(super) mod config;
@@ -125,6 +127,8 @@ mod prepare_turns_tests;
 mod prepare_v2_tests;
 #[cfg(test)]
 mod release_tests;
+#[cfg(test)]
+mod renew_tests;
 #[cfg(test)]
 mod serve_tests;
 #[cfg(all(test, target_os = "linux"))]

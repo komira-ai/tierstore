@@ -77,7 +77,7 @@ fn flags_the_cases_cannot_run_with_are_refused() {
     let refused = args(&["--case", "t9"]).unwrap_err().to_string();
     assert!(
         refused.contains(
-            "no case \"t9\"; the cases: start-without-fs, t1-cycles, t2-placements, t3-stall, restart, upstream-errors, disk-full, switch"
+            "no case \"t9\"; the cases: start-without-fs, node-file, presentation, t1-cycles, t2-placements, release-burst, t3-stall, restart, restart-held, upstream-errors, disk-full, switch"
         ),
         "{refused}"
     );
@@ -125,6 +125,7 @@ fn a_root_stands_for_the_packages_binary_the_fake_beside_the_driver_and_its_scra
         tierstore: PathBuf::from("/t"),
         fake_s3: PathBuf::from("/f"),
         scratch: PathBuf::from("/s"),
+        switch: None,
     };
     assert_eq!(given, Ok(flagged));
 
@@ -135,6 +136,7 @@ fn a_root_stands_for_the_packages_binary_the_fake_beside_the_driver_and_its_scra
         tierstore: dir.path().join("usr/libexec/tierstore/tierstore"),
         fake_s3: PathBuf::from("/b/fake-s3"),
         scratch: dir.path().join("var/tmp/tierstore-blackbox"),
+        switch: None,
     };
     for _ in 0..2 {
         assert_eq!(rooted.programs(Ok(PathBuf::from("/b/d"))), Ok(want.clone()));
@@ -148,6 +150,111 @@ fn a_root_stands_for_the_packages_binary_the_fake_beside_the_driver_and_its_scra
         let both = Args::try_parse_from(["tierstore-blackbox", root, flag, "/x"]);
         assert!(both.is_err(), "{flag}");
     }
+}
+
+/// Asserts that `--tierstore-from` and `--tierstore-to` are the binaries of the units `a` and `b`
+/// of the case `switch`, with the three flags or with a root, beside `--tierstore`, which the other
+/// cases keep; and that either one alone is refused, naming the other. Catches a driver that runs
+/// the switch on one binary when two are given, or takes half of the pair.
+#[test]
+fn the_two_binaries_of_the_switch_are_given_together() {
+    let pair = Some((PathBuf::from("/r"), PathBuf::from("/m")));
+    let both = args(&["--tierstore-from", "/r", "--tierstore-to", "/m"]).unwrap();
+    let flagged = Programs {
+        tierstore: PathBuf::from("/t"),
+        fake_s3: PathBuf::from("/f"),
+        scratch: PathBuf::from("/s"),
+        switch: pair.clone(),
+    };
+    assert_eq!(both.programs(Ok(PathBuf::from("/b/d"))), Ok(flagged));
+
+    let dir = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "blackbox-root-pair");
+    let root = dir.path().to_str().unwrap();
+    let rooted = Args::try_parse_from([
+        "tierstore-blackbox",
+        root,
+        "--tierstore-from",
+        "/r",
+        "--tierstore-to",
+        "/m",
+    ])
+    .unwrap();
+    let programs = rooted.programs(Ok(PathBuf::from("/b/d"))).unwrap();
+    assert_eq!(programs.switch, pair);
+    assert_eq!(
+        programs.tierstore,
+        dir.path().join("usr/libexec/tierstore/tierstore")
+    );
+
+    for (given, missing) in [
+        ("--tierstore-from", "--tierstore-to"),
+        ("--tierstore-to", "--tierstore-from"),
+    ] {
+        let refused = args(&[given, "/x"]).unwrap_err();
+        assert_eq!(
+            refused.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{given}"
+        );
+        assert!(refused.to_string().contains(missing), "{given}: {refused}");
+    }
+}
+
+/// Asserts that each binary a flag names (`--tierstore`, `--tierstore-from`, `--tierstore-to`)
+/// must be there: the first one that is not is refused with its flag, its path and the system's
+/// reason; when every one is there, or a root stands for `--tierstore`, nothing is refused.
+/// Catches a run that starts its cases with a binary that is not there and reports each case
+/// failed in place of naming the flag.
+#[test]
+fn a_missing_binary_is_refused_by_name() {
+    let dir = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "blackbox-binaries");
+    let there = dir.path().join("there");
+    std::fs::write(&there, b"x").unwrap();
+    let gone = dir.path().join("gone");
+    let (there, gone) = (there.to_str().unwrap(), gone.to_str().unwrap());
+    let run = |tierstore: &str, pair: Option<(&str, &str)>| {
+        let mut all = vec!["tierstore-blackbox", "--tierstore", tierstore];
+        all.extend(["--fake-s3", "/f", "--scratch", "/s"]);
+        if let Some((from, to)) = pair {
+            all.extend(["--tierstore-from", from, "--tierstore-to", to]);
+        }
+        Args::try_parse_from(all).unwrap().binaries()
+    };
+    let absent = "No such file or directory (os error 2)";
+    assert_eq!(run(there, None), Ok(()));
+    assert_eq!(run(there, Some((there, there))), Ok(()));
+    assert_eq!(
+        run(gone, Some((there, there))),
+        Err(format!("--tierstore {gone}: {absent}"))
+    );
+    assert_eq!(
+        run(there, Some((gone, there))),
+        Err(format!("--tierstore-from {gone}: {absent}"))
+    );
+    assert_eq!(
+        run(there, Some((there, gone))),
+        Err(format!("--tierstore-to {gone}: {absent}"))
+    );
+    assert_eq!(
+        run(gone, Some((gone, gone))),
+        Err(format!("--tierstore {gone}: {absent}"))
+    );
+
+    let rooted = Args::try_parse_from(["tierstore-blackbox", "/no/such/root"]).unwrap();
+    assert_eq!(rooted.binaries(), Ok(()));
+    let rooted_pair = Args::try_parse_from([
+        "tierstore-blackbox",
+        "/no/such/root",
+        "--tierstore-from",
+        there,
+        "--tierstore-to",
+        gone,
+    ])
+    .unwrap();
+    assert_eq!(
+        rooted_pair.binaries(),
+        Err(format!("--tierstore-to {gone}: {absent}"))
+    );
 }
 
 /// Asserts what a run that cannot find its programs says: the driver's own path not read, a
@@ -274,6 +381,32 @@ fn a_budget_is_half_its_file_system_and_at_most_1024_mib_on_the_scratch() {
     assert_eq!(budget_mib(100 * GIB, true), 51_200);
     assert_eq!(budget_mib(256 << 20, true), 128);
     assert_eq!(budget_mib(1 << 20, true), 1);
+}
+
+/// Asserts the command that runs a stand-in job: this program in a user namespace of its own
+/// whose uid and gid are 1000, a farm job's in its container; and that a program whose path
+/// cannot be had is run by its name.
+#[test]
+fn a_stand_in_job_is_this_program_as_uid_1000_of_a_namespace_of_its_own() {
+    assert_eq!(
+        stand_in_job(Path::new("/b/tierstore-blackbox")),
+        [
+            "unshare",
+            "--user",
+            "--map-user=1000",
+            "--map-group=1000",
+            "/b/tierstore-blackbox"
+        ]
+        .map(OsString::from)
+    );
+    assert_eq!(
+        exe_or_name(Ok(PathBuf::from("/b/d"))),
+        PathBuf::from("/b/d")
+    );
+    assert_eq!(
+        exe_or_name(Err(std::io::Error::other("gone"))),
+        PathBuf::from("tierstore-blackbox")
+    );
 }
 
 /// Asserts when a run goes into namespaces of its own: only when it selects a case that mounts, is

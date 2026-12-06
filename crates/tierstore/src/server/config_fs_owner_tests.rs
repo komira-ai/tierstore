@@ -76,7 +76,7 @@ fn one_volume(_path: &Path) -> io::Result<u64> {
     Ok(7)
 }
 
-/// A build node's file whose `fs` interface has `owner` as its owner.
+/// A cache node's file whose `fs` interface has `owner` as its owner.
 fn file(owner: &str) -> String {
     format!(
         r#"
@@ -123,7 +123,7 @@ fn loaded_with(owner: &str, read: fn(&Path) -> io::Result<String>) -> Result<(u3
         ..DEFAULTS
     };
     let settings = settings_from_text(&file(owner), run).map_err(|why| why.to_string())?;
-    let fs = settings.into_cache().expect("a build node").fs;
+    let fs = settings.into_cache().expect("a cache node").fs;
     Ok(fs.expect("an fs interface").owner)
 }
 

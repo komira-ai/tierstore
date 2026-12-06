@@ -258,7 +258,11 @@ async fn an_entry_with_cells_not_committed_is_committed_and_let_go_at_the_hand_o
 /// with sixteen thousand entries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_hand_over_lets_the_entries_go_without_folding_their_journals() {
-    let first_served = Served::new("prov-handed-unfolded-first-served", 1 << 30, 1 << 40);
+    let first_served = Arc::new(Served::new(
+        "prov-handed-unfolded-first-served",
+        1 << 30,
+        1 << 40,
+    ));
     let first = rig_of("prov-handed-unfolded-first", &first_served).await;
     first.mounted("js.1", 0).await;
     let pack = pack_at(&first_served, "js.1", 0);
@@ -276,7 +280,7 @@ async fn the_hand_over_lets_the_entries_go_without_folding_their_journals() {
         "the entry's journal is not folded"
     );
 
-    let second_served = first_served.beside(1 << 30, 1 << 40);
+    let second_served = Arc::new(first_served.beside(1 << 30, 1 << 40));
     let second = rig_of("prov-handed-unfolded-second", &second_served).await;
     assert_eq!(mount_of(&second, "js.2").await, Ok(Rig::path_of("js.2", 0)));
     assert_eq!(pack_at(&second_served, "js.2", 0), pack);

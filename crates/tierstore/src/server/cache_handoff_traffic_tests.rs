@@ -1,6 +1,6 @@
 //! Traffic of every kind across the hand-off of a node with a local cache.
 //!
-//! Two instances of a build node (with and without `write_through`) or of a storage node with
+//! Two instances of a cache node (with and without `write_through`) or of a storage node with
 //! `[local_cache]` run in one process over one control socket and the same upstream. A client
 //! holds requests at a known point (half a request written, half an answer read) while the
 //! second instance takes the sockets, and finishes them after. Requests are written on raw
@@ -22,7 +22,7 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 
 use super::cache_cli::serve_cache;
-use super::cache_cli_tests::{Node as BuildNode, QUICK, cold_put, kept, probe};
+use super::cache_cli_tests::{Node as CacheNode, QUICK, cold_put, kept, probe};
 use super::cli::{Addresses, Error};
 use super::combined_cli::serve_combined;
 use super::combined_cli_tests::Node as StorageNode;
@@ -294,7 +294,7 @@ async fn draining(at: SocketAddr) {
 
 /// The upstream of a node, and what it takes to read it back.
 enum Kind {
-    /// A build node over a memory upstream, whose cold store is a fake S3 that holds what the
+    /// A cache node over a memory upstream, whose cold store is a fake S3 that holds what the
     /// upstream holds for reading (the read path of the node locates there).
     Build(Box<CacheSettings>, Arc<MemoryBackend>, Arc<FakeS3>),
     /// A storage node over a hot and a cold directory.
@@ -333,10 +333,10 @@ fn settle(settle: Duration) -> PerRun {
 }
 
 impl Shape {
-    /// A build node, with `write_through` as given.
+    /// A cache node, with `write_through` as given.
     async fn build(name: &str, writes: bool, per_run: PerRun) -> Self {
         let fake = Arc::new(FakeS3::start().await);
-        let node = BuildNode::new(name).over(fake.endpoint());
+        let node = CacheNode::new(name).over(fake.endpoint());
         let (dir, socket) = control();
         let server = format!("{}\nhandoff_wait = \"1h\"", socket_line(&socket));
         let local = if writes { "write_through = true" } else { "" };
@@ -372,7 +372,7 @@ impl Shape {
         }
     }
 
-    /// The cold store of a build node: where the node's read path locates what it reads.
+    /// The cold store of a cache node: where the node's read path locates what it reads.
     fn cold(&self) -> Option<Arc<FakeS3>> {
         match &self.kind {
             Kind::Build(_, _, fake) => Some(Arc::clone(fake)),
@@ -380,7 +380,7 @@ impl Shape {
         }
     }
 
-    /// Puts `body` in the upstream, to be read through the node (a build node's cold store holds
+    /// Puts `body` in the upstream, to be read through the node (a cache node's cold store holds
     /// it too: its read path locates it there).
     async fn seed(&self, key: &str, body: &[u8]) {
         let bytes = Bytes::copy_from_slice(body);
@@ -515,7 +515,7 @@ async fn writing_shapes(name: &str) -> [Shape; 2] {
 }
 
 /// Asserts (T11, bytes) that a PUT of which the first instance has read half when the second
-/// takes the sockets is finished on the same connection after the take, for a build node that
+/// takes the sockets is finished on the same connection after the take, for a cache node that
 /// writes through and for a storage node: the answer is 200 and the body is in the upstream
 /// byte for byte after both have ended. Catches: a take that cuts a request in flight or
 /// stores a torn body.
@@ -642,7 +642,7 @@ async fn open_uploads(conn: &mut Conn) -> Vec<String> {
 }
 
 /// Asserts (T11, multipart) that an upload created and given its first part on the first
-/// instance goes on across the take, for a build node that writes through and for a storage
+/// instance goes on across the take, for a cache node that writes through and for a storage
 /// node: a third part of which half was written before the take is finished after it, the second
 /// part and the completion on a connection of the second instance (which is read-only) are
 /// answered 200 with no `NoSuchUpload`, the object read back is the three parts joined, and
@@ -715,7 +715,7 @@ async fn a_multipart_upload_goes_on_across_the_take_and_an_abort_removes_it() {
                 assert_eq!(done.head.status, 200, "{}", done.text());
                 assert_eq!(texts(&done.text(), "Key"), ["cas/multi"]);
                 assert!(open_uploads(&mut second).await.is_empty());
-                // The object is in the upstream the node wrote it to; a build node's read path
+                // The object is in the upstream the node wrote it to; a cache node's read path
                 // locates a key in its cold store, which holds it from now.
                 if let Some(cold) = &cold {
                     cold_put(cold, "cas/multi", &joined).await;
@@ -735,7 +735,7 @@ async fn a_multipart_upload_goes_on_across_the_take_and_an_abort_removes_it() {
 }
 
 /// Asserts (T11, `write_through`) that every PUT a node that writes through acknowledges with
-/// 200 is in the upstream after both instances have ended, for a build node with `write_through`
+/// 200 is in the upstream after both instances have ended, for a cache node with `write_through`
 /// and for a storage node: one acknowledged by the first instance before the take, one
 /// acknowledged by the second while it is read-only (`ready read-only`), and one acknowledged by
 /// the second once it has the cache directory (`ready read-write`); each holds exactly the
@@ -776,7 +776,7 @@ async fn every_acknowledged_put_of_a_node_that_writes_through_is_in_the_upstream
     }
 }
 
-/// Asserts (T11, `write_through` off) that a build node that is a read cache refuses a PUT and
+/// Asserts (T11, `write_through` off) that a cache node that is a read cache refuses a PUT and
 /// the create of a multipart upload with 403 `AccessDenied` and the words "This tierstore is a
 /// read cache: it does not accept writes; send them to the storage endpoint it reads from.", on
 /// the first instance before the take and on both instances after it (a connection of the first
@@ -830,13 +830,13 @@ async fn a_read_cache_refuses_writes_on_both_instances_and_stores_nothing() {
         Some(&b"readable"[..])
     );
     let Kind::Build(_, upstream, _) = &shape.kind else {
-        unreachable!("a build node");
+        unreachable!("a cache node");
     };
     assert_eq!(upstream.list("").await.unwrap().len(), 1);
 }
 
 /// Asserts (T11, keep-alive) that an answer on a keep-alive connection of the first instance
-/// after the take says `Connection: close` and is the last on it, for a build node and a storage
+/// after the take says `Connection: close` and is the last on it, for a cache node and a storage
 /// node: a connection that was answered `/healthz` without `Connection: close` while the first
 /// served, and has the head of its next request written when the second takes the sockets, is
 /// answered (200) after the first is seen to drain, with `connection: close`, and then ends.

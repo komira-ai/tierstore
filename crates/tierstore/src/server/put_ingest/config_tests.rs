@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use crate::server::config::settings_from_text;
 use crate::server::config_testing::DEFAULTS;
 
-/// A build node's file with `more` lines in `[local_cache]`, whose cache is `cache`.
+/// A cache node's file with `more` lines in `[local_cache]`, whose cache is `cache`.
 fn file(cache: &str, more: &str) -> String {
     format!(
         r#"
@@ -38,14 +38,14 @@ cache  = true
     )
 }
 
-/// The root a build node's file with `more` ingests.
+/// The root a cache node's file with `more` ingests.
 fn root_of(more: &str) -> Option<PathBuf> {
     let text = file("/var/lib/tierstore-cache", more);
     let settings = settings_from_text(&text, DEFAULTS).unwrap();
     settings.into_cache().unwrap().put_ingest
 }
 
-/// The refusal of a build node's file whose cache is `cache` and with `more`.
+/// The refusal of a cache node's file whose cache is `cache` and with `more`.
 fn refusal(cache: &str, more: &str) -> String {
     settings_from_text(&file(cache, more), DEFAULTS)
         .unwrap_err()
@@ -135,7 +135,7 @@ cache  = true
     let why = settings_from_text(&text, DEFAULTS).unwrap_err().to_string();
     assert_eq!(
         why,
-        "local_cache.put_ingest: only a build node ingests put directories"
+        "local_cache.put_ingest: only a cache node ingests put directories"
     );
     let plain = node.replace("KEY", "");
     assert!(

@@ -1,4 +1,4 @@
-//! A build node of a Mac whose file has an `fs` interface, as a process: the one `tierstore`
+//! A cache node of a Mac whose file has an `fs` interface, as a process: the one `tierstore`
 //! serves the NFS front of the file system beside its S3 front, keeps it across SIGUSR2 (the
 //! hand-over to the next image of its program, `docs/design/one-service.md` section 3.4), also
 //! when the file changed before the signal (the config update of a Mac: the next image serves the
@@ -33,8 +33,9 @@ use objstore_s3::s3::fake::FakeS3;
 use rustix::process::{Pid, Signal, kill_process};
 use tierstore_testkit::dir::TestDir;
 
-/// A server that answers a read JUKEBOX for longer than the mount's dead timeout. A module of a
-/// crate root is looked for beside the root, so its path is given.
+/// A server that holds the read of one file: answered JUKEBOX for longer than the mount's dead
+/// timeout, or a look-up not answered at all. A module of a crate root is looked for beside the
+/// root, so its path is given.
 #[path = "fs_interface_macos_integration/nfs_jukebox.rs"]
 mod nfs_jukebox;
 

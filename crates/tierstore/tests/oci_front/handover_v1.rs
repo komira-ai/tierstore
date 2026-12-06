@@ -4,7 +4,7 @@
 //! with `Connection: close` and a lingering close. The updater's `prepare` step reads the list to
 //! choose a hand-over over a restart, so the list must not name it while any of the three is gone.
 //!
-//! The test runs the real binary as the new instance of a hand-over runs: a second build node on
+//! The test runs the real binary as the new instance of a hand-over runs: a second cache node on
 //! a cache directory whose lock the first holds, listening on the wildcard of both families on one
 //! port for each front. It needs no privilege.
 
@@ -353,7 +353,7 @@ async fn idle_connections_linger_at_the_end_of_the_settle(node: Node<'_>) {
     );
 }
 
-/// Asserts that a build node lists `handover-v1` only with what the name promises. The binary's
+/// Asserts that a cache node lists `handover-v1` only with what the name promises. The binary's
 /// `--capabilities` names it. A first node holds the lock of a cache directory, has filled a blob
 /// into it, and has a stage file and a half-published sidecar there; then a second node on that
 /// directory, with write-through, is launched with `[::]:P` and `0.0.0.0:P` for its S3 front and

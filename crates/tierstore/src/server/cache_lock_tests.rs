@@ -1,4 +1,4 @@
-//! A build node and the lock of its cache directory: a start beside a process that holds the
+//! A cache node and the lock of its cache directory: a start beside a process that holds the
 //! directory, a start that is alone, and two nodes over one directory as a hand-over runs them.
 
 use std::net::SocketAddr;
@@ -17,7 +17,7 @@ use super::local_cache::{Disk, LocalCache, Mode, SystemDisk};
 use super::lock::try_take;
 use crate::{Backend, Clock, FaultyBackend, MemoryBackend, SystemClock};
 
-/// Asserts that a build node started over a directory whose lock another cache holds serves and
+/// Asserts that a cache node started over a directory whose lock another cache holds serves and
 /// writes nothing to the directory: `/readyz` says 200 `ready read-only`, the gauge says it, a
 /// hit is read from the directory and a miss comes from the upstream, the start-up probe of the
 /// file system is not made (it writes under `.stage/` and `obj/`), nothing the holder left in
@@ -27,7 +27,7 @@ use crate::{Backend, Clock, FaultyBackend, MemoryBackend, SystemClock};
 /// out). It would catch a start that cleans up or probes in a directory that another process
 /// writes to.
 #[tokio::test]
-async fn a_build_node_over_a_held_directory_serves_read_only_and_leaves_the_directory_alone() {
+async fn a_cache_node_over_a_held_directory_serves_read_only_and_leaves_the_directory_alone() {
     let fake = FakeS3::start().await;
     let node = Node::new("tscache-lock-ro").over(fake.endpoint());
     let settings = node.settings("", "");
@@ -79,13 +79,13 @@ async fn a_build_node_over_a_held_directory_serves_read_only_and_leaves_the_dire
     assert_eq!(holder.mode(), Mode::ReadWrite);
 }
 
-/// Asserts that a build node that is alone holds the lock of its cache directory for as long as
+/// Asserts that a cache node that is alone holds the lock of its cache directory for as long as
 /// it runs, says `ready read-write` from its first answer, and lets the lock go when it exits:
 /// a try of the lock from outside finds it held while the node serves and takes it after. It
 /// would catch a node that serves read-write without holding anything, which a second node could
 /// then start beside.
 #[tokio::test]
-async fn a_lone_build_node_holds_the_lock_while_it_serves() {
+async fn a_lone_cache_node_holds_the_lock_while_it_serves() {
     let node = Node::new("tscache-lock-lone");
     let settings = node.settings("", "");
     let upstream = Arc::new(FaultyBackend::new(Arc::new(MemoryBackend::new())));
@@ -112,7 +112,7 @@ async fn a_lone_build_node_holds_the_lock_while_it_serves() {
     assert!(freed, "the lock was still held after the node exited");
 }
 
-/// Reads all of `key` through the build node at `addr`.
+/// Reads all of `key` through the cache node at `addr`.
 async fn read_through(addr: SocketAddr, key: &str) -> Bytes {
     let key = ObjectKey::new(key).unwrap();
     let all = ByteRange::new(0, 1000).unwrap();
@@ -128,7 +128,7 @@ fn samples<'a>(text: &'a str, family: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Asserts what `/metricz` says of two build nodes over one cache directory, slots 9301 and 9302,
+/// Asserts what `/metricz` says of two cache nodes over one cache directory, slots 9301 and 9302,
 /// as a hand-over runs them: each one's build gauge carries its own slot, so a scrape says which
 /// instance answered; the first, which holds the lock, reads an object, says `read_write` and
 /// counts the copy it kept of it, which it has done before the second one starts (the second
@@ -137,7 +137,7 @@ fn samples<'a>(text: &'a str, family: &str) -> Vec<&'a str> {
 /// staging files and the files discarded at start are 0. It would catch two instances that a
 /// scrape cannot tell apart, and a read-only node that fills, evicts or cleans up.
 #[tokio::test]
-async fn two_build_nodes_over_one_directory_say_their_slot_and_their_mode() {
+async fn two_cache_nodes_over_one_directory_say_their_slot_and_their_mode() {
     let fake = FakeS3::start().await;
     let node = Node::new("tscache-lock-two").over(fake.endpoint());
     let first = node.settings("slot = 9301", "");

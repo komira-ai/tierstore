@@ -3,15 +3,16 @@
 //! lost its mount after a config update and went on answering `/readyz` 200, fails; and each
 //! other thing a release or the machine can get wrong fails the step it belongs to, with a line
 //! that says what, followed by the node's last lines of standard error, and the node is stopped.
+//! The steps of the mount's life (`lifecycle.rs`) have tests of their own, `lifecycle_tests.rs`.
 
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::mac::FARM;
-use crate::mac::model::{CONFIG, FRONT, IDS, Model, POINT, ROOT, START_LINE, UPSTREAM};
+use crate::mac::model::{CONFIG, FRONT, IDS, Model, PID, POINT, ROOT, START_LINE, UPSTREAM};
+use crate::mac::{FARM, Reads};
 
 /// The check on `mac`: whether it passed, and its lines.
-fn checked(mac: &mut Model) -> (bool, Vec<String>) {
+pub(super) fn checked(mac: &mut Model) -> (bool, Vec<String>) {
     checked_with(mac, FARM)
 }
 
@@ -24,7 +25,7 @@ fn checked_with(mac: &mut Model, farm: &str) -> (bool, Vec<String>) {
 }
 
 /// The step names of `lines`, with PASS or FAIL.
-fn steps(lines: &[String]) -> Vec<String> {
+pub(super) fn steps(lines: &[String]) -> Vec<String> {
     lines
         .iter()
         .map(|line| line.split(':').next().unwrap().to_owned())
@@ -32,7 +33,7 @@ fn steps(lines: &[String]) -> Vec<String> {
 }
 
 /// The FAIL line of a run that failed: the last line that is not the node's log.
-fn failed(mac: &mut Model) -> String {
+pub(super) fn failed(mac: &mut Model) -> String {
     let (passed, lines) = checked(mac);
     assert!(!passed, "{lines:#?}");
     lines
@@ -43,21 +44,25 @@ fn failed(mac: &mut Model) -> String {
         .clone()
 }
 
-const ALL: [&str; 10] = [
+pub(in crate::mac) const ALL: &[&str] = &[
     "PASS upstream",
     "PASS start",
     "PASS serves after the start",
     "PASS config update",
     "PASS serves after the config update",
+    "PASS config update under load",
+    "PASS serves after the config update under load",
     "PASS mount taken away",
     "PASS serves after the mount came back",
     "PASS another file system at the mount point",
     "PASS serves after the other file system left",
+    "PASS mount taken away while the node holds more than 10240 descriptors",
     "PASS stop",
+    "PASS a start whose mount cannot be made",
 ];
 
 /// The digest of the node file the check writes with the budget `budget`.
-fn digest(budget: &str) -> String {
+pub(super) fn digest(budget: &str) -> String {
     let dir = Path::new(ROOT).join("n");
     let (text, _) = node::derive(
         FARM,
@@ -77,11 +82,13 @@ fn image_line() -> String {
 }
 
 /// Asserts that a release that keeps its mount passes every step, in order, each with its exact
-/// line: the start names the node's start line, the config update the digest of the new file, a
-/// mount taken away comes back at the watch's next look, another file system is noticed and the
-/// mount comes back once it left, and the stop leaves nothing mounted; that the tree was put into
-/// the upstream; that the node was started from the root with its file, sent `SIGUSR2` once and
-/// `SIGTERM` once; and what the steps of the mount ran.
+/// line: the start names the node's start line, the config update the digest of the new file, the
+/// config update under load the trees, readers and passes, a mount taken away and held is said
+/// to be gone and comes back once its mount point is free, another file system is noticed and the
+/// mount comes back once it left, the stop leaves nothing mounted, and the start whose mount
+/// cannot be made serves not ready, saying why, for every look; that the trees were put into
+/// the upstream; that the node was started from the root with its file, sent `SIGUSR2` twice and
+/// `SIGTERM` once, and the second node `SIGTERM`; and what the steps of the mount ran.
 #[test]
 fn a_release_that_keeps_its_mount_passes_every_step() {
     let mut mac = Model::healthy();
@@ -94,6 +101,7 @@ fn a_release_that_keeps_its_mount_passes_every_step() {
             "{POINT} mounted, /readyz 200, the tree read at {POINT}/trees/js.tierstore-mac-check-{n}/0"
         )
     };
+    let empty = "/private/var/empty";
     assert_eq!(
         lines,
         [
@@ -105,35 +113,82 @@ fn a_release_that_keeps_its_mount_passes_every_step() {
                 digest(node::UPDATED_BUDGET)
             ),
             format!("PASS serves after the config update: {}", read(2)),
-            format!("PASS mount taken away: {POINT} mounted and /readyz 200 after 5s"),
-            format!("PASS serves after the mount came back: {}", read(3)),
+            format!(
+                "PASS config update under load: 20 trees of 32 files read by 8 readers, the upstream holding each answer 250ms; SIGUSR2; /metricz names the file {} after 0s; every reader read every tree again, 16 passes, none failed, tierstore's mount at every look",
+                digest(node::LOADED_BUDGET)
+            ),
+            format!(
+                "PASS serves after the config update under load: {}",
+                read(23)
+            ),
+            format!(
+                "PASS mount taken away: umount -f with 2 readers reading, the mount point held; /readyz 503 {} after 3s, not 200 at 12 looks more; then {POINT} mounted and /readyz 200 after 3s; the readers read the tree whole again (36 passes failed while it was gone)",
+                Model::held_reason()
+            ),
+            format!("PASS serves after the mount came back: {}", read(25)),
             format!(
                 "PASS another file system at the mount point: /readyz 503 not tierstore's mount: {POINT} has {}; then {POINT} mounted and /readyz 200 after 5s",
                 image_line()
             ),
-            format!("PASS serves after the other file system left: {}", read(4)),
+            format!("PASS serves after the other file system left: {}", read(26)),
+            format!(
+                "PASS mount taken away while the node holds more than 10240 descriptors: 10400 connections held to the S3 front, process_open_fds 12500; umount -f; then {POINT} mounted and /readyz 200 after 5s; the tree read at {POINT}/trees/js.tierstore-mac-check-27/0"
+            ),
             format!("PASS stop: the node exited 0 after 0s; nothing is mounted at {POINT}"),
+            format!(
+                "PASS a start whose mount cannot be made: {START_LINE}; pid {PID} ran through 180 looks, at each /readyz 503 {}, or without the why while a look of the watch tried the mount; the node exited 0 after 0s; nothing is mounted at {empty}",
+                Model::unmountable_reason()
+            ),
         ]
     );
+    let mut objects: Vec<String> = tree
+        .objects()
+        .iter()
+        .map(|(key, _)| format!("/build-cas/{key}"))
+        .collect();
+    for n in 0..20 {
+        let load = lifecycle::load_tree(n).unwrap();
+        objects.extend(
+            load.objects()
+                .iter()
+                .map(|(key, _)| format!("/build-cas/{key}")),
+        );
+    }
+    assert_eq!(mac.puts, objects);
     assert_eq!(
-        mac.puts,
-        tree.objects()
-            .iter()
-            .map(|(key, _)| format!("/build-cas/{key}"))
-            .collect::<Vec<_>>()
+        mac.upstream_delays,
+        [Duration::from_millis(250), Duration::ZERO]
     );
+    assert_eq!(mac.readers_started, [(20, 8), (1, 2)]);
     assert_eq!(
         mac.started(),
         Some(&(
             PathBuf::from(format!("{ROOT}/tierstore")),
-            vec!["--config".to_owned(), CONFIG.to_owned()]
+            vec![
+                "--config".to_owned(),
+                format!("{ROOT}/u/etc/tierstore.toml")
+            ]
         ))
     );
-    assert_eq!(mac.signals, [Signal::Usr2, Signal::Term]);
+    assert_eq!(
+        mac.signals,
+        [Signal::Usr2, Signal::Usr2, Signal::Term, Signal::Term]
+    );
+    // The mount taken away, and taken away with the descriptors held.
     assert_eq!(
         mac.ran_of("/sbin/umount"),
-        vec![format!("/sbin/umount -f {POINT}"); 2]
+        vec![format!("/sbin/umount -f {POINT}"); 3]
     );
+    let away = format!("{POINT}.away");
+    assert_eq!(
+        mac.ran_of("/bin/mv"),
+        [
+            format!("/bin/mv {POINT} {away}"),
+            format!("/bin/mv {away} {POINT}")
+        ]
+    );
+    assert_eq!(mac.ran_of("/bin/rm"), [format!("/bin/rm {POINT}")]);
+    assert!(!mac.files.contains_key(Path::new(POINT)));
     let image = format!("{ROOT}/n/other.dmg");
     assert_eq!(
         mac.ran_of("/usr/bin/hdiutil"),
@@ -159,7 +214,7 @@ fn the_node_starts_with_the_farms_file_below_the_root() {
     assert_eq!(*mode, 0o600);
     assert_eq!(
         tierstore::TreeDigest::of(bytes).to_string(),
-        digest(node::UPDATED_BUDGET)
+        digest(node::LOADED_BUDGET)
     );
     let keys: Vec<(PathBuf, String, u32)> = mac
         .files
@@ -173,9 +228,9 @@ fn the_node_starts_with_the_farms_file_below_the_root() {
             )
         })
         .collect();
-    let key = |name: &str, n: u32| {
+    let key = |node: &str, name: &str, n: u32| {
         (
-            PathBuf::from(format!("{ROOT}/n/etc/{name}")),
+            PathBuf::from(format!("{ROOT}/{node}/etc/{name}")),
             format!("mac-check-{n}\nmac-check-secret-of-key-{n}\n"),
             0o600,
         )
@@ -183,11 +238,15 @@ fn the_node_starts_with_the_farms_file_below_the_root() {
     assert_eq!(
         keys,
         [
-            key("access.key", 0),
-            key("daemons.key", 1),
-            key("upstream.key", 2)
+            key("n", "access.key", 0),
+            key("n", "daemons.key", 1),
+            key("n", "upstream.key", 2),
+            key("u", "access.key", 0),
+            key("u", "daemons.key", 1),
+            key("u", "upstream.key", 2),
         ]
     );
+    // The second node's mount point is root's directory, which the check does not make.
     assert_eq!(
         mac.dirs,
         [
@@ -195,6 +254,9 @@ fn the_node_starts_with_the_farms_file_below_the_root() {
             PathBuf::from(format!("{ROOT}/n/f")),
             PathBuf::from(format!("{ROOT}/n/cache/build-cas")),
             PathBuf::from(format!("{ROOT}/n/put")),
+            PathBuf::from(format!("{ROOT}/u/f")),
+            PathBuf::from(format!("{ROOT}/u/cache/build-cas")),
+            PathBuf::from(format!("{ROOT}/u/put")),
         ]
     );
 }
@@ -224,10 +286,11 @@ fn a_release_whose_mac_binary_cannot_mount_fails_at_its_start() {
 }
 
 /// Asserts that 0.3.215's behaviour (no watch of its mount) passes every step up to the mount
-/// taken away, which fails naming the empty mount point and the 200 `/readyz` gave meanwhile,
-/// and that the node is stopped after its log.
+/// taken away, which fails naming the 200 `/readyz` gave for the whole bound while nothing was
+/// mounted; and that after its log the readers are stopped, the mount point's directory put back,
+/// and the node stopped.
 #[test]
-fn release_0_3_215_fails_when_its_mount_goes_after_the_config_update() {
+fn release_0_3_215_fails_when_its_mount_is_taken_away() {
     let mut mac = Model::release_0_3_215();
     let (passed, lines) = checked(&mut mac);
     assert!(!passed);
@@ -239,17 +302,25 @@ fn release_0_3_215_fails_when_its_mount_goes_after_the_config_update() {
             "PASS serves after the start",
             "PASS config update",
             "PASS serves after the config update",
+            "PASS config update under load",
+            "PASS serves after the config update under load",
             "FAIL mount taken away",
             "LOG tierstore",
         ]
     );
     assert_eq!(
-        lines[5],
+        lines[7],
         format!(
-            "FAIL mount taken away: tierstore's mount was not at {POINT} with /readyz 200 within 180s: nothing is mounted there, /readyz 200 ready read-only; /readyz answered 200 while it was not"
+            "FAIL mount taken away: /readyz answered 200 ready read-only for 60s while nothing was mounted at {POINT}"
         )
     );
-    assert_eq!(mac.signals, [Signal::Usr2, Signal::Term]);
+    assert_eq!(mac.signals, [Signal::Usr2, Signal::Usr2, Signal::Term]);
+    assert_eq!(mac.reads(), Reads::default());
+    assert_eq!(
+        mac.ran_of("/bin/mv").last(),
+        Some(&format!("/bin/mv {POINT}.away {POINT}"))
+    );
+    assert!(!mac.files.contains_key(Path::new(POINT)));
 }
 
 /// Asserts that a release that answers `/readyz` 200 with another file system at its mount point
@@ -269,7 +340,7 @@ fn a_release_that_answers_200_over_another_file_system_fails() {
         mac.ran_of("/usr/bin/hdiutil detach"),
         [format!("/usr/bin/hdiutil detach -force {POINT}")]
     );
-    assert_eq!(mac.signals, [Signal::Usr2, Signal::Term]);
+    assert_eq!(mac.signals, [Signal::Usr2, Signal::Usr2, Signal::Term]);
 }
 
 /// Asserts that when tierstore's watch mounts again before the image is attached, the image is
@@ -279,13 +350,17 @@ fn a_release_that_answers_200_over_another_file_system_fails() {
 #[test]
 fn an_image_over_tierstores_mount_is_tried_again() {
     let mut mac = Model::healthy();
-    mac.eager_remounts = 2;
+    // The umount of the mount taken away is a plain one; the first try's is followed by a mount
+    // again.
+    mac.plain_umounts = 1;
+    mac.eager_remounts = 1;
     let (passed, lines) = checked(&mut mac);
     assert!(passed, "{lines:#?}");
     assert_eq!(mac.ran_of("/usr/bin/hdiutil attach").len(), 2);
     assert_eq!(mac.ran_of("/usr/bin/hdiutil detach").len(), 2);
 
     let mut mac = Model::healthy();
+    mac.plain_umounts = 1;
     mac.eager_remounts = 10;
     let nfs =
         format!("127.0.0.1:/ on {POINT} (nfs, nodev, nosuid, read-only, mounted by mac-check)");
@@ -300,25 +375,26 @@ fn an_image_over_tierstores_mount_is_tried_again() {
     assert_eq!(mac.ran_of("/usr/bin/hdiutil detach").len(), 3);
 
     let mut mac = Model::healthy();
-    mac.eager_remounts = 2;
+    mac.plain_umounts = 1;
+    mac.eager_remounts = 1;
     mac.detach_takes_all = true;
     let (passed, lines) = checked(&mut mac);
     assert!(passed, "{lines:#?}");
-    // The one of the mount taken away and the first try's; the second try found nothing.
-    assert_eq!(mac.ran_of("/sbin/umount").len(), 2);
+    // The one of the mount taken away and the first try's (the second try found nothing), and
+    // the one of the mount taken away with the descriptors held.
+    assert_eq!(mac.ran_of("/sbin/umount").len(), 3);
 }
 
 /// Asserts that a mount that is back at the first look is taken at once: the wait ends with no
-/// pause, so it is a bound and not a sleep.
+/// pause, so it is a bound and not a sleep (the start's own wait, which finds the mount made).
 #[test]
 fn a_mount_that_is_back_at_the_first_look_is_taken_at_once() {
     let mut mac = Model::healthy();
-    mac.eager_remounts = 1;
     let (passed, lines) = checked(&mut mac);
     assert!(passed, "{lines:#?}");
     assert_eq!(
-        lines[5],
-        format!("PASS mount taken away: {POINT} mounted and /readyz 200 after 0s")
+        lines[1],
+        format!("PASS start: {START_LINE}; {POINT} mounted and /readyz 200 after 0s")
     );
 }
 
@@ -573,10 +649,16 @@ fn the_stop_fails_when_the_node_does_not_end_as_asked() {
     );
     assert_eq!(
         mac.signals,
-        [Signal::Usr2, Signal::Term, Signal::Term, Signal::Kill]
+        [
+            Signal::Usr2,
+            Signal::Usr2,
+            Signal::Term,
+            Signal::Term,
+            Signal::Kill
+        ]
     );
     // The killed node's mount is taken away.
-    assert_eq!(mac.ran_of("/sbin/umount").len(), 3);
+    assert_eq!(mac.ran_of("/sbin/umount").len(), 4);
     assert!(!mac.mounted());
     let mut mac = Model::healthy();
     mac.term_ends = Some(Exit::Code(1));
@@ -590,20 +672,31 @@ fn the_stop_fails_when_the_node_does_not_end_as_asked() {
         failed(&mut mac),
         format!("FAIL stop: the node exited 0 and left {POINT} with tierstore's mount")
     );
-    // The mount left behind is taken away after the failure: the two of the steps, then this one.
+    // The mount left behind is taken away after the failure: the three of the steps, then this
+    // one.
     assert_eq!(
         mac.ran_of("/sbin/umount"),
-        vec![format!("/sbin/umount -f {POINT}"); 3]
+        vec![format!("/sbin/umount -f {POINT}"); 4]
     );
     assert!(!mac.mounted());
-    let mut mac = Model::healthy();
-    mac.dies = Some(Exit::Code(0));
-    mac.dies_after = 14;
+    // The node that ends at the last look before the stop: the first count of looks at its
+    // process whose run fails at the stop.
+    let ends_at_the_stop = |after: u32| {
+        let mut mac = Model::healthy();
+        mac.dies = Some(Exit::Code(0));
+        mac.dies_after = after;
+        let line = failed(&mut mac);
+        (line, mac.signals)
+    };
+    let (line, signals) = (0..10_000)
+        .map(ends_at_the_stop)
+        .find(|(line, _)| line.starts_with("FAIL stop"))
+        .unwrap();
     assert_eq!(
-        failed(&mut mac),
+        line,
         "FAIL stop: the node exited 0 before it was asked to stop"
     );
-    assert_eq!(mac.signals, [Signal::Usr2]);
+    assert_eq!(signals, [Signal::Usr2, Signal::Usr2]);
 }
 
 /// Asserts that a command of the steps that fails is named with its line, status and standard
@@ -653,7 +746,8 @@ fn a_command_of_the_steps_that_fails_is_named() {
     mac.fail("/usr/bin/hdiutil detach", "hdiutil: busy");
     assert_eq!(failed(&mut mac), detach);
     let mut mac = Model::healthy();
-    mac.eager_remounts = 2;
+    mac.plain_umounts = 1;
+    mac.eager_remounts = 1;
     mac.fail("/usr/bin/hdiutil detach", "hdiutil: busy");
     assert_eq!(failed(&mut mac), detach);
     assert_eq!(mac.ran_of("/usr/bin/hdiutil attach").len(), 1);
@@ -673,12 +767,14 @@ fn a_step_without_what_an_earlier_one_makes_says_so() {
         layout: None,
         front: None,
         image: None,
+        held: None,
         asked: 0,
     };
     assert_eq!(run.start().unwrap_err(), "no tree");
     let no_file = "the node has no file";
     assert_eq!(run.serves().unwrap_err(), no_file);
     assert_eq!(run.config_update().unwrap_err(), no_file);
+    assert_eq!(run.update_under_load().unwrap_err(), no_file);
     assert_eq!(run.taken_away().unwrap_err(), no_file);
     assert_eq!(run.covered().unwrap_err(), no_file);
     assert_eq!(run.stop().unwrap_err(), no_file);
@@ -687,6 +783,8 @@ fn a_step_without_what_an_earlier_one_makes_says_so() {
     let not_started = "the node has not started";
     assert_eq!(run.serves().unwrap_err(), not_started);
     assert_eq!(run.config_update().unwrap_err(), not_started);
+    assert_eq!(run.update_under_load().unwrap_err(), not_started);
+    assert_eq!(run.taken_away().unwrap_err(), not_started);
     assert_eq!(run.covered().unwrap_err(), not_started);
     assert_eq!(run.back(Path::new(POINT)).unwrap_err(), not_started);
     assert_eq!(run.read(&layout).unwrap_err(), "no tree");

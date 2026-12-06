@@ -479,7 +479,7 @@ fn with_hot(text: &str, hot: bool) -> String {
 }
 
 /// Asserts the restart of a node with a cache whose new file has no `[hot_store]` (the cache and
-/// the cold tier only): the second start, of the build-node shape, takes the first's sockets while
+/// the cold tier only): the second start, of the cache-node shape, takes the first's sockets while
 /// a request of the first is half written and says the very addresses; the half-written request
 /// is answered; once the first has ended the second is `ready read-write`, and the first has given
 /// the hot tier's lease and lock file up; an object the cold tier holds reads back through the
