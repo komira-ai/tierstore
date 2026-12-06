@@ -102,8 +102,8 @@ pub struct EntryTuning {
     /// file must also be longer than `lease_ttl`, so that an entry the previous holder of the
     /// lease left held while it copied is not reaped before that lease would have lapsed.
     pub held_ttl: Duration,
-    /// `hot_store.read_window`: the longest a hot-miss pair, or the reads of a listing after its
-    /// cold page, may take before they are read again.
+    /// `hot_store.read_window`: the longest a hot-miss pair, or the marker reads of a listing that
+    /// go with its cold page, may take before they are read again.
     pub read_window: Duration,
     /// `hot_store.read_retries`: how many times such a read is read again before it is 503.
     pub read_retries: u32,

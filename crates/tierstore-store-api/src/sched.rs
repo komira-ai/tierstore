@@ -3,7 +3,7 @@
 //! A drive's scheduler runs on dedicated blocking I/O threads, `drive.streams x drive.depth` of
 //! them (2 x 2 = 4 by default), never the async runtime's blocking pool. It admits at most
 //! `drive.streams` streams at once, of which at most `drive.write_streams` write; a free slot goes
-//! to `demand` > `write` > `prepare` > `background`, deficit round robin across jobs within a
+//! to `demand` > `write` > `prepare` > `background`, deficit round robin across clients within a
 //! class, then `(rank, arrival)`; a waiting write gets at least one slice in four
 //! (`drive.write_min_share`); a stream keeps its slot for `slice_bytes` and yields only to an
 //! equal or higher class; `demand` preempts a lower class at a chunk boundary, at most
@@ -16,14 +16,14 @@
 
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use tierstore_fetch_api::ids::{ByteRange, Class, JobId, Rank};
+use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, Rank};
 use tierstore_fetch_api::upstream::DriveState;
 use tierstore_format::names::ColdName;
 
 /// A class of the drive's queues (10.7): `demand` > `write` > `prepare` > `background`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DriveClass {
-    /// A read a job waits for.
+    /// A read a client waits for.
     Demand,
     /// A shard write of destage or rebuild.
     Write,
@@ -98,8 +98,8 @@ impl std::fmt::Debug for IoKind {
 pub struct IoRequest {
     /// Its class.
     pub class: DriveClass,
-    /// The job (`x-ts-job`), for deficit round robin.
-    pub job: JobId,
+    /// The client (`x-ts-client`), for deficit round robin.
+    pub client: ClientId,
     /// The rank (`x-ts-rank`).
     pub rank: Rank,
     /// What it does.

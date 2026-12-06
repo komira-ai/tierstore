@@ -1,4 +1,4 @@
-//! The build-node shape of the configuration file: `[local_cache]` and `[cold_store]` and no
+//! The cache-node shape of the configuration file: `[local_cache]` and `[cold_store]` and no
 //! `[hot_store]`, a read cache in front of one upstream (see [`local_cache`](super::local_cache)).
 //!
 //! ```toml
@@ -57,7 +57,9 @@
 //! `cache = false`, marks out of order, no `[[policy]]` with `cache = true`, and the keys of the
 //! storage node that do nothing here: `skip_checks`, the reconciler's keys and
 //! `backend_check_wait`. With an `oci` interface it also refuses a front whose blobs (the keys under
-//! `<prefix>blobs/sha256/`) no `[[policy]]` with `cache = true` keeps.
+//! `<prefix>blobs/sha256/`) no `[[policy]]` with `cache = true` keeps. The keys of the levels of
+//! acknowledgement (`upstream_level`, `[local_cache.outbox]`, and a policy's `ack`, `writers` and
+//! `order`) are checked as [`config_ack`](super::ops::ack::config_ack) says.
 
 use std::fmt;
 use std::time::Duration;
@@ -82,6 +84,8 @@ use super::front::FrontSettings;
 use super::handoff::Handoff;
 use super::local_cache::trees::TreesConfig;
 use super::local_cache::{CacheConfig, SCRUB_MIN_ROUND, SCRUB_RATE};
+use super::ops::ack::AckLevel;
+use super::ops::ack::config_ack::{OutboxTable, check_outbox, upstream_level};
 use super::provider::ProviderFlags;
 use super::provider::config::check_provider_socket;
 use super::put_ingest::config::put_ingest_of;
@@ -171,8 +175,16 @@ pub(super) struct LocalCacheTable {
     /// Whether the node takes writes and sends them to the upstream (default `false`).
     #[serde(default)]
     pub write_through: Option<bool>,
+    /// The level a write reaches once the upstream has it: `hot` (the default), or `cold` for an
+    /// upstream that is the final store (see `config_ack`).
+    #[serde(default)]
+    pub upstream_level: Option<AckLevel>,
+    /// `[local_cache.outbox]`: the outbox of a node that writes behind (see `config_ack`).
+    #[serde(default)]
+    pub outbox: Option<OutboxTable>,
     /// The most an object may be for a ranged read of it to fill the whole of it (1 byte up to
-    /// the budget, default 64 MiB). A larger object is passed through and kept nowhere.
+    /// the budget, default 64 MiB). Of a larger object, a ranged read keeps the 1 MiB cells it
+    /// touches and the four after them.
     #[serde(default)]
     pub whole_fill_limit: Option<Size>,
     /// Whether the cache is on: `true`, the default. `false` is refused.
@@ -238,7 +250,7 @@ pub(super) struct LocalCacheTable {
     pub put_ingest: Option<std::path::PathBuf>,
 }
 
-/// What a build-node file stands for.
+/// What a cache-node file stands for.
 #[derive(Debug)]
 pub(super) struct CacheSettings {
     /// The S3 front.
@@ -399,6 +411,12 @@ impl CachePart {
             return Err(invalid("local_cache.keep_deadline", why));
         }
         cache.write_through = table.write_through.unwrap_or(false);
+        cache.upstream_level = upstream_level(&table, policy)?;
+        cache.acks = policy
+            .iter()
+            .map(|policy| (policy.prefix.clone(), policy.ack))
+            .collect();
+        check_outbox(&table)?;
         cache.revalidate_after = table.revalidate_after.map(|after| after.0);
         cache.head_before_put = table.head_before_put;
         config_cache_tuning::apply(&table, &mut cache)?;
@@ -431,7 +449,7 @@ impl CachePart {
 }
 
 impl CacheSettings {
-    /// The settings of the tables of a build-node file.
+    /// The settings of the tables of a cache-node file.
     pub(super) fn new(
         server: ServerTable,
         tables: (LocalCacheTable, TierTable),
@@ -444,11 +462,11 @@ impl CacheSettings {
         check_policies(policy, true)?;
         require_keeping(policy)?;
         let unused = [("backend_check_wait", server.backend_check_wait.is_some())];
-        refuse("server", "not used by a build node", &unused)?;
+        refuse("server", "not used by a cache node", &unused)?;
         let handoff = handoff_of(&server, None, per_run.state_dir.as_deref())?;
         refuse_hot_keys(&cold)?;
         let skipping = [("skip_checks", cold.skip_checks.is_some())];
-        refuse("cold_store", "not for a build node", &skipping)?;
+        refuse("cold_store", "not for a cache node", &skipping)?;
         let upstream = tier("cold_store", &cold)?;
         let put_ingest = put_ingest_of(&table)?;
         let part = CachePart::new(table, policy)?;
@@ -469,7 +487,7 @@ impl CacheSettings {
         let fs = fs_settings(fronts.fs, &part.config.path, &sockets, per_run.host)?;
         if oci.upstream.is_some() {
             let why =
-                "a pull is stored, and a build node takes no writes: use a storage node's file";
+                "a pull is stored, and a cache node takes no writes: use a storage node's file";
             return Err(invalid("oci interface params.upstream", why));
         }
         let shared = front_of(server, fronts.s3, per_run)?;

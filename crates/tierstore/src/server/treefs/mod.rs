@@ -1,5 +1,5 @@
 //! The virtual build file system (`docs/design/virtual-build-fs.md`): the `fs` interface of a
-//! build node's file, served by the node's own process (`interface` on Linux, `nfs` on macOS). One
+//! cache node's file, served by the node's own process (`interface` on Linux, `nfs` on macOS). One
 //! mount per node, `fs.mountpoint`, shows the trees that clients attach by digest for their runs,
 //! and any tree whose digest a lookup names (`core/implicit.rs`, until it is idle for
 //! `fs.tree_idle_secs`), lazily: a file's bytes are filled into the node's cache on the file's
@@ -25,9 +25,9 @@
 //!   `docs/design/fetch-cache-serve.md`), which a mount process serves once it attaches to the
 //!   node's shared cache (section 23 of that design).
 //! - [`nfs`] (macOS serves it; built and tested everywhere): the NFSv3 frontend, over loopback,
-//!   and the mount around it; on macOS also the `fs` interface of a build node's file, served by
+//!   and the mount around it; on macOS also the `fs` interface of a cache node's file, served by
 //!   the node's own process (`nfs/interface.rs`).
-//! - `interface` (Linux): the mount of the `fs` interface of a build node's file, served by the
+//! - `interface` (Linux): the mount of the `fs` interface of a cache node's file, served by the
 //!   node's own process: its start (as `launch`'s, before the sockets of the fronts) and its stop
 //!   (after the fronts drain).
 //! - `launch`, `serving`, `sd`, `init_record`, `handle`, `recover` and `handover` (Linux): crash
@@ -145,6 +145,7 @@ pub(super) use nfs::config::DEFAULT_LISTEN as DEFAULT_NFS_LISTEN;
 pub(super) use nfs::config::NfsTable;
 #[cfg(test)]
 pub(super) use nfs::front_testing::NfsFront;
+pub(super) use nfs::helper as command_helper;
 #[cfg(any(target_os = "macos", test))]
 pub(super) use nfs::{NfsServed, NfsService};
 pub(super) use put::config::PutTable;

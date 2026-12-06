@@ -1,7 +1,7 @@
-//! [`CheckObjects`]: the upstream of the read path of a build node with a mount provider, which
+//! [`CheckObjects`]: the upstream of the read path of a cache node with a mount provider, which
 //! answers the update check's objects itself.
 //!
-//! A build node over an S3 cold store has a read path (`local_cache::large::stack`) whose upstream
+//! A cache node over an S3 cold store has a read path (`local_cache::large::stack`) whose upstream
 //! is the cold store's own client, not the node's upstream that
 //! [`CheckUpstream`](super::CheckUpstream) is in front of, and the check's objects are in no store.
 //! Two readers ask it:

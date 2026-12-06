@@ -94,7 +94,7 @@ group! {
             "Time a wait for a fill took, from the mount's wait to its answer.",
             SECONDS;
         launch_before_ready_total: CounterVec<()> = "launch_before_ready_total",
-            "Reads of cells not yet present because the job launched before Prepare was done.";
+            "Reads of cells not yet present because the reader started before Prepare was done.";
         store_pack_lost_total: CounterVec<PackLostPhase> = "store_pack_lost_total",
             "Fills found lost (no copy readable), by when.";
     }
@@ -124,9 +124,9 @@ group! {
             "Records in one batch of the cache journal.",
             COUNT;
         held_bytes: GaugeVec<()> = "held_bytes",
-            "Bytes of the cache held by jobs.";
+            "Bytes of the cache held by clients.";
         holds: GaugeVec<()> = "holds",
-            "Holds of jobs on packs.";
+            "Holds of clients on packs.";
         admission_refusals_total: CounterVec<AdmissionReason> = "admission_refusals_total",
             "Admissions to the cache refused, by reason.";
         punched_bytes_total: CounterVec<()> = "punched_bytes_total",
@@ -187,7 +187,7 @@ group! {
             "Time from Prepare to every planned cell of a tree being present.",
             SECONDS;
         request_to_start_seconds: HistogramVec<()> = "request_to_start_seconds",
-            "Time from the job's request to its start, across the scheduler and the mount.",
+            "Time from a client's request to its start, across the scheduler and the mount.",
             SECONDS;
         list_refused_total: CounterVec<ListRefusal> = "list_refused_total",
             "Tree lists refused, by reason.";
@@ -197,14 +197,14 @@ group! {
 }
 
 group! {
-    /// The first touches of the trees the Prepare provider serves (6.1, 17.3): whether a job's
-    /// first read of each cell found it `present`, and how long after the tree's Prepare the job's
+    /// The first touches of the trees the Prepare provider serves (6.1, 17.3): whether a client's
+    /// first read of each cell found it `present`, and how long after the tree's Prepare the client's
     /// first read was served. They decide whether Prepare's order matters.
     FirstTouch {
         first_touch_total: CounterVec<Ready> = "first_touch_total",
-            "First reads of a cell in a job's session, by whether the cell was present.";
+            "First reads of a cell in a client's session, by whether the cell was present.";
         first_read_seconds: HistogramVec<()> = "first_read_seconds",
-            "Time from the provider's Prepare of a tree to the first read of it served to the job.",
+            "Time from the provider's Prepare of a tree to the first read of it served to the client.",
             SECONDS;
     }
 }

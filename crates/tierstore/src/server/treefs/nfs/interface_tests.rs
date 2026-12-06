@@ -1,4 +1,4 @@
-//! The `fs` interface of the one process as macOS serves it (`interface.rs`): a build node's start
+//! The `fs` interface of the one process as macOS serves it (`interface.rs`): a cache node's start
 //! that serves the NFS front, from a core that calls the node's own cache, and mounts its export
 //! before the sockets of its fronts; a restart that finds the mount and does not make it again; a
 //! stop that unmounts once the fronts have drained; and the hand-over to the next image of the
@@ -53,7 +53,7 @@ const UMOUNT: &str = "/sbin/umount";
 /// The bytes of the one file of the tree the tests attach.
 const TOOL: &[u8] = b"tool bytes";
 
-/// A build node whose file has an `fs` interface served over NFS, in scratch directories, with the
+/// A cache node whose file has an `fs` interface served over NFS, in scratch directories, with the
 /// identity of its boot in a file (no command is run for it).
 struct NfsNode {
     node: Node,
@@ -255,7 +255,7 @@ fn loopback(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-/// Asserts the start of a build node whose file has an `fs` interface, as macOS serves it: the
+/// Asserts the start of a cache node whose file has an `fs` interface, as macOS serves it: the
 /// export is mounted, as the user of the process, before the fronts serve (the runner had run the
 /// listing and the mount when the node said it served), the core calls the node's cache (a tree
 /// attached on the control socket is filled from the node's upstream, with no fill socket, and a

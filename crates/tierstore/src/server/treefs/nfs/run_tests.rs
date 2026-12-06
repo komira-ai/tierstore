@@ -363,7 +363,7 @@ async fn a_start_serves_mounts_and_a_stop_unmounts() {
     assert_eq!(
         runner.calls()[1][2],
         format!(
-            "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,mutejukebox,deadtimeout=90,\
+            "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,intr,mutejukebox,deadtimeout=90,\
              port={port},mountport={port}"
         )
     );

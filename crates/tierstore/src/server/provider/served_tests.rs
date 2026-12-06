@@ -52,7 +52,7 @@ fn refused(why: &ReserveError) -> Result<std::path::PathBuf, ProviderError> {
 }
 
 /// Asserts that with the default `trees.prepare_prefetch`, Prepare opens the tree, holding every
-/// pack of it once, and asks the planner's runs at class `prepare` for the tree's job, before the
+/// pack of it once, and asks the planner's runs at class `prepare` for the tree's client, before the
 /// `Mount` is answered; and that the release of the source ends the holds (the session's client
 /// hangs up its lifeline).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -78,8 +78,8 @@ async fn with_prefetch_every_pack_is_held_until_the_release_and_prepare_ensures_
             .iter()
             .all(|e| e.class == Class::Prepare && e.pack == packs[0])
     );
-    let job = ensures[0].job;
-    assert!(ensures.iter().all(|e| e.job == job));
+    let client = ensures[0].client;
+    assert!(ensures.iter().all(|e| e.client == client));
     assert_eq!(served.trees.reserved(), pack_size(&rig));
     drop(session);
     rig.provider.release(source("js.1", 0)).expect("released");
@@ -229,7 +229,7 @@ async fn reserve_refuses_a_tree_the_device_cannot_hold_as_enospc() {
 }
 
 /// Asserts that a read of the tree that parks while the cells Prepare ensured are not all present
-/// counts in `launch_before_ready_total`, that it goes to the engine as a wait of the tree's job
+/// counts in `launch_before_ready_total`, that it goes to the engine as a wait of the tree's client
 /// (a demand: the engine ranks it above Prepare's ensures), and that once Prepare's cells are
 /// present a read is served with the file's bytes and a park no longer counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -246,13 +246,13 @@ async fn launch_before_ready_counts_a_read_before_prepare_finishes() {
     let pack = tree.image().packs()[0].id.clone();
     // The fake engine answers a wait it was not told to park as ready.
     tree.wait(&wait).await;
-    let job = served.engine.ensures()[0].job;
+    let client = served.engine.ensures()[0].client;
     assert!(
         served
             .engine
             .waits()
             .iter()
-            .any(|(p, _, j)| *p == pack && *j == job)
+            .any(|(p, _, j)| *p == pack && *j == client)
     );
     let entry = served.store.entry(&pack).expect("the pack's entry");
     let cells = entry.claim(CellRun { first: 0, count: 1 });

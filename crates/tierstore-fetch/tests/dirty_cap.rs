@@ -30,12 +30,12 @@ use tierstore_fetch_api::budget::Observation;
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::{Engine, WaitOutcome};
 use tierstore_fetch_api::fake::MemEntryStore;
-use tierstore_fetch_api::ids::{CellRun, Class, JobId, Rank};
+use tierstore_fetch_api::ids::{CellRun, Class, ClientId, Rank};
 use tierstore_fetch_api::upstream::DeviceRef;
 use tierstore_format::ids::NodeId;
 use tokio::sync::Semaphore;
 
-const JOB: JobId = JobId(1);
+const CLIENT: ClientId = ClientId(1);
 
 /// An engine whose publishes wait on the returned gate, with `config`.
 fn gated(config: EngineConfig) -> (Rig, Arc<PublishGate>) {
@@ -69,8 +69,13 @@ fn all_cells(pack: &Pack) -> [CellRun; 1] {
 }
 
 fn prepare(rig: &Rig, pack: &Pack) {
-    rig.engine
-        .ensure(&pack.spec, &all_cells(pack), Class::Prepare, JOB, Rank(0));
+    rig.engine.ensure(
+        &pack.spec,
+        &all_cells(pack),
+        Class::Prepare,
+        CLIENT,
+        Rank(0),
+    );
 }
 
 fn present(rig: &Rig, pack: &Pack) -> usize {
@@ -229,7 +234,7 @@ async fn a_hedge_losers_bytes_never_count_as_dirty() {
             .await;
         original.add_permits(1);
     };
-    let (outcome, ()) = tokio::join!(rig.engine.wait(&pack.spec, pack.all(), JOB), driver);
+    let (outcome, ()) = tokio::join!(rig.engine.wait(&pack.spec, pack.all(), CLIENT), driver);
     assert_eq!(outcome, WaitOutcome::Ready);
     let stats = rig
         .until(|s| s.cells_published == 3 && s.dirty_bytes == 0)
@@ -292,7 +297,7 @@ async fn a_demand_cell_is_not_starved_behind_prepare_cells_that_wait_on_the_cap(
         assert_eq!(p.started[2], (read.key(), 0));
         gate.open();
     };
-    let (outcome, ()) = tokio::join!(rig.engine.wait(&read.spec, read.all(), JOB), driver);
+    let (outcome, ()) = tokio::join!(rig.engine.wait(&read.spec, read.all(), CLIENT), driver);
     assert_eq!(outcome, WaitOutcome::Ready);
     let stats = rig
         .until(|s| s.cells_published == 5 && s.dirty_bytes == 0)

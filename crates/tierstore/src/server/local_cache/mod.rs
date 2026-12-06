@@ -1,4 +1,4 @@
-//! The local cache of a build node: a read-through disk cache in front of one upstream.
+//! The local cache of a cache node: a read-through disk cache in front of one upstream.
 //!
 //! A [`LocalCache`] is a [`Backend`] over an upstream [`Backend`] (an S3 endpoint, in the
 //! binary: any S3 store, such as a bucket of MinIO or a storage node's tierstore). By default the S3 front serves it as a read cache and
@@ -31,7 +31,8 @@
 //!   entry is older than it: then one HEAD checks the entry first (module `revalidate`).
 //! - A miss of the S3 front's GET ([`Backend::open_read`]) is one GET of the upstream, given to
 //!   the reader as it arrives; a whole read copies the bytes into the cache as they pass, a ranged
-//!   one fills the whole object (at most 64 MiB) once its range has arrived (module `tee`). A miss
+//!   one into a partial entry of the object, whose cells around the range (all of an object of at
+//!   most 64 MiB) are filled after the answer, each byte once (modules `tee`, `extents`). A miss
 //!   of [`Backend::get_stream`] fills the object, whole (a range: if at most 64 MiB), first. A HEAD
 //!   that misses goes to the upstream and fills nothing. With [`LocalCache::route_large`] (module
 //!   [`large`]), a front GET of an object over `whole_fill_limit` that misses is the engine's.
@@ -226,6 +227,8 @@ mod pin_set_tests;
 #[cfg(test)]
 mod pins_tests;
 #[cfg(test)]
+mod ranges_tests;
+#[cfg(test)]
 mod read_only_tasks_tests;
 #[cfg(test)]
 mod read_only_tests;
@@ -285,6 +288,7 @@ use crate::{
     UploadedPart, UploadsAfter,
 };
 
+pub use crate::server::ops::ack::AckLevel;
 pub use disk::{Disk, Space, SystemDisk};
 pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
@@ -294,6 +298,7 @@ pub use scrub::{Every, SCRUB_MIN_ROUND, SCRUB_RATE, SCRUB_TICK, ScrubPass, Scrub
 pub use selfcheck::{LocalTierFailure, check_local};
 
 use fill::Pending;
+pub(super) use hold::SocketRole;
 use hold::{Hold, Standing};
 use index::Index;
 use keep::Sent;
@@ -378,7 +383,8 @@ pub struct CacheConfig {
     pub policies: Vec<(String, bool)>,
     /// The bytes a fill reads at a time.
     pub fill_chunk: u64,
-    /// The most an object may be for a ranged read of it to fill it.
+    /// The most an object may be for a ranged read of it to fill it whole; of a larger one the
+    /// read fills the cells around its range (`extents::front`).
     pub whole_limit: u64,
     /// The most fills that run at once. A miss that finds all of them running is served from
     /// the upstream and keeps nothing. At least one (0 is read as 1).
@@ -414,6 +420,14 @@ pub struct CacheConfig {
     /// `Unsupported`. The binary sets the front's `cache_writes` from the same setting, so that
     /// the front does not refuse the writes either.
     pub write_through: bool,
+    /// The level a write reaches once the upstream has acknowledged it
+    /// (`local_cache.upstream_level`): `Hot` unless the upstream is the final store. The S3 front
+    /// names it in the answer to a write that asks for a level, and refuses one that asks for more
+    /// (see `server::ops::ack`).
+    pub upstream_level: AckLevel,
+    /// The prefix of each policy and the level of acknowledgement it sets (`policy.ack`), if it
+    /// sets one; the longest prefix that holds a key decides.
+    pub acks: Vec<(String, Option<AckLevel>)>,
     /// The most keys a read-only cache remembers it deleted or replaced through the upstream
     /// (see the module `hold`). Past it the cache is emptied when it takes the lock.
     pub forget_limit: usize,
@@ -706,6 +720,11 @@ impl Backend for LocalCache {
 
     fn same_version(&self, a: &Meta, b: &Meta) -> bool {
         self.inner.same_version(a, b)
+    }
+
+    /// The cache's tags are its upstream's.
+    fn tags_are_md5(&self) -> bool {
+        self.inner.upstream.tags_are_md5()
     }
 
     async fn put(&self, key: &str, body: Bytes) -> Result<(), Error> {

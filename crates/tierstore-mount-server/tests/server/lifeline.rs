@@ -26,7 +26,7 @@ use rustix::io::write;
 use rustix::net::{Shutdown, shutdown};
 use tierstore_fetch_api::engine::WaitOutcome;
 use tierstore_fetch_api::entry::{Entry, EntryStore, HolderCounters};
-use tierstore_fetch_api::ids::{ByteRange, HolderId, JobId};
+use tierstore_fetch_api::ids::{ByteRange, ClientId, HolderId};
 use tierstore_fetch_api::wire::{Epoch, Message, PackHandle, RefusalCode};
 
 fn refused(code: RefusalCode) -> Message {
@@ -37,7 +37,7 @@ fn wait(pack: PackHandle) -> Message {
     Message::Wait {
         pack,
         range: ByteRange { offset: 0, len: 1 },
-        job: JobId(1),
+        client: ClientId(1),
     }
 }
 

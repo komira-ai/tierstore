@@ -7,8 +7,8 @@ wire format (komira-ai/tierstore#452), the macOS hand-over to the next image (ko
 the switch (komira-ai/tierstore#458). The Linux start now also takes the cache lock with the sockets, and its verify waits for read-write
 (komira-ai/tierstore#571). The Linux start takes the mount, the control socket, the sockets and the lock in one
 conversation (`take 1`, `ready`, `mount`: `cache_cli_mount.rs`) or adopts the descriptor of its unit's store or mounts
-afresh; it never asks `take-fs 1`. The successor binds the mount-provider socket at `written` once
-its cache has taken the write role, which reads again only the directories of objects the old process changed since
+afresh; it never asks `take-fs 1`. The successor binds the mount-provider socket after `bye`, its calls
+waiting for the write role its cache takes at `written`, which reads again only the directories of objects the old process changed since
 the successor's open (komira-ai/tierstore#479; `tierstore-handover.md` section 5). Phase 2 (P9, release M+1, section 5) is built
 on Linux (komira-ai/tierstore#523 and komira-ai/tierstore#524): the fill socket and the `Fills` trait are gone (the core
 calls the node's cache in the process alone), `local_cache.fill_socket` is read and ignored with a line on stderr,
@@ -34,7 +34,7 @@ pull request that relies on it merges).
 
 | | Today (read in code and packaging) | After this design |
 |---|---|---|
-| Processes on a build node | two: `tierstore` (S3, OCI, cache, mount provider, fill socket) and `tierstore fs` (the trees as a file system) | one: `tierstore`, which also serves the trees |
+| Processes on a cache node | two: `tierstore` (S3, OCI, cache, mount provider, fill socket) and `tierstore fs` (the trees as a file system) | one: `tierstore`, which also serves the trees |
 | Linux units | `tierstore@.service` and `tierstore-fs@.service`, each with instances `a` and `b` and its own marker files | `tierstore@.service`, instances `a` and `b` |
 | macOS launchd jobs | `tierstore` and `tierstore-fs` (`packaging/macos-pkg/*.plist`) | `tierstore` |
 | Configuration files | the node's file (`config.toml`, `tierstore.toml`) and `fs.toml` with an `[fs]` table; three keys must agree by hand (`fill_socket`, `cache_path`, `mountpoint`) | the node's file alone, with `[[interface]] type = "fs"` |
@@ -66,12 +66,12 @@ The file system's core (`server/treefs/core*`) and its two frontends (`server/tr
 `tsfuse` on Linux, `server/treefs/nfs/` on macOS) are kept as they are. What changes is what they are started by and what
 they talk to:
 
-- **Started by** the server's start of a build node (`server/cache_cli.rs`, `serve_front`) when the file has an interface of
+- **Started by** the server's start of a cache node (`server/cache_cli.rs`, `serve_front`) when the file has an interface of
   type `fs`, instead of by the verb `tierstore fs` (`server/verbs/fs.rs`, `server/treefs/launch.rs`).
 - **Talking to** the node's `LocalCache` and `TreeStore` by calls, instead of over the fill socket (section 1.5).
 - **Stopped** as part of the server's stop (section 3.5).
 
-The `fs` interface is allowed only on a build node: a file with `[local_cache]` and `[cold_store]` and no `[hot_store]`
+The `fs` interface is allowed only on a cache node: a file with `[local_cache]` and `[cold_store]` and no `[hot_store]`
 (`Settings::Cache`, `server/config.rs`), the one shape that has a tree store, as the `mount-provider` interface
 is (`no_tree_store`, `server/config_interface.rs`). One `fs` interface per file.
 
@@ -98,7 +98,7 @@ refusing a key it does not have").
 
 Rules the one file adds, each a refusal by name at load (and so by `--check-config`):
 
-- An `fs` interface on any shape but a build node is refused, with the words the `mount-provider` interface uses.
+- An `fs` interface on any shape but a cache node is refused, with the words the `mount-provider` interface uses.
 - A second `fs` interface is refused.
 - The `mount-provider` interface's `mountpoint` param may be left out; it is then the `fs` interface's `mountpoint`. When both
   are given they must be equal. (Today they are two files that agree by hand: `provider/config.rs`, "the mount of `tierstore
@@ -178,7 +178,7 @@ credentials_file = "/etc/tierstore/cold.credentials"
 # [[policy]] as today
 ```
 
-**`mac-build`**: the Macs, each a build node: a cache on local disk in front of the storage nodes' S3 servers, the trees to
+**`mac-build`**: the Macs, each a cache node: a cache on local disk in front of the storage nodes' S3 servers, the trees to
 its jobs over NFS on loopback, the mount provider and the put ingest. `/usr/local/tierstore/etc/tierstore.toml`:
 
 ```toml
@@ -305,7 +305,7 @@ FileDescriptorStorePreserve=restart
 - `TimeoutStopSec=960`: the S3 drain (10 s settle, 15 minutes deadline). `TimeoutStartSec=300`: above `params.handoff_wait`
   plus the attachments made again.
 - `CPUWeight=1000`, `IOWeight=1000`: ten times the share of a unit at systemd's default of 100, the job agent's unit
-  (and the jobs in it) among them, so that on a busy build node the jobs wait and not their mounts and reads. Shares, not
+  (and the jobs in it) among them, so that on a busy cache node the jobs wait and not their mounts and reads. Shares, not
   limits: an idle host gives the jobs every cycle the process does not use. `IOWeight=` acts where the device's IO
   controller honours `io.weight` (BFQ or io.cost).
 - The runtime directory keeps the name `/run/tierstore-fs`, so a process of the new layout reads the state a `tierstore fs`
@@ -433,7 +433,7 @@ start runs it, and that the take is the one hand-over of 3.1:
    table, the attachments made again from their manifests, the control socket or, for a take, the one received, the put
    directory's stage and journal), start the session (the `INIT` handshake of a fresh mount, or the recorded `INIT` reply
    after a take or an adoption, with `FUSE_NOTIFY_RESEND` where the kernel offers it) and the readers, and bind the
-   mount-provider socket when the cache holds its lock, as today.
+   mount-provider socket when the cache holds its lock, or, after a take, from `bye` (3.2).
 4. `READY=1`.
 
 ## 3. Live update: one hand-over
@@ -473,7 +473,9 @@ new (tierstore@b)                                              old (tierstore@a,
  | ◀── "written"   (or the connection ends: it exited)           |
  | takes the write role: what a take of the lock does today       | drains S3 (in-flight requests), exits at once,
  | (stage emptied, changed dirs reread, index replaced); fills go;|  without unlocking and without freeing its state
- | binds the mount-provider socket                                |
+ |                                                                |
+ | the mount-provider socket: bound after "bye", renamed over the | provider socket: answers UNAVAILABLE at once
+ | old one's file; its calls wait up to 4 s for the write role    | until its file is replaced, then closes
 ```
 
 Where each step comes from:
@@ -554,17 +556,20 @@ long. So the lock passes in the hand-over:
   descriptor of another file, `nak`, a taker gone before `ready`) it only closes it, and the old keeps the lock. (On macOS
   there is no old holder after the exec: an image that refuses its offer exits, which frees the lock, 3.4.) The old process closes its descriptor only by exiting, but for the one case below.
 - **One writer at a time.** The old process stays the writer until `ready`. At `ready` it starts no new cache write (its
-  mode becomes read-only, as on a lost lock today but without dropping its `LockFile`, so its own mount-provider and fill
-  sockets close) and lets the writes in
+  mode becomes read-only, as on a lost lock today but without dropping its `LockFile`; its mount-provider socket answers
+  every call `UNAVAILABLE` until the successor's replaces its file) and lets the writes in
   flight end; when none is left it sends `written`. The new process becomes the writer on `written`, or when the connection
   ends (the old exited or crashed, so it writes nothing more).
 - **The packs of the read path.** Each process has its own entry store over the node's one `packs-v2/`, and a store
   holds the `flock` of each entry it opened as long as it has it. At `ready` the old process also hands its served trees
   over (`local_cache/served/hand.rs`): it opens no tree's session again, forgets its sessions, ends every holder of its
-  mount protocol server, commits the cells published so far and lets go of every entry nothing uses (the lock goes with
-  it), and `written` waits for that let-go; an entry still in use then (a fill, a drained GET's read) is let go by the
-  evictor's next pass once it is not. So the successor, which serves the mount provider from `written`, opens the packs
-  of the trees the old one served rather than having its `open-pack` refused until the old process exits.
+  mount protocol server, commits the cells published so far and drops every entry nothing uses (the lock goes with
+  it) without folding its journal: a fold per entry (a snapshot written and synced, the journal reset and synced) of
+  thousands of entries took minutes, all inside the read-only window; the successor's open replays the journal, as after
+  a crash, and folds it then. `written` waits for that let-go, which the old process logs with its count and its time;
+  an entry still in use then (a fill, a drained GET's read) is let go, with a fold, by the evictor's next pass once it is
+  not. So the successor, which takes the write role at `written`, opens the packs of the trees the old one served rather
+  than having its `open-pack` refused until the old process exits.
 - **A successor that dies after `ready`.** Its descriptor of the lock closes with it, and the old process, which writes
   nothing new any more, is the lock's only holder. The old keeps the connection open until it exits; when it ends early,
   the old lets its cache writes in flight end (as before `written`) and then unlocks (the only `flock(LOCK_UN)` of the
@@ -586,13 +591,14 @@ long. So the lock passes in the hand-over:
   (`handoff::offered_with`), holding the received descriptor in a type whose drop only closes it (`Received`); against an
   instance that holds no mount it takes the sockets and the lock there and the mount by `take-fs 1`, as in 4.2, and says
   `ready` on `server.handoff_socket` after the mount's `bye`. Either way it says `ready` before it serves or binds its own
-  control socket, and its cache becomes the writer at `written` or at the end of the connection (`handoff::follow`), and
-  binds the mount provider then. A lock the running instance offers of another file (a configuration that moves
+  control socket, and its cache becomes the writer at `written` or at the end of the connection (`handoff::follow`). It
+  binds the mount provider from then (`LocalCache::promise_write_role`), at a name of its own renamed over the path, so
+  the path answers throughout; a call waits up to 4 s for the write role and is otherwise `UNAVAILABLE`. A lock the running instance offers of another file (a configuration that moves
   `local_cache.path`) is closed and left with it, not refused with `nak`: the two caches are two directories. One
   that does not answer `bye` serves on, with its lock: the start then fails before it serves anything, leaving the
-  mount it took to its descriptor store, and the restart adopts it and takes the sockets again. The mount provider
-  is bound after the successor's take at `written` (`promote`), which reads again only the directories of objects that
-  changed since the successor's open, so it is as long as the old process's changes in that time, not as the cache.
+  mount it took to its descriptor store, and the restart adopts it and takes the sockets again. The successor's take
+  at `written` (`promote`) reads again only the directories of objects that changed since the successor's open, so it
+  is as long as the old process's changes in that time, not as the cache.
 
 ### 3.3 What jobs see
 
@@ -604,10 +610,13 @@ long. So the lock passes in the hand-over:
   `params.handoff_wait`) and what the new one does between `done` and `ready` (seconds: it opened its cache and made its
   attachments before it asked, 2.2). A `stat` of the mount by any process waits the same.
 - **Fills** wait from `ready` to `written` (3.2).
-- **The mount provider** socket is closed by the old process at `ready` and bound by the new one when it becomes the writer;
-  the job agent asks again after 200 ms within its bounds (10 s to prepare, 30 s to mount, `--mount-provider-wait` 120 s from
-  admission; read in the job agent's `provider/mod.rs` and `lifecycle/mount_providers.rs`), as it does over today's gap of a
-  lock tick plus the old drain.
+- **The mount provider** socket answers at every moment: the old process keeps its socket from `ready`, answering every
+  call `UNAVAILABLE` at once, until the new one, after `bye`, binds its own at a name beside the path and renames it over
+  the path; the old one then closes its socket within a second (`provider/listener.rs`). A call of the new one waits up
+  to 4 s for the write role it takes at `written`, and is otherwise `UNAVAILABLE`; the job agent asks again after 200 ms
+  within its bounds (10 s to prepare, 30 s to mount, `--mount-provider-wait` 120 s from admission; read in the job
+  agent's `provider/mod.rs` and `lifecycle/mount_providers.rs`). 4 s keeps a `Mount`'s wait for its tree (25 s) and the
+  writer's wait together below the 30 s the agent gives it.
 - **S3 clients** connected to the old process finish on it; new connections queue in the shared listening socket until the
   new process accepts at `bye`. Nothing is refused.
 
@@ -671,7 +680,7 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
   refuses never gets that far.
 - **Capability.** `handoff-exec-v1`, listed by the builds for macOS. Without it in both releases, the update is the restart
   of today, which unmounts: section 3.6 says when the hook does it.
-- **What P5 built** (section 6): a build node hands its S3 and OCI sockets and its cache lock over this way on SIGUSR2,
+- **What P5 built** (section 6): a cache node hands its S3 and OCI sockets and its cache lock over this way on SIGUSR2,
   and the NFS front's part is built and tested (`Running::hand_to_image`, `Running::start_handed` in
   `server/treefs/nfs/run.rs`: the drain of the owed replies, the hold, the `nfs` and `control` lines). The start of the
   one process on macOS serves the file system by that front and adds its part to the offer
@@ -926,7 +935,7 @@ a phase can be written in parallel; "needs" says which must merge first.
 
 | PR | What | Lands on (interface) | Needs | Tests (each asserts the behaviour it is named for) |
 |---|---|---|---|---|
-| P1 | The `fs` interface type: params into `FsSettings`, the rules of 1.2, `--check-config`, docs `configuration.md` | `FsSettings` (exists, `treefs/config.rs`); `Interfaces` gains `fs: Option<FsSettings>` | none | `an_fs_interface_makes_the_settings_the_fs_table_made`, `an_fs_interface_outside_a_build_node_is_refused`, `a_second_fs_interface_is_refused`, `an_fs_param_this_release_lacks_is_refused`, `fill_socket_cache_path_and_handoff_socket_are_refused_as_fs_params`, `a_provider_mountpoint_left_out_is_the_fs_mountpoint`, `a_provider_mountpoint_other_than_the_fs_one_is_refused`, `a_put_stage_off_the_cache_volume_is_refused`, `a_runtime_dir_inside_the_local_cache_is_refused`, `a_control_socket_equal_to_the_handoff_socket_is_refused`, `a_file_of_today_without_an_fs_interface_loads_as_today` |
+| P1 | The `fs` interface type: params into `FsSettings`, the rules of 1.2, `--check-config`, docs `configuration.md` | `FsSettings` (exists, `treefs/config.rs`); `Interfaces` gains `fs: Option<FsSettings>` | none | `an_fs_interface_makes_the_settings_the_fs_table_made`, `an_fs_interface_outside_a_cache_node_is_refused`, `a_second_fs_interface_is_refused`, `an_fs_param_this_release_lacks_is_refused`, `fill_socket_cache_path_and_handoff_socket_are_refused_as_fs_params`, `a_provider_mountpoint_left_out_is_the_fs_mountpoint`, `a_provider_mountpoint_other_than_the_fs_one_is_refused`, `a_put_stage_off_the_cache_volume_is_refused`, `a_runtime_dir_inside_the_local_cache_is_refused`, `a_control_socket_equal_to_the_handoff_socket_is_refused`, `a_file_of_today_without_an_fs_interface_loads_as_today` |
 | P1b | `owner = { subids_of, id }` | `params.owner` | P1 | `the_owner_is_the_first_range_of_at_least_65536_plus_the_id`, `a_user_without_such_a_range_is_refused_by_name`, `ids_past_4294967294_are_refused`, `a_range_named_by_uid_is_found` (all over a fixture file, no host file: T12) |
 | P2 | The core calls the cache and the tree store (1.5): the core holds `InProcess` and calls it, and no trait stands between them (built by komira-ai/tierstore#523, with the removal of the fill socket) | the calls of 1.5 (exist) | none | each core test run over a real cache; `a_fill_waits_for_the_write_role_then_fills`, `a_fill_still_read_only_after_fetch_timeout_fails_with_eio`, `a_put_reads_the_staged_file_once_and_stores_it`, `the_reports_reach_the_cache_without_a_queue` |
 | P3 | The one process starts and stops the `fs` interface: the order of 2.3, the stop order of 3.5 | `serve_front` (exists) | P1, P2 | `a_start_takes_before_it_adopts_and_adopts_before_it_mounts`, `a_fresh_start_finds_a_dead_mount_in_mountinfo_without_touching_it`, `a_start_in_m_with_a_live_old_fs_process_takes_from_it_and_never_detaches`, `a_switch_start_connects_to_both_old_processes_and_takes_the_mount_from_the_fs_one`, `a_running_instance_that_never_answers_fails_the_start_and_detaches_nothing`, `the_fronts_drain_before_the_mount_is_left`; farm integration target (`*_integration`, S-2): `the_mount_reaches_the_host_namespace_from_the_unit` |

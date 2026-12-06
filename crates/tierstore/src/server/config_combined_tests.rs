@@ -220,7 +220,7 @@ fn the_cache_path_is_compared_by_component_and_only_against_directory_tiers() {
 }
 
 /// Asserts that the settings of a storage node cannot hold the file of a node with a cache, and
-/// say so, and that it is not the file of a storage node or of a build node.
+/// say so, and that it is not the file of a storage node or of a cache node.
 #[test]
 fn a_combined_file_is_not_the_settings_of_a_storage_node() {
     let why = from_text(&text(), DEFAULTS).unwrap_err().to_string();

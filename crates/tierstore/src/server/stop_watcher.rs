@@ -1,5 +1,5 @@
 //! The task that carries a stop signal to the fronts of a node: the same three steps for every
-//! start (the storage node's, the build node's and, where there is one, the combined node's).
+//! start (the storage node's, the cache node's and, where there is one, the combined node's).
 
 use std::future::Future;
 use std::sync::Arc;

@@ -118,7 +118,7 @@ fn the_design_marks_the_redirect_sections_superseded() {
 /// Asserts that the build lists `handover-v1`, the capability the hook's `prepare` step looks for
 /// and the one it looks for besides when the configuration has `[local_cache]`, and that the page
 /// names both with the two configuration keys of the hand-off, no longer says the binary lacks it
-/// and no longer says a build node cannot hand off. It would catch a build whose name for a
+/// and no longer says a cache node cannot hand off. It would catch a build whose name for a
 /// capability is not the one the hook reads, and a page telling an operator that every update of
 /// a cache shape is a restart.
 #[test]

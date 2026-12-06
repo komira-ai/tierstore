@@ -151,7 +151,7 @@ closed! {
 closed! {
     /// Why a read waited for cells (5.1, 4.5, 4.6).
     ReadWaitCause = "cause" {
-        /// The job launched before Prepare was done, and the read started a demand fetch.
+        /// The reader started before Prepare was done, and the read started a demand fetch.
         LaunchBeforePrepare = "launch_before_prepare",
         /// The cells' part was already being fetched.
         InFlight = "in_flight",
@@ -178,7 +178,7 @@ closed! {
 }
 
 closed! {
-    /// Whether the first read of a cell in a job's session found it `present` (6.1, 17.3).
+    /// Whether the first read of a cell in a client's session found it `present` (6.1, 17.3).
     Ready = "ready" {
         /// The cell was `present`: Prepare had fetched it.
         Yes = "yes",
@@ -341,9 +341,9 @@ impl From<Refusal> for ListRefusal {
 closed! {
     /// When the fill of a pack was found lost (4.6).
     PackLostPhase = "phase" {
-        /// Before any job held the tree (Prepare, or the first `LOCATE`).
+        /// Before any client held the tree (Prepare, or the first `LOCATE`).
         BeforeJob = "before_job",
-        /// While a job held the tree: its holders are failed with `tree-lost`.
+        /// While a client held the tree: its holders are failed with `tree-lost`.
         MidJob = "mid_job",
     }
 }
@@ -653,7 +653,7 @@ impl LabelValue for Drive503 {
     }
 }
 
-/// A disk of the per-disk gauges (`r_await`, `aqu_sz`, `util`): the cache device of a build node,
+/// A disk of the per-disk gauges (`r_await`, `aqu_sz`, `util`): the cache device of a cache node,
 /// or a drive (a hard drive or the hot device) of a storage node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Disk {

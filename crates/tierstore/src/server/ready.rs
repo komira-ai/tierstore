@@ -1,6 +1,6 @@
 //! What the probes and the tests read of a [`Server`]: whether it is ready, its counts (moved here
 //! unchanged from `server/mod.rs`), and its ready check: what else `/readyz` asks before it says
-//! 200, and its answer before the drain, 200 with `ready` (and a build node's cache mode,
+//! 200, and its answer before the drain, 200 with `ready` (and a cache node's cache mode,
 //! `Server::ready_text` in `server/mod.rs`) or 503 with the reason the check gives.
 
 use std::sync::Arc;
