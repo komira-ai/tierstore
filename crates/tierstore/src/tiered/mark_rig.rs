@@ -1,8 +1,7 @@
 //! A proxy with a marks bucket over memory tiers, for the tests of the reads and listings that read
-//! markers: the hot tier is a memory backend behind a fault injector, and the cold tier and the
-//! marks bucket are one behind a gate and then a fault injector, so a test counts the calls of a
-//! tier (the injector is the outer layer, which counts a call once, whatever calls the gate passes
-//! on) and holds a call of the cold tier or of the marks bucket.
+//! markers: the hot tier, the cold tier and the marks bucket are each a memory backend behind a gate
+//! and then a fault injector, so a test counts the calls of a tier (the injector is the outer layer,
+//! which counts a call once, whatever calls the gate passes on) and holds a call of any of them.
 //!
 //! The format and the usage are read at every use (`format_refresh` and `usage_refresh` are zero),
 //! so a test changes the phase by writing the format object, and nothing waits for a time: the
@@ -38,6 +37,7 @@ pub(super) struct MarkRig {
     pub(super) hot_faults: Arc<FaultyBackend>,
     pub(super) cold_faults: Arc<FaultyBackend>,
     pub(super) marks_faults: Arc<FaultyBackend>,
+    pub(super) hot: Arc<GateBackend>,
     pub(super) cold: Arc<GateBackend>,
     pub(super) marks: Arc<GateBackend>,
     pub(super) sleeper: Arc<RecordingSleeper>,
@@ -57,7 +57,8 @@ impl MarkRig {
         let hot_mem = Arc::new(MemoryBackend::with_clock(clock.clone()));
         let cold_mem = Arc::new(MemoryBackend::with_clock(clock.clone()));
         let marks_mem = Arc::new(MemoryBackend::with_clock(clock.clone()));
-        let hot_faults = Arc::new(FaultyBackend::new(hot_mem.clone()));
+        let hot = Arc::new(GateBackend::new(hot_mem.clone()));
+        let hot_faults = Arc::new(FaultyBackend::new(hot.clone()));
         let cold = Arc::new(GateBackend::new(cold_mem.clone()));
         let marks = Arc::new(GateBackend::new(marks_mem.clone()));
         let cold_faults = Arc::new(FaultyBackend::new(cold.clone()));
@@ -82,6 +83,7 @@ impl MarkRig {
             hot_faults,
             cold_faults,
             marks_faults,
+            hot,
             cold,
             marks,
             sleeper,

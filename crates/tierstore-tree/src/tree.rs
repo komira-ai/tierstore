@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tierstore_fetch_api::clock::Clock;
 use tierstore_fetch_api::engine::WaitOutcome;
-use tierstore_fetch_api::ids::{ByteRange, JobId, TreeRef};
+use tierstore_fetch_api::ids::{ByteRange, ClientId, TreeRef};
 use tierstore_fetch_api::list::NodeIndex;
 use tierstore_fetch_api::page::CELL_SHIFT;
 use tierstore_metrics::FirstTouch;
@@ -23,8 +23,8 @@ use crate::read::{ReadFailure, ReadStep, Stage, Staged, Wait, Waited};
 pub struct TreeConfig {
     /// The tree's reference, which `open-pack` names.
     pub tree: TreeRef,
-    /// The job the mount serves: the waits it sends are this job's demand.
-    pub job: JobId,
+    /// The client the mount serves: the waits it sends are this client's demand.
+    pub client: ClientId,
 }
 
 /// Where a tree counts its first touches into the registry (6.1, 17.3), beside its own
@@ -98,7 +98,7 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// A tree mounted for one job: its image, its packs open through the mount protocol (a hold on
+/// A tree mounted for one client: its image, its packs open through the mount protocol (a hold on
 /// each for the mount's session, 7), and whether it is lost.
 ///
 /// Dropping it is the mount's release of the tree; the holds go with the mount client's
@@ -107,7 +107,7 @@ impl Drop for Waiting<'_> {
 pub struct Tree {
     image: Image,
     slots: Box<[Slot]>,
-    job: JobId,
+    client: ClientId,
     lost: AtomicBool,
     lost_tx: watch::Sender<bool>,
     counts: Counts,
@@ -117,7 +117,7 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// Opens `image` for `config.job`: sends `open-pack` for every pack of the tree at once and
+    /// Opens `image` for `config.client`: sends `open-pack` for every pack of the tree at once and
     /// waits for them all.
     ///
     /// # Errors
@@ -152,7 +152,7 @@ impl Tree {
         Ok(Self {
             image,
             slots: slots.into_boxed_slice(),
-            job: config.job,
+            client: config.client,
             lost: AtomicBool::new(false),
             lost_tx: watch::Sender::new(false),
             counts: Counts::default(),
@@ -353,7 +353,7 @@ impl Tree {
         self.counts.waits.fetch_add(1, Ordering::Relaxed);
         self.counts.waiting.fetch_add(1, Ordering::Relaxed);
         let _waiting = Waiting(&self.counts.waiting);
-        let ticket = slot.pack.wait(wait.range, wait.span_end, self.job);
+        let ticket = slot.pack.wait(wait.range, wait.span_end, self.client);
         let answer = tokio::select! {
             answer = ticket => answer,
             () = self.lost() => return Waited::Lost,

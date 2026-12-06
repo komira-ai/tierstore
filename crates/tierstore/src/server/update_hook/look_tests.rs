@@ -159,7 +159,7 @@ fn serves_looks_until_it_answers_or_the_attempts_run_out() {
 /// Asserts that in a hand-over, where the old release answers `/readyz` and the build gauge until
 /// the new instance has opened its cache and taken the sockets, `serves` waits for the new
 /// version and not for any answer: a new instance that first answers at look 66 (a cache open of
-/// 65 s, as a build node took) serves, and one that first answers at the last of the
+/// 65 s, as a cache node took) serves, and one that first answers at the last of the
 /// READY_ATTEMPTS looks still does. Catches the wait that ended at the old release's `/readyz`
 /// and left the start only the 60 looks of the probe, which failed such a start with
 /// `probe_failed`.
@@ -395,7 +395,7 @@ fn observed_looks_once_and_names_what_it_did_not_see() {
     );
 }
 
-/// Asserts that a verify that saw a build node still read-only is a success with
+/// Asserts that a verify that saw a cache node still read-only is a success with
 /// `promotion_pending` set and says so, and that a node that is read-write or has no cache lock
 /// is a plain success. It would catch a promotion taken for finished before the cache lock is held.
 #[test]

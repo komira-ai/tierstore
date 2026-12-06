@@ -327,12 +327,12 @@ async fn only_the_holder_of_the_lock_ingests() {
     bench.stop().await;
 }
 
-/// Asserts that a build node whose file names `local_cache.put_ingest` ingests while it serves: a
+/// Asserts that a cache node whose file names `local_cache.put_ingest` ingests while it serves: a
 /// pack committed into a job's directory under the root is stored in the node's upstream with its
 /// bytes, and its file is removed. The file is read, the node started and stopped, as the binary
 /// does.
 #[tokio::test]
-async fn a_build_node_with_the_key_ingests_while_it_serves() {
+async fn a_cache_node_with_the_key_ingests_while_it_serves() {
     let node = Node::new("ingest-node");
     let root = node.cache_dir().with_file_name("put");
     let dir = root.join("cas/b/b1/n1");
@@ -369,7 +369,7 @@ async fn a_build_node_with_the_key_ingests_while_it_serves() {
 /// The bytes the prefix tests commit.
 const PREFIXED: &[u8] = b"committed under a configured prefix";
 
-/// Serves a build node whose file names the root `put` beside its cache and
+/// Serves a cache node whose file names the root `put` beside its cache and
 /// `local_cache.put_ingest_prefixes = [<prefixes>]`; makes, under the root, a job's directory
 /// `data/in/old` last changed at the epoch (the first scan removes it, which says the watcher is in
 /// place) and whatever `before` makes; then commits [`PREFIXED`] as `pack` in the directory `dir`
@@ -419,7 +419,7 @@ fn set_epoch(dir: &std::path::Path) {
         .unwrap();
 }
 
-/// Asserts that a build node whose file names `local_cache.put_ingest_prefixes = ["data/in/"]`
+/// Asserts that a cache node whose file names `local_cache.put_ingest_prefixes = ["data/in/"]`
 /// ingests a put directory three directories below that prefix, `data/in/x/y/z`, which is no
 /// `cas/b/<build>/<nonce>`: the pack committed there is stored as `data/in/x/y/z/pack` with its
 /// bytes, and its file is removed.
@@ -436,7 +436,7 @@ async fn a_put_directory_three_below_a_configured_prefix_is_ingested() {
     assert_eq!(got.to_vec(), PREFIXED);
 }
 
-/// Asserts that a build node whose file names `local_cache.put_ingest_prefixes = ["data/in/"]`
+/// Asserts that a cache node whose file names `local_cache.put_ingest_prefixes = ["data/in/"]`
 /// leaves alone a job's directory `cas/b/b1/n1` outside that prefix, though it holds a committed
 /// `pack` with its declaration beside it and was last changed at the epoch: nothing is stored
 /// under `cas/b/`, and the directory and both files are still there once a pack committed under

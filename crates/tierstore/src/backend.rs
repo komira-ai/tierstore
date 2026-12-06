@@ -4,12 +4,16 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+#[cfg(feature = "s3")]
+use objstore_s3::s3::{OpTimes, RequestOp};
 
 use crate::{BodyDigests, Error, PutClaim, PutKind, Sha256Put, ShortObjects};
 use crate::{StoreCopy, TreeDigest};
 
 #[path = "backend_list.rs"]
 mod list;
+#[path = "backend_open.rs"]
+mod open;
 #[path = "backend_pages.rs"]
 mod pages;
 #[path = "backend_staged.rs"]
@@ -18,6 +22,8 @@ mod staged;
 #[cfg(feature = "s3")]
 pub(crate) use list::Cursor;
 pub use list::{ListCursor, Listed, ListedPage};
+pub(crate) use open::open_by_head;
+pub use pages::{OpenUpload, UploadedPart, UploadsAfter};
 pub(crate) use pages::{part_page, upload_page};
 pub use staged::Staged;
 
@@ -32,23 +38,6 @@ pub type PartBody<'a> = BoxStream<'a, Result<Bytes, Error>>;
 /// holds one chunk at a time. A chunk that is an error ends the body: the bytes before it were
 /// not the whole of what was asked, and a reader must not take the body for complete.
 pub type ReadBody = BoxStream<'static, Result<Bytes, Error>>;
-
-/// [`Backend::open_read`] as a HEAD and a streamed read of the range the size resolves the span
-/// to: the provided implementation, and what a backend that cannot ask for the span uses.
-pub(crate) async fn open_by_head<B: Backend + ?Sized>(
-    backend: &B,
-    key: &str,
-    span: Option<Span>,
-) -> Result<Opened, Error> {
-    let meta = backend.head(key).await?;
-    let window = Window::of(span, meta.size);
-    let body = match window {
-        Window::Whole => backend.get_stream(key, None).await?,
-        Window::Part(range) => backend.get_stream(key, Some(range)).await?,
-        Window::Unsatisfiable => futures::stream::empty().boxed(),
-    };
-    Ok(Opened { meta, window, body })
-}
 
 /// The error of a multipart call that a backend does not override.
 fn not_supported(call: &str) -> Error {
@@ -259,39 +248,6 @@ impl Meta {
     }
 }
 
-/// A multipart upload that was started and is neither completed nor aborted, as
-/// [`Backend::list_uploads`] lists it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct OpenUpload {
-    /// The key of the object the upload is for.
-    pub key: String,
-    /// The id of the upload, which names it in the calls of [`Backend::upload_part`],
-    /// [`Backend::complete_upload`] and [`Backend::abort_upload`].
-    pub id: String,
-    /// When the upload was started, in milliseconds since the Unix epoch, as the backend's
-    /// clock counts them (as for [`Meta::modified`]).
-    pub initiated: u64,
-}
-
-/// A part stored in an open upload, as [`Backend::list_parts`] lists it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct UploadedPart {
-    /// The number of the part, from 1.
-    pub number: u32,
-    /// The content tag of the part, as [`Backend::upload_part`] gave it (the tag a completion
-    /// names).
-    pub tag: String,
-    /// The size of the part in bytes.
-    pub size: u64,
-    /// When the part was stored, in milliseconds since the Unix epoch, as the backend's clock
-    /// counts them (as for [`Meta::modified`]).
-    pub modified: u64,
-}
-
-/// Where a page of [`Backend::list_uploads`] starts: after this key and, if there is one, this
-/// upload id, which is the last upload of the page before.
-pub type UploadsAfter<'a> = (&'a str, Option<&'a str>);
-
 /// An S3-compatible object store with the calls this crate needs, and no more.
 ///
 /// Objects are immutable: a key is written once. The exception is the few small objects that
@@ -327,6 +283,14 @@ pub trait Backend: Send + Sync {
     /// was taken in (`true` for [`Proxy`](crate::Proxy)); `false`, the default, by `If-None-Match`.
     fn refuses_held_key_after_body(&self) -> bool {
         false
+    }
+
+    /// The times of the requests of `op` the backend has sent to its store so far: those of the
+    /// S3 client of a store over S3; none, the default, for a backend that sends no requests.
+    /// With the feature `s3` alone, which brings the S3 client and its operations.
+    #[cfg(feature = "s3")]
+    fn request_times(&self, _op: RequestOp) -> OpTimes {
+        OpTimes::default()
     }
 
     /// Writes an object, only if the key does not exist (`If-None-Match: *`).
@@ -678,6 +642,13 @@ pub trait Backend: Send + Sync {
     /// the call.
     fn same_version(&self, a: &Meta, b: &Meta) -> bool {
         a.same_content(b)
+    }
+
+    /// Whether a tag of 32 hex digits is the MD5 of the bytes, as S3 makes it of an object put in
+    /// one piece (`true`, the default); `false` where it is not (an S3 Express One Zone directory
+    /// bucket's tags are random), and a cache's copy of a read is then kept without that check.
+    fn tags_are_md5(&self) -> bool {
+        true
     }
 
     /// Opens a read in one call: the object's [`Meta`] and the bytes of `span` of it (all of it

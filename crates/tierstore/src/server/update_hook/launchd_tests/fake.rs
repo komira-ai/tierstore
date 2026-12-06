@@ -497,7 +497,7 @@ impl Fake {
         self.w.borrow_mut().hangs = if at_signal { 1 } else { 2 };
     }
 
-    /// Whether the job answers `/readyz` as a build node that has not taken the cache lock.
+    /// Whether the job answers `/readyz` as a cache node that has not taken the cache lock.
     pub fn set_read_only(&self, read_only: bool) {
         self.w.borrow_mut().read_only = read_only;
     }

@@ -17,7 +17,7 @@ pub struct Topology {
     pub cold_drives: u32,
     /// The hot devices (an NVMe, or the SSD partition of a combined node), one per storage node.
     pub hot_devices: u32,
-    /// `N`: the clients that share the storage tier (the build nodes, or every combined node).
+    /// `N`: the clients that share the storage tier (the cache nodes, or every combined node).
     pub clients: u32,
     /// `s*`: the streams each hard drive admits at once (`drive.streams`, 10.7).
     pub drive_streams: u32,
@@ -55,7 +55,7 @@ pub struct BudgetConfig {
     /// A drive counts as "with traffic" for the node and client levels while its last answer is
     /// at most this old (one baseline span).
     pub traffic_ms: u64,
-    /// The jobscheduler's hint of active clients is used while it is at most this old (4.3:
+    /// The hint of active clients a scheduler sends is used while it is at most this old (4.3:
     /// 10 s); older or missing, the budget uses `N`.
     pub hint_max_age_ms: u64,
     /// The smallest baseline of a first-byte or queue-wait signal, in milliseconds: an idle

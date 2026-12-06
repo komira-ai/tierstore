@@ -1,4 +1,4 @@
-//! The `fs` interface of the one process: a build node's start that gets the mount (taken, adopted
+//! The `fs` interface of the one process: a cache node's start that gets the mount (taken, adopted
 //! or made, in that order) before the sockets of its fronts, and a stop that leaves it after they
 //! drain. Over a stand-in for the kernel's end of `/dev/fuse` (`fakedev.rs`), and over a real
 //! mount where one can be made.
@@ -39,7 +39,7 @@ use crate::{Backend, ByteRange, Error as StoreError, Listed, MemoryBackend, Meta
 /// The connection number the tests' tables of mounts give the mount.
 const CONNECTION: &str = "77";
 
-/// A build node whose file has an `fs` interface, in a scratch directory.
+/// A cache node whose file has an `fs` interface, in a scratch directory.
 struct FsNode {
     node: Node,
     dir: TestDir,
@@ -162,7 +162,7 @@ struct Started {
     ended: JoinHandle<Result<Drained, Error>>,
 }
 
-/// Starts a build node with `settings` over `upstream`, with `system`.
+/// Starts a cache node with `settings` over `upstream`, with `system`.
 fn start(settings: CacheSettings, upstream: Arc<dyn Backend>, system: OnSystem) -> Started {
     let (stop, stopped) = oneshot::channel::<()>();
     let (told, bound) = oneshot::channel::<Addresses>();
@@ -178,7 +178,7 @@ fn start(settings: CacheSettings, upstream: Arc<dyn Backend>, system: OnSystem) 
     Started { bound, stop, ended }
 }
 
-/// Starts a build node with `settings`, whose file has an `fs` interface, over `upstream`, on
+/// Starts a cache node with `settings`, whose file has an `fs` interface, over `upstream`, on
 /// `platform`.
 fn start_on(settings: CacheSettings, upstream: Arc<dyn Backend>, platform: Platform) -> Started {
     let system = OnSystem {
@@ -582,11 +582,11 @@ async fn a_mount_whose_requests_stay_unanswered_stops_the_node_in_failure() {
     told(&manager, &["READY=1", "FDSTOREREMOVE=1\nFDNAME=fuse"]);
 }
 
-/// Asserts that a build node whose file has no `fs` interface mounts nothing and tells the service
+/// Asserts that a cache node whose file has no `fs` interface mounts nothing and tells the service
 /// manager it is ready once its fronts serve; and that a manager that cannot be told is said on
 /// stderr and the node serves all the same. On one thread, which the capture of stderr is for.
 #[tokio::test]
-async fn a_build_node_says_ready_to_its_service_manager_with_or_without_a_mount() {
+async fn a_cache_node_says_ready_to_its_service_manager_with_or_without_a_mount() {
     let node = FsNode::new("tsfs-one-ready");
     let settings = settings_from_text(&node.node.text("", ""), QUICK)
         .unwrap()

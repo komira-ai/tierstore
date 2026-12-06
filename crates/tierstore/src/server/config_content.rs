@@ -1,6 +1,6 @@
 //! `[content_addressed]`: the folder of the objects tierstore names by the hash of their bytes, and
 //! the hash (`crate::ContentAddressed`). Every shape of node takes the table and refuses a bad one;
-//! the nodes with a cache (a build node, a storage node with a cache) use it: their cache, mount
+//! the nodes with a cache (a cache node, a storage node with a cache) use it: their cache, mount
 //! provider and file system read manifests and files from the folder.
 //!
 //! ```toml

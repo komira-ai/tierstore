@@ -1,0 +1,320 @@
+//! The keys of the levels of acknowledgement in the configuration file: `ack`, `writers` and
+//! `order` of a `[[policy]]` (the table of legal combinations), `local_cache.upstream_level` and
+//! `[local_cache.outbox]`, in each of the four shapes of the file.
+
+use crate::server::config::settings_from_text;
+use crate::server::config_testing::{DEFAULTS, MINIMAL};
+use crate::server::config_unknown::unknown_key_warnings;
+
+/// A cache node's file that writes through, with a policy that keeps `cas/` (`policy[0]`).
+const BUILD: &str = r#"
+[[interface]]
+type   = "s3"
+params = { addresses = ["127.0.0.1:0"] }
+
+[server]
+proxy_id        = "c1"
+bucket          = "tier-bucket"
+access_key_file = "key"
+
+[local_cache]
+path          = "/c"
+budget        = 1000
+write_through = true
+
+[cold_store]
+kind = "memory"
+
+[[policy]]
+prefix = "cas/"
+cache  = true
+"#;
+
+/// The four shapes, each with the index the policy appended to it gets: a cache node (A), a
+/// storage node (B), a storage node with a cache (C) and a node over the cold tier alone (D).
+fn shapes() -> [(&'static str, String, usize); 4] {
+    let combined = format!(
+        "{MINIMAL}\n[local_cache]\npath = \"/var/lib/c\"\nbudget = 1000\n\n\
+         [[policy]]\nprefix = \"cas/\"\ncache = true\n"
+    );
+    let cold = MINIMAL.replacen("[hot_store]\nkind   = \"memory\"\nbudget = 1000\n", "", 1);
+    assert_ne!(cold, MINIMAL);
+    [
+        ("cache node", BUILD.to_owned(), 1),
+        ("storage node", MINIMAL.to_owned(), 0),
+        ("storage node with a cache", combined, 1),
+        ("cold tier alone", cold, 0),
+    ]
+}
+
+/// `text` with a `[[policy]]` of the prefix `tables/` and the keys `keys` appended.
+fn with_policy(text: &str, keys: &str) -> String {
+    format!("{text}\n[[policy]]\nprefix = \"tables/\"\n{keys}\n")
+}
+
+/// `text` (a file with `[local_cache]`) with `keys` added to that table.
+fn with_cache_keys(text: &str, keys: &str) -> String {
+    assert!(text.contains("[local_cache]\n"), "{text}");
+    text.replacen("[local_cache]\n", &format!("[local_cache]\n{keys}\n"), 1)
+}
+
+/// `text` with the table `[local_cache.outbox]` of `keys` appended.
+fn with_outbox(text: &str, keys: &str) -> String {
+    format!("{text}\n[local_cache.outbox]\n{keys}\n")
+}
+
+/// The message of the refusal of `text`.
+fn refusal(text: &str) -> String {
+    settings_from_text(text, DEFAULTS).unwrap_err().to_string()
+}
+
+/// Whether `text` loads.
+fn loads(text: &str) -> Result<(), String> {
+    settings_from_text(text, DEFAULTS)
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+/// The settings of the cache of a cache node's file, as their debug text: the fields a test reads.
+fn cache_settings(text: &str) -> String {
+    let settings = settings_from_text(text, DEFAULTS).unwrap();
+    format!("{:?}", settings.into_cache().unwrap().cache)
+}
+
+/// Asserts the rows of the table of legal combinations that refuse a policy, in every shape:
+/// `ack = "page"` or `"disk"` with no `writers` is refused naming the policy's `ack` (a write
+/// answered before the upstream has it needs a prefix one node owns), and a `writers` of any value
+/// but `"node"` (the removed `digest` and `interchangeable` among them) is refused naming the
+/// policy's `writers`.
+#[test]
+fn a_write_behind_policy_without_writers_node_is_refused_at_load() {
+    for (shape, text, at) in shapes() {
+        for level in ["page", "disk"] {
+            let why = refusal(&with_policy(&text, &format!("ack = \"{level}\"")));
+            assert_eq!(
+                why,
+                format!(
+                    "policy[{at}].ack: \"{level}\" is answered before the upstream has the write, which only a prefix one node owns may be: it needs writers = \"node\""
+                ),
+                "{shape}"
+            );
+        }
+        for writers in ["digest", "interchangeable", "nodes", "Node", ""] {
+            for ack in ["", "ack = \"page\"", "ack = \"hot\""] {
+                let keys = format!("writers = \"{writers}\"\n{ack}");
+                let why = refusal(&with_policy(&text, &keys));
+                assert_eq!(
+                    why,
+                    format!(
+                        "policy[{at}].writers: the one value is \"node\": the prefix is this node's alone"
+                    ),
+                    "{shape}: {writers:?} {ack:?}"
+                );
+            }
+        }
+        let why = refusal(&with_policy(&text, "writers = 1"));
+        assert!(
+            why.contains("writers: not a value this key takes"),
+            "{shape}: {why}"
+        );
+    }
+}
+
+/// Asserts that `writers = "node"`, the one value, is refused in every shape whatever the `ack`
+/// beside it, since no prefix is open to write-behind in this release: a policy may not ask for
+/// `page` or `disk` by any route, and a file that loads now has no key a later release reads as
+/// the claim of a prefix.
+#[test]
+fn writers_node_is_refused_while_no_prefix_is_open_to_write_behind() {
+    for (shape, text, at) in shapes() {
+        for ack in ["", "ack = \"page\"", "ack = \"disk\"", "ack = \"hot\""] {
+            let why = refusal(&with_policy(&text, &format!("writers = \"node\"\n{ack}")));
+            assert_eq!(
+                why,
+                format!(
+                    "policy[{at}].writers: no prefix is open to write-behind in this release: every write is sent to the upstream before it is answered; leave it out"
+                ),
+                "{shape}: {ack:?}"
+            );
+        }
+    }
+}
+
+/// Asserts which `ack` of a policy each shape takes: `hot` everywhere; `cold` only on a cache node
+/// whose `upstream_level` says its upstream is the final store, and elsewhere a refusal naming the
+/// policy's `ack` and the level the node's writes reach; and a value that is not a level is a
+/// syntax error naming the key.
+#[test]
+fn a_level_the_node_cannot_confirm_is_refused_at_load() {
+    for (shape, text, at) in shapes() {
+        assert_eq!(
+            loads(&with_policy(&text, "ack = \"hot\"")),
+            Ok(()),
+            "{shape}"
+        );
+        let why = refusal(&with_policy(&text, "ack = \"warm\""));
+        assert!(
+            why.contains("ack: not a value this key takes"),
+            "{shape}: {why}"
+        );
+        let cold = refusal(&with_policy(&text, "ack = \"cold\""));
+        let reached = if shape.starts_with("storage node with") || shape == "cache node" {
+            "\"cold\" is more than this node confirms: its writes are answered when its upstream has them, which counts as \"hot\""
+        } else {
+            "\"cold\" is more than a node without [local_cache] confirms: its writes are answered when its hot tier has them"
+        };
+        assert_eq!(cold, format!("policy[{at}].ack: {reached}"), "{shape}");
+    }
+    let final_store = with_cache_keys(BUILD, "upstream_level = \"cold\"");
+    assert_eq!(loads(&with_policy(&final_store, "ack = \"cold\"")), Ok(()));
+}
+
+/// Asserts that the levels of a cache node's file reach the settings of its cache: the level of
+/// the upstream (`Hot` when left out) and, for each policy in its order, its prefix and the level
+/// it sets, if any; and that a file without the keys has the levels a node had before them.
+#[test]
+fn the_levels_of_a_cache_node_file_reach_its_cache() {
+    let plain = cache_settings(BUILD);
+    assert!(plain.contains("upstream_level: Hot"), "{plain}");
+    assert!(plain.contains("acks: [(\"cas/\", None)]"), "{plain}");
+    let text = with_policy(
+        &with_cache_keys(BUILD, "upstream_level = \"cold\""),
+        "ack = \"cold\"\norder = \"tables\"",
+    );
+    let text = format!("{text}\n[[policy]]\nprefix = \"\"\nack = \"hot\"\n");
+    let set = cache_settings(&text);
+    assert!(set.contains("upstream_level: Cold"), "{set}");
+    let acks = "acks: [(\"cas/\", None), (\"tables/\", Some(Cold)), (\"\", Some(Hot))]";
+    assert!(set.contains(acks), "{set}");
+    let hot = cache_settings(&with_cache_keys(BUILD, "upstream_level = \"hot\""));
+    assert_eq!(hot, plain);
+}
+
+/// Asserts that `local_cache.upstream_level` is `hot` or `cold`: `page` and `disk` are refused,
+/// naming the key, and a value that is not a level is a syntax error naming it; and that a storage
+/// node with a cache, whose upstream is its own proxy, refuses `cold` and takes `hot`.
+#[test]
+fn the_upstream_level_is_hot_or_cold() {
+    for level in ["page", "disk"] {
+        let why = refusal(&with_cache_keys(
+            BUILD,
+            &format!("upstream_level = \"{level}\""),
+        ));
+        assert_eq!(
+            why,
+            "local_cache.upstream_level: the upstream is a store: \"hot\" or \"cold\""
+        );
+    }
+    let why = refusal(&with_cache_keys(BUILD, "upstream_level = \"warm\""));
+    assert!(
+        why.contains("upstream_level: not a value this key takes"),
+        "{why}"
+    );
+    let (_, combined, _) = shapes()[2].clone();
+    let why = refusal(&with_cache_keys(&combined, "upstream_level = \"cold\""));
+    assert_eq!(
+        why,
+        "local_cache.upstream_level: the upstream of this cache is the node's own proxy, which answers when its hot tier has a write: leave it out or give \"hot\""
+    );
+    assert_eq!(
+        loads(&with_cache_keys(&combined, "upstream_level = \"hot\"")),
+        Ok(())
+    );
+}
+
+/// Asserts that `order` names a group: alone (a policy with no level of its own) or beside an
+/// `ack`, in every shape, and that an empty name is refused naming the policy's `order`.
+#[test]
+fn an_order_names_a_group_and_may_not_be_empty() {
+    for (shape, text, at) in shapes() {
+        for keys in ["order = \"lance\"", "order = \"lance\"\nack = \"hot\""] {
+            assert_eq!(loads(&with_policy(&text, keys)), Ok(()), "{shape}: {keys}");
+        }
+        let why = refusal(&with_policy(&text, "order = \"\""));
+        assert_eq!(
+            why,
+            format!("policy[{at}].order: it names an order group: give a name"),
+            "{shape}"
+        );
+    }
+}
+
+/// Asserts what `[local_cache.outbox]` needs: `write_through = true` (a cache node that does not
+/// take writes is refused naming the table; a storage node with a cache takes writes whether or
+/// not it says so), a `path` and a `budget`, a budget above zero, and an absolute path that is not
+/// the cache directory, inside it or around it; and that a table with all of them loads, as it
+/// does beside a cache directory given relative to where the node starts, which it cannot be
+/// compared with.
+#[test]
+fn an_outbox_needs_write_through_a_path_apart_from_the_cache_and_a_budget() {
+    let good = "path = \"/o\"\nbudget = \"1GiB\"";
+    assert_eq!(loads(&with_outbox(BUILD, good)), Ok(()));
+    let reading = BUILD.replacen("write_through = true\n", "", 1);
+    for text in [
+        reading.clone(),
+        reading.replacen(
+            "[local_cache]\n",
+            "[local_cache]\nwrite_through = false\n",
+            1,
+        ),
+    ] {
+        let why = refusal(&with_outbox(&text, good));
+        assert_eq!(
+            why,
+            "local_cache.outbox: a node writes behind only the writes it takes: it needs write_through = true"
+        );
+    }
+    let (_, combined, _) = shapes()[2].clone();
+    assert_eq!(loads(&with_outbox(&combined, good)), Ok(()));
+    let cases = [
+        ("budget = 10", "local_cache.outbox.path: it is needed"),
+        ("path = \"/o\"", "local_cache.outbox.budget: it is needed"),
+        (
+            "path = \"/o\"\nbudget = 0",
+            "local_cache.outbox.budget: 0 is not between 1 and 18446744073709551615",
+        ),
+        (
+            "path = \"outbox\"\nbudget = 10",
+            "local_cache.outbox.path: must be an absolute path",
+        ),
+    ];
+    for (keys, wanted) in cases {
+        assert_eq!(refusal(&with_outbox(BUILD, keys)), wanted, "{keys}");
+    }
+    let overlap = "local_cache.outbox.path: must not be the cache directory, inside it or around it: the outbox has a directory of its own";
+    for path in ["/c", "/c/outbox", "/c/./", "/", "/x/../c/o"] {
+        let keys = format!("path = \"{path}\"\nbudget = 10");
+        assert_eq!(refusal(&with_outbox(BUILD, &keys)), overlap, "{path}");
+    }
+    let beside = "path = \"/cache-outbox\"\nbudget = 10";
+    assert_eq!(loads(&with_outbox(BUILD, beside)), Ok(()));
+    // A cache node may name its cache directory relative to where it starts, which no absolute
+    // outbox path can be compared with: the table is taken, even with the path the cache would
+    // have from the root.
+    let relative = BUILD.replacen("path          = \"/c\"", "path          = \"c\"", 1);
+    assert_ne!(relative, BUILD);
+    for outbox in [good, "path = \"/c\"\nbudget = 10"] {
+        assert_eq!(loads(&with_outbox(&relative, outbox)), Ok(()), "{outbox}");
+    }
+}
+
+/// Asserts the warnings of a file with the new keys: this release knows `ack`, `writers` and
+/// `order` of a policy, `upstream_level` and the table `[local_cache.outbox]` with its `path` and
+/// `budget`, and names a key of that table it does not know by its table, once.
+#[test]
+fn a_key_of_the_outbox_this_release_does_not_know_is_named_by_its_table() {
+    let text = with_policy(
+        &with_outbox(
+            &with_cache_keys(BUILD, "upstream_level = \"hot\""),
+            "path = \"/o\"\nbudget = 10\nlanes = 16",
+        ),
+        "ack = \"hot\"\norder = \"tables\"\nwriters = \"node\"",
+    );
+    let table: toml::Table = toml::from_str(&text).unwrap();
+    assert_eq!(
+        unknown_key_warnings(&table),
+        [
+            "tierstore: config key local_cache.outbox.lanes is not known to this release and is ignored"
+        ]
+    );
+}

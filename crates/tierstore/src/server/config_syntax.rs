@@ -39,6 +39,8 @@ const LOCAL_CACHE_KEYS: &[&str] = &[
     "keep_wait",
     "keep_deadline",
     "write_through",
+    "upstream_level",
+    "outbox",
     "whole_fill_limit",
     "pin_limit",
     "scrub_rate",
@@ -65,7 +67,7 @@ const LOCAL_CACHE_KEYS: &[&str] = &[
 fn known_key(key: &str) -> bool {
     matches!(
         key,
-        "prefix" | "cache" | "type" | "params" | "port" | "addresses"
+        "prefix" | "cache" | "ack" | "writers" | "order" | "type" | "params" | "port" | "addresses"
     ) || LOCAL_CACHE_KEYS.contains(&key)
         || KEYS
             .iter()

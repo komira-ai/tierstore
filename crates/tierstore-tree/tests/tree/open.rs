@@ -8,15 +8,15 @@
 //! Catches: an open that returns a tree with a pack missing; an error that names the wrong pack.
 
 use crate::support::{Events, VecStage, empty, find, small_tree};
-use tierstore_fetch_api::ids::{JobId, TreeRef};
+use tierstore_fetch_api::ids::{ClientId, TreeRef};
 use tierstore_mount_client::ClientError;
-use tierstore_tree::testing::{JOB, Rig};
+use tierstore_tree::testing::{CLIENT, Rig};
 use tierstore_tree::{ImageOptions, Tree, TreeConfig, TreeError};
 
 fn config(tree: &str) -> TreeConfig {
     TreeConfig {
         tree: TreeRef(tree.into()),
-        job: JobId(JOB.0),
+        client: ClientId(CLIENT.0),
     }
 }
 

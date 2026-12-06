@@ -1,5 +1,5 @@
 //! `local_cache.put_ingest` and `local_cache.put_ingest_prefixes`: the root of the put ingest of a
-//! build node (see [`put_ingest`](super)), the directory under which the jobs of a Mac commit their
+//! cache node (see [`put_ingest`](super)), the directory under which the jobs of a Mac commit their
 //! objects into plain directories, and the key prefixes those directories are under. Left out, the
 //! node ingests nothing.
 //!
@@ -28,7 +28,7 @@ const PREFIXES_KEY: &str = "local_cache.put_ingest_prefixes";
 /// that was the only one the ingest took before `local_cache.put_ingest_prefixes` existed.
 pub(in crate::server) const DEFAULT_PREFIXES: [&str; 1] = ["cas/b/"];
 
-/// What the put ingest of a build node runs with.
+/// What the put ingest of a cache node runs with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::server) struct PutIngestConfig {
     /// The root, normalised.
@@ -92,7 +92,7 @@ fn check_apart(root: &Path, cache: &Path) -> Result<(), ConfigError> {
 /// # Errors
 /// The first key given.
 pub(in crate::server) fn refuse_put_ingest(table: &LocalCacheTable) -> Result<(), ConfigError> {
-    let why = "only a build node ingests put directories";
+    let why = "only a cache node ingests put directories";
     refuse(
         "local_cache",
         why,

@@ -1,8 +1,9 @@
 //! What a case asks of the node under test and of its upstream: the agent's three calls, a read of
-//! a tree through the mount, what the node shows from outside (its placements on disk, its
-//! resident memory, its queue gauges, whether it runs), and what the rig does to it (writes trees
-//! into the upstream, stalls or fails the upstream, kills and starts the node again, fills its
-//! disk), with the rig's clock. [`Live`](crate::live::Live) is the rig of a running node; the
+//! a tree through the mount, files of the mount held open, a stand-in job run in it as a farm job's
+//! process, what the node shows from outside (its placements on disk, its resident memory, its
+//! queue gauges, whether it runs, the requests it sent upstream), and what the rig does to it
+//! (writes trees into the upstream, stalls or fails the upstream, kills and starts the node again,
+//! fills its disk), with the rig's clock. [`Live`](crate::live::Live) is the rig of a running node; the
 //! cases' tests have a rig of their own, whose clock moves when a case pauses.
 
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::time::Duration;
 use objstore_s3::s3::fake::Serving;
 use tierstore_trees_api::provider::v1::Source;
 
+use crate::job::{Job, Seen};
 use crate::metrics::Gauges;
 use crate::provider::Refusal;
 use crate::tree::{Tree, TreeFault};
@@ -99,6 +101,28 @@ pub trait Rig {
     /// The node's queue gauges.
     async fn gauges(&mut self) -> Result<Gauges, String>;
 
+    /// The directory the node's mount is at: the root of every directory a Mount answers and of
+    /// the put directory.
+    fn mountpoint(&self) -> PathBuf;
+
+    /// Runs `job` as a farm job's process, uid 1000 of its container ([`crate::job`]): what it
+    /// saw.
+    ///
+    /// # Errors
+    /// Text: the job could not be run, or printed no report.
+    async fn job(&mut self, job: &Job) -> Result<Seen, String>;
+
+    /// Opens the first file of `tree` at `at` and holds it open, as a job's process holds its
+    /// input, until [`Rig::let_go`].
+    fn hold(&mut self, at: &Path, tree: &Tree) -> Result<(), String>;
+
+    /// Reads each held file again from its start through the descriptor held: one line for each
+    /// whose bytes are not its own or that cannot be read, none when every one read as itself.
+    async fn read_held(&mut self) -> Vec<String>;
+
+    /// Closes every held file.
+    fn let_go(&mut self);
+
     /// Writes `tree` into the upstream.
     async fn put(&mut self, tree: &Tree) -> Result<(), String>;
 
@@ -107,6 +131,9 @@ pub trait Rig {
 
     /// The requests a stall of the upstream has held so far.
     async fn stalled(&mut self) -> Result<u64, String>;
+
+    /// The requests the upstream has had that name the object `key`, of every method.
+    async fn requests_of(&mut self, key: &str) -> Result<u64, String>;
 
     /// Kills the node (SIGKILL) and starts it again on the same files.
     async fn restart(&mut self) -> Result<(), String>;
@@ -118,6 +145,24 @@ pub trait Rig {
     /// # Errors
     /// Text: the switch could not be made, or no instance it started came up.
     async fn switch(&mut self, how: Switch) -> Result<String, String>;
+
+    /// Begins the hand-over of [`Switch::HandOver`] and returns while it runs: the other
+    /// instance started beside the live one, and what came of its start, in words. The case reads
+    /// and asks meanwhile, and looks for its end with [`Rig::hand_over_ended`].
+    ///
+    /// # Errors
+    /// Text: the other instance runs already, or did not come up.
+    async fn begin_hand_over(&mut self) -> Result<String, String>;
+
+    /// The end of the hand-over [`Rig::begin_hand_over`] began: none while the live instance still
+    /// runs within the rig's wait for its exit; then what came of it, in words, or why it failed
+    /// (the live instance did not exit by itself with status 0 within the wait, or the new one's
+    /// provider socket took no connection).
+    async fn hand_over_ended(&mut self) -> Option<Result<String, String>>;
+
+    /// Whether a connection to the node's provider socket is taken now: a socket file is at its
+    /// path and a process listens on it.
+    fn socket_listens(&mut self) -> bool;
 
     /// The letters of the instances that run (`a`, `b`), in order.
     fn running(&mut self) -> Vec<char>;
