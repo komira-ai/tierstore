@@ -118,7 +118,7 @@ endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore-cache/upstream-read.key"
 
 [[policy]]
-prefix = "cas/b/"
+prefix = "data/"
 cache  = true
 
 [content_addressed]
@@ -162,7 +162,7 @@ path   = "/var/lib/tierstore-cache"
 budget = "40GiB"
 
 [[policy]]
-prefix = "cas/b/"
+prefix = "data/"
 cache  = true
 
 [content_addressed]
@@ -280,21 +280,21 @@ owner        = "1000:1000"
 
 [server]
 proxy_id        = "c1"
-bucket          = "cas"
+bucket          = "tierstore"
 access_key_file = "/etc/tierstore/access.key"
 
 [local_cache]
-path   = "/var/lib/tierstore-cache/cas"
+path   = "/var/lib/tierstore-cache"
 budget = "185GiB"
 
 [cold_store]
 kind             = "s3"
-bucket           = "cas"
+bucket           = "tierstore"
 endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore/cold.credentials"
 
 [[policy]]
-prefix = "cas/"
+prefix = "data/"
 cache  = true
 ```
 
@@ -617,7 +617,7 @@ The put directory, `<mountpoint>/put/` (Linux), the `params.put` of the entry: a
 | Key | Type, default | What |
 |---|---|---|
 | `fs.put.enabled` | `true` or `false`, `false` | whether `put/` is served |
-| `fs.put.prefixes` | list of key prefixes, required when enabled | the prefixes a job may write under, each names joined by `/` and ending in `/` (`["cas/b/"]`), none under a prefix the proxy keeps for itself (`_journal/`, `_tiering/`, `_entries/`). A directory at or under one exists as soon as it is named, and takes files; `put/` and the directories that lead to a prefix take none and are never listed. A name holds no white space or control character |
+| `fs.put.prefixes` | list of key prefixes, required when enabled | the prefixes a job may write under, each names joined by `/` and ending in `/` (`["data/outputs/"]`), none under a prefix the proxy keeps for itself (`_journal/`, `_tiering/`, `_entries/`). A directory at or under one exists as soon as it is named, and takes files; `put/` and the directories that lead to a prefix take none and are never listed. A name holds no white space or control character |
 | `fs.put.stage_dir` | path, required when enabled (absolute) | where the bytes are staged, with the journal of what is staged; on the volume of `local_cache.path` (checked at the start), made with mode 0700 if it is not there |
 | `fs.put.max_object_bytes` | bytes (at least 1), no limit | the most bytes of one file; a write past it is `EFBIG` |
 | `fs.put.max_dir_bytes` | bytes (at least 1), no limit | the most staged bytes of one directory; a write past it is `EDQUOT` |
@@ -640,26 +640,26 @@ owner = "1000:1000"
 
 [interface.params.put]
 enabled = true
-prefixes = ["cas/b/"]
-stage_dir = "/var/lib/tierstore-cache/cas/put-stage"
+prefixes = ["data/outputs/"]
+stage_dir = "/var/lib/tierstore-cache/put-stage"
 
 [server]
 proxy_id        = "c1"
-bucket          = "cas"
+bucket          = "tierstore"
 access_key_file = "/etc/tierstore/access.key"
 
 [local_cache]
-path   = "/var/lib/tierstore-cache/cas"
+path   = "/var/lib/tierstore-cache"
 budget = "185GiB"
 
 [cold_store]
 kind             = "s3"
-bucket           = "cas"
+bucket           = "tierstore"
 endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore/cold.credentials"
 
 [[policy]]
-prefix = "cas/"
+prefix = "data/"
 cache  = true
 ```
 

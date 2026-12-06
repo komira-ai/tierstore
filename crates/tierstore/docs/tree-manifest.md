@@ -12,7 +12,7 @@ A manifest is a JSON object:
 {"v":1,"children":[
   {"name":"bin","kind":"dir","sha256":"<64 hex of the child manifest>","size":812},
   {"name":"cc","kind":"file","exec":true,"sha256":"<64 hex>","size":1048576,
-   "source":{"key":"cas/d/n7/b2/0000000000000041","offset":524288}},
+   "source":{"key":"data/packs/n7/b2/0000000000000041","offset":524288}},
   {"name":"empty.h","kind":"file","sha256":"e3b0c442...","size":0},
   {"name":"lib","kind":"symlink","target":"bin"}
 ]}

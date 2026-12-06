@@ -36,8 +36,8 @@
 //! start):
 //!
 //! ```json
-//! {"access_key_id": "pack-presign", "secret_access_key": "...",
-//!  "ceiling": {"prefix": "cas/b/", "max_expires_secs": 600, "max_object_bytes": 134217728}}
+//! {"access_key_id": "uploads-presign", "secret_access_key": "...",
+//!  "ceiling": {"prefix": "uploads/", "max_expires_secs": 600, "max_object_bytes": 134217728}}
 //! ```
 //!
 //! A URL signed by the key is good for:
@@ -72,8 +72,8 @@
 //! publishes the object atomically and refuses a key that exists (`412 PreconditionFailed`, the
 //! stored object untouched), so the first complete `PUT` of a key wins and a connection that is
 //! cut leaves nothing. The signature does not cover the body (`UNSIGNED-PAYLOAD`: the URL is made
-//! before the body exists), so whoever reads the object must check its content, as the frontend
-//! does by hashing every byte after the upload. The query string, which carries the signature, is
+//! before the body exists), so whoever reads the object must check its content, for example by
+//! hashing every byte after the upload. The query string, which carries the signature, is
 //! never logged or put in an error document.
 
 use std::fmt;

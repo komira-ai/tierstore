@@ -36,7 +36,7 @@ dirty_destage_stop  = 0.25
 dirty_urgent = 0.60
 dirty_slow   = 0.80
 dirty_reject = 0.90
-promo_share = 0.10                    # the build cache beside it absorbs most repeat reads
+promo_share = 0.10                    # the node cache beside it absorbs most repeat reads
 
 [cold]
 drives = ["/mnt/hdd1", "/mnt/hdd2"]   # the SMR drives' xfs; the tier writes under ts-cold/

@@ -1,10 +1,18 @@
 # tierstore
 
-tierstore is an S3-compatible object store. Clients speak S3 to one bucket; behind it are two tiers, a small fast hot tier
-(an SSD directory or an S3 bucket) and a large cold tier (spinning disks or an S3 bucket). New objects are written to the
-hot tier, copied to the cold tier in the background and evicted from the hot tier when it fills. An OCI registry
-front serves container blobs from the same objects, and a cache-node mode puts a disk cache in front of one upstream store.
-It is one binary, `tierstore`, for Linux (x86_64, arm64) and macOS (Apple silicon), licensed Apache 2.0.
+tierstore mounts object storage as a filesystem, with caching layers in front of it: a cache on the machine's own disk,
+a small fast hot tier and a large cold tier. Programs reach the same objects in two ways: as one S3 bucket, with any S3
+client, or, on a machine that keeps the cache (Linux or macOS), through a filesystem mount that shows trees of those
+objects as files and fetches each file the first time it is opened (a tree is described by
+[manifests](crates/tierstore/docs/tree-manifest.md); the mount is the `fs` interface of the
+[configuration](crates/tierstore/docs/configuration.md#the-fs-interface)). It is for any workload that reads the same
+large objects again and again: datasets, container images, build caches.
+
+Behind the bucket are the two tiers: the hot tier is an SSD directory or an S3 bucket, the cold tier spinning disks or an
+S3 bucket. New objects are written to the hot tier, copied to the cold tier in the background and evicted from the hot
+tier when it fills. A machine that reads from far away can keep a disk cache in front of one upstream store, and an OCI
+registry front serves container blobs from the same objects. It is one binary, `tierstore`, for Linux (x86_64, arm64)
+and macOS (Apple silicon), licensed Apache 2.0.
 
 ## Quick start
 
@@ -152,7 +160,7 @@ endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore-cache/upstream-read.key"
 
 [[policy]]
-prefix = "cas/b/"
+prefix = "data/"
 cache  = true
 ```
 
