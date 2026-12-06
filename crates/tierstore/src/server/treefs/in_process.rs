@@ -189,9 +189,11 @@ impl InProcess {
     }
 
     /// The session of the tree placed at `location` that the cache serves from its read path, the
-    /// one open or a new one ([`ServedTrees::open`]): opened on the runtime of the cache, waited for
-    /// at most `fs.fetch_timeout`. The source stays known whatever the open answers: the next open
-    /// of one of its files, or the next `Mount`, opens it again.
+    /// one open or a new one ([`ServedTrees::open`]): opened on the runtime of the cache once the
+    /// cache is read-write, as every request is (`call`, [`write_role`]), so an open during a
+    /// hand-over to this process waits for it rather than asking for packs the process before
+    /// still holds. The source stays known whatever the open answers: the next open of one of its
+    /// files, or the next `Mount`, opens it again.
     ///
     /// # Errors
     /// Why the session could not be opened now, or that the tree is not served from the read path.
@@ -204,15 +206,15 @@ impl InProcess {
         let unknown = || format!("the tree at {location} is not served from the read path");
         let served = Arc::clone(self.cache.served().ok_or_else(unknown)?);
         let digest = served.tree_at(location).ok_or_else(unknown)?;
-        let (answer, answered) = sync_channel(1);
-        drop(self.runtime.spawn(async move {
-            let opened = served.open(&digest).await.map_err(|why| why.to_string());
-            let _ = answer.send(opened);
-        }));
-        answered
-            .recv_timeout(self.fetch_timeout)
-            .unwrap_or_else(|_| Err(format!("no answer of its open in {:?}", self.fetch_timeout)))
-            .map_err(|why| format!("the session of the tree at {location} was not opened: {why}"))
+        let opened = self.call(self.fetch_timeout, async move {
+            served.open(&digest).await.map_err(|why| why.to_string())
+        });
+        match opened {
+            Ok(opened) => opened,
+            Err(Missed::ReadOnly) => Err(FillError::ReadOnly.to_string()),
+            Err(Missed::Late) => Err(format!("no answer of its open in {:?}", self.fetch_timeout)),
+        }
+        .map_err(|why| format!("the session of the tree at {location} was not opened: {why}"))
     }
 
     /// The runtime the cache's work runs on, which the reads of a served tree park on, and how
