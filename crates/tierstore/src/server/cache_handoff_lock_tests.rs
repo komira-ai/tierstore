@@ -689,6 +689,9 @@ async fn a_storage_node_successor_over_a_warm_directory_writes_nothing_until_the
                 std::fs::read_to_string(root.join("index")).is_ok_and(|text| text.contains(&hex))
             })
             .await;
+            // The order a slow run takes: the successor's lock tick comes before the read of the
+            // object the old instance published.
+            becomes_read_write(new).await;
             age(&root);
             let published = tree(&root);
             assert_eq!(read(new, "cas/late").await, body);
