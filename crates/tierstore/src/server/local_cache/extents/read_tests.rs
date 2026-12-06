@@ -208,7 +208,7 @@ async fn an_entry_serves_a_range_unless_the_pack_key_itself_is_checked() {
             config.revalidate_prefixes = vec![(prefix.to_owned(), Duration::ZERO)];
         });
         let pack = pack_in(&rig).await;
-        fill(&rig, &pack, 1000, 3000).await.unwrap();
+        fill(&rig, &pack, 1000, 3000).await;
         let gets = rig.calls(Op::Get);
         let range = Some(ByteRange::new(1200, 300));
         let got = rig.cache.get(&pack.key, range).await.unwrap();
@@ -320,7 +320,7 @@ async fn extents_survive_restart() {
     let window = |from, len| {
         again
             .inner
-            .extent_window(&name, Some(ByteRange::new(from, len)))
+            .extent_window(&pack.key, &name, Some(ByteRange::new(from, len)))
     };
     assert!(window(4100, 100).is_some());
     assert!(window(3000, 100).is_none());
@@ -484,7 +484,8 @@ async fn a_cache_that_takes_the_lock_reads_the_entries_and_leaves_out_the_forgot
     drop(holder);
     assert_eq!(waiting.tick().unwrap(), Tick::Took);
     assert_eq!(waiting.extents_held(), (1, 100));
-    let window = (waiting.inner).extent_window(&name_of(&pack.key), Some(ByteRange::new(0, 100)));
+    let window =
+        (waiting.inner).extent_window(&pack.key, &name_of(&pack.key), Some(ByteRange::new(0, 100)));
     assert!(window.is_some());
     assert!(!data(&rig, &other).exists());
 }
