@@ -52,6 +52,10 @@ impl Watched {
             let _ = hook.send(Seen::Hook(step));
         });
         store.hooks().hold_folds(held);
+        assert!(
+            format!("{store:?}").contains("hooks: FoldHooks"),
+            "the store's Debug names its hooks"
+        );
         Self {
             dir,
             store,
