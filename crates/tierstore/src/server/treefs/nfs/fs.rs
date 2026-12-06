@@ -333,7 +333,8 @@ impl TreeNfs {
     }
 
     /// The session and the index of the file `id` if its tree is served from the read path: a
-    /// session not open yet is opened on a blocking thread (`Core::served_file`), as a fill is.
+    /// session not open yet is opened on a blocking thread of the wait lane (`blocking.rs`,
+    /// `Core::served_file`), as a fill is.
     ///
     /// # Errors
     /// `NFS3ERR_IO` when the session could not be opened.
@@ -343,7 +344,7 @@ impl TreeNfs {
             Found::Open(served) => Ok(Some(served)),
             Found::Unopened => {
                 let core = Arc::clone(&self.core);
-                tokio::task::spawn_blocking(move || core.served_file(id))
+                crate::blocking::wait(move || core.served_file(id))
                     .await
                     .unwrap_or(Err(Errno::Io))
                     .map_err(status)
