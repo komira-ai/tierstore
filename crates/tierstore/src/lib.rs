@@ -261,6 +261,7 @@ mod store_copy;
 mod store_copy_tests;
 #[cfg(feature = "s3")]
 mod store_requests;
+mod stub;
 mod tiered;
 mod tree_image;
 #[cfg(feature = "server")]
@@ -334,6 +335,7 @@ pub use reconciler::ReconcilerConfig;
 pub use s3::S3Backend;
 pub use sleeper::{RecordingSleeper, Sleeper, TokioSleeper};
 pub use store_copy::{CopyTarget, SourceConditions, StoreCopy};
+pub use stub::Stub;
 pub use tiered::{
     DeleteWait, MarkReads, MarkedPutConfig, PlainPut, Proxy, ProxyConfig, PutBody, PutClaim,
     StepRetry,

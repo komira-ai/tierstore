@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 
-use super::plain_put_tests::{Rig, body, chunks, until_parked};
+use super::plain_put_tests::{MARKS_FORMAT, Rig, body, chunks, until_parked};
 use crate::{
     Backend, ByteRange, CopyRecords, Error, EvictConfig, Evicted, LeaderLease, MarkEvictor,
     MarkerState, Markers, MarkersConfig, Op, Phase, ReconcilerConfig, RecordingSleeper,
@@ -204,5 +204,33 @@ async fn a_listing_shows_the_cold_entry_of_an_evicted_key() {
         assert_eq!(page[0].size, 10);
         assert_eq!(page[0].tag, cold.tag);
         assert_eq!(page[0].modified, cold.modified);
+    }
+}
+
+/// Asserts that a proxy says a create-only put of a key it holds is refused only after the whole
+/// body where it writes on entries: always with no marks bucket, and with one when the kept format
+/// object says entries; on markers the refusal is the hot store's own, before the body or after a
+/// HEAD of a large one, so a cache over it need not send a HEAD of its own.
+/// Catches: a proxy on markers that tells its cache to HEAD before every put, and a proxy on
+/// entries that tells it not to.
+#[tokio::test]
+async fn a_proxy_refuses_a_held_key_after_the_body_only_where_it_writes_entries() {
+    let entries = r#"{"epoch":2,"phase":"active"}"#;
+    let cases = [
+        (MARKS_FORMAT, false, true),
+        (entries, false, true),
+        (MARKS_FORMAT, true, false),
+        (entries, true, true),
+    ];
+    for (format, has_marks, refuses) in cases {
+        let rig = Rig::with(format, |config| {
+            if !has_marks {
+                config.marks = None;
+            }
+        })
+        .await;
+        let _ = rig.proxy.inner.format_state().await;
+        let says = rig.proxy.refuses_held_key_after_body();
+        assert_eq!(says, refuses, "{format} with a marks bucket {has_marks}");
     }
 }

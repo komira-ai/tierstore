@@ -440,7 +440,7 @@ A body that fails part way, such as that of a client that goes away, fails the p
 
 What they do not count:
 
-- Before sending a create-only put, the cache sends the upstream a HEAD when `local_cache.head_before_put` is `true`, or is left out and the upstream is a proxy of two tiers in the process (not an `s3` upstream); a plain put sends none. A key the HEAD finds is answered "already exists" without a put reaching the upstream: it counts in `write_exists_total` only, not as `put_failures` with reason `exists`. That reason counts the races the HEAD did not see.
+- Before sending a create-only put, the cache sends the upstream a HEAD when `local_cache.head_before_put` is `true`, or is left out and the upstream is a proxy of two tiers in the process under the entry protocol (not an `s3` upstream, nor a proxy on markers); a plain put sends none. A key the HEAD finds is answered "already exists" without a put reaching the upstream: it counts in `write_exists_total` only, not as `put_failures` with reason `exists`. That reason counts the races the HEAD did not see.
 - A HEAD before a put that fails with anything but "not found" fails the put although no put was sent. It counts under `put_failures` with the reason its error maps to (`unavailable`, `full`, `other`), and in `upstream_reads_total{op="head"}`.
 - A part that fails, a delete, an abort and a part's retry are not failures here. A part that is accepted counts its bytes even if the upload is never completed, and a client's retry of an accepted part counts them twice.
 - A completion counts one put and no bytes of its own: the bytes are those of its parts.

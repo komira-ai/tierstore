@@ -93,30 +93,24 @@ fn request(store: &'static str, op: Op, key: &str) -> Request {
     (store, op, key.to_owned())
 }
 
-/// Asserts what a put of a new key through a cache costs the stores behind a marks proxy, without
-/// the cache's HEAD before it and with it (`head_before_put`, on by default over a proxy). Without it the cache
-/// sends the proxy's put and nothing else: the hot HEAD, the marker GET and the cold HEAD of its
-/// wave 1, then the object and the marker, and no HEAD after, since the proxy's answer names the
-/// tag of the hot object. With it the same, and before it the cache's HEAD through the proxy, which
-/// for a key nothing holds is the same three reads. Either way the cache then serves the bytes it
-/// kept with no request.
+/// Asserts what a put of a new key through a cache costs the stores behind a marks proxy over a hot
+/// tier of stubs, without the cache's HEAD before it and with it (`head_before_put` set). Without
+/// it the cache sends the proxy's put and nothing else: the proxy's one wave, the object and the
+/// marker, and no HEAD after, since the proxy's answer names the tag of the hot object. With it
+/// the same, and before it the cache's HEAD through the proxy, which for a key nothing holds is a
+/// hot HEAD, a marker GET and a cold HEAD. Either way the cache then serves the bytes it kept with
+/// no request.
 #[tokio::test(start_paused = true)]
 async fn a_put_through_makes_no_head_before_and_none_after_when_the_proxy_answers_with_the_tag() {
     let put = [
-        request("hot", Op::Head, "img/p"),
         request("hot", Op::Put, "img/p"),
-        request("marks", Op::Get, "img/p"),
         request("marks", Op::Put, "img/p"),
-        request("cold", Op::Head, "img/p"),
     ];
     let with_head = [
         request("hot", Op::Head, "img/p"),
-        request("hot", Op::Head, "img/p"),
         request("hot", Op::Put, "img/p"),
         request("marks", Op::Get, "img/p"),
-        request("marks", Op::Get, "img/p"),
         request("marks", Op::Put, "img/p"),
-        request("cold", Op::Head, "img/p"),
         request("cold", Op::Head, "img/p"),
     ];
     for (head_before_put, wanted) in [(false, &put[..]), (true, &with_head[..])] {

@@ -641,7 +641,7 @@ impl Inner {
         range: Option<ByteRange>,
     ) -> Result<Bytes, Error> {
         refuse_reserved(key)?;
-        match self.hot.get(key, range).await {
+        match self.hot_get(key, range).await {
             Ok(body) => {
                 self.count_hot_get(&body);
                 return Ok(body);
@@ -653,7 +653,7 @@ impl Inner {
             }
         }
         let cold = move || async move { Ok(self.cold_get(key, range).await?.0) };
-        let hot_again = move || self.hot.get(key, range);
+        let hot_again = move || self.hot_get(key, range);
         let (body, copy_back) = match self.miss_read(key, cold, hot_again).await? {
             Missed::Hot(body) => {
                 self.count_hot_get(&body);
@@ -684,7 +684,7 @@ impl Inner {
 
     async fn head_object(&self, key: &str) -> Result<Meta, Error> {
         refuse_reserved(key)?;
-        match self.hot.head(key).await {
+        match self.hot_head(key).await {
             Ok(meta) => {
                 self.counters.hit(Tier::Hot, Read::Head);
                 return Ok(meta);
@@ -696,7 +696,7 @@ impl Inner {
             }
         }
         let cold = || self.cold_head(key);
-        let hot_again = || self.hot.head(key);
+        let hot_again = || self.hot_head(key);
         match self.miss_read(key, cold, hot_again).await? {
             Missed::Hot(meta) => {
                 self.counters.hit(Tier::Hot, Read::Head);
@@ -753,11 +753,11 @@ impl Backend for Proxy {
         self.inner.hot.needs_length() || self.inner.cold.needs_length()
     }
 
-    /// Under the entry protocol a create-only put of a key the hot tier holds is refused only
-    /// after the whole body has been written to that tier. A proxy that runs on markers refuses
-    /// before the body, and a cache over it is told so by its own `head_before_put = false`.
+    /// Under entries (no marks bucket, or a kept format saying entries) a create-only put of a key
+    /// hot holds is refused after the whole body reached hot. On markers it is refused before the
+    /// body, or by hot's own write with a HEAD first for a large body (`marked_put.rs`).
     fn refuses_held_key_after_body(&self) -> bool {
-        true
+        self.inner.config.marks.is_none() || self.inner.kept_entries()
     }
 
     /// A put whose body is not held: the chunks go to the hot tier (or the cold tier of a full

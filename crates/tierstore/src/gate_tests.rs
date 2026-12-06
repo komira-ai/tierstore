@@ -494,3 +494,39 @@ fn the_gate_forwards_whether_the_backend_deletes_conditionally() {
     let unjudged = FaultyBackend::new(memory).without_conditional_delete();
     assert!(!GateBackend::new(Arc::new(unjudged)).deletes_conditionally());
 }
+
+/// Asserts that a stub on a tag is held at a gate of kind `PutIfMatch` and a create-only stub at
+/// one of kind `Put`, that the store has seen neither before the release, and that each then
+/// writes the stub and gives its tag.
+#[tokio::test]
+async fn a_stub_waits_at_the_gate_of_its_kind_and_then_reaches_the_store() {
+    let rig = rig();
+    let gated = &rig.gated;
+    let stub = crate::Stub::of("t", None);
+
+    let gate = gated.gate(Op::Put, "n", Phase::Pre);
+    let mut create = Box::pin(gated.put_stub("n", &stub, None));
+    until_parked(&gate, &mut create).await;
+    assert_eq!(rig.store.calls(Op::Put), 0);
+    assert!(gate.release());
+    let tag = create.await.unwrap();
+    assert_eq!(rig.memory.head("n").await.unwrap().tag, tag);
+    assert_eq!(rig.memory.head("n").await.unwrap().stub, Some(stub.clone()));
+
+    rig.memory.put("o", bytes("abc")).await.unwrap();
+    let old = rig.memory.head("o").await.unwrap().tag;
+    let on_tag = gated.put_stub("o", &stub, Some(&old));
+    held(gated, Op::PutIfMatch, on_tag).await;
+    assert_eq!(rig.memory.head("o").await.unwrap().stub, Some(stub));
+    assert_eq!(rig.store.calls(Op::PutIfMatch), 1);
+}
+
+/// Asserts that a backend that does not override the call answers a stub with `Unsupported`.
+#[tokio::test]
+async fn a_backend_that_does_not_write_stubs_answers_unsupported() {
+    let stub = crate::Stub::of("t", None);
+    let refused = Overrides.put_stub("k", &stub, None).await;
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+    let refused = Overrides.put_stub("k", &stub, Some("tag")).await;
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+}
