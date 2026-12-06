@@ -369,19 +369,21 @@ async fn an_entry_stamped_after_the_clock_now_is_checked() {
     assert_eq!(upstream_calls(&rig), (1, 3));
 }
 
-/// Asserts that a key named by its content is checked like any other: an object that was deleted
-/// at the upstream is not served once its entry is old.
+/// Asserts that a key named by its content is never checked, its bytes being unable to change: an
+/// object deleted at the upstream is still served from the disk long past the interval, by GET and
+/// HEAD, with no call to the upstream and no check counted.
 #[tokio::test]
-async fn a_key_named_by_its_content_that_was_deleted_is_not_served_past_the_interval() {
+async fn a_key_named_by_its_content_is_never_checked_past_the_interval() {
     let body = pattern(500);
     let key = format!("cas/l/{}", digest(&body));
     let rig = filled_content("tscache-rv-content", &key, &body).await;
     rig.tamper.delete(&key).await.unwrap();
-    rig.clock.advance(AFTER_MS);
+    rig.clock.advance(10 * AFTER_MS);
     assert_eq!(rig.get(&key).await.unwrap(), body);
-    rig.clock.advance(1);
-    assert_eq!(rig.get(&key).await, Err(Error::NotFound(key.clone())));
-    assert_eq!(rig.cache.held(), (0, 0));
+    assert_eq!(rig.cache.head(&key).await.unwrap().size, 500);
+    assert_eq!(upstream_calls(&rig), (1, 1));
+    assert_eq!(checks(&rig), 0);
+    assert_eq!(rig.cache.held(), (500, 1));
 }
 
 /// As `filled`, for a key named by its content, whose fill makes one HEAD (for the size) and one
