@@ -3,9 +3,10 @@
 //! sending the digests the request named on its PUT for the store to check (`Content-MD5`,
 //! `x-amz-checksum-sha256`), so that a store that checks them refuses a body cut short; and
 //! [`Backend::short_objects`](crate::Backend::short_objects), the counts of the store's look at
-//! the key after a PUT that got no answer and of its aborts that failed.
+//! the key after a PUT that got no answer, of its aborts that failed, and of the answers it refused
+//! for their size.
 
-use objstore_s3::s3::{Cleanups, CutPuts, PutChecksums};
+use objstore_s3::s3::{AnswerKind, Cleanups, CutPuts, PutChecksums};
 
 use super::{S3Backend, map_error, object_key, put_answer, streamed};
 use crate::{BodyDigests, Error, PartBody, PutAnswer, PutKind, ShortObjects};
@@ -56,7 +57,10 @@ pub(super) fn short_objects(backend: &S3Backend) -> ShortObjects {
         failed_aborts,
         aborts_dropped,
     } = backend.store.cleanups();
+    let refused = backend.store.refused_answers();
     ShortObjects {
+        answers_refused: AnswerKind::ALL.map(|kind| refused.of(kind)),
+        answer_limits: AnswerKind::ALL.map(AnswerKind::limit),
         removed,
         left,
         failed,

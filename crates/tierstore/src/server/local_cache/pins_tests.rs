@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use super::hold::Trace;
 use super::layout;
 use super::metrics::read;
-use super::pin_set::{Owner, TREE_MOUNT};
+use super::pin_set::{Owner, PinSet, TREE_MOUNT};
 use super::pins::PinError;
 use super::testing::{Rig, digest, pattern};
 use super::{LocalCache, Mode, PinAnswer, Tick, locked};
@@ -323,9 +323,8 @@ async fn a_pins_file_of_an_earlier_release_is_ignored_and_left_in_place() {
 
 /// Asserts that a second tree that pins the blobs a first tree pins is pinned for them, not
 /// refused, and the gauge of the edges counts both: three blobs, two trees, 6 edges; when the first
-/// tree unpins, the blobs stay pinned by the second and the gauge reads 3. It would catch a pin
-/// refused for the number of edges, which lets a blob a running job needs be evicted once the other
-/// tree unpins.
+/// tree unpins, the blobs stay pinned by the second and the gauge reads 3; the edges are far under
+/// their bound, which the gauge of the limit shows, and nothing is refused.
 #[tokio::test]
 async fn a_second_tree_pins_the_blobs_of_the_first_and_keeps_them_when_the_first_unpins() {
     let rig = small("tpins-edges", 1000);
@@ -337,11 +336,10 @@ async fn a_second_tree_pins_the_blobs_of_the_first_and_keeps_them_when_the_first
     };
     assert_eq!(pin(&rig.cache, "t1", &blobs).unwrap(), all);
     assert_eq!(pin(&rig.cache, "t2", &blobs).unwrap(), all);
-    assert!(
-        rig.cache
-            .metrics()
-            .contains("tierstore_cache_pin_edges 6\n")
-    );
+    let text = rig.cache.metrics();
+    assert!(text.contains("tierstore_cache_pin_edges 6\n"));
+    assert!(text.contains("tierstore_cache_pin_edges_limit 4194304\n"));
+    assert!(text.contains("tierstore_cache_pin_edges_refused_total 0\n"));
 
     assert_eq!(unpin(&rig.cache, "t1"), 3);
     assert!(
@@ -350,4 +348,43 @@ async fn a_second_tree_pins_the_blobs_of_the_first_and_keeps_them_when_the_first
             .contains("tierstore_cache_pin_edges 3\n")
     );
     assert_eq!(pin(&rig.cache, "t2", &blobs).unwrap(), all);
+}
+
+/// Asserts what a caller sees of the bound of the edges, lowered to 2: a tree that pins three
+/// blobs has two pinned and one answered refused, as a pin past `pin_limit` is, and the refused
+/// blob is still in the cache; asked again, the two held are pinned again and the third refused
+/// again; the gauges say 2 edges, the limit 2 and 2 refusals; a tree that unpins frees its room, and
+/// another tree takes the third blob.
+#[tokio::test]
+async fn a_pin_of_a_new_edge_past_the_bound_is_answered_refused_and_counted() {
+    let rig = small("tpins-edge-bound", 1000);
+    let blobs = filled(&rig, 3, 10).await;
+    locked(&rig.cache.inner.index).pins = PinSet::with_max_edges(2);
+    let answer = |pinned, refused| PinAnswer {
+        pinned,
+        refused,
+        absent: 0,
+    };
+    assert_eq!(pin(&rig.cache, "t1", &blobs).unwrap(), answer(2, 1));
+    assert!(has(&rig, &blobs[2]));
+    assert_eq!(rig.cache.pinned_bytes(), 20);
+    assert_eq!(pin(&rig.cache, "t1", &blobs).unwrap(), answer(2, 1));
+    let text = rig.cache.metrics();
+    assert!(text.contains("tierstore_cache_pin_edges 2\n"), "{text}");
+    assert!(
+        text.contains("tierstore_cache_pin_edges_limit 2\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("tierstore_cache_pin_edges_refused_total 2\n"),
+        "{text}"
+    );
+
+    assert_eq!(unpin(&rig.cache, "t1"), 2);
+    assert_eq!(pin(&rig.cache, "t2", &blobs[2..]).unwrap(), answer(1, 0));
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_pin_edges 1\n")
+    );
 }

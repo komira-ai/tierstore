@@ -31,6 +31,9 @@ use crate::{Backend as _, Error, Op, TestClock};
 /// The time the clock of a rig starts at.
 pub(in crate::server::treefs) const START_MS: u64 = 1_800_000_000_000;
 
+/// The id of the mount a [`SpaceRig`]'s put directory reports its holders as.
+pub(super) const MOUNT: &str = "put-test";
+
 /// The prefix the settings of a rig allow.
 pub(super) const PREFIX: &str = "cas/b/";
 
@@ -419,7 +422,8 @@ impl SpaceRig {
             clock.advance(u64::try_from(pause.as_millis()).unwrap());
         });
         let wait = if read_only { READ_ONLY_WAIT } else { DEADLINE };
-        let uploader = Uploader::new(puts.asks(), wait, rig.clock.clone(), pause);
+        let uploader =
+            Uploader::new(puts.asks(), wait, rig.clock.clone(), pause).reporting_as(MOUNT);
         let space = PutSpace::new(
             rig.open(),
             uploader,

@@ -13,11 +13,11 @@
 //! (`core/memory.rs`). A lookup that finds the mark does not count: it puts the tree back under
 //! the lock of the changes (`Trees::put_back`), so that a lookup is never lost.
 //!
-//! The trees that nothing holds (no lookup has them attached, no request is in flight on them)
-//! keep at most [`MOST_IDLE_TREE_BYTES`] of heap between them: when a tree is read, or at the sweep
-//! for idle trees, the one named longest ago leaves first until they fit (`core/idle_cap.rs`). A
-//! tree that is attached or in use is never taken out for the cap, so a read is always admitted
-//! and the attached trees are bounded by the attachments themselves.
+//! The trees that no request is on keep at most [`MOST_IDLE_TREE_BYTES`] of heap between them: when a
+//! tree is read, or at the sweep for idle trees, the one named longest ago leaves first until they
+//! fit (`core/idle_cap.rs`); a tree that only a lookup attached counts in them, and leaves with the
+//! end of that attachment. A tree that a request is on is never taken out for the cap, so a read is
+//! always admitted.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,8 +40,9 @@ const UNCOUNTED: u64 = 1 << 62;
 #[cfg(any(target_os = "linux", test))]
 const COUNT: u64 = UNCOUNTED - 1;
 
-/// The most heap bytes (`Tree::heap_bytes`) the trees that nothing holds keep in memory between
-/// them. A tree of 10,000 entries is about 1.5 MiB, so 4 GiB keeps some 2,700 of them: the farm's
+/// The most heap bytes (`Tree::heap_bytes`) the trees that no request is on (those a lookup
+/// attached included) keep in memory between them. A tree of 10,000 entries is about 1.5 MiB, so
+/// 4 GiB keeps some 2,700 of them: the farm's
 /// trees of a placement are lists, which hold tens of KiB each on the heap, and a node starts
 /// about 300 jobs a minute, so a tree of every start of the last nine minutes fits before the
 /// first is taken out.
@@ -53,6 +54,8 @@ pub(super) const MOST_IDLE_TREE_BYTES: u64 = 4 << 30;
 pub(super) struct Counts {
     /// The trees taken out of memory for [`MOST_IDLE_TREE_BYTES`].
     pub(super) evicted: AtomicU64,
+    /// Those of them whose only attachment was a lookup's, which the bound ended.
+    pub(super) implicit_evicted: AtomicU64,
 }
 
 /// The lookups of a tree's inodes that the kernel has not forgotten, as far as this process

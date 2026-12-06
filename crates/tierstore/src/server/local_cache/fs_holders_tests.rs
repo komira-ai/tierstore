@@ -118,3 +118,27 @@ fn the_cache_keeps_at_most_the_most_mounts() {
         .count();
     assert_eq!(held, MOST_MOUNTS);
 }
+
+/// Asserts that the holders of the bytes of the trees a lookup attached, of the trees in memory and
+/// their bytes and of the tree numbers each render under their label.
+#[test]
+fn the_holders_of_lookup_trees_trees_in_memory_and_numbers_have_their_labels() {
+    let rig = Rig::new("holders-labels");
+    let holders = [
+        (Holder::ImplicitTreeBytes, "implicit_tree_bytes"),
+        (Holder::TreeHeapBytes, "tree_heap_bytes"),
+        (Holder::TreeNumbers, "tree_numbers"),
+        (Holder::TreesInMemory, "trees_in_memory"),
+    ];
+    for (holder, _) in holders {
+        rig.cache.holder_reported(report("a", 1, holder, (3, 9), 2));
+    }
+    let lines = families(&rig);
+    for (_, label) in holders {
+        for (family, value) in [("held", 3), ("limit", 9), ("refused_total", 2)] {
+            let want =
+                format!("tierstore_fs_holder_{family}{{mount=\"a\",holder=\"{label}\"}} {value}");
+            assert!(lines.contains(&want), "{want} not in {lines:?}");
+        }
+    }
+}

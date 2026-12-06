@@ -67,6 +67,7 @@ async fn every_block() -> String {
         config.oci_metrics = Some(Arc::new(OciMetrics::default()));
         config.cache = Some(cache.cache.clone());
         config.config_sha256 = Some(super::build_info::config_sha256("[server]\n"));
+        config.handoff_sessions.show();
         config.blocking = Some(Slots::new(BlockingThreads::DEFAULT));
     })
     .await;

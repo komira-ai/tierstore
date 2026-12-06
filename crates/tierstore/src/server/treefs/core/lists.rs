@@ -247,6 +247,7 @@ impl Core {
             cap: self.lists.ram(),
             totals: self.lists.totals(),
         }));
+        self.report_tree_numbers();
         self.report_tree_memory();
     }
 

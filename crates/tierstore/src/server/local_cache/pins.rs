@@ -9,9 +9,10 @@
 //!
 //! [`Inner::pin`] pins the objects, named by the SHA-256 of their bytes. An object the cache does
 //! not hold is not pinned (it is counted as absent: the caller pins it again once it has been
-//! read). A pin that would take the pinned bytes over [`CacheConfig::pin_limit`] is refused, and
-//! the object is counted as used, so that it is kept by recency only: pins buy speed, and running
-//! out of them must not stop a job.
+//! read). A pin that would take the pinned bytes over [`CacheConfig::pin_limit`], or that would add
+//! a pair of an owner and an object past `pin_set::MOST_PIN_EDGES`, is refused, and the object is
+//! counted as used, so that it is kept by recency only: pins buy speed, and running out of them
+//! must not stop a job.
 //!
 //! A pinned object is skipped by the eviction pass and counted in `pin_skips`; it stays charged
 //! to the budget. Removals that are not eviction (the scrub finding bad bytes, a revalidation, a
@@ -44,7 +45,8 @@ pub(super) enum PinError {
 pub struct PinAnswer {
     /// The blobs now pinned by the tree, those it pinned before included.
     pub pinned: usize,
-    /// The blobs refused because the pinned bytes would pass the limit; each was counted as used.
+    /// The blobs refused because the pinned bytes would pass the limit, or the pairs of an owner and
+    /// a blob the most there are; each was counted as used.
     pub refused: usize,
     /// The blobs the cache does not hold.
     pub absent: usize,

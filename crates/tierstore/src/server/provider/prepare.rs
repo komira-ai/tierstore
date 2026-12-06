@@ -274,6 +274,7 @@ fn stage_of(why: CreateError) -> Stage {
         CreateError::Disabled
         | CreateError::ReadOnly
         | CreateError::TooMany(_)
+        | CreateError::RecordsFull { .. }
         | CreateError::Io(_) => Stage::Unmade(format!("the tree was not made: {why}")),
         _ => Stage::Refused(format!("the tree is refused: {why}")),
     }

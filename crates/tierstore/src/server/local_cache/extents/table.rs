@@ -4,6 +4,7 @@
 //! never answers for an entry by extents.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 
 use super::super::index::Index;
 use super::map::ExtentMap;
@@ -57,6 +58,16 @@ impl ExtentTable {
     /// The entry `hex`.
     pub(in crate::server::local_cache) fn get(&self, hex: &str) -> Option<&Partial> {
         self.entries.get(hex)
+    }
+
+    /// The place in the order of use, the name and the filled bytes of each entry used after the
+    /// place `from`, the least recently used first.
+    fn order_after(&self, from: Bound<u64>) -> impl Iterator<Item = (u64, &str, u64)> + '_ {
+        let range = self.order.range((from, Bound::Unbounded));
+        range.map(move |(used, hex)| {
+            let bytes = self.entries.get(hex).map_or(0, |entry| entry.map.bytes());
+            (*used, hex.as_str(), bytes)
+        })
     }
 
     /// The names of the entries loaded from the saved index and not checked since.
@@ -263,17 +274,47 @@ impl Index {
         whole.or(filled.filter(|bytes| *bytes > 0))
     }
 
+    /// The next `most` names the cache holds, whole or by extents, the least recently used first,
+    /// that come after the place `after` in the order of use (the first of all if none), each with
+    /// its place, what it costs the budget and whether it is by extents. The pass of the eviction
+    /// takes them in batches, so that it holds `most` names at a time and no more.
+    pub(in crate::server::local_cache) fn oldest_after(
+        &self,
+        after: Option<u64>,
+        most: usize,
+    ) -> Vec<(u64, String, u64, bool)> {
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut whole = self.order_after(from).peekable();
+        let mut partial = self.partials.order_after(from).peekable();
+        let mut batch = Vec::new();
+        while batch.len() < most {
+            let whole_first = match (whole.peek(), partial.peek()) {
+                (Some(whole), Some(partial)) => whole.0 < partial.0,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let next = if whole_first {
+                whole
+                    .next()
+                    .map(|(used, hex, size)| (used, hex.to_owned(), size, false))
+            } else {
+                partial
+                    .next()
+                    .map(|(used, hex, size)| (used, hex.to_owned(), size, true))
+            };
+            batch.extend(next);
+        }
+        batch
+    }
+
     /// Every name the cache holds, whole or by extents, with what it costs the budget and
     /// whether it is by extents, the least recently used first.
+    #[cfg(test)]
     pub(in crate::server::local_cache) fn oldest_all(&self) -> Vec<(String, u64, bool)> {
-        let whole = self.order_with_used();
-        let table = &self.partials;
-        let partial = table.order.iter().map(|(used, hex)| {
-            let bytes = table.entries.get(hex).map_or(0, |entry| entry.map.bytes());
-            (*used, (hex.clone(), bytes, true))
-        });
-        let mut all: Vec<(u64, (String, u64, bool))> = whole.chain(partial).collect();
-        all.sort_by_key(|(used, _)| *used);
-        all.into_iter().map(|(_, victim)| victim).collect()
+        let all = self.oldest_after(None, usize::MAX);
+        all.into_iter()
+            .map(|(_, hex, size, partial)| (hex, size, partial))
+            .collect()
     }
 }

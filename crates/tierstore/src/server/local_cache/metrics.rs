@@ -78,10 +78,13 @@ pub(super) enum Evicted {
     Budget,
     /// The file system was below its free-space floor.
     Floor,
+    /// The cache held more objects than its bound on them (see `index_bounds`), the bytes being
+    /// within the marks.
+    Count,
 }
 
 /// The label of each [`Evicted`], in the order of the enum.
-const EVICTED: [&str; 2] = ["budget", "floor"];
+const EVICTED: [&str; 3] = ["budget", "floor", "count"];
 
 /// What the check of an old hit against the upstream found (see `revalidate`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +198,8 @@ const EVICTIONS: &str = "tierstore_cache_evictions_total";
 const REVALIDATIONS: &str = "tierstore_cache_revalidations_total";
 const MODE: &str = "tierstore_cache_mode";
 const PIN_EDGES: &str = "tierstore_cache_pin_edges";
+const PIN_EDGES_LIMIT: &str = "tierstore_cache_pin_edges_limit";
+const PIN_EDGES_REFUSED: &str = "tierstore_cache_pin_edges_refused_total";
 const FILL_JOINS: &str = "tierstore_cache_fill_joins_total";
 const UPSTREAM_READS_IN_FLIGHT: &str = "tierstore_cache_upstream_reads_in_flight";
 const UPSTREAM_SHORT_OBJECTS: &str = "tierstore_cache_upstream_short_objects_total";
@@ -502,7 +507,9 @@ impl LocalCache {
         let mut text = inner
             .counters
             .render(bytes, objects as u64, free, read_write);
-        text.push_str(&short_objects(inner.upstream.short_objects()));
+        let short = inner.upstream.short_objects();
+        text.push_str(&short_objects(short));
+        text.push_str(&super::upstream_answers::render(&short));
         text.push_str(&inner.extents.counters.render(
             entries,
             filled,
@@ -510,18 +517,34 @@ impl LocalCache {
         ));
         text.push_str(&inner.starts.render());
         text.push_str(&inner.preparations.render());
-        text.push_str(&pin_edges(locked(&inner.index).pins.edges() as u64));
+        {
+            let index = locked(&inner.index);
+            text.push_str(&pin_edges(
+                index.pins.edges() as u64,
+                index.pins.max_edges() as u64,
+                index.pins.edges_refused(),
+            ));
+        }
         text.push_str(&inner.ingest_gauges.render());
-        if let Some(large) = inner.large.get() {
-            text.push_str(&large.metrics());
+        text.push_str(&inner.record_budget.render());
+        text.push_str(&inner.index_bounds.render());
+        match inner.large.get() {
+            Some(large) => text.push_str(&large.metrics()),
+            None => text.push_str(&super::large::no_engine_wants()),
         }
         text
     }
 }
 
-/// The family of the pins' edges: the gauge of the (owner, blob) pairs the pins hold now.
-pub(super) fn pin_edges(edges: u64) -> String {
-    format!("# TYPE {PIN_EDGES} {GAUGE}\n{PIN_EDGES} {edges}\n")
+/// The families of the pins' edges: the gauge of the (owner, blob) pairs the pins hold now, the
+/// gauge of the most they may hold, and the counter of the pins refused for want of room among
+/// them.
+pub(super) fn pin_edges(edges: u64, limit: u64, refused: u64) -> String {
+    format!(
+        "# TYPE {PIN_EDGES} {GAUGE}\n{PIN_EDGES} {edges}\n\
+         # TYPE {PIN_EDGES_LIMIT} {GAUGE}\n{PIN_EDGES_LIMIT} {limit}\n\
+         # TYPE {PIN_EDGES_REFUSED} {COUNTER}\n{PIN_EDGES_REFUSED} {refused}\n"
+    )
 }
 
 /// The families of what the upstream did after its writes that failed

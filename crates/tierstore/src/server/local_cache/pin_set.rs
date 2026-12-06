@@ -8,6 +8,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+/// The most edges the set holds: the pairs of an owner and a blob it pins. An edge is a blob's
+/// name in the owner's set and the owner in the blob's set, about 120 bytes with the maps' own
+/// overhead, so 4,194,304 (2^22) edges are about 480 MiB at most. A pin of a new edge past it is
+/// refused as one past the byte limit is (see [`Pinned::Refused`]): the blob stays in the cache,
+/// kept by recency only. An edge held already is never refused.
+pub(super) const MOST_PIN_EDGES: usize = 1 << 22;
+
 /// The mount of the owners, which are the created trees of the tree store (see the module
 /// `trees`): their pins are in memory only, and the tree store pins again what it keeps when it
 /// starts.
@@ -27,7 +34,8 @@ pub(super) struct Owner {
 pub(super) enum Pinned {
     /// The blob is pinned by the owner (it was, or is now).
     Yes,
-    /// Pinning it would take the pinned bytes over the limit.
+    /// Pinning it would take the pinned bytes over the limit, or the edges over
+    /// [`MOST_PIN_EDGES`].
     Refused,
     /// The cache does not hold the blob.
     Absent,
@@ -41,17 +49,49 @@ struct Pin {
 }
 
 /// The pins of the cache.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct PinSet {
     by_blob: HashMap<String, Pin>,
     by_owner: BTreeMap<Arc<Owner>, BTreeSet<String>>,
     /// The pairs of an owner and a blob it pins: the blobs of `by_owner` summed.
     edges: usize,
+    /// The most edges the set holds ([`MOST_PIN_EDGES`]).
+    max_edges: usize,
+    /// The pins refused for want of room among the edges, since the cache started.
+    edges_refused: u64,
     /// The bytes of the blobs that any owner pins.
     bytes: u64,
 }
 
+impl Default for PinSet {
+    fn default() -> Self {
+        Self::with_max_edges(MOST_PIN_EDGES)
+    }
+}
+
 impl PinSet {
+    /// An empty set that holds at most `max_edges` edges.
+    pub(super) fn with_max_edges(max_edges: usize) -> Self {
+        Self {
+            by_blob: HashMap::new(),
+            by_owner: BTreeMap::new(),
+            edges: 0,
+            max_edges,
+            edges_refused: 0,
+            bytes: 0,
+        }
+    }
+
+    /// The most edges the set holds.
+    pub(super) fn max_edges(&self) -> usize {
+        self.max_edges
+    }
+
+    /// The pins refused for want of room among the edges, since the cache started.
+    pub(super) fn edges_refused(&self) -> u64 {
+        self.edges_refused
+    }
+
     /// The bytes of the blobs that are pinned.
     #[cfg(test)]
     pub(super) fn bytes(&self) -> u64 {
@@ -78,10 +118,10 @@ impl PinSet {
     }
 
     /// Pins `hex`, an object of `size` bytes (none if the cache does not hold it), for `owner`,
-    /// unless that takes the pinned bytes over `limit`. A blob that another tree pins already costs
-    /// no bytes, and a blob the owner pins already costs nothing. The edges are counted, never
-    /// bounded: a pin refused for want of room could leave a blob a running job needs to be
-    /// evicted once the other owner unpins it.
+    /// unless that takes the pinned bytes over `limit` or the edges over the set's bound. A blob that
+    /// another tree pins already costs no bytes, and a blob the owner pins already costs nothing,
+    /// not even an edge. A pin refused for the edges is counted, and is refused as one over the
+    /// byte limit is: the blob is kept by recency only, and no job is stopped.
     pub(super) fn pin(
         &mut self,
         owner: &Owner,
@@ -100,6 +140,10 @@ impl PinSet {
             if pin.owners.contains(&shared) {
                 return Pinned::Yes;
             }
+            if self.edges >= self.max_edges {
+                self.edges_refused += 1;
+                return Pinned::Refused;
+            }
             let _ = pin.owners.insert(Arc::clone(&shared));
             self.edges += 1;
             self.by_owner
@@ -107,6 +151,10 @@ impl PinSet {
                 .or_default()
                 .insert(hex.to_owned());
             return Pinned::Yes;
+        }
+        if self.edges >= self.max_edges {
+            self.edges_refused += 1;
+            return Pinned::Refused;
         }
         let Some(total) = self.bytes.checked_add(size).filter(|total| *total <= limit) else {
             return Pinned::Refused;

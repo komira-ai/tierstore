@@ -837,6 +837,7 @@ impl Exported {
                 out.push('\n');
             }
         }
+        out.push_str(&super::wants_text::render(&self.engine.stats()));
         out
     }
 

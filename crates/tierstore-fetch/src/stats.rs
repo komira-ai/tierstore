@@ -106,6 +106,15 @@ pub struct Stats {
     pub buffers_peak: u64,
     /// Attempts waiting now for a cell buffer.
     pub buffers_waiting: u64,
+    /// Cells the fills want now (`crate::MOST_WANTS` bounds them).
+    pub wants_held: u64,
+    /// The most cells the fills want at once, `demand` wants aside.
+    pub wants_limit: u64,
+    /// Wants of cells no fill wanted yet that were declined at the bound, in all: the cell is
+    /// read when first opened.
+    pub wants_declined: u64,
+    /// Fills the engine holds now: one per pack with a want, a wait or a part in progress.
+    pub fills_held: u64,
 }
 
 impl Stats {
@@ -137,6 +146,14 @@ impl Stats {
         self.buffers = pool.used;
         self.buffers_peak = pool.peak;
         self.buffers_waiting = pool.waiting;
+    }
+
+    /// Takes in the count of wants and of fills.
+    pub(crate) fn wants(&mut self, book: &crate::wants::WantBook, fills: usize) {
+        self.wants_held = book.held();
+        self.wants_limit = book.limit();
+        self.wants_declined = book.declined();
+        self.fills_held = fills as u64;
     }
 
     pub(crate) fn count_get(&mut self, kind: GetKind) {
