@@ -201,9 +201,11 @@ fn new_tree(rig: &Rig, content: &str) -> String {
     built.add_tree(vec![("f", file(content.as_bytes()))])
 }
 
-/// The inode number a lookup of `trees/<digest>` answers: the lookup attaches the tree with no run.
+/// The inode number of the root of the tree `digest` as a lookup that finds it answers: the lookup
+/// attaches the tree with no run (`Core::lookup_digest`, the hook of the tests for the lookup of a
+/// placement's tree at its fs location).
 fn looked_up_ino(core: &Core, digest: &str) -> u64 {
-    match core.lookup(ino::TREES, digest).unwrap() {
+    match core.lookup_digest(digest).unwrap() {
         Looked::Found(entry) => entry.attr.ino,
         other => panic!("{digest}: {other:?}"),
     }
