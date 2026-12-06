@@ -16,7 +16,7 @@ use nfsserve::nfs::{ftype3, nfsstat3};
 use nfsserve::vfs::NFSFileSystem as _;
 use tierstore_fetch_api::TREE_LOST_CAUSE;
 use tierstore_fetch_api::engine::WaitOutcome;
-use tierstore_fetch_api::entry::{Entry as _, EntryStore as _, EvictStep};
+use tierstore_fetch_api::entry::{Entry as _, EvictStep};
 use tierstore_fetch_api::ids::{ByteRange, CellRun, PackId};
 use tierstore_fetch_api::list::{ListL2 as _, NodeIndex};
 use tierstore_list::{NodeKind, TreeListL2};
