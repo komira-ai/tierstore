@@ -169,14 +169,14 @@ struct Kept {
 }
 
 impl Shared {
-    /// Whether the cache holds every range of the files of `tree`.
+    /// Whether the cache holds every range of the files of `tree`, as its index says: an entry
+    /// the cache loaded from its saved index is checked when a file of it is read
+    /// (`LocalCache::holds_span`).
     fn holds_all(&self, tree: &Read) -> bool {
         match &tree.content {
             Content::Records { sources, .. } => sources.files.values().all(|source| {
                 let pack = &sources.packs[source.pack as usize];
-                self.cache
-                    .span_of(pack, source.offset, source.size)
-                    .is_some()
+                self.cache.holds_span(pack, source.offset, source.size)
             }),
             Content::Image(image) => (0..image.len() as u32)
                 .filter_map(|index| image.entry(index))
@@ -185,7 +185,7 @@ impl Shared {
                         size,
                         span: Some((key, offset)),
                         ..
-                    } => self.cache.span_of(&key, offset, size).is_some(),
+                    } => self.cache.holds_span(&key, offset, size),
                     _ => true,
                 }),
         }

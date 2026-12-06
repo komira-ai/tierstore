@@ -2,6 +2,7 @@
 //! the sets of pinned blobs, the map of the trees, and what the requests that name a tree in
 //! memory take.
 
+use std::fs::File;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -9,6 +10,7 @@ use std::time::Duration;
 use super::{Loaded, Lookups, Pinned, Trees};
 use crate::server::local_cache::Blob;
 use crate::server::treefs::core::fetched::Fetched;
+use crate::server::treefs::core::read::FileBytes;
 use crate::server::treefs::core::{Core, Looked};
 use crate::server::treefs::ino;
 use crate::server::treefs::locked;
@@ -366,4 +368,75 @@ fn a_tree_that_is_not_in_memory_is_forgotten_dropped_and_unpinned_with_no_change
     core.free_tree(9, &digest(1));
     assert_eq!(core.trees_in_memory(), 0);
     assert_eq!(rig.node.pinned_bytes(), 0);
+}
+
+/// Asserts that the map of spans of a tree stops at its bound: a span past it is not kept and is
+/// counted, the spans kept still answer, a span kept again at the bound is a replacement and not a
+/// skip, and the entries of files that are closed make room again.
+#[test]
+fn the_spans_of_a_tree_stop_at_the_bound_and_closed_files_make_room() {
+    let rig = attached("tfs-loaded-spans");
+    let file = Arc::new(File::open(&rig.cache).unwrap());
+    let loaded = loaded_of(&rig).with_bounds(4, 4);
+    let span = |file: &Arc<File>| FileBytes {
+        file: Arc::clone(file),
+        base: 7,
+        size: 1,
+    };
+    for first in 0..8 {
+        loaded.keep_span(&digest(first), &span(&file));
+    }
+    let skipped = || loaded.counts.spans_skipped.load(Ordering::Acquire);
+    assert_eq!((loaded.span_count(), skipped()), (4, 4));
+    assert!(loaded.held_span(&digest(0), 3).is_some());
+    assert!(loaded.held_span(&digest(7), 3).is_none());
+    loaded.keep_span(&digest(0), &span(&file));
+    assert_eq!((loaded.span_count(), skipped()), (4, 4));
+    drop(file);
+    let open = Arc::new(File::open(&rig.cache).unwrap());
+    loaded.keep_span(&digest(9), &span(&open));
+    assert_eq!((loaded.span_count(), skipped()), (1, 4));
+    assert!(loaded.held_span(&digest(9), 3).is_some());
+    assert!(loaded.held_span(&digest(0), 3).is_none());
+}
+
+/// Asserts that the set of pinned blobs of a tree stops at its bound: a blob past it is not
+/// recorded and is counted, a blob recorded again is not a skip, the blobs recorded still answer,
+/// and a set that was cleared takes blobs again.
+#[test]
+fn the_pins_of_a_tree_stop_at_the_bound_and_a_clear_makes_room() {
+    let rig = attached("tfs-loaded-pins");
+    let loaded = loaded_of(&rig).with_bounds(4, 4);
+    for first in 0..10 {
+        loaded.pinned.insert(digest(first));
+    }
+    let skipped = || loaded.counts.pins_skipped.load(Ordering::Acquire);
+    assert_eq!((loaded.pinned.len(), skipped()), (4, 6));
+    assert!(loaded.pinned.contains(&digest(0)));
+    assert!(!loaded.pinned.contains(&digest(9)));
+    loaded.pinned.insert(digest(0));
+    assert_eq!((loaded.pinned.len(), skipped()), (4, 6));
+    loaded.pinned.clear();
+    assert_eq!(loaded.pinned.len(), 0);
+    loaded.pinned.insert(digest(9));
+    assert_eq!((loaded.pinned.len(), skipped()), (1, 6));
+    assert!(loaded.pinned.contains(&digest(9)));
+}
+
+/// Asserts that every tree the map keeps counts what its bounds refuse in the counts of the map,
+/// which a tree that leaves memory leaves alone.
+#[test]
+fn the_trees_of_a_map_share_the_counts_of_what_their_bounds_refuse() {
+    let rig = attached("tfs-loaded-counts");
+    let trees = Trees::default();
+    let first = trees.keep(1, loaded_of(&rig).with_bounds(1, 1));
+    let second = trees.keep(2, loaded_of(&rig).with_bounds(1, 1));
+    for tree in [&first, &second] {
+        tree.pinned.insert(digest(1));
+        tree.pinned.insert(digest(2));
+    }
+    assert_eq!(trees.counts.pins_skipped.load(Ordering::Acquire), 2);
+    drop((first, second));
+    trees.set_idle_cap(7);
+    assert_eq!(trees.idle_cap(), 7);
 }

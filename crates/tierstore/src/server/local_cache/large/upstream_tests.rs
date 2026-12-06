@@ -13,7 +13,7 @@ use futures::StreamExt as _;
 use objstore_s3::s3::fake::{Failure, FakeRead, FakeS3};
 use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store};
 use objstore_s3::{Capabilities, ObjectKey, ObjectStore as _};
-use tierstore_fetch_api::ids::{ByteRange as PackRange, Class, JobId, PackKey, Rank};
+use tierstore_fetch_api::ids::{ByteRange as PackRange, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
     DriveSignals, GetRequest, Located, Location, PartResponse, Report, Source, SourceKind,
     Upstream, UpstreamError,
@@ -100,7 +100,7 @@ fn part(name: &str, generation: Generation, offset: u64, len: u64) -> GetRequest
         range: PackRange { offset, len },
         generation,
         class: Class::Demand,
-        job: JobId(1),
+        client: ClientId(1),
         rank: Rank(0),
     }
 }
@@ -485,7 +485,10 @@ async fn the_read_path_of_a_node_with_a_mount_provider_finds_the_check_objects_i
 
     let (s3, _store, _) = holding("cas/job", b"abcdefgh").await;
     let (before, heads_before) = (s3.requests(), heads(&s3));
-    let with = read_upstream(Arc::new(upstream(&s3)), true);
+    let with = read_upstream(
+        Arc::new(upstream(&s3)),
+        Some(&crate::ContentAddressed::default()),
+    );
     for tree in TREES {
         let list = found(with.locate(&pack(&tree.key())).await.unwrap());
         assert_eq!(list.size, Some(tree.list.len() as u64));
@@ -505,7 +508,7 @@ async fn the_read_path_of_a_node_with_a_mount_provider_finds_the_check_objects_i
     assert_eq!(bytes_of(read.await.unwrap()).await.unwrap(), b"cde");
     assert_eq!(heads(&s3), heads_before + 1);
 
-    let without = read_upstream(Arc::new(upstream(&s3)), false);
+    let without = read_upstream(Arc::new(upstream(&s3)), None);
     for key in [pack_key(), TREES[0].key()] {
         let located = without.locate(&pack(&key)).await.unwrap();
         assert_eq!(located, Located::DefinitiveMiss, "{key}");

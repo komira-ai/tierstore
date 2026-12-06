@@ -13,7 +13,7 @@ use crate::space::CacheDevice;
 /// Why [`Admission::reserve`] did not admit a job.
 #[derive(Debug, thiserror::Error)]
 pub enum ReserveError {
-    /// The estimate exceeds the whole budget: the job's needed cells never fit this cache.
+    /// The estimate exceeds the whole budget: the cells the work needs never fit this cache.
     #[error("{estimate} bytes needed exceed the cache budget of {budget} bytes")]
     Oversize {
         /// The bytes asked for.
@@ -151,12 +151,12 @@ impl Admission {
     }
 
     /// Admits a job whose needed cells, minus those already `present`, are `estimate` bytes
-    /// (the jobscheduler's estimate of what the job will hold). Refused, in this order, when the
+    /// (a scheduler's estimate of what the work will hold). Refused, in this order, when the
     /// estimate exceeds the budget ([`ReserveError::Oversize`]), when the bytes already reserved
     /// plus the estimate exceed `0.9 x budget` ([`ReserveError::Budget`]), or when the cache
     /// device's free bytes plus the cache's use are less than that sum
     /// ([`ReserveError::Enospc`]). A refusal is counted by reason. Admission does not evict: the
-    /// evictor makes the room as the job's cells are fetched.
+    /// evictor makes the room as the cells of the work are fetched.
     pub fn reserve(&self, estimate: u64) -> Result<Reservation, ReserveError> {
         let r = self.check(estimate);
         if let Err(e) = &r

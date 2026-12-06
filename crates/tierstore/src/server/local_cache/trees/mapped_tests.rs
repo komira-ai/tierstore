@@ -127,3 +127,25 @@ fn a_file_that_is_no_list_is_refused_and_not_kept() {
     assert!(lists.get(&tree).is_none());
     assert_eq!(lists.mapped(), Mapped::default());
 }
+
+/// Asserts that keeping lists whose holders drop them at once, with no `mapped` call between,
+/// never leaves more than the one list being kept in the registry, and that a list a holder keeps
+/// through the run is still found at the end.
+#[test]
+fn keeping_lists_forgets_the_dropped_ones_so_the_registry_stays_at_the_held_lists() {
+    let dir = scratch();
+    let lists = MappedLists::default();
+    let (held, path_held, bytes_held) = list(&dir, "dh");
+    let image = TreeImage::checked(Bytes::from(bytes_held)).unwrap();
+    let pinned = lists.keep(held, ListImage::stored(&image, &path_held));
+    for n in 0_u32..2_000 {
+        let tree = TreeDigest::of(&n.to_be_bytes());
+        drop(lists.keep(tree, ListImage::heap(&image)));
+        assert!(
+            lists.entries() <= 2,
+            "{} entries after {n} keeps",
+            lists.entries()
+        );
+    }
+    assert!(Arc::ptr_eq(&lists.get(&held).unwrap(), &pinned));
+}

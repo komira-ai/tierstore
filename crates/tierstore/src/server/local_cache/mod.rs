@@ -1,4 +1,4 @@
-//! The local cache of a build node: a read-through disk cache in front of one upstream.
+//! The local cache of a cache node: a read-through disk cache in front of one upstream.
 //!
 //! A [`LocalCache`] is a [`Backend`] over an upstream [`Backend`] (an S3 endpoint, in the
 //! binary: any S3 store, such as a bucket of MinIO or a storage node's tierstore). By default the S3 front serves it as a read cache and
@@ -31,7 +31,8 @@
 //!   entry is older than it: then one HEAD checks the entry first (module `revalidate`).
 //! - A miss of the S3 front's GET ([`Backend::open_read`]) is one GET of the upstream, given to
 //!   the reader as it arrives; a whole read copies the bytes into the cache as they pass, a ranged
-//!   one fills the whole object (at most 64 MiB) once its range has arrived (module `tee`). A miss
+//!   one into a partial entry of the object, whose cells around the range (all of an object of at
+//!   most 64 MiB) are filled after the answer, each byte once (modules `tee`, `extents`). A miss
 //!   of [`Backend::get_stream`] fills the object, whole (a range: if at most 64 MiB), first. A HEAD
 //!   that misses goes to the upstream and fills nothing. With [`LocalCache::route_large`] (module
 //!   [`large`]), a front GET of an object over `whole_fill_limit` that misses is the engine's.
@@ -43,7 +44,7 @@
 //! The object is read from the upstream in chunks (ranged reads of `fill_chunk` bytes, so that a
 //! fill holds one chunk in memory whatever the object's size), each chunk written to a file in
 //! `<path>/.stage/` and hashed as it passes. The file is kept only if it is whole: the upstream
-//! gave every byte of the size it said, and a key named by its content (`cas/l/<sha256>`) has
+//! gave every byte of the size it said, and a key named by its content (`<prefix>l/<sha256>`) has
 //! bytes that hash to the name. Then the sidecar is renamed into place and the file is linked
 //! into `obj/` with a create-only link, so a name appears whole or not at all (layout:
 //! [`layout`]). A fill that fails is counted by reason and removed.
@@ -53,12 +54,12 @@
 //! The file system's core asks for blobs by calling the cache in this process
 //! (`treefs/in_process.rs`): `source` fills a blob that lies inside a larger
 //! upstream object, ranged, as the entry named by `<sha256>` (the entry of the object
-//! `cas/l/<sha256>`, of origin `span`), and a whole `cas/l/<sha256>`, with the same fetch as every
-//! fill. Those fills have their own permits (`fill_socket_concurrency`) and wait for one up to
-//! `fill_socket_wait`; they never take one of `max_concurrent_fills`, and the S3 path never takes
-//! theirs. There is one table of running fills for both paths: a request for a digest that has a
-//! fill running, whichever path started it, joins it and takes no permit. A cache that does not
-//! hold the lock fills nothing for the core.
+//! `<prefix>l/<sha256>`, of origin `span`), and a whole `<prefix>l/<sha256>`, with the same fetch
+//! as every fill. Those fills have their own permits (`fill_socket_concurrency`) and wait for one
+//! up to `fill_socket_wait`; they never take one of `max_concurrent_fills`, and the S3 path never
+//! takes theirs. There is one table of running fills for both paths: a request for a digest that
+//! has a fill running, whichever path started it, joins it and takes no permit. A cache that does
+//! not hold the lock fills nothing for the core.
 //!
 //! # A read of `get_stream`
 //!
@@ -116,18 +117,20 @@
 //! The cache keeps its objects under `budget` bytes. Above `high_water` percent of it, and whenever the file system's
 //! free space is under `free_floor` percent, a pass ([`LocalCache::evict`]) removes the least recently used objects
 //! until the cache is down to `low_water` percent and the free space is back at the floor. The order of use is in
-//! memory, seeded at start from the files' times and written back to them (`utimensat`, once per object per pass
-//! however often it was used) so that a restart keeps it. An object with more than one link is in use by another tree:
-//! it is skipped, counted, and stays charged to the budget. So is an object that a tree pins (module `pins`), counted
-//! separately. Files in `.stage/` are never evicted and are removed at start.
+//! memory, seeded at start from the files' times or loaded from the saved index (module `saved_index`), and written
+//! back to the files (`utimensat`, once per object per pass however often it was used) so that a restart keeps it. An
+//! object with more than one link is in use by another tree: it is skipped, counted, and stays charged to the budget.
+//! So is an object that a tree pins (module `pins`), counted separately. Files in `.stage/` are never evicted and are
+//! removed at start.
 //!
 //! # The lock and read-only mode
 //!
 //! A cache opened with [`LocalCache::open_locked`] takes an exclusive lock on `<path>/.lock`.
 //! A second process over the directory (the next release, started beside the one that runs) is
-//! read-only until the first exits: it serves the hits its scan found, sends every miss and every
-//! write to the upstream, and creates, changes and removes nothing in the directory (no clean-up
-//! at open, no probe, no fill, no eviction, no file time, no deletion on a read error). When the
+//! read-only until the first exits: it serves the hits its scan, or the saved index it loaded,
+//! found, sends every miss and every write to the upstream, and creates, changes and removes
+//! nothing in the directory (no clean-up at open, no probe, no fill, no eviction, no file time, no
+//! deletion on a read error). When the
 //! lock is free, [`LocalCache::tick`] takes it, cleans up, reads again what changed since the
 //! open and makes the cache read-write. The module `hold` has the rules.
 //!
@@ -137,26 +140,33 @@
 //! changed on the disk; see [`scrub`].
 
 pub(super) mod attaches;
+mod cache_config;
 mod calls;
 pub(super) mod descriptors;
 mod disk;
 mod evict;
 mod extents;
 mod fill;
+pub(super) mod fs_bounds;
+pub(super) mod fs_holders;
 mod hold;
 mod index;
+mod ingest_gauges;
 mod keep;
 pub mod large;
 pub(super) mod layout;
 mod listing;
+mod loaded;
 mod metrics;
 pub(super) mod opens;
 mod pin_set;
 mod pins;
 mod preparations;
 mod queued_reads;
+mod reconcile;
 mod rescan;
 mod revalidate;
+mod saved_index;
 mod scrub;
 mod selfcheck;
 pub(in crate::server) mod served;
@@ -170,6 +180,8 @@ pub(super) mod tree_lists;
 pub mod trees;
 mod write;
 
+#[cfg(test)]
+mod content_addressed_tests;
 #[cfg(test)]
 mod copy_through_tests;
 #[cfg(test)]
@@ -214,6 +226,8 @@ pub(in crate::server) mod pack_testing;
 mod pin_set_tests;
 #[cfg(test)]
 mod pins_tests;
+#[cfg(test)]
+mod ranges_tests;
 #[cfg(test)]
 mod read_only_tasks_tests;
 #[cfg(test)]
@@ -269,11 +283,12 @@ use tokio::sync::Semaphore;
 use crate::journal::is_reserved;
 use crate::server::lock;
 use crate::{
-    Backend, BodyDigests, ByteRange, Clock, Error, Listed, Meta, OpenUpload, Opened, PartBody,
-    PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, StoreCopy, TreeDigest, UploadedPart,
-    UploadsAfter,
+    Backend, BodyDigests, ByteRange, Clock, ContentAddressed, Error, Listed, Meta, OpenUpload,
+    Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, StoreCopy, TreeDigest,
+    UploadedPart, UploadsAfter,
 };
 
+pub use crate::server::ops::ack::AckLevel;
 pub use disk::{Disk, Space, SystemDisk};
 pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
@@ -283,10 +298,11 @@ pub use scrub::{Every, SCRUB_MIN_ROUND, SCRUB_RATE, SCRUB_TICK, ScrubPass, Scrub
 pub use selfcheck::{LocalTierFailure, check_local};
 
 use fill::Pending;
+pub(super) use hold::SocketRole;
 use hold::{Hold, Standing};
 use index::Index;
 use keep::Sent;
-use layout::{Name, name_of};
+use layout::{Name, name_in};
 use metrics::bump;
 pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
 pub(super) use queued_reads::QueuedReads;
@@ -367,7 +383,8 @@ pub struct CacheConfig {
     pub policies: Vec<(String, bool)>,
     /// The bytes a fill reads at a time.
     pub fill_chunk: u64,
-    /// The most an object may be for a ranged read of it to fill it.
+    /// The most an object may be for a ranged read of it to fill it whole; of a larger one the
+    /// read fills the cells around its range (`extents::front`).
     pub whole_limit: u64,
     /// The most fills that run at once. A miss that finds all of them running is served from
     /// the upstream and keeps nothing. At least one (0 is read as 1).
@@ -382,6 +399,9 @@ pub struct CacheConfig {
     /// The most create-only puts that are copied to the stage directory at once, apart from the
     /// fills. A put that finds them all running is not kept. At least one (0 is read as 1).
     pub max_concurrent_keeps: usize,
+    /// The buffers of the pool the S3 front reads the present cells of a large object into
+    /// (`large.rs`): a read holds two, and waits while the pool has fewer free. At least two.
+    pub read_buffers: usize,
     /// The longest a put waits, after the upstream has the object, for its copy to be put in the
     /// cache; zero (the default) does not wait. Past it the put is answered and the keep goes on
     /// in the background; the object is at the upstream either way, so a read that misses costs
@@ -400,6 +420,14 @@ pub struct CacheConfig {
     /// `Unsupported`. The binary sets the front's `cache_writes` from the same setting, so that
     /// the front does not refuse the writes either.
     pub write_through: bool,
+    /// The level a write reaches once the upstream has acknowledged it
+    /// (`local_cache.upstream_level`): `Hot` unless the upstream is the final store. The S3 front
+    /// names it in the answer to a write that asks for a level, and refuses one that asks for more
+    /// (see `server::ops::ack`).
+    pub upstream_level: AckLevel,
+    /// The prefix of each policy and the level of acknowledgement it sets (`policy.ack`), if it
+    /// sets one; the longest prefix that holds a key decides.
+    pub acks: Vec<(String, Option<AckLevel>)>,
     /// The most keys a read-only cache remembers it deleted or replaced through the upstream
     /// (see the module `hold`). Past it the cache is emptied when it takes the lock.
     pub forget_limit: usize,
@@ -422,48 +450,11 @@ pub struct CacheConfig {
     /// holds after the whole body ([`Backend::refuses_held_key_after_body`]), which the HEAD spares
     /// the transfer of a blob it has; an S3 store refuses by `If-None-Match` and is not asked.
     pub head_before_put: Option<bool>,
-}
-
-impl CacheConfig {
-    /// A cache in `path` of `budget` bytes, with the water marks at 90, 75 and 95 percent, a
-    /// floor of 10 percent free, a pin limit of half the budget, the fill sizes of the binary, and no writes.
-    #[must_use]
-    pub fn new(path: impl Into<PathBuf>, budget: u64, policies: Vec<(String, bool)>) -> Self {
-        Self {
-            path: path.into(),
-            budget,
-            high_water: 90,
-            low_water: 75,
-            critical: 95,
-            pin_limit: budget / 2,
-            free_floor: 10,
-            policies,
-            fill_chunk: FILL_CHUNK,
-            whole_limit: WHOLE_FILL_LIMIT,
-            max_concurrent_fills: MAX_CONCURRENT_FILLS,
-            fill_socket_concurrency: FILL_SOCKET_CONCURRENCY,
-            fill_socket_wait: FILL_SOCKET_WAIT,
-            max_concurrent_keeps: MAX_CONCURRENT_KEEPS,
-            keep_wait: KEEP_WAIT,
-            keep_deadline: KEEP_DEADLINE,
-            keep_queue_bytes: keep::KEEP_QUEUE_BYTES,
-            write_through: false,
-            forget_limit: FORGET_LIMIT,
-            pass_interval: PASS_INTERVAL,
-            lock_interval: LOCK_INTERVAL,
-            scrub_tick: SCRUB_TICK,
-            listing_calls: listing::LISTING_CALLS,
-            revalidate_after: None,
-            head_before_put: None,
-        }
-    }
-
-    /// The most the budget may be on a file system of `total` bytes: its size less the
-    /// `free_floor` percent that is kept free.
-    #[must_use]
-    pub fn room(&self, total: u64) -> u64 {
-        total.saturating_sub(percent_of(total, self.free_floor))
-    }
+    /// The folder and hash of the objects named by their hash (`[content_addressed]`; `cas/` and
+    /// SHA-256 by default): a key `<prefix>l/<64 hex>` is filled only if its bytes hash to the
+    /// name, kept under the name, and served with no second look at the upstream; every other key
+    /// is an ordinary object.
+    pub content_addressed: ContentAddressed,
 }
 
 /// Refuses a read of a key that the proxy keeps for itself: the upstream may be a plain bucket
@@ -532,6 +523,8 @@ pub(super) struct Inner {
     queued_reads: Arc<queued_reads::QueuedReads>,
     /// The counts of the mount provider's sources and preparations (`preparations`).
     preparations: Arc<preparations::Preparations>,
+    /// The size of the put ingest's queue (`ingest_gauges`).
+    ingest_gauges: Arc<ingest_gauges::IngestGauges>,
     /// Whether a pass of the eviction is running.
     evicting: AtomicBool,
     /// Whether this cache may write to its directory, and the lock that says so.
@@ -540,6 +533,10 @@ pub(super) struct Inner {
     large: std::sync::OnceLock<Arc<large::LargeObjects>>,
     /// The trees the mount provider serves from the read path, once attached (see `served`).
     served: std::sync::OnceLock<Arc<served::ServedTrees>>,
+    /// The last write of the saved index (`saved_index`), and whether a check of the directory
+    /// is due after a load of it (`reconcile`).
+    saved: Mutex<saved_index::Written>,
+    reconcile_due: AtomicBool,
 }
 
 /// A read-through cache of an upstream, on a directory of the local file system.
@@ -555,10 +552,10 @@ impl LocalCache {
         &self.inner.config
     }
 
-    /// Opens the cache in `config.path`: makes the directory, removes what a fill that was
-    /// running left in `.stage/`, and reads the objects back (an object whose sidecar does not
-    /// say what the file holds is deleted), the least recently used first by the time of the
-    /// file.
+    /// Opens the cache in `config.path`: makes the directory, removes what a fill that was running
+    /// left in `.stage/`, and loads the saved index if it holds what the directory does (module
+    /// `saved_index`), or reads the objects back (an object whose manifest does not say what the
+    /// file holds is deleted), the least recently used first by the time of the file.
     ///
     /// This cache takes no lock: it is read-write whatever else has the directory open. The
     /// binary uses [`open_locked`](Self::open_locked); a second cache over a directory that has
@@ -625,13 +622,7 @@ impl LocalCache {
     ) -> io::Result<Self> {
         let counters = Counters::default();
         let writable = !matches!(standing, Standing::Waiting);
-        let (scanned, snapshot) = rescan::open_scan(&config, &counters, &*clock, writable)?;
-        let found: Vec<layout::Whole> = scanned.found.into_iter().map(Into::into).collect();
-        let partials = extents::scan(&config, &counters, &found, writable);
-        let mut index = extents::build_index(&config.path, found, partials, &|_| false);
-        if writable {
-            pins::restore(&config, &mut index, &scanned.renamed);
-        }
+        let opened = rescan::open_index(&config, &counters, &*clock, writable)?;
         let permits = Arc::new(Semaphore::new(config.max_concurrent_fills.max(1)));
         let keeps = Arc::new(Semaphore::new(config.max_concurrent_keeps.max(1)));
         let source_permits = Arc::new(Semaphore::new(config.fill_socket_concurrency.max(1)));
@@ -640,7 +631,7 @@ impl LocalCache {
             disk,
             clock,
             config,
-            index: Mutex::new(index),
+            index: Mutex::new(opened.index),
             counters,
             flights: Mutex::new(HashMap::new()),
             invalidated: Mutex::new(HashSet::new()),
@@ -658,10 +649,13 @@ impl LocalCache {
             starts: starts::Starts::default(),
             queued_reads: Arc::default(),
             preparations: Arc::default(),
+            ingest_gauges: Arc::default(),
             evicting: AtomicBool::new(false),
-            hold: Hold::new(standing, snapshot),
+            hold: Hold::new(standing, opened.snapshot),
             large: std::sync::OnceLock::new(),
             served: std::sync::OnceLock::new(),
+            saved: Mutex::new(opened.written),
+            reconcile_due: AtomicBool::new(opened.loaded && writable),
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -704,7 +698,9 @@ impl Inner {
             .iter()
             .filter(|(prefix, _)| key.starts_with(prefix.as_str()));
         let longest = holding.max_by_key(|(prefix, _)| prefix.len());
-        longest.is_some_and(|(_, keep)| *keep).then(|| name_of(key))
+        longest
+            .is_some_and(|(_, keep)| *keep)
+            .then(|| name_in(&self.config.content_addressed, key))
     }
 
     /// What the cache says of the object, if it holds it.
@@ -724,6 +720,11 @@ impl Backend for LocalCache {
 
     fn same_version(&self, a: &Meta, b: &Meta) -> bool {
         self.inner.same_version(a, b)
+    }
+
+    /// The cache's tags are its upstream's.
+    fn tags_are_md5(&self) -> bool {
+        self.inner.upstream.tags_are_md5()
     }
 
     async fn put(&self, key: &str, body: Bytes) -> Result<(), Error> {

@@ -296,8 +296,9 @@ fn wrapped(name: &str, wrap: impl FnOnce(Arc<dyn EntryStore>) -> Arc<dyn EntrySt
 }
 
 /// Asserts that a read of a whole stored object sends the generation `LOCATE` named as `If-Match`
-/// on every GET, gives the object's bytes, its size and its generation as the tag, and asks the
-/// front's `LOCATE` once.
+/// on every GET of the engine, gives the object's bytes, its size and its generation as the tag,
+/// and asks the front's `LOCATE` once (after the read's own GET, to the cache's upstream, found
+/// the object large).
 #[tokio::test]
 async fn a_whole_read_of_a_stored_object_matches_its_generation_on_every_get() {
     let rig = LargeRig::new("cells-if-match");
@@ -510,8 +511,10 @@ async fn a_body_dropped_part_way_releases_the_entry() {
 }
 
 /// Asserts that a stored object whose every copy holds another generation than `LOCATE` named
-/// fails the read with `Unavailable` at the open, counts the failed fill and the excluded copy,
-/// and leaves the book without the object, so the next read asks `LOCATE` again.
+/// (asked after the read's GET found the object large) fails the read with `Unavailable` at the
+/// open, counts the failed fill and the excluded copy, and leaves the book without the object, so
+/// the next read asks `LOCATE` again: a fill of the engine that fails after routing is the read's
+/// error, not a read from the GET's answer.
 #[tokio::test]
 async fn a_fill_whose_copies_hold_another_generation_fails_and_the_book_forgets() {
     let rig = LargeRig::new("cells-mismatch");
@@ -539,11 +542,16 @@ async fn a_fill_whose_copies_hold_another_generation_fails_and_the_book_forgets(
 }
 
 /// Asserts that a fill the engine loses (its `LOCATE` finds the object definitively gone) fails
-/// the read with `Unavailable`, counts the failed fill, and leaves the book without the object.
+/// the read with `Unavailable`, counts the failed fill, and leaves the book without the object:
+/// the next read asks `LOCATE` again, which now misses definitively (counted, remembered), so
+/// that read is served from its own GET's answer (the cache's upstream holds the object) instead
+/// of failing as it did when `LOCATE` came before the GET.
 #[tokio::test]
 async fn a_lost_fill_fails_the_read_and_the_book_forgets() {
     let rig = LargeRig::new("cells-lost");
     let size = 3 * MIB;
+    let bytes = object(size, 13);
+    rig.rig.put("cas/gone", &bytes).await;
     let located = Location {
         generation: generation(13),
         size: Some(size),
@@ -558,9 +566,10 @@ async fn a_lost_fill_fails_the_read_and_the_book_forgets() {
     assert_eq!((counts.fill_failures, counts.locates), (1, 1));
     assert!(rig.engine.stats().packs_lost >= 1);
 
-    let error = rig.read("cas/gone", None).await.unwrap_err();
-    assert!(matches!(error, Error::NotFound(_)), "{error:?}");
-    assert_eq!(rig.large.counters().counts().locates, 2);
+    let (_, _, again) = rig.read("cas/gone", None).await.unwrap();
+    assert_eq!(again, bytes.to_vec());
+    let counts = rig.large.counters().counts();
+    assert_eq!((counts.locates, counts.misses, counts.routed), (2, 1, 1));
 }
 
 /// Asserts that a cell whose entry the front does not find open on its first two reads is waited

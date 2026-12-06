@@ -125,7 +125,7 @@ mod usage;
 mod work;
 
 pub(crate) use backoff::Idle;
-use backoff::retry_delay;
+pub(crate) use backoff::retry_delay;
 use evict::Tags;
 use marks::{MarkBooks, MarkSide};
 use usage::{Books, Tally};

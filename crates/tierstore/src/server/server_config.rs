@@ -160,6 +160,10 @@ pub struct ServerConfig {
     /// The TLS of the listeners: `Some` serves every connection of [`Server::serve_all`] over
     /// HTTPS, and `None` (the default) serves plain HTTP.
     pub tls: Option<tokio_rustls::TlsAcceptor>,
+    /// The lanes of the blocking calls of the process (`crate::blocking`), whose gauges
+    /// `/metricz` shows: the binary's servers give those of their process; None (the default)
+    /// shows none.
+    pub(crate) blocking: Option<Arc<crate::blocking::Slots>>,
 }
 
 impl ServerConfig {
@@ -213,6 +217,7 @@ impl ServerConfig {
             clock,
             rate_clock: Arc::new(MonotonicClock::new()),
             tls: None,
+            blocking: None,
         }
     }
 }

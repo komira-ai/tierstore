@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::OciMode;
+use super::bounds::OciBounds;
 
 /// The calls the front tells apart in its counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +88,8 @@ pub struct OciMetrics {
     /// the front's listener counts into it.
     late: Arc<AtomicU64>,
     mode: OciMode,
+    /// The slots of the detached calls and the counts of the chunks of uploads (`bounds`).
+    pub(super) bounds: OciBounds,
 }
 
 impl OciMetrics {
@@ -193,6 +196,7 @@ impl OciMetrics {
         let mode = self.mode.as_str();
         let _ = writeln!(text, "# TYPE tierstore_oci_front_info gauge");
         let _ = writeln!(text, "tierstore_oci_front_info{{mode=\"{mode}\"}} 1");
+        text.push_str(&self.bounds.render());
         text
     }
 }

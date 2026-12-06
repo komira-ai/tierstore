@@ -37,6 +37,9 @@ pub(crate) const BUDGET: &str = "2GiB";
 /// The cache budget of the file of the config update.
 pub(crate) const UPDATED_BUDGET: &str = "3GiB";
 
+/// The cache budget of the file of the config update under load.
+pub(crate) const LOADED_BUDGET: &str = "4GiB";
+
 /// The proxy id of the node.
 pub(crate) const PROXY_ID: &str = "tierstore-cache-mac-check";
 
@@ -160,13 +163,52 @@ pub(crate) fn derive(
     Ok((file.to_string(), layout))
 }
 
+/// The node file `text` (as [`derive`] made it) with the mount point of its `fs` interface and of
+/// its mount provider set to `point`, a directory outside the check's directory that the node
+/// does not write below (it makes the mount point only where it is not a directory yet), and
+/// its [`Layout`] `layout` with that mount point, and without it among the directories the check
+/// makes.
+///
+/// # Errors
+/// A file that is not TOML or has no such interface: a sentence naming it.
+pub(crate) fn with_mount_point(
+    text: &str,
+    layout: &Layout,
+    point: &Path,
+) -> Result<(String, Layout), String> {
+    let mut file: Table = text
+        .parse()
+        .map_err(|why: toml::de::Error| format!("the node file is not TOML: {}", why.message()))?;
+    let mut moved = 0;
+    for interface in interfaces(&mut file) {
+        let kind = interface.get("type").and_then(Value::as_str);
+        if !matches!(kind, Some("fs" | "mount-provider")) {
+            continue;
+        }
+        if let Some(params) = interface.get_mut("params").and_then(Value::as_table_mut) {
+            params.insert("mountpoint".to_owned(), path_value(point));
+            moved += 1;
+        }
+    }
+    if moved != 2 {
+        return Err(
+            "the node file has no [[interface]] of type \"fs\" and \"mount-provider\" with params"
+                .to_owned(),
+        );
+    }
+    let mut layout = layout.clone();
+    let was = std::mem::replace(&mut layout.mountpoint, point.to_owned());
+    layout.dirs.retain(|dir| *dir != was);
+    Ok((file.to_string(), layout))
+}
+
 /// `path` as a TOML string.
 fn path_value(path: &Path) -> Value {
     Value::String(path.display().to_string())
 }
 
 /// `texts` as a TOML array of strings.
-fn strings(texts: &[&str]) -> Value {
+pub(crate) fn strings(texts: &[&str]) -> Value {
     Value::Array(
         texts
             .iter()
@@ -225,14 +267,14 @@ fn outside(value: &Value, dir: &Path, key: &str) -> Option<(String, String)> {
 }
 
 /// The table `name` of `file`.
-fn table<'a>(file: &'a mut Table, name: &str) -> Result<&'a mut Table, String> {
+pub(crate) fn table<'a>(file: &'a mut Table, name: &str) -> Result<&'a mut Table, String> {
     file.get_mut(name)
         .and_then(Value::as_table_mut)
         .ok_or_else(|| format!("the farm's node file has no [{name}] table"))
 }
 
 /// The string at `path` (table names, then the key) of `value`.
-fn text<'a>(value: &'a Value, path: &[&str]) -> Result<&'a str, String> {
+pub(crate) fn text<'a>(value: &'a Value, path: &[&str]) -> Result<&'a str, String> {
     path.iter()
         .try_fold(value, |value, key| value.get(key))
         .and_then(Value::as_str)
@@ -240,7 +282,7 @@ fn text<'a>(value: &'a Value, path: &[&str]) -> Result<&'a str, String> {
 }
 
 /// The `params` of the one `[[interface]]` of type `kind`.
-fn params<'a>(file: &'a Table, kind: &str) -> Result<&'a Value, String> {
+pub(crate) fn params<'a>(file: &'a Table, kind: &str) -> Result<&'a Value, String> {
     file.get("interface")
         .and_then(Value::as_array)
         .into_iter()

@@ -13,6 +13,8 @@ use crate::server::local_cache::attaches::commits::PutCommit;
 use crate::server::local_cache::attaches::runs::{RunAttach, RunDetach};
 use crate::server::local_cache::attaches::{Attach, Fetches, Levels};
 use crate::server::local_cache::descriptors::Descriptors;
+use crate::server::local_cache::fs_bounds::FsBounds;
+use crate::server::local_cache::fs_holders::HolderReport;
 use crate::server::local_cache::opens::Opens;
 use crate::server::local_cache::opens::requests::Requests;
 use crate::server::local_cache::tree_lists::TreeLists;
@@ -144,8 +146,12 @@ pub(super) enum Report {
     Fetched(Fetches),
     /// The levels of a read of a tree and its rounds of fills (`local_cache/attaches.rs`).
     Levels(Levels),
+    /// The sizes of the maps and permits the core bounds (`local_cache/fs_bounds.rs`).
+    Bounds(FsBounds),
     /// The cache files the mount holds open (`local_cache/descriptors.rs`).
     Descriptors(Descriptors),
+    /// A holder the mount bounds by a count, and what it holds (`local_cache/fs_holders.rs`).
+    Holder(HolderReport),
     /// How long the mount's opens took, and how many wait now (`local_cache/opens.rs`); boxed,
     /// as it is far larger than the others.
     Opens(Box<Opens>),

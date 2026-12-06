@@ -1,13 +1,14 @@
-//! [`CheckObjects`]: the upstream of the read path of a build node with a mount provider, which
+//! [`CheckObjects`]: the upstream of the read path of a cache node with a mount provider, which
 //! answers the update check's objects itself.
 //!
-//! A build node over an S3 cold store has a read path (`local_cache::large::stack`) whose upstream
+//! A cache node over an S3 cold store has a read path (`local_cache::large::stack`) whose upstream
 //! is the cold store's own client, not the node's upstream that
 //! [`CheckUpstream`](super::CheckUpstream) is in front of, and the check's objects are in no store.
 //! Two readers ask it:
-//! - the local cache, for a key it holds none of, locates the key there first, and a definitive
-//!   miss is the read's `NotFound`: without this front the provider finds no list of the check's
-//!   trees on a node whose cache does not hold them already;
+//! - the local cache, for a key it holds none of whose GET (through the node's upstream, where
+//!   [`CheckUpstream`](super::CheckUpstream) answers the check's keys) found it larger than
+//!   `whole_fill_limit`, locates the key there before the engine reads it, and a definitive miss is
+//!   the read's `NotFound`;
 //! - the tree placed from its manifest is served from the read path, whose session reads the
 //!   tree's pack through the fetch engine: without this front every file of that tree is an I/O
 //!   error through the mount.
@@ -40,6 +41,7 @@ use tierstore_fetch_api::upstream::{
 use tierstore_format::ids::Generation;
 
 use super::{TREES, pack, pack_key};
+use crate::ContentAddressed;
 use crate::server::local_cache::large::upstream::{STORE, generation_of, whole};
 
 /// One object of the check.
@@ -104,17 +106,18 @@ pub(in crate::server) struct CheckObjects {
 }
 
 impl CheckObjects {
-    /// `inner`, with the check's objects in front of it.
-    pub(in crate::server) fn new(inner: Arc<dyn Upstream>) -> Self {
+    /// `inner`, with the check's objects in front of it, the trees' named under the folder
+    /// `content`.
+    pub(in crate::server) fn new(inner: Arc<dyn Upstream>, content: &ContentAddressed) -> Self {
         let mut objects = BTreeMap::new();
         objects.insert(PackKey(pack_key()), Object::of(Bytes::from(pack())));
         let mut absent = BTreeSet::new();
         for tree in TREES {
             objects.insert(
-                PackKey(tree.key()),
+                PackKey(tree.key_in(content)),
                 Object::of(Bytes::from_static(tree.list)),
             );
-            let manifest = PackKey(tree.sidecar_key());
+            let manifest = PackKey(tree.sidecar_key_in(content));
             match tree.sidecar {
                 Some(bytes) => {
                     objects.insert(manifest, Object::of(Bytes::from_static(bytes)));

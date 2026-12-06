@@ -217,7 +217,7 @@
 //!
 //! `GET /healthz` is 200 while the process runs. `GET /readyz` is 200 until the drain begins and
 //! 503 after. Neither is signed, so a bucket cannot have either name. The body of the 200 is
-//! `ready`, and for a build node `ready read-write` or `ready read-only`, the mode its cache is
+//! `ready`, and for a cache node `ready read-write` or `ready read-only`, the mode its cache is
 //! in ([`local_cache::Mode`]); a read-only node serves, so the status does not change with it.
 //! A Mac's node is 503 with the reason while its mount is gone (`treefs/nfs/watch.rs`, `ready.rs`).
 //!
@@ -237,7 +237,9 @@
 //! front ([`oci`]) and the local cache ([`local_cache`]). A line says so when the process has
 //! none of them. Then come the gauges of the front's bounds and their limits (`bounds`), and, for
 //! the servers the binary makes, the figures of its process (`process`; [`Server::new`] shows
-//! none). It is not signed either, and a bucket cannot be called `metricz`. A cache node
+//! none), then the bytes the heap's allocator has committed ([`heap`]: mimalloc, which the
+//! node's binaries install as their global allocator). `/metricz` is not signed either, and a
+//! bucket cannot be called `metricz`. A cache node
 //! and a storage node are different processes; the README of the crate lists every name and
 //! label. A server that is the front of a local cache is a read cache: it answers GET and HEAD
 //! and refuses every other method, copies and multipart calls included, with 403
@@ -271,6 +273,8 @@
 mod admission;
 #[cfg(test)]
 mod admission_server_tests;
+#[cfg(test)]
+mod allocations_testing;
 mod auth;
 #[cfg(test)]
 mod auth_tests;
@@ -331,6 +335,8 @@ mod config_cache_tuning;
 mod config_combined;
 #[cfg(test)]
 mod config_combined_tests;
+#[cfg(test)]
+mod config_content_tests;
 mod config_entry;
 mod config_fill;
 mod config_handoff;
@@ -354,6 +360,7 @@ mod delete_objects_marks_tests;
 #[cfg(test)]
 mod delete_objects_tests;
 mod deprecated;
+mod detached;
 mod digests;
 #[cfg(test)]
 mod digests_tests;
@@ -382,6 +389,7 @@ pub mod handoff;
 mod handover;
 #[cfg(test)]
 mod header_timeout_tests;
+pub mod heap;
 mod hosted;
 #[cfg(test)]
 mod hosted_tests;
@@ -430,6 +438,13 @@ mod ops;
 mod ops_detached_tests;
 #[cfg(test)]
 mod ops_tests;
+// The outbox's lane files (docs/design/ack-levels.md, slice 1 of section 16): a library that the
+// write and read paths take up in slice 5; until then only its own tests call it.
+#[allow(
+    dead_code,
+    reason = "slice 1 of the outbox: nothing outside its tests calls it until slice 5"
+)]
+mod outbox;
 #[cfg(test)]
 mod pipes;
 pub mod presign;
@@ -440,6 +455,7 @@ mod presign_server_tests;
 mod process;
 mod provider;
 mod put_ingest;
+mod read_buffers;
 mod ready;
 #[cfg(test)]
 mod ready_tests;
@@ -460,6 +476,7 @@ mod retired_paths_tests;
 #[cfg(test)]
 mod role_tests;
 mod rounds;
+mod runtime;
 mod s3_tls;
 pub mod scoped;
 #[cfg(test)]
@@ -473,6 +490,7 @@ mod server_config;
 mod server_tests;
 #[cfg(test)]
 mod slow_reader_tests;
+mod start_times;
 mod stop_watcher;
 #[cfg(test)]
 mod stream_put_tests;
@@ -605,6 +623,9 @@ pub struct Server {
     puts: Arc<admission::Slots>,
     /// One permit for each GET of an object that may be read at once (`bounds`).
     reads: Arc<Semaphore>,
+    /// One slot for each call that runs on a task of its own after its request may have gone
+    /// (`detached`).
+    detached: detached::DetachedSlots,
     /// The front's own counts (`front_counts.rs`).
     counts: front_counts::FrontCounts,
     /// Where `/metricz` reads the figures of the process from (`process.rs`).
@@ -641,6 +662,7 @@ impl Server {
         Self {
             puts: admission::Slots::new(config.max_concurrent_puts),
             reads: Arc::new(Semaphore::new(config.max_concurrent_reads)),
+            detached: detached::DetachedSlots::default(),
             drain: Arc::new(Drain::new(config.header_timeout, Arc::default())),
             backend,
             started: config.clock.now(),
@@ -877,7 +899,7 @@ impl Server {
     /// The answer to a request: a probe (`/healthz`, `/readyz`, `/usagez`, `/metricz`) on a host
     /// that is not a bucket's, or else, once its signature or presigned grant and the role's
     /// permission are checked, the bucket and key resolved from the host or the path, and the
-    /// checks of the body's hashes and limits set up, what `dispatch` answers.
+    /// checks of the body's hashes and limits set up, what `dispatch` answers, stamped by `ack`.
     async fn respond<B>(&self, parts: &Parts, body: B) -> Result<Answer, S3Error>
     where
         B: hyper::body::Body + Send,
@@ -947,8 +969,8 @@ impl Server {
             (None, Role::Full) => ops::Writes::Full,
             (None, _) => ops::Writes::Creates,
         };
-        self.dispatch(parts, target, &query, reader, check, writes)
-            .await
+        let dispatch = |target| self.dispatch(parts, target, &query, reader, check, writes);
+        ops::ack::answered(&self.config, parts, target, dispatch).await
     }
 
     /// The answer to a health or readiness probe, which are not signed.
@@ -966,7 +988,7 @@ impl Server {
         Some(answer(status, &headers, Bytes::from(text)))
     }
 
-    /// The body of a 200 from `/readyz`: `ready`, and for a build node the mode of its cache,
+    /// The body of a 200 from `/readyz`: `ready`, and for a cache node the mode of its cache,
     /// `ready read-only` or `ready read-write` (see [`local_cache::Mode`]). The status does not
     /// depend on the mode: a read-only node serves.
     fn ready_text(&self) -> String {

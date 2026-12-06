@@ -76,7 +76,7 @@ use tierstore_fetch_api::engine::{Engine, PackDigests, PackSpec};
 use tierstore_fetch_api::entry::EntryStore;
 #[cfg(target_os = "linux")]
 use tierstore_fetch_api::ids::TreeRef;
-use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, HolderId, JobId, PackId};
+use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, HolderId, PackId};
 use tierstore_fetch_api::list::ListL2;
 #[cfg(any(target_os = "macos", test))]
 use tierstore_fetch_api::list::NodeIndex;
@@ -104,8 +104,8 @@ pub(in crate::server) use in_process::{InProcTree, ReadFailure};
 /// counted up from here.
 const FIRST_HOLDER: u64 = 1 << 32;
 
-/// The bit of the job id of a tree's session: apart from the S3 front's jobs (bit 63).
-const TREE_JOB: u64 = 1 << 62;
+/// The bit of the client id of a tree's session: apart from the S3 front's clients (bit 63).
+const TREE_CLIENT: u64 = 1 << 62;
 
 /// What the trees are served from: the read path's entry store and engine, the evictor's
 /// admission, the fetch and first-touch metrics, and the clock.
@@ -324,7 +324,7 @@ impl Reader {
 /// The served session of one tree: its reader, its reservation and what Prepare asked.
 pub(in crate::server) struct Session {
     reader: Reader,
-    job: JobId,
+    client: ClientId,
     entries: Arc<dyn EntryStore>,
     fetch: Arc<Fetch>,
     /// The runs Prepare ensured, by pack; empty until it has, and for a tree Prepare fetches
@@ -401,7 +401,7 @@ impl Session {
     }
 
     /// A read of the tree parked for its cells: counted in `launch_before_ready_total` while
-    /// Prepare has not made its cells present (the job launched before Prepare was done).
+    /// Prepare has not made its cells present (the reader started before Prepare was done).
     pub(in crate::server) fn parked(&self) {
         if !self.prepare_done() {
             self.fetch.launch_before_ready_total.inc(());
@@ -604,18 +604,18 @@ impl ServedTrees {
         prepared_ms: u64,
     ) -> Result<Session, ServeError> {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
-        let (holder, job) = (HolderId(FIRST_HOLDER + n), JobId(TREE_JOB | n));
+        let (holder, client) = (HolderId(FIRST_HOLDER + n), ClientId(TREE_CLIENT | n));
         let (reader, reserved) = match &self.reads {
             #[cfg(target_os = "linux")]
             Reads::Mount(server) => {
-                self.mounted(server, digest, list, (holder, job), prepared_ms)
+                self.mounted(server, digest, list, (holder, client), prepared_ms)
                     .await?
             }
             #[cfg(any(target_os = "macos", test))]
             Reads::InProcess { store, clock } => {
                 // The reads in this process count no first touches: nothing is timed from it.
                 let _ = prepared_ms;
-                self.in_process_tree(list, (store, clock), (holder, job))
+                self.in_process_tree(list, (store, clock), (holder, client))
                     .await?
             }
         };
@@ -633,7 +633,7 @@ impl ServedTrees {
         };
         Ok(Session {
             reader,
-            job,
+            client,
             entries: self.entries.clone(),
             fetch: self.fetch.clone(),
             planned: Mutex::new(Vec::new()),
@@ -644,7 +644,7 @@ impl ServedTrees {
     }
 
     /// The tree `digest`, whose list is `list`, opened through the mount protocol by a client of
-    /// `holder` for `job`, counting its first touches from the Prepare at `prepared_ms`, and its
+    /// `holder` for `client`, counting its first touches from the Prepare at `prepared_ms`, and its
     /// bytes reserved.
     #[cfg(target_os = "linux")]
     async fn mounted(
@@ -652,7 +652,7 @@ impl ServedTrees {
         server: &MountServer,
         digest: &TreeDigest,
         list: &Arc<TreeListL2<Vec<u8>>>,
-        (holder, job): (HolderId, JobId),
+        (holder, client): (HolderId, ClientId),
         prepared_ms: u64,
     ) -> Result<(Reader, Reservation), ServeError> {
         let file = image_file(list).map_err(|error| ServeError::Image(error.to_string()))?;
@@ -660,7 +660,7 @@ impl ServedTrees {
             Image::open(file, list.tree_id(), ImageOptions::default()).map_err(image_error)?;
         let held: u64 = image.packs().iter().map(|pack| pack.size).sum();
         let reserved = self.admission.reserve(held)?;
-        let client = PackClient::start(
+        let pack_client = PackClient::start(
             holder,
             Arc::new(connect::InProcess {
                 runtime: self.runtime.clone(),
@@ -672,9 +672,9 @@ impl ServedTrees {
         .map_err(|error| ServeError::Open(error.to_string()))?;
         let config = TreeConfig {
             tree: tree_ref(digest),
-            job,
+            client,
         };
-        let tree = Tree::open(image, &client, config)
+        let tree = Tree::open(image, &pack_client, config)
             .await
             .map_err(|error| ServeError::Open(error.to_string()))?
             .with_touch_metrics(TouchMetrics {
@@ -684,19 +684,20 @@ impl ServedTrees {
             });
         let reader = Reader::Mount {
             tree: Arc::new(tree),
-            _client: client,
+            _client: pack_client,
         };
         Ok((reader, reserved))
     }
 
     /// The tree of `list` with every pack's entry opened in the store and held by `holder`, read
-    /// for `job` at `clock`, and its bytes reserved. The entries are opened on a blocking thread.
+    /// for `client` at `clock`, and its bytes reserved. The entries are opened in the work lane of
+    /// the blocking calls.
     #[cfg(any(target_os = "macos", test))]
     async fn in_process_tree(
         &self,
         list: &Arc<TreeListL2<Vec<u8>>>,
         (store, clock): (&Arc<InProcStore>, &Arc<dyn Clock>),
-        (holder, job): (HolderId, JobId),
+        (holder, client): (HolderId, ClientId),
     ) -> Result<(Reader, Reservation), ServeError> {
         let held: u64 = (0..list.pack_count())
             .filter_map(|pack| list.pack_record(pack))
@@ -709,9 +710,9 @@ impl ServedTrees {
             engine: self.engine.clone(),
             clock: clock.clone(),
             holder,
-            job,
+            client,
         };
-        let tree = tokio::task::spawn_blocking(move || InProcTree::open(parts))
+        let tree = crate::blocking::work(move || InProcTree::open(parts))
             .await
             .map_err(|error| ServeError::Open(error.to_string()))?
             .map_err(ServeError::Open)?;
@@ -769,8 +770,13 @@ impl ServedTrees {
         }
         *lock(&session.planned) = asked.into_values().collect();
         for (spec, ensure) in &specs {
-            self.engine
-                .ensure(spec, &ensure.runs, Class::Prepare, session.job, ensure.rank);
+            self.engine.ensure(
+                spec,
+                &ensure.runs,
+                Class::Prepare,
+                session.client,
+                ensure.rank,
+            );
         }
         specs.len()
     }

@@ -15,8 +15,8 @@ use crate::Error;
 use crate::journal::is_reserved;
 
 use super::Server;
+use super::detached::detached;
 use super::digests::Algorithm;
-use super::ops::detached;
 use super::ops::placed::read_only;
 use super::reply::{Answer, S3Error, xml_answer};
 use super::request::{BoxError, Check, Reader};
@@ -123,9 +123,10 @@ impl Server {
             .filter(|(object, _)| seen.insert(object.key.clone()))
             .map(|(object, _)| object.key.clone())
             .collect();
+        let slot = self.detached_slot()?;
         let backend = Arc::clone(&self.backend);
         let width = self.config.delete_concurrency.max(1);
-        let done = detached(async move {
+        let done = detached(slot, async move {
             let deletes = doomed.into_iter().map(|key| {
                 let backend = Arc::clone(&backend);
                 async move {

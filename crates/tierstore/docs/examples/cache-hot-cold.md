@@ -49,6 +49,14 @@ budget = "40GiB"
 [[policy]]
 prefix = "cas/b/"
 cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
+cache  = true
 ```
 
 The cold store is an S3-compatible store (MinIO, RustFS, or Amazon S3 at `s3.<region>.amazonaws.com` over `https://`) reached over `http://` or `https://`; an `https://` store's certificate is verified against the system's CA certificates.

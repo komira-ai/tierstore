@@ -332,6 +332,26 @@ pub enum EntryError {
     },
 }
 
+/// Copies the bytes of a cell of `pack` to the start of `buf`, and gives their number; refuses a
+/// `buf` shorter than them, as [`Entry::read_cell_into`] does, with nothing copied.
+fn copy_cell(pack: &PackId, bytes: &[u8], buf: &mut [u8]) -> Result<usize, EntryError> {
+    let Some(into) = buf.get_mut(..bytes.len()) else {
+        return Err(EntryError::Io {
+            pack: pack.clone(),
+            op: "read a cell into a buffer",
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "the buffer is shorter than the cell's {} bytes",
+                    bytes.len()
+                ),
+            ),
+        });
+    };
+    into.copy_from_slice(bytes);
+    Ok(bytes.len())
+}
+
 /// One cache entry: the cells of one pack (server side).
 ///
 /// Section 14 rows each implementation passes: "N readers on spans of one pack: one `PackFill`;
@@ -426,6 +446,19 @@ pub trait Entry: Send + Sync {
     /// too. Any other state is [`EntryError::NotReadable`] with the byte seen; a cell outside the
     /// pack is [`EntryError::CellOutOfRange`].
     fn read_cell(&self, cell: u32) -> Result<Vec<u8>, EntryError>;
+
+    /// Reads the bytes of `cell` into the start of `buf` under the rules of `read_cell`, and
+    /// gives their number, the cell's length. A reader that reads into the same buffers again
+    /// allocates nothing for a read. This default reads the cell with [`Entry::read_cell`] and
+    /// copies it; a store whose reads must not allocate overrides it.
+    ///
+    /// # Errors
+    /// As [`Entry::read_cell`]; and [`EntryError::Io`] of kind `InvalidInput` when `buf` is
+    /// shorter than the cell, with nothing read into it.
+    fn read_cell_into(&self, cell: u32, buf: &mut [u8]) -> Result<usize, EntryError> {
+        self.read_cell(cell)
+            .and_then(|bytes| copy_cell(self.pack(), &bytes, buf))
+    }
 
     /// The descriptors `open-pack` sends: the data file and the sealed state memfd. `Some` on the
     /// Linux implementation, which T5 passes in `PackOpened` with `SCM_RIGHTS`; `None` in

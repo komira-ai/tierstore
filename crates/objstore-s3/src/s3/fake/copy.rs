@@ -55,7 +55,7 @@ pub(super) fn copy(
                 return answer("200 OK", &[], late.as_bytes());
             }
             let etag = etag_of(&kept);
-            state.store(key.to_owned(), kept, None, sums);
+            state.store(key.to_owned(), kept, etag.clone(), sums);
             let body = format!(
                 "<CopyObjectResult><LastModified>{}</LastModified><ETag>{}</ETag>\
                  </CopyObjectResult>",

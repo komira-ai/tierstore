@@ -4,8 +4,8 @@
 use super::super::config::settings_from_text;
 use super::super::config_testing::DEFAULTS;
 
-/// The tables of a build node, without its interfaces.
-const BUILD_NODE: &str = r#"
+/// The tables of a cache node, without its interfaces.
+const CACHE_NODE: &str = r#"
 [server]
 proxy_id        = "c1"
 bucket          = "tier-bucket"
@@ -101,13 +101,13 @@ fn removed(index: usize) -> String {
     )
 }
 
-/// Asserts a build node that names a `trees` interface is refused with the full removed message,
+/// Asserts a cache node that names a `trees` interface is refused with the full removed message,
 /// and that the same file without it loads.
 #[test]
-fn a_trees_interface_in_a_build_node_is_refused_as_removed() {
-    let why = refusal(BUILD_NODE, &[s3(), entry("trees", "port = 9600")]);
+fn a_trees_interface_in_a_cache_node_is_refused_as_removed() {
+    let why = refusal(CACHE_NODE, &[s3(), entry("trees", "port = 9600")]);
     assert_eq!(why, removed(1));
-    let without = format!("{}{BUILD_NODE}", s3());
+    let without = format!("{}{CACHE_NODE}", s3());
     assert!(settings_from_text(&without, DEFAULTS).is_ok());
 }
 
@@ -134,16 +134,16 @@ fn a_trees_interface_in_a_cold_front_file_is_refused_as_removed() {
 #[test]
 fn a_trees_interface_with_params_is_refused_as_removed_not_for_its_params() {
     let bare = "[[interface]]\ntype = \"trees\"\n\n".to_owned();
-    assert_eq!(refusal(BUILD_NODE, &[bare, s3()]), removed(0));
+    assert_eq!(refusal(CACHE_NODE, &[bare, s3()]), removed(0));
     let params = "port = 9600, addresses = [\"127.0.0.1:9600\"], max_connections = 0";
     assert_eq!(
-        refusal(BUILD_NODE, &[s3(), entry("trees", params)]),
+        refusal(CACHE_NODE, &[s3(), entry("trees", params)]),
         removed(1)
     );
     let tls = "tls_cert_file = \"/etc/tierstore/trees.crt\"";
     assert_eq!(
         refusal(
-            BUILD_NODE,
+            CACHE_NODE,
             &[s3(), entry("s3", "port = 9301"), entry("trees", tls)]
         ),
         removed(2)

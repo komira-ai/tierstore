@@ -27,18 +27,39 @@
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::server::lock::Received;
 
+use super::super::evict::joined;
 use super::super::{Inner, LocalCache, locked};
 use super::{Mode, Standing, Tick};
+
+/// What a process does with the mount provider's socket ([`LocalCache::provider_socket`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::server) enum SocketRole {
+    /// Binds it if it has none: the cache is read-write, or takes the write role at its
+    /// predecessor's `written` (it was promised it at `ready`).
+    Serve,
+    /// Keeps the socket it has until another process's file replaces it at the path, and binds
+    /// none: the cache handed its writes over at `ready`, and its successor binds the socket.
+    Linger,
+    /// Binds none and closes the one it has: the cache is read-only and was promised nothing.
+    Off,
+}
 
 /// How often a cache that handed its lock over looks whether its writes in flight have ended.
 const WRITES_LOOK: Duration = Duration::from_millis(20);
 
 impl Inner {
+    /// Whether this cache handed over a lock it held: what lets it write the saved index once its
+    /// writes have ended, read-only as it is.
+    pub(in crate::server::local_cache) fn handed_a_lock(&self) -> bool {
+        matches!(&*locked(&self.hold.standing), Standing::Handed(Some(_)))
+    }
+
     /// Whether a write this cache started is running: a fill of an object or of a range, a put,
     /// a keep, a pass of the eviction, or the hand-over's let-go of the read path's entries.
     fn writing(&self) -> bool {
@@ -108,10 +129,27 @@ impl LocalCache {
     /// read path's entries. It looks every 20 ms. The short writes that are not counted (a stamp
     /// of file times, the pins file, a scrub's removal of a damaged object) look at the mode before
     /// each file they write, as on a lost lock, so what is left of them is the step under way.
+    ///
+    /// Stderr says how long the writes took to end and the saved index to be written: the part of
+    /// the successor's read-only window that is this process's.
     pub(in crate::server) async fn writes_ended(&self) {
+        let started = self.inner.clock.now();
         while self.inner.writing() {
             tokio::time::sleep(WRITES_LOOK).await;
         }
+        let ended = self.inner.clock.now();
+        // Nothing changes the directory from here: the index the successor loads at its take of
+        // the write role is written now, before `written` is said.
+        let inner = Arc::clone(&self.inner);
+        let saving = crate::blocking::work(move || inner.save_index_handed());
+        let _ = joined(saving.await, "the write of the saved index");
+        let saved = self.inner.clock.now();
+        tracing::info!(
+            "tierstore: hand-off: the cache writes in flight ended in {} ms and the saved index \
+             was written in {} ms",
+            ended.saturating_sub(started),
+            saved.saturating_sub(ended),
+        );
     }
 
     /// Unlocks the lock this cache handed over, for every descriptor of it: its successor is gone,
@@ -158,6 +196,52 @@ impl LocalCache {
         inner.hold.inherited.store(true, Ordering::SeqCst);
         *standing = Standing::Holding(received.into_writer());
         Ok(Tick::Took)
+    }
+
+    /// The successor's step of `ready`: a predecessor handed this cache its lock, and this cache
+    /// takes the write role at the predecessor's `written` ([`take_handed`](Self::take_handed)).
+    /// From here the mount provider's socket is this process's to serve
+    /// ([`provider_socket`](Self::provider_socket)): the predecessor serves the node no more, and
+    /// a call this process is asked waits for the write role, as does every request of the mount
+    /// (`treefs/in_process.rs`), for as long as the promise lasts. The promise ends when the cache
+    /// is read-write, or at [`end_promise`](Self::end_promise).
+    pub(in crate::server) fn promise_write_role(&self) {
+        self.inner.hold.promised.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether this cache was promised the write role ([`promise_write_role`](Self::promise_write_role))
+    /// and the promise has not ended: a hand-over to this process is under way.
+    pub(in crate::server) fn is_promised(&self) -> bool {
+        self.inner.hold.promised.load(Ordering::SeqCst)
+    }
+
+    /// Ends the promise of the write role, if the cache was promised it: the take of the handed
+    /// lock is over, whether or not it made the cache read-write (`handoff::follow`). Every
+    /// watcher of the mode is woken, so that a request that waited for the hand-over to end
+    /// waits from here as for any read-only cache.
+    pub(in crate::server) fn end_promise(&self) {
+        let hold = &self.inner.hold;
+        if hold.promised.swap(false, Ordering::SeqCst) {
+            hold.mode.send_modify(|_| {});
+        }
+    }
+
+    /// What this process does with the mount provider's socket now (`provider/listener.rs`).
+    pub(in crate::server) fn provider_socket(&self) -> SocketRole {
+        let hold = &self.inner.hold;
+        if matches!(*locked(&hold.standing), Standing::Handed(_)) {
+            return SocketRole::Linger;
+        }
+        if self.mode() == Mode::ReadWrite || self.is_promised() {
+            return SocketRole::Serve;
+        }
+        SocketRole::Off
+    }
+
+    /// Whether this cache handed its writes over to a successor ([`hand_writes`](Self::hand_writes)):
+    /// it writes nothing from here on.
+    pub(in crate::server) fn is_handed(&self) -> bool {
+        matches!(*locked(&self.inner.hold.standing), Standing::Handed(_))
     }
 
     /// The path of the cache's lock file: where a lock handed to this cache must be.

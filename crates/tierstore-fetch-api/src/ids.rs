@@ -31,11 +31,12 @@ pub struct PackId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HolderId(pub u64);
 
-/// A job, for deficit round robin across jobs (4.5) and the `x-ts-job` header.
+/// A client of the cache, for deficit round robin across clients (4.5) and the `x-ts-client`
+/// header (the older header `x-ts-job` is read too).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct JobId(pub u64);
+pub struct ClientId(pub u64);
 
-/// The rank of a cell within a job (shared packs first, then tree order; 4.5, 6.1), the
+/// The rank of a cell within a client (shared packs first, then tree order; 4.5, 6.1), the
 /// `x-ts-rank` header. Lower is sooner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Rank(pub u32);
@@ -46,7 +47,7 @@ pub struct Rank(pub u32);
 pub enum Class {
     /// A read that waits for the cells.
     Demand,
-    /// Prepare at job assignment.
+    /// Prepare at client assignment.
     Prepare,
     /// Everything else: demoted Prepare parts, recheck sweeps.
     Background,

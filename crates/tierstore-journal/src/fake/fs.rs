@@ -1,5 +1,6 @@
-//! [`MemFs`]: an entry's files in memory, with the durable and the volatile state of each file
-//! and of the directory kept apart, so a test can crash it at any operation.
+//! [`MemFs`]: the files of one directory in memory (an entry's, named by [`FileKind`], by
+//! default), with the durable and the volatile state of each file and of the directory kept
+//! apart, so a test can crash it at any operation.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -8,22 +9,23 @@ use std::sync::{Arc, Mutex};
 use super::lock;
 use crate::files::{EntryFiles, FileKind};
 
-/// An operation of [`EntryFiles`], for counts, faults and the crash point.
+/// An operation of [`EntryFiles`] (or of the same call on a file of any name), for counts,
+/// faults and the crash point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Op {
     /// [`EntryFiles::read`] (and [`MemFs::read_range`]).
     Read,
-    /// [`EntryFiles::write_at`].
+    /// [`EntryFiles::write_at`] (and [`MemFs::write_file`]).
     WriteAt,
-    /// [`EntryFiles::set_len`].
+    /// [`EntryFiles::set_len`] (and [`MemFs::resize_file`]).
     SetLen,
-    /// [`EntryFiles::sync_data`].
+    /// [`EntryFiles::sync_data`] (and [`MemFs::sync_file`]).
     SyncData,
     /// [`EntryFiles::punch_data`].
     PunchData,
     /// [`EntryFiles::replace_snapshot`].
     ReplaceSnapshot,
-    /// [`EntryFiles::sync_dir`].
+    /// [`EntryFiles::sync_dir`] (and [`MemFs::sync_names`]).
     SyncDir,
 }
 
@@ -114,42 +116,59 @@ struct Inode {
 }
 
 #[derive(Debug, Clone)]
-enum DirChange {
+enum DirChange<N> {
     /// A name was created for the inode.
-    Link(FileKind, usize),
-    /// The snapshot temp's inode was renamed over the snapshot.
-    Rename(usize),
+    Link(N, usize),
+    /// The inode named `from` was renamed over `to` (the snapshot temp over the snapshot).
+    Rename { from: N, to: N, inode: usize },
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Fault {
+#[derive(Debug, Clone)]
+struct Fault<N> {
     op: Op,
-    file: Option<FileKind>,
+    file: Option<N>,
     /// Matching calls to let through before the one that fails.
     skip: u64,
     kind: io::ErrorKind,
 }
 
-#[derive(Debug, Clone, Default)]
-struct State {
+#[derive(Debug, Clone)]
+struct State<N> {
     inodes: Vec<Inode>,
-    names: BTreeMap<FileKind, usize>,
-    durable_names: BTreeMap<FileKind, usize>,
-    dir_pending: Vec<(u64, DirChange)>,
+    names: BTreeMap<N, usize>,
+    durable_names: BTreeMap<N, usize>,
+    dir_pending: Vec<(u64, DirChange<N>)>,
     /// The order number of the next change.
     next_change: u64,
-    counts: BTreeMap<(Op, Option<FileKind>), u64>,
-    faults: Vec<Fault>,
+    counts: BTreeMap<(Op, Option<N>), u64>,
+    faults: Vec<Fault<N>>,
     /// The mutating calls that may still take effect before the process is dead.
     die_after: Option<u64>,
     mutations: u64,
     dead: bool,
 }
 
-impl State {
+impl<N> Default for State<N> {
+    fn default() -> Self {
+        Self {
+            inodes: Vec::new(),
+            names: BTreeMap::new(),
+            durable_names: BTreeMap::new(),
+            dir_pending: Vec::new(),
+            next_change: 0,
+            counts: BTreeMap::new(),
+            faults: Vec::new(),
+            die_after: None,
+            mutations: 0,
+            dead: false,
+        }
+    }
+}
+
+impl<N: Ord + Clone> State<N> {
     /// Admits one call: fails it when the process is dead, when its crash point is reached, or
     /// when a fault matches; else counts it.
-    fn admit(&mut self, op: Op, file: Option<FileKind>) -> io::Result<()> {
+    fn admit(&mut self, op: Op, file: Option<&N>) -> io::Result<()> {
         if self.dead {
             return Err(io::Error::other("the process is dead"));
         }
@@ -159,7 +178,7 @@ impl State {
         }
         let mut failed = None;
         for (i, f) in self.faults.iter_mut().enumerate() {
-            if f.op == op && (f.file.is_none() || f.file == file) {
+            if f.op == op && (f.file.is_none() || f.file.as_ref() == file) {
                 if f.skip == 0 {
                     failed = Some((i, f.kind));
                     break;
@@ -175,25 +194,25 @@ impl State {
             self.mutations += 1;
             self.die_after = self.die_after.map(|n| n - 1);
         }
-        *self.counts.entry((op, file)).or_default() += 1;
+        *self.counts.entry((op, file.cloned())).or_default() += 1;
         Ok(())
     }
 
-    fn inode_mut(&mut self, file: FileKind) -> Option<&mut Inode> {
-        let i = *self.names.get(&file)?;
+    fn inode_mut(&mut self, file: &N) -> Option<&mut Inode> {
+        let i = *self.names.get(file)?;
         self.inodes.get_mut(i)
     }
 
     /// The inode of `file`, created with a pending name if it does not exist.
-    fn inode_or_create(&mut self, file: FileKind) -> &mut Inode {
-        let i = match self.names.get(&file) {
+    fn inode_or_create(&mut self, file: &N) -> &mut Inode {
+        let i = match self.names.get(file) {
             Some(i) => *i,
             None => {
                 let i = self.inodes.len();
                 self.inodes.push(Inode::default());
-                self.names.insert(file, i);
+                self.names.insert(file.clone(), i);
                 let n = self.take_change();
-                self.dir_pending.push((n, DirChange::Link(file, i)));
+                self.dir_pending.push((n, DirChange::Link(file.clone(), i)));
                 i
             }
         };
@@ -206,7 +225,7 @@ impl State {
         n
     }
 
-    fn change(&mut self, file: FileKind, change: Change) {
+    fn change(&mut self, file: &N, change: Change) {
         let n = self.take_change();
         let inode = self.inode_or_create(file);
         change.apply(&mut inode.current, None);
@@ -255,11 +274,11 @@ impl State {
             if choice(*n).is_some() {
                 match c {
                     DirChange::Link(file, i) => {
-                        names.insert(*file, *i);
+                        names.insert(file.clone(), *i);
                     }
-                    DirChange::Rename(i) => {
-                        names.remove(&FileKind::SnapshotTemp);
-                        names.insert(FileKind::Snapshot, *i);
+                    DirChange::Rename { from, to, inode } => {
+                        names.remove(from);
+                        names.insert(to.clone(), *inode);
                     }
                 }
             }
@@ -282,29 +301,44 @@ fn splitmix(x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// An entry's files in memory. Each file has the bytes a read sees (the page cache) and the
-/// bytes that would survive a power loss (synced); a sync makes them equal. A name created or a
-/// rename done is volatile until [`EntryFiles::sync_dir`]. Clones share one file system.
+/// The files of one directory in memory, named by `N`: an entry's [`FileKind`]s by default
+/// ([`MemFs::new`], and the [`EntryFiles`] it implements), or any other names
+/// ([`MemFs::default`] and the calls on a named file: [`MemFs::write_file`],
+/// [`MemFs::resize_file`], [`MemFs::sync_file`], [`MemFs::sync_names`], [`MemFs::names`]). Each
+/// file has the bytes a read sees (the page cache) and the bytes that would survive a power loss
+/// (synced); a sync makes them equal. A name created or a rename done is volatile until the
+/// directory is synced. Clones share one file system.
 ///
 /// A test injects a failure of the `n`th next call of an operation ([`MemFs::fail`]), or kills
 /// the process at a point ([`MemFs::die_after`]: after that many more mutating calls, every
 /// call fails), and then takes the file system a restart sees ([`MemFs::crash`]). It counts the
 /// calls of each operation on each file ([`MemFs::count`]).
-#[derive(Debug, Clone, Default)]
-pub struct MemFs {
-    state: Arc<Mutex<State>>,
+#[derive(Debug, Clone)]
+pub struct MemFs<N = FileKind> {
+    state: Arc<Mutex<State<N>>>,
+}
+
+impl<N> Default for MemFs<N> {
+    /// An empty file system.
+    fn default() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State::default())),
+        }
+    }
 }
 
 impl MemFs {
-    /// An empty file system.
+    /// An empty file system of an entry's files.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
+}
 
+impl<N: Ord + Clone> MemFs<N> {
     /// The `nth` next call (0 is the next one) of `op` on `file` (or on any file, `None`) fails
     /// with `kind` and has no effect.
-    pub fn fail(&self, op: Op, file: Option<FileKind>, nth: u64, kind: io::ErrorKind) {
+    pub fn fail(&self, op: Op, file: Option<N>, nth: u64, kind: io::ErrorKind) {
         lock(&self.state).faults.push(Fault {
             op,
             file,
@@ -333,7 +367,7 @@ impl MemFs {
 
     /// The calls of `op` on `file` that took effect (`None` for the directory's operations).
     #[must_use]
-    pub fn count(&self, op: Op, file: Option<FileKind>) -> u64 {
+    pub fn count(&self, op: Op, file: Option<N>) -> u64 {
         lock(&self.state)
             .counts
             .get(&(op, file))
@@ -364,7 +398,7 @@ impl MemFs {
 
     /// The bytes a read of `file` sees, or `None` when it does not exist.
     #[must_use]
-    pub fn current(&self, file: FileKind) -> Option<Vec<u8>> {
+    pub fn current(&self, file: N) -> Option<Vec<u8>> {
         let s = lock(&self.state);
         let i = *s.names.get(&file)?;
         Some(s.inodes[i].current.clone())
@@ -373,7 +407,7 @@ impl MemFs {
     /// The bytes of `file` that a power loss now would keep with [`Keep::Nothing`], or `None`
     /// when its name would not survive.
     #[must_use]
-    pub fn durable(&self, file: FileKind) -> Option<Vec<u8>> {
+    pub fn durable(&self, file: N) -> Option<Vec<u8>> {
         let s = lock(&self.state);
         let i = *s.durable_names.get(&file)?;
         Some(s.inodes[i].durable.clone())
@@ -383,7 +417,7 @@ impl MemFs {
     /// bytes equal the current ones (bytes past a file's end read as zeros) and the name is
     /// durable.
     #[must_use]
-    pub fn is_durable(&self, file: FileKind, offset: u64, len: u64) -> bool {
+    pub fn is_durable(&self, file: N, offset: u64, len: u64) -> bool {
         let s = lock(&self.state);
         let (Some(i), Some(d)) = (s.names.get(&file), s.durable_names.get(&file)) else {
             return false;
@@ -395,9 +429,9 @@ impl MemFs {
 
     /// `len` bytes of `file` from `offset` as a read sees them (zeros past the end); a counted
     /// [`Op::Read`] that faults and the crash point apply to. The entry's `pread`.
-    pub fn read_range(&self, file: FileKind, offset: u64, len: u64) -> io::Result<Vec<u8>> {
+    pub fn read_range(&self, file: N, offset: u64, len: u64) -> io::Result<Vec<u8>> {
         let mut s = lock(&self.state);
-        s.admit(Op::Read, Some(file))?;
+        s.admit(Op::Read, Some(&file))?;
         let Some(&i) = s.names.get(&file) else {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         };
@@ -407,9 +441,9 @@ impl MemFs {
     /// XORs `mask` into the byte at `offset` of `file`, durable and current alike: bit rot, or a
     /// device that acknowledged a flush it did not do. A missing file or an offset past the end
     /// changes nothing.
-    pub fn corrupt(&self, file: FileKind, offset: u64, mask: u8) {
+    pub fn corrupt(&self, file: N, offset: u64, mask: u8) {
         let mut s = lock(&self.state);
-        if let Some(inode) = s.inode_mut(file) {
+        if let Some(inode) = s.inode_mut(&file) {
             for b in [&mut inode.durable, &mut inode.current] {
                 if let Some(byte) = b.get_mut(to_usize(offset)) {
                     *byte ^= mask;
@@ -417,20 +451,19 @@ impl MemFs {
             }
         }
     }
-}
 
-impl EntryFiles for MemFs {
-    fn read(&self, file: FileKind) -> io::Result<Option<Vec<u8>>> {
-        let mut s = lock(&self.state);
-        s.admit(Op::Read, Some(file))?;
-        Ok(s.names.get(&file).map(|i| s.inodes[*i].current.clone()))
+    /// The names of the files a read sees, in order.
+    #[must_use]
+    pub fn names(&self) -> Vec<N> {
+        lock(&self.state).names.keys().cloned().collect()
     }
 
-    fn write_at(&self, file: FileKind, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    /// Writes `bytes` at `offset` of `file`, creating it if it does not exist (`pwrite`).
+    pub fn write_file(&self, file: N, offset: u64, bytes: &[u8]) -> io::Result<()> {
         let mut s = lock(&self.state);
-        s.admit(Op::WriteAt, Some(file))?;
+        s.admit(Op::WriteAt, Some(&file))?;
         s.change(
-            file,
+            &file,
             Change::Write {
                 offset,
                 bytes: bytes.to_vec(),
@@ -439,23 +472,56 @@ impl EntryFiles for MemFs {
         Ok(())
     }
 
-    fn set_len(&self, file: FileKind, len: u64) -> io::Result<()> {
+    /// Sets the length of `file`, creating it if it does not exist (`ftruncate`).
+    pub fn resize_file(&self, file: N, len: u64) -> io::Result<()> {
         let mut s = lock(&self.state);
-        s.admit(Op::SetLen, Some(file))?;
-        s.change(file, Change::SetLen(len));
+        s.admit(Op::SetLen, Some(&file))?;
+        s.change(&file, Change::SetLen(len));
         Ok(())
     }
 
-    fn sync_data(&self, file: FileKind) -> io::Result<()> {
+    /// Makes the bytes and the length of `file` durable (`fdatasync`); a file that does not
+    /// exist is an error of kind `NotFound`.
+    pub fn sync_file(&self, file: N) -> io::Result<()> {
         let mut s = lock(&self.state);
         let Some(&i) = s.names.get(&file) else {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         };
-        s.admit(Op::SyncData, Some(file))?;
+        s.admit(Op::SyncData, Some(&file))?;
         let inode = &mut s.inodes[i];
         inode.durable = inode.current.clone();
         inode.pending.clear();
         Ok(())
+    }
+
+    /// Makes the directory's entries durable: the files created and the renames (`fsync` of the
+    /// directory).
+    pub fn sync_names(&self) -> io::Result<()> {
+        let mut s = lock(&self.state);
+        s.admit(Op::SyncDir, None)?;
+        s.durable_names = s.names.clone();
+        s.dir_pending.clear();
+        Ok(())
+    }
+}
+
+impl EntryFiles for MemFs {
+    fn read(&self, file: FileKind) -> io::Result<Option<Vec<u8>>> {
+        let mut s = lock(&self.state);
+        s.admit(Op::Read, Some(&file))?;
+        Ok(s.names.get(&file).map(|i| s.inodes[*i].current.clone()))
+    }
+
+    fn write_at(&self, file: FileKind, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.write_file(file, offset, bytes)
+    }
+
+    fn set_len(&self, file: FileKind, len: u64) -> io::Result<()> {
+        self.resize_file(file, len)
+    }
+
+    fn sync_data(&self, file: FileKind) -> io::Result<()> {
+        self.sync_file(file)
     }
 
     fn punch_data(&self, offset: u64, len: u64) -> io::Result<()> {
@@ -463,8 +529,8 @@ impl EntryFiles for MemFs {
         if !s.names.contains_key(&FileKind::Data) {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
-        s.admit(Op::PunchData, Some(FileKind::Data))?;
-        s.change(FileKind::Data, Change::Punch { offset, len });
+        s.admit(Op::PunchData, Some(&FileKind::Data))?;
+        s.change(&FileKind::Data, Change::Punch { offset, len });
         Ok(())
     }
 
@@ -477,15 +543,18 @@ impl EntryFiles for MemFs {
         s.names.remove(&FileKind::SnapshotTemp);
         s.names.insert(FileKind::Snapshot, i);
         let n = s.take_change();
-        s.dir_pending.push((n, DirChange::Rename(i)));
+        s.dir_pending.push((
+            n,
+            DirChange::Rename {
+                from: FileKind::SnapshotTemp,
+                to: FileKind::Snapshot,
+                inode: i,
+            },
+        ));
         Ok(())
     }
 
     fn sync_dir(&self) -> io::Result<()> {
-        let mut s = lock(&self.state);
-        s.admit(Op::SyncDir, None)?;
-        s.durable_names = s.names.clone();
-        s.dir_pending.clear();
-        Ok(())
+        self.sync_names()
     }
 }

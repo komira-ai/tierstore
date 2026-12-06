@@ -1,0 +1,5 @@
+{"format":"tierstore-cache-index","version":1,"stage":[1,1,1,1]}
+{"whole":{"hex":"bad625a3890ea33470a191b8cf197639d3565ab738e4d040304dbf4c1707d7af","size":13,"tag":"\"a1\"","modified":1790000000000,"seed":1790000000000}}
+{"whole":{"hex":"5b01284624fce1a0d6579b3cf26f3ea3e678034f66789da9e20fedbc858cc472","size":7,"tag":"\"b1\"","modified":1790000000000,"seed":1790000000001}}
+{"extents":{"hex":"12b3b178996cd91e0e6dfd04499b007e2f3ac35fd4291836e55fa677a2051e99","key":"models/pack.bin","size":16,"tag":"\"p1\"","modified":1790000000000,"extents":[[4,5],[10,3]]}}
+{"end":{"entries":3,"sha256":"bdce6c5e530ebf349ae02ada08d94a62b1e863fb937d4d6ecd35c0bd1e78a9b6"}}

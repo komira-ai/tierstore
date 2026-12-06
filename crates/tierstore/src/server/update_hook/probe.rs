@@ -4,7 +4,7 @@
 use super::ports::{PortError, Reply};
 use crate::server::local_cache::tree_lists::CAP;
 
-/// The mode a build node's cache says it is in, or none for a node that has no such mode.
+/// The mode a cache node's cache says it is in, or none for a node that has no such mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheMode {
     /// `ready read-only`: the instance serves and does not write; it does not hold the lock.

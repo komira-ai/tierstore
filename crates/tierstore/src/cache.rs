@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::{
-    Backend, ByteRange, Error, Listed, Meta, OpenUpload, PartBody, PutAnswer, PutClaim,
-    UploadedPart, UploadsAfter,
+    Backend, ByteRange, Error, ListCursor, Listed, ListedPage, Meta, OpenUpload, PartBody,
+    PutAnswer, PutClaim, UploadedPart, UploadsAfter,
 };
 
 /// What a cached read was asked for: an object, and a range of it or the whole of it.
@@ -185,6 +185,10 @@ impl Backend for CachedStore {
         self.inner.same_version(a, b)
     }
 
+    fn tags_are_md5(&self) -> bool {
+        self.inner.tags_are_md5()
+    }
+
     async fn put(&self, key: &str, body: Bytes) -> Result<(), Error> {
         self.inner.put(key, body).await
     }
@@ -310,6 +314,15 @@ impl Backend for CachedStore {
         max_keys: usize,
     ) -> Result<Vec<Listed>, Error> {
         self.inner.list_page(prefix, start_after, max_keys).await
+    }
+
+    async fn list_from(
+        &self,
+        prefix: &str,
+        from: Option<&ListCursor>,
+        max_keys: usize,
+    ) -> Result<ListedPage, Error> {
+        self.inner.list_from(prefix, from, max_keys).await
     }
 
     async fn create_upload(&self, key: &str) -> Result<String, Error> {

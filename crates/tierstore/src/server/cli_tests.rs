@@ -21,6 +21,8 @@ use super::{
     parse_duration, probe_run_id, read_key, share, tier,
 };
 
+#[path = "cli_tests/blocking.rs"]
+mod blocking;
 #[path = "cli_tests/settings.rs"]
 mod settings;
 #[path = "cli_tests/startup.rs"]
@@ -245,7 +247,6 @@ fn the_commands_are_the_start_and_then_the_verbs_clap_parses() {
             "tierstore entries",
             "tierstore attachments",
             "tierstore gc",
-            "tierstore mcp",
         ]
     );
     for command in all {

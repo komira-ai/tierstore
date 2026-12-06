@@ -29,8 +29,11 @@
 //!   and count the object's bytes once however many trees pin it) pins an entry by extents for
 //!   the bytes it has filled, and the pin grows when the entry does.
 //! - An ordinary ranged read of the pack's key is served from the entry if the range is held
-//!   (and `revalidate_after` is not set), and is otherwise a miss, filled or passed through as it
-//!   is today; the entry is never read for a range it does not hold.
+//!   (and `revalidate_after` is not set); the entry is never read for a range it does not hold.
+//! - The S3 front's range reads make entries of this directory too, checked by the object's
+//!   size and tag instead of a SHA-256 (module `front`): a range that misses is teed into the
+//!   entry, the cells around it are filled after the answer, and a read whose first byte the
+//!   entry holds is served from it, the rest (if any) from the upstream.
 //! - An entry that is filled whole is moved into `obj/` under the same name, as an ordinary
 //!   object: the file is hashed once, hard-linked and its name in `extents-v1/` removed. A
 //!   pin of the entry stays.
@@ -40,7 +43,9 @@
 //!   entry that a write or a delete through the cache says is gone is removed.
 //! - At start the directory is scanned: an entry whose file has not the size its sidecar says,
 //!   has no range, or is whole in `obj/` too is removed, and the rest is read back with its
-//!   ranges. A read-only cache reads none: the holder of the lock owns the directory.
+//!   ranges. A start that loads the saved index (`saved_index`) reads none of them: an entry it
+//!   loads takes the ranges its sidecar says at its first use, before any of them is served or
+//!   filled (`loaded`). A read-only cache reads none: the holder of the lock owns the directory.
 //!
 //! What a power cut can leave: the cache does not sync, so a sidecar may list a range whose
 //! bytes did not reach the disk. The data is written before the sidecar, so a crash of the
@@ -49,11 +54,12 @@
 
 mod counts;
 mod error;
-mod files;
+pub(super) mod files;
 mod fill;
-mod map;
+mod front;
+pub(super) mod map;
 mod read;
-mod table;
+pub(super) mod table;
 
 #[cfg(test)]
 mod files_tests;
@@ -73,6 +79,7 @@ mod table_tests;
 pub use error::RangeError;
 pub(super) use fill::ExtentState;
 pub use fill::{PartsWant, RangePart, RangeWant};
+pub(super) use front::RangeTee;
 pub use read::Span;
 pub(super) use read::{build_index, scan};
 pub(super) use table::ExtentTable;

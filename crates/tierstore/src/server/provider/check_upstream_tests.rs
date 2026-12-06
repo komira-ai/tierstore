@@ -10,9 +10,10 @@ use sha2::{Digest, Sha256};
 
 use super::check::{CheckUpstream, TREES, WITH_SIDECAR, WITHOUT_SIDECAR, pack, pack_key};
 use crate::{
-    Backend, BodyDigests, ByteRange, CopyTarget, Error, Listed, MemoryBackend, Meta, OpenUpload,
-    Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects,
-    SourceConditions, Span, StoreCopy, TreeDigest, UploadedPart, UploadsAfter, Window,
+    Backend, BodyDigests, ByteRange, ContentAddressed, CopyTarget, Error, Listed, MemoryBackend,
+    Meta, OpenUpload, Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put,
+    ShortObjects, SourceConditions, Span, StoreCopy, TreeDigest, UploadedPart, UploadsAfter,
+    Window,
 };
 
 /// The bytes of a read stream.
@@ -33,7 +34,7 @@ async fn collected(mut body: ReadBody) -> Vec<u8> {
 #[tokio::test]
 async fn the_reads_of_the_check_objects_are_answered_from_memory() {
     let inner = Arc::new(MemoryBackend::new());
-    let up = CheckUpstream::new(inner.clone());
+    let up = CheckUpstream::new(inner.clone(), &ContentAddressed::default());
     let pack = pack();
     let key = pack_key();
     let tag = hex::encode(Sha256::digest(&pack));
@@ -243,6 +244,11 @@ impl Backend for Recorder {
         true
     }
 
+    /// Not the default, so that a wrapper that answers the default is seen.
+    fn tags_are_md5(&self) -> bool {
+        false
+    }
+
     async fn open_read(&self, key: &str, _: Option<Span>) -> Result<Opened, Error> {
         self.saw("open_read", key)
     }
@@ -371,14 +377,14 @@ fn said<T>(answer: Result<T, Error>) -> String {
 /// under the wrapper as that same call, with its key: each put, the conditional ones, the reads of
 /// other keys (one of them under `cas/check/`), the deletes, the listings and the calls of a
 /// multipart upload, and that the store's own answers of what it is (`needs_length`,
-/// `refuses_held_key_after_body`, `single_put_max`, `short_objects`, `same_version`) are the
-/// wrapper's. Catches a call the
+/// `refuses_held_key_after_body`, `single_put_max`, `short_objects`, `same_version`,
+/// `tags_are_md5`) are the wrapper's. Catches a call the
 /// wrapper answers by a default of the trait instead of the store's own call (a streamed put made
 /// whole, a page cut from a whole listing, a streamed read made of a whole one).
 #[tokio::test]
 async fn every_other_call_reaches_the_upstream_as_itself() {
     let inner = Arc::new(Recorder::default());
-    let up = CheckUpstream::new(inner.clone());
+    let up = CheckUpstream::new(inner.clone(), &ContentAddressed::default());
     assert!(up.needs_length());
     assert!(up.refuses_held_key_after_body());
     assert_eq!(up.single_put_max(), Some(7));
@@ -389,6 +395,7 @@ async fn every_other_call_reaches_the_upstream_as_itself() {
         modified: 0,
     };
     assert!(up.same_version(&meta("a"), &meta("b")));
+    assert!(!up.tags_are_md5());
     let x = || Bytes::from_static(b"x");
     let parts = [(1, "e".to_owned())];
     let conditions = SourceConditions::default();

@@ -340,7 +340,7 @@ impl Metrics {
         register(&self.prepare, Prepare::new, &self.closed(), Prepare::seed)
     }
 
-    /// Registers the first-touch families of the trees the Prepare provider serves to jobs (6.1,
+    /// Registers the first-touch families of the trees the Prepare provider serves to clients (6.1,
     /// 17.3): `first_touch_total{ready}` and `first_read_seconds`. A group of its own, as the
     /// process that serves the trees may count the provider's other families itself.
     pub fn first_touch(&self) -> Arc<FirstTouch> {

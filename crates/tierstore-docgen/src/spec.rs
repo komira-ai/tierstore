@@ -175,7 +175,7 @@ pub(crate) const MOUNT_PROVIDER: Proto = Proto {
     page: "mount-provider",
     title: "The mount provider service (gRPC)",
     include: "crates/tierstore-trees-api/proto",
-    file: "jobscheduler/provider/v1/provider.proto",
+    file: "tierstore/mount/v1/mount.proto",
 };
 
 /// The crates whose public items are listed: the interfaces between the parts of tierstore.

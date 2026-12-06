@@ -38,7 +38,8 @@ use crate::deadline::millis;
 use crate::format::Format;
 use crate::journal::PROXIES_PREFIX;
 use crate::{
-    Backend, CopyRecords, Error, Listed, MarkSeen, MarkerState, Markers, MarkersConfigError,
+    Backend, CopyRecords, Error, ListCursor, Listed, MarkSeen, MarkerState, Markers,
+    MarkersConfigError,
 };
 
 /// The leader's handle on the marks bucket: the backend, to list it, the calls on the markers
@@ -288,9 +289,11 @@ impl EntryReconciler {
         report
     }
 
-    /// Lists the marks bucket a page at a time and works each page, reading the monotonic clock
-    /// when each page is listed: the copies of the pages before it may have taken longer than a
-    /// wait, and a version first seen on this page was not seen earlier. Gives the keys listed, or
+    /// Lists the marks bucket a page at a time, each resumed by the cursor of the page before (the
+    /// bucket's own order and token: a directory bucket lists unsorted and refuses `start-after`),
+    /// and works each page, reading the monotonic clock when each page is listed: the copies of
+    /// the pages before it may have taken longer than a wait, and a version first seen on this
+    /// page was not seen earlier. Gives the keys listed, or
     /// `None` if a listing failed (the keys not reached are then not forgotten). The registrations
     /// were listed at `registered`, the start of the pass, and are judged by that time alone. The
     /// `WANT` markers of the pages are added to `wants`.
@@ -303,9 +306,9 @@ impl EntryReconciler {
     ) -> Option<BTreeSet<String>> {
         let size = self.config.marks_page.max(1);
         let mut listed = BTreeSet::new();
-        let mut after: Option<String> = None;
+        let mut from: Option<ListCursor> = None;
         loop {
-            let page = match side.store.list_page("", after.as_deref(), size).await {
+            let page = match side.store.list_from("", from.as_ref(), size).await {
                 Ok(page) => page,
                 Err(error) => {
                     report.failed.push(error);
@@ -313,13 +316,13 @@ impl EntryReconciler {
                 }
             };
             let now = self.config.base.mono.now();
-            let last = page.len() < size;
-            after = page.last().map(|object| object.key.clone());
-            listed.extend(page.iter().map(|object| object.key.clone()));
-            self.mark_page(side, page, (registered, now), wants, report)
+            let objects = page.objects;
+            listed.extend(objects.iter().map(|object| object.key.clone()));
+            self.mark_page(side, objects, (registered, now), wants, report)
                 .await;
-            if last {
-                return Some(listed);
+            match page.next {
+                Some(next) => from = Some(next),
+                None => return Some(listed),
             }
         }
     }

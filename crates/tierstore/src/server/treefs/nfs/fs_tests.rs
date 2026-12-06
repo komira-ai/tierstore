@@ -8,7 +8,9 @@ use nfsserve::vfs::{NFSFileSystem as _, VFSCapabilities};
 
 use std::sync::Arc;
 
-use super::{TreeNfs, class_bits, fattr, handled, presented, status};
+use super::{
+    READDIR_PAGE, RTMAX, TreeNfs, class_bits, fattr, handled, page_len, presented, read_len, status,
+};
 use crate::server::local_cache::trees::testing::fs_at;
 use crate::server::treefs::core::{Attr, Errno, Kind};
 use crate::server::treefs::ino;
@@ -892,4 +894,40 @@ async fn a_placed_setuid_file_is_presented_without_the_setuid_bit_and_stays_read
     assert_eq!(failed(fs.setattr(tool, sattr3::default()).await), rofs);
     assert_eq!(failed(fs.write(tool, 0, b"x").await), rofs);
     assert_eq!(failed(fs.remove(tool, &name("n")).await), rofs);
+}
+
+/// Asserts that a READ is answered with at most `RTMAX` bytes however large its count and the file
+/// are, the `rtmax` that FSINFO advertises: a count of `u32::MAX` at the start of a file of 4 MiB
+/// is 1 MiB, the next read from there is the next MiB, a read near the end is what is left, and
+/// one past it is empty.
+#[test]
+fn a_read_is_clamped_to_the_advertised_rtmax() {
+    const MIB: u64 = 1024 * 1024;
+    assert_eq!(read_len(4 * MIB, 0, u32::MAX), MIB);
+    assert_eq!(read_len(4 * MIB, MIB, u32::MAX), MIB);
+    assert_eq!(read_len(4 * MIB, 4 * MIB - 10, u32::MAX), 10);
+    assert_eq!(read_len(4 * MIB, 4 * MIB, u32::MAX), 0);
+    assert_eq!(read_len(u64::MAX, 0, u32::MAX), MIB);
+    assert_eq!(read_len(4 * MIB, 0, 4096), 4096);
+    assert_eq!(read_len(100, 0, 4096), 100);
+}
+
+/// Asserts that FSINFO advertises the `rtmax` and `rtpref` the reads are clamped to.
+#[tokio::test]
+async fn fsinfo_advertises_the_read_ceiling() {
+    let (rig, _) = attached("nfs-fs-rtmax");
+    let fs = fs_of(&rig, &NfsSettings::default(), endless());
+    let info = fs.fsinfo(ino::ROOT).await.unwrap();
+    assert_eq!((info.rtmax, info.rtpref), (RTMAX, RTMAX));
+}
+
+/// Asserts that a listing's page is at least one entry and at most `READDIR_PAGE` however many the
+/// client asks for.
+#[test]
+fn a_listing_page_is_at_least_one_and_at_most_the_page_limit() {
+    assert_eq!(page_len(0), 1);
+    assert_eq!(page_len(1), 1);
+    assert_eq!(page_len(READDIR_PAGE), READDIR_PAGE);
+    assert_eq!(page_len(READDIR_PAGE + 1), READDIR_PAGE);
+    assert_eq!(page_len(usize::MAX), READDIR_PAGE);
 }
