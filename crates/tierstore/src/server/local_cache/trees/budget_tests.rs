@@ -16,7 +16,6 @@ fn dir_request(name: &str, at: &str) -> CreateRequest {
         }]),
         at: vec![fs_at(at)],
         ttl: None,
-        ready: false,
     }
 }
 
