@@ -169,17 +169,19 @@ impl InProcess {
         self.cache.served().is_some()
     }
 
-    /// The session of the tree `digest` placed at `location`, taken over into this process's read
-    /// path if it has none (`local_cache/served/adopt.rs`): a tree the instance this one took over
-    /// from placed. Waited for as [`Self::call`] waits, at most `fs.fetch_timeout`.
+    /// The session of the tree placed at `location`, taken over into this process's read path if
+    /// it has none (`local_cache/served/adopt.rs`): a tree the instance this one took over from
+    /// placed. The tree is the one the tree store's placement at `location` names (the core
+    /// knows a placed tree by its placement, not by the tree's digest). Waited for as
+    /// [`Self::call`] waits, at most `fs.fetch_timeout`.
     ///
     /// # Errors
     /// Why the tree could not be taken over, in words for the log.
     pub(super) fn adopt(
         &self,
         location: &str,
-        digest: TreeDigest,
     ) -> Result<Arc<crate::server::local_cache::served::Session>, String> {
+        let digest = self.placed_tree(location)?;
         let cache = self.cache.clone();
         let path = location.to_owned();
         let adopted = self.call(self.fetch_timeout, async move {
@@ -197,6 +199,19 @@ impl InProcess {
                 self.fetch_timeout
             )),
         }
+    }
+
+    /// The tree the placement at the fs location `location` places, if one is there.
+    ///
+    /// # Errors
+    /// No tree store, or no placement at `location`, in words for the log.
+    fn placed_tree(&self, location: &str) -> Result<TreeDigest, String> {
+        let trees = self.trees.as_ref().ok_or("the node has no tree store")?;
+        trees
+            .locate_fs(location)
+            .filter(|located| located.path.is_empty())
+            .map(|located| located.tree)
+            .ok_or_else(|| format!("no placement is at {location}"))
     }
 
     /// The runtime the cache's work runs on, which the reads of a served tree park on, and how

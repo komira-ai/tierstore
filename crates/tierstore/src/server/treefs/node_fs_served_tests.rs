@@ -314,10 +314,13 @@ async fn a_file_of_a_tree_read_in_this_process_is_eio_on_the_fuse_front() {
 }
 
 /// Asserts that an OPEN of a file with bytes of a placed tree whose list the read path knows but
-/// whose session was never opened is answered `EIO` and leaves no handle: the file of a tree is
-/// opened only through its session.
+/// whose session was never opened (a tree prepared with `trees.prepare_prefetch = "none"` that no
+/// `Mount` opened yet) is not answered on the reader: it is parked, opens the tree's session on a
+/// thread of the fetches with no read of its sidecar, and is answered with a handle that names
+/// that session. Catches an open that fails `EIO` while the tree could be served, or a reader that
+/// waits on the cache.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_file_of_a_tree_with_no_open_session_is_eio_to_open() {
+async fn a_file_of_a_tree_with_no_open_session_opens_the_session_off_the_reader() {
     let live = Live::new("nodefs-served-no-session").await;
     let served = Served::new("nodefs-served-no-session-served", 1 << 30, 1 << 40);
     assert!(live.cache.serve_trees(served.trees.clone()));
@@ -327,8 +330,9 @@ async fn a_file_of_a_tree_with_no_open_session_is_eio_to_open() {
     let v2 = live.bench.image_bytes();
     let list = TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).expect("a list");
     served.trees.known(digest, "jobs", Arc::new(list));
+    assert!(served.trees.at("jobs").is_none(), "no session is open");
     let core = Arc::clone(&live.core);
-    let (replies, open_files) = live
+    let (handled, replies, served_open) = live
         .on_core(move |_| {
             let tool = walk(&core, &["jobs", "bin", "tool"]);
             let front = Front::over(&core);
@@ -336,13 +340,21 @@ async fn a_file_of_a_tree_with_no_open_session_is_eio_to_open() {
                 flags: 0,
                 open_flags: 0,
             };
-            assert_eq!(front.submit(1, OPEN, tool, body.as_bytes()), Handled::Done);
-            (front.device.take(), core.open_files())
+            let handled = front.submit(1, OPEN, tool, body.as_bytes());
+            front.fs.drain();
+            let replies = front.device.take();
+            let fh = replies
+                .first()
+                .filter(|reply| reply.0 == 0)
+                .map(|reply| u64::from_le_bytes(reply.1[..8].try_into().unwrap()));
+            let served_open = fh.is_some_and(|fh| core.served_open(fh).is_some());
+            (handled, replies.len(), served_open)
         })
         .await;
-    assert_eq!(replies.len(), 1);
-    assert_eq!(replies[0].0, EIO);
-    assert_eq!(open_files, 0);
+    assert_eq!(handled, Handled::Parked);
+    assert_eq!(replies, 1);
+    assert!(served_open, "the open names the tree's session");
+    assert!(served.trees.at("jobs").is_some(), "the session is open");
 }
 
 /// Asserts that a READ that names a handle an earlier process gave out, of a file of a tree served

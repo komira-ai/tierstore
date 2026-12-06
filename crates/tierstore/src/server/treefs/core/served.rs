@@ -93,20 +93,14 @@ impl Core {
         with_bytes && self.fills.served(location).is_none()
     }
 
-    /// The open of the file `index` (inode `ino`) of `loaded`, placed at `location`, through the
+    /// The open of the file `index` (inode `ino`) of the tree placed at `location`, through the
     /// session of its tree, taken over into this process's read path (module docs). It waits on
     /// the node's cache.
     ///
     /// # Errors
     /// Why the tree has no session, in words for the log.
-    fn adopted(
-        &self,
-        location: &str,
-        loaded: &Loaded,
-        index: u32,
-        ino: u64,
-    ) -> Result<Served, String> {
-        let session = self.fills.adopt(location, loaded.digest)?;
+    fn adopted(&self, location: &str, index: u32, ino: u64) -> Result<Served, String> {
+        let session = self.fills.adopt(location)?;
         Ok(Served {
             session,
             node: NodeIndex(u64::from(index)),
@@ -140,12 +134,10 @@ impl Core {
                 #[cfg(target_os = "linux")]
                 let cause = match (self.served(loaded, index, ino), self.adoptable(loaded)) {
                     (Some(served), _) => return Ok(Handle::Served(served)),
-                    (None, Some(location)) if adopt => {
-                        match self.adopted(location, loaded, index, ino) {
-                            Ok(served) => return Ok(Handle::Served(served)),
-                            Err(why) => format!(": it could not be taken over: {why}"),
-                        }
-                    }
+                    (None, Some(location)) if adopt => match self.adopted(location, index, ino) {
+                        Ok(served) => return Ok(Handle::Served(served)),
+                        Err(why) => format!(": it could not be taken over: {why}"),
+                    },
                     (None, _) => String::new(),
                 };
                 #[cfg(not(target_os = "linux"))]
@@ -182,7 +174,7 @@ impl Core {
         let (number, index) = ino::split(ino);
         let loaded = self.tree(number).ok()?;
         let location = self.adoptable(&loaded)?;
-        let adopted = self.adopted(location, &loaded, index, ino);
+        let adopted = self.adopted(location, index, ino);
         Some(adopted.map(|served| (served.session, served.node)))
     }
 
