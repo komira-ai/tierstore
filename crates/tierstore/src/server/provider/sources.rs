@@ -516,7 +516,8 @@ impl Provider {
     /// nothing attaches it. A renewal the store cannot make (the cache does not hold the lock of
     /// its directory, as during a hand-over, or the placement ended meanwhile) leaves the lease,
     /// and the log says so: the `Mount` still answers the directory, and the next one renews it.
-    /// When the lease now ends, if it was renewed.
+    /// Answers when the lease now ends, in milliseconds on the cache's clock, or `None` if it was
+    /// not renewed.
     fn renew(&self, placement: &PlacementId) -> Option<u64> {
         let answer = self.shared.store.renew(placement, self.shared.settings.ttl);
         answer
@@ -532,7 +533,7 @@ impl Provider {
     /// which tries it again while the placement is alive (module `roots`); the `Mount` does not
     /// wait for it. For a source this process prepared, `rooted` is the lease end of the last root
     /// written for it: a tree that got none gets none, and a lease that ends no later than that
-    /// root needs none (the `Mount` that follows a `Prepare` at once). A placement found after a
+    /// root needs none. A placement found after a
     /// restart is written for by what its tree's roots say.
     fn root(&self, placement: PlacementId, end: u64, rooted: Option<Arc<AtomicU64>>) {
         if let Some(rooted) = &rooted {
