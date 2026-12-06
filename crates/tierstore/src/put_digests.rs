@@ -17,6 +17,14 @@ pub struct BodyDigests {
     pub md5: Option<[u8; 16]>,
     /// The SHA-256 of the body.
     pub sha256: Option<[u8; 32]>,
+    /// Not a digest, but known before the body as they are: the write token the caller names the
+    /// object by, which a backend that keeps write tokens ([`Backend::keeps_write_tokens`]) writes
+    /// with the object (on S3, the metadata `x-amz-meta-write-token`, as 32 lower-case hex
+    /// digits) and gives back in [`Meta::write_token`]. None: the caller names none.
+    ///
+    /// [`Backend::keeps_write_tokens`]: crate::Backend::keeps_write_tokens
+    /// [`Meta::write_token`]: crate::Meta::write_token
+    pub write_token: Option<[u8; 16]>,
 }
 
 /// How a streamed put of [`Backend::put_stream_digested`](crate::Backend::put_stream_digested)

@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use super::{PutIngest, Report};
 use crate::server::local_cache::LocalCache;
 use crate::server::local_cache::testing::Rig;
+use crate::server::treefs::PutDir;
 use crate::{Backend as _, TestClock, TreeDigest};
 
 /// A cache, a put root and the ingest of the root into the cache.
@@ -19,6 +20,8 @@ pub(super) struct Bench {
     pub(super) rig: Rig,
     pub(super) cache: LocalCache,
     pub(super) root: PathBuf,
+    /// The prefixes of the put directories under the root: `cas/b/` unless the test sets others.
+    pub(super) prefixes: Vec<String>,
     /// The clock of the ingest: the time of the grace and of abandoned directories.
     pub(super) clock: Arc<TestClock>,
     reports: Option<mpsc::UnboundedReceiver<Report>>,
@@ -37,6 +40,7 @@ impl Bench {
             rig,
             cache,
             root,
+            prefixes: cas_b(),
             clock: Arc::new(TestClock::new()),
             reports: None,
             halt: Arc::new(Notify::new()),
@@ -60,7 +64,7 @@ impl Bench {
     /// Starts the ingest of the root into `cache` on `clock`, and does not wait.
     pub(super) fn spawn_clocked(&mut self, cache: LocalCache, clock: Arc<dyn crate::Clock>) {
         let (tell, reports) = mpsc::unbounded_channel();
-        let ingest = PutIngest::new(cache, self.root.clone()).telling(clock, tell);
+        let ingest = PutIngest::new(cache, self.root.clone(), &self.prefixes).telling(clock, tell);
         let halt = Arc::clone(&self.halt);
         self.task = Some(tokio::spawn(ingest.serve(halt)));
         self.reports = Some(reports);
@@ -151,6 +155,16 @@ impl Bench {
         let task = self.task.take().expect("a started ingest");
         task.await.unwrap();
     }
+}
+
+/// The prefixes of the farm's Macs, and of a file that names none: `cas/b/`.
+pub(super) fn cas_b() -> Vec<String> {
+    vec!["cas/b/".to_owned()]
+}
+
+/// The put directory `path` under the prefixes [`cas_b`].
+pub(super) fn put_dir(path: &str) -> PutDir {
+    PutDir::new(path, &cas_b()).unwrap()
 }
 
 /// The digest of `bytes`.

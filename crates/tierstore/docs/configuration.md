@@ -118,7 +118,7 @@ endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore-cache/upstream-read.key"
 
 [[policy]]
-prefix = "cas/b/"
+prefix = "data/"
 cache  = true
 
 [content_addressed]
@@ -162,7 +162,7 @@ path   = "/var/lib/tierstore-cache"
 budget = "40GiB"
 
 [[policy]]
-prefix = "cas/b/"
+prefix = "data/"
 cache  = true
 
 [content_addressed]
@@ -280,21 +280,21 @@ owner        = "1000:1000"
 
 [server]
 proxy_id        = "c1"
-bucket          = "cas"
+bucket          = "tierstore"
 access_key_file = "/etc/tierstore/access.key"
 
 [local_cache]
-path   = "/var/lib/tierstore-cache/cas"
+path   = "/var/lib/tierstore-cache"
 budget = "185GiB"
 
 [cold_store]
 kind             = "s3"
-bucket           = "cas"
+bucket           = "tierstore"
 endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore/cold.credentials"
 
 [[policy]]
-prefix = "cas/"
+prefix = "data/"
 cache  = true
 ```
 
@@ -503,7 +503,8 @@ The read cache of a cache node, or of a storage node that keeps it in front of i
 | `local_cache.fill_socket` | any value, ignored | read and ignored, with a line on stderr: `tierstore: local_cache.fill_socket is ignored: no fill socket is served, the file system of an fs interface calls the cache in this process`. The node binds no fill socket: the file system of an `fs` interface calls the node's cache in the same process. The value is not checked and no `fill.sock` is made in the state directory |
 | `local_cache.fill_socket_concurrency` | count, 16 (1 to 1024) | the most fills the file system asks of the cache that run at once, a pool of its own that `max_concurrent_fills` does not draw on; a request that finds them all running waits for one, up to `fill_socket_wait`. |
 | `local_cache.fill_socket_wait` | duration, `60s` (1ms to 1h) | the longest a fill the file system asks of the cache waits for a permit of its pool before it is answered `busy`. |
-| `local_cache.put_ingest` | path, none | the root of the put ingest of a cache node, a Mac's: the directory under which the jobs commit their objects into plain directories `cas/b/<build>/<nonce>`, which the node stores and removes (see [operations](operations.md#the-put-ingest)). An absolute path, not the cache directory, inside it or around it; it needs `write_through = true` and an upstream key that may write. Left out, nothing is ingested. A storage node with a cache refuses it. |
+| `local_cache.put_ingest` | path, none | the root of the put ingest of a cache node, a Mac's: the directory under which the jobs commit their objects into plain directories under `put_ingest_prefixes`, which the node stores and removes (see [operations](operations.md#the-put-ingest)). An absolute path, not the cache directory, inside it or around it; it needs `write_through = true` and an upstream key that may write. Left out, nothing is ingested. A storage node with a cache refuses it. |
+| `local_cache.put_ingest_prefixes` | list of strings, `["cas/b/"]` | the key prefixes of the put ingest's directories: a directory under the root is a put directory when its path, with a `/` after it, is at or under one of them, at any depth up to 32 components, as `fs.put.prefixes` rules the Linux put directory; each prefix is names joined by `/` and ends in `/`, and none is under a prefix the proxy keeps for itself (`_tiering/`, `_entries/`, `_journal/`); the list is not empty. Left out, `cas/b/`, the one layout of the files written before the key. Refused without `put_ingest`, and by a storage node with a cache. |
 | `local_cache.revalidate_after` | duration, unset (never; `0s` checks every hit) | how old a hit may be, counted from when its entry was filled or last checked, before it is checked against the upstream with one HEAD that compares the tag the entry was filled with and the size with the HEAD's (also over two tiers) and never reads the body. The same tag and size: the hit is served from the disk. Another tag or size, or no object: the entry is dropped and the read goes upstream as a miss (over two tiers, where a tier's tag is its own, an object that the other tier answers for since the fill may have another tag and is read once more). The HEAD fails: the cached copy is served, the failure is logged and counted, and the next hit asks again. An entry found on the disk at start is checked once by its first hit. Unset, a hit never calls the upstream (not in a release yet, see [limits](limits.md)) |
 | `local_cache.head_before_put` | boolean; left out: the upstream's | `true`: a create-only put asks the upstream for the key (one HEAD) before it reads the body (a plain put never does), so that an upstream which refuses a key it holds only after the whole body has arrived is not sent a large blob it has already; an object that is there is refused at once. `false`: the put goes to the upstream as it is, and its answer (with the tag of the object, where the upstream gives one) is the cache's version of the copy. Left out, only an upstream that refuses a key it holds after the whole body is asked: a proxy of two tiers in the process (under the entry protocol its hot tier takes the body before the refusal) is, an `s3` or `dir` upstream is not (S3 refuses by the put's own `If-None-Match: *`, which also decides between two puts of one key). Set it to `true` where the `s3` upstream is the front of a tierstore proxy under the entry protocol, and to `false` where the upstream is a proxy whose format is `active-marks`, which refuses a key it holds before it reads the body: the put then costs the upstream its own requests and not three more |
 
@@ -578,7 +579,7 @@ The params of the `fs` interface, the virtual build file system of a cache node 
 
 ### `fs.nfs`
 
-On a Mac the `fs` interface has no FUSE: the node's `tierstore` serves the same trees read-only over NFSv3 on a loopback socket and mounts the export itself with `mount_nfs` (on Linux the table is read and ignored). The table is `params.nfs` of the entry; it is optional, and every key has a default. Its hand-over is to the next image of the program (see [drain and restart](operations.md#drain-and-restart)); the hand-off keys of the two-process layout (`handoff_socket`, `handoff_wait`, `handoff_ready_wait`) are not keys of it. A Mac's `fs.mountpoint` must be a directory the mount user owns (`mount_nfs` of a loopback export then needs no root); the process refuses to mount on one that someone else owns, and says who does. It mounts with `vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,mutejukebox,deadtimeout=<fs.nfs.dead_timeout in seconds>` and the port twice: `ro` so that no read ends in a `SETATTR`, one hour of caching because everything below a tree's root is immutable, `hard` so that a client waits for a server that restarts, `mutejukebox` so that the `NFS3ERR_JUKEBOX` the server answers a read that waits for a fill with is not counted as a server that does not answer, and `deadtimeout` so that a mount whose server has not answered for that long is marked dead by the kernel and every call on it fails instead of waiting (see [the Mac's mount](operations.md#the-macs-mount-a-dead-server-a-stop-and-an-update)). The start writes the whole command on stderr, `tierstore fs: the mount command is /sbin/mount_nfs -o ...`, also when `fs.nfs.mount = false`, so a mount made by hand can use the same options. A name that was absent when it was first asked stays absent in the client's cache for that hour, so a tree must be attached before a job looks for it.
+On a Mac the `fs` interface has no FUSE: the node's `tierstore` serves the same trees read-only over NFSv3 on a loopback socket and mounts the export itself with `mount_nfs` (on Linux the table is read and ignored). The table is `params.nfs` of the entry; it is optional, and every key has a default. Its hand-over is to the next image of the program (see [drain and restart](operations.md#drain-and-restart)); the hand-off keys of the two-process layout (`handoff_socket`, `handoff_wait`, `handoff_ready_wait`) are not keys of it. A Mac's `fs.mountpoint` must be a directory the mount user owns (`mount_nfs` of a loopback export then needs no root); the process refuses to mount on one that someone else owns, and says who does. It mounts with `vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,intr,mutejukebox,deadtimeout=<fs.nfs.dead_timeout in seconds>` and the port twice: `ro` so that no read ends in a `SETATTR`, one hour of caching because everything below a tree's root is immutable, `hard` so that a client waits for a server that restarts, `intr` so that a process waiting for a server that does not answer can be killed, `mutejukebox` so that the `NFS3ERR_JUKEBOX` the server answers a read that waits for a fill with is not counted as a server that does not answer, and `deadtimeout` so that a mount whose server has not answered for that long is marked dead by the kernel and every call on it fails instead of waiting (see [the Mac's mount](operations.md#the-macs-mount-a-dead-server-a-stop-and-an-update)). The start writes the whole command on stderr, `tierstore fs: the mount command is /sbin/mount_nfs -o ...`, also when `fs.nfs.mount = false`, so a mount made by hand can use the same options. A name that was absent when it was first asked stays absent in the client's cache for that hour, so a tree must be attached before a job looks for it.
 
 | Key | Type, default | What |
 |---|---|---|
@@ -617,7 +618,7 @@ The put directory, `<mountpoint>/put/` (Linux), the `params.put` of the entry: a
 | Key | Type, default | What |
 |---|---|---|
 | `fs.put.enabled` | `true` or `false`, `false` | whether `put/` is served |
-| `fs.put.prefixes` | list of key prefixes, required when enabled | the prefixes a job may write under, each names joined by `/` and ending in `/` (`["cas/b/"]`), none under a prefix the proxy keeps for itself (`_journal/`, `_tiering/`, `_entries/`). A directory at or under one exists as soon as it is named, and takes files; `put/` and the directories that lead to a prefix take none and are never listed. A name holds no white space or control character |
+| `fs.put.prefixes` | list of key prefixes, required when enabled | the prefixes a job may write under, each names joined by `/` and ending in `/` (`["data/outputs/"]`), none under a prefix the proxy keeps for itself (`_journal/`, `_tiering/`, `_entries/`). A directory at or under one exists as soon as it is named, and takes files; `put/` and the directories that lead to a prefix take none and are never listed. A name holds no white space or control character |
 | `fs.put.stage_dir` | path, required when enabled (absolute) | where the bytes are staged, with the journal of what is staged; on the volume of `local_cache.path` (checked at the start), made with mode 0700 if it is not there |
 | `fs.put.max_object_bytes` | bytes (at least 1), no limit | the most bytes of one file; a write past it is `EFBIG` |
 | `fs.put.max_dir_bytes` | bytes (at least 1), no limit | the most staged bytes of one directory; a write past it is `EDQUOT` |
@@ -640,26 +641,26 @@ owner = "1000:1000"
 
 [interface.params.put]
 enabled = true
-prefixes = ["cas/b/"]
-stage_dir = "/var/lib/tierstore-cache/cas/put-stage"
+prefixes = ["data/outputs/"]
+stage_dir = "/var/lib/tierstore-cache/put-stage"
 
 [server]
 proxy_id        = "c1"
-bucket          = "cas"
+bucket          = "tierstore"
 access_key_file = "/etc/tierstore/access.key"
 
 [local_cache]
-path   = "/var/lib/tierstore-cache/cas"
+path   = "/var/lib/tierstore-cache"
 budget = "185GiB"
 
 [cold_store]
 kind             = "s3"
-bucket           = "cas"
+bucket           = "tierstore"
 endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore/cold.credentials"
 
 [[policy]]
-prefix = "cas/"
+prefix = "data/"
 cache  = true
 ```
 

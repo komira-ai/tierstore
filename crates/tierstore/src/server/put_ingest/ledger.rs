@@ -1,15 +1,13 @@
-//! What the ingest knows of the files of the jobs' directories, with no I/O in it: the digest each
+//! What the ingest knows of the files of the put directories, with no I/O in it: the digest each
 //! committed name was declared with (by a `.part` name the watcher or a scan saw), when a
 //! committed name with no declaration was first found, and the files whose put is running.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::GRACE_MS;
-use super::names::JobDir;
+pub(super) use super::names::FileId;
 use crate::TreeDigest;
-
-/// A file of a job's directory: the directory and the file's name.
-pub(super) type FileId = (JobDir, String);
+use crate::server::treefs::PutDir;
 
 /// What is to be done with a committed file now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +36,7 @@ pub(super) struct Ledger {
 impl Ledger {
     /// Records that `name` of `dir` must hash to `sha256` (the last declaration counts), and
     /// whether a committed file of that name was found waiting for it.
-    pub(super) fn declare(&mut self, dir: &JobDir, name: &str, sha256: TreeDigest) -> bool {
+    pub(super) fn declare(&mut self, dir: &PutDir, name: &str, sha256: TreeDigest) -> bool {
         let id = (dir.clone(), name.to_owned());
         let waiting = self.undeclared.remove(&id).is_some();
         let _ = self.declared.insert(id, sha256);
@@ -79,14 +77,14 @@ impl Ledger {
     }
 
     /// Whether a put of a file of `dir` is running.
-    pub(super) fn busy(&self, dir: &JobDir) -> bool {
+    pub(super) fn busy(&self, dir: &PutDir) -> bool {
         self.running.iter().any(|(of, _)| of == dir)
     }
 
     /// Keeps only what concerns the directories of `live` (the directories a whole scan found), and
     /// the files whose put is running. An entry of a file that went from a live directory stays
-    /// until its directory goes: a few names of each job at most.
-    pub(super) fn keep_only(&mut self, live: &BTreeSet<JobDir>) {
+    /// until its directory goes: a few names of each directory at most.
+    pub(super) fn keep_only(&mut self, live: &BTreeSet<PutDir>) {
         let running = &self.running;
         let kept = |id: &FileId| live.contains(&id.0) || running.contains(id);
         self.declared.retain(|id, _| kept(id));

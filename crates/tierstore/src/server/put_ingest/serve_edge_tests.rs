@@ -70,14 +70,15 @@ async fn a_root_made_after_the_start_is_watched_from_the_next_scan() {
 }
 
 /// Asserts that a directory named as a committed file is left alone, and that a plain file in a
-/// place that is no job's directory is passed over: an object committed after them is stored.
+/// place that is no put directory (the root, and `cas`, which only leads to the prefix) is passed
+/// over: an object committed after them is stored.
 #[tokio::test]
 async fn directories_and_strays_are_passed_over() {
     let mut bench = Bench::new("ingest-edge-strays");
     let dir = bench.job("b1", "n1");
     bench.start().await;
     std::fs::write(bench.root.join("stray"), b"at the root").unwrap();
-    std::fs::write(bench.root.join("cas/b/stray"), b"above the jobs").unwrap();
+    std::fs::write(bench.root.join("cas/stray"), b"above the prefix").unwrap();
     std::fs::create_dir(dir.join("pack")).unwrap();
     let bytes = b"after the directory".to_vec();
     commit(&dir, "next", &bytes, sha(&bytes));
@@ -420,7 +421,7 @@ async fn an_ingest_that_reports_to_nobody_still_stores() {
     std::fs::write(dir.join(declaration), b"declaration").unwrap();
     std::fs::write(dir.join("pack"), &bytes).unwrap();
     let halt = Arc::new(Notify::new());
-    let ingest = PutIngest::new(bench.cache.clone(), bench.root.clone());
+    let ingest = PutIngest::new(bench.cache.clone(), bench.root.clone(), &bench.prefixes);
     let task = tokio::spawn(ingest.serve(Arc::clone(&halt)));
     wait_until("the pack is stored and its file removed", || {
         !dir.join("pack").exists()

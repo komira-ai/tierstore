@@ -434,6 +434,7 @@ impl Check {
         BodyDigests {
             md5: named(&self.wants, Algorithm::Md5),
             sha256: named(&self.wants, Algorithm::Sha256),
+            write_token: None,
         }
     }
 

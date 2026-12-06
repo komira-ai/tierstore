@@ -179,7 +179,7 @@ impl S3Store {
             let condition = Some(("if-match", etag.to_owned()));
             self.put_whole(key, len, body, condition).await?
         } else {
-            multipart::put(&self.conn, key, len, body, Rule::Match(etag), None).await?
+            multipart::put(&self.conn, key, len, body, Rule::Match(etag), (None, None)).await?
         };
         done.ok_or_else(|| bad(key, "the answer carries no ETag"))
     }
@@ -206,7 +206,7 @@ impl S3Store {
         let done = if self.sends_whole(len) {
             self.put_whole(key, len, body, self.create_only()).await?
         } else {
-            multipart::put(&self.conn, key, len, body, Rule::Create, None).await?
+            multipart::put(&self.conn, key, len, body, Rule::Create, (None, None)).await?
         };
         done.ok_or_else(|| bad(key, "the answer carries no ETag"))
     }
@@ -272,7 +272,8 @@ impl S3Store {
     }
 
     /// [`put_whole_answered`](Self::put_whole_answered) with `headers` as they are, and the
-    /// PUT's own token (`x-amz-meta-write-token`); a 412 is
+    /// PUT's own token (`x-amz-meta-write-token`): the one `headers` carry if they carry one (the
+    /// caller's, [`PutChecksums::write_token`]), else one drawn for this PUT; a 412 is
     /// [`ObjectStoreError::AlreadyExists`] if `create_only` (the headers carry
     /// `If-None-Match: *`). A PUT that got no answer is followed by the look at the key of
     /// `cut_put.rs`, in a task of its own: its error is given at once. A PUT that never reached
@@ -285,8 +286,17 @@ impl S3Store {
         mut headers: Vec<(&'static str, String)>,
         create_only: bool,
     ) -> Result<PutAnswer, ObjectStoreError> {
-        let token = cut_put::token();
-        headers.push((cut_put::TOKEN_META, token.clone()));
+        let named = headers
+            .iter()
+            .find(|(name, _)| *name == cut_put::TOKEN_META);
+        let token = match named {
+            Some((_, token)) => token.clone(),
+            None => {
+                let token = cut_put::token();
+                headers.push((cut_put::TOKEN_META, token.clone()));
+                token
+            }
+        };
         let sent = self.conn.send_streamed(key, &[], headers, len, body).await;
         let resp = match sent {
             Ok(resp) => resp,
@@ -330,7 +340,8 @@ impl S3Store {
 
     /// [`put_stream_new_answered`](Self::put_stream_new_answered), with the digests of the body
     /// that `checksums` names on its PUT for the store to check (see [`PutChecksums`]). A body
-    /// sent as a multipart upload carries none of them.
+    /// sent as a multipart upload carries none of the digests, and the write token on its
+    /// CreateMultipartUpload.
     ///
     /// # Errors
     /// As [`put_stream_new_answered`](Self::put_stream_new_answered), and a
@@ -353,7 +364,8 @@ impl S3Store {
             headers.extend(self.create_only());
             return self.put_whole_with(key, len, body, headers, true).await;
         }
-        let etag = multipart::put(&self.conn, key, len, body, Rule::Create, None).await?;
+        let named = (None, checksums.write_token.as_ref());
+        let etag = multipart::put(&self.conn, key, len, body, Rule::Create, named).await?;
         Ok(PutAnswer {
             etag,
             modified_millis: None,
@@ -387,7 +399,8 @@ impl S3Store {
 
     /// [`put_stream_replacing_answered`](Self::put_stream_replacing_answered), with the digests of
     /// the body that `checksums` names on its PUT for the store to check (see [`PutChecksums`]).
-    /// A body sent as a multipart upload carries none of them.
+    /// A body sent as a multipart upload carries none of the digests, and the write token on its
+    /// CreateMultipartUpload.
     ///
     /// # Errors
     /// As [`put_stream_replacing_answered`](Self::put_stream_replacing_answered), and a
@@ -404,7 +417,8 @@ impl S3Store {
             let headers = checksums.headers();
             return self.put_whole_with(key, len, body, headers, false).await;
         }
-        let etag = multipart::put(&self.conn, key, len, body, Rule::Replace, None).await?;
+        let named = (None, checksums.write_token.as_ref());
+        let etag = multipart::put(&self.conn, key, len, body, Rule::Replace, named).await?;
         Ok(PutAnswer {
             etag,
             modified_millis: None,
@@ -442,22 +456,34 @@ impl S3Store {
 /// included, and keeps nothing of it. Amazon S3, MinIO and SeaweedFS check both. Each is the
 /// digest of the whole body, known before it is sent; a body whose digests are not known is sent
 /// with none ([`PutChecksums::default`]).
+///
+/// It also carries the name the caller gives the object it writes, `write_token`, which is not a
+/// digest but is, like them, known before the body.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PutChecksums {
     /// The MD5 of the body, sent as `Content-MD5`.
     pub md5: Option<[u8; 16]>,
     /// The SHA-256 of the body, sent as `x-amz-checksum-sha256`.
     pub sha256: Option<[u8; 32]>,
+    /// The write token of the object, which the write sends as the metadata
+    /// `x-amz-meta-write-token` (32 lower-case hex digits), on the single PUT or on the
+    /// CreateMultipartUpload, and which a HEAD gives back ([`ObjectHead::write_token`](super::ObjectHead::write_token)).
+    /// None: a single PUT draws a token of its own, as every single PUT does, and a multipart
+    /// upload carries none.
+    pub write_token: Option<[u8; 16]>,
 }
 
 impl PutChecksums {
-    /// The headers that carry the digests.
+    /// The headers that carry the digests and the write token.
     fn headers(self) -> Vec<(&'static str, String)> {
         let md5 = self.md5.map(|md5| ("content-md5", base64_of(&md5)));
         let sha256 = self
             .sha256
             .map(|sha256| ("x-amz-checksum-sha256", base64_of(&sha256)));
-        md5.into_iter().chain(sha256).collect()
+        let token = self
+            .write_token
+            .map(|token| (cut_put::TOKEN_META, hex::encode(token)));
+        md5.into_iter().chain(sha256).chain(token).collect()
     }
 }
 

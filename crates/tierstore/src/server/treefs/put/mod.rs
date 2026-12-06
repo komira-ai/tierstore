@@ -60,6 +60,7 @@ mod upload;
 
 #[cfg(target_os = "linux")]
 pub(in crate::server) use error::OpenError;
+pub(in crate::server) use names::{PutDir, check_component};
 pub(in crate::server) use store::PutSettings;
 #[cfg(target_os = "linux")]
 pub(in crate::server) use store::StagedStore;

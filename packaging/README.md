@@ -228,8 +228,8 @@ header. The file holds the key and its ceiling, all required (a file without one
 start):
 
 ```json
-{"access_key_id": "pack-presign", "secret_access_key": "the secret",
- "ceiling": {"prefix": "cas/b/", "max_expires_secs": 600, "max_object_bytes": 134217728}}
+{"access_key_id": "uploads-presign", "secret_access_key": "the secret",
+ "ceiling": {"prefix": "uploads/", "max_expires_secs": 600, "max_object_bytes": 134217728}}
 ```
 
 A URL is good for one `PUT` of a key that starts with the prefix (after the path is decoded: no
@@ -282,16 +282,16 @@ signs presigned GET URLs for objects under its read prefixes (see Presigned GET 
 any other method is refused). The file is JSON of exactly these five fields, all required:
 
 ```json
-{"access_key_id": "frontend-packs", "secret_access_key": "the secret",
- "read_prefixes": ["cas/"],
- "write_prefixes": ["cas/f/frontend/"],
+{"access_key_id": "writer-1", "secret_access_key": "the secret",
+ "read_prefixes": ["data/"],
+ "write_prefixes": ["data/writers/writer-1/"],
  "delete_prefixes": []}
 ```
 
 A read prefix lets the key list as well.
 
 Every prefix ends in `/` and is not empty. None may be `_journal/`, `_tiering/` or `_entries/`, be under one, be
-a prefix of one, or have one as a segment (`cas/_journal/`); a file that has one is refused at
+a prefix of one, or have one as a segment (`data/_journal/`); a file that has one is refused at
 start. A list may be empty, but a key whose lists are all empty is refused, since it could do
 nothing. The lists may overlap: a prefix in `read_prefixes` and in `write_prefixes` is one the key
 reads and creates under. A key file that is refused (bad JSON, a missing or unknown field, a bad
@@ -333,17 +333,18 @@ a call that is both refused and malformed may get the malformed-request error.
 
 Two uses, for clients that keep their objects in a tierstore bucket:
 
-- **A pack store** (a client set up with an endpoint and a credentials file in the JSON form of
-  the key above). The client reads packs that other processes wrote under `cas/` and writes its
-  own packs under `cas/f/<writer>/`, where `<writer>` names it, one key
-  `cas/f/<writer>/<boot>/<sequence>` for each pack. It writes with a plain `PUT` with
-  `If-None-Match: *`, one request for a pack, and reads with ranged `GET`s. So the key is
-  `read_prefixes: ["cas/"]`, `write_prefixes: ["cas/f/<writer>/"]`, `delete_prefixes: []`. With no
-  delete prefix, two best-effort deletes the client makes are refused with a logged warning and
-  change nothing: the removal of its create-only self-test object
-  (`cas/f/<writer>/<boot>/selftest`, one small object left for each start of the client) and of
-  the object of a pack whose write failed. To have both removed, give
-  `delete_prefixes: ["cas/f/<writer>/"]`: the key then deletes only what the client itself wrote.
+- **A client that writes only its own objects**, a pack store for example (a client set up with
+  an endpoint and a credentials file in the JSON form of the key above). The client reads objects
+  that other processes wrote under `data/` and writes its own under `data/writers/<writer>/`,
+  where `<writer>` names it, one key `data/writers/<writer>/<boot>/<sequence>` for each object. It
+  writes with a plain `PUT` with `If-None-Match: *`, one request for an object, and reads with
+  ranged `GET`s. So the key is `read_prefixes: ["data/"]`,
+  `write_prefixes: ["data/writers/<writer>/"]`, `delete_prefixes: []`. With no delete prefix, the
+  best-effort deletes such a client makes are refused with a logged warning and change nothing: a
+  pack store, for one, removes its create-only self-test object
+  (`data/writers/<writer>/<boot>/selftest`, one small object left for each start of the client)
+  and the object of a write that failed. To have them removed, give
+  `delete_prefixes: ["data/writers/<writer>/"]`: the key then deletes only what the client itself wrote.
 - **An append-only history** (a writer set up with `--history-objects
   's3://<bucket>/history?endpoint=...&conditional-put=true'`, the key
   pair in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`). The history objects are under
@@ -532,11 +533,11 @@ endpoint         = "http://s3-upstream.example:9300"
 credentials_file = "/etc/tierstore-cache/upstream-read.key"
 
 [[policy]]
-prefix = "cas/b/"
+prefix = "data/"
 cache  = true
 
 [[policy]]
-prefix = "cas/d/"
+prefix = "logs/"
 cache  = true
 
 [[policy]]
@@ -562,7 +563,7 @@ the cache's reasons: the reader is answered from the upstream. A kept object is 
 against the upstream again, and a hit is not hashed again (the scrub below does that, later): put
 `cache = true` only on prefixes whose objects are never rewritten (the content-addressed ones), and
 note that the start reads the sizes of the files, not their bytes. Anyone who may read through the front may read everything the upstream's
-read key can read, so give build clients scoped keys. The directories the cache makes are mode 0755
+read key can read, so give each client a scoped key. The directories the cache makes are mode 0755
 whatever the umask.
 
 Memory. A fill holds one chunk (8 MiB) at a time, so the memory of the fills is at most
@@ -657,7 +658,8 @@ put 403.
 | `local_cache.fill_socket` | read and ignored, with a line on stderr: no fill socket is served, the file system of an `fs` interface calls the cache in the process (see crates/tierstore/docs/configuration.md) |
 | `local_cache.fill_socket_concurrency` | the most fills of the file system the cache runs at once (1 to 1024, default 16), a pool apart from `max_concurrent_fills` |
 | `local_cache.fill_socket_wait` | the longest a fill of the file system waits for a permit of that pool (1ms to 1h, default `60s`) |
-| `local_cache.put_ingest` | a Mac's: the root of the jobs' put directories (`cas/b/<build>/<nonce>`), whose committed objects the node stores and removes; an absolute path apart from the cache, and it needs `write_through = true` (default none: nothing is ingested; see `crates/tierstore/docs/operations.md`, "The put ingest") |
+| `local_cache.put_ingest` | a Mac's: the root of the jobs' put directories (those under `put_ingest_prefixes`), whose committed objects the node stores and removes; an absolute path apart from the cache, and it needs `write_through = true` (default none: nothing is ingested; see `crates/tierstore/docs/operations.md`, "The put ingest") |
+| `local_cache.put_ingest_prefixes` | the key prefixes the put ingest's directories are at or under, at any depth, as `fs.put.prefixes` (default `["cas/b/"]`; the Macs' file names it: jobscheduler's agent makes `cas/b/<build>/<nonce>`) |
 | `local_cache.revalidate_after` | how old a hit may be (since its entry was filled or last checked) before one HEAD to the upstream checks it, comparing the version and never reading the body; unset, the default, never checks, and `0s` checks every hit. A changed or missing object drops the entry and the read goes upstream; a HEAD that fails serves the cached copy and is logged and counted |
 | `local_cache.head_before_put` | `true`: a create-only put first asks the upstream for the key with one HEAD and refuses a key it holds before the body is read. `false`: the put goes to the upstream as it is; for an upstream that refuses a key it holds before it reads the body (a proxy whose format is `active-marks`), where the HEAD is three requests more for every put of a new key. Left out (the default), only a proxy of two tiers in the process is asked; an `s3` upstream is not, as S3 refuses a key it holds by the put's own `If-None-Match: *`. Set `true` for an `s3` upstream that is the front of a tierstore proxy under the entry protocol |
 | `cold_store.endpoints` | a list of exactly one endpoint, in place of `endpoint`: several are refused as not supported yet, since the cache reads from one upstream |

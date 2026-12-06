@@ -9,6 +9,8 @@
 //! at its mount once, at its start, and answered `/readyz` 200 whatever was mounted.
 //! [`Model::release_0_3_226`] ended a start whose mount could not be made with status 1, before
 //! its start line (komira-ai/tierstore#697); a release since serves, not ready, saying why.
+//! [`Model::release_0_3_230`] started the commands of its watch itself, so that once it held more
+//! than 10240 descriptors none could be started, and a mount taken away was never made again.
 //! [`Model::cannot_mount`] is a release whose binary cannot mount at all. The other switches each
 //! take away one thing a release must do.
 //!
@@ -21,6 +23,7 @@ use std::time::Duration;
 
 use tierstore_trees_api::provider::v1::Source;
 
+use super::check::descriptors::OPEN_MAX;
 use super::{Asked, Exit, Mac, Ran, Reads, Signal, Started};
 use crate::tree::Tree;
 
@@ -54,6 +57,10 @@ pub(crate) const IDS: (u32, u32) = (502, 20);
 
 /// How often the watch looks at the mount.
 const WATCH_EVERY: Duration = Duration::from_secs(5);
+
+/// The node's descriptors besides the connections the check holds, as a farm Mac's node held
+/// while it served.
+pub(crate) const FDS: u64 = 2100;
 
 /// The model (module docs).
 pub(crate) struct Model {
@@ -180,6 +187,20 @@ pub(crate) struct Model {
     /// Whether the listing has tierstore's mount at the root's directory the second node was
     /// given.
     pub empty_mounted: bool,
+    /// The connections the check holds to the S3 front.
+    pub held: usize,
+    /// Each count of connections the check asked to hold, in order.
+    pub holds: Vec<usize>,
+    /// Why holding connections fails, if it does.
+    pub hold_fails: Option<String>,
+    /// Whether the node starts the commands of its watch itself, so that none starts while it
+    /// holds more than [`OPEN_MAX`] descriptors.
+    pub spawns_itself: bool,
+    /// Whether `/metricz` counts the node's descriptors.
+    pub fds_shown: bool,
+    /// Whether the node's descriptors are counted without the connections the check holds (a
+    /// front that took none of them).
+    pub held_uncounted: bool,
 }
 
 impl Model {
@@ -254,6 +275,12 @@ impl Model {
             unmountable_watch_bare: false,
             unmountable_ready: false,
             empty_mounted: false,
+            held: 0,
+            holds: Vec::new(),
+            hold_fails: None,
+            spawns_itself: false,
+            fds_shown: true,
+            held_uncounted: false,
         }
     }
 
@@ -270,6 +297,15 @@ impl Model {
     pub(crate) fn release_0_3_226() -> Self {
         Self {
             unmountable_ends: true,
+            ..Self::healthy()
+        }
+    }
+
+    /// A Mac with 0.3.230: the commands of its watch fail while it holds more than [`OPEN_MAX`]
+    /// descriptors (`Bad file descriptor`), so it neither sees its mount gone nor makes it again.
+    pub(crate) fn release_0_3_230() -> Self {
+        Self {
+            spawns_itself: true,
             ..Self::healthy()
         }
     }
@@ -399,8 +435,17 @@ impl Model {
         }
     }
 
-    /// The watch's look at the mount.
+    /// The node's descriptors: [`FDS`] and the connections the check holds.
+    fn open_fds(&self) -> u64 {
+        let held = if self.held_uncounted { 0 } else { self.held };
+        FDS + held as u64
+    }
+
+    /// The watch's look at the mount: none whose listing cannot be started.
     fn look(&mut self) {
+        if self.spawns_itself && self.open_fds() > OPEN_MAX {
+            return;
+        }
         match (self.nfs, self.other) {
             (false, false) => self.mount_nfs(),
             (false, true) if self.notices_other => {
@@ -574,11 +619,14 @@ impl Mac for Model {
             return Err(format!("GET http://{address}{path}: Connection refused"));
         }
         if path == "/metricz" {
-            let named = if self.digest_shown {
+            let mut named = if self.digest_shown {
                 format!("tierstore_config_info{{sha256=\"{}\"}} 1\n", self.serving)
             } else {
                 String::new()
             };
+            if self.fds_shown {
+                named.push_str(&format!("process_open_fds {}\n", self.open_fds()));
+            }
             let status = if self.metricz_down { 503 } else { 200 };
             return Ok((
                 status,
@@ -754,6 +802,20 @@ impl Mac for Model {
     fn stop_readers(&mut self) -> Reads {
         self.readers = 0;
         std::mem::take(&mut self.reads)
+    }
+
+    fn hold_connections(&mut self, _address: &str, count: usize) -> Result<(), String> {
+        self.holds.push(count);
+        self.held = 0;
+        if let Some(why) = &self.hold_fails {
+            return Err(why.clone());
+        }
+        self.held = count;
+        Ok(())
+    }
+
+    fn let_go_connections(&mut self) {
+        self.held = 0;
     }
 
     fn now(&self) -> Duration {

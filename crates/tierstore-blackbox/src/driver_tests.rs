@@ -77,7 +77,7 @@ fn flags_the_cases_cannot_run_with_are_refused() {
     let refused = args(&["--case", "t9"]).unwrap_err().to_string();
     assert!(
         refused.contains(
-            "no case \"t9\"; the cases: start-without-fs, t1-cycles, t2-placements, t3-stall, restart, upstream-errors, disk-full, switch"
+            "no case \"t9\"; the cases: start-without-fs, node-file, presentation, t1-cycles, t2-placements, release-burst, t3-stall, restart, restart-held, upstream-errors, disk-full, switch"
         ),
         "{refused}"
     );
@@ -381,6 +381,32 @@ fn a_budget_is_half_its_file_system_and_at_most_1024_mib_on_the_scratch() {
     assert_eq!(budget_mib(100 * GIB, true), 51_200);
     assert_eq!(budget_mib(256 << 20, true), 128);
     assert_eq!(budget_mib(1 << 20, true), 1);
+}
+
+/// Asserts the command that runs a stand-in job: this program in a user namespace of its own
+/// whose uid and gid are 1000, a farm job's in its container; and that a program whose path
+/// cannot be had is run by its name.
+#[test]
+fn a_stand_in_job_is_this_program_as_uid_1000_of_a_namespace_of_its_own() {
+    assert_eq!(
+        stand_in_job(Path::new("/b/tierstore-blackbox")),
+        [
+            "unshare",
+            "--user",
+            "--map-user=1000",
+            "--map-group=1000",
+            "/b/tierstore-blackbox"
+        ]
+        .map(OsString::from)
+    );
+    assert_eq!(
+        exe_or_name(Ok(PathBuf::from("/b/d"))),
+        PathBuf::from("/b/d")
+    );
+    assert_eq!(
+        exe_or_name(Err(std::io::Error::other("gone"))),
+        PathBuf::from("tierstore-blackbox")
+    );
 }
 
 /// Asserts when a run goes into namespaces of its own: only when it selects a case that mounts, is

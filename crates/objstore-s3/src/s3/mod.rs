@@ -744,9 +744,16 @@ impl ObjectStore for S3Store {
             let sent = self.put_whole(key, len, body, self.create_only()).await;
             return sent.map(drop);
         }
-        multipart::put(&self.conn, key, len, body, multipart::Rule::Create, None)
-            .await
-            .map(drop)
+        multipart::put(
+            &self.conn,
+            key,
+            len,
+            body,
+            multipart::Rule::Create,
+            (None, None),
+        )
+        .await
+        .map(drop)
     }
 
     /// One HEAD judges the key; then a create-only write, a replacement of a damaged object on

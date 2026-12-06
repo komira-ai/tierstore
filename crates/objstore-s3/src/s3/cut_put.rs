@@ -10,8 +10,10 @@
 //! writer of the key is refused for ever.
 //!
 //! So every single PUT carries a token of its own, the metadata `x-amz-meta-write-token`: the hex
-//! of 128 bits drawn for that PUT, which no other PUT carries ([`token`]). After a PUT that got no
-//! answer, once [`S3Tuning::cut_put_look_after`](super::S3Tuning::cut_put_look_after) has passed
+//! of 128 bits drawn for that PUT, which no other PUT carries ([`token`]), or the token its caller
+//! names the object by ([`PutChecksums::write_token`](super::PutChecksums::write_token)), which
+//! a HEAD gives back ([`ObjectHead::write_token`](super::ObjectHead::write_token)). After a PUT
+//! that got no answer, once [`S3Tuning::cut_put_look_after`](super::S3Tuning::cut_put_look_after) has passed
 //! (the store takes a body cut short when it sees the connection close, which is after this side
 //! gave up on it), one HEAD looks at the key ([`judge`]):
 //!
