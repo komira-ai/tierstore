@@ -50,8 +50,13 @@ fn pack_on(rig: &Rig, key: &str, cells: u64, seed: u8) -> Pack {
 }
 
 fn ask(rig: &Rig, pack: &Pack, first: u32, count: u32, class: Class) {
-    rig.engine
-        .ensure(&pack.spec, &[CellRun { first, count }], class, CLIENT, Rank(0));
+    rig.engine.ensure(
+        &pack.spec,
+        &[CellRun { first, count }],
+        class,
+        CLIENT,
+        Rank(0),
+    );
 }
 
 /// The wants held, the bound, the wants declined and the fills held, now.
