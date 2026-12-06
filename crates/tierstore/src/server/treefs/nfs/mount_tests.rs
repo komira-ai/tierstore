@@ -199,7 +199,7 @@ fn mount_line(path: &std::path::Path, port: u16) -> Vec<String> {
         "/sbin/mount_nfs".to_owned(),
         "-o".to_owned(),
         format!(
-            "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,mutejukebox,deadtimeout=90,\
+            "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,intr,mutejukebox,deadtimeout=90,\
              port={port},mountport={port}"
         ),
         "127.0.0.1:/".to_owned(),
@@ -473,19 +473,20 @@ fn the_system_runner_runs_a_program_and_reports_what_it_said() {
     // A limit no command here comes near: each ends by itself.
     let ample = Duration::from_secs(3600);
     let command = |script: &str| vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()];
-    let ok = System
+    let system = System::for_tests();
+    let ok = system
         .run_within(&command("echo out; echo err >&2"), ample)
         .unwrap();
     assert_eq!(ok, said(true, "out\n", "err\n"));
-    let failed = System.run_within(&command("exit 3"), ample).unwrap();
+    let failed = system.run_within(&command("exit 3"), ample).unwrap();
     assert!(!failed.success && !failed.timed_out);
-    let missing = System
+    let missing = system
         .run_within(&["/nonexistent/program".to_owned()], ample)
         .unwrap_err();
     assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
-    let empty = System.run_within(&[], ample).unwrap_err();
+    let empty = system.run_within(&[], ample).unwrap_err();
     assert_eq!(empty.kind(), std::io::ErrorKind::InvalidInput);
-    System.pause(Duration::ZERO);
+    system.pause(Duration::ZERO);
 }
 
 /// Asserts that a command that outlives its limit is killed: the runner says it timed out, and the
@@ -514,7 +515,9 @@ fn a_command_whose_helper_keeps_its_output_open_is_killed_at_its_limit() {
         "-c".to_owned(),
         "/bin/sleep 3600 & echo started".to_owned(),
     ];
-    let ran = System.run_within(&argv, Duration::from_millis(5)).unwrap();
+    let ran = System::for_tests()
+        .run_within(&argv, Duration::from_millis(5))
+        .unwrap();
     assert_eq!(ran, timed_out());
 }
 
@@ -524,7 +527,7 @@ fn a_command_whose_helper_keeps_its_output_open_is_killed_at_its_limit() {
 #[test]
 fn the_system_unmount_reports_what_the_system_said_or_that_it_did_not_answer() {
     let dir = TestDir::under(std::env::temp_dir(), "nfs-mount-syscall");
-    let refused = System
+    let refused = System::for_tests()
         .force_unmount(dir.path(), Duration::from_secs(3600))
         .unwrap_err();
     assert_ne!(refused.kind(), std::io::ErrorKind::TimedOut, "{refused}");
@@ -663,13 +666,14 @@ const ROUND: [&str; 4] = [
     "unmount(2)",
 ];
 
-/// Asserts that the mount is `hard` and `mutejukebox` and carries `deadtimeout` in whole seconds of
-/// `fs.nfs.dead_timeout` (rounded up), and nothing else beside the documented options. Catches a
-/// mount that waits for ever for a server that is gone, one whose dead timeout is not the setting
-/// (one shorter than `fs.fetch_timeout` would end the mount during a fill the server still waits
-/// for; the config refuses that, see `config_tests.rs`), and one without `mutejukebox`, which the
-/// kernel marks dead while the server answers every request, once reads that wait for fills are
-/// answered `NFS3ERR_JUKEBOX` one after another for longer than the dead timeout.
+/// Asserts that the mount is `hard`, `intr` and `mutejukebox` and carries `deadtimeout` in whole
+/// seconds of `fs.nfs.dead_timeout` (rounded up), and nothing else beside the documented options.
+/// Catches a mount that waits for ever for a server that is gone, one whose dead timeout is not
+/// the setting (one shorter than `fs.fetch_timeout` would end the mount during a fill the server
+/// still waits for; the config refuses that, see `config_tests.rs`), one without `mutejukebox`,
+/// which the kernel marks dead while the server answers every request, once reads that wait for
+/// fills are answered `NFS3ERR_JUKEBOX` one after another for longer than the dead timeout, and
+/// one without `intr`, whose readers cannot be killed while its server does not answer.
 #[test]
 fn the_mount_is_hard_and_dies_after_the_dead_timeout_of_the_setting() {
     let (_dir, path, owner) = mountpoint("nfs-mount-dead");
@@ -684,6 +688,7 @@ fn the_mount_is_hard_and_dies_after_the_dead_timeout_of_the_setting() {
         let command = mounter(Fake::new(0), &nfs, &path, owner).mount_command(LOOP, 7);
         let options: Vec<&str> = command[2].split(',').collect();
         assert!(options.contains(&"hard"), "{options:?}");
+        assert!(options.contains(&"intr"), "{options:?}");
         assert!(options.contains(&"mutejukebox"), "{options:?}");
         assert!(!options.contains(&"soft"), "{options:?}");
         assert_eq!(
@@ -696,6 +701,7 @@ fn the_mount_is_hard_and_dies_after_the_dead_timeout_of_the_setting() {
                 "locallocks",
                 "actimeo=3600",
                 "hard",
+                "intr",
                 "mutejukebox",
                 &format!("deadtimeout={seconds}"),
                 "port=7",

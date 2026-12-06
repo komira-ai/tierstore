@@ -104,6 +104,20 @@ use crate::server::provider::check::CheckObjects;
 /// The holder whose hold keeps an entry while the S3 front reads it.
 pub(crate) const FRONT: HolderId = HolderId(1);
 
+/// The open entries of the entry store a pass keeps when nothing uses them
+/// ([`InProcStore::let_go_unused_past`]): each holds its data file open and locked, so a node that
+/// kept every entry it opened held a descriptor per pack it ever served (0.3.230: past 10240 on a
+/// Mac of the farm, where no command starts then). A pass lets go of the least recently used past
+/// it, at most [`LET_GO_PER_PASS`] of them; an entry in use is kept, and let go by the first pass
+/// past the bound after its use ends.
+pub(crate) const KEEP_OPEN: usize = 1024;
+
+/// The most entries one pass lets go of past [`KEEP_OPEN`]: each is a fold of its journal under
+/// the map of entries that every open of the read path waits for, so a backlog (thousands of
+/// entries let go of at once by their users) is let go over passes, and no pass holds the opens
+/// for more than this many folds.
+pub(crate) const LET_GO_PER_PASS: usize = 64;
+
 /// How often the evictor's loop runs a pass.
 pub(crate) const EVICT_EVERY: Duration = Duration::from_secs(1);
 
@@ -666,15 +680,24 @@ impl Evicting {
         true
     }
 
-    /// One pass: once the served trees are handed over, the let-go of the entries nothing uses
-    /// any more (an entry a fill or a read still used at the hand-over is let go by the first pass
-    /// after); then the lock if it is not held yet, then the cells published so far committed,
-    /// then the eviction down to the target. The commit comes first so that no round of the
-    /// committer writes the journal of an entry the pass removed, which would be left without its
-    /// data.
+    /// One pass: the let-go of the entries nothing uses any more, every one once the served trees
+    /// are handed over (an entry a fill or a read still used at the hand-over is let go by the
+    /// first pass after), and before, the least recently used past [`KEEP_OPEN`], at most
+    /// [`LET_GO_PER_PASS`] of them; then the lock
+    /// if it is not held yet, then the cells published so far committed, then the eviction down to
+    /// the target. The commit comes first so that no round of the committer writes the journal of
+    /// an entry the pass removed, which would be left without its data.
+    ///
+    /// Before the hand-over the pass keeps [`KEEP_OPEN`] entries rather than none: each let-go is
+    /// a fold of the entry's journal (a snapshot written and synced) under the map of entries,
+    /// which every open of the read path waits for, and the next use of the pack opens it again
+    /// and replays its journal; a pack in use now and then would be closed and opened again
+    /// every second.
     fn pass(&self) -> Option<EvictReport> {
         if self.served.is_handed() {
             self.served.let_go();
+        } else {
+            self.served.let_go_past(KEEP_OPEN, LET_GO_PER_PASS);
         }
         if !self.take_lock() {
             return None;

@@ -27,7 +27,8 @@ fn release_0_3_226_fails_the_start_whose_mount_cannot_be_made() {
     let mut mac = Model::release_0_3_226();
     let (passed, lines) = checked(&mut mac);
     assert!(!passed);
-    let mut expected: Vec<String> = super::super::tests::ALL[..12]
+    let all = super::super::tests::ALL;
+    let mut expected: Vec<String> = all[..all.len() - 1]
         .iter()
         .map(|step| (*step).to_owned())
         .collect();
@@ -35,7 +36,7 @@ fn release_0_3_226_fails_the_start_whose_mount_cannot_be_made() {
     expected.push("LOG tierstore".to_owned());
     assert_eq!(steps(&lines), expected);
     assert_eq!(
-        lines[12],
+        lines[all.len() - 1],
         format!(
             "FAIL a start whose mount cannot be made: {ROOT}/tierstore exited 1 before its start line: tierstore: fs.mountpoint /private/var/empty is owned by uid 0"
         )
@@ -130,8 +131,9 @@ fn a_mount_point_that_tierstore_mounts_again_is_tried_again() {
     mac.eager_remounts = 2;
     let (passed, lines) = checked(&mut mac);
     assert!(passed, "{lines:#?}");
-    // Three of the mount taken away, one of the other file system.
-    assert_eq!(mac.ran_of("/sbin/umount").len(), 4);
+    // Three of the mount taken away, one of the other file system, one of the mount taken away
+    // with the descriptors held.
+    assert_eq!(mac.ran_of("/sbin/umount").len(), 5);
     assert_eq!(mac.ran_of("/bin/mv").len(), 4);
 
     let mut mac = Model::healthy();
