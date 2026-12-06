@@ -583,11 +583,13 @@ async fn a_proxy_whose_marker_settings_do_not_hold_together_does_not_open() {
     assert_eq!(registration, Err(Error::NotFound(proxy_key("p1"))));
 }
 
-/// Asserts that every request of a put is refused while the marks bucket cannot be read, and that
-/// the object is not changed: the markers fail closed.
+/// Asserts that every request of a locked overwrite (a hot tier that does not judge a conditional
+/// delete, [`Rig::locked`]) is refused while the marks bucket cannot be read, and that the object
+/// is not changed: the markers fail closed. (The one-wave put writes its object before it reads
+/// the marker, and is in `one_wave_put_tests.rs`.)
 #[tokio::test]
 async fn an_overwrite_fails_closed_while_the_marks_bucket_is_down() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     rig.marks_faults.set_down(true);
     let put = rig.put("k", "new").await;
@@ -609,10 +611,12 @@ async fn a_plain_put_succeeds_while_the_cold_tier_is_down() {
     assert!(rig.cold_faults.call_log().is_empty());
 }
 
-/// Asserts that a put whose first look at the hot tier fails is told to retry and writes nothing.
+/// Asserts that a locked put ([`Rig::locked`]: a hot tier that does not judge a conditional
+/// delete) whose first look at the hot tier fails is told to retry and writes nothing. (The
+/// one-wave put makes no look at hot before its write.)
 #[tokio::test]
 async fn a_put_whose_hot_head_fails_is_unavailable_and_writes_nothing() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     rig.hot_faults.fail_next(Op::Head, 1);
     assert!(is_busy(&rig.put("k", "new").await.unwrap_err()));

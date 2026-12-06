@@ -164,8 +164,9 @@ async fn a_put_through_makes_no_head_before_and_none_after_when_the_proxy_answer
 /// Asserts what an overwrite through a cache costs the stores behind a marks proxy, and what the
 /// cache serves after it: the plain put goes to the proxy as its plain put and the cache makes no
 /// HEAD of its own, with `head_before_put` on or off, so the requests are the proxy's own for an
-/// overwrite (the hot HEAD that finds the key, the marker read under the lock and its writes, the
-/// hot PUT) and none after it; the next read is the new bytes served from the cache's disk with no
+/// overwrite (the one-wave put: the hot PUT of the object and the create of its marker, which
+/// finds the marker of the first put, then the marker read and the write that moves it to `DIRTY`;
+/// no hot HEAD and no lock) and none after it; the next read is the new bytes served from the cache's disk with no
 /// request, also in a cache opened again over the same directory; and a create-only put of the key
 /// is still refused as `AlreadyExists`, the cached copy left as it was.
 #[tokio::test(start_paused = true)]
@@ -206,11 +207,9 @@ async fn an_overwrite_through_a_cache_makes_the_proxys_plain_put_and_is_served_l
         made.await.unwrap();
         kept.notified().await;
         let overwrite = [
-            request("hot", Op::Head, "img/p"),
-            request("hot", Op::Head, "img/p"),
-            request("hot", Op::PutIfMatch, "img/p"),
+            request("hot", Op::Put, "img/p"),
+            request("marks", Op::Put, "img/p"),
             request("marks", Op::Get, "img/p"),
-            request("marks", Op::PutIfMatch, "img/p"),
             request("marks", Op::PutIfMatch, "img/p"),
         ];
         let after = stores.requests();

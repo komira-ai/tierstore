@@ -57,8 +57,10 @@ async fn reach(waits: &Stepped) {
     panic!("the background refresh of the format never reached its wait");
 }
 
+/// The calls of a plain put to the hot tier that does not hold `key`, over the memory hot tier
+/// the rig has: the one write of the object (the one-wave put sends no HEAD before it).
 fn put_of(key: &str) -> Vec<(Op, String)> {
-    vec![(Op::Head, key.to_owned()), (Op::Put, key.to_owned())]
+    vec![(Op::Put, key.to_owned())]
 }
 
 fn format_read() -> (Op, String) {
@@ -66,8 +68,8 @@ fn format_read() -> (Op, String) {
 }
 
 /// Asserts that a put made after `format_refresh` has passed since the last read of the format
-/// asks the hot tier for its HEAD and its object and nothing else: the format object is not read
-/// on the put's path while the background refresh runs.
+/// asks the hot tier for its object write and nothing else: the format object is not read on the
+/// put's path while the background refresh runs.
 #[tokio::test(start_paused = true)]
 async fn a_put_after_format_refresh_has_passed_sends_no_format_read() {
     let waits = Stepped::new();
