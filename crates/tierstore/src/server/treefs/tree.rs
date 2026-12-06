@@ -308,7 +308,8 @@ impl Tree {
                 .filter(|&&kid| matches!(entries[kid as usize].kind, EntryKind::Dir { .. }))
                 .count(),
             Body::Image(image) => image.children(dir).filter(|kid| image.is_dir(*kid)).count(),
-            // Not known without the record: the lazy reader answers its directories' links.
+            // Not known without the children's records: the core answers every directory of a
+            // lazy tree with a link count of 1 (`core/lazy.rs`).
             Body::Lazy(_) => 0,
         };
         2 + u32::try_from(dirs).unwrap_or(u32::MAX)

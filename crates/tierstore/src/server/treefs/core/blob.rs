@@ -450,12 +450,18 @@ impl Core {
 
     /// What a read of the file `ino` at `offset` that failed for `why` is answered: `EIO`, said on
     /// stderr at warn, once in [`SAY_EVERY_MS`] for a tree (`core/said.rs`), with the tree, the
-    /// path of the file in it, its blob and where it is read from, where the tree is in memory, and
-    /// the inode alone where it is not.
+    /// path of the file in it, its blob and where it is read from, where the tree is in memory
+    /// (and, for an entry of a lazy tree, was told of), and the inode alone where it is not.
     pub(in crate::server::treefs) fn unreadable(&self, ino: u64, offset: u64, why: &str) -> Errno {
-        let (number, index) = ino::split(ino);
-        let loaded = self.trees.get(number);
-        let digest = loaded.as_ref().map(|loaded| loaded.digest);
+        let found = self.entry_in_memory(ino);
+        // An entry of a lazy tree that no tree in memory was told of names no tree: number 0.
+        let unknown = if ino::is_lazy(ino) {
+            0
+        } else {
+            ino::split(ino).0
+        };
+        let number = found.as_ref().map_or(unknown, |(_, number, _)| *number);
+        let digest = found.as_ref().map(|(loaded, _, _)| loaded.digest);
         let key = (number, Failing::Read);
         let Some(unsaid) = self.lines.failed(key, digest.as_ref(), self.now()) else {
             return Errno::Io;
@@ -465,8 +471,7 @@ impl Core {
             1 => "; 1 more failed read of an open file of this tree since the last line".to_owned(),
             n => format!("; {n} more failed reads of open files of this tree since the last line"),
         };
-        let file = loaded.as_ref().and_then(|loaded| {
-            let entry = loaded.tree.entry(index)?;
+        let file = found.as_ref().and_then(|(loaded, _, entry)| {
             let EntryKind::File {
                 digest: blob,
                 size,
@@ -483,7 +488,7 @@ impl Core {
             Some(format!(
                 "{} in the tree {} (number {number}) at {offset}: the blob {blob} of {size} bytes \
                  from {from}",
-                path_of(&loaded.tree, index),
+                entry_path(&loaded.tree, entry),
                 loaded.digest,
             ))
         });
@@ -502,17 +507,22 @@ impl Core {
         digest: &TreeDigest,
         reason: String,
     ) -> Failure {
-        let path = match loaded.tree.lazily() {
-            Some(_) => entry.name.to_string(),
-            None => path_of(&loaded.tree, entry.index),
-        };
         let failure = Failure {
-            path,
+            path: entry_path(&loaded.tree, entry),
             digest: digest.to_string(),
             reason,
         };
         self.record_failure(number, &failure);
         failure
+    }
+}
+
+/// The path of `entry` in `tree`, from the root: an entry of a lazy tree is named by its path
+/// (`core/lazy.rs`).
+fn entry_path(tree: &Tree, entry: &TreeEntry) -> String {
+    match tree.lazily() {
+        Some(_) => entry.name.to_string(),
+        None => path_of(tree, entry.index),
     }
 }
 

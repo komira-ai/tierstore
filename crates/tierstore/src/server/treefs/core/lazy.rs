@@ -18,7 +18,9 @@
 //!   tree in memory, the entries a lookup or a listing told the kernel of, by number. A request
 //!   that names an entry the core was not told of (a process that took the mount over, or a tree
 //!   that left memory since) is `ESTALE` ([`Errno::Stale`]): the kernel then looks the path up
-//!   again, and the lookup gives it the same number, so its inode stays valid.
+//!   again, and the lookup gives it the same number, so its inode stays valid. An open file is
+//!   not looked up again: a read of a handle the process before gave out, of an entry this core
+//!   was not told of, is `EIO`, said on stderr (`core/adopt.rs`), until a lookup of its path.
 //! - A directory listed is answered with the mode 0755 and no time to keep it, since its mode is
 //!   in its own record, which a listing does not fetch; a lookup of it fetches the record and
 //!   answers its mode. A directory's link count is 1, as the count of its subdirectories is not
@@ -301,6 +303,20 @@ impl Core {
                     .is_some_and(|loaded| loaded.tree.lazily().is_some()))
     }
 
+    /// The tree of the inode `ino`, its number and the entry, if the tree is in memory and, for an
+    /// entry below the root of a lazy tree, was told of it; the tree is not read.
+    pub(super) fn entry_in_memory(&self, ino: u64) -> Option<(Arc<Loaded>, u64, TreeEntry)> {
+        if ino::is_lazy(ino) {
+            let at = self.known_at(ino)?;
+            let entry = at.entry();
+            return Some((at.loaded, at.number, entry));
+        }
+        let (number, index) = ino::split(ino);
+        let loaded = self.trees.get(number)?;
+        let entry = loaded.tree.entry(index)?;
+        Some((loaded, number, entry))
+    }
+
     /// The entry `ino` below the root of a lazy tree in memory that was told of it.
     fn known_at(&self, ino: u64) -> Option<At> {
         self.trees.all().into_iter().find_map(|(number, loaded)| {
@@ -470,12 +486,10 @@ impl Core {
         })
     }
 
-    /// The children of the directory `at`, by name, each told: its record is fetched if the
-    /// reader does not keep it, and no other.
+    /// The children of the directory `at`, by name: its record is fetched if the reader does not
+    /// keep it, and no other. Its callers opened `at` as a directory first
+    /// ([`Core::lazy_opendir`]); the reader answers `ENOTDIR` for a file all the same.
     fn lazy_children(&self, at: &At) -> Result<Vec<(String, LazyNode)>, Errno> {
-        if !at.node.is_dir() {
-            return Err(Errno::NotDir);
-        }
         self.lazily((at.number, &at.loaded.digest), at.lazy.tree.list(&at.node))
     }
 

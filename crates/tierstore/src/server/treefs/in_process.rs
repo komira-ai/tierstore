@@ -254,12 +254,12 @@ impl InProcess {
         Ok(answer(&self.cache))
     }
 
-    /// Puts a blob in the cache by `fill`, answered by `until` where given.
-    fn fill(
+    /// Puts a blob in the cache by `fill`, answered by `until` where given; what `fill` gave.
+    fn fill<T: Send + 'static>(
         &self,
-        fill: impl Future<Output = Result<(), FillError>> + Send + 'static,
+        fill: impl Future<Output = Result<T, FillError>> + Send + 'static,
         until: Option<Until<'_>>,
-    ) -> Result<(), FillFailure> {
+    ) -> Result<T, FillFailure> {
         let (wait, late) = self.wait(until).map_err(|spent| spent.to_string())?;
         match self.call(wait, fill) {
             Ok(filled) => filled.map_err(|why| why.to_string()),
@@ -297,12 +297,8 @@ impl InProcess {
         digest: &TreeDigest,
         until: Until<'_>,
     ) -> Result<PathBuf, FillFailure> {
-        let (wait, late) = self.wait(Some(until)).map_err(|spent| spent.to_string())?;
         let (cache, digest) = (self.cache.clone(), *digest);
-        match self.call(wait, async move { cache.fill_record(&digest).await }) {
-            Ok(filled) => filled.map_err(|why| why.to_string()),
-            Err(missed) => Err(unfilled(&missed, late)),
-        }
+        self.fill(async move { cache.fill_record(&digest).await }, Some(until))
     }
 
     /// Puts the new manifests of the tree whose root manifest is `root` in the cache, the cache

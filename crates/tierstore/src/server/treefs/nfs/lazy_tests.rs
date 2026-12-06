@@ -16,8 +16,9 @@ fn name(text: &str) -> nfsserve::nfs::filename3 {
 
 /// Asserts that the NFS front walks `trees/<digest>/a/b/c` of a tree of folder records, asking
 /// for the records of the root, `a` and `a/b` alone; reads `c`'s bytes; lists the root by name;
-/// leads `..` back up; reads a link; gives a directory that a listing told of its mode once a
-/// stat fetched its record (`e`, 0755, on the wait lane); and answers `NFS3ERR_STALE` for the
+/// leads `..` back up; reads a link; fetches the record of a directory that only a listing told
+/// of (`a/b/d`) at its stat, on the wait lane, and not at the listing; and answers
+/// `NFS3ERR_STALE` for the
 /// number of an entry it was not told of, for a stat, a lookup in it and a listing of it.
 #[tokio::test]
 async fn the_nfs_front_walks_lists_and_reads_a_tree_of_folder_records() {
@@ -45,12 +46,16 @@ async fn the_nfs_front_walks_lists_and_reads_a_tree_of_folder_records() {
     assert_eq!(listing.entries[0].fileid, a);
     let f = fs.lookup(e, &name("f")).await.unwrap();
     assert_eq!(fs.readlink(f).await.unwrap().as_ref(), b"../a");
-    let stat = fs.getattr(e).await.unwrap();
-    assert_eq!(
-        (stat.ftype as u32, stat.mode & 0o7777),
-        (ftype3::NF3DIR as u32, 0o755)
-    );
+    let in_b = fs.readdir(b, 0, 100).await.unwrap();
+    assert_eq!(names(&in_b), ["c", "d"]);
+    let d = in_b.entries[1].fileid;
     let records: Vec<String> = [&tree.root, &tree.a, &tree.b, &tree.e]
+        .map(asked_for)
+        .into();
+    assert_eq!(rig.upstream.records(), records);
+    let stat = fs.getattr(d).await.unwrap();
+    assert_eq!(stat.ftype as u32, ftype3::NF3DIR as u32);
+    let records: Vec<String> = [&tree.root, &tree.a, &tree.b, &tree.e, &tree.d]
         .map(asked_for)
         .into();
     assert_eq!(rig.upstream.records(), records);

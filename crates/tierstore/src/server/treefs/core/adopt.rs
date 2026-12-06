@@ -48,8 +48,11 @@ impl Core {
     ///
     /// # Errors
     /// As [`Core::read`]; and those of an open for the handle that is made again, but that a read
-    /// is never answered `ENOENT`: a handle whose tree is gone (its placement ended while the
-    /// process was replaced) is `EIO`, said on stderr, as a read of an open file that fails.
+    /// is never answered `ENOENT` or `ESTALE`: a handle whose tree is gone (its placement ended
+    /// while the process was replaced) is `EIO`, said on stderr, as a read of an open file that
+    /// fails; and so is a handle of a file of a tree read lazily that this process was not told of
+    /// (`core/lazy.rs`): the kernel looks no path up again for an open file, so its reads fail
+    /// until a lookup of the file's path tells this process of it.
     pub(in crate::server::treefs) fn read_open(
         &self,
         ino: u64,
@@ -62,6 +65,11 @@ impl Core {
                 Errno::NoEnt => {
                     let why = "the file was opened by the process before this one, and its tree \
                                is gone";
+                    self.unreadable(ino, offset, why)
+                }
+                Errno::Stale => {
+                    let why = "the file was opened by the process before this one, in a tree read \
+                               lazily, and no lookup of its path has reached this process since";
                     self.unreadable(ino, offset, why)
                 }
                 error => error,

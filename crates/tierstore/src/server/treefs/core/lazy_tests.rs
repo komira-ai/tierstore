@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use super::super::{Core, DirItem, Entry, Errno, Kind, Looked, TREE_TTL};
 use crate::server::treefs::ino;
-use crate::server::treefs::testing::{Built, Rig, open_cached, sample, sha};
+use crate::server::treefs::testing::{Built, Logged, Rig, logged, open_cached, sample, sha};
 use crate::server::treefs::testing_image::image_bytes;
 use crate::server::treefs::testing_records::{
     self, C, ONE, Sample, asked_for, file, folder, put, record,
 };
+use crate::tree_manifest::EntryKind;
 use crate::{TreeDigest, tree_record_key};
 
 /// The inode number of the root of the tree numbered 1.
@@ -142,8 +143,9 @@ fn a_lookup_of_a_b_c_fetches_the_records_of_the_root_a_and_a_b_only() {
 }
 
 /// Asserts that an open and a read of `a/b/c` fill that file's bytes alone, from the whole object
-/// `cas/l/<sha256>`, and read them; that a second open asks nothing more; and that a file whose
-/// object the upstream does not have fails its open (`EIO`) under its path in the tree.
+/// `cas/l/<sha256>`, and read them; that a second open asks nothing more; that a file whose
+/// object the upstream does not have fails its open (`EIO`); and that the tree names its entries
+/// by their paths, which its failures are said with.
 #[test]
 fn reading_a_file_fills_only_that_file() {
     let (rig, tree) = rig("tfs-lazy-read");
@@ -221,11 +223,11 @@ fn tstree_digest_lookup_makes_no_record_probe() {
 }
 
 /// Asserts that a digest the upstream has neither as a root manifest nor as a folder record is
-/// `ENOENT`, takes no tree number, and costs one more request than before the lazy mount: the
-/// ask of `trees/<digest>`, made once at each lookup.
+/// `ENOENT`, takes no tree number (the next tree attached is tree 1), and costs one more request
+/// than before the lazy mount: the ask of `trees/<digest>`, made once at each lookup.
 #[test]
 fn unknown_digest_is_enoent() {
-    let (rig, _) = rig("tfs-lazy-unknown");
+    let (rig, tree) = rig("tfs-lazy-unknown");
     let unknown = TreeDigest::of(b"a tree nobody wrote");
     for lookups in 1..=2 {
         let looked = rig.core.lookup(ino::TREES, &unknown.to_string());
@@ -233,11 +235,13 @@ fn unknown_digest_is_enoent() {
         assert_eq!(rig.upstream.records(), vec![asked_for(&unknown); lookups]);
     }
     assert!(rig.core.implicit().is_empty());
+    assert_eq!(mounted(&rig.core, &tree.root), ROOT);
 }
 
 /// Asserts that a record whose bytes do not hash to its digest is `EIO`, for the root (no tree
-/// attached, no number taken) and for a directory below it, and is not kept by the node's cache:
-/// once the upstream has the right bytes, the next lookup asks again and answers.
+/// attached, no number taken) and for a directory below it, whether it is looked up or listed (a
+/// listing of its parent gives it with no fetch), and is not kept by the node's cache: once the
+/// upstream has the right bytes, the next lookup asks again and answers.
 #[test]
 fn corrupt_record_is_eio_and_next_lookup_recovers() {
     let (rig, tree) = rig("tfs-lazy-corrupt");
@@ -252,6 +256,9 @@ fn corrupt_record_is_eio_and_next_lookup_recovers() {
 
     put(&rig, &a_key, b"not a's record");
     assert_eq!(rig.core.lookup(root, "a"), Err(Errno::Io));
+    let a = listed(&rig.core, root, 2, 1)[0].1.entry.attr.ino;
+    assert_eq!(rig.core.readdir(a, 0, &mut |_, _| true), Err(Errno::Io));
+    assert_eq!(rig.core.readdir_after(a, 0, &mut |_| true), Err(Errno::Io));
     put(&rig, &a_key, &record(0o700, vec![dir_child("b", tree.b)]));
     assert_eq!(found(&rig.core, root, "a").attr.perm, 0o700);
     let twice = |digest| {
@@ -261,7 +268,7 @@ fn corrupt_record_is_eio_and_next_lookup_recovers() {
             .filter(|line| **line == asked_for(digest))
             .count()
     };
-    assert_eq!((twice(&tree.root), twice(&tree.a)), (2, 2));
+    assert_eq!((twice(&tree.root), twice(&tree.a)), (2, 4));
 }
 
 /// The bytes of the root record of [`Sample`], made again.
@@ -335,7 +342,7 @@ fn hand_over_keeps_a_lazy_trees_inode_numbers() {
 /// children by name with the attributes of their records, a directory with mode 0755 and no time
 /// to keep it, as its own record is not read; that it asks for the directory's record alone; that
 /// it goes on from an offset and stops where the sink does; and that the entries it gave are
-/// known by their numbers (their stats and parents answer, and a lookup counts on the tree).
+/// known by their numbers (their stats and parents answer).
 #[test]
 fn a_listing_reads_the_directory_record_alone() {
     let (rig, tree) = rig("tfs-lazy-list");
@@ -450,7 +457,7 @@ fn lookups_of_lazy_entries_are_counted_on_their_tree() {
 }
 
 /// Asserts that two entries of one tree that would have one inode number are not mixed up: the
-/// second is `EIO`, and the first keeps its number.
+/// second is `EIO`, looked up or listed, and the first keeps its number.
 #[test]
 fn two_entries_with_one_number_are_eio_for_the_second() {
     let (rig, tree) = rig("tfs-lazy-clash");
@@ -464,5 +471,70 @@ fn two_entries_with_one_number_are_eio_for_the_second() {
     let known = lazy.known(one.attr.ino).unwrap();
     assert!(lazy.tell(ino, known));
     assert_eq!(rig.core.lookup(root, "two.sh"), Err(Errno::Io));
+    assert_eq!(rig.core.readdir(root, 0, &mut |_, _| true), Err(Errno::Io));
+    assert_eq!(
+        rig.core.readdir_after(root, 0, &mut |_| true),
+        Err(Errno::Io)
+    );
     assert_eq!(found(&rig.core, root, "one.txt").attr.ino, one.attr.ino);
+}
+
+/// Asserts what a lazy tree in memory is as a tree (`tree.rs`): its root alone, at index 0, a
+/// directory with no mode, children or link count of its own (the core answers those from the
+/// records), and its debug form names its root and no record.
+#[test]
+fn a_lazy_tree_is_its_root_alone_as_a_tree() {
+    let (rig, tree) = rig("tfs-lazy-tree");
+    let _ = mounted(&rig.core, &tree.root);
+    let loaded = rig.core.trees.get(1).unwrap();
+    let body = &loaded.tree;
+    let root = body.entry(0).unwrap();
+    assert_eq!((root.index, root.parent), (0, None));
+    assert!(matches!(root.kind, EntryKind::Dir { digest, .. } if digest == tree.root));
+    assert!(body.entry(1).is_none());
+    assert_eq!(
+        (body.len(), body.mode(0), body.child(0, "a")),
+        (1, None, None)
+    );
+    assert_eq!(body.children(0).from(0).count(), 0);
+    assert_eq!(body.links(0), 2);
+    assert!(body.list().is_none());
+    let debug = format!("{body:?}");
+    assert!(
+        debug.contains(&format!("Lazy {{ root: {:?}", tree.root)),
+        "{debug}"
+    );
+}
+
+/// Asserts that a read of a handle the process before gave out, of a file of a lazy tree, is `EIO`
+/// said on stderr while this process was not told of the file (the kernel looks no path up again
+/// for an open file), and is answered once a lookup of its path told it; and that a read of a
+/// told file that fails is said with the file's path, tree and blob.
+#[test]
+fn an_earlier_processs_handle_of_a_lazy_file_is_read_once_its_path_is_looked_up() {
+    let (rig, tree) = rig("tfs-lazy-reopen");
+    let root = mounted(&rig.core, &tree.root);
+    let c = walk(&rig.core, root, &["a", "b", "c"]);
+    let fh = open_cached(&rig.core, c, false).unwrap();
+    let next = rig.successor();
+    let log = Logged::default();
+    let guard = logged(&log, tracing::Level::WARN);
+    assert_eq!(next.read_open(c, fh, 0, 100), Err(Errno::Io));
+    let blob = sha(C);
+    let told = format!(
+        "tierstore fs: cannot read /a/b/c in the tree {} (number 1) at 5: the blob {blob} of {} \
+         bytes from cas/l/{blob}: a test's reason",
+        tree.root,
+        C.len()
+    );
+    assert_eq!(walk(&next, mounted(&next, &tree.root), &["a", "b", "c"]), c);
+    assert_eq!(&*next.read_open(c, fh, 0, 100).unwrap(), C);
+    assert_eq!(next.unreadable(c, 5, "a test's reason"), Errno::Io);
+    drop(guard);
+    let stale = format!(
+        "tierstore fs: cannot read the inode {c} at 0: the file was opened by the process before \
+         this one, in a tree read lazily, and no lookup of its path has reached this process since"
+    );
+    let said: Vec<String> = log.text().lines().map(str::to_owned).collect();
+    assert_eq!(said, [stale, told], "{}", log.text());
 }
