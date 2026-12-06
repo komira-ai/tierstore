@@ -3,8 +3,10 @@
 The node file of the Mojo tierstore and its `--check-config`
 (docs/design/mojo-tierstore.md, sections 5.2 and 5.3, step T2 of 6.2). A node
 file is read with komira's `toml` and checked as the Rust release checks it:
-the same keys, the same defaults, the same old names, and the same line on a
-refusal.
+the same keys, the same defaults, the same old names, and, for a refusal the
+Rust release makes in its own words, the same line. A value of the wrong kind
+is refused naming the key and the kind it takes, never the value, without
+the line and column the Rust release's TOML reader adds.
 
 - `load_config(path, host, flags)` reads the file at `path` to its
   `Settings`, in a `Loaded` with the lines to print on standard error (a note
@@ -19,7 +21,9 @@ refusal.
   form), distinct key ids, the shortest secret, the bucket's name.
 - `HostFacts` is what the checks read of the host: the user the process runs
   as, the memory, `STATE_DIRECTORY`, and the user and group names.
-  `HostFacts.read` reads them from this host; a test builds its own.
+  `HostFacts.read` reads the user from this process and the names from the
+  account files it is given, and takes the memory and `STATE_DIRECTORY` from
+  its caller; a test builds its own.
 - `RunFlags` holds the drain flags of the release before
   (`--drain-lb-wait`, `--drain-deadline`).
 

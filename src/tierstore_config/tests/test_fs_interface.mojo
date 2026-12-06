@@ -193,8 +193,8 @@ def test_the_owner_and_group_by_number_and_by_name() raises:
     var settings = _fs_settings("fs-names", 'client_group = "builders"\nowner = "builder:builders"\n')
     assert_equal(settings.text("fs.owner"), "2001:3001")
     assert_equal(settings.number("fs.client_group"), UInt64(3001))
-    assert_equal(settings.text("fs.mountpoint").endswith("/mnt"), True)
-    assert_equal(settings.text("fs.control_socket").endswith("/run/control.sock"), True)
+    assert_true(settings.text("fs.mountpoint").endswith("/mnt"))
+    assert_true(settings.text("fs.control_socket").endswith("/run/control.sock"))
     assert_equal(settings.flag("fs.put"), False)
     _fs_refused("fs-nogroup", 'client_group = "nobody-here"\nowner = "0:0"\n',
         'interface[1].params.client_group: "nobody-here" is neither a group id nor the name of a group of this system')

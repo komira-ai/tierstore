@@ -3,14 +3,13 @@
 #
 # The loader reads the host through `HostFacts`, never directly, so a test
 # gives it a host of its own and no test reads the account files of the
-# machine it runs on. The binary makes the facts of its host with
-# `HostFacts.read`, from the paths and values it passes:
+# machine it runs on. `HostFacts.read` makes the facts of the host it runs
+# on from the values and paths its caller passes:
 #
 # - `euid`: the user the process runs as (geteuid). A key file must be that
 #   user's.
-# - `memory_bytes`: the memory the host has for the process (the binary
-#   passes what komira's `host_probe` reports; 0 when it cannot tell). The
-#   pools of the file must fit in it.
+# - `memory_bytes`: the memory the host has for the process, as the caller
+#   gives it (0 when it cannot tell). The pools of the file must fit in it.
 # - `state_dir`: the first entry of STATE_DIRECTORY, which systemd sets for
 #   the unit's StateDirectory= (a platform marker, not a setting): the default
 #   place of server.handoff_socket.

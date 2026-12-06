@@ -1,5 +1,6 @@
 # =============================================================================
-# check.mojo: `tierstore --config <file> --check-config`.
+# check.mojo: the run `tierstore --config <file> --check-config`, as a
+# function a binary calls with its arguments (no binary calls it yet).
 #
 # The run loads the file (load.mojo), then makes the checks the Rust release
 # makes of loaded settings before it starts (keys.mojo), and ends:

@@ -213,8 +213,10 @@ def test_a_drain_wait_is_given_once() raises:
 
 
 def test_a_file_that_cannot_be_read_or_parsed() raises:
-    """A missing file, a directory, text that is not TOML, a [server] that
-    is not a table. Catches a run that checks nothing and exits 0."""
+    """A missing file, a directory, text that is not TOML (its line and
+    column, never the value on that line), a [server] that is not a table.
+    Catches a run that checks nothing and exits 0, or a syntax error that
+    prints a secret pasted into the file."""
     var dir = _node_dir("unread")
     var missing = String(dir, "/none.toml")
     _refused_run(_run_args("--config", missing, "--check-config"),
@@ -229,6 +231,11 @@ def test_a_file_that_cannot_be_read_or_parsed() raises:
     _write(bad, "[server\n")
     var run = _run_args("--config", bad, "--check-config")
     assert_true(run.stderr.startswith(String("tierstore: config file ", bad, ": line 1, column ")), run.stderr)
+    assert_equal(run.status, 2)
+    _write(bad, '[server]\nbucket = "a"\nnote = "hunter2-value\n')
+    run = _run_args("--config", bad, "--check-config")
+    assert_true(run.stderr.startswith(String("tierstore: config file ", bad, ": line 3, column ")), run.stderr)
+    assert_false("hunter2-value" in run.stderr, "a syntax error shows the value of its line")
     assert_equal(run.status, 2)
     _write(bad, "server = 1\n")
     _refused_run(_run_args("--config", bad, "--check-config"), String("config file ", bad, ": server: not a value this key takes (it is not shown); expected a table"))

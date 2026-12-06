@@ -14,7 +14,6 @@ mojo_library(
     # The full closure: toml needs encoding, json, proto_codec and protobuf.
     deps = [
         "komira//src/encoding:encoding",
-        "komira//src/host_probe:host_probe",
         "komira//src/json:json",
         "komira//src/proto_codec:proto_codec",
         "komira//src/protobuf:protobuf",
