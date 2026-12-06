@@ -55,7 +55,7 @@ use crate::tree_image_list::ImageFileError;
 const PLACED: &[u8; 8] = b"tsplaced";
 
 /// The answer of the node's cache for an object the upstream does not have.
-const ABSENT: &str = "upstream 404";
+pub(super) const ABSENT: &str = "upstream 404";
 
 /// Why the read of a tree's manifests stopped at its root: the root is a tree list, which is read
 /// as one ([`Core::read_tree`]).
@@ -250,6 +250,10 @@ impl Core {
     /// of the object and walked for its shape, not hashed again (the fill checked it against the
     /// digest), under `fs.tree_list_ram_bytes` as a placement's list is ([`Core::image_of`]). The
     /// fill of a tree stops at such a root, so the list costs the one fill of it. A list below the root is read as a manifest, and refused.
+    ///
+    /// A root the upstream does not have as `<prefix>l/<digest>` is then asked for as the TSTR
+    /// folder record `trees/<digest>`, and a record is the root of a tree read lazily
+    /// (`core/lazy.rs`): the tree is that one record until its directories are looked into.
     pub(in crate::server::treefs) fn read_tree(
         &self,
         digest: &TreeDigest,
@@ -356,17 +360,22 @@ impl Core {
                 |why: ImageFileError| Unread::Failed(format!("the tree list {digest}: {why}"));
             return self.list_of(digest, &root, None, failed);
         }
-        flattened.map(Tree::new).map_err(|why| {
-            let gone = matches!(
-                &why,
-                TreeError::Fetch { digest: missing, reason } if missing == digest && reason == ABSENT
-            );
-            if gone {
-                Unread::Gone(why.to_string())
-            } else {
-                Unread::Failed(why.to_string())
+        match flattened {
+            Ok(entries) => Ok(Tree::new(entries)),
+            // No root manifest and no tree list: a tree of folder records, or none.
+            Err(TreeError::Fetch {
+                digest: missing,
+                reason,
+            }) if missing == *digest && reason == ABSENT => {
+                let absent = TreeError::Fetch {
+                    digest: missing,
+                    reason,
+                }
+                .to_string();
+                self.read_lazy(digest, &absent)
             }
-        })
+            Err(why) => Err(Unread::Failed(why.to_string())),
+        }
     }
 
     /// Tells the node what a read fetched and the levels it went down.

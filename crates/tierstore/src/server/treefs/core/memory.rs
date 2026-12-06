@@ -66,7 +66,6 @@ use crate::tree_manifest::TreeDigest;
 
 use super::fetched::Fetched;
 #[cfg(any(target_os = "linux", test))]
-use super::ino;
 use super::placed::Unread;
 use super::said::Failing;
 use super::{Core, Errno, Loaded, lists, locked};
@@ -383,7 +382,9 @@ impl Core {
     pub(in crate::server::treefs) fn count(&self, ino: u64) {
         #[cfg(test)]
         self.note("count");
-        let _ = self.counted(ino::split(ino).0);
+        if let Some(number) = self.number_of_ino(ino) {
+            let _ = self.counted(number);
+        }
     }
 
     /// The kernel forgets `nlookup` lookups of `ino`. A forget of more than the tree counted, in
@@ -392,7 +393,9 @@ impl Core {
     pub(in crate::server::treefs) fn forget(&self, ino: u64, nlookup: u64) {
         #[cfg(test)]
         self.note("forget");
-        let (number, _) = ino::split(ino);
+        let Some(number) = self.number_of_ino(ino) else {
+            return;
+        };
         let Some(loaded) = self.trees.get(number) else {
             return;
         };
