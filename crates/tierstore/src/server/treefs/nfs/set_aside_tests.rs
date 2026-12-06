@@ -12,7 +12,7 @@ use tierstore_testkit::dir::TestDir;
 /// The mounter of `path`, run by the user of the test.
 fn mounter(path: &Path) -> Mounter {
     Mounter::new(
-        Arc::new(System),
+        Arc::new(System::for_tests()),
         &loopback(),
         path.to_owned(),
         rustix::process::geteuid().as_raw(),

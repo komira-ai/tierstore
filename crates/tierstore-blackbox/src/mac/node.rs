@@ -17,6 +17,10 @@
 //! - `[cold_store] endpoints`: the check's upstream, one loopback address, in place of the farm's
 //!   storage network;
 //! - `[server] proxy_id_from_facts` (hostkeeper's facts of a farm host): a fixed `proxy_id`;
+//! - `[server] max_connections` and `header_timeout`: [`MAX_CONNECTIONS`] and [`HEADER_TIMEOUT`],
+//!   so that the S3 front takes, and keeps open while they are idle, the connections the check
+//!   holds to make the node hold more descriptors than macOS starts a program with
+//!   (`descriptors.rs`); the farm's file has the defaults, 8192 and 60 s;
 //! - the `fs` interface's `owner` and `client_group`, the farm's account `_tierstore`: the job's
 //!   own account, by its ids;
 //! - `[local_cache] budget`: [`BUDGET`] in place of the farm's 200 GiB, which a job's disk does not
@@ -42,6 +46,13 @@ pub(crate) const LOADED_BUDGET: &str = "4GiB";
 
 /// The proxy id of the node.
 pub(crate) const PROXY_ID: &str = "tierstore-cache-mac-check";
+
+/// The most connections of the node's S3 front open at once: more than the check holds.
+pub(crate) const MAX_CONNECTIONS: i64 = 16384;
+
+/// How long a connection of the node's S3 front may stay idle: longer than the step that holds
+/// them takes (the most `server.header_timeout` takes).
+pub(crate) const HEADER_TIMEOUT: &str = "1h";
 
 /// Where the farm's file puts the node's own files.
 const FARM_FILES: &str = "/usr/local/tierstore/";
@@ -110,6 +121,14 @@ pub(crate) fn derive(
     let server = table(&mut file, "server")?;
     server.remove("proxy_id_from_facts");
     server.insert("proxy_id".to_owned(), Value::String(PROXY_ID.to_owned()));
+    server.insert(
+        "max_connections".to_owned(),
+        Value::Integer(MAX_CONNECTIONS),
+    );
+    server.insert(
+        "header_timeout".to_owned(),
+        Value::String(HEADER_TIMEOUT.to_owned()),
+    );
     let cache = table(&mut file, "local_cache")?;
     cache.insert("budget".to_owned(), Value::String(budget.to_owned()));
     for (_, value) in file.iter_mut() {

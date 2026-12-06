@@ -1,9 +1,11 @@
-//! The Mac's kernel and the mount options of `tierstore`'s NFS front, with a server that answers a
-//! read `NFS3ERR_JUKEBOX` for longer than the mount's dead timeout: what a read that waits for a
-//! fill gets from the front (`fs.nfs.jukebox_after`) while a load keeps the fills slow. The
-//! options are the ones the binary says it mounts with (`tierstore fs: the mount command is ...`),
-//! the dead timeout the node file's; the server is this test's, on loopback, so that it answers
-//! JUKEBOX for as long as the test says, which no fill of a real node can be held to.
+//! The Mac's kernel and the mount options of `tierstore`'s NFS front, with a server that holds a
+//! request for as long as the test says: a read answered `NFS3ERR_JUKEBOX` for longer than the
+//! mount's dead timeout, what a read that waits for a fill gets from the front
+//! (`fs.nfs.jukebox_after`) while a load keeps the fills slow; or that holds the look-up of a name
+//! unanswered, what a process gets from a server that stalled. The options are the ones the binary
+//! says it mounts with (`tierstore fs: the mount command is ...`), the dead timeout the node file's;
+//! the server is this test's, on loopback, so that it holds a request for as long as the test
+//! says, which no node can be held to.
 //!
 //! macOS's client counts a mount as unresponsive from a read's second JUKEBOX until that read is
 //! answered otherwise, whatever else the server answers meanwhile, unless the mount has
@@ -11,18 +13,27 @@
 //! NFS); once that lasts longer than `deadtimeout` the kernel marks the mount dead, and every call
 //! on it fails. A Mac of the farm lost its mount so, and with it the jobs.
 //!
+//! A process whose request (a look-up, an attribute, an access check) is not answered waits in the
+//! kernel for the reply (`nfs_wait_reply`). It takes a signal there only on a mount with `intr`
+//! (`NFSMNT_INT`: the wait's sleep is `PCATCH`, and `nfs_sigintr` ends the request); without it,
+//! SIGKILL leaves the process in the kernel until the server answers or the kernel marks the mount
+//! dead. A read of a file's data waits below the requests, in the kernel's buffer cache, where no
+//! option reaches it (`mount.rs`), so the test holds a look-up.
+//!
 //! A module of the integration target `fs_interface_macos_integration`, of real OS adapters
 //! (`mount_nfs`, `umount`, the kernel's NFS client): it runs where macOS is tested beside a release
 //! (`beta.yml`), never in a pull request. Everything
-//! it makes is in a scratch directory. No assertion is about time: the test waits for what the
-//! server was asked (the fourth JUKEBOX) and for what the reader got, in the order they come.
+//! it makes is in a scratch directory. No assertion is about time: the tests wait for what the
+//! server was asked (the fourth JUKEBOX, or the look-up it holds unanswered) and for what the
+//! process got, in the order they come.
 
 use std::io::{BufRead as _, BufReader};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use nfsserve::nfs::{
@@ -32,6 +43,7 @@ use nfsserve::tcp::{NFSTcp as _, NFSTcpListener};
 use nfsserve::vfs::{NFSFileSystem, ReadDirResult, VFSCapabilities};
 use rustix::process::{Pid, Signal, kill_process};
 use tierstore_testkit::dir::TestDir;
+use tokio::sync::watch;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tierstore");
 
@@ -48,6 +60,9 @@ const JUKEBOXES: u64 = 4;
 
 /// The file whose read the server holds, the one it answers at once, and their bytes.
 const SLOW: &str = "slow";
+
+/// The name whose look-up a server that stalled holds, not answered; not in the export.
+const STALL: &str = "stall";
 const QUICK: &str = "quick";
 const BYTES: &[u8] = b"answered once the server stops saying JUKEBOX\n";
 
@@ -61,14 +76,28 @@ const QUICK_ID: fileid3 = 3;
 enum Event {
     /// The server answered the read of the slow file JUKEBOX, for the n-th time.
     Jukebox(u64),
+    /// The server was asked the look-up of the stalled name, and holds it unanswered.
+    Held,
     /// The reader's read of the slow file ended, with its bytes or its error.
     Read(Result<Vec<u8>, String>),
 }
 
-/// A read-only export of two files: `quick`, read at once, and `slow`, whose every read is
-/// answered `NFS3ERR_JUKEBOX` until the test opens the gate.
+/// What the server holds until the test opens the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// Every read of the slow file, answered `NFS3ERR_JUKEBOX`.
+    Jukebox,
+    /// The look-up of the stalled name, not answered: a server that stalled.
+    Unanswered,
+}
+
+/// A read-only export of two files, `quick` and `slow`, read at once unless held: with
+/// [`Hold::Jukebox`] every read of `slow` is answered `NFS3ERR_JUKEBOX`, and with
+/// [`Hold::Unanswered`] the look-up of the name `stall` is not answered, until the test opens the
+/// gate.
 struct Jukebox {
-    open: Arc<AtomicBool>,
+    hold: Hold,
+    gate: watch::Receiver<bool>,
     asked: AtomicU64,
     events: Mutex<Sender<Event>>,
     uid: u32,
@@ -115,6 +144,13 @@ impl NFSFileSystem for Jukebox {
     }
 
     async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
+        if self.hold == Hold::Unanswered
+            && (dirid, filename.0.as_slice()) == (ROOT, STALL.as_bytes())
+            && !*self.gate.borrow()
+        {
+            let _ = self.events.lock().unwrap().send(Event::Held);
+            let _ = self.gate.clone().wait_for(|open| *open).await;
+        }
         match (dirid, filename.0.as_slice()) {
             (ROOT, b".") => Ok(ROOT),
             (ROOT, name) if name == SLOW.as_bytes() => Ok(SLOW_ID),
@@ -140,7 +176,7 @@ impl NFSFileSystem for Jukebox {
         offset: u64,
         count: u32,
     ) -> Result<(Vec<u8>, bool), nfsstat3> {
-        if id == SLOW_ID && !self.open.load(Ordering::SeqCst) {
+        if id == SLOW_ID && self.hold == Hold::Jukebox && !*self.gate.borrow() {
             let asked = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = self.events.lock().unwrap().send(Event::Jukebox(asked));
             return Err(nfsstat3::NFS3ERR_JUKEBOX);
@@ -330,6 +366,68 @@ impl Drop for Mounted {
     }
 }
 
+/// A server of this test holding a request as `hold` says, on a thread of its own for the rest of
+/// the test binary's life, its export mounted with the options of `tierstore`.
+/// Its fields drop in their order: the mount goes before the scratch directory it is in.
+struct Served {
+    mounted: Mounted,
+    point: PathBuf,
+    gate: watch::Sender<bool>,
+    events: Receiver<Event>,
+    sender: Sender<Event>,
+    /// The scratch directory: the node file, the control socket and the mount point.
+    _dir: TestDir,
+}
+
+impl Served {
+    fn new(name: &str, hold: Hold) -> Self {
+        let roots = [
+            Path::new(env!("CARGO_TARGET_TMPDIR")),
+            &std::env::temp_dir(),
+        ];
+        let (dir, control) = TestDir::for_socket(&roots, name, "ctl.sock");
+        let options = options_of_the_binary(dir.path(), &control);
+        assert!(
+            options.iter().any(|option| option == "deadtimeout=5"),
+            "{options:?}"
+        );
+        let (sender, events) = channel();
+        let (gate, closed) = watch::channel(false);
+        let server = Jukebox {
+            hold,
+            gate: closed,
+            asked: AtomicU64::new(0),
+            events: Mutex::new(sender.clone()),
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        };
+        let (ports, bound) = channel();
+        drop(std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = NFSTcpListener::bind("127.0.0.1:0", server).await.unwrap();
+                ports.send(listener.get_listen_port()).unwrap();
+                let _ = listener.handle_forever().await;
+            });
+        }));
+        let port = bound.recv().unwrap();
+        let point = dir.path().join("mnt");
+        std::fs::create_dir(&point).unwrap();
+        let mounted = Mounted::new(&options, port, &point);
+        Self {
+            mounted,
+            point,
+            gate,
+            events,
+            sender,
+            _dir: dir,
+        }
+    }
+}
+
 /// Reads the slow file through the mount, on a thread of its own, and says what it got.
 fn read_slow(path: PathBuf, events: Sender<Event>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -354,50 +452,15 @@ fn next(events: &Receiver<Event>) -> Event {
 /// does every call on the mount after it, the look-up among them.
 #[test]
 fn a_mount_outlives_a_read_answered_jukebox_for_longer_than_its_dead_timeout() {
-    let roots = [
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        &std::env::temp_dir(),
-    ];
-    let (dir, control) = TestDir::for_socket(&roots, "nfs-jukebox", "ctl.sock");
-    let options = options_of_the_binary(dir.path(), &control);
-    assert!(
-        options.iter().any(|option| option == "deadtimeout=5"),
-        "{options:?}"
-    );
-
-    let (sender, events) = channel();
-    let open = Arc::new(AtomicBool::new(false));
-    let server = Jukebox {
-        open: Arc::clone(&open),
-        asked: AtomicU64::new(0),
-        events: Mutex::new(sender.clone()),
-        uid: rustix::process::geteuid().as_raw(),
-        gid: rustix::process::getegid().as_raw(),
-    };
-    // The server runs on a thread of its own for the rest of the test binary's life.
-    let (ports, bound) = channel();
-    drop(std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async move {
-            let listener = NFSTcpListener::bind("127.0.0.1:0", server).await.unwrap();
-            ports.send(listener.get_listen_port()).unwrap();
-            let _ = listener.handle_forever().await;
-        });
-    }));
-    let port = bound.recv().unwrap();
-
-    let point = dir.path().join("mnt");
-    std::fs::create_dir(&point).unwrap();
-    let mounted = Mounted::new(&options, port, &point);
-    let reader = read_slow(point.join(SLOW), sender);
+    let served = Served::new("nfs-jukebox", Hold::Jukebox);
+    let (point, events) = (&served.point, &served.events);
+    let reader = read_slow(point.join(SLOW), served.sender.clone());
 
     loop {
-        match next(&events) {
+        match next(events) {
             Event::Jukebox(asked) if asked >= JUKEBOXES => break,
             Event::Jukebox(_) => {}
+            Event::Held => panic!("a server that answers JUKEBOX holds no read unanswered"),
             Event::Read(read) => {
                 panic!("the read ended before the server was asked it {JUKEBOXES} times: {read:?}")
             }
@@ -409,16 +472,57 @@ fn a_mount_outlives_a_read_answered_jukebox_for_longer_than_its_dead_timeout() {
         "a look-up during the JUKEBOX spell: {quick:?}"
     );
 
-    open.store(true, Ordering::SeqCst);
+    served.gate.send_replace(true);
     let read = loop {
-        match next(&events) {
+        match next(events) {
             Event::Jukebox(_) => {}
+            Event::Held => panic!("a server that answers JUKEBOX holds no read unanswered"),
             Event::Read(read) => break read,
         }
     };
     assert_eq!(read, Ok(BYTES.to_vec()));
     reader.join().unwrap();
-    assert!(mounted.listed(), "the mount is still listed");
+    assert!(served.mounted.listed(), "the mount is still listed");
     assert_eq!(std::fs::read(point.join(QUICK)).unwrap(), BYTES);
-    drop(mounted);
+}
+
+/// Asserts that on a mount made with the options of `tierstore`, a process waiting on a request
+/// its server never answers is ended by SIGKILL while the request stays unanswered: the server is
+/// asked the look-up of a name by the process (`stat`), and holds it; the process is killed, and
+/// ends with the signal; and the mount is not dead: it is still listed, and a file looked up and
+/// read through it for the first time is answered, all while the server still holds the look-up.
+/// Catches a mount without `intr`: the killed process stays in the kernel until the kernel marks
+/// the mount dead (the node file's dead timeout of 5 s after the request went unanswered), and
+/// the read of the other file then fails.
+#[test]
+fn a_process_waiting_on_a_request_never_answered_is_ended_by_sigkill() {
+    let served = Served::new("nfs-stalled", Hold::Unanswered);
+    let point = &served.point;
+    let mut waiting = Command::new("/usr/bin/stat")
+        .arg(point.join(STALL))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    match next(&served.events) {
+        Event::Held => {}
+        other => panic!("the server was to be asked the look-up and hold it: {other:?}"),
+    }
+    waiting.kill().unwrap();
+    let ended = waiting.wait().unwrap();
+    assert_eq!(
+        ended.signal(),
+        Some(9),
+        "the process ended by the signal: {ended:?}"
+    );
+    assert!(!*served.gate.borrow(), "the look-up was never answered");
+    assert!(served.mounted.listed(), "the mount is still listed");
+    let quick = std::fs::read(point.join(QUICK)).map_err(|error| error.to_string());
+    assert_eq!(
+        quick,
+        Ok(BYTES.to_vec()),
+        "a file read through the mount after the kill"
+    );
+    served.gate.send_replace(true);
 }
