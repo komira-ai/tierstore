@@ -463,6 +463,12 @@ fn the_descriptor_limit_is_raised_as_far_as_the_hard_limit_lets_it() {
 /// program still runs while they are held; and that letting them go closes them. Catches held
 /// connections at the lowest free numbers, which would make every program the check starts
 /// fail on macOS as the node's did.
+///
+/// A system that gives a process no descriptor numbered 10240 or more, whatever its limit (macOS
+/// caps them at `kern.maxfilesperproc`, 10240 on a hosted runner, and `F_DUPFD` above it is
+/// `EINVAL`), cannot hold them: there the test asserts that the check fails naming why, with none
+/// held, and says on stderr that the holding itself was not run. The holding is run on Linux, and
+/// by the check's own step on the Macs of the farm, whose limit lets the node hold more.
 #[test]
 fn connections_are_held_above_10240_and_let_go() {
     use std::io::Read as _;
@@ -475,6 +481,26 @@ fn connections_are_held_above_10240_and_let_go() {
     );
     let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = service.local_addr().unwrap().to_string();
+    if let Err(refused) = rustix::io::fcntl_dupfd_cloexec(&service, HELD_FROM) {
+        let failed = mac.hold_connections(&address, 3).unwrap_err();
+        assert_eq!(
+            failed,
+            format!(
+                "connection 1 of 3 to {address}: {refused} (the soft limit of the check's descriptors is {:?})",
+                getrlimit(Resource::Nofile).current
+            )
+        );
+        assert!(mac.held.is_empty());
+        std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!(
+                "skipped holding connections above 10240: this system gives no descriptor numbered {HELD_FROM} or more ({refused})\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        return;
+    }
     mac.hold_connections(&address, 3).unwrap();
     assert_eq!(mac.held.len(), 3);
     assert!(
