@@ -81,7 +81,7 @@ The two units of `switch` are what systemd gives `tierstore@.service` (`FileDesc
 of its instance, served by a thread that takes `FDSTORE=1` with `FDNAME=` (the descriptor is kept; a second one while the store is full is refused and closed, as systemd refuses it), `FDSTOREREMOVE=1` with `FDNAME=`, and
 `BARRIER=1` (the descriptor it carries is closed at once, which releases the node's wait), and ignores `READY=1` and the rest. An instance is started with the descriptor its store holds as systemd starts one: at descriptor 3, with `LISTEN_FDS=1`,
 `LISTEN_FDNAMES` and `LISTEN_PID` its own pid, by `/bin/sh` that takes the descriptor as its standard input and runs the program (no `unsafe` code); an instance whose store is empty has none of the three. A store lives across `restart` and `crash` and
-is dropped when its instance stops, by a force or by its exit in a hand-over. Both instances read the one node file. `hand-over` fails when the live instance does not exit with status 0 by itself within 30 s; `force` fails when no instance comes up (an instance that aborts is noted).
+is dropped when its instance stops, by a force or by its exit in a hand-over. Both instances read the one node file. With `--tierstore-from <binary> --tierstore-to <binary>` (given together; every other case still runs `--tierstore`) the two instances run two binaries: `tierstore@a`, which starts first, runs `--tierstore-from` at each of its starts and `tierstore@b` runs `--tierstore-to` at each of its own, on the same node file and cache directory, so `hand-over` switches from the first binary to the second and `force` starts both at once; a run with the two flags the other way round switches back. A binary a flag names that is not there is refused before any case runs, with exit status 2, naming the flag and the path. `hand-over` fails when the live instance does not exit with status 0 by itself within 30 s; `force` fails when no instance comes up (an instance that aborts is noted).
 
 Every case also fails when the node is not running at its end, and when it does not end as asked
 (status 0, or by the SIGTERM) when its rig stops it. Each call on the provider's socket waits as
@@ -189,7 +189,7 @@ written into `tierstore-blackbox.args` beside it (`blackbox.bzl`), one per line,
 names its programs and its scratch, for a host that can mount:
 
 ```sh
-tierstore-blackbox --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> [--small-disk <fs>] [--case <name>]...
+tierstore-blackbox --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> [--tierstore-from <binary> --tierstore-to <binary>] [--small-disk <fs>] [--case <name>]...
 ```
 
 Each case's directory keeps the node file and the logs of both programs (`logs/tierstore.out`,
@@ -374,7 +374,11 @@ forwards nothing.
 `tierstore-mac-check` checks the release's macOS build on a farm Mac before any farm Mac is given the
 release (komira-ai/tierstore#643). It exists because 0.3.215 reached every farm Mac at once and left
 two of them without their NFS mount, and nothing in the release had started the Mac binary on a
-Mac.
+Mac. Its steps hold the node to what it promises over its mount's life: a mount that cannot be
+made keeps the process up, answering `/readyz` 503 with the reason (0.3.226 and 0.3.227 ended
+and were started again by launchd about once a minute, komira-ai/tierstore#697); a mount taken
+away is reported not ready and made again (komira-ai/tierstore#656); and a hand-over under load,
+with slow fills, never leaves the mount missing (komira-ai/tierstore#658).
 
 It is the driver of `//crates/tierstore-blackbox:released_macos_arm64`, a `blackbox_test` of
 buildrules with `platform = "macos-arm64"` and `access = ["loopback", "mount"]`. `buck2 test` of it
@@ -430,18 +434,25 @@ the node is stopped:
 | `serves after the start` | the mount listing at the mount point, `<mount point>/trees`, `/readyz`, and a tree prepared and mounted on the provider's socket, listed and read through the mount, then released | the mount is not listed, is not tierstore's (`127.0.0.1:/ on <point> (nfs`) or is not alone; `trees` is not a directory; `/readyz` is not 200; the provider refuses, answers "not now" for 120 s, or answers a directory outside the mount; the listing or a file is not the tree's |
 | `config update` | the file with another cache budget written at the node's `--config`, then `SIGUSR2` | the node ends; `/metricz` does not name the digest of the new file within 180 s |
 | `serves after the config update` | as after the start | as after the start: a hand-over that lost the mount |
-| `mount taken away` | `umount -f` of the mount, as 0.3.215 lost it | tierstore's mount is not back with `/readyz` 200 within 180 s |
+| `config update under load` | 20 trees of 32 files (more than the 16 a start makes again at once) put into the upstream, which then holds each answer 250 ms, so every first read waits for a slow fill; each prepared and mounted under a source of its own; 8 readers reading them all, again and again; then the file with another budget and `SIGUSR2`; the upstream set back once each reader read every tree again; the 20 sources released | at any look from `SIGUSR2` until every reader read every tree again, tierstore's mount is not listed at the mount point (the line names `/readyz`'s answer) or a read through the mount failed; `/metricz` does not name the new file within 180 s; a reader does not read every tree again within 300 s; `/readyz` is not 200 after it |
+| `serves after the config update under load` | as after the start | as after the start |
+| `mount taken away` | 2 readers reading a tree through the mount; `umount -f`, the mount point's directory set aside (`mv` to `<point>.away`; tried again, at most 3 times, when tierstore's watch mounted first) and an empty file put in its place, so no mount can be made there; once `/readyz` says so and has stayed not 200 for 12 looks more (two looks of tierstore's watch), the file removed and the directory put back | `/readyz` is not non-200 `not mounted: <point>...` within 60 s, or answers 200 at one of the 12 looks; the mount is not back with `/readyz` 200 within 180 s of the directory's return; a reader does not read the tree whole again within 120 s of it |
 | `serves after the mount came back` | as after the start | as after the start |
 | `another file system at the mount point` | a disk image attached at the mount point (tried again when tierstore's watch mounted first) | `/readyz` is not 503 `not tierstore's mount: ...` within 60 s; the mount is not back with 200 within 180 s of the image's detach |
 | `serves after the other file system left` | as after the start | as after the start |
 | `stop` | `SIGTERM` | the node does not end within 210 s (launchd's `ExitTimeOut`), ends with another status than 0, or leaves something mounted at its mount point |
+| `a start whose mount cannot be made` | a second node, its files below `<root>/u` and its mount point (of the `fs` interface and the mount provider) `/private/var/empty`: a directory of root's on every Mac, outside the job's directory, which no other account may mount on and which tierstore refuses before `mount_nfs` (the mount point is not the mount user's); then 180 looks a second apart; then `SIGTERM` | the node prints no start line within 60 s (no front bound), or ends first; at a look the process the check started has ended, `/readyz` is not 503 `not mounted: /private/var/empty (<why>)` (after the first look the reason without its why also passes: a look of tierstore's watch sets it while it tries the mount), or tierstore's mount is listed there; the stop fails as `stop` does |
 
 It exits 0 when every step passed, 1 when one failed, and 2 when its one argument (the root,
 absolute) is refused or it runs as root.
 
 A release whose Mac binary cannot mount fails `start`. A release before komira-ai/tierstore#656
 fails `mount taken away`: it looked at its mount once, at its start, and answered `/readyz` 200
-with no mount. The steps are tested against a model of a Mac and a node (`src/mac/model.rs`), which
+with no mount. 0.3.226 and 0.3.227 fail `a start whose mount cannot be made`: they ended with
+status 1 before their start line. A hand-over that leaves the mount unanswered under load until
+the kernel marks it dead fails `config update under load`, at the look that finds the mount gone
+or a read failed. Every wait is a bound on a state the check looks at once a second; no step
+passes because time went by. The steps are tested against a model of a Mac and a node (`src/mac/model.rs`), which
 is each of those releases by a switch. The real Mac's parts are tested on any system
 (`src/mac/real_tests.rs`).
 

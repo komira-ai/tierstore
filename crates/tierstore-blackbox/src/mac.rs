@@ -29,13 +29,24 @@
 //!    new file at the node's `--config` path, then `SIGUSR2` (the hand-over to the next image of
 //!    the program); the node must go on running and its `/metricz` name the digest of the new file;
 //!    then it serves again.
-//! 5. The mount taken away (`umount -f`), as 0.3.215 lost it after a config update: the node must
-//!    mount it again and answer `/readyz` 200, within [`check::BACK_WITHIN`], and serve.
-//! 6. Another file system put on the mount point (a disk image): `/readyz` must answer 503 `not
+//! 5. A config update under load: twenty trees mounted and read by eight readers through an
+//!    upstream that holds each answer, then `SIGUSR2`; tierstore's mount must be listed and no
+//!    read fail at every look until each reader read every tree again; then it serves.
+//! 6. The mount taken away (`umount -f`) while readers read, as 0.3.215 lost it after a config
+//!    update, and its mount point held by a file: `/readyz` must say `not mounted: ...` within
+//!    [`check::NOTICED_WITHIN`] and stay not 200; once the directory is back the node must mount
+//!    it again and answer `/readyz` 200, within [`check::BACK_WITHIN`], the readers read again,
+//!    and the node serve.
+//! 7. Another file system put on the mount point (a disk image): `/readyz` must answer 503 `not
 //!    tierstore's mount: ...` while it is there, within [`check::NOTICED_WITHIN`]; once it is
-//!    removed, the mount must come back as in 5, and the node serve.
-//! 7. The stop: `SIGTERM`; the node must end with status 0 within [`check::STOP_WITHIN`] and
+//!    removed, the mount must come back as in 6, and the node serve.
+//! 8. The stop: `SIGTERM`; the node must end with status 0 within [`check::STOP_WITHIN`] and
 //!    leave nothing mounted at its mount point.
+//! 9. A start whose mount cannot be made: a second node whose mount point is a directory of
+//!    root's; it must print its start line, answer `/readyz` 503 `not mounted: <point> (<why>)`
+//!    at each of three minutes of looks with the process still running, and stop with status 0.
+//!
+//! Steps 5, 6 and 9 are in `mac/lifecycle.rs`.
 //!
 //! Each line it prints is `PASS <step>: ...` or `FAIL <step>: ...`; the first failure ends the run
 //! (the steps build on each other), followed by the last lines of the node's standard error
@@ -139,6 +150,39 @@ pub(crate) struct Started {
     pub line: String,
     /// That word's address: the S3 front (`/readyz`, `/metricz`).
     pub front: String,
+    /// The process id of the node: the check starts it once, and nothing starts it again.
+    pub pid: u32,
+}
+
+/// What the readers of [`Mac::start_readers`] read so far: one pass of a reader is every tree it
+/// was given read once, listed and every byte checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reads {
+    /// Per reader, the passes it ended.
+    pub passes: Vec<u64>,
+    /// Per reader, the passes it ended since its last one that failed.
+    pub clean: Vec<u64>,
+    /// The passes that failed, of every reader.
+    pub failed: u64,
+    /// What the first pass that failed met.
+    pub first_failure: Option<String>,
+}
+
+impl Reads {
+    /// Whether every reader ended at least `more` passes since `before` and its last one was
+    /// whole: with `more` at least 2, the last began after `before` was taken.
+    pub(crate) fn again_since(&self, before: &Self, more: u64) -> bool {
+        !self.passes.is_empty()
+            && self.passes.iter().enumerate().all(|(n, passes)| {
+                let was = before.passes.get(n).copied().unwrap_or(0);
+                *passes >= was + more && self.clean.get(n).is_some_and(|clean| *clean > 0)
+            })
+    }
+
+    /// The passes every reader ended, in all.
+    pub(crate) fn total(&self) -> u64 {
+        self.passes.iter().sum()
+    }
 }
 
 /// The Mac the check runs on, and the node it starts there: everything the check does outside
@@ -188,6 +232,18 @@ pub(crate) trait Mac {
     fn release(&mut self, socket: &Path, source: &Source) -> Result<(), Asked>;
     /// Lists every directory below `dir` and reads every file, against `tree`.
     fn read_tree(&mut self, tree: &Tree, dir: &Path) -> Result<(), String>;
+    /// From now on the upstream holds each of its answers `delay` before it gives it (zero: none):
+    /// every fill of the node is slow.
+    fn slow_upstream(&mut self, delay: Duration);
+    /// Starts `readers` readers, each of which reads every tree of `trees` (a tree and the
+    /// directory it is mounted at) again and again, as [`Mac::read_tree`] reads one, until
+    /// [`Mac::stop_readers`]; readers started before are stopped.
+    fn start_readers(&mut self, trees: &[(Tree, PathBuf)], readers: usize);
+    /// What the readers read so far; nothing when none were started.
+    fn reads(&mut self) -> Reads;
+    /// Stops the readers, each at the end of the pass it is in (none is waited for: a read of a
+    /// mount whose server does not answer may never end): what they read.
+    fn stop_readers(&mut self) -> Reads;
     /// The time since the check began.
     fn now(&self) -> Duration;
     /// Waits `span`.

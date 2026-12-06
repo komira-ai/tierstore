@@ -288,6 +288,7 @@ use crate::{
     UploadedPart, UploadsAfter,
 };
 
+pub use crate::server::ops::ack::AckLevel;
 pub use disk::{Disk, Space, SystemDisk};
 pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
@@ -419,6 +420,14 @@ pub struct CacheConfig {
     /// `Unsupported`. The binary sets the front's `cache_writes` from the same setting, so that
     /// the front does not refuse the writes either.
     pub write_through: bool,
+    /// The level a write reaches once the upstream has acknowledged it
+    /// (`local_cache.upstream_level`): `Hot` unless the upstream is the final store. The S3 front
+    /// names it in the answer to a write that asks for a level, and refuses one that asks for more
+    /// (see `server::ops::ack`).
+    pub upstream_level: AckLevel,
+    /// The prefix of each policy and the level of acknowledgement it sets (`policy.ack`), if it
+    /// sets one; the longest prefix that holds a key decides.
+    pub acks: Vec<(String, Option<AckLevel>)>,
     /// The most keys a read-only cache remembers it deleted or replaced through the upstream
     /// (see the module `hold`). Past it the cache is emptied when it takes the lock.
     pub forget_limit: usize,
@@ -711,6 +720,11 @@ impl Backend for LocalCache {
 
     fn same_version(&self, a: &Meta, b: &Meta) -> bool {
         self.inner.same_version(a, b)
+    }
+
+    /// The cache's tags are its upstream's.
+    fn tags_are_md5(&self) -> bool {
+        self.inner.upstream.tags_are_md5()
     }
 
     async fn put(&self, key: &str, body: Bytes) -> Result<(), Error> {

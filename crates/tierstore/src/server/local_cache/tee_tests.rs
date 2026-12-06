@@ -40,6 +40,8 @@ struct Paced {
     waiting: AtomicU64,
     /// The tag every answer says, when set.
     tag: Mutex<Option<String>>,
+    /// Tags of the form of an MD5 that are no MD5s ([`Backend::tags_are_md5`] is `false`).
+    not_md5: AtomicBool,
     /// A body one byte short of the size its answer says.
     short: AtomicBool,
     /// A body one byte longer than the size its answer says.
@@ -85,6 +87,10 @@ impl Paced {
 
 #[async_trait]
 impl Backend for Paced {
+    fn tags_are_md5(&self) -> bool {
+        !self.not_md5.load(Ordering::SeqCst)
+    }
+
     async fn put(&self, key: &str, body: Bytes) -> Result<(), Error> {
         self.memory.put(key, body).await
     }
@@ -929,3 +935,6 @@ mod failures;
 
 #[path = "tee_verify_tests.rs"]
 mod verify;
+
+#[path = "tee_tags_tests.rs"]
+mod tags;

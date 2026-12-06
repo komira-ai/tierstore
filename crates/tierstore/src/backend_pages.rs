@@ -1,7 +1,41 @@
-//! The pages of the listings of uploads and of their parts, for a backend that holds them all and
-//! cuts the page itself.
+//! The listings of multipart uploads and of their parts: what each entry holds, and the pages of
+//! them for a backend that holds them all and cuts the page itself.
 
-use super::{OpenUpload, UploadedPart, UploadsAfter};
+#[cfg(doc)]
+use super::{Backend, Meta};
+
+/// A multipart upload that was started and is neither completed nor aborted, as
+/// [`Backend::list_uploads`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OpenUpload {
+    /// The key of the object the upload is for.
+    pub key: String,
+    /// The id of the upload, which names it in the calls of [`Backend::upload_part`],
+    /// [`Backend::complete_upload`] and [`Backend::abort_upload`].
+    pub id: String,
+    /// When the upload was started, in milliseconds since the Unix epoch, as the backend's
+    /// clock counts them (as for [`Meta::modified`]).
+    pub initiated: u64,
+}
+
+/// A part stored in an open upload, as [`Backend::list_parts`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UploadedPart {
+    /// The number of the part, from 1.
+    pub number: u32,
+    /// The content tag of the part, as [`Backend::upload_part`] gave it (the tag a completion
+    /// names).
+    pub tag: String,
+    /// The size of the part in bytes.
+    pub size: u64,
+    /// When the part was stored, in milliseconds since the Unix epoch, as the backend's clock
+    /// counts them (as for [`Meta::modified`]).
+    pub modified: u64,
+}
+
+/// Where a page of [`Backend::list_uploads`] starts: after this key and, if there is one, this
+/// upload id, which is the last upload of the page before.
+pub type UploadsAfter<'a> = (&'a str, Option<&'a str>);
 
 /// The parts of `parts` that a page of [`Backend::list_parts`] holds: those numbered above
 /// `after`, in ascending order of number, at most `max_parts`.

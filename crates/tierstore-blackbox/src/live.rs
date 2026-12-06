@@ -11,7 +11,9 @@
 //! (`Setup::switching`): the one node file, with a fixed port for the S3 front and a hand-over
 //! socket, and for each unit a notify socket with a descriptor store, as systemd gives it
 //! ([`crate::manager`]). A unit is started with the descriptor its store holds, and [`Rig::switch`]
-//! does what an update, a restart, a crash or hostkeeper's force does to the two units.
+//! does what an update, a restart, a crash or hostkeeper's force does to the two units. Both units
+//! run the one command, or, for a switch between two binaries ([`Live::start_two`]), unit `a` the
+//! first and unit `b` the second.
 
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -139,6 +141,8 @@ pub struct Live {
     paths: Paths,
     file: PathBuf,
     command: NodeCommand,
+    /// The command of unit `b` when it is not `command` ([`Live::start_two`]).
+    to: Option<NodeCommand>,
     units: [Unit; 2],
     current: usize,
     metrics: String,
@@ -165,6 +169,29 @@ impl Live {
     /// # Errors
     /// What did not start, and why.
     pub async fn start(setup: Setup, command: NodeCommand) -> Result<Self, String> {
+        Self::start_with(setup, command, None).await
+    }
+
+    /// Starts the upstream and the node of `setup` as [`Live::start`] does, for a switch between
+    /// two binaries: unit `a` by `from` at each of its starts, unit `b` by `to` at each of its own.
+    ///
+    /// # Errors
+    /// What did not start, and why.
+    pub async fn start_two(
+        setup: Setup,
+        from: NodeCommand,
+        to: NodeCommand,
+    ) -> Result<Self, String> {
+        Self::start_with(setup, from, Some(to)).await
+    }
+
+    /// Starts the upstream and the node of `setup`, unit `a` by `command`, unit `b` by `to` or else
+    /// by `command`.
+    async fn start_with(
+        setup: Setup,
+        command: NodeCommand,
+        to: Option<NodeCommand>,
+    ) -> Result<Self, String> {
         let clock = Stopwatch::start();
         let paths = Paths::of(&setup.dir);
         std::fs::create_dir_all(&paths.logs)
@@ -208,6 +235,7 @@ impl Live {
             paths,
             file,
             command,
+            to,
             units,
             current: 0,
             metrics: String::new(),
@@ -237,10 +265,13 @@ impl Live {
         self.provider_up().await
     }
 
-    /// The command and the standard input that start the unit `which`: with the descriptor its
-    /// store holds, when it has a manager.
+    /// The command and the standard input that start the unit `which` (unit `b` by `to`, when the
+    /// rig has it): with the descriptor its store holds, when it has a manager.
     fn launch(&self, which: usize) -> Result<(Command, Stdio), String> {
-        let command = (self.command)(&self.file);
+        let command = match (&self.to, which) {
+            (Some(to), 1) => to(&self.file),
+            _ => (self.command)(&self.file),
+        };
         let unit = &self.units[which];
         let Some(manager) = &unit.manager else {
             return Ok((command, Stdio::null()));

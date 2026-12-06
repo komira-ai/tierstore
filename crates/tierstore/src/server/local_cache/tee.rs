@@ -18,8 +18,8 @@
 //!   always taken): a piece that finds it full drops the copy, never the reader (counted in
 //!   `fills_skipped_slow`), so a slow disk costs the node the copy and the reader nothing. The task
 //!   hashes the bytes as it writes them (SHA-256 for the sidecar and the scrub; MD5 when the tag
-//!   has its form), so they are read once. The copy is kept only if it is whole and checked, by a task of its own once
-//!   the last byte has passed:
+//!   has its form and the upstream's tags are MD5s), so they are read once. The copy is kept only
+//!   if it is whole and checked, by a task of its own once the last byte has passed:
 //!   - the body gave exactly the bytes its answer said, and then ended (a body that ends short,
 //!     or runs long, is the reader's error and keeps nothing);
 //!   - a key named by its content (`<prefix>l/<sha256>`) hashes to its name: the check is made when
@@ -29,7 +29,11 @@
 //!     piece) is the MD5 of the bytes, or the copy is not kept (counted in `fills_skipped`) and the
 //!     object is filled again by a fill of its own, which holds its reads to one version by HEAD
 //!     (an object stored with SSE-KMS has a tag of that form that is no MD5). The reader, whose
-//!     bytes are the upstream's answer, is not failed for it;
+//!     bytes are the upstream's answer, is not failed for it. An upstream whose tags of that form
+//!     are not MD5s says so ([`Backend::tags_are_md5`](crate::Backend::tags_are_md5) is `false`:
+//!     an S3 Express One Zone directory bucket, a proxy over one): its copy is not hashed for it,
+//!     and is the object the answer named by its tag and size, as the checks above hold it, so it
+//!     is kept and the object is read once;
 //!   - then the steps of every fill (`settle`): the link, the index, the mark of a delete or
 //!     write that came meanwhile (see `forget`), the lock of the directory.
 //!
@@ -709,8 +713,10 @@ impl Inner {
             Ok(staged) => staged,
             Err(stop) => return refused(end, Outcome::Stopped(stop)),
         };
+        // An MD5 is worked out only where the tag can be one: the upstream's tags of that form are.
+        let md5 = md5_shaped(&meta.tag) && self.upstream.tags_are_md5();
         Some(Copy {
-            writer: Writer::start(self, staged, md5_shaped(&meta.tag), generation),
+            writer: Writer::start(self, staged, md5, generation),
             reservation,
             meta: meta.clone(),
             generation,
@@ -721,7 +727,8 @@ impl Inner {
     /// Keeps the copy `outcome` hands on, as a fill keeps what it read; and whether the object is
     /// to be filled again by a fill of its own (`fill_whole`): a copy whose MD5 is not the tag
     /// that has its form is not kept, and the object, whose tag may be no MD5 at all (S3 with
-    /// SSE-KMS), is read again the way a fill holds a read to one version.
+    /// SSE-KMS), is read again the way a fill holds a read to one version. A copy from an upstream
+    /// whose tags are not MD5s has no MD5 to compare (see `begin_copy`).
     async fn keep_copy(
         self: &Arc<Self>,
         key: &str,
