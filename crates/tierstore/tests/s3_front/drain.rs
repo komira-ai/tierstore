@@ -2,11 +2,13 @@
 //! sequence of the drain, and its deadline, are tested in the crate, on a paused clock over
 //! in-memory pipes (`src/server/drain_tests.rs`).
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use tierstore::server::Drained;
+use tierstore_testkit::port::is_taken;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 use crate::support::Harness;
 
@@ -14,17 +16,46 @@ use crate::support::Harness;
 /// end and asserts nothing about how long it takes.
 const LB_WAIT: Duration = Duration::from_millis(20);
 
-/// The longest the test waits for the drain to end. It only stops a test that hangs, and then
-/// the test fails.
+/// The longest a test waits for the drain to end, or for a connection it is to take. It only
+/// stops a test that hangs, and then the test fails.
 const SAFETY: Duration = Duration::from_secs(60);
+
+/// The server's listener, and a second descriptor of the same socket that the test keeps.
+///
+/// A connect to the port of a drained server tells nothing about the server once it has
+/// dropped its listener: the port is free, and another socket of the test binary can be on it (a
+/// listener given the number by a bind of port 0, or a connection given it as its source port,
+/// which then connects to itself), so the connect succeeds with the server in the right. While
+/// the test keeps its descriptor the socket stays open and listening after the server has
+/// dropped its own: the port stays the test's, and a connection made to it waits in the
+/// socket's queue until someone accepts it, which once drained can only be the test.
+fn listener_kept_by_the_test() -> (TcpListener, std::net::TcpListener) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bound");
+    let kept = listener.try_clone().expect("a second descriptor");
+    listener.set_nonblocking(true).expect("non-blocking");
+    let listener = TcpListener::from_std(listener).expect("registered");
+    (listener, kept)
+}
+
+/// Takes the next connection of the test's descriptor of the listener.
+async fn accept_on(kept: std::net::TcpListener) -> SocketAddr {
+    kept.set_nonblocking(true).expect("non-blocking");
+    let kept = TcpListener::from_std(kept).expect("registered");
+    let accepted = tokio::time::timeout(SAFETY, kept.accept()).await;
+    let (_, from) = accepted.expect("the test took the connection").unwrap();
+    from
+}
 
 /// Asserts that a drain over a real listener ends with nothing cut when the only connection is a
 /// kept-alive one that has had its answer and has nothing in flight, that the server has no
-/// connection open once it has ended, and that it takes no new connection then: dropping the
-/// listener is what refuses them.
+/// connection open once it has ended, and that it takes no new connection then: a connection
+/// made after the drain stays in the listening socket's queue, which the test alone still holds,
+/// until the test takes it (a server still accepting would take it first, and the test's accept
+/// would wait until it fails). After the drain no other socket can bind the port.
 #[tokio::test]
-async fn a_drain_closes_the_idle_connections_and_the_listener_and_ends() {
-    let started = Harness::start_fixed(|config| config.drain_lb_wait = LB_WAIT);
+async fn a_drain_closes_the_idle_connections_and_ends_and_then_takes_no_connection() {
+    let (listener, kept) = listener_kept_by_the_test();
+    let started = Harness::start_fixed_on(listener, |config| config.drain_lb_wait = LB_WAIT);
     let h = started.await;
     let client = tierstore_testkit::http::client();
     let health = format!("http://{}/healthz", h.addr);
@@ -35,7 +66,31 @@ async fn a_drain_closes_the_idle_connections_and_the_listener_and_ends() {
     let drained = tokio::time::timeout(SAFETY, h.served).await;
     assert_eq!(drained.unwrap().unwrap(), Drained { abandoned: 0 });
     assert_eq!(h.server.open_connections(), 0);
-    assert!(TcpStream::connect(h.addr).await.is_err());
+
+    assert!(is_taken(h.addr), "the port was free to bind");
+    let late = TcpStream::connect(h.addr).await.expect("queued");
+    assert_eq!(accept_on(kept).await, late.local_addr().unwrap());
+}
+
+/// Asserts that a connect to the port of a server whose drain has ended succeeds while anything
+/// else keeps a listening socket on that port: the server has dropped its listener and holds no
+/// connection, and the connection waits for the test. Here the socket is kept by the test's
+/// descriptor of it; any other socket listening on the freed number, such as another test's
+/// listener given it by a bind of port 0, would answer the same way. So the check this file
+/// made, that such a connect fails, can fail with the server drained as it should be.
+#[tokio::test]
+async fn a_connect_to_the_port_of_a_drained_server_reaches_whatever_else_listens_there() {
+    let (listener, kept) = listener_kept_by_the_test();
+    let started = Harness::start_fixed_on(listener, |config| config.drain_lb_wait = LB_WAIT);
+    let h = started.await;
+    h.server.begin_drain();
+    let drained = tokio::time::timeout(SAFETY, h.served).await;
+    assert_eq!(drained.unwrap().unwrap(), Drained { abandoned: 0 });
+
+    // `TcpStream::connect(h.addr).await.is_err()`, the check this file made, is false here.
+    let late = TcpStream::connect(h.addr).await.expect("queued");
+    assert_eq!(accept_on(kept).await, late.local_addr().unwrap());
+    assert_eq!(h.server.open_connections(), 0);
 }
 
 /// What a client sends to ask `/healthz`, keeping the connection alive.
