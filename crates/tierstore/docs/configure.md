@@ -184,7 +184,7 @@ type   = "s3"
 params = { addresses = ["127.0.0.1:9400"] }
 
 [server]
-proxy_id        = "build-cache-17"
+proxy_id        = "cache-17"
 bucket          = "tierstore"
 access_key_file = "/etc/tierstore-cache/access.key"
 
