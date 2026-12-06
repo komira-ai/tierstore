@@ -5,7 +5,9 @@
 //!
 //! The hot tier is the rig's memory backend, which keeps the stub of a [`Stub`] with its object
 //! and gives it in the metadata of a HEAD and of an open read; [`Blind`] is a hot tier whose open
-//! read gives none, as the answer of a GET on S3 does not.
+//! read gives none, as the answer of a GET on S3 does not. The rig's hot tier opens a read as the
+//! provided [`Backend::open_read`] does, with a HEAD and then a GET, so each open read counts one
+//! HEAD of its own: the HEADs past those are the ones that tell a stub.
 
 use std::sync::Arc;
 
@@ -265,7 +267,8 @@ async fn a_hot_head_of_a_stub_is_a_miss_and_of_an_object_its_meta() {
 }
 
 /// Asserts that an open read of an object with bytes is served by the one call, whole or of a
-/// range, and that an open read of a stub is a miss from the meta it gives, with no HEAD.
+/// range, and that an open read of a stub is a miss from the meta it gives, with no HEAD past the
+/// open read's own.
 /// Catches: a HEAD after an open read whose meta already says what the object is.
 #[tokio::test]
 async fn a_hot_open_of_an_object_is_served_and_of_a_stub_is_a_miss_with_no_head() {
@@ -284,8 +287,8 @@ async fn a_hot_open_of_an_object_is_served_and_of_a_stub_is_a_miss_with_no_head(
     assert_eq!(failed(stubbed), missing("s"));
     let stubbed = rig.proxy.inner.hot_open("s", span).await;
     assert_eq!(failed(stubbed), missing("s"));
-    assert_eq!(heads(&rig, "o"), 0);
-    assert_eq!(heads(&rig, "s"), 0);
+    assert_eq!(heads(&rig, "o"), 2);
+    assert_eq!(heads(&rig, "s"), 2);
 }
 
 /// The answer of a read that was made.
@@ -296,8 +299,8 @@ fn failed_not<T>(read: Result<T, Error>) -> T {
     }
 }
 
-/// Asserts that an open read of an object of no bytes is served after one HEAD where the proxy has
-/// a marks bucket, and with none where it has none.
+/// Asserts that an open read of an object of no bytes is served after one HEAD past the open read's
+/// own where the proxy has a marks bucket, and with none past it where it has none.
 /// Catches: a real empty object taken for a stub.
 #[tokio::test]
 async fn a_hot_open_of_an_empty_object_is_served_after_one_head_only_with_a_marks_bucket() {
@@ -305,18 +308,18 @@ async fn a_hot_open_of_an_empty_object_is_served_after_one_head_only_with_a_mark
     empty_at(&rig, "e").await;
     let opened = rig.proxy.inner.hot_open("e", None).await;
     assert_eq!(failed_not(opened).meta.size, 0);
-    assert_eq!(heads(&rig, "e"), 1);
+    assert_eq!(heads(&rig, "e"), 2);
 
     let rig = rig_without_marks().await;
     empty_at(&rig, "e").await;
     let opened = rig.proxy.inner.hot_open("e", None).await;
     assert_eq!(failed_not(opened).meta.size, 0);
-    assert_eq!(heads(&rig, "e"), 0);
+    assert_eq!(heads(&rig, "e"), 1);
 }
 
 /// Asserts that an open read whose answer has no stub in its meta but no bytes either (what a GET
-/// on S3 gives for a stub) is a miss after one HEAD, which finds the stub, and is served after one
-/// HEAD for an object of no bytes.
+/// on S3 gives for a stub) is a miss after one HEAD past the open read's own, which finds the stub,
+/// and is served after one for an object of no bytes.
 /// Catches: a stub that an S3 GET serves as an empty object because its answer does not say.
 #[tokio::test]
 async fn a_hot_open_whose_meta_does_not_say_is_told_by_one_head() {
@@ -327,13 +330,14 @@ async fn a_hot_open_whose_meta_does_not_say_is_told_by_one_head() {
     assert_eq!(failed(stubbed), missing("s"));
     let opened = rig.proxy.inner.hot_open("e", None).await;
     assert_eq!(failed_not(opened).meta.size, 0);
-    assert_eq!(heads(&rig, "s"), 1);
-    assert_eq!(heads(&rig, "e"), 1);
+    assert_eq!(heads(&rig, "s"), 2);
+    assert_eq!(heads(&rig, "e"), 2);
 }
 
 /// Asserts that an open read of a range the store refuses is a miss when one HEAD says the key is a
-/// stub, and the store's error when the object is none; and that an open read that fails and is not
-/// of a range is that failure with no HEAD.
+/// stub, and the store's error when the object is none (a refused range costs no HEAD of its own);
+/// and that an open read that fails and is not of a range is that failure with no HEAD past the
+/// open read's own.
 /// Catches: a stub whose range is an error to the client, and a HEAD for an error of a read of the
 /// whole.
 #[tokio::test]
@@ -354,15 +358,16 @@ async fn a_hot_open_of_a_range_the_store_refuses_is_a_miss_for_a_stub_and_the_er
     assert_eq!(heads(&rig, "s"), 1);
     assert_eq!(heads(&rig, "o"), 1);
 
+    rig.seed_hot("w", "abc").await;
     let boom = Error::Other("boom".to_owned());
     rig.hot_faults.fail_next_on(Op::Get, "w", boom.clone());
     assert_eq!(failed(rig.proxy.inner.hot_open("w", None).await), boom);
-    assert_eq!(heads(&rig, "w"), 0);
+    assert_eq!(heads(&rig, "w"), 1);
 }
 
 /// Asserts that a get, an open read and a HEAD of an empty object through the proxy are served from
-/// the hot tier: the get and the open read send the one HEAD that tells it is no stub, the HEAD of
-/// the proxy sends no more than itself, and the cold tier is not asked.
+/// the hot tier: the get and the open read send the one HEAD that tells it is no stub (the open read
+/// past its own), the HEAD of the proxy sends no more than itself, and the cold tier is not asked.
 /// Catches: a proxy that reads a real empty object from the cold tier, or that sends a second
 /// HEAD for a HEAD.
 #[tokio::test]
@@ -376,9 +381,9 @@ async fn a_read_of_an_empty_object_through_the_proxy_costs_one_extra_head() {
     );
     let opened = rig.proxy.open_read("e", None).await;
     assert_eq!(failed_not(opened).meta.size, 0);
-    assert_eq!(heads(&rig, "e"), 2);
+    assert_eq!(heads(&rig, "e"), 3);
     let meta = rig.proxy.head("e").await.unwrap();
     assert_eq!(meta.size, 0);
-    assert_eq!(heads(&rig, "e"), 3);
+    assert_eq!(heads(&rig, "e"), 4);
     assert!(rig.cold_faults.call_log().is_empty());
 }

@@ -518,7 +518,10 @@ impl Conn {
                     &payload,
                 )
                 .timeout(timeout);
-            let req = if body.is_empty() {
+            // A PUT always carries its body, so one of no bytes is sent with `Content-Length:
+            // 0`, which S3 needs (it answers a PUT without the header 411); other requests of
+            // no body are sent without one.
+            let req = if body.is_empty() && method != Method::PUT {
                 req
             } else {
                 req.body(body.clone())

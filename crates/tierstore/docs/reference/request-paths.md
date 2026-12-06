@@ -21,6 +21,7 @@ P1->>P1: get_object
 P1->>P1: read_object
 P1->>P2: open_read
 P2->>P3: open_object
+P3->>P3: hot_open
 P3->>P4: open_read
 ```
 
@@ -32,7 +33,8 @@ P3->>P4: open_read
 6. `Server::read_object` in `crates/tierstore/src/server/ops.rs` (called by `Server::get_object`): `get_object`, once it holds its permit.
 7. `Proxy::open_read` in `crates/tierstore/src/tiered.rs` (called by `Server::read_object`): One call to the hot tier on a hit, with the object's meta, and a body that is the hot tier's own stream (see `open_object`).
 8. `Inner::open_object` in `crates/tierstore/src/tiered/read.rs` (called by `Proxy::open_read`): Opens the read of `span` of the object `key` (all of it without one).
-9. `DirBackend::open_read` in `crates/tierstore/src/dir.rs` (called by `Inner::open_object`): Opens the file once: the meta and the chunks are those of that file, as for `Backend::get_stream`, whose bounded chunks the body has.
+9. `Inner::hot_open` in `crates/tierstore/src/tiered/read.rs` (called by `Inner::open_object`): An open read of the hot tier, where a stub is a miss (`Error::NotFound`).
+10. `DirBackend::open_read` in `crates/tierstore/src/dir.rs` (called by `Inner::hot_open`): Opens the file once: the meta and the chunks are those of that file, as for `Backend::get_stream`, whose bounded chunks the body has.
 
 ## GET of an object only the cold tier holds
 
@@ -52,6 +54,7 @@ P1->>P1: get_object
 P1->>P1: read_object
 P1->>P2: open_read
 P2->>P3: open_object
+P3->>P3: hot_open
 P3->>P4: open_read
 P3->>P3: miss_read
 P3->>P3: cold_open
@@ -67,11 +70,12 @@ P3->>P3: ask_copy_back_of
 6. `Server::read_object` in `crates/tierstore/src/server/ops.rs` (called by `Server::get_object`): `get_object`, once it holds its permit.
 7. `Proxy::open_read` in `crates/tierstore/src/tiered.rs` (called by `Server::read_object`): One call to the hot tier on a hit, with the object's meta, and a body that is the hot tier's own stream (see `open_object`).
 8. `Inner::open_object` in `crates/tierstore/src/tiered/read.rs` (called by `Proxy::open_read`): Opens the read of `span` of the object `key` (all of it without one).
-9. `DirBackend::open_read` in `crates/tierstore/src/dir.rs` (called by `Inner::open_object`): Opens the file once: the meta and the chunks are those of that file, as for `Backend::get_stream`, whose bounded chunks the body has.
-10. `Inner::miss_read` in `crates/tierstore/src/tiered/mark_reads.rs` (called by `Inner::open_object`): Reads `key` after the hot tier missed it: the cold read `cold`, in parallel with the marker where markers are read, and `hot_again`, the hot read once more, if the marker says the key is deleted.
-11. `Inner::cold_open` in `crates/tierstore/src/tiered/read.rs` (called by `Inner::open_object`): The cold tier's open read of `span`, with the counting of a miss or an error that an object that is not there or a failed call is.
-12. `S3Backend::open_read` in `crates/tierstore/src/s3.rs` (called by `Inner::cold_open`): One GET, whole or ranged, whose answer has the object's size (its `Content-Length`, or the total of its `Content-Range`), tag and time of last write, and whose body is given as it arrives.
-13. `Inner::ask_copy_back_of` in `crates/tierstore/src/tiered/mark_reads.rs` (called by `Inner::open_object`): Asks for the copy-back of `key`, an object of `size` bytes the cold tier answered a whole read of, the way `how` says (the caller has seen that the level is below `Critical`).
+9. `Inner::hot_open` in `crates/tierstore/src/tiered/read.rs` (called by `Inner::open_object`): An open read of the hot tier, where a stub is a miss (`Error::NotFound`).
+10. `DirBackend::open_read` in `crates/tierstore/src/dir.rs` (called by `Inner::hot_open`): Opens the file once: the meta and the chunks are those of that file, as for `Backend::get_stream`, whose bounded chunks the body has.
+11. `Inner::miss_read` in `crates/tierstore/src/tiered/mark_reads.rs` (called by `Inner::open_object`): Reads `key` after the hot tier missed it: the cold read `cold`, in parallel with the marker where markers are read, and `hot_again`, the hot read once more, if the marker says the key is deleted.
+12. `Inner::cold_open` in `crates/tierstore/src/tiered/read.rs` (called by `Inner::open_object`): The cold tier's open read of `span`, with the counting of a miss or an error that an object that is not there or a failed call is.
+13. `S3Backend::open_read` in `crates/tierstore/src/s3.rs` (called by `Inner::cold_open`): One GET, whole or ranged, whose answer has the object's size (its `Content-Length`, or the total of its `Content-Range`), tag and time of last write, and whose body is given as it arrives.
+14. `Inner::ask_copy_back_of` in `crates/tierstore/src/tiered/mark_reads.rs` (called by `Inner::open_object`): Asks for the copy-back of `key`, an object of `size` bytes the cold tier answered a whole read of, the way `how` says (the caller has seen that the level is below `Critical`).
 
 ## PUT of an object
 
