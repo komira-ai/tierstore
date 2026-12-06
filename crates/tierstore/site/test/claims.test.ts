@@ -66,6 +66,7 @@ const EXPORTERS = new Set([
   'server/heap.rs',
   'server/local_cache/attaches.rs',
   'server/local_cache/commits.rs',
+  'server/local_cache/extents/counts.rs',
   'server/local_cache/fs_bounds.rs',
   'server/local_cache/fs_holders.rs',
   'server/local_cache/ingest_gauges.rs',
