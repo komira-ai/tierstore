@@ -232,6 +232,27 @@ fn the_release_red_job_waits_for_every_job_and_runs_whatever_they_did() {
 }
 
 #[test]
+fn the_release_red_job_writes_the_runs_summary() {
+    // Asserts: release.yml's `red` hands `release red` the run's summary file, so a release whose
+    // Mac check failed says on the run's page that the Mac host group was not sent it; a red step
+    // without `--summary`, or with another file, is named.
+    let text = text_of("release.yml");
+    assert!(RELEASE_RED_COMMAND.ends_with(" --summary \"$GITHUB_STEP_SUMMARY\""));
+    assert_eq!(release_red(&text), Vec::<String>::new());
+    for with in ["", " --summary \"$RUNNER_TEMP/summary.md\""] {
+        let changed = text.replacen(" --summary \"$GITHUB_STEP_SUMMARY\"", with, 1);
+        assert_ne!(changed, text, "release.yml's red passes --summary");
+        assert!(
+            release_red(&changed)
+                .iter()
+                .any(|p| p == &format!("release.yml: red: no step runs `{RELEASE_RED_COMMAND}`")),
+            "{with:?}"
+        );
+    }
+    assert!(!BETA_RED_COMMAND.contains("--summary"));
+}
+
+#[test]
 fn issues_write_is_held_by_red_alone_and_only_under_its_exact_condition() {
     // Catches: the issue scope held by a job that runs code beside a build, by red under a
     // condition that lets a branch write the issue, and in a workflow that has no red job.
