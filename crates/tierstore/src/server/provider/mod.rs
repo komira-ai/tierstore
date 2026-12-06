@@ -24,7 +24,9 @@
 //!   an open of the mount makes for it (`TreeStore::fetch_span`), so that an open of a file still
 //!   being read waits for that one read instead of starting another. With
 //!   `trees.prepare_prefetch = "none"` it reads no file and pins nothing: each file is read on its
-//!   first open.
+//!   first open. A tree whose roots (`<prefix>roots/<id>/`) are all times gets the root of its
+//!   placement's lease end before it is answered placed, and one whose every root is past is
+//!   refused, `tree <id> has expired` (module `roots`).
 //! - **`Mount(source)`** answers the tree's directory once it is placed (its files may still be
 //!   filling), with how long the preparation took from the `Prepare` that began it and each step
 //!   of it (`MountResponse.prepare_ms` and `prepare_steps`, module `timings`; none for a tree this
@@ -32,7 +34,8 @@
 //!   again; a ref the provider cannot use (a sidecar refused, no sidecar and no list or a list
 //!   refused, a tree the store refuses) is `FAILED_PRECONDITION` with the reason. A `Mount` that
 //!   answers the directory renews the placement's lease to `trees.ttl_max` from then, so a source
-//!   mounted again within its lease stays placed, also while idle.
+//!   mounted again within its lease stays placed, also while idle, and writes the root of the new
+//!   lease end of a tree whose roots are all times, on a task that tries it again (module `roots`).
 //! - **`Release(source)`** stops the source's reads and removes its placement at once, ending
 //!   the hold `tierstore fs`'s mount took on it at a lookup, so that it no longer counts toward
 //!   `trees.max_placements`. A tree in the mount's memory keeps serving its open files and
@@ -97,6 +100,7 @@ mod missing;
 mod names;
 mod prepare;
 mod queued;
+mod roots;
 mod service;
 mod serving;
 mod socket;
@@ -147,6 +151,8 @@ mod prepare_v2_tests;
 mod release_tests;
 #[cfg(test)]
 mod renew_tests;
+#[cfg(test)]
+mod roots_tests;
 #[cfg(test)]
 mod serve_tests;
 #[cfg(all(test, target_os = "linux"))]

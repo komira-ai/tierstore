@@ -55,6 +55,9 @@ use super::treefs::command_helper;
 use super::update_hook;
 use crate::{Backend, SystemClock, TokioSleeper};
 
+/// The naming of a tree's roots, which the mount provider writes too (`provider/roots.rs`).
+pub(super) use tree_put::{Expiry, root_expiry};
+
 /// The name of the verb that pauses and resumes writes for a change of the stored format.
 pub(super) const FORMAT_EPOCH: &str = "format-epoch";
 /// The name of the verb that lists and shows the journal entries of keys.
