@@ -9,7 +9,7 @@
 //! of that same pack, which waits until the entry is closed and its data file unlocked. The order
 //! is: the map of entries, then the map of holders, then an entry's own locks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -67,7 +67,8 @@ pub struct InProcStore {
     boot: Option<BootId>,
     punch: bool,
     entries: Mutex<Entries>,
-    /// Notified, under the map of entries, each time a let-go has closed an entry.
+    /// Notified each time a let-go has closed an entry and taken its pack out of
+    /// [`Entries::closing`].
     closed: Condvar,
     holders: Mutex<BTreeMap<HolderId, Arc<dyn HolderCounters>>>,
     #[cfg(test)]
@@ -114,6 +115,18 @@ impl InProcStore {
         lock(&self.entries).open.get(pack).cloned()
     }
 
+    /// The lock of the map of entries, taken once no let-go is closing an entry: every entry a
+    /// let-go took out of the map is closed and its data file unlocked.
+    fn lock_no_closing(&self) -> MutexGuard<'_, Entries> {
+        let mut map = lock(&self.entries);
+        while !map.closing.is_empty() {
+            #[cfg(test)]
+            self.hooks.saw(Step::AwaitsCloses);
+            map = self.wait_closed(map);
+        }
+        map
+    }
+
     /// Waits on [`Self::closed`] with `entries`, the lock of the map of entries.
     fn wait_closed<'a>(&self, entries: MutexGuard<'a, Entries>) -> MutexGuard<'a, Entries> {
         self.closed
@@ -126,14 +139,8 @@ impl InProcStore {
     /// after every entry was tried. A store dropped without it is a process crash: the next open
     /// replays the journals.
     pub fn close(&self) -> Result<(), EntryError> {
-        let mut map = lock(&self.entries);
-        while !map.closing.is_empty() {
-            #[cfg(test)]
-            self.hooks.saw(Step::CloseWaits);
-            map = self.wait_closed(map);
-        }
-        let entries: Vec<Arc<InProcEntry>> = map.open.values().cloned().collect();
-        drop(map);
+        let entries: Vec<Arc<InProcEntry>> =
+            self.lock_no_closing().open.values().cloned().collect();
         let mut first = Ok(());
         for e in &entries {
             let closed = e.close();
@@ -159,11 +166,16 @@ impl InProcStore {
     /// entry is closed and dropped (its data file unlocked), then opens it again from the folded
     /// snapshot.
     ///
+    /// It returns once no entry is closing, those another let-go (the evictor's pass) took
+    /// included: every entry it let go of, or found let go of, is unlocked then.
+    ///
     /// # Errors
     /// The first error of a close, after every entry was let go: an entry whose close fails is let
     /// go all the same, as a crash leaves it (its next open replays its journal).
     pub fn let_go_unused(&self) -> Result<usize, EntryError> {
-        self.let_go_unused_past(0, usize::MAX)
+        let let_go = self.let_go_unused_past(0, usize::MAX);
+        drop(self.lock_no_closing());
+        let_go
     }
 
     /// Lets go, as [`Self::let_go_unused`] does, of the entries nothing but the store holds, least
@@ -183,15 +195,15 @@ impl InProcStore {
         let chosen: Vec<PackId> = {
             let map = lock(&self.entries);
             let past = map.open.len().saturating_sub(keep);
-            let mut unused: Vec<(u64, PackId)> = map
+            let mut chosen: Vec<(u64, PackId)> = map
                 .open
                 .iter()
                 .filter(|(_, e)| unused(e))
                 .map(|(pack, e)| (e.last_use(), pack.clone()))
                 .collect();
-            unused.sort();
-            unused.truncate(past.min(most));
-            unused.into_iter().map(|(_, pack)| pack).collect()
+            chosen.sort();
+            chosen.truncate(past.min(most));
+            chosen.into_iter().map(|(_, pack)| pack).collect()
         };
         let mut first = Ok(());
         let mut count = 0;
@@ -211,18 +223,22 @@ impl InProcStore {
         first.map(|()| count)
     }
 
-    /// Takes the entry of `pack` out of the map and marks its pack closing, if it is open and
-    /// still unused: the one reference to the entry is then the one returned.
+    /// Takes the entry of `pack` out of the map and marks its pack closing, if it is still open
+    /// (no removal came first) and unused: the one reference to the entry is then the one
+    /// returned.
     fn take_unused(&self, pack: &PackId) -> Option<Taken<'_>> {
         let mut map = lock(&self.entries);
-        if !map.open.get(pack).is_some_and(unused) {
+        let btree_map::Entry::Occupied(slot) = map.open.entry(pack.clone()) else {
+            return None;
+        };
+        if !unused(slot.get()) {
             return None;
         }
-        let entry = map.open.remove(pack)?;
+        let entry = slot.remove();
         map.closing.insert(pack.clone());
         Some(Taken {
             entry,
-            closing: Closing {
+            _closing: Closing {
                 store: self,
                 pack: pack.clone(),
             },
@@ -240,9 +256,11 @@ impl InProcStore {
     /// were dropped.
     ///
     /// Under the map of entries, so no [`EntryStore::get`] or [`EntryStore::open`] takes a
-    /// reference to an entry between the look and its removal.
+    /// reference to an entry between the look and its removal; taken once no let-go (the
+    /// evictor's pass) is closing an entry, so every entry nothing uses is unlocked when it
+    /// returns.
     pub fn drop_unused(&self) -> usize {
-        let mut map = lock(&self.entries);
+        let mut map = self.lock_no_closing();
         let before = map.open.len();
         map.open.retain(|_, e| !unused(e));
         before - map.open.len()
@@ -279,7 +297,7 @@ fn unused(e: &Arc<InProcEntry>) -> bool {
 /// the data file unlocked, also when the close panics.
 struct Taken<'a> {
     entry: Arc<InProcEntry>,
-    closing: Closing<'a>,
+    _closing: Closing<'a>,
 }
 
 /// A pack a let-go is closing ([`Entries::closing`]): dropped, it takes the pack out of the set
