@@ -49,3 +49,41 @@ fn no_mcp_verb_remains() {
         assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}: {err}");
     }
 }
+
+/// Asserts the node's own verb `command-helper` as a process: it reads requests on its standard
+/// input, runs each command and answers on one line what the command printed and how it exited,
+/// passes over a line that is not a request, and exits 0 when its input ends. Catches a binary
+/// whose verb is missing (the node's runner of the mount's commands starts this program with it,
+/// and a start of the node in its place would serve a second time).
+#[test]
+fn the_command_helper_answers_each_request_and_ends_with_its_input() {
+    use std::io::Write as _;
+    let mut helper = Command::new(BIN)
+        .arg("command-helper")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let requests = concat!(
+        "not a request\n",
+        r#"run {"argv":["/bin/echo","hello"],"limit_ms":3600000}"#,
+        "\n",
+    );
+    helper
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(requests.as_bytes())
+        .unwrap();
+    let out = helper.wait_with_output().unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "ran {\"ran\":{\"success\":true,\"stdout\":\"hello\\n\",\"stderr\":\"\",\"timed_out\":false}}\n"
+    );
+}
