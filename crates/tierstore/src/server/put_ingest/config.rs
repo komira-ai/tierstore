@@ -1,4 +1,4 @@
-//! `local_cache.put_ingest`: the root of the put ingest of a build node (see
+//! `local_cache.put_ingest`: the root of the put ingest of a cache node (see
 //! [`put_ingest`](super)), the directory under which the jobs of a Mac commit their
 //! objects into plain directories. Left out, the node ingests nothing.
 //!
@@ -59,7 +59,7 @@ fn check_apart(root: &Path, cache: &Path) -> Result<(), ConfigError> {
 /// # Errors
 /// The key, when it is given.
 pub(in crate::server) fn refuse_put_ingest(table: &LocalCacheTable) -> Result<(), ConfigError> {
-    let why = "only a build node ingests put directories";
+    let why = "only a cache node ingests put directories";
     refuse(
         "local_cache",
         why,

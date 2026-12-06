@@ -20,12 +20,12 @@ const RUN: PerRun = PerRun {
     ..DEFAULTS
 };
 
-/// The build node `text` makes, in a scratch directory that holds the files it reads.
+/// The cache node `text` makes, in a scratch directory that holds the files it reads.
 fn cache_of(text: &str) -> CacheSettings {
     settings_from_text(text, RUN)
         .expect("a file that loads")
         .into_cache()
-        .expect("a build node")
+        .expect("a cache node")
 }
 
 /// A scratch directory with the key files `keys` and the facts file in it.
@@ -35,7 +35,7 @@ fn scratch(name: &str, keys: &[&str]) -> TestDir {
     dir
 }
 
-/// Asserts that the Linux node's file loads as a build node: its `fs` interface has the mount
+/// Asserts that the Linux node's file loads as a cache node: its `fs` interface has the mount
 /// point of the file, the farm's group (the test's own) and the owner that the job user's
 /// subordinate ids make of id 1000, for the user and the group both; its put directory is on, for
 /// the prefix `cas/b/`, staged beside the cache; its mount provider is served, at that same mount
@@ -44,7 +44,7 @@ fn scratch(name: &str, keys: &[&str]) -> TestDir {
 /// own id, and a put directory that is not served.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_linux_file_loads_as_a_build_node_serving_its_provider_over_fuse() {
+fn the_linux_file_loads_as_a_cache_node_serving_its_provider_over_fuse() {
     let dir = scratch("lc-linux", &live_configs::LINUX_KEYS);
     let node = cache_of(&live_configs::linux_on(dir.path()));
     let mount = dir.path().join("mnt");
@@ -66,14 +66,14 @@ fn the_linux_file_loads_as_a_build_node_serving_its_provider_over_fuse() {
     assert_eq!(node.front.listen.len(), 1);
 }
 
-/// Asserts that the Mac node's file loads as a build node: its `fs` interface is served over NFS
+/// Asserts that the Mac node's file loads as a cache node: its `fs` interface is served over NFS
 /// on loopback, at the mount point of the file, for the farm's group and its `_tierstore` user and
 /// group (the test's own); its mount provider is served at that mount point on a socket of the
 /// run directory; its put ingest is the directory the file names; it has no put directory and no
 /// handoff. Catches a Mac file whose provider answers directories under a
 /// mount that no `fs` interface serves, and a put ingest the load drops.
 #[test]
-fn the_mac_file_loads_as_a_build_node_serving_its_provider_over_nfs() {
+fn the_mac_file_loads_as_a_cache_node_serving_its_provider_over_nfs() {
     let dir = scratch("lc-mac", &live_configs::MAC_KEYS);
     let node = cache_of(&live_configs::mac_on(dir.path()));
     let mount = dir.path().join("mnt");
@@ -96,7 +96,7 @@ fn the_mac_file_loads_as_a_build_node_serving_its_provider_over_nfs() {
     assert!(node.handoff.is_none());
 }
 
-/// Asserts that the build nodes' files check no hit against their upstream, as before
+/// Asserts that the cache nodes' files check no hit against their upstream, as before
 /// `revalidate_after` could be set per policy: the cache has no setting and no policy has one, so
 /// the keys of their cached prefixes (`cas/` and the Linux node's `tools/`) are served from the
 /// disk with no request upstream, objects named by their hash (`cas/l/`) or not. Catches a default

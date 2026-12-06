@@ -8,7 +8,7 @@
 //! fetched twice, or a GET range overlapping another; a part that re-fetches cells a demand
 //! sub-range already claimed; a demand sub-range for a wide demand (or none for a narrow one);
 //! an extra GET for a demand inside a part that is already in flight; a read that waits for
-//! cells outside its range; GETs that do not carry the class, job and rank of the want; bytes
+//! cells outside its range; GETs that do not carry the class, client and rank of the want; bytes
 //! fetched that differ from bytes published when nothing fails.
 #![allow(
     clippy::unwrap_used,
@@ -27,7 +27,7 @@ use tierstore_fetch::{EngineConfig, GetKind};
 use tierstore_fetch_api::budget::Budget;
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::{Engine, WaitOutcome};
-use tierstore_fetch_api::ids::{CellRun, Class, JobId, Rank};
+use tierstore_fetch_api::ids::{CellRun, Class, ClientId, Rank};
 use tierstore_fetch_api::upstream::DeviceRef;
 use tierstore_format::ids::NodeId;
 use tokio::sync::Semaphore;
@@ -86,7 +86,7 @@ async fn concurrent_readers_and_an_ensure_on_one_pack_start_one_fill_and_fetch_e
         &pack.spec,
         &all_cells(&pack),
         Class::Prepare,
-        JobId(1),
+        ClientId(1),
         Rank(0),
     );
     // Reader spans in MiB: disjoint ones, an overlapping one and the whole pack.
@@ -102,7 +102,7 @@ async fn concurrent_readers_and_an_ensure_on_one_pack_start_one_fill_and_fetch_e
     ];
     let outcomes = futures::future::join_all(spans.iter().map(|(at, len)| {
         rig.engine
-            .wait(&pack.spec, pack.range(at * MIB, len * MIB), JobId(2))
+            .wait(&pack.spec, pack.range(at * MIB, len * MIB), ClientId(2))
     }))
     .await;
     assert_eq!(outcomes, vec![WaitOutcome::Ready; spans.len()]);
@@ -128,7 +128,7 @@ async fn readers_on_overlapping_spans_fetch_the_union_of_their_cells_once() {
     // Reader `i` reads cells `i..i + 4`: together cells 0..11.
     let outcomes = futures::future::join_all((0..8u64).map(|i| {
         rig.engine
-            .wait(&pack.spec, pack.range(i * MIB, 4 * MIB), JobId(i))
+            .wait(&pack.spec, pack.range(i * MIB, 4 * MIB), ClientId(i))
     }))
     .await;
     assert_eq!(outcomes, vec![WaitOutcome::Ready; 8]);
@@ -156,20 +156,20 @@ async fn ensure_is_idempotent_and_returns_before_any_get() {
     let rig = rig_for(&pack, 64, EngineConfig::default());
     let whole = all_cells(&pack);
     rig.engine
-        .ensure(&pack.spec, &whole, Class::Prepare, JobId(1), Rank(0));
+        .ensure(&pack.spec, &whole, Class::Prepare, ClientId(1), Rank(0));
     assert_eq!(rig.engine.stats().fills, 1);
     assert!(rig.upstream.gets().is_empty());
     rig.engine
-        .ensure(&pack.spec, &whole, Class::Prepare, JobId(1), Rank(0));
+        .ensure(&pack.spec, &whole, Class::Prepare, ClientId(1), Rank(0));
     rig.engine.ensure(
         &pack.spec,
         &[CellRun { first: 4, count: 4 }],
         Class::Background,
-        JobId(2),
+        ClientId(2),
         Rank(7),
     );
     assert_eq!(rig.engine.stats().fills, 1);
-    let outcome = rig.engine.wait(&pack.spec, pack.all(), JobId(1)).await;
+    let outcome = rig.engine.wait(&pack.spec, pack.all(), ClientId(1)).await;
     assert_eq!(outcome, WaitOutcome::Ready);
     let stats = rig.engine.stats();
     assert_eq!(stats.fills, 1);
@@ -189,12 +189,12 @@ async fn a_wait_after_an_ensure_attaches_to_the_same_fill() {
         &pack.spec,
         &all_cells(&pack),
         Class::Prepare,
-        JobId(1),
+        ClientId(1),
         Rank(0),
     );
     let outcome = rig
         .engine
-        .wait(&pack.spec, pack.range(9 * MIB, 2 * MIB), JobId(2))
+        .wait(&pack.spec, pack.range(9 * MIB, 2 * MIB), ClientId(2))
         .await;
     assert_eq!(outcome, WaitOutcome::Ready);
     assert_eq!(rig.engine.stats().fills, 1);
@@ -221,12 +221,12 @@ async fn a_demand_for_one_cell_of_a_part_not_started_is_fetched_alone_and_the_pa
         &pack.spec,
         &all_cells(&pack),
         Class::Prepare,
-        JobId(7),
+        ClientId(7),
         Rank(3),
     );
     let outcome = rig
         .engine
-        .wait(&pack.spec, pack.range(4 * MIB, MIB), JobId(9))
+        .wait(&pack.spec, pack.range(4 * MIB, MIB), ClientId(9))
         .await;
     assert_eq!(outcome, WaitOutcome::Ready);
     rig.until(|s| s.bytes_published == 16 * MIB).await;
@@ -244,7 +244,7 @@ async fn a_demand_for_one_cell_of_a_part_not_started_is_fetched_alone_and_the_pa
         .into_iter()
         .find(|g| g.range.offset == 4 * MIB)
         .unwrap();
-    assert_eq!((sub.class, sub.job), (Class::Demand, JobId(9)));
+    assert_eq!((sub.class, sub.client), (Class::Demand, ClientId(9)));
     assert_eq!(stats.bytes_fetched, 16 * MIB);
     assert_eq!(stats.bytes_published, 16 * MIB);
     assert_eq!(rig.entry_bytes(&pack, 0, 16 * MIB), pack.bytes.to_vec());
@@ -264,12 +264,12 @@ async fn a_demand_for_a_middle_cell_splits_the_part_into_the_runs_around_it() {
         &pack.spec,
         &all_cells(&pack),
         Class::Prepare,
-        JobId(7),
+        ClientId(7),
         Rank(3),
     );
     let outcome = rig
         .engine
-        .wait(&pack.spec, pack.range(10 * MIB, MIB), JobId(9))
+        .wait(&pack.spec, pack.range(10 * MIB, MIB), ClientId(9))
         .await;
     assert_eq!(outcome, WaitOutcome::Ready);
     rig.until(|s| s.bytes_published == 16 * MIB).await;
@@ -300,12 +300,12 @@ async fn a_demand_of_sub_range_max_cells_cells_is_a_sub_range_of_exactly_those_c
         &pack.spec,
         &all_cells(&pack),
         Class::Prepare,
-        JobId(7),
+        ClientId(7),
         Rank(0),
     );
     let outcome = rig
         .engine
-        .wait(&pack.spec, pack.range(6 * MIB, 4 * MIB), JobId(9))
+        .wait(&pack.spec, pack.range(6 * MIB, 4 * MIB), ClientId(9))
         .await;
     assert_eq!(outcome, WaitOutcome::Ready);
     rig.until(|s| s.bytes_published == 16 * MIB).await;
@@ -330,13 +330,13 @@ async fn a_demand_wider_than_sub_range_max_cells_promotes_the_part_to_demand_cla
         &pack.spec,
         &all_cells(&pack),
         Class::Prepare,
-        JobId(7),
+        ClientId(7),
         Rank(0),
     );
     // Five cells inside the part of cells 4..16.
     let outcome = rig
         .engine
-        .wait(&pack.spec, pack.range(6 * MIB, 5 * MIB), JobId(9))
+        .wait(&pack.spec, pack.range(6 * MIB, 5 * MIB), ClientId(9))
         .await;
     assert_eq!(outcome, WaitOutcome::Ready);
     rig.until(|s| s.bytes_published == 16 * MIB).await;
@@ -373,14 +373,14 @@ async fn a_demand_inside_a_started_part_issues_no_get_and_is_served_when_the_cel
         &pack.spec,
         &all_cells(&pack),
         Class::Prepare,
-        JobId(7),
+        ClientId(7),
         Rank(0),
     );
     // With one permit the part of cells 0..4 is the only GET, held at its gate.
     rig.until(|s| s.total_gets() >= 1).await;
     let (outcome, ()) = tokio::join!(
         rig.engine
-            .wait(&pack.spec, pack.range(2 * MIB, MIB), JobId(9)),
+            .wait(&pack.spec, pack.range(2 * MIB, MIB), ClientId(9)),
         async { gates[0].add_permits(1) }
     );
     assert_eq!(outcome, WaitOutcome::Ready);
@@ -398,23 +398,28 @@ async fn a_demand_inside_a_started_part_issues_no_get_and_is_served_when_the_cel
     assert_eq!(rig.entry_bytes(&pack, 0, 16 * MIB), pack.bytes.to_vec());
 }
 
-/// Every GET carries the class, job and rank of the want that caused it.
+/// Every GET carries the class, client and rank of the want that caused it.
 #[tokio::test]
-async fn gets_carry_the_class_job_and_rank_of_the_want() {
+async fn gets_carry_the_class_client_and_rank_of_the_want() {
     let rig = Rig::default_rig();
     let mut published_before = 0;
-    for (class, job, rank) in [
+    for (class, client, rank) in [
         (Class::Prepare, 7, 3),
         (Class::Background, 5, 9),
         (Class::Demand, 2, 1),
     ] {
-        let pack = Pack::new(&format!("headers-{job}"), 8 * MIB, job as u8);
+        let pack = Pack::new(&format!("headers-{client}"), 8 * MIB, client as u8);
         rig.upstream.add(
             &pack,
             location(generation(1), 8 * MIB, vec![hot(1, 8 * MIB)]),
         );
-        rig.engine
-            .ensure(&pack.spec, &all_cells(&pack), class, JobId(job), Rank(rank));
+        rig.engine.ensure(
+            &pack.spec,
+            &all_cells(&pack),
+            class,
+            ClientId(client),
+            Rank(rank),
+        );
         rig.until(|s| s.bytes_published == published_before + 8 * MIB)
             .await;
         published_before += 8 * MIB;
@@ -423,10 +428,14 @@ async fn gets_carry_the_class_job_and_rank_of_the_want() {
             .gets()
             .iter()
             .filter(|g| g.key == pack.key())
-            .map(|g| (g.class, g.job, g.rank))
+            .map(|g| (g.class, g.client, g.rank))
             .collect();
         assert_eq!(seen.len(), 2);
-        assert_eq!(seen, vec![(class, JobId(job), Rank(rank)); 2], "{class:?}");
+        assert_eq!(
+            seen,
+            vec![(class, ClientId(client), Rank(rank)); 2],
+            "{class:?}"
+        );
     }
 }
 
@@ -461,7 +470,7 @@ async fn parts_released_in_reverse_order_serve_each_read_when_its_own_part_lands
         &pack.spec,
         &all_cells(&pack),
         Class::Prepare,
-        JobId(1),
+        ClientId(1),
         Rank(0),
     );
     let parts = pieces.len();
@@ -480,7 +489,7 @@ async fn parts_released_in_reverse_order_serve_each_read_when_its_own_part_lands
         gates[i].add_permits(1);
         let outcome = rig
             .engine
-            .wait(&pack.spec, pack.range(offset, len), JobId(1))
+            .wait(&pack.spec, pack.range(offset, len), ClientId(1))
             .await;
         assert_eq!(outcome, WaitOutcome::Ready);
         assert_eq!(present(&rig, &pack), only(16, (offset / MIB) as usize, 16));
@@ -518,7 +527,7 @@ async fn a_read_at_the_end_of_a_large_pack_waits_only_for_its_own_cells() {
         &pack.spec,
         &all_cells(&pack),
         Class::Prepare,
-        JobId(1),
+        ClientId(1),
         Rank(0),
     );
     let parts = pieces.len() as u64;
@@ -533,7 +542,7 @@ async fn a_read_at_the_end_of_a_large_pack_waits_only_for_its_own_cells() {
     gates[held_at].add_permits(1);
     let outcome = rig
         .engine
-        .wait(&pack.spec, pack.range(size - MIB, MIB), JobId(2))
+        .wait(&pack.spec, pack.range(size - MIB, MIB), ClientId(2))
         .await;
     assert_eq!(outcome, WaitOutcome::Ready);
     let cells = present(&rig, &pack);

@@ -107,6 +107,8 @@ pub async fn run(
         socket_wait: Duration::ZERO,
         switching: false,
         handover_wait: Duration::ZERO,
+        farm: false,
+        job: Vec::new(),
     };
     let live = Live::start(setup, node).await?;
     let ran = pass_through(&live, programs, args, plan, size, &cuts, out).await;

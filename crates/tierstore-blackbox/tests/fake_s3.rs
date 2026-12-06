@@ -69,8 +69,8 @@ fn status_of(address: &str, method: &str, key: &str) -> String {
 }
 
 /// Asserts the start line; that each command is answered on the control socket, a stall and a
-/// failure as the service then serves, a line that is no command refused with its reason, and
-/// the counts of `stats`; that a connection closed without a command leaves the socket serving;
+/// failure as the service then serves, a line that is no command refused with its reason, the
+/// counts of `stats` and the requests `seen` of one key; that a connection closed without a command leaves the socket serving;
 /// and that `stop` ends the program with status 0.
 #[test]
 fn the_control_socket_switches_how_the_service_serves() {
@@ -83,10 +83,22 @@ fn the_control_socket_switches_how_the_service_serves() {
 
     assert_eq!(status_of(&address, "PUT", "p/one"), "HTTP/1.1 200 OK");
     assert_eq!(
-        ask(&control, &["fail 503 p/", "stats", "halt", "serve"]),
+        ask(
+            &control,
+            &[
+                "fail 503 p/",
+                "stats",
+                "seen p/one",
+                "seen p/",
+                "halt",
+                "serve"
+            ]
+        ),
         [
             "ok",
             "stalled=0 begun=1 requests_get=0 requests_head=0 requests_put=1 requests_post=0 requests_delete=0 requests_other=0",
+            "seen=1",
+            "seen=0",
             "refused: unknown command \"halt\"",
             "ok"
         ]

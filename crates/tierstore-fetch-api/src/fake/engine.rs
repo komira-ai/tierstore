@@ -7,7 +7,7 @@ use futures::channel::oneshot;
 
 use super::lock;
 use crate::engine::{Engine, PackSpec, WaitOutcome};
-use crate::ids::{ByteRange, CellRun, Class, JobId, PackId, Rank};
+use crate::ids::{ByteRange, CellRun, Class, ClientId, PackId, Rank};
 
 /// One `ensure` the fake received.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,8 +18,8 @@ pub struct Ensured {
     pub runs: Vec<CellRun>,
     /// The class.
     pub class: Class,
-    /// The job.
-    pub job: JobId,
+    /// The client.
+    pub client: ClientId,
     /// The rank.
     pub rank: Rank,
 }
@@ -30,7 +30,7 @@ struct State {
     parked: BTreeMap<PackId, Vec<oneshot::Sender<WaitOutcome>>>,
     parking: BTreeMap<PackId, bool>,
     ensures: Vec<Ensured>,
-    waits: Vec<(PackId, ByteRange, JobId)>,
+    waits: Vec<(PackId, ByteRange, ClientId)>,
 }
 
 /// An engine whose waits answer a scripted outcome per pack (`Ready` when none is set), or park
@@ -104,27 +104,34 @@ impl FakeEngine {
 
     /// Every `wait` so far, in order.
     #[must_use]
-    pub fn waits(&self) -> Vec<(PackId, ByteRange, JobId)> {
+    pub fn waits(&self) -> Vec<(PackId, ByteRange, ClientId)> {
         lock(&self.state).waits.clone()
     }
 }
 
 #[async_trait::async_trait]
 impl Engine for FakeEngine {
-    fn ensure(&self, pack: &PackSpec, runs: &[CellRun], class: Class, job: JobId, rank: Rank) {
+    fn ensure(
+        &self,
+        pack: &PackSpec,
+        runs: &[CellRun],
+        class: Class,
+        client: ClientId,
+        rank: Rank,
+    ) {
         lock(&self.state).ensures.push(Ensured {
             pack: pack.id.clone(),
             runs: runs.to_vec(),
             class,
-            job,
+            client,
             rank,
         });
     }
 
-    async fn wait(&self, pack: &PackSpec, range: ByteRange, job: JobId) -> WaitOutcome {
+    async fn wait(&self, pack: &PackSpec, range: ByteRange, client: ClientId) -> WaitOutcome {
         let parked = {
             let mut s = lock(&self.state);
-            s.waits.push((pack.id.clone(), range, job));
+            s.waits.push((pack.id.clone(), range, client));
             if s.parking.contains_key(&pack.id) {
                 let (tx, rx) = oneshot::channel();
                 s.parked.entry(pack.id.clone()).or_default().push(tx);

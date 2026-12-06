@@ -236,7 +236,7 @@ mod tests {
     use super::super::config_testing::{DEFAULTS, MINIMAL};
     use super::{HotTuning, S3Client};
 
-    const BUILD_NODE: &str = r#"
+    const CACHE_NODE: &str = r#"
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:0"] }
@@ -530,11 +530,11 @@ cache  = true
         );
     }
 
-    /// A build node takes the keys of the S3 client from `[server]`, and has the defaults of
+    /// A cache node takes the keys of the S3 client from `[server]`, and has the defaults of
     /// those it leaves out.
     #[test]
-    fn a_build_node_takes_the_s3_client_keys() {
-        let settings = settings_from_text(BUILD_NODE, DEFAULTS).unwrap();
+    fn a_cache_node_takes_the_s3_client_keys() {
+        let settings = settings_from_text(CACHE_NODE, DEFAULTS).unwrap();
         let cache = settings.into_cache().unwrap();
         assert_eq!(cache.s3_client.tuning.read_retries, 5);
         assert_eq!(cache.s3_client.connect_timeout, Duration::from_secs(5));

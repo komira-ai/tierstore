@@ -6,7 +6,7 @@
 //! (`policy.ack`; without a cache a policy has no effect). A level is a floor: a write is answered
 //! at the level it asked for or a stronger one, never a weaker one. This release writes nothing
 //! behind: every write the front takes reaches the node's upstream before it is answered, as
-//! before, so the level a write reaches is the node's own: `cold` on a build node whose
+//! before, so the level a write reaches is the node's own: `cold` on a cache node whose
 //! `local_cache.upstream_level` says its upstream is the final store, and `hot` on every other
 //! node. A `page`, `disk` or `hot` ask is answered at that level.
 //!

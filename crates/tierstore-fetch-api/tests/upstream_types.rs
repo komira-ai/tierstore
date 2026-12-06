@@ -20,7 +20,7 @@
 
 use bytes::Bytes;
 use futures::StreamExt;
-use tierstore_fetch_api::ids::{ByteRange, Class, JobId, PackKey, Rank};
+use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
     DeviceRef, DriveSignals, DriveState, GetRequest, Located, Location, NotDefinitive,
     PartResponse, Report, Source, SourceKind, UpstreamError,
@@ -186,7 +186,7 @@ fn a_get_request_compares_by_what_it_carries() {
         range: range(),
         generation: Generation([2; 16]),
         class: Class::Demand,
-        job: JobId(1),
+        client: ClientId(1),
         rank: Rank(0),
     };
     let mut other = req.clone();

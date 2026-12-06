@@ -139,7 +139,7 @@ pub(crate) struct Ended<J> {
 }
 
 impl<J> Window<J> {
-    /// The first part that joined the wait: its job is the wait's (4.5 fairness is per job).
+    /// The first part that joined the wait: its client is the wait's (4.5 fairness is per client).
     pub(crate) fn first(&self) -> Option<&J> {
         self.joined.first().map(|(_, j)| j)
     }

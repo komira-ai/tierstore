@@ -21,7 +21,7 @@
 //! value. A prefix is open to write-behind only with `writers = "node"`, and in this release none
 //! is: `writers = "node"` is refused, so `page` and `disk` are refused as a policy's level, and a
 //! write that asks for them is answered at the node's own level. `ack = "cold"` is refused where
-//! the node's writes do not reach `cold` (every node but a build node with
+//! the node's writes do not reach `cold` (every node but a cache node with
 //! `upstream_level = "cold"`). `order` names a group and may not be empty; it changes nothing in
 //! this release, where no write waits for another.
 //!

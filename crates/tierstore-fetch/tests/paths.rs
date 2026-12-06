@@ -40,7 +40,7 @@ use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::engine::{Engine, PackSpec, WaitOutcome};
 use tierstore_fetch_api::entry::{EntrySpec, EntryStore, EvictStep};
 use tierstore_fetch_api::fake::MemEntryStore;
-use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, JobId, PackKey, Rank};
+use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
     GetRequest, Located, PartResponse, Report, Source, Upstream, UpstreamError,
 };
@@ -142,7 +142,7 @@ async fn twisted(twist: Twist) -> (FetchEngine, Arc<MemEntryStore>, Pack, WaitOu
         served: AtomicUsize::new(0),
     });
     let (e, store, _clock) = engine(up, Arc::new(TestBudget::new(8)), EngineConfig::default());
-    let out = e.wait(&pack.spec, pack.all(), JobId(1)).await;
+    let out = e.wait(&pack.spec, pack.all(), ClientId(1)).await;
     (e, store, pack, out)
 }
 
@@ -192,7 +192,7 @@ async fn chunks_that_straddle_cells_are_cut_into_whole_cells() {
         signals: Default::default(),
     };
     rig.upstream.script(hot(1, 0).device, chunked);
-    let out = rig.engine.wait(&pack.spec, pack.all(), JobId(1)).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), ClientId(1)).await;
     assert_eq!(out, WaitOutcome::Ready);
     let s = rig.until(|s| s.cells_published == 4).await;
     assert_eq!((s.total_gets(), s.bytes_wasted), (1, 0));
@@ -210,7 +210,7 @@ async fn a_location_with_no_copy_fails_the_fill() {
     let pack = Pack::new("p", 2 * MIB, 6);
     rig.upstream
         .add(&pack, location(generation(1), pack.spec.size, vec![]));
-    let out = rig.engine.wait(&pack.spec, pack.all(), JobId(1)).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), ClientId(1)).await;
     assert_eq!(out, WaitOutcome::Eio { cell: 0 });
     let s = rig.engine.stats();
     assert_eq!((s.fills_failed, s.total_gets()), (1, 0));
@@ -228,12 +228,15 @@ async fn a_cell_delivered_twice_is_published_once_and_the_second_copy_is_waste()
         .script(hot(1, 0).device, Script::Gated(gate.clone()));
     rig.upstream
         .script(hot(2, 0).device, Script::StallAfter(MIB as usize));
-    let (out, ()) = tokio::join!(rig.engine.wait(&pack.spec, pack.all(), JobId(1)), async {
-        rig.until(|s| s.armed(TimerKind::Hedge) == 1).await;
-        rig.clock.advance(30);
-        rig.until(|s| s.cells_published == 1).await;
-        gate.add_permits(1);
-    });
+    let (out, ()) = tokio::join!(
+        rig.engine.wait(&pack.spec, pack.all(), ClientId(1)),
+        async {
+            rig.until(|s| s.armed(TimerKind::Hedge) == 1).await;
+            rig.clock.advance(30);
+            rig.until(|s| s.cells_published == 1).await;
+            gate.add_permits(1);
+        }
+    );
     assert_eq!(out, WaitOutcome::Ready);
     let s = rig.until(|s| s.cells_published == 2).await;
     assert_eq!((s.gets(GetKind::Hedge), s.bytes_wasted), (1, MIB));
@@ -288,14 +291,20 @@ async fn a_part_whose_cells_a_demand_took_while_it_waited_for_its_permit_claims_
     let gate = Arc::new(Semaphore::new(0));
     up.script(hot(1, 0).device, Script::Gated(gate.clone()));
     let (e, store, budget) = demand_first(&up);
-    e.ensure(&pack.spec, &[run(0, 8)], Class::Prepare, JobId(1), Rank(0));
+    e.ensure(
+        &pack.spec,
+        &[run(0, 8)],
+        Class::Prepare,
+        ClientId(1),
+        Rank(0),
+    );
     e.until(|s| s.total_gets() == 1).await;
     // The second prepare part [4, 8) waits for the one permit the first holds.
     while budget.log.charges.lock().unwrap().len() < 2 {
         tokio::task::yield_now().await;
     }
     let tail = e
-        .wait(&pack.spec, pack.range(4 * MIB, 4 * MIB), JobId(2))
+        .wait(&pack.spec, pack.range(4 * MIB, 4 * MIB), ClientId(2))
         .await;
     assert_eq!(tail, WaitOutcome::Ready);
     gate.add_permits(1);
@@ -332,13 +341,19 @@ async fn parts_of_a_fill_lost_meanwhile_stop_and_start_nothing() {
     };
     up.script(hot(1, 0).device, Script::Fail(gone));
     let (e, _store, budget) = demand_first(&up);
-    e.ensure(&pack.spec, &[run(0, 12)], Class::Prepare, JobId(1), Rank(0));
+    e.ensure(
+        &pack.spec,
+        &[run(0, 12)],
+        Class::Prepare,
+        ClientId(1),
+        Rank(0),
+    );
     e.until(|s| s.total_gets() == 1).await;
     while budget.log.charges.lock().unwrap().len() < 2 {
         tokio::task::yield_now().await;
     }
     let last = e
-        .wait(&pack.spec, pack.range(11 * MIB, MIB), JobId(2))
+        .wait(&pack.spec, pack.range(11 * MIB, MIB), ClientId(2))
         .await;
     assert_eq!(last, WaitOutcome::Lost);
     gate.add_permits(1);
@@ -365,20 +380,30 @@ async fn prepare_settles_recheck_cells_and_refetches_a_cell_whose_eviction_finis
         .unwrap();
     mem.restore_as_recheck(1, &pack.bytes[MIB as usize..])
         .unwrap();
-    rig.engine
-        .ensure(&pack.spec, &[run(0, 1)], Class::Prepare, JobId(1), Rank(0));
+    rig.engine.ensure(
+        &pack.spec,
+        &[run(0, 1)],
+        Class::Prepare,
+        ClientId(1),
+        Rank(0),
+    );
     rig.until(|_| rig.cells(&pack)[0] == CellState::Present)
         .await;
     assert_eq!(rig.engine.stats().total_gets(), 0);
     // Cell 1 settles present too (by a waiter), then the evictor takes it.
     let out = rig
         .engine
-        .wait(&pack.spec, pack.range(MIB, MIB), JobId(1))
+        .wait(&pack.spec, pack.range(MIB, MIB), ClientId(1))
         .await;
     assert_eq!(out, WaitOutcome::Ready);
     assert!(entry.evict_cell_cas(1, EvictStep::Begin));
-    rig.engine
-        .ensure(&pack.spec, &[run(1, 1)], Class::Prepare, JobId(1), Rank(0));
+    rig.engine.ensure(
+        &pack.spec,
+        &[run(1, 1)],
+        Class::Prepare,
+        ClientId(1),
+        Rank(0),
+    );
     rig.until(|s| s.armed(TimerKind::EvictPoll) == 1).await;
     assert!(entry.evict_cell_cas(1, EvictStep::Finish));
     rig.clock.advance(50);
@@ -415,7 +440,7 @@ async fn a_recheck_cell_with_no_digest_in_the_list_is_never_served() {
         .unwrap();
     let out = rig
         .engine
-        .wait(&pack.spec, pack.range(MIB, MIB), JobId(1))
+        .wait(&pack.spec, pack.range(MIB, MIB), ClientId(1))
         .await;
     assert_eq!(out, WaitOutcome::Eio { cell: 1 });
     assert_eq!(rig.cells(&pack)[1], CellState::Bad);
@@ -428,10 +453,10 @@ async fn a_pack_beyond_u32_max_cells_is_eio_and_starts_nothing() {
     let mut spec: PackSpec = Pack::new("p", MIB, 12).spec;
     spec.size = u64::MAX;
     rig.engine
-        .ensure(&spec, &[run(0, 1)], Class::Prepare, JobId(1), Rank(0));
+        .ensure(&spec, &[run(0, 1)], Class::Prepare, ClientId(1), Rank(0));
     let out = rig
         .engine
-        .wait(&spec, ByteRange { offset: 0, len: 1 }, JobId(1))
+        .wait(&spec, ByteRange { offset: 0, len: 1 }, ClientId(1))
         .await;
     assert_eq!(out, WaitOutcome::Eio { cell: 0 });
     assert_eq!(rig.engine.stats().fills, 0);
@@ -454,7 +479,7 @@ async fn a_copy_that_404s_while_locate_still_names_it_fails_the_fill_after_one_m
     };
     rig.upstream
         .script(support::hot(1, 0).device, Script::Fail(gone));
-    let out = rig.engine.wait(&pack.spec, pack.all(), JobId(1)).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), ClientId(1)).await;
     assert_eq!(out, WaitOutcome::Eio { cell: 0 });
     let s = rig.engine.stats();
     assert_eq!((s.locates, s.total_gets(), s.fills_failed), (2, 1, 1));
@@ -482,11 +507,14 @@ async fn retries_after_a_second_relocation_back_off() {
     };
     rig.upstream.script(hot(1, 0).device, reset());
     rig.upstream.script(hot(1, 0).device, reset());
-    let (out, ()) = tokio::join!(rig.engine.wait(&pack.spec, pack.all(), JobId(1)), async {
-        rig.until(|s| s.armed(TimerKind::Backoff) == 1).await;
-        assert_eq!(rig.engine.stats().total_gets(), 2);
-        rig.clock.advance(30_000);
-    });
+    let (out, ()) = tokio::join!(
+        rig.engine.wait(&pack.spec, pack.all(), ClientId(1)),
+        async {
+            rig.until(|s| s.armed(TimerKind::Backoff) == 1).await;
+            assert_eq!(rig.engine.stats().total_gets(), 2);
+            rig.clock.advance(30_000);
+        }
+    );
     assert_eq!(out, WaitOutcome::Ready);
     let s = rig.until(|s| s.cells_published == 2).await;
     assert_eq!((s.locates, s.total_gets()), (3, 3));

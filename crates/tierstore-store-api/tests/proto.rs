@@ -9,7 +9,7 @@
 //! - a replica rejection turned into another one, or into an ack, on its way over the wire;
 //! - a missing or malformed header reported as another header, or accepted;
 //! - a crc header that is not exactly 8 lowercase hex digits;
-//! - defaults of a GET (class, job, rank) not applied, or applied to a malformed value;
+//! - defaults of a GET (class, client, rank) not applied, or applied to a malformed value;
 //! - an absent drive signal decoded as a present one;
 //! - a corrupt descriptor, free or log entry inside a commit or tomb page decoded as valid.
 
@@ -22,7 +22,7 @@
 use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tierstore_fetch_api::ids::{Class, JobId, Rank};
+use tierstore_fetch_api::ids::{Class, ClientId, Rank};
 use tierstore_fetch_api::upstream::{DriveSignals, DriveState};
 use tierstore_format::FormatError;
 use tierstore_format::descriptor::{Code, PlacedShard, ShardLoc, StripeDescriptor};
@@ -714,7 +714,7 @@ fn get_headers(generation: Option<Generation>) -> GetHeaders {
     GetHeaders {
         generation,
         class: Class::Prepare,
-        job: JobId(42),
+        client: ClientId(42),
         rank: Rank(7),
     }
 }
@@ -724,6 +724,7 @@ fn get_headers_round_trip_with_a_pinned_generation() {
     let h = get_headers(Some(generation(0xab)));
     let list = h.encode();
     assert!(list.contains(&("x-ts-class".into(), "prepare".into())));
+    assert!(list.contains(&("x-ts-client".into(), "42".into())));
     assert!(list.contains(&("x-ts-job".into(), "42".into())));
     assert!(list.contains(&("x-ts-rank".into(), "7".into())));
     assert!(list.contains(&("if-match".into(), format!("\"{}\"", generation(0xab)))));
@@ -739,14 +740,14 @@ fn get_headers_round_trip_without_a_generation() {
 }
 
 #[test]
-fn a_get_without_class_job_or_rank_is_background_job_zero_rank_zero() {
+fn a_get_without_class_client_or_rank_is_background_client_zero_rank_zero() {
     let h = GetHeaders::decode(&[]).unwrap();
     assert_eq!(
         h,
         GetHeaders {
             generation: None,
             class: Class::Background,
-            job: JobId(0),
+            client: ClientId(0),
             rank: Rank(0),
         }
     );
@@ -765,6 +766,7 @@ fn malformed_get_headers_are_named() {
         (pairs(&[("if-match", "\"zz\"")]), "if-match"),
         (pairs(&[("if-match", open)]), "if-match"),
         (pairs(&[("if-match", close)]), "if-match"),
+        (pairs(&[("x-ts-client", "-1")]), "x-ts-client"),
         (pairs(&[("x-ts-job", "-1")]), "x-ts-job"),
         (pairs(&[("x-ts-rank", "x")]), "x-ts-rank"),
     ];

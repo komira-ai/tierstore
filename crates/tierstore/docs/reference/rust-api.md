@@ -44,11 +44,11 @@ The generated messages and stubs.
 
 ## tierstore-fetch-api
 
-The interfaces of the read path on a build node, as sections 2 to 9 of `docs/design/fetch-cache-serve.md` (revision 7) state them, frozen by the interface-freeze change (section 18, row T-I), with in-tree fakes so every task of section 18 can run against them before the real implementations land.
+The interfaces of the read path on a cache node, as sections 2 to 9 of `docs/design/fetch-cache-serve.md` (revision 7) state them, frozen by the interface-freeze change (section 18, row T-I), with in-tree fakes so every task of section 18 can run against them before the real implementations land.
 
 What is here, by module:
 
-- `ids`: pack identity (`PackId = (key, pack_root)`), holders, jobs, ranks, classes, cell runs and byte ranges (section 2, 4.5).
+- `ids`: pack identity (`PackId = (key, pack_root)`), holders, clients, ranks, classes, cell runs and byte ranges (section 2, 4.5).
 - `cell`: the cell byte (low 3 bits state, bit 7 `durable`) and the transitions the state table of section 2 allows, each a CAS from a named predecessor.
 - `page`: the layout of the state page a mount maps read-only, the seals that make it read-only, and the counter regions of a mount's counter memfd (5.1).
 - `entry`: `StateView`, `ReaderCounters`, `HolderCounters` (the server's view of a holder's counter memfd), `Entry` (cells, journaled `punch`, `counts`, `touch`, `read_cell`, `fds`) and `EntryStore` (`attach`, `register_holder`, `drop_holder`, `entries`) (5.1, 5.6, 7, 8).
@@ -69,7 +69,7 @@ The retriable failure cause the mount provider reports to the jobscheduler for e
 
 ### mod `tierstore_fetch_api::budget`
 
-`Budget`: flow control of a build node against what each drive and storage node advertise (4.3). T4 implements the three levels (per drive, per storage node, client ceiling), the ladders and the demand reserve.
+`Budget`: flow control of a cache node against what each drive and storage node advertise (4.3). T4 implements the three levels (per drive, per storage node, client ceiling), the ladders and the demand reserve.
 
 ### struct `tierstore_fetch_api::budget::Charge`
 
@@ -99,7 +99,7 @@ One observation the controller learns from. The load a `LOCATE` answer gives for
 
 - `Response`: A response from `device`.
 - `Network`: Network time per MiB of a finished part from `node`: `(last byte - first byte) / size`.
-- `ClientsActive`: The jobscheduler's hint of active clients (`clients_active`; missing or older than 10 s means `N`).
+- `ClientsActive`: A scheduler's hint of active clients (`clients_active`; missing or older than 10 s means `N`).
 
 ### trait `tierstore_fetch_api::budget::Budget`
 
@@ -176,7 +176,7 @@ The future of `ManualClock::sleep_until`.
 
 ### mod `tierstore_fetch_api::engine`
 
-`Engine`: the fetch engine of a build node (section 4). One engine serves demand reads, mount Prepare and S3-front misses of large objects, on Linux and macOS. T3 implements it.
+`Engine`: the fetch engine of a cache node (section 4). One engine serves demand reads, mount Prepare and S3-front misses of large objects, on Linux and macOS. T3 implements it.
 
 ### struct `tierstore_fetch_api::engine::PackDigests`
 
@@ -205,7 +205,7 @@ What a `wait` ends with (5.4: `ok | eio(cell) | lost`).
 
 The fetch engine.
 
-- `ensure`: Asks for `runs` of the pack at `class` and `rank` for `job`: attaches to the pack's fill (single flight) and raises priority; never starts a second fill (4.1).
+- `ensure`: Asks for `runs` of the pack at `class` and `rank` for `client`: attaches to the pack's fill (single flight) and raises priority; never starts a second fill (4.1).
 - `wait`: Waits until every cell covering `range` of the pack is present, or one fails, or the fill is lost.
 
 ### mod `tierstore_fetch_api::entry`
@@ -426,20 +426,20 @@ A pack's identity: one cache entry per `PackId`.
 
 A holder of packs: a mount session or a Prepare (section 7). A mount keeps its holder id across reconnects of its protocol connection (5.1).
 
-### struct `tierstore_fetch_api::ids::JobId`
+### struct `tierstore_fetch_api::ids::ClientId`
 
-A job, for deficit round robin across jobs (4.5) and the `x-ts-job` header.
+A client of the cache, for deficit round robin across clients (4.5) and the `x-ts-client` header (the older header `x-ts-job` is read too).
 
 ### struct `tierstore_fetch_api::ids::Rank`
 
-The rank of a cell within a job (shared packs first, then tree order; 4.5, 6.1), the `x-ts-rank` header. Lower is sooner.
+The rank of a cell within a client (shared packs first, then tree order; 4.5, 6.1), the `x-ts-rank` header. Lower is sooner.
 
 ### enum `tierstore_fetch_api::ids::Class`
 
 The class of a fetch (4.5): `demand` > `prepare` > `background`. The same class travels to the drive (`x-ts-class`) so the drive's scheduler applies the same order (10.7).
 
 - `Demand`: A read that waits for the cells.
-- `Prepare`: Prepare at job assignment.
+- `Prepare`: Prepare at client assignment.
 - `Background`: Everything else: demoted Prepare parts, recheck sweeps.
 
 ### struct `tierstore_fetch_api::ids::CellRun`
@@ -677,7 +677,7 @@ A request for one part.
 - `range`: The bytes of the object wanted (inside the source's extent).
 - `generation`: `If-Match`: the fill's pinned generation (section 9).
 - `class`: `x-ts-class`.
-- `job`: `x-ts-job`.
+- `client`: `x-ts-client` (and `x-ts-job`, the older name, which carries the same value).
 - `rank`: `x-ts-rank`.
 
 ### type `tierstore_fetch_api::upstream::PartStream`
@@ -713,7 +713,7 @@ Why a locate or a part failed.
 Where the engine's bytes come from.
 
 - `locate`: The object's location (`LOCATE`, 10.6), asked once per fill and again, bypassing every negative cache, before a fill is declared lost (4.6).
-- `get`: One part: `range` of the object from `source`, with `If-Match`, class, job and rank.
+- `get`: One part: `range` of the object from `source`, with `If-Match`, class, client and rank.
 - `report`: Tells the node that served `range` from `source` what the client found.
 
 ### mod `tierstore_fetch_api::verify`
@@ -883,7 +883,7 @@ A range read of one shard (or copy) file on one of this node's drives.
 - `name`: The file.
 - `range`: The bytes of the file's data region.
 - `class`: The class.
-- `job`: The job.
+- `client`: The client.
 - `rank`: The rank.
 
 ### struct `tierstore_store_api::cold::DegradedSource`
@@ -902,7 +902,7 @@ A degraded read: the range of a block decoded from `k` other shards (10.4).
 - `range`: The bytes of the block wanted (rounded to 4 KiB by the reconstructor).
 - `sources`: The `k` shards to read, live data siblings first.
 - `class`: The class.
-- `job`: The job.
+- `client`: The client.
 - `rank`: The rank.
 
 ### struct `tierstore_store_api::cold::ColdRead`
@@ -1236,7 +1236,7 @@ A GET.
 
 - `target`: What.
 - `range`: `Range`: bytes of the file (hot, cold) or of the block (degraded).
-- `headers`: `If-Match`, class, job, rank.
+- `headers`: `If-Match`, class, client, rank.
 - `report`: `x-ts-report` about an earlier response of the same range, if any.
 
 ### trait `tierstore_store_api::peer::PeerClient`
@@ -1334,9 +1334,13 @@ The headers of the peer protocol.
 
 The fetch class of a GET.
 
+### const `tierstore_store_api::proto::header::CLIENT`
+
+The client of a GET, the key of its fair share.
+
 ### const `tierstore_store_api::proto::header::JOB`
 
-The job of a GET.
+The older name of `CLIENT`, which deployed peers send and read: a GET carries both, with the same value.
 
 ### const `tierstore_store_api::proto::header::RANK`
 
@@ -1408,6 +1412,7 @@ Why a protocol message does not decode.
 
 - `MissingHeader`: A required header is missing.
 - `BadHeader`: A header's value does not parse.
+- `ConflictingHeaders`: The two headers of a GET's client (`x-ts-client`, `x-ts-job`) name different clients.
 - `BadHex`: A hex field is not lowercase hex of whole bytes.
 - `BadQuery`: A query string is not the canonical form of the message.
 - `Format`: A binary format inside the message does not decode.
@@ -1605,7 +1610,7 @@ The fetch headers of a hot, cold or degraded GET (besides `Range`).
 
 - `generation`: `If-Match`, the fill's pinned generation.
 - `class`: `x-ts-class`.
-- `job`: `x-ts-job`.
+- `client`: `x-ts-client`, and the older `x-ts-job`, which carries the same value.
 - `rank`: `x-ts-rank`.
 
 ### struct `tierstore_store_api::proto::ResponseHeaders`
@@ -1631,7 +1636,7 @@ The sources an `x-ts-sources` value names; the empty value names none, so `decod
 
 A class of the drive's queues (10.7): `demand` > `write` > `prepare` > `background`.
 
-- `Demand`: A read a job waits for.
+- `Demand`: A read a client waits for.
 - `Write`: A shard write of destage or rebuild.
 - `Prepare`: Prepare reads, and the rebuild of a stripe with no spare shard.
 - `Background`: Scrub, GC and promote reads, non-urgent rebuild reads.
@@ -1649,7 +1654,7 @@ What a request does on the drive.
 A request to the drive.
 
 - `class`: Its class.
-- `job`: The job (`x-ts-job`), for deficit round robin.
+- `client`: The client (`x-ts-client`), for deficit round robin.
 - `rank`: The rank (`x-ts-rank`).
 - `kind`: What it does.
 
@@ -1716,7 +1721,7 @@ What the membership document says of a node's hot device or of a drive.
 The roles of a node (10.1).
 
 - `Storage`: A storage node: S3 front, peer service, hot and cold stores.
-- `Build`: A build node: cache, mount, fetch engine; no durable data.
+- `Cache`: A cache node: cache, mount, fetch engine; no durable data.
 - `Combined`: Both, in one process (the NOW profile, section 21).
 
 ### enum `tierstore_store_api::view::NodeState`
@@ -1764,7 +1769,7 @@ A node's view of the cluster.
 
 - `epoch`: The membership epoch.
 - `settings`: The cluster settings of the epoch.
-- `nodes`: The nodes of the document (storage and combined; build nodes are not listed).
+- `nodes`: The nodes of the document (storage and combined; cache nodes are not listed).
 - `drives`: The drives of the document.
 
 ### fn `tierstore_store_api::view::definitive_miss_answers`

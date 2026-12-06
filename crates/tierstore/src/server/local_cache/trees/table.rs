@@ -2,7 +2,7 @@
 //! is read here, beside the settings it makes, not among the `config_*` modules of the server,
 //! whose `mod.rs` is at the cap of a file.
 //!
-//! The table is the build node's: a file that has it and has no `[local_cache]`, or has
+//! The table is the cache node's: a file that has it and has no `[local_cache]`, or has
 //! `[hot_store]`, is refused. Each key has a range, and `ttl` may not be above `ttl_max`.
 
 use std::time::Duration;
@@ -226,18 +226,18 @@ fn trees_config(table: &TreesTable) -> Result<TreesConfig, ConfigError> {
 }
 
 /// The settings of the node's trees: those `table` asks for, or the defaults if the file has no
-/// `[trees]`. Only a build node (a cache and no `[hot_store]`) has the table.
+/// `[trees]`. Only a cache node (a cache and no `[hot_store]`) has the table.
 ///
 /// # Errors
 /// A `[trees]` in the file of another shape of node; what [`trees_config`] refuses.
 pub(in crate::server) fn check_trees(
     table: Option<&TreesTable>,
-    build_node: bool,
+    cache_node: bool,
 ) -> Result<TreesConfig, ConfigError> {
     match table {
-        Some(_) if !build_node => Err(invalid(
+        Some(_) if !cache_node => Err(invalid(
             "trees",
-            "only a build node has trees: a file with [local_cache] and [cold_store] and no [hot_store]",
+            "only a cache node has trees: a file with [local_cache] and [cold_store] and no [hot_store]",
         )),
         Some(table) => trees_config(table),
         None => Ok(TreesConfig::default()),
