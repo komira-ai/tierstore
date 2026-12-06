@@ -161,6 +161,54 @@ async fn a_put_through_makes_no_head_before_and_none_after_when_the_proxy_answer
     }
 }
 
+/// Asserts that a create-only put of a new key through a cache whose `head_before_put` is left out
+/// sends no HEAD to a proxy that runs on markers: the only requests are the proxy's one wave, the
+/// hot object's create-only write and its marker's create, with nothing before them and no request
+/// to cold, and the cache then serves the bytes it kept with no request.
+/// Catches: a proxy that tells a cache it refuses a key it holds only after the body, so that the
+/// cache sends a HEAD (the proxy's hot HEAD, marker read and cold HEAD) before every create-only
+/// put.
+#[tokio::test(start_paused = true)]
+async fn a_put_through_the_cache_over_a_marker_proxy_sends_no_head() {
+    let stores = Stores::new().await;
+    let proxy = stores.proxy().await;
+    let kept = Arc::new(Notify::new());
+    let told = Arc::clone(&kept);
+    let observer: KeepObserver = Arc::new(move || told.notify_one());
+    let dir = TestDir::under(
+        env!("CARGO_TARGET_TMPDIR"),
+        "tierstore-cache-over-marks-head",
+    );
+    let policies = vec![("img/".to_owned(), true)];
+    let mut config = CacheConfig::new(dir.path().join("cache"), 1 << 20, policies);
+    config.write_through = true;
+    config.head_before_put = None;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let upstream: Arc<dyn Backend> = proxy;
+    let opened = LocalCache::open_observed(
+        config,
+        upstream,
+        Arc::new(SystemDisk),
+        clock,
+        Some(observer),
+    );
+    let cache = opened.unwrap();
+
+    cache
+        .put_stream("img/p", Some(3), chunks(&["abc"]))
+        .await
+        .unwrap();
+    kept.notified().await;
+    let wanted = vec![
+        request("hot", Op::Put, "img/p"),
+        request("marks", Op::Put, "img/p"),
+    ];
+    assert_eq!(stores.requests(), wanted);
+
+    assert_eq!(cache.get("img/p", None).await.unwrap(), body("abc"));
+    assert_eq!(stores.requests(), wanted);
+}
+
 /// Asserts what an overwrite through a cache costs the stores behind a marks proxy, and what the
 /// cache serves after it: the plain put goes to the proxy as its plain put and the cache makes no
 /// HEAD of its own, with `head_before_put` on or off, so the requests are the proxy's own for an

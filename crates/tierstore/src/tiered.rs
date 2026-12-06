@@ -93,6 +93,8 @@ mod read;
 #[cfg(test)]
 mod restart_tests;
 #[cfg(test)]
+mod stub_tests;
+#[cfg(test)]
 mod tags_md5_tests;
 mod uploads;
 #[cfg(test)]
