@@ -113,8 +113,8 @@ async fn probe(store: &str, hot: &dyn Backend, key: &str) -> Result<(), Error> {
 /// The refusal of a hot store that does not judge `If-Match` on a DELETE, with `what` it did.
 fn ignores(store: &str, what: String) -> Error {
     Box::new(InvalidFlags(format!(
-        "the hot store {store} ignores If-Match on a DELETE: {what}, so --hot-conditional-delete \
-         must be false for it (an eviction or a delete then reads the tag before a plain DELETE)"
+        "the hot store {store} ignores If-Match on a DELETE: {what}: \
+         --hot-conditional-delete must be false for it"
     )))
 }
 

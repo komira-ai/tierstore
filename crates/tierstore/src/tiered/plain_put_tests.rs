@@ -210,12 +210,6 @@ impl Rig {
         Self::over(format, false, tune, |hot| hot).await
     }
 
-    /// A rig whose proxies wait on the timer of the runtime (see [`Timer`]) and not on the
-    /// [`Pacer`].
-    pub(super) async fn timed() -> Self {
-        Self::over(MARKS_FORMAT, true, |_| {}, |hot| hot).await
-    }
-
     /// As [`Rig::new`], over a hot tier that says it does not judge the tag of a conditional
     /// delete itself ([`FaultyBackend::without_conditional_delete`]): the proxy's plain put is the
     /// locked one of `docs/design/put-without-lock.md`, 5.3, and not the one-wave put.
@@ -228,7 +222,8 @@ impl Rig {
         Self::over_hot(format, false, true, tune, |hot| hot).await
     }
 
-    /// As [`Rig::timed`], over a hot tier as [`Rig::locked`]'s.
+    /// A rig whose proxies wait on the timer of the runtime (see [`Timer`]) and not on the
+    /// [`Pacer`], over a hot tier as [`Rig::locked`]'s.
     pub(super) async fn locked_timed() -> Self {
         Self::over_hot(MARKS_FORMAT, true, true, |_| {}, |hot| hot).await
     }

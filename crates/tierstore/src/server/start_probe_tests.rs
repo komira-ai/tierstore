@@ -19,8 +19,7 @@ const STORE: &str = "s3:hotb (http://192.0.2.10:9200)";
 type Case = (Vec<(Op, Error)>, u8, String);
 
 /// The tail of the refusal of a store that ignores `If-Match` on a DELETE.
-const MUST_BE_FALSE: &str = "so --hot-conditional-delete must be false for it (an eviction or a \
-     delete then reads the tag before a plain DELETE)";
+const MUST_BE_FALSE: &str = "--hot-conditional-delete must be false for it";
 
 /// A node's settings over the hot tier `table` of `[hot_store]` (a body of keys).
 fn cli(table: &str) -> Cli {
@@ -123,7 +122,7 @@ async fn a_store_that_ignores_if_match_refuses_the_start_and_keeps_no_object() {
     let key = probe_key_of(&hot);
     let expected = format!(
         "the hot store {STORE} ignores If-Match on a DELETE: it removed the probe object {key:?} \
-         on a DELETE whose If-Match named another tag, {MUST_BE_FALSE}"
+         on a DELETE whose If-Match named another tag: {MUST_BE_FALSE}"
     );
     assert_eq!(message, expected);
     assert_eq!(status, 2);
@@ -181,7 +180,7 @@ async fn each_answer_a_store_that_enforces_if_match_would_not_give_ends_the_star
             format!(
                 "the hot store STORE ignores If-Match on a DELETE: it answered 412 to a DELETE of \
                  the probe object KEY whose If-Match named another tag, and removed the object \
-                 all the same, {MUST_BE_FALSE}"
+                 all the same: {MUST_BE_FALSE}"
             ),
         ),
         (

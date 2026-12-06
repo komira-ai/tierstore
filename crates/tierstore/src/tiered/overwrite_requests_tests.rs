@@ -3,7 +3,7 @@
 //!
 //! Nothing waits for time. The overlapping puts run on the paused clock of the runtime, the stores
 //! delay each call by a few milliseconds of it so that the writers meet, and the waits of the
-//! proxies are timers of the same clock (`Rig::timed`).
+//! proxies are timers of the same clock (`Rig::locked_timed`).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
