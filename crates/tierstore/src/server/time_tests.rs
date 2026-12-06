@@ -1,6 +1,6 @@
 //! The calendar forms of S3.
 
-use super::time::{amz_date, http_date, iso8601, parse_http_date};
+use super::time::{amz_date, http_date, iso8601, parse_http_date, utc_seconds};
 
 /// Asserts that an HTTP date has the right weekday, month and time at the epoch, at a date of
 /// the SigV4 documentation, on a leap day of a century year, and on the day after the February
@@ -23,6 +23,15 @@ fn a_listing_time_has_milliseconds() {
     assert_eq!(iso8601(1_369_353_600_123), "2013-05-24T00:00:00.123Z");
     assert_eq!(iso8601(951_868_799_999), "2000-02-29T23:59:59.999Z");
     assert_eq!(iso8601(4_107_542_400_000), "2100-03-01T00:00:00.000Z");
+}
+
+/// Asserts that a time to the second drops the milliseconds and keeps the day and the time, on a
+/// day of this century and on the day after the February of a century year that is not a leap
+/// year.
+#[test]
+fn a_time_to_the_second_drops_the_milliseconds() {
+    assert_eq!(utc_seconds(1_797_057_015_999), "2026-12-12T06:30:15Z");
+    assert_eq!(utc_seconds(4_107_542_400_000), "2100-03-01T00:00:00Z");
 }
 
 /// Asserts that the date of a signature is right at the known times, and that two of them

@@ -145,11 +145,14 @@ pub(super) use nfs::config::DEFAULT_LISTEN as DEFAULT_NFS_LISTEN;
 pub(super) use nfs::config::NfsTable;
 #[cfg(test)]
 pub(super) use nfs::front_testing::NfsFront;
+pub(super) use nfs::helper as command_helper;
 #[cfg(any(target_os = "macos", test))]
 pub(super) use nfs::{NfsServed, NfsService};
 pub(super) use put::config::PutTable;
+pub(super) use put::config::check_prefix_list;
 #[cfg(test)]
 pub(super) use put::config::off_linux as put_off_linux;
+pub(super) use put::{PutDir, check_component};
 #[cfg(target_os = "linux")]
 pub(super) use start::StartError;
 

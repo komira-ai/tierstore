@@ -23,9 +23,10 @@ use fsevent::{Event, FsEvent, StreamFlags};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::Seen;
-use super::names::{Place, place};
+use super::names::Layout;
 
-/// The file the stream is probed with, in the root: outside `cas/b`, so the ingest passes it over.
+/// The file the stream is probed with, in the root: in no put directory (the root is none), so the
+/// ingest passes it over.
 const PROBE: &str = ".put-ingest-probe";
 
 /// The most writes of [`PROBE`] before the stream is taken as it is.
@@ -53,6 +54,8 @@ pub(super) struct Watcher {
     events: UnboundedReceiver<Event>,
     /// The root as the events name it: with its links resolved.
     root: PathBuf,
+    /// Which directories under the root are watched.
+    layout: Layout,
 }
 
 /// Writes [`PROBE`] in `root` until `events` names it (the events before it are kept in `early`),
@@ -122,11 +125,11 @@ fn stream(
 }
 
 impl Watcher {
-    /// Watches `root`.
+    /// Watches `root`, whose directories `layout` places.
     ///
     /// # Errors
     /// The root cannot be resolved, or the stream cannot be started.
-    pub(super) fn new(root: &Path) -> io::Result<Self> {
+    pub(super) fn new(root: &Path, layout: Layout) -> io::Result<Self> {
         let root = std::fs::canonicalize(root)?;
         let shown = root
             .to_str()
@@ -145,6 +148,7 @@ impl Watcher {
             _stop: stop,
             events,
             root,
+            layout,
         })
     }
 
@@ -175,8 +179,7 @@ impl Watcher {
             return;
         };
         let rel = rel.to_owned();
-        let dir = matches!(place(&rel), Place::Above(_) | Place::Job(_));
-        if event.flag.contains(StreamFlags::IS_DIR) && dir {
+        if event.flag.contains(StreamFlags::IS_DIR) && self.layout.watched(&rel) {
             seen.push(Seen::Dir(rel));
         } else {
             seen.push(Seen::Path(rel));

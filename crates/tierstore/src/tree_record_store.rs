@@ -199,7 +199,18 @@ pub async fn read_folder_record<S: ContentStore + ?Sized>(
     digest: &TreeDigest,
 ) -> Result<TreeRecord, TreeStoreError> {
     let key = tree_record_key(digest);
-    let bytes = match store.get_content(&key).await {
+    let got = store.get_content(&key).await;
+    folder_record(key, digest, got)
+}
+
+/// The record of the directory `digest` from what the get of its key `key` gave: the checks of
+/// [`read_folder_record`], shared with the lazy tree, whose source gives the bytes.
+pub(crate) fn folder_record(
+    key: String,
+    digest: &TreeDigest,
+    got: Result<Bytes, Error>,
+) -> Result<TreeRecord, TreeStoreError> {
+    let bytes = match got {
         Ok(bytes) => bytes,
         Err(Error::NotFound(_)) => return Err(TreeStoreError::Missing { key }),
         Err(source) => return Err(TreeStoreError::Store { key, source }),

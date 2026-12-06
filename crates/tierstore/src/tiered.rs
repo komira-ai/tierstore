@@ -59,6 +59,8 @@ mod marked_put;
 #[cfg(test)]
 mod marked_put_crash_tests;
 #[cfg(test)]
+mod marked_put_names_tests;
+#[cfg(test)]
 mod marked_put_rig;
 #[cfg(test)]
 mod marked_put_tests;

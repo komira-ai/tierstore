@@ -1,6 +1,6 @@
 # What tierstore is
 
-tierstore is an S3-compatible object store server that puts a small, fast tier in front of a large, slow one. Clients speak S3 to one bucket. New objects are written to the hot tier, copied to the cold tier in the background, and removed from the hot tier when it fills.
+tierstore mounts object storage as a filesystem, with caching layers in front of it. Clients speak S3 to one bucket, behind which a small, fast hot tier sits in front of a large, slow cold tier. New objects are written to the hot tier, copied to the cold tier in the background, and removed from the hot tier when it fills. A machine can also keep a cache on its own disk in front of the store; on such a machine the `fs` interface mounts trees of the objects as files (FUSE on Linux, NFS on loopback on macOS) and fetches each file the first time it is opened (see [the fs interface](configuration.md#the-fs-interface) and [tree manifests](tree-manifest.md)). It is for any workload that reads the same large objects again and again: datasets, container images, build caches.
 
 It is a binary, `tierstore`, for Linux (x86_64, arm64) and macOS (Apple silicon). hostkeeper packages exist and update it through `tierstore update-hook`; there is no Homebrew formula, apt package or container image yet.
 

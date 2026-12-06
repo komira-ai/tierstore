@@ -10,9 +10,10 @@
 //!
 //! - The body is JSON: `v` (1), `key`, `st` ([`MarkerState`]), `gone`, `dirty`, `why`
 //!   ([`MarkerWhy`], for a lock), `owner` (the id of the proxy or the leader holding a lock or a
-//!   clearing) and `nonce`, a value written afresh by every write (see the module `marks`), so that
+//!   clearing), `nonce`, a value written afresh by every write (see the module `marks`), so that
 //!   the content tag of the object, which is the version a conditional write names, is unique per
-//!   write. `why` and `owner` are left out of the body when they are not set.
+//!   write, and `put`, the write token of the object the marker names ([`Marker::put`]). `why`,
+//!   `owner` and `put` are left out of the body when they are not set.
 //! - A reader keeps what it does not know and a rewrite carries it over: a field it does not know
 //!   is kept in [`Marker::extra`] (with its value, whatever the shape, ordered by name), and an `st` or a `why` word it does not know is kept as the
 //!   text it was ([`MarkerState::Other`], [`MarkerWhy::Other`]). A later release therefore adds
@@ -161,6 +162,13 @@ pub struct Marker {
     /// is unique per write, and a writer whose answer was lost reads the marker back and tells
     /// whether the write it did not hear of is the one that is stored.
     pub nonce: String,
+    /// The write token of the object this marker names: the object of a put whose create-only
+    /// write of the marker was sent beside its object ([`Meta::write_token`](crate::Meta::write_token)).
+    /// `None` (left out of the body) for a marker that names none: one made after its object had
+    /// landed, or by any other actor. Only that create sets it; every change of the marker carries
+    /// it over, but the copier's own change to `CLEARING`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub put: Option<String>,
     /// The fields a later release adds, with their values, ordered by name: written back after
     /// the known fields.
     #[serde(flatten)]

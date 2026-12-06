@@ -1,13 +1,16 @@
 //! Streamed reads and streamed conditional replacements of the S3 backend: the checks every
 //! backend passes over the loopback S3 service, a replacement large enough to be a multipart
 //! upload, and a read whose body is held back by the store to show that its chunks are given as
-//! they arrive and not after the whole body.
+//! they arrive and not after the whole body; and the write token a digested put names, which the
+//! object keeps and a HEAD gives back.
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::{StreamExt, stream};
-use tierstore::{Backend, ByteRange, Error, PartBody, ReadBody, S3Backend};
+use tierstore::{
+    Backend, BodyDigests, ByteRange, Error, PartBody, PutClaim, PutKind, ReadBody, S3Backend,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -253,4 +256,60 @@ async fn a_tagged_streamed_put_of_more_than_one_put_is_completed_with_its_tag() 
     assert_eq!(again.await, Err(Error::AlreadyExists("k".to_owned())));
     backend.cleanups_idle().await;
     assert_eq!(s3.incomplete_uploads(), 0);
+}
+
+/// A token a put names, and its 32 hex digits.
+const TOKEN: [u8; 16] = [0xab; 16];
+const TOKEN_HEX: &str = "abababababababababababababababab";
+
+/// The digests of a put that names [`TOKEN`] and no digest.
+fn named() -> BodyDigests {
+    BodyDigests {
+        write_token: Some(TOKEN),
+        ..BodyDigests::default()
+    }
+}
+
+/// Asserts that the S3 backend says it keeps write tokens, that a create-only and a plain digested
+/// put that name one write their object with it, which a HEAD gives back as the object's write
+/// token, and that a held put, which names none, gives none.
+/// Catches: a backend that drops the token the proxy names its marker by, so the copier would
+/// never see it in hot.
+#[tokio::test]
+async fn a_digested_put_writes_the_write_token_it_names_and_a_head_gives_it_back() {
+    let (_s3, backend) = backend().await;
+    assert!(backend.keeps_write_tokens());
+    let one = || stream::iter(vec![Ok::<_, Error>(body("abc"))]).boxed();
+    let created = backend.put_stream_digested("new", Some(3), one(), PutKind::Creates, named());
+    created.await.unwrap();
+    let claim = PutClaim { tags: Vec::new() };
+    let replaced = PutKind::Replaces(&claim);
+    let plain = backend.put_stream_digested("plain", Some(3), one(), replaced, named());
+    plain.await.unwrap();
+    for key in ["new", "plain"] {
+        let head = backend.head(key).await.unwrap();
+        assert_eq!(head.write_token.as_deref(), Some(TOKEN_HEX), "{key}");
+    }
+    backend.put("held", body("abc")).await.unwrap();
+    assert_eq!(backend.head("held").await.unwrap().write_token, None);
+}
+
+/// Asserts that a digested put of more than one PUT carries, which is a multipart upload, writes
+/// its object with the write token it names, which a HEAD gives back.
+#[tokio::test]
+async fn a_digested_put_sent_as_a_multipart_upload_writes_the_token_it_names() {
+    let (_s3, backend) = backend_cut_at_a_part().await;
+    let created = backend.put_stream_digested(
+        "big",
+        Some(OVER_ONE_PUT),
+        over_one_put(None),
+        PutKind::Creates,
+        named(),
+    );
+    created.await.unwrap();
+    let head = backend.head("big").await.unwrap();
+    assert_eq!(
+        (head.size, head.write_token.as_deref()),
+        (OVER_ONE_PUT, Some(TOKEN_HEX))
+    );
 }

@@ -389,7 +389,15 @@ compiled into the program) moved below `<root>/n` (`src/mac/node.rs`):
 - the S3 front and the NFS front listen on ports of the system's choosing, since the jobs of a Mac
   share its loopback;
 - the upstream, the proxy id, the account (`owner`, `client_group`: the job's own ids) and the cache
-  budget are the check's.
+  budget are the check's;
+- the S3 front takes 16384 connections at once and keeps an idle one an hour
+  (`server.max_connections`, `server.header_timeout`; the farm's file has the defaults, 8192 and
+  60 s), so that it takes and keeps the connections the step with more than 10240 descriptors
+  holds.
+
+The check raises its own soft limit of descriptors to 32768, as far as its hard limit lets it,
+before it starts the node, which takes it over (the package's launchd job gives the node
+1,048,576).
 
 A path in the file that the check does not move fails it rather than send the node outside the
 job's directory. The config update is applied as the config hook applies one to the process on a
@@ -413,6 +421,7 @@ the node is stopped:
 | `serves after the mount came back` | as after the start | as after the start |
 | `another file system at the mount point` | a disk image attached at the mount point (tried again when tierstore's watch mounted first) | `/readyz` is not 503 `not tierstore's mount: ...` within 60 s; the mount is not back with 200 within 180 s of the image's detach |
 | `serves after the other file system left` | as after the start | as after the start |
+| `mount taken away while the node holds more than 10240 descriptors` | 10,400 idle connections to the node's S3 front, each held by the check at a descriptor numbered 10240 or more (so that its own commands start); once `/metricz`'s `process_open_fds` counts more than 10240, `umount -f`; once the mount is back, a tree prepared, mounted, read through it and released; the connections let go | a connection cannot be made (the line names the check's limit); `/metricz` does not count more than 10240 descriptors within 60 s; the mount is not back with `/readyz` 200 within 180 s; the tree is not read as after the start |
 | `stop` | `SIGTERM` | the node does not end within 210 s (launchd's `ExitTimeOut`), ends with another status than 0, or leaves something mounted at its mount point |
 | `a start whose mount cannot be made` | a second node, its files below `<root>/u` and its mount point (of the `fs` interface and the mount provider) `/private/var/empty`: a directory of root's on every Mac, outside the job's directory, which no other account may mount on and which tierstore refuses before `mount_nfs` (the mount point is not the mount user's); then 180 looks a second apart; then `SIGTERM` | the node prints no start line within 60 s (no front bound), or ends first; at a look the process the check started has ended, `/readyz` is not 503 `not mounted: /private/var/empty (<why>)` (after the first look the reason without its why also passes: a look of tierstore's watch sets it while it tries the mount), or tierstore's mount is listed there; the stop fails as `stop` does |
 
@@ -421,7 +430,11 @@ absolute) is refused or it runs as root.
 
 A release whose Mac binary cannot mount fails `start`. A release before komira-ai/tierstore#656
 fails `mount taken away`: it looked at its mount once, at its start, and answered `/readyz` 200
-with no mount. 0.3.226 and 0.3.227 fail `a start whose mount cannot be made`: they ended with
+with no mount. 0.3.230 fails `mount taken away while the node holds more than 10240 descriptors`:
+macOS starts no program with a descriptor numbered 10240 or more, and it started the commands of
+its watch itself, so with that many held it could list the mounts no more and never made its mount
+again; a release since starts them from a helper process whose descriptors are few
+(`tierstore command-helper`). 0.3.226 and 0.3.227 fail `a start whose mount cannot be made`: they ended with
 status 1 before their start line. A hand-over that leaves the mount unanswered under load until
 the kernel marks it dead fails `config update under load`, at the look that finds the mount gone
 or a read failed. Every wait is a bound on a state the check looks at once a second; no step

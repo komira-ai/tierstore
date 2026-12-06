@@ -72,7 +72,7 @@ impl NfsService {
     pub(in crate::server) fn of_process(settings: FsSettings) -> Self {
         Self {
             settings,
-            runner: Arc::new(super::mount::System),
+            runner: Arc::new(super::mount::System::of_process()),
             euid: rustix::process::geteuid().as_raw(),
             boot: BootSource::system(),
             serve: super::run::handle,
