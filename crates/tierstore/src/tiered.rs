@@ -71,6 +71,8 @@ mod marks_delete;
 mod marks_delete_failure_tests;
 #[cfg(test)]
 pub(crate) mod marks_delete_tests;
+#[cfg(test)]
+mod one_wave_put_tests;
 mod overwrite;
 #[cfg(test)]
 mod overwrite_requests_tests;
