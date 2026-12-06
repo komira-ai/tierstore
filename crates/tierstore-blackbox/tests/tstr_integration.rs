@@ -241,7 +241,11 @@ async fn start(name: &str) -> Option<Rig> {
         command.arg("--config").arg(file);
         command
     });
-    let live = Live::start(setup, command).await.unwrap();
+    let live = Live::start(setup, command).await.unwrap_or_else(|why| {
+        let log = dir.path().join("logs/tierstore.err");
+        let said = std::fs::read_to_string(&log).unwrap_or_default();
+        panic!("{why}\n{}:\n{said}", log.display())
+    });
     Some(Rig { live, dir })
 }
 
