@@ -62,7 +62,8 @@ pub(crate) struct Node {
     pub upstream: String,
     /// `trees.max_placements`, when the case sets it; the node's default otherwise.
     pub max_placements: Option<u32>,
-    /// `local_cache.write_through = true`: the node takes PUTs and sends them upstream; a bench's.
+    /// `local_cache.write_through = true`: the node takes PUTs and sends them upstream; a bench's,
+    /// and a test's that writes through the node's S3 front.
     pub write_through: bool,
     /// `local_cache.max_concurrent_fills`, when the case sets it; the node's default otherwise.
     pub max_concurrent_fills: Option<u32>,
@@ -109,7 +110,8 @@ owner        = "{uid}:{gid}"
         )
     }
 
-    /// The lines of `[local_cache]` a bench adds, each with its newline: none for a case's node.
+    /// The lines of `[local_cache]` a bench or a test adds, each with its newline: none for a case's
+    /// node.
     fn cache_tuning(&self) -> String {
         let lines = [
             self.write_through
