@@ -18,7 +18,7 @@
 //! The node keeps, for each mount, the three gauges of the last report and the three counters,
 //! each grown by what the process's total grew by since its report before, and by the whole
 //! total of a process it has not seen (or whose total went down), as `descriptors` are
-//! (`local_cache/descriptors.rs`), with the same bounds: [`PROCESSES`] processes a mount and
+//! (`local_cache/opens.rs`), with the same bounds: [`PROCESSES`] processes a mount and
 //! [`MOST_MOUNTS`] mounts. The report is advice: it reaches the cache's counts at once, on the
 //! caller's thread, and a lost one loses nothing the next carries.
 
@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
-use super::descriptors::{MOST_MOUNTS, PROCESSES};
+use super::opens::{MOST_MOUNTS, PROCESSES};
 use super::{LocalCache, locked};
 
 /// The families, each with a `# TYPE` line, written out for `docs/metrics.md`.

@@ -2,7 +2,7 @@
 
 use super::super::extents::map::ExtentMap;
 use super::super::extents::table::Object;
-use super::super::layout::{Origin, Whole, stage_dir};
+use super::super::layout::{Whole, stage_dir};
 use super::super::testing::{Rig, until};
 use super::{
     DirStamp, File, INDEX, Loaded, SAVE_EVERY_MS, Saved, decode, encode, entries_of, in_order,
@@ -21,19 +21,18 @@ fn whole(first: &str, size: u64) -> Saved {
         size,
         tag: format!("\"tag-{first}\""),
         modified: 1_790_000_000_000,
-        origin: Origin::Object,
         used: 7,
     })
 }
 
-/// An entry by extents named `hex_of(first)` of a 100-byte pack with the ranges `pairs`.
+/// An entry by extents named `hex_of(first)` of a 100-byte object with the ranges `pairs`.
 fn extents(first: &str, pairs: &[[u64; 2]]) -> Saved {
     Saved::Extents {
         hex: hex_of(first),
         object: Object {
-            key: format!("cas/l/{first}"),
+            key: format!("bucket/{first}"),
             size: 100,
-            tag: "\"pack\"".to_owned(),
+            tag: "\"obj\"".to_owned(),
             modified: 5,
         },
         map: ExtentMap::from_pairs(pairs, 100).unwrap(),
@@ -68,14 +67,14 @@ fn ignored(text: &[u8]) -> String {
 }
 
 /// Asserts that a file holds its objects and entries by extents, in order, with the stamp it was
-/// written with, the origin `span` included.
+/// written with.
 #[test]
 fn a_file_reads_back_what_was_written() {
-    let mut span = whole("bb", 9);
-    if let Saved::Whole(whole) = &mut span {
-        whole.origin = Origin::Span;
-    }
-    let entries = vec![whole("aa", 3), extents("cc", &[[0, 10], [50, 5]]), span];
+    let entries = vec![
+        whole("aa", 3),
+        extents("cc", &[[0, 10], [50, 5]]),
+        whole("bb", 9),
+    ];
     let text = encode(Some(STAMP), &entries).unwrap();
     let file = File {
         stage: Some(STAMP),
@@ -88,6 +87,68 @@ fn a_file_reads_back_what_was_written() {
         entries: Vec::new(),
     };
     assert_eq!(decode(&empty), Loaded::Read(file));
+}
+
+/// Asserts that the bytes this release writes of an object and of an entry by extents are the
+/// lines the release before it wrote (an object line leaves `origin` out), so that either release
+/// reads the other's file: the header, one line for each entry in order, and the end line.
+#[test]
+fn the_file_is_written_in_the_format_of_the_release_before() {
+    let (aa, bb) = (hex_of("aa"), hex_of("bb"));
+    let header = r#"{"format":"tierstore-cache-index","version":1,"stage":[1,2,3,4]}"#;
+    let object = format!(
+        r#"{{"whole":{{"hex":"{aa}","size":3,"tag":"\"tag-aa\"","modified":1790000000000,"seed":7}}}}"#
+    );
+    let partial = format!(
+        r#"{{"extents":{{"hex":"{bb}","key":"bucket/bb","size":100,"tag":"\"obj\"","modified":5,"extents":[[0,10],[50,5]]}}}}"#
+    );
+    let entries = vec![whole("aa", 3), extents("bb", &[[0, 10], [50, 5]])];
+    let text = encode(Some(STAMP), &entries).unwrap();
+    assert_eq!(text, file_of(&[header, &object, &partial]));
+    let Loaded::Read(file) = decode(&file_of(&[header, &object, &partial])) else {
+        panic!("not loaded");
+    };
+    assert_eq!(file.entries, entries);
+}
+
+/// Asserts that a file of objects only, as this release wrote it before it kept entries by
+/// extents again, loads whole with its objects in their order, and that an object of origin `span`
+/// (an entry that is no more kept) is passed over and is not in the index.
+#[test]
+fn a_file_of_objects_only_loads_and_an_object_of_origin_span_is_passed_over() {
+    let header = r#"{"format":"tierstore-cache-index","version":1,"stage":[1,2,3,4]}"#;
+    let line = |hex: &str, more: &str| {
+        format!(r#"{{"whole":{{"hex":"{hex}","size":3,"tag":"t","modified":2{more},"seed":4}}}}"#)
+    };
+    let (aa, bb, cc) = (hex_of("aa"), hex_of("bb"), hex_of("cc"));
+    let only = file_of(&[header, &line(&aa, ""), &line(&cc, r#","origin":"object""#)]);
+    let kept = |hex: &str| {
+        Saved::Whole(Whole {
+            hex: hex.to_owned(),
+            size: 3,
+            tag: "t".to_owned(),
+            modified: 2,
+            used: 4,
+        })
+    };
+    let Loaded::Read(file) = decode(&only) else {
+        panic!("not loaded");
+    };
+    assert_eq!(file.entries, vec![kept(&aa), kept(&cc)]);
+    assert_eq!(file.stage, Some(DirStamp(1, 2, 3, 4)));
+    let with_span = file_of(&[
+        header,
+        &line(&aa, ""),
+        &line(&bb, r#","origin":"span""#),
+        &line(&cc, ""),
+    ]);
+    let Loaded::Read(file) = decode(&with_span) else {
+        panic!("not loaded");
+    };
+    assert_eq!(file.entries, vec![kept(&aa), kept(&cc)]);
+    let index = index_of(file.entries, true);
+    assert_eq!(index.len(), 2);
+    assert!(index.get(&bb).is_none());
 }
 
 /// Asserts (T13) that a file cut short, one whose end line does not say the SHA-256 of what is
@@ -183,7 +244,6 @@ fn a_later_release_may_add_lines_and_fields() {
         size: 3,
         tag: "t".to_owned(),
         modified: 2,
-        origin: Origin::Object,
         used: 4,
     };
     assert_eq!(file.entries, vec![Saved::Whole(whole)]);

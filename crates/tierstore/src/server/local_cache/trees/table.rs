@@ -56,9 +56,6 @@ pub(in crate::server) struct TreesTable {
     /// The placements alive at once (1 to 1000000, default 1024).
     #[serde(default)]
     pub max_placements: Option<u32>,
-    /// The ranged reads of creates at once, node-wide (1 to 1024, default 8).
-    #[serde(default)]
-    pub fill_concurrency: Option<u32>,
     /// The mount provider's preparations that read and make their tree at once, node-wide (1 to
     /// 1024, default 8).
     #[serde(default)]
@@ -186,12 +183,6 @@ fn trees_config(table: &TreesTable) -> Result<TreesConfig, ConfigError> {
             table.max_placements,
             base.max_placements,
             (1, 1_000_000),
-        )?,
-        fill_concurrency: count(
-            "fill_concurrency",
-            table.fill_concurrency,
-            base.fill_concurrency,
-            (1, 1024),
         )?,
         prepare_concurrency: count(
             "prepare_concurrency",

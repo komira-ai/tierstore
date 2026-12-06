@@ -14,20 +14,19 @@
 //!   error through the mount.
 //!
 //! So the keys [`CheckUpstream`](super::CheckUpstream) answers are answered here the same way:
-//! a `locate` of the check's pack, of the list of one of its trees, or of the manifest of
+//! a `locate` of the check's pack, of the list of its tree, or of the manifest of
 //! [`WITH_SIDECAR`](super::WITH_SIDECAR) is found from memory, of the generation the cold store's
 //! client would name for the tag [`CheckUpstream`](super::CheckUpstream) gives the object (the hex
-//! of its SHA-256), with its size and one source, the whole of it; and a `locate` of the manifest
-//! key of [`WITHOUT_SIDECAR`](super::WITHOUT_SIDECAR) is a definitive miss. The cache reads a small
+//! of its SHA-256), with its size and one source, the whole of it. The cache reads a small
 //! object, and one whose tag the cold store's client does not remember, through the node's
 //! upstream, where [`CheckUpstream`](super::CheckUpstream) answers it. A part of one of the objects
 //! is its bytes over the range asked, of that generation: a part of another generation is
-//! `PreconditionFailed` naming this one, a range not within the object a transport failure, and a
-//! part of the absent manifest `NotFound`, as the cold store's client answers them. A report on
-//! any of these keys is dropped, as the cold store's client drops every report. Every other key
-//! goes to the upstream unchanged, so a job's objects are read as before; the keys are exact.
+//! `PreconditionFailed` naming this one, and a range not within the object a transport failure, as
+//! the cold store's client answers them. A report on any of these keys is dropped, as the cold
+//! store's client drops every report. Every other key goes to the upstream unchanged, so a job's
+//! objects are read as before; the keys are exact.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -99,8 +98,6 @@ impl Object {
 pub(in crate::server) struct CheckObjects {
     /// The check's objects, by key.
     objects: BTreeMap<PackKey, Object>,
-    /// The keys the check says are not there: the manifest of the tree without one.
-    absent: BTreeSet<PackKey>,
     /// The upstream.
     inner: Arc<dyn Upstream>,
 }
@@ -111,41 +108,23 @@ impl CheckObjects {
     pub(in crate::server) fn new(inner: Arc<dyn Upstream>, content: &ContentAddressed) -> Self {
         let mut objects = BTreeMap::new();
         objects.insert(PackKey(pack_key()), Object::of(Bytes::from(pack())));
-        let mut absent = BTreeSet::new();
         for tree in TREES {
             objects.insert(
                 PackKey(tree.key_in(content)),
                 Object::of(Bytes::from_static(tree.list)),
             );
-            let manifest = PackKey(tree.sidecar_key_in(content));
-            match tree.sidecar {
-                Some(bytes) => {
-                    objects.insert(manifest, Object::of(Bytes::from_static(bytes)));
-                }
-                None => {
-                    absent.insert(manifest);
-                }
-            }
+            objects.insert(
+                PackKey(tree.sidecar_key_in(content)),
+                Object::of(Bytes::from_static(tree.sidecar)),
+            );
         }
-        Self {
-            objects,
-            absent,
-            inner,
-        }
-    }
-
-    /// Whether `key` is one of the check's, there or not.
-    fn owns(&self, key: &PackKey) -> bool {
-        self.objects.contains_key(key) || self.absent.contains(key)
+        Self { objects, inner }
     }
 }
 
 #[async_trait::async_trait]
 impl Upstream for CheckObjects {
     async fn locate(&self, key: &PackKey) -> Result<Located, UpstreamError> {
-        if self.absent.contains(key) {
-            return Ok(Located::DefinitiveMiss);
-        }
         let Some(object) = self.objects.get(key) else {
             return self.inner.locate(key).await;
         };
@@ -159,12 +138,6 @@ impl Upstream for CheckObjects {
     }
 
     async fn get(&self, req: GetRequest) -> Result<PartResponse, UpstreamError> {
-        if self.absent.contains(&req.key) {
-            return Err(UpstreamError::NotFound {
-                key: req.key,
-                device: STORE,
-            });
-        }
         match self.objects.get(&req.key) {
             Some(object) => object.part(&req),
             None => self.inner.get(req).await,
@@ -172,7 +145,7 @@ impl Upstream for CheckObjects {
     }
 
     async fn report(&self, key: &PackKey, source: &Source, range: ByteRange, report: Report) {
-        if !self.owns(key) {
+        if !self.objects.contains_key(key) {
             self.inner.report(key, source, range, report).await;
         }
     }

@@ -11,7 +11,7 @@ use super::provider_fake::{FAKE_MOUNT, FAKE_SOCKET, FakeProvider, PROVIDER_ENTRY
 use super::report::{Done, Outcome, Reason};
 use super::shape::ProviderShape;
 use super::systemd_tests::fake::SystemdFake;
-use crate::server::provider::check::{TREES, WITH_SIDECAR, WITHOUT_SIDECAR};
+use crate::server::provider::check::{TREES, WITH_SIDECAR};
 
 /// The provider of [`PROVIDER_ENTRY`].
 fn shape() -> ProviderShape {
@@ -40,33 +40,25 @@ fn failed(answer: Result<String, Done>) -> (Outcome, Option<Reason>, Option<u64>
     )
 }
 
-/// The directories of the two sources, as a read names them.
+/// The directory of the source `index`, as a read names it.
 fn read(index: u32) -> String {
     format!("read {}", FakeProvider::dir_of(index).display())
 }
 
 /// The calls of a check that passes.
 fn every_call() -> Vec<String> {
-    let mut calls: Vec<String> = [
-        "Release 0",
-        "Release 1",
-        "Prepare 0",
-        "Prepare 1",
-        "Mount 0",
-        "Mount 1",
-    ]
-    .map(str::to_owned)
-    .to_vec();
-    calls.extend([read(0), read(1)]);
-    calls.extend(["Release 0", "Release 1", "Mount 0", "Mount 1"].map(str::to_owned));
+    let mut calls: Vec<String> = ["Release 0", "Prepare 0", "Mount 0"]
+        .map(str::to_owned)
+        .to_vec();
+    calls.push(read(0));
+    calls.extend(["Release 0", "Mount 0"].map(str::to_owned));
     calls
 }
 
-/// Asserts that a check releases both sources first, prepares both with their trees' lists,
-/// mounts both, reads both trees, releases both and asks for each again, in that order, and passes
-/// with a detail that names the socket and both forms of tree, leaving nothing placed. Catches a
-/// check that skips a call, reads a tree before both are mounted (so that a refusal of the second
-/// is hidden behind a read of the first), or leaves a placement behind.
+/// Asserts that a check releases its source first, prepares it with its tree's list, mounts it,
+/// reads the tree, releases it and asks for it again, in that order, and passes with a detail that
+/// names the socket and the tree, leaving nothing placed. Catches a check that skips a call, or
+/// leaves a placement behind.
 #[test]
 fn a_check_that_passes_makes_every_call_in_order_and_leaves_nothing() {
     let provider = FakeProvider::default();
@@ -75,23 +67,23 @@ fn a_check_that_passes_makes_every_call_in_order_and_leaves_nothing() {
         said,
         format!(
             "the mount provider at {FAKE_SOCKET} placed, served and released a tree with its L2 \
-             sidecar and one without an L2 sidecar"
+             sidecar"
         )
     );
     assert_eq!(provider.calls(), every_call());
     assert!(provider.placed().is_empty());
 }
 
-/// Asserts that a provider that refuses the tree without an L2 sidecar (`FAILED_PRECONDITION` at
-/// its `Mount`, as a release that places only trees with a sidecar answers) fails the check with
-/// `provider_refused`, the detail naming the call, the tree, its key, the status and the
-/// provider's reason in full, and that both sources are released before the check ends. Catches a
-/// verify that passes a release whose provider refuses every job's tree of that form.
+/// Asserts that a provider that refuses the tree because the store has no L2 sidecar of it
+/// (`FAILED_PRECONDITION` at its `Mount`, as a release that serves only trees with a sidecar
+/// answers) fails the check with `provider_refused`, the detail naming the call, the tree, its
+/// key, the status and the provider's reason in full, and that the source is released before the
+/// check ends. Catches a verify that passes a release whose provider refuses every job's tree.
 #[test]
-fn a_refusal_of_the_tree_without_a_sidecar_fails_the_check_and_releases_both() {
+fn a_refusal_of_the_tree_for_want_of_a_manifest_fails_the_check_and_releases_it() {
     let provider = FakeProvider::default();
-    let reason = format!("no tree list at {}", WITHOUT_SIDECAR.key());
-    provider.answer("Mount", 1, ProviderCode::FailedPrecondition, &reason);
+    let reason = "tree list not supported: missing_sidecar";
+    provider.answer("Mount", 0, ProviderCode::FailedPrecondition, reason);
     let (outcome, why, retry, detail) = failed(checked(&provider));
     assert_eq!(
         (outcome, why, retry),
@@ -100,24 +92,20 @@ fn a_refusal_of_the_tree_without_a_sidecar_fails_the_check_and_releases_both() {
     assert_eq!(
         detail,
         format!(
-            "the mount provider at {FAKE_SOCKET} refused Mount of the tree without an L2 sidecar \
+            "the mount provider at {FAKE_SOCKET} refused Mount of the tree with its L2 sidecar \
              ({}) with FailedPrecondition: {reason}",
-            WITHOUT_SIDECAR.key()
+            WITH_SIDECAR.key()
         )
     );
     let calls = provider.calls();
-    assert_eq!(
-        calls[calls.len() - 2..],
-        ["Release 0".to_owned(), "Release 1".to_owned()]
-    );
+    assert_eq!(calls[calls.len() - 1..], ["Release 0".to_owned()]);
     assert!(!calls.iter().any(|call| call.starts_with("read")));
     assert!(provider.placed().is_empty());
 }
 
-/// Asserts that every status but `UNAVAILABLE`, at any call of either tree, fails the check with
+/// Asserts that every status but `UNAVAILABLE`, at any call, fails the check with
 /// `provider_refused` and the status named: `INVALID_ARGUMENT` and another status at a `Prepare`,
-/// `FAILED_PRECONDITION` at the tree with a sidecar's `Mount`, and a refusal of the first
-/// `Release`. Catches a status the check takes for a pass, or for a provider that is not there.
+/// `FAILED_PRECONDITION` at the `Mount`, and a refusal of the first `Release`. Catches a status the check takes for a pass, or for a provider that is not there.
 #[test]
 fn every_other_refusal_fails_the_check_with_its_status() {
     let cases = [
@@ -127,7 +115,7 @@ fn every_other_refusal_fails_the_check_with_its_status() {
             ProviderCode::InvalidArgument,
             "InvalidArgument",
         ),
-        ("Prepare", 1, ProviderCode::Other(12), "Other(12)"),
+        ("Prepare", 0, ProviderCode::Other(12), "Other(12)"),
         (
             "Mount",
             0,
@@ -165,7 +153,7 @@ fn every_other_refusal_fails_the_check_with_its_status() {
 
 /// Asserts that a provider that does not answer, or answers `UNAVAILABLE`, defers the check with
 /// `not_ready` and the retry it is given, the detail naming the call and the provider's words; a
-/// deferral after a `Prepare` releases both sources first, one at the first `Release` prepares
+/// deferral after a `Prepare` releases the source first, one at the first `Release` prepares
 /// nothing. Catches a provider that is still binding its socket taken for a broken release, and
 /// a deferral that leaves a placement.
 #[test]
@@ -187,7 +175,7 @@ fn silence_and_unavailable_defer_the_check() {
             "the mount provider at {FAKE_SOCKET} does not answer Release yet: connection refused"
         )
     );
-    assert_eq!(provider.calls(), ["Release 0", "Release 1"]);
+    assert_eq!(provider.calls(), ["Release 0"]);
 
     let provider = FakeProvider::default();
     provider.answer("Mount", 0, ProviderCode::Unavailable, "not ready");
@@ -206,7 +194,7 @@ fn silence_and_unavailable_defer_the_check() {
     assert!(provider.placed().is_empty());
 
     let provider = FakeProvider::default();
-    provider.fail("Prepare", 1, ProviderFault::Silent("timed out".to_owned()));
+    provider.fail("Prepare", 0, ProviderFault::Silent("timed out".to_owned()));
     let (outcome, ..) = failed(checked(&provider));
     assert_eq!(outcome, Outcome::Deferred);
     assert!(provider.placed().is_empty());
@@ -225,7 +213,7 @@ fn changed(change: impl FnOnce(&mut BTreeMap<String, TreeNode>)) -> BTreeMap<Str
 /// Asserts that a tree read back wrong fails the check with `mounted_tree_wrong`, the detail
 /// naming the tree, its directory and the first path that differs, by size and never by its bytes:
 /// a file of other bytes, a path missing, one of another kind, a link to another target, a path
-/// not in the tree, and a read that fails; and that both sources are released. Catches a check
+/// not in the tree, and a read that fails; and that the source is released. Catches a check
 /// that passes a mount that serves wrong bytes, and a detail that copies a file's bytes into the
 /// log.
 #[test]
@@ -299,14 +287,14 @@ fn a_tree_read_back_wrong_fails_the_check_by_its_first_difference() {
 
 /// Asserts that a read through the mount that does not end in its bound (the mount fills a file
 /// as it is opened, slowly on a node under load) defers the check with `not_ready`, its detail
-/// naming the tree, its directory and what was waited for, and releases both sources. Catches a
+/// naming the tree, its directory and what was waited for, and releases the source. Catches a
 /// check that fails, and so rolls back, an update of a node whose mount is only slow.
 #[test]
 fn a_read_that_does_not_end_defers_the_check() {
-    let dir = FakeProvider::dir_of(1);
+    let dir = FakeProvider::dir_of(0);
     let why = "the read did not end within 30000 ms";
     let provider = FakeProvider::default();
-    provider.read_as(1, Err(ReadFault::Unread(why.to_owned())));
+    provider.read_as(0, Err(ReadFault::Unread(why.to_owned())));
     let (outcome, reason, retry, detail) = failed(checked(&provider));
     assert_eq!(
         (outcome, reason, retry),
@@ -315,7 +303,7 @@ fn a_read_that_does_not_end_defers_the_check() {
     assert_eq!(
         detail,
         format!(
-            "the tree without an L2 sidecar at {} could not be read yet: {why}",
+            "the tree with its L2 sidecar at {} could not be read yet: {why}",
             dir.display()
         )
     );
@@ -325,7 +313,7 @@ fn a_read_that_does_not_end_defers_the_check() {
 /// Asserts that a read through the mount that the system answers with an error (a handle the
 /// mount no longer knows, a permission, a path that is not there, an I/O error) fails the check at
 /// once with `mounted_tree_wrong`, not deferred: its detail names the tree, its directory, the
-/// path and what the system said, and both sources are released. The trees' objects are the
+/// path and what the system said, and the source is released. The trees' objects are the
 /// release's own, read from memory, so asking again would only meet the same answer: a Mac's
 /// update looped on such a read, deferred every few seconds, until hostkeeper's deadline. Catches
 /// a check that defers, and so holds the update for `verify_deadline_secs`, on a mount that will
@@ -339,13 +327,13 @@ fn a_read_the_system_refuses_fails_the_check_at_once_naming_the_path() {
             "the directory could not be listed: Stale NFS file handle (os error 70)",
         ),
         (
-            1,
-            "without an L2 sidecar",
+            0,
+            "with its L2 sidecar",
             "data could not be listed: Permission denied (os error 13)",
         ),
         (
-            1,
-            "without an L2 sidecar",
+            0,
+            "with its L2 sidecar",
             "data/one could not be read: Input/output error (os error 5)",
         ),
     ] {
@@ -368,7 +356,7 @@ fn a_read_the_system_refuses_fails_the_check_at_once_naming_the_path() {
 }
 
 /// Asserts that a `Mount` that answers a directory outside the provider's mount, the mount
-/// itself, or a path below it that leads out of it by `..`, fails the check with `mounted_tree_wrong` before anything is read, and releases both.
+/// itself, or a path below it that leads out of it by `..`, fails the check with `mounted_tree_wrong` before anything is read, and releases the source.
 /// Catches a check that has root read whatever directory the provider names.
 #[test]
 fn a_directory_outside_the_mount_fails_the_check_unread() {
@@ -379,7 +367,7 @@ fn a_directory_outside_the_mount_fails_the_check_unread() {
         "/run/tierstore/fs/../../etc",
     ] {
         let provider = FakeProvider::default();
-        provider.mount_at(1, dir);
+        provider.mount_at(0, dir);
         let (outcome, why, _, detail) = failed(checked(&provider));
         assert_eq!(
             (outcome, why),
@@ -388,7 +376,7 @@ fn a_directory_outside_the_mount_fails_the_check_unread() {
         assert_eq!(
             detail,
             format!(
-                "Mount of the tree without an L2 sidecar answered {dir}, which is not below the \
+                "Mount of the tree with its L2 sidecar answered {dir}, which is not below the \
                  mount {FAKE_MOUNT}"
             )
         );
@@ -398,8 +386,8 @@ fn a_directory_outside_the_mount_fails_the_check_unread() {
 }
 
 /// Asserts that a placement that outlives its release (a `Mount` after it still answers the
-/// directory) fails the check with `mounted_tree_wrong`, says so, and asks for the release of both
-/// again before it ends; and that any other answer of that `Mount` but `UNAVAILABLE` with
+/// directory) fails the check with `mounted_tree_wrong`, says so, and asks for the release again
+/// before it ends; and that any other answer of that `Mount` but `UNAVAILABLE` with
 /// `the source is not prepared here` is judged as at any call: `UNAVAILABLE` with another reason
 /// and silence defer, a refusal fails with `provider_refused`. Catches a release that leaves the
 /// placement to count against `trees.max_placements`, and a provider that dies at the last call
@@ -423,12 +411,8 @@ fn a_placement_that_outlives_its_release_fails_the_check() {
     );
     let calls = provider.calls();
     assert_eq!(
-        calls[calls.len() - 3..],
-        [
-            "Mount 0".to_owned(),
-            "Release 0".to_owned(),
-            "Release 1".to_owned()
-        ]
+        calls[calls.len() - 2..],
+        ["Mount 0".to_owned(), "Release 0".to_owned()]
     );
     let unavailable = ProviderFault::Answered {
         code: ProviderCode::Unavailable,
@@ -479,65 +463,6 @@ fn a_placement_that_outlives_its_release_fails_the_check() {
         assert_eq!((got, why), (outcome, Some(reason)));
         assert_eq!(detail, said);
         assert!(provider.placed().is_empty());
-    }
-}
-
-/// Asserts that a release of the first source that is not answered still asks for the release
-/// of the second, at the check's start and after a failure, and that the first failure is the
-/// check's answer. Catches a check that leaves the second tree placed behind a first release
-/// that failed.
-#[test]
-fn a_failed_release_of_one_source_still_releases_the_other() {
-    let provider = FakeProvider::default();
-    provider.answer("Mount", 1, ProviderCode::FailedPrecondition, "no");
-    let refusing = FirstReleaseFailsAfterPrepare { inner: &provider };
-    let (outcome, why, _, detail) = failed(check(&refusing, &shape(), 5));
-    assert_eq!(
-        (outcome, why),
-        (Outcome::Failure, Some(Reason::ProviderRefused))
-    );
-    assert!(
-        detail.contains("refused Mount of the tree without"),
-        "{detail}"
-    );
-    let calls = provider.calls();
-    assert_eq!(calls.last().map(String::as_str), Some("Release 1"));
-    assert_eq!(provider.placed(), [0]);
-}
-
-/// A provider whose `Release` of source 0 is not answered once a `Prepare` was.
-struct FirstReleaseFailsAfterPrepare<'a> {
-    inner: &'a FakeProvider,
-}
-
-impl super::ports::MountProvider for FirstReleaseFailsAfterPrepare<'_> {
-    fn prepare(
-        &self,
-        socket: &std::path::Path,
-        index: u32,
-        reference: &str,
-    ) -> Result<(), ProviderFault> {
-        self.inner.prepare(socket, index, reference)
-    }
-
-    fn mount(&self, socket: &std::path::Path, index: u32) -> Result<PathBuf, ProviderFault> {
-        self.inner.mount(socket, index)
-    }
-
-    fn release(&self, socket: &std::path::Path, index: u32) -> Result<(), ProviderFault> {
-        let prepared = self
-            .inner
-            .calls()
-            .iter()
-            .any(|call| call.starts_with("Prepare"));
-        if prepared && index == 0 {
-            return Err(ProviderFault::Silent("reset".to_owned()));
-        }
-        self.inner.release(socket, index)
-    }
-
-    fn read_tree(&self, at: TreeAt<'_>) -> Result<BTreeMap<String, TreeNode>, ReadFault> {
-        self.inner.read_tree(at)
     }
 }
 
@@ -596,7 +521,7 @@ fn a_refused_last_release_fails_the_check() {
     );
 }
 
-/// A provider that refuses a `Release` once both sources were read.
+/// A provider that refuses a `Release` once the tree was read.
 struct LastReleaseRefused<'a> {
     inner: &'a FakeProvider,
 }
@@ -700,7 +625,7 @@ fn every_call_from(front: &str) -> Vec<String> {
         .collect()
 }
 
-/// Asserts that a Mac's check (`ReadVia::NfsFront`) reads both trees from the NFS front of the node's
+/// Asserts that a Mac's check (`ReadVia::NfsFront`) reads the tree from the NFS front of the node's
 /// `fs` interface, at their paths under the mount, and never through the mount: the front its file
 /// names (`fs.nfs.listen`), or the loader's default for a file that names none, its detail saying
 /// so; that a node with no `fs` interface, and a node checked through the mount (`ReadVia::Mount`, a
@@ -733,7 +658,7 @@ fn a_mac_reads_the_trees_from_the_nfs_front_its_file_names() {
             said,
             format!(
                 "the mount provider at {FAKE_SOCKET} placed, served and released a tree with its \
-                 L2 sidecar and one without an L2 sidecar, read from the NFS front at {front}"
+                 L2 sidecar, read from the NFS front at {front}"
             )
         );
         assert_eq!(provider.calls(), every_call_from(front));
@@ -801,7 +726,7 @@ fn a_read_from_the_front_fails_at_once_or_defers_as_through_the_mount() {
 
     let provider = FakeProvider::default();
     let slow = "the NFS front at 127.0.0.1:12049 did not answer READ of data/one: timed out";
-    provider.read_as(1, Err(ReadFault::Unread(slow.to_owned())));
+    provider.read_as(0, Err(ReadFault::Unread(slow.to_owned())));
     let (outcome, reason, retry, _) = failed(check(&provider, &shape, 5));
     assert_eq!(
         (outcome, reason, retry),

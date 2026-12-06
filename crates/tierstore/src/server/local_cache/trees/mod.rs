@@ -20,8 +20,8 @@
 //!   under, and the path below the root of its tree. A key under no placement is an ordinary key.
 //! - [`TreeStore::resolve`], [`TreeStore::stat`] and [`TreeStore::list`]: what a path of a
 //!   placement is. A file resolves to a **span**, the key of a pack and an offset in it
-//!   ([`FileSpan`]): the interface then asks the cache for the range ([`LocalCache::span_of`]) and
-//!   reads the pack's own file at the offset. Nothing is copied. The answers read one directory
+//!   ([`FileSpan`]): [`TreeStore::open_file`] opens the file, and [`OpenFile::body`] reads its
+//!   bytes through the cache's read of the pack (module `fetch`). The answers read one directory
 //!   record at a time from the tree's records file; no tree of records is read whole. An image is
 //!   in memory whole and is read in place: a name is found by a binary search of its directory's
 //!   children, and nothing is read from a file.
@@ -49,20 +49,18 @@
 //! # Pins
 //!
 //! A tree pins each pack it reads files from, once however many files it has in it, as the owner
-//! `("tree", <T>)` of the cache's pin table ([`LocalCache::pin`]'s, with a mount id of the cache's
-//! own): the pins are in memory, are not in the cache's pins file, and the store takes them again
-//! when it reads the directory. A pack the cache does not hold is not pinned; [`TreeStore::pin`]
-//! pins what the cache holds now, and [`TreeStore::mark_ready`] says that every range is held.
+//! `("tree", <T>)` of the cache's pin table (module `pins`, with a mount id of the cache's own):
+//! the pins are in memory, in no file, and the store takes them again when it reads the
+//! directory. A pack the cache does not hold is not pinned.
 //!
 //! # A start, and the lock
 //!
-//! [`TreeStore::open`] reads the directory (module `start` has what it keeps). A tree that was
-//! marked ready is dropped if the cache no longer holds a range of it. A store over a cache that
+//! [`TreeStore::open`] reads the directory (module `start` has what it keeps). A store over a cache that
 //! holds no lock reads and removes nothing, refuses to create, and serves what it read. When the
 //! cache takes the lock (at a tick, or handed over by the process before it), the take reads the
 //! directory again before the cache says read-write (`LocalCache::before_read_write`), keeping
 //! the attachments and reads the store had: a request that waits for the write role (the mount's
-//! opens and reads, the provider, the fill socket) finds every placement the holder made, also
+//! opens and reads, the provider) finds every placement the holder made, also
 //! those it made after this store was opened. The loop reads it again if that read failed.
 
 mod config;

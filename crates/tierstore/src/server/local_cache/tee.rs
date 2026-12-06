@@ -82,9 +82,7 @@ use tokio::task::JoinHandle;
 use crate::{Error, Meta, Opened, ReadBody, Span, Window};
 
 use super::extents::RangeTee;
-use super::fill::{
-    Class, Ended, Filled, Flight, Launch, Plan, Reserved, Staged, Stop, not_its_name, tagged,
-};
+use super::fill::{Ended, Filled, Flight, Launch, Reserved, Staged, Stop, not_its_name, tagged};
 use super::layout::{Name, Origin, Sidecar};
 use super::metrics::{add, bump};
 use super::stream::{Verify, eager};
@@ -454,7 +452,7 @@ impl LocalCache {
             return Ok(opened);
         }
         refuse_reserved(key)?;
-        let Some(name) = inner.served_name(key) else {
+        let Some(name) = inner.cacheable(key) else {
             return inner.passed(key, span, None).await;
         };
         // A range whose first byte a partial entry holds is served from it (`extents::front`).
@@ -645,8 +643,8 @@ impl Inner {
             if flights.contains_key(&name.hex) {
                 return None;
             }
-            let permit = self.foreground_permit(Class::S3).ok()?;
-            let (mut pending, launch) = self.place(key, name, Plan::Object);
+            let permit = self.foreground_permit().ok()?;
+            let (mut pending, launch) = self.place(key, name);
             pending.streamed = true;
             let _ = flights.insert(name.hex.clone(), pending);
             (launch, permit)
@@ -657,8 +655,7 @@ impl Inner {
     }
 
     /// Runs the task that waits for the copy and keeps it: it holds the place in the table of the
-    /// fills until the copy is kept or dropped, and is what the readers that wait for the fill
-    /// (the core's requests) wait for. The permit is not its own: it goes with the copy (see
+    /// fills until the copy is kept or dropped. The permit is not its own: it goes with the copy (see
     /// [`End`]).
     fn keep_later(self: &Arc<Self>, launch: Launch, ended: oneshot::Receiver<Outcome>) {
         // Nobody follows the progress of a copy: `live` is dropped.
@@ -793,7 +790,7 @@ impl Inner {
         // The copy's place was given back just before: a fill that took it since is joined, and
         // one in the index is not started again (`join_or_start`). The copy was kept only while
         // the cache owned its directory, and a fill that finds the lock lost makes no file.
-        drop(self.join_or_start(key, name, Plan::Object, Class::S3));
+        drop(self.join_or_start(key, name));
     }
 }
 

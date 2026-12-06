@@ -8,7 +8,6 @@
 //! - `handle`: the file handle, the core's inode number and the epoch.
 //! - `fs`: the procedures, on the core. The protocol under it is the `nfsserve` crate (our fork),
 //!   which decodes the RPCs and calls one trait, `NFSFileSystem`.
-//! - `fdcache`: the open cache files of the files read lately.
 //! - `mount`: the mount and unmount commands, behind a runner a test replaces.
 //! - `helper`: the process that runs those commands for the node (`tierstore command-helper`), so
 //!   that how many descriptors the node holds never stops a command from starting.
@@ -26,7 +25,6 @@
 mod boot;
 pub(in crate::server) mod config;
 mod error;
-mod fdcache;
 mod fs;
 mod handle;
 pub(in crate::server) mod helper;

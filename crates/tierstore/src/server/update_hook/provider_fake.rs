@@ -172,7 +172,8 @@ impl FakeProvider {
     fn found(&self, call: String, dir: &Path) -> Result<BTreeMap<String, TreeNode>, ReadFault> {
         let mut state = self.state.borrow_mut();
         state.calls.push(call);
-        let index = (0..2)
+        let index = (0..)
+            .take(TREES.len())
             .find(|index| *dir == self.dir(*index))
             .ok_or_else(|| {
                 ReadFault::NotTheTree(format!("{} is no source's directory", dir.display()))

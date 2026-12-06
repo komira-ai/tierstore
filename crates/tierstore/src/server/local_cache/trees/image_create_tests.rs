@@ -3,44 +3,11 @@
 
 use bytes::Bytes;
 
-use super::files::{IMAGE, READY, placement_file, trees_dir};
+use super::files::{IMAGE, placement_file, trees_dir};
 use super::image_tests::{explicit, placed, trees_names};
 use super::testing::{Bench, built, fs_at, open_image, tree_path};
 use super::{CreateError, CreateRequest, ImageRequest, PlacementId, TreesConfig};
 use crate::{NewEntry, NewKind, TreeDigest};
-
-/// Asserts that a ready create of a new image writes the ready marker beside the image, whether the
-/// image was written by the create or staged before it.
-#[tokio::test]
-async fn a_ready_image_is_marked_ready_when_written_or_staged() {
-    let bench = Bench::new("image-ready").await;
-    bench.fill_all().await;
-    let written = bench
-        .store
-        .create_image(ImageRequest {
-            ready: true,
-            ..bench.image_request(vec![fs_at("w")])
-        })
-        .unwrap();
-    assert!(tree_path(&bench.rig, &written.tree).join(READY).is_file());
-    assert_eq!(bench.rig.cache.pinned_bytes(), 6000);
-
-    let other = Bench::new("image-ready-staged").await;
-    let bytes = other.image_bytes();
-    let staged = other.store.stage_image(bytes.clone()).unwrap();
-    let made = other
-        .store
-        .create_image(explicit(
-            TreeDigest::of(&bytes),
-            bytes,
-            vec![fs_at("s")],
-            true,
-            Some(staged),
-        ))
-        .unwrap();
-    let dir = tree_path(&other.rig, &made.tree);
-    assert!(dir.join(READY).is_file() && dir.join(IMAGE).is_file());
-}
 
 /// Asserts that an image staged ahead is renamed into place by the create of its tree when the
 /// image was opened from the same buffer: the file is the image, the staging name is gone, the
@@ -60,7 +27,6 @@ async fn a_staged_image_of_the_same_buffer_is_renamed_into_place() {
             TreeDigest::of(&bytes),
             bytes.clone(),
             vec![fs_at("s")],
-            false,
             Some(staged),
         ))
         .unwrap();
@@ -91,7 +57,6 @@ async fn a_staged_image_removed_before_its_create_is_written_by_the_create() {
             TreeDigest::of(&bytes),
             bytes.clone(),
             vec![fs_at("s")],
-            false,
             Some(staged),
         ))
         .unwrap();
@@ -118,7 +83,6 @@ async fn a_staged_image_of_another_buffer_is_removed_and_the_image_written() {
             TreeDigest::of(&bytes),
             bytes.clone(),
             vec![fs_at("s")],
-            false,
             Some(staged),
         ))
         .unwrap();
@@ -137,7 +101,6 @@ async fn a_staged_image_of_another_buffer_is_removed_and_the_image_written() {
             TreeDigest::of(&bytes),
             bytes.clone(),
             vec![fs_at("s")],
-            false,
             Some(staged),
         ))
         .unwrap();
@@ -170,7 +133,6 @@ async fn a_staged_image_that_is_not_used_removes_its_directory_when_dropped() {
             first.tree,
             bytes.clone(),
             vec![fs_at("b")],
-            false,
             Some(staged),
         ))
         .unwrap();
@@ -179,7 +141,7 @@ async fn a_staged_image_that_is_not_used_removes_its_directory_when_dropped() {
     let staged = bench.store.stage_image(bytes.clone()).unwrap();
     let refused = bench
         .store
-        .create_image(explicit(first.tree, bytes, Vec::new(), false, Some(staged)))
+        .create_image(explicit(first.tree, bytes, Vec::new(), Some(staged)))
         .unwrap_err();
     assert_eq!(refused, CreateError::NoLocation);
     assert_eq!(trees_names(&bench), vec![first.tree.to_string()]);
@@ -283,7 +245,6 @@ async fn a_records_tree_may_not_hold_an_image_tree_by_digest() {
             built: holder,
             at: vec![fs_at("holder")],
             ttl: None,
-            ready: false,
         })
         .unwrap_err();
     assert_eq!(refused, CreateError::UnknownChild(image));
@@ -317,7 +278,6 @@ async fn a_create_image_whose_directory_cannot_be_settled_is_an_io_error() {
             image: open_image(bytes),
             at: vec![fs_at("b")],
             ttl: None,
-            ready: true,
             staged: Some(staged),
         })
         .unwrap_err();

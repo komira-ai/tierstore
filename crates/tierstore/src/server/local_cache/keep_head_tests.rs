@@ -8,7 +8,7 @@ use futures::stream;
 
 use super::metrics::read;
 use super::testing::Rig;
-use crate::{Backend, Error, Op, PartBody};
+use crate::{Backend, Error, Op, PartBody, PutOutcome, TreeDigest};
 
 fn whole(text: &'static str) -> PartBody<'static> {
     let items: Vec<Result<Bytes, Error>> = vec![Ok(Bytes::from_static(text.as_bytes()))];
@@ -87,4 +87,51 @@ async fn a_create_only_put_sends_no_head_first_unless_the_upstream_needs_one() {
     );
     assert_eq!((rig.calls(Op::Put), rig.calls(Op::Head)), (2, 1));
     assert_eq!(read(&rig.cache.counters().write_exists), 1);
+}
+
+/// Asserts that a put that names its SHA-256 sends no HEAD before its body with `head_before_put`
+/// on: its upstream call refuses a key that holds other bytes and accepts one that holds the
+/// same, so the HEAD would be a round trip before each put that tells nothing. The upstream gets
+/// as many HEADs as with the setting off (the keep's), and the object is kept.
+#[tokio::test]
+async fn a_put_that_names_its_sha256_asks_the_upstream_nothing_before_its_body() {
+    let mut heads = Vec::new();
+    for on in [true, false] {
+        let rig = Rig::with("tscache-keep-head-sha256", |config| {
+            config.write_through = true;
+            config.head_before_put = Some(on);
+        });
+        let sha256 = TreeDigest::of(b"abc");
+        let made = rig
+            .cache
+            .put_stream_sha256("cas/b/named", 3, whole("abc"), sha256)
+            .await;
+        assert_eq!(
+            made.map(|put| put.outcome),
+            Ok(PutOutcome::Created),
+            "on {on}"
+        );
+        assert_eq!(rig.cache.held(), (3, 1), "on {on}");
+        heads.push(rig.calls(Op::Head));
+    }
+    assert_eq!(heads[0], heads[1]);
+}
+
+/// Asserts that a put that names its SHA-256 under a key named by other content is refused as
+/// `BadDigest` naming the key, with nothing at the upstream and nothing kept: the key says what the
+/// bytes must hash to, whatever digest the put names.
+#[tokio::test]
+async fn a_put_that_names_its_sha256_under_a_key_named_by_other_content_is_refused() {
+    let rig = Rig::with("tscache-keep-head-named", |config| {
+        config.write_through = true
+    });
+    let key = format!("cas/l/{}", TreeDigest::of(b"other"));
+    let made = rig
+        .cache
+        .put_stream_sha256(&key, 3, whole("abc"), TreeDigest::of(b"abc"))
+        .await;
+    assert_eq!(made, Err(Error::BadDigest(key.clone())));
+    assert_eq!(rig.cache.held(), (0, 0));
+    let held = rig.tamper.memory.get(&key, None).await;
+    assert_eq!(held, Err(Error::NotFound(key)));
 }

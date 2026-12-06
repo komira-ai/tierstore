@@ -14,9 +14,10 @@ use tokio::sync::oneshot;
 
 use super::{NextImage, exec_next, stop_or_next_on, take_write_role};
 use crate::server::cache_cli::{Imaging, OnSystem, serve_cache_on};
+use objstore_s3::s3::fake::FakeS3;
 use objstore_s3::{ByteRange, ObjectKey, ObjectStore as _};
 
-use crate::server::cache_cli_tests::{Node, client, kept, until_says};
+use crate::server::cache_cli_tests::{Node, client, cold_put, kept, until_says};
 use crate::server::handoff::testing::{listening, settle, socket, within};
 use crate::server::handoff::{Front, Image, Own, Want, read_handed};
 use crate::server::local_cache::testing::{Rig, wait_until};
@@ -204,7 +205,8 @@ async fn read_write_at(addr: SocketAddr) {
 /// count of kept objects to say the fill is done, then looks for the file.
 #[tokio::test]
 async fn a_cache_node_hands_its_sockets_and_lock_to_the_next_image() {
-    let node = Node::new("next-image-node");
+    let fake = FakeS3::start().await;
+    let node = Node::new("next-image-node").over(fake.endpoint());
     // No floor of free space, so that the disk of the machine cannot refuse the fill.
     let settings = node.settings("", "free_floor = 0");
     let memory = Arc::new(MemoryBackend::new());
@@ -212,6 +214,7 @@ async fn a_cache_node_hands_its_sockets_and_lock_to_the_next_image() {
         .put("cas/one", Bytes::from_static(b"one"))
         .await
         .unwrap();
+    cold_put(&fake, "cas/one", b"one").await;
     let upstream: Arc<dyn Backend> = memory;
     let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
 

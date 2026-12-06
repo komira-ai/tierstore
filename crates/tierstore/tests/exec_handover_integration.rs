@@ -21,6 +21,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use objstore_s3::s3::fake::FakeS3;
 use tierstore_testkit::dir::TestDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tierstore");
@@ -28,17 +29,52 @@ const BIN: &str = env!("CARGO_BIN_EXE_tierstore");
 /// The key file's lines: an access key id and its secret.
 const KEY: &str = "ID1\nsecret-0123456789abcdef\n";
 
-/// The file of a cache node over a memory upstream, its cache in `dir/cache`, its key file
-/// `key`, serving on a loopback port the system picks.
-fn node_file(dir: &Path, key: &Path) -> String {
+/// A loopback fake S3 on a runtime of its own: the cold store of a cache node started as a
+/// process, which is an S3 bucket and nothing else.
+struct Upstream {
+    fake: FakeS3,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Upstream {
+    fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fake = runtime.block_on(FakeS3::start());
+        Self {
+            fake,
+            _runtime: runtime,
+        }
+    }
+
+    /// The `[cold_store]` lines over this fake, with `credentials` as the key file.
+    fn cold_store(&self, credentials: &Path) -> String {
+        format!(
+            "kind = \"s3\"\nbucket = \"tier-cold\"\nendpoint = \"{}\"\ncredentials_file = {:?}\n",
+            self.fake.endpoint(),
+            credentials.display().to_string()
+        )
+    }
+}
+
+/// The lines the fake's key file holds.
+const COLD_KEY: &str = "cold-key\ncold-secret\n";
+
+/// The file of a cache node over the upstream whose `[cold_store]` lines are `cold`, its cache in
+/// `dir/cache`, its key file `key`, serving on a loopback port the system picks.
+fn node_file(dir: &Path, key: &Path, cold: &str) -> String {
     format!(
         "[[interface]]\ntype = \"s3\"\nparams = {{ addresses = [\"127.0.0.1:0\"] }}\n\n\
          [server]\nproxy_id = \"exec-handover\"\nbucket = \"b\"\naccess_key_file = \"{}\"\n\
          drain_lb_wait = \"50ms\"\n\n\
          [local_cache]\npath = \"{}\"\nbudget = \"64MiB\"\n\n\
-         [cold_store]\nkind = \"memory\"\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
+         [cold_store]\n{}\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
         key.display(),
         dir.join("cache").display(),
+        cold,
     )
 }
 
@@ -90,8 +126,16 @@ fn a_cache_node_sent_sigusr2_serves_again_from_the_same_pid() {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
+    let upstream = Upstream::start();
+    let credentials = dir.path().join("cold.credentials");
+    std::fs::write(&credentials, COLD_KEY).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let config = dir.path().join("node.toml");
-    std::fs::write(&config, node_file(dir.path(), &key)).unwrap();
+    let cold = upstream.cold_store(&credentials);
+    std::fs::write(&config, node_file(dir.path(), &key, &cold)).unwrap();
     let mut child = Command::new(BIN)
         .arg("--config")
         .arg(&config)
@@ -245,7 +289,10 @@ fn a_launchd_job_keeps_its_pid_and_is_not_restarted_across_the_exec() {
     sudo_ok("/bin/cp", &[BIN, &binary]);
     sudo_ok("/bin/chmod", &["0755", &binary]);
     let key = scratch.file("key", KEY, "0600");
-    let config = scratch.file("node.toml", &node_file(&dir, &key), "0644");
+    let upstream = Upstream::start();
+    let credentials = scratch.file("cold.credentials", COLD_KEY, "0600");
+    let cold = upstream.cold_store(&credentials);
+    let config = scratch.file("node.toml", &node_file(&dir, &key, &cold), "0644");
 
     let label = format!("tierstore-exec-launchd-{pid}");
     let out = dir.join("log/out.log");

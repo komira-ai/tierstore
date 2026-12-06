@@ -6,9 +6,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use super::Provider;
-use super::testing::{READ_ONLY, Rig, settings, source};
+use super::testing::{READ_ONLY, Rig, read_path, settings, source};
 use crate::server::local_cache::Tick;
-use crate::server::local_cache::testing::{age, pattern, until};
+use crate::server::local_cache::testing::{age, pattern};
 use crate::server::local_cache::trees::testing::Bench;
 use crate::server::lock::Received;
 use crate::{Backend as _, Op};
@@ -58,20 +58,16 @@ impl Drop for Unlisted {
 /// Asserts that a successor whose cache opened read-only beside a predecessor holding many
 /// objects, and was handed the lock when the predecessor's writes ended, takes the write role
 /// without reading again a directory of objects its open read (none can be listed after the open,
-/// and every object is still held), and then answers a `Prepare` and a `Mount` of a source whose
-/// tree's files are already in the cache, reading none of them from the upstream again. It would
-/// catch a take that reads every sidecar of the cache before the successor serves the mount
-/// provider, the window of a hand-over as long as the cache is large.
+/// and every object is still held), and then answers a `Prepare` and a `Mount` of a source,
+/// reading no byte of the tree's pack from the upstream. It would catch a take that reads every
+/// sidecar of the cache before the successor serves the mount provider, the window of a hand-over
+/// as long as the cache is large.
 #[tokio::test]
 async fn a_successor_over_a_cache_of_many_objects_mounts_without_reading_them_again() {
     let rig = Rig::new("prov-handed-many").await;
     let _ = rig.mounted("js.0", 0).await;
-    rig.filled().await;
     let cache = &rig.bench.rig;
-    // The pack's three files are the whole pack: once they are read it is an object of `obj/`,
-    // moved there by the fill, which changes no directory after the open below.
     let pack = rig.bench.pack.key.clone();
-    until("the pack was moved into obj/", || cache.has_file(&pack)).await;
     for n in 0..MANY {
         let key = format!("cas/b/object-{n}");
         cache.put(&key, &pattern(16)).await;
@@ -82,7 +78,8 @@ async fn a_successor_over_a_cache_of_many_objects_mounts_without_reading_them_ag
     age(&root);
     cache.clock.set(LATER_MS);
     let successor = cache.locked();
-    let provider = Provider::with(
+    let _read_path = read_path(&successor, "prov-handed-served");
+    let provider = Provider::over(
         Bench::reopen(successor.clone()),
         successor.clone(),
         settings(),
@@ -108,7 +105,7 @@ async fn a_successor_over_a_cache_of_many_objects_mounts_without_reading_them_ag
     assert_eq!(
         cache.calls_on(Op::Get, &pack),
         gets,
-        "a file read from the upstream"
+        "a byte of the pack read from the upstream"
     );
     drop(unlisted);
 }

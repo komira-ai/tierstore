@@ -25,7 +25,6 @@ use tsfuse::abi::{InitConfig, InitFlags, Negotiated};
 use tsfuse::mount::{Mount, MountOptions, Mounter};
 use tsfuse::{DevFd, Fs, Handover, ReplyConfig, Session};
 
-use super::backing::{self, BackingId, Guard, Saved};
 use super::config::FsSettings;
 use super::core::Core;
 use super::init_record::Outcome;
@@ -102,21 +101,6 @@ fn attach(device: &OwnedFd, negotiated: Negotiated, readers: NonZeroUsize) -> io
     Ok(session)
 }
 
-/// Where an earlier release answered the connection's `INIT` with passthrough, has the core answer
-/// the opens of the blobs of `saved` with the backing ids that release registered (`backing.rs`);
-/// `None` leaves the core as it is.
-fn adopt_backing(
-    core: &Arc<Core>,
-    settings: &FsSettings,
-    outcome: &Outcome,
-    saved: Option<&[Saved]>,
-) {
-    if let (Some(saved), true) = (saved, outcome.flags.contains(InitFlags::PASSTHROUGH)) {
-        let wrap = |id| -> Guard { Arc::new(BackingId(id)) };
-        core.adopt_backing(&settings.runtime_dir.join(backing::FILE), saved, &wrap);
-    }
-}
-
 impl Serving {
     /// Mounts at `fs.mountpoint` and runs the handshake with the kernel; the readers start.
     ///
@@ -158,10 +142,7 @@ impl Serving {
         )
     }
 
-    /// Serves the connection of `device`, which the kernel set up with `outcome`. Where an earlier
-    /// release answered the connection's `INIT` with passthrough, the core answers the opens of the
-    /// blobs of `saved` with the backing ids that release registered (`backing.rs`); `None` leaves
-    /// the core as it is (it already has them, if there are any). With
+    /// Serves the connection of `device`, which the kernel set up with `outcome`. With
     /// `resend`, where the connection can, the kernel is asked to send again the requests the
     /// process before read and did not answer: before the first reader starts, since the kernel
     /// puts back every request that is being processed, those the new readers have taken too.
@@ -173,11 +154,10 @@ impl Serving {
         settings: &FsSettings,
         device: OwnedFd,
         outcome: Outcome,
-        (saved, resend): (Option<&[Saved]>, bool),
+        resend: bool,
     ) -> io::Result<Self> {
         let negotiated = outcome.negotiated();
         let session = attach(&device, negotiated, readers(settings))?;
-        adopt_backing(core, settings, &outcome, saved);
         let resend_failed = resend
             && outcome.flags.contains(InitFlags::HAS_RESEND)
             && match session.resend() {
@@ -213,9 +193,7 @@ impl Serving {
         settings: &FsSettings,
         device: OwnedFd,
         outcome: Outcome,
-        saved: &[Saved],
     ) -> io::Result<Self> {
-        adopt_backing(core, settings, &outcome, Some(saved));
         Ok(Self {
             readers: None,
             fs: Arc::new(

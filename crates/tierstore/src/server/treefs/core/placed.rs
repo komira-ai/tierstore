@@ -7,8 +7,8 @@
 //! root of its placement's tree: the tree store holds the placement for this mount, and the core
 //! reads the tree whole (`image`, or `flat` for a tree that is not a version 2 list), numbers
 //! it under the placement's key in the table of tree numbers
-//! and attaches it as a lookup attaches a tree of `trees/`: implicitly, until it is idle for
-//! `fs.tree_idle_secs`, when the hold of the tree store is given back (`unplace`). A path that a
+//! and attaches it implicitly (`core/implicit.rs`), until it is idle for `fs.tree_idle_secs`,
+//! when the hold of the tree store is given back (`unplace`). A path that a
 //! location is below is a directory the mount passes through, of mode 0711 as the root is, which
 //! nobody lists. Anything else is `ENOENT`. Every answer of the namespace is given with a timeout
 //! of zero, so a placement that is released stops resolving at the next lookup.
@@ -16,86 +16,48 @@
 //! A tree is numbered under its placement and location, not its digest: one tree placed at two
 //! locations, by two placements or by one, is two trees of the mount, so no directory has two
 //! paths. The key is the placement's sixteen bytes of id, the eight bytes [`PLACED`], and the first
-//! eight bytes of the SHA-256 of the location's path; a digest of a tree of manifests has those
-//! eight bytes in that place with a chance of one in 2^64. A process that reads the tree again
-//! finds the location among the placement's by the hash. A directory above the locations is numbered by the hash of its path
+//! eight bytes of the SHA-256 of the location's path. A process that reads the tree again finds
+//! the location among the placement's by the hash. A key of the table of tree numbers that is not
+//! of that shape is a digest a release before this one attached: it names a tree that is not
+//! read ([`Core::read_tree`]). A directory above the locations is numbered by the hash of its path
 //! (`ino::placed_dir`); a process that took the mount over and does not know the path of such a
 //! number asks the tree store for the paths of the locations (`mounted`) and finds it there.
 //!
-//! A file of a placed tree is a span of a cached pack: an open asks the node's cache for the span
-//! (`span`), which fills it if the cache does not hold it, and reads the pack's own file at the
-//! span's offset. It is never answered with a backing id an earlier release registered
-//! (`backing.rs`), since the kernel would map the whole pack onto the file, and the core pins nothing for it: the tree store pins the packs of its trees.
+//! A file of a placed tree is read through the tree's session of the read path, when it has one
+//! (`core/served.rs`): the core asks the node's cache for no span, and pins nothing; the tree
+//! store pins the packs of its trees.
 
-use std::fs::File;
 use std::io::ErrorKind;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 
 use crate::server::local_cache::trees::{FlatKind, FlatTree, Location, image_path};
-use crate::tree_manifest::{
-    BlobSource, EntryKind, MAX_MANIFEST_BYTES, TreeDigest, TreeEntry, TreeError, flatten_in_waves,
-};
+use crate::tree_manifest::{BlobSource, EntryKind, TreeDigest, TreeEntry};
 
-use super::super::fills::{AskError, Place, PlacedTree, Report, Until};
+use super::super::fills::{AskError, Place, PlacedTree, Report};
 use super::super::ino;
 use super::super::tree::Tree;
-use super::fetched::{Fetched, TreeAsked};
 use super::loaded::Loaded;
+#[cfg(test)]
+use super::locked;
 use super::said::Failing;
 use super::{Core, Errno, Looked};
-use crate::server::local_cache::{FILL_SOCKET_CONCURRENCY, is_list, manifest_path};
 use crate::tree_image_list::ImageFileError;
 
 /// The bytes 16 to 24 of the key a placement's tree at a location is numbered under; the first
 /// sixteen are the placement's id, the last eight the start of the SHA-256 of the location's path.
 const PLACED: &[u8; 8] = b"tsplaced";
 
-/// The answer of the node's cache for an object the upstream does not have.
-const ABSENT: &str = "upstream 404";
-
-/// Why the read of a tree's manifests stopped at its root: the root is a tree list, which is read
-/// as one ([`Core::read_tree`]).
-const LIST: &str = "the root is a tree list";
-
-/// The longest one read of a tree's manifests may take, every manifest it fills through the
-/// cache together. A job agent gives up on a lookup of `trees/<digest>` 60 s after it asked, and
-/// that time includes the wait for one of the agent's few lookup threads; a lookup that needed
-/// longer was never answered in time, and it kept the agent's thread in the kernel until it ended,
-/// so the lookups behind it timed out too. Half of that bound is the read's, so the lookup is
-/// answered, `EIO` at worst, while the agent still waits for it. It bounds every read of a tree's
-/// manifests: a lookup's, an attach's, and a start's that makes the attachments again.
-pub(in crate::server::treefs) const TREE_READ: Duration = Duration::from_secs(30);
-
 /// The most entries a tree of the mount may have: what the index of an inode number counts.
 const MOST_ENTRIES: usize = 1 << 24;
-
-/// The most manifests of a tree one read fetches at once, each level of the tree before the next
-/// (`tree_manifest/waves.rs`): as many fills as the file system's fill pool runs at once by default, so
-/// that a read of a tree whose manifests the cache does not hold costs a round trip for each level
-/// of the tree and not one for each directory, where the node did not fill them first
-/// (`fill-tree`, [`Core::read_tree`]).
-const MANIFESTS_AT_ONCE: usize = FILL_SOCKET_CONCURRENCY;
-
-/// The bytes of the manifest file at `path`, at most [`MAX_MANIFEST_BYTES`] and one more byte, so
-/// that a larger file is refused by its size and not read whole.
-pub(super) fn read_manifest(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
-    let mut bytes = Vec::new();
-    let _ = File::open(path)?
-        .take(MAX_MANIFEST_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
 
 /// Why a tree was not read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::server::treefs) enum Unread {
-    /// There is no such tree: the upstream does not have the root manifest, or the placement has
-    /// ended; why, in words.
+    /// There is no such tree: the placement has ended; why, in words.
     Gone(String),
     /// The tree cannot be read now: why.
     Failed(String),
@@ -130,7 +92,7 @@ pub(in crate::server::treefs) fn key_of(id: &str, path: &str) -> Option<TreeDige
 }
 
 /// The id of the placement whose tree at a location `digest` is the key of, and the hash of the
-/// location's path; none for a tree of manifests.
+/// location's path; none for a key that is not a placement's.
 pub(in crate::server::treefs) fn placement_of(digest: &TreeDigest) -> Option<(String, [u8; 8])> {
     let bytes = digest.as_bytes();
     let mut hash = [0_u8; 8];
@@ -217,145 +179,58 @@ fn tree_of(flat: &FlatTree, path: String) -> Result<Tree, String> {
 }
 
 impl Core {
-    /// Reads the tree `digest`: a placement's from the node's tree store, whole (an image from
-    /// the tree's directory in the cache directory, which the placement this mount holds keeps
-    /// there); any other's from its manifests, fetched through the cache where the cache
-    /// does not hold them, a level of the tree at a time and up to [`MANIFESTS_AT_ONCE`] at once,
-    /// all of them by [`TREE_READ`] after the read began, and flattened. The manifests it fetches
-    /// are counted in `fetched`, which the caller makes for this read alone, and reported to the
-    /// node (`fetched`, then `levels`) when the read ends.
+    /// Reads the tree `digest`, the key of a placement's tree at a location, from the node's tree
+    /// store, whole: an image from the tree's directory in the cache directory, which the
+    /// placement this mount holds keeps there, or a flattened tree.
     ///
-    /// A tree whose root manifest the cache does not hold is new, and so are the manifests of the
-    /// chain of directories that changed below it, which a level at a time would cost a round
-    /// trip of the cache each: the node is first asked to fill them itself (`fill-tree`), going
-    /// down the tree in the cache and answering once. Whatever it answers, the tree is then read as
-    /// above, so a manifest the node did not fill (it failed)
-    /// is filled by the read itself, and fails the read in the words it did before.
+    /// A key that is not a placement's is a tree a release before this one attached by its digest,
+    /// whose number the table of tree numbers still holds: it is not read, and the request that
+    /// named it is answered `EIO`.
     ///
-    /// A read of manifests that flattens takes one of
-    /// [`MOST_TREE_READS`](super::bounded::MOST_TREE_READS) permits, after the root is filled and
-    /// found not to be a tree list, and holds it until the manifests are flattened (the part that
-    /// holds them and the entries in memory). It waits for a permit as long as it takes and is
-    /// never refused for want of one; the wait is part of the read's one bound of [`TREE_READ`],
-    /// which a fill of a manifest after it is given what is left of (a manifest the cache holds
-    /// is read whatever the time).
-    ///
-    /// A root whose file begins as a version 2 tree list is that list, the whole tree: the read
-    /// stops at it, with no manifest read, and the tree is the list, mapped from the cache's file
-    /// of the object and walked for its shape, not hashed again (the fill checked it against the
-    /// digest), under `fs.tree_list_ram_bytes` as a placement's list is ([`Core::image_of`]). The
-    /// fill of a tree stops at such a root, so the list costs the one fill of it. A list below the root is read as a manifest, and refused.
-    pub(in crate::server::treefs) fn read_tree(
-        &self,
-        digest: &TreeDigest,
-        fetched: &Fetched,
-    ) -> Result<Tree, Unread> {
-        if let Some((id, hash)) = placement_of(digest) {
-            let gone = || Unread::Gone(format!("no placement {id} at that location"));
-            let placed = match self.fills.image(&id) {
-                Ok(placed) => placed,
-                Err(answer) if answer == "none" => return Err(gone()),
-                Err(answer) => return Err(Unread::Failed(answer)),
-            };
-            let paths = match &placed {
-                PlacedTree::Image { paths, .. } => paths,
-                PlacedTree::Flat(flat) => &flat.paths,
-            };
-            let path = paths.iter().find(|path| path_hash(path) == hash);
-            let path = path.cloned().ok_or_else(gone)?;
-            return match placed {
-                PlacedTree::Image { tree, .. } => self.image_of(&tree, path),
-                PlacedTree::Flat(flat) => tree_of(&flat, path).map_err(Unread::Failed),
-            };
-        }
-        let until = Until {
-            clock: &*self.settings.clock,
-            end_ms: self
-                .now()
-                .saturating_add(u64::try_from(TREE_READ.as_millis()).unwrap_or(u64::MAX)),
-        };
-        let root = manifest_path(&self.settings.cache_path, &digest.to_string());
-        if std::fs::metadata(&root).is_err() {
-            let start = self.now();
-            let answer = self.fills.fill_tree(digest, until);
-            let ms = self.now().saturating_sub(start);
-            fetched.asked_tree(TreeAsked { answer, ms });
-        }
-        // A list holds no manifests in memory: no permit.
-        if is_list(&root).unwrap_or(false) {
-            fetched.listed();
-            self.report_fetched(fetched);
-            return self.list_of(digest, &root, None, |why: ImageFileError| {
-                Unread::Failed(format!("the tree list {digest}: {why}"))
-            });
-        }
-        // The permit is held until the manifests are flattened (the read holds them and the
-        // entries only until then); the wait for it is part of the read's one bound, `until`.
-        let permit = self.tree_reads.enter();
-        // Whether the root is a tree list, which the read of the root finds and then stops at.
-        let list = AtomicBool::new(false);
-        // The root's bytes, or none for a root that is a tree list.
-        let read = |path: &std::path::Path, level: usize| -> std::io::Result<Option<Vec<u8>>> {
-            if level == 0 && is_list(path)? {
-                list.store(true, Ordering::Release);
-                return Ok(None);
+    /// # Errors
+    /// [`Unread::Gone`] for a placement that has ended, [`Unread::Failed`] for a tree that cannot
+    /// be read now, and for a key that is not a placement's.
+    pub(in crate::server::treefs) fn read_tree(&self, digest: &TreeDigest) -> Result<Tree, Unread> {
+        let Some((id, hash)) = placement_of(digest) else {
+            #[cfg(test)]
+            if let Some(read) = locked(&self.hooks.read).as_ref() {
+                return read(self, digest);
             }
-            read_manifest(path).map(Some)
+            return Err(Unread::Failed(format!(
+                "the tree {digest} was attached by its digest, which this release does not serve"
+            )));
         };
-        let fetch_one = |wanted: &TreeDigest, level: usize| -> Result<Vec<u8>, String> {
-            let hex = wanted.to_string();
-            let path = manifest_path(&self.settings.cache_path, &hex);
-            if let Ok(bytes) = read(&path, level) {
-                let Some(bytes) = bytes else {
-                    fetched.listed();
-                    return Err(LIST.to_owned());
-                };
-                fetched.cached(level);
-                return Ok(bytes);
-            }
-            let again = |()| read(&path, level).map_err(|error| error.to_string());
-            let start = self.now();
-            let filled = self.fills.fill_manifest(&hex, until);
-            let ms = self.now().saturating_sub(start);
-            let had = filled.and_then(again);
-            fetched.filled(level, ms, had.is_ok());
-            had?.ok_or_else(|| LIST.to_owned())
+        let gone = || Unread::Gone(format!("no placement {id} at that location"));
+        let placed = match self.fills.image(&id) {
+            Ok(placed) => placed,
+            Err(answer) if answer == "none" => return Err(gone()),
+            Err(answer) => return Err(Unread::Failed(answer)),
         };
-        // Each fetch marks its end, for the split of an attach of a run (`core/runs.rs`).
-        let fetch = |wanted: &TreeDigest, level: usize| {
-            let got = fetch_one(wanted, level);
-            fetched.fetched_at(self.now());
-            got
+        let paths = match &placed {
+            PlacedTree::Image { paths, .. } => paths,
+            PlacedTree::Flat(flat) => &flat.paths,
         };
-        let flattened = flatten_in_waves(digest, MANIFESTS_AT_ONCE, fetch);
-        #[cfg(test)]
-        if let Some(hook) = super::locked(&self.hooks.flattened).as_ref() {
-            hook(self);
+        let path = paths.iter().find(|path| path_hash(path) == hash);
+        let path = path.cloned().ok_or_else(gone)?;
+        match placed {
+            PlacedTree::Image { tree, .. } => self.image_of(&tree, path),
+            PlacedTree::Flat(flat) => tree_of(&flat, path).map_err(Unread::Failed),
         }
-        drop(permit);
-        self.report_fetched(fetched);
-        if list.load(Ordering::Acquire) {
-            let failed =
-                |why: ImageFileError| Unread::Failed(format!("the tree list {digest}: {why}"));
-            return self.list_of(digest, &root, None, failed);
-        }
-        flattened.map(Tree::new).map_err(|why| {
-            let gone = matches!(
-                &why,
-                TreeError::Fetch { digest: missing, reason } if missing == digest && reason == ABSENT
-            );
-            if gone {
-                Unread::Gone(why.to_string())
-            } else {
-                Unread::Failed(why.to_string())
-            }
-        })
     }
 
-    /// Tells the node what a read fetched and the levels it went down.
-    fn report_fetched(&self, fetched: &Fetched) {
-        self.fills.report(Report::Fetched(fetched.counts()));
-        self.fills.report(Report::Levels(fetched.levels()));
+    /// The tree with no location that is the version 2 tree list `tree` in the file `file`: what
+    /// the tests' read of a tree of manifests whose root is a list makes (`testing::read_manifests`).
+    ///
+    /// # Errors
+    /// [`Unread::Failed`] for a list that cannot be mapped.
+    #[cfg(test)]
+    pub(in crate::server::treefs) fn list_tree(
+        &self,
+        tree: &TreeDigest,
+        file: &std::path::Path,
+    ) -> Result<Tree, Unread> {
+        let failed = |why: ImageFileError| Unread::Failed(format!("the tree list {tree}: {why}"));
+        self.list_of(tree, file, None, failed)
     }
 
     /// The tree at the fs location `path` that is the image of the tree `tree`: the list in
@@ -381,8 +256,8 @@ impl Core {
     }
 
     /// The tree that is the version 2 tree list `tree` in the file `file`, at the fs `location`
-    /// of a placement, or none for a tree of `trees/`: the list in memory already, else mapped
-    /// from the file and walked for its shape. Room is made under `fs.tree_list_ram_bytes` first,
+    /// of a placement, or none for the tests' trees that have none: the list in memory already,
+    /// else mapped from the file and walked for its shape. Room is made under `fs.tree_list_ram_bytes` first,
     /// as [`Core::image_of`] says; a list that cannot be opened is `failed`, in its words.
     fn list_of(
         &self,
@@ -468,11 +343,11 @@ impl Core {
     }
 
     /// Makes the node's hold of the placement whose tree at `path` has the key `key` agree with
-    /// the attachment, under the lock of the key's pins, which an idle detach gives holds back
+    /// the attachment, under the lock of the key's set, which an idle detach gives holds back
     /// under (`Core::free_tree`): held again if the tree is attached (a detach between the
     /// lookup's `place` and its attach gave it back), given back if it is not (the lookup failed,
     /// or the tree went idle since). The `place` is made under the lock of the placement, as an
-    /// `unplace` is (`core/pins.rs`). The lookups of other paths do not wait for it. A settling
+    /// `unplace` is (`core/places.rs`). The lookups of other paths do not wait for it. A settling
     /// in progress is waited for by `Core::hold`, and none is made after it: the successor
     /// settles the holds.
     fn settle_hold(&self, key: &TreeDigest, path: &str) {
@@ -480,11 +355,11 @@ impl Core {
         if self.is_held() {
             return;
         }
-        let _settling = self.pins.unpin(key);
+        let _settling = self.places.settling(key);
         let number = self.table.find(key);
         let attached = number.is_some_and(|n| self.attached(n));
         if attached {
-            let _placing = self.pins.placement(key);
+            let _placing = self.places.placement(key);
             let _ = self
                 .settled()
                 .map(|()| self.fills.place(&self.settings.mount_id, path));
@@ -537,8 +412,9 @@ impl Core {
         found.ok_or(Errno::NoEnt)
     }
 
-    /// The inode of the directory that holds the root of `tree`: `trees/` for a tree of manifests;
-    /// for a placed tree, the directory above its location, or the mount's root.
+    /// The inode of the directory that holds the root of `tree`: for a placed tree, the directory
+    /// above its location, or the mount's root; `trees/` for a tree with no location, which no
+    /// tree of the mount has.
     pub(in crate::server::treefs) fn root_parent(&self, tree: &Tree) -> u64 {
         let Some(location) = tree.location() else {
             return ino::TREES;
@@ -563,29 +439,22 @@ impl Core {
     }
 
     /// Gives back the hold of the node's tree store on the placement whose tree at a location has
-    /// the key `digest`, unless the tree of another of its locations is attached still; a tree of
-    /// manifests is unpinned instead. The look at the other locations and the `unplace` are made
-    /// under the lock of the placement (`core/pins.rs`).
+    /// the key `digest`, unless the tree of another of its locations is attached still; a key that
+    /// is no placement's has no hold. The look at the other locations and the `unplace` are made
+    /// under the lock of the placement (`core/places.rs`).
     pub(in crate::server::treefs) fn let_go(&self, digest: &TreeDigest) {
-        match placement_of(digest) {
-            Some((id, _)) => {
-                let _unplacing = self.pins.unplace(digest);
-                let trees = self.state().attachments.trees();
-                let held = trees
-                    .iter()
-                    .any(|other| placement_of(other).is_some_and(|(other, _)| other == id));
-                if !held {
-                    let _ = self
-                        .settled()
-                        .map(|()| self.fills.unplace(&self.settings.mount_id, &id));
-                }
-            }
-            None => {
-                let _ = self.settled().and_then(|()| {
-                    self.fills
-                        .unpin(&self.settings.mount_id, &digest.to_string())
-                });
-            }
+        let Some((id, _)) = placement_of(digest) else {
+            return;
+        };
+        let _unplacing = self.places.unplace(digest);
+        let trees = self.state().attachments.trees();
+        let held = trees
+            .iter()
+            .any(|other| placement_of(other).is_some_and(|(other, _)| other == id));
+        if !held {
+            let _ = self
+                .settled()
+                .map(|()| self.fills.unplace(&self.settings.mount_id, &id));
         }
     }
 }
@@ -616,11 +485,3 @@ mod image_tests;
 #[cfg(test)]
 #[path = "placed_release_tests.rs"]
 mod release_tests;
-
-#[cfg(test)]
-#[path = "tree_read_tests.rs"]
-mod tree_read_tests;
-
-#[cfg(test)]
-#[path = "tree_fill_tests.rs"]
-mod tree_fill_tests;

@@ -3,10 +3,10 @@
 //! and `tierstore_prepare_step_seconds{step}`, each step of it ([`Step`]).
 //!
 //! A preparation waits for a turn of the node's (`turn`), reads the tree's L2 sidecar
-//! (`sidecar`), reads the tree's list when the sidecar is not there (`list`), checks what it read
-//! and walks the tree it names (`parse`), and places the tree at the source's path (`place`). Each
-//! step is sampled when it ends: a read whatever it found (the object, none, a failure), the parse
-//! once the list is checked and walked, the place once the tree is placed; a step a release cut
+//! (`sidecar`), checks what it read and walks the tree it names (`parse`), and places the tree at
+//! the source's path (`place`). Each step is sampled when it ends: the read whatever it found (the
+//! object, none, a failure), the parse once the list is checked and walked, the place once the
+//! tree is placed; a step a release cut
 //! short, or a parse or place that refused the tree, is not. The whole is sampled for a tree
 //! placed only. The spans are on the cache's clock, the wall clock of the node, to the
 //! millisecond: a span across a step of the clock back is 0.
@@ -41,8 +41,6 @@ pub(in crate::server) enum Step {
     Turn,
     /// The read of the tree's L2 sidecar.
     Sidecar,
-    /// The read of the tree's list, for want of a sidecar.
-    List,
     /// The check of what was read, and the walk of the tree it names.
     Parse,
     /// The placement of the tree at the source's path.
@@ -51,13 +49,8 @@ pub(in crate::server) enum Step {
 
 impl Step {
     /// Every step, in the order a preparation takes them.
-    pub(in crate::server) const ALL: [Self; 5] = [
-        Self::Turn,
-        Self::Sidecar,
-        Self::List,
-        Self::Parse,
-        Self::Place,
-    ];
+    pub(in crate::server) const ALL: [Self; 4] =
+        [Self::Turn, Self::Sidecar, Self::Parse, Self::Place];
 
     /// The name of the step: its `step` label on `/metricz`, and its name in the answer to
     /// `Mount`.
@@ -65,7 +58,6 @@ impl Step {
         match self {
             Self::Turn => "turn",
             Self::Sidecar => "sidecar",
-            Self::List => "list",
             Self::Parse => "parse",
             Self::Place => "place",
         }
@@ -76,9 +68,8 @@ impl Step {
         match self {
             Self::Turn => 0,
             Self::Sidecar => 1,
-            Self::List => 2,
-            Self::Parse => 3,
-            Self::Place => 4,
+            Self::Parse => 2,
+            Self::Place => 3,
         }
     }
 }

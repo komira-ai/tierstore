@@ -47,6 +47,8 @@ struct Rig {
     served: Served,
     list: Arc<TreeListL2<Vec<u8>>>,
     digest: TreeDigest,
+    /// The tree's L2 sidecar, which the test puts in the upstream when it wants it there.
+    sidecar: Vec<u8>,
     session: Arc<Session>,
     fs: Arc<TreeNfs>,
 }
@@ -79,11 +81,11 @@ impl Rig {
                 image: open_image(v2.clone()),
                 at: vec![fs_at("jobs")],
                 ttl: None,
-                ready: false,
                 staged: None,
             })
             .expect("placed");
-        let list = Arc::new(TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).unwrap());
+        let sidecar = sidecar_of(&live.bench.pack, &v2);
+        let list = Arc::new(TreeListL2::open(sidecar.clone()).unwrap());
         served.trees.known(digest, "jobs", list.clone());
         let session = served.trees.open(&digest).await.expect("a session");
         let fs = Arc::new(fs_over(Arc::clone(&live.core), patience));
@@ -92,6 +94,7 @@ impl Rig {
             served,
             list,
             digest,
+            sidecar,
             session,
             fs,
         }
@@ -178,6 +181,33 @@ async fn an_nfs_read_of_a_cell_not_present_awaits_the_engine_and_answers_when_it
     assert!(eof);
     assert_eq!(fills(&rig.live.cache), 0);
     assert_eq!(rig.served.launched_before_ready(), 0);
+}
+
+/// Asserts that a READ of a file of a tree placed in the tree store that the read path of this
+/// process does not know (as a tree the instance it took over from placed) takes the tree over:
+/// its L2 sidecar is read through the cache, the source `jobs` is held with a session, and the
+/// READ is answered with the file's bytes; and that before the store has the tree's sidecar, a
+/// READ is `NFS3ERR_IO` and leaves the source unknown. Catches a successor whose READs of the
+/// files of the trees placed before the update are all `NFS3ERR_IO`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_of_a_placed_tree_with_no_session_takes_the_tree_over() {
+    let rig = Rig::new("nfs-engine-adopt", endless()).await;
+    rig.publish_one();
+    assert!(rig.served.trees.release("jobs"));
+    let tool = rig.at(&["jobs", "bin", "tool"]).await;
+    assert!(is_io(&rig.fs.read(tool, 0, 1 << 16).await.unwrap_err()));
+    assert!(!rig.served.trees.holds("jobs"), "nothing is known of it");
+
+    let config = rig.live.cache.config();
+    let key = config.content_addressed.cell_index_key(&rig.digest);
+    rig.live.bench.rig.put(&key, &rig.sidecar).await;
+    let (data, eof) = rig.fs.read(tool, 0, 1 << 16).await.unwrap();
+    assert_eq!(data, rig.tool());
+    assert!(eof);
+    assert!(
+        rig.served.trees.at("jobs").is_some(),
+        "the tree has a session"
+    );
 }
 
 /// Asserts that a READ waiting while Prepare's cells are not present counts once in
@@ -409,12 +439,14 @@ async fn a_served_read_that_outwaits_the_patience_is_jukebox_and_the_next_answer
     assert_eq!(fills(&rig.live.cache), 0);
 }
 
-/// Asserts that a file of a tree whose L2 list is known but whose session was never opened (a
-/// tree prepared with `prepare_prefetch = "none"`, not yet mounted) is read through the cache, as
-/// a tree with no L2 sidecar is: its bytes come from the cache, with no entry of the read path's
-/// store opened and no wait on the engine.
+/// Asserts that a READ of a file of a tree whose L2 list is known but whose session was never
+/// opened (a tree prepared with `prepare_prefetch = "none"`, not yet mounted) opens the session,
+/// with no read of the sidecar: the entry of the tree's pack is opened in the read path's store,
+/// the READ waits on the engine for the file's cell, and is answered with the file's bytes once
+/// the cell lands; the cache is not asked for the bytes. Catches a READ that fails `NFS3ERR_IO`
+/// while the tree could be served.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_of_a_tree_with_no_open_session_is_read_through_the_cache() {
+async fn a_file_of_a_tree_with_no_open_session_opens_the_session_at_the_read() {
     let live = Live::new("nfs-engine-no-session").await;
     let served = Served::in_process("nfs-engine-no-session-served", 1 << 30, 1 << 40);
     assert!(live.cache.serve_trees(served.trees.clone()));
@@ -422,16 +454,33 @@ async fn a_file_of_a_tree_with_no_open_session_is_read_through_the_cache() {
     let digest = request.digest;
     live.bench.store.create_image(request).expect("placed");
     let v2 = live.bench.image_bytes();
-    let list = TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).unwrap();
-    served.trees.known(digest, "jobs", Arc::new(list));
-    let fs = fs_over(Arc::clone(&live.core), endless());
+    let list = Arc::new(TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).unwrap());
+    served.trees.known(digest, "jobs", Arc::clone(&list));
+    assert!(served.trees.at("jobs").is_none(), "no session is open");
+    let pack = PackId {
+        key: list.pack_record(0).unwrap().key,
+        root: list.pack_root(0).unwrap(),
+    };
+    served.engine.park(pack.clone());
+    let fs = Arc::new(fs_over(Arc::clone(&live.core), endless()));
     let mut here = ino::ROOT;
     for part in ["jobs", "bin", "tool"] {
         here = fs.lookup(here, &part.as_bytes().into()).await.unwrap();
     }
-    let (data, eof) = fs.read(here, 0, 4096).await.unwrap();
-    assert_eq!(data, live.bench.pack.content(0));
+    let reading = tokio::spawn({
+        let fs = Arc::clone(&fs);
+        async move { fs.read(here, 0, 1 << 16).await }
+    });
+    until(|| served.engine.parked(&pack) == 1);
+    assert!(served.trees.at("jobs").is_some(), "the session is open");
+    assert_eq!(served.store.packs(), vec![pack.clone()]);
+    let entry = served.store.entry(&pack).expect("the pack's entry");
+    for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+        entry.publish(cell, live.bench.pack.bytes()).unwrap();
+    }
+    assert_eq!(served.engine.complete(&pack, WaitOutcome::Ready), 1);
+    let (data, eof) = reading.await.unwrap().unwrap();
+    assert_eq!(data, live.bench.pack.content(0).to_vec());
     assert!(eof);
-    assert!(served.store.packs().is_empty());
-    assert!(served.engine.waits().is_empty());
+    assert_eq!(fills(&live.cache), 0);
 }

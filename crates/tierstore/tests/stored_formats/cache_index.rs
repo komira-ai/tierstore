@@ -1,6 +1,8 @@
 //! The local cache's saved index, `index`: JSON lines that a holder of the cache directory writes
 //! so that a start loads one file instead of reading every object's files. A release that does not
-//! know the file reads the directory as before and leaves the file where it is.
+//! know the file reads the directory as before and leaves the file where it is. A whole line of
+//! origin `span`, which earlier releases wrote for the bytes they cut out of a pack, is passed
+//! over.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
@@ -10,7 +12,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use sha2::{Digest as _, Sha256};
 use tierstore::server::local_cache::{CacheConfig, LocalCache, SystemDisk};
-use tierstore::{Backend, FaultyBackend, MemoryBackend, Op, TestClock};
+use tierstore::{Backend, ByteRange, FaultyBackend, MemoryBackend, Op, TestClock};
 use tierstore_testkit::dir::TestDir;
 
 const INDEX: &[u8] = include_bytes!("fixtures/cache_index.jsonl");
@@ -113,7 +115,8 @@ async fn upstream() -> Arc<FaultyBackend> {
 /// Asserts that a cache over a directory whose saved index is `fixture` (with the stamp of the
 /// directory's `.stage/`) loads it without a look at the files: it holds the object whose files
 /// are gone too, and the entry by extents; that the object whose files are there is a hit, the
-/// entry by extents gives its spans, and the object whose files are gone is read from the upstream.
+/// entry by extents serves a range it holds, and the object whose files are gone is read from the
+/// upstream.
 async fn loads(name: &str, fixture: &[u8]) {
     let scratch = TestDir::under(env!("CARGO_TARGET_TMPDIR"), name);
     let root = directory(scratch.path());
@@ -123,10 +126,11 @@ async fn loads(name: &str, fixture: &[u8]) {
     assert_eq!(cache.held(), (13 + 7 + 8, 2));
     assert_eq!(cache.get(KEY_A, None).await.unwrap(), BODY_A);
     assert_eq!(upstream.calls(Op::Get), 0);
-    assert!(cache.span_of(KEY_P, 5, 3).is_some());
-    assert!(cache.span_of(KEY_P, 8, 2).is_none());
+    let held = cache.get(KEY_P, Some(ByteRange::new(5, 3))).await.unwrap();
+    assert_eq!(held, BODY_P[5..8]);
+    assert_eq!(upstream.calls(Op::Get), 0);
     assert_eq!(cache.get(KEY_B, None).await.unwrap(), BODY_B);
-    assert!(upstream.calls(Op::Get) > 0);
+    assert_eq!(upstream.calls(Op::Get), 1);
 }
 
 /// Asserts that this release loads the fixture.
@@ -140,6 +144,24 @@ async fn this_release_loads_the_fixture() {
 #[tokio::test]
 async fn this_release_loads_a_file_with_lines_and_fields_it_does_not_know() {
     loads("stored-index-newer", INDEX_NEWER).await;
+}
+
+/// Asserts that this release loads the fixture with an object of origin `span` added to it, as an
+/// earlier release wrote it for the bytes it cut out of a pack: that object is not held, and the
+/// others are, as the fixture alone gives them.
+#[tokio::test]
+async fn this_release_passes_over_an_object_of_origin_span() {
+    let text = String::from_utf8(INDEX.to_vec()).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    let end = lines.pop().unwrap();
+    let span = format!(
+        r#"{{"whole":{{"hex":"{}","size":9,"tag":"\"s1\"","modified":{MODIFIED},"origin":"span","seed":5}}}}"#,
+        "ab".repeat(32)
+    );
+    lines.push(&span);
+    lines.push(end);
+    let with_span = format!("{}\n", lines.join("\n"));
+    loads("stored-index-span", with_span.as_bytes()).await;
 }
 
 /// Asserts that a directory that holds the saved index is read by the scan of `obj/` and

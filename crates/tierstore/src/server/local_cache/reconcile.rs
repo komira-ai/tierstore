@@ -5,8 +5,9 @@
 //! after the last write and before a crash, or an entry by extents a range fill made then (a range
 //! fill does not pass through `.stage/`, so the stamp of `.stage/` does not see it). The check
 //! lists `obj/` and `extents-v1/`, and puts in the index each whole object and each usable entry by
-//! extents that it does not hold, read as the scan reads them, so that the eviction counts and
-//! removes them. Then it checks each loaded entry that no use checked yet, as the first use would
+//! extents that it does not hold, read as the scan reads them (an object of an earlier release that
+//! is no more kept is not one: see `layout::found_at`), so that the eviction counts and removes
+//! them. Then it checks each loaded entry that no use checked yet, as the first use would
 //! (`loaded`), so that what the file says wrongly leaves the index soon and not only at a use.
 //!
 //! It deletes no file: a file it finds that is not part of a whole object may be the middle of a

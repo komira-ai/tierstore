@@ -8,9 +8,8 @@ use super::super::metrics::{bump, read};
 use super::error::RangeError;
 
 /// The reasons a fill of a range failed that are counted, in the order of [`LABELS`].
-const LABELS: [&str; 9] = [
+const LABELS: [&str; 8] = [
     "upstream",
-    "mismatch",
     "short",
     "no_space",
     "busy",
@@ -27,43 +26,28 @@ pub(in crate::server::local_cache) struct ExtentCounters {
     pub fills: AtomicU64,
     /// The bytes those ranges added to the cache.
     pub fill_bytes: AtomicU64,
-    /// Requests that joined a fill of the same range that was running.
-    pub joins: AtomicU64,
-    /// Requests for a range the cache held already.
-    pub held: AtomicU64,
     /// Entries that were filled whole and moved into `obj/`.
     pub promotions: AtomicU64,
     /// Entries removed by the eviction pass.
     pub evictions: AtomicU64,
-    /// Requests refused with `busy` because the table held its most flights.
-    pub flights_refused: AtomicU64,
     /// Fills that left nothing, by reason.
     failures: [AtomicU64; LABELS.len()],
 }
 
 impl ExtentCounters {
-    /// Counts a fill that failed for `why`, if it is a failure of the fill (a bad request is not).
+    /// Counts a fill that failed for `why`.
     pub(super) fn failed(&self, why: &RangeError) {
         let place = match why {
-            RangeError::NotKept | RangeError::Empty | RangeError::Past => return,
-            RangeError::Upstream(_) => 0,
-            RangeError::Mismatch => 1,
-            RangeError::Short => 2,
-            RangeError::NoSpace => 3,
-            RangeError::Busy => 4,
-            RangeError::ReadOnly => 5,
-            RangeError::Io => 6,
-            RangeError::Changed => 7,
-            RangeError::Aborted => 8,
+            RangeError::Upstream => 0,
+            RangeError::Short => 1,
+            RangeError::NoSpace => 2,
+            RangeError::Busy => 3,
+            RangeError::ReadOnly => 4,
+            RangeError::Io => 5,
+            RangeError::Changed => 6,
+            RangeError::Aborted => 7,
         };
         bump(&self.failures[place]);
-    }
-
-    /// The fills that failed for the reason at `place` of [`LABELS`].
-    #[cfg(test)]
-    pub(super) fn failures(&self, label: &str) -> u64 {
-        let place = LABELS.iter().position(|known| *known == label);
-        place.map_or(0, |place| read(&self.failures[place]))
     }
 
     /// The text for `/metricz`, with the gauges measured now.
@@ -89,16 +73,6 @@ impl ExtentCounters {
                 read(&self.fill_bytes),
             ),
             (
-                "tierstore_cache_extent_joins_total",
-                "counter",
-                read(&self.joins),
-            ),
-            (
-                "tierstore_cache_extent_held_total",
-                "counter",
-                read(&self.held),
-            ),
-            (
                 "tierstore_cache_extent_promotions_total",
                 "counter",
                 read(&self.promotions),
@@ -107,11 +81,6 @@ impl ExtentCounters {
                 "tierstore_cache_extent_evictions_total",
                 "counter",
                 read(&self.evictions),
-            ),
-            (
-                "tierstore_cache_extent_flights_refused_total",
-                "counter",
-                read(&self.flights_refused),
             ),
         ];
         for (name, kind, value) in plain {

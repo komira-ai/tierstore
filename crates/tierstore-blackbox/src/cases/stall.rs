@@ -1,18 +1,17 @@
 //! T3: the upstream stalled for `stall` while `prepares` Prepares of new sources of one tree arrive
 //! over `arrival`, evenly. The stall holds every read of a pack (the files' bytes); the tree's list
-//! and sidecar are served, so the node places each tree and queues the reads of its files, as
-//! a burst of jobs does when the store hangs.
+//! and sidecar are served, so the node places each tree and asks for its packs, as a burst of
+//! jobs does when the store hangs.
 //!
 //! The case judges only bounds the node owns and shows: every `sample`, from the first Prepare to
-//! the stall's end, it reads each gauge of `crate::metrics::BOUNDED` (the heap of the queued reads,
-//! the preparations under way, the sources held, the blocking threads) and the limit the node
-//! shows beside it, and each gauge above its limit, or not shown, fails the case. It reads no
-//! resident memory: what the allocator keeps is not the node's bound. The stall must have held
-//! requests of the node (else the case proved nothing). Within `drain` of the stall's end the
-//! queue gauges must be 0, and once every source is released the node must hold no source and
-//! keep no placement. A node with no bound on the heap of its queued reads
-//! (komira-ai/tierstore#613) shows that heap over its limit; a release that does not show a gauge
-//! or its limit fails, since it cannot be held to it.
+//! the stall's end, it reads each gauge of `crate::metrics::BOUNDED` (the preparations under way,
+//! the sources held, the blocking threads) and the limit the node shows beside it, and each gauge
+//! above its limit, or not shown, fails the case. It reads no resident memory: what the allocator
+//! keeps is not the node's bound. The stall must have held requests of the node (else the case
+//! proved nothing). Within `drain` of the stall's end the gauge of the preparations under way
+//! must be 0, and once every source is released the node must hold no source and keep no
+//! placement. A release that does not show a gauge or its limit fails, since it cannot be held to
+//! it.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -77,12 +76,14 @@ pub(super) async fn run<R: Rig>(rig: &mut R, p: &Params, out: &mut Outcome) -> R
         let waited = rig.now().saturating_sub(ended);
         match idle {
             Ok(()) => {
-                out.note(format!("the queues were idle {waited:?} after the stall"));
+                out.note(format!(
+                    "the preparations were idle {waited:?} after the stall"
+                ));
                 break;
             }
             Err(busy) if waited >= p.drain => {
                 out.fail(format!(
-                    "the queues were not idle {:?} after the stall: {busy}",
+                    "the preparations were not idle {:?} after the stall: {busy}",
                     p.drain
                 ));
                 break;

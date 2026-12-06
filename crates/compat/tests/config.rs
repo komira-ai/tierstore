@@ -481,15 +481,22 @@ fn proxy_id_from_facts_is_read_here_and_refused_by_the_release_before() {
 }
 
 /// A cache node's file in the scratch directory of `node`, with `cache_extra` in `[local_cache]`:
-/// a cache in front of a memory tier, keeping `cas/`.
+/// a cache in front of an S3 bucket, keeping `cas/`; `--check-config` opens no upstream.
 fn cache_node_file(node: &Node, cache_extra: &str) -> OsString {
+    cache_node_file_with(node, cache_extra, "")
+}
+
+/// As `cache_node_file`, with `tail` (more tables) after the policy.
+fn cache_node_file_with(node: &Node, cache_extra: &str, tail: &str) -> OsString {
     let text = format!(
         "[server]\nlisten = \"127.0.0.1:0\"\nproxy_id = \"c1\"\nbucket = \"tier-bucket\"\n\
          access_key_file = \"{key}\"\n\n\
          [local_cache]\npath = \"{cache}\"\nbudget = 1000\n{cache_extra}\n\n\
-         [cold_store]\nkind = \"memory\"\n\n\
-         [[policy]]\nprefix = \"cas/\"\ncache = true\n",
+         [cold_store]\nkind = \"s3\"\nbucket = \"cold\"\nendpoint = \"http://cold.invalid\"\n\
+         credentials_file = \"{credentials}\"\n\n\
+         [[policy]]\nprefix = \"cas/\"\ncache = true\n{tail}",
         key = node.key,
+        credentials = node.credentials,
         cache = node.dir.path().join("cache").display(),
     );
     let path = node.dir.path().join("cache-node.toml");
@@ -516,4 +523,33 @@ fn a_cache_node_file_with_local_cache_fill_socket_starts_here_and_without_it_on_
     let relative = cache_node_file(&node, "fill_socket = \"fill.sock\"");
     assert_eq!(both(&relative), (ok.clone(), refused));
     assert_eq!(both(&cache_node_file(&node, "")), (ok.clone(), ok));
+}
+
+/// The status the release that has the tree store (`tierstore_trees_prev`, which reads the keys
+/// of the fills) exits with when it checks `file`.
+fn trees_prev_status(file: &OsString) -> String {
+    status(tierstore_trees_prev::server::cli::main(check_args(file)))
+}
+
+/// Asserts that a cache node's file that sets the three keys of the fills this release retired
+/// (`local_cache.max_concurrent_fills` and `prefetch_concurrency`, and `trees.fill_concurrency`),
+/// beside `fill_chunk` and `fill_socket_concurrency`, which are still read (by the S3 front's
+/// partial entries), loads on the release before that read them all and on this branch, which
+/// warns of each retired key as one it does not know and ignores it (the exact lines are asserted
+/// by `retired_fill_keys_load_with_one_warning_each` in the crate's own tests), so a host may roll
+/// forward with a file written for the release before; and that the file without the keys loads
+/// on both and on the older release with no tree store.
+#[test]
+fn a_cache_node_file_with_the_retired_fill_keys_loads_on_the_release_before_and_here() {
+    let node = Node::new("compat-config-retired-fill-keys");
+    let ok = status(ExitCode::SUCCESS);
+    let keys = "max_concurrent_fills = 4\nfill_chunk = \"1MiB\"\nfill_socket_concurrency = 3\n\
+                prefetch_concurrency = 2";
+    let with = cache_node_file_with(&node, keys, "\n[trees]\nfill_concurrency = 3\n");
+    let now = status(tierstore::server::cli::main(check_args(&with)));
+    assert_eq!((now, trees_prev_status(&with)), (ok.clone(), ok.clone()));
+    let without = cache_node_file(&node, "");
+    let (now, before) = both(&without);
+    let older = trees_prev_status(&without);
+    assert_eq!((now, before, older), (ok.clone(), ok.clone(), ok));
 }

@@ -687,7 +687,6 @@ async fn placed_rig() -> (Rig, CacheRig) {
         built,
         at,
         ttl: None,
-        ready: false,
     };
     store.create(request).expect("a placement");
     (rig, cache)

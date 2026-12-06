@@ -176,6 +176,7 @@ mod linux {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    use objstore_s3::s3::fake::FakeS3;
     use tierstore::server::Drained;
     use tierstore::server::cli::{Addresses, Cli, HandingError, run_serving};
     use tierstore::server::handoff::{Handoff, HandoffError};
@@ -414,9 +415,9 @@ mod linux {
         assert!(!socket.exists());
     }
 
-    /// The file of a cache node over a memory upstream, with its cache in `cache_dir` and the
-    /// control socket at `socket`.
-    fn cache_node_file(files: &Files, cache_dir: &Path, socket: &Path) -> String {
+    /// The file of a cache node over the upstream at `endpoint` (a fake S3), with its cache in
+    /// `cache_dir` and the control socket at `socket`.
+    fn cache_node_file(files: &Files, cache_dir: &Path, socket: &Path, endpoint: &str) -> String {
         let text = format!(
             r#"
 [[interface]]
@@ -434,7 +435,7 @@ path   = "{cache}"
 budget = "1MiB"
 
 [cold_store]
-kind = "memory"
+{cold}
 
 [[policy]]
 prefix = "cas/"
@@ -443,6 +444,7 @@ cache  = true
             key = files.key.display(),
             cache = cache_dir.display(),
             socket = socket.display(),
+            cold = files.cold_s3(endpoint),
         );
         files.secret("node.toml", &text).display().to_string()
     }
@@ -457,7 +459,8 @@ cache  = true
         let files = Files::new("handoff-keys-binary");
         let (dir, socket) = state();
         let cache_dir = dir.path().join("cache");
-        let config = cache_node_file(&files, &cache_dir, &socket);
+        let fake = FakeS3::start().await;
+        let config = cache_node_file(&files, &cache_dir, &socket, fake.endpoint());
         let args = ["--config", config.as_str(), "--drain-lb-wait", "50ms"]
             .map(str::to_owned)
             .to_vec();

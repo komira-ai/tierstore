@@ -121,9 +121,9 @@ pub enum Reason {
     /// unit, and the node is first switched to the `fs` interface by the release that does that.
     /// Nothing is recorded, started or stopped.
     ModeUnsupported,
-    /// `verify`: the node's mount provider refused a call of the mount check, for a tree of a
-    /// form the build service writes (with its L2 sidecar or without one): the node's jobs would
-    /// be refused the same way.
+    /// `verify`: the node's mount provider refused a call of the mount check, for a tree of the
+    /// form the build service writes (its manifest): the node's jobs would be refused the same
+    /// way.
     ProviderRefused,
     /// `verify`: a tree the node's mount provider placed for the mount check was read back wrong
     /// (through the mount, or on a Mac from the node's NFS front: a file missing or of other bytes,

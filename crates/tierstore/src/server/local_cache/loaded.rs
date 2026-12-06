@@ -8,10 +8,11 @@
 //! (`stream::open_believed`), and an entry by extents has its manifest read again:
 //!
 //! - an object: its data file has the size of the entry, and its manifest (`<hex>.meta`) reads and
-//!   says the size and the tag of the entry (the entry takes the time and the origin the manifest
-//!   says). A key named by its content is checked so too: a power cut can leave its data file
-//!   without its manifest, which the scan at start would delete. Its bytes are the scrub's to hash,
-//!   as they are of any object.
+//!   says the size and the tag of the entry, and is not of origin `span`, which an earlier release
+//!   made and this one does not keep (the entry takes the time the manifest says). A key named by
+//!   its content is checked so too: a power cut can leave its data file without its manifest,
+//!   which the scan at start would delete. Its bytes are the scrub's to hash, as they are of any
+//!   object.
 //! - an entry by extents: its data file has the object's size and its manifest (`<hex>.ext`) the
 //!   key, the size and the tag of the entry; the ranges the manifest says replace those of the
 //!   entry, since the manifest is written after the bytes and is what the file holds.
@@ -29,7 +30,7 @@ use std::sync::Arc;
 
 use super::extents::files::{self as extent_files, ExtentSidecar};
 use super::extents::map::ExtentMap;
-use super::layout::{Name, Sidecar, data_path, meta_path};
+use super::layout::{Name, Origin, Sidecar, data_path, meta_path};
 use super::scrub::identity;
 use super::{Inner, locked};
 
@@ -107,12 +108,13 @@ impl Inner {
                 .ok()
                 .and_then(|text| serde_json::from_slice::<Sidecar>(&text).ok())
                 .filter(|manifest| (manifest.size, manifest.tag.as_str()) == (size, tag.as_str()))
+                .filter(|manifest| manifest.origin == Origin::Object)
         } else {
             None
         };
         if let Some(manifest) = manifest {
             // Only the entry that was loaded is marked: one a fill made since is its own.
-            let verifying = (size, tag.as_str(), manifest.modified, manifest.origin);
+            let verifying = (size, tag.as_str(), manifest.modified);
             locked(&self.index).verify(hex, verifying);
             return Checked::Good;
         }

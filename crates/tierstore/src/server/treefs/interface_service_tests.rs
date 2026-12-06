@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use objstore_s3::s3::fake::FakeS3;
 use objstore_s3::{ByteRange as ObjectRange, ObjectKey, ObjectStore as _};
 use tierstore_trees_api::provider::v1::{SweepRequest, SweepResponse};
 use tokio::net::UnixStream;
@@ -26,7 +27,7 @@ use super::{
     stop, told,
 };
 use crate::server::Drained;
-use crate::server::cache_cli_tests::{QUICK, client, probe};
+use crate::server::cache_cli_tests::{QUICK, client, cold_put, probe};
 use crate::server::cache_handoff_lock_tests::{Pin, pin};
 use crate::server::cli::Addresses;
 use crate::server::config::{PerRun, settings_from_text};
@@ -163,6 +164,8 @@ struct Old {
     /// Dropped before the node's directory, where its socket is.
     manager: FakeManager,
     node: FsNode,
+    /// The node's cold store, which holds what the upstream holds for reading.
+    _cold: FakeS3,
     control: PathBuf,
     provider: PathBuf,
     old: Started,
@@ -177,7 +180,8 @@ struct Old {
 impl Old {
     /// Starts it, in a scratch directory called `name`, and its HEAD of `cas/head`.
     async fn start(name: &str) -> Self {
-        let node = FsNode::new(name);
+        let cold = FakeS3::start().await;
+        let node = FsNode::new(name).over(cold.endpoint());
         let control = node.dir.path().join("control.sock");
         let provider = node.dir.path().join("provider.sock");
         let any = "127.0.0.1:0";
@@ -190,6 +194,7 @@ impl Old {
                 .put(key, Bytes::from_static(b"held"))
                 .await
                 .unwrap();
+            cold_put(&cold, key, b"held").await;
         }
         let (stored, kernel) = fakedev::pair();
         let manager = FakeManager::start(&node.dir.path().join("old.sock"));
@@ -212,6 +217,7 @@ impl Old {
         Self {
             manager,
             node,
+            _cold: cold,
             control,
             provider,
             old,

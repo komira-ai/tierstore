@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use super::super::testing::{Rig, digest, pattern};
-use super::super::{Mode, PinAnswer, Tick};
+use super::super::{Mode, Tick};
 use super::files::placement_file;
 use super::testing::{Bench, built, fs_at, s3_at, tree_path};
 use super::{
@@ -99,7 +99,6 @@ async fn ttl_attachment_and_parent_references_keep_a_tree() {
             }]),
             at: vec![fs_at("jobs/2")],
             ttl: Some(Duration::from_secs(2 * 3600)),
-            ready: false,
         })
         .unwrap();
     bench.rig.clock.advance(HOUR * 3);
@@ -121,7 +120,6 @@ async fn ttl_attachment_and_parent_references_keep_a_tree() {
             }]),
             at: vec![fs_at("jobs/3")],
             ttl: None,
-            ready: false,
         })
         .unwrap();
     bench.rig.clock.advance(2 * HOUR);
@@ -309,7 +307,6 @@ async fn release_unpins_and_leaves_packs_evictable() {
             built: tree,
             at: vec![fs_at("a")],
             ttl: None,
-            ready: true,
         })
         .unwrap();
     assert_eq!(made.pins.pinned, 1);
@@ -332,42 +329,18 @@ async fn release_unpins_and_leaves_packs_evictable() {
     );
 }
 
-/// Asserts that `pin` pins what the cache holds now (a tree made before its bytes were fetched
-/// pins them once they are), that `mark_ready` marks the tree and pins, is idempotent, and that
-/// both refuse a tree that is not there, and `mark_ready` a cache that holds no lock.
+/// Asserts that a store over a cache that holds no lock refuses to release a placement, with the
+/// error that says so.
 #[tokio::test]
-async fn pin_and_mark_ready_pin_what_the_cache_holds_by_then() {
-    let bench = Bench::new("trees-pin").await;
-    let made = bench.store.create(bench.request(vec![fs_at("a")])).unwrap();
-    assert_eq!(made.pins.absent, 1);
-    let nothing = bench.store.pin(&made.tree).unwrap();
-    assert_eq!((nothing.pinned, nothing.absent), (0, 1));
-    bench.fill_all().await;
-    let pinned = bench.store.mark_ready(&made.tree).unwrap();
-    assert_eq!(
-        pinned,
-        PinAnswer {
-            pinned: 1,
-            refused: 0,
-            absent: 0
-        }
-    );
-    assert!(bench.store.placement(&made.placement).unwrap().ready);
-    assert!(tree_path(&bench.rig, &made.tree).join("ready").is_file());
-    assert_eq!(bench.store.mark_ready(&made.tree).unwrap().pinned, 1);
-    assert_eq!(bench.store.pin(&made.tree).unwrap().pinned, 1);
-    let missing = TreeDigest::of(b"missing");
-    assert_eq!(bench.store.pin(&missing), Err(LifeError::UnknownTree));
-    assert_eq!(
-        bench.store.mark_ready(&missing),
-        Err(LifeError::UnknownTree)
-    );
-    assert!(LifeError::UnknownTree.to_string().contains("tree"));
+async fn a_store_without_the_lock_refuses_a_release() {
+    let (bench, _) = placed("trees-release-read-only").await;
     let holder = bench.rig.locked();
     let waiting = Bench::reopen(bench.rig.locked());
-    assert_eq!(waiting.mark_ready(&made.tree), Err(LifeError::ReadOnly));
     assert_eq!(waiting.release(&unknown()), Err(LifeError::ReadOnly));
-    assert!(LifeError::ReadOnly.to_string().contains("lock"));
+    assert_eq!(
+        LifeError::ReadOnly.to_string(),
+        "this node does not hold the lock of its cache directory"
+    );
     drop(holder);
 }
 
@@ -528,23 +501,6 @@ async fn a_store_that_is_off_makes_no_directory() {
     assert_eq!(bench.store.sizes(), (0, 0));
     assert!(!bench.store.config().enabled);
     assert!(bench.store.locate_fs("a").is_none());
-}
-
-/// Asserts that a marker that cannot be written (the tree's directory is gone) is no error of
-/// `mark_ready`, that a tree already marked is not marked twice, and that a tree that is not
-/// there is refused.
-#[tokio::test]
-async fn mark_ready_is_once_and_a_marker_that_cannot_be_written_is_not_an_error() {
-    let (bench, _) = placed("trees-mark").await;
-    let tree = bench.built().root;
-    std::fs::remove_dir_all(tree_path(&bench.rig, &tree)).unwrap();
-    assert!(bench.store.mark_ready(&tree).is_ok());
-    assert!(bench.store.mark_ready(&tree).is_ok());
-    let unknown = TreeDigest::of(b"no such tree");
-    assert_eq!(
-        bench.store.mark_ready(&unknown).unwrap_err(),
-        LifeError::UnknownTree
-    );
 }
 
 /// Asserts that a step that cannot read the directory (the `trees` directory is a file) says so

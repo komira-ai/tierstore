@@ -1,9 +1,8 @@
 //! The mount check of `verify`: on a node whose file has a `mount-provider` interface, the new
 //! release's mount provider is driven end to end, as jobscheduler's agent drives it for a job,
-//! with the two trees of the check (`provider/check.rs`): one placed from its L2 sidecar, one
-//! from its tree list alone, the two forms of tree a build farm holds.
+//! with the tree of the check (`provider/check.rs`), a tree placed from its L2 sidecar.
 //!
-//! 1. `Release` of both of the check's sources, so that a check that ended halfway (a killed
+//! 1. `Release` of each of the check's sources, so that a check that ended halfway (a killed
 //!    step) leaves nothing to the next one: the provider holds nothing of them after it.
 //! 2. `Prepare` of each source with its tree's list, then `Mount` of each: the directory of its
 //!    tree, which must be below the provider's mount.
@@ -12,7 +11,7 @@
 //!    the NFS front of its `fs` interface ([`Read::NfsFront`], a Mac), the read asks the front
 //!    for the directory's path under the mount, as the kernel's client of the mount asks it, and
 //!    never reads the mount itself: macOS refuses the hook's process every read of the volume.
-//! 4. `Release` of both, then a `Mount` of each, which must be answered `UNAVAILABLE` with
+//! 4. `Release` of each, then a `Mount` of each, which must be answered `UNAVAILABLE` with
 //!    [`NOT_PREPARED_HERE`]: the provider finds no placement at the source's path. A directory
 //!    answered then is a placement that outlived its release; any other answer is judged as at
 //!    any call.
@@ -33,8 +32,8 @@
 //! that does not end within its bound
 //! (a slow fill), or that the NFS front answers `NFS3ERR_JUKEBOX`.
 //!
-//! A check that fails or defers after its first `Prepare` asks for the release of both sources
-//! before it ends (each asked even when the other's is not answered), so that it leaves no
+//! A check that fails or defers after its first `Prepare` asks for the release of its sources
+//! before it ends (each asked even when another's is not answered), so that it leaves no
 //! placement the provider can release; a placement it cannot is released by the next check's
 //! first step, or at `trees.ttl_max`; the trees' objects are the release's own and nothing is
 //! written to the store.
@@ -140,9 +139,8 @@ struct Asked<'a> {
 }
 
 impl Asked<'_> {
-    /// Releases both sources.
-    /// Releases both sources, the second also when the first is not released: the first
-    /// failure is the answer.
+    /// Releases every source, each also when another is not released: the first failure is the
+    /// answer.
     fn release_all(&self) -> Result<(), Done> {
         let mut first = Ok(());
         for tree in TREES {
@@ -154,7 +152,7 @@ impl Asked<'_> {
         first
     }
 
-    /// Prepares both sources, mounts both, and reads both trees.
+    /// Prepares every source, mounts every one, and reads every tree.
     fn place_and_read(&self) -> Result<(), Done> {
         for tree in TREES {
             let prepared = self.provider.prepare(

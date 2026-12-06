@@ -19,8 +19,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-#[cfg(feature = "server")]
-use crate::ListRange;
 use crate::tree_list_v2::{RECORD_LEN, TreeListV2, TreeListV2Error};
 use crate::tree_list_v2_build::{Counted, Spans};
 use crate::{ListSpan, TreeLimits};
@@ -41,9 +39,6 @@ pub struct TreeImage {
     names: Range<usize>,
     /// The keys of the packs, shared by the spans of their files.
     keys: Vec<Arc<str>>,
-    /// The ranges of the packs the list's writer says the tree reads.
-    #[cfg(feature = "server")]
-    ranges: Vec<ListRange>,
     /// The files and their bytes.
     counted: Counted,
 }
@@ -79,7 +74,7 @@ impl TreeImage {
     /// Opens the version 2 tree list `bytes` and walks it once ([`TreeListV2::open`], then the
     /// checks of [`TreeListV2::check`] against `limits`), calling `on_span` with the span of each
     /// file of size above 0 as the walk meets it (a file is read at its own span; the caller reads
-    /// a span that several files have once). Nothing of the list is copied but the keys of its packs and its ranges; its
+    /// a span that several files have once). Nothing of the list is copied but the keys of its packs; its
     /// SHA-256 is not checked here.
     ///
     /// The spans handed out before a refusal are not taken back, as with
@@ -116,8 +111,6 @@ impl TreeImage {
             digests: within(&bytes, list.digests),
             #[cfg(feature = "server")]
             names: within(&bytes, list.names),
-            #[cfg(feature = "server")]
-            ranges: list.ranges().collect(),
             keys: list.keys,
             counted,
             bytes,
@@ -161,12 +154,6 @@ impl TreeImage {
     /// here.
     pub(crate) fn keys(&self) -> &[Arc<str>] {
         &self.keys
-    }
-
-    /// The ranges of the packs the list's writer says the tree reads: a hint, as
-    /// [`TreeListV2::ranges`] gives them.
-    pub(crate) fn ranges(&self) -> impl Iterator<Item = ListRange> + '_ {
-        self.ranges.iter().cloned()
     }
 
     /// Where the entry records, the digests and the names are in the list.

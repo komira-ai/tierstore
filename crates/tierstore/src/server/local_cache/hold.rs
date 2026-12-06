@@ -46,7 +46,7 @@
 //! names are its own). What is left of the window is a whole, valid object that is on the disk
 //! for the moments until that removal, and the staging file of a fill, which is its own.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -63,7 +63,7 @@ use super::index::Index;
 use super::layout::Whole;
 use super::metrics::add;
 use super::rescan::{self, Listing, Snapshot};
-use super::{Inner, LocalCache, layout, locked, pins, saved_index};
+use super::{Inner, LocalCache, layout, locked, saved_index};
 
 /// The rounds a take makes at most to remove the files of the names noted while it ran.
 const MAX_ROUNDS: u32 = 8;
@@ -193,7 +193,7 @@ impl Read {
     }
 
     /// The index the take makes of what it read, without what `distrust` says no to (the files of
-    /// such an entry by extents are removed), with the pins of the pins file; and what it says.
+    /// such an entry by extents are removed); and what it says.
     fn index(self, inner: &Inner, removed: u64, distrust: &dyn Fn(&str) -> bool) -> (Index, Said) {
         let root = &inner.config.path;
         match self {
@@ -205,9 +205,7 @@ impl Read {
                     extents::files::remove(root, saved_index::name_of(&saved));
                 }
                 add(&inner.counters.discarded_at_start, removed);
-                let mut index = saved_index::index_of(entries, true);
-                pins::restore(&inner.config, &mut index, &HashMap::new());
-                (index, Ok(()))
+                (saved_index::index_of(entries, true), Ok(()))
             }
             Read::Listed(listed) => {
                 let (listing, found, partials, why) = *listed;
@@ -215,9 +213,10 @@ impl Read {
                     &inner.counters.discarded_at_start,
                     listing.discarded + removed,
                 );
-                let mut index = extents::build_index(root, found, partials, distrust);
-                pins::restore(&inner.config, &mut index, &listing.renamed);
-                (index, Err((listing, why)))
+                (
+                    extents::build_index(root, found, partials, distrust),
+                    Err((listing, why)),
+                )
             }
         }
     }
@@ -371,12 +370,11 @@ impl Inner {
         self.config.path.join(LOCK)
     }
 
-    /// One try of the lock, and the writes of the pins file and of the saved index if the cache
-    /// holds the lock and they are due; see [`LocalCache::tick`].
+    /// One try of the lock, and the write of the saved index if the cache holds the lock and it
+    /// is due; see [`LocalCache::tick`].
     pub(super) fn tick(&self) -> io::Result<Tick> {
         let outcome = self.try_lock();
         if matches!(outcome, Ok(Tick::Held | Tick::Took)) {
-            self.save_pins(false);
             self.save_index(false);
         }
         outcome
@@ -431,7 +429,8 @@ impl Inner {
     /// store reads the directory again), then the mode, which the requests that wait for the
     /// write role watch. [`LocalCache::mode`] says read-write from the flag on.
     ///
-    /// It empties `.stage/` and lists the whole objects of `obj/`, deleting what is not whole: the
+    /// It empties `.stage/` and loads the saved index if it holds what the directory does
+    /// (`saved_index`); else it lists the whole objects of `obj/`, deleting what is not whole: the
     /// first take after a read-only open reads again only the directories that changed since the
     /// open and takes the objects of the others from the index (`rescan`); any other take reads
     /// every directory. It reads `extents-v1/` with deletes. Then it removes the files of the
@@ -459,7 +458,7 @@ impl Inner {
             Err(why) => {
                 let mut listing = match &snapshot {
                     Some(snapshot) => self.list_changed(snapshot)?,
-                    None => Listing::of(layout::scan(root, &self.config.content_addressed)?),
+                    None => Listing::of(layout::scan(root)?),
                 };
                 let found = std::mem::take(&mut listing.listed);
                 let partials = extents::scan(&self.config, &self.counters, &found, true);
@@ -674,8 +673,22 @@ impl LocalCache {
         }
     }
 
-    /// One try of the lock, and the writes of the pins file and of the saved index when they are
-    /// due, which blocks the thread for as long as the scan it may run, or those writes, take:
+    /// The mode of the cache now, and each time it changes: the put ingest serves while the cache
+    /// is read-write and only then; the mount provider's socket as
+    /// [`LocalCache::provider_socket`] says.
+    pub(in crate::server) fn watch_mode(&self) -> watch::Receiver<Mode> {
+        self.inner.hold.subscribe()
+    }
+
+    /// The receivers [`LocalCache::watch_mode`] made that are not dropped: for a test that waits
+    /// for a request to watch the mode.
+    #[cfg(test)]
+    pub(in crate::server) fn mode_watchers(&self) -> usize {
+        self.inner.hold.watchers()
+    }
+
+    /// One try of the lock, and the write of the saved index when it is due, which blocks the
+    /// thread for as long as the scan it may run, or that write, take:
     /// call it from a thread that may block. A cache that holds the lock checks that the lock
     /// file is still the one at the path ([`Tick::Held`], or [`Tick::Lost`] if it is not); a
     /// read-only one tries to take the lock without waiting ([`Tick::Waiting`], or [`Tick::Took`]
@@ -690,10 +703,10 @@ impl LocalCache {
         self.inner.tick()
     }
 
-    /// Calls [`tick`](Self::tick) every `interval` until `halt` is notified, and then writes the
-    /// pins file, as the cache gives up the lock. A tick runs on a thread of the blocking pool
-    /// (the work lane), so nothing waits on the lock inside a request or on the runtime.
-    /// What a tick changed, and what went wrong, is said on stderr.
+    /// Calls [`tick`](Self::tick) every `interval` until `halt` is notified, which is the cache
+    /// giving up the lock. A tick runs on a thread of the blocking pool (the work lane), so
+    /// nothing waits on the lock inside a request or on the runtime. What a tick changed, and what
+    /// went wrong, is said on stderr.
     pub async fn hold(&self, interval: Duration, halt: Arc<Notify>) {
         loop {
             tokio::select! {
@@ -720,8 +733,7 @@ impl LocalCache {
             #[cfg(test)]
             self.inner.trace_after_tick();
         }
-        // Halted: the cache gives up the lock, and the next holder reads the pins and the index.
-        self.inner.save_pins(true);
+        // Halted: the cache gives up the lock, and the next holder reads the index.
         self.inner.save_index(true);
     }
 }

@@ -235,41 +235,32 @@ fn a_tree_without_its_sidecar_is_its_pack_and_its_list_alone() {
     assert_eq!(alone.check(dir.path()), Ok(()));
 }
 
-/// Asserts that the update check's two trees made here are the bytes tierstore keeps of them (so
-/// a Prepare of their keys names the trees a node serves from its memory), the sidecar of the first
-/// included; that the second has no sidecar; that both lie in one pack under
-/// [`CHECK_PACK_PREFIX`]; and that a mount of each reads as the tree and lists exactly its paths.
-/// Catches a driver whose check trees drifted from tierstore's, which would Prepare a tree the
-/// node does not hold and send the node to its upstream for it.
+/// Asserts that the update check's tree made here is the bytes tierstore keeps of it, its list and
+/// its sidecar (so a Prepare of its key names the tree a node serves from its memory); that it lies
+/// in one pack under [`CHECK_PACK_PREFIX`]; and that a mount of it reads as the tree and lists
+/// exactly its paths. Catches a driver whose check tree drifted from tierstore's, which would
+/// Prepare a tree the node does not hold and send the node to its upstream for it.
 #[test]
-fn the_update_check_trees_are_the_ones_tierstore_serves() {
-    let with = Tree::update_check(UpdateCheck::WithSidecar).unwrap();
-    let without = Tree::update_check(UpdateCheck::WithoutSidecar).unwrap();
-    assert!(with.objects()[1].1 == UPDATE_CHECK_LISTS[0]);
-    assert!(without.objects()[1].1 == UPDATE_CHECK_LISTS[1]);
+fn the_update_check_tree_is_the_one_tierstore_serves() {
+    let tree = Tree::update_check().unwrap();
+    assert!(tree.objects()[1].1 == UPDATE_CHECK_LIST);
     let sidecar: &[u8] =
         include_bytes!("../../tierstore/src/server/provider/check/with_sidecar.l2");
-    assert!(with.objects()[2].1 == sidecar);
-    assert_eq!(with.objects()[2].0, with.sidecar_key());
-    assert_eq!(without.objects().len(), 2);
-    assert_eq!(with.pack_key(), without.pack_key());
-    assert!(with.pack_key().starts_with(CHECK_PACK_PREFIX));
-    assert_ne!(with.key(), without.key());
-    assert_eq!(with.first_file().0, "bin/tool");
+    assert!(tree.objects()[2].1 == sidecar);
+    assert_eq!(tree.objects()[2].0, tree.sidecar_key());
+    assert_eq!(tree.objects().len(), 3);
+    assert!(tree.pack_key().starts_with(CHECK_PACK_PREFIX));
+    assert_eq!(tree.first_file().0, "bin/tool");
     let dir = TestDir::under(std::env::temp_dir(), "blackbox-tree-check");
-    for (name, tree) in [("with", &with), ("without", &without)] {
-        let root = dir.path().join(name);
-        tree.lay_out(&root);
-        assert_eq!(tree.check(&root), Ok(()), "{name}");
-        assert_eq!(tree.check_listing(&root), Ok(()), "{name}");
-    }
-    let swapped = dir.path().join("swapped");
-    with.lay_out(&swapped);
+    tree.lay_out(dir.path());
+    assert_eq!(tree.check(dir.path()), Ok(()));
+    assert_eq!(tree.check_listing(dir.path()), Ok(()));
+    std::fs::write(dir.path().join("variant"), b"placed from its tree list\n").unwrap();
     assert_eq!(
-        without.check(&swapped),
+        tree.check(dir.path()),
         Err(TreeFault::Differs {
             path: "variant".to_owned(),
-            what: "27 bytes that are not the tree's 26".to_owned(),
+            what: "26 bytes that are not the tree's 27".to_owned(),
         })
     );
 }
@@ -278,7 +269,7 @@ fn the_update_check_trees_are_the_ones_tierstore_serves() {
 /// error of the mount, and a file in its place is not the tree's.
 #[test]
 fn a_directory_of_the_tree_is_read_as_a_directory() {
-    let tree = Tree::update_check(UpdateCheck::WithoutSidecar).unwrap();
+    let tree = Tree::update_check().unwrap();
     let dir = TestDir::under(std::env::temp_dir(), "blackbox-tree-dirs");
     let gone = dir.path().join("gone");
     tree.lay_out(&gone);

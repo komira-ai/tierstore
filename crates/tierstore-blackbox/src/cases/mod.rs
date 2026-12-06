@@ -5,9 +5,9 @@
 //!   job can run it (an ordinary user, no capability, no FUSE device): it serves through its S3
 //!   front, and a Prepare has no answer.
 //! - [`Case::NodeFile`]: the node started on the farm's own Linux build node file: the update
-//!   check's two trees served from the node itself, the cold store asked for none of their keys,
-//!   and a tree with its sidecar, one without (its list alone) and a large one each read
-//!   byte-exact through the mount.
+//!   check's tree served from the node itself, the cold store asked for none of its keys, a tree
+//!   with its sidecar and a large one each read byte-exact through the mount, and a tree with its
+//!   list alone refused.
 //! - [`Case::Presentation`]: on the farm's file, a Mount answers the documented path
 //!   (`mount-provider/<agent>/<run>/[a<attempt>/]<index>`), and a stand-in job of uid 1000 sees its
 //!   tree's directory and its put directory owned by it (0755 and 0700), reads its tree and
@@ -19,8 +19,8 @@
 //! - [`Case::ReleaseBurst`]: `max_placements` mounts held open, by a file of each, and
 //!   released while held: a burst of Prepares and Mounts then gets every one of its trees.
 //! - [`Case::Stall`] (T3): the upstream stalled while Prepares arrive: every bounded gauge the
-//!   node shows stays within the limit it shows, and its queues are idle and it holds no source
-//!   soon after.
+//!   node shows stays within the limit it shows, and its preparations are idle and it
+//!   holds no source soon after.
 //! - [`Case::Restart`]: the node killed between a Prepare and its Mount, and started again: the
 //!   agent, asking again, gets its tree.
 //! - [`Case::RestartHeld`]: mounts held open across a restart and a crash of the node (its
@@ -157,7 +157,7 @@ pub(crate) struct Params {
     /// How soon the placements must be gone after the last Release, and the places free after
     /// the Releases of the held sources (T1, T2).
     pub settle: Duration,
-    /// How soon the queues must be idle after the stall ends (T3).
+    /// How soon the preparations must be idle after the stall ends (T3).
     pub drain: Duration,
     /// The agent's budget for a tree: how long it asks again (`--mount-provider-wait`).
     pub tree_wait: Duration,
@@ -205,9 +205,9 @@ pub(crate) struct Params {
 impl Params {
     /// The numbers of the plan of the black-box tests (README.md): T1's 2,100 cycles, T2's burst
     /// of 64 past the default 1,024 placements, T3's 3,000 Prepares of a tree of 16,384 files in
-    /// 60 s over a stall of 300 s, queues idle within 120 s, places free within 60 s, the case of
-    /// errors' resident memory under idle plus 1 GiB, and the agent's budget for a tree of 120 s
-    /// (`--mount-provider-wait`'s default).
+    /// 60 s over a stall of 300 s, preparations idle within 120 s, places free within 60 s, the
+    /// case of errors' resident memory under idle plus 1 GiB, and the agent's budget for a tree of
+    /// 120 s (`--mount-provider-wait`'s default).
     pub(crate) fn defaults() -> Self {
         Self {
             settle: Duration::from_secs(60),

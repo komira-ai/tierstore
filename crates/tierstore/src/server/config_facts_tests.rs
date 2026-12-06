@@ -88,7 +88,7 @@ fn a_cache_nodes_file_takes_its_proxy_id_from_the_facts_file_and_the_prefix_may_
         "[[interface]]\ntype = \"s3\"\nparams = {{ addresses = [\"127.0.0.1:0\"] }}\n\n\
          [server]\nproxy_id_from_facts = {{ path = {:?}, prefix = \"\" }}\n\
          bucket = \"b\"\naccess_key_file = \"key\"\n\n\
-         [local_cache]\npath = \"/c\"\nbudget = 1000\n\n[cold_store]\nkind = \"memory\"\n\n\
+         [local_cache]\npath = \"/c\"\nbudget = 1000\n\n[cold_store]\nkind = \"s3\"\nbucket = \"b\"\nendpoint = \"http://127.0.0.1:9\"\ncredentials_file = \"/k\"\n\n\
          [[policy]]\nprefix = \"cas/\"\ncache = true\n",
         facts.display().to_string()
     );

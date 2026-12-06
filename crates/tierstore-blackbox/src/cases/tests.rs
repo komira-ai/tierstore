@@ -61,7 +61,8 @@ fn every_case_has_its_name() {
 
 /// Asserts that every case passes against a healthy node, at the plan's numbers, with what it
 /// saw noted: T1's cycles, T2's refusals of the whole burst, T3's held requests and its idle
-/// queues, the restart's two kills, the waits of the case of errors, the refusals of a full disk.
+/// preparations, the restart's two kills, the waits of the case of errors, the refusals of a
+/// full disk.
 #[tokio::test]
 async fn every_case_passes_against_a_healthy_node() {
     for case in Case::ALL
@@ -91,7 +92,7 @@ async fn every_case_passes_against_a_healthy_node() {
         "{stall:?}"
     );
     assert!(
-        stall.contains(&"the queues were idle 0ns after the stall".to_owned()),
+        stall.contains(&"the preparations were idle 0ns after the stall".to_owned()),
         "{stall:?}"
     );
     assert!(
@@ -274,25 +275,24 @@ async fn t1_names_the_cycle_and_the_step_that_failed() {
     );
 }
 
-/// Catches a node with no bound on the heap of the reads it queues while the upstream stalls
-/// (komira-ai/tierstore#613 undone): the heap the node shows passes the limit it shows beside it,
-/// the one failure, said once.
+/// Catches a node whose preparations pass the limit it shows beside them while the upstream
+/// stalls: the gauge and its limit are named once under the stall, and once after the Releases.
 #[tokio::test]
-async fn t3_fails_a_node_whose_queued_reads_have_no_bound() {
+async fn t3_fails_a_node_whose_preparations_pass_their_limit() {
     let mut model = Model::healthy();
-    model.heap_bound = None;
+    model.preparations_over_limit = true;
     let out = against(Case::Stall, &mut model).await;
-    assert_eq!(out.failures.len(), 1, "{:?}", out.failures);
-    assert!(
-        out.failures[0].starts_with("under the stall: tierstore_provider_prefetch_queued_bytes ")
-            && out.failures[0].ends_with(", over its limit 268435456"),
-        "{:?}",
-        out.failures
+    assert_eq!(
+        out.failures,
+        [
+            "under the stall: tierstore_provider_preparing 9, over its limit 8",
+            "after the Releases: tierstore_provider_preparing 9, over its limit 8",
+        ]
     );
 }
 
 /// Asserts that T3 proves nothing, and says so, when the stall held no request of the node; and
-/// that it fails when the queues are not idle 120 s after the stall, or a Prepare is refused.
+/// that it fails when the preparations are not idle 120 s after the stall, or a Prepare is refused.
 #[tokio::test]
 async fn t3_fails_an_unreached_stall_busy_queues_and_refused_prepares() {
     let mut model = Model::healthy();
@@ -304,13 +304,11 @@ async fn t3_fails_an_unreached_stall_busy_queues_and_refused_prepares() {
     );
 
     let mut model = Model::healthy();
-    model.queues_stuck = true;
+    model.preparations_stuck = true;
     let out = against(Case::Stall, &mut model).await;
     assert_eq!(
         out.failures,
-        [
-            "the queues were not idle 120s after the stall: tierstore_provider_prefetch_queued_bytes 1"
-        ]
+        ["the preparations were not idle 120s after the stall: tierstore_provider_preparing 1"]
     );
 
     let mut model = Model::healthy();

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::Meta;
 
 use super::extents::ExtentTable;
-use super::layout::{Origin, Whole};
+use super::layout::Whole;
 use super::pin_set::PinSet;
 
 /// One object.
@@ -24,8 +24,6 @@ pub(super) struct Entry {
     checked: Option<u64>,
     /// The place in the order of use.
     used: u64,
-    /// Where the bytes came from: an entry of origin `span` is not an object of the upstream.
-    pub(super) origin: Origin,
     /// The time of last change of the data file when a scan found it, in milliseconds: the seed
     /// of the order, kept so that the index can be made again from this one (see
     /// [`Index::listed`]). Zero for an object the cache put in itself.
@@ -88,18 +86,7 @@ impl Index {
     /// Adds the object `hex`, as the most recently used; replaces one of that name. `checked` is
     /// when the upstream was last seen to hold this version of it (see [`Entry::checked`]).
     pub(super) fn insert(&mut self, hex: &str, meta: (u64, String, u64), checked: Option<u64>) {
-        self.insert_from(hex, meta, checked, Origin::Object);
-    }
-
-    /// [`insert`](Self::insert) of an object of the given origin.
-    pub(super) fn insert_from(
-        &mut self,
-        hex: &str,
-        meta: (u64, String, u64),
-        checked: Option<u64>,
-        origin: Origin,
-    ) {
-        self.insert_seeded(hex, meta, checked, origin, (0, true));
+        self.insert_seeded(hex, meta, checked, (0, true));
     }
 
     /// The state of the index as far as a save is concerned: it changed since a save if this is
@@ -116,13 +103,13 @@ impl Index {
         }
     }
 
-    /// [`insert_from`](Self::insert_from), with `seed` as the seed of the order.
+    /// [`insert`](Self::insert), with `seed` as the seed of the order, and whether the files were
+    /// seen to be the entry.
     fn insert_seeded(
         &mut self,
         hex: &str,
         (size, tag, modified): (u64, String, u64),
         checked: Option<u64>,
-        origin: Origin,
         (seed, verified): (u64, bool),
     ) {
         let _ = self.detach(hex);
@@ -135,7 +122,6 @@ impl Index {
             modified,
             checked,
             used,
-            origin,
             seed,
             verified,
         };
@@ -146,7 +132,7 @@ impl Index {
         self.pins.resize(hex, size);
     }
 
-    /// Adds an object a scan found on the disk, as [`insert_from`](Self::insert_from) does with no
+    /// Adds an object a scan found on the disk, as [`insert`](Self::insert) does with no
     /// time of check (how long ago the upstream last held this version is not known), keeping
     /// the time of its data file as the seed of the order.
     pub(super) fn insert_found(&mut self, listed: Whole) {
@@ -166,11 +152,21 @@ impl Index {
             size,
             tag,
             modified,
-            origin,
             used,
         } = listed;
         let meta = (size, tag, modified);
-        self.insert_seeded(&hex, meta, None, origin, (used, verified));
+        self.insert_seeded(&hex, meta, None, (used, verified));
+    }
+
+    /// The index of the objects a scan found, the least recently used first (by the time of each
+    /// file, then by name).
+    pub(super) fn of_found(mut found: Vec<Whole>) -> Self {
+        found.sort_by(|a, b| (a.used, &a.hex).cmp(&(b.used, &b.hex)));
+        let mut index = Self::default();
+        for found in found {
+            index.insert_found(found);
+        }
+        index
     }
 
     /// Whether the object `hex` is in the index and was loaded from the saved index and not
@@ -181,13 +177,9 @@ impl Index {
 
     /// Notes that the files of the object `hex` were found to be what the entry says, if it is the
     /// entry loaded and not checked with the size and the tag `size` and `tag`, and takes from its
-    /// manifest the time `modified` and the origin `origin`, which the size and the tag do not
-    /// say. An entry a fill made since is left as it is.
-    pub(super) fn verify(
-        &mut self,
-        hex: &str,
-        (size, tag, modified, origin): (u64, &str, u64, Origin),
-    ) {
+    /// manifest the time `modified`, which the size and the tag do not say. An entry a fill made
+    /// since is left as it is.
+    pub(super) fn verify(&mut self, hex: &str, (size, tag, modified): (u64, &str, u64)) {
         let loaded = self
             .entries
             .get_mut(hex)
@@ -195,9 +187,8 @@ impl Index {
         let Some(entry) = loaded else {
             return;
         };
-        let changed = (entry.modified, entry.origin) != (modified, origin);
+        let changed = entry.modified != modified;
         entry.modified = modified;
-        entry.origin = origin;
         entry.verified = true;
         self.changes += u64::from(changed);
     }
@@ -222,7 +213,6 @@ impl Index {
                 size: entry.size,
                 tag: entry.tag.clone(),
                 modified: entry.modified,
-                origin: entry.origin,
                 used: entry.seed,
             };
             Some((*used, whole))
@@ -240,7 +230,6 @@ impl Index {
                 size: entry.size,
                 tag: entry.tag.clone(),
                 modified: entry.modified,
-                origin: entry.origin,
                 used: entry.seed,
             })
             .collect()

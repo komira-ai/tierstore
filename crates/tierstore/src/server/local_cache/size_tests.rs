@@ -9,9 +9,7 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream;
 
-use super::pack_testing::Pack;
-use super::source::blob_path;
-use super::testing::{Rig, digest, pattern};
+use super::testing::{Rig, pattern};
 use crate::{Backend as _, ByteRange, Op};
 
 /// Makes the data file at `path` writable, as the test needs to damage it.
@@ -29,52 +27,6 @@ fn cut(path: &std::path::Path, len: u64) {
         .unwrap()
         .set_len(len)
         .unwrap();
-}
-
-/// Asserts that a fill request for a manifest, which the filesystem process answers by opening
-/// the cache file as it is, is not answered `ok` for a file that was cut short or has grown: the
-/// manifest is fetched again (a second GET) and the file holds the whole object. The file is
-/// whole at the start, so the request before the damage is a hit and asks nothing.
-#[tokio::test]
-async fn a_fill_request_for_a_manifest_of_the_wrong_size_fetches_it_again() {
-    let rig = Rig::new("tsize-manifest");
-    let body = pattern(3000);
-    let sha = digest(&body);
-    let key = format!("cas/l/{sha}");
-    rig.put(&key, &body).await;
-    rig.cache.fill_manifest(&sha).await.unwrap();
-    rig.cache.fill_manifest(&sha).await.unwrap();
-    assert_eq!(rig.calls(Op::Get), 1);
-
-    cut(&rig.file(&key), 1200);
-    rig.cache.fill_manifest(&sha).await.unwrap();
-    assert_eq!(rig.calls(Op::Get), 2);
-    assert_eq!(std::fs::read(rig.file(&key)).unwrap(), body);
-
-    open_up(&rig.file(&key));
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(rig.file(&key))
-        .unwrap()
-        .write_all(b"more")
-        .unwrap();
-    rig.cache.fill_manifest(&sha).await.unwrap();
-    assert_eq!(rig.calls(Op::Get), 3);
-    assert_eq!(std::fs::read(rig.file(&key)).unwrap(), body);
-}
-
-/// Asserts the same for a blob inside a larger object: a file cut to a size that is not the
-/// blob's is fetched again by the next fill request, and what is kept is the blob's bytes.
-#[tokio::test]
-async fn a_fill_request_for_a_blob_of_the_wrong_size_fetches_it_again() {
-    let rig = Rig::new("tsize-blob");
-    let pack = Pack::put(&rig, "packs/size", &[800, 2000]).await;
-    rig.cache.fill_blob(&pack.blob(1)).await.unwrap();
-    let file = blob_path(&rig.config.path, &pack.blobs[1].0);
-    cut(&file, 0);
-    rig.cache.fill_blob(&pack.blob(1)).await.unwrap();
-    assert_eq!(rig.calls(Op::Get), 2);
-    assert_eq!(std::fs::read(&file).unwrap(), pack.content(1));
 }
 
 /// Asserts that a read is not served from a file whose size is not the recorded one, even when

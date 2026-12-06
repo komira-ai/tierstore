@@ -175,11 +175,14 @@ fn a_file_read_from_its_path_carries_its_digest_in_every_shape() {
                  [[policy]]\nprefix = \"cas/\"\ncache = true\n";
     let hot = "[hot_store]\nkind   = \"memory\"\nbudget = 1000\n";
     let cold = MINIMAL.replace(hot, "");
+    let s3 = "[cold_store]\nkind = \"s3\"\nbucket = \"b\"\nendpoint = \"http://127.0.0.1:9\"\n\
+              credentials_file = \"/k\"\n";
+    let build_node = cold.replace("[cold_store]\nkind = \"memory\"\n", s3);
     let shapes = [
         ("storage", MINIMAL.to_owned()),
         ("combined", format!("{MINIMAL}{cache}")),
         ("cold", cold.clone()),
-        ("cache", format!("{cold}{cache}")),
+        ("cache", format!("{build_node}{cache}")),
     ];
     for (name, text) in shapes {
         let path = dir.path().join(format!("{name}.toml"));

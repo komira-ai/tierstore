@@ -166,7 +166,7 @@ async fn a_cache_section_builds_a_stack_that_serves_a_large_get_through_the_engi
         "http://192.0.2.1:9000",
         &table,
     ));
-    let read = settings.read_path.clone().unwrap();
+    let read = settings.read_path.clone();
     assert_eq!(
         (read.root.as_path(), read.budget),
         (root.as_path(), 64 * MIB)

@@ -158,7 +158,7 @@ fn cache_node(server: &str) -> String {
     format!(
         "[[interface]]\ntype = \"s3\"\nparams = {{ addresses = [\"127.0.0.1:0\"] }}\n\n\
          [server]\nproxy_id = \"c1\"\nbucket = \"tier-bucket\"\naccess_key_file = \"key\"\n{server}\n\n\
-         [local_cache]\npath = \"/c\"\nbudget = 1000\n\n[cold_store]\nkind = \"memory\"\n\n\
+         [local_cache]\npath = \"/c\"\nbudget = 1000\n\n[cold_store]\nkind = \"s3\"\nbucket = \"b\"\nendpoint = \"http://127.0.0.1:9\"\ncredentials_file = \"/k\"\n\n\
          [[policy]]\nprefix = \"cas/\"\ncache = true\n"
     )
 }

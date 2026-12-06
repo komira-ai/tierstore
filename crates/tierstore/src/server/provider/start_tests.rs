@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use super::Provider;
-use super::testing::{AGENT, READ_ONLY, Rig, put_pack_list, settings, source};
+use super::testing::{AGENT, READ_ONLY, Rig, put_pack_list, read_path, settings, source};
 use crate::server::local_cache::testing::until;
 use crate::server::treefs::live_testing::{Live, walk};
 
@@ -78,7 +78,8 @@ async fn request_to_start_seconds_spans_the_prepare_of_the_scheduler_and_the_fir
  {
     let live = Live::new("prov-start-span").await;
     let cache = live.bench.rig.cache.clone();
-    let provider = Provider::with(live.bench.store.clone(), cache.clone(), settings());
+    let _served = read_path(&cache, "prov-start-span-served");
+    let provider = Provider::over(live.bench.store.clone(), cache.clone(), settings());
     let key = put_pack_list(&live.bench).await;
     let clock = Arc::clone(&live.bench.rig.clock);
     clock.set(1_000_000);

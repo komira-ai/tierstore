@@ -7,7 +7,6 @@ use crate::server::local_cache::trees::FlatTree;
 use crate::server::local_cache::trees::testing::{Bench, fs_at, tree_path};
 use crate::server::treefs::ino;
 use crate::server::treefs::live_testing::Live;
-use crate::server::treefs::testing::{Built, PACK, PACK_START, Rig, sha};
 use crate::tree_manifest::{EntryKind, TreeDigest};
 
 /// The wait for the write role of a core that calls a read-only cache: what a test that waits it
@@ -223,7 +222,8 @@ fn a_file_with_an_unknown_pack_or_a_bad_digest_is_refused() {
 }
 
 /// Asserts that over a tree store with no placements, a lookup in the root of a name that is no
-/// location, and one in a directory number nobody knows, are not found.
+/// location (one with a newline included), and one in a directory number nobody knows, are not
+/// found.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_name_that_is_no_location_is_not_found_in_the_root() {
     let live = Live::new("tfs-placed-none").await;
@@ -233,6 +233,8 @@ async fn a_name_that_is_no_location_is_not_found_in_the_root() {
             core.lookup(dir_ino("jobs"), "1f3a").err(),
             Some(Errno::NoEnt)
         );
+        // A name with a newline cannot be one of a location's, whose words are lines of a request.
+        assert_eq!(core.lookup(ino::ROOT, "jo\nbs").err(), Some(Errno::NoEnt));
     })
     .await;
 }
@@ -283,33 +285,4 @@ async fn an_unknown_directory_above_the_locations_is_found_through_the_node_or_n
     })
     .await
     .unwrap();
-}
-
-/// Asserts that a tree of manifests still mounts and reads as before the placements: a lookup of
-/// `trees/<digest>` reads its manifests through the cache's fill and a file of it reads its bytes,
-/// each filled once from the upstream.
-#[test]
-fn old_manifest_tree_still_mounts() {
-    use crate::server::treefs::testing::file;
-    let built = Built::of(vec![("hello", file(b"hello, tree"))]);
-    let root = built.root.clone();
-    let rig = Rig::new("tfs-placed-old", built);
-    let Ok(crate::server::treefs::core::Looked::Found(entry)) = rig.core.lookup(ino::TREES, &root)
-    else {
-        panic!("the tree is there");
-    };
-    let Ok(crate::server::treefs::core::Looked::Found(file)) =
-        rig.core.lookup(entry.attr.ino, "hello")
-    else {
-        panic!("the file is there");
-    };
-    assert_eq!(file.attr.perm, 0o644);
-    assert_eq!(
-        rig.core.read_ino(file.attr.ino, 0, 100).unwrap(),
-        b"hello, tree"
-    );
-    let asked = rig.upstream.asked("fill");
-    assert!(asked.contains(&format!("fill {root}")), "{asked:?}");
-    let blob = format!("fill {} 11 from {PACK} @ {PACK_START}", sha(b"hello, tree"));
-    assert!(asked.contains(&blob), "{asked:?}");
 }

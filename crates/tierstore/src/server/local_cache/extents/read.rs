@@ -1,28 +1,17 @@
-//! What a cache with entries by extents answers: the start-up read of the directory, the span a
-//! range is in, and the window of an ordinary read that an entry serves.
+//! What a cache with entries by extents answers: the start-up read of the directory and the
+//! window of an ordinary read that an entry serves.
 
 use std::path::{Path, PathBuf};
 
 use crate::ByteRange;
 
 use super::super::index::Index;
-use super::super::layout::{Name, Whole, data_path};
-use super::super::loaded::Checked;
+use super::super::layout::{Name, Whole};
 use super::super::metrics::{Counters, add};
 use super::super::stream::window;
-use super::super::{CacheConfig, Inner, LocalCache, locked};
+use super::super::{CacheConfig, Inner, locked};
 use super::files;
 use super::table::Object;
-
-/// The index of the objects a scan found, the least recently used first.
-fn index_of(mut found: Vec<Whole>) -> Index {
-    found.sort_by(|a, b| (a.used, &a.hex).cmp(&(b.used, &b.hex)));
-    let mut index = Index::default();
-    for found in found {
-        index.insert_found(found);
-    }
-    index
-}
 
 /// The entries by extents that the directory `extents-v1` holds, read back; the files that are
 /// not part of a usable entry (or of an object `found` whole in `obj/`) are removed and counted in
@@ -57,7 +46,7 @@ pub(in crate::server::local_cache) fn build_index(
         files::remove(root, &entry.hex);
     }
     if partials.is_empty() {
-        return index_of(found);
+        return Index::of_found(found);
     }
     let mut order: Vec<(u64, String, Option<Whole>, Option<files::Found>)> = Vec::new();
     order.extend(
@@ -90,91 +79,6 @@ pub(in crate::server::local_cache) fn build_index(
         }
     }
     index
-}
-
-/// Where the bytes of a range are: the file of the pack and the place in it. The span is the
-/// pack's own bytes, not a copy.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Span {
-    /// The file that holds the range: the pack's file in `obj/` if the pack is whole in the
-    /// cache, else its file in `extents-v1/`.
-    pub path: PathBuf,
-    /// Where the range starts in that file, which is where it starts in the pack.
-    pub offset: u64,
-    /// Whether the pack is whole in the cache (the file is its whole object).
-    pub whole: bool,
-}
-
-impl LocalCache {
-    /// The file that holds `[offset, offset + len)` of the pack and where it starts, counted as
-    /// used; none if the cache does not hold the range.
-    ///
-    /// An entry loaded from the saved index is checked first, on this thread (`loaded`): the
-    /// span is a path that is read as it is, so its ranges are the ones its manifest says.
-    pub fn span_of(&self, pack: &str, offset: u64, len: u64) -> Option<Span> {
-        let inner = &self.inner;
-        let name = inner.cacheable(pack)?;
-        let end = offset.checked_add(len).filter(|_| len > 0)?;
-        // An entry that is not what the file said, and that a cache that lost its lock could not
-        // drop, gives no span.
-        if inner.unverified(&name.hex) && inner.check_loaded(&name.hex) == Checked::Bad {
-            return None;
-        }
-        let mut index = locked(&inner.index);
-        let now = inner.clock.now();
-        if index.get(&name.hex).is_some_and(|entry| end <= entry.size) {
-            let _ = index.used(&name.hex, now);
-            let path = data_path(&inner.config.path, &name.hex);
-            return Some(Span {
-                path,
-                offset,
-                whole: true,
-            });
-        }
-        let held = index.partials.get(&name.hex)?;
-        if !held.map.covers(offset, end) {
-            return None;
-        }
-        let _ = index.extent_used(&name.hex, now);
-        let path = files::data_of(&inner.config.path, &name.hex);
-        Some(Span {
-            path,
-            offset,
-            whole: false,
-        })
-    }
-
-    /// Whether the index says the cache holds `[offset, offset + len)` of the pack, counted as
-    /// used, as [`span_of`](Self::span_of) answers but without the check of an entry loaded from
-    /// the saved index: what the tree store asks of every file of its trees at its start, which
-    /// must not read every pack's manifest. Nothing reads the bytes on this answer: a read of
-    /// them asks [`span_of`](Self::span_of).
-    pub(in crate::server) fn holds_span(&self, pack: &str, offset: u64, len: u64) -> bool {
-        let inner = &self.inner;
-        let Some(name) = inner.cacheable(pack) else {
-            return false;
-        };
-        let Some(end) = offset.checked_add(len).filter(|_| len > 0) else {
-            return false;
-        };
-        let mut index = locked(&inner.index);
-        let now = inner.clock.now();
-        if index.get(&name.hex).is_some_and(|entry| end <= entry.size) {
-            return index.used(&name.hex, now).is_some();
-        }
-        let covered = index
-            .partials
-            .get(&name.hex)
-            .is_some_and(|held| held.map.covers(offset, end));
-        covered && index.extent_used(&name.hex, now).is_some()
-    }
-
-    /// The number of entries by extents, and the bytes they have filled.
-    #[cfg(test)]
-    pub fn extents_held(&self) -> (usize, u64) {
-        let index = locked(&self.inner.index);
-        (index.partials.len(), index.partials.bytes())
-    }
 }
 
 impl Inner {

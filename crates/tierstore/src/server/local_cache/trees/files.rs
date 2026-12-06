@@ -4,7 +4,6 @@
 //! <path>/trees/<T>/records     every directory record of the tree T made by its entries
 //! <path>/trees/<T>/sources     where each file's bytes are fetched from
 //! <path>/trees/<T>/image       or, for a tree served from its version 2 tree list, the list
-//! <path>/trees/<T>/ready       present once every range of the tree was in the cache and pinned
 //! <path>/placements/<id>       one placement, JSON
 //! ```
 //!
@@ -40,9 +39,6 @@ pub(super) const SOURCES: &str = "sources";
 
 /// The file of a tree that is a version 2 tree list.
 pub(super) const IMAGE: &str = "image";
-
-/// The file that says a tree's ranges were all in the cache.
-pub(super) const READY: &str = "ready";
 
 /// What a tree's directory is called while it is written.
 pub(super) const STAGING: &str = ".new-";

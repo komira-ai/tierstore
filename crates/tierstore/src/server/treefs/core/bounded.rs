@@ -1,12 +1,11 @@
 //! The maps and permits of the core that are bounded by construction: the directories above the fs
-//! locations that lookups found ([`KnownDirs`]), the counts of the reads of each tree that the
-//! log line of a read says ([`ReadCounts`]), and the reads of trees of manifests that run at once
-//! ([`TreeReads`]). What each does at its bound, and the gauges and counters the core reports
-//! (`local_cache/fs_bounds.rs`), are on each.
+//! locations that lookups found ([`KnownDirs`]) and the counts of the reads of each tree that the
+//! log line of a read says ([`ReadCounts`]). What each does at its bound, and the gauges and
+//! counters the core reports (`local_cache/fs_bounds.rs`), are on each.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
 
 use crate::server::local_cache::fs_bounds::FsBounds;
 
@@ -25,15 +24,6 @@ pub(super) const MOST_KNOWN_DIRS: usize = 65_536;
 /// distinct trees, and a count lost to a clear only makes one log line say a re-read as a first
 /// read.
 pub(super) const MOST_READ_COUNTS: usize = 65_536;
-
-/// The most reads of trees of manifests that run at once ([`TreeReads`]). A read holds the
-/// manifests it has fetched and the entries of its tree: about 1.5 MB for a tree of 10 000
-/// entries, about 40 MB for one of 250 000, so 32 reads are about 48 MB for the first and 1.3 GB
-/// for the second; each read has up to 16 helper threads, so at most 512. It is twice the
-/// default of `fs.reattach_concurrency` (16), so a start that makes the attachments again never
-/// waits for a permit, and above the few trees of manifests a node reads at once (placed trees
-/// are lists, which this permit does not count).
-pub(super) const MOST_TREE_READS: usize = 32;
 
 /// The directories above the fs locations, by inode number, that lookups found: a path is found
 /// again from the locations there are (`Core::dir_path`), so the map is a cache. At
@@ -161,97 +151,15 @@ impl ReadCounts {
     }
 }
 
-/// The permits for the reads of trees of manifests: at most [`MOST_TREE_READS`] reads run at once.
-/// A read that finds none waits for one to be given back, as long as it takes, and no read is
-/// refused for want of a permit: the wait is part of the read's one bound (`TREE_READ`), so a
-/// fill of a manifest after it has what is left of that time, and a manifest the cache holds is
-/// read whatever the time.
-pub(super) struct TreeReads {
-    /// The reads that run.
-    running: Mutex<usize>,
-    /// Told when a permit is given back.
-    freed: Condvar,
-    /// The most reads that run at once.
-    most: AtomicUsize,
-    /// The reads waiting for a permit now.
-    waiting: AtomicU64,
-}
-
-impl Default for TreeReads {
-    fn default() -> Self {
-        Self {
-            running: Mutex::new(0),
-            freed: Condvar::new(),
-            most: AtomicUsize::new(MOST_TREE_READS),
-            waiting: AtomicU64::new(0),
-        }
-    }
-}
-
-/// The permit of one read of a tree of manifests, given back when it is dropped.
-pub(super) struct ReadPermit<'a> {
-    reads: &'a TreeReads,
-}
-
-impl Drop for ReadPermit<'_> {
-    fn drop(&mut self) {
-        *locked(&self.reads.running) -= 1;
-        self.reads.freed.notify_one();
-    }
-}
-
-impl TreeReads {
-    /// A permit for a read, waiting for one to be given back.
-    pub(super) fn enter(&self) -> ReadPermit<'_> {
-        let mut running = locked(&self.running);
-        while *running >= self.most.load(Ordering::Acquire) {
-            let _ = self.waiting.fetch_add(1, Ordering::AcqRel);
-            running = self
-                .freed
-                .wait(running)
-                .unwrap_or_else(PoisonError::into_inner);
-            let _ = self.waiting.fetch_sub(1, Ordering::AcqRel);
-        }
-        *running += 1;
-        ReadPermit { reads: self }
-    }
-
-    /// The reads that run now.
-    pub(super) fn running(&self) -> usize {
-        *locked(&self.running)
-    }
-
-    /// The reads waiting for a permit now.
-    pub(super) fn waiting(&self) -> u64 {
-        self.waiting.load(Ordering::Acquire)
-    }
-
-    /// Makes `most` the bound.
-    #[cfg(test)]
-    pub(super) fn limit_to(&self, most: usize) {
-        self.most.store(most, Ordering::Release);
-    }
-}
-
 impl Core {
-    /// Tells the node the sizes of the maps and the permits of this module, and how many times
+    /// Tells the node the sizes of the maps of this module, and how many times
     /// each bound was reached (`fs_bounds`).
     pub(in crate::server::treefs) fn report_bounds(&self) {
         self.fills.report(Report::Bounds(FsBounds {
             mount: self.settings.mount_id.clone(),
             process: u64::from(std::process::id()),
-            gauges: [
-                self.dirs.len() as u64,
-                self.read_buffers.in_use() as u64,
-                self.reads.done.len() as u64,
-                self.tree_reads.running() as u64,
-                self.tree_reads.waiting(),
-            ],
-            totals: [
-                self.dirs.cleared(),
-                self.read_buffers.waits(),
-                self.reads.done.cleared(),
-            ],
+            gauges: [self.dirs.len() as u64, self.reads.done.len() as u64],
+            totals: [self.dirs.cleared(), self.reads.done.cleared()],
         }));
     }
 }

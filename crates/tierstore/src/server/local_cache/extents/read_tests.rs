@@ -1,124 +1,118 @@
-//! What a cache with entries by extents answers: spans, pins, ordinary reads, eviction, the
-//! start-up read and the layout beside `digest-v1`.
+//! What a cache with entries by extents answers: pins, ordinary reads, eviction, the start-up
+//! read and the layout beside `digest-v1`.
 
-use std::os::unix::fs::MetadataExt as _;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::super::hold::Trace;
 use super::super::layout::{self, name_of};
 use super::super::metrics::read;
 use super::super::pack_testing::Pack;
-use super::super::testing::{Rig, digest, pattern};
-use super::super::{Disk, SystemDisk, locked};
+use super::super::pin_set::{Owner, Pinned};
+use super::super::testing::{Quirk, Rig, digest, pattern};
+use super::super::{Disk, LocalCache, SystemDisk, Tick, locked};
+use super::error::RangeError;
 use super::files::{data_of, meta_of};
-use super::fill_tests::{data, fill, pack_in};
-use super::{RangeWant, Span};
-use crate::{Backend, ByteRange, Op};
+use crate::{Backend, ByteRange, Error, Op};
 
-/// The names of every file under `dir`, relative to it, sorted.
-fn files_under(dir: &std::path::Path) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(next) = stack.pop() {
-        for entry in std::fs::read_dir(&next).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                found.push(path.strip_prefix(dir).unwrap().display().to_string());
-            }
-        }
+/// The pack `cas/pack/one` of three blobs (1000, 2000 and 3000 bytes) in the upstream of `rig`.
+async fn pack_in(rig: &Rig) -> Pack {
+    Pack::put(rig, "cas/pack/one", &[1000, 2000, 3000]).await
+}
+
+/// Makes the entry of `pack` in `cache` hold `[from, to)` of it, as a fill of the range leaves it.
+async fn fill_of(cache: &LocalCache, pack: &Pack, from: u64, to: u64) {
+    let tag = digest(pack.bytes());
+    cache
+        .put_partial(&pack.key, (pack.bytes(), &tag), &[(from, to)])
+        .await;
+}
+
+/// [`fill_of`] in the cache of `rig`.
+async fn fill(rig: &Rig, pack: &Pack, from: u64, to: u64) {
+    fill_of(&rig.cache, pack, from, to).await;
+}
+
+/// The data file of the entry of `pack` by extents.
+fn data(rig: &Rig, pack: &Pack) -> std::path::PathBuf {
+    data_of(&rig.config.path, &name_of(&pack.key).hex)
+}
+
+/// Moves the entry of `pack`, which is filled whole, into `obj/`, as the end of its last fill does.
+async fn promote(rig: &Rig, pack: &Pack) {
+    promote_key(&rig.cache, &pack.key).await;
+}
+
+/// Moves the entry of `key`, which is filled whole, into `obj/`.
+async fn promote_key(cache: &LocalCache, key: &str) {
+    let inner = &cache.inner;
+    let name = inner.cacheable(key).expect("the key is kept");
+    let (object, serial) = {
+        let index = locked(&inner.index);
+        let entry = index.partials.get(&name.hex).expect("the entry");
+        (entry.object.clone(), entry.serial)
+    };
+    inner
+        .move_whole(&name, (&object, serial), inner.generation())
+        .await;
+}
+
+/// The owner `tree` of the mount `m`.
+fn owner(tree: &str) -> Owner {
+    Owner {
+        mount: "m".to_owned(),
+        tree: tree.to_owned(),
     }
-    found.sort();
-    found
 }
 
-/// Asserts the cache half of a span that is not copied: a pack that is whole in the cache gives
-/// the span in the pack's own file in `obj/`, and an entry by extents gives it in its own sparse file,
-/// each at the offset of the range in the pack; no file is made for the span (the files of the
-/// cache directory are the same before and after, the pack's file has one name and the same
-/// inode), a range the cache does not hold, an empty range, a key the cache does not keep and a
-/// range past a whole pack are none.
-#[tokio::test]
-async fn span_of_cached_pack_is_not_copied() {
-    let rig = Rig::new("tsext-span");
-    let pack = pack_in(&rig).await;
-    rig.get(&pack.key).await.unwrap();
-    let before = files_under(&rig.config.path);
-    let inode = std::fs::metadata(rig.file(&pack.key)).unwrap().ino();
-    let span = rig.cache.span_of(&pack.key, 1000, 2000).unwrap();
-    assert_eq!(
-        span,
-        Span {
-            path: rig.file(&pack.key),
-            offset: 1000,
-            whole: true
-        }
-    );
-    assert_eq!(files_under(&rig.config.path), before);
-    let held = std::fs::metadata(&span.path).unwrap();
-    assert_eq!((held.ino(), held.nlink()), (inode, 1));
-    assert_eq!(rig.cache.span_of(&pack.key, 5000, 2000), None);
-
-    let partial = Rig::new("tsext-span-partial");
-    let pack = pack_in(&partial).await;
-    fill(&partial, &pack, 1000, 3000).await.unwrap();
-    let before = files_under(&partial.config.path);
-    let span = partial.cache.span_of(&pack.key, 1500, 500).unwrap();
-    assert_eq!(
-        span,
-        Span {
-            path: data(&partial, &pack),
-            offset: 1500,
-            whole: false
-        }
-    );
-    assert_eq!(files_under(&partial.config.path), before);
-    assert_eq!(std::fs::metadata(&span.path).unwrap().nlink(), 1);
-    assert!(partial.cache.span_of(&pack.key, 900, 200).is_none());
-    assert!(partial.cache.span_of(&pack.key, 1500, 0).is_none());
-    assert!(partial.cache.span_of(&pack.key, u64::MAX, 2).is_none());
-    assert!(partial.cache.span_of("other/pack", 0, 10).is_none());
-    assert!(partial.cache.span_of("cas/pack/none", 0, 10).is_none());
-    assert_eq!(partial.calls(Op::Get), 1);
+/// Pins the object or entry of `pack` for `tree`, as far as `pin_limit` allows.
+fn pin(cache: &LocalCache, tree: &str, pack: &Pack) -> Pinned {
+    let hex = name_of(&pack.key).hex;
+    let mut index = locked(&cache.inner.index);
+    let size = index.held_size(&hex);
+    let limit = cache.inner.config.pin_limit;
+    index.pins.pin(&owner(tree), &hex, size, limit)
 }
 
-/// Asserts that the pins of packs count a pack's bytes once however many trees pin it: a pack the
-/// cache holds nothing of is absent; two trees pin an entry for the bytes it has filled; the pin
-/// grows once as the entry fills; one tree letting go leaves the pins of the other; the pin stays
-/// on the pack when the entry fills whole and moves into `obj/`.
+/// Takes the pins of `tree` away; the blobs it pinned.
+fn unpin(cache: &LocalCache, tree: &str) -> usize {
+    locked(&cache.inner.index).pins.unpin(&owner(tree))
+}
+
+/// Asserts that the pins of the index count an entry's bytes once however many owners pin it: an
+/// entry the cache holds nothing of is absent; two owners pin an entry for the bytes it has
+/// filled; the pin grows once as the entry fills; one owner letting go leaves the pins of the
+/// other; the pin stays on the object when the entry fills whole and moves into `obj/`.
 #[tokio::test]
-async fn a_pack_is_pinned_once_for_every_tree_and_the_pin_follows_its_bytes() {
+async fn an_entry_is_pinned_once_for_every_owner_and_the_pin_follows_its_bytes() {
     let rig = Rig::new("tsext-pins");
     let pack = pack_in(&rig).await;
-    let key = [name_of(&pack.key).hex];
-    let answer = rig.cache.pin("m", "t1", &key).unwrap();
-    assert_eq!((answer.pinned, answer.absent), (0, 1));
-    fill(&rig, &pack, 0, 1000).await.unwrap();
-    assert_eq!(rig.cache.pin("m", "t1", &key).unwrap().pinned, 1);
-    assert_eq!(rig.cache.pin("m", "t2", &key).unwrap().pinned, 1);
+    assert_eq!(pin(&rig.cache, "t1", &pack), Pinned::Absent);
+    fill(&rig, &pack, 0, 1000).await;
+    assert_eq!(pin(&rig.cache, "t1", &pack), Pinned::Yes);
+    assert_eq!(pin(&rig.cache, "t2", &pack), Pinned::Yes);
     assert_eq!(rig.cache.pinned_bytes(), 1000);
-    fill(&rig, &pack, 1000, 3000).await.unwrap();
+    fill(&rig, &pack, 1000, 3000).await;
     assert_eq!(rig.cache.pinned_bytes(), 3000);
-    assert_eq!(rig.cache.unpin("m", "t1").unwrap(), 1);
+    assert_eq!(unpin(&rig.cache, "t1"), 1);
     assert_eq!(rig.cache.pinned_bytes(), 3000);
-    fill(&rig, &pack, 3000, 6000).await.unwrap();
+    fill(&rig, &pack, 3000, 6000).await;
+    promote(&rig, &pack).await;
     assert!(rig.has_file(&pack.key));
     assert_eq!(rig.cache.pinned_bytes(), 6000);
-    assert_eq!(rig.cache.unpin("m", "t2").unwrap(), 1);
+    assert_eq!(unpin(&rig.cache, "t2"), 1);
     assert_eq!(rig.cache.pinned_bytes(), 0);
 }
 
 /// Asserts that a pin that would take the pinned bytes over `pin_limit` is refused for an entry as
-/// for an object, and counts the entry as used.
+/// for an object, and pins nothing.
 #[tokio::test]
 async fn an_entry_over_the_pin_limit_is_not_pinned() {
     let rig = Rig::with("tsext-pin-limit", |config| config.pin_limit = 500);
     let pack = pack_in(&rig).await;
-    fill(&rig, &pack, 0, 1000).await.unwrap();
-    let answer = rig.cache.pin("m", "t", &[name_of(&pack.key).hex]).unwrap();
-    assert_eq!((answer.pinned, answer.refused), (0, 1));
+    fill(&rig, &pack, 0, 1000).await;
+    assert_eq!(pin(&rig.cache, "t", &pack), Pinned::Refused);
     assert_eq!(rig.cache.pinned_bytes(), 0);
 }
 
@@ -130,8 +124,8 @@ async fn an_entry_over_the_pin_limit_is_not_pinned() {
 async fn an_ordinary_read_never_serves_a_hole() {
     let rig = Rig::new("tsext-read");
     let pack = pack_in(&rig).await;
-    fill(&rig, &pack, 1000, 3000).await.unwrap();
-    rig.cache.pin("m", "t", &[name_of(&pack.key).hex]).unwrap();
+    fill(&rig, &pack, 1000, 3000).await;
+    assert_eq!(pin(&rig.cache, "t", &pack), Pinned::Yes);
     let gets = rig.calls(Op::Get);
     let held = rig
         .cache
@@ -158,7 +152,7 @@ async fn an_ordinary_read_never_serves_a_hole() {
 
     let whole = Rig::new("tsext-read-whole");
     let pack = pack_in(&whole).await;
-    fill(&whole, &pack, 1000, 3000).await.unwrap();
+    fill(&whole, &pack, 1000, 3000).await;
     assert_eq!(whole.get(&pack.key).await.unwrap(), pack.bytes());
     assert_eq!(whole.cache.extents_held(), (0, 0));
 }
@@ -171,7 +165,7 @@ async fn an_ordinary_read_never_serves_a_hole() {
 async fn reads_the_entry_does_not_serve_go_to_the_upstream() {
     let rig = Rig::with("tsext-read-pass", |config| config.whole_limit = 100);
     let pack = pack_in(&rig).await;
-    fill(&rig, &pack, 1000, 3000).await.unwrap();
+    fill(&rig, &pack, 1000, 3000).await;
     let passed = rig
         .cache
         .get(&pack.key, Some(ByteRange::new(0, 100)))
@@ -191,7 +185,7 @@ async fn reads_the_entry_does_not_serve_go_to_the_upstream() {
         config.revalidate_after = Some(Duration::from_secs(3600));
     });
     let pack = pack_in(&aged).await;
-    fill(&aged, &pack, 1000, 3000).await.unwrap();
+    fill(&aged, &pack, 1000, 3000).await;
     let gets = aged.calls(Op::Get);
     let got = aged
         .cache
@@ -209,7 +203,7 @@ async fn reads_the_entry_does_not_serve_go_to_the_upstream() {
 async fn a_read_that_finds_the_file_gone_drops_the_entry() {
     let rig = Rig::new("tsext-read-gone");
     let pack = pack_in(&rig).await;
-    fill(&rig, &pack, 1000, 3000).await.unwrap();
+    fill(&rig, &pack, 1000, 3000).await;
     std::fs::remove_file(data(&rig, &pack)).unwrap();
     let got = rig
         .cache
@@ -228,7 +222,7 @@ async fn a_read_that_finds_the_file_gone_drops_the_entry() {
 async fn a_read_that_finds_the_file_gone_keeps_an_entry_made_again_meanwhile() {
     let rig = Rig::new("tsext-read-remade");
     let pack = pack_in(&rig).await;
-    fill(&rig, &pack, 1000, 3000).await.unwrap();
+    fill(&rig, &pack, 1000, 3000).await;
     std::fs::remove_file(data(&rig, &pack)).unwrap();
     let name = name_of(&pack.key);
     let (inner, hex) = (Arc::clone(&rig.cache.inner), name.hex.clone());
@@ -255,7 +249,7 @@ async fn a_read_that_finds_the_file_gone_keeps_an_entry_made_again_meanwhile() {
 async fn a_file_that_cannot_be_opened_is_a_miss_that_does_not_drop_the_entry() {
     let rig = Rig::new("tsext-read-bad");
     let pack = pack_in(&rig).await;
-    fill(&rig, &pack, 1000, 3000).await.unwrap();
+    fill(&rig, &pack, 1000, 3000).await;
     std::fs::remove_file(data(&rig, &pack)).unwrap();
     std::fs::create_dir(data(&rig, &pack)).unwrap();
     let got = rig
@@ -274,8 +268,8 @@ async fn a_file_that_cannot_be_opened_is_a_miss_that_does_not_drop_the_entry() {
 async fn a_delete_through_the_cache_removes_the_entry() {
     let rig = Rig::writing("tsext-delete");
     let pack = pack_in(&rig).await;
-    fill(&rig, &pack, 1000, 3000).await.unwrap();
-    rig.cache.pin("m", "t", &[name_of(&pack.key).hex]).unwrap();
+    fill(&rig, &pack, 1000, 3000).await;
+    assert_eq!(pin(&rig.cache, "t", &pack), Pinned::Yes);
     rig.cache.delete(&pack.key).await.unwrap();
     assert_eq!(rig.cache.extents_held(), (0, 0));
     assert!(!data(&rig, &pack).exists());
@@ -283,21 +277,27 @@ async fn a_delete_through_the_cache_removes_the_entry() {
 }
 
 /// Asserts that the entries survive a restart: the next cache reads the sidecar and finds the same
-/// ranges and bytes without the upstream (the span is served, a range read is a hit), and that an
-/// entry whose file is not the size its sidecar says (a file cut short) is removed at start and
-/// counted.
+/// ranges and bytes without the upstream (a range it holds is a window of the entry, a range read
+/// is a hit), and that an entry whose file is not the size its sidecar says (a file cut short) is
+/// removed at start and counted.
 #[tokio::test]
 async fn extents_survive_restart() {
     let rig = Rig::new("tsext-restart");
     let pack = pack_in(&rig).await;
-    fill(&rig, &pack, 1000, 3000).await.unwrap();
-    fill(&rig, &pack, 4000, 4500).await.unwrap();
+    fill(&rig, &pack, 1000, 3000).await;
+    fill(&rig, &pack, 4000, 4500).await;
     let gets = rig.calls(Op::Get);
     let again = rig.reopen();
     assert_eq!(again.extents_held(), (1, 2500));
     assert_eq!(again.held(), (2500, 0));
-    assert!(again.span_of(&pack.key, 4100, 100).is_some());
-    assert!(again.span_of(&pack.key, 3000, 100).is_none());
+    let name = name_of(&pack.key);
+    let window = |from, len| {
+        again
+            .inner
+            .extent_window(&name, Some(ByteRange::new(from, len)))
+    };
+    assert!(window(4100, 100).is_some());
+    assert!(window(3000, 100).is_none());
     let got = again
         .get(&pack.key, Some(ByteRange::new(1200, 300)))
         .await
@@ -327,7 +327,7 @@ async fn a_restart_keeps_the_entries_in_the_order_of_use() {
     rig.put("cas/b/k1", &pattern(100)).await;
     let pack = pack_in(&rig).await;
     rig.get("cas/b/k0").await.unwrap();
-    fill(&rig, &pack, 0, 100).await.unwrap();
+    fill(&rig, &pack, 0, 100).await;
     rig.get("cas/b/k1").await.unwrap();
     let stamp = |key: &str, seconds: u64| {
         let path = if key == "pack" {
@@ -341,7 +341,7 @@ async fn a_restart_keeps_the_entries_in_the_order_of_use() {
     stamp("pack", 2000);
     stamp("cas/b/k1", 3000);
     let again = rig.reopen();
-    let order: Vec<(String, u64, bool)> = super::super::locked(&again.inner.index).oldest_all();
+    let order: Vec<(String, u64, bool)> = locked(&again.inner.index).oldest_all();
     let names = [
         name_of("cas/b/k0").hex,
         name_of(&pack.key).hex,
@@ -373,7 +373,7 @@ async fn the_eviction_pass_removes_entries_with_the_objects_by_age() {
     }
     let pack = pack_in(&rig).await;
     rig.get("cas/b/k0").await.unwrap();
-    fill(&rig, &pack, 1000, 2000).await.unwrap();
+    fill(&rig, &pack, 1000, 2000).await;
     rig.get("cas/b/k1").await.unwrap();
     // The fill of the last object took the cache over the high mark: the pass that fill runs
     // has removed the two oldest, the object read first and the entry after it.
@@ -398,44 +398,44 @@ async fn a_pinned_entry_or_one_being_filled_is_not_evicted() {
     });
     rig.disk.set_space(1_000_000, 1_000_000);
     let pack = pack_in(&rig).await;
-    fill(&rig, &pack, 0, 1000).await.unwrap();
-    rig.cache.pin("m", "t", &[name_of(&pack.key).hex]).unwrap();
+    fill(&rig, &pack, 0, 1000).await;
+    assert_eq!(pin(&rig.cache, "t", &pack), Pinned::Yes);
     let pass = rig.cache.evict();
     assert_eq!((pass.evicted, pass.pin_skips), (0, 1));
     assert_eq!(rig.cache.extents_held(), (1, 1000));
 
-    rig.cache.unpin("m", "t").unwrap();
+    assert_eq!(unpin(&rig.cache, "t"), 1);
     let hex = name_of(&pack.key).hex;
-    let object = super::super::locked(&rig.cache.inner.index)
+    let object = locked(&rig.cache.inner.index)
         .partials
         .get(&hex)
         .map(|entry| entry.object.clone())
         .unwrap();
-    let serial = super::super::locked(&rig.cache.inner.index).extent_hold(&hex, &object);
+    let serial = locked(&rig.cache.inner.index).extent_hold(&hex, &object);
     assert!(serial.is_some());
     assert_eq!(rig.cache.evict().evicted, 0);
     assert!(!rig.cache.inner.evict_partial(&hex));
-    let empty = super::super::locked(&rig.cache.inner.index).extent_release(&hex, serial.unwrap());
+    let empty = locked(&rig.cache.inner.index).extent_release(&hex, serial.unwrap());
     assert!(!empty);
-    assert!(!super::super::locked(&rig.cache.inner.index).extent_release(&hex, 9999));
-    assert!(!super::super::locked(&rig.cache.inner.index).extent_release("0000", 1));
+    assert!(!locked(&rig.cache.inner.index).extent_release(&hex, 9999));
+    assert!(!locked(&rig.cache.inner.index).extent_release("0000", 1));
     assert_eq!(rig.cache.evict().evicted, 1);
 }
 
-/// Asserts that the fill of a range counts against the critical mark with the objects: a range
-/// that would take the cache past it is `no space`, and the bytes of entries are in the count.
+/// Asserts that the bytes of entries count against the critical mark with the objects: the room a
+/// fill asks for is refused when it would take the cache past the mark, and granted when it would
+/// not.
 #[tokio::test]
 async fn entries_count_against_the_critical_mark() {
     let rig = Rig::with("tsext-critical", |config| {
         config.budget = 4000;
         config.critical = 50;
     });
+    rig.disk.set_space(1_000_000, 1_000_000);
     let pack = pack_in(&rig).await;
-    fill(&rig, &pack, 0, 1500).await.unwrap();
-    assert_eq!(
-        fill(&rig, &pack, 3000, 3600).await,
-        Err(super::RangeError::NoSpace)
-    );
+    fill(&rig, &pack, 0, 1500).await;
+    assert!(rig.cache.inner.reserve(600).is_none());
+    assert!(rig.cache.inner.reserve(500).is_some());
     assert_eq!(rig.cache.extents_held(), (1, 1500));
 }
 
@@ -449,26 +449,17 @@ async fn a_cache_that_takes_the_lock_reads_the_entries_and_leaves_out_the_forgot
     let pack = pack_in(&rig).await;
     let other = Pack::put(&rig, "cas/pack/two", &[500, 500]).await;
     let holder = rig.locked();
-    for (key, sha, from, to) in [
-        (&pack.key, digest(&pack.bytes()[..100]), 0, 100),
-        (&other.key, digest(&other.bytes()[..100]), 0, 100),
-    ] {
-        let want = RangeWant {
-            pack: key,
-            known: None,
-            offset: from,
-            len: to,
-            sha256: &sha,
-        };
-        holder.fill_range(&want).await.unwrap();
+    for pack in [&pack, &other] {
+        fill_of(&holder, pack, 0, 100).await;
     }
     let waiting = rig.locked();
     assert_eq!(waiting.extents_held(), (0, 0));
     waiting.inner.forget(&other.key);
     drop(holder);
-    assert_eq!(waiting.tick().unwrap(), super::super::Tick::Took);
+    assert_eq!(waiting.tick().unwrap(), Tick::Took);
     assert_eq!(waiting.extents_held(), (1, 100));
-    assert!(waiting.span_of(&pack.key, 0, 100).is_some());
+    let window = (waiting.inner).extent_window(&name_of(&pack.key), Some(ByteRange::new(0, 100)));
+    assert!(window.is_some());
     assert!(!data(&rig, &other).exists());
 }
 
@@ -483,9 +474,9 @@ async fn digest_v1_holds_only_whole_objects_beside_extents_v1() {
     rig.put("cas/b/k0", &pattern(100)).await;
     rig.get("cas/b/k0").await.unwrap();
     assert!(!rig.config.path.join("extents-v1").exists());
-    fill(&rig, &pack, 1000, 3000).await.unwrap();
+    fill(&rig, &pack, 1000, 3000).await;
     assert!(rig.config.path.join("extents-v1").is_dir());
-    let old = layout::scan(&rig.config.path, &rig.config.content_addressed).unwrap();
+    let old = layout::scan(&rig.config.path).unwrap();
     assert_eq!(old.discarded, 0);
     let names: Vec<&str> = old.found.iter().map(|f| f.hex.as_str()).collect();
     assert_eq!(names, [name_of("cas/b/k0").hex.as_str()]);
@@ -500,34 +491,28 @@ async fn digest_v1_holds_only_whole_objects_beside_extents_v1() {
 }
 
 /// Asserts that the entries show in `/metricz`: the gauges of entries and filled bytes, the
-/// counters of fills and bytes, and the failures by reason, each family with one `# TYPE` line.
+/// counters of fills and bytes, and the failures by reason, each family with one `# TYPE` line;
+/// and that the counters of the fills of the pack API (joins, held, refused flights) and the gauge
+/// of fills waiting for a socket are not there.
 #[tokio::test]
 async fn the_entries_show_in_the_metrics() {
     let rig = Rig::new("tsext-metrics");
     let pack = pack_in(&rig).await;
-    fill(&rig, &pack, 0, 100).await.unwrap();
-    fill(&rig, &pack, 0, 100).await.unwrap();
-    let wrong = digest(b"wrong");
-    let want = RangeWant {
-        pack: &pack.key,
-        known: None,
-        offset: 200,
-        len: 100,
-        sha256: &wrong,
-    };
-    assert!(rig.cache.fill_range(&want).await.is_err());
+    fill(&rig, &pack, 0, 100).await;
+    let counters = &rig.cache.inner.extents.counters;
+    let _ = counters.fills.fetch_add(1, Ordering::Relaxed);
+    let _ = counters.fill_bytes.fetch_add(100, Ordering::Relaxed);
+    counters.failed(&RangeError::Changed);
     let text = rig.cache.metrics();
     for line in [
         "# TYPE tierstore_cache_extent_entries gauge\ntierstore_cache_extent_entries 1\n",
         "# TYPE tierstore_cache_extent_bytes gauge\ntierstore_cache_extent_bytes 100\n",
         "tierstore_cache_extent_fills_total 1\n",
         "tierstore_cache_extent_fill_bytes_total 100\n",
-        "tierstore_cache_extent_held_total 1\n",
-        "tierstore_cache_extent_joins_total 0\n",
         "tierstore_cache_extent_promotions_total 0\n",
         "tierstore_cache_extent_evictions_total 0\n",
         "# TYPE tierstore_cache_extent_fill_failures_total counter\n",
-        "tierstore_cache_extent_fill_failures_total{reason=\"mismatch\"} 1\n",
+        "tierstore_cache_extent_fill_failures_total{reason=\"changed\"} 1\n",
         "tierstore_cache_extent_fill_failures_total{reason=\"upstream\"} 0\n",
     ] {
         assert!(text.contains(line), "{line}\n{text}");
@@ -536,6 +521,15 @@ async fn the_entries_show_in_the_metrics() {
         text.matches("# TYPE tierstore_cache_extent_bytes ").count(),
         1
     );
+    for gone in [
+        "tierstore_cache_extent_joins_total",
+        "tierstore_cache_extent_held_total",
+        "tierstore_cache_extent_flights_refused_total",
+        "tierstore_cache_fill_socket_waiting",
+        "reason=\"mismatch\"",
+    ] {
+        assert!(!text.contains(gone), "{gone}\n{text}");
+    }
 }
 
 /// Asserts that the record of use is written back to the file of an entry (the file of the entry
@@ -545,7 +539,7 @@ async fn the_entries_show_in_the_metrics() {
 async fn the_use_of_an_entry_is_written_back_to_its_file() {
     let rig = Rig::new("tsext-touch");
     let pack = pack_in(&rig).await;
-    fill(&rig, &pack, 1000, 3000).await.unwrap();
+    fill(&rig, &pack, 1000, 3000).await;
     rig.clock.set(777_000);
     rig.cache
         .get(&pack.key, Some(ByteRange::new(1200, 10)))
@@ -567,28 +561,15 @@ async fn more_forgotten_names_than_the_cache_remembers_remove_the_entries() {
         rig.put(key, &pattern(30)).await;
     }
     let holder = rig.locked();
-    fill_in(&holder, &pack, 0, 100).await;
+    fill_of(&holder, &pack, 0, 100).await;
     let reader = rig.locked_with(|config| config.forget_limit = 1);
     for key in ["cas/b/a", "cas/b/b"] {
         reader.delete(key).await.unwrap();
     }
     drop(holder);
-    assert_eq!(reader.tick().unwrap(), super::super::Tick::Took);
+    assert_eq!(reader.tick().unwrap(), Tick::Took);
     assert_eq!(reader.extents_held(), (0, 0));
     assert!(!data(&rig, &pack).exists());
-}
-
-/// A fill of `[from, to)` of `pack` through `cache`.
-async fn fill_in(cache: &super::super::LocalCache, pack: &Pack, from: u64, to: u64) {
-    let sha = digest(&pack.bytes()[from as usize..to as usize]);
-    let want = RangeWant {
-        pack: &pack.key,
-        known: None,
-        offset: from,
-        len: to - from,
-        sha256: &sha,
-    };
-    cache.fill_range(&want).await.unwrap();
 }
 
 /// Asserts that a cache that does not hold the lock reads none of the entries by extents that the
@@ -598,10 +579,110 @@ async fn fill_in(cache: &super::super::LocalCache, pack: &Pack, from: u64, to: u
 async fn a_cache_without_the_lock_reads_no_entry_by_extents() {
     let rig = Rig::new("tsext-scan-not-writable");
     let pack = pack_in(&rig).await;
-    fill(&rig, &pack, 1000, 3000).await.unwrap();
+    fill(&rig, &pack, 1000, 3000).await;
     let counters = rig.cache.counters();
     assert_eq!(super::read::scan(&rig.config, counters, &[], true).len(), 1);
     assert!(super::read::scan(&rig.config, counters, &[], false).is_empty());
     assert_eq!(counters.discarded_at_start(), 0);
     assert!(data(&rig, &pack).is_file());
+}
+
+/// Asserts that a whole entry that cannot be linked into `obj/` stays where it is, whole, and
+/// serves its ranges (the link is refused for want of permission); and that one that meets an
+/// object linked at its name meanwhile is taken out with its files, the object kept.
+#[tokio::test]
+async fn a_whole_entry_that_cannot_move_stays_or_gives_way_to_the_object_there() {
+    let rig = Rig::new("tsext-move-link");
+    let pack = pack_in(&rig).await;
+    fill(&rig, &pack, 0, 6000).await;
+    rig.disk
+        .set(Quirk::LinkFails(std::io::ErrorKind::PermissionDenied));
+    promote(&rig, &pack).await;
+    assert_eq!(rig.cache.extents_held(), (1, 6000));
+    assert!(!rig.has_file(&pack.key));
+    assert!(data(&rig, &pack).is_file());
+
+    let rig = Rig::new("tsext-existed");
+    let pack = pack_in(&rig).await;
+    fill(&rig, &pack, 0, 6000).await;
+    rig.disk
+        .set(Quirk::LinkFails(std::io::ErrorKind::AlreadyExists));
+    promote(&rig, &pack).await;
+    assert_eq!(rig.cache.extents_held(), (0, 0));
+    assert!(!data(&rig, &pack).exists());
+    assert!(!meta_of(&rig.config.path, &name_of(&pack.key).hex).exists());
+}
+
+/// Asserts that a whole entry of a key named by its content, whose bytes do not hash to its name,
+/// is removed instead of moved: no entry, no object, nothing held.
+#[tokio::test]
+async fn a_whole_entry_whose_bytes_do_not_hash_to_the_name_of_its_key_is_removed() {
+    let rig = Rig::new("tsext-content");
+    let wrong = format!("cas/l/{}", digest(b"not the bytes"));
+    let bytes = [7u8; 300];
+    rig.cache
+        .put_partial(&wrong, (&bytes, &digest(&bytes)), &[(0, 300)])
+        .await;
+    assert_eq!(rig.cache.extents_held(), (1, 300));
+    promote_key(&rig.cache, &wrong).await;
+    assert_eq!(rig.cache.extents_held(), (0, 0));
+    assert_eq!(rig.cache.held(), (0, 0));
+    assert!(!rig.has_file(&wrong));
+}
+
+/// Asserts that a whole entry that a delete through the cache overtook between the link and the
+/// index (the hook runs between them) leaves nothing, in `obj/` or in `extents-v1/`.
+#[tokio::test]
+async fn a_delete_during_the_move_leaves_no_object() {
+    let rig = Rig::new("tsext-move-forget");
+    let pack = pack_in(&rig).await;
+    fill(&rig, &pack, 0, 6000).await;
+    let inner = Arc::clone(&rig.cache.inner);
+    let key = pack.key.clone();
+    *locked(&rig.cache.inner.before_insert) = Some(Box::new(move || inner.forget(&key)));
+    promote(&rig, &pack).await;
+    *locked(&rig.cache.inner.before_insert) = None;
+    assert!(!rig.has_file(&pack.key));
+    assert_eq!(rig.cache.held(), (0, 0));
+    assert_eq!(rig.cache.extents_held(), (0, 0));
+}
+
+/// Asserts that a whole entry whose file is gone when the move starts stays as it is: the hash of
+/// a file that is not there is no reason to remove or link anything.
+#[tokio::test]
+async fn a_whole_entry_whose_file_is_gone_is_left_alone() {
+    let rig = Rig::new("tsext-move-gone");
+    let pack = pack_in(&rig).await;
+    fill(&rig, &pack, 0, 6000).await;
+    std::fs::remove_file(data(&rig, &pack)).unwrap();
+    promote(&rig, &pack).await;
+    assert!(!rig.has_file(&pack.key));
+    assert_eq!(rig.cache.extents_held(), (1, 6000));
+}
+
+/// Asserts the words each way a fill of the cells of an entry can end is counted with, and that
+/// an error of the upstream is `upstream` and one of the disk is `io`.
+#[test]
+fn each_way_a_fill_of_cells_can_end_has_its_words() {
+    let words = [
+        (RangeError::Upstream, "upstream"),
+        (RangeError::Short, "short"),
+        (RangeError::NoSpace, "no space"),
+        (RangeError::Busy, "busy"),
+        (RangeError::ReadOnly, "read-only"),
+        (RangeError::Io, "io"),
+        (RangeError::Changed, "changed"),
+        (RangeError::Aborted, "aborted"),
+    ];
+    for (error, text) in words {
+        assert_eq!(error.to_string(), text);
+    }
+    assert_eq!(
+        RangeError::from(Error::NotFound("k".to_owned())),
+        RangeError::Upstream
+    );
+    assert_eq!(
+        RangeError::from(std::io::Error::other("disk")),
+        RangeError::Io
+    );
 }

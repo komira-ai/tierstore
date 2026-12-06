@@ -20,7 +20,9 @@
 //! - `read_failed`: a `Mount` whose preparation could not read the tree's sidecar or list (an
 //!   upstream error, or no answer within `fetch_timeout`); it is begun again.
 //! - `store_failed`: a `Mount` whose preparation the tree store could not make now (too many
-//!   placements, trees off or read-only, a disk error); it is begun again.
+//!   placements, trees off or read-only, a disk error), or whose tree's session could not be
+//!   opened now (the evictor's admission refuses its bytes, a pack cannot be held); the next
+//!   `Mount` tries again.
 //! - `not_released`: a `Release` or a `Sweep` whose placement the store could not remove now.
 //!
 //! Each answer counts once. A start the agent fails outside the provider (its own look at the

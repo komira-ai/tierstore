@@ -5,7 +5,7 @@
 
 use super::{KINDS, RequestKind, Requests};
 use crate::server::local_cache::attaches::BUCKETS;
-use crate::server::local_cache::descriptors::MOST_MOUNTS;
+use crate::server::local_cache::opens::MOST_MOUNTS;
 use crate::server::local_cache::opens::Spans;
 use crate::server::local_cache::testing::Rig;
 

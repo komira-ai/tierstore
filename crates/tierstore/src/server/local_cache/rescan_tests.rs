@@ -346,14 +346,13 @@ async fn a_directory_gone_or_new_since_the_open() {
     );
 }
 
-/// Asserts that an entry of a key of the previous release's fills makes its directory one the
-/// open does not note: the take reads it again and gives the entry the name of its digest, as the
-/// take that read every directory did; and that where the digest's name is held already, by an
-/// object in a directory the take does not read, the old entry is removed and not renamed over
-/// it. It would catch a take that keeps the old name, which the file system's reads no longer
-/// look under, and one that renames an old entry over an object it kept from the open.
+/// Asserts that an entry of a key of an earlier release's fills makes its directory one the open
+/// does not note: the take reads it again and deletes the entry (its data file and its sidecar,
+/// counted as discarded at start), as the take that read every directory did, and the objects of
+/// that directory are those the open read. It would catch a take that trusts the open's reading
+/// of a directory that holds an entry this release does not keep, and one that indexes the entry.
 #[tokio::test]
-async fn a_directory_with_an_old_fill_entry_is_read_again_and_the_entry_renamed() {
+async fn a_directory_with_an_old_fill_entry_is_read_again_and_the_entry_deleted() {
     let keys = keys(3);
     let rig = filled("tscache-rescan-old-fill", &keys).await;
     let root = rig.config.path.clone();
@@ -379,38 +378,18 @@ async fn a_directory_with_an_old_fill_entry_is_read_again_and_the_entry_renamed(
     .unwrap();
     settle(&rig);
     let reader = rig.locked();
+    assert_eq!(reader.held(), (3 * 30, 3));
     drop(holder);
     assert_eq!(reader.tick().unwrap(), Tick::Took);
     let taken = reader.last_take().unwrap();
     let changed: HashSet<[u8; 4]> = [digits_of(&old).unwrap()].into();
     assert_eq!(taken.read_dirs, 1);
-    assert_eq!(taken.read_objects, 1 + in_dirs(&keys, &changed));
-    assert!(!data_path(&root, &old).exists());
-    assert_eq!(std::fs::read(data_path(&root, &sha256)).unwrap(), body);
-    assert_eq!(reader.held(), (3 * 30 + 40, 4));
-
-    // The digest's name held already, in a directory the take does not read: the old entry goes.
-    let rig = filled("tscache-rescan-old-fill-held", &keys).await;
-    let root = rig.config.path.clone();
-    let whole = format!("cas/l/{sha256}");
-    rig.put(&whole, &body).await;
-    let _ = rig.cache.get(&whole, None).await.unwrap();
-    let holder = rig.locked();
-    std::fs::create_dir_all(data_path(&root, &old).parent().unwrap()).unwrap();
-    std::fs::write(data_path(&root, &old), &body).unwrap();
-    std::fs::write(
-        meta_path(&root, &old),
-        serde_json::to_vec(&sidecar).unwrap(),
-    )
-    .unwrap();
-    settle(&rig);
-    let reader = rig.locked();
-    drop(holder);
-    assert_eq!(reader.tick().unwrap(), Tick::Took);
+    assert_eq!(taken.read_objects, in_dirs(&keys, &changed));
     assert!(!data_path(&root, &old).exists());
     assert!(!meta_path(&root, &old).exists());
-    assert_eq!(reader.held(), (3 * 30 + 40, 4));
-    assert_eq!(reader.counters().discarded_at_start(), 1);
+    assert!(!data_path(&root, &sha256).exists());
+    assert_eq!(reader.held(), (3 * 30, 3));
+    assert_eq!(reader.counters().discarded_at_start(), 2);
 }
 
 /// A clock the test moves: each reading moves it on by `step` milliseconds after it is read, and

@@ -2,7 +2,7 @@
 //! renders it: the families at zero before any report, and a commit counted under its outcome
 //! with each of its parts in the bucket of its span.
 
-use super::{PutCommit, RunOutcome};
+use super::{CommitOutcome, PutCommit};
 use crate::server::local_cache::testing::Rig;
 
 /// The lines of the cache's `/metricz` text that hold `name`.
@@ -66,12 +66,12 @@ fn the_families_are_at_zero_before_a_report() {
 fn a_commit_is_counted_with_its_parts_under_its_outcome() {
     let rig = Rig::new("commits-one");
     rig.cache.put_committed(PutCommit {
-        outcome: RunOutcome::Ok,
+        outcome: CommitOutcome::Ok,
         ms: 300,
         parts: [0, 20, 270, 10],
     });
     rig.cache.put_committed(PutCommit {
-        outcome: RunOutcome::Failed,
+        outcome: CommitOutcome::Failed,
         ms: 7,
         parts: [0, 1, 5, 1],
     });

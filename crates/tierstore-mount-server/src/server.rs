@@ -140,7 +140,10 @@ impl MountServer {
     /// again (it is counted in [`Stats::holders_released`]). For a process that hands its mounts
     /// over to another (an update's), whose holders no longer read through it: the entries of its
     /// store are then held by nothing of theirs. A holder that handshakes after this is served.
-    /// How many it ended.
+    ///
+    /// It returns once every end is done, also one a lifeline's hangup began before this call: that
+    /// end has left the registry, so the loop below does not meet its holder, but it still has the
+    /// holder's holds in the store until it ends. How many this call ended.
     ///
     /// [`Stats::holders_released`]: crate::Stats::holders_released
     pub async fn end_all(&self) -> usize {
@@ -148,6 +151,9 @@ impl MountServer {
         for holder in self.shared.registry.all() {
             ended += usize::from(self.shared.end(&holder, End::Released).await);
         }
+        // An end takes the holder out of the registry and drops its holds under this lock: once it
+        // is ours, no end that began before the loop is still under way.
+        drop(self.shared.holders.lock().await);
         ended
     }
 

@@ -1,9 +1,12 @@
-//! The keys of `[local_cache]` that the fill socket of a cache node had: `local_cache.fill_socket`,
+//! The key of `[local_cache]` that the fill socket of a cache node had: `local_cache.fill_socket`,
 //! read and ignored with a line on stderr (no fill socket is served: the file system of an `fs`
 //! interface calls the cache in this process, `docs/design/one-service.md` section 5), so that a
-//! file written for a release that served one still starts; and `fill_socket_concurrency` and
-//! `fill_socket_wait`, which keep their names and bound the fills the file system asks for
-//! (`config_cache_tuning.rs`).
+//! file written for a release that served one still starts. Its sizing keys,
+//! `fill_socket_concurrency` and `fill_socket_wait`, keep their names and bound the fills of the
+//! partial entries of the S3 front (`local_cache/extents/front.rs`, `config_cache_tuning.rs`), as
+//! `fill_chunk` sets the size of the ranged reads of those fills. The keys of the fills that
+//! nothing reads any more, `max_concurrent_fills` and `prefetch_concurrency`, are warned about as
+//! keys this release does not know (`config_unknown.rs`).
 
 use super::config_cache::LocalCacheTable;
 

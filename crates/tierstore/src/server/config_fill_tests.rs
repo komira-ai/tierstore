@@ -1,6 +1,7 @@
 //! The keys the fill socket had in `[local_cache]`: `fill_socket`, read and ignored with its line
-//! on stderr whatever its value, the two keys that size the pool of the file system's fills, and
-//! a storage node with a cache, which loads a file that sets the keys of the removed prefetch queue.
+//! on stderr whatever its value, the two keys that size the pool of the fills of the S3 front's partial
+//! entries (their defaults and ranges), and a storage node with a cache, which
+//! loads a file that sets the keys of the removed prefetch queue.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -38,7 +39,10 @@ budget = 1000
 {more}
 
 [cold_store]
-kind = "memory"
+kind             = "s3"
+bucket           = "tier-cold"
+endpoint         = "http://127.0.0.1:9"
+credentials_file = "/k"
 
 [[policy]]
 prefix = "cas/"

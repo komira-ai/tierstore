@@ -6,22 +6,22 @@
 //! waits), the disk is full and the model refuses then, or the node holds `max_placements` (the
 //! preparation is unmade; the next Prepare or Mount tries again). A Mount answers the placed
 //! source's directory, or "unavailable" with the node's reason. A Release frees the place, unless
-//! the model keeps it (komira-ai/tierstore#619 undone). A Prepare under a stall of the packs adds
-//! its reads' heap to the resident memory, up to the bound when the model has one
-//! (komira-ai/tierstore#613). A restart forgets the sources and keeps the placements, as the
-//! node keeps them on disk. A switch ends with the instances the model has running; a force can
-//! leave the mount dead for a time, with `/readyz` as the model has it say, and any switch can cut
-//! the sources mounted before it.
+//! the model keeps it (komira-ai/tierstore#619 undone). A restart forgets the sources and keeps the
+//! placements, as the node keeps them on disk. A switch ends with the instances the model has
+//! running; a force can leave the mount dead for a time, with `/readyz` as the model has it say,
+//! and any switch can cut the sources mounted before it.
 //!
 //! A Mount answers the directory where the documentation puts a source's (`documented`), under
 //! the model's mount point. A stand-in job sees its tree and put directory owned by uid and gid
 //! 1000, the tree's directory mode 0755 and the put directory's 0700, and its commit reach the
-//! upstream as the key below `put/`. The gauges show each bounded gauge beside its limit. The
-//! model's switches for the contract cases change each of those as a release once did, or would:
-//! the shape of the path, the owner or mode the job sees, a commit that fails or never reaches
-//! the upstream, a tree without its sidecar refused, the update check's trees read from the
-//! upstream, gauges a release does not show, a place kept while a file of it is held open after
-//! its Release, and a Prepare refused after a restart for a source the agent held across it.
+//! upstream as the key below `put/`. A Mount of a tree written without its manifest is refused
+//! (`FAILED_PRECONDITION`), as the node refuses one. The gauges show each bounded gauge beside
+//! its limit. The model's switches for the contract cases change each of those as a release once
+//! did, or would: the shape of the path, the owner or mode the job sees, a commit that fails or
+//! never reaches the upstream, a tree without its manifest served, the update check's tree read
+//! from the upstream, gauges a release does not show, a place kept while a file of it is held
+//! open after its Release, and a Prepare refused after a restart for a source the agent held
+//! across it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -42,8 +42,11 @@ use super::documented;
 pub(crate) const MOUNTPOINT: &str = "/n/fs";
 
 /// The limits the model shows beside the gauges of `crate::metrics::BOUNDED`, in that order:
-/// 256 MiB of queued reads, 8 preparations, 16,384 sources, 64 blocking threads.
-pub(crate) const LIMITS: [u64; 4] = [256 << 20, 8, 16_384, 64];
+/// 8 preparations, 16,384 sources, 64 blocking threads.
+pub(crate) const LIMITS: [u64; 3] = [8, 16_384, 64];
+
+/// The preparations the model shows when it shows more than its limit.
+const PREPARING_OVER: u64 = 9;
 
 /// The blocking threads the model shows.
 const THREADS: u64 = 4;
@@ -79,21 +82,18 @@ pub(crate) struct Model {
     pub max_placements: usize,
     serving: Serving,
     pub idle: u64,
-    heap: u64,
     stalled: u64,
     alive: bool,
     disk_full: bool,
     pub calls: Vec<String>,
-    /// The heap one Prepare's queued reads take under a stall, and the most of it the node holds;
-    /// none: no bound (#613 undone).
-    pub heap_per_prepare: u64,
-    pub heap_bound: Option<u64>,
     /// A Release leaves the place counted (#619 undone).
     pub release_keeps_place: bool,
     /// A stall reaches none of the node's reads.
     pub stall_unreached: bool,
-    /// The queues stay busy after a stall.
-    pub queues_stuck: bool,
+    /// The preparations stay under way after a stall.
+    pub preparations_stuck: bool,
+    /// The node shows more preparations than the limit it shows beside them.
+    pub preparations_over_limit: bool,
     /// How a Mount is answered while the upstream fails.
     pub failing_answer: Refusal,
     /// How a Prepare and a Mount are answered with the disk full; none: the tree is served.
@@ -165,8 +165,8 @@ pub(crate) struct Model {
     pub commit_fails: Option<String>,
     /// A job's commit succeeds and never reaches the upstream.
     pub commit_unsent: bool,
-    /// A Mount of a tree written without its sidecar is answered so.
-    pub list_only_answer: Option<Refusal>,
+    /// A Mount of a tree written without its manifest is served, not refused.
+    pub list_only_served: bool,
     /// The update check's trees (any tree not put into the upstream) are read from the upstream.
     pub check_reads_upstream: bool,
     /// The node shows none of the bounded gauges and limits.
@@ -196,16 +196,14 @@ impl Model {
             max_placements: 1024,
             serving: Serving::All,
             idle: 200 << 20,
-            heap: 0,
             stalled: 0,
             alive: true,
             disk_full: false,
             calls: Vec::new(),
-            heap_per_prepare: 1 << 20,
-            heap_bound: Some(256 << 20),
             release_keeps_place: false,
             stall_unreached: false,
-            queues_stuck: false,
+            preparations_stuck: false,
+            preparations_over_limit: false,
             failing_answer: unavailable("the read of cas/l/... failed: 503 SlowDown"),
             full_answer: Some(unavailable(
                 "the tree was not made: No space left on device (os error 28)",
@@ -244,7 +242,7 @@ impl Model {
             put_mode: 0o700,
             commit_fails: None,
             commit_unsent: false,
-            list_only_answer: None,
+            list_only_served: false,
             check_reads_upstream: false,
             gauges_unshown: false,
             release_keeps_held: false,
@@ -381,8 +379,6 @@ impl Rig for Model {
         self.sources.insert(at.clone(), tree.to_owned());
         if matches!(self.serving, Serving::Stalled { .. }) && !self.stall_unreached {
             self.stalled += 1;
-            let heap = self.heap + self.heap_per_prepare;
-            self.heap = self.heap_bound.map_or(heap, |bound| heap.min(bound));
         }
         // A preparation that cannot place the tree now is no answer of the Prepare's.
         let _ = self.place(&at);
@@ -403,11 +399,14 @@ impl Rig for Model {
         if tree.is_none() && !self.placed.contains(&at) {
             return Err(unavailable("the source is not prepared here"));
         }
-        if let (Some(refusal), Some(false)) = (
-            &self.list_only_answer,
-            tree.as_ref().and_then(|tree| self.trees.get(tree)),
-        ) {
-            return Err(refusal.clone());
+        if let Some(key) = tree.as_ref()
+            && self.trees.get(key) == Some(&false)
+            && !self.list_only_served
+        {
+            return Err(Refusal {
+                code: Code::FailedPrecondition,
+                message: format!("the tree {key} has no manifest"),
+            });
         }
         if tree.is_some() {
             self.place(&at)?;
@@ -445,19 +444,21 @@ impl Rig for Model {
     fn resident(&mut self) -> Result<u64, String> {
         self.rig("resident")?;
         self.idle += self.leak_per_read;
-        Ok(self.idle + self.heap)
+        Ok(self.idle)
     }
 
     async fn gauges(&mut self) -> Result<Gauges, String> {
         self.rig("gauges")?;
-        let busy = u64::from(self.queues_stuck);
         let values = [
-            self.heap,
-            0,
+            if self.preparations_over_limit {
+                PREPARING_OVER
+            } else {
+                0
+            },
             (self.sources.len() + self.lingering) as u64,
             THREADS,
         ];
-        let mut bounded = [Bounded::default(); 4];
+        let mut bounded = [Bounded::default(); 3];
         if !self.gauges_unshown {
             for (at, value) in values.into_iter().enumerate() {
                 bounded[at] = Bounded {
@@ -467,8 +468,7 @@ impl Rig for Model {
             }
         }
         Ok(Gauges {
-            queued_bytes: Some(self.heap.max(busy)),
-            preparing: Some(0),
+            preparing: Some(u64::from(self.preparations_stuck)),
             bounded,
         })
     }
@@ -500,9 +500,6 @@ impl Rig for Model {
 
     async fn serve_as(&mut self, serving: Serving) -> Result<(), String> {
         self.rig("serve_as")?;
-        if serving == Serving::All {
-            self.heap = 0;
-        }
         if !(self.failing_sticks && serving == Serving::All) {
             self.serving = serving;
         }
@@ -572,7 +569,6 @@ impl Rig for Model {
         self.rig("restart")?;
         self.calls.push("restart".to_owned());
         self.sources.clear();
-        self.heap = 0;
         if self.restart_drops_places {
             self.placed.clear();
         }

@@ -512,7 +512,7 @@ impl Inner {
         let Some(large) = self.large.get() else {
             return Ok(None);
         };
-        let Some(name) = self.served_name(key) else {
+        let Some(name) = self.cacheable(key) else {
             return Ok(None);
         };
         {
@@ -541,7 +541,7 @@ impl Inner {
         let Some(large) = self.large.get() else {
             return Ok(None);
         };
-        if self.served_name(key).is_none() {
+        if self.cacheable(key).is_none() {
             return Ok(None);
         }
         if size <= self.config.whole_limit {

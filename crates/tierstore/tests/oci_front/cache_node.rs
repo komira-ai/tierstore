@@ -524,10 +524,12 @@ async fn a_cached_blob_whose_file_is_removed_is_filled_again() {
 
 /// Asserts that a start whose OCI address is taken exits with status 1 and prints no start line,
 /// so no client is told of an S3 listener that is not served.
-#[test]
-fn a_taken_oci_address_fails_the_start_of_the_process() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_taken_oci_address_fails_the_start_of_the_process() {
+    let fake = FakeS3::start().await;
     let dir = TestDir::under(env!("CARGO_TARGET_TMPDIR"), "oci-cache-taken");
     let key = secret(&dir, "key", "AKIDCACHE\ncache-secret-0123456789\n");
+    let upstream_key = secret(&dir, "upstream.key", "UPKEY\nup-secret\n");
     let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bound");
     let busy = taken.local_addr().expect("an address");
     let file = format!(
@@ -550,7 +552,10 @@ path   = "{cache}"
 budget = "1MiB"
 
 [cold_store]
-kind = "memory"
+kind             = "s3"
+bucket           = "tierstore-fake"
+endpoint         = "{endpoint}"
+credentials_file = "{upstream_key}"
 
 [[policy]]
 prefix = "oci/"
@@ -558,6 +563,8 @@ cache  = true
 "#,
         key = key.display(),
         cache = dir.path().join("cache").display(),
+        endpoint = fake.endpoint(),
+        upstream_key = upstream_key.display(),
     );
     let config = secret(&dir, "node.toml", &file);
     let out = Command::new(env!("CARGO_BIN_EXE_tierstore"))

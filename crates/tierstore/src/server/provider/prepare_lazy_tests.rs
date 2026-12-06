@@ -1,9 +1,12 @@
-//! `trees.prepare_prefetch`: with the default, `background`, a preparation reads every file of
-//! its tree with no open; with `none`, it places the tree and reads no file, an open fills exactly
-//! the file it opens, the tree is neither pinned nor marked ready, and a release or a sweep removes
-//! the placement as before. The line the log has at the start of a provider names the mode.
+//! `trees.prepare_prefetch`: with the default, `background`, a preparation opens the tree's session
+//! in the read path and asks the planner's ensures before the `Mount` is answered; with `none`, it
+//! places the tree and asks for nothing, the first `Mount` opens the session, and a release or a
+//! sweep removes the placement as before. The line the log has at the start of a provider names the
+//! mode.
 
 use std::sync::Arc;
+
+use tierstore_fetch_api::ids::Class;
 
 use super::names::SourceId;
 use super::prepare::run;
@@ -11,7 +14,7 @@ use super::sources::{Stage, mode_line};
 use super::testing::{AGENT, MOUNT, Rig, source};
 use super::{DEFAULT_FETCH_TIMEOUT, Provider, ProviderFlags};
 use crate::Op;
-use crate::server::local_cache::trees::{PlacementId, PreparePrefetch, TreesConfig};
+use crate::server::local_cache::trees::{PreparePrefetch, TreesConfig};
 
 /// A rig whose tree store's `prepare_prefetch` is `none`.
 async fn lazy(name: &str) -> Rig {
@@ -27,11 +30,6 @@ fn pack_reads(rig: &Rig) -> u64 {
     rig.bench.rig.calls_on(Op::Get, &rig.bench.pack.key)
 }
 
-/// Which of the pack's three blobs the cache holds.
-fn held(rig: &Rig) -> [bool; 3] {
-    [rig.holds(0), rig.holds(1), rig.holds(2)]
-}
-
 /// Runs the preparation of the source `run`/0 with `key` to its end; the stage it leaves.
 async fn prepared(rig: &Rig, run_name: &str, key: &str) -> Stage {
     let id = SourceId {
@@ -45,66 +43,49 @@ async fn prepared(rig: &Rig, run_name: &str, key: &str) -> Stage {
     seen.borrow().clone()
 }
 
-/// The placement of the source `run`/0.
-fn placement(rig: &Rig, run_name: &str) -> PlacementId {
-    let located = rig.bench.store.locate_fs(&Rig::place_of(run_name, 0));
-    located.expect("the source is placed").placement
-}
-
 /// Asserts that the default mode is `background`, and that with it a preparation run to its end
-/// has read every file of the tree into the cache with no open, and marked the tree ready.
+/// has opened the tree's session and asked the planner's ensures at class `prepare`, all for one
+/// job, with no read of the pack by the provider.
 #[tokio::test]
-async fn by_default_a_preparation_reads_every_file_with_no_open() {
+async fn by_default_a_preparation_opens_the_session_and_asks_for_the_packs() {
     assert_eq!(
         TreesConfig::default().prepare_prefetch,
         PreparePrefetch::Background
     );
     let rig = Rig::new("prov-lazy-default").await;
-    assert_eq!(held(&rig), [false; 3]);
+    let path = Rig::place_of("js.1", 0);
+    assert!(rig.served.trees.at(&path).is_none());
     assert_eq!(prepared(&rig, "js.1", &rig.key).await, Stage::Placed);
-    assert_eq!(held(&rig), [true; 3]);
-    // The three files are one range of the list: one read of the pack.
-    assert_eq!(pack_reads(&rig), 1);
-    let id = placement(&rig, "js.1");
-    assert!(rig.bench.store.placement(&id).unwrap().ready);
+    assert!(rig.served.trees.at(&path).is_some());
+    let ensures = rig.served.engine.ensures();
+    assert!(!ensures.is_empty());
+    assert!(ensures.iter().all(|ensure| ensure.class == Class::Prepare));
+    assert_eq!(pack_reads(&rig), 0);
 }
 
-/// Asserts that with `none` a preparation places the tree and reads no file (no GET of the pack,
-/// nothing in the cache), though its spans are otherwise queued, grouped by its pack ranges, as
-/// soon as the list is walked; leaves the tree not marked ready; and that each open then fills
-/// exactly the file it opens, once.
+/// Asserts that with `none` a preparation places the tree, tells the read path of it and opens no
+/// session and asks for nothing, and that the first `Mount` of the tree opens the session and
+/// still asks for nothing.
 #[tokio::test]
-async fn with_none_a_tree_is_placed_with_no_file_read_and_an_open_fills_its_file_alone() {
+async fn with_none_a_tree_is_placed_with_no_session_and_the_first_mount_opens_it() {
     let rig = lazy("prov-lazy-v2").await;
-    open_fills_one_file_at_a_time(&rig, &rig.key).await;
-}
-
-/// Prepares the source `js.1`/0 of `rig` (whose mode is `none`) with `key`, the list of the pack's
-/// tree, and asserts what the test above says.
-async fn open_fills_one_file_at_a_time(rig: &Rig, key: &str) {
-    assert_eq!(prepared(rig, "js.1", key).await, Stage::Placed);
-    assert_eq!((held(rig), pack_reads(rig)), ([false; 3], 0));
-    let id = placement(rig, "js.1");
-    let store = &rig.bench.store;
-    assert!(!store.placement(&id).unwrap().ready);
-    // `bin/tool` is the pack's blob 0, `lib/deep/data` its blob 2 (`list_of`).
-    let opened = store.open_file(&id, "bin/tool").await.unwrap();
-    assert!(opened.span.is_some());
-    assert_eq!((held(rig), pack_reads(rig)), ([true, false, false], 1));
-    store.open_file(&id, "bin/tool").await.unwrap();
-    assert_eq!(pack_reads(rig), 1);
-    store.open_file(&id, "lib/deep/data").await.unwrap();
-    assert_eq!((held(rig), pack_reads(rig)), ([true, false, true], 2));
-    // An empty file has no bytes to read.
-    let empty = store.open_file(&id, "zero").await.unwrap();
-    assert!(empty.span.is_none());
-    assert_eq!(pack_reads(rig), 2);
-    assert!(!store.placement(&id).unwrap().ready);
+    let path = Rig::place_of("js.1", 0);
+    assert_eq!(prepared(&rig, "js.1", &rig.key).await, Stage::Placed);
+    assert!(rig.served.trees.holds(&path));
+    assert!(rig.served.trees.at(&path).is_none());
+    assert!(rig.served.engine.ensures().is_empty());
+    assert_eq!(
+        rig.provider.mount(source("js.1", 0)).await,
+        Ok(Rig::path_of("js.1", 0))
+    );
+    assert!(rig.served.trees.at(&path).is_some());
+    assert!(rig.served.engine.ensures().is_empty());
+    assert_eq!(pack_reads(&rig), 0);
 }
 
 /// Asserts that with `none` the calls of the contract behave as with the default: a `Mount`
 /// answers the source's directory once the tree is placed, a `Release` removes the placement, a
-/// `Sweep` removes the placement of a run not kept, and no file is read throughout.
+/// `Sweep` removes the placement of a run not kept, and no pack is read or asked for throughout.
 #[tokio::test]
 async fn with_none_mount_release_and_sweep_behave_as_before() {
     let rig = lazy("prov-lazy-calls").await;
@@ -117,7 +98,8 @@ async fn with_none_mount_release_and_sweep_behave_as_before() {
     assert_eq!(rig.provider.sweep(AGENT, &[], &[]), Ok(1));
     assert!(store.locate_fs(&Rig::place_of("js.2", 0)).is_none());
     assert!(store.mount_paths().is_empty());
-    assert_eq!((held(&rig), pack_reads(&rig)), ([false; 3], 0));
+    assert!(rig.served.engine.ensures().is_empty());
+    assert_eq!(pack_reads(&rig), 0);
 }
 
 /// Asserts that the line the log has at the start of a provider names the key and its mode, for
@@ -126,11 +108,11 @@ async fn with_none_mount_release_and_sweep_behave_as_before() {
 async fn the_start_line_states_the_mode() {
     assert_eq!(
         mode_line(PreparePrefetch::Background),
-        "tierstore: mount provider: trees.prepare_prefetch = \"background\": Prepare reads every file of a tree in the background"
+        "tierstore: mount provider: trees.prepare_prefetch = \"background\": Prepare asks the read path for every pack of a tree"
     );
     assert_eq!(
         mode_line(PreparePrefetch::None),
-        "tierstore: mount provider: trees.prepare_prefetch = \"none\": Prepare reads no file: each is read when first opened"
+        "tierstore: mount provider: trees.prepare_prefetch = \"none\": Prepare asks for no pack: the first Mount of a tree opens it"
     );
     let rig = lazy("prov-lazy-start").await;
     let flags = ProviderFlags {
@@ -139,7 +121,11 @@ async fn the_start_line_states_the_mode() {
         fetch_timeout: DEFAULT_FETCH_TIMEOUT,
         served: true,
     };
-    let provider = Provider::new(rig.bench.store.clone(), rig.bench.rig.cache.clone(), &flags);
+    let provider = Provider::new(
+        rig.bench.store.clone(),
+        (rig.bench.rig.cache.clone(), rig.served.trees.clone()),
+        &flags,
+    );
     assert_eq!(
         provider.shared.store.config().prepare_prefetch,
         PreparePrefetch::None

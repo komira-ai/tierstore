@@ -5,17 +5,18 @@
 //! the first file and an empty file `empty` beside them. Its version 2 tree list is stored under
 //! its key, `cas/l/<SHA-256 of the list>`, the ref a Prepare names, with its L2 sidecar,
 //! `cas/l2/<the same id>`, as a CAS service stores a tree. The files are `d<n>/f<m>`, 256 to a
-//! directory. [`Tree::without_sidecar`] is the same tree stored as a list alone, as a tree is
-//! stored when its pack's cells were not known (the miss path of a build service).
+//! directory. [`Tree::without_sidecar`] is the same tree stored as a list alone, as a tree was
+//! stored when its pack's cells were not known (the miss path of a build service), which a node
+//! refuses.
 //!
 //! Every pack of those trees is under [`PACK_PREFIX`], the lists and sidecars are not: a stall of
 //! that prefix holds the reads of the files' bytes and lets a node read the tree's list and place
 //! it.
 //!
-//! [`Tree::update_check`] is one of the two trees of tierstore's update check (its
+//! [`Tree::update_check`] is the tree of tierstore's update check (its
 //! `update-hook verify`, `src/server/provider/check.rs` of the `tierstore` crate): a tree a node
 //! serves from its own memory, never from the upstream, made here again from its files by the same
-//! writers, so that its key is the key the node knows ([`UPDATE_CHECK_LISTS`] holds the node's
+//! writers, so that its key is the key the node knows ([`UPDATE_CHECK_LIST`] holds the node's
 //! bytes, and a test holds the two equal).
 
 use std::collections::BTreeSet;
@@ -31,12 +32,10 @@ pub(crate) const PACK_PREFIX: &str = "cas/p/";
 /// The start of the key of the pack of the update check's trees, before the hex of its SHA-256.
 pub(crate) const CHECK_PACK_PREFIX: &str = "cas/check/";
 
-/// The bytes of the version 2 lists of the update check's two trees as tierstore keeps them, the
-/// tree with its sidecar first: what a node serves from memory under their keys.
-pub const UPDATE_CHECK_LISTS: [&[u8]; 2] = [
-    include_bytes!("../../tierstore/src/server/provider/check/with_sidecar.list"),
-    include_bytes!("../../tierstore/src/server/provider/check/without_sidecar.list"),
-];
+/// The bytes of the version 2 list of the update check's tree as tierstore keeps them: what a node
+/// serves from memory under its key.
+pub const UPDATE_CHECK_LIST: &[u8] =
+    include_bytes!("../../tierstore/src/server/provider/check/with_sidecar.list");
 
 /// The most files a tree may have.
 pub(crate) const MOST_FILES: usize = 1_000_000;
@@ -102,15 +101,6 @@ struct Parts {
     dirs: Vec<String>,
 }
 
-/// One of the two trees of the update check ([`Tree::update_check`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UpdateCheck {
-    /// The tree with its L2 sidecar, the check's source 0.
-    WithSidecar,
-    /// The tree without an L2 sidecar, the check's source 1.
-    WithoutSidecar,
-}
-
 /// A tree and the objects that hold it (module docs).
 #[derive(Clone, Debug)]
 pub struct Tree {
@@ -162,14 +152,15 @@ impl Tree {
         )
     }
 
-    /// The tree `which` of the update check, as tierstore's check makes it: the files `bin/tool`
+    /// The tree of the update check, as tierstore's check makes it: the files `bin/tool`
     /// (executable), `data/one`, `data/empty` and `variant` (which says how the tree was placed),
     /// the empty directory `data/dir` and the link `tool` to `bin/tool`, every file in one pack
-    /// under [`CHECK_PACK_PREFIX`]; with its L2 sidecar, or with its list alone.
+    /// under [`CHECK_PACK_PREFIX`] (beside the bytes of the `variant` of the check's retired second
+    /// tree, which stay in it so that its key is the one every release made); with its L2 sidecar.
     ///
     /// # Errors
     /// [`TreeError`]: the list or the sidecar cannot be written.
-    pub fn update_check(which: UpdateCheck) -> Result<Self, TreeError> {
+    pub fn update_check() -> Result<Self, TreeError> {
         let blobs = [CHECK_TOOL, CHECK_DATA, CHECK_FROM_SIDECAR, CHECK_FROM_LIST];
         let pack = blobs.concat();
         let at = |n: usize| blobs[..n].iter().map(|blob| blob.len() as u64).sum();
@@ -180,15 +171,11 @@ impl Tree {
             sha256: TreeDigest::of(blobs[n]),
             mode,
         };
-        let (variant, sidecar) = match which {
-            UpdateCheck::WithSidecar => (2, true),
-            UpdateCheck::WithoutSidecar => (3, false),
-        };
         let files = vec![
             file("bin/tool", 0, 0o755),
             empty_file("data/empty"),
             file("data/one", 1, Mode::FILE.bits()),
-            file("variant", variant, Mode::FILE.bits()),
+            file("variant", 2, Mode::FILE.bits()),
         ];
         let pack_key = format!("{CHECK_PACK_PREFIX}{}", TreeDigest::of(&pack));
         Self::of(
@@ -199,7 +186,7 @@ impl Tree {
                 links: vec![("tool".to_owned(), "bin/tool".to_owned())],
                 dirs: vec!["data/dir".to_owned()],
             },
-            sidecar,
+            true,
         )
     }
 

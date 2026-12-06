@@ -15,7 +15,7 @@ use super::testing::{
 };
 use crate::TreeList;
 use crate::server::local_cache::trees::testing::Bench;
-use crate::server::local_cache::trees::{PreparePrefetch, Resolved, TreeStore, TreesConfig};
+use crate::server::local_cache::trees::{Resolved, TreeStore};
 
 /// The directory the provider answers for the source `index` of the attempt `attempt` of `run`.
 fn attempt_path(run: &str, index: u32, attempt: u64) -> PathBuf {
@@ -115,22 +115,16 @@ async fn a_release_of_the_same_attempt_removes_its_tree() {
 
 /// Asserts that a release of an attempt the store cannot make (the cache does not hold the lock of
 /// its directory) is unavailable, so that the agent asks again: of the attempt's own placement,
-/// and of the same source placed without an attempt. The trees are prepared with
-/// `trees.prepare_prefetch = "none"`, so that no read of their files is still going on, or has
-/// marked a tree ready, when the store is read again without the lock: a ready tree whose bytes
-/// that store's cache does not yet see would be dropped, and its placement with it.
+/// and of the same source placed without an attempt.
 #[tokio::test]
 async fn a_release_of_an_attempt_the_store_cannot_make_is_unavailable() {
-    let lazy = TreesConfig {
-        prepare_prefetch: PreparePrefetch::None,
-        ..TreesConfig::default()
-    };
-    let rig = Rig::with("prov-attempt-ro", lazy, |_| {}).await;
+    let rig = Rig::new("prov-attempt-ro").await;
     rig.mounted_attempt("js.1", 0, 2).await;
     rig.mounted("js.2", 0).await;
     let holder = rig.bench.rig.locked();
     let waiting = rig.bench.rig.locked();
-    let provider = Provider::with(Bench::reopen(waiting.clone()), waiting, settings());
+    let store = Bench::reopen(waiting.clone());
+    let provider = Provider::with(store, (waiting, rig.served.trees.clone()), settings());
     let why = "the placement was not released: this node does not hold the lock of its cache \
                directory";
     for source in [attempt_of("js.1", 0, 2), attempt_of("js.2", 0, 5)] {
@@ -169,7 +163,7 @@ async fn an_attempt_finds_the_same_source_placed_without_one() {
     let store = &rig.bench.store;
     rig.mounted("js.1", 0).await;
     rig.mounted("js.2", 0).await;
-    let restarted = Provider::with(store.clone(), rig.bench.rig.cache.clone(), settings());
+    let restarted = Provider::over(store.clone(), rig.bench.rig.cache.clone(), settings());
     assert_eq!(
         restarted.mount(attempt_of("js.1", 0, 3)).await,
         Ok(Rig::path_of("js.1", 0))
@@ -195,7 +189,7 @@ async fn an_attempt_finds_the_same_source_placed_without_one() {
 #[tokio::test]
 async fn each_attempt_is_prepared_with_its_own_ref() {
     let rig = Rig::new("prov-attempt-ref").await;
-    let empty = rig.put_list(&TreeList::default()).await;
+    let empty = rig.put_list_v2(&TreeList::default()).await;
     rig.mounted_attempt("js.1", 0, 1).await;
     assert_eq!(
         rig.provider
@@ -264,7 +258,7 @@ async fn a_sweep_keeps_a_run_from_the_attempt_it_names() {
         assert!(readable(store, &place(run, attempt)), "{run} {attempt}");
     }
     assert_eq!(store.mount_paths().len(), 6);
-    let restarted = Provider::with(store.clone(), rig.bench.rig.cache.clone(), settings());
+    let restarted = Provider::over(store.clone(), rig.bench.rig.cache.clone(), settings());
     let keep = ["js.1".to_owned(), "js.5".to_owned()];
     assert_eq!(restarted.sweep(AGENT, &keep, &[from("js.1", 3)]), Ok(3));
     let mut left = store.mount_paths();

@@ -256,6 +256,7 @@ impl Index {
 
     /// The size of the object `hex` as a pin counts it: the whole object's, or the bytes an
     /// entry by extents has filled.
+    #[cfg(test)]
     pub(in crate::server::local_cache) fn held_size(&self, hex: &str) -> Option<u64> {
         let whole = self.get(hex).map(|entry| entry.size);
         let filled = self.partials.get(hex).map(|entry| entry.map.bytes());

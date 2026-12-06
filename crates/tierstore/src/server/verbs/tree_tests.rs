@@ -532,7 +532,8 @@ fn a_node_file_of_every_shape_gives_its_front() {
         "[[interface]]\ntype = \"s3\"\nparams = {{ port = 9300 }}\n\n\
          [server]\nproxy_id = \"c1\"\nbucket = \"tier-bucket\"\naccess_key_file = \"key\"\n\n\
          [local_cache]\npath = {cache:?}\nbudget = \"1GiB\"\n\n\
-         [cold_store]\nkind = \"memory\"\n\n\
+         [cold_store]\nkind = \"s3\"\nbucket = \"tier-cold\"\n\
+         endpoint = \"http://127.0.0.1:9\"\ncredentials_file = \"/k\"\n\n\
          [[policy]]\nprefix = \"cas/\"\ncache = true\n"
     );
     let build = read_node(&dir, &build).unwrap();

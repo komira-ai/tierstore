@@ -347,8 +347,7 @@ impl Inner {
         self.extent_save(hex, generation).await?;
         if whole {
             let entry = (&region.object, region.serial);
-            self.move_whole(&region.name, entry, generation, false)
-                .await;
+            self.move_whole(&region.name, entry, generation).await;
         }
         self.relieve().await;
         Ok(())
@@ -461,7 +460,7 @@ impl Inner {
 
 /// Makes the data file of a new entry `hex`, of `size` bytes, readable by all as the entry
 /// files are.
-fn make_data(root: &Path, hex: &str, size: u64) -> std::io::Result<()> {
+pub(super) fn make_data(root: &Path, hex: &str, size: u64) -> std::io::Result<()> {
     files::make(root, hex)?;
     let path = data_of(root, hex);
     let file = File::options()

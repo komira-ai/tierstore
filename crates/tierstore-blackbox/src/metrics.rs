@@ -1,10 +1,7 @@
-//! The gauges of a node's `/metricz` (the Prometheus text format) that say how full its queues of
-//! preparations and reads and its pool of blocking threads are, each beside the limit the node
+//! The gauges of a node's `/metricz` (the Prometheus text format) that say how full its
+//! preparations, its sources and its pool of blocking threads are, each beside the limit the node
 //! shows for it: what the case of a stalled upstream samples during the stall, and waits on after
 //! it.
-
-/// The heap bytes held by the reads of preparations not yet sent upstream.
-pub(crate) const QUEUED_BYTES: &str = "tierstore_provider_prefetch_queued_bytes";
 
 /// The preparations under way.
 pub(crate) const PREPARING: &str = "tierstore_provider_preparing";
@@ -17,7 +14,7 @@ pub(crate) const BLOCKING_THREADS: &str = "tierstore_blocking_threads";
 
 /// The gauges a node shows beside a limit of its own, each named `<gauge>_limit`, in the order a
 /// report names them.
-pub(crate) const BOUNDED: [&str; 4] = [QUEUED_BYTES, PREPARING, SOURCES, BLOCKING_THREADS];
+pub(crate) const BOUNDED: [&str; 3] = [PREPARING, SOURCES, BLOCKING_THREADS];
 
 /// A gauge and the limit the node shows for it; either is none when the text does not have it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,12 +28,10 @@ pub struct Bounded {
 /// The gauges of one `/metricz` text; a gauge the text does not have is none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Gauges {
-    /// [`QUEUED_BYTES`].
-    pub queued_bytes: Option<u64>,
     /// [`PREPARING`].
     pub preparing: Option<u64>,
     /// Each gauge of [`BOUNDED`] with its limit, in that order.
-    pub bounded: [Bounded; 4],
+    pub bounded: [Bounded; 3],
 }
 
 impl Gauges {
@@ -44,7 +39,6 @@ impl Gauges {
     #[must_use]
     pub fn of(text: &str) -> Self {
         Self {
-            queued_bytes: value(text, QUEUED_BYTES),
             preparing: value(text, PREPARING),
             bounded: BOUNDED.map(|name| Bounded {
                 value: value(text, name),
@@ -53,22 +47,19 @@ impl Gauges {
         }
     }
 
-    /// Whether every queue is empty.
+    /// Whether no preparation is under way.
     ///
     /// # Errors
     /// Each gauge that is not 0, or that the node does not show, with its value.
     pub fn idle(&self) -> Result<(), String> {
-        let busy: Vec<String> = [
-            (QUEUED_BYTES, self.queued_bytes),
-            (PREPARING, self.preparing),
-        ]
-        .into_iter()
-        .filter_map(|(name, value)| match value {
-            Some(0) => None,
-            Some(value) => Some(format!("{name} {value}")),
-            None => Some(format!("{name} not shown")),
-        })
-        .collect();
+        let busy: Vec<String> = [(PREPARING, self.preparing)]
+            .into_iter()
+            .filter_map(|(name, value)| match value {
+                Some(0) => None,
+                Some(value) => Some(format!("{name} {value}")),
+                None => Some(format!("{name} not shown")),
+            })
+            .collect();
         if busy.is_empty() {
             Ok(())
         } else {

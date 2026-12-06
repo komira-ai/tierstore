@@ -72,7 +72,6 @@ use crate::{CopyTarget, Error, PartBody, PutAnswer, StoreCopy};
 
 use super::calls::counting;
 use super::keep::Sent;
-use super::layout::Origin;
 use super::metrics::{add, bump};
 use super::{Inner, READ_ONLY, locked};
 
@@ -255,14 +254,6 @@ impl Inner {
         };
         // What was kept by extents of the object is of a version that is gone.
         self.drop_partial(&name.hex);
-        // An entry of origin `span` is no object of the upstream: nothing was deleted there,
-        // and the blob a mount pinned stays.
-        if locked(&self.index)
-            .get(&name.hex)
-            .is_some_and(|entry| entry.origin == Origin::Span)
-        {
-            return;
-        }
         {
             let flights = locked(&self.flights);
             if flights.contains_key(&name.hex) {

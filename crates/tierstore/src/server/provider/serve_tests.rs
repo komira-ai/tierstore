@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use objstore_s3::s3::fake::FakeS3;
 use tierstore_trees_api::prost::Message;
 use tierstore_trees_api::provider::v1::{
     MountMode, MountRequest, MountResponse, PrepareRequest, PrepareResponse, ReleaseRequest,
@@ -19,7 +20,7 @@ use tierstore_trees_api::provider::v1::{
 use tonic::Code;
 
 use super::super::Drained;
-use super::super::cache_cli_tests::{Node, serving};
+use super::super::cache_cli_tests::{Node, cold_put, serving};
 use super::super::config_cache::CacheSettings;
 use super::super::local_cache::pack_testing::Pack;
 use super::super::local_cache::{Disk, SystemDisk};
@@ -60,19 +61,24 @@ fn settings_of(node: &Node, socket: &std::path::Path) -> CacheSettings {
 /// file makes it (the test mounts none).
 #[tokio::test]
 async fn a_cache_node_serves_its_mount_provider_beside_the_s3_front() {
-    let node = Node::new("prov-node");
+    let fake = FakeS3::start().await;
+    let node = Node::new("prov-node").over(fake.endpoint());
     let socket = node.cache_dir().with_file_name("provider.sock");
     let settings = settings_of(&node, &socket);
     assert!(settings.provider.as_ref().expect("a provider").served);
     let memory = Arc::new(MemoryBackend::new());
     let pack = Pack::new("cas/pack/one", &[1000, 2000, 3000]);
-    memory
-        .put(&pack.key, Bytes::copy_from_slice(pack.bytes()))
-        .await
-        .unwrap();
     let [(key, list), (sidecar, l2)] = tree_objects(&pack);
-    memory.put(&key, Bytes::from(list)).await.unwrap();
-    memory.put(&sidecar, Bytes::from(l2)).await.unwrap();
+    // The upstream holds the objects, and so does the cold store, which the node's read path asks
+    // what an object is before the cache reads it from the upstream.
+    for (at, bytes) in [
+        (&pack.key, pack.bytes().to_vec()),
+        (&key, list),
+        (&sidecar, l2),
+    ] {
+        memory.put(at, Bytes::from(bytes.clone())).await.unwrap();
+        cold_put(&fake, at, &bytes).await;
+    }
     let upstream: Arc<dyn Backend> = Arc::new(FaultyBackend::new(memory));
     let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
     let path = socket.clone();
@@ -104,9 +110,9 @@ async fn a_cache_node_serves_its_mount_provider_beside_the_s3_front() {
 }
 
 /// Asserts that a cache node with a mount provider has the update check's objects in front of its
-/// upstream: with nothing of the check in the upstream, both trees of the check are prepared and
-/// mounted over the socket (one from its sidecar, one from its list alone), read from no store, and
-/// released, and nothing is written to the upstream. Catches a node whose update check would need
+/// upstream: with nothing of the check in the upstream, the tree of the check is prepared and
+/// mounted over the socket (from its sidecar), read from no store, and released, and nothing is
+/// written to the upstream. Catches a node whose update check would need
 /// the objects in the store, or the network.
 #[tokio::test]
 async fn a_cache_node_answers_the_check_trees_without_its_upstream() {

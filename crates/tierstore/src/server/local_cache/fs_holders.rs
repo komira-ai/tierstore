@@ -1,16 +1,16 @@
 //! What the file system's core tells the cache of the holders it bounds by a count, for the cache's
-//! `/metricz`: the threads of the control socket's connections, of the prefetches and of the
-//! commits of renames, and the failures an attachment keeps (`server/treefs/core/holders.rs`).
+//! `/metricz`: the threads of the control socket's connections and of the commits of renames, and
+//! the heap bytes of the trees in memory that nothing holds (`server/treefs/core/holders.rs`).
 //!
 //! The core reports one [`HolderReport`] whenever a holder's count or its refusals change:
 //!
-//! - `mount`: the id of the mount, the name it uses in its pins;
+//! - `mount`: the id of the mount;
 //! - `process`: the id of the mount process (its pid);
 //! - `holder`: which holder;
 //! - `held`: how many it holds now, and `limit`: the most it holds;
-//! - `refused`: since that process started, how many it did not take (a prefetch not started, a
-//!   failure counted and not kept; the control connections and the commits of renames wait at
-//!   their bound instead, so theirs stays 0): a running total, so that a report that was lost
+//! - `refused`: since that process started, how many it did not take (a tree taken out of
+//!   memory for the bound; the control connections and the commits of renames
+//!   wait at their bound instead, so theirs stays 0): a running total, so that a report that was lost
 //!   loses nothing the next one carries.
 //!
 //! The node keeps, for each mount and holder, the gauges of the last report and a counter grown by
@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
-use super::descriptors::MOST_MOUNTS;
+use super::opens::MOST_MOUNTS;
 use super::{LocalCache, locked};
 
 /// The families, each with a `# TYPE` line, written out for `docs/metrics.md`.
@@ -34,36 +34,22 @@ const REFUSED: &str = "tierstore_fs_holder_refused_total";
 /// A holder the core bounds by a count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::server) enum Holder {
-    /// The failures an attachment keeps (`server/treefs/attach.rs`).
-    AttachFailures,
     /// The connections the control socket serves, a thread each (`server/treefs/control.rs`).
     ControlConnections,
     /// The heap bytes of the trees in memory that nothing holds: `refused` counts the trees taken
     /// out of memory for the bound (`server/treefs/core/idle_cap.rs`).
     IdleTreeBytes,
-    /// The prefetches that run, a thread each (`server/treefs/core/prefetch.rs`).
-    PrefetchThreads,
     /// The commits of renames that run, a thread each (`server/treefs/put/space_rename.rs`).
     PutCommits,
-    /// The most pinned blobs one tree in memory records, `refused` counting those not recorded
-    /// (`server/treefs/core/loaded.rs`).
-    TreePins,
-    /// The most spans one tree in memory keeps, `refused` counting those not kept
-    /// (`server/treefs/core/loaded.rs`).
-    TreeSpans,
 }
 
 impl Holder {
     /// The value of the `holder` label.
     pub(in crate::server) fn label(self) -> &'static str {
         match self {
-            Self::AttachFailures => "attach_failures",
             Self::ControlConnections => "control_connections",
             Self::IdleTreeBytes => "idle_tree_bytes",
-            Self::PrefetchThreads => "prefetch_threads",
             Self::PutCommits => "put_commits",
-            Self::TreePins => "tree_pins",
-            Self::TreeSpans => "tree_spans",
         }
     }
 }

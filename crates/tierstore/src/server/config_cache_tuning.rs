@@ -1,7 +1,8 @@
 //! The keys of `[local_cache]` that set the times and limits of the cache's loops: how often the
 //! eviction pass runs and the lock of the directory is tried, how often the scrub ticks, how many
 //! pages one listing of the upstream may read, and the sizes of a fill's read, of the copy a put
-//! keeps and of the memory of the deletes a read-only cache has seen.
+//! keeps and of the memory of the deletes a read-only cache has seen, and the limits of the fills
+//! of ranges for the S3 front's partial entries.
 //!
 //! Each has the value that was a constant of the code before it was a key as its default, and a
 //! range; the relation to `scrub_min_round` is checked by the caller, once, when the file is read.

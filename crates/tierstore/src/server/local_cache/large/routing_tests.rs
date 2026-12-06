@@ -15,9 +15,8 @@ use tierstore_format::ids::{Generation, NodeId};
 
 use super::testing::{HOLDER, LIMIT, LargeRig, MIB, collect, generation, hot, object, span};
 use super::{LargeCounts, LargeObjects, LargeParts, MISS_TTL, S3_CLIENT, TagOf};
-use crate::server::local_cache::RangeWant;
 use crate::server::local_cache::metrics::read as counter;
-use crate::server::local_cache::testing::{Rig, digest, pattern, settled};
+use crate::server::local_cache::testing::{Rig, pattern, settled};
 use crate::{Backend as _, Error, Op};
 
 /// The key of a large object.
@@ -503,7 +502,7 @@ async fn a_put_during_a_locate_keeps_its_miss_out_of_the_book() {
     assert_eq!(counts(&rig).routed, 1);
 }
 
-/// Asserts that a key held by an entry by extents (a range of a pack that a fill of ranges
+/// Asserts that a key held by an entry by extents (a range of an object that a fill of cells
 /// kept) is not routed to the engine: a read inside that range asks no `LOCATE`, counts nothing
 /// in the path, and is served from the extent with no GET of the cache's upstream.
 #[tokio::test]
@@ -511,15 +510,10 @@ async fn a_key_held_by_an_entry_by_extents_is_not_located() {
     let rig = LargeRig::new("routing-extents");
     let bytes = object(3 * MIB, 16);
     rig.stored(BIG, &bytes, generation(16));
-    let sha256 = digest(&bytes[..1000]);
-    let want = RangeWant {
-        pack: BIG,
-        known: None,
-        offset: 0,
-        len: 1000,
-        sha256: &sha256,
-    };
-    rig.rig.cache.fill_range(&want).await.unwrap();
+    rig.rig
+        .cache
+        .put_partial(BIG, (&bytes[..], "held"), &[(0, 1000)])
+        .await;
     let gets = rig.rig.calls(Op::Get);
     let (_, _, served) = rig.read(BIG, span(100, 199)).await.unwrap();
     assert_eq!(served, bytes[100..200]);

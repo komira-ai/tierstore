@@ -11,14 +11,9 @@ use super::{Core, RECENT_MS};
 use crate::server::treefs::ino;
 use crate::server::treefs::testing::{Rig, file, sample};
 
-/// The run that has the tree numbered `number`.
-fn run_of(number: u64) -> String {
-    format!("run-{number}")
-}
-
-/// A rig with `count` trees, numbered from 1, each attached by a run of its own with one lookup of
-/// its root counted, so that it stays in memory when its run is detached. Tree `n` was last named
-/// at `n * 10`, so the tree numbered 1 is the oldest.
+/// A rig with `count` trees, numbered from 1, each attached by a lookup with one lookup of its
+/// root counted, so that it stays in memory when its attachment ends. Tree `n` was last named at
+/// `n * 10`, so the tree numbered 1 is the oldest.
 fn attached(name: &str, count: u64) -> Rig {
     let rig = Rig::new(name, sample());
     let core = &rig.core;
@@ -28,7 +23,7 @@ fn attached(name: &str, count: u64) -> Rig {
             let mut built = rig.upstream.built.lock().unwrap();
             built.add_tree(vec![("f", file(content.as_bytes()))])
         };
-        let _ = core.attach(&digest, &run_of(number)).unwrap();
+        assert_eq!(rig.attach(&digest), number);
         core.count(ino::of(number, 0));
         stamp(core, number, number * 10);
     }
@@ -67,7 +62,7 @@ fn the_sweep_takes_the_idle_trees_named_longest_ago_until_the_rest_fit() {
     let rig = attached("tfs-idle-cap-sweep", 6);
     let core = &rig.core;
     for number in 1..=6 {
-        assert!(core.detach(&run_of(number)).is_some());
+        core.detach_tree(number);
     }
     assert_eq!(in_memory(core), [1, 2, 3, 4, 5, 6]);
     let newest: u64 = (4..=6).map(|number| heap_of(core, number)).sum();
@@ -75,12 +70,12 @@ fn the_sweep_takes_the_idle_trees_named_longest_ago_until_the_rest_fit() {
     assert_eq!(core.drop_idle(u64::MAX), 3);
     assert_eq!(in_memory(core), [4, 5, 6]);
     assert_eq!(core.trees.counts.evicted.load(Ordering::Acquire), 3);
-    assert!(core.tree_memory().0 <= newest);
+    assert!(core.tree_memory() <= newest);
     assert_eq!(core.drop_idle(u64::MAX), 0);
     assert_eq!(in_memory(core), [4, 5, 6]);
 }
 
-/// Asserts that a tree a run has attached and a tree a request holds are never taken out for the
+/// Asserts that a tree a lookup has attached and a tree a request holds are never taken out for the
 /// bound, even at a bound of zero, that the others are, and that a read of a tree that was taken
 /// out is admitted and answered.
 #[test]
@@ -88,7 +83,7 @@ fn an_attached_tree_and_a_tree_in_use_stay_and_a_read_is_admitted() {
     let rig = attached("tfs-idle-cap-held", 4);
     let core = &rig.core;
     for number in 2..=4 {
-        assert!(core.detach(&run_of(number)).is_some());
+        core.detach_tree(number);
     }
     let held = core.tree(3).unwrap();
     core.trees.set_idle_cap(0);
@@ -110,7 +105,7 @@ fn a_read_of_a_tree_takes_out_the_idle_trees_over_the_bound() {
     let rig = attached("tfs-idle-cap-read", 5);
     let core = &rig.core;
     for number in 1..=5 {
-        assert!(core.detach(&run_of(number)).is_some());
+        core.detach_tree(number);
     }
     core.forget(ino::of(5, 0), 1);
     assert_eq!(in_memory(core), [1, 2, 3, 4]);
@@ -122,13 +117,13 @@ fn a_read_of_a_tree_takes_out_the_idle_trees_over_the_bound() {
 }
 
 /// Asserts that the node's metrics say the idle bytes against the bound and the trees taken out of
-/// memory for it, and the most spans and pins of a tree against theirs.
+/// memory for it.
 #[test]
 fn the_node_is_told_the_idle_bytes_and_the_trees_taken_out() {
     let rig = attached("tfs-idle-cap-gauge", 3);
     let core = &rig.core;
     for number in 1..=3 {
-        assert!(core.detach(&run_of(number)).is_some());
+        core.detach_tree(number);
     }
     let newest = heap_of(core, 3);
     core.trees.set_idle_cap(newest);
@@ -154,9 +149,6 @@ fn the_node_is_told_the_idle_bytes_and_the_trees_taken_out() {
         line("tierstore_fs_holder_refused_total", "idle_tree_bytes"),
         "2"
     );
-    assert_eq!(line("tierstore_fs_holder_held", "tree_spans"), "0");
-    assert_eq!(line("tierstore_fs_holder_limit", "tree_spans"), "65536");
-    assert_eq!(line("tierstore_fs_holder_limit", "tree_pins"), "262144");
 }
 
 /// Asserts that an idle tree named within the recent window is not taken out for the bound, even at
@@ -166,7 +158,7 @@ fn a_tree_named_within_the_recent_window_is_not_taken_out_for_the_bound() {
     let rig = attached("tfs-idle-cap-recent", 2);
     let core = &rig.core;
     for number in 1..=2 {
-        assert!(core.detach(&run_of(number)).is_some());
+        core.detach_tree(number);
     }
     stamp(core, 2, core.now());
     core.trees.set_idle_cap(0);
@@ -186,7 +178,7 @@ fn a_tree_another_sweep_marked_or_took_out_meanwhile_is_left_to_it() {
     let rig = attached("tfs-idle-cap-raced", 3);
     let core = &rig.core;
     for number in 1..=3 {
-        assert!(core.detach(&run_of(number)).is_some());
+        core.detach_tree(number);
     }
     let all = core.trees.all();
     let of = |wanted: u64| &all.iter().find(|(number, _)| *number == wanted).unwrap().1;

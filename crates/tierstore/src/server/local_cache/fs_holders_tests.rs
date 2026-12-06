@@ -49,7 +49,7 @@ fn the_families_render_each_mount_and_holder_in_order() {
     rig.cache
         .holder_reported(report("z\"", 1, Holder::PutCommits, (2, 256), 3));
     rig.cache
-        .holder_reported(report("a", 2, Holder::PrefetchThreads, (1, 8), 0));
+        .holder_reported(report("a", 2, Holder::IdleTreeBytes, (1, 8), 0));
     rig.cache
         .holder_reported(report("a", 2, Holder::ControlConnections, (4, 256), 7));
     assert_eq!(
@@ -57,15 +57,15 @@ fn the_families_render_each_mount_and_holder_in_order() {
         [
             "# TYPE tierstore_fs_holder_held gauge",
             "tierstore_fs_holder_held{mount=\"a\",holder=\"control_connections\"} 4",
-            "tierstore_fs_holder_held{mount=\"a\",holder=\"prefetch_threads\"} 1",
+            "tierstore_fs_holder_held{mount=\"a\",holder=\"idle_tree_bytes\"} 1",
             "tierstore_fs_holder_held{mount=\"z\\\"\",holder=\"put_commits\"} 2",
             "# TYPE tierstore_fs_holder_limit gauge",
             "tierstore_fs_holder_limit{mount=\"a\",holder=\"control_connections\"} 256",
-            "tierstore_fs_holder_limit{mount=\"a\",holder=\"prefetch_threads\"} 8",
+            "tierstore_fs_holder_limit{mount=\"a\",holder=\"idle_tree_bytes\"} 8",
             "tierstore_fs_holder_limit{mount=\"z\\\"\",holder=\"put_commits\"} 256",
             "# TYPE tierstore_fs_holder_refused_total counter",
             "tierstore_fs_holder_refused_total{mount=\"a\",holder=\"control_connections\"} 7",
-            "tierstore_fs_holder_refused_total{mount=\"a\",holder=\"prefetch_threads\"} 0",
+            "tierstore_fs_holder_refused_total{mount=\"a\",holder=\"idle_tree_bytes\"} 0",
             "tierstore_fs_holder_refused_total{mount=\"z\\\"\",holder=\"put_commits\"} 3",
         ]
     );
@@ -83,22 +83,22 @@ fn the_counter_adds_what_each_process_total_grew_by() {
             .find(|line| line.starts_with("tierstore_fs_holder_refused_total{"))
             .unwrap()
     };
-    let at = Holder::AttachFailures;
+    let at = Holder::IdleTreeBytes;
     rig.cache.holder_reported(report("m", 1, at, (5, 1000), 10));
     rig.cache.holder_reported(report("m", 1, at, (6, 1000), 12));
     assert_eq!(
         counted(&rig),
-        "tierstore_fs_holder_refused_total{mount=\"m\",holder=\"attach_failures\"} 12"
+        "tierstore_fs_holder_refused_total{mount=\"m\",holder=\"idle_tree_bytes\"} 12"
     );
     rig.cache.holder_reported(report("m", 1, at, (6, 1000), 3));
     assert_eq!(
         counted(&rig),
-        "tierstore_fs_holder_refused_total{mount=\"m\",holder=\"attach_failures\"} 15"
+        "tierstore_fs_holder_refused_total{mount=\"m\",holder=\"idle_tree_bytes\"} 15"
     );
     rig.cache.holder_reported(report("m", 2, at, (1, 1000), 4));
     assert_eq!(
         counted(&rig),
-        "tierstore_fs_holder_refused_total{mount=\"m\",holder=\"attach_failures\"} 19"
+        "tierstore_fs_holder_refused_total{mount=\"m\",holder=\"idle_tree_bytes\"} 19"
     );
 }
 

@@ -38,10 +38,8 @@ fn the_needed_keys_alone_give_the_defaults() {
         threads: 16,
         handoff_wait: Duration::from_secs(120),
         recover_wait: Duration::from_secs(30),
-        reattach_concurrency: 16,
         tree_idle: Duration::from_secs(900),
         tree_list_ram_bytes: 536_870_912,
-        read_buffers: 32,
         allow_other: true,
         nfs: crate::server::treefs::nfs::config::NfsSettings::default(),
         put: None,
@@ -55,7 +53,7 @@ fn the_needed_keys_alone_give_the_defaults() {
 fn every_key_is_taken_when_it_is_set() {
     let text = "mountpoint = \"/m\"\nruntime_dir = \"/r\"\nclient_group = \"77\"\n\
         owner = \"5:6\"\nfetch_timeout = \"5s\"\nthreads = 3\n\
-        handoff_wait = \"5s\"\nrecover_wait = \"2m\"\nreattach_concurrency = 3\n\
+        handoff_wait = \"5s\"\nrecover_wait = \"2m\"\n\
         tree_idle_secs = 604800\n";
     let got = from_params(text, &builders).unwrap();
     assert_eq!(got.mountpoint, PathBuf::from("/m"));
@@ -65,7 +63,6 @@ fn every_key_is_taken_when_it_is_set() {
         (got.fetch_timeout, got.threads),
         (Duration::from_secs(5), 3)
     );
-    assert_eq!(got.reattach_concurrency, 3);
     assert_eq!(got.tree_idle, Duration::from_secs(604_800));
     assert_eq!(
         (got.handoff_wait, got.recover_wait),
@@ -93,15 +90,6 @@ fn tree_list_ram_bytes_reads_2_gib() {
     assert_eq!(two.tree_list_ram_bytes, 2 << 30);
     let page = from_params(&fs("tree_list_ram_bytes = 4096\n"), &builders).unwrap();
     assert_eq!(page.tree_list_ram_bytes, 4096);
-}
-
-/// Asserts that `read_buffers` is read as it is set, at its least and its most.
-#[test]
-fn read_buffers_reads_as_set() {
-    for (value, want) in [("1", 1), ("4096", 4096)] {
-        let got = from_params(&fs(&format!("read_buffers = {value}\n")), &builders).unwrap();
-        assert_eq!(got.read_buffers, want, "{value}");
-    }
 }
 
 /// Asserts that `tree_list_ram_bytes` under a page is refused at start, by name, and nothing is
@@ -132,10 +120,6 @@ fn every_refusal_names_its_key() {
         ),
         (fs("handoff_wait = \"999ms\"\n"), "handoff_wait"),
         (fs("handoff_wait = \"2h\"\n"), "handoff_wait"),
-        (fs("reattach_concurrency = 0\n"), "reattach_concurrency"),
-        (fs("reattach_concurrency = 1025\n"), "reattach_concurrency"),
-        (fs("read_buffers = 0\n"), "read_buffers"),
-        (fs("read_buffers = 4097\n"), "read_buffers"),
         (fs("tree_idle_secs = 0\n"), "tree_idle_secs"),
         (fs("tree_idle_secs = 604801\n"), "tree_idle_secs"),
         (fs("recover_wait = \"0s\"\n"), "recover_wait"),

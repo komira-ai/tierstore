@@ -4,13 +4,11 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::{Control, handle};
-use crate::server::treefs::attach::Attachments;
-use crate::server::treefs::testing::{Built, Logged, Rig, file, logged, open_cached, sample};
+use crate::server::treefs::testing::{Built, Rig, sample};
 
 /// A connection to the control socket.
 struct Client {
@@ -66,71 +64,59 @@ fn metric(rig: &Rig, series: &str) -> u64 {
     found.unwrap_or_else(|| panic!("no sample {series} in the cache's metrics"))
 }
 
-/// Asserts the conversation: an attach is answered with the path, an attach again with the same;
-/// the attachments are listed; a detach answers the recorded failures and ends the attachment; a
-/// detach of a run that attached nothing is refused as not attached; and detach-all-except ends
-/// the runs that are not named and counts them.
+/// The words an attach by digest is refused with.
+const BY_DIGEST: &str =
+    "trees attached by digest are not served by this release (jobscheduler retired its tree wire)";
+
+/// Asserts that an attach by digest is refused, in every form the verb has (plain, with `prefetch
+/// all`, of a digest that is not one, of a run that is not a name), with the words of
+/// `BY_DIGEST` and nothing else, and attaches nothing: no tree is read or attached, the
+/// upstream is asked for nothing, and the attachments file of a release before this one, which the
+/// runtime directory holds, is left as it is. The verbs that end or list attachments go on
+/// answering, with nothing attached: a detach of any run answers no failures and no stall, a
+/// detach-all-except ends none, and the listing is empty. The attach is refused the same while a
+/// successor takes over.
 #[test]
-fn a_client_attaches_lists_and_detaches_over_the_socket() {
+fn an_attach_by_digest_is_refused_and_the_other_requests_answer_with_nothing_attached() {
     let (rig, _control) = served("tfs-control");
+    let leftover = format!("{} run-1\n", root(&rig));
+    std::fs::write(rig.runtime.join("attachments"), &leftover).unwrap();
     let mut client = Client::connect(&rig.dir.path().join("control.sock"));
     let root = root(&rig);
-    let path = rig.mountpoint.join("trees").join(&root);
-    let want = json!({"ok": true, "path": path});
-    assert_eq!(client.ask(&format!("attach {root} for run-1")), want);
-    assert_eq!(client.ask(&format!("attach {root} for run-1")), want);
-    assert_eq!(client.ask(&format!("attach {root} for run-2")), want);
-    assert_eq!(client.ask(&format!("attach {root} for run-3")), want);
-    let listed = client.ask("attachments");
-    assert_eq!(listed["attachments"].as_array().unwrap().len(), 3);
+    let refused = json!({"ok": false, "error": BY_DIGEST});
+    for request in [
+        format!("attach {root} for run-1"),
+        format!("attach {root} for run-2 prefetch all"),
+        format!("attach {} for run-1", "ab".repeat(32)),
+        "attach nope for run-1".to_owned(),
+        format!("attach {root} for "),
+    ] {
+        assert_eq!(client.ask(&request), refused, "{request}");
+    }
+    assert!(rig.core.implicit().is_empty());
+    assert_eq!(rig.core.trees_in_memory(), 0);
+    assert!(rig.upstream.asked("fill").is_empty());
     assert_eq!(
-        listed["attachments"][0],
-        json!({"tree": root, "run": "run-1"})
-    );
-    assert_eq!(
-        client.ask("detach run-1"),
-        json!({"ok": true, "failures": [], "stall_ms": 0})
-    );
-    assert_eq!(
-        client.ask("detach run-1"),
-        json!({"ok": false, "error": "not attached"})
-    );
-    assert_eq!(
-        client.ask("detach-all-except run-3 run-9"),
-        json!({"ok": true, "detached": 1})
-    );
-    assert_eq!(
-        client.ask("detach-all-except"),
-        json!({"ok": true, "detached": 1})
+        std::fs::read_to_string(rig.runtime.join("attachments")).unwrap(),
+        leftover
     );
     assert_eq!(
         client.ask("attachments"),
         json!({"ok": true, "attachments": []})
     );
-}
-
-/// Asserts that a detach answers the failures an open recorded, with path, digest and reason.
-#[test]
-fn a_detach_answers_the_failures_the_run_recorded() {
-    let (rig, _control) = served("tfs-control-fail");
-    let mut client = Client::connect(&rig.dir.path().join("control.sock"));
-    let root = root(&rig);
-    let _ = client.ask(&format!("attach {root} for run-1"));
-    let cc = crate::server::treefs::testing::sha(
-        &(0..3000u32).map(|i| (i % 241) as u8).collect::<Vec<_>>(),
-    );
-    let _ = rig
-        .upstream
-        .failing
-        .lock()
-        .unwrap()
-        .insert(cc.clone(), "mismatch".to_owned());
-    assert!(open_cached(&rig.core, crate::server::treefs::ino::of(1, 3), false).is_err());
-    let answer = client.ask("detach run-1");
     assert_eq!(
-        answer["failures"],
-        json!([{"path": "/bin/cc", "digest": cc, "reason": "mismatch"}])
+        client.ask("detach run-1"),
+        json!({"ok": true, "failures": [], "stall_ms": 0})
     );
+    for request in ["detach-all-except run-3 run-9", "detach-all-except"] {
+        assert_eq!(
+            client.ask(request),
+            json!({"ok": true, "detached": 0}),
+            "{request}"
+        );
+    }
+    rig.core.hold(true);
+    assert_eq!(client.ask(&format!("attach {root} for run-1")), refused);
 }
 
 /// Asserts each refusal in words, and that the connection goes on after one.
@@ -140,14 +126,6 @@ fn a_request_that_is_refused_is_answered_in_words_and_the_connection_goes_on() {
     let mut client = Client::connect(&rig.dir.path().join("control.sock"));
     let root = root(&rig);
     let refused = |why: &str| json!({"ok": false, "error": why});
-    assert_eq!(
-        client.ask("attach nope for run-1"),
-        refused("not a sha256 digest")
-    );
-    assert_eq!(
-        client.ask(&format!("attach {root} for ")),
-        refused("not a usable run name")
-    );
     assert_eq!(
         client.ask(&format!("attach {root} to run-1")),
         refused("unknown request")
@@ -190,36 +168,7 @@ fn a_request_that_is_refused_is_answered_in_words_and_the_connection_goes_on() {
     ] {
         assert_eq!(client.ask(request), refused("unknown request"), "{request}");
     }
-    let missing = format!("attach {} for run-1", "ab".repeat(32));
-    assert!(
-        client.ask(&missing)["error"]
-            .as_str()
-            .unwrap()
-            .contains("upstream 404")
-    );
     assert_eq!(client.ask("attachments")["ok"], json!(true));
-}
-
-/// Asserts that an attach with `prefetch all` is answered with the path and has the tree filled
-/// and pinned in the background, and that the plain attach of another tree fills nothing.
-#[test]
-fn an_attach_that_asks_for_prefetch_has_the_tree_filled() {
-    let (rig, _control) = served("tfs-control-prefetch");
-    let mut client = Client::connect(&rig.dir.path().join("control.sock"));
-    let root = root(&rig);
-    let answer = client.ask(&format!("attach {root} for run-1 prefetch all"));
-    assert_eq!(answer["ok"], json!(true));
-    let total: u64 = {
-        let built = rig.upstream.built.lock().unwrap();
-        built.blobs.values().map(|blob| blob.len() as u64).sum()
-    };
-    crate::server::treefs::testing::until(|| rig.node.pinned_bytes() == total);
-    crate::server::treefs::testing::until(|| rig.core.prefetching() == 0);
-    let blobs = rig.upstream.asked("fill");
-    assert_eq!(
-        blobs.iter().filter(|line| line.contains(" from ")).count(),
-        4
-    );
 }
 
 /// Asserts that a line longer than a request may be is refused and the connection closed, that a
@@ -369,32 +318,27 @@ fn the_handler_refuses_what_it_does_not_know() {
     );
 }
 
-/// Asserts that a control socket of a held core (its successor is taking over) refuses an attach,
-/// a detach and a detach-all-except by saying so, not as "not attached" or as a count of none,
-/// and answers a listing, and that the requests work again once the hold is released.
+/// Asserts that a control socket of a held core (its successor is taking over) refuses a detach
+/// and a detach-all-except by saying so, not as an answer for nothing attached, and answers a
+/// listing, and that the requests work again once the hold is released.
 #[test]
 fn a_held_core_refuses_changes_in_words_and_still_lists() {
     let (rig, _control) = served("tfs-control-held");
     let mut client = Client::connect(&rig.dir.path().join("control.sock"));
-    let root = root(&rig);
-    assert_eq!(client.ask(&format!("attach {root} for run-1"))["ok"], true);
     rig.core.hold(true);
     let replaced = json!({
         "ok": false,
         "error": "this instance is being replaced by its successor: ask its control socket"
     });
-    assert_eq!(client.ask(&format!("attach {root} for run-2")), replaced);
     assert_eq!(client.ask("detach run-1"), replaced);
     assert_eq!(client.ask("detach-all-except"), replaced);
     assert_eq!(
-        client.ask("attachments")["attachments"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+        client.ask("attachments"),
+        json!({"ok": true, "attachments": []})
     );
     rig.core.hold(false);
     assert_eq!(client.ask("detach run-1")["ok"], true);
+    assert_eq!(client.ask("detach-all-except")["ok"], true);
 }
 
 /// Asserts the pause of a hand-over: a request on an open connection is refused as handed over and
@@ -497,329 +441,4 @@ fn a_gate_counts_each_request_until_the_last_ends() {
     assert_eq!(*gate.state.lock().unwrap(), (false, 0));
     gate.close_and_drain();
     assert!(gate.enter().is_none());
-}
-
-/// The inode of `bin/cc` of the sample tree, the first tree a rig numbers.
-fn cc_ino() -> u64 {
-    crate::server::treefs::ino::of(1, 3)
-}
-
-/// The bytes of `bin/cc` of the sample tree.
-fn cc_bytes() -> Vec<u8> {
-    (0..3000u32).map(|i| (i % 241) as u8).collect()
-}
-
-/// Opens `ino` on a thread of its own while every fill (`verb`) is held at the rig's upstream,
-/// moves the rig's clock on by `waited` once one is received, lets it go, and gives the open's
-/// handle or error.
-fn open_while_held(
-    rig: &Rig,
-    ino: u64,
-    verb: &str,
-    waited: Duration,
-) -> Result<u64, crate::server::treefs::core::Errno> {
-    rig.upstream.gate_verb(verb);
-    let core = rig.core.clone();
-    let opening = std::thread::spawn(move || open_cached(&core, ino, false));
-    rig.upstream.wait_for_verb(verb, 1);
-    rig.clock.advance(waited);
-    rig.upstream.permit_verb(verb, 1);
-    opening.join().unwrap()
-}
-
-/// Opens `ino` through a fill the rig's upstream holds while the rig's clock moves on by
-/// `waited`.
-fn open_through_a_held_fill(rig: &Rig, ino: u64, waited: Duration) {
-    assert!(open_while_held(rig, ino, "fill", waited).is_ok());
-}
-
-/// The answer of a detach with no failures and a stall of `ms`.
-fn stalled(ms: u64) -> Value {
-    json!({"ok": true, "failures": [], "stall_ms": ms})
-}
-
-/// Asserts that a detach answers, as `stall_ms`, the time the run's open of a blob waited on its
-/// fill: 1500 ms on the rig's clock, which moved while the upstream held the fill.
-#[test]
-fn detach_answers_the_fill_wait_of_the_runs_opens_as_stall_ms() {
-    let (rig, _control) = served("tfs-control-stall");
-    let mut client = Client::connect(&rig.dir.path().join("control.sock"));
-    let root = root(&rig);
-    assert_eq!(client.ask(&format!("attach {root} for r1"))["ok"], true);
-    open_through_a_held_fill(&rig, cc_ino(), Duration::from_millis(1500));
-    assert_eq!(
-        client.ask("detach r1"),
-        json!({"ok": true, "failures": [], "stall_ms": 1500})
-    );
-}
-
-/// Asserts that a run whose opens the cache answered has a stall of 0, though the clock moved:
-/// the blob was filled before the run attached, and the opens of the run ask no fill.
-#[test]
-fn a_run_whose_opens_were_all_cached_answers_stall_ms_0() {
-    let (rig, _control) = served("tfs-control-stall-cached");
-    let mut client = Client::connect(&rig.dir.path().join("control.sock"));
-    let root = root(&rig);
-    assert_eq!(client.ask(&format!("attach {root} for r0"))["ok"], true);
-    open_through_a_held_fill(&rig, cc_ino(), Duration::from_millis(900));
-    assert_eq!(client.ask(&format!("attach {root} for r1"))["ok"], true);
-    for _ in 0..3 {
-        assert!(open_cached(&rig.core, cc_ino(), false).is_ok());
-        rig.clock.advance(Duration::from_millis(400));
-    }
-    assert_eq!(client.ask("detach r1"), stalled(0));
-    assert_eq!(client.ask("detach r0"), stalled(900));
-}
-
-/// Asserts that two runs that attach one tree each get the wait of their own opens only: the
-/// first run's open of `bin/cc` waits 1500 ms on its fill; the second run's open of the same blob
-/// in a tree of its own is answered from the cache, and the 700 ms the clock moves on after it add
-/// to neither.
-#[test]
-fn two_runs_of_a_tree_each_get_the_wait_of_their_own_opens_only() {
-    let mut built = sample();
-    let other = built.add_tree(vec![("cc", file(&cc_bytes()))]);
-    let (rig, _control) = served_over("tfs-control-stall-two", built);
-    let mut client = Client::connect(&rig.dir.path().join("control.sock"));
-    let root = root(&rig);
-    assert_eq!(client.ask(&format!("attach {root} for r1"))["ok"], true);
-    assert_eq!(client.ask(&format!("attach {other} for r2"))["ok"], true);
-    open_through_a_held_fill(&rig, cc_ino(), Duration::from_millis(1500));
-    let other_cc = crate::server::treefs::ino::of(2, 1);
-    assert!(open_cached(&rig.core, other_cc, false).is_ok());
-    rig.clock.advance(Duration::from_millis(700));
-    let cc = crate::server::treefs::testing::sha(&cc_bytes());
-    let blob_fills = rig.upstream.asked("fill");
-    let blob_fills = blob_fills
-        .iter()
-        .filter(|line| line.starts_with(&format!("fill {cc} ")));
-    assert_eq!(
-        blob_fills.count(),
-        1,
-        "the second open of the blob is not filled"
-    );
-    assert_eq!(client.ask("detach r2"), stalled(0));
-    assert_eq!(client.ask("detach r1"), stalled(1500));
-}
-
-/// Asserts that an open under a tree two runs attach adds its wait to both: the time is the
-/// tree's, as its failures are, and each run's detach answers it.
-#[test]
-fn every_run_that_attaches_the_tree_gets_the_wait_of_an_open_under_it() {
-    let (rig, _control) = served("tfs-control-stall-shared");
-    let mut client = Client::connect(&rig.dir.path().join("control.sock"));
-    let root = root(&rig);
-    assert_eq!(client.ask(&format!("attach {root} for r1"))["ok"], true);
-    assert_eq!(client.ask(&format!("attach {root} for r2"))["ok"], true);
-    open_through_a_held_fill(&rig, cc_ino(), Duration::from_millis(250));
-    assert_eq!(client.ask(&format!("attach {root} for r1"))["ok"], true);
-    assert_eq!(client.ask("detach r1"), stalled(250));
-    assert_eq!(client.ask("detach r2"), stalled(250));
-}
-
-/// Asserts that an open whose fill waited and then failed adds its wait as well as its failure.
-#[test]
-fn an_open_whose_fill_failed_adds_its_wait_and_its_failure() {
-    let (rig, _control) = served("tfs-control-stall-failed");
-    let mut client = Client::connect(&rig.dir.path().join("control.sock"));
-    let root = root(&rig);
-    assert_eq!(client.ask(&format!("attach {root} for r1"))["ok"], true);
-    let cc = crate::server::treefs::testing::sha(&cc_bytes());
-    let _ = rig
-        .upstream
-        .failing
-        .lock()
-        .unwrap()
-        .insert(cc.clone(), "upstream 404".to_owned());
-    let opened = open_while_held(&rig, cc_ino(), "fill", Duration::from_millis(60));
-    assert!(opened.is_err());
-    assert_eq!(
-        client.ask("detach r1"),
-        json!({
-            "ok": true,
-            "failures": [{"path": "/bin/cc", "digest": cc, "reason": "upstream 404"}],
-            "stall_ms": 60,
-        })
-    );
-}
-
-/// Asserts that a detach of a run that attached nothing still answers `not attached`, with no
-/// `stall_ms`, and so does a second detach of a run that had a stall.
-#[test]
-fn a_detach_of_a_run_that_attached_nothing_answers_not_attached_with_no_stall_ms() {
-    let (rig, _control) = served("tfs-control-stall-none");
-    let mut client = Client::connect(&rig.dir.path().join("control.sock"));
-    let not_attached = json!({"ok": false, "error": "not attached"});
-    assert_eq!(client.ask("detach r9"), not_attached);
-    let root = root(&rig);
-    assert_eq!(client.ask(&format!("attach {root} for r1"))["ok"], true);
-    open_through_a_held_fill(&rig, cc_ino(), Duration::from_millis(5));
-    assert_eq!(client.ask("detach r1"), stalled(5));
-    assert_eq!(client.ask("detach r1"), not_attached);
-}
-
-/// Asserts that the stall survives a restart: a start that reads an attachments file with the
-/// stall of an attachment and of a record it cannot attach again answers each run's stall, and
-/// writes the file back with both.
-#[test]
-fn a_restart_answers_the_stall_the_attachments_file_held() {
-    let rig = Rig::new("tfs-control-stall-restart", sample());
-    let root = root(&rig);
-    let gone = "ab".repeat(32);
-    let text = format!("{root} r1\nstall_ms {root} r1 1500\n{gone} r2\nstall_ms {gone} r2 40\n");
-    let file = rig.runtime.join("attachments");
-    std::fs::write(&file, &text).unwrap();
-    rig.core
-        .restore(Attachments::saved(&rig.runtime).unwrap(), 4);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
-    assert_eq!(handle(&rig.core, "detach r1"), stalled(1500));
-    assert_eq!(handle(&rig.core, "detach r2"), stalled(40));
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
-}
-
-/// Asserts that a hand-over keeps the stall: the hold before a successor takes over writes the
-/// stall of the run to the attachments file, and the successor's detach of the run answers it.
-#[test]
-fn a_successor_answers_the_stall_its_predecessor_counted() {
-    let (rig, _control) = served("tfs-control-stall-handover");
-    let mut client = Client::connect(&rig.dir.path().join("control.sock"));
-    let root = root(&rig);
-    assert_eq!(client.ask(&format!("attach {root} for r1"))["ok"], true);
-    open_through_a_held_fill(&rig, cc_ino(), Duration::from_millis(1500));
-    rig.core.hold(true);
-    let file = rig.runtime.join("attachments");
-    assert_eq!(
-        std::fs::read_to_string(&file).unwrap(),
-        format!("{root} r1\nstall_ms {root} r1 1500\n")
-    );
-    let successor = rig.successor();
-    successor.restore(Attachments::saved(&rig.runtime).unwrap(), 4);
-    assert_eq!(handle(&successor, "detach r1"), stalled(1500));
-}
-
-/// Asserts that a hold whose write of the stall fails says so on stderr and still holds: the file
-/// is a directory by then, and a rename over it fails.
-#[test]
-fn a_hold_that_cannot_write_the_stall_says_so_and_holds() {
-    let (rig, _control) = served("tfs-control-stall-unwritten");
-    let mut client = Client::connect(&rig.dir.path().join("control.sock"));
-    let root = root(&rig);
-    assert_eq!(client.ask(&format!("attach {root} for r1"))["ok"], true);
-    open_through_a_held_fill(&rig, cc_ino(), Duration::from_millis(20));
-    let file = rig.runtime.join("attachments");
-    std::fs::remove_file(&file).unwrap();
-    std::fs::create_dir(&file).unwrap();
-    std::fs::write(file.join("in-the-way"), "").unwrap();
-    let log = Logged::default();
-    let guard = logged(&log, tracing::Level::WARN);
-    rig.core.hold(true);
-    drop(guard);
-    assert!(rig.core.is_held());
-    let said = log.text();
-    assert!(
-        said.contains("tierstore fs: cannot write the attachments file: "),
-        "{said}"
-    );
-}
-
-/// The value of the gauge or counter `family` of the control connections of `rig`'s mount.
-fn holder(rig: &Rig, family: &str) -> u64 {
-    metric(
-        rig,
-        &format!(
-            "tierstore_fs_holder_{family}{{mount=\"{}\",holder=\"control_connections\"}}",
-            rig.core.mount_id()
-        ),
-    )
-}
-
-/// Asserts that a socket serving at most two connections serves two and shows two held of a limit
-/// of two on `/metricz`; that a third and a fourth connection, which wait in the backlog with their
-/// request sent, are each answered (none is answered busy or closed) once a place has freed; that
-/// the connections served never pass two and none is counted refused; and that dropping the socket
-/// while a connection waits for a place ends it.
-#[test]
-fn connections_past_the_limit_wait_for_a_place_and_are_then_answered() {
-    let rig = Rig::new("tfs-control-limit", sample());
-    let path = rig.dir.path().join("control.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    let served = Control::serve_bounded(rig.core.clone(), listener, &path, 2).unwrap();
-    let (first, mut second) = (Client::connect(&path), Client::connect(&path));
-    let mut first = first;
-    let empty = json!({"ok": true, "attachments": []});
-    for client in [&mut first, &mut second] {
-        assert_eq!(client.ask("attachments"), empty);
-    }
-    assert_eq!(holder(&rig, "held"), 2);
-    assert_eq!(holder(&rig, "limit"), 2);
-    let send = |client: &mut Client| {
-        client.read.get_mut().write_all(b"attachments\n").unwrap();
-    };
-    let mut third = Client::connect(&path);
-    send(&mut third);
-    drop(first);
-    let mut line = String::new();
-    assert!(third.read.read_line(&mut line).unwrap() > 0);
-    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), empty);
-    let mut fourth = Client::connect(&path);
-    send(&mut fourth);
-    drop(second);
-    line.clear();
-    assert!(fourth.read.read_line(&mut line).unwrap() > 0);
-    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), empty);
-    assert_eq!(holder(&rig, "refused_total"), 0);
-    let mut fifth = Client::connect(&path);
-    send(&mut fifth);
-    // `third` and `fourth` hold the two places; the fifth waits, and the stop ends the wait.
-    let most = served
-        .sessions
-        .most
-        .load(std::sync::atomic::Ordering::Acquire);
-    drop(served);
-    assert_eq!(most, 2);
-    drop((third, fourth, fifth));
-}
-
-/// Lets every held fill of manifests go when dropped, so that a test that fails while the gate of
-/// the upstream is closed ends instead of waiting for it.
-struct Opens<'a>(&'a Rig);
-
-impl Drop for Opens<'_> {
-    fn drop(&mut self) {
-        self.0.upstream.permit_manifests(1_000_000);
-    }
-}
-
-/// Asserts that a request that comes while the attachments of the file are made again behind the
-/// serving waits for them outside the gate of a hand-over: with the restore held at the upstream
-/// and a listing waiting for it, a pause (the first step of a hand-over to the next image) returns,
-/// the listing is answered as handed over, and the restore still runs. Catches a request that
-/// waits for the restore after passing the gate, which holds the pause, and so the hand-over and
-/// the mount it leaves unanswered, until the restore ends (minutes for cold trees, past the
-/// mount's dead timeout).
-#[test]
-fn a_request_waiting_for_a_restore_does_not_hold_up_a_pause() {
-    let (rig, mut control) = served("tfs-control-restoring");
-    let root = crate::tree_manifest::TreeDigest::from_hex(&root(&rig)).unwrap();
-    rig.upstream.gate_manifests();
-    rig.core
-        .restore_behind(vec![(root, "run-0".to_owned())], 1)
-        .unwrap();
-    let path = rig.dir.path().join("control.sock");
-    let asking = std::thread::scope(|scope| {
-        // Dropped first if an assertion fails, so that the pause, which a failure may leave
-        // waiting for the restore, returns and the scope ends.
-        let _opens = Opens(&rig);
-        rig.upstream.wait_for_manifest_fills(1);
-        let asking = scope.spawn(move || Client::connect(&path).ask("attachments"));
-        crate::server::treefs::testing::until(|| rig.core.restore_waiters() == 1);
-        let pause = scope.spawn(|| control.pause());
-        crate::server::treefs::testing::until(|| pause.is_finished());
-        assert!(
-            rig.core.is_restoring(),
-            "the pause did not wait for the restore"
-        );
-        asking.join().unwrap()
-    });
-    assert_eq!(asking, json!({"ok": false, "error": "handed over"}));
 }

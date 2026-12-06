@@ -1,5 +1,5 @@
 //! What a placement answers about a path: locate, resolve, stat and list, over the small tree
-//! of the fixture, the span of the cached pack a file is, and what a damaged tree answers.
+//! of the fixture, the span of the pack a file is, and what a damaged tree answers.
 
 use super::files::{SOURCES, Sources};
 use super::testing::{Bench, built, fs_at, s3_at, tree_path};
@@ -251,11 +251,10 @@ async fn list_pages_the_children_in_name_order() {
 }
 
 /// Asserts that two files that are members of one pack resolve to spans of one pack key at their
-/// own offsets, that the cache's own file of that pack serves both (the same file, at those
-/// offsets, whole or not), and that no file of the tree is a copy: the cache directory holds the
-/// pack's entry and nothing for the files.
+/// own offsets, and that no file of the tree is a copy: the cache directory holds the pack's one
+/// object and nothing for the files.
 #[tokio::test]
-async fn two_members_of_one_pack_resolve_to_two_spans_of_one_cache_file() {
+async fn two_members_of_one_pack_resolve_to_two_spans_of_one_pack() {
     let (bench, id) = placed("trees-spans").await;
     let span = |path: &str| match bench.store.resolve(&id, path).unwrap() {
         Resolved::File { size, span, .. } => (span.unwrap(), size),
@@ -267,16 +266,8 @@ async fn two_members_of_one_pack_resolve_to_two_spans_of_one_cache_file() {
         (bench.pack.key.as_str(), bench.pack.key.as_str())
     );
     assert_eq!((one.offset, two.offset), (0, 1000));
-    let cache = &bench.rig.cache;
-    let first = cache.span_of(&one.pack, one.offset, one_size).unwrap();
-    let second = cache.span_of(&two.pack, two.offset, two_size).unwrap();
-    assert_eq!(first.path, second.path);
-    assert_eq!((first.offset, second.offset), (0, 1000));
-    let file = std::fs::read(&first.path).unwrap();
-    assert_eq!(file[..1000], bench.pack.bytes()[..1000]);
-    assert_eq!(file[1000..3000], bench.pack.bytes()[1000..3000]);
-    assert_eq!(cache.extents_held(), (0, 0));
-    assert_eq!(cache.held().1, 1);
+    assert_eq!((one_size, two_size), (1000, 2000));
+    assert_eq!(bench.rig.cache.held().1, 1);
 }
 
 /// Asserts that a file below a tree held by digest resolves through the child's own records and
@@ -298,7 +289,6 @@ async fn a_path_below_a_child_tree_resolves_through_the_childs_files() {
             }]),
             at: vec![fs_at("jobs/1")],
             ttl: None,
-            ready: false,
         })
         .unwrap();
     let id = parent.placement;

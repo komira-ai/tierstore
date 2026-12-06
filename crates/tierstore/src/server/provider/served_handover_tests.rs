@@ -10,21 +10,29 @@
 //! (`LocalCache::hand_writes`), and the successor serves once those have ended
 //! (`LocalCache::writes_ended`, which `written` waits for).
 
+use std::sync::Arc;
+
 use tierstore_fetch_api::entry::{Entry as _, EntryStore as _};
 use tierstore_fetch_api::ids::PackId;
 use tierstore_journal::FileKind;
+use tierstore_list::TreeListL2;
 
 use super::ProviderError;
 use super::testing::{READ_ONLY, Rig, source};
+use crate::TreeDigest;
 use crate::server::handoff::testing::within;
 use crate::server::local_cache::served::ServeError;
 use crate::server::local_cache::served::testing::Served;
+use crate::server::local_cache::trees::TreesConfig;
+use crate::server::local_cache::trees::testing::Bench;
 
 /// A provider over a cache whose trees are served from `served`.
-async fn rig_of(name: &str, served: &Served) -> Rig {
-    let rig = Rig::new(name).await;
-    assert!(rig.bench.rig.cache.serve_trees(served.trees.clone()));
-    rig
+async fn rig_of(name: &str, served: &Arc<Served>) -> Rig {
+    Rig::served_by(name, TreesConfig::default(), |cache| {
+        assert!(cache.serve_trees(served.trees.clone()));
+        Arc::clone(served)
+    })
+    .await
 }
 
 /// The pack of the tree served at the place of the source `index` of `run`.
@@ -47,7 +55,7 @@ fn pack_at(served: &Served, run: &str, index: u32) -> PackId {
 /// open a pack until the instance it took over from has exited.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_the_hand_over_the_second_instance_mounts_a_tree_whose_pack_the_first_had_open() {
-    let first_served = Served::new("prov-handed-first-served", 1 << 30, 1 << 40);
+    let first_served = Arc::new(Served::new("prov-handed-first-served", 1 << 30, 1 << 40));
     let first = rig_of("prov-handed-first", &first_served).await;
     first.mounted("js.1", 0).await;
     let pack = pack_at(&first_served, "js.1", 0);
@@ -57,7 +65,7 @@ async fn after_the_hand_over_the_second_instance_mounts_a_tree_whose_pack_the_fi
     cache.hand_writes();
     within("the first instance's writes end", cache.writes_ended()).await;
 
-    let second_served = first_served.beside(1 << 30, 1 << 40);
+    let second_served = Arc::new(first_served.beside(1 << 30, 1 << 40));
     let second = rig_of("prov-handed-second", &second_served).await;
     assert_eq!(second.key, first.key, "both instances mount one tree");
     second
@@ -77,6 +85,87 @@ async fn after_the_hand_over_the_second_instance_mounts_a_tree_whose_pack_the_fi
     assert!(
         first_served.store.entry(&pack).is_none(),
         "the first let the pack go"
+    );
+}
+
+/// Asserts that the second instance takes a tree the first placed over into its read path, with
+/// no `Prepare` of its own, as the first open of one of its files does: the tree's L2 sidecar is
+/// read, the source is held with a session that holds the tree's pack in the second's store, and
+/// a second take-over finds that session rather than opening another. Catches a successor that
+/// cannot read the files of a tree placed before the update (each open `EIO`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_the_hand_over_the_second_instance_takes_over_a_tree_the_first_placed() {
+    let first_served = Arc::new(Served::new("prov-adopt-first-served", 1 << 30, 1 << 40));
+    let first = rig_of("prov-adopt-first", &first_served).await;
+    first.mounted("js.1", 0).await;
+    let pack = pack_at(&first_served, "js.1", 0);
+    hand_over(&first).await;
+
+    let second_served = Arc::new(first_served.beside(1 << 30, 1 << 40));
+    let second = rig_of("prov-adopt-second", &second_served).await;
+    let path = Rig::place_of("js.1", 0);
+    assert!(
+        !second_served.trees.holds(&path),
+        "the second prepared nothing"
+    );
+    let digest = crate::tree_list_digest(&second.key).expect("a digest");
+    let cache = &second.bench.rig.cache;
+    let session = cache.adopt_served(&path, digest).await.expect("taken over");
+    assert!(second_served.trees.holds(&path));
+    assert_eq!(pack_at(&second_served, "js.1", 0), pack);
+    let held = second_served
+        .store
+        .entry(&pack)
+        .map(|entry| entry.holders());
+    assert_eq!(held, Some(1), "the second's session holds the pack");
+    let again = cache.adopt_served(&path, digest).await.expect("taken over");
+    assert!(Arc::ptr_eq(&session, &again), "the open session is found");
+}
+
+/// Asserts that a tree that cannot be taken over is refused with words that say why, and leaves
+/// the source unknown to the read path: a tree whose L2 sidecar the store does not have; a tree
+/// on the instance that handed its trees over (which opens none); and any tree of a cache with no
+/// read path. Catches a take-over that serves a tree it has no list of, or that opens a pack the
+/// successor now holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tree_that_cannot_be_taken_over_is_refused_with_why() {
+    let served = Arc::new(Served::new("prov-adopt-refused-served", 1 << 30, 1 << 40));
+    let rig = rig_of("prov-adopt-refused", &served).await;
+    let cache = &rig.bench.rig.cache;
+    let path = Rig::place_of("js.1", 0);
+    let stray = TreeDigest::from_bytes([7; 32]);
+    let key = cache.config().content_addressed.cell_index_key(&stray);
+    let Err(missing) = TreeListL2::<Vec<u8>>::open_sidecar(None, stray.as_bytes()) else {
+        panic!("no sidecar is opened");
+    };
+    let Err(refused) = cache.adopt_served(&path, stray).await else {
+        panic!("a tree with no sidecar is taken over");
+    };
+    assert_eq!(
+        refused.to_string(),
+        format!("the L2 sidecar {key} is refused: {missing}")
+    );
+    assert!(!served.trees.holds(&path), "nothing is known of it");
+
+    rig.mounted("js.1", 0).await;
+    hand_over(&rig).await;
+    let digest = crate::tree_list_digest(&rig.key).expect("a digest");
+    let Err(handed) = cache.adopt_served(&path, digest).await else {
+        panic!("a tree is taken over after the hand-over");
+    };
+    assert_eq!(
+        handed.to_string(),
+        "the trees are handed over to the instance that took over this one"
+    );
+    assert!(served.store.packs().is_empty(), "nothing was opened again");
+
+    let bare = Bench::with("prov-adopt-bare", TreesConfig::default()).await;
+    let Err(none) = bare.rig.cache.adopt_served(&path, digest).await else {
+        panic!("a cache with no read path takes a tree over");
+    };
+    assert_eq!(
+        none.to_string(),
+        "the cache serves no tree from the read path"
     );
 }
 
@@ -103,7 +192,7 @@ async fn mount_of(rig: &Rig, run: &str) -> Result<std::path::PathBuf, ProviderEr
 /// that opens, and so locks, a pack again after it let it go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_the_hand_over_the_first_instance_opens_no_tree_again() {
-    let served = Served::new("prov-handed-again-served", 1 << 30, 1 << 40);
+    let served = Arc::new(Served::new("prov-handed-again-served", 1 << 30, 1 << 40));
     let rig = rig_of("prov-handed-again", &served).await;
     rig.mounted("js.1", 0).await;
     hand_over(&rig).await;
@@ -135,7 +224,11 @@ async fn after_the_hand_over_the_first_instance_opens_no_tree_again() {
 /// Catches a let-go that unlocks an entry still in use, or a successor that never retries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_in_use_at_the_hand_over_is_let_go_once_its_use_has_ended() {
-    let first_served = Served::new("prov-handed-busy-first-served", 1 << 30, 1 << 40);
+    let first_served = Arc::new(Served::new(
+        "prov-handed-busy-first-served",
+        1 << 30,
+        1 << 40,
+    ));
     let first = rig_of("prov-handed-busy-first", &first_served).await;
     first.mounted("js.1", 0).await;
     let pack = pack_at(&first_served, "js.1", 0);
@@ -143,7 +236,7 @@ async fn an_entry_in_use_at_the_hand_over_is_let_go_once_its_use_has_ended() {
     hand_over(&first).await;
     assert_eq!(first_served.store.packs(), vec![pack.clone()]);
 
-    let second_served = first_served.beside(1 << 30, 1 << 40);
+    let second_served = Arc::new(first_served.beside(1 << 30, 1 << 40));
     let second = rig_of("prov-handed-busy-second", &second_served).await;
     let Err(ProviderError::Unavailable(why)) = mount_of(&second, "js.2").await else {
         panic!("a pack still in use by the first is not opened by the second");
@@ -167,7 +260,11 @@ async fn an_entry_in_use_at_the_hand_over_is_let_go_once_its_use_has_ended() {
 /// that keeps an entry locked because its close failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_whose_close_fails_is_let_go_all_the_same() {
-    let first_served = Served::new("prov-handed-fold-first-served", 1 << 30, 1 << 40);
+    let first_served = Arc::new(Served::new(
+        "prov-handed-fold-first-served",
+        1 << 30,
+        1 << 40,
+    ));
     let first = rig_of("prov-handed-fold-first", &first_served).await;
     first.mounted("js.1", 0).await;
     let pack = pack_at(&first_served, "js.1", 0);
@@ -190,7 +287,7 @@ async fn an_entry_whose_close_fails_is_let_go_all_the_same() {
     assert!(first_served.store.packs().is_empty());
     std::fs::remove_dir_all(&blocker).expect("removed");
 
-    let second_served = first_served.beside(1 << 30, 1 << 40);
+    let second_served = Arc::new(first_served.beside(1 << 30, 1 << 40));
     let second = rig_of("prov-handed-fold-second", &second_served).await;
     assert_eq!(mount_of(&second, "js.2").await, Ok(Rig::path_of("js.2", 0)));
 }
@@ -202,7 +299,11 @@ async fn an_entry_whose_close_fails_is_let_go_all_the_same() {
 /// which leaves the committer holding the entry, and its lock with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_with_cells_not_committed_is_committed_and_let_go_at_the_hand_over() {
-    let first_served = Served::new("prov-handed-dirty-first-served", 1 << 30, 1 << 40);
+    let first_served = Arc::new(Served::new(
+        "prov-handed-dirty-first-served",
+        1 << 30,
+        1 << 40,
+    ));
     let first = rig_of("prov-handed-dirty-first", &first_served).await;
     first.mounted("js.1", 0).await;
     let pack = pack_at(&first_served, "js.1", 0);
@@ -226,7 +327,7 @@ async fn an_entry_with_cells_not_committed_is_committed_and_let_go_at_the_hand_o
     );
     assert!(first_served.store.packs().is_empty(), "and let go");
 
-    let second_served = first_served.beside(1 << 30, 1 << 40);
+    let second_served = Arc::new(first_served.beside(1 << 30, 1 << 40));
     let second = rig_of("prov-handed-dirty-second", &second_served).await;
     assert_eq!(mount_of(&second, "js.2").await, Ok(Rig::path_of("js.2", 0)));
 }
@@ -241,7 +342,11 @@ async fn an_entry_with_cells_not_committed_is_committed_and_let_go_at_the_hand_o
 /// with sixteen thousand entries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_hand_over_lets_the_entries_go_without_folding_their_journals() {
-    let first_served = Served::new("prov-handed-unfolded-first-served", 1 << 30, 1 << 40);
+    let first_served = Arc::new(Served::new(
+        "prov-handed-unfolded-first-served",
+        1 << 30,
+        1 << 40,
+    ));
     let first = rig_of("prov-handed-unfolded-first", &first_served).await;
     first.mounted("js.1", 0).await;
     let pack = pack_at(&first_served, "js.1", 0);
@@ -259,7 +364,7 @@ async fn the_hand_over_lets_the_entries_go_without_folding_their_journals() {
         "the entry's journal is not folded"
     );
 
-    let second_served = first_served.beside(1 << 30, 1 << 40);
+    let second_served = Arc::new(first_served.beside(1 << 30, 1 << 40));
     let second = rig_of("prov-handed-unfolded-second", &second_served).await;
     assert_eq!(mount_of(&second, "js.2").await, Ok(Rig::path_of("js.2", 0)));
     assert_eq!(pack_at(&second_served, "js.2", 0), pack);

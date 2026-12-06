@@ -3,8 +3,7 @@
 
 use nfsserve::nfs::{ACCESS3_EXECUTE, ACCESS3_LOOKUP, ACCESS3_READ, FSF_HOMOGENEOUS, FSF_SYMLINK};
 
-use super::config::NfsSettings;
-use super::fixtures::{UID, attached, blob_of, endless, fs_of, handle_of};
+use super::fixtures::{EPOCH, UID, attached, endless, fs_of, handle_of, tree_handle};
 use super::wire_client::{
     ACCESS, CREATE, Client, Cred, Dec, Enc, FSINFO, GETATTR, LINK, LOOKUP, MKDIR, NFS, READ,
     READDIRPLUS, READLINK, REMOVE, RENAME, RMDIR, SETATTR, SYMLINK, WRITE, serve,
@@ -19,15 +18,14 @@ async fn connected(
 ) -> (
     Client,
     Vec<u8>,
-    String,
     tokio::task::JoinHandle<()>,
     super::super::testing::Rig,
 ) {
-    let (rig, root) = attached(name);
-    let (address, task) = serve(fs_of(&rig, &NfsSettings::default(), endless())).await;
+    let (rig, _) = attached(name);
+    let (address, task) = serve(fs_of(&rig, endless())).await;
     let mut client = Client::connect(address).await;
     let handle = client.mount("/").await;
-    (client, handle, root, task, rig)
+    (client, handle, task, rig)
 }
 
 /// LOOKUP of `name` in `dir`: the handle of the entry.
@@ -55,12 +53,12 @@ async fn status(client: &mut Client, procedure: u32, args: Enc) -> (u32, Vec<u8>
 }
 
 /// Asserts a mount and a read, as `mount_nfs` and a build make them: MOUNT gives the handle of
-/// the root, which is the twelve bytes of its inode and the epoch and the fifty-two of the spread; LOOKUPs walk `trees/<digest>/bin/tool`; GETATTR,
-/// READLINK, ACCESS and READ answer from the core, a cold blob is filled by the first READ, and the
-/// bytes and the end-of-file flag are the file's.
+/// the root, which is the twelve bytes of its inode and the epoch and the fifty-two of the spread; LOOKUPs walk the sample tree's `bin/tool`; GETATTR,
+/// READLINK and ACCESS answer from the core, and a READ of a file with bytes of a tree that has no
+/// session of the read path is `NFS3ERR_IO`, whatever the offset: the core holds no bytes.
 #[tokio::test]
-async fn mount_then_lookup_then_read_a_file_over_tcp() {
-    let (mut client, root, digest, task, rig) = connected("nfs-wire-read").await;
+async fn mount_then_lookup_then_read_a_file_with_no_session_over_tcp() {
+    let (mut client, root, task, rig) = connected("nfs-wire-read").await;
     assert_eq!(root, handle_of(ino::ROOT));
 
     let attrs = status(&mut client, GETATTR, Enc::default().opaque(&root)).await;
@@ -72,8 +70,7 @@ async fn mount_then_lookup_then_read_a_file_over_tcp() {
     );
     assert_eq!(attr.mtime, 1_790_000_000);
 
-    let trees = lookup(&mut client, &root, "trees").await;
-    let tree = lookup(&mut client, &trees, &digest).await;
+    let tree = tree_handle(EPOCH);
     let bin = lookup(&mut client, &tree, "bin").await;
     let tool = lookup(&mut client, &bin, "tool").await;
     let cc = lookup(&mut client, &bin, "cc").await;
@@ -93,15 +90,7 @@ async fn mount_then_lookup_then_read_a_file_over_tcp() {
     let reply = client
         .call(NFS, READ, ME, Enc::default().opaque(&tool).u64(0).u32(100))
         .await;
-    let mut body = Dec::new(&reply.body);
-    assert_eq!(body.u32(), 0);
-    let attr = body.post_op_attr().unwrap();
-    assert_eq!((body.u32(), body.u32()), (10, 1), "ten bytes, end of file");
-    assert_eq!(body.opaque(), blob_of(&rig, 10));
-    assert!(body.done());
-    assert_eq!(attr.size, 10);
-    assert_eq!(rig.upstream.asked("fill").len(), filled + 1);
-
+    assert_eq!(Dec::new(&reply.body).u32(), 5, "NFS3ERR_IO");
     let reply = client
         .call(
             NFS,
@@ -110,11 +99,8 @@ async fn mount_then_lookup_then_read_a_file_over_tcp() {
             Enc::default().opaque(&big).u64(100_000).u32(4096),
         )
         .await;
-    let mut body = Dec::new(&reply.body);
-    assert_eq!(body.u32(), 0);
-    let _ = body.post_op_attr();
-    assert_eq!((body.u32(), body.u32()), (4096, 0));
-    assert_eq!(body.opaque(), blob_of(&rig, 300_000)[100_000..104_096]);
+    assert_eq!(Dec::new(&reply.body).u32(), 5, "NFS3ERR_IO");
+    assert_eq!(rig.upstream.asked("fill").len(), filled);
 
     let reply = client
         .call(NFS, READLINK, ME, Enc::default().opaque(&lib))
@@ -163,9 +149,8 @@ async fn page(client: &mut Client, args: Enc) -> (Vec<super::wire_client::Entry>
 /// repeating or skipping any.
 #[tokio::test]
 async fn readdirplus_respects_dircount_and_maxcount_limits() {
-    let (mut client, root, digest, task, _rig) = connected("nfs-wire-plus").await;
-    let trees = lookup(&mut client, &root, "trees").await;
-    let tree = lookup(&mut client, &trees, &digest).await;
+    let (mut client, _root, task, _rig) = connected("nfs-wire-plus").await;
+    let tree = tree_handle(EPOCH);
     let plus = |cookie: u64, dircount: u32, maxcount: u32| {
         Enc::default()
             .opaque(&tree)
@@ -217,9 +202,8 @@ async fn readdirplus_respects_dircount_and_maxcount_limits() {
 /// and that LINK, which the server does not implement, is a procedure that is not available.
 #[tokio::test]
 async fn every_write_procedure_returns_rofs_over_the_wire() {
-    let (mut client, root, digest, task, _rig) = connected("nfs-wire-rofs").await;
-    let trees = lookup(&mut client, &root, "trees").await;
-    let tree = lookup(&mut client, &trees, &digest).await;
+    let (mut client, _root, task, _rig) = connected("nfs-wire-rofs").await;
+    let tree = tree_handle(EPOCH);
     let file = lookup(&mut client, &tree, "big.bin").await;
     let void_attrs = || Enc::default().u32(0).u32(0).u32(0).u32(0).u32(0).u32(0);
     let calls = [

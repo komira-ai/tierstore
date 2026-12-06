@@ -8,12 +8,17 @@
 //!
 //! The first line is `{"format":"tierstore-cache-index","version":1}`. Each line after it is one
 //! entry, the least recently used first: `{"whole":{...}}` for an object of `obj/` (`hex`, `size`,
-//! `tag`, `modified`, `origin` when it is `span`, and `seed`, the time of its data file when a scan
-//! found it), or `{"extents":{...}}` for an entry by extents (`hex`, `key`, `size`, `tag`,
-//! `modified` and `extents`, the filled ranges as `[offset, length]` pairs). The last line is
+//! `tag`, `modified`, and `seed`, the time of its data file when a scan found it), or
+//! `{"extents":{...}}` for an entry by extents (`hex`, `key`, `size`, `tag`, `modified` and
+//! `extents`, the filled ranges as `[offset, length]` pairs). The last line is
 //! `{"end":{"entries":<n>,"sha256":"<hex>"}}`: the number of entry lines and the SHA-256 of every
 //! byte before the end line. A line of a kind this release does not know is passed over, and a
 //! field it does not know is ignored, so a later release can add either.
+//!
+//! An earlier release also wrote the field `origin` of a whole line, `span` for the bytes it cut
+//! out of a pack. This release writes no such line and reads the field only to pass over a whole
+//! line of origin `span`, an entry that is no more kept, which the scan of the directory discards
+//! as well (`layout::scan`); the files it names are left to that scan.
 //!
 //! The header also holds `stage`, the stamp of `.stage/` (device, inode, and the seconds and
 //! nanoseconds of its last change) read before the entries were taken from the index. Every fill
@@ -107,7 +112,8 @@ struct Header {
     stage: Option<DirStamp>,
 }
 
-/// An object of `obj/`, as a line holds it.
+/// An object of `obj/`, as a line holds it. A line of an earlier release may say `origin`, which
+/// this release reads to pass over an entry of origin `span` and never writes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct WholeLine {
     hex: String,
@@ -234,7 +240,7 @@ fn line_of(saved: &Saved) -> Line {
                 size: whole.size,
                 tag: whole.tag.clone(),
                 modified: whole.modified,
-                origin: whole.origin,
+                origin: Origin::Object,
                 seed: whole.used,
             }),
             ..Line::default()
@@ -399,18 +405,21 @@ fn file_in(text: &[u8]) -> Result<File, String> {
     })
 }
 
-/// The entry a line holds; none for a line of a kind this release does not know.
+/// The entry a line holds; none for a line of a kind this release does not know and for an object
+/// of origin `span`, which is no more kept.
 fn saved_of(line: Line) -> Result<Option<Saved>, String> {
     if let Some(whole) = line.whole {
         if !is_digest(&whole.hex) {
             return Err(format!("{:?} is not the name of an object", whole.hex));
+        }
+        if whole.origin == Origin::Span {
+            return Ok(None);
         }
         return Ok(Some(Saved::Whole(Whole {
             hex: whole.hex,
             size: whole.size,
             tag: whole.tag,
             modified: whole.modified,
-            origin: whole.origin,
             used: whole.seed,
         })));
     }

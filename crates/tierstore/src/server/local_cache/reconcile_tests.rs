@@ -10,13 +10,12 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use super::super::layout::{Origin, Sidecar, Whole, data_path, meta_path, name_of};
-use super::super::pack_testing::Pack;
 use super::super::saved_index::INDEX;
 use super::super::testing::{Rig, digest, pattern, until, wait_advancing};
-use super::super::{LocalCache, Mode, RangeWant, Tick, locked};
+use super::super::{LocalCache, Mode, Tick, locked};
 use super::Reconciled;
 use crate::server::lock::Received;
-use crate::{Backend as _, Op};
+use crate::{Backend as _, ByteRange, Op};
 
 /// Waits until the fills of `cache` have left nothing in the stage of `rig`, then has `cache` write
 /// its saved index (the first tick after a start that read the directory writes it).
@@ -35,6 +34,11 @@ async fn keep(rig: &Rig, cache: &LocalCache, key: &str, body: &[u8]) {
 /// Writes the files of an object of `key` with `body` into the directory as a publish does, with
 /// no file in `.stage/`: what a crash between the publish and the index leaves.
 fn write_files(rig: &Rig, key: &str, body: &[u8]) {
+    write_files_of(rig, key, body, Origin::Object);
+}
+
+/// [`write_files`] of an entry whose manifest says `origin`.
+fn write_files_of(rig: &Rig, key: &str, body: &[u8], origin: Origin) {
     let hex = name_of(key).hex;
     let root = &rig.config.path;
     std::fs::create_dir_all(data_path(root, &hex).parent().unwrap()).unwrap();
@@ -44,10 +48,15 @@ fn write_files(rig: &Rig, key: &str, body: &[u8]) {
         sha256: digest(body),
         tag: "\"t2\"".to_owned(),
         modified: 3,
-        origin: Origin::Object,
+        origin,
     };
     std::fs::write(meta_path(root, &hex), serde_json::to_vec(&sidecar).unwrap()).unwrap();
     std::fs::write(data_path(root, &hex), body).unwrap();
+}
+
+/// The bytes the entries by extents of `cache` have filled.
+fn held_by_extents(cache: &LocalCache) -> u64 {
+    locked(&cache.inner.index).partials.bytes()
 }
 
 /// Whether `cache`'s index has `key` whole.
@@ -112,32 +121,51 @@ async fn the_check_deletes_no_file_and_drops_a_loaded_entry_that_is_gone() {
     assert!(indexed(&again, "cas/b/one"));
 }
 
+/// Asserts that an entry the release before this one made of a pack's bytes (a manifest of origin
+/// `span`) is not put in the index by the check, as the scan does not keep it, and that the check
+/// deletes no file of it.
+#[tokio::test]
+async fn the_check_does_not_add_an_entry_of_origin_span() {
+    let rig = Rig::new("tscache-reconcile-span");
+    save(&rig, &rig.cache).await;
+    write_files_of(&rig, "cas/b/span", &pattern(20), Origin::Span);
+    let root = rig.config.path.clone();
+    let again = rig.reopen();
+    assert_eq!(again.inner.reconcile(), Reconciled::default());
+    assert!(!indexed(&again, "cas/b/span"));
+    assert!(data_path(&root, &name_of("cas/b/span").hex).exists());
+    assert!(meta_path(&root, &name_of("cas/b/span").hex).exists());
+}
+
 /// Asserts that an entry by extents a range fill made after the last write of the saved index (a
 /// range fill does not pass through `.stage/`, so the file is loaded) is put in the index by the
-/// check, with its ranges, and gives its spans after it.
+/// check, with its ranges, and serves a range it holds after it with no call upstream; that a data
+/// file of an entry with no manifest is passed over and left; and that a second check adds
+/// nothing.
 #[tokio::test]
 async fn the_check_adds_an_entry_by_extents_the_saved_index_does_not_hold() {
     let rig = Rig::new("tscache-reconcile-extents");
     save(&rig, &rig.cache).await;
-    let pack = Pack::put(&rig, "cas/pack/one", &[1000, 2000, 3000]).await;
-    let sha = digest(&pack.bytes()[0..1000]);
-    let want = RangeWant {
-        pack: &pack.key,
-        known: None,
-        offset: 0,
-        len: 1000,
-        sha256: &sha,
-    };
-    rig.cache.fill_range(&want).await.unwrap();
+    let key = "cas/b/ranged";
+    let bytes = pattern(3000);
+    rig.put(key, &bytes).await;
+    let tag = rig.upstream.head(key).await.unwrap().tag;
+    rig.cache
+        .put_partial(key, (&bytes, &tag), &[(0, 1000)])
+        .await;
     // A data file of an entry by extents with no manifest is not one: it is passed over.
     let stray =
         super::super::extents::files::data_of(&rig.config.path, &name_of("cas/b/stray").hex);
     std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
     std::fs::write(&stray, b"no manifest").unwrap();
     let again = rig.reopen();
-    assert_eq!(again.span_of(&pack.key, 0, 1000), None);
+    assert_eq!(held_by_extents(&again), 0);
     assert_eq!(again.inner.reconcile().added_extents, 1);
-    assert!(again.span_of(&pack.key, 0, 1000).is_some());
+    assert_eq!(held_by_extents(&again), 1000);
+    let gets = rig.calls(Op::Get);
+    let range = again.get(key, Some(ByteRange::new(0, 500))).await.unwrap();
+    assert_eq!(&range[..], &bytes[..500]);
+    assert_eq!(rig.calls(Op::Get), gets);
     // A second check finds it in the index and adds nothing.
     assert_eq!(again.inner.reconcile(), Reconciled::default());
     assert!(stray.exists());
@@ -157,7 +185,6 @@ async fn the_check_puts_back_nothing_removed_and_stops_when_the_directory_is_los
         size: 20,
         tag: "t".to_owned(),
         modified: 0,
-        origin: Origin::Object,
         used: 0,
     };
     locked(&again.inner.index).removed_since = Some(HashSet::new());
@@ -168,17 +195,12 @@ async fn the_check_puts_back_nothing_removed_and_stops_when_the_directory_is_los
     assert!(again.inner.add_found(found.clone()));
     assert!(!again.inner.add_found(found.clone()));
     // Neither kind is put over an entry of the other kind of the same name.
-    let pack = Pack::put(&rig, "cas/pack/two", &[1000]).await;
-    let sha = digest(&pack.bytes()[0..500]);
-    let want = RangeWant {
-        pack: &pack.key,
-        known: None,
-        offset: 0,
-        len: 500,
-        sha256: &sha,
-    };
-    again.fill_range(&want).await.unwrap();
-    let hex = name_of(&pack.key).hex;
+    let key = "cas/b/ranged";
+    let bytes = pattern(1000);
+    rig.put(key, &bytes).await;
+    let tag = rig.upstream.head(key).await.unwrap().tag;
+    again.put_partial(key, (&bytes, &tag), &[(0, 500)]).await;
+    let hex = name_of(key).hex;
     let as_whole = Whole {
         hex: hex.clone(),
         ..found

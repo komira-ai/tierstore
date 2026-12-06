@@ -1,7 +1,6 @@
 //! `verify` on a cache node with a mount provider: the mount check runs once the new instance is
 //! the cache's writer, and its failure or deferral is the step's.
 
-use crate::server::provider::check::WITHOUT_SIDECAR;
 use crate::server::update_hook::provider_fake::PROVIDER_ENTRY;
 use crate::server::update_hook::{Marker, ProviderCode, Reason, Step};
 
@@ -20,22 +19,22 @@ fn cut_over() -> SystemdFake {
 }
 
 /// Asserts that `verify` fails, with `provider_refused` and the provider's reason, reversible and
-/// recording nothing, when the new release's mount provider refuses the tree without an L2
-/// sidecar (as a release that placed only trees with a sidecar refused every other job's tree),
+/// recording nothing, when the new release's mount provider refuses the tree for want of an L2
+/// sidecar (as a release that placed only trees with a sidecar refuses every other job's tree),
 /// and that the `rollback` hostkeeper runs next brings the old instance back. Catches a verify
 /// that reports such a release healthy because it is active and answers `/readyz`, so that a
 /// rollout converges on it while every job of that form fails.
 #[test]
-fn verify_fails_when_the_mount_provider_refuses_the_tree_without_a_sidecar() {
+fn verify_fails_when_the_mount_provider_refuses_the_tree_for_want_of_a_manifest() {
     let fake = cut_over();
     let p = params(NEW, Some(OLD));
-    let reason = format!("no tree list at {}", WITHOUT_SIDECAR.key());
+    let reason = "tree list not supported: missing_sidecar";
     fake.provider
-        .answer("Mount", 1, ProviderCode::FailedPrecondition, &reason);
+        .answer("Mount", 0, ProviderCode::FailedPrecondition, reason);
     let done = fake.run(Verify, &p);
     assert_failed(&done, Reason::ProviderRefused);
     assert!(done.report.reversible);
-    assert!(detail(&done).ends_with(&reason), "{done:?}");
+    assert!(detail(&done).ends_with(reason), "{done:?}");
     assert!(!fake.record().has(Marker::Verified));
     assert!(fake.provider.placed().is_empty());
     assert_ok(&fake.run(Rollback, &p));

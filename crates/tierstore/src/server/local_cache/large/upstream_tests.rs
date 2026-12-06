@@ -470,9 +470,9 @@ async fn a_report_sends_nothing_to_the_store() {
 }
 
 /// Asserts that the read path of a node with a mount provider finds the update check's objects in
-/// no store: over a cold store that holds nothing of the check, its `LOCATE` of each tree's list
-/// and of the pack is found with the object's size, the manifest of the tree without one is a
-/// definitive miss, and the pack's parts are its bytes, with no request to the store; that a job's
+/// no store: over a cold store that holds nothing of the check, its `LOCATE` of the tree's list,
+/// of its manifest and of the pack is found with the object's size, and the pack's parts are its
+/// bytes, with no request to the store; that a job's
 /// pack is still the cold store's (located and read from it); and that the read path of a node
 /// without a provider asks the cold store for the check's objects too, and finds them nowhere.
 /// Catches a node whose read path asks the cold store for the check's objects: no store holds
@@ -481,7 +481,7 @@ async fn a_report_sends_nothing_to_the_store() {
 #[tokio::test]
 async fn the_read_path_of_a_node_with_a_mount_provider_finds_the_check_objects_in_no_store() {
     use super::stack::read_upstream;
-    use crate::server::provider::check::{TREES, WITHOUT_SIDECAR, pack as check_pack, pack_key};
+    use crate::server::provider::check::{TREES, pack as check_pack, pack_key};
 
     let (s3, _store, _) = holding("cas/job", b"abcdefgh").await;
     let (before, heads_before) = (s3.requests(), heads(&s3));
@@ -492,9 +492,9 @@ async fn the_read_path_of_a_node_with_a_mount_provider_finds_the_check_objects_i
     for tree in TREES {
         let list = found(with.locate(&pack(&tree.key())).await.unwrap());
         assert_eq!(list.size, Some(tree.list.len() as u64));
+        let manifest = found(with.locate(&pack(&tree.sidecar_key())).await.unwrap());
+        assert_eq!(manifest.size, Some(tree.sidecar.len() as u64));
     }
-    let absent = with.locate(&pack(&WITHOUT_SIDECAR.sidecar_key())).await;
-    assert_eq!(absent.unwrap(), Located::DefinitiveMiss);
     let bytes = check_pack();
     let size = bytes.len() as u64;
     let location = found(with.locate(&pack(&pack_key())).await.unwrap());

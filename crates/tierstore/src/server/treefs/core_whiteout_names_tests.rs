@@ -49,8 +49,7 @@ fn whiteout_names_in_a_tree_are_its_files_and_hide_nothing() {
     ]);
     let rig = Rig::new("tfs-core-whiteout-names", built);
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let path = rig.core.attach(&root, "run-1").unwrap();
-    assert_eq!(path, rig.mountpoint.join("trees").join(&root));
+    assert_eq!(rig.attach(&root), 1);
     let core = &rig.core;
     let top = ino::of(1, 0);
     assert_eq!(children(core, top), ["bin", "etc"]);

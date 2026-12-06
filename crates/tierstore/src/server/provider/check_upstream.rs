@@ -2,18 +2,17 @@
 //! the update check's objects itself.
 //!
 //! A read (`get`, `get_tagged`, `get_stream`, `open_read`, `head`) of the key of the check's pack,
-//! of the list of one of its trees, or of the sidecar of [`WITH_SIDECAR`](super::WITH_SIDECAR) is answered from memory,
-//! as the upstream would answer it had a build service stored the objects: the object, ranged as
-//! asked, tagged with the hex of its SHA-256. A read of the sidecar key of [`WITHOUT_SIDECAR`](super::WITHOUT_SIDECAR) is
-//! `NotFound`, as the upstream answers for a tree with no sidecar, without asking it. Every other
-//! call, and every call that is not a read, goes to the upstream unchanged.
+//! of the list of its tree, or of the sidecar of [`WITH_SIDECAR`](super::WITH_SIDECAR) is answered
+//! from memory, as the upstream would answer it had a build service stored the objects: the
+//! object, ranged as asked, tagged with the hex of its SHA-256. Every other call, and every call
+//! that is not a read, goes to the upstream unchanged.
 //!
 //! The keys are exact: nothing else under `cas/check/`, `<prefix>l/` or `<prefix>l2/` is answered
 //! here. The answers are the objects' only bytes, which every reader checks as it checks any (a
 //! list against its id, a sidecar against the list, a file against its SHA-256), so a job that
 //! names the same key gets the same bytes the store would give it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -32,8 +31,6 @@ use crate::{
 pub(in crate::server) struct CheckUpstream {
     /// The check's objects, by key.
     objects: BTreeMap<String, Bytes>,
-    /// The keys the check's objects say are not there: the sidecar of the tree without one.
-    absent: BTreeSet<String>,
     /// The upstream.
     inner: Arc<dyn Backend>,
 }
@@ -44,29 +41,17 @@ impl CheckUpstream {
     pub(in crate::server) fn new(inner: Arc<dyn Backend>, content: &ContentAddressed) -> Self {
         let mut objects = BTreeMap::new();
         objects.insert(pack_key(), Bytes::from(pack()));
-        let mut absent = BTreeSet::new();
         for tree in TREES {
             objects.insert(tree.key_in(content), Bytes::from_static(tree.list));
-            if let Some(sidecar) = tree.sidecar {
-                objects.insert(tree.sidecar_key_in(content), Bytes::from_static(sidecar));
-            } else {
-                absent.insert(tree.sidecar_key_in(content));
-            }
+            let index = tree.sidecar_key_in(content);
+            objects.insert(index, Bytes::from_static(tree.sidecar));
         }
-        Self {
-            objects,
-            absent,
-            inner,
-        }
+        Self { objects, inner }
     }
 
-    /// The check's object at `key`: none when the key is not one of the check's, and `NotFound`
-    /// for a key the check says is not there.
-    fn object(&self, key: &str) -> Option<Result<&Bytes, Error>> {
-        if self.absent.contains(key) {
-            return Some(Err(Error::NotFound(key.to_owned())));
-        }
-        self.objects.get(key).map(Ok)
+    /// The check's object at `key`: none when the key is not one of the check's.
+    fn object(&self, key: &str) -> Option<&Bytes> {
+        self.objects.get(key)
     }
 }
 
@@ -202,7 +187,7 @@ impl Backend for CheckUpstream {
 
     async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes, Error> {
         match self.object(key) {
-            Some(found) => ranged(found?, range),
+            Some(found) => ranged(found, range),
             None => self.inner.get(key, range).await,
         }
     }
@@ -213,10 +198,7 @@ impl Backend for CheckUpstream {
         range: Option<ByteRange>,
     ) -> Result<(Bytes, String), Error> {
         match self.object(key) {
-            Some(found) => {
-                let body = found?;
-                Ok((ranged(body, range)?, meta_of(body).tag))
-            }
+            Some(body) => Ok((ranged(body, range)?, meta_of(body).tag)),
             None => self.inner.get_tagged(key, range).await,
         }
     }
@@ -224,7 +206,7 @@ impl Backend for CheckUpstream {
     async fn get_stream(&self, key: &str, range: Option<ByteRange>) -> Result<ReadBody, Error> {
         match self.object(key) {
             Some(found) => {
-                let read = ranged(found?, range)?;
+                let read = ranged(found, range)?;
                 Ok(futures::stream::once(std::future::ready(Ok(read))).boxed())
             }
             None => self.inner.get_stream(key, range).await,
@@ -241,8 +223,7 @@ impl Backend for CheckUpstream {
 
     async fn open_read(&self, key: &str, span: Option<Span>) -> Result<Opened, Error> {
         match self.object(key) {
-            Some(found) => {
-                let body = found?;
+            Some(body) => {
                 let meta = meta_of(body);
                 let window = Window::of(span, meta.size);
                 let read = window.slice(body);
@@ -255,7 +236,7 @@ impl Backend for CheckUpstream {
 
     async fn head(&self, key: &str) -> Result<Meta, Error> {
         match self.object(key) {
-            Some(found) => Ok(meta_of(found?)),
+            Some(found) => Ok(meta_of(found)),
             None => self.inner.head(key).await,
         }
     }

@@ -82,7 +82,6 @@ fn the_times_are_the_answer_by_step_name_in_order() {
         steps: vec![
             (Step::Turn, 1),
             (Step::Sidecar, 2),
-            (Step::List, 3),
             (Step::Parse, 4),
             (Step::Place, 5),
         ],
@@ -99,7 +98,6 @@ fn the_times_are_the_answer_by_step_name_in_order() {
             prepare_steps: vec![
                 step("turn", 1),
                 step("sidecar", 2),
-                step("list", 3),
                 step("parse", 4),
                 step("place", 5),
             ],

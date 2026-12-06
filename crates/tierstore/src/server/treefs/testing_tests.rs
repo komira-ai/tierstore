@@ -1,6 +1,9 @@
 //! The helpers of the tests that tests can hold to what they say.
 
-use super::{reasons, skipped, unavailable, until, with_fuse};
+use super::{
+    Built, PACK, PACK_START, Upstream, file, reasons, sha, skipped, unavailable, until, with_fuse,
+};
+use crate::Backend;
 
 /// Asserts the reasons a mount cannot be made, in the order they are checked, and that the machine's
 /// own answer is one of them or none.
@@ -39,4 +42,19 @@ fn an_event_is_waited_for_by_looking_again() {
     until(|| flag.load(std::sync::atomic::Ordering::Acquire));
     thread.join().unwrap();
     until(|| true);
+}
+
+/// Asserts that a HEAD of an object that is no manifest, a blob or the pack, is answered with its
+/// size and keeps no fill.
+#[tokio::test]
+async fn a_head_of_a_blob_or_of_the_pack_is_answered_and_is_no_fill() {
+    let upstream = Upstream::new(Built::of(vec![("a", file(b"hello"))]));
+    let blob = upstream
+        .head(&format!("cas/l/{}", sha(b"hello")))
+        .await
+        .unwrap();
+    assert_eq!(blob.size, 5);
+    let pack = upstream.head(PACK).await.unwrap();
+    assert_eq!(pack.size, PACK_START + 5);
+    assert!(upstream.asked("fill").is_empty());
 }

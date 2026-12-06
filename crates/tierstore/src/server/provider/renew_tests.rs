@@ -140,7 +140,11 @@ async fn a_mount_after_a_restart_renews_the_placement_it_finds() {
     let rig = Rig::new("prov-renew-restart").await;
     let (store, clock) = (&rig.bench.store, &rig.bench.rig.clock);
     rig.mounted("js.1", 0).await;
-    let restarted = Provider::with(store.clone(), rig.bench.rig.cache.clone(), settings());
+    let restarted = Provider::with(
+        store.clone(),
+        (rig.bench.rig.cache.clone(), rig.served.trees.clone()),
+        settings(),
+    );
 
     clock.advance(LEASE_MS * 2 / 3);
     let first = clock.now();
@@ -173,7 +177,11 @@ async fn a_mount_on_a_node_without_the_lock_answers_and_leaves_the_lease() {
     rig.mounted("js.1", 0).await;
     let holder = rig.bench.rig.locked();
     let waiting = rig.bench.rig.locked();
-    let provider = Provider::with(Bench::reopen(waiting.clone()), waiting, settings());
+    let provider = Provider::with(
+        Bench::reopen(waiting.clone()),
+        (waiting, rig.served.trees.clone()),
+        settings(),
+    );
 
     clock.advance(LEASE_MS / 2);
     let answer = provider.mount(source("js.1", 0)).await;
@@ -208,7 +216,11 @@ async fn a_sweep_by_an_agent_leaves_the_sources_of_tierstore_mount_alone() {
     assert_eq!(mounted, Ok(Path::new(MOUNT).join(person_place())));
 
     rig.mounted("js.2", 0).await;
-    let restarted = Provider::with(store.clone(), rig.bench.rig.cache.clone(), settings());
+    let restarted = Provider::with(
+        store.clone(),
+        (rig.bench.rig.cache.clone(), rig.served.trees.clone()),
+        settings(),
+    );
     assert_eq!(restarted.sweep(AGENT, &[], &[]), Ok(1));
     assert_eq!(placement_at(store, &Rig::place_of("js.2", 0)), None);
     assert!(placement_at(store, &person_place()).is_some());

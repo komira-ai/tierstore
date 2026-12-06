@@ -1,8 +1,8 @@
 //! `verify`: observes that the staged release serves, and records it; before the commit, a new
 //! instance whose cache is still read-only defers it ([`writable`]). On a node with a mount
 //! provider, the new instance, once it is the cache's writer, must also pass the mount check
-//! ([`mount_check`]): its provider prepares, mounts and releases the two trees of the check, and
-//! every file of them reads back right.
+//! ([`mount_check`]): its provider prepares, mounts and releases the tree of the check, and
+//! every file of it reads back right.
 
 use super::super::PUBLIC_PORT;
 use super::super::look::{verified, writable};

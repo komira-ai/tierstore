@@ -222,6 +222,14 @@ impl Front {
     }
 }
 
+/// The fills of cells that gave up for want of a free socket, as `/metricz` counts them.
+fn busy_fills(cache: &LocalCache) -> u64 {
+    let line = "tierstore_cache_extent_fill_failures_total{reason=\"busy\"} ";
+    let text = cache.metrics();
+    let found = text.lines().find_map(|text| text.strip_prefix(line));
+    found.expect("the counter is in the text").parse().unwrap()
+}
+
 /// The pieces of `body` to its end, and the error that ended it, if one did.
 async fn drain_all(mut body: ReadBody) -> (Vec<u8>, Option<Error>) {
     let mut bytes = Vec::new();
@@ -635,6 +643,10 @@ async fn a_fill_whose_cache_loses_its_lock_while_it_reads_writes_nothing() {
     assert_eq!(front.cache.held(), (100, 0));
 }
 
+/// Asserts that with the one permit of `fill_socket_concurrency` taken, a range read still answers
+/// its bytes, the fill of the cells around it gives up (counted as a `busy` failure, in
+/// `tierstore_cache_extent_fill_failures_total`), reads nothing from the upstream and leaves the
+/// entry with the range alone.
 // Catches: a fill that waits on, or reads without, a permit of `fill_socket_concurrency`.
 #[tokio::test]
 async fn a_fill_with_no_socket_free_reads_nothing_and_keeps_the_range() {
@@ -644,16 +656,51 @@ async fn a_fill_with_no_socket_free_reads_nothing_and_keeps_the_range() {
     });
     let bytes = pattern(3000);
     front.put("cas/b/obj", &bytes).await;
-    let permits = Arc::clone(&front.cache.inner.source_permits);
-    let _taken = permits.try_acquire_owned().unwrap();
+    let _taken = Arc::clone(&front.cache.inner.range_permits)
+        .acquire_owned()
+        .await
+        .unwrap();
     let (_, got) = front.range("cas/b/obj", 1000, 100).await.unwrap();
     assert_eq!(got, slice(&bytes, 1000, 100));
     wait_until("the fill gave up", || {
-        read(&front.cache.inner.counters.socket_busy) == 1 && !front.cache.inner.extents.filling()
+        busy_fills(&front.cache) == 1 && !front.cache.inner.extents.filling()
     })
     .await;
+    assert_eq!(busy_fills(&front.cache), 1);
     assert_eq!(front.cache.extents_held(), (1, 100));
     assert_eq!(front.logged.fetched(), vec![(1000, 100)]);
+}
+
+/// Asserts that the fill of the cells around a range reads the object by GETs of at most
+/// `fill_chunk` bytes each (a chunk of 100 KiB here, over an object of 3 MiB and 1000 bytes read
+/// at a range in its second cell), that more than one GET is made for the fill, and that the
+/// fills end with the object whole in `obj/`, each byte fetched once.
+// Catches: a fill that reads a cell in one GET, whatever `fill_chunk` says.
+#[tokio::test]
+async fn the_fill_of_the_cells_reads_by_gets_of_at_most_fill_chunk() {
+    let chunk = 100 << 10;
+    let front = Front::with("ranges-chunk", |config| config.fill_chunk = chunk);
+    let size = 3 * MIB + 1000;
+    let bytes = pattern(usize::try_from(size).unwrap());
+    front.put("cas/b/segment", &bytes).await;
+    let (offset, len) = (MIB + 100, 256 << 10);
+    let (_, got) = front.range("cas/b/segment", offset, len).await.unwrap();
+    assert_eq!(got, slice(&bytes, offset, len));
+    wait_until("the object was kept whole", || {
+        front.cache.held() == (size, 1) && front.holds_partial(0)
+    })
+    .await;
+    let fetched = front.logged.fetched();
+    // The answer to the range is one read of the range's own length; the others are the fill's.
+    assert!(each_byte_once(fetched.clone(), size), "{fetched:?}");
+    let fills: Vec<&(u64, u64)> = fetched
+        .iter()
+        .filter(|got| **got != (offset, len))
+        .collect();
+    assert!(fills.len() > 1, "{fetched:?}");
+    assert!(fills.iter().all(|(_, len)| *len <= chunk), "{fetched:?}");
+    let read = front.cache.open_read("cas/b/segment", None).await.unwrap();
+    assert_eq!(whole(read.body).await.unwrap(), bytes);
 }
 
 // Catches: a fill that reads the cells around a range with no room for them.

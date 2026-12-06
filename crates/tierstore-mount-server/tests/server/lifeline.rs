@@ -13,8 +13,8 @@
 //! - bytes written to the lifeline and a shut-down writing side are not a hangup;
 //! - `release` ends the holder as a hangup does, only for the connection's own holder and epoch, and
 //!   the holder can register again;
-//! - `end_all` ends every live holder as a `release` does, once, and a holder that handshakes
-//!   after it is served;
+//! - `end_all` ends every live holder as a `release` does, once, returns only once an end a hangup
+//!   began has dropped its holder's holds, and a holder that handshakes after it is served;
 //! - 130 holders of one pack are all served and all their counters count;
 //! - a region past the server's mapping is mapped before `PackOpened` is sent, and one past what can
 //!   be mapped is refused with no hold.
@@ -300,6 +300,44 @@ async fn a_holder_that_ends_while_its_pack_is_attached_gets_no_handle_and_keeps_
     assert_eq!(reply.message, refused(RefusalCode::NotHandshaken));
     assert!(fds.is_empty());
     assert_eq!(fx.store.holders_of(0), 0);
+}
+
+/// Asserts that `end_all` returns only once the end of a holder that a lifeline's hangup began has
+/// dropped the holder's holds: the hangup's end is inside the store's `drop_holder` (the holder
+/// is out of the registry, its hold on the pack still in the store) when `end_all` is called, and
+/// it does not return until the drop is done; the pack then has no holder. Catches an `end_all`
+/// that returns after the holders it finds in the registry, which leaves out the one whose end is
+/// under way, so that an entry its hold keeps is not let go by the caller's next step.
+#[tokio::test]
+async fn end_all_waits_for_the_end_a_hangup_has_under_way() {
+    let fx = Fixture::new();
+    let mut mount = MountProc::new(9, 4096);
+    let mut conn = fx.connect();
+    assert_eq!(conn.handshake(&mount).await, Message::HandshakeOk);
+    conn.call(mount.open(0, 0), &[]).await;
+    assert_eq!(fx.store.holders_of(0), 1);
+    let (dropping_tx, dropping_rx) = std::sync::mpsc::channel();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+    *fx.store.drop_pause.lock().unwrap() = Some((dropping_tx, proceed_rx));
+
+    mount.exit();
+    tokio::task::spawn_blocking(move || dropping_rx.recv().unwrap())
+        .await
+        .unwrap();
+    // The hangup's end has the holder out of the registry and its hold still on the pack.
+    assert_eq!(fx.store.holders_of(0), 1);
+    let mut ending = std::pin::pin!(fx.server.end_all());
+    tokio::select! {
+        biased;
+        ended = &mut ending => panic!("end_all returned {ended} with an end under way"),
+        () = std::future::ready(()) => {}
+    }
+    proceed_tx.send(()).unwrap();
+    assert_eq!(ending.await, 0, "the hangup ended the holder, not end_all");
+    assert_eq!(fx.store.holders_of(0), 0);
+    assert_eq!(*fx.store.dropped.lock().unwrap(), vec![mount.holder]);
+    let stats = fx.server.wait_for(|s| s.holders_hung_up == 1).await;
+    assert_eq!((stats.holders_released, stats.holders_live()), (0, 0));
 }
 
 #[tokio::test]

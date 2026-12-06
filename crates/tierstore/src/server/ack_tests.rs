@@ -53,7 +53,10 @@ write_through = true
 {cache_extra}
 
 [cold_store]
-kind = "memory"
+kind             = "s3"
+bucket           = "tier-cold"
+endpoint         = "http://127.0.0.1:9"
+credentials_file = "/k"
 
 [[policy]]
 prefix = "cas/"

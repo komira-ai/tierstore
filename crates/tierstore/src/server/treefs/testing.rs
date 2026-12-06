@@ -30,18 +30,21 @@ use std::time::Duration;
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
 use sha2::{Digest as _, Sha256};
 use tierstore_testkit::dir::TestDir;
-use tokio::runtime::Runtime;
+use tokio::runtime::{Handle, Runtime};
 
-use crate::{Backend, Clock, Mono, TestClock};
+use crate::{
+    Backend, ByteRange, Clock, Error, Mono, TestClock, TreeDigest, flatten, is_tree_list_v2,
+};
 
-use super::backing::Guard;
 use super::config::FsSettings;
-use super::core::{Core, Errno, Opened, Settings};
+use super::core::{Core, Errno, Settings, Unread};
 use super::fills::Calls;
 use super::in_process::InProcess;
 use super::locked;
 use super::table::TreeTable;
+use super::tree::Tree;
 use crate::server::local_cache::testing::FakeDisk;
+use crate::server::local_cache::tree_testing::blob_path;
 use crate::server::local_cache::{CacheConfig, LocalCache};
 
 pub(in crate::server::treefs) use super::testing_image::{image_bytes, image_named};
@@ -275,10 +278,8 @@ impl Rig {
             threads: 4,
             handoff_wait: Duration::from_secs(30),
             recover_wait: Duration::from_secs(30),
-            reattach_concurrency: 4,
             tree_idle: TREE_IDLE,
             tree_list_ram_bytes: TREE_LIST_RAM,
-            read_buffers: READ_BUFFERS,
             allow_other: false,
             nfs: crate::server::treefs::nfs::config::NfsSettings::default(),
             put: None,
@@ -318,12 +319,13 @@ impl Rig {
     pub(in crate::server::treefs) fn successor(&self) -> Arc<Core> {
         let mut settings = self.core.settings().clone();
         settings.generation += 1;
-        Arc::new(Core::new(
+        let core = Core::new(
             settings,
             self.asks(),
             TreeTable::open(&self.runtime).unwrap(),
-            &self.runtime,
-        ))
+        );
+        self.reads(&core);
+        Arc::new(core)
     }
 }
 
@@ -335,9 +337,6 @@ pub(in crate::server) const TREE_IDLE: Duration = Duration::from_secs(60);
 
 /// The bytes of tree lists a rig keeps mapped, but where a test sets its own (`Rig::capped`).
 pub(in crate::server) const TREE_LIST_RAM: u64 = 512 << 20;
-
-/// The buffers of the pool the rig's FUSE reads take (`fs.read_buffers`).
-pub(in crate::server) const READ_BUFFERS: usize = 4;
 
 /// The owner every entry of the rigs reports.
 pub(in crate::server) const OWNER: (u32, u32) = (1234, 5678);
@@ -368,23 +367,22 @@ impl Rig {
     pub(in crate::server) fn second_core(&self) -> Arc<Core> {
         let runtime = self.dir.path().join("run2");
         std::fs::create_dir_all(&runtime).unwrap();
-        Arc::new(Core::new(
+        let core = Core::new(
             Settings {
                 owner: OWNER,
                 cache_path: self.cache.clone(),
-                mountpoint: self.mountpoint.clone(),
                 mount_id: "mount-2".to_owned(),
                 generation: 1,
                 count_lookups: false,
                 tree_idle: TREE_IDLE,
                 tree_list_ram_bytes: TREE_LIST_RAM,
-                read_buffers: READ_BUFFERS,
                 clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
             },
             self.asks(),
             TreeTable::create(&runtime).unwrap(),
-            &runtime,
-        ))
+        );
+        self.reads(&core);
+        Arc::new(core)
     }
 
     fn made(
@@ -414,19 +412,17 @@ impl Rig {
             Settings {
                 owner,
                 cache_path: cache.clone(),
-                mountpoint: mountpoint.clone(),
                 mount_id: "mount-1".to_owned(),
                 generation: 1,
                 count_lookups,
                 tree_idle: TREE_IDLE,
                 tree_list_ram_bytes: cap,
-                read_buffers: READ_BUFFERS,
                 clock: Arc::clone(&clock) as Arc<dyn Clock>,
             },
             asks,
             TreeTable::create(&runtime).unwrap(),
-            &runtime,
         ));
+        read_manifests(&core, &upstream, work.handle());
         Self {
             core,
             upstream,
@@ -441,55 +437,96 @@ impl Rig {
     }
 }
 
-/// The kernel's backing ids, as the tests of the core have them: the ids an earlier release
-/// registered, each closed when the last reference to its handle is dropped.
-pub(in crate::server::treefs) struct FakeKernel {
-    /// The ids closed, in order.
-    pub closed: Arc<Mutex<Vec<u32>>>,
-}
-
-/// Closes an id of a [`FakeKernel`] when dropped.
-struct Closes {
-    id: u32,
-    closed: Arc<Mutex<Vec<u32>>>,
-}
-
-impl Drop for Closes {
-    fn drop(&mut self) {
-        locked(&self.closed).push(self.id);
-    }
-}
-
-impl FakeKernel {
-    pub(in crate::server::treefs) fn new() -> Self {
-        Self {
-            closed: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
-    /// The handle on the id `id`, which an earlier release registered.
-    pub(in crate::server::treefs) fn wrap(&self, id: u32) -> Guard {
-        Arc::new(Closes {
-            id,
-            closed: Arc::clone(&self.closed),
-        })
-    }
-
-    /// The id a handle of a [`FakeKernel`] is on; none for a handle of another kind.
-    pub(in crate::server::treefs) fn id_of(guard: &Guard) -> Option<u32> {
-        guard.downcast_ref::<Closes>().map(|closes| closes.id)
-    }
-}
-
-/// An open of `ino` on `core`: its handle, whether it is cached or answered with an adopted id.
+/// An open of `ino` on `core`: its handle.
 pub(in crate::server::treefs) fn open_cached(
     core: &Core,
     ino: u64,
     writing: bool,
 ) -> Result<u64, Errno> {
-    match core.open(ino, writing)? {
-        Opened::Cached(fh) | Opened::Adopted { fh, .. } => Ok(fh),
+    core.open(ino, writing)
+}
+
+/// Has `core` read the trees that are no placement's through `upstream`: no tree is attached by
+/// its digest, so these are the tests' trees with no location, whose files are the blobs a fill
+/// puts in the cache. As the cache's fill of a tree's root manifest was, the read asks the
+/// upstream (on `runtime`) for the root, which a test may gate or fail ([`Upstream::asked`]); it
+/// then makes the tree of the manifests the upstream's [`Built`] holds. A root the upstream has no
+/// manifest of is gone (`ENOENT`), any other failure of the upstream a failure to read (`EIO`).
+pub(in crate::server::treefs) fn read_manifests(
+    core: &Core,
+    upstream: &Arc<Upstream>,
+    runtime: Handle,
+) {
+    let upstream = Arc::clone(upstream);
+    let read = move |core: &Core, digest: &TreeDigest| {
+        let key = format!("cas/l/{digest}");
+        // The cache's fill of an object: a HEAD, then the bytes by range.
+        let fetched = {
+            let upstream = Arc::clone(&upstream);
+            // The caller may be a thread of a runtime of its own (a test of the core under
+            // `#[tokio::test]`), which `Handle::block_on` refuses: the fill runs on `runtime` and
+            // the calling thread waits on a plain channel.
+            let (sent, received) = std::sync::mpsc::channel();
+            runtime.spawn(async move {
+                let fetched = async {
+                    let meta = upstream.head(&key).await?;
+                    upstream.get(&key, Some(ByteRange::new(0, meta.size))).await
+                };
+                let _ = sent.send(fetched.await);
+            });
+            received.recv().unwrap()
+        };
+        let cannot = |why: &str| format!("cannot fetch manifest {digest}: {why}");
+        match fetched {
+            Ok(bytes) if TreeDigest::of(&bytes) == *digest => {}
+            Ok(_) => return Err(Unread::Failed(cannot("mismatch"))),
+            Err(Error::NotFound(_)) => return Err(Unread::Gone(cannot("upstream 404"))),
+            Err(Error::Unavailable(_)) => return Err(Unread::Failed(cannot("upstream 503"))),
+            Err(other) => return Err(Unread::Failed(cannot(&other.to_string()))),
+        }
+        let built = upstream.built.lock().unwrap();
+        let root = built.manifests.get(&digest.to_string());
+        // A root that is a version 2 tree list is the whole tree, read as a list from the file the
+        // cache would hold it in.
+        if let Some(bytes) = root.filter(|bytes| is_tree_list_v2(bytes)) {
+            let file = blob_path(&core.settings().cache_path, &digest.to_string());
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            return core.list_tree(digest, &file);
+        }
+        let fetch = |wanted: &TreeDigest| {
+            built
+                .manifests
+                .get(&wanted.to_string())
+                .cloned()
+                .ok_or("no such manifest")
+        };
+        match flatten(digest, fetch) {
+            Ok(entries) => Ok(Tree::new(entries)),
+            Err(why) => Err(Unread::Failed(why.to_string())),
+        }
+    };
+    *locked(&core.hooks.read) = Some(Box::new(read));
+}
+
+impl Rig {
+    /// Has `core` read the trees that are no placement's through the rig's upstream
+    /// ([`read_manifests`]).
+    pub(in crate::server::treefs) fn reads(&self, core: &Core) {
+        read_manifests(core, &self.upstream, self.work.handle());
     }
+
+    /// Attaches the tree whose root manifest is `root` to the core of the rig with no run, as a
+    /// lookup of its digest once attached a tree ([`Core::resolve_digest`]); its number.
+    pub(in crate::server::treefs) fn attach(&self, root: &str) -> u64 {
+        attach_tree(&self.core, root)
+    }
+}
+
+/// [`Rig::attach`] on `core`, which reads the rig's manifests ([`Rig::reads`]).
+pub(in crate::server::treefs) fn attach_tree(core: &Core, root: &str) -> u64 {
+    let digest = TreeDigest::from_hex(root).unwrap();
+    core.resolve_digest(digest).unwrap()
 }
 
 /// A message the fake service manager got: its text, and the descriptors that came with it.

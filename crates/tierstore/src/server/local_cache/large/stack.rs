@@ -184,10 +184,9 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The read path of the cache node of `settings` (its `[cache]` table's, or the local cache's),
-/// over its S3 cold store, attached to `cache`, on the file system `disk`; none for a node with
-/// none (a cold store not of kind `s3`). The boot is read from the source the settings name (the
-/// file of Linux, `sysctl kern.bootsessionuuid` on macOS; with neither, every restored cell is
-/// `recheck`).
+/// over its S3 cold store, attached to `cache`, on the file system `disk`. The boot is read from
+/// the source the settings name (the file of Linux, `sysctl kern.bootsessionuuid` on macOS; with
+/// neither, every restored cell is `recheck`).
 ///
 /// # Errors
 /// What [`check`] refuses ([`InvalidFlags`], exit status 2), what [`start`] could not do, and a
@@ -196,10 +195,8 @@ pub(in crate::server) fn for_cache_node(
     settings: &CacheSettings,
     cache: &LocalCache,
     disk: &Arc<dyn Disk>,
-) -> Result<Option<Stack>, Error> {
-    let Some(read) = &settings.read_path else {
-        return Ok(None);
-    };
+) -> Result<Stack, Error> {
+    let read = &settings.read_path;
     check(settings, &**disk)?;
     let tier = &settings.upstream;
     let bucket = tier.spec.strip_prefix("s3:").unwrap_or_default();
@@ -232,7 +229,7 @@ pub(in crate::server) fn for_cache_node(
     })?;
     cache.route_large(stack.large());
     cache.serve_trees(stack.served());
-    Ok(Some(stack))
+    Ok(stack)
 }
 
 /// The upstream of the read path over the cold store's client `s3`: with the update check's
@@ -253,9 +250,9 @@ pub(super) fn read_upstream(
 }
 
 /// What the read path of `settings` needs of the file system `disk`, checked before it is started
-/// (see the module); nothing for a node with no read path. A read path that shares the local
-/// cache's budget (no `[cache]`) has no budget of its own to judge: the one budget,
-/// `local_cache.budget`, is judged against the same file system by the local cache's start.
+/// (see the module). A read path that shares the local cache's budget (no `[cache]`) has no
+/// budget of its own to judge: the one budget, `local_cache.budget`, is judged against the same
+/// file system by the local cache's start.
 ///
 /// # Errors
 /// [`InvalidFlags`] naming the key: `cache.root` (`local_cache.path` without `[cache]`) when
@@ -265,9 +262,7 @@ pub(in crate::server) fn check(
     settings: &CacheSettings,
     disk: &dyn Disk,
 ) -> Result<(), InvalidFlags> {
-    let Some(read) = &settings.read_path else {
-        return Ok(());
-    };
+    let read = &settings.read_path;
     let root_key = if read.shared {
         "local_cache.path"
     } else {

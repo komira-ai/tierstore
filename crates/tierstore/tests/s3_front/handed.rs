@@ -10,6 +10,7 @@ use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 
+use objstore_s3::s3::fake::FakeS3;
 use rustix::fs::{FlockOperation, flock};
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 use rustix::process::{Pid, Signal, kill_process};
@@ -20,15 +21,17 @@ use crate::files::Files;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tierstore");
 
-/// The file of a cache node over a memory upstream, its cache in `cache`, serving S3 on loopback.
-fn node_file(files: &Files, cache: &std::path::Path) -> String {
+/// The file of a cache node over the upstream at `endpoint` (a fake S3), its cache in `cache`,
+/// serving S3 on loopback.
+fn node_file(files: &Files, cache: &std::path::Path, endpoint: &str) -> String {
     let text = format!(
         "[[interface]]\ntype = \"s3\"\nparams = {{ addresses = [\"127.0.0.1:0\"] }}\n\n\
          [server]\nproxy_id = \"bin-handed\"\nbucket = \"tier-bucket\"\naccess_key_file = \"{key}\"\n\n\
          [local_cache]\npath = \"{cache}\"\nbudget = \"1MiB\"\n\n\
-         [cold_store]\nkind = \"memory\"\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
+         [cold_store]\n{cold}\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
         key = files.key.display(),
         cache = cache.display(),
+        cold = files.cold_s3(endpoint),
     );
     files.secret("node.toml", &text).display().to_string()
 }
@@ -79,6 +82,7 @@ async fn readyz(addr: &str) -> String {
 #[tokio::test]
 async fn a_cache_node_handed_an_offer_serves_its_socket_and_takes_its_lock() {
     let files = Files::new("bin-handed");
+    let fake = FakeS3::start().await;
     let cache = files.key.with_file_name("cache");
     std::fs::create_dir(&cache).unwrap();
     let lock = std::fs::File::create(cache.join(".lock")).unwrap();
@@ -95,7 +99,7 @@ async fn a_cache_node_handed_an_offer_serves_its_socket_and_takes_its_lock() {
     drop((listener, lock));
     let mut early = std::net::TcpStream::connect(addr).unwrap();
 
-    let config = node_file(&files, &cache);
+    let config = node_file(&files, &cache, fake.endpoint());
     let mut command = Command::new(BIN);
     command
         .args([
@@ -150,9 +154,10 @@ async fn a_cache_node_handed_an_offer_serves_its_socket_and_takes_its_lock() {
 /// Asserts that a cache node handed an offer whose sockets are not the ones its file names (two
 /// where it serves one address) refuses it: the start fails with status 1 and says why (the start
 /// that launchd makes next binds the address itself).
-#[test]
-fn a_cache_node_refuses_an_offer_of_other_sockets_with_status_1() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cache_node_refuses_an_offer_of_other_sockets_with_status_1() {
     let files = Files::new("bin-handed-refused");
+    let fake = FakeS3::start().await;
     let cache = files.key.with_file_name("cache");
     let one = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let two = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -160,7 +165,7 @@ fn a_cache_node_refuses_an_offer_of_other_sockets_with_status_1() {
     let lines = ["offer".to_owned(), format!("s3 {a}"), format!("s3 {b}")];
     let handed = offer(&lines, &[one.as_fd(), two.as_fd()]);
     drop((one, two));
-    let config = node_file(&files, &cache);
+    let config = node_file(&files, &cache, fake.endpoint());
     let ran = Command::new(BIN)
         .args(["--config", &config, "--handed", "0"])
         .stdin(Stdio::from(handed))
@@ -174,11 +179,12 @@ fn a_cache_node_refuses_an_offer_of_other_sockets_with_status_1() {
 /// Asserts that `--handed` names descriptor 0 alone, and that only a cache node takes it: another
 /// number is a usage error, and a storage node's file is refused; both with status 2 and nothing
 /// started.
-#[test]
-fn handed_is_descriptor_0_of_a_cache_node_or_refused_with_status_2() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handed_is_descriptor_0_of_a_cache_node_or_refused_with_status_2() {
     let files = Files::new("bin-handed-usage");
+    let fake = FakeS3::start().await;
     let cache = files.key.with_file_name("cache");
-    let config = node_file(&files, &cache);
+    let config = node_file(&files, &cache, fake.endpoint());
     let (code, out, err) = run(&["--config", &config, "--handed", "3"].map(str::to_owned));
     assert_eq!((code, out.as_str()), (2, ""), "{err}");
     assert!(err.contains("--handed"), "{err}");

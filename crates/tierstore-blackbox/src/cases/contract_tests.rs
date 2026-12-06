@@ -8,7 +8,6 @@ use super::model::{Dead, MOUNTPOINT, Model, unavailable};
 use super::node_file::{CHECK_AGENT, CHECK_RUN};
 use super::*;
 use crate::rig::Switch;
-use crate::tree::UpdateCheck;
 
 async fn against(case: Case, model: &mut Model) -> Outcome {
     run(case, model, &Params::defaults()).await
@@ -47,8 +46,8 @@ fn the_documented_path_of_a_source() {
     );
 }
 
-/// Asserts what each contract case saw of a healthy node: the update check's trees and the
-/// three trees of jobs read; both sources at their documented paths with a job that saw them as
+/// Asserts what each contract case saw of a healthy node: the update check's tree and the two
+/// trees of jobs with their manifests read, and the tree with its list alone refused; both sources at their documented paths with a job that saw them as
 /// its own; the whole burst served after the Releases of the held mounts; the held mounts read
 /// and the sources served again after a restart and a crash.
 #[tokio::test]
@@ -56,13 +55,19 @@ async fn the_contract_cases_pass_against_a_healthy_node() {
     let out = against(Case::NodeFile, &mut Model::healthy()).await;
     assert!(out.passed(), "{:?}", out.failures);
     assert_eq!(
-        out.notes[..4],
+        out.notes[..3],
         [
-            "the update check's trees read as theirs, and the cold store had no request for their 5 keys",
+            "the update check's tree read as its own, and the cold store had no request for its 3 keys",
             "the tree with its sidecar read byte-exact",
-            "the tree with its list alone read byte-exact",
             "the tree large read byte-exact",
         ]
+    );
+    assert!(
+        out.notes[3].starts_with(
+            "the tree with its list alone was refused: Mount: FailedPrecondition: the tree cas/l/"
+        ),
+        "{}",
+        out.notes[3]
     );
 
     let out = against(Case::Presentation, &mut Model::healthy()).await;
@@ -98,43 +103,49 @@ async fn the_contract_cases_pass_against_a_healthy_node() {
     assert!(model.calls.contains(&"switch crash".to_owned()));
 }
 
-/// Catches a node that refuses a tree written with its list alone, no L2 sidecar beside it:
-/// the job's tree fails the case with the refusal, the others still read.
+/// Catches a node that serves a tree written with its list alone, no manifest beside it: the
+/// case fails naming that tree, and the others still read.
 #[tokio::test]
-async fn node_file_fails_a_node_that_refuses_a_tree_without_its_sidecar() {
+async fn node_file_fails_a_node_that_serves_a_tree_without_its_manifest() {
     let mut model = Model::healthy();
-    model.list_only_answer = Some(refusal(
-        Code::FailedPrecondition,
-        "no L2 sidecar at cas/l2/x",
-    ));
+    model.list_only_served = true;
     let out = against(Case::NodeFile, &mut model).await;
     assert_eq!(
         out.failures,
-        ["the tree with its list alone: Mount: FailedPrecondition: no L2 sidecar at cas/l2/x"]
+        ["the tree with its list alone was served, though it has no manifest"]
     );
 }
 
-/// Catches a node that reads the update check's trees from its cold store: each key the
-/// node asked of the cold store fails the case, by name, and the trees themselves still read.
+/// Catches a node that answers a tree written with its list alone with anything but a refusal
+/// that fails the start: a tree served past the agent's deadline fails the case by its step.
+#[tokio::test]
+async fn node_file_fails_a_node_that_serves_a_tree_without_its_manifest_late() {
+    let mut model = Model::healthy();
+    model.list_only_served = true;
+    model.mount_takes = Duration::from_secs(1_000_000);
+    let out = against(Case::NodeFile, &mut model).await;
+    assert!(
+        out.failures
+            .iter()
+            .any(|failed| failed.starts_with("the tree with its list alone: the tree came ")),
+        "{:?}",
+        out.failures
+    );
+}
+
+/// Catches a node that reads the update check's tree from its cold store: the key the node asked
+/// of the cold store fails the case, by name, and the tree itself still reads.
 #[tokio::test]
 async fn node_file_fails_a_node_that_asks_the_cold_store_for_the_update_check() {
     let mut model = Model::healthy();
     model.check_reads_upstream = true;
     let out = against(Case::NodeFile, &mut model).await;
-    let mut want: Vec<String> = [UpdateCheck::WithSidecar, UpdateCheck::WithoutSidecar]
-        .into_iter()
-        .map(|which| {
-            let tree = Tree::update_check(which).unwrap();
-            format!(
-                "the cold store had 1 request(s) for {}, a key of the update check that the node serves itself",
-                tree.key()
-            )
-        })
-        .collect();
-    want.sort();
-    let mut failed = out.failures.clone();
-    failed.sort();
-    assert_eq!(failed, want);
+    let tree = Tree::update_check().unwrap();
+    let want = format!(
+        "the cold store had 1 request(s) for {}, a key of the update check that the node serves itself",
+        tree.key()
+    );
+    assert_eq!(out.failures, [want]);
 }
 
 /// Catches an update check the node does not serve: a Mount of its tree refused, and a Release
@@ -152,8 +163,8 @@ async fn node_file_fails_an_update_check_that_is_not_served() {
     assert_eq!(
         out.failures,
         [
-            "the update check's tree with its sidecar: Mount: InvalidArgument: no",
-            "the Release of the update check's tree with its sidecar: Unavailable: later",
+            "the update check's tree: Mount: InvalidArgument: no",
+            "the Release of the update check's tree: Unavailable: later",
             "1 placements left 60s after the last Release",
         ]
     );
@@ -432,11 +443,9 @@ async fn t3_fails_a_node_that_does_not_show_its_bounds() {
         out.failures,
         [
             "under the stall: tierstore_blocking_threads not shown",
-            "under the stall: tierstore_provider_prefetch_queued_bytes not shown",
             "under the stall: tierstore_provider_preparing not shown",
             "under the stall: tierstore_provider_sources not shown",
             "tierstore_provider_sources not shown",
-            "after the Releases: tierstore_provider_prefetch_queued_bytes not shown",
             "after the Releases: tierstore_provider_preparing not shown",
             "after the Releases: tierstore_provider_sources not shown",
             "after the Releases: tierstore_blocking_threads not shown",

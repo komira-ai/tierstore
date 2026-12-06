@@ -3,23 +3,21 @@
 
 use std::time::Duration;
 
-use super::super::blob::SAY_EVERY_MS;
-use super::super::{Errno, Opened};
+use super::super::Errno;
+use super::super::said::SAY_EVERY_MS;
 use crate::server::treefs::ino;
 use crate::server::treefs::testing::{Logged, Rig, logged, sample};
 
-const RUN: &str = "run-1";
-
-/// A rig over the sample tree with [`RUN`] attached, which is in memory.
+/// A rig over the sample tree attached, which is in memory.
 fn attached(name: &str) -> Rig {
     let rig = Rig::new(name, sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = rig.core.attach(&root, RUN).unwrap();
+    let _ = rig.attach(&root);
     rig
 }
 
 /// The errno of an open answered now, or why it was not answered now.
-fn refused(opened: Option<Result<Opened, Errno>>) -> Errno {
+fn refused(opened: Option<Result<u64, Errno>>) -> Errno {
     match opened {
         Some(Err(errno)) => errno,
         Some(Ok(_)) => panic!("an open answered where a refusal was due"),
@@ -48,7 +46,7 @@ fn an_open_of_the_namespace_or_of_no_entry_is_refused_at_once() {
 fn a_table_that_cannot_be_read_is_said_once_in_ten_seconds() {
     let rig = attached("tfs-now-table");
     let core = &rig.core;
-    assert!(core.detach(RUN).is_some());
+    core.detach_tree(1);
     assert_eq!(core.trees_in_memory(), 0);
     let table = std::fs::OpenOptions::new()
         .write(true)

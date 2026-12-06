@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use objstore_s3::Capabilities;
+use objstore_s3::s3::fake::FakeS3;
 use tierstore_testkit::dir::TestDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -446,6 +448,15 @@ async fn a_start_with_other_addresses_is_refused_and_the_running_instance_goes_o
     ));
 }
 
+/// The bucket `tierstore-fake` of `fake` as a backend, which the file's `[cold_store]` names.
+fn cold_bucket(fake: &FakeS3) -> crate::S3Backend {
+    let config = fake.config(Capabilities {
+        conditional_put: true,
+        object_lock: false,
+    });
+    crate::S3Backend::new(config).unwrap()
+}
+
 /// The file of `text` (a node with a cache) with `write_through = true` in `[local_cache]`, as the
 /// nodes' files say it, and, when `hot` is false, without the `[hot_store]` table: the file of a
 /// node whose hot tier is turned off.
@@ -472,7 +483,8 @@ fn with_hot(text: &str, hot: bool) -> String {
 /// a request of the first is half written and says the very addresses; the half-written request
 /// is answered; once the first has ended the second is `ready read-write`, and the first has given
 /// the hot tier's lease and lock file up; an object the cold tier holds reads back through the
-/// second, and a put through the second is in the cold directory and not in the hot one; both
+/// second, and a put through the second is in the cold bucket (a loopback fake S3, the one cold
+/// store a build node has) and not in the hot directory; both
 /// end with nothing cut. Catches: a node whose hot tier is turned off binding beside the running
 /// instance or dropping its requests, a first instance that keeps the lease or the lock file (so
 /// the reconciler of the nodes still on the hot tier cannot take over), and a second instance that
@@ -481,22 +493,32 @@ fn with_hot(text: &str, hot: bool) -> String {
 async fn a_combined_node_hands_its_sockets_to_a_start_without_the_hot_tier() {
     let node = Node::new("tscombined-handoff-cold-only");
     node.activate().await;
+    let fake = FakeS3::start().await;
     let (_dir, socket) = control();
     let (lock, line) = lock_line(&node);
     let server = format!("handoff_socket = {:?}", socket.display().to_string());
-    let old_text = with_hot(&node.text_with(&server, &line, ""), true);
+    let credentials = node.dir.path().join("cold.credentials");
+    std::fs::write(&credentials, "cold-key\ncold-secret\n").unwrap();
+    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let cold_table = format!(
+        "kind = \"s3\"\nbucket = \"tierstore-fake\"\nendpoint = \"{}\"\ncredentials_file = {:?}",
+        fake.endpoint(),
+        credentials.display().to_string()
+    );
+    let text = node.text_over(&server, &line, "", &cold_table);
+    let old_text = with_hot(&text, true);
     let old = settings_from_text(&old_text, QUICK)
         .unwrap()
         .into_combined()
         .unwrap();
-    let new_text = with_hot(&node.text_with(&server, &line, ""), false);
+    let new_text = with_hot(&text, false);
     assert!(!new_text.contains("hot_store"), "{new_text}");
     let new = settings_from_text(&new_text, QUICK)
         .unwrap()
         .into_cache()
         .unwrap();
-    let (cold_dir, hot) = (node.cold(), node.hot());
-    let cold = Node::tier(cold_dir.clone());
+    let hot = node.hot();
+    let cold = cold_bucket(&fake);
     {
         use crate::Backend as _;
         cold.put("cas/demoted", bytes::Bytes::from_static(b"in cold"))
@@ -512,7 +534,7 @@ async fn a_combined_node_hands_its_sockets_to_a_start_without_the_hot_tier() {
     let first = instance(&old, old_told, stopped_old, Some(old_done));
     let second = async {
         going.await.unwrap();
-        let upstream: Arc<dyn crate::Backend> = Arc::new(Node::tier(cold_dir.clone()));
+        let upstream: Arc<dyn crate::Backend> = Arc::new(cold_bucket(&fake));
         let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
         super::cache_cli::serve_cache(
             &new,
@@ -525,7 +547,7 @@ async fn a_combined_node_hands_its_sockets_to_a_start_without_the_hot_tier() {
         )
         .await
     };
-    let (hot_in, lock_in, cold_in) = (hot.clone(), lock.clone(), cold_dir.clone());
+    let (hot_in, lock_in, cold_in) = (hot.clone(), lock.clone(), cold_bucket(&fake));
     let drive = async move {
         use crate::Backend as _;
         use objstore_s3::{ByteRange, ObjectKey, ObjectStore as _};
@@ -564,7 +586,7 @@ async fn a_combined_node_hands_its_sockets_to_a_start_without_the_hot_tier() {
             .put_new(&fresh, bytes::Bytes::from_static(b"new"), None)
             .await
             .unwrap();
-        let landed = Node::tier(cold_in).head("cas/fresh").await.unwrap();
+        let landed = cold_in.head("cas/fresh").await.unwrap();
         assert_eq!(landed.size, 3);
         let in_hot = Node::tier(hot_in.clone()).head("cas/fresh").await;
         assert_eq!(in_hot, Err(crate::Error::NotFound("cas/fresh".to_owned())));

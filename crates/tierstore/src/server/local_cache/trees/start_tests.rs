@@ -39,19 +39,18 @@ fn write_placement(root: &Path, tree: &TreeDigest, at: &[Location], expires: u64
     id
 }
 
-/// Asserts what a restart keeps of a ready tree whose ranges are all in the cache: the tree and its
-/// placement (found by location, resolved), its pins taken again, and the lease it had; and that
-/// the same restart drops the tree, its placement file and its directory once the cache has lost
-/// the pack's bytes, and drops nothing of a tree that was never ready.
+/// Asserts what a restart keeps of a tree whose pack is in the cache: the tree and its placement
+/// (found by location, resolved), its pins taken again, and the lease it had; and that a restart
+/// after the cache lost the pack's bytes keeps the tree, its placement file and its directory as
+/// well, with nothing pinned.
 #[tokio::test]
-async fn tree_survives_restart_and_drops_when_a_blob_is_lost() {
+async fn tree_survives_restart_and_stays_when_a_blob_is_lost() {
     let bench = Bench::new("trees-restart").await;
     bench.fill_all().await;
-    let ready = CreateRequest {
-        ready: true,
-        ..bench.request(vec![fs_at("jobs/1"), s3_at("jobs/1/")])
-    };
-    let made = bench.store.create(ready).unwrap();
+    let made = bench
+        .store
+        .create(bench.request(vec![fs_at("jobs/1"), s3_at("jobs/1/")]))
+        .unwrap();
     let lazy = built(vec![dir_entry("only/a/dir")]);
     let lazy = bench
         .store
@@ -59,7 +58,6 @@ async fn tree_survives_restart_and_drops_when_a_blob_is_lost() {
             built: lazy,
             at: vec![fs_at("lazy")],
             ttl: None,
-            ready: false,
         })
         .unwrap();
 
@@ -71,46 +69,24 @@ async fn tree_survives_restart_and_drops_when_a_blob_is_lost() {
     assert_eq!(found.placement, made.placement);
     assert!(store.resolve(&made.placement, "lib/deep/data").is_ok());
     let info = store.placement(&made.placement).unwrap();
-    assert_eq!(
-        (info.ready, info.created_ms, info.expires_ms),
-        (true, 0, 4 * HOUR)
-    );
+    assert_eq!((info.created_ms, info.expires_ms), (0, 4 * HOUR));
     assert!(store.placement(&lazy.placement).is_some());
 
-    // The cache loses the pack: the ready tree goes with its placement, the lazy one stays.
+    // The cache loses the pack: both trees stay with their placements, and nothing is pinned.
     let hex = name_of(&bench.pack.key).hex;
     let root = &bench.rig.config.path;
     for path in [bench.rig.file(&bench.pack.key), meta_path(root, &hex)] {
         let _ = std::fs::remove_file(path);
     }
-    let _ = std::fs::remove_dir_all(root.join("extents-v1"));
     let cache = bench.rig.reopen();
     let store = Bench::reopen(cache.clone());
-    assert_eq!(store.sizes(), (1, 1));
-    assert!(store.placement(&made.placement).is_none());
-    assert!(!tree_path(&bench.rig, &made.tree).exists());
-    assert!(!placement_file(root, &made.placement).exists());
-    assert!(store.locate_fs("jobs/1").is_none());
+    assert_eq!(store.sizes(), (2, 2));
+    assert!(store.placement(&made.placement).is_some());
+    assert!(tree_path(&bench.rig, &made.tree).exists());
+    assert!(placement_file(root, &made.placement).exists());
+    assert_eq!(store.locate_fs("jobs/1").unwrap().placement, made.placement);
     assert!(store.placement(&lazy.placement).is_some());
     assert_eq!(cache.pinned_bytes(), 0);
-}
-
-/// Asserts that a ready tree is dropped at a restart when the cache holds only some of its ranges
-/// (the third blob was never fetched), and not when it is not ready.
-#[tokio::test]
-async fn a_ready_tree_with_a_range_the_cache_lacks_is_dropped() {
-    let bench = Bench::new("trees-restart-partial").await;
-    bench.fill(0).await;
-    bench.fill(1).await;
-    let ready = CreateRequest {
-        ready: true,
-        ..bench.request(vec![fs_at("a")])
-    };
-    bench.store.create(ready).unwrap();
-    let store = Bench::reopen(bench.rig.reopen());
-    assert_eq!(store.sizes(), (0, 0));
-    let lazy = bench.store.create(bench.request(vec![fs_at("b")]));
-    assert!(lazy.is_ok());
 }
 
 /// Asserts that each way a tree's directory can be wrong is a reason to drop it, with its
@@ -211,17 +187,15 @@ async fn a_tree_directory_that_does_not_hold_up_is_dropped_and_removed() {
     }
 }
 
-/// Asserts that a tree whose child lost its bytes is dropped with the child and its placement, in
-/// the order the children are held, while a tree that shares nothing with it stays.
+/// Asserts that a tree whose child's directory does not hold up is dropped with the child and its
+/// placement, in the order the children are held, while a tree that shares nothing with it stays.
 #[tokio::test]
 async fn a_tree_whose_child_is_dropped_is_dropped() {
     let bench = Bench::new("trees-child-dropped").await;
-    bench.fill_all().await;
-    let base = CreateRequest {
-        ready: true,
-        ..bench.request(vec![fs_at("base")])
-    };
-    let base = bench.store.create(base).unwrap();
+    let base = bench
+        .store
+        .create(bench.request(vec![fs_at("base")]))
+        .unwrap();
     let hold = |path: &str, at: &str| CreateRequest {
         built: built(vec![NewEntry {
             path: path.to_owned(),
@@ -229,7 +203,6 @@ async fn a_tree_whose_child_is_dropped_is_dropped() {
         }]),
         at: vec![fs_at(at)],
         ttl: None,
-        ready: false,
     };
     let middle = bench.store.create(hold("tc", "mid")).unwrap();
     let top = bench
@@ -243,7 +216,6 @@ async fn a_tree_whose_child_is_dropped_is_dropped() {
             }]),
             at: vec![fs_at("top")],
             ttl: None,
-            ready: false,
         })
         .unwrap();
     let alone = bench
@@ -252,7 +224,6 @@ async fn a_tree_whose_child_is_dropped_is_dropped() {
             built: built(vec![dir_entry("x")]),
             at: vec![fs_at("alone")],
             ttl: None,
-            ready: false,
         })
         .unwrap();
     assert_eq!(bench.store.sizes(), (4, 4));
@@ -261,8 +232,7 @@ async fn a_tree_whose_child_is_dropped_is_dropped() {
     assert!(store.resolve(&top.placement, "up/tc/bin/tool").is_ok());
 
     let root = &bench.rig.config.path;
-    let _ = std::fs::remove_file(bench.rig.file(&bench.pack.key));
-    let _ = std::fs::remove_dir_all(root.join("extents-v1"));
+    std::fs::write(tree_path(&bench.rig, &base.tree).join(RECORDS), b"cut").unwrap();
     let store = Bench::reopen(bench.rig.reopen());
     assert_eq!(store.sizes(), (1, 1));
     assert!(store.placement(&alone.placement).is_some());
@@ -401,7 +371,6 @@ async fn a_store_without_the_lock_reads_and_removes_nothing() {
             built: built(vec![dir_entry("o")]),
             at: vec![fs_at("other")],
             ttl: None,
-            ready: false,
         })
         .unwrap();
     let root = bench.rig.config.path.clone();
@@ -432,11 +401,7 @@ async fn the_directories_of_trees_are_invisible_to_the_cache_of_the_release_befo
     assert!(bench.rig.config.path.join("trees").is_dir());
     assert!(bench.rig.config.path.join("placements").is_dir());
     bench.fill_all().await;
-    let ready = CreateRequest {
-        ready: true,
-        ..bench.request(vec![fs_at("a")])
-    };
-    let made = bench.store.create(ready).unwrap();
+    let made = bench.store.create(bench.request(vec![fs_at("a")])).unwrap();
     let held = bench.rig.cache.held();
     let before: Vec<PathBuf> = {
         let tree = tree_path(&bench.rig, &made.tree);

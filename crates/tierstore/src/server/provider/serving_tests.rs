@@ -4,9 +4,11 @@
 
 use tierstore_evict::ReserveError;
 
-use super::{Mounted, mounted_unopened, unopened};
+use super::{Mounted, mounted, mounted_unopened, unopened};
 use crate::TreeDigest;
 use crate::server::local_cache::served::ServeError;
+use crate::server::local_cache::served::testing::Served;
+use crate::server::provider::names::SourceId;
 use crate::server::provider::sources::Stage;
 
 /// Every cause an open of a session gives that may pass, with its words.
@@ -80,4 +82,21 @@ fn a_list_that_is_not_an_image_is_read_failed_and_prepared_again() {
             words.to_owned()
         )
     );
+}
+
+/// Asserts that a `Mount` of a source whose list this process never read (another process placed
+/// it) is ready at once: it opens no session and finds no failure, so its files are read through
+/// none.
+#[tokio::test]
+async fn a_source_this_process_did_not_place_is_mounted_with_no_session() {
+    let served = Served::in_process("provider-serving-foreign", 1 << 30, 1 << 40);
+    let id = SourceId {
+        agent: "agent".to_owned(),
+        run: "js.1".to_owned(),
+        index: 0,
+        attempt: 0,
+    };
+    let digest = TreeDigest::from_bytes([1; 32]);
+    assert!(!served.trees.holds(&id.path()));
+    assert_eq!(mounted(&served.trees, &id, &digest).await, Mounted::Ready);
 }

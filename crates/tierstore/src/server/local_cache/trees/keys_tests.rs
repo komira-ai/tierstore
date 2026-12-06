@@ -271,7 +271,6 @@ async fn keys_are_in_key_order_not_name_order() {
             built: tree,
             at: vec![s3_at("p/")],
             ttl: None,
-            ready: false,
         })
         .unwrap();
     let at = bench.store.placement(&made.placement).unwrap().created_ms;
@@ -418,7 +417,6 @@ async fn a_directory_of_more_than_a_page_of_children_is_listed_whole() {
         built: built(entries),
         at: vec![s3_at("p/")],
         ttl: None,
-        ready: false,
     };
     bench.store.create(request).unwrap();
     let keys: Vec<String> = bench

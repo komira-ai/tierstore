@@ -192,7 +192,6 @@ access_key_file = "/etc/tierstore-cache/access.key"
 path                 = "/var/lib/tierstore-cache"
 budget               = "200GiB"
 free_floor           = 10
-max_concurrent_fills = 4
 
 [cold_store]
 kind             = "s3"
@@ -294,7 +293,7 @@ Every tier with a size has a budget and three water marks, percents of it. The b
 
 The gap between `high_water` and `low_water` (10% here, 80 GiB) is what one eviction frees: make it more than a burst of writes between two passes, or the tier reaches the budget before the eviction has finished. The start refuses `low_water` at or above `high_water`, and `high_water` above `critical`. Eviction only frees what the cold tier has already taken, which `hot_store.copy_parallel` bounds, so size the cold tier for the whole data set and watch it: if copies stall, nothing is evictable and the hot tier climbs to the budget.
 
-**The cache.** Set `local_cache.budget` to the working set of the node (the content-addressed objects that its jobs read again and again, such as the inputs of consecutive builds), not to the whole disk. The budget may not be above the size of the file system less `local_cache.free_floor` (10% by default), and below that floor a pass evicts even under the budget. Above `local_cache.high_water` (90%) a pass evicts the least recently used objects down to `local_cache.low_water` (75%), and above `local_cache.critical` (95%) a fill is skipped. An object larger than the budget is never kept. The fills hold memory: at most `local_cache.max_concurrent_fills` chunks of `local_cache.fill_chunk` (8 MiB) at a time, 32 MiB with the defaults. If the count of misses served from the upstream and kept nowhere climbs, raise `local_cache.max_concurrent_fills`.
+**The cache.** Set `local_cache.budget` to the working set of the node (the content-addressed objects that its jobs read again and again, such as the inputs of consecutive builds), not to the whole disk. The budget may not be above the size of the file system less `local_cache.free_floor` (10% by default), and below that floor a pass evicts even under the budget. Above `local_cache.high_water` (90%) a pass evicts the least recently used objects down to `local_cache.low_water` (75%), and above `local_cache.critical` (95%) a fill is skipped. An object larger than the budget is never kept. The fills hold memory: at most 4 chunks of 8 MiB at a time, 32 MiB (fixed: no key of the file sets them). A miss that finds all four fills running is served from the upstream and kept nowhere; no key of the file raises the four.
 
 ## The marks bucket and the first start
 
