@@ -485,6 +485,13 @@ impl Backend for S3Backend {
         true
     }
 
+    /// The tier's `conditional_delete` setting: with it on, `delete_if_match` sends `If-Match`
+    /// with the DELETE and the store is trusted to enforce it (a start of the server checks that
+    /// once for the hot tier).
+    fn deletes_conditionally(&self) -> bool {
+        self.conditional_delete
+    }
+
     /// The `server.s3_single_put_max` of the store, kept to S3's limit for one PUT.
     fn single_put_max(&self) -> Option<u64> {
         Some(self.store.single_put_max())

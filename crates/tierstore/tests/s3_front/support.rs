@@ -98,7 +98,7 @@ pub struct Harness {
 impl Harness {
     /// A server that tells the time by the clock of the machine, as an `S3Store` client does.
     pub async fn start(change: impl FnOnce(&mut ServerConfig)) -> Self {
-        Self::start_with(Arc::new(SystemClock), None, loopback().await, change).await
+        Self::start_with(Arc::new(SystemClock), None, false, loopback().await, change).await
     }
 
     /// A server whose clock stands at `FIXED_MILLIS`, so that a request can be signed for it
@@ -113,7 +113,7 @@ impl Harness {
         listener: TcpListener,
         change: impl FnOnce(&mut ServerConfig),
     ) -> Self {
-        Self::start_with(fixed(), None, listener, change).await
+        Self::start_with(fixed(), None, false, listener, change).await
     }
 
     /// As [`Harness::start_fixed`], over a store whose format object says `active-marks`: the proxy
@@ -124,18 +124,36 @@ impl Harness {
         change: impl FnOnce(&mut ServerConfig),
     ) -> Self {
         let tune: Tune = Box::new(tune);
-        Self::start_with(fixed(), Some(tune), loopback().await, change).await
+        Self::start_with(fixed(), Some(tune), false, loopback().await, change).await
+    }
+
+    /// As [`Harness::start_marks`], over a hot tier that says it does not judge the tag of a
+    /// conditional delete itself ([`FaultyBackend::without_conditional_delete`]), as an S3 tier
+    /// with `conditional_delete` off does: the proxy's plain put is the locked one (the lock on
+    /// the marker, the replace by the tag), and not the one-wave put.
+    pub async fn start_marks_locked(
+        tune: impl FnOnce(&mut ProxyConfig) + 'static,
+        change: impl FnOnce(&mut ServerConfig),
+    ) -> Self {
+        let tune: Tune = Box::new(tune);
+        Self::start_with(fixed(), Some(tune), true, loopback().await, change).await
     }
 
     async fn start_with(
         clock: Arc<dyn Clock>,
         marks: Option<Tune>,
+        locked: bool,
         listener: TcpListener,
         change: impl FnOnce(&mut ServerConfig),
     ) -> Self {
         let hot_mem = Arc::new(MemoryBackend::new());
         let cold_mem = Arc::new(MemoryBackend::new());
-        let hot = Arc::new(FaultyBackend::new(hot_mem.clone()));
+        let hot = FaultyBackend::new(hot_mem.clone());
+        let hot = Arc::new(if locked {
+            hot.without_conditional_delete()
+        } else {
+            hot
+        });
         let cold = Arc::new(FaultyBackend::new(cold_mem.clone()));
         let marks_mem = Arc::new(MemoryBackend::new());
         let marks_faulty = Arc::new(FaultyBackend::new(marks_mem.clone()));

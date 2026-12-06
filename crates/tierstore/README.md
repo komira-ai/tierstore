@@ -80,7 +80,7 @@ the node also takes create-only puts, presigned PUTs, multipart uploads and dele
 each to the upstream (`src/server/local_cache/write.rs`) before it answers; a create-only put
 under a `cache = true` policy is also kept on the node (`src/server/local_cache/keep.rs`), a
 multipart upload is not. The roles of the keys apply as on a storage node. The start does not test the
-upstream (tierstore verifies nothing of the stores it is given; see "What tierstore requires of a
+upstream (tierstore verifies nothing of the stores it is given but the conditional delete of an S3 hot tier that says it has one; see "What tierstore requires of a
 store" in `docs/operations.md`), so the upstream key must be one that writes, or the first write fails.
 A host updater's hook checks a file as a start does, without touching the network, with
 `tierstore --config <path> --check-config`; an operator writes the file and enables the service.

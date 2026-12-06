@@ -9,10 +9,23 @@
 //! Under every other format that call creates, and a plain put of the methods answers
 //! [`Error::Unavailable`] without a request.
 //!
-//! A plain put of a key that the hot tier does not hold is the fast path (5.1, `marked_put.rs`):
-//! the object and the marker are written together, create-only, with no cold request. A body held
-//! whole that meets a creation race goes on as an overwrite; a stream, whose bytes are gone, is
-//! answered [`Error::Unavailable`] for the client to retry.
+//! Over a hot tier that judges `If-Match` on a DELETE itself and keeps write tokens
+//! ([`Backend::deletes_conditionally`](crate::Backend::deletes_conditionally),
+//! [`Backend::keeps_write_tokens`](crate::Backend::keeps_write_tokens)) a plain put is the
+//! one-wave put of `docs/design/hot-tier-at-store-speed.md`, 4.1: nothing is sent before two
+//! writes sent together, the object as a PUT with no condition carrying a write token the proxy
+//! draws, and the create-only `DIRTY` marker naming that token (`put`). What follows the two
+//! writes is the table of 5.1 (`marked_put.rs`): a marker that exists is moved to `DIRTY` keeping
+//! its `gone` and its `put`, and a lock of another actor is waited for and then hot is read. There
+//! is no hot HEAD, no lock of the put's own and no same-bytes answer (a claim is passed to the
+//! store with the write and not compared).
+//!
+//! Over any other hot tier the put is the locked one of 5.3, which stays for a store an eviction
+//! or a delete could not trust to refuse a DELETE of an object put after its look. There a plain
+//! put of a key that the hot tier does not hold is the fast path (5.1): the object and the marker
+//! are written together, create-only, with no cold request. A body held whole that meets a
+//! creation race goes on as an overwrite; a stream, whose bytes are gone, is answered
+//! [`Error::Unavailable`] for the client to retry.
 
 use std::sync::Arc;
 
@@ -25,13 +38,16 @@ use super::pause::{WriteRoute, Writing};
 use super::put::Offered;
 use crate::{BodyDigests, Error, Markers, PartBody, PutAnswer, PutKind};
 use bytes::Bytes;
+use futures::{StreamExt, future, stream};
 
 impl Proxy {
-    /// A plain put of `key`: the last writer wins (5.3). If the hot tier holds the key the object
-    /// is replaced under the lock on its marker and the answer is given once the replace is made;
-    /// if it does not, the object and the marker are written together (5.1);
-    /// `claim` names the content tags the body is known to have, and a body that the key holds
-    /// already (same tag, same size) is answered at once with no write (5.4a).
+    /// A plain put of `key`: the last writer wins. Over a hot tier that judges `If-Match` on a
+    /// DELETE and keeps write tokens the object and its marker are written together, whatever the
+    /// key holds, and the answer follows both (the module). Over any other, if the hot tier holds
+    /// the key the object is replaced under the lock on its marker and the answer is given once
+    /// the replace is made (5.3); if it does not, the object and the marker are written together
+    /// (5.1); `claim` names the content tags the body is known to have, and there a body that the
+    /// key holds already (same tag, same size) is answered at once with no write (5.4a).
     ///
     /// The tags of `claim` are the caller's word for the digests of the body and the proxy does not
     /// hash it: a caller that passes one must check the body against it as it streams (the S3 front
@@ -135,6 +151,9 @@ impl Inner {
         claim: &PutClaim,
     ) -> Result<PlainPut, Error> {
         let (markers, _writing) = self.admit_marked(key).await?;
+        if self.hot.deletes_conditionally() && self.hot.keeps_write_tokens() {
+            return self.put_one_wave(markers, key, body, claim).await;
+        }
         match (self.head_hot(key).await?, body) {
             (Some(meta), body) => self.overwrite(markers, key, body, claim, meta).await,
             (None, PutBody::Held(bytes)) => self.put_new_held(markers, key, claim, bytes).await,
@@ -142,6 +161,48 @@ impl Inner {
                 self.put_new_stream(markers, key, len, body).await
             }
         }
+    }
+
+    /// The one-wave put (see the module): a body held whole is sent as a stream of one chunk, so
+    /// that every plain put writes its object with a token and names it in its marker.
+    async fn put_one_wave(
+        &self,
+        markers: &Markers,
+        key: &str,
+        body: PutBody<'_>,
+        claim: &PutClaim,
+    ) -> Result<PlainPut, Error> {
+        let (len, body) = match body {
+            PutBody::Held(bytes) => {
+                let len = bytes.len() as u64;
+                (Some(len), stream::once(future::ready(Ok(bytes))).boxed())
+            }
+            PutBody::Stream { len, body } => (len, body),
+        };
+        let offered = Offered::new(body);
+        let answer = self
+            .land_marked(
+                markers,
+                key,
+                Naming::Token,
+                |write_token| async move {
+                    let digests = BodyDigests {
+                        write_token,
+                        ..BodyDigests::default()
+                    };
+                    let kind = PutKind::Replaces(claim);
+                    let written =
+                        self.hot
+                            .put_stream_digested(key, len, offered.view(), kind, digests);
+                    written.await.map_err(|error| self.sort(&offered, error))
+                },
+                false,
+            )
+            .await?;
+        Ok(PlainPut {
+            tag: answer.map(|answer| answer.tag),
+            wrote: true,
+        })
     }
 
     /// The fast path for a body held whole. A creation that lost its race to another writer, which

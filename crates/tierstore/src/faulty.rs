@@ -106,6 +106,9 @@ pub struct FaultyBackend {
     /// Whether this wrapper says its backend keeps no write tokens
     /// ([`Backend::keeps_write_tokens`]), whatever the backend says.
     tokenless: bool,
+    /// Whether this wrapper says its backend does not judge the tag of a conditional delete
+    /// itself ([`Backend::deletes_conditionally`]), whatever the backend says.
+    unjudged_deletes: bool,
 }
 
 impl FaultyBackend {
@@ -118,6 +121,7 @@ impl FaultyBackend {
             single_put_max: None,
             untagged: false,
             tokenless: false,
+            unjudged_deletes: false,
         }
     }
 
@@ -142,6 +146,15 @@ impl FaultyBackend {
     #[must_use]
     pub fn without_write_tokens(mut self) -> Self {
         self.tokenless = true;
+        self
+    }
+
+    /// This wrapper saying that its backend does not judge the tag of a conditional delete
+    /// itself ([`Backend::deletes_conditionally`]), as an S3 tier whose `conditional_delete` is
+    /// off says; the deletes it passes on are unchanged.
+    #[must_use]
+    pub fn without_conditional_delete(mut self) -> Self {
+        self.unjudged_deletes = true;
         self
     }
 
@@ -287,6 +300,10 @@ impl Backend for FaultyBackend {
 
     fn keeps_write_tokens(&self) -> bool {
         !self.tokenless && self.inner.keeps_write_tokens()
+    }
+
+    fn deletes_conditionally(&self) -> bool {
+        !self.unjudged_deletes && self.inner.deletes_conditionally()
     }
 
     fn refuses_held_key_after_body(&self) -> bool {
