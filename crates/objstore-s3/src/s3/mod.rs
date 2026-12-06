@@ -109,7 +109,7 @@ use std::time::{Duration, SystemTime};
 use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
 use md5::Md5;
-use reqwest::header::CONTENT_RANGE;
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE};
 use reqwest::{Method, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
@@ -518,13 +518,15 @@ impl Conn {
                     &payload,
                 )
                 .timeout(timeout);
-            // A PUT always carries its body, so one of no bytes is sent with `Content-Length:
-            // 0`, which S3 needs (it answers a PUT without the header 411); other requests of
-            // no body are sent without one.
-            let req = if body.is_empty() && method != Method::PUT {
-                req
-            } else {
+            // The client sends no `Content-Length` for a body of no bytes, and S3 answers a PUT
+            // without one 411, so a PUT of no bytes states it; other requests of no body are sent
+            // without one.
+            let req = if !body.is_empty() {
                 req.body(body.clone())
+            } else if method == Method::PUT {
+                req.header(CONTENT_LENGTH, 0)
+            } else {
+                req
             };
             async move { req.send().await.map_err(failed) }
         })
