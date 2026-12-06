@@ -34,7 +34,7 @@ pull request that relies on it merges).
 
 | | Today (read in code and packaging) | After this design |
 |---|---|---|
-| Processes on a build node | two: `tierstore` (S3, OCI, cache, mount provider, fill socket) and `tierstore fs` (the trees as a file system) | one: `tierstore`, which also serves the trees |
+| Processes on a cache node | two: `tierstore` (S3, OCI, cache, mount provider, fill socket) and `tierstore fs` (the trees as a file system) | one: `tierstore`, which also serves the trees |
 | Linux units | `tierstore@.service` and `tierstore-fs@.service`, each with instances `a` and `b` and its own marker files | `tierstore@.service`, instances `a` and `b` |
 | macOS launchd jobs | `tierstore` and `tierstore-fs` (`packaging/macos-pkg/*.plist`) | `tierstore` |
 | Configuration files | the node's file (`config.toml`, `tierstore.toml`) and `fs.toml` with an `[fs]` table; three keys must agree by hand (`fill_socket`, `cache_path`, `mountpoint`) | the node's file alone, with `[[interface]] type = "fs"` |
@@ -66,12 +66,12 @@ The file system's core (`server/treefs/core*`) and its two frontends (`server/tr
 `tsfuse` on Linux, `server/treefs/nfs/` on macOS) are kept as they are. What changes is what they are started by and what
 they talk to:
 
-- **Started by** the server's start of a build node (`server/cache_cli.rs`, `serve_front`) when the file has an interface of
+- **Started by** the server's start of a cache node (`server/cache_cli.rs`, `serve_front`) when the file has an interface of
   type `fs`, instead of by the verb `tierstore fs` (`server/verbs/fs.rs`, `server/treefs/launch.rs`).
 - **Talking to** the node's `LocalCache` and `TreeStore` by calls, instead of over the fill socket (section 1.5).
 - **Stopped** as part of the server's stop (section 3.5).
 
-The `fs` interface is allowed only on a build node: a file with `[local_cache]` and `[cold_store]` and no `[hot_store]`
+The `fs` interface is allowed only on a cache node: a file with `[local_cache]` and `[cold_store]` and no `[hot_store]`
 (`Settings::Cache`, `server/config.rs`), the one shape that has a tree store, as the `mount-provider` interface
 is (`no_tree_store`, `server/config_interface.rs`). One `fs` interface per file.
 
@@ -98,7 +98,7 @@ refusing a key it does not have").
 
 Rules the one file adds, each a refusal by name at load (and so by `--check-config`):
 
-- An `fs` interface on any shape but a build node is refused, with the words the `mount-provider` interface uses.
+- An `fs` interface on any shape but a cache node is refused, with the words the `mount-provider` interface uses.
 - A second `fs` interface is refused.
 - The `mount-provider` interface's `mountpoint` param may be left out; it is then the `fs` interface's `mountpoint`. When both
   are given they must be equal. (Today they are two files that agree by hand: `provider/config.rs`, "the mount of `tierstore
@@ -178,7 +178,7 @@ credentials_file = "/etc/tierstore/cold.credentials"
 # [[policy]] as today
 ```
 
-**`mac-build`**: the Macs, each a build node: a cache on local disk in front of the storage nodes' S3 servers, the trees to
+**`mac-build`**: the Macs, each a cache node: a cache on local disk in front of the storage nodes' S3 servers, the trees to
 its jobs over NFS on loopback, the mount provider and the put ingest. `/usr/local/tierstore/etc/tierstore.toml`:
 
 ```toml
@@ -305,7 +305,7 @@ FileDescriptorStorePreserve=restart
 - `TimeoutStopSec=960`: the S3 drain (10 s settle, 15 minutes deadline). `TimeoutStartSec=300`: above `params.handoff_wait`
   plus the attachments made again.
 - `CPUWeight=1000`, `IOWeight=1000`: ten times the share of a unit at systemd's default of 100, the job agent's unit
-  (and the jobs in it) among them, so that on a busy build node the jobs wait and not their mounts and reads. Shares, not
+  (and the jobs in it) among them, so that on a busy cache node the jobs wait and not their mounts and reads. Shares, not
   limits: an idle host gives the jobs every cycle the process does not use. `IOWeight=` acts where the device's IO
   controller honours `io.weight` (BFQ or io.cost).
 - The runtime directory keeps the name `/run/tierstore-fs`, so a process of the new layout reads the state a `tierstore fs`
@@ -680,7 +680,7 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
   refuses never gets that far.
 - **Capability.** `handoff-exec-v1`, listed by the builds for macOS. Without it in both releases, the update is the restart
   of today, which unmounts: section 3.6 says when the hook does it.
-- **What P5 built** (section 6): a build node hands its S3 and OCI sockets and its cache lock over this way on SIGUSR2,
+- **What P5 built** (section 6): a cache node hands its S3 and OCI sockets and its cache lock over this way on SIGUSR2,
   and the NFS front's part is built and tested (`Running::hand_to_image`, `Running::start_handed` in
   `server/treefs/nfs/run.rs`: the drain of the owed replies, the hold, the `nfs` and `control` lines). The start of the
   one process on macOS serves the file system by that front and adds its part to the offer
@@ -935,7 +935,7 @@ a phase can be written in parallel; "needs" says which must merge first.
 
 | PR | What | Lands on (interface) | Needs | Tests (each asserts the behaviour it is named for) |
 |---|---|---|---|---|
-| P1 | The `fs` interface type: params into `FsSettings`, the rules of 1.2, `--check-config`, docs `configuration.md` | `FsSettings` (exists, `treefs/config.rs`); `Interfaces` gains `fs: Option<FsSettings>` | none | `an_fs_interface_makes_the_settings_the_fs_table_made`, `an_fs_interface_outside_a_build_node_is_refused`, `a_second_fs_interface_is_refused`, `an_fs_param_this_release_lacks_is_refused`, `fill_socket_cache_path_and_handoff_socket_are_refused_as_fs_params`, `a_provider_mountpoint_left_out_is_the_fs_mountpoint`, `a_provider_mountpoint_other_than_the_fs_one_is_refused`, `a_put_stage_off_the_cache_volume_is_refused`, `a_runtime_dir_inside_the_local_cache_is_refused`, `a_control_socket_equal_to_the_handoff_socket_is_refused`, `a_file_of_today_without_an_fs_interface_loads_as_today` |
+| P1 | The `fs` interface type: params into `FsSettings`, the rules of 1.2, `--check-config`, docs `configuration.md` | `FsSettings` (exists, `treefs/config.rs`); `Interfaces` gains `fs: Option<FsSettings>` | none | `an_fs_interface_makes_the_settings_the_fs_table_made`, `an_fs_interface_outside_a_cache_node_is_refused`, `a_second_fs_interface_is_refused`, `an_fs_param_this_release_lacks_is_refused`, `fill_socket_cache_path_and_handoff_socket_are_refused_as_fs_params`, `a_provider_mountpoint_left_out_is_the_fs_mountpoint`, `a_provider_mountpoint_other_than_the_fs_one_is_refused`, `a_put_stage_off_the_cache_volume_is_refused`, `a_runtime_dir_inside_the_local_cache_is_refused`, `a_control_socket_equal_to_the_handoff_socket_is_refused`, `a_file_of_today_without_an_fs_interface_loads_as_today` |
 | P1b | `owner = { subids_of, id }` | `params.owner` | P1 | `the_owner_is_the_first_range_of_at_least_65536_plus_the_id`, `a_user_without_such_a_range_is_refused_by_name`, `ids_past_4294967294_are_refused`, `a_range_named_by_uid_is_found` (all over a fixture file, no host file: T12) |
 | P2 | The core calls the cache and the tree store (1.5): the core holds `InProcess` and calls it, and no trait stands between them (built by komira-ai/tierstore#523, with the removal of the fill socket) | the calls of 1.5 (exist) | none | each core test run over a real cache; `a_fill_waits_for_the_write_role_then_fills`, `a_fill_still_read_only_after_fetch_timeout_fails_with_eio`, `a_put_reads_the_staged_file_once_and_stores_it`, `the_reports_reach_the_cache_without_a_queue` |
 | P3 | The one process starts and stops the `fs` interface: the order of 2.3, the stop order of 3.5 | `serve_front` (exists) | P1, P2 | `a_start_takes_before_it_adopts_and_adopts_before_it_mounts`, `a_fresh_start_finds_a_dead_mount_in_mountinfo_without_touching_it`, `a_start_in_m_with_a_live_old_fs_process_takes_from_it_and_never_detaches`, `a_switch_start_connects_to_both_old_processes_and_takes_the_mount_from_the_fs_one`, `a_running_instance_that_never_answers_fails_the_start_and_detaches_nothing`, `the_fronts_drain_before_the_mount_is_left`; farm integration target (`*_integration`, S-2): `the_mount_reaches_the_host_namespace_from_the_unit` |

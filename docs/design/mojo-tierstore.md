@@ -464,10 +464,10 @@ same fixture files (rule B8).
 | The hook records (`state.json` of `update-hook` and of `config-hook`) | `server/update_hook/record.rs`, `server/update_hook/config_hook/` | `hook_record_*.json` |
 | Write-behind lane files and outbox index (when built) | the write-behind slices | fixtures land with each slice |
 | The node file (TOML): keys, the unknown-key warning, the secret-name refusal, `--check-config` exit codes | `server/config*.rs` | `tests/live_configs/*.toml`, `docs_examples_tests.rs` |
-| The S3 API (the operations of `docs/reference/s3-front.md`), `/healthz`, `/readyz`, `/usagez`, `/metricz` | `server/` | `tests/s3_front/`, `objstore-conformance` |
+| The S3 API (the operations of `crates/tierstore/docs/s3-front.md`), `/healthz`, `/readyz`, `/usagez`, `/metricz` | `server/` | `tests/s3_front/`, `objstore-conformance` |
 | The mount-provider service (`tierstore.mount.v1` and `jobscheduler.provider.v1`: the same messages under two names) | `tierstore-trees-api` | the black-box driver |
 | The tree namespace and inode numbers under the mount; NFS handles | `server/treefs/` | black-box cases |
-| CLI verbs and flags, the start line, the capability words | `server/cli*.rs`, `server/build_info.rs` | `docs/reference/cli.md`, `tests/packaging.rs` |
+| CLI verbs and flags, the start line, the capability words | `server/cli*.rs`, `server/build_info.rs` | `server/docs_commands.rs` (every command the docs name), `tests/packaging.rs` |
 | Metric names | `tierstore-metrics`, `server/metricz.rs` | `crates/tierstore/docs/metrics.md` and its test |
 | The update-hook protocol: steps, exit codes 0, 1 and 75, the JSON last line | `server/update_hook/` | `update-hook.md`, `packaging_hostkeeper.rs` |
 

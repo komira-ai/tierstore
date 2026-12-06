@@ -1,9 +1,9 @@
-//! `Engine`: the fetch engine of a build node (section 4). One engine serves demand reads, mount
+//! `Engine`: the fetch engine of a cache node (section 4). One engine serves demand reads, mount
 //! Prepare and S3-front misses of large objects, on Linux and macOS. T3 implements it.
 
 use std::sync::Arc;
 
-use crate::ids::{ByteRange, CellRun, Class, JobId, PackId, Rank};
+use crate::ids::{ByteRange, CellRun, Class, ClientId, PackId, Rank};
 use crate::list::ListL2;
 
 /// The digests of a pack's cells: where in which list.
@@ -58,13 +58,13 @@ pub enum WaitOutcome {
 /// mid-job"; "Definitive miss ... one `LOCATE` per key per fill"; "S3-front object".
 #[async_trait::async_trait]
 pub trait Engine: Send + Sync {
-    /// Asks for `runs` of the pack at `class` and `rank` for `job`: attaches to the pack's fill
+    /// Asks for `runs` of the pack at `class` and `rank` for `client`: attaches to the pack's fill
     /// (single flight) and raises priority; never starts a second fill (4.1). Returns at once.
-    fn ensure(&self, pack: &PackSpec, runs: &[CellRun], class: Class, job: JobId, rank: Rank);
+    fn ensure(&self, pack: &PackSpec, runs: &[CellRun], class: Class, client: ClientId, rank: Rank);
 
     /// Waits until every cell covering `range` of the pack is present, or one fails, or the fill
     /// is lost. A `wait` on cells nobody ensured is a `demand` of them. Cancel-safe: dropping the
     /// future cancels nothing of the fill (the cells stay claimed and keep being fetched); the
     /// mount re-issues a `wait` idempotently after a reconnect.
-    async fn wait(&self, pack: &PackSpec, range: ByteRange, job: JobId) -> WaitOutcome;
+    async fn wait(&self, pack: &PackSpec, range: ByteRange, client: ClientId) -> WaitOutcome;
 }

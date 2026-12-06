@@ -33,7 +33,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{FileType, SealFlags, fcntl_get_seals, fstat};
 use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::engine::WaitOutcome;
-use tierstore_fetch_api::ids::{ByteRange, Class, HolderId, JobId, Rank, TreeRef};
+use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, HolderId, Rank, TreeRef};
 use tierstore_fetch_api::page::{
     CounterRegion, F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, MOUNT_SEALS,
 };
@@ -265,7 +265,7 @@ fn an_open_answered_with_another_size_region_or_state_page_is_refused() {
 fn a_refused_reopen_breaks_the_pack_and_ends_its_waits() {
     let (script, clock, client, peer) = connected();
     let pack = opened(&client, &peer, 1, 1);
-    let wait = pack.wait(bytes(0, 1), PACKS[1].1, JobId(1));
+    let wait = pack.wait(bytes(0, 1), PACKS[1].1, ClientId(1));
     let (w, _) = peer.next();
     assert!(matches!(w.message, Message::Wait { .. }));
     drop(peer);
@@ -279,7 +279,7 @@ fn a_refused_reopen_breaks_the_pack_and_ends_its_waits() {
     assert_eq!(wait.wait(), Err(err.clone()));
     assert_eq!(pack.broken(), Some(&err));
     assert_eq!(
-        pack.wait(bytes(0, 1), PACKS[1].1, JobId(1)).wait(),
+        pack.wait(bytes(0, 1), PACKS[1].1, ClientId(1)).wait(),
         Err(err.clone())
     );
     assert!(matches!(
@@ -287,7 +287,7 @@ fn a_refused_reopen_breaks_the_pack_and_ends_its_waits() {
         Attempt::NotReady { bad: None }
     ));
     assert_eq!(client.open(spec(1)).wait().err(), Some(err));
-    pack.ensure(&[run(0, 1)], Class::Demand, JobId(1), Rank(0));
+    pack.ensure(&[run(0, 1)], Class::Demand, ClientId(1), Rank(0));
     let stats = stats_until(&client, |s| s.ensures_dropped == 1);
     assert_eq!(stats.windows_outstanding, 0);
 }
@@ -333,7 +333,7 @@ fn watch<T>(ticket: &mut Ticket<T>, pack: &Arc<Pack>) -> mpsc::Receiver<Option<C
 fn a_wait_ended_by_a_refused_reopen_wakes_its_reader_with_the_pack_already_broken() {
     let (script, clock, client, peer) = connected();
     let pack = opened(&client, &peer, 1, 1);
-    let mut wait = pack.wait(bytes(0, 1), PACKS[1].1, JobId(1));
+    let mut wait = pack.wait(bytes(0, 1), PACKS[1].1, ClientId(1));
     let seen = watch(&mut wait, &pack);
     let (w, _) = peer.next();
     assert!(matches!(w.message, Message::Wait { .. }));
@@ -353,7 +353,7 @@ fn a_wait_ended_by_a_refused_reopen_wakes_its_reader_with_the_pack_already_broke
 fn a_wait_ended_by_the_client_ending_wakes_its_reader_with_the_pack_already_broken() {
     let (script, clock, client, peer) = connected();
     let pack = opened(&client, &peer, 1, 1);
-    let mut wait = pack.wait(bytes(0, 1), PACKS[1].1, JobId(1));
+    let mut wait = pack.wait(bytes(0, 1), PACKS[1].1, ClientId(1));
     let seen = watch(&mut wait, &pack);
     let (w, _) = peer.next();
     assert!(matches!(w.message, Message::Wait { .. }));
@@ -371,7 +371,7 @@ fn a_wait_ended_by_the_client_ending_wakes_its_reader_with_the_pack_already_brok
 fn a_refused_wait_handshakes_again_and_reissues_it() {
     let (script, clock, client, peer) = connected();
     let pack = opened(&client, &peer, 1, 1);
-    let wait = pack.wait(bytes(0, 1), PACKS[1].1, JobId(1));
+    let wait = pack.wait(bytes(0, 1), PACKS[1].1, ClientId(1));
     let (w, _) = peer.next();
     peer.reply(w.id, 1, refused(RefusalCode::UnknownHandle), &[]);
     assert!(peer.closed());
@@ -408,7 +408,7 @@ fn a_reply_of_another_kind_ends_the_connection() {
     let _fds = peer.open(1, 1, PACKS[1].1);
     let pack = ticket.wait().unwrap();
     // A `wait` answered with `released`.
-    let wait = pack.wait(bytes(0, 1), PACKS[1].1, JobId(1));
+    let wait = pack.wait(bytes(0, 1), PACKS[1].1, ClientId(1));
     let (w, _) = peer.next();
     peer.reply(w.id, 1, Message::Released, &[]);
     assert!(peer.closed());
@@ -416,7 +416,7 @@ fn a_reply_of_another_kind_ends_the_connection() {
     let _fds = peer.open(1, 1, PACKS[1].1);
     let (w, _) = peer.next();
     // An `ensure` answered with `waited`.
-    pack.ensure(&[run(0, 1)], Class::Prepare, JobId(1), Rank(1));
+    pack.ensure(&[run(0, 1)], Class::Prepare, ClientId(1), Rank(1));
     let (e, _) = peer.next();
     assert!(matches!(e.message, Message::Ensure { .. }));
     peer.reply(e.id, 1, Message::Waited(WaitOutcome::Ready), &[]);
@@ -535,14 +535,19 @@ fn an_eio_of_a_cell_a_joined_read_does_not_need_requeues_it_on_its_own_cells() {
     let (_script, _clock, client, peer) = connected();
     let pack = opened(&client, &peer, 0, 1);
     // A read of cell 1 in a file to the pack's end: its wait covers cells 1 to 7.
-    let a = pack.wait(bytes(MIB, 1), PACKS[0].1, JobId(1));
+    let a = pack.wait(bytes(MIB, 1), PACKS[0].1, ClientId(1));
     let (w, _) = peer.next();
-    let Message::Wait { range, job, .. } = w.message else {
+    let Message::Wait {
+        range,
+        client: waiting,
+        ..
+    } = w.message
+    else {
         panic!("not a wait: {w:?}");
     };
     assert_eq!(range, bytes(MIB, 7 * MIB));
-    assert_eq!(job, JobId(1));
-    let b = pack.wait(bytes(6 * MIB, 1), 7 * MIB, JobId(2));
+    assert_eq!(waiting, ClientId(1));
+    let b = pack.wait(bytes(6 * MIB, 1), 7 * MIB, ClientId(2));
     stats_until(&client, |s| s.wait_parts_joined == 1);
     peer.reply(w.id, 1, Message::Waited(WaitOutcome::Eio { cell: 6 }), &[]);
     assert_eq!(b.wait(), Ok(WaitOutcome::Eio { cell: 6 }));
@@ -560,7 +565,7 @@ fn ensure_is_sent_while_the_pack_is_open_and_dropped_otherwise() {
     let (_script, _clock, client, peer) = connected();
     let pack = opened(&client, &peer, 0, 6);
     let runs = [run(0, 2), run(9, 1)];
-    pack.ensure(&runs, Class::Prepare, JobId(3), Rank(7));
+    pack.ensure(&runs, Class::Prepare, ClientId(3), Rank(7));
     let (e, _) = peer.next();
     assert_eq!(
         e.message,
@@ -568,24 +573,24 @@ fn ensure_is_sent_while_the_pack_is_open_and_dropped_otherwise() {
             pack: PackHandle(6),
             runs: runs.to_vec(),
             class: Class::Prepare,
-            job: JobId(3),
+            client: ClientId(3),
             rank: Rank(7)
         }
     );
     peer.reply(e.id, 1, Message::Ensured, &[]);
-    pack.ensure(&runs, Class::Background, JobId(3), Rank(8));
+    pack.ensure(&runs, Class::Background, ClientId(3), Rank(8));
     let (e, _) = peer.next();
     // A refused `ensure` is a dropped hint; the connection serves on.
     peer.reply(e.id, 1, refused(RefusalCode::UnknownHandle), &[]);
     // Too many runs for one frame.
     let many = vec![run(0, 1); MAX_BODY / 8 + 1];
-    pack.ensure(&many, Class::Background, JobId(3), Rank(9));
+    pack.ensure(&many, Class::Background, ClientId(3), Rank(9));
     let stats = stats_until(&client, |s| s.ensures_dropped == 1);
     assert_eq!(stats.ensures_sent, 2);
     // No connection.
     drop(peer);
     stats_until(&client, |s| s.disconnects == 1);
-    pack.ensure(&runs, Class::Demand, JobId(3), Rank(0));
+    pack.ensure(&runs, Class::Demand, ClientId(3), Rank(0));
     let stats = stats_until(&client, |s| s.ensures_dropped == 2);
     assert_eq!(stats.ensures_sent, 2);
     assert_eq!(stats.protocol_errors, 0);
@@ -595,7 +600,7 @@ fn ensure_is_sent_while_the_pack_is_open_and_dropped_otherwise() {
 fn release_asked_while_down_is_sent_after_the_handshake_and_ends_the_client() {
     let (script, clock, client, peer) = connected();
     let pack = opened(&client, &peer, 1, 1);
-    let wait = pack.wait(bytes(0, 1), PACKS[1].1, JobId(1));
+    let wait = pack.wait(bytes(0, 1), PACKS[1].1, ClientId(1));
     let _ = peer.next();
     drop(peer);
     stats_until(&client, |s| s.disconnects == 1);
@@ -689,7 +694,7 @@ fn a_wait_asked_while_the_connection_is_down_is_sent_once_the_pack_is_open_again
     let pack = opened(&client, &peer, 1, 1);
     drop(peer);
     stats_until(&client, |s| s.disconnects == 1);
-    let wait = pack.wait(bytes(MIB, 1), PACKS[1].1, JobId(2));
+    let wait = pack.wait(bytes(MIB, 1), PACKS[1].1, ClientId(2));
     stats_until(&client, |s| s.windows_outstanding == 1);
     assert_eq!(client.stats().waits_sent, 0);
     let peer = reconnect(&script, &clock, 2);
@@ -700,7 +705,7 @@ fn a_wait_asked_while_the_connection_is_down_is_sent_once_the_pack_is_open_again
         Message::Wait {
             pack: PackHandle(9),
             range: bytes(MIB, 3 * MIB),
-            job: JobId(2)
+            client: ClientId(2)
         }
     );
     peer.reply(w.id, 2, Message::Waited(WaitOutcome::Ready), &[]);
@@ -713,10 +718,10 @@ fn a_bad_cell_neither_of_two_joined_reads_needs_is_not_waited_for_again() {
     let pack = opened(&client, &peer, 0, 1);
     // A read of cell 0 in a file to the pack's end waits for cells 0 to 7; a read of cell 7
     // joins it.
-    let a = pack.wait(bytes(0, 1), PACKS[0].1, JobId(1));
+    let a = pack.wait(bytes(0, 1), PACKS[0].1, ClientId(1));
     let (w, _) = peer.next();
     assert!(matches!(w.message, Message::Wait { range, .. } if range == bytes(0, 8 * MIB)));
-    let b = pack.wait(bytes(7 * MIB, 1), 8 * MIB, JobId(2));
+    let b = pack.wait(bytes(7 * MIB, 1), 8 * MIB, ClientId(2));
     stats_until(&client, |s| s.wait_parts_joined == 1);
     // Cell 3 is bad: neither read needs it.
     peer.reply(w.id, 1, Message::Waited(WaitOutcome::Eio { cell: 3 }), &[]);

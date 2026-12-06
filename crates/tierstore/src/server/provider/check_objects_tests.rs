@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use tierstore_fetch_api::fake::{FakeObject, FakeUpstream};
-use tierstore_fetch_api::ids::{ByteRange, Class, JobId, PackKey, Rank};
+use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
     GetRequest, Located, Location, PartResponse, Report, Upstream as _, UpstreamError,
 };
@@ -25,7 +25,7 @@ fn part(key: &str, generation: Generation, offset: u64, len: u64) -> GetRequest 
         range: ByteRange { offset, len },
         generation,
         class: Class::Demand,
-        job: JobId(1),
+        client: ClientId(1),
         rank: Rank(0),
     }
 }

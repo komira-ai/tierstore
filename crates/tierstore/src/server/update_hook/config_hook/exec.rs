@@ -7,7 +7,7 @@
 //! it only as a taker checks one (`cache_cli.rs`, `read_offer`): its S3 and OCI sockets on the new
 //! file's addresses, its NFS socket on the new file's `nfs.listen` and its control socket at the
 //! new file's path, and the cache lock at the lock file of the new `local_cache.path`; and only a
-//! build node (`[local_cache]` and `[cold_store]`, no `[hot_store]`) is handed an offer at all
+//! cache node (`[local_cache]` and `[cold_store]`, no `[hot_store]`) is handed an offer at all
 //! (`next_image.rs`, `handed_offer`). An offer the new image refuses ends the process, which
 //! launchd starts again on the new file with sockets of its own: a restart, which on a node that
 //! holds a mount leaves the clients' hard mount waiting on the old NFS address. So a change of any
@@ -20,9 +20,9 @@ use std::net::SocketAddr;
 use super::super::HOT_STORE_TABLE;
 use super::super::shape::FS_INTERFACE;
 
-/// The table of a build node's cache, whose `path` holds the cache's lock file.
+/// The table of a cache node's cache, whose `path` holds the cache's lock file.
 const LOCAL_CACHE_TABLE: &str = "local_cache";
-/// The table of the upstream every build node has.
+/// The table of the upstream every cache node has.
 const COLD_STORE_TABLE: &str = "cold_store";
 /// The NFS address of an `fs` interface that leaves `nfs.listen` out: the loader's default
 /// (`DEFAULT_LISTEN` of `treefs/nfs/config.rs`).
@@ -32,8 +32,8 @@ const DEFAULT_NFS_LISTEN: &str = "127.0.0.1:12049";
 /// loaded: what the loader refuses is the binary's `--check-config` to refuse).
 #[derive(Debug, PartialEq, Eq)]
 struct Carried {
-    /// The file is a build node's: the one shape that is handed an offer.
-    build_node: bool,
+    /// The file is a cache node's: the one shape that is handed an offer.
+    cache_node: bool,
     /// `local_cache.path`, as it reads.
     cache_path: Option<String>,
     /// Whether the file has an `fs` interface.
@@ -78,7 +78,7 @@ fn carried(text: &str) -> Option<Carried> {
         text.parse::<SocketAddr>().map_err(|_| text)
     });
     Some(Carried {
-        build_node: has(LOCAL_CACHE_TABLE) && has(COLD_STORE_TABLE) && !has(HOT_STORE_TABLE),
+        cache_node: has(LOCAL_CACHE_TABLE) && has(COLD_STORE_TABLE) && !has(HOT_STORE_TABLE),
         cache_path,
         fs: fs.is_some(),
         nfs_listen,
@@ -94,8 +94,8 @@ pub(super) fn not_carried(serving: &str, staged: &str) -> Vec<&'static str> {
         return vec!["a file that is not TOML"];
     };
     let mut lost = Vec::new();
-    if !(old.build_node && new.build_node) {
-        lost.push("the shape of a build node ([local_cache] and [cold_store], no [hot_store])");
+    if !(old.cache_node && new.cache_node) {
+        lost.push("the shape of a cache node ([local_cache] and [cold_store], no [hot_store])");
     }
     if old.cache_path != new.cache_path {
         lost.push("local_cache.path (the cache lock)");
@@ -112,7 +112,7 @@ pub(super) fn not_carried(serving: &str, staged: &str) -> Vec<&'static str> {
 mod tests {
     use super::not_carried;
 
-    /// A build node with an `fs` interface whose `nfs` params are `nfs` and whose cache is at
+    /// A cache node with an `fs` interface whose `nfs` params are `nfs` and whose cache is at
     /// `cache`.
     fn mac(nfs: &str, cache: &str) -> String {
         format!(
@@ -150,7 +150,7 @@ mod tests {
         let cache = "local_cache.path (the cache lock)";
         let nfs = "the fs interface's nfs.listen (the NFS socket)";
         let fs = "the fs interface (one file has it, the other has none)";
-        let shape = "the shape of a build node ([local_cache] and [cold_store], no [hot_store])";
+        let shape = "the shape of a cache node ([local_cache] and [cold_store], no [hot_store])";
         assert_eq!(not_carried(&base, &mac("", "/d")), [cache]);
         let numbered = base.replace("path = \"/c\"", "path = 5");
         assert_eq!(not_carried(&base, &numbered), [cache]);

@@ -39,13 +39,13 @@ fn settings_with_host(
 /// The settings of a storage-node file.
 ///
 /// # Errors
-/// A [`ConfigError`]: text that is not a file of this format, or is a build node's.
+/// A [`ConfigError`]: text that is not a file of this format, or is a cache node's.
 pub(super) fn from_text(text: &str, per_run: PerRun) -> Result<Cli, ConfigError> {
     match settings_from_text(text, per_run)? {
         Settings::Storage(cli) => Ok(*cli),
         Settings::Cache(_) => {
             let why =
-                "is the file of a build node, which these settings of a storage node cannot hold";
+                "is the file of a cache node, which these settings of a storage node cannot hold";
             Err(invalid("local_cache", why))
         }
         Settings::Combined(_) => {
@@ -64,7 +64,7 @@ impl Cli {
     /// the run at their defaults. Nothing is read of the files it names.
     ///
     /// # Errors
-    /// The refusal of a file that is not one of this format, or is the file of a build node.
+    /// The refusal of a file that is not one of this format, or is the file of a cache node.
     pub fn from_config_text(text: &str) -> Result<Self, ConfigError> {
         from_text(text, PerRun::default())
     }

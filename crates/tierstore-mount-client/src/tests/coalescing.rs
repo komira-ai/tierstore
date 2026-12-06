@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::engine::WaitOutcome;
-use tierstore_fetch_api::ids::{ByteRange, JobId};
+use tierstore_fetch_api::ids::{ByteRange, ClientId};
 
 use crate::tests::common::{MIB, PACKS, ServerSide, pack_id, run, spec, stats_until};
 
@@ -42,13 +42,13 @@ fn concurrent_reads_of_one_window_share_one_wait() {
 
     // The first read is of cell 0 in a file that runs to the pack's end: its wait covers the
     // whole window.
-    let first = pack.wait(bytes(0, 10), PACKS[0].1, JobId(1));
+    let first = pack.wait(bytes(0, 10), PACKS[0].1, ClientId(1));
     side.parked(0, 1);
     let readers: Vec<_> = (1..8u64)
         .map(|c| {
             let pack = Arc::clone(&pack);
             std::thread::spawn(move || {
-                pack.wait(bytes(c * MIB + 5, 100), (c + 1) * MIB, JobId(c + 1))
+                pack.wait(bytes(c * MIB + 5, 100), (c + 1) * MIB, ClientId(c + 1))
                     .wait()
             })
         })
@@ -57,8 +57,8 @@ fn concurrent_reads_of_one_window_share_one_wait() {
     assert_eq!(stats.waits_sent, 1);
     assert_eq!(stats.windows_outstanding, 1);
     assert_eq!(waits(&side, 0), vec![bytes(0, 8 * MIB)]);
-    // The wait carries the job of the read that started it.
-    assert_eq!(side.engine.waits()[0].2, JobId(1));
+    // The wait carries the client of the read that started it.
+    assert_eq!(side.engine.waits()[0].2, ClientId(1));
 
     assert_eq!(side.engine.complete(&pack_id(0), WaitOutcome::Ready), 1);
     assert_eq!(first.wait(), Ok(WaitOutcome::Ready));
@@ -78,7 +78,7 @@ fn a_read_across_windows_waits_once_per_window_and_a_second_read_joins_them() {
     side.engine.park(pack_id(0));
 
     // Cells 6 to 17: windows 0, 1 and 2; the span runs to the pack's end.
-    let a = pack.wait(bytes(6 * MIB, 12 * MIB), PACKS[0].1, JobId(1));
+    let a = pack.wait(bytes(6 * MIB, 12 * MIB), PACKS[0].1, ClientId(1));
     side.parked(0, 3);
     assert_eq!(
         waits(&side, 0),
@@ -89,7 +89,7 @@ fn a_read_across_windows_waits_once_per_window_and_a_second_read_joins_them() {
         ]
     );
     // Cells 7 to 16 are inside the three outstanding waits.
-    let b = pack.wait(bytes(7 * MIB, 10 * MIB), 17 * MIB, JobId(2));
+    let b = pack.wait(bytes(7 * MIB, 10 * MIB), 17 * MIB, ClientId(2));
     let stats = stats_until(&client, |s| s.wait_parts_joined == 3);
     assert_eq!(stats.waits_sent, 3);
     assert_eq!(stats.windows_outstanding, 3);
@@ -108,10 +108,10 @@ fn a_read_outside_the_outstanding_wait_is_sent_only_after_it_ends() {
     side.engine.park(pack_id(0));
 
     // A file of cell 5 alone: its wait covers cell 5.
-    let a = pack.wait(bytes(5 * MIB, 10), 6 * MIB, JobId(1));
+    let a = pack.wait(bytes(5 * MIB, 10), 6 * MIB, ClientId(1));
     side.parked(0, 1);
     // Cell 2 is in window 0 but not in the outstanding wait: queued, not sent.
-    let mut b = pack.wait(bytes(2 * MIB, 10), 3 * MIB, JobId(2));
+    let mut b = pack.wait(bytes(2 * MIB, 10), 3 * MIB, ClientId(2));
     let stats = stats_until(&client, |s| s.wait_parts_queued == 1);
     assert_eq!(stats.waits_sent, 1);
     assert_eq!(waits(&side, 0), vec![bytes(5 * MIB, MIB)]);
@@ -137,9 +137,9 @@ fn a_queued_read_whose_cells_became_present_is_answered_with_no_request() {
     let pack = client.open(spec(0)).wait().unwrap();
     side.engine.park(pack_id(0));
 
-    let a = pack.wait(bytes(5 * MIB, 10), 6 * MIB, JobId(1));
+    let a = pack.wait(bytes(5 * MIB, 10), 6 * MIB, ClientId(1));
     side.parked(0, 1);
-    let b = pack.wait(bytes(3 * MIB, 10), 4 * MIB, JobId(2));
+    let b = pack.wait(bytes(3 * MIB, 10), 4 * MIB, ClientId(2));
     stats_until(&client, |s| s.wait_parts_queued == 1);
     // Cell 3 is fetched by another reader's fill meanwhile.
     side.publish(0, run(3, 1));
@@ -162,20 +162,21 @@ fn reads_of_present_cells_empty_reads_and_reads_past_the_end_send_nothing() {
 
     // Every cell of the pack, the short last one included.
     assert_eq!(
-        pack.wait(bytes(0, PACKS[1].1), PACKS[1].1, JobId(1)).wait(),
-        Ok(WaitOutcome::Ready)
-    );
-    assert_eq!(
-        pack.wait(bytes(10, 0), PACKS[1].1, JobId(1)).wait(),
-        Ok(WaitOutcome::Ready)
-    );
-    assert_eq!(
-        pack.wait(bytes(PACKS[1].1, 10), PACKS[1].1, JobId(1))
+        pack.wait(bytes(0, PACKS[1].1), PACKS[1].1, ClientId(1))
             .wait(),
         Ok(WaitOutcome::Ready)
     );
     assert_eq!(
-        pack.wait(bytes(u64::MAX - 1, 10), u64::MAX, JobId(1))
+        pack.wait(bytes(10, 0), PACKS[1].1, ClientId(1)).wait(),
+        Ok(WaitOutcome::Ready)
+    );
+    assert_eq!(
+        pack.wait(bytes(PACKS[1].1, 10), PACKS[1].1, ClientId(1))
+            .wait(),
+        Ok(WaitOutcome::Ready)
+    );
+    assert_eq!(
+        pack.wait(bytes(u64::MAX - 1, 10), u64::MAX, ClientId(1))
             .wait(),
         Ok(WaitOutcome::Ready)
     );

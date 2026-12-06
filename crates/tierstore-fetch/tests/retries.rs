@@ -35,7 +35,7 @@ use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::clock::{Clock, ManualClock};
 use tierstore_fetch_api::engine::{Engine, WaitOutcome};
 use tierstore_fetch_api::fake::MemEntryStore;
-use tierstore_fetch_api::ids::{ByteRange, Class, JobId, PackKey};
+use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, PackKey};
 use tierstore_fetch_api::upstream::{
     DeviceRef, DriveSignals, DriveState, GetRequest, Located, PartResponse, Report, Source,
     SourceKind, Upstream, UpstreamError,
@@ -104,7 +104,7 @@ fn single(rig: &Rig, pack: &Pack) {
 }
 
 async fn wait_all(rig: &Rig, pack: &Pack) -> WaitOutcome {
-    rig.engine.wait(&pack.spec, pack.all(), JobId(1)).await
+    rig.engine.wait(&pack.spec, pack.all(), ClientId(1)).await
 }
 
 /// Every cell of `pack` present with its bytes.

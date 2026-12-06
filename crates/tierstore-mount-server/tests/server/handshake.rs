@@ -13,7 +13,7 @@ use std::os::fd::AsFd;
 use std::sync::atomic::Ordering;
 
 use crate::common::{Fixture, MountProc, sealed_memfd};
-use tierstore_fetch_api::ids::{ByteRange, Class, HolderId, JobId, Rank};
+use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, HolderId, Rank};
 use tierstore_fetch_api::wire::{Message, PackHandle, RefusalCode};
 
 fn refused(code: RefusalCode) -> Message {
@@ -188,7 +188,7 @@ async fn requests_before_a_handshake_are_refused() {
             Message::Wait {
                 pack: PackHandle(1),
                 range: ByteRange { offset: 0, len: 1 },
-                job: JobId(1),
+                client: ClientId(1),
             },
             RefusalCode::UnknownHandle,
         ),
@@ -197,7 +197,7 @@ async fn requests_before_a_handshake_are_refused() {
                 pack: PackHandle(1),
                 runs: vec![],
                 class: Class::Demand,
-                job: JobId(1),
+                client: ClientId(1),
                 rank: Rank(0),
             },
             RefusalCode::UnknownHandle,

@@ -21,7 +21,7 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use bytes::Bytes;
 use futures::{StreamExt, poll};
-use tierstore_fetch_api::ids::{ByteRange, Class, JobId, PackKey, Rank};
+use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
     DeviceRef, DriveSignals, DriveState, GetRequest, Located, Location, PartResponse, Report,
     Source, SourceKind, Upstream, UpstreamError,
@@ -94,7 +94,7 @@ fn request_from(device: DeviceRef, offset: u64, len: u64) -> GetRequest {
         range: ByteRange { offset, len },
         generation: gen1(),
         class: Class::Demand,
-        job: JobId(1),
+        client: ClientId(1),
         rank: Rank(0),
     }
 }

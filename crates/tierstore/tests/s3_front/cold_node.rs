@@ -71,7 +71,7 @@ async fn a_node_over_the_cold_tier_puts_reads_deletes_and_exits_0_on_sigterm() {
 
 /// Asserts that `--check-config` of a good file prints nothing and exits 0, and that a file whose
 /// request timeout is zero is refused naming the key and not a flag, with nothing on stdout and
-/// with status 2, by `--check-config` and by a start alike, as a storage node's and a build node's
+/// with status 2, by `--check-config` and by a start alike, as a storage node's and a cache node's
 /// start refuse it.
 #[test]
 fn a_cold_file_that_cannot_run_exits_2_with_keys_not_flags() {

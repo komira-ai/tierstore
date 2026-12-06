@@ -28,7 +28,7 @@
 //!   second one every retry backs off, so a copy that keeps refusing is not asked in a tight loop.
 //! - **Hedge:** only for `demand`, when no first byte came within the hedge trigger and the rules
 //!   of [`crate::route`] allow it, with `hedge_permits` (one) hedge in flight per engine, which is
-//!   one per build node.
+//!   one per cache node.
 //! - **Verification failure:** the cell is refetched once, at `demand`, from the alternative
 //!   source; a second failure marks it `bad` for `bad_cell_ms`. The serving node is told
 //!   (`x-ts-report: bitrot`) each time.
@@ -42,7 +42,7 @@ use futures::future::OptionFuture;
 use futures::stream;
 use tierstore_fetch_api::budget::Permit;
 use tierstore_fetch_api::entry::{ClaimedCell, Entry};
-use tierstore_fetch_api::ids::{ByteRange, Class, JobId, Rank};
+use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, Rank};
 use tierstore_fetch_api::upstream::{Report, Source, SourceKind};
 use tierstore_fetch_api::verify::Verdict;
 use tierstore_format::ids::Generation;
@@ -86,7 +86,7 @@ struct Op {
     /// The fill's pinned generation when the item was claimed: the `If-Match` of every part.
     generation: Generation,
     class: Class,
-    job: JobId,
+    client: ClientId,
     rank: Rank,
     tokens: BTreeMap<u32, ClaimedCell>,
     running: BTreeMap<u32, Running>,
@@ -152,7 +152,7 @@ pub(crate) async fn run(
         life: d.life,
         generation,
         class: d.class,
-        job: d.job,
+        client: d.client,
         rank: d.rank,
         tokens,
         running: BTreeMap::new(),
@@ -249,7 +249,7 @@ impl Op {
             generation: self.generation,
             kind,
             class,
-            job: self.job,
+            client: self.client,
             rank: self.rank,
             permit,
             tx: self.tx.clone(),

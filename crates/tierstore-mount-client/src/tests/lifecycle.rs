@@ -13,7 +13,7 @@ use crate::{ClientError, Config, OpenSpec, PackClient, SocketPath, TokioTimer};
 use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::entry::Entry;
 use tierstore_fetch_api::ids::{
-    ByteRange, Class, HolderId, JobId, PackId, PackKey, PackRoot, Rank, TreeRef,
+    ByteRange, Class, ClientId, HolderId, PackId, PackKey, PackRoot, Rank, TreeRef,
 };
 use tierstore_fetch_api::list::PackRecord;
 use tierstore_testkit::dir::TestDir;
@@ -115,7 +115,7 @@ fn release_ends_the_holder_and_every_later_request() {
     assert_eq!(server.holders_live(), 0);
     assert_eq!(side.entry(1).holders(), 0);
     assert_eq!(
-        pack.wait(bytes(0, 1), PACKS[1].1, JobId(1)).wait(),
+        pack.wait(bytes(0, 1), PACKS[1].1, ClientId(1)).wait(),
         Err(ClientError::Released)
     );
     assert_eq!(
@@ -130,18 +130,19 @@ fn dropping_the_client_hangs_up_its_lifeline_and_stops_its_tickets() {
     let client = side.client(1, &ManualClock::new());
     let pack = client.open(spec(0)).wait().unwrap();
     side.engine.park(pack_id(0));
-    let outstanding = pack.wait(bytes(0, 1), PACKS[0].1, JobId(1));
+    let outstanding = pack.wait(bytes(0, 1), PACKS[0].1, ClientId(1));
     side.parked(0, 1);
     drop(client);
     let server = side.wait_for(|s| s.holders_hung_up == 1);
     assert_eq!(server.holders_live(), 0);
     assert_eq!(outstanding.wait(), Err(ClientError::Stopped));
     assert_eq!(
-        pack.wait(bytes(10 * MIB, 1), PACKS[0].1, JobId(1)).wait(),
+        pack.wait(bytes(10 * MIB, 1), PACKS[0].1, ClientId(1))
+            .wait(),
         Err(ClientError::Stopped)
     );
     // A hint to a stopped client goes nowhere.
-    pack.ensure(&[], Class::Demand, JobId(1), Rank(0));
+    pack.ensure(&[], Class::Demand, ClientId(1), Rank(0));
     assert_eq!(side.entry(0).holders(), 0);
 }
 
