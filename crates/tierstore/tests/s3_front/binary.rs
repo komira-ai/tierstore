@@ -291,8 +291,8 @@ fn capabilities_prints_the_names_one_to_a_line_and_exits_0() {
 
 /// Asserts that `--capabilities` prints exactly `handover-v1`, `handoff-socket-v1`,
 /// `handoff-cache-v1`, `handoff-state-dir-v1` and then, on Linux,
-/// `handoff-service-v1` (a build node with an `fs` interface hands its mount over with its
-/// sockets) or, on macOS, `handoff-exec-v1` (a build node hands over to its next image on SIGUSR2),
+/// `handoff-service-v1` (a cache node with an `fs` interface hands its mount over with its
+/// sockets) or, on macOS, `handoff-exec-v1` (a cache node hands over to its next image on SIGUSR2),
 /// each with a newline, exits 0 and says nothing on stderr. The hook reads these words to hand a
 /// node over instead of restarting it: the store, a node with `[local_cache]`, a node that leaves
 /// the socket out, a node with a mount. Catches a word left out (an update that
@@ -382,7 +382,7 @@ fn a_drain_part_given_twice_is_refused_by_the_binary() {
     assert_eq!(run(&flag_only), (0, String::new(), String::new()));
 }
 
-/// The file of a build node and of a storage node with a cache, as `--check-config` reads them,
+/// The file of a cache node and of a storage node with a cache, as `--check-config` reads them,
 /// each with `server_extra` lines in `[server]`: the S3 tiers are named, never called.
 fn handoff_files(files: &Files, server_extra: &str) -> [(&'static str, String); 2] {
     let dir = files.key.parent().unwrap().to_path_buf();
@@ -455,13 +455,13 @@ cache  = true
 }
 
 /// Asserts (T29) that `--config <file> --check-config` of this build exits 0 with nothing printed
-/// for a build node and for a storage node with `[local_cache]`, each with an absolute
+/// for a cache node and for a storage node with `[local_cache]`, each with an absolute
 /// `server.handoff_socket` and a `server.handoff_wait`, and that it creates neither the socket nor
 /// the cache. This is the answer the update hook's `prepare` reads from the staged release; the
 /// previous release that refuses the same file is modelled by the hook's fake, as no older
 /// binary is at hand offline.
 #[test]
-fn check_config_accepts_the_handoff_keys_of_a_build_node_and_a_combined_node() {
+fn check_config_accepts_the_handoff_keys_of_a_cache_node_and_a_combined_node() {
     let files = Files::new("bin-check-handoff-good");
     // The path of a Unix socket is short (103 bytes at most on macOS, 107 on Linux): its
     // directory is the one `socket_dir` chooses, where the path is short enough to bind.
@@ -479,7 +479,7 @@ fn check_config_accepts_the_handoff_keys_of_a_build_node_and_a_combined_node() {
     assert!(!files.key.with_file_name("cache").exists());
 }
 
-/// Asserts (T29) that `--check-config` of a build node and of a storage node with `[local_cache]`
+/// Asserts (T29) that `--check-config` of a cache node and of a storage node with `[local_cache]`
 /// whose `server.handoff_socket` is not an absolute path exits 2, prints nothing on stdout and
 /// names `server.handoff_socket` on stderr. Catches a check that passes a file whose start would
 /// refuse.

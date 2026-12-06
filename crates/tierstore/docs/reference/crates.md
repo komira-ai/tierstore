@@ -11,8 +11,6 @@ coverage_gate["coverage-gate"]
 fsbench["fsbench"]
 objstore_conformance["objstore-conformance"]
 objstore_s3["objstore-s3"]
-readbench["readbench"]
-storebench["storebench"]
 tierstore["tierstore"]
 tierstore_blackbox["tierstore-blackbox"]
 tierstore_budget["tierstore-budget"]
@@ -32,6 +30,8 @@ tierstore_metrics["tierstore-metrics"]
 tierstore_model["tierstore-model"]
 tierstore_mount_client["tierstore-mount-client"]
 tierstore_mount_server["tierstore-mount-server"]
+tierstore_node["tierstore-node"]
+tierstore_outbox_index["tierstore-outbox-index"]
 tierstore_plan["tierstore-plan"]
 tierstore_store_api["tierstore-store-api"]
 tierstore_testkit["tierstore-testkit"]
@@ -41,16 +41,6 @@ tsfuse["tsfuse"]
 xtask["xtask"]
 fsbench --> tsfuse
 objstore_conformance --> objstore_s3
-readbench --> tierstore
-readbench --> tierstore_budget
-readbench --> tierstore_entry
-readbench --> tierstore_fetch
-readbench --> tierstore_fetch_api
-readbench --> tierstore_format
-readbench --> tierstore_hashpool
-readbench --> tierstore_list
-readbench --> tierstore_plan
-storebench --> objstore_s3
 tierstore --> objstore_s3
 tierstore --> tierstore_budget
 tierstore --> tierstore_entry
@@ -102,6 +92,7 @@ tierstore_metrics --> tierstore_store_api
 tierstore_metrics --> tsfuse
 tierstore_mount_client --> tierstore_fetch_api
 tierstore_mount_server --> tierstore_fetch_api
+tierstore_node --> tierstore
 tierstore_plan --> tierstore_fetch_api
 tierstore_store_api --> tierstore_fetch_api
 tierstore_store_api --> tierstore_format
@@ -162,27 +153,7 @@ A library in `crates/objstore-s3`.
 
 - Depends on: none
 - Its tests also depend on: `tierstore-testkit`
-- Used by: `objstore-conformance`, `storebench`, `tierstore`, `tierstore-blackbox`, `tierstore-measure`
-
-## readbench
-
-`readbench`: the farm validation of tierstore's read path (`docs/design/fetch-cache-serve.md`, row T10b of section 18; the results are in `docs/measurements/2026-11-t10b.md`).
-
-A library and binary in `crates/readbench`.
-
-- Depends on: `tierstore`, `tierstore-budget`, `tierstore-entry`, `tierstore-fetch`, `tierstore-fetch-api`, `tierstore-format`, `tierstore-hashpool`, `tierstore-list`, `tierstore-plan`
-- Its tests also depend on: `tierstore-testkit`
-- Used by: none
-
-## storebench
-
-`storebench`: the measurements of the storage-tier design that need no tier code (design `docs/design/fetch-cache-serve.md`, section 16 C, task T0-F-a).
-
-A library and binary in `crates/storebench`.
-
-- Depends on: `objstore-s3`
-- Its tests also depend on: `tierstore-testkit`
-- Used by: none
+- Used by: `objstore-conformance`, `tierstore`, `tierstore-blackbox`, `tierstore-measure`
 
 ## tierstore
 
@@ -192,7 +163,7 @@ A library and binary in `crates/tierstore`.
 
 - Depends on: `objstore-s3`, `tierstore-budget`, `tierstore-entry`, `tierstore-evict`, `tierstore-fetch`, `tierstore-fetch-api`, `tierstore-format`, `tierstore-hashpool`, `tierstore-journal`, `tierstore-list`, `tierstore-metrics`, `tierstore-mount-client`, `tierstore-mount-server`, `tierstore-plan`, `tierstore-tree`, `tierstore-trees-api`, `tsfuse`
 - Its tests also depend on: `objstore-conformance`, `tierstore-testkit`
-- Used by: `readbench`, `tierstore-blackbox`, `tierstore-docgen`
+- Used by: `tierstore-blackbox`, `tierstore-docgen`, `tierstore-node`
 
 ## tierstore-blackbox
 
@@ -206,13 +177,13 @@ A library and binary in `crates/tierstore-blackbox`.
 
 ## tierstore-budget
 
-The budget of a build node (`docs/design/fetch-cache-serve.md`, 4.3), the implementation of the frozen `tierstore_fetch_api::budget::Budget` (section 18, row T4).
+The budget of a cache node (`docs/design/fetch-cache-serve.md`, 4.3), the implementation of the frozen `tierstore_fetch_api::budget::Budget` (section 18, row T4).
 
 A library in `crates/tierstore-budget`.
 
 - Depends on: `tierstore-fetch`, `tierstore-fetch-api`, `tierstore-format`, `tierstore-metrics`
 - Its tests also depend on: none
-- Used by: `readbench`, `tierstore`
+- Used by: `tierstore`
 
 ## tierstore-docgen
 
@@ -232,7 +203,7 @@ A library in `crates/tierstore-entry`.
 
 - Depends on: `tierstore-fetch-api`, `tierstore-journal`
 - Its tests also depend on: `tierstore-format`, `tierstore-harness`, `tierstore-testkit`
-- Used by: `readbench`, `tierstore`, `tierstore-tree`
+- Used by: `tierstore`, `tierstore-tree`
 
 ## tierstore-evict
 
@@ -246,23 +217,23 @@ A library in `crates/tierstore-evict`.
 
 ## tierstore-fetch
 
-The fetch engine of a build node (`docs/design/fetch-cache-serve.md`, section 4), the implementation of the frozen `tierstore_fetch_api::engine::Engine` (section 18, row T3).
+The fetch engine of a cache node (`docs/design/fetch-cache-serve.md`, section 4), the implementation of the frozen `tierstore_fetch_api::engine::Engine` (section 18, row T3).
 
 A library in `crates/tierstore-fetch`.
 
 - Depends on: `tierstore-fetch-api`, `tierstore-format`, `tierstore-metrics`
 - Its tests also depend on: none
-- Used by: `readbench`, `tierstore`, `tierstore-budget`
+- Used by: `tierstore`, `tierstore-budget`
 
 ## tierstore-fetch-api
 
-The interfaces of the read path on a build node, as sections 2 to 9 of `docs/design/fetch-cache-serve.md` (revision 7) state them, frozen by the interface-freeze change (section 18, row T-I), with in-tree fakes so every task of section 18 can run against them before the real implementations land.
+The interfaces of the read path on a cache node, as sections 2 to 9 of `docs/design/fetch-cache-serve.md` (revision 7) state them, frozen by the interface-freeze change (section 18, row T-I), with in-tree fakes so every task of section 18 can run against them before the real implementations land.
 
 A library in `crates/tierstore-fetch-api`.
 
 - Depends on: `tierstore-format`
 - Its tests also depend on: none
-- Used by: `readbench`, `tierstore`, `tierstore-budget`, `tierstore-entry`, `tierstore-evict`, `tierstore-fetch`, `tierstore-harness`, `tierstore-hashpool`, `tierstore-journal`, `tierstore-list`, `tierstore-metrics`, `tierstore-mount-client`, `tierstore-mount-server`, `tierstore-plan`, `tierstore-store-api`, `tierstore-tree`
+- Used by: `tierstore`, `tierstore-budget`, `tierstore-entry`, `tierstore-evict`, `tierstore-fetch`, `tierstore-harness`, `tierstore-hashpool`, `tierstore-journal`, `tierstore-list`, `tierstore-metrics`, `tierstore-mount-client`, `tierstore-mount-server`, `tierstore-plan`, `tierstore-store-api`, `tierstore-tree`
 
 ## tierstore-format
 
@@ -272,7 +243,7 @@ A library in `crates/tierstore-format`.
 
 - Depends on: none
 - Its tests also depend on: none
-- Used by: `readbench`, `tierstore`, `tierstore-budget`, `tierstore-fetch`, `tierstore-fetch-api`, `tierstore-harness`, `tierstore-index`, `tierstore-journal`, `tierstore-metrics`, `tierstore-store-api`
+- Used by: `tierstore`, `tierstore-budget`, `tierstore-fetch`, `tierstore-fetch-api`, `tierstore-harness`, `tierstore-index`, `tierstore-journal`, `tierstore-metrics`, `tierstore-store-api`
 
 ## tierstore-harness
 
@@ -286,13 +257,13 @@ A library in `crates/tierstore-harness`.
 
 ## tierstore-hashpool
 
-The hash pool of the read path on a build node (`docs/design/fetch-cache-serve.md`, 3.3 and 4.7; task T2 of section 18): the implementation of `Verifier` that every fill and every `recheck` cell is verified by.
+The hash pool of the read path on a cache node (`docs/design/fetch-cache-serve.md`, 3.3 and 4.7; task T2 of section 18): the implementation of `Verifier` that every fill and every `recheck` cell is verified by.
 
 A library in `crates/tierstore-hashpool`.
 
 - Depends on: `tierstore-fetch-api`
 - Its tests also depend on: none
-- Used by: `readbench`, `tierstore`
+- Used by: `tierstore`
 
 ## tierstore-index
 
@@ -322,7 +293,7 @@ A library in `crates/tierstore-list`.
 
 - Depends on: `tierstore-fetch-api`
 - Its tests also depend on: `tierstore`, `tierstore-testkit`
-- Used by: `readbench`, `tierstore`, `tierstore-blackbox`, `tierstore-tree`
+- Used by: `tierstore`, `tierstore-blackbox`, `tierstore-tree`
 
 ## tierstore-measure
 
@@ -374,6 +345,26 @@ A library in `crates/tierstore-mount-server`.
 - Its tests also depend on: `tierstore-testkit`
 - Used by: `tierstore`, `tierstore-tree`
 
+## tierstore-node
+
+The `tierstore` node with the `server` feature on (Cargo.toml says why this crate exists): forwards to the entry point of `crates/tierstore`, with its global allocator (`tierstore::server::heap`).
+
+A binary in `crates/tierstore-node`.
+
+- Depends on: `tierstore`
+- Its tests also depend on: none
+- Used by: none
+
+## tierstore-outbox-index
+
+The write-behind outbox's index (`docs/design/ack-levels.md`, sections 6.3 and 7.3; slice 2 of section 16): the outbox's records that have not passed, in memory and ordered by key, with tombstones, the `max_records` bound, and which lane files are freed and which are compacted.
+
+A library in `crates/tierstore-outbox-index`.
+
+- Depends on: none
+- Its tests also depend on: none
+- Used by: none
+
 ## tierstore-plan
 
 The Prepare planner of the read path (`docs/design/fetch-cache-serve.md`, section 6; section 18 row T7): a pure function of a tree list and the byte ranges a job needs, with no learned or recorded input (6.1). It says which cells of which packs Prepare ensures, at what rank, so that the fetch engine (section 4) reads them as few streams as the drives serve best.
@@ -382,7 +373,7 @@ A library in `crates/tierstore-plan`.
 
 - Depends on: `tierstore-fetch-api`
 - Its tests also depend on: `tierstore-format`
-- Used by: `readbench`, `tierstore`
+- Used by: `tierstore`
 
 ## tierstore-store-api
 
@@ -416,7 +407,7 @@ A library in `crates/tierstore-tree`.
 
 ## tierstore-trees-api
 
-The wire contract of the jobscheduler mount provider that tierstore serves on a Unix socket: `provider`, `proto/jobscheduler/provider/v1/provider.proto`, package `jobscheduler.provider.v1`.
+The wire contract of the mount provider that tierstore serves on a Unix socket: `provider`, `proto/tierstore/mount/v1/mount.proto`, package `tierstore.mount.v1`.
 
 A library in `crates/tierstore-trees-api`.
 

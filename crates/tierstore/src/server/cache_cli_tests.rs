@@ -1,4 +1,4 @@
-//! The start of a build node: what it serves, and the refusals of its start.
+//! The start of a cache node: what it serves, and the refusals of its start.
 
 use std::fs::Permissions;
 use std::net::SocketAddr;
@@ -63,7 +63,7 @@ impl Node {
         self.dir.path().join("cache")
     }
 
-    /// The file of a build node with this extra text in `[server]`, and `local` in `[local_cache]`.
+    /// The file of a cache node with this extra text in `[server]`, and `local` in `[local_cache]`.
     pub(super) fn text(&self, server: &str, local: &str) -> String {
         format!(
             r#"
@@ -197,11 +197,12 @@ where
     drained
 }
 
-/// Asserts that a build node serves what its upstream holds and reads it from the upstream once;
-/// refuses a write with the upstream untouched; shows its counters on `/metricz`, and `/readyz`;
+/// Asserts that a cache node serves what its upstream holds and reads it from the upstream once;
+/// refuses a write with the upstream untouched; shows its counters and the gauges of its blocking
+/// calls on `/metricz`, and `/readyz`;
 /// keeps the object in its directory; and drains with nothing cut.
 #[tokio::test]
-async fn a_build_node_serves_the_upstream_through_its_cache() {
+async fn a_cache_node_serves_the_upstream_through_its_cache() {
     let node = Node::new("tscache-cli-serve");
     let settings = node.settings("", "scrub_rate = \"1MiB/s\"");
     let memory = Arc::new(MemoryBackend::new());
@@ -240,6 +241,10 @@ async fn a_build_node_serves_the_upstream_through_its_cache() {
         assert!(text.contains(other), "{text}");
         assert!(text.contains("tierstore_cache_hits_total 1\n"), "{text}");
         assert!(text.contains("tierstore_cache_fills_total 1\n"), "{text}");
+        assert!(
+            text.contains("\n# TYPE tierstore_blocking_threads_limit gauge\n"),
+            "{text}"
+        );
     };
     let drained = serving(&settings, upstream, disk, work).await.unwrap();
     assert_eq!(drained, Drained { abandoned: 0 });
@@ -287,7 +292,7 @@ async fn run_cache_opens_the_upstream_the_file_names() {
 /// that fails the check of the layout (3). An upstream that does not answer is no refusal of the
 /// start: it is the error of the first request that meets it.
 #[tokio::test]
-async fn a_build_node_that_cannot_start_exits_with_the_status_of_the_reason() {
+async fn a_cache_node_that_cannot_start_exits_with_the_status_of_the_reason() {
     let node = Node::new("tscache-cli-refused");
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
     let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
@@ -500,7 +505,7 @@ impl Backend for ReadOnly {
     }
 }
 
-/// Asserts that a build node over an upstream with a call counter makes no call of it while it
+/// Asserts that a cache node over an upstream with a call counter makes no call of it while it
 /// starts and stops, whether or not it writes through: nothing is probed, not by a self-test
 /// (which wrote under `_tiering/`) and not by a HEAD of a probe key. An upstream that refuses
 /// every write, as a read-only key does, starts a write-through node too, since nothing asks it to
@@ -575,12 +580,12 @@ async fn a_write_through_node_takes_a_put_and_a_read_cache_refuses_it() {
     }
 }
 
-/// Asserts what `--check-config` finds in the settings of a build node: a file that is whole
+/// Asserts what `--check-config` finds in the settings of a cache node: a file that is whole
 /// passes, a request timeout of zero is refused with the message of a start, and a key file that
 /// is not there is refused (the branch for a cache), and that a budget far over the file system
 /// is not looked at (the start's check of the disk is not made).
 #[test]
-fn check_config_of_a_build_node_refuses_a_zero_timeout_and_a_missing_key_file() {
+fn check_config_of_a_cache_node_refuses_a_zero_timeout_and_a_missing_key_file() {
     let node = Node::new("tscache-cli-check-cache");
     let big = node.text("", "").replace("\"1MiB\"", "\"8TiB\"");
     let whole = settings_from_text(&big, QUICK)
@@ -689,12 +694,12 @@ kind = "memory"
     assert!(why.to_string().contains("tls_key_file"), "{why}");
 }
 
-/// Asserts what `--check-config` finds in the `oci` interface of a build node, as for a storage
+/// Asserts what `--check-config` finds in the `oci` interface of a cache node, as for a storage
 /// node: a plain listener off loopback passes without the warning of a start; a certificate file
 /// that is not there is refused with the reason and status 2; a certificate without its key does
 /// not load; and a prefix outside every keeping policy does not load, naming `params.prefix`.
 #[test]
-fn check_config_of_a_build_node_checks_its_oci_interface() {
+fn check_config_of_a_cache_node_checks_its_oci_interface() {
     let node = Node::new("tscache-cli-check-oci-cache");
     let load = |listen: &str, more: &str| {
         let text = format!("{}{}", node.text("", ""), oci_interface(listen, more));
@@ -721,10 +726,10 @@ fn check_config_of_a_build_node_checks_its_oci_interface() {
     assert!(unkept.to_string().contains("params.prefix"), "{unkept}");
 }
 
-/// Asserts that a build node whose `oci` certificate is not a certificate is refused at start
+/// Asserts that a cache node whose `oci` certificate is not a certificate is refused at start
 /// with exit status 2, before the cache directory is made, as a storage node's front is.
 #[tokio::test]
-async fn a_build_node_with_a_bad_oci_certificate_is_refused_before_the_cache_opens() {
+async fn a_cache_node_with_a_bad_oci_certificate_is_refused_before_the_cache_opens() {
     let node = Node::new("tscache-cli-oci-cert");
     let key = node.key.display();
     let more = format!(", prefix = \"cas/\", tls_cert_file = \"{key}\", tls_key_file = \"{key}\"");
@@ -747,7 +752,7 @@ async fn a_build_node_with_a_bad_oci_certificate_is_refused_before_the_cache_ope
     assert!(!node.cache_dir().exists());
 }
 
-/// Asserts that an OCI address that is taken stops the start of a build node with an error that
+/// Asserts that an OCI address that is taken stops the start of a cache node with an error that
 /// a restart may mend (exit status 1), and that the S3 listener, which was bound first, is
 /// closed again: its address can be bound by someone else as soon as the start has returned.
 #[tokio::test]
@@ -781,10 +786,10 @@ async fn a_taken_oci_address_stops_the_start_and_closes_the_s3_listener() {
     assert!(again.is_ok(), "the S3 address is still held");
 }
 
-/// Asserts that a build node serves its S3 port on 127.0.0.1 as well as on the configured
+/// Asserts that a cache node serves its S3 port on 127.0.0.1 as well as on the configured
 /// address, and answers `/readyz` on both, with the configured address first in `ready`.
 #[tokio::test]
-async fn a_build_node_also_serves_the_s3_port_on_loopback() {
+async fn a_cache_node_also_serves_the_s3_port_on_loopback() {
     let node = Node::new("tscache-cli-loopback");
     let free = std::net::TcpListener::bind((beside_loopback(), 0)).unwrap();
     let configured = free.local_addr().unwrap();
@@ -810,7 +815,7 @@ async fn a_build_node_also_serves_the_s3_port_on_loopback() {
 /// Asserts that a loopback port in use stops the start with an error that says loopback and the
 /// port, and that the configured address, bound first, is released again.
 #[tokio::test]
-async fn a_taken_loopback_port_stops_the_start_of_a_build_node() {
+async fn a_taken_loopback_port_stops_the_start_of_a_cache_node() {
     let node = Node::new("tscache-cli-loopback-taken");
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();

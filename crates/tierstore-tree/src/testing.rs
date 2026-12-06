@@ -19,7 +19,7 @@ use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::engine::WaitOutcome;
 use tierstore_fetch_api::entry::{ClaimedCell, Entry as _, EntryError, EvictStep, HolderCounters};
 use tierstore_fetch_api::fake::FakeEngine;
-use tierstore_fetch_api::ids::{CellRun, HolderId, JobId, PackId, TreeRef};
+use tierstore_fetch_api::ids::{CellRun, ClientId, HolderId, PackId, TreeRef};
 use tierstore_fetch_api::list::ListL2;
 use tierstore_list::TreeListL2;
 use tierstore_mount_client::{Config, Connector, PackClient};
@@ -32,8 +32,8 @@ use tokio::runtime::Runtime;
 
 use crate::{Image, ImageOptions, Tree, TreeConfig};
 
-/// The job of every tree a rig opens.
-pub const JOB: JobId = JobId(7);
+/// The client of every tree a rig opens.
+pub const CLIENT: ClientId = ClientId(7);
 
 /// The reference of the rig's tree.
 #[must_use]
@@ -262,7 +262,7 @@ impl Rig {
         )
     }
 
-    /// The tree, opened for [`JOB`] with every pack open.
+    /// The tree, opened for [`CLIENT`] with every pack open.
     ///
     /// # Panics
     /// If it does not open.
@@ -271,7 +271,7 @@ impl Rig {
         let image = self.image(options);
         let config = TreeConfig {
             tree: tree_ref(),
-            job: JOB,
+            client: CLIENT,
         };
         must(
             "rig tree",

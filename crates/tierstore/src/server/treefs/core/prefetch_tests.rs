@@ -333,3 +333,41 @@ fn a_prefetch_replaced_by_a_detach_and_a_new_attach_stops_and_pins_nothing() {
     assert_eq!(rig.node.pinned_bytes(), SAMPLE_BYTES);
     assert_eq!(rig.node.unpin(MOUNT, &root(&rig)).unwrap(), 4);
 }
+
+/// The value of `family` of the holder `prefetch_threads` of the rigs' mount, in the cache's
+/// `/metricz`.
+fn prefetch_gauge(rig: &Rig, family: &str) -> u64 {
+    let series =
+        format!("tierstore_fs_holder_{family}{{mount=\"{MOUNT}\",holder=\"prefetch_threads\"}} ");
+    rig.node
+        .metrics()
+        .lines()
+        .find_map(|line| line.strip_prefix(&series).map(|n| n.parse().unwrap()))
+        .unwrap_or_else(|| panic!("no sample {series}"))
+}
+
+/// Asserts that with every slot of the prefetch threads taken (a limit of two) an attach that asks
+/// for a prefetch is still answered with its path, starts no thread and fills nothing, and the
+/// refusal is counted on `/metricz` with two held of two; and that once a slot is given back the
+/// next attach with prefetch fills and pins the tree, with the slot given back at the end.
+#[test]
+fn prefetch_threads_stop_at_the_limit_and_the_refused_tree_is_counted() {
+    let rig = Rig::new("tfs-prefetch-limit", sample());
+    rig.core.limit_prefetches(2);
+    let mut slots: Vec<_> = (0..2)
+        .map(|_| rig.core.take_prefetch_slot().unwrap())
+        .collect();
+    let path = rig.core.attach_asking(&root(&rig), RUN, true).unwrap();
+    assert!(path.ends_with(root(&rig)));
+    assert_eq!(rig.core.prefetching(), 0);
+    assert!(blob_fills(&rig).is_empty());
+    assert_eq!(prefetch_gauge(&rig, "held"), 2);
+    assert_eq!(prefetch_gauge(&rig, "limit"), 2);
+    assert_eq!(prefetch_gauge(&rig, "refused_total"), 1);
+    drop(slots.pop());
+    let _ = rig.core.attach_asking(&root(&rig), RUN, true).unwrap();
+    until(|| rig.core.prefetching() == 0 && prefetch_gauge(&rig, "held") == 1);
+    assert_eq!(blob_fills(&rig), sample_blobs());
+    assert_eq!(rig.node.pinned_bytes(), SAMPLE_BYTES);
+    assert_eq!(prefetch_gauge(&rig, "refused_total"), 1);
+}

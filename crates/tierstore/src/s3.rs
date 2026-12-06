@@ -64,10 +64,11 @@
 //!   is deleted; that is right on every store, only less tight. A store that takes the header
 //!   and deletes anyway must have the setting off. A store that answers 404 or 412 for a key
 //!   that is absent is the same to a caller: not the object it read.
-//! - `list` and `list_page` are ListObjectsV2 with `prefix`, a `max-keys` of at most 1000,
-//!   `start-after` on the first request and the `continuation-token` of each answer on the
-//!   next. A page that repeats the token it was sent ends the listing with an
-//!   [`Error::Other`].
+//! - `list`, `list_page` and `list_from` are ListObjectsV2 with `prefix`, a `max-keys` of at
+//!   most 1000, and the `continuation-token` of each answer on the next request; `list_page`
+//!   sends its key as `start-after` on the first, and `list_from` resumes by the store's token
+//!   alone, which a directory bucket needs (`s3/list.rs`). A page that repeats the token it
+//!   was sent ends the listing with an [`Error::Other`].
 //! - `create_upload` is CreateMultipartUpload and gives the upload id of the store.
 //! - `upload_part_with_len` is UploadPart whose body is the chunks of the part as they
 //!   arrive, never collected: the request carries the length as its `Content-Length`, is
@@ -109,13 +110,14 @@
 //!   [`Error::Other`] too, not an empty read.
 //! - A store reads the positions of a `Range` as signed 64-bit numbers, so a range that
 //!   runs past 2^63 - 1 is cut there before it is sent (the object cannot be longer).
-//! - A listing of more than 1000 objects is several requests: `list_page` follows the
-//!   continuation tokens until it has `max_keys` objects or the listing ends, since a page
-//!   shorter than `max_keys` means the last.
+//! - A listing of more than 1000 objects is several requests: `list_page` and `list_from`
+//!   follow the continuation tokens until they have `max_keys` objects or the listing ends.
 //! - The content tag is the `ETag`, without its quotes. S3 makes it the MD5 of the bytes of an object written by
 //!   one PUT, which is what every write of this backend is, so equal bytes have equal tags
 //!   in two buckets of one kind of store. A store that encrypts with keys of its own makes
-//!   the tag from something else: compare tags only between backends of one store.
+//!   the tag from something else: compare tags only between backends of one store. An S3 Express
+//!   One Zone directory bucket (a name that ends in `--x-s3`) makes it at random, 32 hex digits
+//!   that are no MD5: its backend says so ([`Backend::tags_are_md5`] is `false`).
 //! - `modified` of a [`Meta`] is the `Last-Modified` of a HEAD, in whole seconds. That of a
 //!   [`Listed`] is the `LastModified` of the listing, as fine as the store sends it (MinIO
 //!   sends milliseconds), so the two times of one object need not be equal.
@@ -149,22 +151,28 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::future;
 use futures::stream;
-use objstore_s3::s3::{S3Store, StampedObject};
+use objstore_s3::s3::{OpTimes, RequestOp, S3Store};
 use objstore_s3::{
-    BodyStream, KeyError, KeyPrefix, ListToken, ObjectKey, ObjectStore, ObjectStoreError, PageSize,
+    BodyStream, KeyError, KeyPrefix, ObjectKey, ObjectStore, ObjectStoreError, PageSize,
 };
 use tokio::sync::mpsc;
 
 use crate::backend::open_by_head;
 use crate::{
-    Backend, BodyDigests, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer,
-    PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects, Span, StoreCopy, TreeDigest,
-    UploadedPart, UploadsAfter, Window,
+    Backend, BodyDigests, ByteRange, Error, ListCursor, Listed, ListedPage, Meta, OpenUpload,
+    Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects, Span,
+    StoreCopy, TreeDigest, UploadedPart, UploadsAfter, Window,
 };
 
 mod copy;
 mod digested;
+mod errors;
+mod list;
+mod listed;
 mod sha256;
+
+use errors::{map_error, service_code, upload_error};
+use listed::{open_of, part_of};
 
 pub use objstore_s3::Capabilities;
 pub use objstore_s3::s3::{
@@ -180,8 +188,8 @@ const LAST_POSITION: u64 = u64::MAX >> 1;
 /// ([`S3Backend::with_chunks_waiting`]).
 pub(crate) const CHUNKS_WAITING: usize = 1;
 
-/// The codes with which a store refuses a completion for the parts it names.
-const INVALID_PART_CODES: [&str; 3] = ["InvalidPart", "InvalidPartOrder", "EntityTooSmall"];
+/// The end of the name of every S3 Express One Zone directory bucket (`<base>--<zone>--x-s3`).
+const DIRECTORY_BUCKET_SUFFIX: &str = "--x-s3";
 
 /// One bucket of an S3-compatible store, as a [`Backend`].
 #[derive(Debug)]
@@ -193,6 +201,8 @@ pub struct S3Backend {
     conditional_delete: bool,
     /// How many chunks of a part wait for the request that sends them to take them.
     chunks_waiting: usize,
+    /// Whether the bucket is an S3 Express One Zone directory bucket, whose tags are no MD5s.
+    directory: bool,
 }
 
 impl S3Backend {
@@ -232,10 +242,12 @@ impl S3Backend {
             conditional_put: true,
             object_lock: false,
         };
+        let directory = config.bucket.ends_with(DIRECTORY_BUCKET_SUFFIX);
         Ok(Self {
             store: S3Store::new_rotating(config, tuning, also)?,
             conditional_delete: false,
             chunks_waiting: CHUNKS_WAITING,
+            directory,
         })
     }
 
@@ -328,36 +340,6 @@ impl S3Backend {
         }
         Ok((stream::empty().boxed(), Some(head.etag)))
     }
-
-    /// At most `limit` of the objects under `prefix` that sort after `start_after`, in key
-    /// order, asking for a page of the client at a time.
-    async fn listed(
-        &self,
-        prefix: &str,
-        start_after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<Listed>, Error> {
-        let under = KeyPrefix::new(prefix).map_err(|_| Error::InvalidKey(prefix.to_owned()))?;
-        let after = start_after.map(object_key).transpose()?;
-        let mut after = after.map(|key| ListToken::after(&key));
-        let mut listed = Vec::new();
-        while listed.len() < limit {
-            let room = limit - listed.len();
-            let size = u16::try_from(room).ok().and_then(PageSize::new);
-            let size = size.unwrap_or(PageSize::MAX);
-            let page = self.store.list_stamped(&under, after.as_ref(), size);
-            let page = page.await.map_err(|e| map_error(e, prefix))?;
-            listed.extend(page.objects.into_iter().map(listed_of));
-            let Some(next) = page.next else { break };
-            if after.as_ref() == Some(&next) {
-                let why = format!("{prefix:?} listing stalled: the token did not change");
-                return Err(Error::Other(why));
-            }
-            after = Some(next);
-        }
-        listed.truncate(limit);
-        Ok(listed)
-    }
 }
 
 /// The range as the client names it, cut where a store reads positions as signed 64-bit numbers,
@@ -376,95 +358,6 @@ fn object_key(key: &str) -> Result<ObjectKey, Error> {
         KeyError::Segment(_) => Error::InvalidSegment(key.to_owned()),
         KeyError::Empty | KeyError::TooLong(_) => Error::InvalidKey(key.to_owned()),
     })
-}
-
-/// An object of a listing of the client as one of this crate.
-fn listed_of(object: StampedObject) -> Listed {
-    Listed {
-        key: object.key.as_str().to_owned(),
-        size: object.size,
-        modified: object.modified_millis,
-        tag: unquoted(&object.etag),
-    }
-}
-
-/// An upload of a listing of the client as one of this crate.
-fn open_of(upload: objstore_s3::s3::OpenUpload) -> OpenUpload {
-    OpenUpload {
-        key: upload.key.as_str().to_owned(),
-        id: upload.upload_id,
-        initiated: upload.initiated_millis,
-    }
-}
-
-/// A part of a listing of the client as one of this crate: its tag is the `ETag` without quotes,
-/// as [`Backend::upload_part`] gives it.
-fn part_of(part: objstore_s3::s3::StoredPart) -> UploadedPart {
-    UploadedPart {
-        number: part.number,
-        tag: unquoted(&part.etag),
-        size: part.size,
-        modified: part.modified_millis,
-    }
-}
-
-/// What a failed call of the client means in the terms of this crate, for the call on `key`.
-fn map_error(error: ObjectStoreError, key: &str) -> Error {
-    let key = key.to_owned();
-    let message = error.to_string();
-    match error {
-        ObjectStoreError::NotFound(_) => Error::NotFound(key),
-        ObjectStoreError::AlreadyExists(_) => Error::AlreadyExists(key),
-        ObjectStoreError::Transport(_) => Error::Unavailable(message),
-        // No credentials to sign with: the source could not be reached, refused, or is set up
-        // wrongly. Nothing was sent, and a later call may find the source answering again.
-        ObjectStoreError::Credentials(_) => Error::Unavailable(message),
-        // 409 `ConditionalRequestConflict`: another write of the key was in flight when this
-        // conditional write arrived (S3 and MinIO both answer it for two writers racing a
-        // create-only put). Neither the store's documentation nor its answer says which writer
-        // won, so the outcome is unknown (this write may have landed), and the answer is the one
-        // the documentation gives for it: try again. A retry gets a 412 if the other writer won,
-        // and also if this one did, so a caller reads the key before it believes a 412.
-        ObjectStoreError::Service { ref code, .. } if code == "ConditionalRequestConflict" => {
-            Error::Unavailable(message)
-        }
-        ObjectStoreError::Service { status, .. } => by_status(status, key, message),
-        _ => Error::Other(message),
-    }
-}
-
-/// What an answer of the store with this HTTP status means.
-fn by_status(status: u16, key: String, message: String) -> Error {
-    match status {
-        412 => Error::PreconditionFailed(key),
-        403 => Error::Denied(message),
-        507 => Error::Full(message),
-        501 => Error::Other(message),
-        408 | 429 | 500..=599 => Error::Unavailable(message),
-        _ => Error::Other(message),
-    }
-}
-
-/// What a failed call on the upload `id` of `key` means: an upload the store does not hold is
-/// [`Error::NotFound`] with the id, a completion it refuses for its parts is
-/// [`Error::InvalidPart`], and anything else is what it is for any call on `key`.
-fn upload_error(error: ObjectStoreError, key: &str, id: &str) -> Error {
-    let code = service_code(&error);
-    if code == "NoSuchUpload" {
-        return Error::NotFound(id.to_owned());
-    }
-    if INVALID_PART_CODES.contains(&code) {
-        return Error::InvalidPart(error.to_string());
-    }
-    map_error(error, key)
-}
-
-/// The S3 code of an answer of the store that refused, or the empty text for any other error.
-fn service_code(error: &ObjectStoreError) -> &str {
-    match error {
-        ObjectStoreError::Service { code, .. } => code.as_str(),
-        _ => "",
-    }
 }
 
 /// The tag of an object or of a part as the other backends give it and the front names it:
@@ -589,6 +482,16 @@ impl Backend for S3Backend {
     /// The `server.s3_single_put_max` of the store, kept to S3's limit for one PUT.
     fn single_put_max(&self) -> Option<u64> {
         Some(self.store.single_put_max())
+    }
+
+    /// The times of the requests of `op` the client has sent ([`S3Store::request_times`]).
+    fn request_times(&self, op: RequestOp) -> OpTimes {
+        self.store.request_times(op)
+    }
+
+    /// A directory bucket's tags are random, not the MD5 of the bytes ("not MD5 checksums").
+    fn tags_are_md5(&self) -> bool {
+        !self.directory
     }
 
     async fn put(&self, key: &str, body: Bytes) -> Result<(), Error> {
@@ -843,7 +746,7 @@ impl Backend for S3Backend {
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<Listed>, Error> {
-        self.listed(prefix, None, usize::MAX).await
+        Ok(self.listed(prefix, None, usize::MAX).await?.0)
     }
 
     async fn list_page(
@@ -852,7 +755,16 @@ impl Backend for S3Backend {
         start_after: Option<&str>,
         max_keys: usize,
     ) -> Result<Vec<Listed>, Error> {
-        self.listed(prefix, start_after, max_keys).await
+        self.listed_after(prefix, start_after, max_keys).await
+    }
+
+    async fn list_from(
+        &self,
+        prefix: &str,
+        from: Option<&ListCursor>,
+        max_keys: usize,
+    ) -> Result<ListedPage, Error> {
+        self.listed_from(prefix, from, max_keys).await
     }
 
     async fn create_upload(&self, key: &str) -> Result<String, Error> {

@@ -7,7 +7,9 @@
 //!
 //! `<hex>` is the name `digest-v1` gives the key (`layout::name_of`). The sidecar lists the
 //! `[offset, length]` ranges whose bytes are in the file and were checked against the SHA-256
-//! the caller gave; the bytes outside them are holes or unchecked and are never served. The
+//! the caller gave, or, for an entry of the S3 front's range reads, read from answers that name
+//! the object of the sidecar's size and tag (module `front`); the bytes outside them are holes
+//! or unchecked and are never served. The
 //! data file is written before the sidecar says its ranges are filled, so a crash of the
 //! process leaves a sidecar that is behind the file, never ahead of it. An entry whose file has
 //! not the size its sidecar says (a file cut short) is dropped at start.
@@ -138,6 +140,26 @@ pub(in crate::server::local_cache) fn scan(root: &Path, whole: &HashSet<&str>) -
         }
     }
     scanned
+}
+
+/// The names of the data files of the entries under `root`, each in its own place, unchecked.
+pub(in crate::server::local_cache) fn names(root: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for first in children(&root.join(EXTENTS)) {
+        for second in children(&first) {
+            let found = children(&second).into_iter().filter_map(|path| {
+                let hex = data_name(&path)?;
+                (data_of(root, &hex) == path).then_some(hex)
+            });
+            names.extend(found);
+        }
+    }
+    names
+}
+
+/// The entry `hex` under `root` as the scan reads it, if it is usable.
+pub(in crate::server::local_cache) fn found_at(root: &Path, hex: &str) -> Option<Found> {
+    read(root, hex, false)
 }
 
 /// The paths in `dir`; none if it cannot be read.

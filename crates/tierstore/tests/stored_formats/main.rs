@@ -13,6 +13,7 @@
 )]
 
 mod cache_extents;
+mod cache_index;
 mod entry_objects;
 mod format_object;
 mod hook_records;

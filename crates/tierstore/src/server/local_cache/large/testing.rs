@@ -3,6 +3,11 @@
 //! `tierstore-fetch-api`, on an injected clock that no test moves. The fake upstream holds every
 //! object, with a location that names its generation and a hot copy. Its `get` answers `412` to
 //! an `If-Match` other than the object's generation.
+//!
+//! The rig has two upstreams, as the cache has two clients of one store: the engine's (that fake,
+//! which `LOCATE` and the engine's parts read) and the cache's own (the memory upstream of
+//! `Rig`, which the read's GET reads). In production both are the same S3 bucket, so
+//! [`LargeRig::stored`] and [`LargeRig::insert`] put an object in both.
 
 use std::num::NonZeroUsize;
 use std::os::unix::fs::PermissionsExt as _;
@@ -12,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
+use tierstore_entry::inproc::InProcStore;
 use tierstore_fetch::timer::ManualTimer;
 use tierstore_fetch::{EngineConfig, EngineParts, FetchEngine};
 use tierstore_fetch_api::budget::{Budget, Charge, Observation, Permit};
@@ -26,6 +32,7 @@ use tierstore_fetch_api::upstream::{
 };
 use tierstore_format::ids::{Generation, NodeId};
 use tierstore_hashpool::HashPool;
+use tierstore_journal::BootId;
 use tokio::sync::{Notify, Semaphore};
 
 use super::super::CacheConfig;
@@ -42,6 +49,9 @@ pub(in crate::server) const MIB: u64 = 1 << 20;
 
 /// The `whole_fill_limit` of the rig's cache: an object of more than one cell is large.
 pub(in crate::server::local_cache) const LIMIT: u64 = MIB;
+
+/// The buffers of the pool the front's reads of present cells take, in the rigs.
+pub(in crate::server) const READ_BUFFERS: usize = 4;
 
 /// The holder of the front's reads.
 pub(in crate::server::local_cache) const HOLDER: HolderId = HolderId(7);
@@ -147,6 +157,12 @@ impl Upstream for Gated {
     }
 }
 
+/// The cache of a [`LargeRig`] named `name`, its path of large objects attached (the cache holds
+/// it), for a test outside the cache that looks at what such a cache shows.
+pub(in crate::server) fn cache_with_large(name: &str) -> Rig {
+    LargeRig::new(name).rig
+}
+
 /// A cache with the large-object path attached.
 pub(in crate::server::local_cache) struct LargeRig {
     /// The cache, its memory upstream (for the small objects of `obj/`) and its clock.
@@ -190,11 +206,38 @@ impl LargeRig {
             cache.whole_limit = LIMIT;
             change(cache);
         });
-        let clock = ManualClock::new();
         let upstream = Arc::new(Gated::new());
         let store = Arc::new(MemEntryStore::new());
+        let engine_store: Arc<dyn EntryStore> = store.clone();
+        Self::assemble(rig, (upstream, engine_store, store), (limit, config), front)
+    }
+
+    /// A rig whose engine fills, and whose front reads, the store of the cache directory `dir`
+    /// on disk (`tierstore-entry`'s in-process store, the one of production). The in-memory store
+    /// of [`Self::store`] is there but unused.
+    pub(in crate::server::local_cache) fn on_disk(name: &str, dir: &Path) -> Self {
+        let rig = Rig::with(name, |cache| cache.whole_limit = LIMIT);
+        let disk = InProcStore::new(dir, Some(BootId([7; 16]))).unwrap();
+        let upstream = Arc::new(Gated::new());
+        let store = Arc::new(MemEntryStore::new());
+        let engine_store: Arc<dyn EntryStore> = Arc::new(disk);
+        let settings = (usize::MAX, EngineConfig::default());
+        Self::assemble(rig, (upstream, engine_store, store), settings, |store| {
+            store
+        })
+    }
+
+    /// The engine over `engine_store` and the path attached to the cache of `rig`; `mem` is
+    /// [`Self::store`].
+    fn assemble(
+        rig: Rig,
+        (upstream, engine_store, mem): (Arc<Gated>, Arc<dyn EntryStore>, Arc<MemEntryStore>),
+        (limit, config): (usize, EngineConfig),
+        front: impl FnOnce(Arc<dyn EntryStore>) -> Arc<dyn EntryStore>,
+    ) -> Self {
+        let clock = ManualClock::new();
         let parts = EngineParts {
-            store: store.clone(),
+            store: engine_store.clone(),
             upstream: upstream.clone(),
             budget: Arc::new(Unlimited),
             // An object of the S3 front has no cell digests: the engine never asks the pool.
@@ -210,20 +253,21 @@ impl LargeRig {
             config,
             &tokio::runtime::Handle::current(),
         ));
-        let large = Arc::new(LargeObjects::with_limit(
+        let large = LargeObjects::with_limit(
             LargeParts {
                 engine: engine.clone(),
                 upstream: upstream.clone(),
-                store: front(store.clone() as Arc<dyn EntryStore>),
+                store: front(engine_store),
                 holder: HOLDER,
             },
             limit,
-        ));
+        );
+        let large = Arc::new(large.with_read_buffers(READ_BUFFERS));
         assert!(rig.cache.route_large(large.clone()));
         Self {
             rig,
             upstream,
-            store,
+            store: mem,
             engine,
             large,
         }
@@ -246,7 +290,8 @@ impl LargeRig {
         self.insert(key, bytes, generation, location);
     }
 
-    /// Puts `key` in the fake upstream with `location`.
+    /// Puts `key` in the fake upstream with `location`, and its bytes in the cache's own upstream
+    /// (replacing what that holds of the key), as the one store of production holds both.
     pub(in crate::server::local_cache) fn insert(
         &self,
         key: &str,
@@ -260,6 +305,21 @@ impl LargeRig {
             location,
         };
         self.upstream.fake.insert(PackKey(key.to_owned()), object);
+        self.keep_cold(key, bytes);
+    }
+
+    /// Puts `bytes` as `key` in the cache's own upstream, under whatever it held of the key. Not
+    /// counted as a call of that upstream (the memory store is written, not the cache's client).
+    fn keep_cold(&self, key: &str, bytes: &Bytes) {
+        let memory = &self.rig.tamper.memory;
+        futures::executor::block_on(async {
+            // A key it does not hold is no error here.
+            let _ = memory.delete(key).await;
+            memory
+                .put(key, bytes.clone())
+                .await
+                .expect("a put in the cache's own upstream");
+        });
     }
 
     /// The GETs the upstream answered or holds, in order.
@@ -356,11 +416,11 @@ pub(in crate::server::local_cache) fn span(first: u64, last: u64) -> Option<Span
     })
 }
 
-/// The text of a build node's file over an S3 cold store at `endpoint` (bucket `tier-cold`), its
+/// The text of a cache node's file over an S3 cold store at `endpoint` (bucket `tier-cold`), its
 /// cache in `dir/cache` with a `whole_fill_limit` of one cell, keeping `cas/`, its front signed
 /// with the key of `server::testing`, and `cache` as the body of its `[cache]` table (no table
 /// if it is empty). The key files it names are written under `dir`, mode 0600.
-pub(in crate::server) fn build_node_file(dir: &Path, endpoint: &str, cache: &str) -> String {
+pub(in crate::server) fn cache_node_file(dir: &Path, endpoint: &str, cache: &str) -> String {
     let key = dir.join("access.key");
     let credentials = dir.join("cold.credentials");
     for (path, text) in [
@@ -408,7 +468,7 @@ cache  = true
     )
 }
 
-/// The settings of the build node's file `text`.
+/// The settings of the cache node's file `text`.
 pub(in crate::server) fn cache_settings(text: &str) -> CacheSettings {
     settings_from_text(text, QUICK)
         .unwrap()

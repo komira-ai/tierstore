@@ -26,12 +26,15 @@ use super::names::{SourceId, check_name, source_of};
 use super::prepare::{Job, run};
 use super::serving::{Mounted, mounted, released as forget_served, resume, resume_one};
 use super::timings::{Kept, Timings, keep, kept};
-use super::{MOUNT_WAIT, NOT_PREPARED_HERE, ProviderError, ProviderFlags};
+use super::{
+    HANDED_OVER, MOUNT_WAIT, NO_WRITER, NOT_PREPARED_HERE, ProviderError, ProviderFlags,
+    WRITER_WAIT,
+};
 use crate::server::local_cache::trees::{LifeError, PlacementId, PreparePrefetch, TreeStore};
 use crate::server::local_cache::{
-    LocalCache, Preparations, ProviderLimits, QueuedReads, Unavailable,
+    LocalCache, Mode, Preparations, ProviderLimits, QueuedReads, Unavailable,
 };
-use crate::{MAX_TREE_LIST_BYTES, TreeDigest, tree_list_digest};
+use crate::{MAX_TREE_LIST_BYTES, TreeDigest};
 
 /// What a `Mount` of a source whose tree is lost says after the cause.
 pub(super) const LOST: &str = "the tree's packs could not be read: it is being prepared again";
@@ -99,7 +102,8 @@ pub(super) struct Settings {
     pub fill_timeout: Duration,
     /// The longest a `Mount` waits for its tree.
     pub mount_wait: Duration,
-    /// How long a placement lasts unless it is released.
+    /// How long a placement lasts from its preparation, or from the last `Mount` that answered
+    /// its directory, unless it is released.
     pub ttl: Duration,
     /// The largest sidecar read.
     pub max_list_bytes: usize,
@@ -264,6 +268,30 @@ impl Provider {
         Err(self.unavailable(Unavailable::NoFs, why))
     }
 
+    /// Returns once the cache holds the write role, which each call of the socket waits for: at
+    /// once on a read-write cache; a cache promised the role at a hand-over's `ready` takes it
+    /// at its predecessor's `written`. `UNAVAILABLE` ([`NO_WRITER`]) when it did not within
+    /// [`WRITER_WAIT`], and at once ([`HANDED_OVER`]) from an instance that handed its writes
+    /// over, whose socket lingers until its successor's replaces it. Both count as
+    /// `not_ready`.
+    ///
+    /// # Errors
+    /// [`ProviderError::Unavailable`], as above.
+    pub(super) async fn writer(&self) -> Result<(), ProviderError> {
+        let cache = &self.shared.cache;
+        if cache.is_handed() {
+            return Err(self.unavailable(Unavailable::NotReady, HANDED_OVER.to_owned()));
+        }
+        let mut modes = cache.watch_mode();
+        let waited =
+            tokio::time::timeout(WRITER_WAIT, modes.wait_for(|mode| *mode == Mode::ReadWrite))
+                .await;
+        if matches!(waited, Ok(Ok(_))) {
+            return Ok(());
+        }
+        Err(self.unavailable(Unavailable::NotReady, NO_WRITER.to_owned()))
+    }
+
     fn lock(&self) -> MutexGuard<'_, BTreeMap<SourceId, Held>> {
         self.shared
             .sources
@@ -295,11 +323,12 @@ impl Provider {
         mode: i32,
     ) -> Result<(), ProviderError> {
         let id = SourceId::of(source)?;
-        let digest = tree_list_digest(reference).ok_or_else(|| {
-            ProviderError::Invalid(
-                "the ref is not the key of a tree list: cas/l/ and 64 lowercase hex digits"
-                    .to_owned(),
-            )
+        let content = &self.shared.cache.config().content_addressed;
+        let digest = content.digest_of(reference).ok_or_else(|| {
+            ProviderError::Invalid(format!(
+                "the ref is not the key of a tree list: {} and 64 lowercase hex digits",
+                content.objects()
+            ))
         })?;
         if !matches!(
             MountMode::try_from(mode),
@@ -349,7 +378,9 @@ impl Provider {
     pub(super) fn hold(&self, id: SourceId, key: &str) -> (Job, watch::Receiver<Stage>) {
         let held = Held {
             key: key.to_owned(),
-            digest: tree_list_digest(key).expect("a list key"),
+            digest: (self.shared.cache.config().content_addressed)
+                .digest_of(key)
+                .expect("a list key"),
             stage: Arc::new(watch::channel(Stage::Preparing).0),
             released: Arc::new(AtomicBool::new(false)),
             timings: Kept::default(),
@@ -402,7 +433,8 @@ impl Provider {
 
     /// `Mount`: the directory of the source's tree, once it is placed, and the times of the
     /// preparation that placed it: none for a tree this process did not place, or placed by a
-    /// preparation that was then begun again.
+    /// preparation that was then begun again. A `Mount` that answers the directory renews the
+    /// placement's lease to `trees.ttl_max` from now ([`renew`](Self::renew)).
     ///
     /// # Errors
     /// [`ProviderError::Unavailable`] if no process serves the mount ([`no_fs`]), the tree is not
@@ -434,10 +466,10 @@ impl Provider {
         .map_err(|_| self.unavailable(Unavailable::NotReady, "not ready".to_owned()))?;
         // The sender is dropped only after the source's stage was set to released.
         let now = waited.map_or(Stage::Released, |now| (*now).clone());
-        match now {
-            // A placement whose lease ended without a release (a run longer than `trees.ttl_max`,
-            // or a clock that moved) is made again.
-            Stage::Preparing | Stage::Placed if self.placement_at(&id).is_none() => {
+        match (now, self.placement_at(&id)) {
+            // A placement whose lease ended without a release (a run that did not `Mount` it again
+            // within `trees.ttl_max`, or a clock that moved) is made again.
+            (Stage::Preparing | Stage::Placed, None) => {
                 if let Some(held) = self.lock().get(&id) {
                     self.start(&id, held);
                 }
@@ -446,23 +478,30 @@ impl Provider {
                     "the tree is gone: it is being prepared again".to_owned(),
                 ))
             }
-            Stage::Preparing | Stage::Placed => match mounted(&self.shared, &id, LOST).await {
-                Mounted::Ready => Ok((path, kept(&timings))),
-                // The tree is lost (4.6), or its list is not its image: the source is prepared
-                // again, and the agent asks again.
-                Mounted::Again(reason, why) => {
-                    forget_served(&self.shared, &id);
-                    if let Some(held) = self.lock().get(&id) {
-                        self.start(&id, held);
+            (Stage::Preparing | Stage::Placed, Some(placement)) => {
+                match mounted(&self.shared, &id, LOST).await {
+                    Mounted::Ready => {
+                        self.renew(&placement);
+                        Ok((path, kept(&timings)))
                     }
-                    Err(self.unavailable(reason, why))
+                    // The tree is lost (4.6), or its list is not its image: the source is
+                    // prepared again, and the agent asks again.
+                    Mounted::Again(reason, why) => {
+                        forget_served(&self.shared, &id);
+                        if let Some(held) = self.lock().get(&id) {
+                            self.start(&id, held);
+                        }
+                        Err(self.unavailable(reason, why))
+                    }
+                    Mounted::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),
                 }
-                Mounted::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),
-            },
-            Stage::Refused(why) => Err(ProviderError::Refused(why)),
-            Stage::Failed(why) => Err(self.unavailable(Unavailable::ReadFailed, why)),
-            Stage::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),
-            Stage::Released => Err(ProviderError::Refused("the source was released".to_owned())),
+            }
+            (Stage::Refused(why), _) => Err(ProviderError::Refused(why)),
+            (Stage::Failed(why), _) => Err(self.unavailable(Unavailable::ReadFailed, why)),
+            (Stage::Unmade(why), _) => Err(self.unavailable(Unavailable::StoreFailed, why)),
+            (Stage::Released, _) => {
+                Err(ProviderError::Refused("the source was released".to_owned()))
+            }
         }
     }
 
@@ -478,13 +517,16 @@ impl Provider {
     /// or if the tree's session cannot be opened now (the next `Mount` tries again); each counted
     /// under its reason.
     async fn mount_inherited(&self, id: &SourceId) -> Result<PathBuf, ProviderError> {
-        let Some(placed) = self.placed(id) else {
+        let Some((placement, placed)) = self.placed(id) else {
             let why = NOT_PREPARED_HERE.to_owned();
             return Err(self.unavailable(Unavailable::NotPreparedHere, why));
         };
         resume_one(&self.shared, &placed).await;
         match mounted(&self.shared, &placed, LOST_INHERITED).await {
-            Mounted::Ready => Ok(self.shared.settings.mountpoint.join(placed.path())),
+            Mounted::Ready => {
+                self.renew(&placement);
+                Ok(self.shared.settings.mountpoint.join(placed.path()))
+            }
             // Lost, or its list is not its image: the read path forgets the source, and the next
             // `Mount` reads its sidecar again and opens a new session.
             Mounted::Again(reason, why) => {
@@ -495,15 +537,27 @@ impl Provider {
         }
     }
 
-    /// The source whose placement serves `id` that this process did not prepare: `id` if it is
-    /// placed, or, for a source that names its attempt, the same source without an attempt, which
-    /// a provider before attempts placed for it.
-    fn placed(&self, id: &SourceId) -> Option<SourceId> {
+    /// Renews the lease of `placement`, a source's that a `Mount` answers: it ends
+    /// `trees.ttl_max` from now, so a source mounted again within its lease stays placed while
+    /// nothing attaches it. A renewal the store cannot make (the cache does not hold the lock of
+    /// its directory, as during a hand-over, or the placement ended meanwhile) leaves the lease,
+    /// and the log says so: the `Mount` still answers the directory, and the next one renews it.
+    fn renew(&self, placement: &PlacementId) {
+        if let Err(why) = self.shared.store.renew(placement, self.shared.settings.ttl) {
+            tracing::warn!(
+                "tierstore: mount provider: the lease of {placement} was not renewed: {why}"
+            );
+        }
+    }
+
+    /// The placement that serves `id` that this process did not prepare, and the source it was
+    /// placed for: `id` if it is placed, or, for a source that names its attempt, the same source
+    /// without an attempt, which a provider before attempts placed for it.
+    fn placed(&self, id: &SourceId) -> Option<(PlacementId, SourceId)> {
         let unnumbered = id.unnumbered();
         std::iter::once(id)
             .chain((id.attempt != 0).then_some(&unnumbered))
-            .find(|id| self.placement_at(id).is_some())
-            .cloned()
+            .find_map(|id| Some((self.placement_at(id)?, id.clone())))
     }
 
     /// `Release`: stops the source's preparation and removes its placement at once, ending the

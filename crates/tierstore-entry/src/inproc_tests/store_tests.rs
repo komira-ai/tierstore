@@ -12,7 +12,9 @@
 //! another boot (or of an unknown boot) without a recheck; a close that leaves the journal to
 //! replay; a removal that leaves a file behind, removes a held entry, or drops an entry whose
 //! files could not all be unlinked; a let-go that keeps an unused entry locked, unlocks one still
-//! in use, or keeps one whose close failed; an open failure that does not name its step.
+//! in use, or keeps one whose close failed; a drop of the unused entries that folds a journal,
+//! loses a committed cell or unlocks an entry still in use; an open failure that does not name
+//! its step.
 
 use std::sync::Arc;
 
@@ -355,6 +357,55 @@ fn a_close_that_fails_on_one_entry_still_closes_the_others_and_returns_the_error
     assert_eq!(open(&s, "b", MIB).last_use(), 77_000);
 }
 
+/// Asserts that the let-go past a bound closes at most its cap of entries in one call, least
+/// recently used first, so that a backlog is let go over calls and no call holds the map of
+/// entries, which every open waits for, while it folds all of them; and that repeated calls bring
+/// the open entries down to the bound, and then let none go.
+#[test]
+fn letting_go_past_a_bound_closes_at_most_its_cap_in_one_call() {
+    let dir = scratch("inproc-let-go-cap");
+    let s = store(&dir, Some(BOOT));
+    for n in 0..10_u64 {
+        open(&s, &format!("e{n}"), MIB).touch(1_000 + n, 0);
+    }
+    let counts: Vec<usize> = (0..4)
+        .map(|_| s.let_go_unused_past(2, 3).unwrap())
+        .collect();
+    assert_eq!(counts, [3, 3, 2, 0]);
+    assert_eq!(s.packs(), vec![pack("e8"), pack("e9")]);
+}
+
+/// Asserts that the let-go past a bound of open entries lets go of none at or under it, of the
+/// least recently used past it (ties in the order of their packs), and never of an entry in use
+/// however old: the entries in use are kept past a bound they alone exceed.
+#[test]
+fn letting_go_past_a_bound_lets_go_of_the_least_recently_used_and_keeps_those_in_use() {
+    let dir = scratch("inproc-let-go-past");
+    let s = store(&dir, Some(BOOT));
+    for (name, at) in [("a", 3_000), ("b", 1_000), ("c", 2_000), ("d", 1_000)] {
+        open(&s, name, MIB).touch(at, 0);
+    }
+    let in_use = open(&s, "e", MIB);
+    assert_eq!(
+        s.let_go_unused_past(5, usize::MAX).unwrap(),
+        0,
+        "none at the bound"
+    );
+    assert_eq!(s.let_go_unused_past(3, usize::MAX).unwrap(), 2);
+    assert_eq!(s.packs(), vec![pack("a"), pack("c"), pack("e")]);
+    assert_eq!(s.let_go_unused_past(2, usize::MAX).unwrap(), 1);
+    assert_eq!(s.packs(), vec![pack("a"), pack("e")]);
+    assert_eq!(s.let_go_unused_past(0, usize::MAX).unwrap(), 1);
+    assert_eq!(
+        s.packs(),
+        vec![pack("e")],
+        "the entry in use is kept past the bound"
+    );
+    drop(in_use);
+    assert_eq!(s.let_go_unused_past(0, usize::MAX).unwrap(), 1);
+    assert!(s.packs().is_empty());
+}
+
 #[test]
 fn letting_go_unlocks_the_entries_nothing_uses_and_keeps_those_in_use_until_they_are_not() {
     let dir = scratch("inproc-let-go");
@@ -390,6 +441,63 @@ fn letting_go_unlocks_the_entries_nothing_uses_and_keeps_those_in_use_until_they
     drop(in_use);
     assert!(first.entry(&pack("held")).unwrap().release(HolderId(1)));
     assert_eq!(first.let_go_unused().unwrap(), 2);
+    assert!(first.packs().is_empty());
+    open(&second, "in-use", MIB);
+    open(&second, "held", MIB);
+}
+
+#[test]
+fn dropping_the_unused_entries_unlocks_them_without_a_fold_and_keeps_those_in_use() {
+    let dir = scratch("inproc-drop-unused");
+    let first = store(&dir, Some(BOOT));
+    let unused = open(&first, "unused", 2 * MIB);
+    publish(&unused, 0, 5);
+    unused.commit_batch().unwrap();
+    publish(&unused, 1, 6);
+    unused.touch(88_000, 0);
+    let snapshot = unused.path(FileKind::Snapshot);
+    let before = std::fs::read(&snapshot).unwrap();
+    drop(unused);
+    let in_use = open(&first, "in-use", MIB);
+    let held = open(&first, "held", MIB);
+    held.hold(HolderId(1));
+    drop(held);
+    assert_eq!(first.drop_unused(), 1);
+    assert_eq!(first.packs(), vec![pack("held"), pack("in-use")]);
+    assert_eq!(
+        std::fs::read(&snapshot).unwrap(),
+        before,
+        "no fold wrote a new snapshot"
+    );
+    let second = store(&dir, Some(BOOT));
+    let opened = open(&second, "unused", 2 * MIB);
+    assert_eq!(
+        state(&opened, 0),
+        CellState::Present,
+        "the committed cell comes back from the journal's replay"
+    );
+    assert_eq!(opened.read_cell(0).unwrap(), cell_bytes(&opened, 0, 5));
+    assert_eq!(
+        state(&opened, 1),
+        CellState::Absent,
+        "a cell published and not committed does not"
+    );
+    assert_ne!(
+        opened.last_use(),
+        88_000,
+        "the last use since the last fold is not recorded"
+    );
+    for name in ["in-use", "held"] {
+        let err = second.open(&spec(name, MIB)).err().unwrap();
+        assert!(
+            matches!(err, EntryError::Io { op: "flock", .. }),
+            "{name} stays locked by the first: {err:?}"
+        );
+    }
+    assert_eq!(first.drop_unused(), 0, "a second call drops nothing");
+    drop(in_use);
+    assert!(first.entry(&pack("held")).unwrap().release(HolderId(1)));
+    assert_eq!(first.drop_unused(), 2);
     assert!(first.packs().is_empty());
     open(&second, "in-use", MIB);
     open(&second, "held", MIB);

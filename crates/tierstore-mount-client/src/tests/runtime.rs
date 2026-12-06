@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock};
 
 use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::engine::WaitOutcome;
-use tierstore_fetch_api::ids::{ByteRange, JobId};
+use tierstore_fetch_api::ids::{ByteRange, ClientId};
 
 use crate::tests::common::{MIB, PACKS, ServerSide, pack_id, spec, until};
 
@@ -36,7 +36,7 @@ fn wait_completions_flow_while_every_reader_thread_is_blocked() {
                     offset: 8 * i * MIB,
                     len: 1,
                 };
-                let mut ticket = pack.wait(range, PACKS[0].1, JobId(i));
+                let mut ticket = pack.wait(range, PACKS[0].1, ClientId(i));
                 blocked.fetch_add(1, Ordering::SeqCst);
                 // Another read of this thread is served from the page cache... and blocks.
                 let _pread = disk.read().unwrap();
@@ -61,7 +61,7 @@ fn wait_completions_flow_while_every_reader_thread_is_blocked() {
             len: 1,
         },
         PACKS[0].1,
-        JobId(9),
+        ClientId(9),
     );
     assert_eq!(other.wait(), Ok(WaitOutcome::Ready));
     assert!(readers.iter().all(|r| !r.is_finished()));

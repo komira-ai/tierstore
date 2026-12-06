@@ -1,4 +1,4 @@
-//! A build node's hand-over to the next image of its own program (`docs/design/one-service.md`
+//! A cache node's hand-over to the next image of its own program (`docs/design/one-service.md`
 //! section 3.4), the live update of a Mac, whose one launchd job has one process.
 //!
 //! SIGUSR2 (on macOS; `launchctl kill SIGUSR2 system/<label>`) asks for it ([`stop_or_next`]). The
@@ -111,7 +111,7 @@ impl NextImage {
     }
 }
 
-/// Whether this system hands a build node over to its next image: macOS, whose one launchd job has
+/// Whether this system hands a cache node over to its next image: macOS, whose one launchd job has
 /// one process. On Linux the a/b hand-over of the units is the live update, and SIGUSR2 is left
 /// as it is.
 pub(in crate::server) const HANDS_TO_NEXT_IMAGE: bool = cfg!(target_vendor = "apple");
@@ -159,13 +159,13 @@ fn stop_or_next_on(
 }
 
 /// The new image's step of the lock it was handed: the cache, opened read-only because the
-/// offer's descriptor holds the lock, takes the write role with it (on a thread that may block,
+/// offer's descriptor holds the lock, takes the write role with it (in the work lane,
 /// for the scan); no process is left to hand it back, so the cache may offer it in its turn at
 /// once. A take that fails is said: the received descriptor is closed, which frees the lock, and
 /// the next tick takes it.
 pub(in crate::server) async fn take_write_role(cache: LocalCache, received: Received) {
     let taking = cache.clone();
-    let took = tokio::task::spawn_blocking(move || taking.take_handed(received)).await;
+    let took = crate::blocking::work(move || taking.take_handed(received)).await;
     match took.map_err(std::io::Error::other).and_then(|took| took) {
         Ok(tick) => tracing::info!("tierstore: the handed cache lock: {tick:?}"),
         Err(why) => tracing::warn!(
@@ -189,7 +189,7 @@ pub(in crate::server) fn exec_next(image: Option<Image>) -> Result<(), Error> {
     Err(format!("the next image could not be executed: {why}").into())
 }
 
-/// The offer of a start given `--handed` (`handed`): a copy of its standard input. Only a build node
+/// The offer of a start given `--handed` (`handed`): a copy of its standard input. Only a cache node
 /// is handed over to its next image.
 ///
 /// # Errors
@@ -204,7 +204,7 @@ pub(in crate::server) fn handed_offer(
     }
     if !matches!(settings, Settings::Cache(_)) {
         tracing::error!(
-            "tierstore: --handed: only a build node (a file with [local_cache] and [cold_store]) \
+            "tierstore: --handed: only a cache node (a file with [local_cache] and [cold_store]) \
              is handed over to the next image of its program"
         );
         return Err(std::process::ExitCode::from(2));

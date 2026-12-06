@@ -37,13 +37,16 @@ pub(crate) struct Signer<'a> {
     pub access_key_id: &'a str,
     pub secret_access_key: &'a str,
     pub region: &'a str,
+    /// The service of the scope: `s3`, or `s3express` for a directory bucket of S3 Express One
+    /// Zone (its CreateSession, and each request signed with a session it gave).
+    pub service: &'a str,
 }
 
 impl Signer<'_> {
     /// The `Authorization` header value for `req` at `amz_date` (`YYYYMMDDTHHMMSSZ`).
     pub fn authorization(&self, req: &Request<'_>, amz_date: &str) -> String {
         let date = &amz_date[..8];
-        let scope = format!("{date}/{}/s3/aws4_request", self.region);
+        let scope = format!("{date}/{}/{}/aws4_request", self.region, self.service);
 
         let mut headers: Vec<(String, String)> = req
             .headers
@@ -76,7 +79,7 @@ impl Signer<'_> {
             date.as_bytes(),
         );
         let k_region = hmac(&k_date, self.region.as_bytes());
-        let k_service = hmac(&k_region, b"s3");
+        let k_service = hmac(&k_region, self.service.as_bytes());
         let k_signing = hmac(&k_service, b"aws4_request");
         let signature = hex::encode(hmac(&k_signing, string_to_sign.as_bytes()));
 
@@ -214,6 +217,7 @@ mod tests {
         access_key_id: "AKIAIOSFODNN7EXAMPLE",
         secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
         region: "us-east-1",
+        service: "s3",
     };
     const DATE: &str = "20130524T000000Z";
 
@@ -312,6 +316,40 @@ mod tests {
         assert_eq!(
             signature(&auth),
             "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+        );
+    }
+
+    /// Asserts that the service is part of the scope and of the key: a request signed for
+    /// `s3express` names it in its credential scope, and its signature is not the one the same
+    /// request signed for `s3` has (the documented "GET Object" example).
+    #[test]
+    fn the_service_is_named_in_the_scope_and_changes_the_signature() {
+        let headers = [
+            ("range", "bytes=0-9".to_owned()),
+            ("x-amz-content-sha256", EMPTY_SHA256.to_owned()),
+            ("x-amz-date", DATE.to_owned()),
+        ];
+        let request = Request {
+            method: "GET",
+            host: "examplebucket.s3.amazonaws.com",
+            path: "/test.txt",
+            query: &[],
+            headers: &headers,
+            payload_sha256: EMPTY_SHA256,
+        };
+        let express = Signer {
+            service: "s3express",
+            ..SIGNER
+        };
+        let auth = express.authorization(&request, DATE);
+        assert!(auth.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3express/aws4_request, "
+        ));
+        let plain = SIGNER.authorization(&request, DATE);
+        assert_ne!(signature(&auth), signature(&plain));
+        assert_eq!(
+            signature(&plain),
+            "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
         );
     }
 

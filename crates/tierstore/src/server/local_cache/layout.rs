@@ -4,14 +4,18 @@
 //! <path>/obj/<aa>/<bb>/<hex>        the raw bytes of an object, mode 0444
 //! <path>/obj/<aa>/<bb>/<hex>.meta   JSON: the key, the size, the SHA-256 of the bytes, the tag
 //! <path>/.stage/                    fills in progress; emptied at start, never served
+//! <path>/index                      the saved index, which a start loads in place of the scan
 //! ```
 //!
 //! The sidecar's `origin` says whether the bytes are the upstream object of the key (the default,
 //! left out of the file) or a `span` cut out of a pack; the core's blobs are entries named
-//! by their digest like any `cas/l/<sha256>` object.
+//! by their digest like any `<prefix>l/<sha256>` object.
 //!
-//! `<hex>` is the SHA-256 of the key's name, except for a key `cas/l/<sha256>`, which is the
-//! content's own SHA-256 (the name says what the bytes must hash to); `<aa>` and `<bb>` are its
+//! `<hex>` is the SHA-256 of the key's name, except for a key `<prefix>l/<sha256>` under the
+//! folder of the objects named by their hash (`[content_addressed] prefix`, `cas/` by default:
+//! [`crate::ContentAddressed`]), which is the content's own SHA-256 (the name says what the bytes
+//! must hash to); every other key, `cas/l/<sha256>` too under another folder, is named by the
+//! SHA-256 of its name like any key. `<aa>` and `<bb>` are its
 //! first two pairs of digits. The data file is created last, by a create-only link, so a name
 //! that has a data file has its `.meta`.
 
@@ -26,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::rescan::{Snapshot, Stamp};
+use crate::ContentAddressed;
 
 /// The directory of the objects.
 const OBJECTS: &str = "obj";
@@ -35,9 +40,6 @@ pub(super) const STAGE: &str = ".stage";
 
 /// The ending of a sidecar's name.
 const SIDECAR: &str = ".meta";
-
-/// The prefix of the keys that are named by the SHA-256 of their bytes.
-const WHOLE_BLOBS: &str = "cas/l/";
 
 /// The prefix of the keys that the previous release kept the blobs of the file system under.
 const OLD_FILL_PREFIX: &str = "_tiering/fill/";
@@ -56,10 +58,10 @@ pub(in crate::server) fn is_digest(text: &str) -> bool {
     text.len() == 64 && is_digest_text(text)
 }
 
-/// The on-disk name of `key`.
-pub(super) fn name_of(key: &str) -> Name {
-    let content = key.strip_prefix(WHOLE_BLOBS).filter(|rest| is_digest(rest));
-    match content {
+/// The on-disk name of `key` in a cache whose folder of the objects named by their hash is
+/// `content`.
+pub(super) fn name_in(content: &ContentAddressed, key: &str) -> Name {
+    match content.named_hash(key) {
         Some(digest) => Name {
             hex: digest.to_owned(),
             content: Some(digest.to_owned()),
@@ -69,6 +71,12 @@ pub(super) fn name_of(key: &str) -> Name {
             content: None,
         },
     }
+}
+
+/// The on-disk name of `key` in a cache of the default folder, `cas/`.
+#[cfg(test)]
+pub(super) fn name_of(key: &str) -> Name {
+    name_in(&ContentAddressed::default(), key)
 }
 
 /// The directory that holds the files of `hex` under `root`.
@@ -141,11 +149,11 @@ pub(super) struct Sidecar {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Origin {
-    /// The bytes are the upstream object `cas/l/<sha256>`, whole.
+    /// The bytes are the upstream object `<prefix>l/<sha256>`, whole.
     #[default]
     Object,
     /// The bytes were cut out of a larger object (a pack): no upstream object has the key
-    /// `cas/l/<sha256>`, so the S3 front does not serve the entry as one.
+    /// `<prefix>l/<sha256>`, so the S3 front does not serve the entry as one.
     Span,
 }
 
@@ -317,6 +325,22 @@ fn whole(root: &Path, path: &Path) -> Option<Found> {
     })
 }
 
+/// The object `hex` under `root` as the scan reads it, if it is whole: its data file and its
+/// manifest are there, and the manifest reads and says the size the file has.
+pub(super) fn found_at(root: &Path, hex: &str) -> Option<Found> {
+    whole(root, &data_path(root, hex))
+}
+
+/// The names of the data files in the directory of objects `leaf`, unchecked; none if it cannot
+/// be read.
+pub(super) fn data_names(leaf: &Path) -> Vec<String> {
+    let names = children(leaf, |_| true)
+        .into_iter()
+        .filter(|path| !is_sidecar(path));
+    let names = names.filter_map(|path| Some(path.file_name()?.to_str()?.to_owned()));
+    names.filter(|name| is_digest(name)).collect()
+}
+
 /// Whether `path` is the name of a sidecar.
 fn is_sidecar(path: &Path) -> bool {
     path.to_str().is_some_and(|text| text.ends_with(SIDECAR))
@@ -327,27 +351,30 @@ fn is_sidecar(path: &Path) -> bool {
 /// size, a sidecar with no data file, a file with a name that is not a digest in its place),
 /// which are deleted (one that cannot be is not counted and is left).
 ///
+/// An entry of an old fill key is renamed to an entry named by its digest under the key
+/// `<prefix>l/<digest>` of `content`.
+///
 /// # Errors
 /// What the system said about making the directory.
-pub(super) fn scan(root: &Path) -> io::Result<Scanned> {
+pub(super) fn scan(root: &Path, content: &ContentAddressed) -> io::Result<Scanned> {
     make_dirs(root, &objects_dir(root))?;
     let leaves: Vec<PathBuf> = leaves(root).into_iter().map(|leaf| leaf.path).collect();
-    Ok(scan_leaves(root, &leaves, &|_| false))
+    Ok(scan_leaves((root, content), &leaves, &|_| false))
 }
 
 /// What [`scan`] does, of the directories `leaves` alone: the take of the write role reads again
 /// only the directories that changed since the read-only open (`rescan`). `elsewhere` says which names
 /// the objects of the other directories have, which an entry of an old fill key is not renamed to.
 pub(super) fn scan_leaves(
-    root: &Path,
+    at: (&Path, &ContentAddressed),
     leaves: &[PathBuf],
     elsewhere: &dyn Fn(&str) -> bool,
 ) -> Scanned {
     let mut scanned = Scanned::default();
     for leaf in leaves {
-        let _ = walk_leaf(root, leaf, true, &mut scanned);
+        let _ = walk_leaf(at.0, leaf, true, &mut scanned);
     }
-    rename_fill_entries(root, &mut scanned, elsewhere);
+    rename_fill_entries(at, &mut scanned, elsewhere);
     scanned
 }
 
@@ -394,7 +421,11 @@ fn old_fill_digest(key: &str) -> Option<String> {
 /// of change stays). If the digest name is taken the old entry is removed: it holds the same
 /// bytes. An entry that cannot be renamed is removed too, which costs a refill. Each step leaves
 /// a state the scan reads back whole or deletes, so a crash in the middle loses at most the entry.
-fn rename_fill_entries(root: &Path, scanned: &mut Scanned, elsewhere: &dyn Fn(&str) -> bool) {
+fn rename_fill_entries(
+    (root, content): (&Path, &ContentAddressed),
+    scanned: &mut Scanned,
+    elsewhere: &dyn Fn(&str) -> bool,
+) {
     let found = std::mem::take(&mut scanned.found);
     let mut taken: HashSet<String> = found.iter().map(|entry| entry.hex.clone()).collect();
     for entry in found {
@@ -407,7 +438,7 @@ fn rename_fill_entries(root: &Path, scanned: &mut Scanned, elsewhere: &dyn Fn(&s
             scanned.renamed.insert(entry.hex.clone(), digest.clone());
             None
         } else {
-            rename_entry(root, &entry, &digest)
+            rename_entry(root, &entry, (&content.object_key(&digest), &digest))
         };
         match moved {
             Some(moved) => {
@@ -424,11 +455,11 @@ fn rename_fill_entries(root: &Path, scanned: &mut Scanned, elsewhere: &dyn Fn(&s
     }
 }
 
-/// Moves `entry` to the name `digest`, as an entry of origin `span` under the key
-/// `cas/l/<digest>`: the new sidecar first, then the data file, then the old sidecar.
-fn rename_entry(root: &Path, entry: &Found, digest: &str) -> Option<Found> {
+/// Moves `entry` to the name `digest`, as an entry of origin `span` under the key `key`
+/// (`<prefix>l/<digest>`): the new sidecar first, then the data file, then the old sidecar.
+fn rename_entry(root: &Path, entry: &Found, (key, digest): (&str, &str)) -> Option<Found> {
     let sidecar = Sidecar {
-        key: format!("{WHOLE_BLOBS}{digest}"),
+        key: key.to_owned(),
         origin: Origin::Span,
         ..entry.sidecar.clone()
     };

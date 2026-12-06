@@ -27,9 +27,10 @@
 //! (hostkeeper asks again and ends the deferrals itself at `verify_deadline_secs`) is what load or
 //! a start explains: [`Reason::ProviderBusy`], of the environment, for a provider that answers
 //! `UNAVAILABLE` (it has no room or no turn now: `trees.max_sources`, `trees.max_placements` or
-//! `trees.prepare_concurrency` at its bound, or a tree not placed within the `Mount`'s wait), and
-//! [`Reason::NotReady`] for a provider that does not answer (its socket not bound yet: the new
-//! instance binds it once it holds the cache's lock) or a read that does not end within its bound
+//! `trees.prepare_concurrency` at its bound, a tree not placed within the `Mount`'s wait, or a
+//! hand-over whose new instance has not taken the cache's write role yet), and
+//! [`Reason::NotReady`] for a provider that does not answer (no socket at the path) or a read
+//! that does not end within its bound
 //! (a slow fill), or that the NFS front answers `NFS3ERR_JUKEBOX`.
 //!
 //! A check that fails or defers after its first `Prepare` asks for the release of both sources
@@ -156,9 +157,11 @@ impl Asked<'_> {
     /// Prepares both sources, mounts both, and reads both trees.
     fn place_and_read(&self) -> Result<(), Done> {
         for tree in TREES {
-            let prepared = self
-                .provider
-                .prepare(&self.shape.socket, tree.index, &tree.key());
+            let prepared = self.provider.prepare(
+                &self.shape.socket,
+                tree.index,
+                &tree.key_in(&self.shape.content),
+            );
             prepared.map_err(|fault| self.failed("Prepare", &tree, fault))?;
         }
         let mut dirs = Vec::new();
@@ -289,7 +292,7 @@ impl Asked<'_> {
                     "the mount provider at {socket} refused {call} of the tree {} ({}) with \
                      {code:?}: {reason}",
                     tree.form,
-                    tree.key()
+                    tree.key_in(&self.shape.content)
                 ),
             ),
         }

@@ -146,6 +146,8 @@ async fn connection(
     changed: Arc<Notify>,
     front: usize,
 ) -> Option<()> {
+    // A body written in pieces is not held back for the ACK of the piece before it.
+    sock.set_nodelay(true).ok()?;
     match tls {
         None => serve(sock, state, changed, front).await,
         Some(tls) => serve(tls.accept(sock).await.ok()?, state, changed, front).await,

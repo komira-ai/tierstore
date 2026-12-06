@@ -122,6 +122,7 @@ pub(super) struct Params {
     pub reattach_concurrency: Option<u32>,
     pub tree_idle_secs: Option<u64>,
     pub tree_list_ram_bytes: Option<u64>,
+    pub read_buffers: Option<u32>,
     pub nfs: Option<Strict<NfsTable>>,
     pub put: Option<Strict<PutTable>>,
     // Keys of the two-process layout's `[fs]` table that are not params, each refused by name with why, whatever its value.
@@ -196,7 +197,7 @@ pub(super) struct Interfaces {
     pub oci: OciFlags,
     /// The mount provider, if there is a `mount-provider` interface.
     pub provider: Option<ProviderFlags>,
-    /// The file system, if there is an `fs` interface; a build node's settings make it whole.
+    /// The file system, if there is an `fs` interface; a cache node's settings make it whole.
     pub fs: Option<FsInterface>,
 }
 
@@ -364,21 +365,21 @@ fn differing(first: &OciFlags, next: &OciFlags) -> Option<&'static str> {
     same.iter().find(|(_, same)| !same).map(|(name, _)| *name)
 }
 
-/// Refuses the `mount-provider` and `fs` interfaces of a file that is not a build node's (`node`
-/// says what it is): the tree store is a build node's, kept beside its cache by its `[trees]`
+/// Refuses the `mount-provider` and `fs` interfaces of a file that is not a cache node's (`node`
+/// says what it is): the tree store is a cache node's, kept beside its cache by its `[trees]`
 /// table, so another node has nothing to serve the interface from.
 ///
 /// # Errors
 /// A [`ConfigError`] on the key `mount-provider interface` or `fs interface`.
 pub(super) fn no_tree_store(fronts: &Interfaces, node: &str) -> Result<(), ConfigError> {
-    let build_node = "a build node ([local_cache] and [cold_store] without [hot_store]), whose [trees] keep the trees";
+    let cache_node = "a cache node ([local_cache] and [cold_store] without [hot_store]), whose [trees] keep the trees";
     if fronts.provider.is_some() {
         let why =
-            format!("{node} has no tree store: a mount-provider interface needs {build_node}");
+            format!("{node} has no tree store: a mount-provider interface needs {cache_node}");
         return Err(invalid("mount-provider interface", &why));
     }
     if fronts.fs.is_some() {
-        let why = format!("{node} has no tree store: an fs interface needs {build_node}");
+        let why = format!("{node} has no tree store: an fs interface needs {cache_node}");
         return Err(invalid("fs interface", &why));
     }
     Ok(())

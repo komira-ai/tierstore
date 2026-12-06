@@ -33,6 +33,9 @@ pub struct Mk {
     /// A client index (0..8) or `8 + leader generation`.
     pub owner: u8,
     pub ver: u8,
+    /// The version of the object this marker names (`put`, `hot-tier-at-store-speed.md` 4.2): the
+    /// write token of a one-wave put whose object was sent beside the marker. 0: none.
+    pub put: u8,
 }
 
 /// A client actor: a proxy running its script, or a ghost slot holding a stalled proxy's call.
@@ -80,6 +83,9 @@ impl Cl {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct State {
     pub hot: u8,
+    /// Hot holds a stub at the key (`hot-tier-at-store-speed.md` 5): `hot` is then 0, the key is
+    /// held only in cold, and a create-only write of hot is refused.
+    pub stub: bool,
     pub cold: u8,
     pub mk: Option<Mk>,
     /// Clients in flight when the hot object landed (evict_min_age).
@@ -445,9 +451,11 @@ impl Marks {
         cl.bad = false;
     }
 
-    /// A hot object was created: remember which create-only puts were in flight (evict_min_age).
+    /// A hot object was created (over nothing or over a stub): remember which create-only puts
+    /// were in flight (evict_min_age).
     pub(super) fn hot_land(&self, s: &mut State, v: u8) {
         s.hot = v;
+        s.stub = false;
         if self.cfg.evictions > 0 {
             s.young = self.co_inflight(s);
         }
@@ -456,6 +464,7 @@ impl Marks {
     fn init_state(&self) -> State {
         let mut s = State {
             hot: 0,
+            stub: false,
             cold: 0,
             mk: None,
             young: 0,
@@ -479,6 +488,7 @@ impl Marks {
             why: Why::Overwrite,
             owner: 0,
             ver,
+            put: 0,
         };
         match self.cfg.init {
             Init::Empty => {}
@@ -495,7 +505,11 @@ impl Marks {
                 s.hot = H0;
                 s.cold = H0;
             }
-            Init::ColdOnly => s.cold = H0,
+            Init::ColdOnly => {
+                s.cold = H0;
+                // With stubs every key only cold holds has one (the backfill of section 5).
+                s.stub = self.cfg.stubs;
+            }
             Init::DeletedCold => {
                 s.cold = C0;
                 s.mk = Some(dirty(true, 1));
@@ -628,10 +642,16 @@ impl Model for Marks {
                 } else {
                     String::new()
                 };
-                format!("{:?}{gone}{why} owner={}", m.st, m.owner)
+                let put = if m.put != 0 {
+                    format!(" put={}", m.put)
+                } else {
+                    String::new()
+                };
+                format!("{:?}{gone}{why}{put} owner={}", m.st, m.owner)
             }
         };
-        let mut v = format!("hot={} cold={} marker=[{mk}]", s.hot, s.cold);
+        let stub = if s.stub { "(stub)" } else { "" };
+        let mut v = format!("hot={}{stub} cold={} marker=[{mk}]", s.hot, s.cold);
         for c in s.cl.iter() {
             if c.alive && (c.pc != Pc::Idle || c.ghost) {
                 v.push_str(&format!(

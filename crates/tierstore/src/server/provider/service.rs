@@ -1,6 +1,6 @@
-//! The generated `MountProvider` service over the provider: each call is the provider's, and each
-//! answer that is not a success is the status the contract gives it, with a reason of at most
-//! [`MAX_REASON_BYTES`].
+//! The generated `MountProvider` service over the provider: each call waits for the cache's write
+//! role ([`Provider::writer`]) and is then the provider's, and each answer that is not a success is
+//! the status the contract gives it, with a reason of at most [`MAX_REASON_BYTES`].
 
 use tierstore_trees_api::provider::v1::mount_provider_server::MountProvider;
 use tierstore_trees_api::provider::v1::{
@@ -38,6 +38,7 @@ impl MountProvider for ProviderFront {
         &self,
         request: Request<PrepareRequest>,
     ) -> Result<Response<PrepareResponse>, Status> {
+        self.provider.writer().await.map_err(status_of)?;
         let request = request.into_inner();
         self.provider
             .prepare(request.source, &request.r#ref, request.mode)
@@ -49,6 +50,7 @@ impl MountProvider for ProviderFront {
         &self,
         request: Request<MountRequest>,
     ) -> Result<Response<MountResponse>, Status> {
+        self.provider.writer().await.map_err(status_of)?;
         let (path, timings) = self
             .provider
             .mount_timed(request.into_inner().source)
@@ -63,6 +65,7 @@ impl MountProvider for ProviderFront {
         &self,
         request: Request<ReleaseRequest>,
     ) -> Result<Response<ReleaseResponse>, Status> {
+        self.provider.writer().await.map_err(status_of)?;
         self.provider
             .release(request.into_inner().source)
             .map_err(status_of)?;
@@ -73,6 +76,7 @@ impl MountProvider for ProviderFront {
         &self,
         request: Request<SweepRequest>,
     ) -> Result<Response<SweepResponse>, Status> {
+        self.provider.writer().await.map_err(status_of)?;
         let request = request.into_inner();
         let released = self
             .provider

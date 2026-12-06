@@ -40,7 +40,7 @@ the file is stated, so a copy that gains or loses a path fails the test that rea
 
 - `tests/live_configs.rs`: `tierstore --config <copy> --check-config` exits 0 and says nothing, with
   fixture key files; the Mac's file before the switch exits 2 and names its mount provider.
-- `src/server/live_configs_tests.rs`: each copy loads with the shape it declares (a build node, its
+- `src/server/live_configs_tests.rs`: each copy loads with the shape it declares (a cache node, its
   mount provider served by its `fs` interface, the put directory or the put ingest).
 - `src/server/treefs/live_config_tests.rs` (Linux): the Linux node starts on its copy with a real
   FUSE mount, and a Prepare and Mount on its mount-provider socket answer a directory that lists the
@@ -51,7 +51,15 @@ the file is stated, so a copy that gains or loses a path fails the test that rea
   the config hook's switch from the layout before, on each copy, over the fake systemd and launchd
   of the hook's tests: each ends with the node serving its mount, or fails and rolls back.
 
-One file is read outside this crate: `crates/tierstore-blackbox`'s `tierstore-mac-check`, the
+Three files are read outside this crate, by `crates/tierstore-blackbox`. Its driver starts the
+release's binary on `linux-build-node.toml`, compiled in, in the cases `node-file` and
+`presentation`: every path moved below the case's directory, its S3 front on a free loopback port,
+its cold store the case's `fake-s3`, its owner the case's ids, its cache budget the case's, each
+change a literal the file has a stated number of times (`src/farm.rs` of that crate); a test there
+holds the files `sources.sha256` names to what runs each, so a node file added here is run by a
+black-box test or said to be run elsewhere.
+
+`crates/tierstore-blackbox`'s `tierstore-mac-check`, the
 check of the release's macOS build on a farm Mac (komira-ai/tierstore#643), starts the release's binary with `mac-build-node.toml` as its node file, compiled
 in: every path moved below the black-box job's directory, its sockets' places shortened, its fronts on ports of the system's choosing, and its upstream,
 proxy id, account and cache budget made the check's (`src/mac/node.rs` of that crate); a path it does not move fails the check.

@@ -1,11 +1,11 @@
 //! The order parts go in (4.5), driven through the frozen `Engine` on the rig: deficit round
-//! robin across jobs, `(rank, offset)` within a job, and the active-pack window of a class.
+//! robin across clients, `(rank, offset)` within a client, and the active-pack window of a class.
 //! The budget grants one permit at a time and the class loop hands out one part at a time, so the
 //! order of the GET log is the order the queue picked; parts are one cell and the budget's part
 //! size is one cell, so every part is exactly one quantum.
 //!
-//! Catches: a job that is served twice in a row while another waits; a job that starves another;
-//! a later-ranked pack served before an earlier-ranked one of the same job, or its parts out of
+//! Catches: a client that is served twice in a row while another waits; a client that starves another;
+//! a later-ranked pack served before an earlier-ranked one of the same client, or its parts out of
 //! offset order; more than the window's packs partly filled at prepare class; a pack outside the
 //! window that never starts once one finishes; a demand read held by the window.
 #![allow(
@@ -22,7 +22,7 @@ use std::sync::Arc;
 use support::{MIB, Pack, Rig, Script, generation, hot, location};
 use tierstore_fetch::EngineConfig;
 use tierstore_fetch_api::engine::{Engine, WaitOutcome};
-use tierstore_fetch_api::ids::{CellRun, Class, JobId, PackKey, Rank};
+use tierstore_fetch_api::ids::{CellRun, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::DeviceRef;
 use tierstore_format::ids::NodeId;
 use tokio::sync::Semaphore;
@@ -53,51 +53,56 @@ fn cells(pack: &Pack) -> [CellRun; 1] {
     }]
 }
 
-/// Two jobs ensuring a pack each at rank 0 are served in turn, one part each.
+/// Two clients ensuring a pack each at rank 0 are served in turn, one part each.
 #[tokio::test]
-async fn two_jobs_ensuring_a_pack_each_at_rank_zero_alternate_by_deficit_round_robin() {
-    let a = Pack::new("job-a", 6 * MIB, 1);
-    let b = Pack::new("job-b", 6 * MIB, 2);
+async fn two_clients_ensuring_a_pack_each_at_rank_zero_alternate_by_deficit_round_robin() {
+    let a = Pack::new("client-a", 6 * MIB, 1);
+    let b = Pack::new("client-b", 6 * MIB, 2);
     let rig = serial_rig();
     add(&rig, &a, 1);
     add(&rig, &b, 1);
     rig.engine
-        .ensure(&a.spec, &cells(&a), Class::Prepare, JobId(1), Rank(0));
+        .ensure(&a.spec, &cells(&a), Class::Prepare, ClientId(1), Rank(0));
     rig.engine
-        .ensure(&b.spec, &cells(&b), Class::Prepare, JobId(2), Rank(0));
+        .ensure(&b.spec, &cells(&b), Class::Prepare, ClientId(2), Rank(0));
     rig.until(|s| s.locates >= 2).await;
     rig.budget.add_permits(1);
     rig.until(|s| s.bytes_published == 12 * MIB).await;
-    let jobs: Vec<u64> = rig.upstream.gets().iter().map(|g| g.job.0).collect();
-    assert_eq!(jobs.len(), 12);
-    assert_eq!(jobs.iter().filter(|j| **j == 1).count(), 6);
-    assert_eq!(jobs.iter().filter(|j| **j == 2).count(), 6);
-    // The first part goes to whichever job's pack was located first, alone; from then on the
-    // jobs take turns until one has no part left.
+    let clients: Vec<u64> = rig.upstream.gets().iter().map(|g| g.client.0).collect();
+    assert_eq!(clients.len(), 12);
+    assert_eq!(clients.iter().filter(|j| **j == 1).count(), 6);
+    assert_eq!(clients.iter().filter(|j| **j == 2).count(), 6);
+    // The first part goes to whichever client's pack was located first, alone; from then on the
+    // clients take turns until one has no part left.
     assert!(
-        jobs[1..11].windows(2).all(|w| w[0] != w[1]),
-        "one job was served twice in a row: {jobs:?}"
+        clients[1..11].windows(2).all(|w| w[0] != w[1]),
+        "one client was served twice in a row: {clients:?}"
     );
     let stats = rig.engine.stats();
     assert_eq!(stats.bytes_fetched, 12 * MIB);
 }
 
-/// Within one job a pack of an earlier rank goes before the remaining parts of a longer pack of
+/// Within one client a pack of an earlier rank goes before the remaining parts of a longer pack of
 /// a later rank, and the parts of each pack go in offset order.
 #[tokio::test]
-async fn within_one_job_a_pack_at_rank_one_goes_before_the_tail_of_a_pack_at_rank_five() {
+async fn within_one_client_a_pack_at_rank_one_goes_before_the_tail_of_a_pack_at_rank_five() {
     let early = Pack::new("a-rank-1", 3 * MIB, 3);
     let late = Pack::new("b-rank-5", 8 * MIB, 4);
     let rig = serial_rig();
     add(&rig, &early, 1);
     add(&rig, &late, 1);
-    rig.engine
-        .ensure(&late.spec, &cells(&late), Class::Prepare, JobId(1), Rank(5));
+    rig.engine.ensure(
+        &late.spec,
+        &cells(&late),
+        Class::Prepare,
+        ClientId(1),
+        Rank(5),
+    );
     rig.engine.ensure(
         &early.spec,
         &cells(&early),
         Class::Prepare,
-        JobId(1),
+        ClientId(1),
         Rank(1),
     );
     rig.until(|s| s.locates >= 2).await;
@@ -119,7 +124,7 @@ async fn within_one_job_a_pack_at_rank_one_goes_before_the_tail_of_a_pack_at_ran
     assert_eq!(rig.get_ranges(&early), steps(3));
     assert_eq!(rig.get_ranges(&late), steps(8));
     let gets = rig.upstream.gets();
-    assert!(gets.iter().all(|g| g.job == JobId(1)));
+    assert!(gets.iter().all(|g| g.client == ClientId(1)));
 }
 
 /// Four packs ensured at prepare class: three are partly filled at once, the fourth starts only
@@ -165,12 +170,14 @@ async fn a_demand_read_of_a_pack_outside_the_prepare_window_is_fetched_without_w
     rig.until(|s| s.total_gets() >= 9).await;
     let idle = idle_pack(&packs, &rig.upstream.gets());
     let p = &packs[idle];
-    let (outcome, tenth) =
-        tokio::join!(rig.engine.wait(&p.spec, p.range(0, MIB), JobId(1)), async {
+    let (outcome, tenth) = tokio::join!(
+        rig.engine.wait(&p.spec, p.range(0, MIB), ClientId(1)),
+        async {
             let s = rig.until(|s| s.total_gets() >= 10).await;
             gates[idle].add_permits(1);
             s
-        });
+        }
+    );
     assert_eq!(outcome, WaitOutcome::Ready);
     assert_eq!(tenth.bytes_published, 0);
     let get = rig.upstream.gets()[9].clone();
@@ -184,7 +191,7 @@ async fn a_demand_read_of_a_pack_outside_the_prepare_window_is_fetched_without_w
 }
 
 /// Four three-cell packs on four hot devices, each device holding every part at its own gate,
-/// all ensured at prepare class by one job.
+/// all ensured at prepare class by one client.
 fn window_rig() -> (Rig, Vec<Pack>, Vec<Arc<Semaphore>>) {
     let config = EngineConfig {
         small_pack_max: 0,
@@ -205,8 +212,13 @@ fn window_rig() -> (Rig, Vec<Pack>, Vec<Arc<Semaphore>>) {
                 Script::Gated(gates[i].clone()),
             );
         }
-        rig.engine
-            .ensure(&pack.spec, &cells(pack), Class::Prepare, JobId(1), Rank(0));
+        rig.engine.ensure(
+            &pack.spec,
+            &cells(pack),
+            Class::Prepare,
+            ClientId(1),
+            Rank(0),
+        );
     }
     (rig, packs, gates)
 }

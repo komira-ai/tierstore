@@ -117,7 +117,7 @@ fn what_a_node_over_the_cold_tier_does_not_use_is_refused() {
     );
     let table = format!("{COLD}\n[trees]\nttl = \"1h\"\n");
     assert!(
-        refusal(&table).starts_with("trees: only a build node has trees"),
+        refusal(&table).starts_with("trees: only a cache node has trees"),
         "{}",
         refusal(&table)
     );

@@ -5,7 +5,7 @@
 //! rots on the disk would be served until it is evicted. The scrub reads each object at a bounded
 //! rate and compares the SHA-256 of what the file holds now with the digest the object must have:
 //!
-//! - a key named by its content (`cas/l/<sha256>`) must hash to its name, whatever the sidecar
+//! - a key named by its content (`<prefix>l/<sha256>`) must hash to its name, whatever the sidecar
 //!   says;
 //! - any other key must hash to the `sha256` its sidecar recorded at the fill. Every sidecar the
 //!   cache writes has that field (a sidecar without it does not parse, and the scan at start
@@ -66,7 +66,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use tokio::time::{Interval, MissedTickBehavior};
 
-use super::layout::{Sidecar, data_path, meta_path, name_of};
+use super::layout::{Sidecar, data_path, meta_path, name_in};
 use super::metrics::{add, bump};
 use super::{Inner, LocalCache, locked};
 
@@ -262,7 +262,9 @@ impl Inner {
         };
         match serde_json::from_slice::<Sidecar>(&text) {
             Ok(sidecar) => {
-                let digest = name_of(&sidecar.key).content.unwrap_or(sidecar.sha256);
+                let digest = name_in(&self.config.content_addressed, &sidecar.key)
+                    .content
+                    .unwrap_or(sidecar.sha256);
                 Recorded::Digest(sidecar.key, digest)
             }
             Err(_) => Recorded::Bad,
@@ -438,7 +440,7 @@ impl LocalCache {
             let stop = Arc::clone(&state.stop);
             let (per_tick, min_round) = (state.per_tick, state.min_round);
             let chunk = Arc::clone(&chunk);
-            let mut running = tokio::task::spawn_blocking(move || {
+            let mut running = crate::blocking::spawn_work(move || {
                 let pass = inner.scrub_tick(&mut state, &*chunk);
                 (state, pass)
             });

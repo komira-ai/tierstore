@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use objstore_s3::s3::fake::Serving;
 use support::provider::FakeProvider;
+use tierstore_blackbox::job::{self, COMMITTED, Job};
 use tierstore_blackbox::live::{Live, NodeCommand, Setup};
 use tierstore_blackbox::metrics::Gauges;
 use tierstore_blackbox::provider::{Code, source};
@@ -78,10 +79,15 @@ fn setup(dir: &Path, small_disk: Option<PathBuf>) -> Setup {
         small_disk,
         budget_mib: 64,
         max_placements: Some(8),
+        write_through: false,
+        max_concurrent_fills: None,
+        answer_delay_ms: 0,
         fs: true,
         socket_wait: Duration::from_secs(30),
         switching: false,
         handover_wait: Duration::from_secs(30),
+        farm: false,
+        job: Vec::new(),
     }
 }
 
@@ -212,6 +218,109 @@ async fn the_live_rig_drives_its_node_and_upstream_from_outside() {
     let refused = live.stalled().await.unwrap_err();
     assert!(
         refused.starts_with("fake-s3's control socket, \"stats\": "),
+        "{refused}"
+    );
+    live.stop().await.unwrap();
+}
+
+/// Asserts the rig of a node on the farm's own node file: the file moved onto the case (the cold
+/// store at the rig's upstream, the farm's bucket), the cache at the farm's path below the case,
+/// the trees written into the farm's bucket and the upstream's count of the requests of a key;
+/// a stand-in job run by the rig's command, which reports what it saw; files held open and read
+/// again through their descriptors, and let go; and the errors of each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_live_rig_runs_the_farm_file_a_stand_in_job_and_held_files() {
+    let (dir, socket) = scratch("live-farm");
+    let _provider = FakeProvider::serve(&socket, &dir.path().join("trees"));
+    let mut farm = setup(dir.path(), None);
+    farm.farm = true;
+    farm.job = vec![support::DRIVER.into()];
+    let mut live = Live::start(farm, stand_in(dir.path(), &[])).await.unwrap();
+    let file = std::fs::read_to_string(dir.path().join("node.toml")).unwrap();
+    assert!(file.contains("bucket = \"build-cas\""), "{file}");
+    assert!(
+        file.contains(&format!(
+            "endpoint = \"http://{}\"",
+            live.upstream_address()
+        )),
+        "{file}"
+    );
+    assert_eq!(live.cache_dir(), dir.path().join("cache/build-cas"));
+    assert_eq!(live.mountpoint(), dir.path().join("fs"));
+    assert_eq!(live.placements().unwrap(), 0);
+
+    let tree = Tree::new("farm", 1, 16).unwrap();
+    live.put(&tree).await.unwrap();
+    let (pack, _) = &tree.objects()[0];
+    assert_eq!(live.requests_of(pack).await.unwrap(), 1);
+    assert_eq!(live.requests_of("cas/p/none").await.unwrap(), 0);
+
+    let at = dir.path().join("tree");
+    let (first, sha256) = tree.first_file();
+    let path = at.join(first);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"x").unwrap();
+    let put = dir.path().join("put");
+    std::fs::create_dir(&put).unwrap();
+    let job = Job {
+        tree: at.clone(),
+        file: first.to_owned(),
+        sha256,
+        put: put.clone(),
+        name: "out".to_owned(),
+    };
+    let seen = live.job(&job).await.unwrap();
+    assert_eq!(
+        seen.ids,
+        (
+            rustix::process::getuid().as_raw(),
+            rustix::process::getgid().as_raw()
+        )
+    );
+    assert_eq!(
+        seen.read,
+        Err(format!(
+            "{}: 1 bytes that are not the tree's",
+            path.display()
+        ))
+    );
+    assert_eq!(seen.commit, Ok(()));
+    assert_eq!(std::fs::read(put.join("out")).unwrap(), COMMITTED);
+
+    live.hold(&at, &tree).unwrap();
+    live.hold(&at, &tree).unwrap();
+    let wrong = format!("the held {}: 1 bytes that are not its own", path.display());
+    assert_eq!(live.read_held().await, [wrong.clone(), wrong]);
+    live.let_go();
+    assert!(live.read_held().await.is_empty());
+    let none = dir.path().join("none");
+    let refused = live.hold(&none, &tree).unwrap_err();
+    assert!(
+        refused.starts_with(&format!("{}: ", none.join(first).display())),
+        "{refused}"
+    );
+    live.hold(&at, &tree).unwrap();
+
+    assert_eq!(
+        job::run(&[], &job),
+        Err("this rig has no command to run a stand-in job by".to_owned())
+    );
+    let refused = job::run(&[support::FAKE_S3.into()], &job).unwrap_err();
+    assert!(
+        refused.starts_with("the stand-in job ended exit status: 2: "),
+        "{refused}"
+    );
+    let gone = dir.path().join("no-program");
+    let refused = job::run(&[gone.clone().into()], &job).unwrap_err();
+    assert!(
+        refused.starts_with(&format!("the stand-in job {gone:?}: ")),
+        "{refused}"
+    );
+
+    std::fs::remove_file(dir.path().join("upstream.sock")).unwrap();
+    let refused = live.requests_of(pack).await.unwrap_err();
+    assert!(
+        refused.starts_with(&format!("fake-s3's control socket, \"seen {pack}\": ")),
         "{refused}"
     );
     live.stop().await.unwrap();

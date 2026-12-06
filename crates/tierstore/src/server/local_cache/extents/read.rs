@@ -7,6 +7,7 @@ use crate::ByteRange;
 
 use super::super::index::Index;
 use super::super::layout::{Name, Whole, data_path};
+use super::super::loaded::Checked;
 use super::super::metrics::{Counters, add};
 use super::super::stream::window;
 use super::super::{CacheConfig, Inner, LocalCache, locked};
@@ -107,10 +108,18 @@ pub struct Span {
 impl LocalCache {
     /// The file that holds `[offset, offset + len)` of the pack and where it starts, counted as
     /// used; none if the cache does not hold the range.
+    ///
+    /// An entry loaded from the saved index is checked first, on this thread (`loaded`): the
+    /// span is a path that is read as it is, so its ranges are the ones its manifest says.
     pub fn span_of(&self, pack: &str, offset: u64, len: u64) -> Option<Span> {
         let inner = &self.inner;
         let name = inner.cacheable(pack)?;
         let end = offset.checked_add(len).filter(|_| len > 0)?;
+        // An entry that is not what the file said, and that a cache that lost its lock could not
+        // drop, gives no span.
+        if inner.unverified(&name.hex) && inner.check_loaded(&name.hex) == Checked::Bad {
+            return None;
+        }
         let mut index = locked(&inner.index);
         let now = inner.clock.now();
         if index.get(&name.hex).is_some_and(|entry| end <= entry.size) {
@@ -133,6 +142,31 @@ impl LocalCache {
             offset,
             whole: false,
         })
+    }
+
+    /// Whether the index says the cache holds `[offset, offset + len)` of the pack, counted as
+    /// used, as [`span_of`](Self::span_of) answers but without the check of an entry loaded from
+    /// the saved index: what the tree store asks of every file of its trees at its start, which
+    /// must not read every pack's manifest. Nothing reads the bytes on this answer: a read of
+    /// them asks [`span_of`](Self::span_of).
+    pub(in crate::server) fn holds_span(&self, pack: &str, offset: u64, len: u64) -> bool {
+        let inner = &self.inner;
+        let Some(name) = inner.cacheable(pack) else {
+            return false;
+        };
+        let Some(end) = offset.checked_add(len).filter(|_| len > 0) else {
+            return false;
+        };
+        let mut index = locked(&inner.index);
+        let now = inner.clock.now();
+        if index.get(&name.hex).is_some_and(|entry| end <= entry.size) {
+            return index.used(&name.hex, now).is_some();
+        }
+        let covered = index
+            .partials
+            .get(&name.hex)
+            .is_some_and(|held| held.map.covers(offset, end));
+        covered && index.extent_used(&name.hex, now).is_some()
     }
 
     /// The number of entries by extents, and the bytes they have filled.

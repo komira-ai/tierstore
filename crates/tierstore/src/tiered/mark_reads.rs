@@ -6,8 +6,9 @@
 //! the others (the entry protocol's `active`, and a store with no format object) a hot miss is
 //! the cold read alone and the marks bucket is not asked. The hot tier is asked what it was before
 //! this module, with one difference: the phase has to be known before the marker can be read in
-//! parallel with the cold read, so a miss reads the format object (kept for `format_refresh`)
-//! before the cold read. A head, a ranged read and a read of a key neither tier has did not read
+//! parallel with the cold read, so a miss looks at the kept format object before the cold read (it
+//! reads the object itself only when no task beside the heartbeat keeps it fresh and the kept one
+//! is `format_refresh` old). A head, a ranged read and a read of a key neither tier has did not read
 //! it before; a whole-object read of a cold key read it after the cold read, to ask for a
 //! copy-back on an entry.
 //!
@@ -42,7 +43,7 @@ use crate::{Error, MarkBirth, Markers};
 /// The settings of the reads and listings that read markers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarkReads {
-    /// `read_window`: the longest a hot-miss pair, or the cold-then-marker reads of a listing page,
+    /// `read_window`: the longest a hot-miss pair, or the cold-and-marker reads of a listing page,
     /// may take before it is read again (5 s). Below `tombstone_hold`.
     pub read_window: Duration,
     /// `read_retries`: how many times such a read is read again before it is answered
@@ -137,7 +138,7 @@ impl Wants {
 
 impl Inner {
     /// The markers, if a read that missed the hot tier reads them now: this proxy has a marks
-    /// bucket and the format object, as of a read at most `format_refresh` old, names a phase from
+    /// bucket and the format object, as the proxy keeps it (`Inner::format_state`), names a phase from
     /// which markers can be in force. Also whether this proxy may write them: the format opens
     /// writes on markers (`active-marks` at epoch 3 or later) in the marks bucket this proxy has
     /// (`ProxyConfig::marks_name`), as for a put, so that two names are never in use at once.

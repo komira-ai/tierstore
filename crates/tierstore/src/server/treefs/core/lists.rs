@@ -254,6 +254,8 @@ impl Core {
             cap: self.lists.ram(),
             totals: self.lists.totals(),
         }));
+        self.report_attach_failures();
+        self.report_tree_memory();
     }
 
     /// What the line of the trees in memory says of the lists, with the releases since the look

@@ -1,0 +1,29 @@
+[package]
+name = "tierstore-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# The `tierstore` node binary as a binary of a crate of its own. `crates/tierstore`'s `[[bin]]` needs
+# the `server` feature, which a release build of that crate alone leaves off, so Buck2's release
+# graph (the optimized units of `cargo build --release`) holds the library of `tierstore` and no
+# optimized node. This crate turns the feature on and forwards to the same entry point, as
+# `tierstore-node` (a build of the whole workspace has one `tierstore` binary), so the passthrough
+# bench (crates/tierstore-blackbox/README.md) packs an optimized node built from this commit. It is not released: the release's binary is `crates/tierstore`'s.
+
+[[bin]]
+name = "tierstore-node"
+path = "src/main.rs"
+
+[dependencies]
+tierstore = { workspace = true, features = ["server"] }
+
+[lints]
+workspace = true
+
+[package.metadata.buildrules]
+# Policy only: `actions = { name = ["lint", "test"] }`, `default-action`, `[package.metadata.buildrules.lint]`.
+# Absent keys inherit [workspace.metadata.buildrules]. See docs/contract.md.

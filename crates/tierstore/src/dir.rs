@@ -46,7 +46,7 @@ mod tags;
 #[path = "dir_write.rs"]
 mod write;
 
-use commit::blocking;
+use commit::{blocking, blocking_locked};
 use names::unique_nanos;
 use names::{NAME_LIMIT, encode, file_name, header, is_id_byte, parse_part, part_name};
 use sync::{FsyncDir, SyncDir};
@@ -507,7 +507,7 @@ impl DirBackend {
     /// subdirectory is durable.
     async fn entry_lock(&self, key: &str) -> Result<Option<entries::EntryLock>, Error> {
         let (disk, locked) = (self.disk(), self.locks(key));
-        blocking(move || disk.lock(locked)).await?
+        blocking_locked(move || disk.lock(locked)).await?
     }
 
     /// A name for a temporary file in `dir`, which is not listed.

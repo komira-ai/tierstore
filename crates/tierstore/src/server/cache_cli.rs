@@ -1,7 +1,7 @@
-//! The start of a build node: a [`LocalCache`] in front of one upstream, served by the S3 front
+//! The start of a cache node: a [`LocalCache`] in front of one upstream, served by the S3 front
 //! as a read cache, or as a cache that writes through when the file says `write_through`.
 //!
-//! The settings come from a file of the build-node shape (see
+//! The settings come from a file of the cache-node shape (see
 //! [`config_cache`](super::config_cache)). Before the address is bound the start asks the file
 //! system under the cache the questions the layout stands on (see [`check_local`]; a file system
 //! that answers one wrongly is exit status 3). The upstream is not tested or probed: an upstream
@@ -53,8 +53,8 @@
 //! The running instance serves until this start says `ready`, then starts no cache write and says
 //! `written` once its writes in flight have ended, and this start's cache takes the write role with
 //! the lock it handed over then, rather than after that instance's drain, so that the mount's fills
-//! and the mount provider (bound while the cache is the writer) wait for that instance's last
-//! writes and one scan of the cache only. Every build node's start then tells the
+//! and the mount provider's calls (its socket bound from `ready`) wait for that instance's last
+//! writes and one scan of the cache only. Every cache node's start then tells the
 //! service manager `READY=1` where one listens. The mount is served while the fronts drain and is
 //! left once they have, or once a successor has taken it; a mount that cannot be served on stops
 //! the fronts as a signal does, and the start ends in failure.
@@ -98,7 +98,7 @@ use super::drain::late_of;
 use super::front::{InvalidFlags, server_config};
 use super::handoff::{self, Handed, Handing, Handoff, Image, Own, Want, read_handed};
 use super::listen::{LoopbackBind, bind_set, bind_with, joined};
-use super::local_cache::large::stack::for_build_node;
+use super::local_cache::large::stack::for_cache_node;
 use super::local_cache::trees::{TreeStore, TreesConfig};
 use super::local_cache::{CacheConfig, Disk, Every, LocalCache, Mode, SystemDisk, check_local};
 use super::oci::OciListener;
@@ -106,6 +106,7 @@ use super::process::Source;
 use super::provider::check::CheckUpstream;
 use super::provider::{self, Provider, ProviderFlags};
 use super::put_ingest::PutIngest;
+use super::start_times::StartTimes;
 use super::stop_watcher::{oci_cut_note, serve_fronts, serve_oci, stop_watcher};
 #[cfg(any(target_os = "macos", test))]
 use super::treefs::{NfsServed, NfsService};
@@ -117,7 +118,7 @@ use mount::{Own as Asked, take_mount_and_sockets, with_mount};
 use next_image::{NextImage, stop_or_next, take_write_role};
 
 /// What the start of a node gets from the system it runs on: on Linux, the service manager and
-/// the FUSE mount of the `fs` interface of a build node's file (see [`Service`]); on macOS, the
+/// the FUSE mount of the `fs` interface of a cache node's file (see [`Service`]); on macOS, the
 /// NFS front of that interface (see [`NfsService`]); none for a storage node, which has neither.
 #[derive(Default)]
 pub(super) struct OnSystem {
@@ -130,7 +131,7 @@ pub(super) struct OnSystem {
 }
 
 impl OnSystem {
-    /// What the start of a build node with `settings` gets from this process's system. On a system
+    /// What the start of a cache node with `settings` gets from this process's system. On a system
     /// that is neither Linux nor macOS an `fs` interface is not served, and the start says so on
     /// stderr.
     fn of_process(settings: &CacheSettings) -> Self {
@@ -312,7 +313,7 @@ pub(super) async fn serve_cache(
     .await
 }
 
-/// What a start of a build node has of the hand-over to the next image of its program
+/// What a start of a cache node has of the hand-over to the next image of its program
 /// ([`next_image`]): where a stop that hands over leaves what it hands over, and the offer this
 /// start was handed, if the image before it executed it.
 #[derive(Default)]
@@ -337,21 +338,27 @@ pub(super) async fn serve_cache_on(
     imaging: Imaging<'_>,
 ) -> Result<Drained, Error> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let times = StartTimes::new(Arc::clone(&clock));
     let mut config = server_config(&settings.front, Arc::clone(&clock), true)?;
     // The front's flags and files are checked before the cache is opened, as the storage node's.
     let oci = oci_setup_of(&settings.oci, &config, true)?;
     config.oci_metrics = oci.as_ref().map(|setup| Arc::clone(&setup.metrics));
     let run = probe_run_id(&settings.front.proxy_id, clock.now(), std::process::id());
-    // A build node with a mount provider has the objects of the update check in front of its
+    // A cache node with a mount provider has the objects of the update check in front of its
     // upstream, so that the update hook's `verify` can have the provider mount a tree that is
     // neither read from the network nor written to the store (`provider/check.rs`).
     let upstream = settings.provider.as_ref().map_or_else(
         || Arc::clone(&upstream),
-        |_| -> Arc<dyn Backend> { Arc::new(CheckUpstream::new(Arc::clone(&upstream))) },
+        |_| -> Arc<dyn Backend> {
+            let content = &settings.cache.content_addressed;
+            Arc::new(CheckUpstream::new(Arc::clone(&upstream), content))
+        },
     );
     let cache = open(&settings.cache, &upstream, &disk, &run).await?;
+    times.done("opening the local cache");
     // Kept until the fronts have drained: dropping it commits and folds the new cache's entries.
-    let _read_path = for_build_node(settings, &cache, &disk)?;
+    let _read_path = for_cache_node(settings, &cache, &disk)?;
+    times.done("starting the read path");
     if settings.cache.write_through {
         config.cache_writes = true;
     }
@@ -368,6 +375,7 @@ pub(super) async fn serve_cache_on(
         put_ingest: settings.put_ingest.as_deref(),
         system,
         imaging,
+        times,
     };
     // On the heap: the serving of a node is a large future, and a caller's stack is not.
     Box::pin(serve_front(
@@ -414,7 +422,9 @@ pub(super) struct Fronts<'a> {
     /// What the node gets from its system: the service manager, and the mount of the `fs`
     /// interface, which is got before the sockets of the fronts and left after they drain.
     pub(super) system: OnSystem,
-    /// The hand-over to the next image of the program, of a build node ([`next_image`]).
+    /// The times of the steps of the start, said as each ends and at ready.
+    pub(super) times: StartTimes,
+    /// The hand-over to the next image of the program, of a cache node ([`next_image`]).
     pub(super) imaging: Imaging<'a>,
 }
 
@@ -449,7 +459,7 @@ async fn read_offer(
 
 /// Serves the S3 front (and the OCI front, if there is a setup) over `cache`, with the loops of
 /// the cache and `beside`, until `stop` resolves, and then drains. It is the one serving of a
-/// cache, whatever its upstream is: a store of a build node or the proxy of a storage node.
+/// cache, whatever its upstream is: a store of a cache node or the proxy of a storage node.
 /// `beside` is a loop of the caller's that runs until `fronts.beside_halt` is notified.
 ///
 /// With `fronts.handoff` the sockets are got as a storage node's are (see
@@ -497,6 +507,7 @@ pub(super) async fn serve_front(
             )
         })?;
     config.trees.clone_from(&trees);
+    fronts.times.done("reading the trees");
     let OnSystem {
         #[cfg(target_os = "linux")]
         service,
@@ -534,11 +545,13 @@ pub(super) async fn serve_front(
     // says why the node is not ready until the watch makes the mount.
     #[cfg(any(target_os = "macos", test))]
     let nfs_served: Option<NfsServed> = match nfs {
-        Some(service) => Some(
-            service
+        Some(service) => {
+            let started = service
                 .start((cache.clone(), trees.clone()), fs_handed)
-                .await?,
-        ),
+                .await?;
+            fronts.times.done("getting the mount");
+            Some(started)
+        }
         None => None,
     };
     #[cfg(not(any(target_os = "macos", test)))]
@@ -565,6 +578,7 @@ pub(super) async fn serve_front(
                 s3: &s3,
                 oci: &oci_listen,
                 lock: &lock_path,
+                times: &fronts.times,
             };
             let stores = (cache.clone(), trees.clone());
             let taken = Box::pin(take_mount_and_sockets(
@@ -579,6 +593,7 @@ pub(super) async fn serve_front(
             let Some((served, sockets)) = taken else {
                 return Ok(Drained { abandoned: 0 });
             };
+            fronts.times.done("getting the mount");
             (Some(served), sockets)
         }
         None => (None, None),
@@ -596,6 +611,9 @@ pub(super) async fn serve_front(
     let ready_check = nfs_check.or_else(|| served.as_ref().and_then(Served::ready_check));
     #[cfg(not(target_os = "linux"))]
     let ready_check = nfs_check;
+    config.blocking = Some(Arc::clone(crate::blocking::slots()));
+    // The longest the instance a hand-over takes over from drains: then it has exited.
+    let promise_bound = fronts.lb_wait.saturating_add(config.drain_deadline);
     let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check, Source::own());
     let got = handed.map(|taken| Got::Taken(Box::new(taken))).or(sockets);
     let fronts_bound = async {
@@ -618,7 +636,10 @@ pub(super) async fn serve_front(
         lock,
         follow,
     } = match fronts_bound.await {
-        Ok(bound) => bound,
+        Ok(bound) => {
+            fronts.times.done("binding the fronts");
+            bound
+        }
         Err(why) => {
             // The mount was served: it is left, as at a stop, for the next start.
             #[cfg(target_os = "linux")]
@@ -636,12 +657,16 @@ pub(super) async fn serve_front(
         drop(tokio::spawn(take_write_role(cache.clone(), received)));
     }
     // A lock handed over in the `ready` step is the cache's at the running instance's `written`;
-    // the connection is held, in this task, until this process ends.
+    // the connection is held, in this task, until this process ends. The predecessor serves the
+    // node no more: the mount provider's socket is this process's from here, and its calls wait
+    // for the write role.
     if let Some((predecessor, received)) = follow {
+        cache.promise_write_role();
         drop(tokio::spawn(handoff::follow(
             predecessor,
             received,
             cache.clone(),
+            promise_bound,
         )));
     }
     // The copies the drain does not close: the next image gets them.
@@ -668,6 +693,7 @@ pub(super) async fn serve_front(
         }
     };
     let stop = stopped_by(stop, offer);
+    let _ = fronts.times.ready();
     ready(addresses);
     #[cfg(target_os = "linux")]
     if let Some(served) = &served {
@@ -745,7 +771,7 @@ pub(super) async fn serve_front(
             tracing::debug!("tierstore: trees ended");
         }
     };
-    // A file with a mount-provider interface is a build node's, which has a tree store.
+    // A file with a mount-provider interface is a cache node's, which has a tree store.
     let provided = fronts.provider.zip(trees.clone());
     let providing = async {
         if let Some((flags, store)) = provided {
@@ -849,7 +875,7 @@ async fn run_cache_imaging(
     serve_cache_on(settings, (upstream, disk), system, stop, ready, imaging).await
 }
 
-/// The flags of the S3 bucket of `tier`, the upstream of a build node (unused by a tier of
+/// The flags of the S3 bucket of `tier`, the upstream of a cache node (unused by a tier of
 /// another kind).
 pub(super) fn upstream_flags(tier: &TierParts) -> S3Flags<'_> {
     S3Flags {
@@ -884,6 +910,7 @@ pub(super) async fn serve_cache_until_signalled(
             line.push_str(&format!(" oci-listen={} ({how})", joined(&bound.oci_all)));
         }
         super::build_info::stderr_log::answer(&format!("{line} commit={COMMIT}\n"));
+        super::config_load::content::say_default_note();
     };
     let imaging = Imaging {
         // Elsewhere no copy of the sockets is kept: a drain closes them, as it did.

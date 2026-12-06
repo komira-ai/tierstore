@@ -3,7 +3,7 @@
 //! tag (412) or there is no object (404), and kept in the order they came ([`FakeRead`]).
 
 use super::dates::http_date;
-use super::{Request, State, answer, error, if_match_refusal};
+use super::{Request, State, answer_sized, error, if_match_refusal};
 
 /// One GET of an object the service took, as it came.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +38,9 @@ pub(super) fn get(state: &mut State, key: &str, request: &Request) -> Vec<u8> {
             ("etag", stored.etag()),
             ("last-modified", http_date(stored.modified)),
         ];
-        return answer("200 OK", &headers, &object.read(0, object.len));
+        let head = answer_sized("200 OK", object.len, &headers, b"");
+        state.unsent = Some((object.clone(), 0, object.len));
+        return head;
     };
     let parsed = range
         .strip_prefix("bytes=")
@@ -49,11 +51,13 @@ pub(super) fn get(state: &mut State, key: &str, request: &Request) -> Vec<u8> {
     };
     let end = (last + 1).min(object.len);
     let content_range = format!("bytes {first}-{}/{}", end - 1, object.len);
-    let bytes = object.read(first, end);
+    let length = end - first;
     let headers = [
         ("etag", stored.etag()),
         ("last-modified", http_date(stored.modified)),
         ("content-range", content_range),
     ];
-    answer("206 Partial Content", &headers, &bytes)
+    let head = answer_sized("206 Partial Content", length, &headers, b"");
+    state.unsent = Some((object.clone(), first, end));
+    head
 }

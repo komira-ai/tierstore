@@ -40,7 +40,14 @@
 //! the declarations it saw for when it takes the lock again; its successor finds the files with its
 //! first scan, and refuses those whose declaration it did not see. At the halt the puts that are
 //! running are let finish; none is started.
+//!
+//! # What it holds
+//!
+//! The queue of files waiting for a put holds at most a bound of files (`bounds`). A file past it
+//! is counted, not queued, and left on disk for the next whole scan. The ledger and a whole scan
+//! are not bounded (`bounds`).
 
+mod bounds;
 pub(in crate::server) mod chunks;
 pub(in crate::server) mod config;
 mod ledger;
@@ -52,6 +59,8 @@ mod watch_linux;
 #[cfg(target_os = "macos")]
 mod watch_macos;
 
+#[cfg(test)]
+mod bounds_tests;
 #[cfg(test)]
 mod ledger_tests;
 #[cfg(test)]
@@ -83,6 +92,7 @@ use tokio::task::{self, JoinSet};
 
 use super::local_cache::{LocalCache, Mode};
 use crate::{Clock, Error, PutOutcome, SystemClock, TreeDigest};
+use bounds::Bounds;
 use ledger::{FileId, Ledger, Verdict};
 use names::{JobDir, Name, Place, name_of, place};
 pub(in crate::server) use store::Refusal;
@@ -143,6 +153,8 @@ pub(in crate::server) struct PutIngest {
     root: PathBuf,
     clock: Arc<dyn Clock>,
     reports: Option<mpsc::UnboundedSender<Report>>,
+    /// What the queue holds at most (`bounds`).
+    bounds: Bounds,
 }
 
 impl PutIngest {
@@ -153,7 +165,14 @@ impl PutIngest {
             root,
             clock: Arc::new(SystemClock),
             reports: None,
+            bounds: Bounds::default(),
         }
+    }
+
+    /// The same, holding what `bounds` allow.
+    #[cfg(test)]
+    fn within(self, bounds: Bounds) -> Self {
+        Self { bounds, ..self }
     }
 
     /// The same, on `clock`, telling what it does to `reports`.
@@ -217,12 +236,12 @@ struct Run<'a> {
     watcher: Option<Watcher>,
 }
 
-/// The watcher of `root`. On macOS it is made on a blocking thread: it waits for its stream to
+/// The watcher of `root`. On macOS it is made in the work lane: it waits for its stream to
 /// tell a probe.
 async fn make_watcher(root: PathBuf) -> io::Result<Watcher> {
     #[cfg(target_os = "macos")]
     {
-        let made = tokio::task::spawn_blocking(move || Watcher::new(&root)).await;
+        let made = crate::blocking::work(move || Watcher::new(&root)).await;
         made.map_err(io::Error::other)?
     }
     #[cfg(target_os = "linux")]
@@ -328,6 +347,7 @@ impl<'a> Run<'a> {
         if rescan {
             self.scan().await;
         }
+        self.publish();
     }
 
     /// Records a declaration, and puts the file it is for if it was found waiting for it.
@@ -349,7 +369,7 @@ impl<'a> Run<'a> {
             return;
         }
         if self.puts.len() >= MOST_PUTS {
-            let _ = self.queue.insert(id);
+            self.enqueue(id);
             return;
         }
         match self.ledger.verdict(&id, self.ingest.clock.now()) {
@@ -360,6 +380,27 @@ impl<'a> Run<'a> {
             }
             Verdict::Running | Verdict::Wait => {}
         }
+    }
+
+    /// Queues `id` for the next put that comes free, unless the queue holds `bounds.queued` files
+    /// and not this one: the file is counted and left on disk, and the next whole scan offers it
+    /// again.
+    fn enqueue(&mut self, id: FileId) {
+        let gauges = self.ingest.cache.ingest_gauges();
+        if self.queue.len() >= self.ingest.bounds.queued && !self.queue.contains(&id) {
+            gauges.count_queue_full();
+            return;
+        }
+        let _ = self.queue.insert(id);
+        gauges.set_queued(self.queue.len());
+    }
+
+    /// Says what the queue holds now.
+    fn publish(&self) {
+        self.ingest
+            .cache
+            .ingest_gauges()
+            .set_queued(self.queue.len());
     }
 
     /// Starts the put of `id`.
@@ -394,6 +435,7 @@ impl<'a> Run<'a> {
             };
             self.consider(next);
         }
+        self.publish();
     }
 
     /// Takes the outcome of a put.
@@ -451,7 +493,7 @@ impl<'a> Run<'a> {
     /// A whole scan of the root (see the module docs).
     async fn scan(&mut self) {
         let root = self.ingest.root.clone();
-        let found = tokio::task::spawn_blocking(move || scan::scan(&root)).await;
+        let found = crate::blocking::work(move || scan::scan(&root)).await;
         let found = found.unwrap_or_default();
         let now = self.ingest.clock.now();
         let old = |changed: u64| now.saturating_sub(changed) >= ABANDONED_MS;
@@ -474,6 +516,7 @@ impl<'a> Run<'a> {
                 self.ingest.report(Report::Abandoned { dir: build });
             }
         }
+        self.publish();
         self.ingest.report(Report::Scanned);
     }
 

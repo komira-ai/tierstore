@@ -4,7 +4,7 @@
 //! oldest use is the lowest. The files' times are only the seed of the order at start and a
 //! record kept for the next one (see [`Index::take_touched`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::Meta;
 
@@ -30,6 +30,9 @@ pub(super) struct Entry {
     /// of the order, kept so that the index can be made again from this one (see
     /// [`Index::listed`]). Zero for an object the cache put in itself.
     seed: u64,
+    /// Whether the files were seen to be this entry since it was made: false for an entry loaded
+    /// from the saved index (`saved_index`), which its first use checks against its manifest.
+    pub(super) verified: bool,
 }
 
 impl Entry {
@@ -56,6 +59,13 @@ pub(super) struct Index {
     pub(super) pins: PinSet,
     /// The entries by extents (see `extents`): they are not objects, and `get` never gives one.
     pub(super) partials: ExtentTable,
+    /// The changes of the entries, whole or by extents: each one added, removed, grown or found
+    /// to be other than loaded (a use is not a change). What says whether the index changed since
+    /// it was saved (`saved_index`).
+    pub(super) changes: u64,
+    /// The names removed while a check of the directory runs (`reconcile`), which it does not put
+    /// back: none while no check runs.
+    pub(super) removed_since: Option<HashSet<String>>,
 }
 
 impl Index {
@@ -88,7 +98,21 @@ impl Index {
         checked: Option<u64>,
         origin: Origin,
     ) {
-        self.insert_seeded(hex, meta, checked, origin, 0);
+        self.insert_seeded(hex, meta, checked, origin, (0, true));
+    }
+
+    /// The state of the index as far as a save is concerned: it changed since a save if this is
+    /// not what it was then.
+    pub(super) fn stamp(&self) -> u64 {
+        self.changes
+    }
+
+    /// Notes that `hex` is gone, whether or not the index had it: a check of the directory that
+    /// runs (`reconcile`) does not put back what it found of the name before.
+    pub(super) fn note_gone(&mut self, hex: &str) {
+        if let Some(removed) = self.removed_since.as_mut() {
+            let _ = removed.insert(hex.to_owned());
+        }
     }
 
     /// [`insert_from`](Self::insert_from), with `seed` as the seed of the order.
@@ -98,11 +122,12 @@ impl Index {
         (size, tag, modified): (u64, String, u64),
         checked: Option<u64>,
         origin: Origin,
-        seed: u64,
+        (seed, verified): (u64, bool),
     ) {
         let _ = self.detach(hex);
         let used = self.next;
         self.next += 1;
+        self.changes += 1;
         let entry = Entry {
             size,
             tag,
@@ -111,6 +136,7 @@ impl Index {
             used,
             origin,
             seed,
+            verified,
         };
         self.order.insert(used, hex.to_owned());
         self.entries.insert(hex.to_owned(), entry);
@@ -123,6 +149,17 @@ impl Index {
     /// time of check (how long ago the upstream last held this version is not known), keeping
     /// the time of its data file as the seed of the order.
     pub(super) fn insert_found(&mut self, listed: Whole) {
+        self.insert_listed(listed, true);
+    }
+
+    /// [`insert_found`](Self::insert_found) of an object the saved index holds: its files are
+    /// checked at its first use (see `saved_index`).
+    pub(super) fn insert_loaded(&mut self, listed: Whole) {
+        self.insert_listed(listed, false);
+    }
+
+    /// The work of both: `verified` says whether the files were seen to be the entry.
+    fn insert_listed(&mut self, listed: Whole, verified: bool) {
         let Whole {
             hex,
             size,
@@ -131,7 +168,65 @@ impl Index {
             origin,
             used,
         } = listed;
-        self.insert_seeded(&hex, (size, tag, modified), None, origin, used);
+        let meta = (size, tag, modified);
+        self.insert_seeded(&hex, meta, None, origin, (used, verified));
+    }
+
+    /// Whether the object `hex` is in the index and was loaded from the saved index and not
+    /// checked since.
+    pub(super) fn unverified(&self, hex: &str) -> bool {
+        self.entries.get(hex).is_some_and(|entry| !entry.verified)
+    }
+
+    /// Notes that the files of the object `hex` were found to be what the entry says, if it is the
+    /// entry loaded and not checked with the size and the tag `size` and `tag`, and takes from its
+    /// manifest the time `modified` and the origin `origin`, which the size and the tag do not
+    /// say. An entry a fill made since is left as it is.
+    pub(super) fn verify(
+        &mut self,
+        hex: &str,
+        (size, tag, modified, origin): (u64, &str, u64, Origin),
+    ) {
+        let loaded = self
+            .entries
+            .get_mut(hex)
+            .filter(|entry| (entry.verified, entry.size, entry.tag.as_str()) == (false, size, tag));
+        let Some(entry) = loaded else {
+            return;
+        };
+        let changed = (entry.modified, entry.origin) != (modified, origin);
+        entry.modified = modified;
+        entry.origin = origin;
+        entry.verified = true;
+        self.changes += u64::from(changed);
+    }
+
+    /// The names of the objects and of the entries by extents loaded from the saved index and not
+    /// checked since.
+    pub(super) fn unverified_names(&self) -> Vec<String> {
+        let wholes = self.entries.iter().filter(|(_, entry)| !entry.verified);
+        let mut names: Vec<String> = wholes.map(|(hex, _)| hex.clone()).collect();
+        names.extend(self.partials.unverified_names());
+        names
+    }
+
+    /// Every object, with its place in the order: what the saved index holds of them, with the
+    /// seed of each (see [`Index::listed`]).
+    pub(super) fn saved_wholes(&self) -> Vec<(u64, Whole)> {
+        let entries = &self.entries;
+        let listed = self.order.iter().filter_map(|(used, hex)| {
+            let entry = entries.get(hex)?;
+            let whole = Whole {
+                hex: hex.clone(),
+                size: entry.size,
+                tag: entry.tag.clone(),
+                modified: entry.modified,
+                origin: entry.origin,
+                used: entry.seed,
+            };
+            Some((*used, whole))
+        });
+        listed.collect()
     }
 
     /// The objects whose names `wanted` says yes to, as a scan of their files would list them:
@@ -183,6 +278,7 @@ impl Index {
     /// Takes the object out, and its pins; gives it if it was there.
     pub(super) fn remove(&mut self, hex: &str) -> Option<Entry> {
         self.pins.forget(hex);
+        self.note_gone(hex);
         self.detach(hex)
     }
 
@@ -192,6 +288,7 @@ impl Index {
         self.order.remove(&entry.used);
         self.touched.remove(hex);
         self.bytes -= entry.size;
+        self.changes += 1;
         Some(entry)
     }
 

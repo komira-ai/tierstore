@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use tierstore_fetch_api::fake::{FakeObject, FakeUpstream};
-use tierstore_fetch_api::ids::{ByteRange, Class, JobId, PackKey, Rank};
+use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
     GetRequest, Located, Location, PartResponse, Report, Upstream as _, UpstreamError,
 };
@@ -15,7 +15,7 @@ use tierstore_format::ids::Generation;
 
 use super::check::{CheckObjects, CheckUpstream, WITH_SIDECAR, WITHOUT_SIDECAR, pack, pack_key};
 use crate::server::local_cache::large::upstream::{STORE, generation_of, whole};
-use crate::{Backend as _, MemoryBackend};
+use crate::{Backend as _, ContentAddressed, MemoryBackend};
 
 /// A part of `key` at `generation`: `len` bytes from `offset`.
 fn part(key: &str, generation: Generation, offset: u64, len: u64) -> GetRequest {
@@ -25,7 +25,7 @@ fn part(key: &str, generation: Generation, offset: u64, len: u64) -> GetRequest 
         range: ByteRange { offset, len },
         generation,
         class: Class::Demand,
-        job: JobId(1),
+        client: ClientId(1),
         rank: Rank(0),
     }
 }
@@ -57,7 +57,7 @@ fn present() -> Vec<(String, Vec<u8>)> {
 /// The generation the read path's client of the cold store names for the tag the node's
 /// [`CheckUpstream`] gives the object at `key`.
 async fn tagged_generation(key: &str) -> Generation {
-    let up = CheckUpstream::new(Arc::new(MemoryBackend::new()));
+    let up = CheckUpstream::new(Arc::new(MemoryBackend::new()), &ContentAddressed::default());
     generation_of(&up.head(key).await.unwrap().tag)
 }
 
@@ -71,7 +71,7 @@ async fn tagged_generation(key: &str) -> Generation {
 #[tokio::test]
 async fn the_check_objects_are_located_and_read_from_memory() {
     let inner = Arc::new(FakeUpstream::new());
-    let up = CheckObjects::new(inner.clone());
+    let up = CheckObjects::new(inner.clone(), &ContentAddressed::default());
     for (key, bytes) in present() {
         let size = bytes.len() as u64;
         let generation = tagged_generation(&key).await;
@@ -105,7 +105,7 @@ async fn the_check_objects_are_located_and_read_from_memory() {
 #[tokio::test]
 async fn the_manifest_of_the_tree_without_one_is_a_definitive_miss() {
     let inner = Arc::new(FakeUpstream::new());
-    let up = CheckObjects::new(inner.clone());
+    let up = CheckObjects::new(inner.clone(), &ContentAddressed::default());
     let key = WITHOUT_SIDECAR.sidecar_key();
     let located = up.locate(&PackKey(key.clone())).await.unwrap();
     assert_eq!(located, Located::DefinitiveMiss);
@@ -131,7 +131,7 @@ async fn the_manifest_of_the_tree_without_one_is_a_definitive_miss() {
 #[tokio::test]
 async fn a_part_of_another_generation_or_not_within_the_object_is_refused() {
     let inner = Arc::new(FakeUpstream::new());
-    let up = CheckObjects::new(inner.clone());
+    let up = CheckObjects::new(inner.clone(), &ContentAddressed::default());
     let key = pack_key();
     let size = pack().len() as u64;
     let generation = tagged_generation(&key).await;
@@ -185,7 +185,7 @@ async fn every_other_key_goes_to_the_upstream() {
         location: location.clone(),
     };
     inner.insert(job.clone(), object);
-    let up = CheckObjects::new(inner.clone());
+    let up = CheckObjects::new(inner.clone(), &ContentAddressed::default());
 
     assert_eq!(up.locate(&job).await.unwrap(), Located::Found(location));
     let answered = up.get(part(&job.0, generation, 4, 5)).await.unwrap();

@@ -21,7 +21,7 @@ use super::core::{Core, Looked, Settings};
 use super::in_process::InProcess;
 use super::ino;
 use super::table::TreeTable;
-use super::testing::{OWNER, TREE_IDLE, TREE_LIST_RAM};
+use super::testing::{OWNER, READ_BUFFERS, TREE_IDLE, TREE_LIST_RAM};
 
 /// The mount id of the core of a [`Live`]: the run its holds of placements are made under.
 pub(in crate::server) const MOUNT: &str = "mount-1";
@@ -90,6 +90,7 @@ impl Live {
                 count_lookups: true,
                 tree_idle: TREE_IDLE,
                 tree_list_ram_bytes: TREE_LIST_RAM,
+                read_buffers: READ_BUFFERS,
                 clock: Arc::clone(&clock) as Arc<dyn Clock>,
             },
             asks,
@@ -185,6 +186,7 @@ pub(in crate::server) fn core_over(
             count_lookups: true,
             tree_idle: TREE_IDLE,
             tree_list_ram_bytes: TREE_LIST_RAM,
+            read_buffers: READ_BUFFERS,
             clock,
         },
         Live::asks_of((cache, trees), FETCH_TIMEOUT),

@@ -1,4 +1,4 @@
-//! The start of a build node whose file has an `fs` interface, on Linux: the mount and the S3 and
+//! The start of a cache node whose file has an `fs` interface, on Linux: the mount and the S3 and
 //! OCI sockets of a running instance, got before any socket of a front is bound
 //! (`docs/design/one-service.md` sections 2.3 and 3.1), and the mount offered in its turn.
 //!
@@ -35,6 +35,7 @@ use crate::server::cli_serve::{Got, ask_sockets};
 use crate::server::handoff::{Handoff, HandoffError, Offer, Offered};
 use crate::server::local_cache::LocalCache;
 use crate::server::local_cache::trees::TreeStore;
+use crate::server::start_times::StartTimes;
 use crate::server::treefs::mount_lock::MountLock;
 use crate::server::treefs::{Mounted, Served, Service};
 
@@ -54,6 +55,9 @@ pub(super) struct Own<'a> {
     pub(super) s3: &'a [SocketAddr],
     pub(super) oci: &'a [SocketAddr],
     pub(super) lock: &'a Path,
+    /// The times of the steps of the start: the running instance's answer and its hand-over are
+    /// timed apart from the take of the mount.
+    pub(super) times: &'a StartTimes,
 }
 
 /// The mount of the `fs` interface of `service`, and the sockets of the running instance on
@@ -87,14 +91,23 @@ pub(super) async fn take_mount_and_sockets(
         let asked = match handoff {
             Some(handoff) => {
                 let want = Some(mounted.want());
-                ask_sockets(handoff, (own.s3, own.oci), own.lock, want).await
+                let asked = ask_sockets(handoff, (own.s3, own.oci), own.lock, want).await;
+                // The first answer is a step of the start; a wait for the lock of the mount after
+                // it is timed with the take of the mount.
+                if waits == 0 {
+                    own.times
+                        .done("asking the running instance for its mount and sockets");
+                }
+                asked
             }
             // No hand-off: the mount is adopted or made, and the sockets bound.
             None => Ok(None),
         };
         let asked = match asked {
             Ok(Some(offered)) if offered.has_mount() => {
-                return take_handed(mounted, stores, offered).await.map(Some);
+                return take_handed(mounted, stores, offered, own.times)
+                    .await
+                    .map(Some);
             }
             Ok(asked) => asked,
             // An instance that is busy or slow to answer while another process holds the lock of
@@ -160,11 +173,14 @@ async fn take_handed(
     mounted: Mounted,
     stores: (LocalCache, Option<TreeStore>),
     offered: Offered,
+    times: &StartTimes,
 ) -> Result<(Served, Option<Got>), Error> {
     let (sockets, mount, ready) = offered
         .accept_with_mount()
         .await
         .map_err(|why| HandingError::from(why).into_boxed())?;
+    // The running instance's quiesce of its mount is the wait from `ack` to `done`.
+    times.done("the running instance's quiesce of its mount");
     let taking = mounted.take_handed(stores, mount, ready).await?;
     let mut served = taking.serve().await?;
     let predecessor = served.predecessor();

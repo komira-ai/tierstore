@@ -1,4 +1,4 @@
-//! [`CheckUpstream`]: the upstream of a build node with a mount provider, which answers the reads of
+//! [`CheckUpstream`]: the upstream of a cache node with a mount provider, which answers the reads of
 //! the update check's objects itself.
 //!
 //! A read (`get`, `get_tagged`, `get_stream`, `open_read`, `head`) of the key of the check's pack,
@@ -8,10 +8,10 @@
 //! `NotFound`, as the upstream answers for a tree with no sidecar, without asking it. Every other
 //! call, and every call that is not a read, goes to the upstream unchanged.
 //!
-//! The keys are exact: nothing else under `cas/check/`, `cas/l/` or `cas/l2/` is answered here.
-//! The answers are the objects' only bytes, which every reader checks as it checks any (a list
-//! against its id, a sidecar against the list, a file against its SHA-256), so a job that names
-//! the same key gets the same bytes the store would give it.
+//! The keys are exact: nothing else under `cas/check/`, `<prefix>l/` or `<prefix>l2/` is answered
+//! here. The answers are the objects' only bytes, which every reader checks as it checks any (a
+//! list against its id, a sidecar against the list, a file against its SHA-256), so a job that
+//! names the same key gets the same bytes the store would give it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -23,9 +23,9 @@ use sha2::{Digest, Sha256};
 
 use super::{TREES, pack, pack_key};
 use crate::{
-    Backend, BodyDigests, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer,
-    PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects, Span, StoreCopy, TreeDigest,
-    UploadedPart, UploadsAfter, Window,
+    Backend, BodyDigests, ByteRange, ContentAddressed, Error, Listed, Meta, OpenUpload, Opened,
+    PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects, Span, StoreCopy,
+    TreeDigest, UploadedPart, UploadsAfter, Window,
 };
 
 /// An upstream with the update check's objects in front of it.
@@ -39,17 +39,18 @@ pub(in crate::server) struct CheckUpstream {
 }
 
 impl CheckUpstream {
-    /// `inner`, with the check's objects in front of it.
-    pub(in crate::server) fn new(inner: Arc<dyn Backend>) -> Self {
+    /// `inner`, with the check's objects in front of it, the trees' named under the folder
+    /// `content`.
+    pub(in crate::server) fn new(inner: Arc<dyn Backend>, content: &ContentAddressed) -> Self {
         let mut objects = BTreeMap::new();
         objects.insert(pack_key(), Bytes::from(pack()));
         let mut absent = BTreeSet::new();
         for tree in TREES {
-            objects.insert(tree.key(), Bytes::from_static(tree.list));
+            objects.insert(tree.key_in(content), Bytes::from_static(tree.list));
             if let Some(sidecar) = tree.sidecar {
-                objects.insert(tree.sidecar_key(), Bytes::from_static(sidecar));
+                objects.insert(tree.sidecar_key_in(content), Bytes::from_static(sidecar));
             } else {
-                absent.insert(tree.sidecar_key());
+                absent.insert(tree.sidecar_key_in(content));
             }
         }
         Self {
@@ -231,6 +232,10 @@ impl Backend for CheckUpstream {
 
     fn same_version(&self, a: &Meta, b: &Meta) -> bool {
         self.inner.same_version(a, b)
+    }
+
+    fn tags_are_md5(&self) -> bool {
+        self.inner.tags_are_md5()
     }
 
     async fn open_read(&self, key: &str, span: Option<Span>) -> Result<Opened, Error> {

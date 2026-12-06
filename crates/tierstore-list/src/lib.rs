@@ -43,4 +43,5 @@ pub use record::{ENTRY_LEN, EntryRecord, RecordKind};
 pub use walk::Shape;
 pub use write::{
     CellHasher, PACK_SHARED, PackCells, PackInfo, SIDECAR_PREFIX, sidecar_from_v2, sidecar_key,
+    sidecar_key_under,
 };

@@ -54,7 +54,7 @@ pub const NEWEST: &str = "/var/lib/hostkeeper/packages/tierstore/0.6.0";
 pub const CONFIG: &str = "/etc/tierstore/config.toml";
 /// A configuration that names the hand-over socket.
 pub const WITH_SOCKET: &str = "[server]\nhandoff_socket = \"/var/lib/tierstore/handoff.sock\"\n";
-/// A configuration of a build node or a storage node with a cache that names the hand-over
+/// A configuration of a cache node or a storage node with a cache that names the hand-over
 /// socket.
 pub const WITH_CACHE_SOCKET: &str = "[server]\nhandoff_socket = \"/var/lib/tierstore/handoff.sock\"\n\n[local_cache]\npath = \"/var/lib/tierstore/cache\"\n";
 /// A configuration that leaves the hand-over socket out: its default is the socket.

@@ -14,6 +14,7 @@ use super::super::handle;
 use super::super::ino;
 use super::{Core, Errno, Handle};
 use crate::server::local_cache::opens::Source;
+use crate::server::read_buffers::ReadBuffer;
 use crate::tree_manifest::EntryKind;
 use std::path::Path;
 
@@ -58,7 +59,7 @@ impl Core {
         fh: u64,
         offset: u64,
         size: u32,
-    ) -> Result<Vec<u8>, Errno> {
+    ) -> Result<ReadBuffer, Errno> {
         self.adopt_open(ino, fh, offset)?;
         self.read(fh, offset, size)
     }

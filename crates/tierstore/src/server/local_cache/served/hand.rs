@@ -2,10 +2,12 @@
 //! section 3.2): the packs this instance no longer uses become the successor's to open.
 //!
 //! Each instance has its own entry store over the node's one `packs-v2/`, and a store holds the
-//! `flock` of every entry it opened for as long as it has the entry, which, unless the evictor
-//! removes it, is until the process exits. The instance taken over from lives on while it drains
-//! (up to its drain deadline), so the successor's open of a pack it once opened (the `open-pack`
-//! of a tree's session) would fail on the lock, and be refused, until then.
+//! `flock` of every entry it opened for as long as it has the entry: until the evictor removes
+//! it, or a pass of the evictor's loop lets go of it among the least recently used entries nothing
+//! uses past the bound of open entries (`KEEP_OPEN` in `large/stack.rs`). The instance taken over
+//! from lives on while it drains (up to its drain deadline), so the successor's open of a pack it
+//! once opened (the `open-pack` of a tree's session) would fail on the lock, and be refused, until
+//! then.
 //!
 //! So, at `ready` (`LocalCache::hand_writes`), once the successor has the node's mount and the
 //! mount provider's socket, and this instance serves no tree any more:
@@ -14,19 +16,24 @@
 //! 2. every holder of the mount protocol server is ended (`MountServer::end_all`): the sessions'
 //!    clients, and with them the open packs and the holds they had on the entries, whoever still
 //!    keeps a session (a file the node's mount had open before the hand-over);
-//! 3. the cells published so far are committed, and the store lets go of every entry nothing uses
-//!    any more ([`InProcStore::let_go_unused`]), which unlocks its data file.
+//! 3. the cells published so far are committed, and the store drops every entry nothing uses any
+//!    more ([`InProcStore::drop_unused`]), which unlocks its data file. It folds no journal: a
+//!    fold is a snapshot written and synced and the journal reset and synced, and a node has
+//!    thousands of entries, so folding them all took minutes, all of which the successor spent
+//!    read-only and without the provider's socket. The successor's open of a pack replays its
+//!    journal, as after a crash, and folds it then.
 //!
-//! `written`, which the successor waits for before it serves the mount provider, waits for
+//! `written`, which the successor waits for before it takes the cache's write role, waits for
 //! these ([`ServedTrees::letting_go`] is one of the writes `LocalCache::writes_ended` waits
-//! for). An entry still in use then is let go by a later let-go once it is not: the evictor's
-//! loop lets go at the start of each pass (`large/stack.rs`). Such a use is the read of a GET of
+//! for); the log says how many entries were dropped and how long the commit and the drop took.
+//! An entry still in use then is let go, with a fold, by a later let-go once it is not: the
+//! evictor's loop lets go at the start of each pass (`large/stack.rs`). Such a use is the read of a GET of
 //! the S3 front that drains, or a fill of the engine under way, which the hand-over does not
 //! cancel (the engine has no way to): a Prepare's fill keeps its pack until the fill ends. Until
 //! then the successor's `open-pack` of that pack is refused, and the provider's next `Mount` of
 //! the tree opens it again.
 //!
-//! [`InProcStore::let_go_unused`]: tierstore_entry::inproc::InProcStore::let_go_unused
+//! [`InProcStore::drop_unused`]: tierstore_entry::inproc::InProcStore::drop_unused
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,9 +52,9 @@ impl Drop for Cleared {
 
 impl ServedTrees {
     /// Hands the trees over (see the module): no session is opened from now on, the sessions are
-    /// forgotten and every holder of the mount protocol server ended, then the store lets go of
-    /// the entries nothing uses, on a blocking thread. It does not wait: [`Self::letting_go`] is
-    /// true until that is done. A second call does nothing.
+    /// forgotten and every holder of the mount protocol server ended, then the store drops the
+    /// entries nothing uses ([`Self::drop_handed`]), in the work lane of the blocking calls. It does not wait:
+    /// [`Self::letting_go`] is true until that is done. A second call does nothing.
     pub(in crate::server) fn hand_over(self: &Arc<Self>) {
         let sessions = {
             let mut state = lock(&self.state);
@@ -78,8 +85,8 @@ impl ServedTrees {
                 Reads::InProcess { .. } => {}
             }
             let letting = trees.clone();
-            // Only a let-go that panicked is an error here: what it left is let go by the next.
-            let _ = tokio::task::spawn_blocking(move || letting.let_go()).await;
+            // Only a drop that panicked is an error here: what it left is let go by the next.
+            let _ = crate::blocking::work(move || letting.drop_handed()).await;
         }));
     }
 
@@ -117,6 +124,44 @@ impl ServedTrees {
                 0
             }
         }
+    }
+
+    /// Lets the store go of the entries nothing uses past `keep` open entries, at most `most` of
+    /// them, least recently used first ([`tierstore_entry::inproc::InProcStore::let_go_unused_past`]), as every pass of the
+    /// evictor's loop does before the hand-over (`large/stack.rs`): how many. Blocks for the
+    /// closes' file work, a fold of each entry's journal.
+    pub(in crate::server) fn let_go_past(&self, keep: usize, most: usize) -> usize {
+        match self.store.let_go_unused_past(keep, most) {
+            Ok(count) => count,
+            Err(why) => {
+                tracing::warn!(
+                    "tierstore: the cache let go of its unused entries past {keep}, one of whose \
+                     journals was not folded (its next open replays it): {why}"
+                );
+                0
+            }
+        }
+    }
+
+    /// The hand-over's let-go: commits the cells published so far, then drops every entry
+    /// nothing uses without folding its journal
+    /// ([`tierstore_entry::inproc::InProcStore::drop_unused`]; see the module), and says how
+    /// many and how long the two took. How many were dropped.
+    pub(in crate::server) fn drop_handed(&self) -> usize {
+        let started = self.clock.now_ms();
+        say_round(Some(self.committer.commit_now()));
+        let committed = self.clock.now_ms();
+        let count = self.store.drop_unused();
+        let dropped = self.clock.now_ms();
+        tracing::info!(
+            "tierstore: hand-off: this cache dropped {count} entries for the instance that took \
+             over, their journals not folded (the next open replays them), in {} ms: the \
+             commit {} ms, the drop {} ms",
+            dropped.saturating_sub(started),
+            committed.saturating_sub(started),
+            dropped.saturating_sub(committed),
+        );
+        count
     }
 
     /// [`ServeError::Handed`] once the trees are handed over.

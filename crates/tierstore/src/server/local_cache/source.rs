@@ -4,11 +4,11 @@
 //!
 //! - [`LocalCache::fill_blob`] reads `size` bytes from `offset` of the upstream object `from`,
 //!   hashes them as they pass, and keeps them as the entry named by `<sha256>` (the name of the
-//!   object `cas/l/<sha256>`) if they hash to `<sha256>`. The entry is the same one the S3 front
-//!   keeps for that object: one entry and one fill for a digest, whichever path asks. A blob cut
-//!   out of a larger object is of origin `span`, which the S3 front does not serve as an object;
-//!   the core opens its file at the path the layout gives the name ([`blob_path`]).
-//! - [`LocalCache::fill_manifest`] fills the object `cas/l/<sha256>`, up to
+//!   object `<prefix>l/<sha256>`) if they hash to `<sha256>`. The entry is the same one the S3
+//!   front keeps for that object: one entry and one fill for a digest, whichever path asks. A blob
+//!   cut out of a larger object is of origin `span`, which the S3 front does not serve as an
+//!   object; the core opens its file at the path the layout gives the name ([`blob_path`]).
+//! - [`LocalCache::fill_manifest`] fills the object `<prefix>l/<sha256>`, up to
 //!   [`WHOLE_FILL_LIMIT`], the file a tree's manifest is: the caller knows its hash and not its
 //!   size. Each such fill is timed on the cache's clock, from the request to its answer
 //!   (`tierstore_cache_manifest_fill_seconds`, `attaches.rs`).
@@ -39,7 +39,8 @@ use crate::Error;
 
 use super::attaches::Via;
 use super::fill::{Class, Ended, Filled, Pending, Plan, Stop};
-use super::layout::{Name, Origin, data_path, name_of};
+use super::layout::{Name, Origin, data_path, name_in};
+use super::loaded::Checked;
 use super::scrub::identity;
 use super::{Inner, LocalCache, Mode, locked};
 
@@ -110,20 +111,15 @@ pub(super) fn status_of(error: &Error) -> u16 {
     }
 }
 
-/// The key of the object the entry named by `sha256` stands for.
-pub(super) fn object_key(sha256: &str) -> String {
-    format!("cas/l/{sha256}")
-}
-
 /// The path of the file of the blob `sha256` under the cache directory `root`, where the
 /// core opens it once a fill has been answered `ok`: the file of the entry named by
-/// the digest, the same one a whole object `cas/l/<sha256>` has.
+/// the digest, the same one a whole object `<prefix>l/<sha256>` has.
 pub(in crate::server) fn blob_path(root: &std::path::Path, sha256: &str) -> std::path::PathBuf {
     data_path(root, sha256)
 }
 
-/// The path of the file of the object `cas/l/<sha256>` under the cache directory `root`, where the
-/// core reads a tree manifest once its fill has been answered `ok`.
+/// The path of the file of the object `<prefix>l/<sha256>` under the cache directory `root`, where
+/// the core reads a tree manifest once its fill has been answered `ok`.
 pub(in crate::server) fn manifest_path(root: &std::path::Path, sha256: &str) -> std::path::PathBuf {
     data_path(root, sha256)
 }
@@ -230,7 +226,11 @@ impl Inner {
     /// left it short) is dropped, so that the fill makes it again: only while no fill of the name
     /// runs and the name is still the file that was found (or still none), so that an object a
     /// fill put again since the size was read is kept (see `drop_if_unchanged`).
-    pub(super) async fn present(&self, name: &Name) -> bool {
+    pub(super) async fn present(self: &Arc<Self>, name: &Name) -> bool {
+        // An entry loaded from the saved index is checked at its first use (`loaded`).
+        if self.check_loaded_name(name).await == Checked::Bad {
+            return false;
+        }
         let Some(size) = locked(&self.index).get(&name.hex).map(|entry| entry.size) else {
             return false;
         };
@@ -271,18 +271,19 @@ impl LocalCache {
         if blob.size > inner.config.budget {
             return Err(FillError::NoSpace);
         }
-        let key = object_key(blob.sha256);
+        let content = &inner.config.content_addressed;
+        let key = content.object_key(blob.sha256);
         let plan = Plan::Blob {
             from: blob.from.to_owned(),
             offset: blob.offset,
             size: blob.size,
         };
-        let name = name_of(&key);
+        let name = name_in(content, &key);
         let wanted = Wanted { key, name, plan };
         inner.source_fill(wanted).await
     }
 
-    /// Keeps the object `cas/l/<sha256>`, whole, if it is at most [`WHOLE_FILL_LIMIT`] bytes.
+    /// Keeps the object `<prefix>l/<sha256>`, whole, if it is at most [`WHOLE_FILL_LIMIT`] bytes.
     ///
     /// # Errors
     /// Why nothing was kept: see [`FillError`].
@@ -293,8 +294,9 @@ impl LocalCache {
     /// [`LocalCache::fill_manifest`], asked for by `via`: timed on the cache's clock, from the
     /// request to its answer, as a fill of that way.
     async fn fill_manifest_via(&self, sha256: &str, via: Via) -> Result<(), FillError> {
-        let key = object_key(sha256);
-        let name = name_of(&key);
+        let content = &self.inner.config.content_addressed;
+        let key = content.object_key(sha256);
+        let name = name_in(content, &key);
         let wanted = Wanted {
             key,
             name,
@@ -322,8 +324,9 @@ impl LocalCache {
         }
     }
 
-    /// The mode of the cache now, and each time it changes: the mount provider's socket and the
-    /// put ingest serve while the cache is read-write and only then.
+    /// The mode of the cache now, and each time it changes: the put ingest serves while the cache
+    /// is read-write and only then; the mount provider's socket as
+    /// [`LocalCache::provider_socket`] says.
     pub(in crate::server) fn watch_mode(&self) -> watch::Receiver<Mode> {
         self.inner.hold.subscribe()
     }

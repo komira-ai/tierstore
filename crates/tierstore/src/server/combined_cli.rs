@@ -47,6 +47,7 @@ use super::listen::joined;
 use super::local_cache::{Disk, SystemDisk};
 use super::memory_format::start_format;
 use super::rounds::Rounds;
+use super::start_times::StartTimes;
 
 /// Serves the node the settings describe, with its cache on `disk`, until `stop` resolves, and
 /// then drains. `ready` is called with the addresses the fronts are bound to, before the first
@@ -62,6 +63,7 @@ pub(super) async fn serve_combined(
     ready: impl FnOnce(Addresses),
 ) -> Result<Drained, Error> {
     let cli = &settings.node;
+    let times = StartTimes::new(Arc::new(SystemClock));
     let mut built = build(cli)?;
     let gate = open_gate(cli)?;
     start_format(cli, built.hot.as_ref()).await?;
@@ -74,11 +76,13 @@ pub(super) async fn serve_combined(
     proxy.start_heartbeat(Arc::new(TokioSleeper));
     wait_first_beat(&proxy, heartbeat, cli.reconcile_tuning.first_beat_poll).await;
     first_format(cli, &proxy, built.hot.as_ref(), heartbeat).await?;
+    times.done("opening the proxy and its first heartbeat");
     let beating = Arc::clone(&proxy);
     built.server.proxy = Some(Arc::clone(&proxy));
     let upstream: Arc<dyn Backend> = proxy;
     let run = probe_run_id(&cli.proxy_id, SystemClock.now(), std::process::id());
     let cache = open(&settings.cache.config, &upstream, &disk, &run).await?;
+    times.done("opening the local cache");
     built.server.cache_writes = true;
     // Both fronts read, and write, through the cache.
     let beside_halt = Arc::new(Notify::new());
@@ -112,6 +116,7 @@ pub(super) async fn serve_combined(
         put_ingest: None,
         system: OnSystem::default(),
         imaging: Imaging::default(),
+        times,
     };
     let (server, oci) = (built.server, built.oci);
     // On the heap: the serving of a node is a large future, and a caller's stack is not.
@@ -140,6 +145,7 @@ pub(super) async fn serve_combined_until_signalled(
             line.push_str(&format!(" oci-listen={} ({how})", joined(&bound.oci_all)));
         }
         super::build_info::stderr_log::answer(&format!("{line} commit={COMMIT}\n"));
+        super::config_load::content::say_default_note();
     };
     let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
     serve_combined(&settings, disk, stop, announce).await?;

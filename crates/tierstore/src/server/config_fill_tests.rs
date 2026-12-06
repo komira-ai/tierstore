@@ -18,7 +18,7 @@ use super::super::config_unknown::unknown_key_warnings;
 use super::super::local_cache::{FILL_SOCKET_CONCURRENCY, FILL_SOCKET_WAIT};
 use super::IGNORED_FILL_SOCKET;
 
-/// A build node's file with `more` lines in `[local_cache]` and `server` in `[server]`.
+/// A cache node's file with `more` lines in `[local_cache]` and `server` in `[server]`.
 fn file(server: &str, more: &str) -> String {
     format!(
         r#"
@@ -95,7 +95,7 @@ fn loaded(text: &str, run: PerRun) -> (Settings, String) {
     (settings.expect("the file loads"), stderr.text())
 }
 
-/// Asserts that a build node's file with `local_cache.fill_socket` loads, whatever the path (one
+/// Asserts that a cache node's file with `local_cache.fill_socket` loads, whatever the path (one
 /// a release that served the socket took, a relative one, one longer than a Unix socket's
 /// address, the hand-off socket's, one inside the cache directory: each refused by such a
 /// release), and says once on stderr, word for word, that the key is ignored; that the settings
@@ -174,7 +174,7 @@ fn the_pool_of_the_socket_has_defaults_and_ranges() {
 /// Asserts that a storage node with a cache in front of its proxy, whose file sets the eight keys
 /// of the removed prefetch queue (an earlier release refused them there), loads: the node is
 /// made, and the keys are warned about by name, in the order of the names, and ignored; and that
-/// its `local_cache.fill_socket` is read and ignored with its line on stderr, as a build node's is.
+/// its `local_cache.fill_socket` is read and ignored with its line on stderr, as a cache node's is.
 #[test]
 fn a_storage_node_with_a_cache_loads_a_file_that_sets_the_removed_queue_keys() {
     let node = r#"
