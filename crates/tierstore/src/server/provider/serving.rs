@@ -125,8 +125,8 @@ pub(super) async fn mounted(
     if let Some(cause) = served.failed(&path) {
         return Mounted::Again(Unavailable::TreeGone, format!("{cause}: {LOST}"));
     }
-    // A source this process did not place has no session to open: its files are read through no
-    // session until a later release gives every placed tree one.
+    // A source this process did not place is not known here: the first open or READ of one of its
+    // files takes its tree over into the read path (`local_cache/served/adopt.rs`).
     if !served.holds(&path) {
         return Mounted::Ready;
     }

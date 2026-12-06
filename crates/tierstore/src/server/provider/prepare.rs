@@ -53,7 +53,6 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use futures::StreamExt as _;
 use tierstore_list::{OpenError, TreeListL2};
 use tokio::sync::{SemaphorePermit, watch};
 
@@ -66,7 +65,7 @@ use crate::server::local_cache::trees::{
     CreateError, Created, ImageRequest, PreparePrefetch, StagedImage, TreeStore,
 };
 use crate::server::local_cache::{LocalCache, PrepareStep as Step, Preparing};
-use crate::{Backend as _, Error, TreeDigest, TreeImage, TreeLimits};
+use crate::{Error, TreeDigest, TreeImage, TreeLimits};
 
 /// A preparation: the source, the tree list it names, and what it reports to.
 pub(super) struct Job {
@@ -290,7 +289,14 @@ async fn read_sidecar(shared: &Shared, digest: &TreeDigest) -> Result<Option<Vec
         .cell_index_key(digest);
     let what = format!("the L2 sidecar {key}");
     let bound = shared.settings.list_timeout;
-    match tokio::time::timeout(bound, read_whole(shared, &key)).await {
+    match tokio::time::timeout(
+        bound,
+        shared
+            .cache
+            .read_whole(&key, shared.settings.max_list_bytes),
+    )
+    .await
+    {
         Err(_) => Err(Stage::Failed(format!(
             "{what} was not read within {bound:?}"
         ))),
@@ -302,25 +308,6 @@ async fn read_sidecar(shared: &Shared, digest: &TreeDigest) -> Result<Option<Vec
             shared.settings.max_list_bytes
         ))),
     }
-}
-
-/// The object `key`, or none if it is over the largest tree list: none of it is read then. It is
-/// opened as the S3 front opens an object ([`Backend::open_read`](crate::Backend::open_read)):
-/// one GET of the store when the cache does not hold it, whose bytes are given as they arrive and
-/// copied into the cache beside the read, with no HEAD before or after it and no wait for the copy.
-async fn read_whole(shared: &Shared, key: &str) -> Result<Option<Vec<u8>>, Error> {
-    let most = shared.settings.max_list_bytes;
-    let opened = shared.cache.open_read(key, None).await?;
-    let size = usize::try_from(opened.served()).ok();
-    let Some(size) = size.filter(|size| *size <= most) else {
-        return Ok(None);
-    };
-    let mut body = opened.body;
-    let mut bytes = Vec::with_capacity(size);
-    while let Some(chunk) = body.next().await {
-        bytes.extend_from_slice(&chunk?);
-    }
-    Ok(Some(bytes))
 }
 
 /// Resolves once `stage` is released; never if its sender is gone without a release (a

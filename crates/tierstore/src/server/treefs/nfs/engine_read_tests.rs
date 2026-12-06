@@ -47,6 +47,8 @@ struct Rig {
     served: Served,
     list: Arc<TreeListL2<Vec<u8>>>,
     digest: TreeDigest,
+    /// The tree's L2 sidecar, which the test puts in the upstream when it wants it there.
+    sidecar: Vec<u8>,
     session: Arc<Session>,
     fs: Arc<TreeNfs>,
 }
@@ -82,7 +84,8 @@ impl Rig {
                 staged: None,
             })
             .expect("placed");
-        let list = Arc::new(TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).unwrap());
+        let sidecar = sidecar_of(&live.bench.pack, &v2);
+        let list = Arc::new(TreeListL2::open(sidecar.clone()).unwrap());
         served.trees.known(digest, "jobs", list.clone());
         let session = served.trees.open(&digest).await.expect("a session");
         let fs = Arc::new(fs_over(Arc::clone(&live.core), patience));
@@ -91,6 +94,7 @@ impl Rig {
             served,
             list,
             digest,
+            sidecar,
             session,
             fs,
         }
@@ -177,6 +181,33 @@ async fn an_nfs_read_of_a_cell_not_present_awaits_the_engine_and_answers_when_it
     assert!(eof);
     assert_eq!(fills(&rig.live.cache), 0);
     assert_eq!(rig.served.launched_before_ready(), 0);
+}
+
+/// Asserts that a READ of a file of a tree placed in the tree store that the read path of this
+/// process does not know (as a tree the instance it took over from placed) takes the tree over:
+/// its L2 sidecar is read through the cache, the source `jobs` is held with a session, and the
+/// READ is answered with the file's bytes; and that before the store has the tree's sidecar, a
+/// READ is `NFS3ERR_IO` and leaves the source unknown. Catches a successor whose READs of the
+/// files of the trees placed before the update are all `NFS3ERR_IO`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_of_a_placed_tree_with_no_session_takes_the_tree_over() {
+    let rig = Rig::new("nfs-engine-adopt", endless()).await;
+    rig.publish_one();
+    assert!(rig.served.trees.release("jobs"));
+    let tool = rig.at(&["jobs", "bin", "tool"]).await;
+    assert!(is_io(&rig.fs.read(tool, 0, 1 << 16).await.unwrap_err()));
+    assert!(!rig.served.trees.holds("jobs"), "nothing is known of it");
+
+    let config = rig.live.cache.config();
+    let key = config.content_addressed.cell_index_key(&rig.digest);
+    rig.live.bench.rig.put(&key, &rig.sidecar).await;
+    let (data, eof) = rig.fs.read(tool, 0, 1 << 16).await.unwrap();
+    assert_eq!(data, rig.tool());
+    assert!(eof);
+    assert!(
+        rig.served.trees.at("jobs").is_some(),
+        "the tree has a session"
+    );
 }
 
 /// Asserts that a READ waiting while Prepare's cells are not present counts once in

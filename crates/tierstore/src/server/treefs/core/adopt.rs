@@ -5,8 +5,9 @@
 //! read or a release then arrives for a handle this core never made. Its number says so
 //! (`handle`), and its inode says which file it was an open of (`ino.rs`), so the open is made
 //! again on the first read that names it ([`Core::reopen_foreign`]): a handle that names the
-//! tree's session if the tree has one, and `EIO` if it has none, as an open of the file now would
-//! be. A release of a handle that no read made again has nothing to end.
+//! tree's session if the tree has one or is taken over into this process's read path
+//! (`core/served.rs`), and `EIO` if it has none, as an open of the file now would be. A release
+//! of a handle that no read made again has nothing to end.
 
 use super::super::handle;
 use super::super::ino;
@@ -52,7 +53,7 @@ impl Core {
     fn reopen(&self, ino: u64) -> Result<super::Handle, Errno> {
         let (number, index) = ino::split(ino);
         let loaded = self.tree(number)?;
-        self.file_handle(&loaded, (number, index), ino)
+        self.file_handle(&loaded, (number, index), ino, true)
     }
 }
 

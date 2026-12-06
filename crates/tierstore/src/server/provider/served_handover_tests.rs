@@ -15,13 +15,16 @@ use std::sync::Arc;
 use tierstore_fetch_api::entry::{Entry as _, EntryStore as _};
 use tierstore_fetch_api::ids::PackId;
 use tierstore_journal::FileKind;
+use tierstore_list::TreeListL2;
 
 use super::ProviderError;
 use super::testing::{READ_ONLY, Rig, source};
+use crate::TreeDigest;
 use crate::server::handoff::testing::within;
 use crate::server::local_cache::served::ServeError;
 use crate::server::local_cache::served::testing::Served;
 use crate::server::local_cache::trees::TreesConfig;
+use crate::server::local_cache::trees::testing::Bench;
 
 /// A provider over a cache whose trees are served from `served`.
 async fn rig_of(name: &str, served: &Arc<Served>) -> Rig {
@@ -82,6 +85,87 @@ async fn after_the_hand_over_the_second_instance_mounts_a_tree_whose_pack_the_fi
     assert!(
         first_served.store.entry(&pack).is_none(),
         "the first let the pack go"
+    );
+}
+
+/// Asserts that the second instance takes a tree the first placed over into its read path, with
+/// no `Prepare` of its own, as the first open of one of its files does: the tree's L2 sidecar is
+/// read, the source is held with a session that holds the tree's pack in the second's store, and
+/// a second take-over finds that session rather than opening another. Catches a successor that
+/// cannot read the files of a tree placed before the update (each open `EIO`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_the_hand_over_the_second_instance_takes_over_a_tree_the_first_placed() {
+    let first_served = Arc::new(Served::new("prov-adopt-first-served", 1 << 30, 1 << 40));
+    let first = rig_of("prov-adopt-first", &first_served).await;
+    first.mounted("js.1", 0).await;
+    let pack = pack_at(&first_served, "js.1", 0);
+    hand_over(&first).await;
+
+    let second_served = Arc::new(first_served.beside(1 << 30, 1 << 40));
+    let second = rig_of("prov-adopt-second", &second_served).await;
+    let path = Rig::place_of("js.1", 0);
+    assert!(
+        !second_served.trees.holds(&path),
+        "the second prepared nothing"
+    );
+    let digest = crate::tree_list_digest(&second.key).expect("a digest");
+    let cache = &second.bench.rig.cache;
+    let session = cache.adopt_served(&path, digest).await.expect("taken over");
+    assert!(second_served.trees.holds(&path));
+    assert_eq!(pack_at(&second_served, "js.1", 0), pack);
+    let held = second_served
+        .store
+        .entry(&pack)
+        .map(|entry| entry.holders());
+    assert_eq!(held, Some(1), "the second's session holds the pack");
+    let again = cache.adopt_served(&path, digest).await.expect("taken over");
+    assert!(Arc::ptr_eq(&session, &again), "the open session is found");
+}
+
+/// Asserts that a tree that cannot be taken over is refused with words that say why, and leaves
+/// the source unknown to the read path: a tree whose L2 sidecar the store does not have; a tree
+/// on the instance that handed its trees over (which opens none); and any tree of a cache with no
+/// read path. Catches a take-over that serves a tree it has no list of, or that opens a pack the
+/// successor now holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tree_that_cannot_be_taken_over_is_refused_with_why() {
+    let served = Arc::new(Served::new("prov-adopt-refused-served", 1 << 30, 1 << 40));
+    let rig = rig_of("prov-adopt-refused", &served).await;
+    let cache = &rig.bench.rig.cache;
+    let path = Rig::place_of("js.1", 0);
+    let stray = TreeDigest::from_bytes([7; 32]);
+    let key = cache.config().content_addressed.cell_index_key(&stray);
+    let Err(missing) = TreeListL2::<Vec<u8>>::open_sidecar(None, stray.as_bytes()) else {
+        panic!("no sidecar is opened");
+    };
+    let Err(refused) = cache.adopt_served(&path, stray).await else {
+        panic!("a tree with no sidecar is taken over");
+    };
+    assert_eq!(
+        refused.to_string(),
+        format!("the L2 sidecar {key} is refused: {missing}")
+    );
+    assert!(!served.trees.holds(&path), "nothing is known of it");
+
+    rig.mounted("js.1", 0).await;
+    hand_over(&rig).await;
+    let digest = crate::tree_list_digest(&rig.key).expect("a digest");
+    let Err(handed) = cache.adopt_served(&path, digest).await else {
+        panic!("a tree is taken over after the hand-over");
+    };
+    assert_eq!(
+        handed.to_string(),
+        "the trees are handed over to the instance that took over this one"
+    );
+    assert!(served.store.packs().is_empty(), "nothing was opened again");
+
+    let bare = Bench::with("prov-adopt-bare", TreesConfig::default()).await;
+    let Err(none) = bare.rig.cache.adopt_served(&path, digest).await else {
+        panic!("a cache with no read path takes a tree over");
+    };
+    assert_eq!(
+        none.to_string(),
+        "the cache serves no tree from the read path"
     );
 }
 

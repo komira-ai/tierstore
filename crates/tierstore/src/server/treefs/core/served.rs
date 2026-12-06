@@ -12,6 +12,12 @@
 //!   its inode ([`Core::served_file`]) and reads through the session (`nfs/fs.rs`); a file whose
 //!   tree has no session is `NFS3ERR_IO`.
 //!
+//! A placed tree this process has no session of (one the instance it took over from placed) is
+//! taken over into its read path by the first open or READ of one of its files that finds none
+//! (`local_cache/served/adopt.rs`): on a thread of the fetches for the FUSE front, never on the
+//! reader ([`Core::takes_over`]), and beside the READ for the NFS front. A file whose tree could
+//! not be taken over is `EIO`, and the next open or READ tries again.
+//!
 //! The file's index in the session's tree is its index in the placed tree: the placed tree is the
 //! version 2 projection of the same L2 list, whose entries are the L2 list's, byte for byte.
 
@@ -66,9 +72,52 @@ impl Core {
         })
     }
 
+    /// The location of `loaded` if this process can take the tree over into its read path (module
+    /// docs): a placed tree, on a node whose cache serves trees from the read path.
+    fn adoptable<'a>(&self, loaded: &'a Loaded) -> Option<&'a str> {
+        loaded.tree.location().filter(|_| self.fills.adopts())
+    }
+
+    /// Whether the open of the entry `index` of `loaded` takes its tree over into this process's
+    /// read path first (module docs): a file with bytes of a placed tree with no session here.
+    /// Such an open is not made on the reader.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn takes_over(&self, loaded: &Loaded, index: u32) -> bool {
+        let Some(location) = self.adoptable(loaded) else {
+            return false;
+        };
+        let with_bytes = loaded
+            .tree
+            .entry(index)
+            .is_some_and(|entry| matches!(entry.kind, EntryKind::File { size, .. } if size > 0));
+        with_bytes && self.fills.served(location).is_none()
+    }
+
+    /// The open of the file `index` (inode `ino`) of `loaded`, placed at `location`, through the
+    /// session of its tree, taken over into this process's read path (module docs). It waits on
+    /// the node's cache.
+    ///
+    /// # Errors
+    /// Why the tree has no session, in words for the log.
+    fn adopted(
+        &self,
+        location: &str,
+        loaded: &Loaded,
+        index: u32,
+        ino: u64,
+    ) -> Result<Served, String> {
+        let session = self.fills.adopt(location, loaded.digest)?;
+        Ok(Served {
+            session,
+            node: NodeIndex(u64::from(index)),
+            ino,
+        })
+    }
+
     /// The handle of an open of the entry `index` of `loaded`, the tree `number` (inode `ino`): a
     /// file of no bytes reads nothing, a file of a tree served from the read path names the
-    /// tree's session, and any other file with bytes is `EIO`, said on stderr once in
+    /// tree's session, taken over into this process's read path if it has none and `adopt` says
+    /// so (module docs), and any other file with bytes is `EIO`, said on stderr once in
     /// `SAY_EVERY_MS` for the tree: the core has no other way to read a file.
     ///
     /// # Errors
@@ -80,6 +129,7 @@ impl Core {
         loaded: &Loaded,
         (number, index): (u64, u32),
         ino: u64,
+        adopt: bool,
     ) -> Result<Handle, Errno> {
         let entry = loaded.tree.entry(index).ok_or(Errno::NoEnt)?;
         match &entry.kind {
@@ -88,14 +138,26 @@ impl Core {
             EntryKind::File { size: 0, .. } => Ok(Handle::Empty),
             EntryKind::File { .. } => {
                 #[cfg(target_os = "linux")]
-                if let Some(served) = self.served(loaded, index, ino) {
-                    return Ok(Handle::Served(served));
-                }
+                let cause = match (self.served(loaded, index, ino), self.adoptable(loaded)) {
+                    (Some(served), _) => return Ok(Handle::Served(served)),
+                    (None, Some(location)) if adopt => {
+                        match self.adopted(location, loaded, index, ino) {
+                            Ok(served) => return Ok(Handle::Served(served)),
+                            Err(why) => format!(": it could not be taken over: {why}"),
+                        }
+                    }
+                    (None, _) => String::new(),
+                };
+                #[cfg(not(target_os = "linux"))]
+                let cause = {
+                    let _ = (adopt, ino);
+                    String::new()
+                };
                 self.say_failed((number, Failing::Open), Some(&loaded.digest), &|| {
                     format!(
                         "tierstore fs: cannot open {} in the tree {} (number {number}): the tree \
                          has no session of the read path, and the files of a tree are read only \
-                         through one",
+                         through one{cause}",
                         path_of(&loaded.tree, index),
                         loaded.digest,
                     )
@@ -103,6 +165,25 @@ impl Core {
                 Err(Errno::Io)
             }
         }
+    }
+
+    /// The session and the file's index of the inode `ino` of a file of a placed tree, taken over
+    /// into this process's read path (module docs): what the NFS front reads a file through when
+    /// [`Core::served_file`] finds no session. None for a tree this process cannot take over. It
+    /// waits on the node's cache.
+    ///
+    /// # Errors
+    /// Why the tree has no session, in words for the log.
+    #[cfg(any(target_os = "macos", test))]
+    pub(in crate::server::treefs) fn adopted_file(
+        &self,
+        ino: u64,
+    ) -> Option<Result<(Arc<Session>, NodeIndex), String>> {
+        let (number, index) = ino::split(ino);
+        let loaded = self.tree(number).ok()?;
+        let location = self.adoptable(&loaded)?;
+        let adopted = self.adopted(location, &loaded, index, ino);
+        Some(adopted.map(|served| (served.session, served.node)))
     }
 
     /// The session and the file's index of the inode `ino` of a file, if it has bytes and its tree

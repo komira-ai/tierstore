@@ -44,7 +44,6 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
-#[cfg(any(target_os = "linux", test))]
 use crate::TreeDigest;
 use crate::server::local_cache::trees::{
     FlatError, MappedLists, MountPlace, MountTree, ReadError, TreeStore, placement_id,
@@ -162,6 +161,42 @@ impl InProcess {
         location: &str,
     ) -> Option<Arc<crate::server::local_cache::served::Session>> {
         self.cache.served()?.at(location)
+    }
+
+    /// Whether the cache serves trees from the read path, into which a placed tree can be taken
+    /// over ([`Self::adopt`]).
+    pub(super) fn adopts(&self) -> bool {
+        self.cache.served().is_some()
+    }
+
+    /// The session of the tree `digest` placed at `location`, taken over into this process's read
+    /// path if it has none (`local_cache/served/adopt.rs`): a tree the instance this one took over
+    /// from placed. Waited for as [`Self::call`] waits, at most `fs.fetch_timeout`.
+    ///
+    /// # Errors
+    /// Why the tree could not be taken over, in words for the log.
+    pub(super) fn adopt(
+        &self,
+        location: &str,
+        digest: TreeDigest,
+    ) -> Result<Arc<crate::server::local_cache::served::Session>, String> {
+        let cache = self.cache.clone();
+        let path = location.to_owned();
+        let adopted = self.call(self.fetch_timeout, async move {
+            cache.adopt_served(&path, digest).await
+        });
+        match adopted {
+            Ok(Ok(session)) => Ok(session),
+            Ok(Err(why)) => Err(why.to_string()),
+            Err(Missed::ReadOnly) => Err(format!(
+                "the cache did not take the write role within {:?}",
+                self.fetch_timeout
+            )),
+            Err(Missed::Late) => Err(format!(
+                "the tree was not taken over within {:?}",
+                self.fetch_timeout
+            )),
+        }
     }
 
     /// The runtime the cache's work runs on, which the reads of a served tree park on, and how

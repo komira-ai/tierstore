@@ -294,9 +294,31 @@ impl TreeNfs {
                 .read_served(id, (&session, node), offset, wanted, attr.size)
                 .await;
         }
-        let why = "the file's tree has no session of the read path, and its files are read only \
-                   through one";
-        Err(status(self.core.unreadable(id, offset, why)))
+        // A tree this process has no session of is taken over into its read path, on a thread
+        // that may wait on the node's cache (`core/served.rs`).
+        #[cfg(any(target_os = "macos", test))]
+        let cause = {
+            let core = Arc::clone(&self.core);
+            let adopted = tokio::task::spawn_blocking(move || core.adopted_file(id))
+                .await
+                .unwrap_or_else(|gone| Some(Err(gone.to_string())));
+            match adopted {
+                Some(Ok((session, node))) => {
+                    return self
+                        .read_served(id, (&session, node), offset, wanted, attr.size)
+                        .await;
+                }
+                Some(Err(why)) => format!(": it could not be taken over: {why}"),
+                None => String::new(),
+            }
+        };
+        #[cfg(not(any(target_os = "macos", test)))]
+        let cause = String::new();
+        let why = format!(
+            "the file's tree has no session of the read path, and its files are read only \
+             through one{cause}"
+        );
+        Err(status(self.core.unreadable(id, offset, &why)))
     }
 
     /// The answer to READ of `wanted` bytes at `offset` of the file `id` of `size` bytes, the file

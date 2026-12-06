@@ -1,10 +1,11 @@
 //! The opens that are answered now, on the reader that read them (`node_fs.rs`, `fetches.rs`): the
-//! open of a file of a tree in memory. The core calls no cache to open a file (a file of a tree
-//! served from the read path is a handle that names the tree's session, a file of no bytes
-//! reads nothing, and any other file with bytes is `EIO`, `Core::file_handle`), so the one open
-//! that is parked and made by [`Core::open_from`] on a thread of the fetches is the open of a file
-//! of a tree that is not in memory: reading the tree may ask the node's tree store, and no reader
-//! waits on that.
+//! open of a file of a tree in memory. The core calls no cache to open a file of a tree it has a
+//! session of (a file of a tree served from the read path is a handle that names the tree's
+//! session, a file of no bytes reads nothing, `Core::file_handle`), so the opens that are parked
+//! and made by [`Core::open_from`] on a thread of the fetches are the open of a file of a tree
+//! that is not in memory, and the open of a file of a tree this process takes over into
+//! its read path (`core/served.rs`): reading the tree, or taking it over, may ask the node's cache,
+//! and no reader waits on that.
 //!
 //! The open is the one [`Core::open`] makes: the same handle.
 
@@ -28,7 +29,11 @@ impl Core {
         }
         // A tree that is not in memory is read first, which may ask the node's cache.
         let loaded = self.in_memory(number)?;
-        let opened = self.file_handle(&loaded, (number, index), ino);
+        // A file of a tree this process takes over first is opened on a thread of the fetches.
+        if self.takes_over(&loaded, index) {
+            return None;
+        }
+        let opened = self.file_handle(&loaded, (number, index), ino, false);
         #[cfg(test)]
         if opened.is_ok() {
             self.note("open");

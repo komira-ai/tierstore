@@ -451,7 +451,7 @@ impl Fs for NodeFs {
                 // Timed and waiting from now to the answer (`core/opens.rs`).
                 let timing = self.core.open_begins();
                 let Some(opened) = self.core.open_now(node, writing) else {
-                    // Parked: its tree is read first.
+                    // Parked: its tree is read, or taken over into the read path, first.
                     return self.park(move |core| {
                         let opened = core.open_from(node, writing);
                         let ok = answer_open(core, opened, replier);

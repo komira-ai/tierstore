@@ -600,7 +600,8 @@ impl Core {
 
     /// Opens the file `ino` for reading: a file of no bytes is a handle that reads nothing, a file
     /// of a tree served from the read path (`core/served.rs`) is a handle that names the tree's
-    /// session, and any other file with bytes fails the open (`Errno::Io`), said on stderr.
+    /// session, a placed tree with no session here is taken over into the read path first, and
+    /// any other file with bytes fails the open (`Errno::Io`), said on stderr.
     ///
     /// # Errors
     /// [`Errno::RoFs`] for an open for writing, [`Errno::IsDir`] for a directory, [`Errno::Inval`]
@@ -631,7 +632,7 @@ impl Core {
             return Err(Errno::IsDir);
         }
         let loaded = self.tree(number)?;
-        let handle = self.file_handle(&loaded, (number, index), ino)?;
+        let handle = self.file_handle(&loaded, (number, index), ino, true)?;
         Ok(self.new_handle(handle))
     }
 

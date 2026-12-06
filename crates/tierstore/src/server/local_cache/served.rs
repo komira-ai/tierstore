@@ -51,6 +51,7 @@
 //! first `Mount` is still timed from the Prepare. The reads in this process (the NFS front) count
 //! neither.
 
+pub(in crate::server) mod adopt;
 #[cfg(target_os = "linux")]
 mod connect;
 mod hand;

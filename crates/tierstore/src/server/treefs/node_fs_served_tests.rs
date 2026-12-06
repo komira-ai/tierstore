@@ -18,7 +18,7 @@ use crate::server::local_cache::served::Session;
 use crate::server::local_cache::served::testing::Served;
 use crate::server::local_cache::trees::testing::fs_at;
 use crate::server::provider::testing::sidecar_of;
-use crate::server::treefs::core::Core;
+use crate::server::treefs::core::{Core, Errno};
 use crate::server::treefs::handle;
 use crate::server::treefs::live_testing::{Live, walk};
 use crate::server::treefs::testing::until;
@@ -185,6 +185,59 @@ async fn a_served_file_is_opened_with_no_cache_request_and_read_through_its_sess
     assert_eq!(read[0].0, 0);
     assert_eq!(read[0].1, blob);
     assert_eq!(served.launched_before_ready(), 0);
+}
+
+/// Asserts that a file of a tree placed in the tree store that the read path of this process
+/// does not know (as a tree the instance it took over from placed) is not opened on the reader:
+/// the OPEN is parked, takes the tree over on a thread of the fetches (its L2 sidecar read through
+/// the cache, the source held with a session), and is answered with a handle that names the new
+/// session; and that before the store has the tree's sidecar, an open is `EIO` and leaves the
+/// source unknown. Catches a successor whose opens of the files of the trees placed before the
+/// update are all `EIO`, or a reader that waits on the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_of_a_placed_tree_with_no_session_takes_the_tree_over_off_the_reader() {
+    let (live, served, session) = served("nodefs-served-adopt").await;
+    assert!(served.trees.release("jobs"));
+    drop(session);
+    let core = Arc::clone(&live.core);
+    let refused = live
+        .on_core(move |_| {
+            let tool = walk(&core, &["jobs", "bin", "tool"]);
+            core.open(tool, false)
+        })
+        .await;
+    assert_eq!(refused, Err(Errno::Io));
+    assert!(!served.trees.holds("jobs"), "nothing is known of it");
+
+    let v2 = live.bench.image_bytes();
+    let digest = crate::TreeDigest::of(&v2);
+    let key = live
+        .cache
+        .config()
+        .content_addressed
+        .cell_index_key(&digest);
+    let sidecar = sidecar_of(&live.bench.pack, &v2);
+    live.bench.rig.put(&key, &sidecar).await;
+    let core = Arc::clone(&live.core);
+    let opened = live
+        .on_core(move |_| {
+            let tool = walk(&core, &["jobs", "bin", "tool"]);
+            let front = Front::over(&core);
+            let body = OpenIn {
+                flags: 0,
+                open_flags: 0,
+            };
+            let handled = front.submit(1, OPEN, tool, body.as_bytes());
+            front.fs.drain();
+            let replies = front.device.take();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].0, 0);
+            let fh = u64::from_le_bytes(replies[0].1[..8].try_into().unwrap());
+            (handled, core.served_open(fh).is_some())
+        })
+        .await;
+    assert_eq!(opened, (Handled::Parked, true));
+    assert!(served.trees.at("jobs").is_some(), "the tree has a session");
 }
 
 /// Asserts that a file with bytes of a served tree has the session and the index it is read
