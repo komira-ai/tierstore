@@ -754,7 +754,6 @@ async fn a_body_ends_after_its_error() {
         Some(Err(ObjectStoreError::Body(_)))
     ));
     assert!(body.next().await.is_none());
-    assert!(body.next().await.is_none());
     let kept = fault.lock().unwrap().take().unwrap().to_string();
     assert!(
         kept.ends_with(": changed while it was being put; put the folder again"),

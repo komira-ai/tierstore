@@ -488,23 +488,23 @@ async fn a_tree_over_a_limit_is_put_with_a_warning_naming_it() {
 fn every_limit_of_trees_is_named_when_a_tree_passes_it() {
     let dir = small("tree-verb-passed");
     let tree = tree_from_folder(dir.path(), &folder()).unwrap();
-    let shape = shape(&tree.list).unwrap();
-    assert_eq!((shape.files, shape.folders, shape.bytes), (2, 1, 30));
     assert!(shape(b"").is_err());
+    let held = shape(&tree.list).unwrap();
+    assert_eq!((held.files, held.folders, held.bytes), (2, 1, 30));
     let ones = Limits {
         max_entries: 1,
         max_depth: 1,
         max_dir_entries: 1,
         max_bytes: 1,
     };
-    let said = passed(&tree.list, &shape, &ones);
+    let said = passed(&tree.list, &held, &ones);
     let keys = ["max_entries", "max_depth", "max_dir_entries", "max_bytes"];
     assert_eq!(said.len(), keys.len(), "{said:?}");
     for (line, key) in said.iter().zip(keys) {
         let lead = format!("the tree passes the [trees] limit trees.{key} = 1: ");
         assert!(line.starts_with(&lead), "{line}");
     }
-    assert!(passed(&tree.list, &shape, &Limits::default()).is_empty());
+    assert!(passed(&tree.list, &held, &Limits::default()).is_empty());
 }
 
 /// Writes `text` as a node file in `dir` and reads it.
