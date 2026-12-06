@@ -19,9 +19,10 @@
 //! is red, `deploy-mac` did not run, so the Mac host group keeps the version it has while the
 //! Linux deploy, which does not wait for the Mac check, went on. The verb then says so three
 //! times: it appends a section with `MAC_HELD` to the run's summary (`--summary`, written
-//! before GitHub is called, so a GitHub error does not lose it), ends the issue's text with it,
-//! and prints it as a second line in the job's log. The run itself is already red: the Mac check
-//! failed.
+//! after the run's jobs and the open issue are read and before the issue is written, so a failed
+//! write to the issue does not lose it, though a failed read comes first), ends the issue's text
+//! with it, and prints it as a second line in the job's log. The run itself is already red: the
+//! Mac check failed.
 //!
 //! A job is red when its conclusion is `failure`, `cancelled` or `timed_out`; success, skipped,
 //! neutral and a job still running (no conclusion) are not. The job named by `--job` (the one
