@@ -284,10 +284,10 @@ impl TreeNfs {
         call: impl FnOnce(&Core) -> Result<T, Errno> + Send + 'static,
     ) -> Result<T, Errno> {
         if !self.core.reads_lazily(id) {
-            return call(&*self.core);
+            return call(&self.core);
         }
         let core = Arc::clone(&self.core);
-        crate::blocking::wait(move || call(&*core))
+        crate::blocking::wait(move || call(&core))
             .await
             .unwrap_or(Err(Errno::Io))
     }

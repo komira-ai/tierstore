@@ -404,13 +404,15 @@ fn a_tree_that_cannot_be_read_now_is_an_io_error_and_its_first_read_is_said() {
 /// Asserts that a tree that is gone (its root manifest is not upstream) answers `ENOENT` to a
 /// `getattr`, a lookup below its root, an `open` of a file inode of it and a `readdir`, reading it
 /// again for each, and that its first read in the process is said at warn as gone, with the whole
-/// reason, and the three after it, at the same time, are not.
+/// reason (the upstream has neither its root manifest nor a folder record of its digest,
+/// `core/lazy.rs`), and the three after it, at the same time, are not.
 #[test]
 fn a_tree_that_is_gone_is_no_entry_everywhere_and_its_first_read_is_said() {
     let (rig, core) = unread_tree("tfs-memory-gone", None);
+    let root = rig.upstream.built.lock().unwrap().root.clone();
     let why = format!(
-        "cannot fetch manifest {}: upstream 404",
-        rig.upstream.built.lock().unwrap().root
+        "cannot fetch manifest {root}: upstream 404, and the upstream has no folder record \
+         trees/{root}"
     );
     let log = Logged::default();
     let guard = logged(&log, tracing::Level::WARN);

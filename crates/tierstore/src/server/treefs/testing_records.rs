@@ -7,17 +7,19 @@ use bytes::Bytes;
 use super::testing::Rig;
 use crate::{Backend as _, Mode, RecordChild, TreeDigest, TreeRecord, tree_record_key};
 
-/// Stores `bytes` as the object `key` of the rig's upstream, from a thread of its own, so that a
-/// test that is itself async may store too.
+/// Stores `bytes` as the object `key` of the rig's upstream, in place of what it held, from a
+/// thread of its own, so that a test that is itself async may store too.
 pub(in crate::server) fn put(rig: &Rig, key: &str, bytes: &[u8]) {
-    let (body, work) = (Bytes::copy_from_slice(bytes), rig.work.handle());
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| work.block_on(rig.upstream.put(key, body)))
-            .join()
-            .unwrap()
-    })
-    .unwrap();
+    let (body, work, upstream) = (
+        Bytes::copy_from_slice(bytes),
+        rig.work.handle(),
+        &rig.upstream,
+    );
+    let replaced = async {
+        let _ = upstream.delete(key).await;
+        upstream.put(key, body).await
+    };
+    std::thread::scope(|scope| scope.spawn(|| work.block_on(replaced)).join().unwrap()).unwrap();
 }
 
 /// The file `name` of `mode` whose bytes are `bytes`, stored as a blob.
