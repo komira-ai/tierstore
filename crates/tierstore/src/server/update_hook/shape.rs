@@ -281,7 +281,7 @@ mod tests {
     /// socket and its mount point, the mount point the loader's default when it is left out; that
     /// a file with none, or a text that is not TOML, has none; and that an entry whose socket is
     /// missing, not a string or not absolute, or whose mount point is not absolute, is refused by
-    /// name. Catches a build node whose check is skipped because its entry was missed, and a socket
+    /// name. Catches a cache node whose check is skipped because its entry was missed, and a socket
     /// taken from an entry the release refuses.
     #[test]
     fn the_provider_interface_is_read_with_the_loaders_default_mount() {

@@ -10,7 +10,7 @@ use tierstore_fetch_api::clock::MonotonicClock;
 use tierstore_fetch_api::engine::Engine;
 use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::fake::FakeEngine;
-use tierstore_fetch_api::ids::{CellRun, HolderId, JobId, PackId};
+use tierstore_fetch_api::ids::{CellRun, ClientId, HolderId, PackId};
 use tierstore_fetch_api::list::{ListL2 as _, NodeIndex};
 use tierstore_list::TreeListL2;
 use tierstore_testkit::dir::TestDir;
@@ -204,7 +204,7 @@ async fn a_tree_dropped_before_it_is_lost_releases_its_holds_and_never_reports_a
         engine: Arc::new(FakeEngine::new()) as Arc<dyn Engine>,
         clock: Arc::new(MonotonicClock::new()),
         holder,
-        job: JobId(9),
+        client: ClientId(9),
     })
     .unwrap();
     let id = &packs(&list)[0];

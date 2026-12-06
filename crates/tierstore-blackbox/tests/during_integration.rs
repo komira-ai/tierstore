@@ -70,6 +70,8 @@ fn setup(dir: &Path) -> Setup {
         socket_wait: Duration::from_secs(30),
         switching: true,
         handover_wait: Duration::from_secs(30),
+        farm: false,
+        job: Vec::new(),
         tuning: Tuning::default(),
     }
 }

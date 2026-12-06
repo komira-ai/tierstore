@@ -1,4 +1,4 @@
-//! The verb `tierstore gc legacy`: removes the `digest-v1` layout of a build node's cache
+//! The verb `tierstore gc legacy`: removes the `digest-v1` layout of a cache node's cache
 //! directory, the files the new cache (`packs-v2/`) does not read (`docs/design/fetch-cache-serve.md`
 //! section 13).
 //!
@@ -10,7 +10,7 @@
 //! The cache directory is `local_cache.path` of the file. The legacy layout is three directories
 //! under it: `obj/` (the objects and their `.meta` sidecars), `.stage/` (fills in progress) and
 //! `extents-v1/` (the entries by extents). Nothing else is touched: not `packs-v2/`, which is the
-//! new cache's on a build node without `[cache]` or whose `[cache] root` is the same directory,
+//! new cache's on a cache node without `[cache]` or whose `[cache] root` is the same directory,
 //! not the lock file `.lock`, and no other
 //! file. Each directory is walked depth first; every file is removed on its own, then each
 //! directory once it is empty. A symbolic link is removed itself and never followed.
@@ -52,7 +52,7 @@ const LOWEST: i32 = 19;
 
 /// The arguments of the verb.
 #[derive(Debug, Parser)]
-#[command(about = "Garbage collection of a build node's cache directory")]
+#[command(about = "Garbage collection of a cache node's cache directory")]
 pub(super) struct Args {
     #[command(subcommand)]
     command: Command,
@@ -64,7 +64,7 @@ enum Command {
     /// Remove the digest-v1 layout of the cache directory (obj/, .stage/ and extents-v1/ under
     /// local_cache.path), never packs-v2/.
     Legacy {
-        /// The configuration file of the build node, whose `[local_cache]` names the directory.
+        /// The configuration file of the cache node, whose `[local_cache]` names the directory.
         #[arg(long)]
         config: PathBuf,
         /// Remove the files; without it the verb says what it would remove and writes nothing.

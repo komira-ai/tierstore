@@ -1,4 +1,4 @@
-//! `Budget`: flow control of a build node against what each drive and storage node advertise
+//! `Budget`: flow control of a cache node against what each drive and storage node advertise
 //! (4.3). T4 implements the three levels (per drive, per storage node, client ceiling), the
 //! ladders and the demand reserve.
 
@@ -91,7 +91,7 @@ pub enum Observation {
         /// Milliseconds per MiB.
         ms_per_mib: u32,
     },
-    /// The jobscheduler's hint of active clients (`clients_active`; missing or older than 10 s
+    /// A scheduler's hint of active clients (`clients_active`; missing or older than 10 s
     /// means `N`).
     ClientsActive(u32),
 }

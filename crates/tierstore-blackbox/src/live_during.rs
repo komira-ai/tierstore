@@ -133,10 +133,6 @@ fn log_of(logs: &Path, name: &str) -> PathBuf {
 }
 
 impl Loads for Live {
-    fn mountpoint(&self) -> PathBuf {
-        self.paths.mountpoint.clone()
-    }
-
     fn load_start(&mut self, plan: &Plan) -> Result<(), String> {
         if self.during.load.is_some() {
             return Err("the load runs already".to_owned());

@@ -291,7 +291,7 @@ fn a_mac_config_update_that_moves_the_mount_point_is_refused() {
 }
 
 /// Asserts that a config update of a Mac whose serving file has an `fs` interface, with no move of
-/// the mount and no fs job of the old layout, but whose files are not a build node's (no
+/// the mount and no fs job of the old layout, but whose files are not a cache node's (no
 /// `[local_cache]`: the next image of the process is handed nothing), is refused with
 /// mode_unsupported before anything is recorded or stopped (it could only be a restart of the job,
 /// which would drop the mount its process serves), naming what the next image could not take
@@ -306,7 +306,7 @@ fn a_mac_config_update_of_a_node_that_serves_its_mount_and_cannot_hand_over_is_r
     lin::assert_failed(&done, Reason::ModeUnsupported);
     let said = lin::detail(&done);
     assert!(
-        said.contains("could not take this change over (the shape of a build node"),
+        said.contains("could not take this change over (the shape of a cache node"),
         "{said}"
     );
     assert!(

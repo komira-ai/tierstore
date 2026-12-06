@@ -63,9 +63,6 @@ pub struct Plan {
     reason = "the cases and the tests of this crate are its only callers, and none sends a future to another thread"
 )]
 pub trait Loads {
-    /// The mount point of the node.
-    fn mountpoint(&self) -> PathBuf;
-
     /// Starts the load of `plan`, and the reading of the instances' logs for their marks.
     ///
     /// # Errors

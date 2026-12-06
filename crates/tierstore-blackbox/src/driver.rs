@@ -27,6 +27,10 @@
 //! tmpfs of a few hundred MiB) for the case `disk-full`, which fills it; that case is refused
 //! without it. With no `--case`, every case runs.
 //!
+//! A case that runs a stand-in job in the mount (`presentation`) runs this program again with the
+//! hidden flag `--stand-in-job` and the job's arguments, as uid 1000 of a user namespace of its
+//! own ([`stand_in_job`], `crate::job`); that run is the job, and does nothing else.
+//!
 //! `--tierstore-from` and `--tierstore-to`, given together, are the two binaries of the case
 //! `switch`: its unit `a`, which starts first, runs `--tierstore-from` and its unit `b` runs
 //! `--tierstore-to`, so its hand-over switches from the one to the other on the same node file and
@@ -50,8 +54,8 @@ use clap::Parser;
 use crate::cases::{self, Case, Outcome, Params};
 use crate::during::Loads;
 use crate::live::{HANDOVER_WAIT, Live, NodeCommand, Setup, Tuning};
-use crate::os;
 use crate::rig::Rig;
+use crate::{job, os};
 
 /// How long a node may take to serve its provider's socket after its start line.
 const SOCKET_WAIT: Duration = Duration::from_secs(60);
@@ -89,9 +93,9 @@ struct Args {
     /// The binary unit `b` of the case switch runs, the one switched to; with --tierstore-from.
     #[arg(long, requires = "tierstore_from")]
     tierstore_to: Option<PathBuf>,
-    /// A case to run (start-without-fs, t1-cycles, t2-placements, t3-stall, restart,
-    /// upstream-errors, disk-full, fuse-handover, fuse-stalled, fuse-lost-reply, fuse-ways,
-    /// switch);
+    /// A case to run (start-without-fs, node-file, presentation, t1-cycles, t2-placements,
+    /// release-burst, t3-stall, restart, restart-held, upstream-errors, disk-full, fuse-handover,
+    /// fuse-stalled, fuse-lost-reply, fuse-ways, switch);
     /// again for more. Every case when none is named.
     #[arg(long = "case", value_parser = case_of)]
     cases: Vec<Case>,
@@ -122,7 +126,7 @@ struct Args {
     /// T3: the files of its tree.
     #[arg(long, default_value_t = Params::defaults().stall_files)]
     stall_files: usize,
-    /// T3 and the case of errors: the MiB the resident memory may be above its idle size.
+    /// The case of errors: the MiB the resident memory may be above its idle size.
     #[arg(long, default_value_t = Params::defaults().memory_bound >> 20)]
     memory_bound_mib: u64,
     /// The case of errors: the seconds the upstream fails.
@@ -146,7 +150,7 @@ struct Args {
     /// The fuse cases: the hand-overs (a to b, b to a, and so on).
     #[arg(long, default_value_t = Params::defaults().handovers)]
     handovers: usize,
-    /// The seconds a sample of the memory is read every.
+    /// The seconds a sample of the memory (the case of errors) or of the gauges (T3) is read every.
     #[arg(long, default_value_t = Params::defaults().sample.as_secs(), value_parser = clap::value_parser!(u64).range(1..))]
     sample_secs: u64,
 }
@@ -323,6 +327,8 @@ pub(crate) trait Rigs {
 struct Nodes<'a> {
     args: &'a Args,
     programs: &'a Programs,
+    /// The command that runs a stand-in job ([`stand_in_job`]).
+    job: Vec<OsString>,
 }
 
 impl Rigs for Nodes<'_> {
@@ -337,22 +343,13 @@ impl Rigs for Nodes<'_> {
         let cache_on = small_disk.as_deref().unwrap_or(&self.programs.scratch);
         let size = os::disk_bytes(cache_on).map_err(|e| e.to_string())?;
         let budget_mib = budget_mib(size, small_disk.is_some());
-        let max_placements = match case {
-            Case::Placements => Some(params.max_placements),
-            Case::Stall => Some(
-                u32::try_from(params.prepares)
-                    .unwrap_or(u32::MAX)
-                    .saturating_add(1024),
-            ),
-            _ => None,
-        };
         let write_through = case.during().is_some();
         let setup = Setup {
             dir,
             fake_s3: self.programs.fake_s3.clone(),
             small_disk,
             budget_mib,
-            max_placements,
+            max_placements: case.max_placements(params),
             write_through,
             max_concurrent_fills: None,
             answer_delay_ms: 0,
@@ -360,6 +357,8 @@ impl Rigs for Nodes<'_> {
             socket_wait: SOCKET_WAIT,
             switching: case.switches(),
             handover_wait: HANDOVER_WAIT,
+            farm: case.farm_file(),
+            job: self.job.clone(),
             tuning: tuning(case, params),
         };
         match (&self.programs.switch, case) {
@@ -384,6 +383,29 @@ pub(crate) fn tuning(case: Case, params: &Params) -> Tuning {
         put: true,
         lazy_trees: case.stalls(),
     }
+}
+
+/// The ids a stand-in job runs as: those of a farm job's process in its container.
+const JOB_IDS: &str = "1000";
+
+/// The command that runs a stand-in job ([`crate::job`]): this program at `exe` with the job's
+/// flag, in a user namespace of its own (`unshare` of util-linux) whose uid and gid 1000 are the
+/// ids of the run's own namespace, the owner its node's mount is served as. So the job is uid
+/// 1000 of a container, as a farm job is, over the ids `fs.owner` names.
+fn stand_in_job(exe: &Path) -> Vec<OsString> {
+    vec![
+        "unshare".into(),
+        "--user".into(),
+        format!("--map-user={JOB_IDS}").into(),
+        format!("--map-group={JOB_IDS}").into(),
+        exe.into(),
+    ]
+}
+
+/// The path of this program, or its name when that cannot be had (the job then fails, saying
+/// so).
+fn exe_or_name(exe: std::io::Result<PathBuf>) -> PathBuf {
+    exe.unwrap_or_else(|_| PathBuf::from("tierstore-blackbox"))
 }
 
 /// The command that runs the node `binary` with the node file at a path: `<binary> --config <file>`.
@@ -546,13 +568,12 @@ fn parse(
 
 /// The program: the flags, then every case.
 pub fn main() -> ExitCode {
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    if argv.get(1).is_some_and(|first| first == job::FLAG) {
+        return job::main(&argv[2..], &mut std::io::stdout(), &mut std::io::stderr());
+    }
     let exe = std::env::current_exe();
-    let (args, given) = match parse(
-        std::env::args_os().collect(),
-        &exe,
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
-    ) {
+    let (args, given) = match parse(argv, &exe, &mut std::io::stdout(), &mut std::io::stderr()) {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };
@@ -589,6 +610,7 @@ pub fn main() -> ExitCode {
     let mut nodes = Nodes {
         args: &args,
         programs: &programs,
+        job: stand_in_job(&exe_or_name(std::env::current_exe())),
     };
     let ran = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

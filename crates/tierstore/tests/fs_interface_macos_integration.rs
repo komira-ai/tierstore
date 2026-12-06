@@ -1,4 +1,4 @@
-//! A build node of a Mac whose file has an `fs` interface, as a process: the one `tierstore`
+//! A cache node of a Mac whose file has an `fs` interface, as a process: the one `tierstore`
 //! serves the NFS front of the file system beside its S3 front, keeps it across SIGUSR2 (the
 //! hand-over to the next image of its program, `docs/design/one-service.md` section 3.4), also
 //! when the file changed before the signal (the config update of a Mac: the next image serves the

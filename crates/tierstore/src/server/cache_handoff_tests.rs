@@ -1,4 +1,4 @@
-//! A build node and the hand-off of its listening sockets: two nodes over one cache directory
+//! A cache node and the hand-off of its listening sockets: two nodes over one cache directory
 //! and one control socket, as an update runs them.
 
 use std::future::Future;
@@ -35,7 +35,7 @@ fn control() -> (TestDir, PathBuf) {
     (dir, socket)
 }
 
-/// The settings of a build node over `node` that hands off over `socket`, waiting `wait` (a
+/// The settings of a cache node over `node` that hands off over `socket`, waiting `wait` (a
 /// key's text); `listen` replaces the address of its `s3` interface, and `extra` is more
 /// interfaces.
 fn handing(node: &Node, socket: &Path, wait: &str, listen: &str, extra: &str) -> CacheSettings {
@@ -57,7 +57,7 @@ fn assert_control_socket(socket: &Path) {
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
 }
 
-/// The ends of two build nodes that run in one task: the first, which is serving when `work` is
+/// The ends of two cache nodes that run in one task: the first, which is serving when `work` is
 /// called, and the second, which `go` starts.
 struct Pair {
     /// What the first serves.
@@ -72,7 +72,7 @@ struct Pair {
     stop_new: oneshot::Sender<()>,
 }
 
-/// Runs a build node on `first` and, once `work` says go, one on `second`, over one in-memory
+/// Runs a cache node on `first` and, once `work` says go, one on `second`, over one in-memory
 /// upstream and the real disk; `work` drives them. Gives how each ended.
 async fn two_nodes<F, Fut>(
     first: &CacheSettings,
@@ -193,7 +193,7 @@ async fn take_with_request_in_flight(
     (before, new_bound.await.unwrap(), rest)
 }
 
-/// Asserts that a second build node started on the control socket of a running one takes its
+/// Asserts that a second cache node started on the control socket of a running one takes its
 /// sockets while a request is in flight: the client connected to the first with a request half
 /// written gets its answer (`/healthz` 200); the second says the first's
 /// address though its file names port 0; a new connection is answered by the second (`ready
@@ -203,7 +203,7 @@ async fn take_with_request_in_flight(
 /// beside the first, one that cuts the request in flight, and one that leaves no control socket
 /// for the next update.
 #[tokio::test]
-async fn a_second_build_node_takes_the_sockets_with_a_request_in_flight() {
+async fn a_second_cache_node_takes_the_sockets_with_a_request_in_flight() {
     let node = Node::new("tscache-handoff-take");
     let (_dir, socket) = control();
     let first = handing(&node, &socket, "1h", "127.0.0.1:0", "");
@@ -242,7 +242,7 @@ async fn a_second_build_node_takes_the_sockets_with_a_request_in_flight() {
 /// read-write`, and the directory's lock is held by the second. Catches: a second node that
 /// writes to a directory the first still writes to, and one that stays read-only for good.
 #[tokio::test]
-async fn the_second_build_node_is_read_only_until_the_first_has_exited() {
+async fn the_second_cache_node_is_read_only_until_the_first_has_exited() {
     let node = Node::new("tscache-handoff-mode");
     let (_dir, socket) = control();
     let first = handing(&node, &socket, "1h", "127.0.0.1:0", "");
@@ -350,7 +350,7 @@ async fn settings_naming_other_addresses_than_the_running_node_are_refused() {
 /// control socket (mode 0600) and removes it on its stop. Catches: a start that fails or waits
 /// out `server.handoff_wait` where nothing answers, and one that leaves the stale file.
 #[tokio::test]
-async fn with_no_node_on_the_socket_the_build_node_binds_its_own() {
+async fn with_no_node_on_the_socket_the_cache_node_binds_its_own() {
     for stale in [false, true] {
         let node = Node::new("tscache-handoff-cold");
         let (_dir, socket) = control();
@@ -378,7 +378,7 @@ async fn with_no_node_on_the_socket_the_build_node_binds_its_own() {
 /// the socket, and that nothing is bound. Catches: a silent cold start where an instance is
 /// there, and a start that waits for ever.
 #[tokio::test]
-async fn an_instance_that_never_answers_fails_the_build_node_start() {
+async fn an_instance_that_never_answers_fails_the_cache_node_start() {
     let node = Node::new("tscache-handoff-silent");
     let (_dir, socket) = control();
     let silent = UnixListener::bind(&socket).unwrap();

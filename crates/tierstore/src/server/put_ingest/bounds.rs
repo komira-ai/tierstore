@@ -11,7 +11,7 @@
 //! size is on `/metricz` (`local_cache/ingest_gauges.rs`).
 
 /// The most files that wait for a put: each is a directory and a name, about 200 bytes, so the
-/// queue holds at most about 800 KiB. A build node starts about 300 jobs a minute, and each commits
+/// queue holds at most about 800 KiB. A cache node starts about 300 jobs a minute, and each commits
 /// tens of objects, so the queue holds a few hundred files at most while the upstream is slow.
 pub(super) const MOST_QUEUED: usize = 4096;
 

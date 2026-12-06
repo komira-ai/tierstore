@@ -16,8 +16,8 @@
 //!   (one batch of `PUNCH` records, one journal `fsync`, then the hole punches) and CAS
 //!   `evicting -> absent`. The storage tier is not told: it does not evict for capacity, so a
 //!   hold sends no `touch` (7, 10.5).
-//! - [`Admission::reserve`]`(estimate)`: the jobscheduler's question at job assignment. The
-//!   estimate is the job's needed cells minus those already `present`, in bytes. It is refused
+//! - [`Admission::reserve`]`(estimate)`: the question a scheduler asks before it assigns work to this node. The
+//!   estimate is the cells the work needs minus those already `present`, in bytes. It is refused
 //!   (`oversize`) when it exceeds the budget, (`budget`) when the bytes already reserved plus it
 //!   exceed 0.9 x the budget, and (`enospc`) when the cache device could not hold them even with
 //!   every unreserved cached byte evicted. An admitted estimate is a [`Reservation`], charged

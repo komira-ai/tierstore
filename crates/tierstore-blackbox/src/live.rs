@@ -1,6 +1,7 @@
 //! The rig of a running node: `fake-s3` started as its upstream, the node file written for it
-//! ([`crate::config`]), the node started from the command the driver gives (the binary of the
-//! package under test with `--config <file>`), and everything a case asks done from outside: the
+//! ([`crate::config`], or the farm's own moved onto the case, `crate::farm`), the node started
+//! from the command the driver gives (the binary of the package under test with
+//! `--config <file>`), and everything a case asks done from outside: the
 //! provider's socket, the mount, `/metricz` on the node's S3 front, the placements in its cache
 //! directory, `/proc/<pid>/status`, the upstream's control socket, a ballast file on its disk.
 //!
@@ -15,6 +16,7 @@
 //! run the one command, or, for a switch between two binaries ([`Live::start_two`]), unit `a` the
 //! first and unit `b` the second.
 
+use std::ffi::OsString;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,6 +34,9 @@ use crate::clock::Stopwatch;
 pub use crate::config::Tuning;
 use crate::config::{FRONT_KEY, Node, Paths, free_port};
 use crate::during::calls::Marker;
+use crate::farm;
+use crate::held::{self, Held};
+use crate::job::{Job, Seen};
 use crate::manager::{self, Manager};
 use crate::metrics::Gauges;
 use crate::os::{self, OsError, Process};
@@ -87,6 +92,14 @@ pub struct Setup {
     /// How long the live unit of a hand-over may take to exit by itself once the other serves
     /// ([`HANDOVER_WAIT`] in a run of the driver).
     pub handover_wait: Duration,
+    /// Whether the node's file is the farm's Linux build node's, moved onto the case
+    /// (`crate::farm`), in place of the file of `crate::config`: the cache then has the farm's
+    /// layout and keys, and the trees are written into the farm's bucket. `small_disk`,
+    /// `max_placements`, `write_through` and `max_concurrent_fills` are not read.
+    pub farm: bool,
+    /// The command that runs a stand-in job ([`crate::job::run`]): its program and first
+    /// arguments; empty: the rig runs no job.
+    pub job: Vec<OsString>,
     /// The keys of the node file the cases of the mount during an update set.
     pub tuning: Tuning,
 }
@@ -159,6 +172,9 @@ pub struct Live {
     /// what came of the other instance's start.
     handing: Option<(Duration, String)>,
     clock: Stopwatch,
+    bucket: &'static str,
+    job: Vec<OsString>,
+    held: Vec<Held>,
     /// The load on the mount and the reading of the units' logs (`crate::during::Loads`).
     during: loads::State,
 }
@@ -206,10 +222,11 @@ impl Live {
         let upstream =
             Process::start(fake, "fake-s3", &paths.logs, START_WAIT).map_err(|e| e.to_string())?;
         let upstream_address = upstream.listen().to_owned();
-        let cache = setup
-            .small_disk
-            .as_ref()
-            .map_or_else(|| setup.dir.join("cache"), |disk| disk.join("cache"));
+        let cache = match (&setup.small_disk, setup.farm) {
+            (_, true) => setup.dir.join(farm::CACHE),
+            (Some(disk), false) => disk.join("cache"),
+            (None, false) => setup.dir.join("cache"),
+        };
         let s3_port = if setup.switching { free_port()? } else { 0 };
         let node = Node {
             cache: cache.clone(),
@@ -225,7 +242,18 @@ impl Live {
             gid: rustix::process::getgid().as_raw(),
             tuning: setup.tuning.clone(),
         };
-        let file = node.write(&paths)?;
+        let file = if setup.farm {
+            let place = farm::Place {
+                dir: setup.dir.clone(),
+                upstream: upstream_address.clone(),
+                uid: node.uid,
+                gid: node.gid,
+                budget_mib: setup.budget_mib,
+            };
+            farm::write(&paths, &place)?
+        } else {
+            node.write(&paths)?
+        };
         let units = [
             Unit::of(&paths.dir, 'a', setup.switching)?,
             Unit::of(&paths.dir, 'b', setup.switching)?,
@@ -249,6 +277,9 @@ impl Live {
             handover_wait: setup.handover_wait,
             handing: None,
             clock,
+            bucket: if setup.farm { farm::BUCKET } else { "cas" },
+            job: setup.job,
+            held: Vec::new(),
             during: loads::State::default(),
         };
         live.start_node().await?;
@@ -691,9 +722,34 @@ impl Rig for Live {
         gauges_of(status, &body, &self.metrics)
     }
 
+    fn mountpoint(&self) -> PathBuf {
+        self.paths.mountpoint.clone()
+    }
+
+    async fn job(&mut self, job: &Job) -> Result<Seen, String> {
+        tokio::task::block_in_place(|| crate::job::run(&self.job, job))
+    }
+
+    fn hold(&mut self, at: &Path, tree: &Tree) -> Result<(), String> {
+        if self.held.is_empty() {
+            held::open_files_to_hard_limit()?;
+        }
+        let opened = tokio::task::block_in_place(|| held::open(at, tree))?;
+        self.held.push(opened);
+        Ok(())
+    }
+
+    async fn read_held(&mut self) -> Vec<String> {
+        tokio::task::block_in_place(|| held::reread(&self.held))
+    }
+
+    fn let_go(&mut self) {
+        self.held.clear();
+    }
+
     async fn put(&mut self, tree: &Tree) -> Result<(), String> {
         for (key, bytes) in tree.objects() {
-            let path = format!("/cas/{key}");
+            let path = format!("/{}/{key}", self.bucket);
             let (status, _) =
                 crate::http::call(&self.upstream_address, Method::PUT, &path, bytes.clone())
                     .await?;
@@ -715,6 +771,13 @@ impl Rig for Live {
     async fn stalled(&mut self) -> Result<u64, String> {
         let answer = self.control("stats").await?;
         stalled_of(&answer)
+    }
+
+    async fn requests_of(&mut self, key: &str) -> Result<u64, String> {
+        let answer = self.control(&format!("seen {key}")).await?;
+        (answer.strip_prefix("seen="))
+            .and_then(|count| count.parse().ok())
+            .ok_or_else(|| format!("fake-s3 answered seen {key} with {answer:?}"))
     }
 
     async fn restart(&mut self) -> Result<(), String> {
@@ -792,10 +855,11 @@ impl Rig for Live {
         tokio::time::sleep(time).await;
     }
 
-    /// Stops every instance the rig started and did not see end (SIGTERM, so that it takes its
-    /// mount down) and the upstream. A process that could not be stopped fails, and so does a node
+    /// Closes the held files, then stops every instance the rig started and did not see end
+    /// (SIGTERM, so that it takes its mount down) and the upstream. A process that could not be stopped fails, and so does a node
     /// that did not end as asked, one that ended by itself before the stop among them.
     async fn stop(mut self) -> Result<(), String> {
+        self.held.clear();
         let nodes: Vec<_> = self
             .units
             .iter_mut()

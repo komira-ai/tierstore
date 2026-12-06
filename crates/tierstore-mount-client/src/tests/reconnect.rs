@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::engine::WaitOutcome;
 use tierstore_fetch_api::entry::Entry;
-use tierstore_fetch_api::ids::{ByteRange, JobId};
+use tierstore_fetch_api::ids::{ByteRange, ClientId};
 use tierstore_fetch_api::wire::{Epoch, Message, PackHandle};
 
 use crate::Attempt;
@@ -40,7 +40,7 @@ fn a_server_restart_reopens_the_packs_and_reissues_their_waits_under_the_new_epo
             len: 1,
         },
         PACKS[0].1,
-        JobId(3),
+        ClientId(3),
     );
     side.parked(0, 1);
 
@@ -83,7 +83,7 @@ fn a_flapping_connection_keeps_the_holder_its_hold_and_its_handle() {
     };
     assert_eq!(side.entry(1).group_readers(0), 1);
     side.engine.park(pack_id(1));
-    let wait = pack.wait(ByteRange { offset: 0, len: 1 }, PACKS[1].1, JobId(1));
+    let wait = pack.wait(ByteRange { offset: 0, len: 1 }, PACKS[1].1, ClientId(1));
     side.parked(1, 1);
 
     side.drop_connections();
@@ -116,7 +116,7 @@ fn a_reply_of_the_previous_epoch_is_dropped_and_the_reissued_wait_is_answered() 
     let (frame, _fds) = peer.open(7, 1, PACKS[1].1);
     assert_eq!(frame.epoch, Epoch(7));
     let pack = open.wait().unwrap();
-    let mut wait = pack.wait(ByteRange { offset: 0, len: 1 }, PACKS[1].1, JobId(1));
+    let mut wait = pack.wait(ByteRange { offset: 0, len: 1 }, PACKS[1].1, ClientId(1));
     let (sent, _) = peer.next();
     assert!(matches!(
         sent.message,

@@ -335,7 +335,7 @@ sequenceDiagram
     participant F as tierstore fs
     participant J as jobscheduler
     K->>N: POST /build-cas?tree {entries, at, prefetch: wait}
-    N->>C: validate, build nodes, digest T, check locations
+    N->>C: validate, cache nodes, digest T, check locations
     C->>U: ranged GETs per pack (deduped, coalesced, bounded)
     U-->>C: bytes (written into the pack entry, member spans hashed as they pass)
     C->>C: write record and placement, pin packs
@@ -368,7 +368,7 @@ Nothing existing is renamed, removed or re-meant; the new format is a new record
 
 ## 9. Configuration
 
-A `[trees]` table of the node's file (a build node; a node with no `[local_cache]` answers `501 TreesNotAvailable`, as `hydrate` does). Every key has a default; none is required.
+A `[trees]` table of the node's file (a cache node; a node with no `[local_cache]` answers `501 TreesNotAvailable`, as `hydrate` does). Every key has a default; none is required.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -400,7 +400,7 @@ Nothing below was measured; the shape is inferred from the work of 5.2, and the 
 
 | Case | Cost of a create | Job start |
 |---|---|---|
-| Warm: every blob and every child tree present | one request (the listing, about 45 bytes plus name per file entry, inferred: 100,000 files is about 7 MB) + validate and build nodes (CPU, one pass) + write the records + pin (no store request at all) | none beyond the create |
+| Warm: every blob and every child tree present | one request (the listing, about 45 bytes plus name per file entry, inferred: 100,000 files is about 7 MB) + validate and cache nodes (CPU, one pass) + write the records + pin (no store request at all) | none beyond the create |
 | Cold: missing bytes B in R merged ranges | request + `R / fill_concurrency` rounds of the store's service time (service time per request, not round trip, dominates) + `B / min(link, fill_rate)` + hash and write in the same pass + record | none beyond the create |
 | A job with no create (fallback, old convention) | none | lookups and span fills at the job's first opens, lazily, as today |
 

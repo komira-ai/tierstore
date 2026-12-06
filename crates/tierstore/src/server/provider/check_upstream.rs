@@ -1,4 +1,4 @@
-//! [`CheckUpstream`]: the upstream of a build node with a mount provider, which answers the reads of
+//! [`CheckUpstream`]: the upstream of a cache node with a mount provider, which answers the reads of
 //! the update check's objects itself.
 //!
 //! A read (`get`, `get_tagged`, `get_stream`, `open_read`, `head`) of the key of the check's pack,

@@ -21,7 +21,7 @@ use tierstore_entry::inproc::{self, InProcEntry, InProcStore, ReadError};
 use tierstore_fetch_api::clock::Clock;
 use tierstore_fetch_api::engine::{Engine, PackSpec};
 use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
-use tierstore_fetch_api::ids::{ByteRange, HolderId, JobId};
+use tierstore_fetch_api::ids::{ByteRange, ClientId, HolderId};
 use tierstore_fetch_api::list::{ListL2 as _, NodeIndex};
 use tierstore_fetch_api::page::CELL_SHIFT;
 use tierstore_list::{NodeKind, TreeListL2};
@@ -41,8 +41,8 @@ pub(in crate::server) struct TreeParts {
     pub clock: Arc<dyn Clock>,
     /// The holder whose holds keep the tree's packs.
     pub holder: HolderId,
-    /// The job the reads wait for: their waits are its demand.
-    pub job: JobId,
+    /// The client the reads wait for: their waits are its demand.
+    pub client: ClientId,
 }
 
 /// Why a read of a file of an [`InProcTree`] gave no bytes.
@@ -72,7 +72,7 @@ pub(in crate::server) struct InProcTree {
     list: Arc<TreeListL2<Vec<u8>>>,
     packs: Vec<Held>,
     holder: HolderId,
-    job: JobId,
+    client: ClientId,
     engine: Arc<dyn Engine>,
     clock: Arc<dyn Clock>,
     lost: AtomicBool,
@@ -99,7 +99,7 @@ impl InProcTree {
             packs: Vec::with_capacity(parts.list.pack_count() as usize),
             list: parts.list,
             holder: parts.holder,
-            job: parts.job,
+            client: parts.client,
             engine: parts.engine,
             clock: parts.clock,
             lost: AtomicBool::new(false),
@@ -207,7 +207,7 @@ impl InProcTree {
             &*self.clock,
             start,
             count,
-            self.job,
+            self.client,
         );
         tokio::select! {
             read = read => match read {

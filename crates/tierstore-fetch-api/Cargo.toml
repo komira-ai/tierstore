@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "The frozen interfaces of the tierstore read path on a build node (docs/design/fetch-cache-serve.md, sections 2 to 9): the cell byte and state page, Entry/EntryStore/StateView, Engine, Budget, Verifier, Upstream, ListL2, the mount protocol, an injected clock, and in-tree fakes."
+description = "The frozen interfaces of the tierstore read path on a cache node (docs/design/fetch-cache-serve.md, sections 2 to 9): the cell byte and state page, Entry/EntryStore/StateView, Engine, Budget, Verifier, Upstream, ListL2, the mount protocol, an injected clock, and in-tree fakes."
 
 [dependencies]
 # The traits that are used as `dyn` (Upstream, Engine, Budget, Verifier) have async methods,

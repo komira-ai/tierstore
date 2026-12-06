@@ -32,7 +32,7 @@ fn the_node_file_is_the_farms_shape_at_the_cases_paths() {
     let text = node(Path::new("/s/t1/cache")).text(&paths);
     assert_eq!(
         text,
-        r#"# The node file of tierstore's black-box test: a build node of the farm's shape.
+        r#"# The node file of tierstore's black-box test: a cache node of the farm's shape.
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:0"] }

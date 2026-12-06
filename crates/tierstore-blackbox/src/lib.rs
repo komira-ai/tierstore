@@ -10,7 +10,8 @@
 //! with those programs are public: [`os`] (a process the rig starts and stops, its memory, a full
 //! disk), [`provider`] (a client of the provider's socket), [`rig`] (what a case asks of a node),
 //! [`live`] (that rig over a running node and its upstream), [`during`] (a load on the mount while
-//! the node is switched, and its judge), [`tree`] (a tree as a CAS service
+//! the node is switched, and its judge), [`job`] (the stand-in job a case runs in the mount),
+//! [`tree`] (a tree as a CAS service
 //! writes it) and [`metrics`].
 //! Everything else is the driver's own.
 //!
@@ -33,7 +34,13 @@ mod driver;
 pub mod during;
 #[cfg(target_os = "linux")]
 mod fake;
+#[cfg(target_os = "linux")]
+mod farm;
+#[cfg(target_os = "linux")]
+mod held;
 mod http;
+#[cfg(target_os = "linux")]
+pub mod job;
 #[cfg(target_os = "linux")]
 pub mod live;
 mod mac;

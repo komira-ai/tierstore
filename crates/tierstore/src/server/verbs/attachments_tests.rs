@@ -26,7 +26,7 @@ fn attachments(words: &[&str]) -> (String, String, String) {
     )
 }
 
-/// The tables of a build node over the cache directory `cache`, with the entries `entries`.
+/// The tables of a cache node over the cache directory `cache`, with the entries `entries`.
 fn node(entries: &str, cache: &std::path::Path) -> String {
     format!(
         "[[interface]]\ntype = \"s3\"\nparams = {{ port = 9300 }}\n\n{entries}\
@@ -84,7 +84,7 @@ fn attachments_reads_the_control_socket_from_the_fs_interface() {
     assert!(err.is_empty(), "{err}");
 }
 
-/// Asserts that a file that loads but has no `fs` interface, a build node without one and a
+/// Asserts that a file that loads but has no `fs` interface, a cache node without one and a
 /// storage node, is status 2 with the one line that names `[[interface]] with type = "fs"`.
 #[test]
 fn attachments_refuses_a_file_with_no_fs_interface() {

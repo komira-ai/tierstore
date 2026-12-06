@@ -3,11 +3,11 @@
 //! whose output these tests check.
 //!
 //! Examples: a LATER storage node (hot store on an NVMe device, cold store on 15 hard drives,
-//! peer service, S3 front; two peers, `hot.replicas = 3`, `4+4`); a LATER build node (node
+//! peer service, S3 front; two peers, `hot.replicas = 3`, `4+4`); a LATER cache node (node
 //! cache, fetch engine over the cluster's 48 drives, FUSE front, Prepare provider and the first
 //! touches of its trees); a NOW combined node (every component but the NFS front: two SMR drives
 //! and a hot SSD partition, five peers, `hot.replicas = 2`, `replicas = 2` before the conversion
-//! and `4+2` after); a macOS build node (node cache, fetch engine, NFS front, Prepare provider).
+//! and `4+2` after); a macOS cache node (node cache, fetch engine, NFS front, Prepare provider).
 //!
 //! Catches: a family registered by a component that was not enabled, or missing when its
 //! component is; a family shared by two components registered twice; a drive family seeded with
@@ -57,7 +57,7 @@ fn storage(
     let _ = m.s3_front();
 }
 
-/// A build node's read path, with the FUSE front.
+/// A cache node's read path, with the FUSE front.
 fn read_path(m: &Metrics, cluster: Vec<DriveId>) {
     let _ = m.node_cache();
     let _ = m.fetch_engine(&FetchEngineConfig { drives: cluster });

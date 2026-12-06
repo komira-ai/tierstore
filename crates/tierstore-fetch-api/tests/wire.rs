@@ -17,7 +17,7 @@
 //! - a reply of another epoch accepted.
 
 use tierstore_fetch_api::engine::WaitOutcome;
-use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, HolderId, JobId, Rank, TreeRef};
+use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, HolderId, Rank, TreeRef};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_fetch_api::wire::{
     Epoch, FRAME_HEADER_LEN, FRAME_MAGIC, FdRole, Frame, MAX_BODY, Message, PROTOCOL_VERSION,
@@ -58,7 +58,7 @@ fn all_messages() -> Vec<Message> {
                 offset: 1 << 40,
                 len: u64::MAX,
             },
-            job: JobId(77),
+            client: ClientId(77),
         },
         Message::Ensure {
             pack: PackHandle(4),
@@ -70,21 +70,21 @@ fn all_messages() -> Vec<Message> {
                 },
             ],
             class: Class::Prepare,
-            job: JobId(5),
+            client: ClientId(5),
             rank: Rank(6),
         },
         Message::Ensure {
             pack: PackHandle(0),
             runs: vec![],
             class: Class::Background,
-            job: JobId(0),
+            client: ClientId(0),
             rank: Rank(0),
         },
         Message::Ensure {
             pack: PackHandle(1),
             runs: vec![CellRun { first: 2, count: 3 }],
             class: Class::Demand,
-            job: JobId(1),
+            client: ClientId(1),
             rank: Rank(u32::MAX),
         },
         Message::Release {
@@ -466,7 +466,7 @@ fn ensure_of(runs: usize) -> Frame {
         pack: PackHandle(1),
         runs: vec![CellRun { first: 1, count: 1 }; runs],
         class: Class::Demand,
-        job: JobId(1),
+        client: ClientId(1),
         rank: Rank(1),
     })
 }

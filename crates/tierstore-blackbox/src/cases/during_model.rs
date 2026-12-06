@@ -5,7 +5,6 @@
 //! instance's `ack` a quarter of the way and its old instance's `bye` three quarters of the way,
 //! each in the logs once the model's clock has passed it.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use super::model::Model;
@@ -23,9 +22,6 @@ pub(crate) const ANSWER: Duration = Duration::from_millis(10);
 
 /// `ENOTCONN`, what a dead mount answers.
 pub(crate) const ENOTCONN: i32 = 107;
-
-/// The model's mount point.
-pub(crate) const MOUNTPOINT: &str = "/m/fs";
 
 /// The load of the model (module docs); every switch is off by default.
 #[derive(Debug, Default)]
@@ -132,7 +128,7 @@ impl Model {
             done.1 = Answer::Wrong("bytes that are not the tree's".to_owned());
         }
         let forced = self
-            .switched
+            .switches_made
             .iter()
             .any(|(how, begin, _)| !how.keeps_the_mount() && at > *begin);
         if load.dead_after_force && forced {
@@ -165,10 +161,6 @@ impl Model {
 }
 
 impl Loads for Model {
-    fn mountpoint(&self) -> PathBuf {
-        PathBuf::from(MOUNTPOINT)
-    }
-
     fn load_start(&mut self, plan: &Plan) -> Result<(), String> {
         self.calls.push("load start".to_owned());
         if let Some(why) = &self.load.start_fails {
@@ -189,7 +181,7 @@ impl Loads for Model {
             return Vec::new();
         };
         let kinds = kinds(&plan);
-        let handings = handings(&self.switched, &self.load.kills);
+        let handings = handings(&self.switches_made, &self.load.kills);
         let mut calls = Vec::new();
         let mut at = started;
         let mut tick = 0;
@@ -211,7 +203,7 @@ impl Loads for Model {
             return Vec::new();
         }
         let mut marks = Vec::new();
-        for handing in handings(&self.switched, &self.load.kills) {
+        for handing in handings(&self.switches_made, &self.load.kills) {
             let bye = (handing.killed.is_none()).then_some((handing.bye, 'a', Marker::Bye));
             let end = match handing.killed {
                 Some(at) => (at, 'a', Marker::Killed),
