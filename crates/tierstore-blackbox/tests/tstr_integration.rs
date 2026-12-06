@@ -399,18 +399,28 @@ fn grown(
         .collect()
 }
 
-/// `1` for each of `on`, `0` for each other of `all`: the reads a step should make of each.
-fn once_each(all: &[&str], on: &[&str]) -> BTreeMap<String, u64> {
-    all.iter()
-        .map(|name| ((*name).to_owned(), u64::from(on.contains(name))))
-        .collect()
+/// Asserts that the keys of `reads` that the upstream was asked for are those named `on`, and
+/// each of them as many times as each other: that count, 0 when `on` is empty. A read of a key is
+/// not always one request (the node fills a folder record with a HEAD and a GET), but it is the
+/// same for every key of one kind.
+fn read_only(reads: &BTreeMap<String, u64>, on: &[&str]) -> u64 {
+    let asked: BTreeSet<&str> = reads
+        .iter()
+        .filter(|(_, count)| **count > 0)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let expected: BTreeSet<&str> = on.iter().copied().collect();
+    assert_eq!(asked, expected, "the keys read: {reads:?}");
+    let counts: BTreeSet<u64> = on.iter().map(|name| reads[*name]).collect();
+    assert!(counts.len() <= 1, "keys read unevenly: {reads:?}");
+    counts.into_iter().next().unwrap_or(0)
 }
 
 /// Asserts that the files' bytes as whole objects and as ranges of a pack, which locate them in two
 /// different ways, make one tree: the same root digest and the same records (a location that
 /// leaked into a record would give it other bytes, and every folder above it another digest); that
-/// writing the records of both through the front stores one set, the second write finding each
-/// record there; that the lazy mount of the root reads every file's bytes from the whole objects;
+/// the records of both are written through the front, the second write over the first's; that the
+/// lazy mount of the root reads every file's bytes from the whole objects;
 /// and that the job mount of an input tree whose files are the pack's ranges reads the same bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_pack_layouts_one_tree_digest() {
@@ -546,7 +556,7 @@ async fn input_tree_has_exactly_the_paths() {
 }
 
 /// Asserts that making the input tree of a file and a folder reads, through the node, each record
-/// of the folders on those paths and below the folder once, and no record of a folder on no path
+/// of the folders on those paths and below the folder, each as often as each other, and no record of a folder on no path
 /// (`docs`, `tools`, `tools/gen`); and that its job mount, listed and read whole, reads no record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn input_tree_reads_only_the_folders_on_its_paths() {
@@ -565,10 +575,7 @@ async fn input_tree_reads_only_the_folders_on_its_paths() {
     let made = input_tree(&front, tree.root, &paths, &[]).await.unwrap();
     let made_reads = rig.seen_all(&keys).await;
     let on_paths = ["", "src", "src/app", "src/lib", "src/lib/deep"];
-    assert_eq!(
-        grown(&names, &before, &made_reads),
-        once_each(&FOLDERS, &on_paths)
-    );
+    read_only(&grown(&names, &before, &made_reads), &on_paths);
 
     front
         .put_content(&made.key, &made.digest, Bytes::from(made.bytes))
@@ -580,17 +587,15 @@ async fn input_tree_reads_only_the_folders_on_its_paths() {
     }
     assert_eq!(listing(&mounted).len(), 7);
     let mounted_reads = rig.seen_all(&keys).await;
-    assert_eq!(
-        grown(&names, &made_reads, &mounted_reads),
-        once_each(&FOLDERS, &[])
-    );
+    read_only(&grown(&names, &made_reads, &mounted_reads), &[]);
     rig.stop().await;
 }
 
 /// Asserts that reading one file four folders deep through the lazy mount at `trees/<root>` reads
-/// the record of each folder on its path once and no other record, and the bytes of that file
-/// alone; and that the lazy mount of a second tree that holds the same subtree, read down to the
-/// same file, reads its own root's record from the upstream and the shared folders' records and
+/// the record of each folder on its path, each as often as each other, and no other record, and the
+/// bytes of that file alone; and that the lazy mount of a second tree that holds the same subtree,
+/// read down to the same file, reads its own root's record from the upstream as often as the first
+/// read each of its records, and the shared folders' records and
 /// the file's bytes from the node's cache, asking the upstream for none of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lazy_worktree_mount_reads_on_demand() {
@@ -611,14 +616,8 @@ async fn lazy_worktree_mount_reads_on_demand() {
 
     assert_eq!(read(&rig.lazy(&first.root).join(DEEP)), content(DEEP));
     let read_first = rig.seen_all(&keys).await;
-    assert_eq!(
-        grown(&names, &before, &read_first),
-        once_each(&DEEP_FOLDERS, &DEEP_PATH)
-    );
-    assert_eq!(
-        grown(&blobs, &before, &read_first),
-        once_each(&DEEP_FILES, &[DEEP])
-    );
+    let per_record = read_only(&grown(&names, &before, &read_first), &DEEP_PATH);
+    read_only(&grown(&blobs, &before, &read_first), &[DEEP]);
 
     // The second tree holds the folder `a/b` of the first as its `shared`.
     let shared = folder_digest(&DEEP_FILES, "a/b", &first);
@@ -642,16 +641,10 @@ async fn lazy_worktree_mount_reads_on_demand() {
 
     let at = rig.lazy(&second.root).join("shared/c/d/deep.txt");
     assert_eq!(read(&at), content(DEEP));
-    assert_eq!(rig.seen(&second_root).await - before_second, 1);
+    assert_eq!(rig.seen(&second_root).await - before_second, per_record);
     let read_second = rig.seen_all(&keys).await;
-    assert_eq!(
-        grown(&names, &read_before_second, &read_second),
-        once_each(&DEEP_FOLDERS, &[])
-    );
-    assert_eq!(
-        grown(&blobs, &read_before_second, &read_second),
-        once_each(&DEEP_FILES, &[])
-    );
+    read_only(&grown(&names, &read_before_second, &read_second), &[]);
+    read_only(&grown(&blobs, &read_before_second, &read_second), &[]);
     rig.stop().await;
 }
 

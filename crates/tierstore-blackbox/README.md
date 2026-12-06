@@ -184,8 +184,8 @@ upstream for. The tests:
 |---|---|
 | `two_pack_layouts_one_tree_digest` | the same files located as whole objects and as ranges of a pack make one root digest and equal records; the lazy mount of the root and the job mount of an input tree of the pack's ranges read the same bytes |
 | `input_tree_has_exactly_the_paths` | the job mount of an input tree lists the paths asked for, the folders above them, the whole of a folder asked for and the extra blobs, and nothing else |
-| `input_tree_reads_only_the_folders_on_its_paths` | making the input tree reads each record on its paths once and no other; its job mount reads no record |
-| `lazy_worktree_mount_reads_on_demand` | a read through `trees/<root>` of one file deep in the tree reads the records on its path and that file's bytes alone; a second tree that holds the same subtree reads them from the node's cache |
+| `input_tree_reads_only_the_folders_on_its_paths` | making the input tree reads each record on its paths, each as often as each other, and no other; its job mount reads no record |
+| `lazy_worktree_mount_reads_on_demand` | a read through `trees/<root>` of one file deep in the tree reads the records on its path (each as often as each other) and that file's bytes alone; a second tree that holds the same subtree reads only its own root's record from the upstream, and the shared records and the bytes from the node's cache |
 | `tstree_job_mount_still_reads_its_tree` | the job mount of a version 2 tree list over a pack (the rig's `Tree`) still reads its tree |
 
 They mount: they need `/dev/fuse`, `fusermount3` and, since the node's mount is `allow_other`,
