@@ -7,7 +7,7 @@ use arc_swap::ArcSwap;
 use tierstore_fetch_api::cell::{CellByte, CellState};
 use tierstore_fetch_api::engine::WaitOutcome;
 use tierstore_fetch_api::entry::{ReaderCounters, StateView};
-use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, JobId, PackId, Rank, TreeRef};
+use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, PackId, Rank, TreeRef};
 use tierstore_fetch_api::page::{CELL_SHIFT, StatePageLayout, groups_of};
 
 use crate::coalesce::split;
@@ -165,7 +165,7 @@ impl Pack {
     /// in the pack: the wait covers the rest of the span up to the end of its 8-cell window, and
     /// joins a `wait` already outstanding for those cells. A read whose cells are all present now
     /// is answered at once with no request; an empty one, or one wholly past the end, is ready.
-    pub fn wait(&self, read: ByteRange, span_end: u64, job: JobId) -> Ticket<WaitOutcome> {
+    pub fn wait(&self, read: ByteRange, span_end: u64, client: ClientId) -> Ticket<WaitOutcome> {
         let Some(need) = self.cells(read) else {
             return Ticket::ready(Ok(WaitOutcome::Ready));
         };
@@ -183,7 +183,7 @@ impl Pack {
         self.commands.send(Command::Wait {
             pack: self.id.clone(),
             parts,
-            job,
+            client,
             read,
         });
         ticket
@@ -191,12 +191,12 @@ impl Pack {
 
     /// Asks the server to prefetch `runs` (5.4 `ensure`); returns at once. Dropped, and counted,
     /// when the client has no connection now: an `ensure` is a hint and is not re-sent.
-    pub fn ensure(&self, runs: &[CellRun], class: Class, job: JobId, rank: Rank) {
+    pub fn ensure(&self, runs: &[CellRun], class: Class, client: ClientId, rank: Rank) {
         self.commands.send(Command::Ensure {
             pack: self.id.clone(),
             runs: runs.to_vec(),
             class,
-            job,
+            client,
             rank,
         });
     }

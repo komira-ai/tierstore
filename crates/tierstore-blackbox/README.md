@@ -22,7 +22,7 @@ Four programs:
 
 ## The node
 
-A build node of the farm's shape (`src/config.rs`): a local cache over an S3 upstream, the
+A cache node of the farm's shape (`src/config.rs`): a local cache over an S3 upstream, the
 `mount-provider` interface and the `fs` interface (the FUSE mount, served in the node's process),
 the S3 front on a free loopback port. It has the rig's own paths, user and group, and no name,
 address or key of the farm. Every key of `[trees]` is the node's default, but `max_placements` in

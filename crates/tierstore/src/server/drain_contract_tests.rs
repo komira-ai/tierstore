@@ -1,6 +1,6 @@
 //! The drain of every shape of node: readiness, the settle, the door, the deadline.
 //!
-//! Each shape is run by its own entry point (a build node by `serve_cache`, a storage node with a
+//! Each shape is run by its own entry point (a cache node by `serve_cache`, a storage node with a
 //! cache by `serve_combined`, a storage node by `run_serving`), and stopped in two ways: by its
 //! stop future, and by a successor that takes its sockets. Every check counts connections and
 //! answers, and none looks at how long anything took.
@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 
 use super::auth::sign;
 use super::cache_cli::serve_cache;
-use super::cache_cli_tests::Node as BuildNode;
+use super::cache_cli_tests::Node as CacheNode;
 use super::cli::{Addresses, Cli, run_serving};
 use super::combined_cli::serve_combined;
 use super::combined_cli_tests::Node as CombinedNode;
@@ -67,7 +67,7 @@ const DONE: usize = 3;
 /// The kind of node a scenario runs.
 #[derive(Clone, Copy, Debug)]
 enum Shape {
-    /// A build node: `serve_cache`.
+    /// A cache node: `serve_cache`.
     Build,
     /// A storage node with `[local_cache]`: `serve_combined`.
     Combined,
@@ -156,10 +156,10 @@ async fn until_draining(connection: &mut TcpStream) -> Answer {
     panic!("/readyz was 200 on the first node's connection for {TRIES} looks");
 }
 
-/// The scratch files of the nodes of a scenario, and what a build node reads from.
+/// The scratch files of the nodes of a scenario, and what a cache node reads from.
 struct Rig {
     shape: Shape,
-    build: BuildNode,
+    build: CacheNode,
     combined: CombinedNode,
     _control: TestDir,
     socket: PathBuf,
@@ -183,7 +183,7 @@ impl Rig {
         let upstream = Arc::new(FaultyBackend::new(memory.clone()));
         Self {
             shape,
-            build: BuildNode::new("tsdrain-build"),
+            build: CacheNode::new("tsdrain-build"),
             combined,
             _control: control,
             socket,
@@ -299,7 +299,7 @@ impl Rig {
     }
 
     /// Holds [`HELD`] requests in flight at `at`, each on a connection of its own, and gives the
-    /// connections once the node is working on every one. A build node's are gets of objects its
+    /// connections once the node is working on every one. A cache node's are gets of objects its
     /// upstream is slow to give; the others' are puts that announce a body and have not sent it.
     async fn hold(&self, at: SocketAddr) -> Vec<TcpStream> {
         let mut held = Vec::new();
@@ -682,6 +682,6 @@ macro_rules! contract {
     };
 }
 
-contract!(build, Build, "a build node");
+contract!(build, Build, "a cache node");
 contract!(combined, Combined, "a storage node with a local cache");
 contract!(storage, Storage, "a storage node");

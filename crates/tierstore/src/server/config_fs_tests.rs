@@ -49,9 +49,9 @@ fn run(volume: fn(&Path) -> io::Result<u64>) -> PerRun {
     }
 }
 
-/// The tables of a build node without its interfaces; `server` goes in `[server]` and `local` in
+/// The tables of a cache node without its interfaces; `server` goes in `[server]` and `local` in
 /// `[local_cache]`.
-fn build_node(server: &str, local: &str) -> String {
+fn cache_node(server: &str, local: &str) -> String {
     format!(
         r#"
 [server]
@@ -150,10 +150,10 @@ fn fs(params: &str) -> String {
 /// The settings of `text` on `volume`, or its refusal.
 fn load(text: &str, volume: fn(&Path) -> io::Result<u64>) -> Result<Option<FsSettings>, String> {
     let settings = settings_from_text(text, run(volume)).map_err(|why| why.to_string())?;
-    Ok(settings.into_cache().expect("a build node").fs)
+    Ok(settings.into_cache().expect("a cache node").fs)
 }
 
-/// The settings of the build node with these entries and tables, which must load.
+/// The settings of the cache node with these entries and tables, which must load.
 fn fs_of(entries: &[String], node: &str) -> FsSettings {
     let text = format!("{}{node}", entries.concat());
     load(&text, one_volume)
@@ -238,7 +238,7 @@ fn an_fs_interface_makes_the_settings_the_params_make() {
     let want = from_table(&table);
     let put = put.replace("[put]", "[interface.params.put]");
     let params = format!("{SAME}\n[interface.params.nfs]\n{SAME_NFS}\n{put}");
-    let node = build_node("", "");
+    let node = cache_node("", "");
     let got = fs_of(&[s3(), fs(&params)], &node);
     assert_eq!(got, want);
     assert_eq!(got.cache_path, PathBuf::from("/var/lib/tierstore-cache"));
@@ -246,18 +246,18 @@ fn an_fs_interface_makes_the_settings_the_params_make() {
     assert_eq!(got.put.is_some(), cfg!(target_os = "linux"));
 
     let want = from_table("client_group = \"builders\"\nowner = \"1000:1001\"\n");
-    let got = fs_of(&[s3(), fs("")], &build_node("", ""));
+    let got = fs_of(&[s3(), fs("")], &cache_node("", ""));
     assert_eq!(got, want);
 }
 
 /// Asserts that a file of today, with neither an `fs` interface nor a mount provider, loads as it
-/// did: a build node has no file system and no provider, and a storage node, a storage node with
+/// did: a cache node has no file system and no provider, and a storage node, a storage node with
 /// a cache and a node over the cold tier load as before.
 #[test]
 fn a_file_of_today_without_an_fs_interface_loads_as_today() {
-    let text = format!("{}{}", s3(), build_node("", ""));
-    let settings = settings_from_text(&text, DEFAULTS).expect("a build node");
-    let cache = settings.into_cache().expect("a build node");
+    let text = format!("{}{}", s3(), cache_node("", ""));
+    let settings = settings_from_text(&text, DEFAULTS).expect("a cache node");
+    let cache = settings.into_cache().expect("a cache node");
     assert_eq!(cache.fs, None);
     assert_eq!(cache.provider, None);
     for node in [COMBINED_NODE, STORAGE_NODE, COLD_NODE] {
@@ -266,11 +266,11 @@ fn a_file_of_today_without_an_fs_interface_loads_as_today() {
     }
 }
 
-/// Asserts that an `fs` interface is refused on every shape but a build node, with the words the
+/// Asserts that an `fs` interface is refused on every shape but a cache node, with the words the
 /// `mount-provider` interface is refused with, naming what the node is.
 #[test]
-fn an_fs_interface_outside_a_build_node_is_refused() {
-    let tail = "has no tree store: an fs interface needs a build node ([local_cache] and [cold_store] without [hot_store]), whose [trees] keep the trees";
+fn an_fs_interface_outside_a_cache_node_is_refused() {
+    let tail = "has no tree store: an fs interface needs a cache node ([local_cache] and [cold_store] without [hot_store]), whose [trees] keep the trees";
     for (node, what) in [
         (STORAGE_NODE, "a storage node"),
         (COMBINED_NODE, "a storage node with a cache"),
@@ -286,7 +286,7 @@ fn an_fs_interface_outside_a_build_node_is_refused() {
 /// Asserts that a second `fs` interface is refused, naming its place, wherever the first is.
 #[test]
 fn a_second_fs_interface_is_refused() {
-    let node = build_node("", "");
+    let node = cache_node("", "");
     assert_eq!(
         refusal(&[fs(""), s3(), fs("")], &node),
         "interface[2].type: a second fs interface: a node has one file system"
@@ -298,7 +298,7 @@ fn a_second_fs_interface_is_refused() {
 /// fault of the file at its line, naming the key.
 #[test]
 fn an_fs_param_this_release_lacks_is_refused() {
-    let node = build_node("", "");
+    let node = cache_node("", "");
     let top = refusal(&[s3(), fs("later_knob = 1")], &node);
     assert!(
         top.starts_with("line 10, column 1: unknown field `later_knob`, expected one of `port`"),
@@ -342,7 +342,7 @@ fn an_fs_param_this_release_lacks_is_refused() {
 /// hand-off keys of its `[fs.nfs]` are refused as unknown keys of `nfs`, by name.
 #[test]
 fn fill_socket_cache_path_and_handoff_socket_are_refused_as_fs_params() {
-    let node = build_node("", "");
+    let node = cache_node("", "");
     let cases = [
         (
             "fill_socket = \"/var/lib/tierstore/fill.sock\"",
@@ -382,7 +382,7 @@ fn fill_socket_cache_path_and_handoff_socket_are_refused_as_fs_params() {
 /// name the system does not have, and a value of `nfs` and of `put` out of range.
 #[test]
 fn the_fs_refusals_name_the_param() {
-    let node = build_node("", "");
+    let node = cache_node("", "");
     let without =
         |params: &str| format!("[[interface]]\ntype = \"fs\"\n[interface.params]\n{params}\n\n");
     let mut cases = vec![
@@ -444,22 +444,22 @@ fn the_fs_refusals_name_the_param() {
 /// interface.
 #[test]
 fn a_provider_mountpoint_left_out_is_the_fs_mountpoint() {
-    let node = build_node("", "");
+    let node = cache_node("", "");
     let mounted = fs("mountpoint = \"/private/var/tierstore/fs\"");
     for entries in [
         [s3(), provider(""), mounted.clone()],
         [mounted.clone(), s3(), provider("")],
     ] {
         let text = format!("{}{node}", entries.concat());
-        let settings = settings_from_text(&text, run(one_volume)).expect("a build node");
-        let flags = settings.into_cache().expect("a build node").provider;
+        let settings = settings_from_text(&text, run(one_volume)).expect("a cache node");
+        let flags = settings.into_cache().expect("a cache node").provider;
         let flags = flags.expect("a provider");
         assert_eq!(flags.mountpoint, PathBuf::from("/private/var/tierstore/fs"));
         assert!(flags.served);
     }
     let text = format!("{}{}{}{node}", s3(), provider(""), fs(""));
-    let settings = settings_from_text(&text, run(one_volume)).expect("a build node");
-    let flags = settings.into_cache().expect("a build node").provider;
+    let settings = settings_from_text(&text, run(one_volume)).expect("a cache node");
+    let flags = settings.into_cache().expect("a cache node").provider;
     let flags = flags.expect("a provider");
     assert_eq!(flags.mountpoint, PathBuf::from("/run/tierstore/fs"));
     assert!(flags.served);
@@ -472,13 +472,13 @@ fn a_provider_mountpoint_left_out_is_the_fs_mountpoint() {
 /// every job's tree `UNAVAILABLE`, because no process serves the mount it names.
 #[test]
 fn a_provider_without_an_fs_interface_is_refused() {
-    let two_process = build_node("", "fill_socket = \"/var/lib/tierstore/fill.sock\"\n");
+    let two_process = cache_node("", "fill_socket = \"/var/lib/tierstore/fill.sock\"\n");
     let given = provider(", mountpoint = \"/private/var/tierstore/fs\"");
     assert_eq!(
         refusal(&[s3(), given.clone()], &two_process),
         format!("interface[1].type: {NO_FS}")
     );
-    let node = build_node("", "");
+    let node = cache_node("", "");
     assert_eq!(
         refusal(&[given, s3()], &node),
         format!("interface[0].type: {NO_FS}")
@@ -494,7 +494,7 @@ fn a_provider_without_an_fs_interface_is_refused() {
 /// loads.
 #[test]
 fn a_provider_mountpoint_other_than_the_fs_one_is_refused() {
-    let node = build_node("", "");
+    let node = cache_node("", "");
     let elsewhere = provider(", mountpoint = \"/mnt/elsewhere\"");
     assert_eq!(
         refusal(&[s3(), elsewhere, fs("")], &node),
@@ -511,7 +511,7 @@ fn a_provider_mountpoint_other_than_the_fs_one_is_refused() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_put_stage_off_the_cache_volume_is_refused() {
-    let node = build_node("", "");
+    let node = cache_node("", "");
     let put = |stage: &str| {
         fs(&format!(
             "[interface.params.put]\nenabled = true\nprefixes = [\"cas/b/\"]\nstage_dir = \"{stage}\""
@@ -544,7 +544,7 @@ fn a_put_stage_off_the_cache_volume_is_refused() {
 /// with `..`, and that one beside it loads.
 #[test]
 fn a_runtime_dir_inside_the_local_cache_is_refused() {
-    let node = build_node("", "");
+    let node = cache_node("", "");
     for dir in [
         "/var/lib/tierstore-cache/fs",
         "/var/lib/other/../tierstore-cache/fs",
@@ -569,30 +569,30 @@ fn a_control_socket_equal_to_the_handoff_socket_is_refused() {
     let socket = "/var/lib/tierstore/node.sock";
     let control = fs(&format!("control_socket = \"{socket}\""));
     let tail = "the two sockets are two files";
-    let handoff = build_node(&format!("handoff_socket = \"{socket}\""), "");
+    let handoff = cache_node(&format!("handoff_socket = \"{socket}\""), "");
     assert_eq!(
         refusal(&[s3(), control.clone()], &handoff),
         format!(
             "interface[1].params.control_socket: \"{socket}\" is server.handoff_socket too; {tail}"
         )
     );
-    let fill = build_node("", &format!("fill_socket = \"{socket}\""));
+    let fill = cache_node("", &format!("fill_socket = \"{socket}\""));
     let got = fs_of(&[s3(), control.clone()], &fill);
     assert_eq!(got.control_socket, PathBuf::from(socket));
     let shared = fs(&format!("control_socket = \"{PROVIDER_SOCKET}\""));
     assert_eq!(
-        refusal(&[s3(), provider(""), shared], &build_node("", "")),
+        refusal(&[s3(), provider(""), shared], &cache_node("", "")),
         format!(
             "interface[2].params.control_socket: \"{PROVIDER_SOCKET}\" is mount-provider interface params.socket too; {tail}"
         )
     );
 }
 
-/// Asserts that a build node with an `fs` interface needs an absolute `local_cache.path`, which
+/// Asserts that a cache node with an `fs` interface needs an absolute `local_cache.path`, which
 /// the file system reads the cache's files by.
 #[test]
 fn a_relative_cache_path_is_refused_with_an_fs_interface() {
-    let node = build_node("", "").replace(
+    let node = cache_node("", "").replace(
         "path   = \"/var/lib/tierstore-cache\"",
         "path   = \"cache\"",
     );
@@ -606,7 +606,7 @@ fn a_relative_cache_path_is_refused_with_an_fs_interface() {
 /// param only an `fs` interface has.
 #[test]
 fn the_fs_params_and_the_other_types_params_are_apart() {
-    let node = build_node("", "");
+    let node = cache_node("", "");
     for param in [
         "port = 9700",
         "addresses = [\"127.0.0.1:9700\"]",
@@ -671,7 +671,7 @@ fn the_fs_params_and_the_other_types_params_are_apart() {
 #[test]
 fn a_start_says_it_does_not_serve_the_fs_interface() {
     assert_eq!(not_served(None), None);
-    let fs = fs_of(&[s3(), fs("")], &build_node("", ""));
+    let fs = fs_of(&[s3(), fs("")], &cache_node("", ""));
     assert_eq!(
         not_served(Some(&fs)).as_deref(),
         Some(

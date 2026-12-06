@@ -23,11 +23,11 @@ is one JSON object; every step idempotent.
 ## 0. Live update by listening-socket hand-off (server side)
 
 This replaces the port-forward of sections 1 to 4 and the slot ports. The hook uses it (`server/handoff/`, entered through
-`run_handing`, with the control socket named by `server.handoff_socket`), on Linux; for `tierstore` on macOS the hook restarts it, and a build node of a Mac hands over to the next image of its own program on SIGUSR2 when both releases list `handoff-exec-v1` and its params name no fs job (below; the hook sends it with `launchctl kill SIGUSR2`).
+`run_handing`, with the control socket named by `server.handoff_socket`), on Linux; for `tierstore` on macOS the hook restarts it, and a cache node of a Mac hands over to the next image of its own program on SIGUSR2 when both releases list `handoff-exec-v1` and its params name no fs job (below; the hook sends it with `launchctl kill SIGUSR2`).
 The binary calls it: `run_serving` passes the hand-off of the settings, `server.handoff_socket` and `server.handoff_wait`
 (default 10s, 1ms to 1h), to `run_handing`; without `server.handoff_socket` it binds as before and makes no control socket.
-A build node and a storage node with `[local_cache]` hand off through the same `run_handing` machinery: `bind_fronts`
-(`server/cli_serve.rs`) takes or binds the sockets, and `serve_front` (`server/cache_cli.rs`) uses it for the build node and
+A cache node and a storage node with `[local_cache]` hand off through the same `run_handing` machinery: `bind_fronts`
+(`server/cli_serve.rs`) takes or binds the sockets, and `serve_front` (`server/cache_cli.rs`) uses it for the cache node and
 for the combined node. The sockets handed over include the loopback sockets the cache shape adds; a `server.handoff_socket`
 inside `local_cache.path` is refused. A build with it lists `handoff-socket-v1` in `tierstore --capabilities`, beside
 `handover-v1`, which the hook no longer reads, and `handoff-cache-v1` for the cache shapes. Released v0.3.47 lists
@@ -118,7 +118,7 @@ maps the file would take as SIGBUS
 (`a_handed_lock_is_taken_with_the_placements_the_holder_made_after_the_store_opened`,
 `a_file_opened_before_the_hand_over_under_a_newer_placement_is_read_by_the_successor`). The taker checks that
 the running instance is its own user and the kind of each descriptor (the sockets listen, the lock is the regular file at
-its path) before `ack`. A build node's instance takes part in all of it (`serve_front`), offering the mount where its file
+its path) before `ack`. A cache node's instance takes part in all of it (`serve_front`), offering the mount where its file
 has an `fs` interface; the Linux start of a node with a cache asks for the lock with the sockets (komira-ai/tierstore#571,
 `handoff::follow`), and the start of the one process asks for the mount, the sockets and the lock in this one conversation
 (`cache_cli_mount.rs`, komira-ai/tierstore#522), and where the instance holds no mount it asks for the sockets and the lock alone and adopts or makes the mount. The frames are read one at a time
@@ -126,7 +126,7 @@ has an `fs` interface; the Linux start of a node with a cache asks for the lock 
 
 Two processes must not write the table of tree numbers and the attachments file, which the taker reads after `done`. The offer has a hold for it, which it calls when a taker answers `ack`, before `done` is sent, and releases if that taker does not complete; no front of this release gives the offer one (the NFS front that did is gone, komira-ai/tierstore#524), and the hold is exercised by the tests of the offer alone. The mount is quiesced at `ack` instead (`Mount::quiesce`), and the taker finds what can fail in its start (the directories, the table, the attachments file, the directory of its control socket) before it asks, since a start that fails after the ack leaves no one listening (`a_start_that_cannot_work_is_refused_before_it_binds_or_mounts`). What it cannot find before (the bind of the control socket itself, a full disk) is not checked.
 
-A build node of a Mac hands over to the next image of its own program instead of to a second instance
+A cache node of a Mac hands over to the next image of its own program instead of to a second instance
 (`docs/design/one-service.md` section 3.4; `server/handoff/exec.rs`, `server/next_image.rs`): on SIGUSR2 it drains as on a
 stop while it keeps copies of its listening sockets open, its cache starts no write and lets its writes in flight end, and
 it writes the same offer (`offer`, the `<front> <address>` lines, `lock <path>`, with their descriptors) into one end of a
@@ -159,7 +159,7 @@ names: hostkeeper keeps its packages closed to every user but root) and serving 
 - `cutover` sets the marker of the idle instance and starts it; in a hand-over it takes the sockets and the old instance drains and
   exits 0, which the template does not restart. In a restart the old instance is stopped first. It then waits for `/readyz` and for
   the build gauge of 9300 to name the target version.
-- `verify` observes the same and says `promotion_pending` while a build node still serves read-only (built since: before the
+- `verify` observes the same and says `promotion_pending` while a cache node still serves read-only (built since: before the
   commit it defers with `not_ready` instead, `crates/tierstore/docs/update-hook.md`). `cleanup` is the commit: it
   confirms afresh (it waits for `/readyz` as `cutover` does: the old instance still drains on the same sockets and answers 503 until
   it exits), records `stopping`, removes the old instance's marker and records the new one as live, in the same run: it does
@@ -187,7 +187,7 @@ lock and v-next takes it by itself and enables writes. Nothing commands that: th
 `crates/tierstore/src/server/handover.rs` is not a process hand-over: it hands a put's body from the request to the
 backend's task (`hand_over`, `carry`, `received`). Two shapes run from one binary (`Settings::Storage`,
 `Settings::Cache`; `server/config.rs`; `serve_until_signalled` in `server/cli.rs`, `serve_cache_until_signalled` in
-`server/cache_cli.rs`): a **build node** (a `LocalCache` over a directory, no entries or lease, hazard: the shared
+`server/cache_cli.rs`): a **cache node** (a `LocalCache` over a directory, no entries or lease, hazard: the shared
 directory, section 5) and a **storage node** (stateless proxy plus a reconciler under a lease, hazard: lease and entries,
 section 6).
 
@@ -211,7 +211,7 @@ listeners and the lingering drain".
 | units, families | `tierstore@9301.service`, `tierstore@9302.service` (one template, `%i` is the port, below); `AF_UNIX AF_INET AF_INET6 AF_NETLINK` | the only units it may start or stop (never mask or enable: polkit grants the hook only `org.freedesktop.systemd1.manage-units`, for these two units); netlink for nft |
 | record directory | `state_dir = "/var/lib/updater/hooks/tierstore"`, created by the updater, owned by `tierstore-update` (the updater protocol, 2.4, 3.4.1) | holds `state.json` (temporary file, fsync, rename), an exclusive lock for the hook's own steps, and `slots/<port>`. **Outside every path the service may write**; never under `/run` |
 | slot links | `<state_dir>/slots/<port>` points at a staged release (`/var/lib/updater/releases/tierstore/<digest>/`, root-owned, read-only), or is absent | a retired slot has none; the service executes it and cannot change it. **Conflict to settle**: the service must traverse `state_dir`, which 3.4.1 allows "through group membership" (mode 0750, the service in the group, read only) and the 2.4 example's `0700` does not |
-| lock files, nft tables | build node `<cache>/.lock`, storage node `/var/lib/tierstore/instance.lock`; `tierstore_forward`, `tierstore_guard` | the lock is the service's (section 5), no step reads a value from it; tables: the updater protocol, 4.1.1 |
+| lock files, nft tables | cache node `<cache>/.lock`, storage node `/var/lib/tierstore/instance.lock`; `tierstore_forward`, `tierstore_guard` | the lock is the service's (section 5), no step reads a value from it; tables: the updater protocol, 4.1.1 |
 | read / write paths | read `/usr/sbin/nft` and `/etc/updater.d/tierstore.toml` (root-owned, 0644); `write_paths = []`, `state_dir` is implicit | no step touches the cache directory or the service's state. Asks of the 2.4 example: add the declaration to `read_paths` (the validator below reads `health_ports` and `units` from it); `/etc/tierstore` and `/usr/libexec/tierstore` are not read by any step. `read_paths` is a statement of intent only: under `ProtectSystem=strict` it confines nothing. That the hook cannot read the service's secrets rests on file modes and ownership: key files are 0600 and owned by the service user, and the hook account is in neither the service's user nor its group |
 | timeouts (s), deadline | `prepare` 600, `cutover` 4000, `verify` 1000, `rollback` 1500, `cleanup` 1300; `verify_deadline_secs` 2500 | `cutover` and `rollback`: the start of an instance and the wait for its release to serve (at most 1000 looks: a new instance answers only once it has opened its local cache, minutes on a slow disk) and 60 of the probe, and for `cutover` on a node whose fs process is handed over the wait for a store that serves read-only to take the cache lock (at most 2400 looks: the old instance holds it until it has drained and exited) and the start of the fs instance (300 s); `verify`: `promotion_bound_secs` 900 + margin; `prepare`: self-test of the tiers (`--backend-check-wait`); `cleanup`: the confirm (after a `verify` that passed it is answered at its first looks; when it is not, it gives up after at most 1000 looks and 60 of the probe and drains nothing, so the two never add up) + settle 70 + `--drain-deadline` 900 + lease 5 + margin (the drain share is now headroom only: `cleanup` neither stops nor waits for the old instance, whose drain ends by itself), and the unit's `TimeoutStopSec` becomes 1100 (960 in `packaging/tierstore.service`, which assumes a 10 s wait); the deadline is at least `verify` plus `rollback` |
 | applied by the updater | `promotion_ceiling_secs` 3600, `cleanup_retries` 3; `[hook.params]` `promotion_bound_secs = 900` | the one ceiling and the forward re-runs of `cleanup`; params passed as `--params <file>` with the reserved key `updater.promotion_ceiling_secs` added (section 3, `verify`) |
@@ -295,7 +295,7 @@ handover mode the old unit is started first. In both modes no unit is stopped wh
 **`verify`** (the gate; run again and again). Before `cleanup`: v-next is ready, a counted series of probes through 9300
 is answered by v-next with the staged version, the redirect names v-next, and v-current still serves. It exits `0` with
 `"promotion_pending":true`: v-current holds the lock, so v-next is read-only by design (the updater protocol, 3.8).
-Built since, and what the hook does now: a build node that answers read-only before `cleanup` defers with `not_ready`
+Built since, and what the hook does now: a cache node that answers read-only before `cleanup` defers with `not_ready`
 and `verify_retry_secs`, records nothing, and is verified once it is the cache's writer
 (`crates/tierstore/docs/update-hook.md`). After
 `cleanup` has stopped v-current (the `stopping` marker): wait for `/readyz` to say `read-write` for
@@ -303,7 +303,7 @@ and `verify_retry_secs`, records nothing, and is verified once it is the cache's
 `"promotion_pending":true`, and `detail` says the promotion is pending (it does not name who holds the lock: no instance
 reports that). **There is no ceiling in the hook**: the updater keeps
 running `verify` as its post-success watcher, outside the step table, and applies `promotion_ceiling_secs` (3600) itself,
-ending the watch as `Failed(after_commit)` for a storage node and a build node alike (the updater protocol, 3.2); the hook
+ending the watch as `Failed(after_commit)` for a storage node and a cache node alike (the updater protocol, 3.2); the hook
 receives the value as `updater.promotion_ceiling_secs` in the params file and must not exit `1` for it. After the commit
 `verify` exits `1` only for a fault of its own observation (v-next crashed, answers wrongly), class `release`, which the
 updater also reports as `Failed(after_commit)` and never rolls back. **Exit `75` is not used**: nothing here is "not
@@ -351,7 +351,7 @@ direct connection to a private port out. Today `--listen` is one `SocketAddr` (`
 set `IPV6_V6ONLY`. New: a repeatable `--listen`, two sockets, `IPV6_V6ONLY` explicit; a start that cannot bind both is
 refused. `--oci-listen` (`oci::OciListener`) has the same single address (question 4 below).
 
-## 5. Cache lock and read-only mode (build node)
+## 5. Cache lock and read-only mode (cache node)
 
 **The lock decides the mode** (new; no `flock` or lock file exists under `crates/tierstore/src`). A start tries
 `<path>/.lock` with `flock(LOCK_EX | LOCK_NB)` on a descriptor it keeps open (close-on-exec, no follow, a local file

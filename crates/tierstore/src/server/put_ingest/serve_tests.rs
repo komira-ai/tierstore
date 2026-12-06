@@ -322,12 +322,12 @@ async fn only_the_holder_of_the_lock_ingests() {
     bench.stop().await;
 }
 
-/// Asserts that a build node whose file names `local_cache.put_ingest` ingests while it serves: a
+/// Asserts that a cache node whose file names `local_cache.put_ingest` ingests while it serves: a
 /// pack committed into a job's directory under the root is stored in the node's upstream with its
 /// bytes, and its file is removed. The file is read, the node started and stopped, as the binary
 /// does.
 #[tokio::test]
-async fn a_build_node_with_the_key_ingests_while_it_serves() {
+async fn a_cache_node_with_the_key_ingests_while_it_serves() {
     let node = Node::new("ingest-node");
     let root = node.cache_dir().with_file_name("put");
     let dir = root.join("cas/b/b1/n1");

@@ -397,7 +397,7 @@ fn the_io_keys_are_read_here_and_refused_by_the_pinned_release_before() {
 
 /// Asserts that a storage-node file whose `[hot_store]` has `endpoints` in place of `endpoint` is
 /// read by this release and refused by the release before with status 2 (it takes a list only in
-/// the `[cold_store]` of a build node), so a host that may roll back keeps `endpoint` until every
+/// the `[cold_store]` of a cache node), so a host that may roll back keeps `endpoint` until every
 /// process has this release; and that the same file with `endpoint` is loaded by both, and so is a
 /// list of one entry in place of `endpoint` by this release only.
 #[test]
@@ -480,9 +480,9 @@ fn proxy_id_from_facts_is_read_here_and_refused_by_the_release_before() {
     assert_eq!(both(&node.file("", "", "")), (ok.clone(), ok));
 }
 
-/// A build node's file in the scratch directory of `node`, with `cache_extra` in `[local_cache]`:
+/// A cache node's file in the scratch directory of `node`, with `cache_extra` in `[local_cache]`:
 /// a cache in front of a memory tier, keeping `cas/`.
-fn build_node_file(node: &Node, cache_extra: &str) -> OsString {
+fn cache_node_file(node: &Node, cache_extra: &str) -> OsString {
     let text = format!(
         "[server]\nlisten = \"127.0.0.1:0\"\nproxy_id = \"c1\"\nbucket = \"tier-bucket\"\n\
          access_key_file = \"{key}\"\n\n\
@@ -492,28 +492,28 @@ fn build_node_file(node: &Node, cache_extra: &str) -> OsString {
         key = node.key,
         cache = node.dir.path().join("cache").display(),
     );
-    let path = node.dir.path().join("build-node.toml");
+    let path = node.dir.path().join("cache-node.toml");
     std::fs::write(&path, text).unwrap();
     path.into_os_string()
 }
 
-/// Asserts that a build node's file with `local_cache.fill_socket`, at an absolute path or a
+/// Asserts that a cache node's file with `local_cache.fill_socket`, at an absolute path or a
 /// relative one, starts on this branch, which reads the key and ignores it (serving no fill
 /// socket), and is refused with status 2 by the pinned release before, which does not know the
 /// key (it refuses an unknown key of `[local_cache]`); and that the file without the key starts on
 /// both, so the file a host can roll back with is the one without it.
 #[test]
-fn a_build_node_file_with_local_cache_fill_socket_starts_here_and_without_it_on_both() {
+fn a_cache_node_file_with_local_cache_fill_socket_starts_here_and_without_it_on_both() {
     let node = Node::new("compat-config-fill-socket");
     let ok = status(ExitCode::SUCCESS);
     let refused = status(ExitCode::from(2));
     let socket = node.dir.path().join("fill.sock");
     let named = format!("fill_socket = \"{}\"", socket.display());
     assert_eq!(
-        both(&build_node_file(&node, &named)),
+        both(&cache_node_file(&node, &named)),
         (ok.clone(), refused.clone())
     );
-    let relative = build_node_file(&node, "fill_socket = \"fill.sock\"");
+    let relative = cache_node_file(&node, "fill_socket = \"fill.sock\"");
     assert_eq!(both(&relative), (ok.clone(), refused));
-    assert_eq!(both(&build_node_file(&node, "")), (ok.clone(), ok));
+    assert_eq!(both(&cache_node_file(&node, "")), (ok.clone(), ok));
 }

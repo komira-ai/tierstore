@@ -40,7 +40,7 @@ the file is stated, so a copy that gains or loses a path fails the test that rea
 
 - `tests/live_configs.rs`: `tierstore --config <copy> --check-config` exits 0 and says nothing, with
   fixture key files; the Mac's file before the switch exits 2 and names its mount provider.
-- `src/server/live_configs_tests.rs`: each copy loads with the shape it declares (a build node, its
+- `src/server/live_configs_tests.rs`: each copy loads with the shape it declares (a cache node, its
   mount provider served by its `fs` interface, the put directory or the put ingest).
 - `src/server/treefs/live_config_tests.rs` (Linux): the Linux node starts on its copy with a real
   FUSE mount, and a Prepare and Mount on its mount-provider socket answer a directory that lists the

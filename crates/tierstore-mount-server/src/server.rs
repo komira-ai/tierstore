@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use tierstore_fetch_api::engine::{Engine, PackDigests, PackSpec, WaitOutcome};
 use tierstore_fetch_api::entry::{Entry, EntryError, EntrySpec, EntryStore};
-use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, HolderId, JobId, PackId, Rank, TreeRef};
+use tierstore_fetch_api::ids::{
+    ByteRange, CellRun, Class, ClientId, HolderId, PackId, Rank, TreeRef,
+};
 use tierstore_fetch_api::page::{CELL_SHIFT, CounterRegion, StatePageLayout};
 use tierstore_fetch_api::wire::{Epoch, Frame, Message, PROTOCOL_VERSION, PackHandle, RefusalCode};
 use tokio::net::{UnixListener, UnixStream};
@@ -224,10 +226,14 @@ impl MountServer {
                         reply.send(message, fds);
                     });
                 }
-                Message::Wait { pack, range, job } => {
+                Message::Wait {
+                    pack,
+                    range,
+                    client,
+                } => {
                     let (shared, bound) = (shared.clone(), bound.clone());
                     tasks.spawn(async move {
-                        let message = shared.wait(bound, epoch, pack, range, job).await;
+                        let message = shared.wait(bound, epoch, pack, range, client).await;
                         reply.send(message, Vec::new());
                     });
                 }
@@ -235,12 +241,12 @@ impl MountServer {
                     pack,
                     runs,
                     class,
-                    job,
+                    client,
                     rank,
                 } => {
                     let (shared, bound) = (shared.clone(), bound.clone());
                     tasks.spawn(async move {
-                        let message = shared.ensure(bound, epoch, pack, &runs, class, job, rank);
+                        let message = shared.ensure(bound, epoch, pack, &runs, class, client, rank);
                         reply.send(message, Vec::new());
                     });
                 }
@@ -600,7 +606,7 @@ impl Shared {
         epoch: Epoch,
         handle: PackHandle,
         range: ByteRange,
-        job: JobId,
+        client: ClientId,
     ) -> Message {
         let Some(open) = self.handle(bound, epoch, handle) else {
             return refused(RefusalCode::UnknownHandle);
@@ -609,7 +615,7 @@ impl Shared {
         if range.len == 0 {
             return Message::Waited(WaitOutcome::Ready);
         }
-        Message::Waited(self.parts.engine.wait(&open.spec, range, job).await)
+        Message::Waited(self.parts.engine.wait(&open.spec, range, client).await)
     }
 
     /// `ensure`: hands the runs inside the pack to the engine, which returns at once.
@@ -624,7 +630,7 @@ impl Shared {
         handle: PackHandle,
         runs: &[CellRun],
         class: Class,
-        job: JobId,
+        client: ClientId,
         rank: Rank,
     ) -> Message {
         let Some(open) = self.handle(bound, epoch, handle) else {
@@ -635,7 +641,7 @@ impl Shared {
         if !runs.is_empty() {
             self.parts
                 .engine
-                .ensure(&open.spec, &runs, class, job, rank);
+                .ensure(&open.spec, &runs, class, client, rank);
         }
         Message::Ensured
     }

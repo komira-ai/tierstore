@@ -36,13 +36,13 @@ use tierstore_fetch_api::entry::{
     Entry, EntryError, EntryInfo, EntrySpec, EntryStore, HolderCounters,
 };
 use tierstore_fetch_api::fake::{MemCounters, MemEntryStore};
-use tierstore_fetch_api::ids::{CellRun, Class, HolderId, JobId, PackId, Rank};
+use tierstore_fetch_api::ids::{CellRun, Class, ClientId, HolderId, PackId, Rank};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_fetch_api::upstream::{DeviceRef, Located, Location, NotDefinitive, UpstreamError};
 use tierstore_format::ids::NodeId;
 use tokio::sync::Semaphore;
 
-const JOB: JobId = JobId(1);
+const CLIENT: ClientId = ClientId(1);
 
 fn pack6() -> Pack {
     Pack::new("lost/six", 6 * MIB, 3)
@@ -55,7 +55,7 @@ fn one_hot(pack: &Pack) -> Location {
 
 async fn wait_cells(rig: &Rig, pack: &Pack, first: u64, count: u64) -> WaitOutcome {
     rig.engine
-        .wait(&pack.spec, pack.range(first * MIB, count * MIB), JOB)
+        .wait(&pack.spec, pack.range(first * MIB, count * MIB), CLIENT)
         .await
 }
 
@@ -106,7 +106,7 @@ async fn an_object_removed_after_some_cells_landed_loses_the_missing_cells_and_k
             CellRun { first: 2, count: 4 },
         ],
         Class::Prepare,
-        JOB,
+        CLIENT,
         Rank(0),
     );
     assert_eq!(wait_cells(&rig, &pack, 0, 2).await, WaitOutcome::Ready);
@@ -203,7 +203,7 @@ async fn ensure_on_a_lost_fill_does_nothing() {
         &pack.spec,
         &[CellRun { first: 0, count: 6 }],
         Class::Demand,
-        JOB,
+        CLIENT,
         Rank(0),
     );
     assert_eq!(wait_cells(&rig, &pack, 0, 6).await, WaitOutcome::Lost);
@@ -355,7 +355,7 @@ async fn a_404_from_a_promoted_copy_excludes_it_and_the_part_goes_to_the_hot_cop
         &pack.spec,
         &[CellRun { first: 0, count: 2 }],
         Class::Prepare,
-        JOB,
+        CLIENT,
         Rank(0),
     );
     rig.until(|s| s.gets(GetKind::Retry) == 1).await;
@@ -411,7 +411,7 @@ async fn a_404_on_a_cold_source_asks_locate_again_and_retries_on_the_new_locatio
     assert_eq!(rig.entry_bytes(&pack, 0, 4 * MIB), pack.bytes.to_vec());
 }
 
-/// Many ensures and waits of one pack, from several jobs and over different cells, ask one
+/// Many ensures and waits of one pack, from several clients and over different cells, ask one
 /// LOCATE and make one fill. The fill's first part is held at a gate until every call has been
 /// made, so the fill is still in flight when each later call arrives whatever the scheduling: a
 /// call after a fill has ended starts a new fill (and a new LOCATE) by design.
@@ -423,15 +423,15 @@ async fn many_concurrent_ensures_and_waits_of_one_pack_cause_exactly_one_locate(
     let gate = Arc::new(Semaphore::new(0));
     rig.upstream
         .script(DeviceRef::Hot(NodeId(1)), Script::Gated(gate.clone()));
-    let ensure = |job: u64| {
+    let ensure = |client: u64| {
         rig.engine.ensure(
             &pack.spec,
             &[CellRun {
-                first: (job - 10) as u32,
+                first: (client - 10) as u32,
                 count: 2,
             }],
             Class::Prepare,
-            JobId(job),
+            ClientId(client),
             Rank(0),
         );
     };
@@ -442,7 +442,7 @@ async fn many_concurrent_ensures_and_waits_of_one_pack_cause_exactly_one_locate(
     ensure(12);
     let mut waits = Box::pin(join_all((0..6u64).map(|c| {
         rig.engine
-            .wait(&pack.spec, pack.range(c * MIB, MIB), JobId(c))
+            .wait(&pack.spec, pack.range(c * MIB, MIB), ClientId(c))
     })));
     // One poll makes every wait attach; the cells of the held part are not present yet.
     assert!(futures::poll!(&mut waits).is_pending());
@@ -550,7 +550,7 @@ async fn an_entry_that_fails_to_open_gives_eio_and_a_later_wait_retries_and_is_r
     let pack = pack6();
     upstream.add(&pack, one_hot(&pack));
 
-    let first = engine.wait(&pack.spec, pack.all(), JOB).await;
+    let first = engine.wait(&pack.spec, pack.all(), CLIENT).await;
     let stats = engine.stats();
     assert_eq!(first, WaitOutcome::Eio { cell: 0 });
     assert_eq!(stats.fills_failed, 1);
@@ -558,7 +558,7 @@ async fn an_entry_that_fails_to_open_gives_eio_and_a_later_wait_retries_and_is_r
     assert_eq!(upstream.locates().len(), 0);
     assert_eq!(upstream.gets().len(), 0);
 
-    let second = engine.wait(&pack.spec, pack.all(), JOB).await;
+    let second = engine.wait(&pack.spec, pack.all(), CLIENT).await;
     let stats = engine.stats();
     assert_eq!(second, WaitOutcome::Ready);
     assert_eq!(stats.fills, 2);

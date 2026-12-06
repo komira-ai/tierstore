@@ -23,7 +23,7 @@
 //!
 //! The file is read into a [`CombinedSettings`]: the `node` is the [`Cli`] the same file without
 //! `[local_cache]` makes (so the tiers, the proxy, the reconciler and the front are the storage
-//! node's, with its rules), and the `cache` is the cache half of a build node's file (see
+//! node's, with its rules), and the `cache` is the cache half of a cache node's file (see
 //! [`config_cache`](super::config_cache)). The cache is in front of the proxy: the S3 front and
 //! the OCI front read from the cache, and the cache reads from, and writes to, the proxy.
 //!
@@ -35,7 +35,7 @@
 //! `local_cache.upstream_level = "cold"` is refused.
 //!
 //! What it refuses, besides what every file does: the refusals of a storage node's file, those of
-//! a build node's `[local_cache]` table, `write_through = false`, and a cache directory that is
+//! a cache node's `[local_cache]` table, `write_through = false`, and a cache directory that is
 //! the directory of a `dir` tier, inside it or around it (the tier would list the cache's files
 //! as objects), or around the lock file, a key file of the `oci` interface or
 //! `server.handoff_socket` (the offer of a hand-off replaces the file at its path, which could be
