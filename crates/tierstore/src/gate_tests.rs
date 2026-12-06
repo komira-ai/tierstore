@@ -484,3 +484,13 @@ async fn list_from_is_held_under_the_list_kind_and_is_the_wrapped_backends_own_p
     assert_eq!(page.objects[0].key, "from-list-from");
     assert_eq!(page.next, Some(crate::ListCursor::after("own".to_owned())));
 }
+
+/// Asserts that the gate wrapper says what the backend under it says of a conditional delete: it
+/// judges the tag over a memory bucket, and does not over a backend that says it does not.
+#[test]
+fn the_gate_forwards_whether_the_backend_deletes_conditionally() {
+    assert!(rig().gated.deletes_conditionally());
+    let memory = Arc::new(MemoryBackend::new());
+    let unjudged = FaultyBackend::new(memory).without_conditional_delete();
+    assert!(!GateBackend::new(Arc::new(unjudged)).deletes_conditionally());
+}

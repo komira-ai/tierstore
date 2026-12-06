@@ -86,3 +86,20 @@ async fn call_log_lists_every_call_in_order() {
     ];
     assert_eq!(backend.call_log(), expected);
 }
+
+/// Asserts that a memory backend says it judges the tag of a conditional delete itself, that the
+/// wrapper passes that on, and that `without_conditional_delete` makes the wrapper say it does
+/// not, with the deletes it passes on unchanged (the wrong tag is still refused).
+#[tokio::test]
+async fn deletes_conditionally_follows_the_backend_unless_the_wrapper_says_it_does_not() {
+    assert!(MemoryBackend::new().deletes_conditionally());
+    assert!(counted().deletes_conditionally());
+    let unjudged = counted().without_conditional_delete();
+    assert!(!unjudged.deletes_conditionally());
+    unjudged.put("x", bytes("v")).await.unwrap();
+    let wrong = unjudged.delete_if_match("x", "not-the-tag").await;
+    assert!(
+        matches!(wrong, Err(Error::PreconditionFailed(_))),
+        "{wrong:?}"
+    );
+}

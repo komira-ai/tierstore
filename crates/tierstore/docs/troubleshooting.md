@@ -5,8 +5,8 @@
 | Status | Meaning | The unit |
 |---|---|---|
 | 0 | a clean drain, or `--help` done | stays stopped |
-| 1 | a start that failed: an address in use, a key file refused after parsing, the settings that depend on each other (see "Messages at start"), and a hot tier that cannot be reached when the proxy is opened (`opening the proxy: ...`). A cold store that cannot be reached is not one: tierstore does not test its stores | restarts after 2 seconds, with a wait that grows to 60 seconds and no start limit |
-| 2 | a flag the parser refused (or a flag of the data path that went, which the message answers with its key), a start without `--config`, a file that does not load (`conditional_delete = false` for a `memory` or `dir` tier among it), a limit of the OCI front (its prefix, its certificate and key, see "OCI front"), a local cache budget the file system cannot hold (see "Cache-node cache"), or two keys with one id | restarts like status 1: a mended file is picked up by the next start (`--check-config` runs before the process, so the start fails before it serves) |
+| 1 | a start that failed: an address in use, a key file refused after parsing, the settings that depend on each other (see "Messages at start"), and a hot tier that cannot be reached when the proxy is opened (`opening the proxy: ...`). A cold store that cannot be reached is not one: tierstore does not test its stores, but for the one check of an S3 hot tier with `hot_store.conditional_delete = true` (see "Messages at start") | restarts after 2 seconds, with a wait that grows to 60 seconds and no start limit |
+| 2 | a flag the parser refused (or a flag of the data path that went, which the message answers with its key), a start without `--config`, a file that does not load (`conditional_delete = false` for a `memory` or `dir` tier among it), a limit of the OCI front (its prefix, its certificate and key, see "OCI front"), a local cache budget the file system cannot hold (see "Cache-node cache"), an S3 hot tier with `conditional_delete = true` that ignores `If-Match` on a DELETE (see "Messages at start"), or two keys with one id | restarts like status 1: a mended file is picked up by the next start (`--check-config` runs before the process, so the start fails before it serves) |
 | 3 | the cache directory, once opened, could not be probed or its file system failed the cache check (a cache node, or a node with `[local_cache]`) | does not restart: the same file system would answer the same way |
 | 4 | a `dir` hot tier held by another instance (`<dir>/.instance.lock`): the other instance serves | does not restart: check which instance serves (`systemctl status tierstore@a tierstore@b`) |
 
@@ -26,6 +26,14 @@ server.bucket <name> is the name of a probe path
 ```
 
 Fix the value; `journalctl -u tierstore` shows the message at every try.
+
+An S3 hot tier with `hot_store.conditional_delete = true`. Before the proxy opens, the start writes a small object under `_tiering/probe/` in the hot bucket, asks the store to DELETE it with an `If-Match` that names another tag, and then with its own tag; the object is removed at the end. A store that removes the object on the wrong tag exits 2, as a file that does not load does:
+
+```message
+the hot store <store> ignores If-Match on a DELETE: <what it did>: hot_store.conditional_delete must be false for it
+```
+
+Set `hot_store.conditional_delete = false`, or use a store that enforces `If-Match` on a DELETE. With `false`, an eviction or a delete reads the tag before a plain DELETE, and a plain put is the locked one, which needs no such store. Any other answer of the store to the check (it is down, it refuses the object, it answers a status other than 412 to the wrong tag) exits 1 with a message that starts `the hot store <store>` and names the call, and the unit starts again: check the endpoint, the credentials and the store.
 
 A key file:
 
@@ -65,7 +73,7 @@ opening the proxy: <why>
 binding <address>: <why>
 ```
 
-tierstore does not test its stores at start. Opening the proxy reads and writes the hot tier's own state (its registration), so a hot tier that is down fails the start here with `opening the proxy: <why>`: check the endpoint, the network and the store; the unit tries again, after 2 seconds and then after a wait that grows to 60 seconds, with no start limit. A cold store that is down does not fail a start: the first request that needs it fails (a client sees 503 `ServiceUnavailable`, see "Errors a client sees"). A store that does not meet what tierstore requires of it (see [operations](operations.md#what-tierstore-requires-of-a-store)) is not detected at all. `binding` is an address in use, or one that is not on this host. A server given several S3 or registry listen addresses (see [configuration](configuration.md)) starts only if it can bind every one: the message names the first that failed, and nothing is served.
+tierstore does not test its stores at start, but for the check of the conditional delete below. Opening the proxy reads and writes the hot tier's own state (its registration), so a hot tier that is down fails the start here with `opening the proxy: <why>`: check the endpoint, the network and the store; the unit tries again, after 2 seconds and then after a wait that grows to 60 seconds, with no start limit. A cold store that is down does not fail a start: the first request that needs it fails (a client sees 503 `ServiceUnavailable`, see "Errors a client sees"). A store that does not meet what tierstore requires of it (see [operations](operations.md#what-tierstore-requires-of-a-store)) is not detected at all. `binding` is an address in use, or one that is not on this host. A server given several S3 or registry listen addresses (see [configuration](configuration.md)) starts only if it can bind every one: the message names the first that failed, and nothing is served.
 
 An address given twice exits 2 before anything is bound; the message names the entries and the address:
 

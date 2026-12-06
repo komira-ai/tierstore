@@ -71,11 +71,12 @@
 //! sockets over. A `dir` hot tier is locked for the life of the process, so that a second
 //! instance over it is refused.
 //!
-//! tierstore does not test or probe the tiers it is given: no probe key is written and no check of
-//! what a store answers is made. It opens the proxy and binds the address. Opening the proxy reads
-//! and writes the hot tier's own state (the node's registration and its journal), so a hot tier
-//! that cannot be reached fails the start with status 1 (`opening the proxy: ...`); the cold tier
-//! is first asked by the first request that needs it. What a store must do is stated in the
+//! tierstore does not test or probe the tiers it is given, but for one check of an `s3:<bucket>`
+//! hot tier whose `conditional_delete` is `true` (`start_probe`): no other probe key is written
+//! and no other check of what a store answers is made. It opens the proxy and binds the address.
+//! Opening the proxy reads and writes the hot tier's own state (the node's registration and its
+//! journal), so a hot tier that cannot be reached fails the start with status 1 (`opening the
+//! proxy: ...`); the cold tier is first asked by the first request that needs it. What a store must do is stated in the
 //! operations guide ("What tierstore requires of a store"), and is not verified.
 //! `cold_store.skip_checks` and `server.backend_check_wait`, which belonged to the start-up
 //! self-test the earlier releases ran, are still accepted in a file and ignored, with one warning
