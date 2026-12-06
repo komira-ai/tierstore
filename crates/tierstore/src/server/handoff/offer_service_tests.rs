@@ -213,7 +213,7 @@ async fn the_lock_outlives_the_old_process_exit() {
     elsewhere.exit();
     assert!(!free(&lock), "the successor holds it");
     let received = taken.lock.expect("the lock");
-    within("the take", follow(predecessor, received, new.clone())).await;
+    within("the take", follow(predecessor, received, new.clone(), WAIT)).await;
     assert_eq!(new.mode(), Mode::ReadWrite);
     assert!(!free(&lock));
     drop(new);
@@ -261,7 +261,7 @@ async fn the_new_writes_the_cache_only_after_written_or_the_end_of_the_connectio
     let taken = take_lock(&path, addr, &lock).await;
     let predecessor = taken.ready.expect("the step").send_keeping().await.unwrap();
     within("the end of the offer", serving).await.unwrap();
-    let following = tokio::spawn(follow(predecessor, taken.lock.unwrap(), new.clone()));
+    let following = tokio::spawn(follow(predecessor, taken.lock.unwrap(), new.clone(), WAIT));
     settle().await;
     assert_eq!(
         new.mode(),
@@ -286,7 +286,7 @@ async fn the_new_writes_the_cache_only_after_written_or_the_end_of_the_connectio
     let elsewhere = Elsewhere::serve(move || cache_offer(&at, &copy, old));
     let taken = take_lock(&path, addr, &lock).await;
     let predecessor = taken.ready.expect("the step").send_keeping().await.unwrap();
-    let following = tokio::spawn(follow(predecessor, taken.lock.unwrap(), new.clone()));
+    let following = tokio::spawn(follow(predecessor, taken.lock.unwrap(), new.clone(), WAIT));
     settle().await;
     assert_eq!(new.mode(), Mode::ReadOnly);
     elsewhere.exit();

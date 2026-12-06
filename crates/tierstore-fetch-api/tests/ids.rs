@@ -16,7 +16,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use tierstore_fetch_api::ids::{
-    ByteRange, CellRun, Class, HolderId, JobId, PackId, PackKey, PackRoot, Rank, TreeRef,
+    ByteRange, CellRun, Class, ClientId, HolderId, PackId, PackKey, PackRoot, Rank, TreeRef,
 };
 use tierstore_format::ids::Generation;
 
@@ -213,9 +213,9 @@ fn pack_ids_order_and_hash_by_key_then_root() {
 #[test]
 fn the_party_ids_order_by_value_and_default_to_zero() {
     assert!(HolderId(1) < HolderId(2));
-    assert!(JobId(1) < JobId(2));
+    assert!(ClientId(1) < ClientId(2));
     assert!(Rank(0) < Rank(1));
-    assert_eq!(JobId::default(), JobId(0));
+    assert_eq!(ClientId::default(), ClientId(0));
     assert_eq!(Rank::default(), Rank(0));
     let set: HashSet<_> = [HolderId(1), HolderId(1), HolderId(2)]
         .into_iter()

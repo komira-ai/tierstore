@@ -18,7 +18,7 @@ use reqwest::{Method, Response, StatusCode};
 use roxmltree::Document;
 
 use super::sigv4::{EMPTY_SHA256, encode_key_path};
-use super::{Conn, S3Store, failed, failure, times, transport, xml};
+use super::{Conn, RequestOp, S3Store, failed, failure, times, transport, xml};
 use crate::{ByteRange, ObjectKey, ObjectStoreError};
 
 /// The conditions a copy sets on its source, each the text of its header as it is to be sent
@@ -144,7 +144,7 @@ async fn send_copy(
     moved: u64,
 ) -> Result<Response, ObjectStoreError> {
     let timeout = conn.timeout_for(usize::try_from(moved).unwrap_or(usize::MAX));
-    conn.failing_over(false, |keys, target| {
+    conn.failing_over(RequestOp::Copy, false, |keys, target| {
         let req = conn
             .signed_payload(
                 &keys,

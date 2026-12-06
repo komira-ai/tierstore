@@ -16,15 +16,15 @@ Most of the table of keys is tuning that has a default for a reason. A new file 
 
 | Key | What to put | Shape |
 |---|---|---|
-| `interface.type` and `params.addresses` | `"s3"` and the address or addresses to listen on: a private address on a storage node, `127.0.0.1` on a build node | all |
+| `interface.type` and `params.addresses` | `"s3"` and the address or addresses to listen on: a private address on a storage node, `127.0.0.1` on a cache node | all |
 | `server.proxy_id` | a name of this process; give each process over the same tiers its own, and keep it across restarts. On a host that runs hostkeeper, `server.proxy_id_from_facts` (`{ path = "/var/lib/hostkeeper/facts.json", prefix = "tierstore-" }`) makes it of the prefix and the host id in hostkeeper's facts file instead; give one of the two | all |
 | `server.bucket` | the one bucket clients see | all |
 | `server.access_key_file` | the full key file | all |
 | `hot_store.kind` and, for `s3`, `hot_store.bucket`, `hot_store.endpoint` or `hot_store.endpoints`, `hot_store.credentials_file` (or, in an AWS account, `hot_store.credential_source`) | the hot tier; for `dir`, `hot_store.path` | storage node, three tiers |
 | `hot_store.budget` | the bytes the hot tier is meant to hold, below what the disk or bucket can hold (see "Sizing") | storage node, three tiers |
-| `cold_store.kind` and the keys it needs, as for the hot tier | the cold tier. On a build node that chains to storage nodes this is the upstream | all |
-| `local_cache.path` and `local_cache.budget` | the cache directory and its size | build node, three tiers |
-| `[[policy]]` with `cache = true` | the prefixes to cache (see "What to cache") | build node, three tiers |
+| `cold_store.kind` and the keys it needs, as for the hot tier | the cold tier. On a cache node that chains to storage nodes this is the upstream | all |
+| `local_cache.path` and `local_cache.budget` | the cache directory and its size | cache node, three tiers |
+| `[[policy]]` with `cache = true` | the prefixes to cache (see "What to cache") | cache node, three tiers |
 
 Everything else (the timeouts, the retries, the reconciler's intervals) is left at its default until a measurement says otherwise. A tuning value that you change is a line in the file with a reason beside it.
 
@@ -114,7 +114,7 @@ cache  = true
 - A key one node writes is readable through another as soon as the put is acknowledged, since it is in the cold store by then. A copy another node already keeps is not dropped by that write: a delete, or a put of other bytes of the same size, is seen there only once the copy leaves its cache.
 - A node that ran with a hot tier is moved to this shape by removing `[hot_store]` from its file and restarting it by the hand-off; see [Turning the hot tier off](operations.md#turning-the-hot-tier-off) first.
 
-## A build node with all three tiers in one process
+## A cache node with all three tiers in one process
 
 One process on a machine that owns the data and keeps a disk cache in front of its own proxy: `[local_cache]`, `[hot_store]` and `[cold_store]` in one file. The jobs on the machine read from the loopback address, hits come from the local disk, and a miss reads through the proxy.
 
@@ -126,7 +126,7 @@ type   = "s3"
 params = { addresses = ["127.0.0.1:9300"] }
 
 [server]
-proxy_id                = "build-node-17"
+proxy_id                = "cache-node-17"
 bucket                  = "tierstore"
 access_key_file         = "/etc/tierstore/access.key"
 s3_endpoint_attempts    = 3
@@ -167,16 +167,16 @@ cache  = true
 
 What to hold to in this shape:
 
-- **One shared hot bucket.** Every build node of the site names the same hot bucket (and the same marks bucket) on the storage endpoints, each with its own `server.proxy_id`. Do not give each node a MinIO of its own: the hot tier is where a new object lands before the reconciler copies it, and where the nodes find each other's registrations and the lease, so a hot store that only one node reads is a copy that no other node sees, and that is lost with the node if it dies before the copy to the cold tier. The `hot_store.budget` is a figure of the bucket, so every node's file gives the same one.
+- **One shared hot bucket.** Every cache node of the site names the same hot bucket (and the same marks bucket) on the storage endpoints, each with its own `server.proxy_id`. Do not give each node a MinIO of its own: the hot tier is where a new object lands before the reconciler copies it, and where the nodes find each other's registrations and the lease, so a hot store that only one node reads is a copy that no other node sees, and that is lost with the node if it dies before the copy to the cold tier. The `hot_store.budget` is a figure of the bucket, so every node's file gives the same one.
 - **The endpoints are one store.** The addresses of `endpoints` must be addresses of the same store (the three nodes of one MinIO cluster, say), so that any of them serves any request, the parts of a multipart upload and its completion included. Do not list the addresses of two stores.
 - **Failover is for connections that could not be made.** A request that never reached an endpoint (refused, no route, name not resolved, connect timeout) is sent to the next one. A request that may have reached a store is not sent again by this key: the caller's retry goes to the next address.
 - **The cache is a node's own.** `local_cache.path` is on the disk the jobs' scratch is on, not inside either tier's directory.
 - **The hot tier has drives of its own.** Where the hot tier would share drives with the cache, use [the cache and the cold tier alone](configure.md#a-node-that-owns-the-data-with-a-cache-and-the-cold-tier).
 - **Writes pass through.** In this shape `local_cache.write_through` is true whether it is left out or given. A put under a cached prefix is also kept on the node.
 
-## A build node chained to storage nodes
+## A cache node chained to storage nodes
 
-A build node that owns no data: a read cache on local disk in front of tierstores that are storage nodes. The file has `[local_cache]` and `[cold_store]` and no `[hot_store]`; the cold store is the upstream, here the S3 fronts of two storage nodes that share their tiers, read with a read-only key.
+A cache node that owns no data: a read cache on local disk in front of tierstores that are storage nodes. The file has `[local_cache]` and `[cold_store]` and no `[hot_store]`; the cold store is the upstream, here the S3 fronts of two storage nodes that share their tiers, read with a read-only key.
 
 ```toml
 [[interface]]
@@ -304,7 +304,7 @@ A hot tier that has no format object is new, and the first start makes it: after
 
 ## What to cache
 
-A build node or a node with a cache keeps a key only if the longest `[[policy]]` prefix that holds it says `cache = true`, and at least one policy must say so.
+A cache node or a node with a cache keeps a key only if the longest `[[policy]]` prefix that holds it says `cache = true`, and at least one policy must say so.
 
 Put `cache = true` only on prefixes of content-addressed data: objects whose key is their digest, which are never rewritten. A kept object is never checked against the upstream again, so a key that is overwritten would be served stale for as long as the cache holds it. (`local_cache.revalidate_after` adds a check of the tag for hits older than a time; it is not in a release yet, see [limits](limits.md).) Leave the mutable prefixes (a ref, an index, a latest pointer) out; a prefix with no `cache = true` is read through to the upstream every time.
 
@@ -330,4 +330,4 @@ A key file is the access key id and the secret, in JSON or as two lines, owned b
 | `server.read_only_key_files` | the daemons and jobs that only read |
 | `hot_store.credentials_file` and `cold_store.credentials_file` | tierstore's own requests to its stores, not a client's key (or none: in an AWS account a tier may take a role's credentials instead, `credential_source`) |
 
-On a build node chained to storage nodes, `cold_store.credentials_file` holds a key that the storage nodes know. [Keys and roles](keys.md) says what each role may do, and covers the presigning, GC and scoped keys, rotation, and the file's forms.
+On a cache node chained to storage nodes, `cold_store.credentials_file` holds a key that the storage nodes know. [Keys and roles](keys.md) says what each role may do, and covers the presigning, GC and scoped keys, rotation, and the file's forms.

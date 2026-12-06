@@ -363,7 +363,7 @@ A presigned GET URL lets a client that holds no S3 key read one object for a sho
 plain `GET` of the URL. The process that starts a job signs it with a key that may read (SigV4
 query-string authentication, the algorithm of every AWS SDK presigner); tierstore checks it. No
 new flag and no new key file: the key is the full key, a read-only key or a scoped key the server
-already has. It works on a storage node and on a build node.
+already has. It works on a storage node and on a cache node.
 
 The URL carries `X-Amz-Algorithm`, `X-Amz-Credential`, `X-Amz-Date`, `X-Amz-Expires`,
 `X-Amz-SignedHeaders` (`host` at least) and `X-Amz-Signature`; the payload is the literal
@@ -429,13 +429,13 @@ refusal names the line, the column and the key; any other refusal names the key.
 
 A file has one of four shapes, told apart by its tables: a storage node (`[server]`,
 `[hot_store]` and `[cold_store]`, `[[interface]]` entries (an `s3` one is needed, an `oci` one,
-the registry front, is optional) and `[[policy]]`), a build node (`[server]`,
+the registry front, is optional) and `[[policy]]`), a cache node (`[server]`,
 `[local_cache]` and `[cold_store]` with no `[hot_store]`, the same interfaces, and `[[policy]]`),
-which is a read cache (see "A build node" below), a storage node with a cache in front of its
-own proxy (all three tables; see the end of "A build node"), and a front over the cold tier
+which is a read cache (see "A cache node" below), a storage node with a cache in front of its
+own proxy (all three tables; see the end of "A cache node"), and a front over the cold tier
 (`[cold_store]` alone, the fronts over the cold store with nothing kept on the node).
 
-### A build node
+### A cache node
 
 A file with `[local_cache]` and `[cold_store]` and no `[hot_store]` runs a read cache in front of
 one upstream: typically an S3 endpoint that is the tierstore of a storage node, read with a
@@ -625,7 +625,7 @@ until the next pass (every 10 seconds) frees it. The start refuses (exit status 
 than the size of the file system less `free_floor` percent of it; a file system whose size cannot be
 read, or that reports 0 bytes, is not judged: the start warns on stderr and goes on. The files of
 `.stage/` are never evicted and are removed at start. `put_permit_wait`, like `max_concurrent_puts` and `put_min_bytes_per_sec`, is accepted in
-`[server]` of a build node and does nothing there without write-through, since the node answers every
+`[server]` of a cache node and does nothing there without write-through, since the node answers every
 put 403.
 
 | key | what |
@@ -639,9 +639,10 @@ put 403.
 | `local_cache.free_floor` | percent of the file system that is kept free (0 to 99, default 10): below it a pass evicts, even under the budget; it does not stop a fill, and `budget` may not be above the file system's size less the floor (exit status 2), unless its size cannot be read or is 0, which the start warns of and does not judge |
 | `local_cache.max_concurrent_fills` | the most fills that run at once (1 to 64, default 4); a miss that finds them all running is served from the upstream and kept nowhere |
 | `local_cache.max_concurrent_keeps` | the most puts (create-only or plain) that are copied into the cache at once (1 to 64, default 8), apart from the fills; a put that finds them all running succeeds and is not kept |
+| `local_cache.read_buffers` | the buffers of 1 MiB the S3 front reads the cells of large objects into from disk, a pool used again (2 to 65536, default 128, so 128 MiB); a GET holds two from its first cell to its end, and one that finds fewer free waits for them and is never refused |
 | `local_cache.keep_wait` | the longest a put waits, once the upstream has the object, for its copy to be put in the cache (default `0s`: the put is answered when the upstream has answered). Past it the put is answered 200 and the copy is finished in the background; counted in `tierstore_cache_keeps_expired_total`. Safe because the upstream already holds the object: a read of it that misses costs only the trip, so read-your-write on the node is best effort past this wait |
 | `local_cache.keep_deadline` | the longest a copy takes in all, from the upstream's acknowledgement (default `60s`, above 0 and not below `keep_wait`); a copy that is not done by then (a hung disk or upstream) is abandoned: its stage file is removed, its slot and room are given back, and it is counted as `deadline` |
-| `local_cache.write_through` | `false` by default: a read cache that refuses every write with 403 before the role of the key is looked at. `true`: the node takes the writes its keys may do and sends each to the upstream, which must be written with a key that may write; the upstream is not tested at start |
+| `local_cache.write_through` | `false` by default: a read cache that refuses every write with 403 before the role of the key is looked at. `true`: the node takes the writes its keys may do and sends each to the upstream, which must be written with a key that may write; the upstream is not tested at start. With it, `local_cache.upstream_level` and `local_cache.outbox`: `local_cache.upstream_level` is `"hot"` (the default) or `"cold"`, the level of acknowledgement a write reaches once the upstream has it (`"cold"`: the upstream is the final store, so a write that asks `x-tierstore-ack: cold` is answered `cold`; with `"hot"` that ask is refused 501; a storage node with a cache refuses `"cold"`); `local_cache.outbox` is the table `[local_cache.outbox]` of a node that writes behind, with `path` (absolute, apart from the cache directory) and `budget` (above 0), both required, which this release checks and makes no directory of. A policy's `ack`, `writers` and `order` and the header `x-tierstore-ack` are in `crates/tierstore/docs/configuration.md`, "The levels of acknowledgement of a write" |
 | `local_cache.whole_fill_limit` | the most an object may be for a ranged read of it to fill the whole of it: a number or a size such as `"512MiB"`, from 1 byte to the `budget` (default 64 MiB); a larger object is passed through and kept nowhere. A fill reads 8 MiB at a time whatever the limit, so raising it does not raise the memory of the fills |
 | `local_cache.pin_limit` | the most bytes of cached objects that trees may pin against eviction: a number or a size such as `"20GiB"`, from 0 to the `budget` (default half the budget); a pin that would take the pinned bytes over it is refused and the object is kept by recency only |
 | `local_cache.cache` | `true`, the default; `false` is refused (leave `[local_cache]` out to run without a cache) |
@@ -690,14 +691,14 @@ slot taken), `fill_failures_total{reason}` (`hash_mismatch`, `upstream_error`,
 `short_body`, `local_io`, `changed`, `aborted`), `evictions_total{reason}` (`budget`, `floor`), `pinned_skips_total`, `scrubbed_objects_total`, `scrubbed_bytes_total`, `scrub_mismatches_total`, `scrub_errors_total`,
 `discarded_at_start_total`, and the gauges `bytes`, `objects`, `fs_free_bytes` and `staging_files`.
 A storage node has the proxy's counters instead, the same path on a node with the OCI front (a
-storage node, or a build node with an `oci` interface) also has the OCI counters (see Counters), and
-a build node with the front shows the OCI block and then the cache block; a process with none of
+storage node, or a cache node with an `oci` interface) also has the OCI counters (see Counters), and
+a cache node with the front shows the OCI block and then the cache block; a process with none of
 the three has one line that says so; the proxy's series are in "Metrics" in
 `crates/tierstore/README.md`.
 
-### The mount provider of a build node
+### The mount provider of a cache node
 
-A build node that runs jobs can also serve the mount provider, which makes a job's input tree
+A cache node that runs jobs can also serve the mount provider, which makes a job's input tree
 local while jobscheduler's agent readies the job's container. It is a `mount-provider` entry of
 `[[interface]]`, which an operator adds to `/etc/tierstore/config.toml` (the example `config.toml`
 is a storage node's and has none), on a Unix socket in the unit's `StateDirectory`
@@ -722,8 +723,10 @@ read-only mount root, in flags of its own:
 ```
 
 The socket is mode 0600 and owned by `tierstore`; the agent, which runs as root, connects to it. It
-is bound only while the instance holds the lock of the cache directory, so during a hand-over the
-old instance answers until it exits, and the new one binds when it takes the lock. A Mac's file
+is bound while the instance holds the lock of the cache directory; during a hand-over the old
+instance keeps it after `ready`, answering every call `UNAVAILABLE`, until the new one, which binds
+right after the hand-over's conversation, renames its own socket over the path, and the new one's
+calls wait up to 4 s for the lock. A Mac's file
 (`macos/tierstore.toml`) has the entry with its own paths. What the provider does, and what each of
 its answers means to a job, is in `crates/tierstore/docs/operations.md`, "The mount provider".
 
@@ -756,7 +759,7 @@ the two letters are enough: a target would only collect the same two `Wants=`.
 ### The registry front
 
 The registry front (see The OCI read front) is an `[[interface]]` of type `oci` in a storage
-node's file or in a build node's, left out for a server with no front. The two shapes have the
+node's file or in a cache node's, left out for a server with no front. The two shapes have the
 same params and the same rules. On a storage node the front reads through the proxy; on a build
 node it reads through the local cache, so a blob or a manifest under a `[[policy]]` prefix with
 `cache = true` is served from the disk when it is there and filled from the upstream when it is
@@ -821,7 +824,7 @@ instead of running with settings it did not read.
 | `hot_store.budget` | the bytes the hot tier is meant to hold; the water marks are shares of it (`hot_store.high_water`, `hot_store.low_water`, `hot_store.critical`) |
 | `hot_store.usage_stale_after` | how old the usage that the reconciler publishes may be (2m by default, longer than `hot_store.lease_ttl`) before `/usagez` says 503 with the reason |
 | an `oci` interface | the registry front (read-only unless it asks for keys), off unless the file has one; see The OCI read front |
-| a `mount-provider` interface | a build node's mount provider for jobscheduler's agent: `params.socket` and the mount of the node's `fs` interface; see The mount provider of a build node |
+| a `mount-provider` interface | a cache node's mount provider for jobscheduler's agent: `params.socket` and the mount of the node's `fs` interface; see The mount provider of a cache node |
 
 The drain on SIGTERM is two keys of `[server]`: `drain_lb_wait` is how long `/readyz` says 503
 while the server goes on accepting and serving (the settle, `10s`; `1s` on macOS), and `drain_deadline` is how long it
@@ -867,7 +870,7 @@ for these cases:
 | a read-only, scoped, GC or presigning key, or a presigned URL | `403 AccessDenied`, nothing deleted |
 
 The batch runs to its end if the client goes away. It is not atomic: a failure of one key does not
-undo the others. A build node (a read cache) refuses it, as it refuses every write.
+undo the others. A cache node (a read cache) refuses it, as it refuses every write.
 
 ## Using a stock SDK
 
@@ -979,7 +982,7 @@ by digest from the same hot and cold tiers the S3 front writes to. It reads thro
 the process: no S3 credential and no hop through the S3 listener. It is off unless the file has
 such an interface, and then nothing else about the process changes.
 
-The front is the `oci` interfaces of the file (see The configuration file). A build node's file
+The front is the `oci` interfaces of the file (see The configuration file). A cache node's file
 takes the same interfaces: the front then reads through the node's local cache, not a proxy (see
 The registry front). The params of the entry:
 

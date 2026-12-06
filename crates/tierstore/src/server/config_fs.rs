@@ -1,6 +1,6 @@
-//! An `fs` interface: the settings of the trees of a build node as a file system (one FUSE mount on
+//! An `fs` interface: the settings of the trees of a cache node as a file system (one FUSE mount on
 //! Linux, NFS on loopback on macOS) in the node's own file, as `docs/design/one-service.md` lays
-//! out. They are read and checked here; the start of the build node serves the mount from them (on
+//! out. They are read and checked here; the start of the cache node serves the mount from them (on
 //! Linux by FUSE, `treefs/interface.rs`; on macOS by NFS, `treefs/nfs/interface.rs`), and on a
 //! system that is neither this release serves nothing from them and says so (`not_served`).
 //!
@@ -28,7 +28,7 @@
 //!
 //! What the one file adds to the rules of the params, each a refusal by name at load:
 //!
-//! - the interface is a build node's alone (a file with `[local_cache]` and `[cold_store]` and no
+//! - the interface is a cache node's alone (a file with `[local_cache]` and `[cold_store]` and no
 //!   `[hot_store]`), as the `mount-provider` interface is (`no_tree_store`), and a file has
 //!   at most one;
 //! - a `mount-provider` interface's `mountpoint`, left out, is the `fs` interface's, and one that is
@@ -200,6 +200,7 @@ pub(in crate::server) fn fs_of(at: &str, params: &Params) -> Result<FsInterface,
         reattach_concurrency: params.reattach_concurrency,
         tree_idle_secs: params.tree_idle_secs,
         tree_list_ram_bytes: params.tree_list_ram_bytes,
+        read_buffers: params.read_buffers,
         put: params.put.clone().map(|strict| strict.0),
     };
     Ok(FsInterface {
@@ -232,6 +233,7 @@ pub(in crate::server) fn refuse_fs_params(
         ),
         ("tree_idle_secs", params.tree_idle_secs.is_some()),
         ("tree_list_ram_bytes", params.tree_list_ram_bytes.is_some()),
+        ("read_buffers", params.read_buffers.is_some()),
         ("nfs", params.nfs.is_some()),
         ("put", params.put.is_some()),
         ("fill_socket", params.fill_socket.is_some()),
@@ -272,11 +274,11 @@ pub(in crate::server) fn provider_mountpoint(
     Ok(())
 }
 
-/// The other sockets of a build node, by key, which the file system's control socket must not be:
+/// The other sockets of a cache node, by key, which the file system's control socket must not be:
 /// each replaces the file at its path when it is bound.
 pub(in crate::server) type Sockets<'a> = [(&'a str, Option<&'a Path>); 2];
 
-/// The settings of the `fs` interface `fs`, if the file has one, on a build node whose cache
+/// The settings of the `fs` interface `fs`, if the file has one, on a cache node whose cache
 /// directory is `cache`; `sockets` are the node's other sockets, and `host` looks names and file
 /// systems up.
 ///

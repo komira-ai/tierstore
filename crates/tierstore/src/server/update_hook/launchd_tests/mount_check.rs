@@ -16,7 +16,7 @@ fn one_process() -> String {
 }
 
 /// A Mac of one process with a mount provider, on which both releases hand over.
-fn build_node() -> Fake {
+fn cache_node() -> Fake {
     let fake = Fake::new();
     fake.set_config(CONFIG, Some(&one_process()));
     fake.set_capabilities(OLD, &[HANDOFF_EXEC_CAPABILITY]);
@@ -31,7 +31,7 @@ fn build_node() -> Fake {
 /// behind the provider's.
 #[test]
 fn on_a_mac_the_volume_is_proved_before_the_tree_is_mounted() {
-    let fake = build_node();
+    let fake = cache_node();
     fake.advance(&[Prepare, Cutover]);
     fake.set_volume(Volume::NotMounted);
     assert_failed(&fake.run(Verify), Reason::NotReady);
@@ -48,7 +48,7 @@ fn on_a_mac_the_volume_is_proved_before_the_tree_is_mounted() {
 /// refuses every job's tree of that form.
 #[test]
 fn verify_runs_the_mount_check_on_a_mac_build_node() {
-    let fake = build_node();
+    let fake = cache_node();
     fake.advance(&[Prepare, Cutover]);
     fake.provider
         .answer("Mount", 1, ProviderCode::FailedPrecondition, "no tree list");
@@ -58,7 +58,7 @@ fn verify_runs_the_mount_check_on_a_mac_build_node() {
     assert!(fake.provider.placed().is_empty());
     assert_ok(&fake.run(Rollback));
 
-    let fake = build_node();
+    let fake = cache_node();
     fake.advance(&[Prepare, Cutover]);
     let done = fake.run(Verify);
     assert_ok(&done);

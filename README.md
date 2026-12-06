@@ -136,8 +136,8 @@ EKS container credentials, or the EC2 instance profile over IMDSv2), renewed bef
 
 ### Cache node
 
-A read cache on local disk in front of one upstream, with no hot tier (the binary's messages call this shape a build
-node). The upstream is `[cold_store]`, read with a read-only key, and `[[policy]]` says which key prefixes are kept.
+A read cache on local disk in front of one upstream, with no hot tier. The upstream is `[cold_store]`, read with a
+read-only key, and `[[policy]]` says which key prefixes are kept.
 
 ```toml
 [[interface]]
@@ -181,8 +181,8 @@ Where the machine has drives for a hot tier of their own, the file can have all 
 - [Operations](crates/tierstore/docs/operations.md), [troubleshooting](crates/tierstore/docs/troubleshooting.md),
   [limits](crates/tierstore/docs/limits.md), [metrics](crates/tierstore/docs/metrics.md).
 - [CI and releases](docs/ci-and-release.md).
-- Design documents are in [docs/design](docs/design). The read path of a node with a cache (per-cell pack fetch, the
-  `tsfuse` mount) and the storage tier behind it (a replicated NVMe hot tier and an erasure-coded hard-drive cold tier on storage
+- Design documents are in [docs/design](docs/design). The read path of cache nodes (per-cell pack fetch, the `tsfuse`
+  mount) and the storage tier behind it (a replicated NVMe hot tier and an erasure-coded hard-drive cold tier on storage
   nodes) are designed in [fetch-cache-serve.md](docs/design/fetch-cache-serve.md); it is proposed and not built.
 - The same guide is on the website under `crates/tierstore/site`.
 

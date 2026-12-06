@@ -1,4 +1,4 @@
-//! The read path a build node over an S3 cold store builds at its start (`[cache]`'s, or the
+//! The read path a cache node over an S3 cold store builds at its start (`[cache]`'s, or the
 //! local cache's without it: `config_read_path`; `docs/design/fetch-cache-serve.md`, sections 4,
 //! 7, 8, 9, 12 and 13), attached to the S3 front's large objects
 //! ([`LocalCache::route_large`](crate::server::local_cache::LocalCache::route_large)).
@@ -144,6 +144,8 @@ pub(crate) struct StackParts {
     pub disk: Arc<dyn Disk>,
     /// The percent of the file system of `root` the evictor keeps free (`local_cache.free_floor`).
     pub free_floor: u8,
+    /// The buffers of the pool the S3 front reads present cells into (`local_cache.read_buffers`).
+    pub read_buffers: usize,
 }
 
 /// The read path, running (see the module).
@@ -166,7 +168,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The read path of the build node of `settings` (its `[cache]` table's, or the local cache's),
+/// The read path of the cache node of `settings` (its `[cache]` table's, or the local cache's),
 /// over its S3 cold store, attached to `cache`, on the file system `disk`; none for a node with
 /// none (a cold store not of kind `s3`). The boot is read from the source the settings name (the
 /// file of Linux, `sysctl kern.bootsessionuuid` on macOS; with neither, every restored cell is
@@ -175,7 +177,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// # Errors
 /// What [`check`] refuses ([`InvalidFlags`], exit status 2), what [`start`] could not do, and a
 /// cold store whose client cannot be made.
-pub(in crate::server) fn for_build_node(
+pub(in crate::server) fn for_cache_node(
     settings: &CacheSettings,
     cache: &LocalCache,
     disk: &Arc<dyn Disk>,
@@ -211,6 +213,7 @@ pub(in crate::server) fn for_build_node(
         tags: Some(tags),
         disk: disk.clone(),
         free_floor: settings.cache.free_floor,
+        read_buffers: settings.cache.read_buffers,
     })?;
     cache.route_large(stack.large());
     cache.serve_trees(stack.served());
@@ -435,7 +438,10 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         store: entries.clone(),
         holder: FRONT,
     });
-    let large = Arc::new(large.with_tags(parts.tags));
+    let large = large
+        .with_tags(parts.tags)
+        .with_read_buffers(parts.read_buffers);
+    let large = Arc::new(large);
     large.export(Arc::new(exported));
     let evicting = Arc::new(Evicting {
         root: parts.root,

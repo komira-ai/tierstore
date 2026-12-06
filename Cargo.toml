@@ -123,6 +123,11 @@ rustix = "1.1.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
+# Counts the heap allocations of the tests that check reads take their buffers from a pool
+# (tierstore's `server::allocations_testing`), through a safe interface: a dev-dependency only. MIT.
+# `nightly` makes only `StatsAlloc::new` a `const fn` (it compiles on stable), so that the counters
+# can wrap mimalloc, the node's allocator, in a `static`.
+stats_alloc = { version = "0.1.10", features = ["nightly"] }
 # The Rust parser of the reference generator (tierstore-docgen): the items, doc comments and
 # calls of the files the generated pages cite. Already in the tree through every derive; `full` for
 # items and expressions, `visit` for the walk of a function's body. MIT OR Apache-2.0.
@@ -165,11 +170,11 @@ tierstore-trees-api = { path = "crates/tierstore-trees-api" }
 tierstore-testkit = { path = "crates/tierstore-testkit" }
 # The storage tier's on-disk and on-wire formats (pure: bytes in, bytes out).
 tierstore-format = { path = "crates/tierstore-format" }
-# The frozen interfaces of the read path on a build node, and their fakes.
+# The frozen interfaces of the read path on a cache node, and their fakes.
 tierstore-fetch-api = { path = "crates/tierstore-fetch-api" }
 # The L2 tree list: its reader and writer (pure: bytes in, bytes out).
 tierstore-list = { path = "crates/tierstore-list" }
-# The fetch engine of a build node: the `Engine` of the read path.
+# The fetch engine of a cache node: the `Engine` of the read path.
 tierstore-fetch = { path = "crates/tierstore-fetch" }
 tierstore-budget = { path = "crates/tierstore-budget" }
 tierstore-plan = { path = "crates/tierstore-plan" }

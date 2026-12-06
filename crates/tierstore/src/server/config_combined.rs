@@ -23,7 +23,7 @@
 //!
 //! The file is read into a [`CombinedSettings`]: the `node` is the [`Cli`] the same file without
 //! `[local_cache]` makes (so the tiers, the proxy, the reconciler and the front are the storage
-//! node's, with its rules), and the `cache` is the cache half of a build node's file (see
+//! node's, with its rules), and the `cache` is the cache half of a cache node's file (see
 //! [`config_cache`](super::config_cache)). The cache is in front of the proxy: the S3 front and
 //! the OCI front read from the cache, and the cache reads from, and writes to, the proxy.
 //!
@@ -31,10 +31,11 @@
 //! and at least one is needed. `write_through` is true, left out or given: the node owns the data
 //! and takes writes, and they pass through the cache so that its entries stay right; `false` is
 //! refused. The cache's upstream is the proxy, which says what one version of an object is (see
-//! `Backend::same_version`).
+//! `Backend::same_version`), and which answers a write when its hot tier has it, so
+//! `local_cache.upstream_level = "cold"` is refused.
 //!
 //! What it refuses, besides what every file does: the refusals of a storage node's file, those of
-//! a build node's `[local_cache]` table, `write_through = false`, and a cache directory that is
+//! a cache node's `[local_cache]` table, `write_through = false`, and a cache directory that is
 //! the directory of a `dir` tier, inside it or around it (the tier would list the cache's files
 //! as objects), or around the lock file, a key file of the `oci` interface or
 //! `server.handoff_socket` (the offer of a hand-off replaces the file at its path, which could be
@@ -49,6 +50,7 @@ use super::config::{ConfigError, OciFlags, PerRun, ServerTable, TierTable, inval
 use super::config_cache::{CachePart, LocalCacheTable, check_oci_is_kept};
 use super::config_interface::Interfaces;
 use super::config_policy::{Policy, check_policies, require_keeping};
+use super::ops::ack::AckLevel;
 use super::put_ingest::config::refuse_put_ingest;
 
 /// What a file with all three tables stands for.
@@ -75,11 +77,18 @@ pub(super) fn combined(
         let why = "a node that owns the data takes writes, and they pass through the cache so that its entries stay right: leave it out or give true";
         return Err(invalid("local_cache.write_through", why));
     }
+    if table.upstream_level == Some(AckLevel::Cold) {
+        let why = "the upstream of this cache is the node's own proxy, which answers when its hot tier has a write: leave it out or give \"hot\"";
+        return Err(invalid("local_cache.upstream_level", why));
+    }
     refuse_put_ingest(&table)?;
     let node = storage(server, tiers, fronts, per_run)?;
     overlap(&table.path, &node)?;
-    let mut cache = CachePart::new(table, policy)?;
-    cache.config.write_through = true;
+    let table = LocalCacheTable {
+        write_through: Some(true),
+        ..table
+    };
+    let cache = CachePart::new(table, policy)?;
     check_oci_is_kept(&oci_flags(&node), policy)?;
     Ok(CombinedSettings { node, cache })
 }
