@@ -9,8 +9,8 @@ use bytes::Bytes;
 use tokio::sync::{oneshot, watch};
 
 use crate::{
-    Backend, ByteRange, Error, ListCursor, Listed, ListedPage, Meta, Op, OpenUpload, PartBody,
-    PutAnswer, PutClaim, ReadBody, UploadedPart, UploadsAfter,
+    Backend, BodyDigests, ByteRange, Error, ListCursor, Listed, ListedPage, Meta, Op, OpenUpload,
+    PartBody, PutAnswer, PutClaim, PutKind, ReadBody, UploadedPart, UploadsAfter,
 };
 
 /// Where in a call a [`Gate`] parks it.
@@ -203,6 +203,10 @@ impl Backend for GateBackend {
         self.inner.needs_length()
     }
 
+    fn keeps_write_tokens(&self) -> bool {
+        self.inner.keeps_write_tokens()
+    }
+
     fn single_put_max(&self) -> Option<u64> {
         self.inner.single_put_max()
     }
@@ -227,6 +231,22 @@ impl Backend for GateBackend {
         hot_only: bool,
     ) -> Result<Option<PutAnswer>, Error> {
         let call = self.inner.put_stream_answered(key, len, body, hot_only);
+        self.through(Op::Put, key, call).await
+    }
+
+    /// As `put_stream`, a call of kind [`Op::Put`], the digests (and the write token they name)
+    /// passed on.
+    async fn put_stream_digested(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        kind: PutKind<'_>,
+        digests: BodyDigests,
+    ) -> Result<Option<PutAnswer>, Error> {
+        let call = self
+            .inner
+            .put_stream_digested(key, len, body, kind, digests);
         self.through(Op::Put, key, call).await
     }
 
