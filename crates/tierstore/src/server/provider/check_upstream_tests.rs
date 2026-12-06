@@ -193,6 +193,7 @@ impl Backend for Recorder {
             skipped: 4,
             failed_aborts: 5,
             aborts_dropped: 6,
+            ..ShortObjects::default()
         }
     }
 

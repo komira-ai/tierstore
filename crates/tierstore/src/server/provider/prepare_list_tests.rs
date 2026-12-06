@@ -210,3 +210,25 @@ async fn a_v1_list_with_no_sidecar_over_the_queued_bound_is_placed_with_no_read(
     assert!(!store.placement(&located.placement).unwrap().ready);
     counted(&rig, 1, 1);
 }
+
+/// Asserts that a version 1 list whose tree of records would take the store past its budget of
+/// version 1 trees is not placed, and is answered as a tree the store cannot make now (`Unmade`,
+/// which a `Mount` answers `UNAVAILABLE`), the words saying why; and that with the budget raised
+/// the same list, prepared again as another source, is placed.
+#[tokio::test]
+async fn a_v1_list_past_the_budget_of_version_1_trees_is_unmade_until_there_is_room() {
+    let rig = Rig::new("prov-v1-budget").await;
+    let key = rig.put_list(&list_of(&rig.bench.pack)).await;
+    rig.bench.store.limit_records_to(0);
+    let Stage::Unmade(why) = prepared(&rig, "js.1", &key).await else {
+        panic!("the tree was placed");
+    };
+    let start = "the tree was not made: too many trees of records held: 0 bytes are held";
+    assert!(why.starts_with(start), "{why}");
+    assert!(why.ends_with(", at most 0"), "{why}");
+    assert_eq!(rig.bench.store.sizes(), (0, 0));
+    assert_eq!(rig.bench.store.record_counts().2, 1);
+    rig.bench.store.limit_records_to(u64::MAX);
+    assert_eq!(prepared(&rig, "js.2", &key).await, Stage::Placed);
+    assert_eq!(rig.bench.store.sizes(), (1, 1));
+}

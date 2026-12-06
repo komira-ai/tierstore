@@ -11,9 +11,10 @@
 //! HEADs have arrived. A fill that asked for the manifests of a level one after another would never
 //! have them all at the gate together, and the test would fail by its count of turns.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::{Limits, TreeFillError, TreeFilled};
+use super::{Limits, MOST_TREE_FILLS, TreeFillError, TreeFilled};
 use crate::server::local_cache::FillError;
 use crate::server::local_cache::manifest_path;
 use crate::server::local_cache::testing::{Rig, until};
@@ -428,4 +429,85 @@ async fn fill_tree_stops_at_a_root_that_is_a_tree_list() {
             .starts_with(&format!("cannot read {other}: malformed manifest: ")),
         "{failed}"
     );
+}
+
+/// The families the node's descents show on `/metricz`, in full, for `running` and `waiting`.
+fn fills_text(running: u64, waiting: u64) -> String {
+    format!(
+        "# TYPE tierstore_cache_tree_fills_running gauge\n\
+         tierstore_cache_tree_fills_running {running}\n\
+         # TYPE tierstore_cache_tree_fills_waiting gauge\n\
+         tierstore_cache_tree_fills_waiting {waiting}\n\
+         # TYPE tierstore_cache_tree_fills_limit gauge\n\
+         tierstore_cache_tree_fills_limit {MOST_TREE_FILLS}\n"
+    )
+}
+
+/// Asserts the bound of the descents, with every slot but one taken (the bound is one): a first
+/// descent runs, held at the gate of the upstream, and a second of another root waits for the slot
+/// and asks the upstream nothing; the gauges say one running and one waiting, in full, and the
+/// cache's `/metricz` carries the same text; a third given no time ends `spent` and leaves no
+/// count of waiting behind; when the first ends, the second takes the slot and ends with its
+/// levels, and the gauges are back to none.
+#[tokio::test]
+async fn a_descent_past_the_bound_waits_for_a_slot_and_is_spent_when_its_time_runs_out() {
+    let rig = Rig::new("ttree-fill-slots");
+    let mut upstream = Upstream::of(&rig);
+    let first = upstream.chain(1, "a").await;
+    let second = upstream.chain(1, "b").await;
+    let third = upstream.chain(1, "c").await;
+    let fills = &rig.cache.inner.tree_fills;
+    let taken = u32::try_from(MOST_TREE_FILLS - 1).unwrap();
+    let _taken = fills.slots.acquire_many(taken).await.unwrap();
+    assert_eq!(fills.render(), fills_text(0, 0));
+    let gate = rig.tamper.hold_heads();
+
+    let cache = rig.cache.clone();
+    let running = tokio::spawn(async move { cache.fill_tree(&first, LONG).await });
+    until("the first descent at the gate", || {
+        rig.tamper.heading() == 1
+    })
+    .await;
+    let cache = rig.cache.clone();
+    let waiting = tokio::spawn(async move { cache.fill_tree(&second, LONG).await });
+    until("the second descent waits for a slot", || {
+        fills.waiting.load(Ordering::Acquire) == 1
+    })
+    .await;
+    assert_eq!(fills.render(), fills_text(1, 1));
+    assert!(rig.cache.metrics().contains(&fills_text(1, 1)));
+    assert_eq!(rig.tamper.heading(), 1, "the waiting descent asked nothing");
+
+    let spent = rig.cache.fill_tree(&third, Duration::ZERO).await;
+    assert_eq!(spent, Err(TreeFillError::Spent));
+    assert_eq!(
+        fills.render(),
+        fills_text(1, 1),
+        "the spent wait left no count"
+    );
+    assert_eq!(heads_of(&rig, &third), 0);
+
+    gate.add_permits(1);
+    assert_eq!(running.await.unwrap().unwrap().levels, [1]);
+    until("the second descent at the gate", || {
+        rig.tamper.heading() == 2
+    })
+    .await;
+    assert_eq!(fills.render(), fills_text(1, 0));
+    gate.add_permits(1);
+    assert_eq!(waiting.await.unwrap().unwrap().levels, [1]);
+    assert_eq!(fills.render(), fills_text(0, 0));
+}
+
+/// Asserts that a closed pool of slots (which nothing closes) ends a fill as `spent`, not as a
+/// panic, with nothing asked of the upstream.
+#[tokio::test]
+async fn a_pool_of_slots_that_is_closed_ends_the_fill_as_spent() {
+    let rig = Rig::new("ttree-fill-closed");
+    let mut upstream = Upstream::of(&rig);
+    let root = upstream.chain(1, "a").await;
+    rig.cache.inner.tree_fills.slots.close();
+    let failed = rig.cache.fill_tree(&root, LONG).await;
+    assert_eq!(failed, Err(TreeFillError::Spent));
+    assert_eq!(heads_of(&rig, &root), 0);
 }

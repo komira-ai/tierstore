@@ -47,6 +47,7 @@ use super::{Inner, LocalCache, Mode, locked};
 #[path = "tree_fill.rs"]
 mod tree_fill;
 
+pub(super) use tree_fill::TreeFills;
 pub(in crate::server) use tree_fill::{TreeFilled, is_list};
 
 /// A blob that lies inside an object of the upstream.

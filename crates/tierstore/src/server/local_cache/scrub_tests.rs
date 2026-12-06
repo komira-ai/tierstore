@@ -36,7 +36,7 @@ fn hand() -> (Hand, mpsc::Sender<()>, mpsc::UnboundedReceiver<()>) {
 }
 
 /// Changes one byte of the data file of `key` in place, as rot does.
-fn rot(rig: &Rig, key: &str) {
+pub(super) fn rot(rig: &Rig, key: &str) {
     rot_path(&rig.file(key));
 }
 
@@ -58,7 +58,7 @@ fn edit_sidecar(rig: &Rig, key: &str, change: impl FnOnce(&mut Sidecar)) {
 }
 
 /// Fills `count` objects of `size` bytes, under distinct names.
-async fn fill(rig: &Rig, count: usize, size: usize) -> Vec<String> {
+pub(super) async fn fill(rig: &Rig, count: usize, size: usize) -> Vec<String> {
     let mut keys = Vec::new();
     for n in 0..count {
         let key = format!("cas/b/{n}");

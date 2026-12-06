@@ -322,6 +322,16 @@ pub enum ObjectStoreError {
     /// or fewer bytes than declared: nothing was stored. The text says which.
     #[error("the body of a streamed write failed: {0}")]
     Body(String),
+    /// The store's answer of this `kind` (`list`, `parts`, `uploads`, `create`, `complete`,
+    /// `copy`, `object`) is larger than the `limit` bytes the client reads of one: it was
+    /// refused, and the rest of it was not read (`s3/answer.rs`).
+    #[error("the store's {kind} answer is larger than the {limit} bytes read of one")]
+    AnswerTooLarge {
+        /// The kind of answer.
+        kind: &'static str,
+        /// The cap of its kind, in bytes.
+        limit: u64,
+    },
 }
 
 /// An error and each of its sources, joined by `: `.

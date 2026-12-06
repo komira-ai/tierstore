@@ -23,6 +23,12 @@
 //! this refuses. The fill ends by the time the request was given ([`TreeFillError::Spent`]); the
 //! fills it started go on, as every fill does when its caller stops waiting.
 //!
+//! The descents of a node are bounded: at most [`MOST_TREE_FILLS`] run at once ([`TreeFills`]), the
+//! others wait for a slot, and the wait is part of the time the request was given, so a request
+//! that waits too long ends [`TreeFillError::Spent`]. The core takes that as a fill that did not
+//! happen: it reads the tree from the cache directory and fills what it does not find there one
+//! manifest at a time, so no read fails for it.
+//!
 //! A root that is a version 2 tree list (its file begins with [`TREE_LIST_V2_MAGIC`]) has no
 //! manifests below it: the list is the whole tree, in the one object. The fill stops once the root
 //! is in the cache and answers its one level, so the mount reads the list from the cache directory
@@ -38,9 +44,11 @@
 use std::collections::HashSet;
 use std::io::Read as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::TREE_LIST_V2_MAGIC;
 use crate::tree_manifest::{
@@ -52,6 +60,87 @@ use super::super::FILL_SOCKET_CONCURRENCY;
 use super::super::attaches::Via;
 use super::super::layout::{data_path, name_in};
 use super::{FillError, LocalCache};
+
+/// The most descents of trees the node runs at once. A descent holds the digests of the tree it
+/// has seen and up to [`FILL_SOCKET_CONCURRENCY`] (16) manifests of up to [`MAX_MANIFEST_BYTES`]
+/// (64 MiB) at a time, so a descent holds at most 1 GiB of manifests, and 8 descents at most 8
+/// GiB, which is what the node may spend on them; a ninth waits for a slot.
+pub(in crate::server::local_cache) const MOST_TREE_FILLS: usize = 8;
+
+/// The slots of the descents of a node, and what they hold now: the descents that run and those
+/// that wait for a slot.
+#[derive(Debug)]
+pub(in crate::server::local_cache) struct TreeFills {
+    slots: Semaphore,
+    running: AtomicU64,
+    waiting: AtomicU64,
+}
+
+impl Default for TreeFills {
+    fn default() -> Self {
+        Self {
+            slots: Semaphore::new(MOST_TREE_FILLS),
+            running: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
+        }
+    }
+}
+
+/// A count that is one higher while this is held.
+struct Counted<'a>(&'a AtomicU64);
+
+impl<'a> Counted<'a> {
+    fn new(count: &'a AtomicU64) -> Self {
+        let _ = count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A slot of a descent: held until the descent ends or its caller stops waiting for it.
+struct TreeSlot<'a> {
+    _slot: SemaphorePermit<'a>,
+    _running: Counted<'a>,
+}
+
+impl TreeFills {
+    /// A slot, waited for as long as the caller waits for the descent: dropping the future ends
+    /// the wait and leaves no count behind.
+    async fn slot(&self) -> Result<TreeSlot<'_>, TreeFillError> {
+        let waiting = Counted::new(&self.waiting);
+        // The semaphore is never closed, so the wait ends in a slot; a closed one is a descent
+        // that cannot run, and ends as one that was not given the time.
+        let slot = self
+            .slots
+            .acquire()
+            .await
+            .map_err(|_| TreeFillError::Spent)?;
+        drop(waiting);
+        Ok(TreeSlot {
+            _slot: slot,
+            _running: Counted::new(&self.running),
+        })
+    }
+
+    /// The families on `/metricz`: the descents that run and that wait now, and the most that run.
+    pub(in crate::server::local_cache) fn render(&self) -> String {
+        let running = self.running.load(Ordering::Acquire);
+        let waiting = self.waiting.load(Ordering::Acquire);
+        format!(
+            "# TYPE tierstore_cache_tree_fills_running gauge\n\
+             tierstore_cache_tree_fills_running {running}\n\
+             # TYPE tierstore_cache_tree_fills_waiting gauge\n\
+             tierstore_cache_tree_fills_waiting {waiting}\n\
+             # TYPE tierstore_cache_tree_fills_limit gauge\n\
+             tierstore_cache_tree_fills_limit {MOST_TREE_FILLS}\n"
+        )
+    }
+}
 
 /// What a fill of a tree's new manifests did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,7 +260,7 @@ impl LocalCache {
     ) -> Result<TreeFilled, TreeFillError> {
         let clock = &self.inner.clock;
         let start = clock.now();
-        let descent = self.descend(root, limits);
+        let descent = self.descend_in_a_slot(root, limits);
         let levels = tokio::time::timeout(within, descent)
             .await
             .map_err(|_| TreeFillError::Spent)??;
@@ -179,6 +268,16 @@ impl LocalCache {
             ms: clock.now().saturating_sub(start),
             levels,
         })
+    }
+
+    /// [`LocalCache::descend`] once the node has a slot for it (see [`TreeFills`]).
+    async fn descend_in_a_slot(
+        &self,
+        root: &TreeDigest,
+        limits: Limits,
+    ) -> Result<Vec<u64>, TreeFillError> {
+        let _slot = self.inner.tree_fills.slot().await?;
+        self.descend(root, limits).await
     }
 
     /// The manifests filled at each level of the tree `root`, going down from it as the module
