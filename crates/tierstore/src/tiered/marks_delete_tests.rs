@@ -141,6 +141,7 @@ pub(crate) fn marker(key: &str, st: MarkerState, gone: bool) -> Marker {
         why: None,
         owner: None,
         nonce: "seed".to_owned(),
+        put: None,
         extra: serde_json::Map::new(),
     }
 }

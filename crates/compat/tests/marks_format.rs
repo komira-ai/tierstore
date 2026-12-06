@@ -37,7 +37,8 @@ const ACTIVE_MARKS: &[u8] =
 const REGISTRATION_BODY: &[u8] =
     br#"{"proto":3,"boot":"b","hb":4,"phase":"active-marks","writes_in_flight":0}"#;
 
-/// A marker body for `key`.
+/// A marker body for `key`, naming the object of a put by its write token (`put`), as the marker a
+/// put writes beside its object does.
 fn marker(key: &str) -> Bytes {
     encode_marker(&Marker {
         v: 1,
@@ -48,15 +49,16 @@ fn marker(key: &str) -> Bytes {
         why: None,
         owner: None,
         nonce: "00112233445566778899aabbccddeeff".to_owned(),
+        put: Some("9e4a1c7b2d58f0361a2b3c4d5e6f7089".to_owned()),
         extra: Default::default(),
     })
 }
 
 /// Asserts that the previous release, started over a hot directory that holds an object, the format
 /// object of `active-marks` and a registration with the new fields, with a marks directory beside it
-/// that holds a marker, lists only the object, reads it, puts a new one, and runs a pass of its
-/// reconciler without a failure that leaves the format object, the registration and the marks
-/// directory byte for byte as they were.
+/// that holds a marker (one naming a put), lists only the object, reads it, puts a new one, and runs
+/// a pass of its reconciler without a failure that leaves the format object, the registration and
+/// the marks directory byte for byte as they were.
 #[tokio::test]
 async fn the_previous_release_serves_a_store_whose_format_says_active_marks() {
     let hot_dir = TestDir::under(env!("CARGO_TARGET_TMPDIR"), "compat-marks-format-hot");

@@ -128,6 +128,7 @@ fn marker(st: MarkerState, why: Option<MarkerWhy>, owner: Option<&str>) -> Marke
         why,
         owner: owner.map(str::to_owned),
         nonce: "seed".to_owned(),
+        put: None,
         extra: serde_json::Map::new(),
     }
 }

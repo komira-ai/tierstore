@@ -9,7 +9,7 @@
   <div class="wrap hero-grid">
     <div class="hero-copy">
       <h1 class="display k-mark">A hot tier in front of a <em>cold store</em>, behind one S3 endpoint.</h1>
-      <p class="lede k-line">tierstore is an S3 server in front of a small, fast store and a large, cheap one. Your programs see one bucket and talk to it with any S3 client.</p>
+      <p class="lede k-line">tierstore mounts object storage as a filesystem, with a local cache and a hot and a cold tier in front of it: a small, fast store in front of a large, cheap one. Your programs see one S3 bucket and talk to it with any S3 client, or read trees of its objects as files through the mount, on Linux and macOS.</p>
       <p class="actions hero-links k-line"><a class="button button-primary" href="install.html">Install</a> <a class="button" href="/docs/">Read the docs</a></p>
     </div>
     <figure class="flow k-fade-in">
@@ -98,7 +98,8 @@
     <tr><td>What an S3 client needs: read (a whole object or a range), write, delete, list, multipart upload, and signed requests (SigV4)</td><td><span class="tag tag-ok">works today</span></td></tr>
     <tr><td>Each tier can be an S3-compatible store, a directory on disk, or memory</td><td><span class="tag tag-ok">works today</span></td></tr>
     <tr><td>One TOML configuration file (<code>--config</code>), the only way to set tierstore up; the old command-line options for the data path are gone</td><td><span class="tag tag-ok">works today</span></td></tr>
-    <tr><td>A read cache on a machine's local disk, for build machines (<code>[local_cache]</code>, <code>[[policy]]</code> with <code>cache = true</code>)</td><td><span class="tag tag-ok">works; a cache node, file only</span></td></tr>
+    <tr><td>A read cache on a machine's local disk, in front of a store that is far away or slow (<code>[local_cache]</code>, <code>[[policy]]</code> with <code>cache = true</code>)</td><td><span class="tag tag-ok">works; a cache node, file only</span></td></tr>
+    <tr><td>A filesystem mount of trees of the objects, each file fetched the first time it is opened (the <code>fs</code> interface, on a cache node: FUSE on Linux, NFS on loopback on macOS)</td><td><span class="tag tag-ok">works today</span></td></tr>
     <tr><td>An install script, a Homebrew formula, an apt package, an rpm package for dnf, and the tarball</td><td><span class="tag tag-ok">works today</span></td></tr>
     <tr><td>A container image</td><td><span class="tag tag-planned">none yet</span></td></tr>
     </tbody></table></div>

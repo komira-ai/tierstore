@@ -37,6 +37,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 mod cells;
 mod entry;
+#[cfg(test)]
+pub(crate) mod fold_hooks;
 mod read;
 mod store;
 

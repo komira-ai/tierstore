@@ -14,6 +14,7 @@ fn marker(st: MarkerState) -> Marker {
         why: None,
         owner: None,
         nonce: "00112233445566778899aabbccddeeff".to_owned(),
+        put: None,
         extra: serde_json::Map::new(),
     }
 }

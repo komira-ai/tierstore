@@ -7,7 +7,14 @@ use std::path::PathBuf;
 use tierstore_testkit::dir::TestDir;
 
 use super::Seen;
+use super::names::Layout;
+use super::testing::cas_b;
 use super::watch_linux::Watcher;
+
+/// The layout of the prefix `cas/b/`.
+fn layout() -> Layout {
+    Layout::new(&cas_b())
+}
 
 /// The scratch directory of a test, as a put root.
 fn root(name: &str) -> TestDir {
@@ -25,7 +32,7 @@ async fn next(watcher: &mut Watcher) -> Vec<Seen> {
 #[tokio::test]
 async fn a_missing_root_cannot_be_watched() {
     let dir = root("watch-missing");
-    assert!(Watcher::new(&dir.path().join("nothing")).is_err());
+    assert!(Watcher::new(&dir.path().join("nothing"), layout()).is_err());
 }
 
 /// Asserts that, when `new` returns, the job's directory that was there is watched: a file made in
@@ -35,7 +42,7 @@ async fn a_job_directory_that_was_there_is_watched_when_new_returns() {
     let dir = root("watch-job");
     let job = dir.path().join("cas/b/b1/n1");
     std::fs::create_dir_all(&job).unwrap();
-    let mut watcher = Watcher::new(dir.path()).unwrap();
+    let mut watcher = Watcher::new(dir.path(), layout()).unwrap();
     std::fs::write(job.join("pack.part"), b"x").unwrap();
     let want = Seen::Path(PathBuf::from("cas/b/b1/n1/pack.part"));
     assert_eq!(next(&mut watcher).await, [want]);
@@ -50,7 +57,7 @@ async fn a_job_directory_that_was_there_is_watched_when_new_returns() {
 async fn a_directory_that_appears_is_seen_and_watched_at_once() {
     let dir = root("watch-dir");
     std::fs::create_dir_all(dir.path().join("cas/b")).unwrap();
-    let mut watcher = Watcher::new(dir.path()).unwrap();
+    let mut watcher = Watcher::new(dir.path(), layout()).unwrap();
     std::fs::create_dir(dir.path().join("cas/b/b1")).unwrap();
     assert_eq!(
         next(&mut watcher).await,
@@ -74,7 +81,7 @@ async fn a_tree_moved_into_place_is_watched_below_its_top() {
     std::fs::create_dir_all(dir.path().join("cas/b")).unwrap();
     std::fs::create_dir_all(dir.path().join("made/n1")).unwrap();
     std::fs::create_dir_all(dir.path().join("made/n1/inner")).unwrap();
-    let mut watcher = Watcher::new(dir.path()).unwrap();
+    let mut watcher = Watcher::new(dir.path(), layout()).unwrap();
     std::fs::rename(dir.path().join("made"), dir.path().join("cas/b/b1")).unwrap();
     assert_eq!(
         next(&mut watcher).await,
@@ -85,29 +92,74 @@ async fn a_tree_moved_into_place_is_watched_below_its_top() {
     assert_eq!(next(&mut watcher).await, [want]);
 }
 
-/// Asserts that a directory made in a job's directory is a `Seen::Path` (not a `Dir`) and is not
-/// watched, so that a file made in it is not reported.
+/// Asserts that a directory made in a job's directory is a put directory too: a `Seen::Dir`,
+/// watched at once, so that a file made in it is seen.
 #[tokio::test]
-async fn a_directory_deeper_than_a_job_directory_is_a_path_and_not_watched() {
-    let dir = root("watch-deep");
+async fn a_directory_made_in_a_job_directory_is_seen_and_watched() {
+    let dir = root("watch-nested");
     let job = dir.path().join("cas/b/b1/n1");
     std::fs::create_dir_all(&job).unwrap();
-    let mut watcher = Watcher::new(dir.path()).unwrap();
+    let mut watcher = Watcher::new(dir.path(), layout()).unwrap();
     std::fs::create_dir(job.join("sub")).unwrap();
-    let want = Seen::Path(PathBuf::from("cas/b/b1/n1/sub"));
+    let want = Seen::Dir(PathBuf::from("cas/b/b1/n1/sub"));
     assert_eq!(next(&mut watcher).await, [want]);
     std::fs::write(job.join("sub/inner"), b"x").unwrap();
-    std::fs::write(job.join("after"), b"x").unwrap();
-    let after = Seen::Path(PathBuf::from("cas/b/b1/n1/after"));
+    let want = Seen::Path(PathBuf::from("cas/b/b1/n1/sub/inner"));
+    assert_eq!(next(&mut watcher).await, [want]);
+}
+
+/// Asserts that a directory of 33 components, one deeper than a put directory may be, is a
+/// `Seen::Path` (not a `Dir`) and is not watched, so that a file made in it is not reported, while
+/// a file made in the put directory of 32 components above it is.
+#[tokio::test]
+async fn a_directory_deeper_than_a_put_directory_may_be_is_a_path_and_not_watched() {
+    let dir = root("watch-deep");
+    let mut deepest = PathBuf::from("cas/b");
+    for depth in 3..=32 {
+        deepest.push(format!("d{depth}"));
+    }
+    let deepest_dir = dir.path().join(&deepest);
+    std::fs::create_dir_all(&deepest_dir).unwrap();
+    let mut watcher = Watcher::new(dir.path(), layout()).unwrap();
+    std::fs::create_dir(deepest_dir.join("d33")).unwrap();
+    let want = Seen::Path(deepest.join("d33"));
+    assert_eq!(next(&mut watcher).await, [want]);
+    std::fs::write(deepest_dir.join("d33/inner"), b"x").unwrap();
+    std::fs::write(deepest_dir.join("after"), b"x").unwrap();
+    let after = Seen::Path(deepest.join("after"));
     assert_eq!(next(&mut watcher).await, [after]);
 }
 
-/// Asserts that a directory made under a name outside the layout (`other`) is a `Seen::Path` and
-/// is not watched.
+/// Asserts that, under the prefix `data/in/`, the directories that lead to it and the put
+/// directories under it are each a `Seen::Dir` and watched at once, down to a file made three
+/// below the prefix, and that `cas`, which leads to no prefix of the layout, is a `Seen::Path`.
+#[tokio::test]
+async fn the_ways_to_a_configured_prefix_and_its_put_directories_are_watched() {
+    let dir = root("watch-prefix");
+    let mut watcher = Watcher::new(dir.path(), Layout::new(&["data/in/".to_owned()])).unwrap();
+    for made in [
+        "data",
+        "data/in",
+        "data/in/x",
+        "data/in/x/y",
+        "data/in/x/y/z",
+    ] {
+        std::fs::create_dir(dir.path().join(made)).unwrap();
+        assert_eq!(next(&mut watcher).await, [Seen::Dir(PathBuf::from(made))]);
+    }
+    std::fs::write(dir.path().join("data/in/x/y/z/pack"), b"x").unwrap();
+    let want = Seen::Path(PathBuf::from("data/in/x/y/z/pack"));
+    assert_eq!(next(&mut watcher).await, [want]);
+    std::fs::create_dir(dir.path().join("cas")).unwrap();
+    assert_eq!(next(&mut watcher).await, [Seen::Path(PathBuf::from("cas"))]);
+}
+
+/// Asserts that a directory made under a name outside the layout (`other`, which leads to no
+/// prefix and is under none) is a `Seen::Path` and is not watched.
 #[tokio::test]
 async fn a_directory_outside_the_layout_is_a_path() {
     let dir = root("watch-other");
-    let mut watcher = Watcher::new(dir.path()).unwrap();
+    let mut watcher = Watcher::new(dir.path(), layout()).unwrap();
     std::fs::create_dir(dir.path().join("other")).unwrap();
     let want = Seen::Path(PathBuf::from("other"));
     assert_eq!(next(&mut watcher).await, [want]);
@@ -123,7 +175,7 @@ async fn a_name_that_is_not_utf8_is_not_reported() {
     let dir = root("watch-not-utf8");
     let job = dir.path().join("cas/b/b1/n1");
     std::fs::create_dir_all(&job).unwrap();
-    let mut watcher = Watcher::new(dir.path()).unwrap();
+    let mut watcher = Watcher::new(dir.path(), layout()).unwrap();
     std::fs::write(job.join(std::ffi::OsStr::from_bytes(b"bad-\xff")), b"x").unwrap();
     std::fs::write(job.join("good"), b"x").unwrap();
     let want = Seen::Path(PathBuf::from("cas/b/b1/n1/good"));
@@ -137,7 +189,7 @@ async fn a_removed_watched_directory_is_dropped_quietly() {
     let dir = root("watch-removed");
     let job = dir.path().join("cas/b/b1/n1");
     std::fs::create_dir_all(&job).unwrap();
-    let mut watcher = Watcher::new(dir.path()).unwrap();
+    let mut watcher = Watcher::new(dir.path(), layout()).unwrap();
     std::fs::remove_dir(&job).unwrap();
     std::fs::remove_dir(dir.path().join("cas/b/b1")).unwrap();
     std::fs::create_dir(dir.path().join("cas/b/b2")).unwrap();
@@ -169,7 +221,7 @@ async fn a_directory_that_cannot_be_watched_is_left() {
         eprintln!("skipped: a directory of mode 000 can be read by this process");
         return;
     }
-    let mut watcher = Watcher::new(dir.path()).unwrap();
+    let mut watcher = Watcher::new(dir.path(), layout()).unwrap();
     std::fs::write(open.join("pack"), b"x").unwrap();
     let want = Seen::Path(PathBuf::from("cas/b/open/n1/pack"));
     assert_eq!(next(&mut watcher).await, [want]);
@@ -200,7 +252,7 @@ async fn an_overflow_of_the_queue_is_lost() {
     let dir = root("watch-overflow");
     let job = dir.path().join("cas/b/b1/n1");
     std::fs::create_dir_all(&job).unwrap();
-    let mut watcher = Watcher::new(dir.path()).unwrap();
+    let mut watcher = Watcher::new(dir.path(), layout()).unwrap();
     for number in 0..=limit {
         std::fs::write(job.join(format!("f{number}")), b"").unwrap();
     }
