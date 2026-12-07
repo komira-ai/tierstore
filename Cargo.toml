@@ -1,6 +1,40 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = [
+    "crates/compat",
+    "crates/coverage-gate",
+    "crates/fsbench",
+    "crates/objstore-conformance",
+    "crates/objstore-s3",
+    "crates/tierstore",
+    "crates/tierstore-blackbox",
+    "crates/tierstore-budget",
+    "crates/tierstore-entry",
+    "crates/tierstore-evict",
+    "crates/tierstore-examples",
+    "crates/tierstore-fetch",
+    "crates/tierstore-fetch-api",
+    "crates/tierstore-format",
+    "crates/tierstore-harness",
+    "crates/tierstore-hashpool",
+    "crates/tierstore-index",
+    "crates/tierstore-journal",
+    "crates/tierstore-list",
+    "crates/tierstore-measure",
+    "crates/tierstore-metrics",
+    "crates/tierstore-model",
+    "crates/tierstore-mount-client",
+    "crates/tierstore-mount-server",
+    "crates/tierstore-node",
+    "crates/tierstore-outbox-index",
+    "crates/tierstore-plan",
+    "crates/tierstore-store-api",
+    "crates/tierstore-testkit",
+    "crates/tierstore-tree",
+    "crates/tierstore-trees-api",
+    "crates/tsfuse",
+    "crates/xtask",
+]
 
 [workspace.package]
 version = "0.1.0"
