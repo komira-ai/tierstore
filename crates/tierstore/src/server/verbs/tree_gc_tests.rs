@@ -1,7 +1,8 @@
 //! The collector against a store in memory with clocks that run with tokio's paused time, each
 //! test judged by the store's objects after the run: what a collection deletes and keeps, which
 //! roots keep a tree, a collection stopped part way, the faults that end it before its first
-//! delete, listings of many pages, the locks it waits for and deletes, and a put whose lock lapsed.
+//! delete, listings of many pages, the locks it waits for and deletes, and a put or a collection
+//! whose lock lapsed.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -118,8 +119,10 @@ async fn without_apply_a_collection_says_what_it_would_delete_and_changes_nothin
         }
     );
     assert_eq!(store.objects(), before);
-    let made = store.log()[calls..].iter().cloned();
-    let changes: Vec<_> = made
+    let log = store.log();
+    let changes: Vec<_> = log[calls..]
+        .iter()
+        .cloned()
         .filter(|logged| matches!(logged.call, Call::Create | Call::Remove))
         .collect();
     assert!(changes.is_empty(), "{changes:?}");
@@ -716,6 +719,82 @@ async fn a_put_whose_lock_lapsed_checks_every_object_again_and_sends_one_a_colle
         assert!(objects.contains_key(key), "{key}");
     }
     assert!(putter.said().is_empty());
+}
+
+/// Asserts that a collection whose lock lapsed between two deletes (its machine suspended for 16
+/// minutes while it deleted A's own whole file, during which a mount wrote the root `never` of an
+/// expired tree C) takes its lock again, makes its plan again, and keeps C whole: its list, its
+/// manifest and its root `never`, deleting only C's root a larger one makes useless; and that it
+/// deletes the rest of A, A's whole file named once though both passes delete it. It would catch a collection that carries on with the plan it made
+/// before the lapse, deleting the list and manifest of a tree in use.
+#[tokio::test(start_paused = true)]
+async fn a_collection_whose_lock_lapsed_takes_it_again_and_keeps_a_tree_in_use_since() {
+    let pair = pair("tree-gc-lapsed");
+    let c_dir = folder(
+        "tree-gc-lapsed-c",
+        &[
+            ("a.txt", 10, b'a'),
+            ("sub/b.txt", 20, b'b'),
+            ("shared", WHOLE, b's'),
+        ],
+    );
+    let c = tree_of(&c_dir);
+    for object in &c.objects {
+        assert!(pair.b.objects.iter().any(|o| o.key == object.key));
+    }
+    let clock = Virtual::at(T0);
+    let store = Store::new(&clock);
+    let actor = Actor::new(&store, &clock, 1);
+    pair.put(&actor).await;
+    let hour = Some(Duration::from_millis(HOUR));
+    actor.put_unlocked(c_dir.path(), &c, hour).await;
+    clock.jump(2 * HOUR + 1);
+    let a_id = pair.a.id;
+    let first = actor.gc(false).await.unwrap();
+    assert_eq!((first.trees, first.in_use, first.expired), (3, 1, 2));
+    assert_eq!(first.keys[0], pair.only_a());
+    assert!(first.keys.contains(&format!("cas/l2/{}", c.id)));
+    let gate = store.gate(Call::Remove, &pair.only_a());
+    let collector = Actor::new(&store, &clock, 100);
+    let mut calls = 0;
+    let meanwhile = async {
+        gate.reached.notified().await;
+        calls = store.log().len();
+        clock.jump(16 * MINUTE);
+        store.insert(&root(&c, "never"), b"");
+        gate.go.notify_one();
+    };
+    let (done, ()) = tokio::join!(collector.gc(true), meanwhile);
+    let done = done.unwrap();
+    assert_eq!((done.trees, done.in_use, done.expired), (3, 2, 1));
+    assert_eq!(
+        done.keys,
+        vec![
+            pair.only_a(),
+            format!("cas/l/{a_id}"),
+            format!("cas/l2/{a_id}"),
+            root_at(&pair.a, T0 + HOUR),
+            root_at(&c, T0 + HOUR),
+        ]
+    );
+    let log = store.log();
+    let only_a_removed = log[calls..]
+        .iter()
+        .filter(|l| l.call == Call::Remove && l.key == pair.only_a())
+        .count();
+    assert_eq!(only_a_removed, 2, "the gated delete and the second pass's");
+    let taken_again = log[calls..]
+        .iter()
+        .filter(|l| l.call == Call::Create && l.key.starts_with("cas/locks/gc-"))
+        .count();
+    assert_eq!(taken_again, 1, "the lock taken again once");
+    let mut expected = b_alone(&pair);
+    expected.extend(tree_keys(&c));
+    expected.push(root(&c, "never"));
+    expected.sort();
+    expected.dedup();
+    assert_eq!(store.keys(), expected);
+    assert!(collector.said().is_empty());
 }
 
 /// The keys of `names` under `prefix`.

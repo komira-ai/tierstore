@@ -244,7 +244,8 @@ impl Collector<'_> {
 
     /// One collection: what it deleted, or without a lock what it would delete. A collection
     /// whose lock lapsed before a delete starts again; the plan is the last pass's, its keys
-    /// every key deleted by every pass.
+    /// every key deleted by every pass, once each (a key the first pass deleted is in the next
+    /// pass's plan again while a manifest still names it, and its delete is made again).
     ///
     /// # Errors
     /// The first listing, manifest, delete or lock that failed; nothing is deleted after it, and
@@ -261,7 +262,9 @@ impl Collector<'_> {
                     continue 'pass;
                 }
                 self.requests.remove(key).await?;
-                deleted.push(key.clone());
+                if !deleted.contains(key) {
+                    deleted.push(key.clone());
+                }
             }
             plan.keys = deleted;
             return Ok(plan);
