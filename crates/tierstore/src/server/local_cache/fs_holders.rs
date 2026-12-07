@@ -60,7 +60,8 @@ pub(in crate::server) enum Holder {
     /// the bound (`server/treefs/put/bounds.rs`).
     PutCommitted,
     /// The directories the put directory told the kernel of, `refused` counting the new ones it
-    /// did not tell of (`server/treefs/put/bounds.rs`).
+    /// did not tell of and those it let go of while the kernel held them, at the bound or idle
+    /// for the stage TTL (`server/treefs/put/bounds.rs`).
     PutDirs,
     /// The most entries one listing call of the put directory gave, `refused` counting the calls
     /// that stopped at the limit (`server/treefs/put/bounds.rs`).

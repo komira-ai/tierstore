@@ -199,7 +199,7 @@ fn two_directories_of_one_number_are_refused() {
 
 /// Asserts that a directory is known until the kernel forgets as many lookups as it was given,
 /// and then let go; that a forget of what is not a known directory does nothing; and that a
-/// directory whose lookups are not known is never let go.
+/// directory whose lookups are not known is never let go by a forget.
 #[test]
 fn a_directory_is_let_go_when_the_kernel_forgets_it() {
     let rig = SpaceRig::new("put-space-forget");

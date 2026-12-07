@@ -146,7 +146,8 @@ fn a_listing_gives_at_most_the_limit_a_call_and_every_name_once_across_calls() {
     assert_eq!(shown(&rig, "put_readdir_items"), (5, 5, 3));
 }
 
-/// Asserts that the kernel is told of at most the limit of directories: a lookup of a new one past
+/// Asserts that the kernel is told of at most the limit of directories: when none of them may be
+/// let go of (`cas`, `cas/b`, and directories that hold a staged file), a lookup of a new one past
 /// it is not there (`ENOENT`) and a `mkdir` of one is `EDQUOT`, both counted; one already told of is
 /// still found (and its lookup counted); and a directory the kernel forgets makes room for a new
 /// one.
@@ -158,6 +159,8 @@ fn directories_told_of_stay_at_the_limit_and_a_forgotten_one_makes_room() {
     let cas = space.lookup(ino::PUT, "cas").unwrap().unwrap();
     let prefix = space.lookup(cas.ino, "b").unwrap().unwrap();
     let first = space.lookup(prefix.ino, "x1").unwrap().unwrap();
+    let (_, fh) = space.create(first.ino, "f.part").unwrap();
+    space.release(fh);
     assert_eq!(locked(&space.state).dirs.len(), 3);
     assert_eq!(space.lookup(prefix.ino, "x2"), Ok(None));
     assert_eq!(space.mkdir(prefix.ino, "y"), Err(Errno::DQUOT));
@@ -170,6 +173,8 @@ fn directories_told_of_stay_at_the_limit_and_a_forgotten_one_makes_room() {
     assert_eq!(space.lookup(prefix.ino, "x2"), Ok(None));
     space.forget(first.ino, 1);
     let second = space.lookup(prefix.ino, "x2").unwrap().unwrap();
+    let (_, fh) = space.create(second.ino, "g.part").unwrap();
+    space.release(fh);
     assert_eq!(space.mkdir(prefix.ino, "y"), Err(Errno::DQUOT));
     assert_eq!(locked(&space.state).dirs.len(), 3);
     space.forget(second.ino, 1);

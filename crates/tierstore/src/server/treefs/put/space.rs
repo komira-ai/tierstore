@@ -18,7 +18,8 @@
 //!
 //! Every answer has a timeout of zero, so the kernel asks again at each use and the answer follows
 //! the store. A directory's inode number is a hash of its path (`ino.rs`), and the paths of those
-//! the kernel holds are kept until it forgets them; a file's is its number in the stage, so a
+//! the kernel holds are kept until it forgets them, or until the put directory lets go of one whose
+//! answer stays the same without it (`space_dirs.rs`); a file's is its number in the stage, so a
 //! committed name keeps the number its `.part` name had, as the kernel's rename expects.
 //!
 //! **Files.** A create makes a `.part` file in a directory at or under a prefix and opens it to
@@ -95,7 +96,7 @@ pub(in crate::server) struct PutAttr {
 struct Dir {
     path: String,
     /// The lookups the kernel holds; none when they are not known (a start after a crash), and then
-    /// the directory is kept.
+    /// no FORGET lets it go (the bound and the sweep may, `space_dirs.rs`).
     lookups: Option<u64>,
     /// Whether `mkdir` made it.
     made: bool,
@@ -117,6 +118,18 @@ struct State {
     most_dirs: usize,
     /// The new directories not told of for it since the start.
     dirs_refused: u64,
+    /// When a request last named each directory of `dirs`, by inode number (`space_dirs.rs`).
+    used: BTreeMap<u64, dirs::Used>,
+    /// The directories of `used` by the order of their last naming, the least recent first.
+    by_use: BTreeSet<(u64, u64)>,
+    /// The namings of directories since the start, which order `by_use`.
+    ticks: u64,
+    /// The directories let go of at the bound since the start.
+    dirs_let_go_full: u64,
+    /// The directories let go of at a sweep since the start.
+    dirs_let_go_idle: u64,
+    /// `dirs_let_go_full` when a sweep last said it.
+    dirs_said_full: u64,
 }
 
 /// An entry of a directory, for a listing.
@@ -322,27 +335,33 @@ impl PutSpace {
     fn dir_path(&self, ino: u64) -> Result<String, Errno> {
         match ino::put_of(ino) {
             Some(PutIno::Root) => Ok(String::new()),
-            Some(PutIno::Dir) => locked(&self.state)
-                .dirs
-                .get(&ino)
-                .map(|dir| dir.path.clone())
-                .ok_or(Errno::STALE),
+            Some(PutIno::Dir) => {
+                let now = self.clock.now();
+                let mut state = locked(&self.state);
+                let path = state.dirs.get(&ino).map(|dir| dir.path.clone());
+                let path = path.ok_or(Errno::STALE)?;
+                state.touch(ino, Some(now));
+                Ok(path)
+            }
             Some(PutIno::File(_)) => Err(Errno::NOTDIR),
             None => Err(Errno::STALE),
         }
     }
 
     /// Tells of the directory `path` below `put/`, counting one lookup of it the kernel holds (or
-    /// `made` by `mkdir`), and gives its attributes; none when the kernel is told of
-    /// [`MOST_PUT_DIRS`] directories already and this is a new one (a directory told of is never
-    /// refused), which is counted.
+    /// `made` by `mkdir`), and gives its attributes. A new directory when the kernel is told of
+    /// [`MOST_PUT_DIRS`] directories already first lets go of the least recently named one that may
+    /// go (`space_dirs.rs`); none when none may, which is counted (a directory told of is never
+    /// refused).
     ///
     /// # Errors
     /// `EIO` when another directory the kernel holds has the same inode number.
     fn tell_dir(&self, path: &str, made: bool) -> Result<Option<PutAttr>, Errno> {
         let attr = self.dir_attr(path);
+        let now = self.clock.now();
         let mut state = locked(&self.state);
-        if !state.dirs.contains_key(&attr.ino) && state.dirs.len() >= state.most_dirs {
+        let full = !state.dirs.contains_key(&attr.ino) && state.dirs.len() >= state.most_dirs;
+        if full && !self.make_room(&mut state) {
             state.dirs_refused += 1;
             drop(state);
             self.report_bounds();
@@ -364,6 +383,11 @@ impl PutSpace {
         if let Some(lookups) = dir.lookups.as_mut() {
             *lookups += 1;
         }
+        state.touch(attr.ino, Some(now));
+        drop(state);
+        if full {
+            self.report_bounds();
+        }
         Ok(Some(attr))
     }
 
@@ -381,7 +405,8 @@ impl PutSpace {
     /// # Errors
     /// `ESTALE` or `ENOTDIR` for a parent that is not a known directory, `EINVAL` or
     /// `ENAMETOOLONG` for a name that is not one, `EIO` for two directories of one number. A
-    /// directory that is new when [`MOST_PUT_DIRS`] are told of is not there (`None`).
+    /// directory that is new when [`MOST_PUT_DIRS`] are told of and none of them may go is not there
+    /// (`None`).
     pub(in crate::server) fn lookup(
         &self,
         parent: u64,
@@ -418,7 +443,7 @@ impl PutSpace {
         if let Some(lookups) = dir.lookups.as_mut() {
             *lookups = lookups.saturating_sub(nlookup);
             if *lookups == 0 {
-                let _ = state.dirs.remove(&ino);
+                state.remove_dir(ino);
             }
         }
     }
@@ -529,12 +554,12 @@ impl PutSpace {
     }
 
     /// Makes the directory `name` in `parent`: a directory that the kernel is told of until it
-    /// forgets it, at or under a prefix.
+    /// forgets it or the put directory lets go of it (`space_dirs.rs`), at or under a prefix.
     ///
     /// # Errors
     /// `EPERM` for a directory that is not at or under a prefix, or a `.part` name; `EEXIST` for a
     /// name that is a file or a directory with names below it; `EDQUOT` when [`MOST_PUT_DIRS`] are
-    /// told of; those of [`PutSpace::lookup`].
+    /// told of and none of them may go; those of [`PutSpace::lookup`].
     pub(in crate::server) fn mkdir(&self, parent: u64, name: &str) -> Result<PutAttr, Errno> {
         let parent = self.dir_path(parent)?;
         check_component(name).map_err(|error| errno(&error))?;
@@ -703,7 +728,8 @@ impl PutSpace {
         }
     }
 
-    /// Runs the sweep of the store, unless held.
+    /// Runs the sweep of the store and of the directories no request named for the stage TTL
+    /// (`space_dirs.rs`), unless held.
     pub(in crate::server) fn sweep(&self) {
         let _sweeping = locked(&self.sweeping);
         if self.held.load(Ordering::Acquire) {
@@ -713,6 +739,7 @@ impl PutSpace {
         if report != super::sweep::SweepReport::default() {
             tracing::info!(?report, "tierstore fs: the put directory swept");
         }
+        self.sweep_dirs();
         self.report_bounds();
     }
 
@@ -734,7 +761,7 @@ impl PutSpace {
             Gauge {
                 held: state.dirs.len(),
                 limit: state.most_dirs,
-                refused: state.dirs_refused,
+                refused: state.dirs_refused + state.dirs_let_go_full + state.dirs_let_go_idle,
             }
         };
         self.report_bound(Holder::PutStaged, staged);
@@ -792,18 +819,22 @@ impl PutSpace {
     /// Takes over what the process before handed over (see [`PutSpace::handed`]). An open whose
     /// file is no longer staged is left out. Without a hand-over (`None`: a start after a crash),
     /// the directories of the store's names and those above them are known, with their lookups
-    /// unknown, so that a directory the kernel holds that has a name is found again.
+    /// unknown, so that a directory the kernel holds that has a name is found again. Each is
+    /// counted as named now.
     pub(in crate::server) fn take_over(&self, handed: Option<Handed>) {
+        let now = self.clock.now();
         let mut state = locked(&self.state);
         let Some(Handed { dirs, opens }) = handed else {
             for dir in self.store.dirs() {
                 let mut path = dir.as_str();
                 while !path.is_empty() {
-                    let _ = state.dirs.entry(dir_ino(path)).or_insert_with(|| Dir {
+                    let ino = dir_ino(path);
+                    let _ = state.dirs.entry(ino).or_insert_with(|| Dir {
                         path: path.to_owned(),
                         lookups: None,
                         made: false,
                     });
+                    state.touch(ino, Some(now));
                     path = parent_of(path);
                 }
             }
@@ -818,14 +849,16 @@ impl PutSpace {
             if path.is_empty() || PutDir::parse(&path).is_err() {
                 continue;
             }
+            let ino = dir_ino(&path);
             let _ = state.dirs.insert(
-                dir_ino(&path),
+                ino,
                 Dir {
                     path,
                     lookups,
                     made,
                 },
             );
+            state.touch(ino, Some(now));
         }
         for (fh, id) in opens {
             if let Ok(handle) = self.store.adopt(id) {
@@ -840,6 +873,8 @@ pub(super) fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+#[path = "space_dirs.rs"]
+mod dirs;
 #[path = "space_rename.rs"]
 mod rename;
 
