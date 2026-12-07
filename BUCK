@@ -10,6 +10,7 @@ cargo_workspace(path = ".")
 # (`../../packaging/...`) resolves in the action as in a checkout.
 _READ_BY_CRATES = [
     "LICENSE",
+    "README.md",
     "docs/design/fetch-cache-serve.md",
     "docs/design/tierstore-handover.md",
     "docs/measurements",
@@ -25,12 +26,3 @@ _READ_BY_CRATES = [
     )
     for path in _READ_BY_CRATES
 ]
-
-# The workspace's manifest, read by the tests of tierstore-docgen (the crate graph); by reference, under
-# another name: `cargo_workspace` exports a copy of it as `Cargo.toml`.
-export_file(
-    name = "manifest",
-    src = "Cargo.toml",
-    mode = "reference",
-    visibility = ["PUBLIC"],
-)

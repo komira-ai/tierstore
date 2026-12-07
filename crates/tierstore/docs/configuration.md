@@ -13,7 +13,7 @@ Tiers today are directories or S3-compatible stores (MinIO, RustFS, Ceph, AWS S3
 
 A hot tier on SSD in front of a cold tier on spinning disks, both directories:
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["192.0.2.10:9000"] }
@@ -40,7 +40,7 @@ hash   = "sha256"
 
 The same with S3 buckets for the tiers, and every other key left at its default spelled out:
 
-```toml
+```toml run group=storage-node
 [[interface]]
 type   = "s3"
 params = { addresses = ["192.0.2.10:9000"] }
@@ -83,7 +83,7 @@ hash   = "sha256"
 
 `presign_key_files` and `gc_key_files` hold scoped keys: one signs presigned PUT URLs, the other lists and deletes under one prefix for garbage collection (see [keys](keys.md)). Leave both out if you do not use them. Start it with the file and nothing else:
 
-```sh
+```sh group=storage-node ignore (starts the installed server, which runs until it is stopped)
 /usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml
 ```
 
@@ -91,7 +91,7 @@ hash   = "sha256"
 
 A read cache in front of one upstream, with no hot tier. The file has `[local_cache]` and `[cold_store]` and no `[hot_store]`; the cold store is the upstream, read with a read-only key:
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9400"] }
@@ -136,7 +136,7 @@ How the cache behaves is in [operations](operations.md#a-cache-node). The file i
 
 One process that owns the data and keeps a disk cache in front of its own proxy: the file has `[hot_store]`, `[cold_store]` and `[local_cache]`. The S3 front and the OCI front read from the cache; the cache reads from, and writes to, the proxy, which is a storage node's (both tiers, the entries, the reconciler). The tiers are not tested at the start, as a storage node's are not either:
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9300"] }
@@ -188,7 +188,7 @@ The keys of each table are those of the storage node and of the cache node. What
 
 An interface is a front over the same proxy: one entry for each place the process listens and what it serves there. The entry is `type` and `params`:
 
-```toml fragment
+```toml fragment ignore (a fragment of a file; only its keys are checked)
 [[interface]]
 type   = "s3"
 params = { port = 9300 }
@@ -262,7 +262,7 @@ Each of these is refused at load, and so by `--check-config`, naming the key:
 
 Names in `params.client_group` and `params.owner` are looked up through the system at load, and an owner given as `{ subids_of, id }` is read from the node's `/etc/subuid` and `/etc/subgid` then. On Linux the node's start serves the mount from the entry, in its own process: it takes the mount from a running instance of the node's `tierstore` (the one hand-over), or serves the descriptor the service manager kept, or mounts afresh, before it binds or takes the sockets of its fronts, and leaves the mount after they drain (see [the fs interface in operations](operations.md#the-fs-interface-the-mount-in-the-nodes-own-process)). On a Mac the node's start serves the entry's NFS front, in its own process too: it binds `params.nfs.listen` and the control socket (or serves on those the image before it handed over, after SIGUSR2), and mounts the export at `params.mountpoint` as `params.nfs.mount_user` unless the `mount` listing shows it mounted there already, before it binds the sockets of its fronts, and unmounts after they drain (see [the fs interface on a Mac](operations.md#the-fs-interface-on-a-mac)). On a system that is neither, this release reads and checks the entry and serves nothing from it, and a start whose file has one says so in one line on stderr. A file without an `fs` entry loads as before. A cache node's file with the entry, which every node of a group can share once the owner is given by number, or, on Linux, as the job user's subordinate ids (`owner = { subids_of = "builder", id = 1000 }` for a job that runs as id 1000 of its user namespace):
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { port = 9300 }
@@ -601,7 +601,7 @@ Who is served: every call that names a user (`AUTH_SYS`, as `mount_nfs` sends), 
 
 A restart and a hand-over keep the mount: a process that finds something mounted at `fs.mountpoint` (the `mount` listing names it) makes no mount, whatever `fs.nfs.mount` says, and its clients' hard mount waits for the socket, which must be the same address, so `fs.nfs.listen` needs a fixed port (the default is one). A mount that the runtime directory notes was made from another address reaches no one: the process unmounts it (by force if it is busy) and mounts afresh. A stop unmounts before the serving ends: `umount`, then `diskutil unmount force`, then the process's own `unmount(2)` with `MNT_FORCE`, each within `fs.nfs.unmount_wait`; if all three fail the process says why, serves on and tries again every 10 s. A restart of the process in the same boot reopens the table of tree numbers, so the handles clients hold name the same entries; a start after a reboot makes it afresh, and a handle of the earlier boot is `NFS3ERR_STALE`.
 
-```toml fragment
+```toml fragment ignore (a fragment of a file; only its keys are checked)
 [[interface]]
 type = "fs"
 [interface.params]
@@ -630,7 +630,7 @@ The put directory, `<mountpoint>/put/` (Linux), the `params.put` of the entry: a
 | `fs.put.stage_ttl_secs` | integer, `43200` (901 to 604800) | how long a staged file is kept from its create; set it above the longest wall time of a job plus 900 |
 | `fs.put.committed_ttl_secs` | integer, `600` (1 to 604800) | how long a committed name is shown (for the job's `stat`; it is never read) from its commit |
 
-```toml linux
+```toml linux run
 [[interface]]
 type   = "s3"
 params = { port = 9300 }
@@ -706,7 +706,7 @@ tierstore stores its trees by the content hash of their bytes: a tree's manifest
 
 A new install names a private folder, `.tierstore/`, as the example files at the top of this page, those of the configuring guide and of the examples, and the example files of the packages do; give a node that has a cache a `[[policy]]` with `cache = true` for that folder too, so that its trees are kept:
 
-```toml fragment
+```toml fragment ignore (a fragment of a file; only its keys are checked)
 [content_addressed]
 prefix = ".tierstore/"
 hash   = "sha256"

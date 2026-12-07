@@ -10,16 +10,3 @@ cargo_package(
         "//crates/tierstore:tests/stored_formats/fixtures",
     ],
 )
-
-# Read by the tests of tierstore-docgen, which make the generated reference (the crate graph from the
-# manifest, the crate root's doc comment); exported by reference, so each stays at its path (the
-# manifest under another name: `cargo_package` exports a copy of it as `Cargo.toml`).
-[
-    export_file(
-        name = name,
-        src = src,
-        mode = "reference",
-        visibility = ["PUBLIC"],
-    )
-    for name, src in [("manifest", "Cargo.toml"), ("src", "src")]
-]

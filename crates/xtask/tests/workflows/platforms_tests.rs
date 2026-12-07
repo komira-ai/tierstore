@@ -783,8 +783,9 @@ fn a_job_off_linux_x86_64_that_a_pull_request_runs_is_named() {
     // Catches: a macOS, Windows, linux-arm64 or other non-x86_64 runner added to a pull request's
     // checks (ci.yml given a macOS job, a beta build of artifacts.yml without its condition, a
     // runner named in a list of labels), and a reusable-workflow call or runner expression that
-    // hides the platform; while a workflow no pull request starts may have such a job, and a job
-    // under the beta condition (`github.event_name != 'pull_request'`) is accepted.
+    // hides the platform, or beta.yml's tests without their condition; while a workflow no pull
+    // request starts may have such a job, and a job under the beta condition
+    // (`github.event_name != 'pull_request'`) is accepted.
     let ci = text_of("ci.yml").replace(
         "jobs:\n",
         "jobs:\n  macos:\n    runs-on: macos-15\n    steps:\n      - run: cargo test --locked\n",
@@ -812,6 +813,30 @@ fn a_job_off_linux_x86_64_that_a_pull_request_runs_is_named() {
         pull_request_runner_problems("artifacts.yml", &text_of("artifacts.yml")),
         Vec::<String>::new(),
         "the beta jobs of artifacts.yml carry the condition"
+    );
+    // beta.yml is started by a pull request only so that it reports the merge queue's required
+    // checks: its tests on linux-arm64 and macOS are skipped for it, and without the condition a
+    // pull request would run them.
+    for (job, label) in [
+        ("beta-linux-arm64", "ubuntu-24.04-arm"),
+        ("beta-macos-arm64", "macos-15"),
+    ] {
+        let beta = in_job(
+            &text_of("beta.yml"),
+            job,
+            "    if: ${{ github.event_name != 'pull_request' }}\n",
+            "",
+        );
+        assert_eq!(
+            pull_request_runner_problems("beta.yml", &beta),
+            [runner_line("beta.yml", job, &format!("[\"{label}\"]"))],
+            "{job}"
+        );
+    }
+    assert_eq!(
+        pull_request_runner_problems("beta.yml", &text_of("beta.yml")),
+        Vec::<String>::new(),
+        "the tests of beta.yml carry the condition"
     );
     for (label, listed) in [
         ("[macos-15, arm64]", "[\"macos-15\", \"arm64\"]"),

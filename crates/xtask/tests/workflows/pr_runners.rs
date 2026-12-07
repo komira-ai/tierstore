@@ -70,7 +70,8 @@ fn never_a_pull_request(condition: &str) -> bool {
 /// than Linux x86_64. The workflow has a `pull_request` trigger and a job names a runner that is not
 /// a GitHub-hosted `ubuntu-*` x86_64 one ([`linux_x86_64`]: macOS, Windows and `-arm` images are
 /// not) under another `if:` than one never true for a pull request ([`never_a_pull_request`]).
-/// The other platforms build and test as the beta stage of the release, after a merge. A job of
+/// The other platforms build on a push to main, and test in main's merge queue (beta.yml, whose
+/// tests a pull request skips) and on a push to main. A job of
 /// such a workflow whose runner is an expression, or that calls a reusable workflow, is refused
 /// ([`unseen_runner_problems`]).
 pub fn pull_request_runner_problems(file: &str, text: &str) -> Vec<String> {

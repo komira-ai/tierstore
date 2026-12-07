@@ -65,8 +65,9 @@
 # their hostkeeper package included, and attests nothing. The other platforms (linux-arm64 and
 # macos-arm64) build, package and check their files on a push to main or by hand, and do not run
 # for a pull request, so the pull request's sums cover the linux-x86_64 files alone and it has no
-# release index. The tests of the workspace on those platforms are in beta.yml, which runs on a
-# push to main and which a release waits for, beside this workflow and ci.yml.
+# release index. The tests of the workspace on those platforms are in beta.yml, which runs in
+# main's merge queue (its two test jobs are required checks there) and on a push to main, and
+# whose push run a release waits for, beside this workflow and ci.yml.
 # A push to main builds every platform and also signs, in the `attest` job. release.yml's `verify`
 # job then makes the checks a deployment makes (the attestations, the bundles offline, the index,
 # the assets of the commit) before anything is tagged. A
