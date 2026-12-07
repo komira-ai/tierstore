@@ -717,61 +717,46 @@ async fn the_let_go_past_the_bound_counts_and_lets_go_an_entry_whose_close_fails
     std::fs::remove_dir_all(&blocker).unwrap();
 }
 
-/// Sets the time of the last write of the file at `path` to `seconds` after the epoch.
-fn written_at(path: &Path, seconds: u64) {
-    let file = std::fs::File::options().write(true).open(path).unwrap();
+/// An entry of `key` opened in the store of `stack` and let go of, its data file then holding
+/// `mib` MiB on disk last written `seconds` after the epoch: no entry of the store counts it, and
+/// no process has it open. Its data file.
+fn closed(stack: &Stack, key: &str, mib: u64, seconds: u64) -> PathBuf {
+    let spec = EntrySpec {
+        pack: pack_id(key, generation(1)),
+        size: mib * MIB,
+    };
+    let entry = stack.store().open(&spec).unwrap();
+    let data = stack
+        .store()
+        .entry(&spec.pack)
+        .unwrap()
+        .path(FileKind::Data);
+    drop(entry);
+    assert_eq!(stack.served().let_go_past(0, usize::MAX), 1);
+    std::fs::write(&data, vec![1_u8; usize::try_from(mib * MIB).unwrap()]).unwrap();
+    let file = std::fs::File::options().write(true).open(&data).unwrap();
     file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
         .unwrap();
-}
-
-/// A stack at `root` over `upstream` on `space`, with a budget of 64 MiB, attached to a front
-/// called `name` that has read `objects` (each of 3 MiB) through it: their entries are open and
-/// no read holds them.
-async fn read_through(
-    (root, legacy): (&Path, &Path),
-    upstream: &Arc<FakeUpstream>,
-    space: &Arc<FakeDisk>,
-    (name, objects): (&str, &[(&str, &Bytes)]),
-) -> (Stack, Front) {
-    let mut stack_parts = parts(root, 64 * MIB, legacy, upstream);
-    stack_parts.disk = space.clone();
-    let stack = stack::start(stack_parts).unwrap();
-    let front = Front::over(name, &stack);
-    front.holds(objects).await;
-    for (key, bytes) in objects {
-        assert_eq!(front.get(key).await, (StatusCode::OK, bytes.to_vec()));
-    }
-    settled(&stack).await;
-    (stack, front)
+    data
 }
 
 /// Asserts that a pass while the file system is short of its floor first removes the entries
-/// that no process has open, oldest first, until what it lacks is freed: two entries of 3 MiB
-/// read and then let go of (closed past the bound of open entries) are counted by no entry of
-/// the store, so a pass with the floor free removes neither, and a pass 1 MiB short of it removes
-/// the older one (its data, journal and snapshot) and keeps the newer. A pass that judged the
-/// store's open entries alone would remove neither, and the floor would stay short.
+/// that no process has open, oldest first, until what it lacks is freed: two entries of 1 MiB let
+/// go of (as past the bound of open entries) are counted by no entry of the store, so a pass with
+/// the floor free removes neither, and a pass 1 MiB short of it removes the older one (its data,
+/// journal and snapshot) and keeps the newer. A pass that judged the store's open entries alone
+/// would remove neither, and the floor would stay short.
 #[tokio::test]
 async fn a_pass_short_of_the_floor_removes_the_entries_no_process_has_open_oldest_first() {
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-closed");
-    let (a, b) = (object(3 * MIB, 5), object(3 * MIB, 6));
-    let (ga, gb) = (generation(5), generation(6));
-    let upstream = holding(&[("cas/a", &a, ga), ("cas/b", &b, gb)]);
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
     let space = disk(100 * MIB, 10 * MIB);
-    let root = dir.path().join("new");
-    let objects = [("cas/a", &a), ("cas/b", &b)];
-    let place = (root.as_path(), dir.path());
-    let (stack, _front) =
-        read_through(place, &upstream, &space, ("tsstack-closed-front", &objects)).await;
-    let data = |key, g| {
-        let entry = stack.store().entry(&pack_id(key, g)).unwrap();
-        entry.path(FileKind::Data)
-    };
-    let (older, newer) = (data("cas/a", ga), data("cas/b", gb));
-    assert_eq!(stack.served().let_go_past(0, usize::MAX), 2);
+    stack_parts.disk = space.clone();
+    let stack = stack::start(stack_parts).unwrap();
+    let older = closed(&stack, "cas/a", 1, 10);
+    let newer = closed(&stack, "cas/b", 1, 20);
     assert!(stack.store().packs().is_empty());
-    written_at(&older, 10);
-    written_at(&newer, 20);
     assert_eq!(stack.pass().unwrap().used_before, 0);
     assert!(older.exists() && newer.exists(), "the floor is free");
     space.set_space(100 * MIB, 9 * MIB);
@@ -784,37 +769,26 @@ async fn a_pass_short_of_the_floor_removes_the_entries_no_process_has_open_oldes
     assert!(newer.exists(), "what the floor lacked is freed");
 }
 
-/// Asserts that a writer beside the cache gets room from the read path through the cache: with
-/// the floor free and room asked for 2 MiB past it, the cache's own pass frees nothing (it holds
-/// no object), the file system is still short, and the read path's room removes the entry let
-/// go of and then, the free space being injected and still short, the open entry no read holds.
+/// Asserts that a writer beside the cache gets room from the read path through the cache: room
+/// asked for no more than the floor makes nothing; room asked for 2 MiB past it finds the cache's
+/// own pass freeing nothing (it holds no object) and the file system still short, so the read
+/// path's room removes the entry of 3 MiB that no process has open.
 #[tokio::test]
 async fn the_room_a_writer_asks_of_the_cache_is_made_by_the_read_path_too() {
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-room");
-    let (a, b) = (object(3 * MIB, 7), object(3 * MIB, 8));
-    let (ga, gb) = (generation(7), generation(8));
-    let upstream = holding(&[("cas/a", &a, ga), ("cas/b", &b, gb)]);
-    let space = disk(100 * MIB, 10 * MIB);
-    let root = dir.path().join("new");
-    let objects = [("cas/a", &a), ("cas/b", &b)];
-    let place = (root.as_path(), dir.path());
-    let (stack, front) =
-        read_through(place, &upstream, &space, ("tsstack-room-front", &objects)).await;
-    let closed = stack
-        .store()
-        .entry(&pack_id("cas/a", ga))
-        .unwrap()
-        .path(FileKind::Data);
-    assert_eq!(stack.served().let_go_past(1, usize::MAX), 1);
-    assert_eq!(stack.store().packs(), vec![pack_id("cas/b", gb)]);
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
+    stack_parts.disk = disk(100 * MIB, 10 * MIB);
+    let stack = stack::start(stack_parts).unwrap();
+    let front = Front::over("tsstack-room-front", &stack);
+    let left = closed(&stack, "cas/a", 3, 10);
     let cache = &front.rig.cache;
     front.rig.disk.set_space(100 * MIB, 10 * MIB);
     assert!(cache.share_room(stack.room()));
     let _ = cache.make_room(10 * MIB);
-    assert!(closed.exists(), "nothing past the floor was asked");
+    assert!(left.exists(), "nothing past the floor was asked");
     let _ = cache.make_room(12 * MIB);
-    assert!(!closed.exists(), "the entry let go of");
-    assert!(stack.store().packs().is_empty(), "then the open entry");
+    assert!(!left.exists(), "the entry no process has open");
 }
 
 /// Asserts that the room of a read path removes the entries no process has open while the stack

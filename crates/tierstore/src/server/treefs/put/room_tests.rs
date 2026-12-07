@@ -14,11 +14,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rustix::io::Errno;
 
 use super::error::PutError;
+use super::space::PutSpace;
 use super::store::StagedStore;
-use super::testing::{START_MS, dir, settings, written};
+use super::testing::{DEADLINE, OWNER, START_MS, dir, settings, written};
+use super::upload::Uploader;
 use crate::Backend;
 use crate::server::local_cache::testing::{Rig as NodeRig, pattern};
 use crate::server::local_cache::{Disk, LocalCache, Space, SystemDisk};
+use crate::server::treefs::in_process::InProcess;
+use crate::server::treefs::locked;
 
 /// The bytes of each object the cache holds, and of each put.
 const OBJECT: usize = 10_000;
@@ -131,6 +135,61 @@ impl Node {
             store: opened.unwrap().0,
             floor,
         }
+    }
+}
+
+/// The put directory of a [`Node`] at its floor, served as a node serves it ([`PutSpace`]), for
+/// the tests of its requests (`put_fs_tests.rs`): its creates and writes reach the cache's room
+/// as those of a mount do.
+pub(in crate::server::treefs) struct NodeSpace {
+    /// The put directory.
+    pub space: Arc<PutSpace>,
+    /// The free bytes under which a create asks for room.
+    pub min: u64,
+    node: NodeRig,
+    volume: Arc<Volume>,
+}
+
+impl NodeSpace {
+    /// A put directory on the volume of a [`Node::at_its_floor`].
+    pub(in crate::server::treefs) async fn at_its_floor(name: &str) -> Self {
+        let Node {
+            node,
+            volume,
+            store,
+            floor,
+        } = Node::at_its_floor(name).await;
+        let clock = Arc::new(crate::TestClock::new());
+        clock.set(START_MS);
+        let puts = Arc::new(InProcess::new(
+            (node.cache.clone(), None),
+            tokio::runtime::Handle::current(),
+            DEADLINE,
+            Arc::new(|_| {}),
+        ));
+        let uploader = Uploader::new(puts, DEADLINE, clock.clone(), Arc::new(|_| {}));
+        let space = PutSpace::new(store, uploader, (OWNER, 1), DEADLINE, clock);
+        Self {
+            space: Arc::new(space),
+            min: floor - 1_000,
+            node,
+            volume,
+        }
+    }
+
+    /// The bytes and the count of the objects the cache holds.
+    pub(in crate::server::treefs) fn held(&self) -> (u64, usize) {
+        self.node.cache.held()
+    }
+
+    /// The free bytes of the volume now.
+    pub(in crate::server::treefs) fn free(&self) -> u64 {
+        self.volume.free()
+    }
+
+    /// Makes the next write of a staged file find the volume full (`ENOSPC`) once.
+    pub(in crate::server::treefs) fn fill_for_the_next_write(&self) {
+        locked(&self.space.store().failing_writes).push(Errno::NOSPC);
     }
 }
 

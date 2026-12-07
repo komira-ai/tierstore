@@ -85,7 +85,7 @@ mod names_tests;
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
-mod room_tests;
+pub(in crate::server::treefs) mod room_tests;
 #[cfg(test)]
 mod store_bounds_tests;
 #[cfg(test)]
