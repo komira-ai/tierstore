@@ -2,10 +2,11 @@
 
 use std::path::Path;
 
+use super::disk::ROOMY;
 use super::index::Index;
 use super::layout::{self, Origin, Sidecar, data_path, is_digest, meta_path, name_of, stage_dir};
 use super::metrics::read;
-use super::testing::{FakeDisk, Quirk, ROOMY, Rig, digest, pattern};
+use super::testing::{FakeDisk, Quirk, Rig, digest, pattern};
 use super::{CacheConfig, Disk, LocalCache, Space, SystemDisk};
 use crate::{Backend, Op};
 use std::sync::atomic::Ordering;

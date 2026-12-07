@@ -23,6 +23,7 @@ use crate::{
     PartBody, PutAnswer, PutClaim, ReadBody, TestClock, UploadedPart, UploadsAfter,
 };
 
+use super::disk::ROOMY;
 use super::layout::{data_path, name_of};
 use super::{CacheConfig, Disk, LocalCache, Space, SystemDisk};
 
@@ -580,17 +581,7 @@ pub(in crate::server) enum Quirk {
     SpaceFails,
 }
 
-/// The space a [`FakeDisk`] reports where the test set none: a file system of 1 TiB, all of it
-/// free, whatever the machine the test runs on has. So no fill, keep or eviction pass of a test
-/// depends on the free space of the runner: a runner under the cache's `free_floor` (10 percent
-/// free) would have every fill skipped.
-pub(in crate::server) const ROOMY: Space = Space {
-    total: 1 << 40,
-    free: 1 << 40,
-};
-
-/// The file system of the machine, with the answers a test changes; its space is [`ROOMY`]
-/// unless a test sets one.
+/// The file system of the machine, with the answers a test changes; its space is [`ROOMY`].
 pub(in crate::server) struct FakeDisk {
     pub(in crate::server) quirk: Mutex<Quirk>,
     /// The space `space` reports, if a test sets one ([`ROOMY`] otherwise).
