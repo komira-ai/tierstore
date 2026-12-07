@@ -6,8 +6,8 @@
 //! answers the lookup of `put` in the root).
 //!
 //! The mount (`docs/design/virtual-build-fs.md` section 6.3; `serving.rs`): `default_permissions`
-//! (the kernel checks the modes, which the core reports), `allow_other` where the settings say
-//! (jobs run as other users), and the INIT terms of `tsfuse`'s put mount, among them
+//! (the kernel checks the modes, which the core reports), `allow_other` where the jobs run as a
+//! user other than the node's own (`fs.owner`), and the INIT terms of `tsfuse`'s put mount, among them
 //! `FUSE_CACHE_SYMLINKS`, `FUSE_PARALLEL_DIROPS`, `FUSE_DO_READDIRPLUS` and `FUSE_HAS_RESEND`
 //! (so that a process that takes the connection over can have the requests the one before read
 //! and did not answer sent again, `launch.rs`), and `max_background` 1024.

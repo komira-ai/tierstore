@@ -169,8 +169,9 @@ pub(in crate::server) struct FsSettings {
     pub tree_list_ram_bytes: u64,
     /// The buffers of the pool the FUSE front's READs of cache files take (`fs.read_buffers`).
     pub read_buffers: usize,
-    /// Whether users other than the one who mounts may use the mount: always, but in the tests,
-    /// where the mounting user is not root and `fusermount3` allows it only by `/etc/fuse.conf`.
+    /// Whether users other than the one who mounts may use the mount where the jobs run as
+    /// another user (`serving::lets_others_in`): always, but in the tests, where the mounting user
+    /// is not root and `fusermount3` allows it only by `/etc/fuse.conf`.
     pub allow_other: bool,
     /// The settings of the NFS frontend.
     pub nfs: NfsSettings,

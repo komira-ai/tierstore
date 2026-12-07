@@ -667,7 +667,7 @@ cache  = true
 
 The keys `passthrough` and `max_backing_ids` of the `[fs]` table of releases up to tierstore 0.3.121 were removed with passthrough: an `fs` entry that has them is refused, naming the key.
 
-The mount is made with `allow_other` and `default_permissions` (the kernel checks the modes, which are 0644, 0755 for an executable file or a directory, and 0777 for a link), `max_background` 1024, no passthrough (so a stack depth of 0, on which a job's overlay stacks), and, where the kernel offers them, `FUSE_CACHE_SYMLINKS`, `FUSE_PARALLEL_DIROPS`, `FUSE_DO_READDIRPLUS` and `FUSE_READDIRPLUS_AUTO`.
+The mount is made with `allow_other` (unless `fs.owner` is the user the node runs as: then the jobs run as the node's own user, the one user of its mount, and a node that is not root mounts through `fusermount3` without needing `user_allow_other` in `/etc/fuse.conf`) and `default_permissions` (the kernel checks the modes, which are 0644, 0755 for an executable file or a directory, and 0777 for a link), `max_background` 1024, no passthrough (so a stack depth of 0, on which a job's overlay stacks), and, where the kernel offers them, `FUSE_CACHE_SYMLINKS`, `FUSE_PARALLEL_DIROPS`, `FUSE_DO_READDIRPLUS` and `FUSE_READDIRPLUS_AUTO`.
 
 ## `params.upstream`
 
