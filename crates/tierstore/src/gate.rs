@@ -10,7 +10,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     Backend, BodyDigests, ByteRange, Error, ListCursor, Listed, ListedPage, Meta, Op, OpenUpload,
-    PartBody, PutAnswer, PutClaim, PutKind, ReadBody, UploadedPart, UploadsAfter,
+    PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Stub, UploadedPart, UploadsAfter,
 };
 
 /// Where in a call a [`Gate`] parks it.
@@ -321,6 +321,23 @@ impl Backend for GateBackend {
 
     async fn delete(&self, key: &str) -> Result<(), Error> {
         self.through(Op::Delete, key, self.inner.delete(key)).await
+    }
+
+    /// A stub on a tag is a call of kind [`Op::PutIfMatch`], a create-only one of kind
+    /// [`Op::Put`].
+    async fn put_stub(
+        &self,
+        key: &str,
+        stub: &Stub,
+        if_match: Option<&str>,
+    ) -> Result<String, Error> {
+        let op = if if_match.is_some() {
+            Op::PutIfMatch
+        } else {
+            Op::Put
+        };
+        let call = self.inner.put_stub(key, stub, if_match);
+        self.through(op, key, call).await
     }
 
     async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), Error> {

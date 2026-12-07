@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::journal::LEASE_KEY;
-use crate::{LeaderLease, Phase as GatePhase};
+use crate::{LeaderLease, Phase as GatePhase, Stub};
 
 /// Thirty bytes made of `fill`.
 fn thirty(fill: &str) -> Bytes {
@@ -69,6 +69,66 @@ async fn a_step_under_active_marks_evicts_the_oldest_objects_down_to_the_low_wat
     assert_eq!(rig.usage().await.hot_bytes, 60);
     let step = leader.step().await;
     assert_eq!(step, report(0, 0));
+}
+
+/// Asserts that over a hot tier of stubs the step evicts as it does over a delete, to a stub: the
+/// oldest object of thirty bytes is a zero-byte stub that names its tag, its bytes stay in cold,
+/// no marker is left, the usage published is the sixty bytes that remain, and the next step finds
+/// nothing to evict (the stub frees nothing and is no candidate).
+#[tokio::test]
+async fn a_step_over_a_hot_tier_of_stubs_evicts_the_oldest_object_to_a_stub() {
+    let rig = Rig::stubbing();
+    rig.activate().await;
+    crowded(&rig, &["a", "b", "c"]).await;
+    let before = rig.hot.head("a").await.unwrap();
+    let mut leader = rig.leader_with("r1", tight);
+    assert_eq!(leader.step().await, evicting(1, 1, 0));
+    let left = rig.hot.head("a").await.unwrap();
+    assert_eq!(left.size, 0);
+    assert_eq!(
+        left.stub,
+        Some(Stub::of(&before.tag, before.write_token.as_deref()))
+    );
+    assert!(rig.hot_body("b").await.is_some());
+    assert!(rig.hot_body("c").await.is_some());
+    assert_eq!(rig.cold_body("a").await, Some(thirty("a")));
+    assert_eq!(rig.shape("a").await, None);
+    assert_eq!(rig.usage().await.hot_bytes, 60);
+    assert_eq!(rig.hot_calls.calls_on(Op::DeleteIfMatch, "a"), 0);
+    assert_eq!(rig.hot_calls.calls_on(Op::PutIfMatch, "a"), 1);
+    let heads = rig.hot_calls.calls_on(Op::Head, "a");
+    assert_eq!(leader.step().await, report(0, 0));
+    assert_eq!(rig.hot_calls.calls_on(Op::Head, "a"), heads);
+}
+
+/// Asserts that a zero-byte object is never a candidate of the eviction, though it is the oldest of
+/// the hot tier: with a stub and an empty object older than three objects of thirty bytes, the
+/// step evicts the oldest of the three, sends the zero-byte objects no request, and the figure it
+/// publishes counts them as no byte.
+#[tokio::test]
+async fn a_zero_byte_object_is_never_a_candidate_of_the_eviction() {
+    let rig = Rig::new();
+    rig.activate().await;
+    let stub = Stub::of("evicted-tag", None);
+    rig.hot.put_stub("a-stub", &stub, None).await.unwrap();
+    rig.hot.put("a-empty", bytes("")).await.unwrap();
+    rig.clock.advance(1000);
+    for key in ["b", "c", "d"] {
+        rig.hot.put(key, thirty(key)).await.unwrap();
+        rig.cold.put(key, thirty(key)).await.unwrap();
+        rig.clock.advance(1000);
+    }
+    let mut leader = rig.leader_with("r1", tight);
+
+    assert_eq!(leader.step().await, evicting(1, 1, 0));
+    assert!(rig.hot_body("b").await.is_none());
+    assert!(rig.hot_body("c").await.is_some());
+    assert!(rig.hot_body("d").await.is_some());
+    assert!(rig.hot.head("a-stub").await.unwrap().stub.is_some());
+    assert!(rig.hot_body("a-empty").await.is_some());
+    assert_eq!(rig.hot_calls.calls_on(Op::Head, "a-stub"), 0);
+    assert_eq!(rig.hot_calls.calls_on(Op::Head, "a-empty"), 0);
+    assert_eq!(rig.usage().await.hot_bytes, 60);
 }
 
 /// Asserts that the eviction leaves a key that has a marker of a live owner (nothing is destroyed

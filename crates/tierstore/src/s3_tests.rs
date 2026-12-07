@@ -195,3 +195,55 @@ fn a_backend_gives_the_caps_of_its_clients_answers() {
     );
     assert_eq!(short.answers_refused, [0; 7]);
 }
+
+/// A backend over the loopback S3 service (which a backend always takes for one with conditional
+/// puts).
+async fn over_fake() -> (objstore_s3::s3::fake::FakeS3, S3Backend) {
+    let s3 = objstore_s3::s3::fake::FakeS3::start().await;
+    let backend = S3Backend::new(s3.config(Capabilities::default())).unwrap();
+    (s3, backend)
+}
+
+/// Asserts that a create-only stub is written as an object of no bytes whose HEAD gives the stub
+/// as it was encoded, and the tag the call gave (without quotes); that a second one is refused
+/// as `AlreadyExists`; and that the HEAD of a plain object gives no stub.
+#[tokio::test]
+async fn a_create_only_stub_is_an_empty_object_whose_head_gives_the_stub() {
+    let (_s3, backend) = over_fake().await;
+    let stub = Stub::of("evicted", Some("tok"));
+    let tag = backend.put_stub("k", &stub, None).await.unwrap();
+    assert!(!tag.contains('"'), "{tag}");
+    let head = backend.head("k").await.unwrap();
+    assert_eq!((head.size, head.tag), (0, tag));
+    assert_eq!(head.stub, Some(stub.clone()));
+
+    let again = backend.put_stub("k", &Stub::of("other", None), None).await;
+    assert_eq!(again, Err(Error::AlreadyExists("k".to_owned())));
+    assert_eq!(backend.head("k").await.unwrap().stub, Some(stub));
+
+    backend.put("plain", Bytes::from("v")).await.unwrap();
+    assert_eq!(backend.head("plain").await.unwrap().stub, None);
+}
+
+/// Asserts that a stub on a tag (the unquoted tag a HEAD gives, sent quoted) replaces the object
+/// with that tag; that another tag is `PreconditionFailed` and leaves the object; and that an
+/// absent key is `NotFound`.
+#[tokio::test]
+async fn a_stub_on_a_tag_replaces_only_the_object_with_that_tag() {
+    let (_s3, backend) = over_fake().await;
+    backend.put("k", Bytes::from("real")).await.unwrap();
+    let old = backend.head("k").await.unwrap().tag;
+    let stub = Stub::of(&old, None);
+
+    let wrong = backend.put_stub("k", &stub, Some("not-the-tag")).await;
+    assert_eq!(wrong, Err(Error::PreconditionFailed("k".to_owned())));
+    assert_eq!(backend.get("k", None).await.unwrap(), Bytes::from("real"));
+
+    let tag = backend.put_stub("k", &stub, Some(&old)).await.unwrap();
+    let head = backend.head("k").await.unwrap();
+    assert_eq!((head.size, head.tag), (0, tag));
+    assert_eq!(head.stub, Some(stub.clone()));
+
+    let absent = backend.put_stub("none", &stub, Some(&old)).await;
+    assert_eq!(absent, Err(Error::NotFound("none".to_owned())));
+}

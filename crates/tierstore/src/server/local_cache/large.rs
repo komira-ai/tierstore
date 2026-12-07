@@ -481,6 +481,7 @@ impl Known {
             tag: self.tag.clone(),
             modified: self.modified,
             write_token: None,
+            stub: None,
         }
     }
 }

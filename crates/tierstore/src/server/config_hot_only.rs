@@ -69,6 +69,10 @@ pub(super) fn refuse_hot_keys(cold: &TierTable) -> Result<(), ConfigError> {
         ("want_retry", cold.want_retry.is_some()),
         ("want_recent_limit", cold.want_recent_limit.is_some()),
         ("copy_back_max_bytes", cold.copy_back_max_bytes.is_some()),
+        (
+            "create_head_min_bytes",
+            cold.create_head_min_bytes.is_some(),
+        ),
         ("deadline_margin", cold.deadline_margin.is_some()),
         ("reconcile_interval", cold.reconcile_interval.is_some()),
         (

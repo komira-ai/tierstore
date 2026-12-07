@@ -366,6 +366,12 @@ impl EntryReconciler {
                 }
                 self.tally.listed(&object.key, object.size, object.modified);
                 scan.bytes = scan.bytes.saturating_add(object.size);
+                if object.size == 0 {
+                    // A stub (or an empty object) frees nothing: it is no candidate, so that the
+                    // stubs of evicted keys, the oldest objects of the hot tier, never crowd out
+                    // the objects an eviction frees bytes of.
+                    continue;
+                }
                 scan.oldest
                     .push((object.modified, object.key.clone(), object.size));
                 if scan.oldest.len() > limit {

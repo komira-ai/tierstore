@@ -3,6 +3,7 @@
 //! copy over a cold object that a delete had left behind. The monotonic clock is moved by hand.
 
 use super::*;
+use crate::Stub;
 
 const HOLD: Duration = Duration::from_secs(120);
 
@@ -419,4 +420,129 @@ async fn a_clear_after_the_hold_that_races_a_write_to_the_marker_loses() {
     gate.release();
     assert_eq!(step.await, report(0, 1));
     assert_eq!(rig.shape("k").await, Some((MarkerState::Dirty, true, true)));
+}
+
+/// Puts the stub of an evicted object at `k` in the hot tier, and the object a delete left behind
+/// at `k` in the cold tier, under a `gone` marker, with a leader `r1` over the rig.
+async fn deleted_over_a_stub(rig: &Rig) {
+    rig.activate().await;
+    rig.hot
+        .put_stub("k", &Stub::of("evicted-tag", None), None)
+        .await
+        .unwrap();
+    rig.cold.put("k", bytes("deleted")).await.unwrap();
+    rig.plant(gone("k")).await;
+}
+
+/// Asserts that a `gone` marker over a stub takes the stub for no hot object: the stub is deleted
+/// on its tag first (it would refuse every create-only put of the key with no cold copy behind
+/// it), then the cold object is deleted and the marker held, and cleared once the hold has run out.
+#[tokio::test]
+async fn a_gone_marker_over_a_stub_deletes_the_stub_then_the_cold_object_and_holds() {
+    let rig = Rig::new();
+    deleted_over_a_stub(&rig).await;
+    let mut leader = rig.leader("r1");
+
+    assert_eq!(leader.step().await, report(1, 0));
+    assert!(rig.hot.head("k").await.is_err());
+    assert!(rig.cold_body("k").await.is_none());
+    assert_eq!(rig.hot_calls.calls_on(Op::DeleteIfMatch, "k"), 1);
+    assert_eq!(rig.cold_calls.calls(Op::Delete), 1);
+    assert_eq!(rig.cold_calls.calls(Op::Put), 0);
+    assert_eq!(rig.shape("k").await, Some((MarkerState::Dirty, true, true)));
+
+    rig.pass(HOLD);
+    assert_eq!(leader.step().await, report(1, 0));
+    assert_eq!(rig.shape("k").await, None);
+    assert_eq!(rig.hot_calls.calls_on(Op::DeleteIfMatch, "k"), 1);
+}
+
+/// Asserts that a stub replaced by a put between the copier's HEAD and its delete (the delete on
+/// the stub's tag is answered 412) is left as that put wrote it: the key is given up for the pass
+/// (counted pinned), the cold object is not deleted and the marker is as it was.
+#[tokio::test]
+async fn a_stub_that_a_put_replaced_is_left_and_the_key_is_given_up_for_the_pass() {
+    let rig = Rig::new();
+    deleted_over_a_stub(&rig).await;
+    let gated = Arc::new(GateBackend::new(rig.hot_calls.clone()));
+    let mut leader = rig.leader_over(gated.clone(), rig.cold_calls.clone(), "r1");
+    let gate = gated.gate(Op::DeleteIfMatch, "k", Phase::Pre);
+    let mut step = Box::pin(leader.step());
+    park(&mut step, &gate).await;
+    rig.hot.delete("k").await.unwrap();
+    rig.hot.put("k", bytes("newer")).await.unwrap();
+    gate.release();
+
+    assert_eq!(step.await, report(0, 1));
+    assert_eq!(rig.hot_body("k").await, Some(bytes("newer")));
+    assert_eq!(rig.cold_body("k").await, Some(bytes("deleted")));
+    assert_eq!(rig.cold_calls.calls(Op::Delete), 0);
+    assert_eq!(rig.shape("k").await, Some((MarkerState::Dirty, true, true)));
+}
+
+/// Asserts that a stub that is gone when the copier deletes it (the delete finds no object) is as
+/// good as deleted: the cold object is deleted and the marker held, as with no stub at all.
+#[tokio::test]
+async fn a_stub_that_is_gone_when_the_copier_deletes_it_does_not_stop_the_tombstone() {
+    let rig = Rig::new();
+    deleted_over_a_stub(&rig).await;
+    let mut leader = rig.leader("r1");
+    rig.hot_calls
+        .fail_next_on(Op::DeleteIfMatch, "k", Error::NotFound("k".to_owned()));
+
+    assert_eq!(leader.step().await, report(1, 0));
+    assert!(rig.cold_body("k").await.is_none());
+    assert_eq!(rig.shape("k").await, Some((MarkerState::Dirty, true, true)));
+}
+
+/// Asserts that any other failure of the delete of the stub is the failure of the key for the
+/// pass: it is reported, the cold object is not deleted and the marker stays as it was.
+#[tokio::test]
+async fn a_failed_delete_of_the_stub_fails_the_key_and_deletes_nothing_in_cold() {
+    let rig = Rig::new();
+    deleted_over_a_stub(&rig).await;
+    let mut leader = rig.leader("r1");
+    let refused = Error::Reserved("k".to_owned());
+    rig.hot_calls
+        .fail_next_on(Op::DeleteIfMatch, "k", refused.clone());
+
+    let step = leader.step().await;
+    assert_eq!(step.failed, vec![refused]);
+    assert_eq!(step.changed, 0);
+    assert_eq!(rig.cold_body("k").await, Some(bytes("deleted")));
+    assert_eq!(rig.cold_calls.calls(Op::Delete), 0);
+    assert!(rig.hot.head("k").await.unwrap().stub.is_some());
+    assert_eq!(rig.shape("k").await, Some((MarkerState::Dirty, true, true)));
+}
+
+/// Asserts that a marker that is not `gone`, over a stub, is an orphan as it is over no object: it
+/// is left for `orphan_after`, then cleared, and the stub is not deleted (the cold copy it stands
+/// for is the truth) and cold is not touched.
+#[tokio::test]
+async fn a_marker_that_is_not_gone_over_a_stub_is_an_orphan_and_the_stub_stays() {
+    let rig = Rig::new();
+    rig.activate().await;
+    rig.hot
+        .put_stub("k", &Stub::of("evicted-tag", None), None)
+        .await
+        .unwrap();
+    rig.cold.put("k", bytes("older")).await.unwrap();
+    rig.plant(dirty("k")).await;
+    let mut leader = rig.leader("r1");
+
+    assert_eq!(leader.step().await, report(0, 1));
+    assert_eq!(
+        rig.shape("k").await,
+        Some((MarkerState::Dirty, false, true))
+    );
+    rig.pass(HOLD);
+    assert_eq!(leader.step().await, report(1, 0));
+    assert_eq!(rig.shape("k").await, None);
+    assert!(rig.hot.head("k").await.unwrap().stub.is_some());
+    assert_eq!(rig.hot_calls.calls_on(Op::DeleteIfMatch, "k"), 0);
+    assert_eq!(rig.cold_body("k").await, Some(bytes("older")));
+    assert_eq!(
+        rig.cold_calls.calls(Op::Delete) + rig.cold_calls.calls(Op::Put),
+        0
+    );
 }

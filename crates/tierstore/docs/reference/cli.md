@@ -252,6 +252,84 @@ The configuration file of the cache node, whose `[local_cache]` names the direct
 
 Remove the files; without it the verb says what it would remove and writes nothing
 
+## tierstore stub-backfill
+
+Give every key held only in the cold tier its stub in the hot tier, so that a create-only put of it is refused by the hot store's own write
+
+```text
+Usage: tierstore stub-backfill [OPTIONS] --hot <HOT> --cold <COLD>
+```
+
+### `--hot <HOT>`
+
+Required.
+
+The hot tier: `memory`, `dir:<path>` or `s3:<bucket>`
+
+### `--hot-endpoint <HOT_ENDPOINT>`
+
+The endpoint of the hot tier when it is `s3:<bucket>`
+
+### `--hot-region <HOT_REGION>`
+
+The signing region of the hot tier when it is `s3:<bucket>`
+
+### `--hot-credentials-file <HOT_CREDENTIALS_FILE>`
+
+The file that holds the access key of the hot tier when it is `s3:<bucket>`
+
+### `--hot-credential-source <HOT_CREDENTIAL_SOURCE>`
+
+One of `file`, `auto`, `environment`, `profile`, `web-identity`, `container`, `instance-metadata`.
+
+Where the credentials of an `s3:<bucket>` hot tier come from: `file` (the default, the key of `--hot-credentials-file`), or a source of AWS credentials: `auto`, `environment`, `profile`, `web-identity`, `container` or `instance-metadata`
+
+### `--hot-credential-profile <HOT_CREDENTIAL_PROFILE>`
+
+The profile of the shared AWS files, in place of the one `AWS_PROFILE` names, for `--hot-credential-source profile` or `auto`
+
+### `--s3-request-timeout <S3_REQUEST_TIMEOUT>`
+
+Default `60s`.
+
+The limit on a request to an `s3:<bucket>` tier: a number and `ms`, `s`, `m` or `h`
+
+### `--marks-bucket <NAME>`
+
+The marks bucket of the hot store, `hot_store.marks_bucket`, for an `s3:<bucket>` hot tier: `<hot bucket>-marks` unless named
+
+### `--cold <COLD>`
+
+Required.
+
+The cold tier: `memory`, `dir:<path>` or `s3:<bucket>`
+
+### `--cold-endpoint <COLD_ENDPOINT>`
+
+The endpoint of the cold tier when it is `s3:<bucket>`
+
+### `--cold-region <COLD_REGION>`
+
+The signing region of the cold tier when it is `s3:<bucket>`
+
+### `--cold-credentials-file <COLD_CREDENTIALS_FILE>`
+
+The file that holds the access key of the cold tier when it is `s3:<bucket>`
+
+### `--cold-credential-source <COLD_CREDENTIAL_SOURCE>`
+
+One of `file`, `auto`, `environment`, `profile`, `web-identity`, `container`, `instance-metadata`.
+
+Where the credentials of an `s3:<bucket>` cold tier come from: `file` (the default, the key of `--cold-credentials-file`), or a source of AWS credentials: `auto`, `environment`, `profile`, `web-identity`, `container` or `instance-metadata`
+
+### `--cold-credential-profile <COLD_CREDENTIAL_PROFILE>`
+
+The profile of the shared AWS files, in place of the one `AWS_PROFILE` names, for `--cold-credential-source profile` or `auto`
+
+### `--apply`
+
+Write the stubs; without it the verb says how many keys it would stub and writes nothing
+
 ## tierstore tree
 
 The trees of the node's store: a folder put as a tree, named by its id

@@ -10,7 +10,7 @@ use bytes::Bytes;
 
 use crate::{
     Backend, BodyDigests, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer,
-    PutClaim, PutKind, ReadBody, Span, UploadedPart, UploadsAfter,
+    PutClaim, PutKind, ReadBody, Span, Stub, UploadedPart, UploadsAfter,
 };
 
 /// The kinds of call a [`FaultyBackend`] tells apart.
@@ -467,6 +467,23 @@ impl Backend for FaultyBackend {
     async fn delete(&self, key: &str) -> Result<(), Error> {
         self.enter(Op::Delete, key).await?;
         self.inner.delete(key).await
+    }
+
+    /// A stub on a tag is a call of kind [`Op::PutIfMatch`], and a create-only stub one of kind
+    /// [`Op::Put`], as the writes of bytes are.
+    async fn put_stub(
+        &self,
+        key: &str,
+        stub: &Stub,
+        if_match: Option<&str>,
+    ) -> Result<String, Error> {
+        let op = if if_match.is_some() {
+            Op::PutIfMatch
+        } else {
+            Op::Put
+        };
+        self.enter(op, key).await?;
+        self.inner.put_stub(key, stub, if_match).await
     }
 
     async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), Error> {
