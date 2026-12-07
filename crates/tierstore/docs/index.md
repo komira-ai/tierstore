@@ -17,7 +17,7 @@ Tiers today are directories or S3-compatible stores (MinIO, RustFS, Ceph, AWS S3
 
 The smallest working file has two directories as tiers: a hot one for new objects and a cold one where every object ends up. Save it as `/srv/tierstore/tierstore.toml`:
 
-```toml
+```toml run group=start
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9000"] }
@@ -58,7 +58,7 @@ Each key, in one line:
 
 Every other key keeps its default. Make the directories and the key file, and start tierstore:
 
-```sh
+```sh group=start ignore (needs root to make directories under /srv, and starts the server)
 sudo install -d -o "$USER" /srv/tierstore/hot /srv/tierstore/cold
 printf 'AKIDEXAMPLE\nexample-secret-change-me\n' > /srv/tierstore/access.key
 chmod 0600 /srv/tierstore/access.key
@@ -67,7 +67,7 @@ tierstore --config /srv/tierstore/tierstore.toml
 
 The first start of a new hot tier writes its format object itself, so writes work at once. Then, from another terminal, put an object and get it back with the `aws` CLI:
 
-```sh
+```sh ignore (needs the aws CLI and a running tierstore)
 export AWS_ACCESS_KEY_ID=AKIDEXAMPLE AWS_SECRET_ACCESS_KEY=example-secret-change-me AWS_DEFAULT_REGION=us-east-1
 aws configure set default.s3.addressing_style path
 echo hello > hello.txt

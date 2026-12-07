@@ -22,7 +22,7 @@ Three checks, in this order: the first proves the download is intact, the second
 
 ### Integrity
 
-```sh
+```sh ignore (needs a downloaded release and its SHA256SUMS)
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
@@ -32,7 +32,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 
 This needs a `gh` that has the `gh attestation` command (Ubuntu 24.04's packaged `gh`, 2.46.0, does not: use the check without `gh` there).
 
-```sh
+```sh ignore (needs gh and the network to fetch the attestation)
 gh attestation verify tierstore-<commit>-linux-x86_64.tar.gz --repo komira-ai/tierstore \
   --signer-workflow komira-ai/tierstore/.github/workflows/artifacts.yml \
   --source-ref refs/heads/main --source-digest <commit> --deny-self-hosted-runners
@@ -44,7 +44,7 @@ gh attestation verify tierstore-<commit>-linux-x86_64.tar.gz --repo komira-ai/ti
 
 This needs only cosign, and checks the tarball against its `.sigstore.json` bundle from the same release; it prints `Verified OK`.
 
-```sh
+```sh ignore (needs cosign and a downloaded release with its bundle)
 cosign verify-blob-attestation \
   --bundle <tarball>.sigstore.json \
   --type slsaprovenance1 \
@@ -57,11 +57,11 @@ cosign verify-blob-attestation \
 
 With a `gh` that has `gh attestation` on a host with no network, verify against the bundle and a trusted root fetched beforehand on a host that has one, and copied over with the tarball:
 
-```sh
+```sh ignore (needs gh and the network to fetch the trusted root)
 gh attestation trusted-root > trusted_root.jsonl
 ```
 
-```sh
+```sh ignore (needs gh, a downloaded release, its bundle and a trusted root)
 gh attestation verify <tarball> --repo komira-ai/tierstore \
   --bundle <tarball>.sigstore.json --custom-trusted-root trusted_root.jsonl \
   --signer-workflow komira-ai/tierstore/.github/workflows/artifacts.yml \
@@ -78,14 +78,14 @@ The macOS binary is `tierstore-<commit>-macos-arm64.tar.gz`, built and signed by
 
 Take the tarball, its bundle and `SHA256SUMS` from one release, with `gh` (Homebrew's `gh` has `gh attestation`) or with `curl` from the release page:
 
-```sh
+```sh ignore (downloads a release from GitHub over the network)
 gh release download v<X.Y.Z> --repo komira-ai/tierstore \
   --pattern 'tierstore-*-macos-arm64.tar.gz*' --pattern SHA256SUMS
 ```
 
 Check its digest against `SHA256SUMS` with `shasum`, which every Mac has; it prints `OK`:
 
-```sh
+```sh ignore (needs a downloaded macOS release and its SHA256SUMS)
 grep -- '-macos-arm64\.tar\.gz$' SHA256SUMS | shasum -a 256 -c
 ```
 
@@ -93,7 +93,7 @@ Then check that this repository built and signed it, offline against its bundle:
 
 The binary is not notarized by Apple. It is ad-hoc signed by the linker, as every binary for Apple silicon must be to run. `gh release download` and `curl` save it without the quarantine attribute, so macOS runs it as it runs any program installed from the command line, as a Linux host runs a binary fetched with `curl`; a file saved by a web browser carries the attribute, and macOS then refuses to open it because it is not notarized. Take it with `gh` or `curl`. Its authenticity is what the checks above prove, not an Apple signature.
 
-```sh
+```sh ignore (needs a downloaded macOS release)
 tar -xzf tierstore-<commit>-macos-arm64.tar.gz tierstore
 ./tierstore --version
 ```
@@ -104,7 +104,7 @@ On a Mac this is the last step of this page: the sections after it (the placemen
 
 The tarball holds one member, the binary under its own name.
 
-```sh
+```sh ignore (installs into /usr/libexec as root)
 tar -xzf tierstore-<commit>-linux-x86_64.tar.gz tierstore
 install -d -m 0755 /usr/libexec/tierstore
 install -m 0755 -o root -g root tierstore /usr/libexec/tierstore/tierstore
@@ -114,7 +114,7 @@ install -m 0755 -o root -g root tierstore /usr/libexec/tierstore/tierstore
 
 The example unit runs as a `tierstore` account with no login and no home. The sysusers entry, the unit and the example configuration file are in `packaging` of the repository.
 
-```sh
+```sh ignore (installs the account and the unit as root under systemd)
 install -m 0644 tierstore.conf /etc/sysusers.d/tierstore.conf
 systemd-sysusers /etc/sysusers.d/tierstore.conf
 install -d -m 0750 -o root -g tierstore /etc/tierstore
@@ -125,7 +125,7 @@ systemctl daemon-reload
 
 `/etc/tierstore` holds the key files and the configuration file. If a tier is a directory (`kind = "dir"`), create it, give it to the `tierstore` account, and add its path to `ReadWritePaths=` in the unit: the unit runs with `ProtectSystem=strict`, so the process cannot write anywhere else. Put the hot tier's directory on the SSD and the cold tier's on the spinning disks.
 
-```sh
+```sh ignore (makes the tier directories as root for the service account)
 install -d -m 0700 -o tierstore -g tierstore /srv/tierstore/hot
 install -d -m 0700 -o tierstore -g tierstore /srv/tierstore/cold
 ```
@@ -140,7 +140,7 @@ The values in the example file are examples: `192.0.2.10` is a documentation add
 
 The unit has no `[Install]` section, so installing it starts nothing and `systemctl enable` has nothing to link; it is also skipped while `/etc/tierstore/access.key` does not exist. If systemd already loaded the unit (the `daemon-reload` above does that), it keeps that copy until the next `daemon-reload` and warns that the unit changed on disk, so run it again after the edit to make the edit take effect. Start it by hand once the files are in place:
 
-```sh
+```sh ignore (starts the service under systemd as root)
 systemctl daemon-reload
 systemctl start tierstore
 ```
@@ -181,7 +181,7 @@ The tarball above is the base: the other ways install the same release. None of 
 
 `curl -fsSL https://tierstore.dev/install.sh | sh` reads the newest release from the copy of the release files on tierstore.dev (below), downloads the tarball of the machine and `SHA256SUMS`, refuses unless the SHA-256 matches, and places `tierstore` in `~/.local/bin`. It starts nothing. `~/.local/bin` is on the `PATH` of many but not all hosts; the version check below names the file so that it works either way.
 
-```sh
+```sh ignore (downloads and runs the installer over the network)
 curl -fsSL https://tierstore.dev/install.sh | sh
 ~/.local/bin/tierstore --version
 ```
@@ -190,7 +190,7 @@ curl -fsSL https://tierstore.dev/install.sh | sh
 
 A formula in the tap `komira-ai/tap`, for macOS on Apple silicon and for Linux. Homebrew places `tierstore` on the `PATH`:
 
-```sh
+```sh ignore (needs Homebrew and the network)
 brew install komira-ai/tap/tierstore
 tierstore --version
 ```
@@ -199,12 +199,12 @@ tierstore --version
 
 For Debian 10 and newer and Ubuntu 20.04 and newer. The package `tierstore` is in the repository `packages.komira.ai`, shared with other Komira tools. Fetch the repository's key over HTTPS into `/usr/share/keyrings`, then write a deb822 source that trusts that file for this source only:
 
-```sh
+```sh ignore (fetches the key of the package repository as root over the network)
 sudo install -d -m 0755 /usr/share/keyrings
 sudo curl -fsSL https://packages.komira.ai/apt/komira-archive-keyring.gpg -o /usr/share/keyrings/komira-archive-keyring.gpg
 ```
 
-```sh
+```sh ignore (adds the package repository and installs as root over the network)
 sudo tee /etc/apt/sources.list.d/komira.sources >/dev/null <<'EOF'
 Types: deb
 URIs: https://packages.komira.ai/apt
@@ -223,7 +223,7 @@ apt checks the package against the key named in `Signed-By`. The first fetch of 
 
 For AlmaLinux, Rocky Linux and RHEL 8 and newer, Fedora and Amazon Linux 2023. The repository file names the repository's key; dnf checks the signature of the repository's metadata and of the package against it:
 
-```sh
+```sh ignore (adds the package repository and installs as root over the network)
 sudo curl -fsSLo /etc/yum.repos.d/komira.repo https://packages.komira.ai/rpm/komira.repo
 sudo dnf install tierstore
 /usr/libexec/tierstore/tierstore --version
@@ -243,7 +243,7 @@ The package places no file in `/etc`: there is no conffile, and an upgrade or a 
 
 A host without the update hook starts an instance by hand. Write `/etc/tierstore/config.toml` (start from the example) and the key files, then:
 
-```sh
+```sh ignore (starts the service under systemd as root)
 sudo install -d -m 0700 -o tierstore -g tierstore /var/lib/tierstore   # systemd makes it at start if you skip this
 sudo systemctl enable tierstore@a
 sudo systemctl start tierstore@a
