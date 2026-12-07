@@ -17,7 +17,7 @@ use objstore_s3::{
 use tierstore_testkit::dir::TestDir;
 use tokio::sync::Barrier;
 
-use super::{BUDGET, Done, Expiry, PutError, PutStore, Sender, Source, again, root_expiry};
+use super::{BUDGET, Done, Expiry, PutError, Sender, Source, TreeStore, again, root_expiry};
 use crate::{
     ContentAddressed, ContentHash, FolderTree, Sleeper, TestClock, TreeDigest, tree_from_folder,
 };
@@ -108,7 +108,7 @@ impl Fake {
 }
 
 #[async_trait]
-impl PutStore for Fake {
+impl TreeStore for Fake {
     async fn length(&self, key: &ObjectKey) -> Result<Option<u64>, ObjectStoreError> {
         if let Some(refusal) = self.refused(Call::Head, key.as_str()) {
             return Err(refusal);
@@ -206,6 +206,10 @@ impl PutStore for Fake {
             .push((Call::List, prefix.as_str().to_owned(), 200));
         Ok(ListPage { objects, next })
     }
+
+    async fn read(&self, key: &ObjectKey) -> Result<Option<Bytes>, ObjectStoreError> {
+        Ok(self.script().objects.get(key.as_str()).cloned())
+    }
 }
 
 /// A sleeper that moves the clock by each wait it is asked for, and keeps the waits.
@@ -274,6 +278,7 @@ async fn put(
         clock,
         sleeper: &waits,
         folder: &folder,
+        lock: None,
     };
     let done = sender.put(root, tree, ttl).await;
     (done, waits.waits.into_inner().unwrap())
