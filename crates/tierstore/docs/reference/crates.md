@@ -17,6 +17,7 @@ tierstore_budget["tierstore-budget"]
 tierstore_docgen["tierstore-docgen"]
 tierstore_entry["tierstore-entry"]
 tierstore_evict["tierstore-evict"]
+tierstore_examples["tierstore-examples"]
 tierstore_fetch["tierstore-fetch"]
 tierstore_fetch_api["tierstore-fetch-api"]
 tierstore_format["tierstore-format"]
@@ -71,6 +72,7 @@ tierstore_entry --> tierstore_fetch_api
 tierstore_entry --> tierstore_journal
 tierstore_evict --> tierstore_fetch_api
 tierstore_evict --> tierstore_metrics
+tierstore_examples --> objstore_s3
 tierstore_fetch --> tierstore_fetch_api
 tierstore_fetch --> tierstore_format
 tierstore_fetch --> tierstore_metrics
@@ -153,7 +155,7 @@ A library in `crates/objstore-s3`.
 
 - Depends on: none
 - Its tests also depend on: `tierstore-testkit`
-- Used by: `objstore-conformance`, `tierstore`, `tierstore-blackbox`, `tierstore-measure`
+- Used by: `objstore-conformance`, `tierstore`, `tierstore-blackbox`, `tierstore-examples`, `tierstore-measure`
 
 ## tierstore
 
@@ -162,7 +164,7 @@ A hot/cold object store over S3-compatible backends.
 A library and binary in `crates/tierstore`.
 
 - Depends on: `objstore-s3`, `tierstore-budget`, `tierstore-entry`, `tierstore-evict`, `tierstore-fetch`, `tierstore-fetch-api`, `tierstore-format`, `tierstore-hashpool`, `tierstore-journal`, `tierstore-list`, `tierstore-metrics`, `tierstore-mount-client`, `tierstore-mount-server`, `tierstore-plan`, `tierstore-tree`, `tierstore-trees-api`, `tsfuse`
-- Its tests also depend on: `objstore-conformance`, `tierstore-testkit`
+- Its tests also depend on: `objstore-conformance`, `tierstore-examples`, `tierstore-testkit`
 - Used by: `tierstore-blackbox`, `tierstore-docgen`, `tierstore-node`
 
 ## tierstore-blackbox
@@ -214,6 +216,16 @@ A library in `crates/tierstore-evict`.
 - Depends on: `tierstore-fetch-api`, `tierstore-metrics`
 - Its tests also depend on: `tierstore-entry`, `tierstore-journal`, `tierstore-testkit`
 - Used by: `tierstore`
+
+## tierstore-examples
+
+The runner of `examples/`: each example is another project's S3 client (a compiler cache, a query engine, ...) pointed at tierstore, with the exact results it must give.
+
+A library and binary in `crates/tierstore-examples`.
+
+- Depends on: `objstore-s3`
+- Its tests also depend on: `tierstore-testkit`
+- Used by: none
 
 ## tierstore-fetch
 
