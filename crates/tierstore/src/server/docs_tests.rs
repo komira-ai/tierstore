@@ -7,7 +7,9 @@
 //! on Linux and be refused for the put directory elsewhere: see `docs_linux_only.rs`), a metric
 //! name must occur in the source, and a block marked `message` must quote text that the source
 //! holds. The other way round, every flag of the binary and every key of the table must be named
-//! by some page. A command a page names must be a verb of the binary (`docs_commands.rs`).
+//! by some page. A command a page names must be a verb of the binary (`docs_commands.rs`), and the
+//! files, functions and protocol declarations of the pages that describe the code itself must be
+//! in the repository (`docs_claims_tests.rs`).
 //!
 //! A section titled exactly `Not in a release yet` (a heading of any level; it runs to the next
 //! heading of the same or a higher level) is skipped by the exists-in-code checks: it is where a
@@ -37,6 +39,8 @@ use super::treefs::FsTable;
 use keys::FLAGLESS_KEYS;
 use linux_only::{LINUX_ONLY, judged};
 
+#[path = "docs_claims_tests.rs"]
+mod claims;
 #[path = "docs_commands.rs"]
 mod commands;
 #[path = "docs_keys_testing.rs"]

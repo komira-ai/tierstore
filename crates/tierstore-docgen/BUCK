@@ -1,11 +1,10 @@
 load("//:buildrules.bzl", "cargo_package")
 
-# What this package reads beyond src/ and tests/, which a Buck2 action sees only when declared: the
-# tests make the pages of crates/tierstore/docs/reference again and compare them with the checked-in
-# ones, so they read every member's manifest and source (the crate graph, the crate roots' doc
-# comments, the code the pages cite), the root manifest (the workspace's declarations), the mount
-# provider's `.proto`, and the pages themselves. A member left out here is missing from the crate
-# graph the farm's test makes, which then differs from the checked-in page and fails.
+# What this package reads beyond src/, which a Buck2 action sees only when declared: the tests make
+# the pages of the generated reference from this repository, so they read every member's manifest
+# and source (the crate graph, the crate roots' doc comments, the code the pages cite), the root
+# manifest (the workspace's declarations) and the mount provider's `.proto`. A member left out here
+# is missing from the crate graph the farm's test makes.
 cargo_package(
     path = ".",
     extra_srcs = [
@@ -71,7 +70,6 @@ cargo_package(
         "//crates/tierstore-trees-api:proto",
         "//crates/tierstore-trees-api:src",
         "//crates/tierstore:manifest",
-        "//crates/tierstore:docs/reference",
         "//crates/tierstore:src",
         "//crates/tsfuse:manifest",
         "//crates/tsfuse:src",
