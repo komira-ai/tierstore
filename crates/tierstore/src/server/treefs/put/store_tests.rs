@@ -3,14 +3,14 @@
 
 use std::fs::File;
 use std::os::unix::fs::PermissionsExt as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rustix::io::Errno;
 
 use super::commit::PutOutcome;
 use super::error::PutError;
 use super::journal::{Record, decode};
-use super::store::{Attr, Handle, Kind, Rename, stage_id, stage_name};
+use super::store::{Attr, Handle, Kind, Rename, StagedStore, stage_id, stage_name};
 use super::testing::{PREFIX, Rig, START_MS, commit, dir, sha, staged, warnings, written};
 use crate::server::local_cache::testing::Quirk;
 use crate::server::treefs::locked;
@@ -496,4 +496,161 @@ fn concurrent_writers_commit_the_digest_of_their_bytes() {
         (commit.sha256(), commit.size()),
         (sha(&bytes), bytes.len() as u64)
     );
+}
+
+/// The room a rig's stores ask for, each call noted with the free bytes asked and whether the
+/// table of the store was free then, and answered by `make`, which sets what the disk says after.
+struct Asked {
+    calls: Arc<Mutex<Vec<(u64, bool)>>>,
+    store: Arc<OnceLock<Weak<StagedStore>>>,
+}
+
+impl Asked {
+    /// Makes `rig`'s room note each call and then run `make` with the store.
+    fn on(rig: &mut Rig, make: impl Fn(&StagedStore) + Send + Sync + 'static) -> Self {
+        let asked = Self {
+            calls: Arc::default(),
+            store: Arc::default(),
+        };
+        let (calls, slot) = (asked.calls.clone(), asked.store.clone());
+        rig.room = Arc::new(move |free| {
+            let store = slot.get().and_then(Weak::upgrade).unwrap();
+            let free_table = store.table.try_lock().is_ok();
+            calls.lock().unwrap().push((free, free_table));
+            make(&store);
+        });
+        asked
+    }
+
+    /// Opens `rig`'s store, which the room is then asked of.
+    fn open(&self, rig: &Rig) -> Arc<StagedStore> {
+        let store = Arc::new(rig.open());
+        self.store.set(Arc::downgrade(&store)).unwrap();
+        store
+    }
+
+    /// The calls so far.
+    fn calls(&self) -> Vec<(u64, bool)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+/// Asserts that a create that finds less free space than `min_free_bytes` asks the cache on the
+/// volume for that much room, once and with the table of the store let go (the eviction takes a
+/// while, and every other call of the store goes on meanwhile), and is made when the room is
+/// there after it; a create that finds the room asks nothing, and with no `min_free_bytes` none
+/// asks however full the volume is.
+#[test]
+fn a_create_short_of_free_space_asks_the_cache_for_room_and_is_made_when_it_is() {
+    let mut rig = Rig::new("put-room-made");
+    rig.settings.min_free_bytes = Some(100);
+    let disk = rig.disk.clone();
+    let asked = Asked::on(&mut rig, move |_| disk.set_space(1000, 100));
+    let store = asked.open(&rig);
+    let out = dir("cas/b/1/n");
+    rig.disk.set_space(1000, 99);
+    let _ = store.create(&out, "a.part").unwrap();
+    assert_eq!(asked.calls(), vec![(100, true)]);
+    let _ = store.create(&out, "b.part").unwrap();
+    assert_eq!(asked.calls().len(), 1, "the volume had the room");
+    drop(store);
+    rig.settings.min_free_bytes = None;
+    let unlimited = Asked::on(&mut rig, |_| {});
+    let store = unlimited.open(&rig);
+    rig.disk.set_space(1000, 0);
+    let _ = store.create(&out, "c.part").unwrap();
+    assert!(unlimited.calls().is_empty());
+}
+
+/// Asserts that a create the cache cannot make room for is refused with `ENOSPC`, saying the free
+/// space read after the room was asked for, which is asked once and not again and again; nothing
+/// is staged.
+#[test]
+fn a_create_the_cache_cannot_make_room_for_is_refused_with_the_space_after_it() {
+    let mut rig = Rig::new("put-room-none");
+    rig.settings.min_free_bytes = Some(100);
+    let disk = rig.disk.clone();
+    let asked = Asked::on(&mut rig, move |_| disk.set_space(1000, 60));
+    let store = asked.open(&rig);
+    let out = dir("cas/b/1/n");
+    rig.disk.set_space(1000, 40);
+    let refused = store.create(&out, "a.part").unwrap_err();
+    assert!(matches!(refused, PutError::NoSpace { free: 60, min: 100 }));
+    assert_eq!(refused.errno(), Errno::NOSPC);
+    assert_eq!(asked.calls(), vec![(100, true)]);
+    assert_eq!(store.lookup(&out, "a.part"), None);
+    assert!(
+        rig.stage_files()
+            .iter()
+            .all(|name| stage_id(name).is_none())
+    );
+}
+
+/// Asserts that every check of a create is made again after the room it asked for: a name that
+/// another create took while the cache made room is refused as taken, and the other's file is the
+/// one staged.
+#[test]
+fn a_name_taken_while_the_cache_made_room_is_refused_as_taken() {
+    let mut rig = Rig::new("put-room-taken");
+    rig.settings.min_free_bytes = Some(100);
+    let disk = rig.disk.clone();
+    let asked = Asked::on(&mut rig, move |store| {
+        disk.set_space(1000, 100);
+        let _ = written(store, &dir("cas/b/1/n"), "a.part", b"other");
+    });
+    let store = asked.open(&rig);
+    let out = dir("cas/b/1/n");
+    rig.disk.set_space(1000, 99);
+    assert!(matches!(
+        store.create(&out, "a.part"),
+        Err(PutError::Exists)
+    ));
+    assert_eq!(asked.calls().len(), 1);
+    assert_eq!(store.lookup(&out, "a.part").unwrap().size, 5);
+}
+
+/// Asserts that a write that finds the volume full (`ENOSPC`) asks the cache for its bytes past
+/// `min_free_bytes` and is made again, whole, with its inline digest; one still full after the
+/// room fails with `ENOSPC` and grows the file by nothing; and a write that fails otherwise asks
+/// for no room.
+#[test]
+fn a_write_that_finds_the_volume_full_asks_the_cache_for_room_and_is_made_again() {
+    let mut rig = Rig::new("put-room-write");
+    rig.settings.min_free_bytes = Some(100);
+    let asked = Asked::on(&mut rig, |_| {});
+    let store = asked.open(&rig);
+    rig.disk.set_space(1000, 500);
+    let out = dir("cas/b/1/n");
+    let handle = store.create(&out, "a.part").unwrap();
+    locked(&store.failing_writes).push(Errno::NOSPC);
+    assert_eq!(store.write(handle, 0, b"hello").unwrap(), 5);
+    assert_eq!(asked.calls(), vec![(105, true)]);
+    store.release(handle);
+    commit(&store, &out, "a.part", "a", PutOutcome::Created).unwrap();
+    let attr = store.lookup(&out, "a").unwrap();
+    assert_eq!(attr.kind, Kind::Committed(sha(b"hello")));
+    let full = store.create(&out, "b.part").unwrap();
+    locked(&store.failing_writes).extend([Errno::NOSPC, Errno::NOSPC]);
+    let refused = store.write(full, 0, b"bytes").unwrap_err();
+    assert_eq!(refused.errno(), Errno::NOSPC);
+    assert_eq!(asked.calls().len(), 2);
+    assert_eq!(store.lookup(&out, "b.part").unwrap().size, 0);
+    locked(&store.failing_writes).push(Errno::IO);
+    let failed = store.write(full, 0, b"bytes").unwrap_err();
+    assert_eq!(failed.errno(), Errno::IO);
+    assert_eq!(asked.calls().len(), 2, "no room for another failure");
+}
+
+/// Asserts that with no `min_free_bytes` a write that finds the volume full asks the cache for
+/// its own bytes alone, and is made again.
+#[test]
+fn a_write_with_no_free_space_kept_asks_the_cache_for_its_bytes_alone() {
+    let mut rig = Rig::new("put-room-write-none");
+    let asked = Asked::on(&mut rig, |_| {});
+    let store = asked.open(&rig);
+    let out = dir("cas/b/1/n");
+    let handle = store.create(&out, "a.part").unwrap();
+    locked(&store.failing_writes).push(Errno::NOSPC);
+    assert_eq!(store.write(handle, 0, b"hello").unwrap(), 5);
+    assert_eq!(asked.calls(), vec![(5, true)]);
 }
