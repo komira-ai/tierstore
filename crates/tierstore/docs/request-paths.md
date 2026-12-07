@@ -13,23 +13,17 @@ In the diagrams a solid arrow is a call the caller's body makes, and a dashed on
 
 ## GET of an object the hot tier holds
 
-```mermaid
-sequenceDiagram
-participant P0 as S3 client
-participant P1 as Server
-participant P2 as Proxy
-participant P3 as Inner
-participant P4 as DirBackend
-P0-->>P1: GET /{bucket}/{key}
-P1->>P1: handle_on
-P1->>P1: respond
-P1->>P1: dispatch
-P1->>P1: get_object
-P1->>P1: read_object
-P1->>P2: open_read
-P2->>P3: open_object
-P3->>P3: hot_open
-P3->>P4: open_read
+```diagram
+alt: An S3 client's GET reaches the Server over its connection; the Server reads through the Proxy, whose Inner opens the object in the hot tier, a DirBackend.
+node client 0 0 "S3 client" "GET of a key"
+node server 1 0 "Server" "the S3 front" main
+node proxy 2 0 "Proxy" "the tiers"
+node inner 2 1 "Inner" "of the Proxy"
+node dir 1 1 "DirBackend" "hot tier" hot
+edge client server "GET" dashed
+edge server proxy "read"
+edge proxy inner "read"
+edge inner dir "hot read"
 ```
 
 After the steps every request takes:
@@ -43,28 +37,19 @@ After the steps every request takes:
 
 ## GET of an object only the cold tier holds
 
-```mermaid
-sequenceDiagram
-participant P0 as S3 client
-participant P1 as Server
-participant P2 as Proxy
-participant P3 as Inner
-participant P4 as DirBackend
-participant P5 as S3Backend
-P0-->>P1: GET /{bucket}/{key}
-P1->>P1: handle_on
-P1->>P1: respond
-P1->>P1: dispatch
-P1->>P1: get_object
-P1->>P1: read_object
-P1->>P2: open_read
-P2->>P3: open_object
-P3->>P3: hot_open
-P3->>P4: open_read
-P3->>P3: miss_read
-P3->>P3: cold_open
-P3->>P5: open_read
-P3->>P3: ask_copy_back_of
+```diagram
+alt: An S3 client's GET reaches the Server over its connection; the Server reads through the Proxy, whose Inner finds no object in the hot tier (a DirBackend), reads it from the cold tier (an S3Backend) and asks for its copy back into the hot tier.
+node client 0 0 "S3 client" "GET of a key"
+node server 1 0 "Server" "the S3 front" main
+node proxy 2 0 "Proxy" "the tiers"
+node inner 2 1 "Inner" "of the Proxy"
+node dir 1 1 "DirBackend" "hot tier" hot
+node s3 2 2 "S3Backend" "cold tier" remote
+edge client server "GET" dashed
+edge server proxy "read"
+edge proxy inner "read"
+edge inner dir "hot read"
+edge inner s3 "cold read"
 ```
 
 The first steps are those of a hit, up to `DirBackend::open_read()` in `crates/tierstore/src/dir.rs`, which finds no file, or finds a stub that `Inner::hot_open()` in `crates/tierstore/src/tiered/read.rs` counts as a miss. Then:
@@ -76,27 +61,19 @@ The first steps are those of a hit, up to `DirBackend::open_read()` in `crates/t
 
 ## PUT of a new key
 
-```mermaid
-sequenceDiagram
-participant P0 as S3 client
-participant P1 as Server
-participant P2 as Backend
-participant P3 as Proxy
-participant P4 as Inner
-participant P5 as landed
-P0-->>P1: PUT /{bucket}/{key}
-P1->>P1: handle_on
-P1->>P1: respond
-P1->>P1: dispatch
-P1->>P1: put_streamed
-P1->>P2: put_stream_digested
-P2->>P3: put_stream_replacing
-P3->>P4: put_replacing
-P4->>P4: route_write
-P4->>P4: put_plain
-P4->>P4: put_new_stream
-P4->>P4: land_marked
-P1->>P5: answer_put
+```diagram
+alt: An S3 client's PUT reaches the Server over its connection; the Server streams the body to the backend's put, which the Proxy and its Inner land with the key's marker, and then answers the put.
+node client 0 0 "S3 client" "PUT of a key"
+node server 1 0 "Server" "the S3 front" main
+node backend 2 0 "Backend" "streamed put"
+node proxy 2 1 "Proxy" "the tiers"
+node inner 2 2 "Inner" "of the Proxy"
+node landed 1 1 "landed" "the answer"
+edge client server "PUT" dashed
+edge server backend "put"
+edge backend proxy "put"
+edge proxy inner "put"
+edge server landed "answer"
 ```
 
 This is a plain PUT of the full key under the format `active-marks`, with a streamed body, of a key the hot tier does not hold. After the steps every request takes:

@@ -21,7 +21,7 @@ edge hot cold "copy" dashed
 
 ## The file
 
-```toml
+```toml run group=node
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9300"] }
@@ -65,13 +65,13 @@ With `[hot_store]`, `[cold_store]` and `[local_cache]` in one file the node owns
 
 ## Commands
 
-```sh
+```sh group=node ignore (starts the server, which runs until it is stopped)
 tierstore --config /etc/tierstore/config.toml
 ```
 
 The first start of a new hot tier writes its format object itself, so writes work at once.
 
-```sh
+```sh ignore (needs the aws CLI and a running tierstore)
 aws --endpoint-url http://127.0.0.1:9300 s3api put-object --bucket tierstore --key data/example --body example
 aws --endpoint-url http://127.0.0.1:9300 s3api get-object --bucket tierstore --key data/example out
 ```

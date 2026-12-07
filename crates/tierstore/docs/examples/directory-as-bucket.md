@@ -22,7 +22,7 @@ edge hot cold "copy" dashed
 
 Both tiers are `kind = "dir"`, which is tierstore's own flat layout (names are percent-encoded and a 32-byte tag comes before each body). A `dir` tier cannot serve a tree of files that already exists: fill it through S3.
 
-```toml
+```toml run group=node
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9000"] }
@@ -50,7 +50,7 @@ The two paths are two different directories, one on each disk. Tiers today are d
 
 ## Commands
 
-```sh
+```sh group=node ignore (needs root to make directories under /srv, and starts the server)
 sudo install -d -o "$USER" /srv/fast/tierstore /srv/big/tierstore
 printf 'AKIDEXAMPLE\nexample-secret-change-me\n' > /srv/tierstore/access.key
 chmod 0600 /srv/tierstore/access.key
@@ -59,7 +59,7 @@ tierstore --config /srv/tierstore/tierstore.toml
 
 The first start of a new hot tier writes its format object itself, so writes work at once. Use any S3 client, path-style, region `us-east-1`, with the key from `access.key`:
 
-```sh
+```sh ignore (needs the aws CLI and a running tierstore)
 aws --endpoint-url http://127.0.0.1:9000 s3api put-object --bucket tierstore --key hello.txt --body hello.txt
 aws --endpoint-url http://127.0.0.1:9000 s3api get-object --bucket tierstore --key hello.txt out.txt
 ```
