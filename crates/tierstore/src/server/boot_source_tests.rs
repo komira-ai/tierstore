@@ -73,3 +73,50 @@ fn the_sources_of_the_machine_are_linuxs_file_then_the_macos_sysctl() {
     );
     assert_eq!(system, expected);
 }
+
+/// What `/usr/sbin/sysctl -n kern.bootsessionuuid` prints, without the white space around it:
+/// the identity of this boot as the Mac itself gives it, named by its absolute path.
+#[cfg(target_os = "macos")]
+fn printed_by_usr_sbin_sysctl() -> String {
+    let out = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.bootsessionuuid"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Asserts that on a Mac this machine's boot identity is the boot session UUID that
+/// `/usr/sbin/sysctl -n kern.bootsessionuuid` prints, and a boot id. Run here with the PATH of
+/// the tests, and by the next test in a child whose PATH holds no directory at all.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_a_mac_the_boot_identity_is_the_boot_session_uuid() {
+    let expected = printed_by_usr_sbin_sysctl();
+    let system = BootSource::system();
+    assert_eq!(system.identity(), Ok(expected.clone()));
+    assert_eq!(system.boot_id(), Some(BootId::parse(&expected).unwrap()));
+}
+
+/// Asserts that on a Mac the boot identity is read where PATH does not hold `/usr/sbin` (a job's
+/// environment, unlike launchd's): the test above, run alone in a child process of this test
+/// binary whose PATH is `/nonexistent`, passes.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_a_mac_the_boot_identity_is_read_without_usr_sbin_on_path() {
+    // The name libtest knows the test by: the module path without the name of the crate.
+    let here = module_path!().split_once("::").unwrap().1;
+    let name = format!("{here}::on_a_mac_the_boot_identity_is_the_boot_session_uuid");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(output.status.success(), "{out}\n{err}");
+    // The child ran the test, and did not find nothing to run.
+    assert!(out.contains("1 passed"), "{out}\n{err}");
+}
