@@ -154,6 +154,7 @@ def test_the_cold_tier_is_an_s3_tier() raises:
     """A key only the hot tier has, skip_checks, no kind, an unknown kind, a
     path, no bucket. Catches a storage node's tier read as a cache node's."""
     _cold("c-hot", KIND, String(KIND, "marks_bucket = \"m\"\n"), "cold_store.marks_bucket: only [hot_store] has it")
+    _cold("c-hot-head", KIND, String(KIND, "create_head_min_bytes = \"1MiB\"\n"), "cold_store.create_head_min_bytes: only [hot_store] has it")
     _cold("c-skip", KIND, String(KIND, "skip_checks = true\n"), "cold_store.skip_checks: not for a cache node")
     _cold("c-nokind", KIND, "", "cold_store.kind: it is needed")
     _cold("c-kind", KIND, 'kind = "ftp"\n', String("cold_store.kind: ", HIDDEN, "one of `memory`, `dir`, `s3`"))
@@ -218,6 +219,10 @@ def test_the_policies() raises:
     _policy("pol-node", String(entry, 'prefix = "a/"\nack = "disk"\nwriters = "node"\n'),
         "policy[1].writers: no prefix is open to write-behind in this release: every write is sent to the upstream before it is answered; leave it out")
     _policy("pol-order", String(entry, 'prefix = "a/"\norder = ""\n'), "policy[1].order: it names an order group: give a name")
+    _policy("pol-revalidate", String(entry, 'prefix = "a/"\nrevalidate_after = "1h"\n'),
+        "policy[1].revalidate_after: a policy without cache = true keeps nothing to check: give it cache = true or leave out revalidate_after")
+    _policy("pol-revalidate-kind", String(entry, 'prefix = "a/"\ncache = true\nrevalidate_after = "1d"\n'),
+        String("policy[1].revalidate_after: ", HIDDEN, 'a duration such as "15m" (a number and ms, s, m or h)'))
     _policy("pol-cold", String(entry, 'prefix = "a/"\nack = "cold"\n'),
         'policy[1].ack: "cold" is more than this node confirms: its writes are answered when its upstream has them, which counts as "hot"')
     _refused("pol-keep", "", "", "cache = true\n", "cache = false\n", "policy: no policy has cache = true, so nothing would be kept")
@@ -274,6 +279,8 @@ def test_the_settings_of_the_local_cache() raises:
     assert_equal(settings.number("local_cache.keep_deadline"), UInt64(60000))
     assert_equal(settings.text("local_cache.upstream_level"), "hot")
     assert_false(settings.has("local_cache.revalidate_after"))
+    assert_false(settings.has("policy[0].revalidate_after"))
+    assert_false(settings.has("local_cache.put_ingest_prefixes"))
     var given = _node_dir("lc-given")
     var file = _node(given, "", "")
     _edit(file, BUDGET, String(BUDGET, 'scrub_rate = "off"\nrevalidate_after = "1h"\nhead_before_put = true\nwhole_fill_limit = 4096\n'))
@@ -282,11 +289,19 @@ def test_the_settings_of_the_local_cache() raises:
     assert_equal(settings.number("local_cache.revalidate_after"), UInt64(3600000))
     assert_equal(settings.flag("local_cache.head_before_put"), True)
     assert_equal(settings.number("local_cache.whole_fill_limit"), UInt64(4096))
+    _edit(file, "cache = true\n", 'cache = true\nrevalidate_after = "30s"\n')
+    settings = load_config(file, _host(given), RunFlags.none()).settings.copy()
+    assert_equal(settings.number("policy[0].revalidate_after"), UInt64(30000))
+    var run = _check(file, _host(given))
+    assert_equal(run.stderr, "")
+    assert_equal(run.status, 0)
 
 
 def test_the_put_ingest() raises:
-    """An absolute directory apart from the cache's, with write-through.
-    Catches the jobs' files taken for the cache's."""
+    """An absolute directory apart from the cache's, with write-through, and
+    its prefixes: `cas/b/` when the file names none, each checked as the put
+    directory's, none without a root. Catches the jobs' files taken for the
+    cache's, and an ingest that takes keys of the store's own."""
     _cache("pi-rel", 'put_ingest = "put"\n', 'local_cache.put_ingest: "put" is not an absolute path')
     _cache("pi-through", 'put_ingest = "@/put"\n',
         "local_cache.put_ingest: each object the ingest stores is a put to the upstream: it needs local_cache.write_through = true, and a key of the upstream that may write")
@@ -297,6 +312,28 @@ def test_the_put_ingest() raises:
     _refused("pi-cache-rel", "", "", 'path = "@/cache"\n', 'path = "cache"\nput_ingest = "@/put"\nwrite_through = true\n',
         "local_cache.path: must be an absolute path to be compared with local_cache.put_ingest")
     _accepted("pi-ok", "", "", BUDGET, String(BUDGET, 'put_ingest = "@/put"\nwrite_through = true\n'))
+    var ingest = String(BUDGET, 'put_ingest = "@/put"\nwrite_through = true\n')
+    _cache("pi-prefixes-alone", 'put_ingest_prefixes = ["a/"]\n',
+        "local_cache.put_ingest_prefixes: names the prefixes of a put ingest, and local_cache.put_ingest names no root")
+    _refused("pi-prefixes-empty", "", "", BUDGET, String(ingest, "put_ingest_prefixes = []\n"),
+        "local_cache.put_ingest_prefixes: is empty: no key could be written")
+    _refused("pi-prefixes-form", "", "", BUDGET, String(ingest, 'put_ingest_prefixes = ["_tiering/x/", "a/./"]\n'),
+        'local_cache.put_ingest_prefixes: "a/./" is not a key prefix of names joined by `/` and ending in `/`')
+    _refused("pi-prefixes-reserved", "", "", BUDGET, String(ingest, 'put_ingest_prefixes = ["a/", "_tiering/x/"]\n'),
+        'local_cache.put_ingest_prefixes: "_tiering/x/" is under a prefix the proxy keeps for itself')
+    var dir = _node_dir("pi-settings")
+    var file = _node(dir, "", "")
+    _edit(file, BUDGET, ingest.replace("@", dir))
+    var settings = load_config(file, _host(dir), RunFlags.none()).settings.copy()
+    assert_equal(settings.text("local_cache.put_ingest"), String(dir, "/put"))
+    assert_equal(len(settings.list("local_cache.put_ingest_prefixes")), 1)
+    assert_equal(settings.list("local_cache.put_ingest_prefixes")[0], "cas/b/")
+    _edit(file, "write_through = true\n", 'write_through = true\nput_ingest_prefixes = ["cas/b/", "out/"]\n')
+    settings = load_config(file, _host(dir), RunFlags.none()).settings.copy()
+    assert_equal(settings.text("local_cache.put_ingest_prefixes"), '["cas/b/", "out/"]')
+    var run = _check(file, _host(dir))
+    assert_equal(run.stderr, "")
+    assert_equal(run.status, 0)
 
 
 def test_content_addressed() raises:

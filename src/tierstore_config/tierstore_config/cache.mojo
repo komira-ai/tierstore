@@ -14,6 +14,7 @@ from std.collections import Optional
 from toml import TomlKind, TomlValue
 
 from .errors import check_ms_within, check_within, needed, refusal
+from .fs import check_prefix_list
 from .known import contains, hot_only_keys
 from .reader import HIDDEN, Section, doc_table
 from .settings import Settings
@@ -42,6 +43,11 @@ comptime SCRUB_TICK_MS: UInt64 = MS_PER_S
 comptime KEEP_DEADLINE_MS: UInt64 = 60 * MS_PER_S
 comptime WHOLE_FILL_LIMIT: UInt64 = 64 * MIB
 comptime SOURCES = "file auto environment profile web-identity container instance-metadata"
+
+
+# The prefixes of a put ingest whose file names none: `cas/b/<build>/<nonce>`,
+# the one layout the ingest took before local_cache.put_ingest_prefixes.
+comptime DEFAULT_INGEST_PREFIX = "cas/b/"
 
 
 def _reserved_of(prefix: String) -> Optional[String]:
@@ -172,6 +178,12 @@ def read_policies(doc: TomlValue, mut settings: Settings) raises -> List[String]
                 )
             var cache = policy.boolean("cache")
             var keeps = cache.value() if cache else False
+            var revalidate = policy.duration_ms("revalidate_after")
+            if revalidate and not keeps:
+                raise refusal(
+                    policy.key("revalidate_after"),
+                    "a policy without cache = true keeps nothing to check: give it cache = true or leave out revalidate_after",
+                )
             _check_levels(policy)
             for j in range(len(prefixes)):
                 var q = prefixes[j]
@@ -185,6 +197,8 @@ def read_policies(doc: TomlValue, mut settings: Settings) raises -> List[String]
             keeping = keeping or keeps
             settings.put_flag(String(at, ".cache"), keeps)
             settings.put(String(at, ".prefix"), p)
+            if revalidate:
+                settings.put_number(String(at, ".revalidate_after"), revalidate.value())
     if not keeping:
         raise refusal("policy", "no policy has cache = true, so nothing would be kept")
     return acks^
@@ -254,9 +268,13 @@ def _percent(cache: Section, name: String, default: UInt64, low: UInt64, high: U
 
 def _put_ingest(cache: Section, path: String, write_through: Bool, mut settings: Settings) raises:
     var root = cache.string("put_ingest")
-    if not root:
-        return
+    var listed = cache.strings("put_ingest_prefixes")
     var key = String("local_cache.put_ingest")
+    var prefixes_key = String("local_cache.put_ingest_prefixes")
+    if not root:
+        if listed:
+            raise refusal(prefixes_key, String("names the prefixes of a put ingest, and ", key, " names no root"))
+        return
     if not root.value().startswith("/"):
         raise refusal(key, String(quoted(root.value()), " is not an absolute path"))
     if not write_through:
@@ -273,7 +291,14 @@ def _put_ingest(cache: Section, path: String, write_through: Bool, mut settings:
             key,
             String(quoted(root.value()), " is the cache directory, inside it or around it: the jobs' files are not the cache's"),
         )
+    var prefixes = List[String]()
+    if listed:
+        prefixes = listed.value().copy()
+    else:
+        prefixes.append(DEFAULT_INGEST_PREFIX)
+    check_prefix_list(prefixes_key, prefixes)
     settings.put(key, root.value())
+    settings.put_list(prefixes_key, prefixes)
 
 
 def read_local_cache(cache: Section, acks: List[String], mut settings: Settings) raises:

@@ -265,6 +265,23 @@ def _put_prefix_ok(prefix: String) -> Bool:
     return True
 
 
+def check_prefix_list(key: String, prefixes: List[String]) raises:
+    """The key prefixes a job may write under, the value of `key`: of the put
+    directory (`fs.put.prefixes`) and of the put ingest
+    (`local_cache.put_ingest_prefixes`) alike. Refuses an empty list, a prefix
+    that is not names joined by `/` and ending in `/`, and one under a prefix
+    the proxy keeps for itself."""
+    if len(prefixes) == 0:
+        raise refusal(key, "is empty: no key could be written")
+    for prefix in prefixes:
+        if not _put_prefix_ok(prefix):
+            raise refusal(key, String(quoted(prefix), " is not a key prefix of names joined by `/` and ending in `/`"))
+    for prefix in prefixes:
+        for reserved in String(RESERVED).split(" "):
+            if prefix.startswith(String(reserved)):
+                raise refusal(key, String(quoted(prefix), " is under a prefix the proxy keeps for itself"))
+
+
 def _put(fs: Section, linux: Bool, mut settings: Settings) raises -> Bool:
     """`put`, the put directory; returns whether it is served."""
     var given = fs.table_of("put")
@@ -288,17 +305,7 @@ def _put(fs: Section, linux: Bool, mut settings: Settings) raises -> Bool:
     var prefixes = table.strings("prefixes")
     if not prefixes:
         raise needed(table.key("prefixes"))
-    if len(prefixes.value()) == 0:
-        raise refusal(table.key("prefixes"), "is empty: no key could be written")
-    for prefix in prefixes.value():
-        if not _put_prefix_ok(prefix):
-            raise refusal(
-                table.key("prefixes"),
-                String(quoted(prefix), " is not a key prefix of names joined by `/` and ending in `/`"),
-            )
-        for reserved in String(RESERVED).split(" "):
-            if prefix.startswith(String(reserved)):
-                raise refusal(table.key("prefixes"), String(quoted(prefix), " is under a prefix the proxy keeps for itself"))
+    check_prefix_list(table.key("prefixes"), prefixes.value())
     var stage = table.string("stage_dir")
     if not stage:
         raise needed(table.key("stage_dir"))

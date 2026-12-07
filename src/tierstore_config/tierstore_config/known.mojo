@@ -51,7 +51,7 @@ def hot_only_keys() -> List[String]:
         "delete_poll_min delete_poll_max stray_rate copy_back_max scan_pages candidate_limit "
         "tag_record_limit entry_rounds heartbeat departure held_ttl emergency_cold_landing step_attempts "
         "step_retry_min step_retry_max read_window read_retries list_marker_pages want_retry "
-        "want_recent_limit copy_back_max_bytes deadline_margin reconcile_interval registration_retention "
+        "want_recent_limit copy_back_max_bytes create_head_min_bytes deadline_margin reconcile_interval registration_retention "
         "idle_min idle_max lease_renew lease_margin listing_page_size stop_wait lock_retry "
         "first_beat_poll copy_concurrency marks_page orphan_after tombstone_hold lock_lease evict_min_age"
     )
@@ -69,7 +69,7 @@ def local_cache_keys() -> List[String]:
         "max_concurrent_keeps read_buffers keep_wait keep_deadline write_through upstream_level outbox "
         "whole_fill_limit cache scrub_rate scrub_min_round pass_interval lock_interval scrub_tick "
         "listing_calls forget_limit revalidate_after head_before_put fill_chunk keep_queue_bytes "
-        "fill_socket fill_socket_concurrency fill_socket_wait put_ingest"
+        "fill_socket fill_socket_concurrency fill_socket_wait put_ingest put_ingest_prefixes"
     )
 
 
@@ -89,7 +89,7 @@ def content_keys() -> List[String]:
 
 def policy_keys() -> List[String]:
     return _words(
-        "prefix cache ack writers order"
+        "prefix cache revalidate_after ack writers order"
     )
 
 
