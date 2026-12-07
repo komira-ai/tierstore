@@ -25,9 +25,8 @@
   fbcode_macros = none
   buck = none
   # komira names its own `tests` cell in a few visibility lists; the alias makes those patterns resolve
-  # (to packages that are not there), as in mopm's .buckconfig. komira's README examples tool also takes
-  # test data from that cell (komira-ai/komira#2670), which no consumer can mount, so a Mojo package
-  # builds only once komira takes that data from its own cell.
+  # (to packages that are not there), as in mopm's .buckconfig. komira's README examples tool adds a test
+  # on data from that cell only when the root cell lists `tests` under [cells], which an alias is not.
   tests = komira
 
 [external_cells]
@@ -39,16 +38,14 @@
   git_origin = https://github.com/komira-ai/buildrules
   commit_hash = ed5d0162602fb36ab0bbdbb9fe6f6440b7d44372
 
-# komira, at the head of komira-ai/komira#2605, which loads under the buck2 release farm.yml installs
-# (2026-11-15); komira main before it does not (its tools/build/mojo/cxx.bzl loads a prelude symbol that
-# release dropped). Moves to komira main once that change and the fix of komira-ai/komira#2670 are merged.
+# komira, at a commit of komira main that loads under the buck2 release farm.yml installs (2026-11-15).
 # komira's own .buckconfig pins buildrules at an ancestor of the commit above, whose Mojo and mopm rules are
 # the same; only the pin above is read (buildrules is one cell, and the root's pin wins). A bump is one
 # change: this line, and toolchains/mojo_pins.bzl and mopm_pins.bzl from komira's
 # tools/build/cells/toolchains/ at the new commit.
 [external_cell_komira]
   git_origin = https://github.com/komira-ai/komira.git
-  commit_hash = 1b94eccf29df4dc9ec65132433ae098bc6ac503a
+  commit_hash = f84135b90cf0defeaff79a26f978aa20b7c67bba
 
 # The farm's linux x86_64 worker property set, for buildrules, which reads it from this (the root)
 # cell. In CI, komira's farm-connect action (.github/workflows/farm.yml) writes it under
