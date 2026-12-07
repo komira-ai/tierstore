@@ -120,12 +120,15 @@ struct State {
     slow: BTreeMap<String, Duration>,
 }
 
+/// The gates of each call of each key, in the order they were set.
+type Gates = BTreeMap<(Call, String), VecDeque<Arc<Gate>>>;
+
 /// A store in memory, as its rules say, whose listing pages hold `page` keys.
 pub(super) struct Store {
     state: Mutex<State>,
     clock: Arc<Virtual>,
     page: usize,
-    gates: Mutex<BTreeMap<(Call, String), VecDeque<Arc<Gate>>>>,
+    gates: Mutex<Gates>,
     /// Told when a delete reached the limit `removes_left` and will never end.
     pub stuck: Notify,
 }

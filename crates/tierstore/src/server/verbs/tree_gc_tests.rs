@@ -13,7 +13,7 @@ use tierstore_testkit::dir::TestDir;
 
 use super::super::tree_lock::{AHEAD, Kind, lock_name};
 use super::super::tree_testing::{
-    Actor, Call, MINUTE, Rule, Store, Virtual, WHOLE, cas, folder, tree_keys, tree_of,
+    Actor, Call, Logged, MINUTE, Rule, Store, Virtual, WHOLE, cas, folder, tree_keys, tree_of,
 };
 use super::{Found, HOUR, Plan, expired, plan};
 use crate::{Clock as _, FolderTree};
@@ -120,9 +120,8 @@ async fn without_apply_a_collection_says_what_it_would_delete_and_changes_nothin
     );
     assert_eq!(store.objects(), before);
     let log = store.log();
-    let changes: Vec<_> = log[calls..]
+    let changes: Vec<&Logged> = log[calls..]
         .iter()
-        .cloned()
         .filter(|logged| matches!(logged.call, Call::Create | Call::Remove))
         .collect();
     assert!(changes.is_empty(), "{changes:?}");

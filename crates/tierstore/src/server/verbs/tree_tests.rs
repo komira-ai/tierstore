@@ -679,7 +679,7 @@ async fn tree_delete_then_tree_gc_delete_a_tree_and_without_apply_change_nothing
         assert!(deleted.out.is_empty());
         let roots = format!("{FOLDER}roots/{id}/");
         let zero = format!("{roots}00000000000000000000");
-        assert_eq!(rig.keys(&roots).await, [zero.clone()]);
+        assert_eq!(rig.keys(&roots).await, std::slice::from_ref(&zero));
         let keys = [
             tree.objects[0].key.clone(),
             format!("{FOLDER}l/{id}"),
@@ -758,6 +758,7 @@ async fn a_collection_that_cannot_open_a_manifest_and_a_delete_of_no_tree_exit_1
         assert_eq!(put.code, status(0), "{put:?}");
         let manifest = format!("{FOLDER}l2/{id}");
         let junk = Bytes::from_static(b"not a manifest");
+        rig.cold.delete(&manifest).await.unwrap();
         rig.cold.put(&manifest, junk).await.unwrap();
         let before = rig.keys(FOLDER).await;
         let gc = verb(&["gc", "--config", config, "--apply"], PLAIN).await;
