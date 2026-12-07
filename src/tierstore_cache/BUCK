@@ -1,0 +1,27 @@
+load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
+
+# The local cache of the Mojo tierstore (docs/design/mojo-tierstore.md, section 2.3). Today it holds the
+# sidecar of an `obj/` entry (sidecar.mojo), on komira's `json`.
+#
+# `buck2 build //src/tierstore_cache:tierstore_cache` runs every test of `test_srcs` and the examples of
+# README.md, and makes the package only once they all pass.
+mojo_library(
+    name = "tierstore_cache",
+    srcs = glob(["tierstore_cache/*.mojo"]),
+    # Nothing publishes this package: it is built into the tierstore binary of this repository.
+    conda = False,
+    deps = ["komira//src/json:json"],
+    test_data = {
+        # The fixtures of the Rust release's stored-format tests (crates/tierstore/tests/stored_formats/
+        # local_cache_sidecar.rs), at their path in the repository: both releases are held to the same bytes.
+        "tests/test_sidecar_fixture.mojo": {
+            "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
+        },
+    },
+    test_srcs = [
+        "tests/test_sidecar_fixture.mojo",
+        "tests/test_sidecar_refusals.mojo",
+        "tests/test_sidecar_write.mojo",
+    ],
+    visibility = ["PUBLIC"],
+)

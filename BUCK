@@ -26,3 +26,14 @@ _READ_BY_CRATES = [
     )
     for path in _READ_BY_CRATES
 ]
+
+# The Mojo packages of src/ (docs/design/mojo-tierstore.md, section 2.3), which the farm lane builds beside
+# `:ci` (.github/workflows/farm.yml). Building a package runs its tests and its README's examples first,
+# and the package exists only when they all pass. One line per package, sorted.
+filegroup(
+    name = "mojo",
+    srcs = [
+        "//src/tierstore_cache:tierstore_cache",
+        "//src/tierstore_config:tierstore_config",
+    ],
+)
