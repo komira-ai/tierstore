@@ -30,11 +30,14 @@ async fn closed(stream: &UnixStream) {
 /// The running instance after `bye`, when it offered its lock and the successor took the offer:
 /// `written` once its writes in flight have ended, and the unlock when the successor is gone.
 /// Runs until the successor's end of `stream` closes, or this process ends. A `written` that cannot
-/// be sent ends it without the unlock: the successor may still live.
+/// be sent is said on stderr, and the instance still waits for that end before it unlocks: the
+/// send fails when the successor has closed its end and the look below has not yet seen it (the
+/// successor is gone), and a successor that lives holds its end open.
 pub(super) async fn after_ready(stream: UnixStream, cache: LocalCache) {
     // The end of the connection is looked at first: a successor that is gone by the time the
     // writes end (the last of them, the write of the saved index, takes a moment) is not sent a
-    // `written` it cannot read, which would leave the lock locked to the end of this process.
+    // `written` it cannot read. The look sees the end only once the runtime has been told of it,
+    // so a successor gone just before may still be sent one, and that send fails.
     let gone = tokio::select! {
         biased;
         () = closed(&stream) => true,
@@ -42,10 +45,10 @@ pub(super) async fn after_ready(stream: UnixStream, cache: LocalCache) {
     };
     if !gone {
         if let Err(why) = wire::send(&stream, &[WRITTEN.to_owned()], &[]).await {
-            // The successor may live and wait for the end of the connection: the lock is left
-            // locked, to the end of this process.
-            tracing::warn!("tierstore: hand-off: written was not sent ({why}); the lock is kept");
-            return;
+            tracing::warn!(
+                "tierstore: hand-off: written was not sent ({why}); the lock is unlocked once the \
+                 successor is gone"
+            );
         }
         closed(&stream).await;
     }

@@ -169,6 +169,31 @@ Each case's directory keeps the node file and the logs of both programs (`logs/t
 `.err`, `logs/fake-s3.out`, `.err`); a program that ends before its start line is reported with the
 first line it wrote to its standard error, since a farm job leaves no log to read.
 
+## The TSTR tree path
+
+`tests/tstr_integration.rs` runs the tree path of TSTR folder records through a real node in the
+pull request's check (ci.yml's `test` job), not through a released package: the `tierstore` binary
+of the same build, beside `fake-s3` in Cargo's target directory, started by the live rig
+(`src/live.rs`) with the node file above and `write_through` on, so that its S3 front takes writes.
+The folder records of a tree and the input trees made of them are written through the front; the
+files' bytes, whole objects `cas/l/<sha256>` and packs, are put straight into `fake-s3`, so the node
+holds none of them before it reads them; `fake-s3`'s `seen <key>` counts what the node asked its
+upstream for. The tests:
+
+| test | what it checks |
+|---|---|
+| `two_pack_layouts_one_tree_digest` | the same files located as whole objects and as ranges of a pack make one root digest and equal records; the lazy mount of the root and the job mount of an input tree of the pack's ranges read the same bytes |
+| `input_tree_has_exactly_the_paths` | the job mount of an input tree lists the paths asked for, the folders above them, the whole of a folder asked for and the extra blobs, and nothing else |
+| `input_tree_reads_only_the_folders_on_its_paths` | making the input tree reads each record on its paths, each as often as each other, and no other; its job mount reads no record |
+| `lazy_worktree_mount_reads_on_demand` | a read through `trees/<root>` of one file deep in the tree reads the records on its path (each as often as each other) and that file's bytes alone; a second tree that holds the same subtree reads only its own root's record from the upstream, and the shared records and the bytes from the node's cache |
+| `tstree_job_mount_still_reads_its_tree` | the job mount of a version 2 tree list over a pack (the rig's `Tree`) still reads its tree |
+
+They mount: they need `/dev/fuse`, `fusermount3` and, since the node's mount is `allow_other`,
+`user_allow_other` in `/etc/fuse.conf`, which ci.yml's `test` job sets. A test that finds no
+`/dev/fuse` or no `fusermount3` says so on stderr and does not run (a Buck2 test action has
+neither). `cargo test -p tierstore-blackbox` alone does not build the `tierstore` binary: build it
+first (`cargo build -p tierstore --features server`), or run the workspace's tests.
+
 ## The passthrough bench
 
 `tierstore-bench` measures what a tierstore node adds to a read or a write that goes through it. It
@@ -364,7 +389,10 @@ runner puts two packages onto a fresh root there, `<job directory>/blackbox-root
 - the release's `tierstore-mac-check-<commit>-macos-arm64.tar.gz`: this program and its licence
   notice, in `tierstore-mac-check/`, built by the release's macOS build beside `tierstore`;
 
-and runs `<root>/tierstore-mac-check/tierstore-mac-check <root>`. The test is its status. The two
+and runs `<root>/tierstore-mac-check/tierstore-mac-check <root>`. The test is its status. The check
+starts the node with an empty PATH: a job's PATH, unlike launchd's, may lack `/usr/sbin`, so a node
+that ran a program by its bare name (0.3.248 ran `sysctl` for the boot's identity) would start on
+the farm's Macs and not in a job; with no PATH it fails the check instead. The two
 packages are the release's own files and nothing else: they are given by
 `-c blackbox.tierstore_macos_url/_sha256/_size` and `-c blackbox.tierstore_mac_check_macos_url/_sha256/_size`,
 and without them the target is incompatible (`release_file`, `blackbox.bzl`), so a run tests the

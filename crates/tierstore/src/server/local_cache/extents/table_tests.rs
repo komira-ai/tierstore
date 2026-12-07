@@ -95,3 +95,49 @@ fn removal_keeps_or_takes_the_pins_as_the_caller_says() {
     index.extent_found(HEX, object(100), found);
     assert!(index.extent_evict(HEX).is_some());
 }
+
+/// Asserts that the batches of `oldest_after` take whole objects and entries by extents together,
+/// the least recently used first, at most `most` at a time, each batch starting after the place
+/// the cursor says, and that an entry by extents is charged its filled bytes: the batches of two
+/// give the same names in the same order as one of all.
+#[test]
+fn the_oldest_come_in_batches_in_one_order_across_objects_and_entries() {
+    let mut index = Index::default();
+    let mut found = ExtentMap::default();
+    let _ = found.insert(0, 30);
+    index.insert("a", (10, "t".to_owned(), 1), None);
+    index.extent_found("p", object(100), found.clone());
+    index.insert("b", (20, "t".to_owned(), 1), None);
+    index.extent_found("q", object(100), found);
+    index.insert("c", (0, "t".to_owned(), 1), None);
+
+    let all = index.oldest_after(None, usize::MAX);
+    let seen: Vec<(&str, u64, bool)> = all
+        .iter()
+        .map(|(_, hex, size, partial)| (hex.as_str(), *size, *partial))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("a", 10, false),
+            ("p", 30, true),
+            ("b", 20, false),
+            ("q", 30, true),
+            ("c", 0, false)
+        ]
+    );
+    assert!(index.oldest_after(None, 0).is_empty());
+
+    let mut batched = Vec::new();
+    let mut after = None;
+    loop {
+        let batch = index.oldest_after(after, 2);
+        assert!(batch.len() <= 2);
+        let Some(last) = batch.last() else {
+            break;
+        };
+        after = Some(last.0);
+        batched.extend(batch);
+    }
+    assert_eq!(batched, all);
+}

@@ -74,7 +74,7 @@ fn a_new_mount_starts_the_table_empty_and_failures_are_errors() {
 fn a_table_with_every_number_taken_is_full() {
     let dir = TestDir::under(std::env::temp_dir(), "tfs-table-full");
     let table = TreeTable::create(dir.path()).unwrap();
-    // Take the last number without writing 2^39 records: a sparse file reads zeros up to it.
+    // Take the last number without writing 2^38 records: a sparse file reads zeros up to it.
     table.exhaust();
     let error = table.number_of(&digest(b"late")).unwrap_err();
     assert!(matches!(error, TableError::Full));

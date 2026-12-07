@@ -2,7 +2,7 @@
 
 use tierstore_testkit::dir::TestDir;
 
-use super::{Attachments, FILE, Failure, MAX_RUN, MOST_FAILURES, is_run};
+use super::{Attachments, FILE, Failure, Full, MAX_RUN, MOST_FAILURES, is_run};
 use crate::tree_manifest::TreeDigest;
 
 fn tree(seed: &[u8]) -> TreeDigest {
@@ -36,10 +36,10 @@ fn a_run_is_one_visible_word_of_at_most_128_bytes() {
 fn a_tree_is_attached_while_any_run_has_it_and_a_run_attaches_it_once() {
     let dir = TestDir::under(std::env::temp_dir(), "tfs-attach");
     let mut attachments = Attachments::new(dir.path());
-    attachments.add("one", 1, tree(b"a"));
-    attachments.add("one", 1, tree(b"a"));
-    attachments.add("two", 1, tree(b"a"));
-    attachments.add("two", 2, tree(b"b"));
+    let _ = attachments.add("one", 1, tree(b"a"));
+    let _ = attachments.add("one", 1, tree(b"a"));
+    let _ = attachments.add("two", 1, tree(b"a"));
+    let _ = attachments.add("two", 2, tree(b"b"));
     assert_eq!(attachments.runs(), ["one", "two"]);
     assert_eq!(attachments.listing().len(), 3);
     assert!(attachments.is_attached(1));
@@ -60,9 +60,9 @@ fn the_trees_attached_are_listed_once_each() {
     let dir = TestDir::under(std::env::temp_dir(), "tfs-attach-trees");
     let mut attachments = Attachments::new(dir.path());
     assert!(attachments.trees().is_empty());
-    attachments.add("one", 1, tree(b"a"));
-    attachments.add("two", 1, tree(b"a"));
-    attachments.add("two", 2, tree(b"b"));
+    let _ = attachments.add("one", 1, tree(b"a"));
+    let _ = attachments.add("two", 1, tree(b"a"));
+    let _ = attachments.add("two", 2, tree(b"b"));
     let mut want = vec![tree(b"a"), tree(b"b")];
     want.sort_by_key(ToString::to_string);
     assert_eq!(attachments.trees(), want);
@@ -75,9 +75,9 @@ fn the_trees_attached_are_listed_once_each() {
 fn a_failure_is_recorded_for_every_run_of_the_tree_once_per_path() {
     let dir = TestDir::under(std::env::temp_dir(), "tfs-attach-fail");
     let mut attachments = Attachments::new(dir.path());
-    attachments.add("one", 1, tree(b"a"));
-    attachments.add("two", 1, tree(b"a"));
-    attachments.add("three", 2, tree(b"b"));
+    let _ = attachments.add("one", 1, tree(b"a"));
+    let _ = attachments.add("two", 1, tree(b"a"));
+    let _ = attachments.add("three", 2, tree(b"b"));
     attachments.fail(1, &failure("/bin/cc"));
     attachments.fail(1, &failure("/bin/cc"));
     attachments.fail(1, &failure("/bin/ar"));
@@ -95,8 +95,8 @@ fn the_file_keeps_the_attachments_and_passes_over_bad_lines() {
     let dir = TestDir::under(std::env::temp_dir(), "tfs-attach-file");
     assert!(Attachments::saved(dir.path()).unwrap().is_empty());
     let mut attachments = Attachments::new(dir.path());
-    attachments.add("run-b", 2, tree(b"b"));
-    attachments.add("run-a", 1, tree(b"a"));
+    let _ = attachments.add("run-b", 2, tree(b"b"));
+    let _ = attachments.add("run-a", 1, tree(b"a"));
     attachments.snapshot().write().unwrap();
     let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
     assert_eq!(text.lines().count(), 2);
@@ -151,7 +151,7 @@ fn a_failure_is_recorded_on_the_implicit_attachment_of_a_tree_no_run_has() {
 fn a_failure_is_recorded_on_the_run_and_the_implicit_attachment_alike() {
     let dir = TestDir::under(std::env::temp_dir(), "tfs-attach-both-fail");
     let mut attachments = Attachments::new(dir.path());
-    attachments.add("one", 1, tree(b"a"));
+    let _ = attachments.add("one", 1, tree(b"a"));
     attachments.add_implicit(1, tree(b"a"));
     attachments.fail(1, &failure("/bin/cc"));
     let implicit = attachments.remove_implicit(1);
@@ -200,7 +200,7 @@ fn an_attachment_keeps_the_first_failures_and_counts_the_rest() {
     let dir = TestDir::under(std::env::temp_dir(), "tfs-attach-cap");
     let mut attachments = Attachments::new(dir.path());
     for run in ["one", "two", "three"] {
-        attachments.add(run, 1, tree(b"a"));
+        let _ = attachments.add(run, 1, tree(b"a"));
     }
     attachments.add_implicit(1, tree(b"a"));
     let extra = 5;
@@ -226,4 +226,93 @@ fn an_attachment_keeps_the_first_failures_and_counts_the_rest() {
         format!("/f/{:05}", MOST_FAILURES - 1)
     );
     assert_eq!(attachments.remove_implicit(1).len(), MOST_FAILURES);
+}
+
+/// Asserts that the failures of a tree are kept once however many runs attach it: 51 runs and a
+/// lookup hold one map of `MOST_FAILURES` entries, not 52, a run attached after some failures
+/// answers only the ones recorded after it, and the map goes with the last attachment.
+#[test]
+fn the_failures_of_a_tree_are_kept_once_for_all_its_attachments() {
+    let dir = TestDir::under(std::env::temp_dir(), "tfs-attach-shared");
+    let mut attachments = Attachments::new(dir.path());
+    let runs: Vec<String> = (0..51).map(|at| format!("run-{at}")).collect();
+    for run in &runs {
+        let _ = attachments.add(run, 1, tree(b"a")).unwrap();
+    }
+    attachments.add_implicit(1, tree(b"a"));
+    for at in 0..MOST_FAILURES {
+        let _ = attachments.fail(1, &failure(&format!("/f/{at:05}")));
+    }
+    assert_eq!(attachments.failures_kept(), MOST_FAILURES);
+    let _ = attachments.add("late", 1, tree(b"a")).unwrap();
+    let _ = attachments.fail(1, &failure("/f/00000"));
+    assert_eq!(attachments.failures_kept(), MOST_FAILURES);
+    let late = attachments.remove("late").unwrap();
+    assert_eq!(late[0].2, vec![failure("/f/00000")]);
+    for run in &runs {
+        let got = attachments.remove(run).unwrap();
+        assert_eq!(got[0].2.len(), MOST_FAILURES);
+        assert_eq!(got[0].2[1], failure("/f/00001"));
+    }
+    assert_eq!(attachments.failures_kept(), MOST_FAILURES);
+    assert_eq!(attachments.remove_implicit(1).len(), MOST_FAILURES);
+    assert_eq!(attachments.failures_kept(), 0);
+}
+
+/// Asserts that a full tree drops the failures that no attachment answers before it refuses a new
+/// one: a run attached after the map filled keeps the failure it records once the older run is
+/// gone, and a failure that an attachment still answers is counted once for each attachment.
+#[test]
+fn a_full_tree_drops_the_failures_no_attachment_answers_before_it_counts_one_not_kept() {
+    let dir = TestDir::under(std::env::temp_dir(), "tfs-attach-pruned");
+    let mut attachments = Attachments::new(dir.path());
+    let _ = attachments.add("old", 1, tree(b"a")).unwrap();
+    for at in 0..MOST_FAILURES {
+        let _ = attachments.fail(1, &failure(&format!("/f/{at:05}")));
+    }
+    assert_eq!(attachments.fail(1, &failure("/f/past")), 1);
+    let _ = attachments.add("new", 1, tree(b"a")).unwrap();
+    // The old run's attachment still answers every failure there is: nothing may be dropped.
+    assert_eq!(attachments.fail(1, &failure("/f/past")), 2);
+    assert_eq!(attachments.omitted(), 3);
+    let old = attachments.remove("old").unwrap();
+    assert_eq!(old[0].2.len(), MOST_FAILURES);
+    // Now only the new run answers: the failures before it are dropped to make room.
+    assert_eq!(attachments.fail(1, &failure("/f/after")), 0);
+    assert_eq!(attachments.failures_kept(), 1);
+    let new = attachments.remove("new").unwrap();
+    assert_eq!(new[0].2, vec![failure("/f/after")]);
+}
+
+/// Asserts that a run's new attachment past the most attachments is refused and counted and
+/// changes nothing; that an attachment the run has already is answered at the most, as is every
+/// attach once room is made; and that the attachments of lookups are not counted.
+#[test]
+fn an_attachment_past_the_most_is_refused_and_one_the_run_has_is_not() {
+    let dir = TestDir::under(std::env::temp_dir(), "tfs-attach-most");
+    let mut attachments = Attachments::new(dir.path());
+    attachments.set_most(3);
+    assert_eq!(attachments.add("one", 1, tree(b"a")), Ok(true));
+    assert_eq!(attachments.add("one", 2, tree(b"b")), Ok(true));
+    assert_eq!(attachments.add("two", 1, tree(b"a")), Ok(true));
+    assert_eq!(attachments.count(), 3);
+    assert_eq!(attachments.add("one", 1, tree(b"a")), Ok(false));
+    assert_eq!(attachments.add("two", 1, tree(b"a")), Ok(false));
+    assert_eq!(attachments.refused(), 0);
+    assert_eq!(attachments.add("two", 3, tree(b"c")), Err(Full { most: 3 }));
+    assert_eq!(
+        attachments.add("three", 1, tree(b"a")),
+        Err(Full { most: 3 })
+    );
+    assert_eq!(attachments.refused(), 2);
+    assert_eq!(attachments.count(), 3);
+    assert_eq!(attachments.runs(), ["one", "two"]);
+    attachments.add_implicit(9, tree(b"i"));
+    assert_eq!(attachments.count(), 3);
+    assert!(attachments.remove("two").is_some());
+    assert_eq!(attachments.add("three", 1, tree(b"a")), Ok(true));
+    assert_eq!(attachments.count(), 3);
+    attachments.remove_one("one", 2);
+    assert_eq!(attachments.add("two", 3, tree(b"c")), Ok(true));
+    assert_eq!(attachments.refused(), 2);
 }

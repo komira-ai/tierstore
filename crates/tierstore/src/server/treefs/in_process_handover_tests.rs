@@ -4,14 +4,20 @@
 //! every task waits, so no test waits for real time. A request waits as long as it watches the
 //! mode of the cache: its task drops its receiver before it answers.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use tierstore_list::TreeListL2;
 use tokio::runtime::Handle;
 
 use super::super::Missed;
-use super::{in_process, off_runtime};
+use super::{LONG, in_process, off_runtime};
+use crate::TreeDigest;
+use crate::server::local_cache::pack_testing::Pack;
+use crate::server::local_cache::served::testing::Served;
 use crate::server::local_cache::testing::{Rig, until};
 use crate::server::local_cache::{Mode, Tick};
+use crate::server::provider::testing::{list_of, sidecar_of};
 
 /// The `fs.fetch_timeout` of these tests: far shorter than the hand-overs they make.
 const FETCH: Duration = Duration::from_secs(1);
@@ -123,4 +129,39 @@ async fn a_request_begun_before_the_promise_waits_on_for_the_hand_over() {
     drop(holder);
     assert_eq!(taking.tick().unwrap(), Tick::Took);
     assert_eq!(asked.await.unwrap(), Ok(()));
+}
+
+/// Asserts that the open of the session of a tree the read path knows with no session open (one
+/// the process before this one placed, recorded after a hand-over) waits for the write role while
+/// a hand-over to this process is under way, opening nothing meanwhile, and opens the session once
+/// the cache takes the write role. Catches an open that went to the read path at once, while the
+/// process before still held the tree's packs, and failed the open of the file with `EIO`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_open_of_a_served_session_during_a_hand_over_waits_for_it() {
+    let rig = Rig::new("tfs-in-handover-served");
+    let holder = rig.locked();
+    let taking = rig.locked();
+    taking.promise_write_role();
+    let served = Served::in_process("tfs-in-handover-served-trees", 1 << 30, 1 << 40);
+    assert!(taking.serve_trees(served.trees.clone()));
+    let pack = Pack::new("cas/pack/one", &[1000, 2000, 3000]);
+    let v2 = list_of(&pack).encode_v2().expect("a list");
+    let list = Arc::new(TreeListL2::open(sidecar_of(&pack, &v2)).expect("a list"));
+    let at = (TreeDigest::of(&v2), "jobs");
+    assert!(served.trees.inherited(at, list, || true));
+    let watchers = taking.mode_watchers();
+    let over = in_process(&taking, None, LONG);
+    let opening = tokio::spawn(off_runtime(move || over.open_served("jobs").map(|_| ())));
+    until("the open watches the mode of the cache", || {
+        taking.mode_watchers() > watchers
+    })
+    .await;
+    assert!(
+        served.trees.at("jobs").is_none(),
+        "a session was opened before the hand-over ended"
+    );
+    drop(holder);
+    assert_eq!(taking.tick().unwrap(), Tick::Took);
+    assert_eq!(opening.await.unwrap(), Ok(()));
+    assert!(served.trees.at("jobs").is_some());
 }

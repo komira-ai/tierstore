@@ -97,7 +97,7 @@ endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore/cold.credentials"
 
 [[policy]]
-prefix = "cas/"
+prefix = "data/"
 cache  = true
 
 [content_addressed]
@@ -116,7 +116,7 @@ cache  = true
 
 ## A cache node with all three tiers in one process
 
-One process on a build machine that owns the data and keeps a disk cache in front of its own proxy: `[local_cache]`, `[hot_store]` and `[cold_store]` in one file. The jobs on the machine read from the loopback address, hits come from the local disk, and a miss reads through the proxy.
+One process on a machine that owns the data and keeps a disk cache in front of its own proxy: `[local_cache]`, `[hot_store]` and `[cold_store]` in one file. The jobs on the machine read from the loopback address, hits come from the local disk, and a miss reads through the proxy.
 
 Here the hot and the cold tier are S3 buckets of one store that is reached through three storage endpoints. `endpoints` in place of `endpoint` makes each request go to the next address in turn, and a request whose connection to its address cannot be made goes to the next one, up to `server.s3_endpoint_attempts` addresses (3 by default, one try for each of the three here).
 
@@ -153,7 +153,7 @@ critical   = 95
 free_floor = 10
 
 [[policy]]
-prefix = "cas/b/"
+prefix = "data/"
 cache  = true
 
 [content_addressed]
@@ -184,7 +184,7 @@ type   = "s3"
 params = { addresses = ["127.0.0.1:9400"] }
 
 [server]
-proxy_id        = "build-cache-17"
+proxy_id        = "cache-17"
 bucket          = "tierstore"
 access_key_file = "/etc/tierstore-cache/access.key"
 
@@ -201,7 +201,7 @@ endpoints        = ["http://storage-1.example:9000", "http://storage-2.example:9
 credentials_file = "/etc/tierstore-cache/upstream-read.key"
 
 [[policy]]
-prefix = "cas/b/"
+prefix = "data/"
 cache  = true
 
 [content_addressed]
@@ -294,7 +294,7 @@ Every tier with a size has a budget and three water marks, percents of it. The b
 
 The gap between `high_water` and `low_water` (10% here, 80 GiB) is what one eviction frees: make it more than a burst of writes between two passes, or the tier reaches the budget before the eviction has finished. The start refuses `low_water` at or above `high_water`, and `high_water` above `critical`. Eviction only frees what the cold tier has already taken, which `hot_store.copy_parallel` bounds, so size the cold tier for the whole data set and watch it: if copies stall, nothing is evictable and the hot tier climbs to the budget.
 
-**The cache.** Set `local_cache.budget` to the working set of the builds on the node (the content-addressed objects that consecutive builds read again), not to the whole disk. The budget may not be above the size of the file system less `local_cache.free_floor` (10% by default), and below that floor a pass evicts even under the budget. Above `local_cache.high_water` (90%) a pass evicts the least recently used objects down to `local_cache.low_water` (75%), and above `local_cache.critical` (95%) a fill is skipped. An object larger than the budget is never kept. The fills hold memory: at most `local_cache.max_concurrent_fills` chunks of `local_cache.fill_chunk` (8 MiB) at a time, 32 MiB with the defaults. If the count of misses served from the upstream and kept nowhere climbs, raise `local_cache.max_concurrent_fills`.
+**The cache.** Set `local_cache.budget` to the working set of the node (the content-addressed objects that its jobs read again and again, such as the inputs of consecutive builds), not to the whole disk. The budget may not be above the size of the file system less `local_cache.free_floor` (10% by default), and below that floor a pass evicts even under the budget. Above `local_cache.high_water` (90%) a pass evicts the least recently used objects down to `local_cache.low_water` (75%), and above `local_cache.critical` (95%) a fill is skipped. An object larger than the budget is never kept. The fills hold memory: at most `local_cache.max_concurrent_fills` chunks of `local_cache.fill_chunk` (8 MiB) at a time, 32 MiB with the defaults. If the count of misses served from the upstream and kept nowhere climbs, raise `local_cache.max_concurrent_fills`.
 
 ## The marks bucket and the first start
 
@@ -306,15 +306,15 @@ A hot tier that has no format object is new, and the first start makes it: after
 
 A cache node or a node with a cache keeps a key only if the longest `[[policy]]` prefix that holds it says `cache = true`, and at least one policy must say so.
 
-Put `cache = true` only on prefixes of content-addressed data: objects whose key is their digest, which are never rewritten. A kept object is never checked against the upstream again, so a key that is overwritten would be served stale for as long as the cache holds it. (`local_cache.revalidate_after` adds a check of the tag for hits older than a time; it is not in a release yet, see [limits](limits.md).) Leave the mutable prefixes (a ref, an index, a latest pointer) out; a prefix with no `cache = true` is read through to the upstream every time.
+Put `cache = true` only on prefixes of content-addressed data: objects whose key is their digest, which are never rewritten. A kept object is never checked against the upstream again, so a key that is overwritten would be served stale for as long as the cache holds it. (`local_cache.revalidate_after`, or a policy's own `revalidate_after`, adds a check of the tag for hits older than a time, `0s` for every hit; an object named by its hash is never checked. It is not in a release yet, see [limits](limits.md).) Leave the mutable prefixes (a ref, an index, a latest pointer) out; a prefix with no `cache = true` is read through to the upstream every time.
 
 ```toml fragment
 [[policy]]
-prefix = "cas/b/"
+prefix = "data/"
 cache  = true
 
 [[policy]]
-prefix = "cas/c/"
+prefix = "blobs/"
 cache  = true
 ```
 

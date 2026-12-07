@@ -201,7 +201,7 @@ tierstore packages (from 2.3).
 | `tierstore-harness` | 6,324 | d | tests of `tierstore_cache` and `tierstore_fetch` | `FakeDisk`, `CellUpstream`, progress gates, the `EntryStore` suite. The `seal` and `locate` models are storage tier and are dropped. The `loom` model has no Mojo form; stress tests replace it. |
 | `tierstore-model` | 7,381 | d | tests, with the hot tier (waits on its design) | It models today's marks protocol (open question 9). |
 | `tierstore-blackbox` | 8,679 | d | stays Rust until the switch ends | The switch gate (section 5.3). Ported to Mojo after the last switch, or kept as Rust test tooling (open question 8). |
-| `tierstore-docgen` | 2,897 | e | — | A Rust AST tool. komira README examples run as tests; a small table generator replaces the rest if wanted. |
+| the reference generator (deleted since) | 2,897 | e | — | A Rust AST tool, deleted from the workspace after this count; komira README examples run as tests. |
 | `tierstore-measure` | 8,951 | e | — | One-time farm measurements. The results stay in `docs/measurements/`. |
 | `storebench` | 6,865 | e | — | komira-ai/tierstore#727 removes it. |
 | `readbench` | 5,978 | e | — | komira-ai/tierstore#727 removes it. |
@@ -478,10 +478,10 @@ same fixture files (rule B8).
 | The hook records (`state.json` of `update-hook` and of `config-hook`) | `server/update_hook/record.rs`, `server/update_hook/config_hook/` | `hook_record_*.json` |
 | Write-behind lane files and outbox index (when built) | the write-behind slices | fixtures land with each slice |
 | The node file (TOML): keys, the unknown-key warning, the secret-name refusal, `--check-config` exit codes | `server/config*.rs` | `tests/live_configs/*.toml`, `docs_examples_tests.rs` |
-| The S3 API (the operations of `docs/reference/s3-front.md`), `/healthz`, `/readyz`, `/usagez`, `/metricz` | `server/` | `tests/s3_front/`, `objstore-conformance` |
+| The S3 API (the operations of `crates/tierstore/docs/s3-front.md`), `/healthz`, `/readyz`, `/usagez`, `/metricz` | `server/` | `tests/s3_front/`, `objstore-conformance` |
 | The mount-provider service (`tierstore.mount.v1` and `jobscheduler.provider.v1`: the same messages under two names) | `tierstore-trees-api` | the black-box driver |
 | The tree namespace and inode numbers under the mount; NFS handles | `server/treefs/` | black-box cases |
-| CLI verbs and flags, the start line, the capability words | `server/cli*.rs`, `server/build_info.rs` | `docs/reference/cli.md`, `tests/packaging.rs` |
+| CLI verbs and flags, the start line, the capability words | `server/cli*.rs`, `server/build_info.rs` | `server/docs_commands.rs` (every command the docs name), `tests/packaging.rs` |
 | Metric names | `tierstore-metrics`, `server/metricz.rs` | `crates/tierstore/docs/metrics.md` and its test |
 | The update-hook protocol: steps, exit codes 0, 1 and 75, the JSON last line | `server/update_hook/` | `update-hook.md`, `packaging_hostkeeper.rs` |
 

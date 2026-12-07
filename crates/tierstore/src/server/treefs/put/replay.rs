@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use rustix::fs::{Mode, OFlags};
 
+use super::bounds::{MOST_COMMITTED, MOST_STAGED};
 use super::error::OpenError;
 use super::hasher::InlineHash;
 use super::journal::{self, Journal, Record};
@@ -279,6 +280,11 @@ impl StagedStore {
             next_handle: 0,
             journal,
             captured: None,
+            most_staged: MOST_STAGED,
+            staged_refused: 0,
+            most_committed: MOST_COMMITTED,
+            committed_order: BTreeSet::new(),
+            committed_evicted: 0,
         };
         for (id, entry) in kept {
             table.insert(id, entry);

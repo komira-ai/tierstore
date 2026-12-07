@@ -346,7 +346,8 @@ fn a_request_names_the_digests_it_claims() {
         signed,
         BodyDigests {
             md5: None,
-            sha256: Some(sha256)
+            sha256: Some(sha256),
+            write_token: None,
         }
     );
     assert_eq!(digests("abcd", &none), BodyDigests::default());
@@ -359,7 +360,8 @@ fn a_request_names_the_digests_it_claims() {
         named,
         BodyDigests {
             md5: Some(md5),
-            sha256: Some(sha256)
+            sha256: Some(sha256),
+            write_token: None,
         }
     );
 }

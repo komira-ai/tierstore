@@ -12,7 +12,7 @@ use super::check::{CheckUpstream, TREES, WITH_SIDECAR, WITHOUT_SIDECAR, pack, pa
 use crate::{
     Backend, BodyDigests, ByteRange, ContentAddressed, CopyTarget, Error, Listed, MemoryBackend,
     Meta, OpenUpload, Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put,
-    ShortObjects, SourceConditions, Span, StoreCopy, TreeDigest, UploadedPart, UploadsAfter,
+    ShortObjects, SourceConditions, Span, StoreCopy, Stub, TreeDigest, UploadedPart, UploadsAfter,
     Window,
 };
 
@@ -57,7 +57,9 @@ async fn the_reads_of_the_check_objects_are_answered_from_memory() {
         Meta {
             size: pack.len() as u64,
             tag,
-            modified: 0
+            modified: 0,
+            write_token: None,
+            stub: None,
         }
     );
     let span = Span::From {
@@ -192,6 +194,7 @@ impl Backend for Recorder {
             skipped: 4,
             failed_aborts: 5,
             aborts_dropped: 6,
+            ..ShortObjects::default()
         }
     }
 
@@ -263,6 +266,10 @@ impl Backend for Recorder {
 
     async fn delete(&self, key: &str) -> Result<(), Error> {
         self.saw("delete", key)
+    }
+
+    async fn put_stub(&self, key: &str, _: &Stub, _: Option<&str>) -> Result<String, Error> {
+        self.saw("put_stub", key)
     }
 
     async fn delete_if_match(&self, key: &str, _: &str) -> Result<(), Error> {
@@ -393,6 +400,8 @@ async fn every_other_call_reaches_the_upstream_as_itself() {
         size: 1,
         tag: tag.to_owned(),
         modified: 0,
+        write_token: None,
+        stub: None,
     };
     assert!(up.same_version(&meta("a"), &meta("b")));
     assert!(!up.tags_are_md5());
@@ -440,6 +449,7 @@ async fn every_other_call_reaches_the_upstream_as_itself() {
         said(up.head("k").await),
         said(up.copy_in_store(&copy).await),
         said(up.delete("k").await),
+        said(up.put_stub("k", &Stub::of("t", None), None).await),
         said(up.delete_if_match("k", "e").await),
         said(up.list("p/").await),
         said(up.list_page("p/", Some("p/a"), 2).await),
@@ -472,6 +482,7 @@ async fn every_other_call_reaches_the_upstream_as_itself() {
         "head k",
         "copy_in_store k/copy",
         "delete k",
+        "put_stub k",
         "delete_if_match k",
         "list p/",
         "list_page p/",

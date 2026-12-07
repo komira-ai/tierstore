@@ -8,9 +8,10 @@
 // uses more is a build error and not a page that is quietly wrong. No dependency.
 //
 // Three more things come from the same Markdown. A ```diagram fence is drawn as an SVG (diagram.ts). docs/examples/*.md
-// are the pages under /docs/examples/, and docs/reference/*.md, written from the code by crates/tierstore-docgen, those
-// under /docs/reference/. docs/index.md is the landing page, /docs/: the tables of every configuration
-// table are copied into it from configuration.md when the pages are loaded, so the list on the landing page cannot
+// are the pages under /docs/examples/, and docs/reference/*.md, pages generated from the code, those under
+// /docs/reference/ (the source tree has no such directory: a generated page is a build output, never checked in, and
+// the site reads the directory only where a build puts one). docs/index.md is the landing page, /docs/: the tables of
+// every configuration table are copied into it from configuration.md when the pages are loaded, so the list on the landing page cannot
 // differ from the reference. The Markdown each page is made from is also served as it is (rawMarkdown), for programs.
 
 import { existsSync, readdirSync, readFileSync } from 'fs';
@@ -58,7 +59,7 @@ export function slug(heading: string): string {
 
 export const docRoute = (stem: string): string => (stem === LANDING ? '/docs/' : `/docs/${stem}/`);
 const isExample = (stem: string): boolean => stem.startsWith('examples/');
-/** A page of docs/reference/: written by crates/tierstore-docgen from the code, never by hand. */
+/** A page of docs/reference/: generated from the code by a build, never written by hand or checked in. */
 export const isGenerated = (stem: string): boolean => stem.startsWith('reference/');
 
 /** `text` with its inline markup made HTML: code spans, bold and links. `known` is the set of pages a link may name. */

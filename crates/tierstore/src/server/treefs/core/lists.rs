@@ -255,6 +255,8 @@ impl Core {
             totals: self.lists.totals(),
         }));
         self.report_attach_failures();
+        self.report_attachments();
+        self.report_tree_numbers();
         self.report_tree_memory();
     }
 

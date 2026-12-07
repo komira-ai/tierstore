@@ -46,8 +46,8 @@ The access key ids of all the keys of one server must differ, because a request 
 A presigning key file holds the key and its ceiling, all required:
 
 ```json
-{"access_key_id": "pack-presign", "secret_access_key": "the secret",
- "ceiling": {"prefix": "cas/b/", "max_expires_secs": 600, "max_object_bytes": 134217728}}
+{"access_key_id": "uploads-presign", "secret_access_key": "the secret",
+ "ceiling": {"prefix": "uploads/", "max_expires_secs": 600, "max_object_bytes": 134217728}}
 ```
 
 A presigned URL is good for one PUT of a key under the prefix, for at most the smaller of `max_expires_secs` and `server.presign_max_expires` (15 minutes by default), with a body of at most `max_object_bytes` (up to 5 GiB). The body is also held to `server.max_request_bytes`; the smaller of the two applies. A second PUT of the key is 412. The signature does not cover the body, so whoever reads the object must check its content.
@@ -61,9 +61,9 @@ A GC key is one instance of a scoped key (below): the server reads a GC key file
 A scoped key file is JSON of exactly five fields, all required:
 
 ```json
-{"access_key_id": "frontend-packs", "secret_access_key": "the secret",
- "read_prefixes": ["cas/"],
- "write_prefixes": ["cas/f/frontend/"],
+{"access_key_id": "writer-1", "secret_access_key": "the secret",
+ "read_prefixes": ["data/"],
+ "write_prefixes": ["data/writers/writer-1/"],
  "delete_prefixes": []}
 ```
 
