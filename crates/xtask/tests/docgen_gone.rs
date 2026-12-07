@@ -113,7 +113,10 @@ fn the_one_exempt_file_is_this_tracked_test() {
         "{THIS_FILE} is not a file"
     );
     let text = std::fs::read_to_string(root().join(THIS_FILE)).expect("read this file");
-    assert!(text.contains("fn tierstore_docgen_is_gone()"), "{THIS_FILE}");
+    assert!(
+        text.contains("fn tierstore_docgen_is_gone()"),
+        "{THIS_FILE}"
+    );
 }
 
 /// Asserts that the name is found in each spelling and in any case, alone, in a path, in a
