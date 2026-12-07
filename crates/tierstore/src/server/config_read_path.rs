@@ -60,7 +60,7 @@ pub(in crate::server) struct ReadPath {
     /// `[cache]`), rather than a budget of the read path's alone.
     pub shared: bool,
     /// Where the boot id is read from (not a key: [`BootSource::system`], the file of Linux or
-    /// the `sysctl` of macOS; a test names a source of its own).
+    /// the kernel's `kern.bootsessionuuid` on macOS; a test names a source of its own).
     pub boot: BootSource,
 }
 
