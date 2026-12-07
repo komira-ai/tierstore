@@ -29,7 +29,8 @@
 //!   and count the object's bytes once however many trees pin it) pins an entry by extents for
 //!   the bytes it has filled, and the pin grows when the entry does.
 //! - An ordinary ranged read of the pack's key is served from the entry if the range is held
-//!   (and `revalidate_after` is not set); the entry is never read for a range it does not hold.
+//!   (and no `revalidate_after` is set for the key); the entry is never read for a range it does
+//!   not hold.
 //! - The S3 front's range reads make entries of this directory too, checked by the object's
 //!   size and tag instead of a SHA-256 (module `front`): a range that misses is teed into the
 //!   entry, the cells around it are filled after the answer, and a read whose first byte the

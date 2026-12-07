@@ -102,6 +102,41 @@ fn the_mac_file_loads_as_a_cache_node_serving_its_provider_over_nfs() {
     assert!(node.handoff.is_none());
 }
 
+/// Asserts that the cache nodes' files check no hit against their upstream, as before
+/// `revalidate_after` could be set per policy: the cache has no setting and no policy has one, so
+/// the keys of their cached prefixes (`cas/` and the Linux node's `tools/`) are served from the
+/// disk with no request upstream, objects named by their hash (`cas/l/`) or not. Catches a default
+/// that would start sending a HEAD for every hit of a farm node outside `cas/l/`.
+#[test]
+fn the_build_nodes_files_check_no_hit_against_their_upstream() {
+    let mut nodes = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        let dir = scratch("lc-rv-linux", &live_configs::LINUX_KEYS);
+        let kept = vec!["cas/", "tools/"];
+        nodes.push((cache_of(&live_configs::linux_on(dir.path())), kept, dir));
+    }
+    let dir = scratch("lc-rv-mac", &live_configs::MAC_KEYS);
+    nodes.push((
+        cache_of(&live_configs::mac_on(dir.path())),
+        vec!["cas/"],
+        dir,
+    ));
+    for (node, kept, _dir) in nodes {
+        let cache = &node.cache;
+        assert_eq!(cache.revalidate_after, None);
+        assert!(cache.revalidate_prefixes.is_empty());
+        let cached: Vec<&str> = cache
+            .policies
+            .iter()
+            .filter(|(_, keep)| *keep)
+            .map(|(prefix, _)| prefix.as_str())
+            .collect();
+        assert_eq!(cached, kept);
+        assert_eq!(cache.content_addressed.prefix(), "cas/");
+    }
+}
+
 /// Asserts that the Mac node's file from before its switch to one process, which has a mount
 /// provider and no `fs` interface, is refused at its load with the message that names the
 /// provider's entry and says why, in full. Catches a release that loads such a file and starts a

@@ -51,6 +51,9 @@
 //! of each request the store sends is counted by its operation (`timed.rs`,
 //! [`S3Store::request_times`]).
 
+mod answer;
+#[cfg(test)]
+mod answer_tests;
 mod bound;
 mod checksum;
 mod cleanup;
@@ -76,6 +79,10 @@ mod times;
 mod tuning;
 mod xml;
 
+pub use answer::{
+    AnswerKind, ERROR_BODY_MAX, LIST_ANSWER_MAX, OBJECT_ANSWER_MAX, PARTS_ANSWER_MAX,
+    RefusedAnswers, SMALL_ANSWER_MAX, UPLOADS_ANSWER_MAX,
+};
 pub use checksum::StoredSha256;
 pub use cleanup::Cleanups;
 pub use copy::{CopyAnswer, CopyConditions, CopySource};
@@ -102,7 +109,7 @@ use std::time::{Duration, SystemTime};
 use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
 use md5::Md5;
-use reqwest::header::CONTENT_RANGE;
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE};
 use reqwest::{Method, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
@@ -283,6 +290,8 @@ struct Conn {
     times: timed::Times,
     /// What the looks after PUTs that got no answer did (`cut_put.rs`).
     cut: cut_put::CutCounts,
+    /// The caps of the answers read whole, and the answers refused for size (`answer.rs`).
+    answers: answer::Answers,
     /// The work after failed writes, in tasks of its own (`cleanup.rs`).
     cleaner: cleanup::Cleaner,
 }
@@ -404,6 +413,7 @@ impl S3Store {
             express: directory.then(|| express::Sessions::new(weak.clone(), system_clock())),
             times: timed::Times::default(),
             cut: cut_put::CutCounts::default(),
+            answers: answer::Answers::new(),
             cleaner: cleanup::Cleaner::new(weak.clone()),
         };
         Ok(Self {
@@ -508,10 +518,15 @@ impl Conn {
                     &payload,
                 )
                 .timeout(timeout);
-            let req = if body.is_empty() {
-                req
-            } else {
+            // The client sends no `Content-Length` for a body of no bytes, and S3 answers a PUT
+            // without one 411, so a PUT of no bytes states it; other requests of no body are sent
+            // without one.
+            let req = if !body.is_empty() {
                 req.body(body.clone())
+            } else if method == Method::PUT {
+                req.header(CONTENT_LENGTH, 0)
+            } else {
+                req
             };
             async move { req.send().await.map_err(failed) }
         })
@@ -858,7 +873,7 @@ impl S3Store {
         if resp.status() != StatusCode::OK {
             return Err(failure(resp).await);
         }
-        resp.bytes().await.map_err(transport)
+        self.conn.read_answer(resp, AnswerKind::List).await
     }
 }
 
@@ -869,10 +884,10 @@ fn transport(e: reqwest::Error) -> ObjectStoreError {
     ObjectStoreError::Transport(std::sync::Arc::new(e.without_url()))
 }
 
-/// The error a non-success answer carries.
+/// The error a non-success answer carries, made from at most [`ERROR_BODY_MAX`] bytes of its body.
 async fn failure(resp: Response) -> ObjectStoreError {
     let status = resp.status().as_u16();
-    let body = resp.bytes().await.unwrap_or_default();
+    let body = answer::error_body(resp).await;
     let (code, message) = xml::error_code_message(&body);
     ObjectStoreError::Service {
         status,

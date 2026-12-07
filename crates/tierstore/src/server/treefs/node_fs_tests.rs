@@ -903,6 +903,9 @@ mod session;
 #[path = "node_fs_kernel_tests.rs"]
 mod kernel;
 
+#[path = "node_fs_lazy_tests.rs"]
+mod lazy;
+
 #[path = "node_fs_shared_read_tests.rs"]
 mod shared_reads;
 

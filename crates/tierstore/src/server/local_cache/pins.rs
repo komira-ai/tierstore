@@ -11,7 +11,8 @@
 //!   a tree kept and the object `<prefix>l/<sha256>` are one entry, named by the digest. A blob the
 //!   cache does not hold is not pinned (it is counted as absent: the caller
 //!   pins it again once it has been read). A pin that would take the pinned bytes over
-//!   [`CacheConfig::pin_limit`] is refused, and the blob is counted as used, so that it is kept
+//!   [`CacheConfig::pin_limit`], or that would add a pair of an owner and a blob past
+//!   `pin_set::MOST_PIN_EDGES`, is refused, and the blob is counted as used, so that it is kept
 //!   by recency only: pins buy speed, and running out of them must not stop a job.
 //! - [`LocalCache::unpin`] takes away every pin of a tree.
 //! - [`LocalCache::pins_live`] takes away every pin of another mount and of a tree not in the

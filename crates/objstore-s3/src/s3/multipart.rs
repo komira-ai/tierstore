@@ -31,7 +31,7 @@ use bytes::Bytes;
 use reqwest::{Method, Response, StatusCode};
 use sha2::{Digest as _, Sha256};
 
-use super::{Conn, cut_put, failure, transport, xml};
+use super::{AnswerKind, Conn, cut_put, failure, xml};
 use crate::body::{Parts, Unsized};
 use crate::{BodyStream, ObjectKey, ObjectStoreError};
 
@@ -218,7 +218,7 @@ async fn create_id_with(
     if resp.status() != StatusCode::OK {
         return Err(failure(resp).await);
     }
-    let body = resp.bytes().await.map_err(transport)?;
+    let body = conn.read_answer(resp, AnswerKind::Create).await?;
     xml::upload_id(&body)
 }
 
@@ -336,8 +336,8 @@ async fn complete(
 
 /// The `ETag` (quotes included, if the answer names one) of the object a 200 answer to a
 /// completion says was made, or the failure it carries.
-async fn completed(resp: Response) -> Result<Option<String>, ObjectStoreError> {
-    let body = resp.bytes().await.map_err(transport)?;
+async fn completed(conn: &Conn, resp: Response) -> Result<Option<String>, ObjectStoreError> {
+    let body = conn.read_answer(resp, AnswerKind::Complete).await?;
     xml::complete_answer(&body)
 }
 
@@ -359,7 +359,7 @@ pub(super) async fn complete_with(
         .send(Method::POST, Some(key), &query, headers, body)
         .await?;
     match resp.status() {
-        StatusCode::OK => completed(resp).await,
+        StatusCode::OK => completed(conn, resp).await,
         // Asked only of a store that claims conditional writes.
         StatusCode::PRECONDITION_FAILED => Err(ObjectStoreError::AlreadyExists(key.clone())),
         _ => Err(failure(resp).await),
@@ -382,7 +382,7 @@ async fn complete_plain(
         .send(Method::POST, Some(key), &query, headers, body)
         .await?;
     match resp.status() {
-        StatusCode::OK => completed(resp).await,
+        StatusCode::OK => completed(conn, resp).await,
         _ => Err(failure(resp).await),
     }
 }
@@ -408,7 +408,7 @@ pub(super) async fn complete_replacing(
         .send(Method::POST, Some(key), &query, headers, body)
         .await?;
     match resp.status() {
-        StatusCode::OK => completed(resp).await,
+        StatusCode::OK => completed(conn, resp).await,
         StatusCode::NOT_FOUND => match failure(resp).await {
             ObjectStoreError::Service { code, .. } if code == "NoSuchKey" => {
                 Err(ObjectStoreError::NotFound(key.clone()))

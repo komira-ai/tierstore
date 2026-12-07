@@ -15,10 +15,17 @@
 //!    [`Error::Unavailable`]: the one cost a create-only put pays for S3's rule that it sees a key
 //!    that lives only in cold. A wave that took longer than `read_window` is discarded and run
 //!    again, `read_retries` times at most, and then the put is [`Error::Unavailable`].
+//!
+//!    **Over a hot tier of stubs** (one that judges `If-Match` on a DELETE and keeps write tokens,
+//!    `crate::stub::writes_stubs`) there is no wave 1: every key held only in cold has a stub in
+//!    hot (`docs/design/hot-tier-at-store-speed.md`, section 5), so the hot store's own
+//!    create-only write is refused for a key in either tier and wave 2 is the first. A body longer
+//!    than `create_head_min_bytes` is preceded by one hot HEAD, so that a body the store would
+//!    refuse at its end is not sent; a key it finds is answered by the re-check of step 3.
 //! 3. A put that is about to answer [`Error::AlreadyExists`] **re-checks once**: it reads the
 //!    marker. `LOCK(DELETE)` is [`Error::Conflict`] (a delete is in flight). `gone` is followed
-//!    by one hot HEAD: present is [`Error::AlreadyExists`] (the key was recreated), absent is
-//!    [`Error::Conflict`] (the key was deleted). Any other marker, or none, is
+//!    by one hot HEAD: an object is [`Error::AlreadyExists`] (the key was recreated), none or a
+//!    stub is [`Error::Conflict`] (the key was deleted). Any other marker, or none, is
 //!    [`Error::AlreadyExists`].
 //! 4. **Wave 2**, in parallel: the object (create-only, to the hot tier alone, whatever the level:
 //!    a hot tier that answers [`Error::Full`] is a 503) and the marker (`DIRTY`, `gone = false`,
@@ -31,10 +38,10 @@
 //!    - the marker exists: the put reads it. None now: it creates it. `DIRTY` or `WANT`: it moves
 //!      it to `DIRTY` keeping `gone` (a compare-and-swap, after the object landed by
 //!      construction). `LOCK` or `CLEARING`: it waits for it to end (5.2) and then asks hot: an
-//!      object there is marked as before, and none means a delete or an eviction came after the
-//!      put, which is the order put, delete, and is acknowledged. At most `entry_rounds`
-//!      contentions, then [`Error::Unavailable`], an outcome that is not known: the object
-//!      landed.
+//!      object there is marked as before, and none (or a stub) means a delete or an eviction
+//!      came after the put, which is the order put, delete, and is acknowledged. At most
+//!      `entry_rounds` contentions, then [`Error::Unavailable`], an outcome that is not known:
+//!      the object landed.
 //!    - the marker could not be written: the put reads and writes it again until
 //!      `marker_deadline`, then [`Error::Unavailable`] likewise.
 //! 5. **A slow put marks again.** If more than `reassert_after` passed between the sending of the
@@ -59,6 +66,7 @@ use super::entry_put::{Failed, landing, retry};
 use super::put::Offered;
 use super::uploads::{Route as UploadRoute, route};
 use crate::deadline::millis;
+use crate::stub::writes_stubs;
 use crate::{
     BodyDigests, Creation, Error, MarkBirth, MarkMove, MarkSeen, MarkerState, MarkerWhy, Markers,
     MarkersConfig, Outcome, PartBody, PutAnswer, PutKind, Waited, Written,
@@ -83,6 +91,10 @@ pub struct MarkedPutConfig {
     pub read_window: Duration,
     /// How often a wave 1 is read again before the put is answered 503 (3).
     pub read_retries: u32,
+    /// Over a hot tier of stubs, a create-only put whose body is longer than this sends one hot
+    /// HEAD before its writes, so that a body the hot store would refuse at its end is not sent
+    /// (64 MiB). A put whose length is not known sends none.
+    pub create_head_min_bytes: u64,
 }
 
 impl MarkedPutConfig {
@@ -95,6 +107,7 @@ impl MarkedPutConfig {
             reassert_after: Duration::from_secs(30),
             read_window: Duration::from_secs(5),
             read_retries: 3,
+            create_head_min_bytes: 64 << 20,
         }
     }
 
@@ -153,7 +166,8 @@ impl Inner {
         key: &str,
         body: Bytes,
     ) -> Result<(), Error> {
-        self.put_marked(markers, key, Naming::None, |_| async move {
+        let len = Some(body.len() as u64);
+        self.put_marked(markers, key, Naming::None, len, |_| async move {
             self.hot.put(key, body).await.map_err(landing)
         })
         .await
@@ -170,7 +184,7 @@ impl Inner {
         body: PartBody<'_>,
     ) -> Result<Option<PutAnswer>, Error> {
         let offered = Offered::new(body);
-        self.put_marked(markers, key, Naming::Token, |write_token| async move {
+        self.put_marked(markers, key, Naming::Token, len, |write_token| async move {
             let digests = BodyDigests {
                 write_token,
                 ..BodyDigests::default()
@@ -197,19 +211,24 @@ impl Inner {
         let UploadRoute::Hot(inner) = route(id) else {
             return Err(cold_upload(key));
         };
-        self.put_marked(markers, key, Naming::None, |_| async move {
+        self.put_marked(markers, key, Naming::None, None, |_| async move {
             let made = self.hot.complete_upload(key, inner, parts).await;
             made.map_err(landing)
         })
         .await
     }
 
-    /// The put of `key` whose object `land` writes to the hot tier create-only, with its marker.
+    /// The put of `key` whose object of `len` bytes (if known) `land` writes to the hot tier
+    /// create-only, with its marker. Over a hot tier of stubs ([`writes_stubs`]) the hot store's
+    /// own refusal says the key exists in either tier, so the put sends no wave 1: its writes are
+    /// the first requests, and a body longer than `create_head_min_bytes` is preceded by one hot
+    /// HEAD alone. Otherwise wave 1 reads both tiers and the marker first.
     async fn put_marked<T, F, Fut>(
         &self,
         markers: &Markers,
         key: &str,
         naming: Naming,
+        len: Option<u64>,
         land: F,
     ) -> Result<T, Error>
     where
@@ -217,8 +236,22 @@ impl Inner {
         Fut: Future<Output = Result<T, Failed>>,
     {
         self.require_live(key)?;
-        self.require_absent(markers, key).await?;
+        if !writes_stubs(self.hot.as_ref()) {
+            self.require_absent(markers, key).await?;
+        } else if len.is_some_and(|len| len > self.config.marks_put.create_head_min_bytes) {
+            self.require_absent_hot(markers, key).await?;
+        }
         self.land_marked(markers, key, naming, land, true).await
+    }
+
+    /// The HEAD a large create-only put over a hot tier of stubs sends first: an object or a stub
+    /// at the key is the answer of the re-check, as the refusal of the write would have been.
+    async fn require_absent_hot(&self, markers: &Markers, key: &str) -> Result<(), Error> {
+        match self.hot.head(key).await {
+            Ok(_) => Err(self.recheck(markers, key).await),
+            Err(Error::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// The token a put that names its object as `naming` says writes its object with, and the
@@ -314,8 +347,9 @@ impl Inner {
     }
 
     /// What a create-only put that found the key answers, after one more look at its marker: 409
-    /// while a delete holds the key or has removed it, and 412 while it exists. An error of the
-    /// look is the answer.
+    /// while a delete holds the key or has removed it, and 412 while it exists. A stub under a
+    /// `gone` marker is a key a delete removed, whose stub the delete has not removed yet: 409.
+    /// An error of the look is the answer.
     async fn recheck(&self, markers: &Markers, key: &str) -> Error {
         let conflict = || Error::Conflict(key.to_owned());
         let exists = || Error::AlreadyExists(key.to_owned());
@@ -333,8 +367,8 @@ impl Inner {
             return exists();
         }
         match self.hot.head(key).await {
-            Ok(_) => exists(),
-            Err(Error::NotFound(_)) => conflict(),
+            Ok(meta) if meta.stub.is_none() => exists(),
+            Ok(_) | Err(Error::NotFound(_)) => conflict(),
             Err(error) => error,
         }
     }
@@ -440,12 +474,13 @@ impl Inner {
         })
     }
 
-    /// A lock ended: if hot has no object a delete or an eviction came after the put and the put is
-    /// done; else the marker is written from what the wait read.
+    /// A lock ended: if hot has no object (none, or the stub of an eviction) a delete or an
+    /// eviction came after the put and the put is done; else the marker is written from what the
+    /// wait read.
     async fn after_wait(&self, key: &str, freed: Option<MarkSeen>) -> Result<Step, Error> {
         match self.hot.head(key).await {
-            Ok(_) => Ok(Step::Freed(freed)),
-            Err(Error::NotFound(_)) => Ok(Step::Done),
+            Ok(meta) if meta.stub.is_none() => Ok(Step::Freed(freed)),
+            Ok(_) | Err(Error::NotFound(_)) => Ok(Step::Done),
             Err(error) => Err(error),
         }
     }
@@ -457,3 +492,7 @@ pub(super) fn cold_upload(key: &str) -> Error {
                abort it and begin it again";
     retry(key, why)
 }
+
+#[cfg(test)]
+#[path = "marked_put_stub_tests.rs"]
+mod stub_tests;

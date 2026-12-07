@@ -28,6 +28,7 @@ P1->>P1: get_object
 P1->>P1: read_object
 P1->>P2: open_read
 P2->>P3: open_object
+P3->>P3: hot_open
 P3->>P4: open_read
 ```
 
@@ -37,7 +38,8 @@ After the steps every request takes:
 2. `Server::read_object()` in `crates/tierstore/src/server/ops.rs` is that call, once the GET holds its permit; the permit is held until the body of the answer is over or dropped.
 3. `Proxy::open_read()` in `crates/tierstore/src/tiered.rs` opens the read through the tiers.
 4. `Inner::open_object()` in `crates/tierstore/src/tiered/read.rs` opens the read of the span the request asks for (the whole object without a range), from the hot tier first.
-5. `DirBackend::open_read()` in `crates/tierstore/src/dir.rs` opens the file once: the meta and the chunks of the body are those of that one file. On a hit the body of the answer is this stream.
+5. `Inner::hot_open()` in `crates/tierstore/src/tiered/read.rs` is the hot tier's read, in which a stub the eviction left in place of an object counts as a miss: an answer whose meta names a stub is one, and an empty answer whose meta does not say, or a ranged one the store refused, is followed by one HEAD where the hot tier may hold stubs.
+6. `DirBackend::open_read()` in `crates/tierstore/src/dir.rs` opens the file once: the meta and the chunks of the body are those of that one file. On a hit the body of the answer is this stream.
 
 ## GET of an object only the cold tier holds
 
@@ -57,6 +59,7 @@ P1->>P1: get_object
 P1->>P1: read_object
 P1->>P2: open_read
 P2->>P3: open_object
+P3->>P3: hot_open
 P3->>P4: open_read
 P3->>P3: miss_read
 P3->>P3: cold_open
@@ -64,7 +67,7 @@ P3->>P5: open_read
 P3->>P3: ask_copy_back_of
 ```
 
-The first steps are those of a hit, up to `DirBackend::open_read()` in `crates/tierstore/src/dir.rs`, which finds no file. Then:
+The first steps are those of a hit, up to `DirBackend::open_read()` in `crates/tierstore/src/dir.rs`, which finds no file, or finds a stub that `Inner::hot_open()` in `crates/tierstore/src/tiered/read.rs` counts as a miss. Then:
 
 1. `Inner::miss_read()` in `crates/tierstore/src/tiered/mark_reads.rs` reads the key after the hot tier missed it: the cold read, in parallel with the key's marker where markers are read, and the hot read once more if the marker says the key is deleted.
 2. `Inner::cold_open()` in `crates/tierstore/src/tiered/read.rs` is the cold tier's read of the span: an object the cold tier does not have either is counted as a cold miss, and any other failure of the call as a cold error.

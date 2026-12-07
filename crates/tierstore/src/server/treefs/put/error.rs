@@ -40,7 +40,7 @@ pub(in crate::server) enum PutError {
         min: u64,
     },
     /// The directory holds as many names, or bytes, as it may.
-    #[error("the directory is at its limit of {0}")]
+    #[error("the put directory is at its limit of {0}")]
     Quota(&'static str),
     /// The object would be over `max_object_bytes`, or the upstream refused it as too large.
     #[error("the object is over the largest one the put directory takes")]

@@ -254,12 +254,12 @@ impl InProcess {
         Ok(answer(&self.cache))
     }
 
-    /// Puts a blob in the cache by `fill`, answered by `until` where given.
-    fn fill(
+    /// Puts a blob in the cache by `fill`, answered by `until` where given; what `fill` gave.
+    fn fill<T: Send + 'static>(
         &self,
-        fill: impl Future<Output = Result<(), FillError>> + Send + 'static,
+        fill: impl Future<Output = Result<T, FillError>> + Send + 'static,
         until: Option<Until<'_>>,
-    ) -> Result<(), FillFailure> {
+    ) -> Result<T, FillFailure> {
         let (wait, late) = self.wait(until).map_err(|spent| spent.to_string())?;
         match self.call(wait, fill) {
             Ok(filled) => filled.map_err(|why| why.to_string()),
@@ -285,6 +285,20 @@ impl InProcess {
             async move { cache.fill_manifest(&sha256).await },
             Some(until),
         )
+    }
+
+    /// Puts the TSTR folder record `trees/<digest>` in the cache, checked against the digest,
+    /// answered by `until`; the path of its file.
+    ///
+    /// # Errors
+    /// As [`InProcess::fill_manifest`].
+    pub(super) fn fill_record(
+        &self,
+        digest: &TreeDigest,
+        until: Until<'_>,
+    ) -> Result<PathBuf, FillFailure> {
+        let (cache, digest) = (self.cache.clone(), *digest);
+        self.fill(async move { cache.fill_record(&digest).await }, Some(until))
     }
 
     /// Puts the new manifests of the tree whose root manifest is `root` in the cache, the cache
@@ -435,16 +449,34 @@ impl InProcess {
     /// Where the tree of the placement `id` is read from.
     ///
     /// # Errors
+    /// As [`InProcess::image_holding`].
+    #[cfg(test)]
+    pub(super) fn image(&self, id: &str) -> Result<PlacedTree, String> {
+        self.image_holding(id, || ()).map(|(placed, _)| placed)
+    }
+
+    /// Where the tree of the placement `id` is read from, and for a tree that is flattened (not an
+    /// image) what `hold` made before it was: the caller keeps it while it holds the flat tree, as
+    /// the core holds a permit of the reads of trees for the read of a tree that has no image
+    /// (`Core::read_tree`). An image is not flattened: `hold` is not called and none is given.
+    ///
+    /// # Errors
     /// `none` for a placement that is gone or a node with no tree store, `damaged`, `too large`,
     /// or the words of a refused id or of a cache that did not become read-write.
-    pub(super) fn image(&self, id: &str) -> Result<PlacedTree, String> {
+    pub(super) fn image_holding<H>(
+        &self,
+        id: &str,
+        hold: impl FnOnce() -> H,
+    ) -> Result<(PlacedTree, Option<H>), String> {
         let id = placement_id(id).ok_or_else(|| refused(&Refusal::Placement))?;
         self.writer()
             .map_err(|missed| unasked(&missed, AskError::TimedOut).to_string())?;
         let trees = self.trees.as_ref().ok_or("none")?;
-        match trees.mount_tree(&id) {
-            Ok(MountTree::Image { tree, paths }) => Ok(PlacedTree::Image { tree, paths }),
-            Ok(MountTree::Flat(flat)) => Ok(PlacedTree::Flat(flat)),
+        match trees.mount_tree_holding(&id, hold) {
+            Ok((MountTree::Image { tree, paths }, held)) => {
+                Ok((PlacedTree::Image { tree, paths }, held))
+            }
+            Ok((MountTree::Flat(flat), held)) => Ok((PlacedTree::Flat(flat), held)),
             Err(why) => Err(unread(&why).to_owned()),
         }
     }

@@ -261,6 +261,7 @@ mod store_copy;
 mod store_copy_tests;
 #[cfg(feature = "s3")]
 mod store_requests;
+mod stub;
 mod tiered;
 mod tree_image;
 #[cfg(feature = "server")]
@@ -327,13 +328,14 @@ pub use marks_evict::{CopyRecord, CopyRecords, EvictConfig, EvictReport, Evicted
 pub use marks_leader::LeaderLease;
 pub use marks_sweep::{StraySweep, SweepConfig, SweepReport, SweepTime};
 pub use memory::{MemoryBackend, TestClock};
-pub use put_digests::{BodyDigests, PutKind, ShortObjects};
+pub use put_digests::{ANSWER_KINDS, BodyDigests, PutKind, ShortObjects};
 pub use put_sha256::{PutOutcome, Sha256Put};
 pub use reconciler::ReconcilerConfig;
 #[cfg(feature = "s3")]
 pub use s3::S3Backend;
 pub use sleeper::{RecordingSleeper, Sleeper, TokioSleeper};
 pub use store_copy::{CopyTarget, SourceConditions, StoreCopy};
+pub use stub::Stub;
 pub use tiered::{
     DeleteWait, MarkReads, MarkedPutConfig, PlainPut, Proxy, ProxyConfig, PutBody, PutClaim,
     StepRetry,

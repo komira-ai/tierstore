@@ -54,14 +54,32 @@ pub(crate) fn secs(n: u64) -> Duration {
 }
 
 impl Rig {
+    /// A rig whose hot tier does not judge the tag of a conditional delete itself
+    /// (`without_conditional_delete`), so that an eviction takes an object out by a delete on its
+    /// tag, the path of a hot tier that cannot write stubs (`crate::stub::writes_stubs`).
     pub(crate) fn new() -> Self {
+        Self::over(true)
+    }
+
+    /// A rig whose hot tier writes stubs: an eviction leaves a zero-byte stub in place of the
+    /// object it takes out.
+    pub(crate) fn stubbing() -> Self {
+        Self::over(false)
+    }
+
+    fn over(deleting: bool) -> Self {
         let clock = Arc::new(TestClock::new());
         clock.set(6_000_000);
         let hot_mem = Arc::new(MemoryBackend::with_clock(clock.clone()));
         let cold_mem = Arc::new(MemoryBackend::with_clock(clock.clone()));
         let marks_mem = Arc::new(MemoryBackend::with_clock(clock.clone()));
+        let hot = FaultyBackend::new(hot_mem.clone());
         Self {
-            hot: Arc::new(FaultyBackend::new(hot_mem.clone())),
+            hot: Arc::new(if deleting {
+                hot.without_conditional_delete()
+            } else {
+                hot
+            }),
             cold: Arc::new(FaultyBackend::new(cold_mem.clone())),
             marks: Arc::new(FaultyBackend::new(marks_mem.clone())),
             clock,

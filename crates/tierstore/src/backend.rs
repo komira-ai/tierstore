@@ -8,7 +8,7 @@ use futures::stream::BoxStream;
 use objstore_s3::s3::{OpTimes, RequestOp};
 
 use crate::{BodyDigests, Error, PutClaim, PutKind, Sha256Put, ShortObjects};
-use crate::{StoreCopy, TreeDigest};
+use crate::{StoreCopy, Stub, TreeDigest};
 
 #[path = "backend_list.rs"]
 mod list;
@@ -99,6 +99,11 @@ pub struct Meta {
     /// the meta of a read may leave it out. It names the write, not the content: it is no part of
     /// [`Meta::same_content`].
     pub write_token: Option<String>,
+    /// What the object stands for if it is a stub ([`Stub`]): the zero-byte object an eviction
+    /// left at the key of an object it took out of the hot tier, as a HEAD ([`Backend::head`]) of a
+    /// backend that writes stubs ([`Backend::put_stub`]) gives it. None for any other object; the
+    /// meta of a read may leave it out, and gives no more than its size then.
+    pub stub: Option<Stub>,
 }
 
 /// What a backend's answer to a create-only put says of the object it made, so that a caller that
@@ -149,6 +154,17 @@ pub trait Backend: Send + Sync {
     /// of a put in its marker (the marker's `put`) only over a hot tier that says `true`. The
     /// default is `false`: the token is not kept.
     fn keeps_write_tokens(&self) -> bool {
+        false
+    }
+
+    /// Whether the store itself judges the tag of [`Backend::delete_if_match`] in the one step
+    /// that deletes, so that an object put after the caller read the tag is never removed by it:
+    /// `true` for the in-memory backend, and for the S3 backend whose tier's `conditional_delete`
+    /// setting is on (it sends `If-Match` with the DELETE and trusts the store to enforce it). The
+    /// default is `false`: the tag is read before a plain DELETE, or the call is refused. The
+    /// proxy puts a plain put's object without a lock only over a hot tier that says `true`
+    /// (`docs/design/hot-tier-at-store-speed.md`, 4.1 and 4.3).
+    fn deletes_conditionally(&self) -> bool {
         false
     }
 
@@ -581,6 +597,32 @@ pub trait Backend: Send + Sync {
     /// Deletes the object. Deleting a key that does not exist succeeds, so a retried delete
     /// is safe.
     async fn delete(&self, key: &str) -> Result<(), Error>;
+
+    /// Writes the zero-byte stub `stub` at `key` (`docs/design/hot-tier-at-store-speed.md`,
+    /// section 5): in place of the object whose content tag is `if_match` (`If-Match`), or, with
+    /// none, only where the key has no object (`If-None-Match: *`). A HEAD of the key then gives
+    /// the stub in [`Meta::stub`]. Gives the content tag of the stub. Sent once: a failure that
+    /// leaves the outcome unknown is read back with a HEAD.
+    ///
+    /// The provided implementation is [`Error::Unsupported`]: only a backend that keeps the
+    /// stub's metadata with the object (S3, as `x-amz-meta-tierstore-stub`, and the in-memory
+    /// backend) writes one.
+    ///
+    /// # Errors
+    /// With `if_match`: [`Error::NotFound`] if no object has the key and
+    /// [`Error::PreconditionFailed`] if the object has another content tag. Without:
+    /// [`Error::AlreadyExists`] if the key has an object. The object is left as it was then.
+    /// [`Error::Unsupported`] unless the backend overrides this call.
+    async fn put_stub(
+        &self,
+        _key: &str,
+        _stub: &Stub,
+        _if_match: Option<&str>,
+    ) -> Result<String, Error> {
+        Err(Error::Unsupported(
+            "put_stub: this backend does not do it".to_owned(),
+        ))
+    }
 
     /// Deletes the object, only if its content tag is `etag` (the tag [`Backend::head`] gives,
     /// without quotes), on a best-effort basis.

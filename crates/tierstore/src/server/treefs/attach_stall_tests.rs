@@ -46,7 +46,7 @@ fn a_stall_is_added_to_every_run_of_the_tree_and_summed_by_run() {
 fn an_attach_again_keeps_the_stall_and_the_failures() {
     let dir = TestDir::under(std::env::temp_dir(), "tfs-stall-again");
     let mut attachments = Attachments::new(dir.path());
-    assert!(attachments.add("one", 1, tree(b"a")));
+    assert!(attachments.add("one", 1, tree(b"a")).unwrap());
     attachments.stalled(1, 1500);
     let failure = Failure {
         path: "/bin/cc".to_owned(),
@@ -54,7 +54,7 @@ fn an_attach_again_keeps_the_stall_and_the_failures() {
         reason: "upstream 404".to_owned(),
     };
     attachments.fail(1, &failure);
-    assert!(!attachments.add("one", 1, tree(b"a")));
+    assert!(!attachments.add("one", 1, tree(b"a")).unwrap());
     assert_eq!(attachments.stall_of("one"), 1500);
     let gone = attachments.remove("one").unwrap();
     assert_eq!(gone[0].2, vec![failure]);
@@ -143,7 +143,7 @@ fn a_carried_stall_goes_to_the_record_kept_or_attached() {
     attachments.carry("run-c", a, 30);
     attachments.stalled(2, 1);
     assert_eq!(attachments.stall_of("run-c"), 101);
-    assert!(attachments.add("run-k", 1, a));
+    assert!(attachments.add("run-k", 1, a).unwrap());
     assert_eq!(attachments.stall_of("run-k"), 300);
     attachments.stalled(1, 1);
     assert_eq!(attachments.stall_of("run-k"), 301);

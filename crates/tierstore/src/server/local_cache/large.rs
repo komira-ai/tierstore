@@ -58,6 +58,7 @@ mod cells;
 mod committed;
 pub(crate) mod stack;
 pub(crate) mod upstream;
+mod wants_text;
 
 #[cfg(test)]
 mod book_tests;
@@ -100,6 +101,15 @@ use crate::{Error, Meta, Opened, ReadBody, Span, Window};
 pub(crate) use book::KNOWN_LIMIT;
 use book::{Book, Known};
 use cells::Cells;
+
+/// The families of the fetch engine's wants on a cache that runs no engine: none wanted, none
+/// held, none declined, and the bound the engine would have (`wants_text`).
+pub(super) fn no_engine_wants() -> String {
+    wants_text::render(&tierstore_fetch::Stats {
+        wants_limit: tierstore_fetch::MOST_WANTS,
+        ..tierstore_fetch::Stats::default()
+    })
+}
 
 /// The bytes of a cell (1 MiB).
 const CELL: u64 = 1 << CELL_SHIFT;
@@ -273,12 +283,14 @@ impl LargeObjects {
     }
 
     /// The text of the families of the pool of read buffers, then of the read path, if one is
-    /// exported.
+    /// exported (the engine's wants among them), or else the engine's wants at 0 with their bound,
+    /// as a cache with no engine shows them.
     #[must_use]
     pub(crate) fn metrics(&self) -> String {
         let mut text = read_buffers::render(&self.buffers, BUFFERS_IN_USE, BUFFER_WAITS);
-        if let Some(exported) = self.exported.get() {
-            text.push_str(&exported.render());
+        match self.exported.get() {
+            Some(exported) => text.push_str(&exported.render()),
+            None => text.push_str(&no_engine_wants()),
         }
         text
     }
@@ -469,6 +481,7 @@ impl Known {
             tag: self.tag.clone(),
             modified: self.modified,
             write_token: None,
+            stub: None,
         }
     }
 }

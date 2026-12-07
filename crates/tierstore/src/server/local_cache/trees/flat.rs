@@ -215,16 +215,35 @@ impl TreeStore {
     ///
     /// # Errors
     /// As [`TreeStore::flat`].
+    #[cfg(test)]
     pub(in crate::server) fn mount_tree(&self, id: &PlacementId) -> Result<MountTree, FlatError> {
+        self.mount_tree_holding(id, || ()).map(|(tree, _)| tree)
+    }
+
+    /// What [`TreeStore::mount_tree`] gives, and for a tree of records what `hold` made before the
+    /// tree was flattened: the caller keeps it for as long as it holds the flat tree (the mount's
+    /// permit for the read of a tree, which bounds the trees that are flattened and copied at
+    /// once). An image is not flattened and takes none: `hold` is not called, and none is given.
+    ///
+    /// # Errors
+    /// As [`TreeStore::mount_tree`]; what `hold` made is given up with the error.
+    pub(in crate::server) fn mount_tree_holding<H>(
+        &self,
+        id: &PlacementId,
+        hold: impl FnOnce() -> H,
+    ) -> Result<(MountTree, Option<H>), FlatError> {
         let paths = self.fs_paths(id)?;
         let snapshot = self.snapshot(id)?;
         if snapshot.image().is_some() {
-            return Ok(MountTree::Image {
+            let image = MountTree::Image {
                 tree: snapshot.root,
                 paths,
-            });
+            };
+            return Ok((image, None));
         }
-        self.flatten(&snapshot, paths).map(MountTree::Flat)
+        let held = hold();
+        let flat = self.flatten(&snapshot, paths)?;
+        Ok((MountTree::Flat(flat), Some(held)))
     }
 
     /// The paths of the fs locations of the placement `id`, if it is alive and has one.

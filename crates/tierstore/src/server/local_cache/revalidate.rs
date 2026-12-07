@@ -1,7 +1,9 @@
-//! Checking a hit that is old against the upstream (`local_cache.revalidate_after`).
+//! Checking a hit that is old against the upstream (`revalidate_after` of the key's `[[policy]]`,
+//! or of `[local_cache]` for a policy without one: `CacheConfig::revalidate_after_of`).
 //!
 //! A hit is served from the disk with no call to the upstream, so an object that another node
-//! deleted or wrote over is served on until the entry is evicted. With `revalidate_after` set the
+//! deleted or wrote over is served on until the entry is evicted. An object named by its hash
+//! (`<prefix>l/<hex>`) cannot change and is never checked. With `revalidate_after` set the
 //! entry also records when it was filled or last found to be the upstream's version, and a hit
 //! older than that is checked before it is served, with **one HEAD** to the upstream whose
 //! answer is compared with the entry by [`Meta::same_content`]: the ETag the entry was filled with
@@ -36,7 +38,7 @@
 //! tag its sidecar holds (every sidecar has one, as a fill refuses an upstream that gives none; an
 //! empty one matches no answer and is read again).
 //! A clock that was set back puts an entry's time in the future, which is a check that is due.
-//! Without the setting nothing here runs, and a hit is what it was before.
+//! Without a setting for the key nothing here runs, and a hit is what it was before.
 
 use crate::{Error, Meta};
 
@@ -80,7 +82,7 @@ impl Inner {
     /// Checks the hit of `key` against the upstream if it is due (see the module). The entry is
     /// dropped for [`Verdict::Changed`] and [`Verdict::Gone`], so that a read goes on as a miss.
     pub(super) async fn revalidate(&self, key: &str, name: &Name) -> Verdict {
-        let Some(after) = self.config.revalidate_after else {
+        let Some(after) = self.config.revalidate_after_of(key, name) else {
             return Verdict::Serve;
         };
         let now = self.clock.now();

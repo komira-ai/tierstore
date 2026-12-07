@@ -184,7 +184,14 @@ impl Core {
             let mut state = self.state();
             match outcome {
                 Ok(number) => {
-                    let _ = state.attachments.add(&run, number, digest);
+                    // Past the bound of the attachments, the pair is kept in the file, not served.
+                    if state.attachments.add(&run, number, digest).is_err() {
+                        tracing::warn!(
+                            "tierstore fs: not attaching {digest} for {run} again: the mount \
+                             holds the most attachments it keeps"
+                        );
+                        state.attachments.keep(&run, digest);
+                    }
                 }
                 Err(why) => {
                     tracing::warn!("tierstore fs: not attaching {digest} for {run} again: {why}");

@@ -25,7 +25,7 @@ use std::future::Future;
 use bytes::Bytes;
 use reqwest::{Method, Response, StatusCode};
 
-use super::{S3Store, S3Tuning, cut_put, failure, is_retryable, times, transport, xml};
+use super::{AnswerKind, S3Store, S3Tuning, cut_put, failure, is_retryable, times, xml};
 use crate::{KeyPrefix, ListToken, ObjectKey, ObjectStoreError, PageSize};
 
 /// What a HEAD says about an object.
@@ -42,7 +42,13 @@ pub struct ObjectHead {
     /// The write token the object was written with (its metadata `x-amz-meta-write-token`), as
     /// the store gives it; none for an object written without one.
     pub write_token: Option<String>,
+    /// What the object stands for if it is a stub ([`S3Store::put_stub`]): its metadata
+    /// `x-amz-meta-tierstore-stub`, as the store gives it; none for any other object.
+    pub stub: Option<String>,
 }
+
+/// The metadata of a stub ([`S3Store::put_stub`]).
+const STUB_META: &str = "x-amz-meta-tierstore-stub";
 
 /// One object of [`S3Store::list_stamped`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +179,43 @@ impl S3Store {
         self.conditional_answer(key, body, condition).await
     }
 
+    /// Writes a stub: an object of no bytes whose metadata `x-amz-meta-tierstore-stub` is `stub`
+    /// (a HEAD gives it back in [`ObjectHead::stub`]), in place of the object whose entity tag is
+    /// `if_match` (`If-Match`, the tag sent as it is), or, with none, only where the key has no
+    /// object (`If-None-Match: *`). Sent once, as [`put_if_match`](Self::put_if_match) is, and
+    /// gives the tag of the stub.
+    ///
+    /// # Errors
+    /// With `if_match`: [`ObjectStoreError::NotFound`] if no object has the key, and
+    /// [`ObjectStoreError::Service`] with status 412 if the object has another tag. Without:
+    /// [`ObjectStoreError::Unsupported`] unless the store claims
+    /// [`Capabilities::conditional_put`](crate::Capabilities::conditional_put), and
+    /// [`ObjectStoreError::AlreadyExists`] if the key has an object. The object is left as it was
+    /// then. [`ObjectStoreError::Protocol`] if the answer carries no `ETag`.
+    pub async fn put_stub(
+        &self,
+        key: &ObjectKey,
+        stub: &str,
+        if_match: Option<&str>,
+    ) -> Result<String, ObjectStoreError> {
+        let condition = match if_match {
+            Some(etag) => ("if-match", etag.to_owned()),
+            None if self.conn.capabilities.conditional_put => ("if-none-match", "*".to_owned()),
+            None => {
+                return Err(ObjectStoreError::Unsupported(
+                    "a create-only stub on a store without conditional puts",
+                ));
+            }
+        };
+        let meta = (STUB_META, stub.to_owned());
+        let answer = self
+            .answer_with(key, Bytes::new(), condition, Some(meta))
+            .await?;
+        answer
+            .etag
+            .ok_or_else(|| ObjectStoreError::Protocol(format!("PUT of {key}: no ETag")))
+    }
+
     /// A PUT that carries `condition` (`If-Match` or `If-None-Match`), sent once (a 409 leaves it
     /// unknown whether it was applied, see the module docs). Gives the `ETag` of the answer.
     async fn conditional_write(
@@ -194,8 +237,21 @@ impl S3Store {
         body: Bytes,
         condition: (&'static str, String),
     ) -> Result<PutAnswer, ObjectStoreError> {
+        self.answer_with(key, body, condition, None).await
+    }
+
+    /// As [`conditional_answer`](Self::conditional_answer), with the header `meta` (an
+    /// `x-amz-meta-*` one) sent beside the condition if there is one.
+    async fn answer_with(
+        &self,
+        key: &ObjectKey,
+        body: Bytes,
+        condition: (&'static str, String),
+        meta: Option<(&'static str, String)>,
+    ) -> Result<PutAnswer, ObjectStoreError> {
         let (name, value) = condition;
-        let headers = vec![(name, value)];
+        let mut headers = vec![(name, value)];
+        headers.extend(meta);
         let resp = self
             .conn
             .send(Method::PUT, Some(key), &[], headers, body)
@@ -280,13 +336,15 @@ impl S3Store {
             etag: etag.to_owned(),
             modified_millis,
             write_token: header(&resp, cut_put::TOKEN_META).map(str::to_owned),
+            stub: header(&resp, STUB_META).map(str::to_owned),
         })
     }
 
-    /// The whole object.
+    /// The whole object, at most [`OBJECT_ANSWER_MAX`](super::OBJECT_ANSWER_MAX) bytes of it.
     ///
     /// # Errors
-    /// [`ObjectStoreError::NotFound`] if no object has the key.
+    /// [`ObjectStoreError::NotFound`] if no object has the key,
+    /// [`ObjectStoreError::AnswerTooLarge`] if the object is larger than that.
     pub async fn get_all(&self, key: &ObjectKey) -> Result<Bytes, ObjectStoreError> {
         let read = retrying(&self.conn.tuning, move || self.get_all_once(key)).await;
         read.map(|(bytes, _)| bytes)
@@ -316,7 +374,7 @@ impl S3Store {
         match resp.status() {
             StatusCode::OK => {
                 let etag = header(&resp, "etag").map(str::to_owned);
-                let bytes = resp.bytes().await.map_err(transport)?;
+                let bytes = self.conn.read_answer(resp, AnswerKind::Object).await?;
                 Ok((bytes, etag))
             }
             StatusCode::NOT_FOUND => Err(ObjectStoreError::NotFound(key.clone())),

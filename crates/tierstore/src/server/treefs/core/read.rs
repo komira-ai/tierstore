@@ -163,12 +163,7 @@ impl Core {
     ) -> Result<Option<(FileBytes, u64)>, Errno> {
         #[cfg(test)]
         self.note("blob_file");
-        let (number, index) = ino::split(ino);
-        if number == 0 || ino::is_placed_dir(ino) {
-            return Err(Errno::IsDir);
-        }
-        let loaded = self.tree(number)?;
-        let entry = loaded.tree.entry(index).ok_or(Errno::NoEnt)?;
+        let (loaded, number, entry) = self.entry_at(ino)?;
         let (digest, length, source) = match &entry.kind {
             EntryKind::Dir { .. } => return Err(Errno::IsDir),
             EntryKind::Symlink { .. } => return Err(Errno::Inval),
@@ -201,6 +196,9 @@ impl Core {
         if ino::is_placed_dir(ino) {
             return self.placed_parent(ino);
         }
+        if let Some(at) = self.lazy_at(ino) {
+            return Ok(Self::lazy_parent(&at?));
+        }
         if number == 0 {
             return match ino {
                 ino::ROOT | ino::TREES => Ok(ino::ROOT),
@@ -218,7 +216,9 @@ impl Core {
     /// Gives the entries of the directory `ino` whose inode number is above `after` (0 for all),
     /// in ascending order of inode number, to `sink` until it answers false; `.` and `..` are not
     /// among them. The inode numbers of a directory's entries ascend in their order, so that the
-    /// last inode a client saw is its place in the listing, whatever the entries were then.
+    /// last inode a client saw is its place in the listing, whatever the entries were then. A
+    /// directory of a lazy tree, whose numbers do not ascend, gives its entries in the order of
+    /// their names after the one numbered `after` (`core/lazy.rs`).
     ///
     /// # Errors
     /// As [`Core::opendir`]: [`Errno::Acces`] for the namespace's directories.
@@ -231,6 +231,9 @@ impl Core {
         #[cfg(test)]
         self.note("readdir_after");
         self.opendir(ino)?;
+        if let Some(at) = self.lazy_at(ino) {
+            return self.lazy_readdir_after(&at?, after, sink);
+        }
         let (number, index) = ino::split(ino);
         let loaded = self.tree(number)?;
         let kids = loaded.tree.children(index);

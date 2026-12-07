@@ -92,12 +92,12 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--beats",
     "--poll",
     "--hot",
-    "--hot-conditional-delete",
     "--hot-endpoint",
     "--hot-region",
     "--hot-credentials-file",
     "--hot-credential-source",
     "--hot-credential-profile",
+    "--cold",
     "--s3-request-timeout",
 ];
 

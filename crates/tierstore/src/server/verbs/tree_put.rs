@@ -174,9 +174,10 @@ pub(super) enum PutError {
     },
 }
 
-/// Until when a put keeps its tree: the name of its root.
+/// Until when a put keeps its tree: the name of its root. The mount provider names the roots it
+/// writes with it (`provider/roots.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Expiry {
+pub(in crate::server) enum Expiry {
     /// Until it is deleted: the root `never`.
     Never,
     /// Until this time, in milliseconds since the Unix epoch.
@@ -185,7 +186,7 @@ pub(super) enum Expiry {
 
 impl Expiry {
     /// The name of the root: `never`, or the time in 20 digits.
-    pub(super) fn name(self) -> String {
+    pub(in crate::server) fn name(self) -> String {
         match self {
             Self::Never => NEVER.to_owned(),
             Self::At(millis) => format!("{millis:020}"),
@@ -216,7 +217,7 @@ pub(super) fn again(error: &ObjectStoreError) -> bool {
 
 /// The expiry a root's name says, `never` as the largest time; `None` for a name that is neither
 /// `never` nor 20 digits.
-pub(super) fn root_expiry(name: &str) -> Option<u64> {
+pub(in crate::server) fn root_expiry(name: &str) -> Option<u64> {
     if name == NEVER {
         return Some(u64::MAX);
     }

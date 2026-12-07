@@ -73,7 +73,8 @@ pub struct Setup {
     pub budget_mib: u64,
     /// `trees.max_placements`, when the case sets it.
     pub max_placements: Option<u32>,
-    /// `local_cache.write_through = true` in the node's file: it takes PUTs (a bench's).
+    /// `local_cache.write_through = true` in the node's file: it takes PUTs (a bench's, and the
+    /// node of `tests/tstr_integration.rs`, whose records are written through its S3 front).
     pub write_through: bool,
     /// `local_cache.max_concurrent_fills` in the node's file, when set.
     pub max_concurrent_fills: Option<u32>,

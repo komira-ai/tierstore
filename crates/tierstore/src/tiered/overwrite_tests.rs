@@ -61,7 +61,7 @@ async fn reap(rig: &Rig) {
 #[tokio::test]
 async fn an_overwrite_takes_the_lock_replaces_by_the_tag_read_under_it_and_releases_after_the_ack()
 {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let replace = rig.hot.gate(Op::PutIfMatch, "k", Phase::Pre);
     let release = rig.marks.gate(Op::PutIfMatch, "k", Phase::Pre);
@@ -100,7 +100,7 @@ async fn an_overwrite_takes_the_lock_replaces_by_the_tag_read_under_it_and_relea
 /// object.
 #[tokio::test]
 async fn a_streamed_overwrite_reads_the_tag_under_the_lock_and_replaces_by_it() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let put = rig
         .proxy
@@ -121,7 +121,7 @@ async fn a_streamed_overwrite_reads_the_tag_under_the_lock_and_replaces_by_it() 
 #[tokio::test]
 async fn an_overwrite_over_a_dirty_marker_locks_it_by_cas_without_a_failed_create() {
     for st in [MarkerState::Dirty, MarkerState::Want] {
-        let rig = Rig::new().await;
+        let rig = Rig::locked().await;
         rig.seed_hot("k", "old").await;
         rig.seed_marker(&marker("k", st.clone(), false, None)).await;
         rig.put("k", "new").await.unwrap();
@@ -138,7 +138,7 @@ async fn an_overwrite_over_a_dirty_marker_locks_it_by_cas_without_a_failed_creat
 /// ends it, not the put (5.3).
 #[tokio::test]
 async fn an_overwrite_of_a_recreated_key_keeps_gone_through_lock_and_release() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     rig.seed_marker(&marker("k", MarkerState::Dirty, true, None))
         .await;
@@ -158,7 +158,7 @@ async fn an_overwrite_of_a_recreated_key_keeps_gone_through_lock_and_release() {
 /// it.
 #[tokio::test]
 async fn two_overwrites_of_one_key_both_succeed_and_the_second_to_take_the_lock_wins() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let replace = rig.hot.gate(Op::PutIfMatch, "k", Phase::Pre);
     let first = tokio::spawn({
@@ -196,7 +196,7 @@ async fn two_overwrites_of_one_key_both_succeed_and_the_second_to_take_the_lock_
 #[tokio::test]
 async fn a_put_that_finds_a_lock_for_lock_wait_is_unavailable_and_writes_nothing() {
     for st in [MarkerState::Lock, MarkerState::Clearing] {
-        let rig = Rig::new().await;
+        let rig = Rig::locked().await;
         rig.pacer.tick();
         rig.seed_hot("k", "old").await;
         let theirs = marker("k", st.clone(), false, Some("them"));
@@ -216,7 +216,7 @@ async fn a_put_that_finds_a_lock_for_lock_wait_is_unavailable_and_writes_nothing
 /// it was read) reads again and swaps again: each time the writer decides again, and it wins.
 #[tokio::test]
 async fn an_overwrite_whose_lock_write_loses_reads_the_marker_again_and_decides_again() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let create = rig.marks.gate(Op::Put, "k", Phase::Pre);
     let mut put = Box::pin(rig.put("k", "new"));
@@ -248,7 +248,7 @@ async fn an_overwrite_whose_lock_write_loses_reads_the_marker_again_and_decides_
 /// client is told to retry, with the object as it was.
 #[tokio::test]
 async fn an_overwrite_gives_up_when_the_marker_keeps_changing() {
-    let rig = Rig::with(super::plain_put_tests::MARKS_FORMAT, |config| {
+    let rig = Rig::locked_with(super::plain_put_tests::MARKS_FORMAT, |config| {
         config.entry_rounds = 1;
     })
     .await;
@@ -271,7 +271,7 @@ async fn an_overwrite_gives_up_when_the_marker_keeps_changing() {
 /// release finds the marker changed and writes nothing.
 #[tokio::test]
 async fn a_replace_by_a_holder_whose_lock_was_reaped_fails_on_the_tag_and_changes_nothing() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let replace = rig.hot.gate(Op::PutIfMatch, "k", Phase::Pre);
     let mut put = Box::pin(rig.put_kind("k", "new", true));
@@ -298,7 +298,7 @@ async fn a_replace_by_a_holder_whose_lock_was_reaped_fails_on_the_tag_and_change
 #[tokio::test]
 async fn a_streamed_overwrite_whose_replace_gets_412_is_503_and_a_replayable_one_retries() {
     for streamed_body in [true, false] {
-        let rig = Rig::new().await;
+        let rig = Rig::locked().await;
         rig.seed_hot("k", "old").await;
         rig.hot_faults
             .fail_next_with(Op::PutIfMatch, Error::PreconditionFailed("k".to_owned()));
@@ -326,7 +326,7 @@ async fn a_streamed_overwrite_whose_replace_gets_412_is_503_and_a_replayable_one
 /// `entry_rounds` replaces, and the client is told to retry.
 #[tokio::test]
 async fn a_held_replace_that_keeps_meeting_changes_is_unavailable_after_entry_rounds() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     for _ in 0..3 {
         rig.hot_faults
@@ -346,7 +346,7 @@ async fn a_held_replace_that_keeps_meeting_changes_is_unavailable_after_entry_ro
 #[tokio::test]
 async fn an_overwrite_of_an_object_deleted_after_wave_1_creates_it_under_the_lock() {
     for streamed_body in [false, true] {
-        let rig = Rig::new().await;
+        let rig = Rig::locked().await;
         rig.seed_hot("k", "old").await;
         let lock = rig.marks.gate(Op::Put, "k", Phase::Post);
         let mut put = Box::pin(rig.put_kind("k", "new", streamed_body));
@@ -364,7 +364,7 @@ async fn an_overwrite_of_an_object_deleted_after_wave_1_creates_it_under_the_loc
 /// (something deleted it without the lock) is told to retry.
 #[tokio::test]
 async fn a_streamed_overwrite_whose_object_vanishes_before_the_replace_is_unavailable() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     rig.hot_faults
         .fail_next_with(Op::PutIfMatch, Error::NotFound("k".to_owned()));
@@ -381,7 +381,7 @@ async fn a_streamed_overwrite_whose_object_vanishes_before_the_replace_is_unavai
 /// finds the key), reads the tag and replaces by it.
 #[tokio::test]
 async fn a_create_under_the_lock_that_finds_the_key_replaces_by_the_tag() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     rig.hot_faults
         .fail_next_with(Op::PutIfMatch, Error::NotFound("k".to_owned()));
@@ -401,7 +401,7 @@ async fn a_create_under_the_lock_that_finds_the_key_replaces_by_the_tag() {
 /// its end.
 #[tokio::test]
 async fn a_put_of_the_bytes_already_there_is_200_after_one_head_and_writes_nothing() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "same").await;
     let tag = rig.hot_tag("k").await;
     let claim = PutClaim {
@@ -441,7 +441,7 @@ async fn a_put_of_the_bytes_already_there_is_200_after_one_head_and_writes_nothi
 /// length the caller does not know, and no tag at all.
 #[tokio::test]
 async fn a_claim_that_does_not_name_the_tag_and_size_of_the_object_is_an_overwrite() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "same").await;
     let tag = rig.hot_tag("k").await;
     let right = PutClaim { tags: vec![tag] };
@@ -471,9 +471,9 @@ async fn a_claim_that_does_not_name_the_tag_and_size_of_the_object_is_an_overwri
 /// is the digest of its parts' digests and a part count, is never the digest of a body.
 #[tokio::test]
 async fn a_put_of_other_bytes_of_the_same_size_overwrites() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "same").await;
-    let other = Rig::new().await;
+    let other = Rig::locked().await;
     other.seed_hot("k", "sane").await;
     let claim = PutClaim {
         tags: vec![other.hot_tag("k").await],
@@ -498,6 +498,7 @@ fn a_multipart_etag_never_takes_the_same_bytes_shortcut() {
         tag: format!("{digest}-2"),
         modified: 0,
         write_token: None,
+        stub: None,
     };
     let claim = PutClaim { tags: vec![digest] };
     assert!(!claim.is_met_by(&multipart, Some(4)));
@@ -512,7 +513,7 @@ fn a_multipart_etag_never_takes_the_same_bytes_shortcut() {
 /// connection that was cut) is the error of the put, though nothing was to be written.
 #[tokio::test]
 async fn a_same_bytes_put_whose_body_fails_is_an_error_and_writes_nothing() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "same").await;
     let tag = rig.hot_tag("k").await;
     let items: Vec<Result<bytes::Bytes, Error>> =
@@ -532,7 +533,7 @@ async fn a_same_bytes_put_whose_body_fails_is_an_error_and_writes_nothing() {
 /// nonce and held: the put goes on and succeeds.
 #[tokio::test]
 async fn an_ambiguous_lock_create_is_read_back_by_nonce_and_held() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let create = rig.marks.gate(Op::Put, "k", Phase::Post);
     let mut put = Box::pin(rig.put("k", "new"));
@@ -549,7 +550,7 @@ async fn an_ambiguous_lock_create_is_read_back_by_nonce_and_held() {
 /// reap.
 #[tokio::test]
 async fn an_ambiguous_lock_is_not_assumed_taken() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let create = rig.marks.gate(Op::Put, "k", Phase::Post);
     let mut put = Box::pin(rig.put("k", "new"));
@@ -568,7 +569,7 @@ async fn an_ambiguous_lock_is_not_assumed_taken() {
 /// last of those writes.
 #[tokio::test]
 async fn a_long_replace_refreshes_the_lock_every_lock_refresh() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     rig.pacer.tick();
     rig.pacer.stop_after(3);
@@ -597,7 +598,7 @@ async fn a_long_replace_refreshes_the_lock_every_lock_refresh() {
 /// after that and does not release the lock it no longer holds.
 #[tokio::test]
 async fn a_lock_found_changed_by_a_refresh_is_not_released() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let replace = rig.hot.gate(Op::PutIfMatch, "k", Phase::Pre);
     let put = tokio::spawn({
@@ -627,7 +628,7 @@ async fn a_lock_found_changed_by_a_refresh_is_not_released() {
 /// still names it.
 #[tokio::test]
 async fn a_refresh_the_store_refuses_keeps_the_lock_as_it_was() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let replace = rig.hot.gate(Op::PutIfMatch, "k", Phase::Pre);
     rig.marks_faults
@@ -655,7 +656,7 @@ async fn a_refresh_the_store_refuses_keeps_the_lock_as_it_was() {
 #[tokio::test]
 async fn a_lock_too_old_to_destroy_under_is_released_and_nothing_is_replaced() {
     for streamed_body in [false, true] {
-        let rig = Rig::new().await;
+        let rig = Rig::locked().await;
         rig.seed_hot("k", "old").await;
         let lock = rig.marks.gate(Op::Put, "k", Phase::Post);
         let mut put = Box::pin(rig.put_kind("k", "new", streamed_body));
@@ -675,7 +676,7 @@ async fn a_lock_too_old_to_destroy_under_is_released_and_nothing_is_replaced() {
 /// the object is as it was.
 #[tokio::test]
 async fn a_client_that_disconnects_after_the_lock_was_taken_does_not_leak_it() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let replace = rig.hot.gate(Op::PutIfMatch, "k", Phase::Pre);
     let put = tokio::spawn({
@@ -699,7 +700,7 @@ async fn a_client_that_disconnects_after_the_lock_was_taken_does_not_leak_it() {
 /// leader reaps the lock to `DIRTY`, and the old version stays the truth.
 #[tokio::test]
 async fn a_crash_after_the_overwrite_lock_before_the_replace_keeps_the_old_version() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let replace = rig.hot.gate(Op::PutIfMatch, "k", Phase::Pre);
     let mut put = Box::pin(rig.put("k", "new"));
@@ -715,7 +716,7 @@ async fn a_crash_after_the_overwrite_lock_before_the_replace_keeps_the_old_versi
 /// it landed; reaped to `DIRTY`, the new version is the truth.
 #[tokio::test]
 async fn a_crash_after_the_replace_before_the_ack_keeps_the_new_version() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let replace = rig.hot.gate(Op::PutIfMatch, "k", Phase::Post);
     let mut put = Box::pin(rig.put("k", "new"));
@@ -731,7 +732,7 @@ async fn a_crash_after_the_replace_before_the_ack_keeps_the_new_version() {
 /// the lock to `DIRTY`, and then a writer is served.
 #[tokio::test]
 async fn a_crash_after_the_overwrite_ack_is_reaped_to_dirty_and_others_get_503_meanwhile() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     rig.marks_faults.fail_next(Op::PutIfMatch, 4);
     assert!(rig.put("k", "new").await.unwrap().wrote);
@@ -755,7 +756,7 @@ async fn a_crash_after_the_overwrite_ack_is_reaped_to_dirty_and_others_get_503_m
 /// and releases the lock.
 #[tokio::test]
 async fn a_call_under_the_lock_that_fails_is_unavailable_and_releases_the_lock() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let lock = rig.marks.gate(Op::Put, "k", Phase::Post);
     let mut put = Box::pin(rig.put_kind("k", "new", true));
@@ -767,7 +768,7 @@ async fn a_call_under_the_lock_that_fails_is_unavailable_and_releases_the_lock()
     assert_eq!(rig.hot_text("k").await.as_deref(), Some("old"));
     assert_eq!(rig.shape("k").await, dirty(false));
 
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     rig.hot_faults.fail_next(Op::PutIfMatch, 1);
     assert!(matches!(
@@ -779,7 +780,7 @@ async fn a_call_under_the_lock_that_fails_is_unavailable_and_releases_the_lock()
     assert_eq!(rig.shape("k").await, dirty(false));
 
     // A held body whose HEAD after a refused replace fails.
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let lock = rig.marks.gate(Op::Put, "k", Phase::Post);
     let mut put = Box::pin(rig.put_kind("k", "new", false));

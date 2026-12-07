@@ -5,6 +5,7 @@
 //! record kept for the next one (see [`Index::take_touched`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 
 use crate::Meta;
 
@@ -43,6 +44,7 @@ impl Entry {
             tag: self.tag.clone(),
             modified: self.modified,
             write_token: None,
+            stub: None,
         }
     }
 }
@@ -50,7 +52,9 @@ impl Entry {
 /// The objects of the cache, by name, and in the order of their last use.
 #[derive(Debug, Default)]
 pub(super) struct Index {
-    entries: HashMap<String, Entry>,
+    /// By name, in the order of the names, so that a batch of the scrub is a walk of a range
+    /// ([`Index::names_after`]), not a look at every name.
+    entries: BTreeMap<String, Entry>,
     order: BTreeMap<u64, String>,
     pub(super) next: u64,
     bytes: u64,
@@ -304,10 +308,19 @@ impl Index {
         Some(entry.size)
     }
 
-    /// The names of the objects, in no order (the caller sorts, outside the lock the index is
-    /// behind).
-    pub(super) fn names(&self) -> Vec<String> {
-        self.entries.keys().cloned().collect()
+    /// The least `most` names of the objects that come after `after` in the order of the names
+    /// (all of them if `after` is none), in that order. Walks only the names it gives, however
+    /// many objects there are.
+    pub(super) fn names_after(&self, after: Option<&str>, most: usize) -> Vec<String> {
+        let start = match after {
+            Some(after) => Bound::Excluded(after),
+            None => Bound::Unbounded,
+        };
+        self.entries
+            .range::<str, _>((start, Bound::Unbounded))
+            .take(most)
+            .map(|(hex, _)| hex.clone())
+            .collect()
     }
 
     /// The names and sizes of the objects, the least recently used first.
@@ -320,13 +333,19 @@ impl Index {
             .collect()
     }
 
-    /// The place in the order of use and the name, size and kind of each object.
-    pub(super) fn order_with_used(&self) -> impl Iterator<Item = (u64, (String, u64, bool))> + '_ {
+    /// The place in the order of use, the name and the size of each object used after the place
+    /// `from`, the least recently used first.
+    pub(super) fn order_after(
+        &self,
+        from: Bound<u64>,
+    ) -> impl Iterator<Item = (u64, &str, u64)> + '_ {
         let entries = &self.entries;
-        self.order.iter().map(move |(used, hex)| {
-            let size = entries.get(hex).map_or(0, |entry| entry.size);
-            (*used, (hex.clone(), size, false))
-        })
+        self.order
+            .range((from, Bound::Unbounded))
+            .map(move |(used, hex)| {
+                let size = entries.get(hex).map_or(0, |entry| entry.size);
+                (*used, hex.as_str(), size)
+            })
     }
 
     /// The objects used since the last call, with the time of the last use of each.

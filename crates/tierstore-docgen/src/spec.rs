@@ -339,6 +339,7 @@ pub(crate) const REQUEST_PATHS: WalkPage = WalkPage {
                 call("crates/tierstore/src/server/ops.rs", "Server::read_object"),
                 call("crates/tierstore/src/tiered.rs", "Proxy::open_read"),
                 call("crates/tierstore/src/tiered/read.rs", "Inner::open_object"),
+                call("crates/tierstore/src/tiered/read.rs", "Inner::hot_open"),
                 call("crates/tierstore/src/dir.rs", "DirBackend::open_read"),
             ],
         },
@@ -354,6 +355,7 @@ pub(crate) const REQUEST_PATHS: WalkPage = WalkPage {
                 call("crates/tierstore/src/server/ops.rs", "Server::read_object"),
                 call("crates/tierstore/src/tiered.rs", "Proxy::open_read"),
                 call("crates/tierstore/src/tiered/read.rs", "Inner::open_object"),
+                call("crates/tierstore/src/tiered/read.rs", "Inner::hot_open"),
                 call("crates/tierstore/src/dir.rs", "DirBackend::open_read"),
                 call(
                     "crates/tierstore/src/tiered/mark_reads.rs",
