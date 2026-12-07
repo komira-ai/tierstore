@@ -3,7 +3,7 @@
 //! a client is given by a put, a HEAD and a GET is the object's write token, and a put with
 //! `If-Match` on it replaces the object.
 
-use tierstore::Op;
+use tierstore::{Backend, Op};
 
 use crate::raw::call;
 use crate::support::Harness;
