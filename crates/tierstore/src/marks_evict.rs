@@ -4,7 +4,7 @@
 //! The candidates (the oldest objects of the usage listing) and the water marks are the usage
 //! books' (5.14); this module is given keys and answers what became of each. For one key:
 //!
-//! 1. Hot HEAD and cold HEAD. No hot object: nothing to evict. A cold copy younger than
+//! 1. Hot HEAD and cold HEAD. No hot object, or a stub (below): nothing to evict. A cold copy younger than
 //!    `evict_min_age` on the leader's monotonic clock: left ([`Evicted::Young`]); the age counts
 //!    from the copier's cold write, recorded with the pair of tags ([`CopyRecords`]), and a pair
 //!    with no record counts as copied at takeover. Unless the record has both current tags, the
@@ -22,6 +22,13 @@
 //!    hot HEAD under the lock and its DELETE in one call; a tag that differs there is the same
 //!    `DIRTY` as in step 3. A call whose outcome is unknown keeps the lock, which the leader's
 //!    reap ends by the lease (5.13).
+//!
+//!    Over a hot tier of stubs (one that judges `If-Match` on a DELETE and keeps write tokens,
+//!    `crate::stub::writes_stubs`), the object is not deleted but replaced, on the same tag, by its
+//!    stub ([`Backend::put_stub`] with `If-Match`): a zero-byte object that names the evicted
+//!    object's tag and write token (`docs/design/hot-tier-at-store-speed.md`, section 5). One
+//!    request, atomic: the key is never absent from hot while it lives in cold, so the hot store's
+//!    own create-only write refuses a create-only put of it. The answers map as the delete's.
 //! 5. Release (M6, M8): `CLEARING`, then the marker is removed.
 //!
 //! A pass reads the format object once and does nothing unless it says `active-marks` at epoch 3
@@ -41,7 +48,8 @@ use crate::deadline::millis;
 use crate::entry::{ambiguous, found};
 use crate::format::marks_run_in;
 use crate::marks_leader::{LeaderLease, release, renewed};
-use crate::{Backend, Clock, Creation, Error, MarkBirth, MarkerWhy, Markers, Meta, Written};
+use crate::stub::writes_stubs;
+use crate::{Backend, Clock, Creation, Error, MarkBirth, MarkerWhy, Markers, Meta, Stub, Written};
 
 /// The settings of the eviction: `evict_min_age`, `tag_record_limit` and the range of the compare
 /// of the design (section 9), with the defaults it gives.
@@ -159,7 +167,8 @@ impl Records {
 /// What became of one candidate of the eviction.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Evicted {
-    /// The hot object was deleted and the marker removed: the bytes freed. `unreleased` is the
+    /// The hot object was deleted (or replaced by its stub) and the marker removed: the bytes
+    /// freed. `unreleased` is the
     /// error of the release when it failed after the delete: the lock stays and the leader's reap
     /// ends it, and nothing is owed.
     Removed {
@@ -173,7 +182,7 @@ pub enum Evicted {
     /// The key has a marker (an operation or a copy is under way), or the lock was lost to the
     /// leader's reap before the delete; nothing was destroyed.
     Kept,
-    /// The hot object is gone already.
+    /// The hot object is gone already (none, or a stub).
     Gone,
     /// Hot is not known to equal cold (no cold copy, another tag, other bytes): the key is marked
     /// `DIRTY` for the copier and the hot object is kept.
@@ -313,7 +322,8 @@ impl MarkEvictor {
     /// The error of a store call that failed. The lock, if one was taken, is released unless a
     /// hot DELETE ended with an outcome that is not known, which keeps it.
     pub(crate) async fn evict_one(&self, key: &str) -> Result<Evicted, Error> {
-        let Some(hot) = found(self.hot.head(key).await)? else {
+        let hot = found(self.hot.head(key).await)?;
+        let Some(hot) = hot.filter(|meta| meta.stub.is_none()) else {
             return Ok(Evicted::Gone);
         };
         let cold = found(self.cold.head(key).await)?;
@@ -373,7 +383,7 @@ impl MarkEvictor {
         if let Err(error) = self.lease.require().await {
             return Err(self.failed(&held, false, error).await);
         }
-        match self.hot.delete_if_match(key, &hot.tag).await {
+        match self.take_out(key, hot).await {
             Ok(()) => {
                 self.records.forget(key);
                 let unreleased = release(&self.markers, &held, false).await.err();
@@ -394,6 +404,17 @@ impl MarkEvictor {
             Err(error) if ambiguous(&error) => Err(error),
             Err(error) => Err(self.failed(&held, false, error).await),
         }
+    }
+
+    /// Takes the hot object `hot` of `key` out of the hot tier on its tag: its stub in its place
+    /// over a hot tier of stubs, else a delete.
+    async fn take_out(&self, key: &str, hot: &Meta) -> Result<(), Error> {
+        if writes_stubs(self.hot.as_ref()) {
+            let stub = Stub::of(&hot.tag, hot.write_token.as_deref());
+            let put = self.hot.put_stub(key, &stub, Some(&hot.tag)).await;
+            return put.map(|_| ());
+        }
+        self.hot.delete_if_match(key, &hot.tag).await
     }
 
     /// `error`, after the lock `held` was released as the call that failed had changed nothing; a

@@ -33,8 +33,9 @@ pub const RELEASE_RED_IF: &str = "${{ !cancelled() && github.ref == 'refs/heads/
 /// branch never opens or closes the issue).
 pub const BETA_RED_IF: &str = "${{ !cancelled() && github.ref == 'refs/heads/main' }}";
 
-/// The command of release.yml's `red`.
-pub const RELEASE_RED_COMMAND: &str = "cargo xtask release red --repo \"$GITHUB_REPOSITORY\" --stage release --run \"$GITHUB_RUN_ID\" --job red --commit \"$COMMIT\" --complete \"$COMPLETE\"";
+/// The command of release.yml's `red`, which also writes the run's summary: when the Mac check
+/// is red, the summary says the Mac host group was not sent the release.
+pub const RELEASE_RED_COMMAND: &str = "cargo xtask release red --repo \"$GITHUB_REPOSITORY\" --stage release --run \"$GITHUB_RUN_ID\" --job red --commit \"$COMMIT\" --complete \"$COMPLETE\" --summary \"$GITHUB_STEP_SUMMARY\"";
 
 /// The environment of the step of release.yml's `red`: the commit released (the tip, when the
 /// plan failed before naming one), and whether the run released, so that only a run that did

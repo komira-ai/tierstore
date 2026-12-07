@@ -563,6 +563,7 @@ pub(super) struct TierTable {
     pub want_retry: Option<Dur>,
     pub want_recent_limit: Option<u32>,
     pub copy_back_max_bytes: Option<Size>,
+    pub create_head_min_bytes: Option<Size>,
     #[serde(default)]
     pub deadline_margin: Option<Dur>,
     #[serde(default)]

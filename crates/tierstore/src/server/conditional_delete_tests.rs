@@ -14,7 +14,8 @@ use super::cli::{S3Flags, build, check_conditional_delete, exit_status, open_tie
 use super::config::from_text;
 use super::config_testing::{DEFAULTS, GOLDEN, MINIMAL};
 use super::config_tuning::S3Client;
-use crate::Error;
+use crate::s3::Capabilities;
+use crate::{Backend, Error, S3Backend};
 
 /// The message of the refusal of this file text.
 fn refusal(text: &str) -> String {
@@ -201,4 +202,23 @@ async fn the_setting_decides_whether_an_s3_tier_sends_the_delete_with_if_match()
         let gone = tier.delete_if_match("k", &tag).await;
         assert!(matches!(gone, Err(Error::NotFound(_))), "{setting:?}");
     }
+}
+
+/// Asserts that an S3 backend says it deletes conditionally only when `with_conditional_delete`
+/// turned it on: not by default, and not after `false`.
+#[tokio::test]
+async fn an_s3_backend_deletes_conditionally_only_when_the_setting_is_on() {
+    let s3 = FakeS3::start().await;
+    let backend = || S3Backend::new(s3.config(Capabilities::default())).unwrap();
+    assert!(!backend().deletes_conditionally());
+    assert!(
+        !backend()
+            .with_conditional_delete(false)
+            .deletes_conditionally()
+    );
+    assert!(
+        backend()
+            .with_conditional_delete(true)
+            .deletes_conditionally()
+    );
 }

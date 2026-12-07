@@ -4,13 +4,13 @@
 
 use super::bounds::Bounds;
 use super::ledger::{FileId, Ledger};
-use super::names::JobDir;
-use super::testing::{Bench, commit, sha};
+use super::testing::{Bench, commit, put_dir, sha};
 use super::{Ended, MOST_PUTS, PutIngest, Run};
+use crate::server::treefs::PutDir;
 
-/// The directory of `build` and `job_name`.
-fn dir(build: &str, job_name: &str) -> JobDir {
-    JobDir::new(build, job_name).unwrap()
+/// The directory `cas/b/<build>/<job_name>`.
+fn dir(build: &str, job_name: &str) -> PutDir {
+    put_dir(&format!("cas/b/{build}/{job_name}"))
 }
 
 /// Asserts that, with every put slot taken, the queue holds at most its bound of files, that the
@@ -20,7 +20,8 @@ fn dir(build: &str, job_name: &str) -> JobDir {
 async fn the_queue_holds_at_most_its_bound_while_every_put_is_running() {
     let bench = Bench::new("ingest-bound-queue");
     let bounds = Bounds { queued: 4 };
-    let ingest = PutIngest::new(bench.cache.clone(), bench.root.clone()).within(bounds);
+    let ingest =
+        PutIngest::new(bench.cache.clone(), bench.root.clone(), &bench.prefixes).within(bounds);
     let mut run = Run::new(&ingest, Ledger::default());
     for _ in 0..MOST_PUTS {
         let _ = run.puts.spawn(std::future::pending::<Ended>());

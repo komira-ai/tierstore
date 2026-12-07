@@ -45,6 +45,7 @@ mod s3_streamed;
 mod s3_tagged;
 mod streamed;
 mod streaming;
+mod stub_loop;
 mod support;
 mod tagged_read;
 mod tiered;

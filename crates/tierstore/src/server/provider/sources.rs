@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ use tokio::sync::{Semaphore, watch};
 use super::missing::Missing;
 use super::names::{SourceId, check_name, source_of};
 use super::prepare::{Job, run};
+use super::roots::renewed;
 use super::serving::{Mounted, mounted, released as forget_served, resume, resume_one};
 use super::timings::{Kept, Timings, keep, kept};
 use super::{
@@ -34,7 +35,7 @@ use crate::server::local_cache::trees::{LifeError, PlacementId, PreparePrefetch,
 use crate::server::local_cache::{
     LocalCache, Mode, Preparations, ProviderLimits, QueuedReads, Unavailable,
 };
-use crate::{MAX_TREE_LIST_BYTES, TreeDigest};
+use crate::{MAX_TREE_LIST_BYTES, Sleeper, TokioSleeper, TreeDigest};
 
 /// What a `Mount` of a source whose tree is lost says after the cause.
 pub(super) const LOST: &str = "the tree's packs could not be read: it is being prepared again";
@@ -54,8 +55,9 @@ pub(super) enum Stage {
     Placed,
     /// What the source names cannot be used: why.
     Refused(String),
-    /// The preparation could not read the tree's sidecar or list, for a reason that may pass: why.
-    /// The next `Mount` starts it again.
+    /// The preparation could not read the tree's sidecar or list, or list the tree's roots or
+    /// write its root (module `roots`), for a reason that may pass: why. The next `Mount` starts it
+    /// again.
     Failed(String),
     /// The tree store could not make the tree now (too many placements, trees off or read-only, a
     /// disk error): why. The next `Mount` starts it again.
@@ -85,6 +87,9 @@ struct Held {
     released: Arc<AtomicBool>,
     /// The times of the preparation that placed the tree, for the answer to `Mount`.
     timings: Kept,
+    /// The lease end of the last root written for the source (module `roots`): 0 while none was,
+    /// as for a tree that gets none.
+    rooted: Arc<AtomicU64>,
 }
 
 /// The settings of the provider.
@@ -152,6 +157,8 @@ pub(super) struct Shared {
     pub missing: Missing,
     /// Held by a pass of [`resume`]: one at a time.
     pub resuming: tokio::sync::Mutex<()>,
+    /// What a renewal waits on before it tries its root again (module `roots`).
+    pub sleeper: Arc<dyn Sleeper>,
     sources: Mutex<BTreeMap<SourceId, Held>>,
 }
 
@@ -209,11 +216,21 @@ impl Provider {
         Self::with(store, cache, settings)
     }
 
-    /// The same, with `settings`. It tells the cache's counts its bounds, which `/metricz` shows
-    /// beside what is held, and tells the read path of the trees placed before this process, now
-    /// and at each take of the cache's write role for as long as the provider lives ([`resume`]),
-    /// on the runtime it is called on.
+    /// The same, with `settings`, waiting on the runtime's timer.
     pub(super) fn with(store: TreeStore, cache: LocalCache, settings: Settings) -> Self {
+        Self::with_sleeper(store, cache, settings, Arc::new(TokioSleeper))
+    }
+
+    /// The same, waiting between the tries of a renewal's root on `sleeper`. It tells the cache's
+    /// counts its bounds, which `/metricz` shows beside what is held, and tells the read path of
+    /// the trees placed before this process, now and at each take of the cache's write role for
+    /// as long as the provider lives ([`resume`]), on the runtime it is called on.
+    pub(super) fn with_sleeper(
+        store: TreeStore,
+        cache: LocalCache,
+        settings: Settings,
+        sleeper: Arc<dyn Sleeper>,
+    ) -> Self {
         let fills = Semaphore::new(store.config().fill_concurrency);
         let turns = Semaphore::new(store.config().prepare_concurrency);
         let (queued, counts) = (cache.queued_reads(), cache.preparations());
@@ -235,6 +252,7 @@ impl Provider {
                 counts,
                 missing,
                 resuming: tokio::sync::Mutex::new(()),
+                sleeper,
                 sources: Mutex::new(BTreeMap::new()),
             }),
         };
@@ -365,6 +383,7 @@ impl Provider {
             stage: Arc::new(watch::channel(Stage::Preparing).0),
             released: Arc::new(AtomicBool::new(false)),
             timings: Kept::default(),
+            rooted: Arc::new(AtomicU64::new(0)),
         };
         self.start(&id, &held);
         sources.insert(id, held);
@@ -384,6 +403,7 @@ impl Provider {
             stage: Arc::new(watch::channel(Stage::Preparing).0),
             released: Arc::new(AtomicBool::new(false)),
             timings: Kept::default(),
+            rooted: Arc::new(AtomicU64::new(0)),
         };
         let seen = held.stage.subscribe();
         let job = self.job(&id, &held);
@@ -419,6 +439,7 @@ impl Provider {
             released: Arc::clone(&held.released),
             began_ms: self.shared.cache.now_ms(),
             timings: Arc::clone(&held.timings),
+            rooted: Arc::clone(&held.rooted),
         }
     }
 
@@ -434,7 +455,8 @@ impl Provider {
     /// `Mount`: the directory of the source's tree, once it is placed, and the times of the
     /// preparation that placed it: none for a tree this process did not place, or placed by a
     /// preparation that was then begun again. A `Mount` that answers the directory renews the
-    /// placement's lease to `trees.ttl_max` from now ([`renew`](Self::renew)).
+    /// placement's lease to `trees.ttl_max` from now ([`renew`](Self::renew)), and writes the root
+    /// of the new lease end of a tree whose roots are all times ([`root`](Self::root)).
     ///
     /// # Errors
     /// [`ProviderError::Unavailable`] if no process serves the mount ([`no_fs`]), the tree is not
@@ -452,10 +474,14 @@ impl Provider {
             let sources = self.lock();
             sources.get(&id).map(|held| {
                 self.again_if_failed(&id, held);
-                (held.stage.subscribe(), Arc::clone(&held.timings))
+                (
+                    held.stage.subscribe(),
+                    Arc::clone(&held.timings),
+                    Arc::clone(&held.rooted),
+                )
             })
         };
-        let Some((mut stage, timings)) = held else {
+        let Some((mut stage, timings, rooted)) = held else {
             return self.mount_inherited(&id).await.map(|path| (path, None));
         };
         let waited = tokio::time::timeout(
@@ -481,7 +507,9 @@ impl Provider {
             (Stage::Preparing | Stage::Placed, Some(placement)) => {
                 match mounted(&self.shared, &id, LOST).await {
                     Mounted::Ready => {
-                        self.renew(&placement);
+                        if let Some(end) = self.renew(&placement) {
+                            self.root(placement, end, Some(rooted));
+                        }
                         Ok((path, kept(&timings)))
                     }
                     // The tree is lost (4.6), or its list is not its image: the source is
@@ -524,7 +552,9 @@ impl Provider {
         resume_one(&self.shared, &placed).await;
         match mounted(&self.shared, &placed, LOST_INHERITED).await {
             Mounted::Ready => {
-                self.renew(&placement);
+                if let Some(end) = self.renew(&placement) {
+                    self.root(placement, end, None);
+                }
                 Ok(self.shared.settings.mountpoint.join(placed.path()))
             }
             // Lost, or its list is not its image: the read path forgets the source, and the next
@@ -542,12 +572,40 @@ impl Provider {
     /// nothing attaches it. A renewal the store cannot make (the cache does not hold the lock of
     /// its directory, as during a hand-over, or the placement ended meanwhile) leaves the lease,
     /// and the log says so: the `Mount` still answers the directory, and the next one renews it.
-    fn renew(&self, placement: &PlacementId) {
-        if let Err(why) = self.shared.store.renew(placement, self.shared.settings.ttl) {
-            tracing::warn!(
-                "tierstore: mount provider: the lease of {placement} was not renewed: {why}"
-            );
+    /// Answers when the lease now ends, in milliseconds on the cache's clock, or `None` if it was
+    /// not renewed.
+    fn renew(&self, placement: &PlacementId) -> Option<u64> {
+        let answer = self.shared.store.renew(placement, self.shared.settings.ttl);
+        answer
+            .inspect_err(|why| {
+                tracing::warn!(
+                    "tierstore: mount provider: the lease of {placement} was not renewed: {why}"
+                );
+            })
+            .ok()
+    }
+
+    /// Writes the root of the lease of `placement`, renewed to end at `end`, on a task of its own,
+    /// which tries it again while the placement is alive (module `roots`); the `Mount` does not
+    /// wait for it. For a source this process prepared, `rooted` is the lease end of the last root
+    /// written for it: a tree that got none gets none, and a lease that ends no later than that
+    /// root needs none. A placement found after a
+    /// restart is written for by what its tree's roots say.
+    fn root(&self, placement: PlacementId, end: u64, rooted: Option<Arc<AtomicU64>>) {
+        if let Some(rooted) = &rooted {
+            let last = rooted.load(Ordering::SeqCst);
+            if last == 0 || end <= last {
+                return;
+            }
         }
+        let shared = Arc::clone(&self.shared);
+        tokio::spawn(async move {
+            if renewed(&shared, &placement, end).await
+                && let Some(rooted) = rooted
+            {
+                rooted.fetch_max(end, Ordering::SeqCst);
+            }
+        });
     }
 
     /// The placement that serves `id` that this process did not prepare, and the source it was

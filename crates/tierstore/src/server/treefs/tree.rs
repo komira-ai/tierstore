@@ -10,6 +10,10 @@
 //! is made from its record when it is asked for. Nothing is held per entry, and the list's bytes
 //! are not on the heap: they are budgeted apart, under `fs.tree_list_ram_bytes`
 //! (`core/lists.rs`).
+//!
+//! A tree of TSTR folder records is read lazily (`core/lazy.rs`): its root is its one entry here,
+//! index 0, and every entry below it is answered by the core's lazy reader, numbered apart
+//! (`ino.rs`), never by index.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -17,6 +21,8 @@ use std::sync::Arc;
 use crate::TreeDigest;
 use crate::tree_image_list::{ImageKind, ListImage};
 use crate::tree_manifest::{BlobSource, EntryKind, TreeEntry};
+
+use super::core::lazy::Lazy;
 
 /// What the allocation of an `Arc<str>` holds besides the text: its two counts.
 const ARC_HEADER: usize = 2 * size_of::<usize>();
@@ -48,6 +54,8 @@ enum Body {
     },
     /// A version 2 tree list, read in place, shared with the other holders of the list.
     Image(Arc<ListImage>),
+    /// A tree of folder records, read lazily: the root is its only entry.
+    Lazy(Arc<Lazy>),
 }
 
 /// The indices of the children of a directory, in name order.
@@ -159,21 +167,43 @@ impl Tree {
         }
     }
 
+    /// The tree of folder records `lazy`, read lazily.
+    pub(super) fn lazy(lazy: Arc<Lazy>) -> Self {
+        Self {
+            body: Body::Lazy(lazy),
+            location: None,
+            heap: 0,
+        }
+    }
+
+    /// The lazy reader of a tree of folder records; none for any other tree.
+    pub(super) fn lazily(&self) -> Option<&Arc<Lazy>> {
+        match &self.body {
+            Body::Lazy(lazy) => Some(lazy),
+            Body::Listed { .. } | Body::Image(_) => None,
+        }
+    }
+
     /// The bytes the tree holds on the heap, an estimate made when it was made: for a flattened
     /// tree its entries, their names, the tables of children and modes, and its location; for an
     /// image the keys of its packs and its location (the list itself is mapped, and budgeted
     /// apart: [`Tree::list`]). The targets of links and
     /// the keys of the packs a flattened tree's files are read from are shared by the entries
     /// that name them and are not counted, nor is what the allocator adds to each block.
+    /// A tree read lazily holds the entries it was asked for, which it counts as they come
+    /// (`core/lazy.rs`).
     pub(super) fn heap_bytes(&self) -> u64 {
-        self.heap
+        match &self.body {
+            Body::Lazy(lazy) => lazy.heap_bytes(),
+            Body::Listed { .. } | Body::Image(_) => self.heap,
+        }
     }
 
     /// The list the tree is read from, if it is an image.
     pub(super) fn list(&self) -> Option<&Arc<ListImage>> {
         match &self.body {
             Body::Image(image) => Some(image),
-            Body::Listed { .. } => None,
+            Body::Listed { .. } | Body::Lazy(_) => None,
         }
     }
 
@@ -182,6 +212,7 @@ impl Tree {
         match &self.body {
             Body::Listed { modes, .. } => modes.get(index as usize).copied(),
             Body::Image(image) => image.mode(index).map(|mode| mode.bits()),
+            Body::Lazy(_) => None,
         }
     }
 
@@ -195,6 +226,7 @@ impl Tree {
         match &self.body {
             Body::Listed { entries, .. } => entries.len(),
             Body::Image(image) => image.len(),
+            Body::Lazy(_) => 1,
         }
     }
 
@@ -203,6 +235,7 @@ impl Tree {
         let image = match &self.body {
             Body::Listed { entries, .. } => return entries.get(index as usize).cloned(),
             Body::Image(image) => image,
+            Body::Lazy(lazy) => return (index == 0).then(|| lazy.root_entry()),
         };
         let entry = image.entry(index)?;
         let kind = match entry.kind {
@@ -238,6 +271,7 @@ impl Tree {
         match &self.body {
             Body::Listed { starts, kids, .. } => Kids::Listed(listed(starts, kids, dir)),
             Body::Image(image) => Kids::Range(image.children(dir)),
+            Body::Lazy(_) => Kids::Listed(&[]),
         }
     }
 
@@ -257,6 +291,7 @@ impl Tree {
                 Some(kids[at])
             }
             Body::Image(image) => image.child(dir, name),
+            Body::Lazy(_) => None,
         }
     }
 
@@ -273,6 +308,9 @@ impl Tree {
                 .filter(|&&kid| matches!(entries[kid as usize].kind, EntryKind::Dir { .. }))
                 .count(),
             Body::Image(image) => image.children(dir).filter(|kid| image.is_dir(*kid)).count(),
+            // Not known without the children's records: the core answers every directory of a
+            // lazy tree with a link count of 1 (`core/lazy.rs`).
+            Body::Lazy(_) => 0,
         };
         2 + u32::try_from(dirs).unwrap_or(u32::MAX)
     }

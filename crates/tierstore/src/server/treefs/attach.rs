@@ -5,10 +5,14 @@
 //! run are one attachment. A lookup of `trees/<digest>` that no run has attached attaches the tree
 //! with no run (an implicit attachment), which ends when the tree has been idle for
 //! `fs.tree_idle_secs`. A tree is attached while any run has it or it is attached implicitly. The
-//! opens that failed are recorded on every attachment of the tree, a run's or the lookup's: a
+//! opens that failed are recorded for every attachment of the tree, a run's or the lookup's: a
 //! run's are answered by its `detach`, and the lookup's are said on stderr when the implicit
-//! attachment ends (`core/implicit.rs`). The file holds one line, `<digest> <run>`, for each
-//! attachment of a run; it is rewritten by a rename after every change. The implicit attachments are not in it: a start has none, and a lookup
+//! attachment ends (`core/implicit.rs`). They are kept once for the tree, by path, each with the
+//! number of its record, and an attachment answers the ones recorded since it was made, so that
+//! the memory they take does not grow with the attachments of the tree. A run's attachments are at
+//! most [`MOST_ATTACHMENTS`]: the attach that would pass it is refused ([`Attachments::add`]). The
+//! file holds one line, `<digest> <run>`, for each attachment of a run; it is rewritten by a rename
+//! after every change. The implicit attachments are not in it: a start has none, and a lookup
 //! attaches again.
 //!
 //! The time the opens under a tree waited on a fill is added to every run's attachment of the
@@ -31,12 +35,30 @@ pub(super) const FILE: &str = "attachments";
 /// The longest name of a run, in bytes.
 pub(super) const MAX_RUN: usize = 128;
 
-/// The most failures one attachment keeps, by path: the first ones. A failure of another path
-/// past it is counted ([`Attachments::omitted`]) and not kept. A failure is about 550 bytes (a path
-/// of about 100, a digest of 64, a reason of about 200 and the map's node), so an attachment holds
-/// at most about 550 KB; a run of a thousand distinct files that failed is far more than a job
-/// reads of a detach answer.
+/// The most failures a tree keeps for its attachments, by path: the first ones. A failure of
+/// another path past it is counted ([`Attachments::omitted`]), once for each attachment of the tree,
+/// and not kept. A failure is about 550 bytes (a path of about 100, a digest of 64, a reason of
+/// about 200 and the map's node), so a tree holds at most about 550 KB however many attachments it
+/// has; a run of a thousand distinct files that failed is far more than a job reads of a detach
+/// answer.
 pub(super) const MOST_FAILURES: usize = 1000;
+
+/// The most attachments of runs the mount keeps, a run's attachment of a tree each. A node starts
+/// about 300 jobs a minute, each attaching a few trees (its inputs' shared trees, its view and its
+/// image) and detaching them when it ends, which takes minutes: some 3,000 runs and 12,000
+/// attachments are live at once, so 65,536 is more than five times that. An attachment is about
+/// 150 bytes (its record, the run's name, the map's nodes), so the most is about 10 MB, and the
+/// attachments file, rewritten whole at each change, about 6 MB. The attach that would pass it is
+/// refused with `AttachError::Attachments` (`core.rs`): the executor that is refused an attach
+/// materialises the job's inputs instead (`docs/design/virtual-build-fs.md`).
+pub(super) const MOST_ATTACHMENTS: usize = 65_536;
+
+/// Why a run's attachment was not made: the attachments are at their most.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Full {
+    /// The most attachments there may be.
+    pub most: usize,
+}
 
 /// An open that failed, as the run's `detach` answers it (`docs/design/virtual-build-fs.md`
 /// section 7.4).
@@ -62,22 +84,27 @@ pub(super) struct Detached {
 #[derive(Debug)]
 struct Attached {
     digest: TreeDigest,
-    /// The failures since the attach, by path, so that a file opened again is one failure.
-    failures: BTreeMap<String, Failure>,
+    /// The number the next failure recorded had when this was made: it answers the failures of
+    /// its tree recorded under a number from this on (`Attachments::fail`).
+    since: u64,
     /// The milliseconds the opens under the tree waited on fills since the attach, on the core's
     /// clock.
     stall_ms: u64,
 }
 
 impl Attached {
-    fn new(digest: TreeDigest, stall_ms: u64) -> Self {
+    fn new(digest: TreeDigest, stall_ms: u64, since: u64) -> Self {
         Self {
             digest,
-            failures: BTreeMap::new(),
+            since,
             stall_ms,
         }
     }
 }
+
+/// The failures of one tree, by path, each with the number it was recorded under, so that a file
+/// opened again is one failure.
+type TreeFailures = BTreeMap<String, (u64, Failure)>;
 
 /// The first word of a line of the file that holds the stall of an attachment.
 const STALL: &str = "stall_ms";
@@ -98,9 +125,17 @@ pub(super) struct Attachments {
     kept: BTreeMap<(String, String), u64>,
     /// The trees a lookup attached with no run, by tree number.
     implicit: BTreeMap<u64, Attached>,
-    /// The failures not kept because an attachment held [`MOST_FAILURES`] already, since the
-    /// start, each counted once for each attachment that did not keep it.
+    /// The failures of each tree that has an attachment, kept once for all of them.
+    failures: BTreeMap<u64, TreeFailures>,
+    /// The failures kept since the start: the number the next one is recorded under.
+    recorded: u64,
+    /// The failures not kept because their tree held [`MOST_FAILURES`] already, since the start,
+    /// each counted once for each attachment of the tree.
     omitted: u64,
+    /// The most attachments of runs there may be ([`MOST_ATTACHMENTS`]).
+    most: usize,
+    /// The attaches refused since the start because the attachments were at their most.
+    refused: u64,
 }
 
 impl Attachments {
@@ -111,8 +146,39 @@ impl Attachments {
             runs: BTreeMap::new(),
             kept: BTreeMap::new(),
             implicit: BTreeMap::new(),
+            failures: BTreeMap::new(),
+            recorded: 0,
             omitted: 0,
+            most: MOST_ATTACHMENTS,
+            refused: 0,
         }
+    }
+
+    /// Makes `most` the most attachments of runs there may be.
+    #[cfg(test)]
+    pub(super) fn set_most(&mut self, most: usize) {
+        self.most = most;
+    }
+
+    /// How many attachments of runs there are.
+    pub(super) fn count(&self) -> usize {
+        self.runs.values().map(BTreeMap::len).sum()
+    }
+
+    /// The most attachments of runs there may be.
+    pub(super) fn most(&self) -> usize {
+        self.most
+    }
+
+    /// The attaches refused since the start for want of room.
+    pub(super) fn refused(&self) -> u64 {
+        self.refused
+    }
+
+    /// The failures kept, in all trees.
+    #[cfg(test)]
+    pub(super) fn failures_kept(&self) -> usize {
+        self.failures.values().map(BTreeMap::len).sum()
     }
 
     /// The pairs of tree digest and run the file of `dir` holds: none if there is no file. A line
@@ -154,19 +220,35 @@ impl Attachments {
     }
 
     /// Records that `run` uses the tree `number`, `digest`; whether it was new. An attachment the
-    /// run has of the tree already is kept as it is, with its failures and its stall; a record kept
-    /// for it gives the new attachment its stall.
-    pub(super) fn add(&mut self, run: &str, number: u64, digest: TreeDigest) -> bool {
+    /// run has of the tree already is kept as it is, with its failures and its stall, and is never
+    /// refused; a record kept for it gives the new attachment its stall.
+    ///
+    /// # Errors
+    /// [`Full`] for a new attachment while there are [`MOST_ATTACHMENTS`] of them already: it is
+    /// counted ([`Attachments::refused`]) and nothing is changed.
+    pub(super) fn add(&mut self, run: &str, number: u64, digest: TreeDigest) -> Result<bool, Full> {
+        let exists = self
+            .runs
+            .get(run)
+            .is_some_and(|trees| trees.contains_key(&number));
+        if !exists && self.count() >= self.most {
+            self.refused = self.refused.saturating_add(1);
+            return Err(Full { most: self.most });
+        }
         let carried = self
             .kept
             .remove(&(digest.to_string(), run.to_owned()))
             .unwrap_or(0);
-        let trees = self.runs.entry(run.to_owned()).or_default();
-        if trees.contains_key(&number) {
-            return false;
+        if exists {
+            return Ok(false);
         }
-        let _ = trees.insert(number, Attached::new(digest, carried));
-        true
+        let since = self.recorded;
+        let _ = self
+            .runs
+            .entry(run.to_owned())
+            .or_default()
+            .insert(number, Attached::new(digest, carried, since));
+        Ok(true)
     }
 
     /// Gives the record of `run` of the tree `digest`, attached or kept, the stall `ms`: what the
@@ -192,6 +274,7 @@ impl Attachments {
         if trees.is_empty() {
             let _ = self.runs.remove(run);
         }
+        self.forget_failures(number);
     }
 
     /// Keeps the record of `run` using the tree `digest`, which a restart could not attach again.
@@ -238,12 +321,32 @@ impl Attachments {
         self.kept.retain(|(_, kept), _| kept != run);
         let dropped = self.kept.len() != before;
         let trees = self.runs.remove(run).unwrap_or_default();
-        (dropped || !trees.is_empty()).then(|| {
-            trees
-                .into_iter()
-                .map(|(number, got)| (number, got.digest, got.failures.into_values().collect()))
-                .collect()
-        })
+        let ended: Vec<(u64, TreeDigest, Vec<Failure>)> = trees
+            .into_iter()
+            .map(|(number, got)| (number, got.digest, self.failures_since(number, got.since)))
+            .collect();
+        for (number, _, _) in &ended {
+            self.forget_failures(*number);
+        }
+        (dropped || !ended.is_empty()).then_some(ended)
+    }
+
+    /// The failures of the tree `number` recorded under a number from `since` on, by path.
+    fn failures_since(&self, number: u64, since: u64) -> Vec<Failure> {
+        self.failures
+            .get(&number)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter(|(at, _)| *at >= since)
+            .map(|(_, failure)| failure.clone())
+            .collect()
+    }
+
+    /// Drops the failures of the tree `number` when nothing is attached to it.
+    fn forget_failures(&mut self, number: u64) {
+        if !self.is_attached(number) {
+            let _ = self.failures.remove(&number);
+        }
     }
 
     /// The runs there are.
@@ -268,18 +371,27 @@ impl Attachments {
     /// Records that a lookup attached the tree `number`, `digest`, with no run; an implicit
     /// attachment it has already keeps its failures.
     pub(super) fn add_implicit(&mut self, number: u64, digest: TreeDigest) {
+        let since = self.recorded;
         let _ = self
             .implicit
             .entry(number)
-            .or_insert_with(|| Attached::new(digest, 0));
+            .or_insert_with(|| Attached::new(digest, 0, since));
     }
 
     /// Ends the implicit attachment of the tree `number`; the opens that failed under it, by path.
     pub(super) fn remove_implicit(&mut self, number: u64) -> Vec<Failure> {
-        self.implicit
+        let failures = self
+            .implicit
             .remove(&number)
-            .map(|got| got.failures.into_values().collect())
-            .unwrap_or_default()
+            .map(|got| self.failures_since(number, got.since))
+            .unwrap_or_default();
+        self.forget_failures(number);
+        failures
+    }
+
+    /// Whether a lookup attached the tree `number` and no run has it.
+    pub(super) fn is_implicit_only(&self, number: u64) -> bool {
+        self.implicit.contains_key(&number) && !self.has_run(number)
     }
 
     /// The trees a lookup attached, with their digests, by number.
@@ -311,37 +423,42 @@ impl Attachments {
             .collect()
     }
 
-    /// Records `failure` in every attachment of the tree `number`: that of every run that has it,
-    /// and that of the lookup that attached it. An attachment that holds [`MOST_FAILURES`] failures
-    /// keeps those and not this one, unless it holds the failure of this path already, which is
-    /// replaced; each attachment that did not keep it is counted. How many did not.
+    /// Records `failure` for every attachment of the tree `number`: that of every run that has it,
+    /// and that of the lookup that attached it. The tree keeps [`MOST_FAILURES`] failures at the
+    /// most, once for all its attachments: when it holds that many, the failures no attachment
+    /// answers (recorded before the oldest attachment was made) are dropped, and if it still
+    /// holds that many, a failure of another path is not kept, unless it holds the failure of this
+    /// path already, which is replaced; each attachment that did not get it is counted. How many
+    /// did not.
     pub(super) fn fail(&mut self, number: u64, failure: &Failure) -> u64 {
-        let runs = self
-            .runs
-            .values_mut()
-            .filter_map(|trees| trees.get_mut(&number));
-        let mut omitted = 0_u64;
-        for got in runs.chain(self.implicit.get_mut(&number)) {
-            if got.failures.len() >= MOST_FAILURES && !got.failures.contains_key(&failure.path) {
-                omitted += 1;
-                continue;
-            }
-            let _ = got.failures.insert(failure.path.clone(), failure.clone());
+        let runs = self.runs.values().filter_map(|trees| trees.get(&number));
+        let sinces: Vec<u64> = runs
+            .chain(self.implicit.get(&number))
+            .map(|got| got.since)
+            .collect();
+        let Some(oldest) = sinces.iter().min().copied() else {
+            return 0;
+        };
+        let held = self.failures.entry(number).or_default();
+        if held.len() >= MOST_FAILURES && !held.contains_key(&failure.path) {
+            held.retain(|_, (at, _)| *at >= oldest);
         }
-        self.omitted = self.omitted.saturating_add(omitted);
-        omitted
+        if held.len() >= MOST_FAILURES && !held.contains_key(&failure.path) {
+            let omitted = u64::try_from(sinces.len()).unwrap_or(u64::MAX);
+            self.omitted = self.omitted.saturating_add(omitted);
+            return omitted;
+        }
+        let _ = held.insert(failure.path.clone(), (self.recorded, failure.clone()));
+        self.recorded = self.recorded.saturating_add(1);
+        0
     }
 
-    /// The most failures any one attachment, of a run or of a lookup, holds now.
+    /// The most failures any one tree, with all its attachments, holds now.
     pub(super) fn most_failures_held(&self) -> usize {
-        let runs = self.runs.values().flat_map(BTreeMap::values);
-        runs.chain(self.implicit.values())
-            .map(|got| got.failures.len())
-            .max()
-            .unwrap_or(0)
+        self.failures.values().map(BTreeMap::len).max().unwrap_or(0)
     }
 
-    /// The failures not kept since the start, because an attachment held [`MOST_FAILURES`].
+    /// The failures not kept since the start, because their tree held [`MOST_FAILURES`].
     pub(super) fn omitted(&self) -> u64 {
         self.omitted
     }

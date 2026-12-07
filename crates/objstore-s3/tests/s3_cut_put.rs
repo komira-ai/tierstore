@@ -262,6 +262,7 @@ fn checksums(bytes: &[u8]) -> PutChecksums {
     PutChecksums {
         md5: Some(Md5::digest(bytes).into()),
         sha256: Some(Sha256::digest(bytes).into()),
+        write_token: None,
     }
 }
 

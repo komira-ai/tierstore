@@ -19,7 +19,9 @@
 //! `fs.tree_idle_secs`. Every inode number of a tree is derivable (`ino.rs`), so a tree that is
 //! not in memory is read again, from the table of tree numbers and the manifests, whenever a
 //! request names one of its inodes. The trees of the node's placements appear at their fs
-//! locations, below the root, and are read from the node's tree store (`core/placed.rs`).
+//! locations, below the root, and are read from the node's tree store (`core/placed.rs`). A
+//! digest whose root the upstream has neither as a manifest nor as a tree list but as a TSTR
+//! folder record is a tree read lazily, one directory at a time (`core/lazy.rs`).
 
 use std::collections::HashMap;
 use std::io;
@@ -84,6 +86,9 @@ pub(super) enum Errno {
     Inval,
     /// `EIO`: a fill failed, or a tree could not be read.
     Io,
+    /// `ESTALE`: an entry below the root of a tree read lazily that this process was not told
+    /// of by a lookup or a listing (`core/lazy.rs`); the kernel looks its path up again.
+    Stale,
     /// `EROFS`: a request that would change a tree.
     #[cfg(any(target_os = "linux", test))]
     RoFs,
@@ -196,6 +201,9 @@ pub(super) enum AttachError {
     /// attachments file from now on.
     #[error("this instance is being replaced by its successor: ask its control socket")]
     Replaced,
+    /// The runs hold as many attachments as there may be (`MOST_ATTACHMENTS`).
+    #[error("the mount holds {0} attachments of runs, the most it keeps: detach a run first")]
+    Attachments(usize),
 }
 
 /// The settings of a core that are not the other parts it is made of.
@@ -330,7 +338,8 @@ pub(super) struct Hooks {
     /// After a tree is marked as removed and before it is taken out of the map.
     pub(super) marked: Mutex<Option<Hook>>,
     /// In a read of a tree from its manifests, after its entries are made of them and before the
-    /// read ends (`core/placed.rs`).
+    /// read ends, and in a read of a placed tree of records, after the node flattened it and before
+    /// the core copies it, the read's permit held in both (`core/placed.rs`).
     pub(super) flattened: Mutex<Option<Hook>>,
 }
 
@@ -597,6 +606,9 @@ impl Core {
                 _ => Err(Errno::NoEnt),
             };
         }
+        if let Some(at) = self.lazy_at(parent) {
+            return self.lazy_lookup(&at?, name);
+        }
         let loaded = self.tree(number)?;
         self.looked_into(&loaded);
         let dir = loaded.tree.entry(index).ok_or(Errno::NoEnt)?;
@@ -617,6 +629,9 @@ impl Core {
 
     /// The root directory of the tree `number`, with the timeout `ttl`.
     fn root_entry(&self, number: u64, loaded: &Loaded, ttl: Duration) -> Result<Entry, Errno> {
+        if let Some(lazy) = loaded.tree.lazily() {
+            return self.lazy_root((number, loaded), lazy, ttl);
+        }
         let root = loaded.tree.entry(0).ok_or(Errno::NoEnt)?;
         Ok(Entry {
             attr: self.attr_of(number, &loaded.tree, &root),
@@ -640,6 +655,9 @@ impl Core {
                 _ => Err(Errno::NoEnt),
             };
         }
+        if let Some(at) = self.lazy_at(ino) {
+            return self.lazy_getattr(&at?);
+        }
         let loaded = self.tree(number)?;
         let entry = loaded.tree.entry(index).ok_or(Errno::NoEnt)?;
         Ok(Entry {
@@ -659,6 +677,9 @@ impl Core {
         if number == 0 || ino::is_placed_dir(ino) {
             return Err(Errno::Inval);
         }
+        if let Some(at) = self.lazy_at(ino) {
+            return Self::lazy_readlink(&at?);
+        }
         let loaded = self.tree(number)?;
         match loaded.tree.entry(index).map(|entry| entry.kind) {
             Some(EntryKind::Symlink { target }) => Ok(target),
@@ -676,6 +697,9 @@ impl Core {
         let (number, index) = ino::split(ino);
         if number == 0 || ino::is_placed_dir(ino) {
             return Err(Errno::Acces);
+        }
+        if let Some(at) = self.lazy_at(ino) {
+            return Self::lazy_opendir(&at?);
         }
         let loaded = self.tree(number)?;
         match loaded.tree.entry(index).map(|entry| entry.kind) {
@@ -700,6 +724,9 @@ impl Core {
         #[cfg(test)]
         self.note("readdir");
         self.opendir(ino)?;
+        if let Some(at) = self.lazy_at(ino) {
+            return self.lazy_readdir(&at?, offset, sink);
+        }
         let (number, index) = ino::split(ino);
         let loaded = self.tree(number)?;
         self.looked_into(&loaded);
@@ -780,12 +807,8 @@ impl Core {
         if writing {
             return Err(Errno::RoFs);
         }
-        let (number, index) = ino::split(ino);
-        if number == 0 || ino::is_placed_dir(ino) {
-            return Err(Errno::IsDir);
-        }
-        let loaded = self.tree(number)?;
-        let entry = loaded.tree.entry(index).ok_or(Errno::NoEnt)?;
+        let (loaded, number, entry) = self.entry_at(ino)?;
+        let index = entry.index;
         // A file of a placed tree is a span of a pack: never opened by passthrough.
         let adopted = self
             .adopted
@@ -916,6 +939,7 @@ mod handles;
 mod holders;
 mod idle_cap;
 mod implicit;
+pub(super) mod lazy;
 mod lists;
 mod live;
 mod loaded;

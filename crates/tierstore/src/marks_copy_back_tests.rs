@@ -18,7 +18,7 @@ use crate::marks_leader_tests::{
 };
 use crate::{
     Backend, ByteRange, CopyBackConfig, CopyBacker, Error, GateBackend, LeaderLease, Listed,
-    MarkMove, MarkSeen, MarkerState, MarkerWhy, Meta, Mono, Op, Opened, Phase, Sleeper,
+    MarkMove, MarkSeen, MarkerState, MarkerWhy, Meta, Mono, Op, Opened, Phase, Sleeper, Stub,
     encode_marker,
 };
 
@@ -201,6 +201,104 @@ async fn a_copy_back_that_finds_a_newer_put_leaves_the_marker_dirty() {
         rig.hot_mem.get(KEY, None).await.unwrap(),
         bytes("newer put")
     );
+    assert_eq!(shape_of(&rig, KEY).await, Some(left_dirty()));
+}
+
+/// A rig as [`asked_rig`] makes it, with the stub of an eviction at `KEY` in hot.
+async fn asked_over_a_stub() -> Rig {
+    let rig = asked_rig().await;
+    let stub = Stub::of("evicted-tag", None);
+    rig.hot_mem.put_stub(KEY, &stub, None).await.unwrap();
+    rig
+}
+
+/// Asserts that a copy-back finds the stub an eviction left at the key (hot has no object there)
+/// and writes the cold object over it with `If-Match` on the stub's tag, not create-only: the one
+/// hot write is a replacement, the stub is gone and the cold bytes stand in hot, cold is
+/// untouched, and the marker is cleared.
+#[tokio::test]
+async fn a_copy_back_over_a_stub_replaces_it_on_its_tag_and_clears_its_marker() {
+    let rig = asked_over_a_stub().await;
+    let lease = rig.lease(LEADER).await;
+    let hot = Arc::new(GateBackend::new(rig.hot.clone()));
+    let write = hot.gate(Op::PutIfMatch, KEY, Phase::Pre);
+    let mut cb = backer(&rig, hot, rig.cold.clone(), lease, |_| {}).await;
+    let seen = want_seen(&rig, KEY).await;
+
+    let mut pass = Box::pin(cb.pass(vec![seen], 4));
+    until_parked(&write, &mut pass).await;
+    assert_eq!(shape_of(&rig, KEY).await, Some(copy_back_lock()));
+    assert!(rig.hot_mem.head(KEY).await.unwrap().stub.is_some());
+    write.release();
+    let report = pass.await;
+
+    assert_eq!((report.landed, report.raced), (1, 0));
+    assert_eq!(report.failed, []);
+    let landed = rig.hot_mem.head(KEY).await.unwrap();
+    assert_eq!((landed.size, landed.stub), (10, None));
+    assert_eq!(
+        rig.hot_mem.get(KEY, None).await.unwrap(),
+        bytes("cold bytes")
+    );
+    assert_eq!(
+        rig.cold_mem.get(KEY, None).await.unwrap(),
+        bytes("cold bytes")
+    );
+    assert_eq!(shape_of(&rig, KEY).await, None);
+    assert_eq!(rig.hot.calls_on(Op::Head, KEY), 1);
+    assert_eq!(rig.hot.calls_on(Op::PutIfMatch, KEY), 1);
+    assert_eq!(rig.hot.calls_on(Op::Put, KEY), 0);
+}
+
+/// Asserts that a copy-back whose stub was replaced by a newer put after its HEAD (the write on
+/// the stub's tag is answered 412) leaves that put as it is and the marker `DIRTY`, for the copier
+/// to reconcile cold with what hot holds.
+#[tokio::test]
+async fn a_copy_back_over_a_stub_that_a_put_replaced_leaves_the_marker_dirty() {
+    let rig = asked_over_a_stub().await;
+    let lease = rig.lease(LEADER).await;
+    let hot = Arc::new(GateBackend::new(rig.hot.clone()));
+    let write = hot.gate(Op::PutIfMatch, KEY, Phase::Pre);
+    let mut cb = backer(&rig, hot, rig.cold.clone(), lease, |_| {}).await;
+    let seen = want_seen(&rig, KEY).await;
+
+    let mut pass = Box::pin(cb.pass(vec![seen], 4));
+    until_parked(&write, &mut pass).await;
+    rig.hot_mem.delete(KEY).await.unwrap();
+    rig.hot_mem.put(KEY, bytes("newer put")).await.unwrap();
+    write.release();
+    let report = pass.await;
+
+    assert_eq!((report.landed, report.raced), (0, 1));
+    assert_eq!(report.failed, []);
+    assert_eq!(
+        rig.hot_mem.get(KEY, None).await.unwrap(),
+        bytes("newer put")
+    );
+    assert_eq!(shape_of(&rig, KEY).await, Some(left_dirty()));
+}
+
+/// Asserts that a copy-back whose stub was removed after its HEAD (the write on the stub's tag
+/// finds no object) writes nothing, leaves hot without the key and the marker `DIRTY`, for the
+/// copier to reconcile cold with what hot holds.
+#[tokio::test]
+async fn a_copy_back_over_a_stub_that_was_removed_leaves_the_marker_dirty() {
+    let rig = asked_over_a_stub().await;
+    let lease = rig.lease(LEADER).await;
+    let hot = Arc::new(GateBackend::new(rig.hot.clone()));
+    let write = hot.gate(Op::PutIfMatch, KEY, Phase::Pre);
+    let mut cb = backer(&rig, hot, rig.cold.clone(), lease, |_| {}).await;
+    let seen = want_seen(&rig, KEY).await;
+
+    let mut pass = Box::pin(cb.pass(vec![seen], 4));
+    until_parked(&write, &mut pass).await;
+    rig.hot_mem.delete(KEY).await.unwrap();
+    write.release();
+    let report = pass.await;
+
+    assert_eq!((report.landed, report.raced), (0, 1));
+    assert_eq!(report.failed, []);
+    assert!(!rig.hot_has(KEY).await);
     assert_eq!(shape_of(&rig, KEY).await, Some(left_dirty()));
 }
 

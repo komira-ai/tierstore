@@ -1,5 +1,6 @@
-//! The watcher of the put root on Linux: inotify, with a watch on the root and on every directory
-//! down to the jobs' directories (`cas/b/<build>/<nonce>`), each added when its directory appears.
+//! The watcher of the put root on Linux: inotify, with a watch on the root, on every directory that
+//! leads to a prefix and on every put directory ([`Layout::watched`]), each added when its directory
+//! appears.
 //! A name that appears in a watched directory (made, or renamed into it) is a [`Seen::Path`]; a
 //! directory that appears is watched at once and is a [`Seen::Dir`], since what was made in it
 //! before its watch was added was not seen; an overflow of the queue is [`Seen::Lost`].
@@ -16,7 +17,7 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
 use super::Seen;
-use super::names::{Place, place};
+use super::names::Layout;
 
 /// The bytes of events read at a time.
 const BUFFER: usize = 64 << 10;
@@ -30,23 +31,19 @@ fn flags() -> WatchFlags {
         | WatchFlags::EXCL_UNLINK
 }
 
-/// Whether the directory `rel` is watched: the root, `cas`, `cas/b`, a build's directory or a
-/// job's directory.
-fn watched(rel: &Path) -> bool {
-    matches!(place(rel), Place::Above(_) | Place::Job(_))
-}
-
 /// The watcher of one root.
 pub(super) struct Watcher {
     fd: AsyncFd<OwnedFd>,
     root: PathBuf,
+    /// Which directories under the root are watched.
+    layout: Layout,
     /// The directory, relative to the root, of each watch.
     dirs: BTreeMap<i32, PathBuf>,
     buf: Vec<MaybeUninit<u8>>,
 }
 
 impl Watcher {
-    /// Watches `root` and the directories under it that are watched; the watches are in place
+    /// Watches `root` and the directories under it that `layout` watches; the watches are in place
     /// when it returns.
     ///
     /// # Errors
@@ -58,11 +55,12 @@ impl Watcher {
                   the `AsyncFd` holds it, which is the condition of the `unsafe` replacement, so \
                   no `unsafe` is added here"
     )]
-    pub(super) fn new(root: &Path) -> io::Result<Self> {
+    pub(super) fn new(root: &Path, layout: Layout) -> io::Result<Self> {
         let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
         let mut watcher = Self {
             fd: AsyncFd::with_interest(fd, Interest::READABLE)?,
             root: root.to_owned(),
+            layout,
             dirs: BTreeMap::new(),
             buf: vec![MaybeUninit::uninit(); BUFFER],
         };
@@ -80,7 +78,7 @@ impl Watcher {
         for entry in entries.flatten() {
             let child = rel.join(entry.file_name());
             let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if is_dir && watched(&child) && self.watch(&child) {
+            if is_dir && self.layout.watched(&child) && self.watch(&child) {
                 self.watch_below(&child);
             }
         }
@@ -150,7 +148,7 @@ impl Watcher {
             return;
         };
         let rel = dir.join(name);
-        if flags.contains(ReadFlags::ISDIR) && watched(&rel) {
+        if flags.contains(ReadFlags::ISDIR) && self.layout.watched(&rel) {
             if self.watch(&rel) {
                 self.watch_below(&rel);
             }

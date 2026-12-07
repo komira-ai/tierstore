@@ -60,7 +60,10 @@ impl Inner {
 
     /// One pass: removes the least recently used objects until the cache is down to its low water
     /// mark, if it is above its high water mark, and until the free space is back at the floor, if
-    /// it is below it. Does nothing if a pass is running, or if the cache is read-only.
+    /// it is below it, and until the objects are down to the low water mark of their bound
+    /// (`index_bounds`), if they are above its high water mark. It works out what is due first and
+    /// takes no name when nothing is; otherwise it takes the oldest in batches of `EVICT_BATCH`.
+    /// Does nothing if a pass is running, or if the cache is read-only.
     pub(super) fn evict_pass(&self) -> Pass {
         if !self.read_write() {
             return Pass::default();
@@ -70,72 +73,100 @@ impl Inner {
         }
         let _running = Running(&self.evicting);
         self.flush_touches();
-        let (held, order) = {
+        let (held, objects) = {
             let index = locked(&self.index);
-            (index.bytes(), index.oldest_all())
+            (index.bytes(), index.len() + index.partials.len())
         };
         let config = &self.config;
+        let bounds = &self.index_bounds;
         let budget_need = if held > percent_of(config.budget, config.high_water) {
             held.saturating_sub(percent_of(config.budget, config.low_water))
         } else {
             0
         };
+        let objects_need = bounds.objects_need(objects, config.high_water, config.low_water);
         let nothing = Space { total: 0, free: 0 };
         let space = self.disk.space(&config.path).unwrap_or(nothing);
         let floor_need = percent_of(space.total, config.free_floor).saturating_sub(space.free);
         let need = budget_need.max(floor_need);
         let mut pass = Pass::default();
-        for (hex, size, partial) in order {
-            if pass.freed >= need {
+        // The names are taken only when something is due, a batch at a time, the oldest first.
+        let (mut after, mut gone) = (None, 0);
+        while pass.freed < need || gone < objects_need {
+            let batch = locked(&self.index).oldest_after(after, bounds.evict_batch());
+            let Some(last) = batch.last() else {
                 break;
-            }
-            if partial {
-                // An entry by extents: no other tree links its file, so only a pin or a fill
-                // that writes to it keeps it.
-                if !self.evict_partial(&hex) {
-                    bump(&self.counters.pin_skips);
-                    pass.pin_skips += 1;
-                    continue;
-                }
-                pass.evicted += 1;
-                pass.freed += size;
-                continue;
-            }
-            if locked(&self.index).pins.is_pinned(&hex) {
-                bump(&self.counters.pin_skips);
-                pass.pin_skips += 1;
-                continue;
-            }
-            match self.disk.links(&data_path(&config.path, &hex)) {
-                Ok(links) if links > 1 => {
-                    bump(&self.counters.pinned_skips);
-                    pass.pinned += 1;
-                    continue;
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    // The file is gone already: forget it, which frees nothing.
-                    drop(locked(&self.index).remove(&hex));
-                    continue;
-                }
-            }
-            // The first bytes freed are for the budget, the rest for the floor.
-            let why = if pass.freed < budget_need {
-                Evicted::Budget
-            } else {
-                Evicted::Floor
             };
-            // Pinned since the look above: it stays.
-            if !self.evict_entry(&hex) {
-                bump(&self.counters.pin_skips);
-                pass.pin_skips += 1;
-                continue;
+            after = Some(last.0);
+            bounds.note_evict_names(batch.len());
+            for (_, hex, size, partial) in batch {
+                if pass.freed >= need && gone >= objects_need {
+                    break;
+                }
+                let needs = (budget_need, need);
+                gone +=
+                    usize::from(self.evict_victim(&mut pass, (hex.as_str(), size, partial), needs));
             }
-            self.counters.evicted(why);
-            pass.evicted += 1;
-            pass.freed += size;
         }
         pass
+    }
+
+    /// Removes the object (or entry by extents) `hex` of `size` bytes if it may go, and counts it
+    /// in `pass`. `needs` are the bytes due for the budget, and in all. Says whether the object is
+    /// out of the index.
+    fn evict_victim(&self, pass: &mut Pass, victim: (&str, u64, bool), needs: (u64, u64)) -> bool {
+        let (hex, size, partial) = victim;
+        let (budget_need, need) = needs;
+        let config = &self.config;
+        if partial {
+            // An entry by extents: no other tree links its file, so only a pin or a fill
+            // that writes to it keeps it.
+            if !self.evict_partial(hex) {
+                bump(&self.counters.pin_skips);
+                pass.pin_skips += 1;
+                return false;
+            }
+            pass.evicted += 1;
+            pass.freed += size;
+            return true;
+        }
+        if locked(&self.index).pins.is_pinned(hex) {
+            bump(&self.counters.pin_skips);
+            pass.pin_skips += 1;
+            return false;
+        }
+        match self.disk.links(&data_path(&config.path, hex)) {
+            Ok(links) if links > 1 => {
+                bump(&self.counters.pinned_skips);
+                pass.pinned += 1;
+                return false;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                // The file is gone already: forget it, which frees nothing.
+                drop(locked(&self.index).remove(hex));
+                return true;
+            }
+        }
+        // The first bytes freed are for the budget, then for the floor, and what goes after the
+        // bytes are due is for the count of objects.
+        let why = if pass.freed < budget_need {
+            Evicted::Budget
+        } else if pass.freed < need {
+            Evicted::Floor
+        } else {
+            Evicted::Count
+        };
+        // Pinned since the look above: it stays.
+        if !self.evict_entry(hex) {
+            bump(&self.counters.pin_skips);
+            pass.pin_skips += 1;
+            return false;
+        }
+        self.counters.evicted(why);
+        pass.evicted += 1;
+        pass.freed += size;
+        true
     }
 }
 

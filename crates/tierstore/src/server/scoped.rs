@@ -7,9 +7,9 @@
 //! itself and owned by the user the server runs as):
 //!
 //! ```json
-//! {"access_key_id": "frontend-packs", "secret_access_key": "...",
-//!  "read_prefixes": ["cas/"],
-//!  "write_prefixes": ["cas/f/fe1/"],
+//! {"access_key_id": "writer-1", "secret_access_key": "...",
+//!  "read_prefixes": ["data/"],
+//!  "write_prefixes": ["data/writers/writer-1/"],
 //!  "delete_prefixes": []}
 //! ```
 //!

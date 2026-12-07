@@ -358,7 +358,11 @@ async fn the_read_that_follows_a_fill_is_served_from_the_file_and_not_counted_as
     let before = read(&counters.bytes_served_upstream);
     let gets = rig.calls(Op::Get);
     let name = name_of("cas/b/obj");
-    let stream = rig.cache.inner.open_kept(&name, None, false).await;
+    let stream = rig
+        .cache
+        .inner
+        .open_kept("cas/b/obj", &name, None, false)
+        .await;
     let (chunks, error) = drain(stream.unwrap().expect("the object is kept")).await;
     assert_eq!(error, None);
     assert_eq!(joined(&chunks), body);
