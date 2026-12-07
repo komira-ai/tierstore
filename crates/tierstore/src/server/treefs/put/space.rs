@@ -850,5 +850,8 @@ mod bounds_tests;
 #[path = "space_commit_tests.rs"]
 mod commit_tests;
 #[cfg(test)]
+#[path = "space_dirs_tests.rs"]
+mod dirs_tests;
+#[cfg(test)]
 #[path = "space_tests.rs"]
 mod tests;
