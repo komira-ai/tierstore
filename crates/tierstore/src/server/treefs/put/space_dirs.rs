@@ -80,10 +80,11 @@ impl PutSpace {
             .prefixes
             .iter()
             .any(|prefix| prefix.strip_suffix('/') == Some(path));
-        self.under(path).is_some()
-            && !prefix
-            && !self.store.holds_under(path)
-            && !(dir.made && self.store.holds(parent_of(path)))
+        let kept = self.under(path).is_none()
+            || prefix
+            || self.store.holds_under(path)
+            || (dir.made && self.store.holds(parent_of(path)));
+        !kept
     }
 
     /// Lets go of the least recently named directory that may go, for a new one at the bound:

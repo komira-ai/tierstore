@@ -91,7 +91,8 @@ fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_neve
     commit(space, dir, "out");
     // `cas`, `cas/b`, then two directories for each of 33 jobs: 68 told of, 8 held, 60 let go.
     assert_eq!(shown(&rig), (8, 8, 60));
-    // From the fourth job on, each job's two directories let go of two at the bound, and the
+    // From the fourth job on (29 of the 32 in the loop), each job's two directories let go of two
+    // at the bound, and the
     // sweep after it says so; the new job's two are said at the next sweep.
     let said: Vec<String> = lines
         .text()
@@ -102,7 +103,7 @@ fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_neve
     let line = "tierstore fs: the put directory let go of 0 directories the kernel holds and no \
                 request named for the stage TTL, and 2 at its bound of 8, since the last sweep: it \
                 holds 8";
-    assert_eq!(said, vec![line; 30]);
+    assert_eq!(said, vec![line; 29]);
 }
 
 /// Asserts that a directory let go of at the bound is `ESTALE` to a request by its number (what
