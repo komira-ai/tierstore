@@ -17,6 +17,14 @@ pub struct BodyDigests {
     pub md5: Option<[u8; 16]>,
     /// The SHA-256 of the body.
     pub sha256: Option<[u8; 32]>,
+    /// Not a digest, but known before the body as they are: the write token the caller names the
+    /// object by, which a backend that keeps write tokens ([`Backend::keeps_write_tokens`]) writes
+    /// with the object (on S3, the metadata `x-amz-meta-write-token`, as 32 lower-case hex
+    /// digits) and gives back in [`Meta::write_token`]. None: the caller names none.
+    ///
+    /// [`Backend::keeps_write_tokens`]: crate::Backend::keeps_write_tokens
+    /// [`Meta::write_token`]: crate::Meta::write_token
+    pub write_token: Option<[u8; 16]>,
 }
 
 /// How a streamed put of [`Backend::put_stream_digested`](crate::Backend::put_stream_digested)
@@ -36,7 +44,9 @@ pub enum PutKind<'a> {
 /// What a backend over an S3 store did after its writes that failed, since it was made: about the
 /// objects the store kept of its single PUTs that got no answer, one look at the key after each
 /// such PUT (`objstore-s3`'s `s3/cut_put.rs`); and about the multipart uploads whose abort failed
-/// (`s3/cleanup.rs`). Both run in tasks of their own, after the write has given its error.
+/// (`s3/cleanup.rs`). Both run in tasks of their own, after the write has given its error. It also
+/// carries the caps of the answers the client reads whole and the answers refused for their size
+/// (`s3/answer.rs`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShortObjects {
     /// Objects of the wrong length the PUT had made, deleted.
@@ -55,4 +65,17 @@ pub struct ShortObjects {
     /// Failed aborts dropped from that list (it was full, or the abort was tried every time it
     /// may be), left to the bucket's lifecycle rule.
     pub aborts_dropped: u64,
+    /// The answers of the store refused for their size, by kind in the order of
+    /// [`ANSWER_KINDS`] (`objstore-s3`'s `s3/answer.rs`), counters.
+    pub answers_refused: [u64; ANSWER_KINDS.len()],
+    /// The cap of each kind of answer, in bytes, in the same order: all 0 for an upstream that is
+    /// not an S3 store, which has no such caps.
+    pub answer_limits: [u64; ANSWER_KINDS.len()],
 }
+
+/// The kinds of answer the S3 client reads whole, which each have a cap: the labels of
+/// `tierstore_upstream_answers_refused_total` and `tierstore_upstream_answer_limit_bytes`, in the
+/// order of `objstore_s3::s3::AnswerKind::ALL`.
+pub const ANSWER_KINDS: [&str; 7] = [
+    "list", "parts", "uploads", "create", "complete", "copy", "object",
+];

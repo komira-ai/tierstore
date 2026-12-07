@@ -45,6 +45,7 @@ use std::time::Duration;
 use rustix::io::Errno;
 use sha2::{Digest as _, Sha256};
 
+use super::bounds::{Gauge, Listings, MOST_PUT_DIRS};
 use super::carry::{Handed, HeldDir};
 use super::changes::{Changes, Topic};
 use super::error::PutError;
@@ -53,6 +54,7 @@ use super::store::{Handle, Kind, StagedStore};
 use super::upload::Uploader;
 use crate::Clock;
 use crate::server::local_cache::Space;
+use crate::server::local_cache::fs_holders::Holder;
 use crate::server::treefs::core::FIXED_MTIME;
 use crate::server::treefs::ino::{self, PutIno};
 use crate::server::treefs::{handle, locked};
@@ -111,6 +113,10 @@ struct State {
     flushed: BTreeSet<u64>,
     /// The count of the opens this process gave out.
     opens: u64,
+    /// The most directories to tell the kernel of ([`MOST_PUT_DIRS`]; a test lowers it).
+    most_dirs: usize,
+    /// The new directories not told of for it since the start.
+    dirs_refused: u64,
 }
 
 /// An entry of a directory, for a listing.
@@ -133,6 +139,8 @@ pub(in crate::server) struct PutSpace {
     /// The time the deadlines are told by.
     clock: Arc<dyn Clock>,
     state: Mutex<State>,
+    /// What the listings gave, for the node.
+    listings: Listings,
     /// The waits of the commits for a release, the end of a commit, or an unlink (`changes.rs`).
     changes: Changes,
     /// Whether a successor is taking over: the sweep does nothing.
@@ -192,6 +200,11 @@ pub(in crate::server) fn dir_ino(path: &str) -> u64 {
     ino::put_dir(u64::from_le_bytes(first))
 }
 
+/// The position after the entry at `index` of a listing: `index + 1`.
+fn position(index: usize) -> u64 {
+    u64::try_from(index).map_or(u64::MAX, |index| index.saturating_add(1))
+}
+
 /// The errno of a refusal of the store.
 pub(super) fn errno(error: &PutError) -> Errno {
     error.errno()
@@ -214,7 +227,11 @@ impl PutSpace {
             generation,
             deadline,
             clock,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                most_dirs: MOST_PUT_DIRS,
+                ..State::default()
+            }),
+            listings: Listings::new(),
             changes: Changes::new(),
             held: AtomicBool::new(false),
             sweeping: Mutex::new(()),
@@ -316,13 +333,21 @@ impl PutSpace {
     }
 
     /// Tells of the directory `path` below `put/`, counting one lookup of it the kernel holds (or
-    /// `made` by `mkdir`), and gives its attributes.
+    /// `made` by `mkdir`), and gives its attributes; none when the kernel is told of
+    /// [`MOST_PUT_DIRS`] directories already and this is a new one (a directory told of is never
+    /// refused), which is counted.
     ///
     /// # Errors
     /// `EIO` when another directory the kernel holds has the same inode number.
-    fn tell_dir(&self, path: &str, made: bool) -> Result<PutAttr, Errno> {
+    fn tell_dir(&self, path: &str, made: bool) -> Result<Option<PutAttr>, Errno> {
         let attr = self.dir_attr(path);
         let mut state = locked(&self.state);
+        if !state.dirs.contains_key(&attr.ino) && state.dirs.len() >= state.most_dirs {
+            state.dirs_refused += 1;
+            drop(state);
+            self.report_bounds();
+            return Ok(None);
+        }
         let dir = state.dirs.entry(attr.ino).or_insert_with(|| Dir {
             path: path.to_owned(),
             lookups: Some(0),
@@ -339,7 +364,7 @@ impl PutSpace {
         if let Some(lookups) = dir.lookups.as_mut() {
             *lookups += 1;
         }
-        Ok(attr)
+        Ok(Some(attr))
     }
 
     /// Whether `mkdir` made `path` and the kernel has not forgotten it.
@@ -355,7 +380,8 @@ impl PutSpace {
     ///
     /// # Errors
     /// `ESTALE` or `ENOTDIR` for a parent that is not a known directory, `EINVAL` or
-    /// `ENAMETOOLONG` for a name that is not one, `EIO` for two directories of one number.
+    /// `ENAMETOOLONG` for a name that is not one, `EIO` for two directories of one number. A
+    /// directory that is new when [`MOST_PUT_DIRS`] are told of is not there (`None`).
     pub(in crate::server) fn lookup(
         &self,
         parent: u64,
@@ -366,7 +392,7 @@ impl PutSpace {
         let child = join(&parent, name);
         let Some(dir) = self.under(&parent) else {
             if self.leading(&child) || self.under(&child).is_some() {
-                return self.tell_dir(&child, false).map(Some);
+                return self.tell_dir(&child, false);
             }
             return Ok(None);
         };
@@ -378,7 +404,7 @@ impl PutSpace {
         }
         let known = self.store.holds_under(&child) || self.made(&child);
         if known || (!self.store.holds(&parent) && self.under(&child).is_some()) {
-            return self.tell_dir(&child, false).map(Some);
+            return self.tell_dir(&child, false);
         }
         Ok(None)
     }
@@ -446,7 +472,9 @@ impl PutSpace {
 
     /// Gives the entries of the directory `ino` from position `offset` (0 is the start) to `sink`,
     /// with the position after each, until it answers false: `.`, `..`, and the files, staged and
-    /// committed, in the order of their names; never a directory.
+    /// committed, in the order of their names; never a directory. A call gives at most
+    /// `bounds::MOST_READDIR_ITEMS` entries: past that it ends as the end of a page, not of the
+    /// directory, and the kernel asks again from the last position it was given.
     ///
     /// # Errors
     /// As [`PutSpace::opendir`].
@@ -459,28 +487,43 @@ impl PutSpace {
         self.opendir(ino)?;
         let path = self.dir_path(ino)?;
         let dir = self.under(&path).ok_or(Errno::ACCESS)?;
-        let parent = parent_of(&path);
-        let mut items = vec![
-            PutItem {
-                name: ".".to_owned(),
-                attr: self.dir_attr(&path),
-            },
-            PutItem {
-                name: "..".to_owned(),
-                attr: self.dir_attr(parent),
-            },
-        ];
-        for (name, id, attr) in self.store.list_numbered(&dir) {
-            items.push(PutItem {
-                name,
-                attr: self.file_attr(id, attr),
-            });
-        }
         let first = usize::try_from(offset).unwrap_or(usize::MAX);
-        for (position, item) in items.into_iter().enumerate().skip(first) {
-            if !sink(position as u64 + 1, item) {
-                break;
+        let (mut given, mut open) = (0_usize, true);
+        for (at, name, of) in [(0_usize, ".", path.as_str()), (1, "..", parent_of(&path))] {
+            if open && first <= at {
+                let item = PutItem {
+                    name: name.to_owned(),
+                    attr: self.dir_attr(of),
+                };
+                open = sink(position(at), item);
+                given += 1;
             }
+        }
+        let skip = first.saturating_sub(2);
+        let room = self.listings.limit.saturating_sub(given);
+        let mut cut = false;
+        if open {
+            // One past the room, so that a page cut at the room is told from a page that ends
+            // the directory there.
+            let mut page = self
+                .store
+                .list_numbered_page(&dir, (skip, room.saturating_add(1)));
+            cut = page.len() > room;
+            page.truncate(room);
+            for (index, (name, id, attr)) in page.into_iter().enumerate() {
+                let item = PutItem {
+                    name,
+                    attr: self.file_attr(id, attr),
+                };
+                given += 1;
+                if !sink(position(skip.saturating_add(index).saturating_add(2)), item) {
+                    cut = false;
+                    break;
+                }
+            }
+        }
+        if self.listings.noted(given, cut) {
+            self.report_bound(Holder::PutReaddirItems, self.listings.gauge());
         }
         Ok(())
     }
@@ -490,7 +533,8 @@ impl PutSpace {
     ///
     /// # Errors
     /// `EPERM` for a directory that is not at or under a prefix, or a `.part` name; `EEXIST` for a
-    /// name that is a file or a directory with names below it; those of [`PutSpace::lookup`].
+    /// name that is a file or a directory with names below it; `EDQUOT` when [`MOST_PUT_DIRS`] are
+    /// told of; those of [`PutSpace::lookup`].
     pub(in crate::server) fn mkdir(&self, parent: u64, name: &str) -> Result<PutAttr, Errno> {
         let parent = self.dir_path(parent)?;
         check_component(name).map_err(|error| errno(&error))?;
@@ -505,7 +549,7 @@ impl PutSpace {
         if file.is_some() || self.store.holds_under(&child) || self.made(&child) {
             return Err(Errno::EXIST);
         }
-        self.tell_dir(&child, true)
+        self.tell_dir(&child, true)?.ok_or(Errno::DQUOT)
     }
 
     /// Creates the `.part` file `name` in `parent` and opens it to write: its attributes and the
@@ -521,7 +565,15 @@ impl PutSpace {
     ) -> Result<(PutAttr, u64), Errno> {
         let parent = self.dir_path(parent)?;
         let dir = self.writable(&parent)?;
-        let handle = self.store.create(&dir, name).map_err(|e| errno(&e))?;
+        let handle = match self.store.create(&dir, name) {
+            Ok(handle) => handle,
+            Err(error) => {
+                if matches!(error, PutError::Quota(_)) {
+                    self.report_bounds();
+                }
+                return Err(errno(&error));
+            }
+        };
         let (id, attr) = self.store.find(&dir, name).ok_or(Errno::NOENT)?;
         let mut state = locked(&self.state);
         state.opens += 1;
@@ -661,6 +713,34 @@ impl PutSpace {
         if report != super::sweep::SweepReport::default() {
             tracing::info!(?report, "tierstore fs: the put directory swept");
         }
+        self.report_bounds();
+    }
+
+    /// Tells the node what one bounded table holds, its limit, and what it refused or evicted.
+    fn report_bound(&self, holder: Holder, gauge: Gauge) {
+        self.uploader
+            .report_holder(holder, (gauge.held, gauge.limit), gauge.refused);
+    }
+
+    /// Tells the node of every table the put directory bounds: the staged files, the committed
+    /// names, the directories the kernel is told of, and the listings.
+    fn report_bounds(&self) {
+        let (staged, committed) = {
+            let table = locked(&self.store.table);
+            (table.staged_gauge(), table.committed_gauge())
+        };
+        let dirs = {
+            let state = locked(&self.state);
+            Gauge {
+                held: state.dirs.len(),
+                limit: state.most_dirs,
+                refused: state.dirs_refused,
+            }
+        };
+        self.report_bound(Holder::PutStaged, staged);
+        self.report_bound(Holder::PutCommitted, committed);
+        self.report_bound(Holder::PutDirs, dirs);
+        self.report_bound(Holder::PutReaddirItems, self.listings.gauge());
     }
 
     /// Starts the thread that sweeps the store every `every`; it ends with the space.
@@ -763,6 +843,9 @@ pub(super) fn millis(duration: Duration) -> u64 {
 #[path = "space_rename.rs"]
 mod rename;
 
+#[cfg(test)]
+#[path = "space_bounds_tests.rs"]
+mod bounds_tests;
 #[cfg(test)]
 #[path = "space_commit_tests.rs"]
 mod commit_tests;

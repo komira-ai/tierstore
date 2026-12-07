@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::{
-    Backend, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer, PutClaim,
-    ReadBody, Span, UploadedPart, UploadsAfter,
+    Backend, BodyDigests, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer,
+    PutClaim, PutKind, ReadBody, Span, UploadedPart, UploadsAfter,
 };
 
 /// The kinds of call a [`FaultyBackend`] tells apart.
@@ -103,6 +103,12 @@ pub struct FaultyBackend {
     /// Whether an answer to a streamed write is passed on without the tag the backend gave: a
     /// store whose answer to a write has none.
     untagged: bool,
+    /// Whether this wrapper says its backend keeps no write tokens
+    /// ([`Backend::keeps_write_tokens`]), whatever the backend says.
+    tokenless: bool,
+    /// Whether this wrapper says its backend does not judge the tag of a conditional delete
+    /// itself ([`Backend::deletes_conditionally`]), whatever the backend says.
+    unjudged_deletes: bool,
 }
 
 impl FaultyBackend {
@@ -114,6 +120,8 @@ impl FaultyBackend {
             plan: Mutex::new(Plan::default()),
             single_put_max: None,
             untagged: false,
+            tokenless: false,
+            unjudged_deletes: false,
         }
     }
 
@@ -130,6 +138,23 @@ impl FaultyBackend {
     #[must_use]
     pub fn without_answers(mut self) -> Self {
         self.untagged = true;
+        self
+    }
+
+    /// This wrapper saying that its backend keeps no write tokens
+    /// ([`Backend::keeps_write_tokens`]), as a store does that keeps no metadata.
+    #[must_use]
+    pub fn without_write_tokens(mut self) -> Self {
+        self.tokenless = true;
+        self
+    }
+
+    /// This wrapper saying that its backend does not judge the tag of a conditional delete
+    /// itself ([`Backend::deletes_conditionally`]), as an S3 tier whose `conditional_delete` is
+    /// off says; the deletes it passes on are unchanged.
+    #[must_use]
+    pub fn without_conditional_delete(mut self) -> Self {
+        self.unjudged_deletes = true;
         self
     }
 
@@ -273,6 +298,14 @@ impl Backend for FaultyBackend {
         self.inner.needs_length()
     }
 
+    fn keeps_write_tokens(&self) -> bool {
+        !self.tokenless && self.inner.keeps_write_tokens()
+    }
+
+    fn deletes_conditionally(&self) -> bool {
+        !self.unjudged_deletes && self.inner.deletes_conditionally()
+    }
+
     fn refuses_held_key_after_body(&self) -> bool {
         self.inner.refuses_held_key_after_body()
     }
@@ -323,6 +356,24 @@ impl Backend for FaultyBackend {
         let answer = self
             .inner
             .put_stream_answered(key, len, body, hot_only)
+            .await?;
+        Ok(answer.filter(|_| !self.untagged))
+    }
+
+    /// As `put_stream`, a call of kind [`Op::Put`], the digests (and the write token they name)
+    /// passed on.
+    async fn put_stream_digested(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        kind: PutKind<'_>,
+        digests: BodyDigests,
+    ) -> Result<Option<PutAnswer>, Error> {
+        self.enter(Op::Put, key).await?;
+        let answer = self
+            .inner
+            .put_stream_digested(key, len, body, kind, digests)
             .await?;
         Ok(answer.filter(|_| !self.untagged))
     }

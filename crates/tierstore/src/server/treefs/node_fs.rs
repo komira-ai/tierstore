@@ -35,9 +35,10 @@
 //!
 //! Every request of the core is answered on the reader that read it, inline, but those that may
 //! wait on the node's cache: an open whose bytes the core cannot have without asking the cache
-//! (`core/now.rs`), a read of a handle an earlier process gave out, and a lookup in the namespace
-//! are parked and answered by the fetches' threads (`fetches.rs`), so that a node that takes fills
-//! and does not end holds none of the readers. (A rename of the put
+//! (`core/now.rs`), a read of a handle an earlier process gave out, a lookup in the namespace, and
+//! a lookup, a stat or a listing of an inode of a tree read lazily (`core/lazy.rs`), which may
+//! fill a folder record, are parked and answered by the fetches' threads (`fetches.rs`), so that a
+//! node that takes fills and does not end holds none of the readers. (A rename of the put
 //! directory whose commit waits or uploads is parked and answered from the commit's thread,
 //! `put_fs.rs`.) The session leaves INTERRUPTs unanswered (`serving.rs`), so every request gets
 //! its own answer; where the kernel does not take one (the connection is gone, or a session that
@@ -84,6 +85,8 @@ const EISDIR: Errno = Errno(21);
 const EINVAL: Errno = Errno(22);
 /// `EROFS`.
 const EROFS: Errno = Errno(30);
+/// `ESTALE`.
+const ESTALE: Errno = Errno(116);
 
 /// `S_IFDIR`, `S_IFREG` and `S_IFLNK`: the type bits of `st_mode`.
 const S_IFDIR: u32 = 0o040_000;
@@ -116,6 +119,7 @@ fn errno(error: core::Errno) -> Errno {
         core::Errno::IsDir => EISDIR,
         core::Errno::Inval => EINVAL,
         core::Errno::Io => Errno::EIO,
+        core::Errno::Stale => ESTALE,
         core::Errno::RoFs => EROFS,
     }
 }
@@ -193,10 +197,11 @@ fn request_kind(op: &Operation<'_>) -> RequestKind {
 }
 
 /// Whether a LOOKUP of `name` in `parent` may ask the node's cache: one in the namespace (a tree
-/// of `trees/` resolved, a placement looked up), but that of `trees` in the root.
-fn lookup_asks(parent: u64, name: &[u8]) -> bool {
+/// of `trees/` resolved, a placement looked up), but that of `trees` in the root, and one in a
+/// directory of a tree read lazily, which may fill folder records (`Core::reads_lazily`).
+fn lookup_asks(core: &Core, parent: u64, name: &[u8]) -> bool {
     let namespace = ino::split(parent).0 == 0 || ino::is_placed_dir(parent);
-    namespace && !(parent == ino::ROOT && name == b"trees")
+    (namespace && !(parent == ino::ROOT && name == b"trees")) || core.reads_lazily(parent)
 }
 
 /// LOOKUP of `name` in `parent`, answered from `core`.
@@ -348,75 +353,6 @@ impl NodeFs {
         self.fetches.park(Box::new(move || job(&core)));
         Handled::Parked
     }
-
-    /// READDIR, or READDIRPLUS with `plus`, of `node` from the offset of `arg`.
-    fn readdir(&self, node: u64, arg: &ReadIn, plus: bool, replier: Replier) {
-        let size = arg.size as usize;
-        let mut plain = DirentBuf::new(size);
-        let mut full = DirentPlusBuf::new(size);
-        let mut counted = Vec::new();
-        let mut unnamed = false;
-        let listed = self.core.readdir(node, arg.offset, &mut |next, item| {
-            let listed = &item.entry.attr;
-            let name = item.name.as_bytes();
-            let pushed = if plus {
-                full.push(
-                    listed.ino,
-                    next,
-                    kind(listed.kind),
-                    name,
-                    entry(&item.entry),
-                )
-            } else {
-                plain.push(listed.ino, next, kind(listed.kind), name)
-            };
-            match pushed {
-                Ok(()) => {
-                    // The kernel takes a lookup of each entry it was sent, but of `.` and `..`.
-                    if plus && !matches!(item.name.as_str(), "." | "..") {
-                        counted.push(listed.ino);
-                    }
-                    true
-                }
-                Err(DirPushError::Full) => false,
-                Err(DirPushError::InvalidName) => {
-                    unnamed = true;
-                    false
-                }
-            }
-        });
-        if let Err(error) = listed {
-            send(replier, Err(errno(error)));
-            return;
-        }
-        if unnamed {
-            // No entry the core lists has such a name; the kernel would refuse the listing.
-            let number = ino::split(node).0;
-            self.core.say_failed((number, Failing::Other), None, &|| {
-                format!(
-                    "tierstore fs: cannot list the directory of the inode {node}: an entry has a \
-                     name the kernel refuses"
-                )
-            });
-            send(replier, Err(Errno::EIO));
-            return;
-        }
-        // Counted before the answer, so that a FORGET of an entry, which can follow the answer at
-        // once, finds its count.
-        for &ino in &counted {
-            self.core.count(ino);
-        }
-        let bytes = if plus {
-            full.as_bytes()
-        } else {
-            plain.as_bytes()
-        };
-        if !send(replier, Ok(bytes)) {
-            for ino in counted {
-                self.core.forget(ino, 1);
-            }
-        }
-    }
 }
 
 impl Fs for NodeFs {
@@ -437,7 +373,7 @@ impl Fs for NodeFs {
         };
         let kind = request_kind(&op);
         match op {
-            Operation::Lookup { name } if lookup_asks(node, name) => {
+            Operation::Lookup { name } if lookup_asks(&self.core, node, name) => {
                 let name = name.to_vec();
                 return self.park(move |core| {
                     lookup(core, node, &name, replier);
@@ -445,11 +381,14 @@ impl Fs for NodeFs {
                 });
             }
             Operation::Lookup { name } => lookup(&self.core, node, name, replier),
-            Operation::Getattr(_) => {
-                let got = self.core.getattr(node).map_err(errno);
-                let out = got.map(|found| AttrOut::new(found.ttl, attr(&found.attr)));
-                send(replier, out.as_ref().map(AttrOut::as_bytes).map_err(|&e| e));
+            // A stat or a listing of an inode of a tree read lazily may fill a folder record.
+            Operation::Getattr(_) if self.core.reads_lazily(node) => {
+                return self.park(move |core| {
+                    getattr(core, node, replier);
+                    core.request_ends(arrival, kind);
+                });
             }
+            Operation::Getattr(_) => getattr(&self.core, node, replier),
             Operation::Readlink => {
                 let target = self.core.readlink(node).map_err(errno);
                 send(
@@ -510,8 +449,20 @@ impl Fs for NodeFs {
                 });
                 send(replier, out.as_ref().map(OpenOut::as_bytes).map_err(|&e| e));
             }
-            Operation::Readdir(arg) => self.readdir(node, &arg, false, replier),
-            Operation::Readdirplus(arg) => self.readdir(node, &arg, true, replier),
+            Operation::Readdir(arg) if self.core.reads_lazily(node) => {
+                return self.park(move |core| {
+                    readdir(core, node, &arg, false, replier);
+                    core.request_ends(arrival, kind);
+                });
+            }
+            Operation::Readdirplus(arg) if self.core.reads_lazily(node) => {
+                return self.park(move |core| {
+                    readdir(core, node, &arg, true, replier);
+                    core.request_ends(arrival, kind);
+                });
+            }
+            Operation::Readdir(arg) => readdir(&self.core, node, &arg, false, replier),
+            Operation::Readdirplus(arg) => readdir(&self.core, node, &arg, true, replier),
             Operation::Statfs => {
                 let st = Kstatfs {
                     bsize: 512,
@@ -549,6 +500,82 @@ impl Fs for NodeFs {
         match &self.put {
             Some(put) if ino::put_of(nodeid).is_some() => put.forget(nodeid, nlookup),
             _ => self.core.forget(nodeid, nlookup),
+        }
+    }
+}
+
+/// GETATTR of `node`, answered from `core`.
+fn getattr(core: &Core, node: u64, replier: Replier) {
+    let got = core.getattr(node).map_err(errno);
+    let out = got.map(|found| AttrOut::new(found.ttl, attr(&found.attr)));
+    send(replier, out.as_ref().map(AttrOut::as_bytes).map_err(|&e| e));
+}
+
+/// READDIR, or READDIRPLUS with `plus`, of `node` from the offset of `arg`.
+fn readdir(core: &Core, node: u64, arg: &ReadIn, plus: bool, replier: Replier) {
+    let size = arg.size as usize;
+    let mut plain = DirentBuf::new(size);
+    let mut full = DirentPlusBuf::new(size);
+    let mut counted = Vec::new();
+    let mut unnamed = false;
+    let listed = core.readdir(node, arg.offset, &mut |next, item| {
+        let listed = &item.entry.attr;
+        let name = item.name.as_bytes();
+        let pushed = if plus {
+            full.push(
+                listed.ino,
+                next,
+                kind(listed.kind),
+                name,
+                entry(&item.entry),
+            )
+        } else {
+            plain.push(listed.ino, next, kind(listed.kind), name)
+        };
+        match pushed {
+            Ok(()) => {
+                // The kernel takes a lookup of each entry it was sent, but of `.` and `..`.
+                if plus && !matches!(item.name.as_str(), "." | "..") {
+                    counted.push(listed.ino);
+                }
+                true
+            }
+            Err(DirPushError::Full) => false,
+            Err(DirPushError::InvalidName) => {
+                unnamed = true;
+                false
+            }
+        }
+    });
+    if let Err(error) = listed {
+        send(replier, Err(errno(error)));
+        return;
+    }
+    if unnamed {
+        // No entry the core lists has such a name; the kernel would refuse the listing.
+        let number = ino::split(node).0;
+        core.say_failed((number, Failing::Other), None, &|| {
+            format!(
+                "tierstore fs: cannot list the directory of the inode {node}: an entry has a \
+                 name the kernel refuses"
+            )
+        });
+        send(replier, Err(Errno::EIO));
+        return;
+    }
+    // Counted before the answer, so that a FORGET of an entry, which can follow the answer at
+    // once, finds its count.
+    for &ino in &counted {
+        core.count(ino);
+    }
+    let bytes = if plus {
+        full.as_bytes()
+    } else {
+        plain.as_bytes()
+    };
+    if !send(replier, Ok(bytes)) {
+        for ino in counted {
+            core.forget(ino, 1);
         }
     }
 }

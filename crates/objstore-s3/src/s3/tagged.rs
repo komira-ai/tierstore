@@ -25,7 +25,7 @@ use std::future::Future;
 use bytes::Bytes;
 use reqwest::{Method, Response, StatusCode};
 
-use super::{S3Store, S3Tuning, failure, is_retryable, times, transport, xml};
+use super::{AnswerKind, S3Store, S3Tuning, cut_put, failure, is_retryable, times, xml};
 use crate::{KeyPrefix, ListToken, ObjectKey, ObjectStoreError, PageSize};
 
 /// What a HEAD says about an object.
@@ -39,6 +39,9 @@ pub struct ObjectHead {
     /// When the object was last written, in milliseconds since the Unix epoch. S3 keeps
     /// whole seconds, so the last three digits are zero.
     pub modified_millis: u64,
+    /// The write token the object was written with (its metadata `x-amz-meta-write-token`), as
+    /// the store gives it; none for an object written without one.
+    pub write_token: Option<String>,
 }
 
 /// One object of [`S3Store::list_stamped`].
@@ -276,13 +279,15 @@ impl S3Store {
             size,
             etag: etag.to_owned(),
             modified_millis,
+            write_token: header(&resp, cut_put::TOKEN_META).map(str::to_owned),
         })
     }
 
-    /// The whole object.
+    /// The whole object, at most [`OBJECT_ANSWER_MAX`](super::OBJECT_ANSWER_MAX) bytes of it.
     ///
     /// # Errors
-    /// [`ObjectStoreError::NotFound`] if no object has the key.
+    /// [`ObjectStoreError::NotFound`] if no object has the key,
+    /// [`ObjectStoreError::AnswerTooLarge`] if the object is larger than that.
     pub async fn get_all(&self, key: &ObjectKey) -> Result<Bytes, ObjectStoreError> {
         let read = retrying(&self.conn.tuning, move || self.get_all_once(key)).await;
         read.map(|(bytes, _)| bytes)
@@ -312,7 +317,7 @@ impl S3Store {
         match resp.status() {
             StatusCode::OK => {
                 let etag = header(&resp, "etag").map(str::to_owned);
-                let bytes = resp.bytes().await.map_err(transport)?;
+                let bytes = self.conn.read_answer(resp, AnswerKind::Object).await?;
                 Ok((bytes, etag))
             }
             StatusCode::NOT_FOUND => Err(ObjectStoreError::NotFound(key.clone())),

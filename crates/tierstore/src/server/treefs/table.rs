@@ -224,6 +224,13 @@ impl TreeTable {
         Ok(number)
     }
 
+    /// How many numbers the table has given: the last one. It is not bounded but by
+    /// [`MOST_TREES`], for a number is an inode number the kernel may hold as long as the mount
+    /// lives, so none is taken back (`Core::report_tree_numbers`).
+    pub(super) fn given(&self) -> u64 {
+        locked(&self.state).1
+    }
+
     /// The number of the tree `digest`, if it has one.
     pub(super) fn find(&self, digest: &TreeDigest) -> Option<u64> {
         locked(&self.state).0.get(digest).copied()

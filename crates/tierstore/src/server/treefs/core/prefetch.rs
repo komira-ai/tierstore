@@ -195,7 +195,7 @@ impl Core {
             ) {
                 Ok(_) => batch.push(*digest),
                 Err(reason) => {
-                    let _ = self.failed((&loaded, number), entry.index, digest, reason);
+                    let _ = self.failed((&loaded, number), &entry, digest, reason);
                 }
             }
             if batch.len() >= BATCH {

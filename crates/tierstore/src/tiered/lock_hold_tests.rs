@@ -17,7 +17,7 @@ fn millis(list: &[u64]) -> Vec<Duration> {
 /// first and the write is sent again only if the lock is still as it was.
 #[tokio::test]
 async fn a_release_that_the_store_fails_is_tried_again_after_the_doubling_pauses() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     rig.marks_faults.fail_next(Op::PutIfMatch, 3);
     assert!(rig.put("k", "new").await.unwrap().wrote);
@@ -32,7 +32,7 @@ async fn a_release_that_the_store_fails_is_tried_again_after_the_doubling_pauses
 /// lock stands, and the leader reaps it by its lease.
 #[tokio::test]
 async fn a_release_the_store_keeps_failing_is_left_to_the_leader() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     rig.marks_faults.fail_next(Op::PutIfMatch, 4);
     assert!(rig.put("k", "new").await.unwrap().wrote);
@@ -46,7 +46,7 @@ async fn a_release_the_store_keeps_failing_is_left_to_the_leader() {
 /// again: one write, no pause, and the marker is the leader's.
 #[tokio::test]
 async fn a_release_of_a_lock_that_changed_is_not_tried_again() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let replace = rig.hot.gate(Op::PutIfMatch, "k", Phase::Pre);
     let put = tokio::spawn({
@@ -81,7 +81,7 @@ async fn a_release_of_a_lock_that_changed_is_not_tried_again() {
 /// fails without a word is: the next try lands and the lock ends `DIRTY`.
 #[tokio::test]
 async fn a_release_the_store_refuses_is_tried_again() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     let full = crate::Error::Full("k".to_owned());
     rig.marks_faults.fail_next_with(Op::PutIfMatch, full);

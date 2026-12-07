@@ -129,24 +129,7 @@ pub(in crate::server) fn of(
         return Ok(None);
     }
     let prefixes = require(place, "prefixes", table.prefixes)?;
-    if prefixes.is_empty() {
-        return Err(invalid(
-            &key("prefixes"),
-            "is empty: no key could be written",
-        ));
-    }
-    check_prefixes(&prefixes).map_err(|prefix| {
-        invalid(
-            &key("prefixes"),
-            format!("{prefix:?} is not a key prefix of names joined by `/` and ending in `/`"),
-        )
-    })?;
-    if let Some(prefix) = prefixes.iter().find(|prefix| is_reserved(prefix)) {
-        return Err(invalid(
-            &key("prefixes"),
-            format!("{prefix:?} is under a prefix the proxy keeps for itself"),
-        ));
-    }
+    check_prefix_list(&key("prefixes"), &prefixes)?;
     let stage_dir = require(place, "stage_dir", table.stage_dir)?;
     if !stage_dir.is_absolute() {
         return Err(invalid(&key("stage_dir"), "must be an absolute path"));
@@ -171,6 +154,35 @@ pub(in crate::server) fn of(
     }
     #[cfg(target_os = "linux")]
     Ok(Some(config))
+}
+
+/// Checks `prefixes`, the value of the key `key`: the key prefixes a job may write under, of the
+/// put directory (`fs.put.prefixes`) and of the put ingest (`local_cache.put_ingest_prefixes`)
+/// alike.
+///
+/// # Errors
+/// A [`ConfigError`] that names `key`: an empty list, a prefix that is not names joined by `/` and
+/// ending in `/` (see [`check_prefixes`]), or one under a prefix the proxy keeps for itself.
+pub(in crate::server) fn check_prefix_list(
+    key: &str,
+    prefixes: &[String],
+) -> Result<(), ConfigError> {
+    if prefixes.is_empty() {
+        return Err(invalid(key, "is empty: no key could be written"));
+    }
+    check_prefixes(prefixes).map_err(|prefix| {
+        invalid(
+            key,
+            format!("{prefix:?} is not a key prefix of names joined by `/` and ending in `/`"),
+        )
+    })?;
+    if let Some(prefix) = prefixes.iter().find(|prefix| is_reserved(prefix)) {
+        return Err(invalid(
+            key,
+            format!("{prefix:?} is under a prefix the proxy keeps for itself"),
+        ));
+    }
+    Ok(())
 }
 
 /// The refusal, off Linux, of an enabled put directory of the table at `place`: only the FUSE

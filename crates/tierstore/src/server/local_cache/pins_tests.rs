@@ -10,9 +10,9 @@ use tokio::sync::Notify;
 use super::hold::Trace;
 use super::layout;
 use super::metrics::read;
-use super::pin_set::PinsFile;
+use super::pin_set::{PinSet, PinsFile};
 use super::testing::{Rig, digest, pattern};
-use super::{CacheConfig, Mode, PinAnswer, PinError, Tick};
+use super::{CacheConfig, Mode, PinAnswer, PinError, Tick, locked};
 use crate::{Backend as _, Error};
 
 const MOUNT: &str = "boot-1";
@@ -178,8 +178,10 @@ async fn a_scrub_removes_a_pinned_entry_with_bad_bytes() {
     assert_eq!(rig.cache.unpin(MOUNT, "t"), Ok(0));
 }
 
-/// Asserts that a revalidation that finds the object gone, and a write-through delete, remove a
-/// pinned entry and its pins, and that the blob read again is not pinned.
+/// Asserts that a revalidation that finds an ordinary object gone removes its pinned entry and its
+/// pins, that a pinned blob named by its hash is never revalidated (it stays served and pinned
+/// after it is deleted upstream), that a write-through delete removes a pinned entry and its pins,
+/// and that the blob read again is not pinned.
 #[tokio::test]
 async fn a_revalidation_and_a_write_through_delete_remove_a_pinned_entry() {
     let rig = Rig::with("tscache-pin-remove", |config| {
@@ -188,12 +190,26 @@ async fn a_revalidation_and_a_write_through_delete_remove_a_pinned_entry() {
     });
     let blobs = filled(&rig, 2, 100).await;
     let key = |n: usize| format!("cas/l/{}", blobs[n]);
-    assert_eq!(rig.cache.pin(MOUNT, "t", &blobs).unwrap().pinned, 2);
-    assert_eq!(rig.cache.pinned_bytes(), 200);
+    rig.put("cas/b/obj", &pattern(50)).await;
+    assert_eq!(rig.get("cas/b/obj").await.unwrap().len(), 50);
+    let ordinary = layout::name_of("cas/b/obj").hex;
+    let mut pinned = blobs.clone();
+    pinned.push(ordinary.clone());
+    assert_eq!(rig.cache.pin(MOUNT, "t", &pinned).unwrap().pinned, 3);
+    assert_eq!(rig.cache.pinned_bytes(), 250);
 
+    rig.tamper.delete("cas/b/obj").await.unwrap();
     rig.tamper.delete(&key(0)).await.unwrap();
     rig.clock.advance(1001);
-    assert!(matches!(rig.get(&key(0)).await, Err(Error::NotFound(_))));
+    assert!(matches!(
+        rig.get("cas/b/obj").await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(!rig.has_file("cas/b/obj"));
+    assert_eq!(rig.get(&key(0)).await.unwrap().len(), 100);
+    assert!(has(&rig, &blobs[0]));
+    assert_eq!(rig.cache.pinned_bytes(), 200);
+    assert_eq!(rig.cache.delete(&key(0)).await, Ok(()));
     assert!(!has(&rig, &blobs[0]));
     assert_eq!(rig.cache.pinned_bytes(), 100);
 
@@ -448,9 +464,8 @@ async fn a_blob_a_fill_kept_is_pinned_by_the_sha256_of_its_bytes() {
 
 /// Asserts that a second tree that pins the blobs a first tree pins is pinned for them, not
 /// refused, and the gauge of the edges counts both: three blobs, two trees, 6 edges; when the first
-/// tree unpins, the blobs stay pinned by the second and the gauge reads 3. It would catch a pin
-/// refused for the number of edges, which lets a blob a running job needs be evicted once the other
-/// tree unpins.
+/// tree unpins, the blobs stay pinned by the second and the gauge reads 3; the edges are far under
+/// their bound, which the gauge of the limit shows, and nothing is refused.
 #[tokio::test]
 async fn a_second_tree_pins_the_blobs_of_the_first_and_keeps_them_when_the_first_unpins() {
     let rig = small("tpins-edges", 1000);
@@ -462,11 +477,10 @@ async fn a_second_tree_pins_the_blobs_of_the_first_and_keeps_them_when_the_first
     };
     assert_eq!(rig.cache.pin(MOUNT, "t1", &blobs).unwrap(), all);
     assert_eq!(rig.cache.pin(MOUNT, "t2", &blobs).unwrap(), all);
-    assert!(
-        rig.cache
-            .metrics()
-            .contains("tierstore_cache_pin_edges 6\n")
-    );
+    let text = rig.cache.metrics();
+    assert!(text.contains("tierstore_cache_pin_edges 6\n"));
+    assert!(text.contains("tierstore_cache_pin_edges_limit 4194304\n"));
+    assert!(text.contains("tierstore_cache_pin_edges_refused_total 0\n"));
 
     assert_eq!(rig.cache.unpin(MOUNT, "t1"), Ok(3));
     assert!(
@@ -475,4 +489,46 @@ async fn a_second_tree_pins_the_blobs_of_the_first_and_keeps_them_when_the_first
             .contains("tierstore_cache_pin_edges 3\n")
     );
     assert_eq!(rig.cache.pin(MOUNT, "t2", &blobs).unwrap(), all);
+}
+
+/// Asserts what a caller sees of the bound of the edges, lowered to 2: a tree that pins three
+/// blobs has two pinned and one answered refused, as a pin past `pin_limit` is, and the refused
+/// blob is still in the cache; asked again, the two held are pinned again and the third refused
+/// again; the gauges say 2 edges, the limit 2 and 2 refusals; a tree that unpins frees its room, and
+/// another tree takes the third blob.
+#[tokio::test]
+async fn a_pin_of_a_new_edge_past_the_bound_is_answered_refused_and_counted() {
+    let rig = small("tpins-edge-bound", 1000);
+    let blobs = filled(&rig, 3, 10).await;
+    locked(&rig.cache.inner.index).pins = PinSet::with_max_edges(2);
+    let answer = |pinned, refused| PinAnswer {
+        pinned,
+        refused,
+        absent: 0,
+    };
+    assert_eq!(rig.cache.pin(MOUNT, "t1", &blobs).unwrap(), answer(2, 1));
+    assert!(has(&rig, &blobs[2]));
+    assert_eq!(rig.cache.pinned_bytes(), 20);
+    assert_eq!(rig.cache.pin(MOUNT, "t1", &blobs).unwrap(), answer(2, 1));
+    let text = rig.cache.metrics();
+    assert!(text.contains("tierstore_cache_pin_edges 2\n"), "{text}");
+    assert!(
+        text.contains("tierstore_cache_pin_edges_limit 2\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("tierstore_cache_pin_edges_refused_total 2\n"),
+        "{text}"
+    );
+
+    assert_eq!(rig.cache.unpin(MOUNT, "t1"), Ok(2));
+    assert_eq!(
+        rig.cache.pin(MOUNT, "t2", &blobs[2..]).unwrap(),
+        answer(1, 0)
+    );
+    assert!(
+        rig.cache
+            .metrics()
+            .contains("tierstore_cache_pin_edges 1\n")
+    );
 }

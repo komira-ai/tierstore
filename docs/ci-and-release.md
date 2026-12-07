@@ -613,7 +613,11 @@ time.
 - `RELEASE-RED: tierstore release`, from `release.yml` (`--stage release`). The job runs after
   every other job of the run, on `main`, when the plan failed or a release was made. A failed,
   cancelled or timed-out job opens the issue, or comments on the one that is open, naming those
-  jobs. A run that released and had no failed job comments on the issue and closes it.
+  jobs. A run that released and had no failed job comments on the issue and closes it. When
+  the red job is the Mac check (`check-mac / check`), `red` also appends a section "The Macs were
+  not sent this release" to the run's summary (`--summary "$GITHUB_STEP_SUMMARY"`), ends the
+  issue's text with the same line (the release was not set for the Mac host group, which keeps
+  the version it has; the Linux deploy does not wait for it), and prints it in its log.
 - `RELEASE-RED: tierstore beta`, from `beta.yml` (`--stage beta`). A failed, cancelled or
   timed-out test job (linux-arm64, macos-arm64) opens the issue or comments on the open one,
   naming the jobs. A run in which both test jobs passed comments on it and closes it.
@@ -734,7 +738,9 @@ sockets below its directory) and `FARM_MACOS_MOUNT_PROPERTIES` (the properties t
 file system below its directory), each `key=value` pairs, comma separated (docs/mac-farm.md, "The
 check before the Macs are sent a release", says where their words come from). Until
 `FARM_MACOS_LOOPBACK_PROPERTIES` and `FARM_MACOS_MOUNT_PROPERTIES` are set `check-mac` fails and
-holds `deploy-mac`, by design; `deploy`, the build nodes' call, never waits for it, and `red` reports the failure in the issue `RELEASE-RED: tierstore release`. A failed or skipped
+holds `deploy-mac`, by design; `deploy`, the build nodes' call, never waits for it. The run is red
+(the Mac check failed), and `red` reports the failure in the issue `RELEASE-RED: tierstore release`
+and says in the run's summary that the Macs were not sent the release. A failed or skipped
 `check-mac` sends no Mac the release (`deploy-mac` runs only when `needs.check-mac.result` is
 `success`).
 

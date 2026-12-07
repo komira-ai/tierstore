@@ -5,7 +5,8 @@
 // Catches: an install block or a row of pills back in the hero; the old buttons; jargon of the code (entry format, marker format,
 // reconciler, lease, water marks) in the home copy; a claim that the hot tier is an LRU; an Install page with more than one command
 // block in a tab, or a method still labelled as not yet available; a tarball command that is for one platform only; prose
-// wider than 640px.
+// wider than 640px; a home page or docs landing page that says tierstore is for build machines, or a pitch that drops the
+// local cache, the two tiers, S3 or the mounted filesystem.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -37,6 +38,17 @@ test('the home page is in plain words: none of the code\'s own terms for how a w
   assert.doesNotMatch(rest, /\bLRU\b|least recently/i, 'the hot tier evicts the oldest written, it is not an LRU');
   assert.match(words, /a cache node, file only/);
   assert.match(words, /written longest ago/);
+});
+
+test('the home page says what tierstore is without making builds the point: object storage behind a local cache and a hot and a cold tier, reached over S3 or mounted as a filesystem', () => {
+  const lede = text(/<p class="lede[^>]*>([\s\S]*?)<\/p>/.exec(hero)?.[1] ?? '');
+  assert.match(lede, /local cache/);
+  assert.match(lede, /hot and a cold tier/);
+  assert.match(lede, /S3 bucket/);
+  assert.match(lede, /mount[\s\S]*filesystem/);
+  // Builds may be one example among others; the home page and the docs landing page never say tierstore is for build machines.
+  assert.doesNotMatch(text(home), /build (machine|node)s?\b/i);
+  assert.doesNotMatch(text(readFileSync(join(dist, 'docs', 'index.html'), 'utf8')), /build machines?\b/i);
 });
 
 test('the Examples band of the home page has three cards, each a link to its example with its picture', () => {

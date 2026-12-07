@@ -1,4 +1,4 @@
-# Build inputs as a filesystem: lazy, writable, digest-addressed trees served by tierstore
+# Object trees as a filesystem: lazy, writable, digest-addressed trees served by tierstore
 
 Status: **Built on Linux and on macOS; the views of section 6.6 (dropped by C9) and the NFSv4.0 state recovery of section 7.5 (the frontend is NFSv3, which has none) are not built.** On Linux the file system is served through `tsfuse` with cached opens (no passthrough); on macOS by a read-only NFSv3 loopback server (decision C9). Both sit on one core with the control socket, pins and tree manifests. The one tierstore process serves the file system as its `fs` interface on both systems (P3 and P5 of [one-service.md](one-service.md); komira-ai/tierstore#454, komira-ai/tierstore#463), and the two-process path (`tierstore fs` as a process, its Linux unit, the `[fs]` file, the fill socket, `take-fs 1`) is deleted (komira-ai/tierstore#523, komira-ai/tierstore#524); what is left of it is the macOS update path of the `tierstore-fs` job, komira-ai/tierstore#624. Open slices: `stall_ms` in the answer of `detach` (komira-ai/tierstore#555) and per-request-kind latency and per-attach timing metrics (komira-ai/tierstore#556). The status of each part is in [status.md](status.md). The owner's decisions of 2026-11-09 and 2026-11-10 are recorded in section 13.
 
@@ -512,11 +512,12 @@ passthrough and the mount declares no `max_stack_depth` (6.4). On macOS the moun
 
 **Inode numbers are derivable (invariant I1).** The kernel names every inode by a 64-bit number it got from a lookup
 reply (an NFS client by the handle it got), and keeps using it until it sends `FORGET` (NFS never does). The 64 bits are
-split by their top bits into three ranges that cannot meet:
+split by their top bits into ranges that cannot meet:
 
 | Top bits | What | Layout |
 |---|---|---|
-| `0` | tree inodes, and the namespace | `tree_number << 24 \| index`, tree numbers below 2^39 |
+| `00` | tree inodes, and the namespace | `tree_number << 24 \| index`, tree numbers below 2^38 |
+| `01` | entries below the root of a tree of folder records mounted lazily (the root is in `00`) | the low 62 bits of the entry's number in the tree (a function of its path) xor the tree number times an odd constant |
 | `10` | a view's entries that are still the tree's (6.6) | `view_number << 24 \| index`, view numbers below 2^38 |
 | `11` | entries a view's run created or copied up (6.6) | `view_number << 24 \| id`, ids below 2^24 per view |
 

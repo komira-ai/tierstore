@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 
 use crate::backend::{part_page, upload_page};
 use crate::{
-    Backend, ByteRange, Clock, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer, Span,
-    UploadedPart, UploadsAfter, Window,
+    Backend, BodyDigests, ByteRange, Clock, Error, Listed, Meta, OpenUpload, Opened, PartBody,
+    PutAnswer, PutKind, Span, UploadedPart, UploadsAfter, Window,
 };
 
 /// A clock a test sets by hand, for the times a [`MemoryBackend`] gives its objects. It starts
@@ -52,10 +52,12 @@ impl Clock for TestClock {
     }
 }
 
-/// An object held in memory, with the time it was written.
+/// An object held in memory, with the time it was written and the write token it was written
+/// with, if its put named one.
 struct Stored {
     body: Bytes,
     modified: u64,
+    token: Option<String>,
 }
 
 /// The content tag of a body: the hex of its SHA-256, or its first 32 digits where `short`.
@@ -150,23 +152,49 @@ impl MemoryBackend {
     }
 
     fn object(&self, key: &str) -> Result<(Bytes, u64), Error> {
+        let (body, modified, _) = self.named_object(key)?;
+        Ok((body, modified))
+    }
+
+    /// The object of `key` with the write token it was written with.
+    fn named_object(&self, key: &str) -> Result<(Bytes, u64, Option<String>), Error> {
         let found = self
             .objects()
             .get(key)
-            .map(|stored| (stored.body.clone(), stored.modified));
+            .map(|stored| (stored.body.clone(), stored.modified, stored.token.clone()));
         found.ok_or_else(|| Error::NotFound(key.to_owned()))
     }
 
     /// Creates the object if the key has none.
     fn create(&self, key: &str, body: Bytes) -> Result<(), Error> {
+        self.create_named(key, body, None)
+    }
+
+    /// Creates the object if the key has none, with the write token `token`.
+    fn create_named(&self, key: &str, body: Bytes, token: Option<String>) -> Result<(), Error> {
         let modified = self.clock.now();
         let mut objects = self.objects();
         if objects.contains_key(key) {
             return Err(Error::AlreadyExists(key.to_owned()));
         }
-        let stored = Stored { body, modified };
+        let stored = Stored {
+            body,
+            modified,
+            token,
+        };
         objects.insert(key.to_owned(), stored);
         Ok(())
+    }
+
+    /// Stores the object at `key`, whatever the key holds, with the write token `token`.
+    fn store_named(&self, key: &str, body: Bytes, token: Option<String>) {
+        let modified = self.clock.now();
+        let stored = Stored {
+            body,
+            modified,
+            token,
+        };
+        self.objects().insert(key.to_owned(), stored);
     }
 
     /// Replaces the object if it has the tag `etag`, and gives the new tag.
@@ -180,7 +208,11 @@ impl MemoryBackend {
             return Err(Error::PreconditionFailed(key.to_owned()));
         }
         let tag = tag_of(&body, self.short_tags);
-        let stored = Stored { body, modified };
+        let stored = Stored {
+            body,
+            modified,
+            token: None,
+        };
         objects.insert(key.to_owned(), stored);
         Ok(tag)
     }
@@ -252,6 +284,43 @@ impl Backend for MemoryBackend {
         }))
     }
 
+    /// The write token is kept with the object and given back by a HEAD.
+    fn keeps_write_tokens(&self) -> bool {
+        true
+    }
+
+    /// The tag is compared and the object removed under one lock of the map.
+    fn deletes_conditionally(&self) -> bool {
+        true
+    }
+
+    /// Collected whole, with the write token the digests name kept with the object: a creation
+    /// ([`PutKind::Creates`], [`PutKind::CreatesHotOnly`]) as [`Backend::put_stream_answered`] of
+    /// this backend makes it, and a plain put ([`PutKind::Replaces`]) as S3's PUT with no
+    /// condition, which replaces whatever the key holds (the claim is not used). Both answer the
+    /// tag a HEAD gives. [`Backend::put_stream_replacing`] of this backend keeps the provided
+    /// create-only implementation.
+    async fn put_stream_digested(
+        &self,
+        key: &str,
+        _len: Option<u64>,
+        mut body: PartBody<'_>,
+        kind: PutKind<'_>,
+        digests: BodyDigests,
+    ) -> Result<Option<PutAnswer>, Error> {
+        let whole = collect(&mut body).await?;
+        let tag = tag_of(&whole, self.short_tags);
+        let token = digests.write_token.map(hex::encode);
+        match kind {
+            PutKind::Creates | PutKind::CreatesHotOnly => self.create_named(key, whole, token)?,
+            PutKind::Replaces(_) => self.store_named(key, whole, token),
+        }
+        Ok(Some(PutAnswer {
+            tag,
+            modified: None,
+        }))
+    }
+
     async fn put_if_match(&self, key: &str, body: Bytes, etag: &str) -> Result<String, Error> {
         self.replace(key, body, etag)
     }
@@ -305,11 +374,12 @@ impl Backend for MemoryBackend {
 
     /// The meta and the bytes of one object, read under one look at the key.
     async fn open_read(&self, key: &str, span: Option<Span>) -> Result<Opened, Error> {
-        let (body, modified) = self.object(key)?;
+        let (body, modified, write_token) = self.named_object(key)?;
         let meta = Meta {
             size: body.len() as u64,
             tag: tag_of(&body, self.short_tags),
             modified,
+            write_token,
         };
         let window = Window::of(span, meta.size);
         let read = window.slice(&body);
@@ -318,11 +388,12 @@ impl Backend for MemoryBackend {
     }
 
     async fn head(&self, key: &str) -> Result<Meta, Error> {
-        let (body, modified) = self.object(key)?;
+        let (body, modified, write_token) = self.named_object(key)?;
         Ok(Meta {
             size: body.len() as u64,
             tag: tag_of(&body, self.short_tags),
             modified,
+            write_token,
         })
     }
 

@@ -29,12 +29,16 @@
 //!   and (`EDQUOT`) when the directory holds as many names as allowed; a write that would take an
 //!   object or a directory over its bytes is refused (`EFBIG`, `EDQUOT`). Each limit is unset by
 //!   default.
+//! - Bounds ([`bounds`]): the store holds at most 131,072 staged files (a create past it is `EDQUOT`)
+//!   and 262,144 committed names (a commit past it evicts the oldest), the kernel is told of at most
+//!   65,536 directories, and a listing gives at most 4096 entries a call.
 //! - The sweep ([`sweep`]) removes the staged files older than the stage TTL, the committed names
 //!   older than the committed TTL, and the files a start found with no journal entry, ten minutes
 //!   after that start.
 //!
 //! [`error::PutError::errno`] is the errno a frontend answers for each refusal.
 
+mod bounds;
 #[cfg(any(target_os = "linux", test))]
 pub(in crate::server) mod carry;
 #[cfg(any(target_os = "linux", test))]
@@ -56,6 +60,7 @@ mod upload;
 
 #[cfg(target_os = "linux")]
 pub(in crate::server) use error::OpenError;
+pub(in crate::server) use names::{PutDir, check_component};
 pub(in crate::server) use store::PutSettings;
 #[cfg(target_os = "linux")]
 pub(in crate::server) use store::StagedStore;
@@ -74,6 +79,8 @@ mod journal_tests;
 mod names_tests;
 #[cfg(test)]
 mod replay_tests;
+#[cfg(test)]
+mod store_bounds_tests;
 #[cfg(test)]
 mod store_commit_tests;
 #[cfg(test)]

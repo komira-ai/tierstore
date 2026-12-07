@@ -94,12 +94,6 @@ The marks bucket of the hot store, `hot_store.marks_bucket`, for an `s3:<bucket>
 
 Say that the credential the release before the markers uses has been rotated, so that a process of it that starts after `--activate-marks` cannot reach the store
 
-### `--hot-conditional-delete <BOOL>`
-
-One of `true`, `false`.
-
-The hot tier's `hot_store.conditional_delete`: `true` for an `s3:<bucket>` hot tier whose store enforces `If-Match` on a DELETE. With it, or over a `memory` hot tier, `--activate-marks` checks once, with a probe object in the marks bucket, that the store refuses a DELETE whose `If-Match` names another tag; `false` is refused for a `memory` or `dir:<path>` hot tier
-
 ### `--departed <ID>`
 
 The id of a registration whose process the operator has checked is not running; repeat the flag or separate ids by commas
@@ -257,6 +251,40 @@ The configuration file of the cache node, whose `[local_cache]` names the direct
 ### `--apply`
 
 Remove the files; without it the verb says what it would remove and writes nothing
+
+## tierstore tree
+
+The trees of the node's store: a folder put as a tree, named by its id
+
+```text
+Usage: tierstore tree <COMMAND>
+```
+
+## tierstore tree put
+
+Put the folder into the node's store as a tree, through the node's S3 front, and print the tree's id
+
+```text
+Usage: tierstore tree put [OPTIONS] <DIR>
+```
+
+### `--config <PATH>`
+
+The node's configuration file, whose `s3` interface, `[server]` bucket, region and key and `[content_addressed]` folder the put uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS
+
+### `--key-file <PATH>`
+
+The key file the requests are signed with, in place of the node's own key (`server.access_key_file`): a scoped key needs to read and write the folder
+
+### `--ttl <DURATION>`
+
+How long the tree is kept: a number and s, m, h or d, as in 7d; without it the tree is kept until it is deleted
+
+### `<DIR>`
+
+Required.
+
+The folder to put; links in it are kept as links and not followed
 
 ## tierstore update-hook
 
