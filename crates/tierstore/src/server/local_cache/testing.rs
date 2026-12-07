@@ -580,10 +580,20 @@ pub(in crate::server) enum Quirk {
     SpaceFails,
 }
 
-/// The file system of the machine, with the answers a test changes.
+/// The space a [`FakeDisk`] reports where the test set none: a file system of 1 TiB, all of it
+/// free, whatever the machine the test runs on has. So no fill, keep or eviction pass of a test
+/// depends on the free space of the runner: a runner under the cache's `free_floor` (10 percent
+/// free) would have every fill skipped.
+pub(in crate::server) const ROOMY: Space = Space {
+    total: 1 << 40,
+    free: 1 << 40,
+};
+
+/// The file system of the machine, with the answers a test changes; its space is [`ROOMY`]
+/// unless a test sets one.
 pub(in crate::server) struct FakeDisk {
     pub(in crate::server) quirk: Mutex<Quirk>,
-    /// The space `space` reports, if a test sets one.
+    /// The space `space` reports, if a test sets one ([`ROOMY`] otherwise).
     pub(in crate::server) space: Mutex<Option<Space>>,
     /// Every call of `touch`, in order.
     pub(in crate::server) touched: Mutex<Vec<(PathBuf, u64)>>,
@@ -714,7 +724,7 @@ impl BlockingGate {
 }
 
 impl Disk for FakeDisk {
-    fn space(&self, path: &Path) -> io::Result<Space> {
+    fn space(&self, _path: &Path) -> io::Result<Space> {
         let gate = self
             .space_gate
             .lock()
@@ -728,10 +738,7 @@ impl Disk for FakeDisk {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
         let set = *self.space.lock().unwrap_or_else(PoisonError::into_inner);
-        match set {
-            Some(space) => Ok(space),
-            None => SystemDisk.space(path),
-        }
+        Ok(set.unwrap_or(ROOMY))
     }
 
     fn link(&self, from: &Path, to: &Path) -> io::Result<()> {

@@ -5,8 +5,8 @@ use std::path::Path;
 use super::index::Index;
 use super::layout::{self, Origin, Sidecar, data_path, is_digest, meta_path, name_of, stage_dir};
 use super::metrics::read;
-use super::testing::{Quirk, Rig, digest, pattern};
-use super::{CacheConfig, Disk, LocalCache, SystemDisk};
+use super::testing::{FakeDisk, Quirk, ROOMY, Rig, digest, pattern};
+use super::{CacheConfig, Disk, LocalCache, Space, SystemDisk};
 use crate::{Backend, Op};
 use std::sync::atomic::Ordering;
 
@@ -238,6 +238,33 @@ fn the_system_disk_does_what_the_cache_relies_on() {
     assert!(SystemDisk.links(&missing).is_err());
     assert!(SystemDisk.touch(&missing, 1).is_err());
     assert!(SystemDisk.link(&missing, &dir.join("third")).is_err());
+}
+
+/// Asserts that the disk of the tests reports a file system of 1 TiB, all of it free, for any
+/// path, one that is not there included, until a test sets a space, and then that space: no fill,
+/// keep or eviction pass of a test turns on the free space of the machine it runs on.
+#[test]
+fn the_disk_of_the_tests_has_room_whatever_the_machine_has() {
+    let rig = Rig::new("tscache-start-roomy");
+    let disk = FakeDisk::new();
+    let missing = rig.dir.path().join("missing");
+    assert_eq!(
+        ROOMY,
+        Space {
+            total: 1 << 40,
+            free: 1 << 40
+        }
+    );
+    assert_eq!(disk.space(rig.dir.path()).unwrap(), ROOMY);
+    assert_eq!(disk.space(&missing).unwrap(), ROOMY);
+    disk.set_space(100, 5);
+    assert_eq!(
+        disk.space(&missing).unwrap(),
+        Space {
+            total: 100,
+            free: 5
+        }
+    );
 }
 
 /// Asserts that the text of `/metricz` names every counter and gauge the cache keeps, with the

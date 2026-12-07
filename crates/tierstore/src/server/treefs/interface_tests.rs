@@ -23,7 +23,8 @@ use crate::server::cli::{Addresses, Error, exit_status};
 use crate::server::config::settings_from_text;
 use crate::server::config_cache::CacheSettings;
 use crate::server::handoff::testing::within;
-use crate::server::local_cache::{Disk, SystemDisk};
+use crate::server::local_cache::Disk;
+use crate::server::local_cache::testing::FakeDisk;
 use crate::server::treefs::config::FsSettings;
 use crate::server::treefs::fakedev::{self, FakeDevice};
 use crate::server::treefs::init_record::{self, Record};
@@ -166,7 +167,7 @@ struct Started {
 fn start(settings: CacheSettings, upstream: Arc<dyn Backend>, system: OnSystem) -> Started {
     let (stop, stopped) = oneshot::channel::<()>();
     let (told, bound) = oneshot::channel::<Addresses>();
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let ended = tokio::spawn(async move {
         let stopped = async move {
             let _ = stopped.await;

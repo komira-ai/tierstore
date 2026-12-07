@@ -171,6 +171,9 @@ fn cache_over(harness: &Harness) -> (TestDir, LocalCache) {
     let dir = TestDir::under(env!("CARGO_TARGET_TMPDIR"), "tierstore-key-rules-cache");
     let policies = vec![("cas/".to_owned(), true)];
     let mut config = CacheConfig::new(dir.path().join("cache"), 1 << 20, policies);
+    // No floor of free space: what the cache keeps does not hang on the free space of the
+    // machine the test runs on.
+    config.free_floor = 0;
     config.write_through = true;
     let cache = LocalCache::open(
         config,

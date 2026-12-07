@@ -11,8 +11,9 @@ use super::Drained;
 use super::build_info::{COMMIT, VERSION, gauge};
 use super::cache_cli_tests::{Node, client, kept, probe, serving};
 use super::local_cache::testing::{age, pattern, tree};
-use super::local_cache::{Disk, LocalCache, Mode, SystemDisk};
+use super::local_cache::{Disk, LocalCache, Mode};
 use super::lock::try_take;
+use crate::server::local_cache::testing::FakeDisk;
 use crate::{Backend, Clock, FaultyBackend, MemoryBackend, SystemClock};
 
 /// Asserts that a cache node started over a directory whose lock another cache holds serves and
@@ -32,7 +33,7 @@ async fn a_cache_node_over_a_held_directory_serves_read_only_and_leaves_the_dire
         memory.put(key, Bytes::from(body.clone())).await.unwrap();
     }
     let upstream = Arc::new(FaultyBackend::new(memory.clone()));
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let for_holder: Arc<dyn Backend> = upstream.clone();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let cache = settings.cache.clone();
@@ -82,7 +83,7 @@ async fn a_lone_cache_node_holds_the_lock_while_it_serves() {
     let node = Node::new("tscache-lock-lone");
     let settings = node.settings("", "");
     let upstream = Arc::new(FaultyBackend::new(Arc::new(MemoryBackend::new())));
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let lock = node.cache_dir().join(".lock");
     let work = |addr: SocketAddr| async move {
         let (status, text) = probe(addr, "/readyz").await;
@@ -140,7 +141,7 @@ async fn two_cache_nodes_over_one_directory_say_their_slot_and_their_mode() {
         memory.put(key, Bytes::from(body.clone())).await.unwrap();
     }
     let upstream = Arc::new(FaultyBackend::new(memory.clone()));
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let for_first: Arc<dyn Backend> = upstream.clone();
     let for_second: Arc<dyn Backend> = upstream;
     let second_disk = Arc::clone(&disk);
