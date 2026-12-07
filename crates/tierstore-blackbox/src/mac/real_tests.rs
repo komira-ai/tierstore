@@ -272,7 +272,7 @@ fn script(dir: &Path, name: &str, body: &str) -> String {
 
 /// A node that prints its start line, then runs until a signal: `SIGUSR2` is written to its
 /// standard error and taken, `SIGTERM` ends it with status 0.
-const NODE: &str = "trap 'echo usr2 >&2' USR2\ntrap 'exit 0' TERM\necho \"tierstore 0.3.230 listen=127.0.0.1:49152 mode=read-cache args=$*\"\necho second\nwhile :; do sleep 1; done";
+const NODE: &str = "trap 'echo usr2 >&2' USR2\ntrap 'exit 0' TERM\necho \"tierstore 0.3.230 listen=127.0.0.1:49152 mode=read-cache args=$*\"\necho second\nwhile :; do /bin/sleep 1; done";
 
 /// Asserts that a node that prints its start line is started: its line and front, its standard
 /// output copied to `tierstore.out` and its standard error to `tierstore.err` (made with their
@@ -330,6 +330,37 @@ fn a_node_is_started_signalled_and_stopped() {
     // Killed and reaped: no process has the id any more.
     let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
     assert!(rustix::process::test_kill_process(pid).is_err());
+}
+
+/// Asserts that the node is started with an empty PATH, so that a node that runs a program by its
+/// bare name (as 0.3.248 ran `sysctl` for the boot's identity) ends before its start line and
+/// fails the check, naming the program it could not find.
+#[test]
+fn a_node_is_started_with_an_empty_path() {
+    let dir = TestDir::under(std::env::temp_dir(), "mac-check-path");
+    let program = script(
+        dir.path(),
+        "tierstore",
+        "echo \"tierstore 0.3.230 listen=127.0.0.1:49152 path=[$PATH]\"",
+    );
+    let logs = dir.path().join("log");
+    let mut mac = mac();
+    let started = mac
+        .start(Path::new(SH), &[&program], &logs, Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(
+        started.line,
+        "tierstore 0.3.230 listen=127.0.0.1:49152 path=[]"
+    );
+    let bare = script(dir.path(), "bare", "sysctl -n kern.ostype");
+    let said = mac
+        .start(Path::new(SH), &[&bare], &logs, Duration::from_secs(60))
+        .unwrap_err();
+    assert!(
+        said.starts_with(&format!("{SH} exited 127 before its start line: ")),
+        "{said}"
+    );
+    assert!(said.contains("sysctl"), "{said}");
 }
 
 /// Asserts that a node killed by a signal is said to have ended by it, and that `SIGKILL` is
@@ -396,7 +427,7 @@ fn a_start_that_fails_says_why() {
         .unwrap_err(),
         format!("{SH} ended by signal 9 before its start line")
     );
-    let closes = script(dir.path(), "closes", "exec >&-\nexec sleep 1000");
+    let closes = script(dir.path(), "closes", "exec >&-\nexec /bin/sleep 1000");
     assert_eq!(
         mac.start(
             Path::new(SH),
@@ -407,7 +438,7 @@ fn a_start_that_fails_says_why() {
         .unwrap_err(),
         format!("{SH} ended by signal 9 before its start line")
     );
-    let silent = script(dir.path(), "silent", "exec sleep 1000");
+    let silent = script(dir.path(), "silent", "exec /bin/sleep 1000");
     assert_eq!(
         mac.start(Path::new(SH), &[&silent], &logs, Duration::ZERO)
             .unwrap_err(),

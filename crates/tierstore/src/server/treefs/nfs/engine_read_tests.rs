@@ -16,7 +16,7 @@ use nfsserve::nfs::{ftype3, nfsstat3};
 use nfsserve::vfs::NFSFileSystem as _;
 use tierstore_fetch_api::TREE_LOST_CAUSE;
 use tierstore_fetch_api::engine::WaitOutcome;
-use tierstore_fetch_api::entry::{Entry as _, EntryStore as _, EvictStep};
+use tierstore_fetch_api::entry::{Entry as _, EvictStep};
 use tierstore_fetch_api::ids::{ByteRange, CellRun, PackId};
 use tierstore_fetch_api::list::{ListL2 as _, NodeIndex};
 use tierstore_list::{NodeKind, TreeListL2};
@@ -409,12 +409,13 @@ async fn a_served_read_that_outwaits_the_patience_is_jukebox_and_the_next_answer
     assert_eq!(fills(&rig.live.cache), 0);
 }
 
-/// Asserts that a file of a tree whose L2 list is known but whose session was never opened (a
-/// tree prepared with `prepare_prefetch = "none"`, not yet mounted) is read through the cache, as
-/// a tree with no L2 sidecar is: its bytes come from the cache, with no entry of the read path's
-/// store opened and no wait on the engine.
+/// Asserts that a READ of a file of a tree whose L2 list is known but whose session is not open (a
+/// tree a process before this one placed, or one prepared with `prepare_prefetch = "none"` that no
+/// `Mount` has opened) opens the tree's session and reads the file through it: it waits on the
+/// engine for the file's span, is answered with the file's bytes once the cell lands, and the
+/// cache fills nothing (the path of a tree with no L2 sidecar is not taken).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_of_a_tree_with_no_open_session_is_read_through_the_cache() {
+async fn a_read_of_a_file_of_a_tree_with_no_open_session_opens_it_and_reads_through_it() {
     let live = Live::new("nfs-engine-no-session").await;
     let served = Served::in_process("nfs-engine-no-session-served", 1 << 30, 1 << 40);
     assert!(live.cache.serve_trees(served.trees.clone()));
@@ -422,16 +423,35 @@ async fn a_file_of_a_tree_with_no_open_session_is_read_through_the_cache() {
     let digest = request.digest;
     live.bench.store.create_image(request).expect("placed");
     let v2 = live.bench.image_bytes();
-    let list = TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).unwrap();
-    served.trees.known(digest, "jobs", Arc::new(list));
-    let fs = fs_over(Arc::clone(&live.core), endless());
+    let list = Arc::new(TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).unwrap());
+    served.trees.known(digest, "jobs", list.clone());
+    assert!(served.trees.at("jobs").is_none());
+    let one = PackId {
+        key: list.pack_record(0).unwrap().key,
+        root: list.pack_root(0).unwrap(),
+    };
+    served.engine.park(one.clone());
+    let fs = Arc::new(fs_over(Arc::clone(&live.core), endless()));
     let mut here = ino::ROOT;
     for part in ["jobs", "bin", "tool"] {
         here = fs.lookup(here, &part.as_bytes().into()).await.unwrap();
     }
-    let (data, eof) = fs.read(here, 0, 4096).await.unwrap();
+    let reading = {
+        let fs = Arc::clone(&fs);
+        tokio::spawn(async move { fs.read(here, 0, 4096).await })
+    };
+    until(|| served.engine.parked(&one) == 1);
+    assert!(
+        served.trees.at("jobs").is_some(),
+        "the READ opened no session"
+    );
+    let entry = served.store.entry(&one).unwrap();
+    for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+        entry.publish(cell, live.bench.pack.bytes()).unwrap();
+    }
+    assert_eq!(served.engine.complete(&one, WaitOutcome::Ready), 1);
+    let (data, eof) = reading.await.unwrap().unwrap();
     assert_eq!(data, live.bench.pack.content(0));
     assert!(eof);
-    assert!(served.store.packs().is_empty());
-    assert!(served.engine.waits().is_empty());
+    assert_eq!(fills(&live.cache), 0);
 }

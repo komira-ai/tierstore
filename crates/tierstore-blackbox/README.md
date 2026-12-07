@@ -389,7 +389,10 @@ runner puts two packages onto a fresh root there, `<job directory>/blackbox-root
 - the release's `tierstore-mac-check-<commit>-macos-arm64.tar.gz`: this program and its licence
   notice, in `tierstore-mac-check/`, built by the release's macOS build beside `tierstore`;
 
-and runs `<root>/tierstore-mac-check/tierstore-mac-check <root>`. The test is its status. The two
+and runs `<root>/tierstore-mac-check/tierstore-mac-check <root>`. The test is its status. The check
+starts the node with an empty PATH: a job's PATH, unlike launchd's, may lack `/usr/sbin`, so a node
+that ran a program by its bare name (0.3.248 ran `sysctl` for the boot's identity) would start on
+the farm's Macs and not in a job; with no PATH it fails the check instead. The two
 packages are the release's own files and nothing else: they are given by
 `-c blackbox.tierstore_macos_url/_sha256/_size` and `-c blackbox.tierstore_mac_check_macos_url/_sha256/_size`,
 and without them the target is incompatible (`release_file`, `blackbox.bzl`), so a run tests the

@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { describeDiagram, parseDiagram, renderDiagram, sizeOf } from '../tools/diagram';
-import { configTables, landingMarkdown, loadDocs, rawMarkdown, TABLE_SECTIONS } from '../tools/docs';
+import { configTables, type Doc, landingMarkdown, loadDocs, rawMarkdown, TABLE_SECTIONS } from '../tools/docs';
 import { llmsFull, llmsTxt } from '../tools/llms';
 import { buildReal, DOCS, SITE } from './support';
 
@@ -238,20 +238,41 @@ test('each page is served as the Markdown it is made from, with links that resol
   assert.match(read('docs', 'examples', 'directory-as-bucket.md'), /\]\(cache-hot-cold\.md\)/, 'a link from an example to another example is a sibling');
 });
 
-test('every relative link of the served Markdown names a file that is served', () => {
-  const have = new Set<string>();
-  for (const d of docs) have.add(`docs/${d.stem}.md`);
+/** The relative links of the served Markdown of `pages` (`md` gives a stem's) that name no served file, and how many links there are. */
+function deadLinks(pages: readonly Doc[], md: (stem: string) => string): { dead: string[]; named: number } {
+  const have = new Set(pages.map((d) => `docs/${d.stem}.md`));
+  const dead: string[] = [];
   let named = 0;
-  for (const d of docs) {
-    const dir = d.stem.includes('/') ? 'docs/examples/' : 'docs/';
-    for (const m of read('docs', `${d.stem}.md`).matchAll(/\]\(([^)\s:#]+\.md)(?:#[^)]*)?\)/g)) {
+  for (const d of pages) {
+    // A page is served from its own directory: docs/, or docs/examples/ or docs/reference/ for a page one level down.
+    const dir = `docs/${d.stem.includes('/') ? `${d.stem.slice(0, d.stem.lastIndexOf('/'))}/` : ''}`;
+    for (const m of md(d.stem).matchAll(/\]\(([^)\s:#]+\.md)(?:#[^)]*)?\)/g)) {
       const target = new URL(m[1], `https://x.example/${dir}`).pathname.slice(1);
       named++;
-      // The metrics page is linked before it is a page in some trees; every other link must resolve.
-      assert.ok(have.has(target), `${d.stem}.md links to ${m[1]}, which is not served (${target})`);
+      if (!have.has(target)) dead.push(`${d.stem}.md links to ${m[1]}, which is not served (${target})`);
     }
   }
+  return { dead, named };
+}
+
+test('docs_pages_have_no_dead_links: every relative link of the served Markdown names a file that is served', () => {
+  const { dead, named } = deadLinks(docs, (stem) => read('docs', `${stem}.md`));
+  assert.deepEqual(dead, []);
   assert.ok(named > 20, `only ${named} links were checked`);
+});
+
+test('docs_pages_have_no_dead_links: a link to a page that is not in the guide (a page of the generated reference) is found, from a page of docs/ and from one a level down', () => {
+  const md = (stem: string): string => {
+    const served = read('docs', `${stem}.md`);
+    if (stem === 'overview') return `${served}\nSee [the command line](reference/cli.md#flags).\n`;
+    if (stem === 'examples/cache-hot-cold') return `${served}\nSee [the S3 front](../reference/s3-front.md).\n`;
+    return served;
+  };
+  // In the order of the guide: the examples come before the rest of it.
+  assert.deepEqual(deadLinks(docs, md).dead, [
+    'examples/cache-hot-cold.md links to ../reference/s3-front.md, which is not served (docs/reference/s3-front.md)',
+    'overview.md links to reference/cli.md, which is not served (docs/reference/cli.md)',
+  ]);
 });
 
 test('llms.txt follows llmstxt.org: a title, a one-paragraph summary in a quote, sections of links, every doc and example as .md', () => {
@@ -260,15 +281,17 @@ test('llms.txt follows llmstxt.org: a title, a one-paragraph summary in a quote,
   const lines = llms.split('\n');
   assert.equal(lines[0], '# tierstore');
   assert.match(lines[2], /^> tierstore is an open source S3 server in front of a small, fast store and a large, cheap one\./);
-  assert.deepEqual(lines.filter((l) => l.startsWith('## ')), ['## Docs', '## Examples', '## Reference', '## Optional']);
+  // No page is generated from the code in the source tree, so there is no section of them.
+  assert.deepEqual(lines.filter((l) => l.startsWith('## ')), ['## Docs', '## Examples', '## Optional']);
   const links = [...llms.matchAll(/^- \[([^\]]+)\]\((https:\/\/[^)]+)\): .+$/gm)].map((m) => m[2]);
   for (const d of docs) assert.ok(links.includes(`https://tierstore.dev/docs/${d.stem}.md`), `llms.txt does not link ${d.stem}`);
-  const examples = llms.slice(llms.indexOf('## Examples'), llms.indexOf('## Reference'));
+  const examples = llms.slice(llms.indexOf('## Examples'), llms.indexOf('## Optional'));
   assert.equal(examples.match(/^- \[/gm)?.length, 3);
-  // The pages generated from the code, each a link of its own section.
-  const generated = llms.slice(llms.indexOf('## Reference'), llms.indexOf('## Optional'));
-  assert.equal(generated.match(/^- \[/gm)?.length, docs.filter((d) => d.stem.startsWith('reference/')).length);
-  assert.ok(generated.includes('(https://tierstore.dev/docs/reference/cli.md)'));
+  // A page a build generates from the code is a link of a section of its own.
+  const cli: Doc = { stem: 'reference/cli', title: 'The command line', summary: 'Its flags.', body: '', md: '# The command line\n\nIts flags.\n' };
+  const withGenerated = llmsTxt([...docs, cli]);
+  assert.deepEqual(withGenerated.split('\n').filter((l) => l.startsWith('## ')), ['## Docs', '## Examples', '## Reference', '## Optional']);
+  assert.ok(withGenerated.includes('\n## Reference\n\n- [The command line](https://tierstore.dev/docs/reference/cli.md): Its flags.\n\n## Optional\n'));
   assert.ok(llms.includes('(https://komira.ai/research/tierstore)'));
   assert.ok(llms.endsWith('\n') && !llms.includes('\n\n\n'));
 });

@@ -186,8 +186,8 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The read path of the cache node of `settings` (its `[cache]` table's, or the local cache's),
 /// over its S3 cold store, attached to `cache`, on the file system `disk`; none for a node with
 /// none (a cold store not of kind `s3`). The boot is read from the source the settings name (the
-/// file of Linux, `sysctl kern.bootsessionuuid` on macOS; with neither, every restored cell is
-/// `recheck`).
+/// file of Linux, the kernel's `kern.bootsessionuuid` on macOS; with neither, every restored cell
+/// is `recheck`).
 ///
 /// # Errors
 /// What [`check`] refuses ([`InvalidFlags`], exit status 2), what [`start`] could not do, and a

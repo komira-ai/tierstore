@@ -10,8 +10,9 @@
 //! claims that the code does not make, and an item without documentation are errors.
 //!
 //! `tierstore-docgen --root <repository> --write` writes the pages; `--check` says which differ
-//! from what the code gives, as the test `tests/current.rs` does; `--out` names another directory
-//! for them.
+//! from what the code gives; `--out` names another directory for them. The pages are not checked
+//! in: the test `tests/current.rs` fails while the directory they are written to by default is in
+//! the source tree.
 
 mod cli;
 mod crates;
