@@ -3619,21 +3619,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tierstore-docgen"
-version = "0.1.0"
-dependencies = [
- "clap",
- "proc-macro2",
- "prost-types",
- "protox",
- "syn 2.0.119",
- "thiserror",
- "tierstore 0.3.0",
- "tierstore-testkit",
- "toml",
-]
-
-[[package]]
 name = "tierstore-entry"
 version = "0.1.0"
 dependencies = [

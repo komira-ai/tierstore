@@ -197,7 +197,7 @@ tierstore packages (from 2.3).
 | `tierstore-harness` | 6,324 | d | tests of `tierstore_cache` and `tierstore_fetch` | `FakeDisk`, `CellUpstream`, progress gates, the `EntryStore` suite. The `seal` and `locate` models are storage tier and are dropped. The `loom` model has no Mojo form; stress tests replace it. |
 | `tierstore-model` | 7,381 | d | tests, with the hot tier (waits on its design) | It models today's marks protocol (open question 9). |
 | `tierstore-blackbox` | 8,679 | d | stays Rust until the switch ends | The switch gate (section 5.3). Ported to Mojo after the last switch, or kept as Rust test tooling (open question 8). |
-| `tierstore-docgen` | 2,897 | e | — | A Rust AST tool. komira README examples run as tests; a small table generator replaces the rest if wanted. |
+| the reference generator (deleted since) | 2,897 | e | — | A Rust AST tool, deleted from the workspace after this count; komira README examples run as tests. |
 | `tierstore-measure` | 8,951 | e | — | One-time farm measurements. The results stay in `docs/measurements/`. |
 | `storebench` | 6,865 | e | — | komira-ai/tierstore#727 removes it. |
 | `readbench` | 5,978 | e | — | komira-ai/tierstore#727 removes it. |
