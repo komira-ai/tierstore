@@ -65,7 +65,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use crate::tree_manifest::TreeDigest;
 
 use super::fetched::Fetched;
-#[cfg(any(target_os = "linux", test))]
 use super::placed::Unread;
 use super::said::Failing;
 use super::{Core, Errno, Loaded, lists, locked};
