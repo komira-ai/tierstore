@@ -103,3 +103,45 @@ async fn deletes_conditionally_follows_the_backend_unless_the_wrapper_says_it_do
         "{wrong:?}"
     );
 }
+
+/// Asserts that a stub on a tag is counted and logged as a call of kind `PutIfMatch` and a
+/// create-only one as `Put`, that each reaches the store, and that a call planned to fail is
+/// counted and gives its error with nothing written.
+#[tokio::test]
+async fn a_stub_is_a_call_of_the_kind_of_its_condition_and_planned_failures_apply() {
+    let backend = counted();
+    let stub = crate::Stub::of("t", Some("w"));
+    backend.put_stub("a", &stub, None).await.unwrap();
+    assert_eq!(backend.head("a").await.unwrap().stub, Some(stub.clone()));
+
+    backend.put("b", bytes("real")).await.unwrap();
+    let tag = backend.head("b").await.unwrap().tag;
+    backend.put_stub("b", &stub, Some(&tag)).await.unwrap();
+    assert_eq!(backend.head("b").await.unwrap().stub, Some(stub.clone()));
+
+    backend.fail_next(Op::Put, 1);
+    let failed = backend.put_stub("c", &stub, None).await;
+    assert!(failed.is_err());
+    assert!(matches!(backend.head("c").await, Err(Error::NotFound(_))));
+    backend.fail_next(Op::PutIfMatch, 1);
+    let failed = backend.put_stub("a", &stub, Some("x")).await;
+    assert!(failed.is_err());
+
+    assert_eq!(backend.calls_on(Op::Put, "a"), 1);
+    assert_eq!(backend.calls_on(Op::PutIfMatch, "b"), 1);
+    assert_eq!(backend.calls_on(Op::Put, "c"), 1);
+    assert_eq!(backend.calls_on(Op::PutIfMatch, "a"), 1);
+    let puts: Vec<_> = backend
+        .call_log()
+        .into_iter()
+        .filter(|(op, _)| matches!(op, Op::Put | Op::PutIfMatch))
+        .collect();
+    let want = vec![
+        (Op::Put, "a".to_owned()),
+        (Op::Put, "b".to_owned()),
+        (Op::PutIfMatch, "b".to_owned()),
+        (Op::Put, "c".to_owned()),
+        (Op::PutIfMatch, "a".to_owned()),
+    ];
+    assert_eq!(puts, want);
+}

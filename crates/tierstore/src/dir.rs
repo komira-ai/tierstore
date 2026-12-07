@@ -710,6 +710,7 @@ impl Backend for DirBackend {
             tag: hex::encode(stored.tag),
             modified: stored.modified,
             write_token: None,
+            stub: None,
         };
         let window = Window::of(span, meta.size);
         let (offset, len) = match window {
@@ -732,6 +733,7 @@ impl Backend for DirBackend {
             tag: hex::encode(stored.tag),
             modified: stored.modified,
             write_token: None,
+            stub: None,
         })
     }
 

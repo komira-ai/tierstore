@@ -3,10 +3,12 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use super::mark_reads::Missed;
 use super::{Inner, Level, refuse_reserved};
 use crate::metrics::{Read, Skipped, Tier};
-use crate::{Error, Opened, ReadBody, Span, Window};
+use crate::{ByteRange, Error, Meta, Opened, ReadBody, Span, Window};
 use futures::StreamExt;
 
 impl Inner {
@@ -40,7 +42,7 @@ impl Inner {
         span: Option<Span>,
     ) -> Result<Opened, Error> {
         refuse_reserved(key)?;
-        match self.hot.open_read(key, span).await {
+        match self.hot_open(key, span).await {
             Ok(opened) => {
                 self.count_hot_open(&opened);
                 return Ok(opened);
@@ -52,7 +54,7 @@ impl Inner {
             }
         }
         let cold = move || self.cold_open(key, span);
-        let hot_again = move || self.hot.open_read(key, span);
+        let hot_again = move || self.hot_open(key, span);
         let (cold, copy_back) = match self.miss_read(key, cold, hot_again).await? {
             Missed::Hot(opened) => {
                 self.count_hot_open(&opened);
@@ -87,6 +89,79 @@ impl Inner {
             window: Window::Whole,
             body: self.counting_errors(body),
         })
+    }
+
+    /// A get of the hot tier, where a stub is a miss ([`Error::NotFound`]). A get gives no
+    /// metadata, so a zero-byte answer, or a ranged one the store refused (a range past the end of
+    /// a zero-byte stub), is followed by one HEAD where the hot tier may hold stubs.
+    pub(super) async fn hot_get(
+        &self,
+        key: &str,
+        range: Option<ByteRange>,
+    ) -> Result<Bytes, Error> {
+        let read = self.hot.get(key, range).await;
+        let stub = |body: &Bytes| (!body.is_empty()).then_some(false);
+        self.unstubbed(key, read, stub, range.is_some()).await
+    }
+
+    /// A HEAD of the hot tier, where a stub is a miss ([`Error::NotFound`]).
+    pub(super) async fn hot_head(&self, key: &str) -> Result<Meta, Error> {
+        let read = self.hot.head(key).await;
+        self.unstubbed(key, read, |meta| Some(meta.stub.is_some()), false)
+            .await
+    }
+
+    /// An open read of the hot tier, where a stub is a miss ([`Error::NotFound`]). An answer whose
+    /// meta names a stub is one; a zero-byte answer whose meta does not say (a GET's answer
+    /// carries no metadata on S3), or a ranged one the store refused, is followed by one HEAD where
+    /// the hot tier may hold stubs.
+    pub(super) async fn hot_open(&self, key: &str, span: Option<Span>) -> Result<Opened, Error> {
+        let read = self.hot.open_read(key, span).await;
+        let stub = |opened: &Opened| match (&opened.meta.stub, opened.meta.size) {
+            (Some(_), _) => Some(true),
+            (None, 0) => None,
+            (None, _) => Some(false),
+        };
+        self.unstubbed(key, read, stub, span.is_some()).await
+    }
+
+    /// `read` of `key` from the hot tier, with a stub taken for a miss. `stub` says from what was
+    /// read whether it is a stub, if that can be told without a HEAD; `ranged` says the read was
+    /// of a range, whose refusal ([`Error::Other`]) may be a range past the end of a stub. A HEAD
+    /// is sent only by a proxy with a marks bucket, the only one whose hot tier may hold stubs
+    /// (a leader on markers writes them; one whose hot tier stopped writing them keeps those it
+    /// wrote), and only for a zero-byte answer or a refused range: an evicted key, or a rare empty
+    /// object.
+    async fn unstubbed<T>(
+        &self,
+        key: &str,
+        read: Result<T, Error>,
+        stub: impl FnOnce(&T) -> Option<bool>,
+        ranged: bool,
+    ) -> Result<T, Error> {
+        let missing = || Error::NotFound(key.to_owned());
+        let stubs = self.may_hold_stubs();
+        match read {
+            Ok(found) => match stub(&found) {
+                Some(false) => Ok(found),
+                Some(true) => Err(missing()),
+                None if !stubs => Ok(found),
+                None => match self.hot.head(key).await?.stub {
+                    Some(_) => Err(missing()),
+                    None => Ok(found),
+                },
+            },
+            Err(error @ Error::Other(_)) if ranged && stubs => match self.hot.head(key).await {
+                Ok(meta) if meta.stub.is_some() => Err(missing()),
+                _ => Err(error),
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether the hot tier may hold stubs: the proxy has a marks bucket.
+    pub(super) fn may_hold_stubs(&self) -> bool {
+        self.config.marks.is_some()
     }
 
     /// Counts a read the hot tier opened: a hit, and the bytes of its window.
@@ -135,3 +210,7 @@ impl Inner {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "read_stub_tests.rs"]
+mod stub_tests;

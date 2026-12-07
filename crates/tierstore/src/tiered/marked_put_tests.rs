@@ -14,13 +14,15 @@ use crate::{
 };
 use std::sync::Arc;
 
-/// Asserts that a put of a new key asks the hot tier, the cold tier and the marks bucket once
-/// each, then writes the object (to the hot tier alone) and the marker (`DIRTY`, `gone` false,
-/// owing a copy, owned by nobody) once each, and makes no other call; and that a put that took
-/// no longer than `reassert_after` reads the marker no more.
+/// Asserts that a put of a new key over a hot tier that holds no stubs ([`MarkRig::locked`]) asks
+/// the hot tier, the cold tier and the marks bucket once each, then writes the object (to the hot
+/// tier alone) and the marker (`DIRTY`, `gone` false, owing a copy, owned by nobody) once each, and
+/// makes no other call; and that a put that took no longer than `reassert_after` reads the marker
+/// no more.
 #[tokio::test]
-async fn a_put_of_a_new_key_asks_each_store_once_then_writes_the_object_and_the_marker() {
-    let rig = MarkRig::new().await;
+async fn a_put_of_a_new_key_over_a_locked_tier_asks_each_store_once_then_writes_the_object_and_the_marker()
+ {
+    let rig = MarkRig::locked().await;
     rig.proxy.put("k", body("v")).await.unwrap();
 
     assert_eq!(rig.hot_ops("k"), [Op::Head, Op::Put]);
@@ -61,8 +63,8 @@ async fn the_object_and_the_marker_of_a_new_key_are_written_in_parallel() {
 }
 
 /// Asserts that a streamed put lands in the hot tier whole with a marker, and that a presigned put
-/// (a hot-only streamed put) does too: the cold tier is asked whether the key is there and is
-/// never written.
+/// (a hot-only streamed put) does too: over a hot tier of stubs the cold tier is not asked, and it
+/// is never written.
 #[tokio::test]
 async fn a_streamed_put_and_a_presigned_put_land_in_hot_with_a_marker() {
     let rig = MarkRig::new().await;
@@ -80,7 +82,7 @@ async fn a_streamed_put_and_a_presigned_put_land_in_hot_with_a_marker() {
     for key in ["s", "p", "a"] {
         assert_eq!(rig.marker(key).await.unwrap().st, MarkerState::Dirty);
         assert!(!rig.cold_has(key).await);
-        assert_eq!(rig.cold_ops(key), [Op::Head]);
+        assert_eq!(rig.cold_ops(key), []);
     }
 }
 
@@ -122,7 +124,8 @@ async fn a_put_the_hot_store_refuses_with_full_is_full_and_leaves_nothing() {
 }
 
 /// Asserts that the completion of a multipart upload of a new key makes the object in the hot tier
-/// by the tier's create-only completion, with a marker, and writes nothing to the cold tier.
+/// by the tier's create-only completion, with a marker, and asks nothing of the cold tier and
+/// writes nothing to it.
 #[tokio::test]
 async fn a_completion_of_a_new_key_takes_the_fast_path() {
     let rig = MarkRig::new().await;
@@ -137,7 +140,7 @@ async fn a_completion_of_a_new_key_takes_the_fast_path() {
     assert_eq!(rig.hot_mem.get("k", None).await.unwrap(), body("ab"));
     assert_eq!(rig.marker("k").await.unwrap().st, MarkerState::Dirty);
     assert!(!rig.cold_has("k").await);
-    assert_eq!(rig.cold_ops("k"), [Op::Head]);
+    assert_eq!(rig.cold_ops("k"), []);
 }
 
 /// Asserts that a completion the hot tier refuses for good (a part it does not know) is answered
@@ -158,10 +161,7 @@ async fn a_failed_completion_removes_its_marker() {
     assert_eq!(done, Err(invalid));
     assert!(rig.marker("k").await.is_none());
     assert!(!rig.hot_has("k").await);
-    assert_eq!(
-        rig.marks_ops("k"),
-        [Op::Get, Op::Put, Op::PutIfMatch, Op::Delete]
-    );
+    assert_eq!(rig.marks_ops("k"), [Op::Put, Op::PutIfMatch, Op::Delete]);
 }
 
 /// Asserts that while the format says `active-marks` an upload is begun in the hot tier whatever

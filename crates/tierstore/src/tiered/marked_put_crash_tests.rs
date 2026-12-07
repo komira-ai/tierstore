@@ -13,11 +13,11 @@ fn millis(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
-/// Asserts that a put that dies after its hot HEAD (the task is dropped) leaves nothing: no
-/// object, no marker.
+/// Asserts that a put over a hot tier that holds no stubs ([`MarkRig::locked`]: it sends a wave 1)
+/// that dies after its hot HEAD (the task is dropped) leaves nothing: no object, no marker.
 #[tokio::test]
 async fn a_put_that_dies_after_its_head_leaves_nothing() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     let held = rig.hot.gate(Op::Head, "k", Phase::Post);
     let proxy = rig.proxy.clone();
     let put = tokio::spawn(async move { proxy.put("k", body("v")).await });
@@ -101,7 +101,7 @@ async fn a_put_that_finds_a_marker_not_held_moves_it_to_dirty_keeping_gone() {
         assert_eq!((moved.gone, moved.dirty), (seeded.gone, true), "{key}");
         assert_ne!(moved.nonce, seeded.nonce, "{key}");
         let ops = rig.marks_ops(key);
-        assert_eq!(ops, [Op::Get, Op::Put, Op::Get, Op::PutIfMatch], "{key}");
+        assert_eq!(ops, [Op::Put, Op::Get, Op::PutIfMatch], "{key}");
     }
 }
 
@@ -115,7 +115,7 @@ async fn a_marker_that_vanishes_between_the_412_and_the_get_is_created() {
     rig.marks_faults.fail_next_with(Op::Put, exists);
     rig.proxy.put("k", body("v")).await.unwrap();
     let ops = rig.marks_ops("k");
-    assert_eq!(ops, [Op::Get, Op::Put, Op::Get, Op::Put, Op::Get, Op::Put]);
+    assert_eq!(ops, [Op::Put, Op::Get, Op::Put, Op::Get, Op::Put]);
     assert_eq!(rig.marker("k").await.unwrap().st, MarkerState::Dirty);
 }
 
@@ -199,10 +199,7 @@ async fn a_marker_cas_loop_that_exhausts_entry_rounds_is_503_unknown() {
     assert!(matches!(put, Err(Error::Unavailable(_))), "{put:?}");
     assert!(rig.hot_has("k").await);
     let again = [Op::Get, Op::PutIfMatch];
-    let want: Vec<Op> = [Op::Get, Op::Put]
-        .into_iter()
-        .chain(again.repeat(3))
-        .collect();
+    let want: Vec<Op> = [Op::Put].into_iter().chain(again.repeat(3)).collect();
     assert_eq!(rig.marks_ops("k"), want);
 }
 
@@ -253,7 +250,7 @@ async fn an_ambiguous_marker_create_is_read_back_by_nonce() {
     assert!(held.fail_post());
     put.await.unwrap().unwrap();
 
-    assert_eq!(rig.marks_ops("k"), [Op::Get, Op::Put, Op::Get]);
+    assert_eq!(rig.marks_ops("k"), [Op::Put, Op::Get]);
     assert!(rig.sleeper.asked().is_empty());
     assert!(rig.marker("k").await.unwrap().nonce.ends_with(".0"));
 }
@@ -274,7 +271,7 @@ async fn a_put_whose_body_outlasts_orphan_after_re_asserts_its_marker_before_the
     put.await.unwrap().unwrap();
 
     assert_eq!(rig.marker("k").await.unwrap().st, MarkerState::Dirty);
-    assert_eq!(rig.marks_ops("k"), [Op::Get, Op::Put, Op::Get, Op::Put]);
+    assert_eq!(rig.marks_ops("k"), [Op::Put, Op::Get, Op::Put]);
 }
 
 /// Asserts that the re-assertion of a marker that is still there moves it by a compare-and-swap,
@@ -290,10 +287,7 @@ async fn a_slow_put_moves_a_marker_that_is_still_there_and_a_put_at_the_limit_do
     rig.mono.advance(secs(31));
     assert!(held.release());
     put.await.unwrap().unwrap();
-    assert_eq!(
-        rig.marks_ops("slow"),
-        [Op::Get, Op::Put, Op::Get, Op::PutIfMatch]
-    );
+    assert_eq!(rig.marks_ops("slow"), [Op::Put, Op::Get, Op::PutIfMatch]);
     assert_ne!(rig.stored("slow").await.unwrap().1, before);
 
     let held = rig.hot.gate(Op::Put, "edge", Phase::Pre);
@@ -303,7 +297,7 @@ async fn a_slow_put_moves_a_marker_that_is_still_there_and_a_put_at_the_limit_do
     rig.mono.advance(secs(30));
     assert!(held.release());
     put.await.unwrap().unwrap();
-    assert_eq!(rig.marks_ops("edge"), [Op::Get, Op::Put]);
+    assert_eq!(rig.marks_ops("edge"), [Op::Put]);
 }
 
 /// Asserts that a put that fails for good after its marker landed removes the marker it made by a
@@ -316,10 +310,7 @@ async fn a_put_that_fails_after_its_marker_landed_removes_the_marker_by_cas_and_
     rig.hot_faults.fail_next_with(Op::Put, bad());
     assert_eq!(rig.proxy.put("k", body("v")).await, Err(bad()));
     assert!(rig.marker("k").await.is_none());
-    assert_eq!(
-        rig.marks_ops("k"),
-        [Op::Get, Op::Put, Op::PutIfMatch, Op::Delete]
-    );
+    assert_eq!(rig.marks_ops("k"), [Op::Put, Op::PutIfMatch, Op::Delete]);
 
     rig.hot_faults.fail_next_with(Op::Put, bad());
     let lost = Error::PreconditionFailed("k".to_owned());
@@ -336,9 +327,9 @@ async fn a_put_whose_hot_write_may_have_landed_is_503_and_keeps_its_marker() {
     rig.hot_faults.fail_next(Op::Put, 1);
     let put = rig.proxy.put("k", body("v")).await;
     assert!(matches!(put, Err(Error::Unavailable(_))), "{put:?}");
-    assert_eq!(rig.marks_ops("k"), [Op::Get, Op::Put]);
+    assert_eq!(rig.marks_ops("k"), [Op::Put]);
     assert_eq!(rig.marker("k").await.unwrap().st, MarkerState::Dirty);
-    assert_eq!(rig.hot_ops("k"), [Op::Head, Op::Put]);
+    assert_eq!(rig.hot_ops("k"), [Op::Put]);
 }
 
 /// Asserts that a streamed put whose body ends with an error leaves no object and no marker, and
@@ -391,7 +382,7 @@ async fn an_ambiguous_marker_cas_is_read_back_by_nonce() {
     put.await.unwrap().unwrap();
 
     let ops = rig.marks_ops("k");
-    assert_eq!(ops, [Op::Get, Op::Put, Op::Get, Op::PutIfMatch, Op::Get]);
+    assert_eq!(ops, [Op::Put, Op::Get, Op::PutIfMatch, Op::Get]);
     assert!(rig.sleeper.asked().is_empty());
     assert!(rig.marker("k").await.unwrap().nonce.ends_with(".1"));
 }

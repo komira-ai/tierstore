@@ -42,7 +42,13 @@
 //! - `copy_in_store` is the store's CopyObject (no condition on the key, as a plain PUT) or
 //!   UploadPartCopy, with the source's conditions as `x-amz-copy-source-if-*` (`s3/copy.rs`).
 //! - `head` is a HEAD: `Content-Length`, `ETag` (the content tag, without its quotes, as the
-//!   other backends give it and the S3 front, which quotes it, expects) and `Last-Modified`.
+//!   other backends give it and the S3 front, which quotes it, expects) and `Last-Modified`, and
+//!   the metadata `x-amz-meta-write-token` and `x-amz-meta-tierstore-stub` where the object has
+//!   them.
+//! - `put_stub` is a PUT of no bytes whose metadata `x-amz-meta-tierstore-stub` is the stub's,
+//!   with `If-Match: "<tag>"` (a 412 is [`Error::PreconditionFailed`], a 404 [`Error::NotFound`])
+//!   or, given no tag, `If-None-Match: *` (a 412 is [`Error::AlreadyExists`]). It gives the
+//!   `ETag` of the answer, without its quotes.
 //! - `get_tagged` is one GET, whole or ranged, and the content tag is the `ETag` (without its
 //!   quotes) of that answer, so the bytes and the tag are those of one object whatever is written to
 //!   the key meanwhile; an answer without an `ETag` is an [`Error::Other`].
@@ -161,7 +167,7 @@ use crate::backend::open_by_head;
 use crate::{
     Backend, BodyDigests, ByteRange, Error, ListCursor, Listed, ListedPage, Meta, OpenUpload,
     Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects, Span,
-    StoreCopy, TreeDigest, UploadedPart, UploadsAfter, Window,
+    StoreCopy, Stub, TreeDigest, UploadedPart, UploadsAfter, Window,
 };
 
 mod copy;
@@ -708,6 +714,7 @@ impl Backend for S3Backend {
             tag: answered_tag(read.etag, key)?,
             modified,
             write_token: None,
+            stub: None,
         };
         let name = key.to_owned();
         let body = read
@@ -735,6 +742,7 @@ impl Backend for S3Backend {
             tag: unquoted(&head.etag),
             modified: head.modified_millis,
             write_token: head.write_token,
+            stub: head.stub.as_deref().map(Stub::decode),
         })
     }
 
@@ -742,6 +750,21 @@ impl Backend for S3Backend {
         let object = object_key(key)?;
         let delete = self.store.delete(&object);
         delete.await.map_err(|e| map_error(e, key))
+    }
+
+    /// A PUT of no bytes with the stub's metadata, on `If-Match` or create-only (see the module).
+    async fn put_stub(
+        &self,
+        key: &str,
+        stub: &Stub,
+        if_match: Option<&str>,
+    ) -> Result<String, Error> {
+        let object = object_key(key)?;
+        let etag = if_match.map(quoted);
+        let meta = stub.encode();
+        let put = self.store.put_stub(&object, &meta, etag.as_deref());
+        let tag = put.await.map_err(|e| map_error(e, key))?;
+        Ok(unquoted(&tag))
     }
 
     async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), Error> {
