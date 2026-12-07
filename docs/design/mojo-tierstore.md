@@ -476,10 +476,10 @@ same fixture files (rule B8).
 | The hook records (`state.json` of `update-hook` and of `config-hook`) | `server/update_hook/record.rs`, `server/update_hook/config_hook/` | `hook_record_*.json` |
 | Write-behind lane files and outbox index (when built) | the write-behind slices | fixtures land with each slice |
 | The node file (TOML): keys, the unknown-key warning, the secret-name refusal, `--check-config` exit codes | `server/config*.rs` | `tests/live_configs/*.toml`, `docs_examples_tests.rs` |
-| The S3 API (the operations of `docs/reference/s3-front.md`), `/healthz`, `/readyz`, `/usagez`, `/metricz` | `server/` | `tests/s3_front/`, `objstore-conformance` |
+| The S3 API (the operations of `crates/tierstore/docs/s3-front.md`), `/healthz`, `/readyz`, `/usagez`, `/metricz` | `server/` | `tests/s3_front/`, `objstore-conformance` |
 | The mount-provider service (`tierstore.mount.v1` and `jobscheduler.provider.v1`: the same messages under two names) | `tierstore-trees-api` | the black-box driver |
 | The tree namespace and inode numbers under the mount; NFS handles | `server/treefs/` | black-box cases |
-| CLI verbs and flags, the start line, the capability words | `server/cli*.rs`, `server/build_info.rs` | `docs/reference/cli.md`, `tests/packaging.rs` |
+| CLI verbs and flags, the start line, the capability words | `server/cli*.rs`, `server/build_info.rs` | `server/docs_commands.rs` (every command the docs name), `tests/packaging.rs` |
 | Metric names | `tierstore-metrics`, `server/metricz.rs` | `crates/tierstore/docs/metrics.md` and its test |
 | The update-hook protocol: steps, exit codes 0, 1 and 75, the JSON last line | `server/update_hook/` | `update-hook.md`, `packaging_hostkeeper.rs` |
 
@@ -502,9 +502,10 @@ A node may switch to a Mojo release only when that release passes all of these, 
 
 1. **The black-box suite** (`crates/tierstore-blackbox`), every case, against the Mojo binary. The driver already takes
    the binary as a flag (`--tierstore <binary>`, `src/driver.rs`), so no driver change is needed for this item.
-2. **A two-binary switch case.** The `switch` case runs units `a` and `b` from one binary (`src/manager.rs`). Step T17
-   adds `--tierstore-from` and `--tierstore-to`. The case then switches Rust to Mojo and Mojo to Rust on the same cache
-   directory and the same node file: by restart first (section 5.4, item 3), and by hand-over after step T20.
+2. **A two-binary switch case.** The `switch` case runs units `a` and `b` (`src/manager.rs`). With `--tierstore-from`
+   and `--tierstore-to` (step T17, `src/driver.rs`) unit `a` runs the first binary and unit `b` the second, on the same
+   cache directory and the same node file; a run with the two flags the other way round switches back. The case then
+   switches Rust to Mojo and Mojo to Rust: by restart first (section 5.4, item 3), and by hand-over after step T20.
 3. **The object-store suite against the S3 front:** the Rust `objstore-conformance` runner, pointed at the Mojo front.
 4. **`--check-config`** with the Mojo binary, as `crates/tierstore/tests/live_configs.rs` runs it: the files moved onto a
    scratch directory, with fixture key files and the host's own owner ids. `linux-build-node.toml` and

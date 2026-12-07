@@ -7,7 +7,11 @@
 //!
 //! Only the process that holds the lock of the cache directory writes the cache. A request made
 //! while the cache is read-only waits for the write role (`LocalCache::watch_mode`), up to
-//! `fs.fetch_timeout`, or to the end the request was given where that is sooner. The mode says
+//! `fs.fetch_timeout`, or to the end the request was given where that is sooner. During a live
+//! update the wait has no such end: from the `ready` of a hand-over to this process until it takes
+//! the write role (at its predecessor's `written`, or at the end of the predecessor's process) a
+//! request waits for the hand-over, and its `fs.fetch_timeout` counts from the hand-over's end, so
+//! no request of the mount fails because the write role has not moved yet ([`write_role`]). The mode says
 //! read-write only after the tree store has read its directory again
 //! (`LocalCache::before_read_write`), so a request that waited finds every placement the process
 //! before this one made, also those made after this process opened its store: a read of a file
@@ -43,6 +47,7 @@ use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
 use crate::TreeDigest;
@@ -86,6 +91,43 @@ fn unasked(missed: &Missed, late: AskError) -> AskError {
     match missed {
         Missed::ReadOnly => AskError::ReadOnly,
         Missed::Late => late,
+    }
+}
+
+/// Waits for the write role of `cache`, whose mode `modes` watches, for a request that waits
+/// `wait` (module docs): whether the cache is read-write, and the end the request's answer is
+/// waited for by. While a hand-over to this process is under way (`LocalCache::is_promised`) the
+/// wait does not run out, and `wait` counts from the end of the hand-over: the cache is then
+/// read-write, or the take of the handed lock failed and the request waits as on any read-only
+/// cache. A request that began before the promise and finds it at the end of its `wait` waits on
+/// for the hand-over.
+async fn write_role(
+    cache: &LocalCache,
+    modes: &mut watch::Receiver<Mode>,
+    wait: Duration,
+) -> (bool, Instant) {
+    let mut end = Instant::now() + wait;
+    loop {
+        if cache.is_promised() {
+            // The borrow of the mode the wait ends with is let go here, before the work. The
+            // mode's sender is the cache's, which `cache` keeps: the wait ends by a change.
+            let handed = modes
+                .wait_for(|mode| *mode == Mode::ReadWrite || !cache.is_promised())
+                .await
+                .is_ok_and(|mode| *mode == Mode::ReadWrite);
+            if handed {
+                return (true, Instant::now() + wait);
+            }
+            // The take failed: the request waits as on any read-only cache, from now.
+            end = Instant::now() + wait;
+            continue;
+        }
+        let writable = modes.wait_for(|mode| *mode == Mode::ReadWrite);
+        match timeout_at(end, writable).await {
+            Ok(Ok(_)) => return (true, end),
+            Err(_) if cache.is_promised() => {}
+            Ok(Err(_)) | Err(_) => return (false, end),
+        }
     }
 }
 
@@ -136,6 +178,45 @@ impl InProcess {
         self.cache.served()?.at(location)
     }
 
+    /// Whether the tree placed at `location` is one the cache serves from its read path whose
+    /// session is not open (a tree a process before this one placed, or one prepared with
+    /// `trees.prepare_prefetch = "none"` and not mounted yet): [`InProcess::open_served`] opens
+    /// it.
+    pub(super) fn unopened(&self, location: &str) -> bool {
+        self.cache
+            .served()
+            .is_some_and(|served| served.unopened(location))
+    }
+
+    /// The session of the tree placed at `location` that the cache serves from its read path, the
+    /// one open or a new one ([`ServedTrees::open`]): opened on the runtime of the cache once the
+    /// cache is read-write, as every request is (`call`, [`write_role`]), so an open during a
+    /// hand-over to this process waits for it rather than asking for packs the process before
+    /// still holds. The source stays known whatever the open answers: the next open of one of its
+    /// files, or the next `Mount`, opens it again.
+    ///
+    /// # Errors
+    /// Why the session could not be opened now, or that the tree is not served from the read path.
+    ///
+    /// [`ServedTrees::open`]: crate::server::local_cache::served::ServedTrees::open
+    pub(super) fn open_served(
+        &self,
+        location: &str,
+    ) -> Result<Arc<crate::server::local_cache::served::Session>, String> {
+        let unknown = || format!("the tree at {location} is not served from the read path");
+        let served = Arc::clone(self.cache.served().ok_or_else(unknown)?);
+        let digest = served.tree_at(location).ok_or_else(unknown)?;
+        let opened = self.call(self.fetch_timeout, async move {
+            served.open(&digest).await.map_err(|why| why.to_string())
+        });
+        match opened {
+            Ok(opened) => opened,
+            Err(Missed::ReadOnly) => Err(FillError::ReadOnly.to_string()),
+            Err(Missed::Late) => Err(format!("no answer of its open in {:?}", self.fetch_timeout)),
+        }
+        .map_err(|why| format!("the session of the tree at {location} was not opened: {why}"))
+    }
+
     /// The runtime the cache's work runs on, which the reads of a served tree park on, and how
     /// long one of them waits (`fs.fetch_timeout`).
     #[cfg(target_os = "linux")]
@@ -158,10 +239,10 @@ impl InProcess {
     }
 
     /// The answer of `work`, run on the runtime as a task of its own once the cache is
-    /// read-write, waiting `wait` in all for the write role and for the answer. A `work` that
-    /// started goes on when its answer is not waited for; one that did not start never does. The
-    /// request watches the mode of the cache until its wait for the write role ends, not up to
-    /// its answer.
+    /// read-write, waiting `wait` in all for the write role and for the answer, past the wait for
+    /// a hand-over to this process ([`write_role`]). A `work` that started goes on when its answer
+    /// is not waited for; one that did not start never does. The request watches the mode of the
+    /// cache until its wait for the write role ends, not up to its answer.
     ///
     /// # Errors
     /// [`Missed::ReadOnly`] if the cache did not take the write role in `wait`; [`Missed::Late`]
@@ -172,14 +253,12 @@ impl InProcess {
         work: impl Future<Output = T> + Send + 'static,
     ) -> Result<T, Missed> {
         let mut modes = self.cache.watch_mode();
+        let cache = self.cache.clone();
         let (answer, answered) = sync_channel(1);
         // The task is dropped unrun on a runtime that is shutting down, and its end of the
         // channel with it.
         drop(self.runtime.spawn(async move {
-            let end = Instant::now() + wait;
-            let writable = modes.wait_for(|mode| *mode == Mode::ReadWrite);
-            // The borrow of the mode a wait ends with is let go here, before the work.
-            let writer = matches!(timeout_at(end, writable).await, Ok(Ok(_)));
+            let (writer, end) = write_role(&cache, &mut modes, wait).await;
             // And the receiver of the mode, so the request watches the mode only while it waits:
             // once its caller has the answer it is no watcher (`LocalCache::mode_watchers`).
             drop(modes);
@@ -214,12 +293,12 @@ impl InProcess {
         Ok(answer(&self.cache))
     }
 
-    /// Puts a blob in the cache by `fill`, answered by `until` where given.
-    fn fill(
+    /// Puts a blob in the cache by `fill`, answered by `until` where given; what `fill` gave.
+    fn fill<T: Send + 'static>(
         &self,
-        fill: impl Future<Output = Result<(), FillError>> + Send + 'static,
+        fill: impl Future<Output = Result<T, FillError>> + Send + 'static,
         until: Option<Until<'_>>,
-    ) -> Result<(), FillFailure> {
+    ) -> Result<T, FillFailure> {
         let (wait, late) = self.wait(until).map_err(|spent| spent.to_string())?;
         match self.call(wait, fill) {
             Ok(filled) => filled.map_err(|why| why.to_string()),
@@ -245,6 +324,20 @@ impl InProcess {
             async move { cache.fill_manifest(&sha256).await },
             Some(until),
         )
+    }
+
+    /// Puts the TSTR folder record `trees/<digest>` in the cache, checked against the digest,
+    /// answered by `until`; the path of its file.
+    ///
+    /// # Errors
+    /// As [`InProcess::fill_manifest`].
+    pub(super) fn fill_record(
+        &self,
+        digest: &TreeDigest,
+        until: Until<'_>,
+    ) -> Result<PathBuf, FillFailure> {
+        let (cache, digest) = (self.cache.clone(), *digest);
+        self.fill(async move { cache.fill_record(&digest).await }, Some(until))
     }
 
     /// Puts the new manifests of the tree whose root manifest is `root` in the cache, the cache
@@ -395,16 +488,34 @@ impl InProcess {
     /// Where the tree of the placement `id` is read from.
     ///
     /// # Errors
+    /// As [`InProcess::image_holding`].
+    #[cfg(test)]
+    pub(super) fn image(&self, id: &str) -> Result<PlacedTree, String> {
+        self.image_holding(id, || ()).map(|(placed, _)| placed)
+    }
+
+    /// Where the tree of the placement `id` is read from, and for a tree that is flattened (not an
+    /// image) what `hold` made before it was: the caller keeps it while it holds the flat tree, as
+    /// the core holds a permit of the reads of trees for the read of a tree that has no image
+    /// (`Core::read_tree`). An image is not flattened: `hold` is not called and none is given.
+    ///
+    /// # Errors
     /// `none` for a placement that is gone or a node with no tree store, `damaged`, `too large`,
     /// or the words of a refused id or of a cache that did not become read-write.
-    pub(super) fn image(&self, id: &str) -> Result<PlacedTree, String> {
+    pub(super) fn image_holding<H>(
+        &self,
+        id: &str,
+        hold: impl FnOnce() -> H,
+    ) -> Result<(PlacedTree, Option<H>), String> {
         let id = placement_id(id).ok_or_else(|| refused(&Refusal::Placement))?;
         self.writer()
             .map_err(|missed| unasked(&missed, AskError::TimedOut).to_string())?;
         let trees = self.trees.as_ref().ok_or("none")?;
-        match trees.mount_tree(&id) {
-            Ok(MountTree::Image { tree, paths }) => Ok(PlacedTree::Image { tree, paths }),
-            Ok(MountTree::Flat(flat)) => Ok(PlacedTree::Flat(flat)),
+        match trees.mount_tree_holding(&id, hold) {
+            Ok((MountTree::Image { tree, paths }, held)) => {
+                Ok((PlacedTree::Image { tree, paths }, held))
+            }
+            Ok((MountTree::Flat(flat), held)) => Ok((PlacedTree::Flat(flat), held)),
             Err(why) => Err(unread(&why).to_owned()),
         }
     }

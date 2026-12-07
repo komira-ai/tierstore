@@ -21,7 +21,7 @@ use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::engine::{PackSpec, WaitOutcome};
 use tierstore_fetch_api::entry::{Entry, EntryError, EvictStep};
 use tierstore_fetch_api::fake::FakeEngine;
-use tierstore_fetch_api::ids::{ByteRange, JobId};
+use tierstore_fetch_api::ids::{ByteRange, ClientId};
 
 use super::{BOOT, MIB, cell_bytes, open, pack, publish, run, scratch, store};
 use crate::inproc::{InProcEntry, MAX_ROUNDS, ReadError, ReadOutcome, read};
@@ -190,7 +190,7 @@ fn a_ready_read_makes_no_wait_and_touches_every_covered_group() {
         &clock,
         15 * MIB,
         2 * MIB as usize,
-        JobId(1),
+        ClientId(1),
     )
     .now_or_never()
     .unwrap()
@@ -200,7 +200,7 @@ fn a_ready_read_makes_no_wait_and_touches_every_covered_group() {
     assert_eq!((e.touch_epoch(0), e.touch_epoch(1)), (Some(7), Some(7)));
     assert_eq!(e.last_use(), 7_000);
     // An empty read touches nothing.
-    let none = read(&e, &engine, &pack_spec(), &clock, 0, 0, JobId(1))
+    let none = read(&e, &engine, &pack_spec(), &clock, 0, 0, ClientId(1))
         .now_or_never()
         .unwrap()
         .unwrap();
@@ -224,7 +224,7 @@ fn a_read_of_a_missing_cell_waits_for_it_and_reads_again_once_it_is_present() {
         &clock,
         0,
         2 * MIB as usize,
-        JobId(3),
+        ClientId(3),
     ));
     assert!((&mut reading).now_or_never().is_none(), "the read waits");
     assert_eq!(engine.parked(&pack("p")), 1);
@@ -236,7 +236,7 @@ fn a_read_of_a_missing_cell_waits_for_it_and_reads_again_once_it_is_present() {
                 offset: 0,
                 len: 2 * MIB
             },
-            JobId(3)
+            ClientId(3)
         )]
     );
     // The fill publishes the cell, then the engine answers the wait.
@@ -256,7 +256,7 @@ fn a_bad_cell_a_failed_wait_and_a_lost_fill_end_the_read_with_their_error() {
     let clock = ManualClock::new();
     let spec = pack_spec();
     let go = |offset: u64| {
-        read(&e, &engine, &spec, &clock, offset, 10, JobId(1))
+        read(&e, &engine, &spec, &clock, offset, 10, ClientId(1))
             .now_or_never()
             .unwrap()
     };
@@ -287,7 +287,7 @@ fn a_read_whose_cells_never_come_gives_up_after_the_last_round() {
     // An engine that answers ready while the cell stays absent.
     let engine = FakeEngine::new();
     let clock = ManualClock::new();
-    let err = read(&e, &engine, &pack_spec(), &clock, 0, 1, JobId(1))
+    let err = read(&e, &engine, &pack_spec(), &clock, 0, 1, ClientId(1))
         .now_or_never()
         .unwrap()
         .err()

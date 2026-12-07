@@ -28,7 +28,7 @@ use super::cache_handoff_tests::successor_readyz;
 use super::cli::{Addresses, Error};
 use super::combined_cli::serve_combined;
 use super::combined_cli_tests::Node as CombinedNode;
-use super::config::settings_from_text;
+use super::config::{PerRun, settings_from_text};
 use super::config_cache::CacheSettings;
 use super::config_combined::CombinedSettings;
 use super::local_cache::testing::{Rig, age, digest, pattern, tree, wait_until};
@@ -311,7 +311,7 @@ where
     (old, new)
 }
 
-/// What a build node over `upstream` and the real disk is run with.
+/// What a cache node over `upstream` and the real disk is run with.
 async fn run_cache_node(
     settings: &CacheSettings,
     upstream: &Arc<dyn Backend>,
@@ -325,21 +325,36 @@ async fn run_cache_node(
     serve_cache(settings, Arc::clone(upstream), disk, stopped, told).await
 }
 
-/// The settings of a build node over `node` with `slot`, that hands off over `socket`.
-fn cache_settings(node: &Node, socket: &Path, slot: u16) -> CacheSettings {
+/// What a node of these tests is run with: [`QUICK`], with a drain that no deadline cuts, so that a
+/// request the test holds keeps the node draining, and its lock held, until the test lets it go.
+const HELD: PerRun = PerRun {
+    drain_deadline: Some(Duration::from_secs(3600)),
+    ..QUICK
+};
+
+/// The settings of a cache node over `node` with `slot`, that hands off over `socket`, with
+/// `local` in its `[local_cache]`. A head the test holds half sent is not cut by the header
+/// timeout either.
+fn cache_settings(node: &Node, socket: &Path, slot: u16, local: &str) -> CacheSettings {
     let server = format!(
-        "handoff_socket = {:?}\nhandoff_wait = \"1h\"\nslot = {slot}",
+        "handoff_socket = {:?}\nhandoff_wait = \"1h\"\nheader_timeout = \"1h\"\nslot = {slot}",
         socket.display().to_string()
     );
-    settings_from_text(&node.text(&server, ""), QUICK)
+    settings_from_text(&node.text(&server, local), HELD)
         .unwrap()
         .into_cache()
         .unwrap()
 }
 
+/// The `[local_cache]` of an old instance whose directory a test lists while it runs: it neither
+/// ticks its lock (a tick writes the saved index once the index changed and the last write is 30 s
+/// old) nor runs an eviction pass (a pass writes the times of the objects used) while the test
+/// lasts. It writes the saved index once, as its hold ends.
+const QUIET: &str = "lock_interval = \"1h\"\npass_interval = \"1h\"";
+
 /// Fills the cache of the directory of `node` with `keys`, by reading them through a lone build
 /// node, and waits until that node has let the lock go.
-async fn warm_build_node(node: &Node, upstream: &Arc<dyn Backend>, keys: &[&str]) {
+async fn warm_cache_node(node: &Node, upstream: &Arc<dyn Backend>, keys: &[&str]) {
     let settings = node.settings("", "");
     let (told, bound) = oneshot::channel::<Addresses>();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -370,23 +385,29 @@ async fn free_lock(lock: &Path) {
     assert!(freed, "the lock was still held after the node exited");
 }
 
-/// Asserts (T12), for a build node over a warm cache directory, what the successor does to the
+/// Asserts (T12), for a cache node over a warm cache directory, what the successor does to the
 /// directory while the old instance holds its lock and has a fill in flight, and when it takes
-/// the lock. The old instance (slot 9411) has a fill of `cas/late` held at the upstream; the
-/// successor (slot 9412) takes the sockets and says `ready read-only`. Driven through the
-/// successor alone: a hit of an object the scan found, a miss, and a refused PUT, with the
-/// listing of the whole directory (names, sizes, modes, inodes and times, after the tree was
-/// stamped with an old time) the same after them, the old one's staged fill still there, and the upstream asked once for the miss and not
-/// for the hit and not at all to write. After the old one's fill is released and published, the
-/// listing is again the same across more reads through the successor, and the object the old one
-/// published after the scan is a miss for the successor (upstream asked, no hit counted). When
-/// the old instance has ended, `/readyz` says `ready read-write`, `.stage` is empty, the object
-/// the old one published is a hit and the upstream is not asked, the counters are the successor's
-/// own, and every sidecar has its data file and back. Catches: a successor that clears `.stage`,
-/// scans with deletes or stamps hits while the old one fills, one that never takes the lock, and
-/// one that keeps an index that cannot see what the old one published.
+/// the lock. The old instance (slot 9411) has a fill of `cas/late` held at the upstream, and a
+/// request of its own held half sent, which keeps it draining, and so holding the lock, until the
+/// test lets it go: a successor takes the lock at its first tick after the old one has exited,
+/// and only then sees what the old one published. The successor (slot 9412) takes the sockets
+/// and says `ready read-only`. Driven through the successor alone: a hit of an object its open
+/// found, a miss, and a refused PUT, with the listing of the whole directory (names, sizes,
+/// modes, inodes and times, after the tree was stamped with an old time) the same after them,
+/// the old one's staged fill still there, and the upstream asked once for the miss and not for
+/// the hit and not at all to write. After the old one's fill is released and published, the
+/// listing is again the same across more reads through the successor, which is still
+/// read-only, and the object the old one published after the successor's open is a miss for it
+/// (upstream asked once more, no hit counted). When the held request is let go, the old instance
+/// ends, its saved index holds the object it published, `/readyz` says `ready read-write`,
+/// `.stage` is empty, the object the old one published is a hit and the upstream is not asked,
+/// the counters are the successor's own, and every sidecar has its data file and back. Catches:
+/// a successor that clears `.stage`, scans with deletes or stamps hits while the old one fills,
+/// one that serves from the directory what the old one published while the old one still holds
+/// the lock, one that never takes the lock, and one that keeps an index that cannot see what the
+/// old one published.
 #[tokio::test]
-async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_old_one_exits() {
+async fn a_cache_node_successor_over_a_warm_directory_writes_nothing_until_the_old_one_exits() {
     let node = Node::new("tslock-build");
     let (_dir, socket) = control();
     let rig = Rig::new("tslock-build-upstream");
@@ -397,12 +418,12 @@ async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_o
     }
     let upstream = Arc::clone(&rig.upstream);
     let for_nodes: Arc<dyn Backend> = upstream.clone();
-    warm_build_node(&node, &for_nodes, &["cas/warm0", "cas/warm1"]).await;
+    warm_cache_node(&node, &for_nodes, &["cas/warm0", "cas/warm1"]).await;
     let root = node.cache_dir();
     assert_eq!(assert_no_stray_sidecars(&root), 2);
 
-    let first = cache_settings(&node, &socket, 9411);
-    let second = cache_settings(&node, &socket, 9412);
+    let first = cache_settings(&node, &socket, 9411, QUIET);
+    let second = cache_settings(&node, &socket, 9412, "");
     let tamper = Arc::clone(&rig.tamper);
     let work = |mut pair: Pair| {
         let (upstream, tamper, root, body) = (
@@ -428,6 +449,15 @@ async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_o
             })
             .await;
             assert_eq!(upstream.calls_on(Op::Get, "cas/late"), 1);
+            // A request of the old instance, half sent, keeps its drain going, and so its lock
+            // held, past the end of its fill, until the test lets it go.
+            let keep = Hold::new();
+            let to_old_kept = pin_holding(shared, 9411, Some(keep.clone())).await;
+            let kept = {
+                let at = to_old_kept.at;
+                tokio::spawn(async move { probe(at, "/healthz").await })
+            };
+            keep.arrived.acquire().await.unwrap().forget();
 
             pair.go.send(()).unwrap();
             let taken = (&mut pair.new_bound).await.unwrap();
@@ -451,7 +481,7 @@ async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_o
             let store = client(new);
             let key = ObjectKey::new("cas/put").unwrap();
             let put = store.put_new(&key, Bytes::from_static(b"x"), None).await;
-            assert!(put.is_err(), "a build node takes no PUT");
+            assert!(put.is_err(), "a cache node takes no PUT");
             assert_eq!(upstream.calls(Op::Put), 0);
             assert_eq!(tree(&root), before, "the successor wrote to the directory");
             assert_eq!(staged(&root), held);
@@ -471,17 +501,11 @@ async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_o
                 data.exists() && sidecar.exists() && staged(&root).is_empty()
             })
             .await;
-            // Its writes ended with the fill: it writes its saved index for the successor then,
-            // once, and the index holds the object it published.
-            let hex = data.file_name().unwrap().to_str().unwrap().to_owned();
-            wait_until("the old instance wrote its saved index", || {
-                std::fs::read_to_string(root.join("index")).is_ok_and(|text| text.contains(&hex))
-            })
-            .await;
             age(&root);
             let published = tree(&root);
 
-            // The successor's index was scanned before, so what the old one published is a miss.
+            // The old instance still holds the lock (its held request keeps it draining): the
+            // successor's index is the one of its open, so what the old one published is a miss.
             let gets = upstream.calls_on(Op::Get, "cas/late");
             assert_eq!(read(new, "cas/late").await, body);
             assert_eq!(upstream.calls_on(Op::Get, "cas/late"), gets + 1);
@@ -495,9 +519,17 @@ async fn a_build_node_successor_over_a_warm_directory_writes_nothing_until_the_o
             let (status, text) = probe(new, "/readyz").await;
             assert_eq!((status, text.as_str()), (200, "ready read-only"));
 
-            // The old instance ends when the connections it drains are closed.
+            // The old instance ends when the request it holds is answered and the connections
+            // it drains are closed. It wrote its saved index as its hold ended, before it
+            // returned, and the index holds the object it published; nothing removes the file.
+            keep.release.add_permits(1);
+            assert_eq!(kept.await.unwrap().0, 200);
+            drop(to_old_kept);
             drop(to_old);
             (&mut pair.old_ended).await.unwrap();
+            let hex = data.file_name().unwrap().to_str().unwrap().to_owned();
+            let index = std::fs::read_to_string(root.join("index")).unwrap();
+            assert!(index.contains(&hex), "the saved index: {index}");
             becomes_read_write(shared).await;
             drop(to_new);
             assert!(staged(&root).is_empty(), "{:?}", staged(&root));
@@ -534,13 +566,22 @@ async fn run_combined_node(
     serve_combined(&settings, disk, stopped, told).await
 }
 
-/// The settings of a storage node over `node` with `slot`, that hands off over `socket`.
-fn combined_settings(node: &CombinedNode, socket: &Path, slot: u16) -> CombinedSettings {
+/// The settings of a storage node over `node` with `slot`, that hands off over `socket`, with
+/// `local` in its `[local_cache]`, run as [`HELD`]. A head the test holds half sent is not cut by
+/// the header timeout either.
+fn combined_settings(
+    node: &CombinedNode,
+    socket: &Path,
+    slot: u16,
+    local: &str,
+) -> CombinedSettings {
     let server = format!(
-        "handoff_socket = {:?}\nslot = {slot}",
+        "handoff_socket = {:?}\nheader_timeout = \"1h\"\nslot = {slot}",
         socket.display().to_string()
     );
-    settings_from_text(&node.text_with(&server, "", ""), QUICK)
+    let text = node.text_with(&server, "", "");
+    let text = text.replace("[local_cache]\n", &format!("[local_cache]\n{local}\n"));
+    settings_from_text(&text, HELD)
         .unwrap()
         .into_combined()
         .unwrap()
@@ -549,7 +590,7 @@ fn combined_settings(node: &CombinedNode, socket: &Path, slot: u16) -> CombinedS
 /// Fills the cache of the directory of `node` with `keys`, by reading them through a lone
 /// storage node, and waits until that node has let the lock go.
 async fn warm_storage_node(node: &CombinedNode, socket: &Path, keys: &[&str]) {
-    let settings = combined_settings(node, socket, 9420);
+    let settings = combined_settings(node, socket, 9420, "");
     let (told, bound) = oneshot::channel::<Addresses>();
     let (stop, stopped) = oneshot::channel::<()>();
     let told: Box<dyn FnOnce(Addresses) + Send> = Box::new(move |at| drop(told.send(at)));
@@ -568,17 +609,22 @@ async fn warm_storage_node(node: &CombinedNode, socket: &Path, keys: &[&str]) {
 
 /// Asserts (T12), for a storage node with a local cache over a warm cache directory and dir
 /// tiers, what the successor does to the directory while the old instance holds its lock. The
-/// old instance (slot 9421) has a fill of the kind its drain leaves in `.stage/`; the successor
-/// (slot 9422) takes the sockets and says `ready read-only`. Driven through the successor alone:
-/// a hit, a miss and a PUT, with the listing of the whole directory the same after them and the
-/// staged file still there, and the PUT in the hot tier. After the old instance has filled and
-/// published an object (read through it on a connection of its own, and its own staged name
-/// gone, which is the last thing a fill does to the directory), the listing is the same
-/// across more reads through the successor, and that object is a miss for it (no hit counted).
-/// When the old instance has ended, `/readyz` says `ready read-write`, `.stage` is empty, the
-/// object the old one published is a hit, and every sidecar has its data file and back. Catches:
-/// a successor that clears `.stage`, scans with deletes or stamps hits while the old one fills, a
-/// write-through that reaches the old one's directory, and one that never takes the lock.
+/// old instance (slot 9421) has a fill of the kind its drain leaves in `.stage/`, and a request
+/// of its own held half sent, which keeps it draining, and so holding the lock, until the test
+/// lets it go: a successor takes the lock at its first tick after the old one has exited, and
+/// only then sees what the old one published. The successor (slot 9422) takes the sockets and
+/// says `ready read-only`. Driven through the successor alone: a hit, a miss and a PUT, with the
+/// listing of the whole directory the same after them and the staged file still there, and the
+/// PUT in the hot tier. After the old instance has filled and published an object (read through
+/// it on a connection of its own, and its own staged name gone, which is the last thing a fill
+/// does to the directory), the listing is the same across more reads through the successor,
+/// which is still read-only, and that object is a miss for it (no hit counted). When the held
+/// request is let go, the old instance ends, its saved index holds the object it published,
+/// `/readyz` says `ready read-write`, `.stage` is empty, the object the old one published is a
+/// hit, and every sidecar has its data file and back. Catches: a successor that clears `.stage`,
+/// scans with deletes or stamps hits while the old one fills, one that serves from the directory
+/// what the old one published while the old one still holds the lock, a write-through that
+/// reaches the old one's directory, and one that never takes the lock.
 #[tokio::test]
 async fn a_storage_node_successor_over_a_warm_directory_writes_nothing_until_the_old_one_exits() {
     let node = CombinedNode::new("tslock-combined");
@@ -593,8 +639,8 @@ async fn a_storage_node_successor_over_a_warm_directory_writes_nothing_until_the
     let root = node.cache_dir();
     assert_eq!(assert_no_stray_sidecars(&root), 2);
 
-    let first = combined_settings(&node, &socket, 9421);
-    let second = combined_settings(&node, &socket, 9422);
+    let first = combined_settings(&node, &socket, 9421, QUIET);
+    let second = combined_settings(&node, &socket, 9422, "");
     let work = |mut pair: Pair| {
         let (root, body, hot) = (root.clone(), body.clone(), node.hot());
         async move {
@@ -610,6 +656,15 @@ async fn a_storage_node_successor_over_a_warm_directory_writes_nothing_until_the
                 tokio::spawn(async move { read(at, "cas/late").await })
             };
             let _ = hold.arrived.acquire().await.unwrap();
+            // A request of the old instance, half sent, keeps its drain going, and so its lock
+            // held, past the end of its fill, until the test lets it go.
+            let keep = Hold::new();
+            let to_old_kept = pin_holding(shared, 9421, Some(keep.clone())).await;
+            let kept = {
+                let at = to_old_kept.at;
+                tokio::spawn(async move { probe(at, "/healthz").await })
+            };
+            keep.arrived.acquire().await.unwrap().forget();
             // What an unfinished fill of the old instance leaves in the directory.
             std::fs::write(root.join(".stage").join("0000000000000009"), b"a fill").unwrap();
 
@@ -649,15 +704,10 @@ async fn a_storage_node_successor_over_a_warm_directory_writes_nothing_until_the
                 data.exists() && staged(&root) == ["0000000000000009"]
             })
             .await;
-            // Its writes ended with the fill: it writes its saved index for the successor then,
-            // once, and the index holds the object it published.
-            let hex = data.file_name().unwrap().to_str().unwrap().to_owned();
-            wait_until("the old instance wrote its saved index", || {
-                std::fs::read_to_string(root.join("index")).is_ok_and(|text| text.contains(&hex))
-            })
-            .await;
             age(&root);
             let published = tree(&root);
+            // The old instance still holds the lock (its held request keeps it draining): the
+            // successor's index is the one of its open, so what the old one published is a miss.
             assert_eq!(read(new, "cas/late").await, body);
             assert_eq!(read(new, "cas/warm1").await, body);
             assert_eq!(counts(new).await, (2, 2, 0));
@@ -669,8 +719,17 @@ async fn a_storage_node_successor_over_a_warm_directory_writes_nothing_until_the
             let (status, text) = probe(new, "/readyz").await;
             assert_eq!((status, text.as_str()), (200, "ready read-only"));
 
+            // The old instance ends when the request it holds is answered and the connections
+            // it drains are closed. It wrote its saved index as its hold ended, before it
+            // returned, and the index holds the object it published; nothing removes the file.
+            keep.release.add_permits(1);
+            assert_eq!(kept.await.unwrap().0, 200);
+            drop(to_old_kept);
             drop(to_old);
             (&mut pair.old_ended).await.unwrap();
+            let hex = data.file_name().unwrap().to_str().unwrap().to_owned();
+            let index = std::fs::read_to_string(root.join("index")).unwrap();
+            assert!(index.contains(&hex), "the saved index: {index}");
             becomes_read_write(shared).await;
             drop(to_new);
             assert!(staged(&root).is_empty(), "{:?}", staged(&root));

@@ -16,7 +16,9 @@
 //!   a lost fill also marks the whole tree lost, so that every later read of it answers
 //!   `NFS3ERR_IO` and the sources that hold it are failed (`tree-lost`). LOOKUP, GETATTR, ACCESS,
 //!   READLINK and READDIR of such a tree answer from the placed tree, the version 2 projection of
-//!   the same L2 list, lost or not.
+//!   the same L2 list, lost or not. The READ of a file of such a tree whose session is not open
+//!   yet (a tree placed before a hand-over) opens it first, on a blocking thread, and is answered
+//!   `NFS3ERR_IO` if it cannot be opened.
 //! - **Any other file**: from the cache file of its blob, which the core fills on the first read;
 //!   the open cache files are kept in a sharded cache.
 //!
@@ -53,6 +55,8 @@ use super::handle;
 use crate::server::local_cache::opens::requests::RequestKind;
 #[cfg(any(target_os = "macos", test))]
 use crate::server::local_cache::served::Session;
+#[cfg(any(target_os = "macos", test))]
+use crate::server::treefs::core::Found;
 use crate::server::treefs::core::{Attr, Core, Errno, FIXED_MTIME, FileBytes, Kind, Looked};
 use crate::server::treefs::{ino, locked};
 
@@ -103,6 +107,7 @@ fn status(errno: Errno) -> nfsstat3 {
         Errno::IsDir => nfsstat3::NFS3ERR_ISDIR,
         Errno::Inval => nfsstat3::NFS3ERR_INVAL,
         Errno::Io => nfsstat3::NFS3ERR_IO,
+        Errno::Stale => nfsstat3::NFS3ERR_STALE,
         #[cfg(any(target_os = "linux", test))]
         Errno::RoFs => nfsstat3::NFS3ERR_ROFS,
     }
@@ -264,11 +269,29 @@ impl TreeNfs {
     /// a path is among the placements (`core/placed.rs`), so it runs on a blocking thread of the
     /// wait lane (`blocking.rs`), as a fill for a read does, and holds up no other request.
     async fn looked(&self, dirid: fileid3, name: &str) -> Result<Looked, Errno> {
-        if !namespace(dirid) {
+        // A lookup in a directory of a tree read lazily may fill folder records.
+        if !namespace(dirid) && !self.core.reads_lazily(dirid) {
             return self.core.lookup(dirid, name);
         }
         let (core, name) = (Arc::clone(&self.core), name.to_owned());
         crate::blocking::wait(move || core.lookup(dirid, &name))
+            .await
+            .unwrap_or(Err(Errno::Io))
+    }
+
+    /// What `call` of the core answers for `id`: on a blocking thread of the wait lane if `id` is
+    /// of a tree read lazily, whose stats and listings may fill folder records (`core/lazy.rs`),
+    /// and here for any other inode.
+    async fn lazily<T: Send + 'static>(
+        &self,
+        id: fileid3,
+        call: impl FnOnce(&Core) -> Result<T, Errno> + Send + 'static,
+    ) -> Result<T, Errno> {
+        if !self.core.reads_lazily(id) {
+            return call(&self.core);
+        }
+        let core = Arc::clone(&self.core);
+        crate::blocking::wait(move || call(&core))
             .await
             .unwrap_or(Err(Errno::Io))
     }
@@ -314,7 +337,7 @@ impl TreeNfs {
             return Ok((Vec::new(), offset >= attr.size));
         }
         #[cfg(any(target_os = "macos", test))]
-        if let Some((session, node)) = self.core.served_file(id) {
+        if let Some((session, node)) = self.served(id).await? {
             return self
                 .read_served(id, (&session, node), offset, wanted, attr.size)
                 .await;
@@ -326,6 +349,27 @@ impl TreeNfs {
             .map_err(|error| status(self.core.unreadable(id, offset, &error.to_string())))?;
         let end = offset + data.len() as u64 >= attr.size;
         Ok((data, end))
+    }
+
+    /// The session and the index of the file `id` if its tree is served from the read path: a
+    /// session not open yet is opened on a blocking thread of the wait lane (`blocking.rs`,
+    /// `Core::served_file`), as a fill is.
+    ///
+    /// # Errors
+    /// `NFS3ERR_IO` when the session could not be opened.
+    #[cfg(any(target_os = "macos", test))]
+    async fn served(&self, id: fileid3) -> Result<Option<(Arc<Session>, NodeIndex)>, nfsstat3> {
+        match self.core.served_file_now(id) {
+            Found::Open(served) => Ok(Some(served)),
+            Found::Unopened => {
+                let core = Arc::clone(&self.core);
+                crate::blocking::wait(move || core.served_file(id))
+                    .await
+                    .unwrap_or(Err(Errno::Io))
+                    .map_err(status)
+            }
+            Found::Not => Ok(None),
+        }
     }
 
     /// The answer to READ of `wanted` bytes at `offset` of the file `id` of `size` bytes, the file
@@ -450,12 +494,14 @@ impl NFSFileSystem for TreeNfs {
     }
 
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
-        self.timed(RequestKind::Getattr, || {
-            self.core
-                .getattr(id)
-                .map(|entry| fattr(&entry.attr))
-                .map_err(handled)
-        })
+        let arrival = self.core.request_begins();
+        let got = self
+            .lazily(id, move |core| core.getattr(id))
+            .await
+            .map(|entry| fattr(&entry.attr))
+            .map_err(handled);
+        self.core.request_ends(arrival, RequestKind::Getattr);
+        got
     }
 
     async fn setattr(&self, _id: fileid3, _setattr: sattr3) -> Result<fattr3, nfsstat3> {
@@ -522,28 +568,15 @@ impl NFSFileSystem for TreeNfs {
         start_after: fileid3,
         max_entries: usize,
     ) -> Result<ReadDirResult, nfsstat3> {
-        self.timed(
-            RequestKind::Readdir,
-            || -> Result<ReadDirResult, nfsstat3> {
-                let mut entries = Vec::new();
-                let mut end = true;
-                self.core
-                    .readdir_after(dirid, start_after, &mut |item| {
-                        if entries.len() >= page_len(max_entries) {
-                            end = false;
-                            return false;
-                        }
-                        entries.push(DirEntry {
-                            fileid: item.entry.attr.ino,
-                            name: item.name.into_bytes().into(),
-                            attr: fattr(&item.entry.attr),
-                        });
-                        true
-                    })
-                    .map_err(handled)?;
-                Ok(ReadDirResult { entries, end })
-            },
-        )
+        let arrival = self.core.request_begins();
+        let listed = self
+            .lazily(dirid, move |core| {
+                listing(core, dirid, start_after, max_entries)
+            })
+            .await
+            .map_err(handled);
+        self.core.request_ends(arrival, RequestKind::Readdir);
+        listed
     }
 
     async fn symlink(
@@ -605,6 +638,31 @@ impl NFSFileSystem for TreeNfs {
     }
 }
 
+/// The entries of the directory `dirid` after the one numbered `start_after`, a page of at most
+/// `max_entries` of them, and whether it is the last.
+fn listing(
+    core: &Core,
+    dirid: fileid3,
+    start_after: fileid3,
+    max_entries: usize,
+) -> Result<ReadDirResult, Errno> {
+    let mut entries = Vec::new();
+    let mut end = true;
+    core.readdir_after(dirid, start_after, &mut |item| {
+        if entries.len() >= page_len(max_entries) {
+            end = false;
+            return false;
+        }
+        entries.push(DirEntry {
+            fileid: item.entry.attr.ino,
+            name: item.name.into_bytes().into(),
+            attr: fattr(&item.entry.attr),
+        });
+        true
+    })?;
+    Ok(ReadDirResult { entries, end })
+}
+
 /// Whether `id` is a directory of the namespace: the mount's root, `trees/`, or a directory above
 /// the fs locations of the placements.
 fn namespace(id: fileid3) -> bool {
@@ -614,6 +672,10 @@ fn namespace(id: fileid3) -> bool {
 #[cfg(test)]
 #[path = "engine_read_tests.rs"]
 mod engine_read_tests;
+
+#[cfg(test)]
+#[path = "lazy_tests.rs"]
+mod lazy_tests;
 
 #[cfg(test)]
 #[path = "fs_tests.rs"]

@@ -27,6 +27,10 @@ fn every_command_is_read_with_its_words() {
     assert_eq!(parse("fail 400"), Ok(failing(400, "")));
     assert_eq!(parse("fail 599"), Ok(failing(599, "")));
     assert_eq!(parse("stats"), Ok(Command::Stats));
+    assert_eq!(
+        parse("seen cas/l/ab"),
+        Ok(Command::Seen("cas/l/ab".to_owned()))
+    );
     assert_eq!(parse("stop"), Ok(Command::Stop));
 }
 
@@ -58,6 +62,8 @@ fn a_line_that_is_no_command_is_refused_with_its_reason() {
         Err("\"b\" after the command".to_owned())
     );
     assert_eq!(parse("stats x"), Err("\"x\" after the command".to_owned()));
+    assert_eq!(parse("seen"), Err("seen needs a key".to_owned()));
+    assert_eq!(parse("seen a b"), Err("\"b\" after the command".to_owned()));
 }
 
 /// Asserts that the counts of `stats` are by the method of each request line, a method of none of
@@ -83,4 +89,25 @@ fn the_requests_are_counted_by_method() {
         counts(&[]),
         " requests_get=0 requests_head=0 requests_put=0 requests_post=0 requests_delete=0 requests_other=0"
     );
+}
+
+/// Asserts that `seen` counts the requests of any method and any bucket whose path is the key's,
+/// with or without a query, and none whose path is another key's, a key the asked one begins
+/// with, a listing of the bucket, or a line that names no path.
+#[test]
+fn the_requests_of_a_key_are_those_that_name_it() {
+    let lines: Vec<String> = [
+        "GET /cas/cas/l/ab?",
+        "HEAD /build-cas/cas/l/ab",
+        "GET /build-cas/cas/l/abc?",
+        "GET /build-cas/cas/l?",
+        "GET /build-cas?list-type=2&prefix=cas/l/ab",
+        "GET",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    assert_eq!(seen(&lines, "cas/l/ab"), 2);
+    assert_eq!(seen(&lines, "cas/l/abc"), 1);
+    assert_eq!(seen(&lines, "cas/l/none"), 0);
+    assert_eq!(seen(&[], "cas/l/ab"), 0);
 }

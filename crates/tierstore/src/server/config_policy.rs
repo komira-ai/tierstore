@@ -3,6 +3,9 @@
 use serde::Deserialize;
 
 use super::config::{ConfigError, invalid};
+use super::config_units::Dur;
+use super::ops::ack::AckLevel;
+use super::ops::ack::config_ack::check_policy_levels;
 use crate::journal::RESERVED_PREFIXES;
 
 /// `[[policy]]`: what is done with the keys under a prefix.
@@ -10,13 +13,31 @@ use crate::journal::RESERVED_PREFIXES;
 pub(super) struct Policy {
     /// The keys it is about: empty for all the rest, or ending in `/`.
     pub prefix: String,
-    /// Whether to keep the keys under the prefix in the local cache. Only a build node has one.
+    /// Whether to keep the keys under the prefix in the local cache. Only a cache node has one.
     #[serde(default)]
     pub cache: bool,
+    /// How old a hit of a key under the prefix may be before it is checked against the upstream
+    /// with one HEAD (`0s`: every hit); left out, `local_cache.revalidate_after` decides. Only a
+    /// `cache = true` policy has one, and an object named by its hash is never checked.
+    #[serde(default)]
+    pub revalidate_after: Option<Dur>,
+    /// The level of acknowledgement of the writes under the prefix, a floor (see `config_ack`):
+    /// none, a write's answer is what it was before levels.
+    #[serde(default)]
+    pub ack: Option<AckLevel>,
+    /// Who writes the keys under the prefix: `"node"`, this node alone, which opens the prefix to
+    /// write-behind; none, any node.
+    #[serde(default)]
+    pub writers: Option<String>,
+    /// The order group of the policy: none, its own.
+    #[serde(default)]
+    pub order: Option<String>,
 }
 
-/// Refuses the policies that are duplicates, overlap or name a reserved prefix, and those that
-/// ask for a cache when the shape has none (`caching` says whether it has).
+/// Refuses the policies that are duplicates, overlap or name a reserved prefix, those that ask for
+/// a cache when the shape has none (`caching` says whether it has), a `revalidate_after` on a
+/// policy that keeps nothing, and those whose levels of acknowledgement the table of legal
+/// combinations refuses (`check_policy_levels`).
 pub(super) fn check_policies(policies: &[Policy], caching: bool) -> Result<(), ConfigError> {
     for (at, policy) in policies.iter().enumerate() {
         let key = format!("policy[{at}]");
@@ -38,6 +59,12 @@ pub(super) fn check_policies(policies: &[Policy], caching: bool) -> Result<(), C
             let why = "a node without [local_cache] keeps no cache: give it [local_cache]";
             return Err(invalid(&format!("{key}.cache"), why));
         }
+        if policy.revalidate_after.is_some() && !policy.cache {
+            let why = "a policy without cache = true keeps nothing to check: give it cache = true \
+                       or leave out revalidate_after";
+            return Err(invalid(&format!("{key}.revalidate_after"), why));
+        }
+        check_policy_levels(policy, &key, caching)?;
         for (before, other) in policies.iter().enumerate().take(at) {
             let (theirs, ours) = (other.prefix.as_str(), prefix);
             if theirs == ours {
@@ -63,3 +90,7 @@ pub(super) fn require_keeping(policies: &[Policy]) -> Result<(), ConfigError> {
     let why = "no policy has cache = true, so nothing would be kept";
     Err(invalid("policy", why))
 }
+
+#[cfg(test)]
+#[path = "config_policy_tests.rs"]
+mod tests;

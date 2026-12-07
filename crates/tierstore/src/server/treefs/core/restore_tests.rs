@@ -253,3 +253,23 @@ fn a_restore_that_begins_under_a_hold_numbers_no_tree() {
     expected.sort();
     assert_eq!(listed, expected);
 }
+
+/// Asserts that a restore with more pairs than the most attachments attaches the first ones and
+/// keeps the others in the attachments file, not served: the file still has every pair, and the
+/// listing has only those attached.
+#[test]
+fn a_restore_past_the_most_attachments_keeps_the_rest_in_the_file_unserved() {
+    let (rig, roots) = many("tfs-restore-most", 4);
+    rig.core.state().attachments.set_most(2);
+    rig.core.restore(saved(&roots), 2);
+    let listed: Vec<String> = rig
+        .core
+        .attachments()
+        .into_iter()
+        .map(|(_, run)| run)
+        .collect();
+    assert_eq!(listed, ["run-0", "run-1"]);
+    let text = std::fs::read_to_string(rig.runtime.join("attachments")).unwrap();
+    assert_eq!(text.lines().count(), 4);
+    assert_eq!(rig.core.state().attachments.runs().len(), 4);
+}

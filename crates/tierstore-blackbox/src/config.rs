@@ -1,4 +1,4 @@
-//! The node file the rig starts the node with: the farm's shape, a build node (a local cache over
+//! The node file the rig starts the node with: the farm's shape, a cache node (a local cache over
 //! an S3 upstream) that serves the mount provider and, but in the case of a node without it, the
 //! `fs` mount, with the rig's own paths, its
 //! own user and group, and none of the farm's names, addresses or keys. The upstream is
@@ -62,7 +62,8 @@ pub(crate) struct Node {
     pub upstream: String,
     /// `trees.max_placements`, when the case sets it; the node's default otherwise.
     pub max_placements: Option<u32>,
-    /// `local_cache.write_through = true`: the node takes PUTs and sends them upstream; a bench's.
+    /// `local_cache.write_through = true`: the node takes PUTs and sends them upstream; a bench's,
+    /// and a test's that writes through the node's S3 front.
     pub write_through: bool,
     /// `local_cache.max_concurrent_fills`, when the case sets it; the node's default otherwise.
     pub max_concurrent_fills: Option<u32>,
@@ -109,7 +110,8 @@ owner        = "{uid}:{gid}"
         )
     }
 
-    /// The lines of `[local_cache]` a bench adds, each with its newline: none for a case's node.
+    /// The lines of `[local_cache]` a bench or a test adds, each with its newline: none for a case's
+    /// node.
     fn cache_tuning(&self) -> String {
         let lines = [
             self.write_through
@@ -137,7 +139,7 @@ owner        = "{uid}:{gid}"
     pub(crate) fn text(&self, paths: &Paths) -> String {
         let dir = paths.dir.display();
         let mut text = format!(
-            r#"# The node file of tierstore's black-box test: a build node of the farm's shape.
+            r#"# The node file of tierstore's black-box test: a cache node of the farm's shape.
 [[interface]]
 type   = "s3"
 params = {{ addresses = ["127.0.0.1:{port}"] }}

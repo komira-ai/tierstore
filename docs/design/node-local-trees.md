@@ -1,6 +1,6 @@
 # Node-local trees: one create call, one tree, every interface
 
-Status: **partly built; the create-tree gRPC API is not planned (owner decision, 2026-11-27).** The tree store and the mount provider path are built and stay; the create call, its checks, its prefetch and `tree show` will not be built. komira-ai/tierstore#326, komira-ai/tierstore#516 to komira-ai/tierstore#519 and komira-ai/tierstore#521 are closed as not planned, and komira-ai/tierstore#520 is rescoped to the previous-release read test of the cache directory. Main builds the tree record and its digest (komira-ai/tierstore#321), the cache entries by extents (komira-ai/tierstore#325), the tree store (komira-ai/tierstore#328), the S3 reader of placements (komira-ai/tierstore#332), the `tierstore fs` reader (komira-ai/tierstore#334, komira-ai/tierstore#574) and the version 2 tree list served as the tree (komira-ai/tierstore#342, komira-ai/tierstore#476, komira-ai/tierstore#581). The trees gRPC front (komira-ai/tierstore#330), which was never connected to the tree store, and the `hydrate` and `release` calls it was to replace (section 8.2) were removed by komira-ai/tierstore#590: a file with a `trees` interface is refused at load. The build frontend change and the measurements (tasks 6 and 7) are not in this repository. Nothing here depends on a storage tier of its own or on other nodes: the owner decided on 2026-11-26 that tierstore gets no storage tier, and a tree is state of one node's cache. Terms in bold are those of the glossary of [tierstore-design.md](tierstore-design.md) (section 17). The sections below were written as a proposal; where they say "today", they describe `main` before the tree store.
+Status: **partly built; the create-tree gRPC API is not planned (owner decision, 2026-11-27).** The tree store and the mount provider path are built and stay; the create call, its checks, its prefetch and `tree show` will not be built. komira-ai/tierstore#326, komira-ai/tierstore#516 to komira-ai/tierstore#519 and komira-ai/tierstore#521 are closed as not planned, and komira-ai/tierstore#520 is rescoped to the previous-release read test of the cache directory. Main builds the tree record and its digest (komira-ai/tierstore#321), the cache entries by extents (komira-ai/tierstore#325), the tree store (komira-ai/tierstore#328), the S3 reader of placements (komira-ai/tierstore#332), the `tierstore fs` reader (komira-ai/tierstore#334, komira-ai/tierstore#574), the version 2 tree list served as the tree (komira-ai/tierstore#342, komira-ai/tierstore#476, komira-ai/tierstore#581), the lazy reader of a tree of folder records (komira-ai/tierstore#712) and its read-only mount at `trees/<digest>`, which fetches one record per directory looked into and a file's bytes from `cas/l/<sha256>` on its first open (pack-only files are not readable there; the write layer above it is a later task). The trees gRPC front (komira-ai/tierstore#330), which was never connected to the tree store, and the `hydrate` and `release` calls it was to replace (section 8.2) were removed by komira-ai/tierstore#590: a file with a `trees` interface is refused at load. The build frontend change and the measurements (tasks 6 and 7) are not in this repository. Nothing here depends on a storage tier of its own or on other nodes: the owner decided on 2026-11-26 that tierstore gets no storage tier, and a tree is state of one node's cache. Terms in bold are those of the glossary of [tierstore-design.md](tierstore-design.md) (section 17). The sections below were written as a proposal; where they say "today", they describe `main` before the tree store.
 
 **The owner's answers (2026-11-15), now part of the design.** Q1: a tree file is a span of the cached pack; nothing is copied out of a cached pack. Q2: no reserved prefix and no reserved endpoint name; the create call states where the tree appears (a bucket and key prefix for S3, a path under the mount for fs), and a read of a key first checks whether the key falls under a tree's location on this node. Q8: the build frontend output object is a ZIP whose members are entries `{key, offset, size, sha256}`. Q3 to Q7 were answered later the same day: all of Q1 to Q8 are decided (section 16); only Q9, the issue number, is open.
 
@@ -335,7 +335,7 @@ sequenceDiagram
     participant F as tierstore fs
     participant J as jobscheduler
     K->>N: POST /build-cas?tree {entries, at, prefetch: wait}
-    N->>C: validate, build nodes, digest T, check locations
+    N->>C: validate, cache nodes, digest T, check locations
     C->>U: ranged GETs per pack (deduped, coalesced, bounded)
     U-->>C: bytes (written into the pack entry, member spans hashed as they pass)
     C->>C: write record and placement, pin packs
@@ -368,7 +368,7 @@ Nothing existing is renamed, removed or re-meant; the new format is a new record
 
 ## 9. Configuration
 
-A `[trees]` table of the node's file (a build node; a node with no `[local_cache]` answers `501 TreesNotAvailable`, as `hydrate` does). Every key has a default; none is required.
+A `[trees]` table of the node's file (a cache node; a node with no `[local_cache]` answers `501 TreesNotAvailable`, as `hydrate` does). Every key has a default; none is required.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -400,7 +400,7 @@ Nothing below was measured; the shape is inferred from the work of 5.2, and the 
 
 | Case | Cost of a create | Job start |
 |---|---|---|
-| Warm: every blob and every child tree present | one request (the listing, about 45 bytes plus name per file entry, inferred: 100,000 files is about 7 MB) + validate and build nodes (CPU, one pass) + write the records + pin (no store request at all) | none beyond the create |
+| Warm: every blob and every child tree present | one request (the listing, about 45 bytes plus name per file entry, inferred: 100,000 files is about 7 MB) + validate and cache nodes (CPU, one pass) + write the records + pin (no store request at all) | none beyond the create |
 | Cold: missing bytes B in R merged ranges | request + `R / fill_concurrency` rounds of the store's service time (service time per request, not round trip, dominates) + `B / min(link, fill_rate)` + hash and write in the same pass + record | none beyond the create |
 | A job with no create (fallback, old convention) | none | lookups and span fills at the job's first opens, lazily, as today |
 

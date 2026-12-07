@@ -1,5 +1,5 @@
 //! The two hand-off keys of `[server]`: what a file without them makes, their defaults, the values
-//! they refuse at start, and the build node and the storage node with `[local_cache]`, which read
+//! they refuse at start, and the cache node and the storage node with `[local_cache]`, which read
 //! them as a storage node does.
 
 use std::path::PathBuf;
@@ -153,8 +153,8 @@ fn a_socket_that_is_the_lock_file_is_refused() {
     assert!(handoff_of(&beside).is_some());
 }
 
-/// The least a build node's file can say, with `server` as more lines of `[server]`.
-fn build_node(server: &str) -> String {
+/// The least a cache node's file can say, with `server` as more lines of `[server]`.
+fn cache_node(server: &str) -> String {
     format!(
         "[[interface]]\ntype = \"s3\"\nparams = {{ addresses = [\"127.0.0.1:0\"] }}\n\n\
          [server]\nproxy_id = \"c1\"\nbucket = \"tier-bucket\"\naccess_key_file = \"key\"\n{server}\n\n\
@@ -163,9 +163,9 @@ fn build_node(server: &str) -> String {
     )
 }
 
-/// A build node's file with the cache at `path` and `server` as more lines of `[server]`.
-fn build_node_at(path: &str, server: &str) -> String {
-    build_node(server).replacen("path = \"/c\"", &format!("path = \"{path}\""), 1)
+/// A cache node's file with the cache at `path` and `server` as more lines of `[server]`.
+fn cache_node_at(path: &str, server: &str) -> String {
+    cache_node(server).replacen("path = \"/c\"", &format!("path = \"{path}\""), 1)
 }
 
 /// A storage node's file with `[local_cache]` at `path` and `server` as more lines of `[server]`.
@@ -176,12 +176,12 @@ fn combined_at(path: &str, server: &str) -> String {
     )
 }
 
-/// The hand-off a build node's file `text` makes.
+/// The hand-off a cache node's file `text` makes.
 fn cache_handoff(text: &str) -> Option<Handoff> {
     settings_from_text(text, DEFAULTS)
         .unwrap()
         .into_cache()
-        .expect("a build node")
+        .expect("a cache node")
         .handoff
 }
 
@@ -197,20 +197,20 @@ fn combined_handoff(text: &str) -> Option<Handoff> {
 
 const SOCKET_LINE: &str = "handoff_socket = \"/var/lib/tierstore/handoff.sock\"";
 
-/// Asserts that a build node reads both keys: no hand-off without them, the socket with the
+/// Asserts that a cache node reads both keys: no hand-off without them, the socket with the
 /// default wait of 10 seconds, and the socket with the wait given.
 #[test]
-fn a_build_node_reads_the_hand_off_keys() {
-    assert_eq!(cache_handoff(&build_node("")), None);
+fn a_cache_node_reads_the_hand_off_keys() {
+    assert_eq!(cache_handoff(&cache_node("")), None);
     let socket = PathBuf::from("/var/lib/tierstore/handoff.sock");
     assert_eq!(
-        cache_handoff(&build_node(SOCKET_LINE)),
+        cache_handoff(&cache_node(SOCKET_LINE)),
         Some(Handoff {
             socket: socket.clone(),
             wait: Duration::from_secs(10),
         })
     );
-    let waiting = build_node(&format!("{SOCKET_LINE}\nhandoff_wait = \"5s\""));
+    let waiting = cache_node(&format!("{SOCKET_LINE}\nhandoff_wait = \"5s\""));
     assert_eq!(
         cache_handoff(&waiting),
         Some(Handoff {
@@ -249,7 +249,7 @@ fn a_storage_node_with_a_local_cache_reads_the_hand_off_keys() {
 fn a_wait_without_a_socket_is_refused_on_both_cache_shapes() {
     let words = "server.handoff_wait: it is the wait for the running instance of \
                  server.handoff_socket, which is not given";
-    assert_eq!(refusal(&build_node("handoff_wait = \"5s\"")), words);
+    assert_eq!(refusal(&cache_node("handoff_wait = \"5s\"")), words);
     assert_eq!(refusal(&combined_at("/c", "handoff_wait = \"5s\"")), words);
 }
 
@@ -263,12 +263,12 @@ fn a_socket_inside_the_cache_directory_is_refused_on_both_cache_shapes() {
                  cache's files";
     for socket in ["/c/x.sock", "/c/deeper/x.sock", "/c/../c/x.sock"] {
         let line = format!("handoff_socket = \"{socket}\"");
-        assert_eq!(refusal(&build_node(&line)), words, "{socket}");
+        assert_eq!(refusal(&cache_node(&line)), words, "{socket}");
         assert_eq!(refusal(&combined_at("/c", &line)), words, "{socket}");
     }
     for socket in ["/c-other/x.sock", "/c.sock", "/other/c/x.sock"] {
         let line = format!("handoff_socket = \"{socket}\"");
-        assert!(cache_handoff(&build_node(&line)).is_some(), "{socket}");
+        assert!(cache_handoff(&cache_node(&line)).is_some(), "{socket}");
         assert!(
             combined_handoff(&combined_at("/c", &line)).is_some(),
             "{socket}"
@@ -276,15 +276,15 @@ fn a_socket_inside_the_cache_directory_is_refused_on_both_cache_shapes() {
     }
 }
 
-/// Asserts that a build node whose cache path is relative cannot be compared with a socket and is
+/// Asserts that a cache node whose cache path is relative cannot be compared with a socket and is
 /// refused with the exact words, and that without a socket the same relative path loads.
 #[test]
-fn a_relative_cache_path_with_a_socket_is_refused_on_a_build_node() {
+fn a_relative_cache_path_with_a_socket_is_refused_on_a_cache_node() {
     assert_eq!(
-        refusal(&build_node_at("cache", SOCKET_LINE)),
+        refusal(&cache_node_at("cache", SOCKET_LINE)),
         "local_cache.path: must be an absolute path to be compared with server.handoff_socket"
     );
-    assert_eq!(cache_handoff(&build_node_at("cache", "")), None);
+    assert_eq!(cache_handoff(&cache_node_at("cache", "")), None);
 }
 
 /// Asserts that on a storage node with `[local_cache]` the control socket may not be the lock file
@@ -325,14 +325,14 @@ fn a_wait_out_of_range_is_refused_by_name_on_both_cache_shapes() {
     for (given, ms) in [("0s", "0"), ("61m", "3660000")] {
         let line = format!("{SOCKET_LINE}\nhandoff_wait = \"{given}\"");
         let words = format!("server.handoff_wait: {ms}ms is not between 1ms and 3600000ms");
-        assert_eq!(refusal(&build_node(&line)), words, "{given}");
+        assert_eq!(refusal(&cache_node(&line)), words, "{given}");
         assert_eq!(refusal(&combined_at("/c", &line)), words, "{given}");
     }
     for (given, wait) in [("1ms", 1), ("1h", 3_600_000)] {
         let line = format!("{SOCKET_LINE}\nhandoff_wait = \"{given}\"");
         let expected = Some(Duration::from_millis(wait));
         assert_eq!(
-            cache_handoff(&build_node(&line)).map(|h| h.wait),
+            cache_handoff(&cache_node(&line)).map(|h| h.wait),
             expected,
             "{given}"
         );
@@ -355,7 +355,7 @@ fn a_socket_that_is_not_an_absolute_file_path_is_refused_on_both_cache_shapes() 
     ] {
         let line = format!("handoff_socket = \"{path}\"");
         let words = format!("server.handoff_socket: \"{path}\" {why}");
-        assert_eq!(refusal(&build_node(&line)), words, "{path:?}");
+        assert_eq!(refusal(&cache_node(&line)), words, "{path:?}");
         assert_eq!(refusal(&combined_at("/c", &line)), words, "{path:?}");
     }
 }
@@ -367,7 +367,7 @@ fn a_socket_path_over_103_bytes_is_refused_on_both_cache_shapes() {
     let longest = format!("/{}", "a".repeat(102));
     let line = format!("handoff_socket = \"{longest}\"");
     for taken in [
-        cache_handoff(&build_node(&line)),
+        cache_handoff(&cache_node(&line)),
         combined_handoff(&combined_at("/c", &line)),
     ] {
         assert_eq!(taken.expect("a hand-off").socket.as_os_str().len(), 103);
@@ -377,7 +377,7 @@ fn a_socket_path_over_103_bytes_is_refused_on_both_cache_shapes() {
     let words = format!(
         "server.handoff_socket: \"{over}\" is 104 bytes; the path of a Unix socket is at most 103"
     );
-    assert_eq!(refusal(&build_node(&line)), words);
+    assert_eq!(refusal(&cache_node(&line)), words);
     assert_eq!(refusal(&combined_at("/c", &line)), words);
 }
 
@@ -397,7 +397,7 @@ fn a_plain_storage_node_reads_both_keys_as_the_control() {
 
 /// Asserts that a service with a state directory has the hand-off without the key: the socket is
 /// `handoff.sock` in the directory, with the default wait; that the key, when given, wins; that
-/// `handoff_wait` is then allowed without the key; and that a build node gets the same.
+/// `handoff_wait` is then allowed without the key; and that a cache node gets the same.
 #[test]
 fn a_state_directory_gives_the_socket_its_default() {
     let per_run = PerRun {
@@ -424,12 +424,12 @@ fn a_state_directory_gives_the_socket_its_default() {
         .unwrap();
     assert_eq!(taken.wait, Duration::from_secs(5));
 
-    let build = build_node("");
+    let build = cache_node("");
     let taken = settings_from_text(&build, per_run.clone()).unwrap();
     assert_eq!(
         taken
             .into_cache()
-            .expect("a build node")
+            .expect("a cache node")
             .handoff
             .map(|handoff| handoff.socket),
         Some(PathBuf::from("/var/lib/tierstore/handoff.sock"))

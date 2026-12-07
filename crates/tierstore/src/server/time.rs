@@ -74,6 +74,14 @@ pub(crate) fn iso8601(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
+/// The time to the second, `2100-03-01T00:00:00Z`: what `tree put` prints of a root's expiry.
+pub(crate) fn utc_seconds(ms: u64) -> String {
+    let c = civil(ms);
+    let (year, month, day) = (c.year, c.month, c.day);
+    let (hour, minute, second) = (c.hour, c.minute, c.second);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 /// The time in the form of the `x-amz-date` header, `19700101T000000Z`. Two of them compare
 /// in the order of the times they stand for.
 pub(crate) fn amz_date(ms: u64) -> String {

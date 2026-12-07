@@ -1,16 +1,25 @@
 //! The cache lock after `ready`: the running instance's `written` and its unlock when the
 //! successor is gone, and the successor's wait for `written` and its take of the write role.
 
+use std::io::{self, Write};
 use std::os::unix::net::UnixStream as StdStream;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::net::UnixStream;
+use tracing::Level;
+use tracing::subscriber::set_default;
 
-use super::super::testing::within;
+use super::super::testing::{settle, within};
 use super::super::wire;
 use super::{Predecessor, Wrote, after_ready, follow};
-use crate::server::local_cache::testing::Rig;
+use crate::server::build_info::stderr_log::LineLog;
+use crate::server::local_cache::testing::{Rig, wait_until};
 use crate::server::local_cache::{LocalCache, Mode};
 use crate::server::lock::{Received, try_take};
+
+/// The length of a predecessor's drain no test reaches.
+const LONG: Duration = Duration::from_secs(3600);
 
 /// A connected pair of the conversation's streams: the running instance's end, the successor's.
 fn pair() -> (UnixStream, UnixStream) {
@@ -130,7 +139,7 @@ async fn the_successor_takes_the_write_role_on_written_or_the_end() {
     let new = rig.locked();
     assert_eq!(new.mode(), Mode::ReadOnly);
     let (near, far) = pair();
-    let following = tokio::spawn(follow(Predecessor(far), received, new.clone()));
+    let following = tokio::spawn(follow(Predecessor(far), received, new.clone(), LONG));
     for _ in 0..1000 {
         tokio::task::yield_now().await;
     }
@@ -157,13 +166,18 @@ async fn the_successor_takes_the_write_role_on_written_or_the_end() {
     let new = rig.locked();
     let (near, far) = pair();
     drop((near, old));
-    within("the take", follow(Predecessor(far), received, new.clone())).await;
+    within(
+        "the take",
+        follow(Predecessor(far), received, new.clone(), LONG),
+    )
+    .await;
     assert_eq!(new.mode(), Mode::ReadWrite);
     assert!(new.lock_to_hand().unwrap().is_some());
 
     let rig = Rig::new("handoff-follow-replaced");
     let (_old, received) = handed(&rig);
     let new = rig.locked();
+    new.promise_write_role();
     let lock = rig.config.path.join(".lock");
     std::fs::remove_file(&lock).unwrap();
     std::fs::write(&lock, b"").unwrap();
@@ -171,20 +185,82 @@ async fn the_successor_takes_the_write_role_on_written_or_the_end() {
     drop(near);
     within(
         "the refusal",
-        follow(Predecessor(far), received, new.clone()),
+        follow(Predecessor(far), received, new.clone(), LONG),
     )
     .await;
     assert_eq!(new.mode(), Mode::ReadOnly);
+    assert!(
+        !new.is_promised(),
+        "the hand-over is over for the mount's requests"
+    );
 }
 
-/// Asserts that a `written` that cannot be sent ends the running instance's part without the
-/// unlock: the successor may still live, holding its descriptor (its end stays open), and a third
-/// process does not take the lock. It would catch an unlock under a successor that then takes the
-/// write role believing it holds a lock nobody holds. The send fails because the instance's own
-/// end can no longer write: that fails it on Linux and macOS alike, while a successor that shut
-/// its reading side fails it on Linux only (on macOS the send goes through).
+/// Asserts that a predecessor that has neither said `written` nor ended within the length of its
+/// drain ends the promise of the write role: the successor's mount requests wait as on any
+/// read-only cache again, and the cache is still read-only; the predecessor's `written` after
+/// that still hands the write role over. The clock is paused. It would catch a mount whose
+/// requests wait for ever on a predecessor that hangs with its connection open.
+#[tokio::test(start_paused = true)]
+async fn a_predecessor_silent_past_its_drain_ends_the_promise_and_still_hands_over() {
+    let rig = Rig::new("handoff-follow-silent");
+    let (_old, received) = handed(&rig);
+    let new = rig.locked();
+    new.promise_write_role();
+    let drain = Duration::from_secs(60);
+    let (near, far) = pair();
+    let following = tokio::spawn(follow(Predecessor(far), received, new.clone(), drain));
+    tokio::time::sleep(drain / 2).await;
+    assert!(new.is_promised(), "within the drain the promise lasts");
+    tokio::time::sleep(drain).await;
+    assert!(!new.is_promised(), "past the drain the promise has ended");
+    assert_eq!(new.mode(), Mode::ReadOnly);
+    wire::send(&near, &["written".to_owned()], &[])
+        .await
+        .unwrap();
+    crate::server::local_cache::testing::wait_until("the write role", || {
+        new.mode() == Mode::ReadWrite
+    })
+    .await;
+    drop(near);
+    within("the end of the predecessor", following)
+        .await
+        .unwrap();
+}
+
+/// A writer whose bytes the test reads back: the instance's stderr.
+#[derive(Clone, Default)]
+struct Stderr(Arc<Mutex<Vec<u8>>>);
+
+impl Stderr {
+    fn text(&self) -> String {
+        let bytes = self.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+}
+
+impl Write for Stderr {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Asserts the running instance after `bye` when its `written` cannot be sent: it says so on
+/// stderr, keeps the lock locked while the successor's end of the connection is open (a successor
+/// that lives holds its descriptor of the lock), and unlocks once that end closes, while its own
+/// process (its cache, which keeps its descriptor of the lock) lives on. The order is forced: the
+/// successor's end closes only after the instance has said that the send failed. The send fails
+/// because the instance's own end can no longer write, which fails it on Linux and macOS alike;
+/// a successor that exited fails it the same way when the instance has not yet seen the end of the
+/// connection as its writes end. It would catch an instance that keeps the lock locked to the end
+/// of its process after its successor has gone, which leaves a successor started again read-only
+/// for the whole drain, and one that unlocks under a successor that lives.
 #[tokio::test]
-async fn a_written_that_cannot_be_sent_leaves_the_lock_locked() {
+async fn a_written_that_cannot_be_sent_keeps_the_lock_until_the_successor_is_gone() {
     let rig = Rig::new("handoff-written-unsent");
     let lock = rig.config.path.join(".lock");
     let (old, received) = handed(&rig);
@@ -192,8 +268,24 @@ async fn a_written_that_cannot_be_sent_leaves_the_lock_locked() {
     a.shutdown(std::net::Shutdown::Write).unwrap();
     a.set_nonblocking(true).unwrap();
     let near = UnixStream::from_std(a).unwrap();
-    within("the end of its part", after_ready(near, old.clone())).await;
+    let stderr = Stderr::default();
+    let _log = set_default(LineLog::new(stderr.clone(), Level::WARN));
+    let running = tokio::spawn(after_ready(near, old.clone()));
+    wait_until("the instance said that written was not sent", || {
+        !stderr.text().is_empty()
+    })
+    .await;
+    assert_eq!(
+        stderr.text(),
+        "tierstore: hand-off: written was not sent (Broken pipe (os error 32)); the lock is \
+         unlocked once the successor is gone\n"
+    );
+    settle().await;
+    assert!(!running.is_finished(), "the successor's end is open");
     assert!(try_take(&lock).unwrap().is_none(), "kept for the successor");
-    drop((b, received, old));
-    assert!(try_take(&lock).unwrap().is_some());
+    // The successor dies: its descriptor of the lock and its end of the connection close.
+    drop((b, received));
+    within("the unlock", running).await.unwrap();
+    assert!(try_take(&lock).unwrap().is_some(), "free for the next");
+    drop(old);
 }

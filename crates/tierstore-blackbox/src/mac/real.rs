@@ -4,18 +4,22 @@
 
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use hyper::Method;
 use objstore_s3::s3::fake::FakeS3;
-use rustix::process::{Pid, kill_process};
+use rustix::io::fcntl_dupfd_cloexec;
+use rustix::process::{Pid, Resource, Rlimit, getrlimit, kill_process, setrlimit};
 
-use super::{Asked, Exit, Mac, Ran, Signal, Started};
+use super::{Asked, Exit, Mac, Ran, Reads, Signal, Started};
 use crate::clock::Stopwatch;
 use crate::provider::{Bounds, Provider, Refusal};
 use crate::start_line::copy;
@@ -24,13 +28,92 @@ use tierstore_trees_api::provider::v1::Source;
 
 /// The real Mac.
 pub(crate) struct RealMac {
-    runtime: tokio::runtime::Runtime,
+    /// The runtime of the upstream and of the calls of the check ([`crate::mac::update`] makes
+    /// its own GETs on it).
+    pub(super) runtime: tokio::runtime::Runtime,
     upstream: FakeS3,
     began: Stopwatch,
     /// The client of the provider's socket, kept across calls as the agent keeps its connection.
     provider: Option<(PathBuf, Provider)>,
     /// The node's process, once started.
     node: Option<Child>,
+    /// The readers of the trees, while they read.
+    readers: Option<Readers>,
+    /// The connections [`Mac::hold_connections`] holds.
+    held: Vec<OwnedFd>,
+}
+
+/// The soft limit of descriptors the check raises its own to, as far as its hard limit lets it,
+/// before it starts the node, which takes it over (the launchd job of the package gives the node
+/// a million, `NumberOfFiles`): room for the connections the check holds, at numbers of
+/// [`HELD_FROM`] and above, and for the node's descriptors of them.
+pub(super) const FILES: u64 = 32768;
+
+/// The lowest number of a descriptor of a held connection: macOS's `OPEN_MAX`, from which it
+/// refuses a program's descriptors (`posix_spawn_file_actions_adddup2`), so that the check's own
+/// programs are started with the low numbers the held connections leave free.
+pub(super) const HELD_FROM: i32 = 10240;
+
+/// The bound on the connect of one held connection.
+const CONNECT_WITHIN: Duration = Duration::from_secs(10);
+
+/// The descriptor limit `was` raised to [`FILES`], as far as its hard limit lets it; a soft
+/// limit above that, or none, is kept.
+pub(super) fn raised(was: Rlimit) -> Rlimit {
+    let want = was.maximum.map_or(FILES, |most| most.min(FILES));
+    Rlimit {
+        current: was.current.map(|now| now.max(want)),
+        maximum: was.maximum,
+    }
+}
+
+/// The pause of a reader after a pass that failed, so that a reader of a mount that is gone does
+/// not spin: the passes are counted, never timed.
+const AFTER_A_FAILED_PASS: Duration = Duration::from_millis(100);
+
+/// Readers that read on threads of their own: what stops them, and what they read.
+struct Readers {
+    stop: Arc<AtomicBool>,
+    reads: Arc<Mutex<Reads>>,
+}
+
+impl Readers {
+    /// What they read so far.
+    fn reads(&self) -> Reads {
+        self.reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// The reader `n`: passes over `trees`, from its `n`th on, until `stop`, each counted in `reads`.
+fn read_until(n: usize, trees: &[(Tree, PathBuf)], stop: &AtomicBool, reads: &Mutex<Reads>) {
+    while !stop.load(Ordering::SeqCst) {
+        let fault = (0..trees.len()).find_map(|k| {
+            let (tree, dir) = &trees[(n + k) % trees.len()];
+            tree.check_listing(dir)
+                .and_then(|()| tree.check(dir))
+                .err()
+                .map(|fault| format!("the tree at {}: {fault}", dir.display()))
+        });
+        let failed = fault.is_some();
+        {
+            let mut reads = reads.lock().unwrap_or_else(PoisonError::into_inner);
+            reads.passes[n] += 1;
+            match fault {
+                None => reads.clean[n] += 1,
+                Some(why) => {
+                    reads.clean[n] = 0;
+                    reads.failed += 1;
+                    reads.first_failure.get_or_insert(why);
+                }
+            }
+        }
+        if failed {
+            std::thread::sleep(AFTER_A_FAILED_PASS);
+        }
+    }
 }
 
 impl RealMac {
@@ -45,12 +128,16 @@ impl RealMac {
             .build()
             .map_err(|why| format!("the runtime: {why}"))?;
         let upstream = runtime.block_on(FakeS3::start());
+        // A limit that cannot be raised is said by the step that needs it: its connections fail.
+        let _ = setrlimit(Resource::Nofile, raised(getrlimit(Resource::Nofile)));
         Ok(Self {
             runtime,
             upstream,
             began: Stopwatch::start(),
             provider: None,
             node: None,
+            readers: None,
+            held: Vec::new(),
         })
     }
 
@@ -69,7 +156,9 @@ impl RealMac {
 
 impl Drop for RealMac {
     /// A node still running when the check ends is killed: the job ends with no process of it.
+    /// Readers still reading are stopped.
     fn drop(&mut self) {
+        let _ = self.stop_readers();
         if let Some(child) = &mut self.node
             && matches!(child.try_wait(), Ok(None))
         {
@@ -202,6 +291,9 @@ impl Mac for RealMac {
         let (out, err) = (log("out")?, log("err")?);
         let mut child = Command::new(program)
             .args(args)
+            // An empty PATH, so that the node starts only where it runs every program by its
+            // absolute path: a job's PATH, unlike launchd's, may lack /usr/sbin.
+            .env("PATH", "")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(err)
@@ -212,8 +304,9 @@ impl Mac for RealMac {
         std::thread::spawn(move || copy(stdout, out, &sent));
         match lines.recv_timeout(within) {
             Ok((line, front)) => {
+                let pid = child.id();
                 self.node = Some(child);
-                Ok(Started { line, front })
+                Ok(Started { line, front, pid })
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _ = child.kill();
@@ -291,9 +384,69 @@ impl Mac for RealMac {
     }
 
     fn read_tree(&mut self, tree: &Tree, dir: &Path) -> Result<(), String> {
-        tree.check_listing(dir)
-            .and_then(|()| tree.check(dir))
-            .map_err(|fault| format!("the tree at {}: {fault}", dir.display()))
+        read_whole(tree, dir)
+    }
+
+    fn slow_upstream(&mut self, delay: Duration) {
+        self.upstream.delay_answers(delay);
+    }
+
+    fn start_readers(&mut self, trees: &[(Tree, PathBuf)], readers: usize) {
+        let _ = self.stop_readers();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(Mutex::new(Reads {
+            passes: vec![0; readers],
+            clean: vec![0; readers],
+            ..Reads::default()
+        }));
+        let trees: Arc<[(Tree, PathBuf)]> = trees.into();
+        for n in 0..readers {
+            let (stop, reads, trees) = (Arc::clone(&stop), Arc::clone(&reads), Arc::clone(&trees));
+            // Never joined: a reader blocked in a read of a mount whose server does not answer
+            // ends with the process.
+            std::thread::spawn(move || read_until(n, &trees, &stop, &reads));
+        }
+        self.readers = Some(Readers { stop, reads });
+    }
+
+    fn reads(&mut self) -> Reads {
+        self.readers
+            .as_ref()
+            .map(Readers::reads)
+            .unwrap_or_default()
+    }
+
+    fn stop_readers(&mut self) -> Reads {
+        let Some(readers) = self.readers.take() else {
+            return Reads::default();
+        };
+        readers.stop.store(true, Ordering::SeqCst);
+        readers.reads()
+    }
+
+    fn hold_connections(&mut self, address: &str, count: usize) -> Result<(), String> {
+        self.held.clear();
+        let to: SocketAddr = address
+            .parse()
+            .map_err(|why| format!("the address {address}: {why}"))?;
+        let mut held = Vec::with_capacity(count);
+        for n in 1..=count {
+            let fault = |why: &dyn std::fmt::Display| {
+                format!(
+                    "connection {n} of {count} to {address}: {why} (the soft limit of the check's descriptors is {:?})",
+                    getrlimit(Resource::Nofile).current
+                )
+            };
+            let stream =
+                TcpStream::connect_timeout(&to, CONNECT_WITHIN).map_err(|why| fault(&why))?;
+            held.push(fcntl_dupfd_cloexec(&stream, HELD_FROM).map_err(|why| fault(&why))?);
+        }
+        self.held = held;
+        Ok(())
+    }
+
+    fn let_go_connections(&mut self) {
+        self.held.clear();
     }
 
     fn now(&self) -> Duration {
@@ -303,6 +456,13 @@ impl Mac for RealMac {
     fn pause(&mut self, span: Duration) {
         std::thread::sleep(span);
     }
+}
+
+/// Lists every directory of `tree` at `dir`, a mount of it, and reads every file of it.
+pub(super) fn read_whole(tree: &Tree, dir: &Path) -> Result<(), String> {
+    tree.check_listing(dir)
+        .and_then(|()| tree.check(dir))
+        .map_err(|fault| format!("the tree at {}: {fault}", dir.display()))
 }
 
 #[cfg(test)]

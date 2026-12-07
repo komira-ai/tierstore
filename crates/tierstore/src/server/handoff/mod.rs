@@ -85,6 +85,7 @@
 mod exec;
 mod mount;
 mod offer;
+mod sessions;
 mod take;
 mod turn;
 pub(crate) mod wire;
@@ -97,6 +98,8 @@ use std::time::Duration;
 #[cfg(test)]
 pub(crate) use offer::Hold;
 pub(crate) use offer::{Offer, Socket, check_control_path};
+pub(crate) use sessions::MOST_SESSIONS;
+pub use sessions::Sessions;
 
 /// The most listening sockets one instance can hand over: what one message carries.
 pub(crate) const MAX_SOCKETS: usize = wire::MAX_FDS;

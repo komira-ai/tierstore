@@ -71,17 +71,18 @@
 //! sockets over. A `dir` hot tier is locked for the life of the process, so that a second
 //! instance over it is refused.
 //!
-//! tierstore does not test or probe the tiers it is given: no probe key is written and no check of
-//! what a store answers is made. It opens the proxy and binds the address. Opening the proxy reads
-//! and writes the hot tier's own state (the node's registration and its journal), so a hot tier
-//! that cannot be reached fails the start with status 1 (`opening the proxy: ...`); the cold tier
-//! is first asked by the first request that needs it. What a store must do is stated in the
+//! tierstore does not test or probe the tiers it is given, but for one check of an `s3:<bucket>`
+//! hot tier whose `conditional_delete` is `true` (`start_probe`): no other probe key is written
+//! and no other check of what a store answers is made. It opens the proxy and binds the address.
+//! Opening the proxy reads and writes the hot tier's own state (the node's registration and its
+//! journal), so a hot tier that cannot be reached fails the start with status 1 (`opening the
+//! proxy: ...`); the cold tier is first asked by the first request that needs it. What a store must do is stated in the
 //! operations guide ("What tierstore requires of a store"), and is not verified.
 //! `cold_store.skip_checks` and `server.backend_check_wait`, which belonged to the start-up
 //! self-test the earlier releases ran, are still accepted in a file and ignored, with one warning
 //! each on stderr (see `deprecated.rs`), so that a file that sets them starts.
 //!
-//! A file of the build-node shape (`[local_cache]` and `[cold_store]` and no `[hot_store]`) is a
+//! A file of the cache-node shape (`[local_cache]` and `[cold_store]` and no `[hot_store]`) is a
 //! different start: a read cache in front of one upstream, with none of the above (no proxy, no
 //! reconciler). `cache_cli.rs` has its start and its check of the cache directory; the exit
 //! statuses are the same, and a file system under the cache that fails its check is status 3.
@@ -195,7 +196,7 @@ pub struct Args {
     /// of the file. Given with the key it is refused, as `--drain-lb-wait` is.
     #[arg(long, hide = true, value_parser = parse_duration)]
     pub drain_deadline: Option<Duration>,
-    /// Given by a build node of a Mac to its next image on SIGUSR2, not by an operator: its offer
+    /// Given by a cache node of a Mac to its next image on SIGUSR2, not by an operator: its offer
     /// is on descriptor 0, the one value taken (`server::next_image`; another shape is status 2).
     #[arg(long, hide = true, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=0))]
     pub handed: Option<u8>,
@@ -918,7 +919,7 @@ fn check_config(settings: &Settings) -> ExitCode {
     }
 }
 
-/// The refusal of a zero `s3_request_timeout` in the file of a build node or of a node over the
+/// The refusal of a zero `s3_request_timeout` in the file of a cache node or of a node over the
 /// cold tier: flags that cannot go together (exit status 2), at a start as at `--check-config`.
 pub(super) fn zero_timeout() -> Error {
     InvalidFlags("--s3-request-timeout must be longer than zero".to_owned()).into()
@@ -970,7 +971,7 @@ pub(super) fn exit_status(why: &Error) -> u8 {
     if why.downcast_ref::<LocalTierFailure>().is_some() {
         return 3;
     }
-    // The start of the mount of a build node's `fs` interface: 3 for a cache on a stacked file
+    // The start of the mount of a cache node's `fs` interface: 3 for a cache on a stacked file
     // system, as `tierstore fs` says.
     #[cfg(target_os = "linux")]
     if let Some(start) = why.downcast_ref::<super::treefs::StartError>() {

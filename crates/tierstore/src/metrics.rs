@@ -115,7 +115,7 @@ impl Counters {
     }
 
     /// The text of the counters, one family for both tiers, the tier a label (`tier` is `hot`
-    /// or `cold` here; the local cache of a build node uses `local`). A read that reached a tier
+    /// or `cold` here; the local cache of a cache node uses `local`). A read that reached a tier
     /// is a hit, a miss or an error there, so `reads` is the sum of the three.
     pub(crate) fn render(&self) -> String {
         let mut text = String::new();

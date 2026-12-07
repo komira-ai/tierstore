@@ -19,7 +19,7 @@ use super::Server;
 use super::reply::S3Error;
 use crate::Error;
 
-/// The slots of the detached calls of a front: a build node starts about 300 jobs a minute and
+/// The slots of the detached calls of a front: a cache node starts about 300 jobs a minute and
 /// answers several thousand requests a minute, of which a small part (deletes, completions,
 /// copies, the puts of the OCI front) is detached, each for a second or two. A call that waits for
 /// the store for thirty seconds, at the rate of a thousand a second, would hold thirty thousand

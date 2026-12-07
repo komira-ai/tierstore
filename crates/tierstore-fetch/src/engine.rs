@@ -5,7 +5,7 @@
 //! It is held only for bookkeeping in memory (and the cell CAS of a claim or an abandon, which are
 //! loads and stores of the state page), never across an await, a GET, a hash or the entry's
 //! blocking I/O (`open`, `publish`, `read_cell`, which run on the blocking pool). The queue is
-//! engine-wide by design (deficit round robin across every job of the node, 4.5), so the fills'
+//! engine-wide by design (deficit round robin across every client of the node, 4.5), so the fills'
 //! state shares its lock rather than a sharded map.
 
 use std::collections::BTreeMap;
@@ -16,7 +16,7 @@ use tierstore_fetch_api::budget::{Budget, Charge};
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::{Engine, PackSpec, WaitOutcome};
 use tierstore_fetch_api::entry::{ClaimedCell, Entry, EntryStore, StateView};
-use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, JobId, PackId, Rank};
+use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, PackId, Rank};
 use tierstore_fetch_api::page::CELL_SHIFT;
 use tierstore_fetch_api::upstream::{DeviceRef, DriveSignals, Source, SourceKind, Upstream};
 use tierstore_fetch_api::verify::Verifier;
@@ -36,6 +36,7 @@ use crate::queue::{ClassQueue, Queued};
 use crate::route::{DeviceBook, Routing};
 use crate::stats::{GetKind, Stats, TimerKind};
 use crate::timer::Timer;
+use crate::wants::WantBook;
 
 /// What the engine is built from.
 #[derive(Clone)]
@@ -88,6 +89,8 @@ pub(crate) struct State {
     pub acquiring: [usize; 3],
     pub next_seq: u64,
     pub jitter: u64,
+    /// The count of the cells the fills want, and its bound.
+    pub wants: Arc<WantBook>,
 }
 
 pub(crate) struct Inner {
@@ -155,11 +158,10 @@ impl State {
         let next = self.next_seq + 1;
         let seq = *self.by_pack.entry(spec.id.clone()).or_insert(next);
         self.next_seq = self.next_seq.max(seq);
-        Some(
-            self.fills
-                .entry(seq)
-                .or_insert_with(|| FillSched::new(Arc::new(Fill::new(seq, spec.clone(), cells)))),
-        )
+        let book = &self.wants;
+        Some(self.fills.entry(seq).or_insert_with(|| {
+            FillSched::new(Arc::new(Fill::new(seq, spec.clone(), cells)), book.clone())
+        }))
     }
 
     /// Requeues the items of fill `seq` (none once it is forgotten); the classes that gained
@@ -216,7 +218,7 @@ impl State {
     }
 }
 
-/// The fetch engine of a build node.
+/// The fetch engine of a cache node.
 pub struct FetchEngine {
     inner: Arc<Inner>,
     loops: Vec<JoinHandle<()>>,
@@ -234,6 +236,7 @@ impl FetchEngine {
     pub fn new(parts: EngineParts, config: EngineConfig, rt: &Handle) -> Self {
         let jitter = config.jitter_seed;
         let window = config.window_packs;
+        let most_wants = config.most_wants;
         let progress = Arc::new(watch::Sender::new(0));
         let pool = CellPool::new(config.buffer_bytes, Box::new(bumps(&progress)));
         let dirty_bytes = parts.cache_metrics.clone();
@@ -270,6 +273,7 @@ impl FetchEngine {
                 acquiring: [0; 3],
                 next_seq: 0,
                 jitter,
+                wants: Arc::new(WantBook::new(most_wants)),
             }),
             wake: [Notify::new(), Notify::new(), Notify::new()],
             progress,
@@ -286,7 +290,12 @@ impl FetchEngine {
     /// The counters now.
     #[must_use]
     pub fn stats(&self) -> Stats {
-        let mut s = self.inner.lock().stats.clone();
+        let mut s = {
+            let st = self.inner.lock();
+            let mut s = st.stats.clone();
+            s.wants(&st.wants, st.fills.len());
+            s
+        };
         s.memory(&self.inner.pool.level(), &self.inner.dirty.level());
         s
     }
@@ -333,15 +342,28 @@ impl Drop for FetchEngine {
 
 #[async_trait::async_trait]
 impl Engine for FetchEngine {
-    fn ensure(&self, pack: &PackSpec, runs: &[CellRun], class: Class, job: JobId, rank: Rank) {
+    fn ensure(
+        &self,
+        pack: &PackSpec,
+        runs: &[CellRun],
+        class: Class,
+        client: ClientId,
+        rank: Rank,
+    ) {
         let inner = &self.inner;
         let mut st = inner.lock();
+        let book = st.wants.clone();
+        let declined_before = book.declined();
         let Some(fs) = st.attach(pack) else {
             return;
         };
         let seq = fs.fill.seq;
         let start = fs.phase != Phase::Lost && {
-            let w = Want { class, job, rank };
+            let w = Want {
+                class,
+                client,
+                rank,
+            };
             for run in runs {
                 fs.want(run.cells(), w);
             }
@@ -354,7 +376,10 @@ impl Engine for FetchEngine {
                 let s = scan(fs, e.state(), runs.iter().flat_map(|r| r.cells()));
                 nudge(inner, fs, e, &s);
             }
-            fs.phase == Phase::Idle
+            // A hint the bound declined whole leaves nothing to look up: the fill is forgotten
+            // below and its cells are read when first opened.
+            let all_declined = book.declined() > declined_before && fs.wants.is_empty();
+            fs.phase == Phase::Idle && !all_declined
         };
         let mask = if start {
             crate::resolve::start(inner, &mut st, seq);
@@ -367,7 +392,7 @@ impl Engine for FetchEngine {
         inner.wake_classes(mask);
     }
 
-    async fn wait(&self, pack: &PackSpec, range: ByteRange, job: JobId) -> WaitOutcome {
+    async fn wait(&self, pack: &PackSpec, range: ByteRange, client: ClientId) -> WaitOutcome {
         if range.len == 0 {
             return WaitOutcome::Ready;
         }
@@ -394,7 +419,7 @@ impl Engine for FetchEngine {
         let mut rx = fill.changed.subscribe();
         loop {
             rx.borrow_and_update();
-            if let Some(outcome) = check(&self.inner, &fill, run, job, since) {
+            if let Some(outcome) = check(&self.inner, &fill, run, client, since) {
                 drop(guard);
                 return outcome;
             }
@@ -478,7 +503,13 @@ enum Look {
     Pending { start: bool, refresh: bool },
 }
 
-fn look(inner: &Arc<Inner>, fs: &mut FillSched, run: CellRun, job: JobId, since: u64) -> Look {
+fn look(
+    inner: &Arc<Inner>,
+    fs: &mut FillSched,
+    run: CellRun,
+    client: ClientId,
+    since: u64,
+) -> Look {
     let entry = fs.fill.entry.get().cloned();
     let s = entry.as_ref().map_or_else(
         || Scan {
@@ -510,7 +541,7 @@ fn look(inner: &Arc<Inner>, fs: &mut FillSched, run: CellRun, job: JobId, since:
         let rank = fs.wants.get(&c).map_or(Rank::default(), |w| w.rank);
         let w = Want {
             class: Class::Demand,
-            job,
+            client,
             rank,
         };
         changed |= fs.want(std::iter::once(c), w);
@@ -531,7 +562,7 @@ fn check(
     inner: &Arc<Inner>,
     fill: &Arc<Fill>,
     run: CellRun,
-    job: JobId,
+    client: ClientId,
     since: u64,
 ) -> Option<WaitOutcome> {
     let mut guard = inner.lock();
@@ -540,7 +571,7 @@ fn check(
     let found = st
         .fills
         .get_mut(&fill.seq)
-        .map(|fs| look(inner, fs, run, job, since));
+        .map(|fs| look(inner, fs, run, client, since));
     let (start, refresh) = match found.unwrap_or(Look::Done(WaitOutcome::Lost)) {
         Look::Done(outcome) => return Some(outcome),
         Look::Pending { start, refresh } => (start, refresh),
@@ -561,7 +592,7 @@ pub(crate) struct Dispatch {
     pub fill: Arc<Fill>,
     pub item: u64,
     pub class: Class,
-    pub job: JobId,
+    pub client: ClientId,
     pub rank: Rank,
     pub life: u64,
     pub source: Option<Source>,
@@ -622,7 +653,7 @@ fn pick(inner: &Arc<Inner>, class: Class) -> Option<Dispatch> {
         fill: fs.fill.clone(),
         item: q.what.item,
         class,
-        job: q.job,
+        client: q.client,
         rank: q.rank,
         life: fs.life,
         source,

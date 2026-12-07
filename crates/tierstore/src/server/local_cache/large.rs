@@ -58,6 +58,7 @@ mod cells;
 mod committed;
 pub(crate) mod stack;
 pub(crate) mod upstream;
+mod wants_text;
 
 #[cfg(test)]
 mod book_tests;
@@ -87,7 +88,7 @@ use std::time::Duration;
 use futures::stream::{self, StreamExt as _};
 use tierstore_fetch_api::engine::{Engine, PackSpec};
 use tierstore_fetch_api::entry::EntryStore;
-use tierstore_fetch_api::ids::{HolderId, JobId, PackId, PackKey, PackRoot};
+use tierstore_fetch_api::ids::{ClientId, HolderId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::page::CELL_SHIFT;
 use tierstore_fetch_api::upstream::{Located, Upstream};
 use tierstore_format::ids::Generation;
@@ -101,6 +102,15 @@ pub(crate) use book::KNOWN_LIMIT;
 use book::{Book, Known};
 use cells::Cells;
 
+/// The families of the fetch engine's wants on a cache that runs no engine: none wanted, none
+/// held, none declined, and the bound the engine would have (`wants_text`).
+pub(super) fn no_engine_wants() -> String {
+    wants_text::render(&tierstore_fetch::Stats {
+        wants_limit: tierstore_fetch::MOST_WANTS,
+        ..tierstore_fetch::Stats::default()
+    })
+}
+
 /// The bytes of a cell (1 MiB).
 const CELL: u64 = 1 << CELL_SHIFT;
 
@@ -112,9 +122,9 @@ pub(crate) const AHEAD_CELLS: u32 = 64;
 /// How long a definitive miss is answered `404` without asking again (10.6 step 4).
 pub(crate) const MISS_TTL: Duration = Duration::from_secs(5);
 
-/// The bit every job of the S3 front has set, so that none of its jobs is a mount's (4.5: the
-/// deficit round robin runs across jobs).
-pub(crate) const S3_JOB: u64 = 1 << 63;
+/// The bit every client of the S3 front has set, so that none of its clients is a mount's (4.5: the
+/// deficit round robin runs across clients).
+pub(crate) const S3_CLIENT: u64 = 1 << 63;
 
 /// How many times a cell is waited for when it went away between its wait and its read.
 const READ_TRIES: u32 = 3;
@@ -218,7 +228,7 @@ fn bump(counter: &AtomicU64) {
 pub struct LargeObjects {
     parts: LargeParts,
     book: Mutex<Book>,
-    jobs: AtomicU64,
+    clients: AtomicU64,
     counters: LargeCounters,
     /// The buffers the reads of present cells take ([`Self::with_read_buffers`]).
     buffers: Arc<ReadBuffers>,
@@ -243,7 +253,7 @@ impl LargeObjects {
         Self {
             parts,
             book: Mutex::new(Book::new(limit)),
-            jobs: AtomicU64::new(0),
+            clients: AtomicU64::new(0),
             counters: LargeCounters::default(),
             buffers: ReadBuffers::new(READ_BUFFERS),
             exported: std::sync::OnceLock::new(),
@@ -273,12 +283,14 @@ impl LargeObjects {
     }
 
     /// The text of the families of the pool of read buffers, then of the read path, if one is
-    /// exported.
+    /// exported (the engine's wants among them), or else the engine's wants at 0 with their bound,
+    /// as a cache with no engine shows them.
     #[must_use]
     pub(crate) fn metrics(&self) -> String {
         let mut text = read_buffers::render(&self.buffers, BUFFERS_IN_USE, BUFFER_WAITS);
-        if let Some(exported) = self.exported.get() {
-            text.push_str(&exported.render());
+        match self.exported.get() {
+            Some(exported) => text.push_str(&exported.render()),
+            None => text.push_str(&no_engine_wants()),
         }
         text
     }
@@ -290,9 +302,9 @@ impl LargeObjects {
         &self.counters
     }
 
-    /// A job of its own for one read (4.5).
-    fn job(&self) -> JobId {
-        JobId(S3_JOB | self.jobs.fetch_add(1, Ordering::Relaxed))
+    /// A client of its own for one read (4.5).
+    fn client(&self) -> ClientId {
+        ClientId(S3_CLIENT | self.clients.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Forgets what the book knows of `key`: its generation, and a miss.
@@ -431,7 +443,7 @@ impl LargeObjects {
         locked(&self.book).learn_at(key, known.clone(), epoch);
         let body: ReadBody = match range {
             Some(range) => {
-                let cells = Cells::new(self.clone(), known.spec(key), range, self.job());
+                let cells = Cells::new(self.clone(), known.spec(key), range, self.client());
                 eager(cells.stream()).await?
             }
             None => stream::empty().boxed(),
@@ -468,6 +480,8 @@ impl Known {
             size: self.size,
             tag: self.tag.clone(),
             modified: self.modified,
+            write_token: None,
+            stub: None,
         }
     }
 }

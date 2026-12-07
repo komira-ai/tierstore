@@ -2,6 +2,12 @@
 //! 5.9). One call here is the work on one marker `a`, as the GET of the pass read it (its version
 //! is `a.tag`), and it ends in one of the verdicts of [`Marked`]:
 //!
+//! - **Hot has the key, and the marker names a put whose object it does not hold** (the marker's
+//!   `put` is not the write token the HEAD gives): the put's object may still land with no
+//!   further write of the marker, so nothing is copied and the marker is left as it is, until it
+//!   has stood unchanged for `orphan_after` (the wait of an orphan, below); then hot is copied as
+//!   it is, as in the next case. A marker that names the object hot holds, or names none, is
+//!   copied at once.
 //! - **Hot has the key** (whatever `gone` says): cold is asked for its tag. If the two tags are
 //!   plain MD5s (S3's, 32 hex digits) and equal and the sizes are equal, or this leader copied the
 //!   key and both tags are the ones it recorded, there is nothing to copy. Otherwise the marker is
@@ -22,8 +28,14 @@
 //!   once it has stood unchanged for `orphan_after` and hot, looked at again after that wait, still
 //!   lacks the key. A put still streaming its body re-asserts its marker when its object lands.
 //!
-//! The copier never writes hot except the marker, and takes no lock: a write to the marker during
-//! the copy is what fails its clear.
+//! A stub at the key (the zero-byte object an eviction leaves, `crate::stub`) is no hot object:
+//! the key is one hot lacks, and the stub is never copied to cold. Under a `gone` marker the stub
+//! of a deleted key is removed first, on its tag (`delete_if_match`), as the delete would have: a
+//! stub that stood with no cold copy behind it would refuse every create-only put of the key. A
+//! stub that has changed since its HEAD (a put replaced it) gives up on the key for this pass.
+//!
+//! The copier never writes hot except the marker and that stub, and takes no lock: a write to the
+//! marker during the copy is what fails its clear.
 
 use std::sync::atomic::Ordering;
 
@@ -32,6 +44,16 @@ use super::marks::{Hold, Look, MarkSide, Marked};
 use crate::deadline::millis;
 use crate::entry::found;
 use crate::{Error, MarkMove, MarkSeen, Meta, Outcome};
+
+/// Whether the marker `a` names the object of a put (`put`) that hot, as `hot` shows it, does not
+/// hold: another write's object, or one written with no token. That put's object may still land
+/// with no further write of the marker, so a copy of what hot holds now must not clear it.
+fn awaits_its_object(a: &MarkSeen, hot: &Meta) -> bool {
+    a.marker
+        .put
+        .as_ref()
+        .is_some_and(|put| hot.write_token.as_ref() != Some(put))
+}
 
 /// Whether `tag` is that of an S3 object put in one piece: the 32 hex digits of an MD5. A multipart
 /// object's tag has a dash, and the other tiers' tags (SHA-256) are longer, and neither says the
@@ -50,9 +72,25 @@ impl EntryReconciler {
         now: u64,
     ) -> Result<Marked, Error> {
         let key = a.marker.key.as_str();
-        match found(self.hot.head(key).await)? {
+        let (hot, stub) = match found(self.hot.head(key).await)? {
+            Some(meta) if meta.stub.is_some() => (None, Some(meta.tag)),
+            hot => (hot, None),
+        };
+        match hot {
+            Some(hot) if awaits_its_object(a, &hot) && !look.stale => {
+                self.tally.lags(key, hot.size);
+                Ok(Marked::Pinned)
+            }
             Some(hot) => self.mark_copy(side, a, &hot, look, now).await,
             None if a.marker.gone => {
+                if let Some(tag) = stub {
+                    self.require_lease().await?;
+                    match self.hot.delete_if_match(key, &tag).await {
+                        Ok(()) | Err(Error::NotFound(_)) => {}
+                        Err(Error::PreconditionFailed(_)) => return Ok(Marked::Moved),
+                        Err(error) => return Err(error),
+                    }
+                }
                 self.tally.caught_up(key);
                 self.mark_tombstone(side, a, look, now).await
             }

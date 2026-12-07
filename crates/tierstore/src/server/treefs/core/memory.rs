@@ -44,9 +44,10 @@
 //! (`core/lists.rs`, [`Core::say_memory`]). A tree that is a list also leaves memory before it is
 //! idle when the cap needs its room (`Core::make_room`), with the steps of [`Core::drop_idle`].
 //!
-//! The idle trees together keep at most `MOST_IDLE_TREE_BYTES` of heap: after a read of a tree
-//! and at each sweep, the idle tree named longest ago leaves first until they fit, and an
-//! attached tree or one a request is on never leaves for it (`core/idle_cap.rs`).
+//! The idle trees (those a lookup attached included) together keep at most `MOST_IDLE_TREE_BYTES`
+//! of heap: after a read of a tree and at each sweep, the tree named longest ago leaves first until
+//! they fit, and one a run has attached or a request is on never leaves for it
+//! (`core/idle_cap.rs`).
 //!
 //! Every read of a tree after the first in this process is said on stderr at info, with its
 //! entries, its time, and the requests that waited for it. A read that took
@@ -64,8 +65,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use crate::tree_manifest::TreeDigest;
 
 use super::fetched::Fetched;
-#[cfg(any(target_os = "linux", test))]
-use super::ino;
 use super::placed::Unread;
 use super::said::Failing;
 use super::{Core, Errno, Loaded, lists, locked};
@@ -382,7 +381,9 @@ impl Core {
     pub(in crate::server::treefs) fn count(&self, ino: u64) {
         #[cfg(test)]
         self.note("count");
-        let _ = self.counted(ino::split(ino).0);
+        if let Some(number) = self.number_of_ino(ino) {
+            let _ = self.counted(number);
+        }
     }
 
     /// The kernel forgets `nlookup` lookups of `ino`. A forget of more than the tree counted, in
@@ -391,7 +392,9 @@ impl Core {
     pub(in crate::server::treefs) fn forget(&self, ino: u64, nlookup: u64) {
         #[cfg(test)]
         self.note("forget");
-        let (number, _) = ino::split(ino);
+        let Some(number) = self.number_of_ino(ino) else {
+            return;
+        };
         let Some(loaded) = self.trees.get(number) else {
             return;
         };

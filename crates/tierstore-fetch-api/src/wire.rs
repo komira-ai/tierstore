@@ -22,7 +22,7 @@
 //! lifeline's `POLLHUP`, never because the protocol connection dropped (5.1).
 
 use crate::engine::WaitOutcome;
-use crate::ids::{ByteRange, CellRun, Class, HolderId, JobId, Rank, TreeRef};
+use crate::ids::{ByteRange, CellRun, Class, ClientId, HolderId, Rank, TreeRef};
 use crate::page::CounterRegion;
 
 /// The frame magic.
@@ -138,8 +138,8 @@ pub enum Message {
         pack: PackHandle,
         /// The bytes (5.4: a wait covers the remaining span up to the next 8 cells).
         range: ByteRange,
-        /// The job reading, for fairness.
-        job: JobId,
+        /// The client reading, for fairness.
+        client: ClientId,
     },
     /// Mount: prefetch runs of a pack.
     Ensure {
@@ -149,8 +149,8 @@ pub enum Message {
         runs: Vec<CellRun>,
         /// The class.
         class: Class,
-        /// The job.
-        job: JobId,
+        /// The client.
+        client: ClientId,
         /// The rank.
         rank: Rank,
     },
@@ -369,22 +369,26 @@ impl Frame {
                 b.u64(holder.0);
                 b.region(*region);
             }
-            Message::Wait { pack, range, job } => {
+            Message::Wait {
+                pack,
+                range,
+                client,
+            } => {
                 b.u64(pack.0);
                 b.u64(range.offset);
                 b.u64(range.len);
-                b.u64(job.0);
+                b.u64(client.0);
             }
             Message::Ensure {
                 pack,
                 runs,
                 class,
-                job,
+                client,
                 rank,
             } => {
                 b.u64(pack.0);
                 b.u8(class_code(*class));
-                b.u64(job.0);
+                b.u64(client.0);
                 b.u32(rank.0);
                 // A run is 8 bytes: more than this many cannot fit a body, so the count fits a
                 // `u32` below.
@@ -498,12 +502,12 @@ impl Frame {
                     offset: r.u64()?,
                     len: r.u64()?,
                 },
-                job: JobId(r.u64()?),
+                client: ClientId(r.u64()?),
             },
             4 => {
                 let pack = PackHandle(r.u64()?);
                 let class = r.class()?;
-                let job = JobId(r.u64()?);
+                let client = ClientId(r.u64()?);
                 let rank = Rank(r.u32()?);
                 let n = r.u32()?;
                 let mut runs = Vec::new();
@@ -517,7 +521,7 @@ impl Frame {
                     pack,
                     runs,
                     class,
-                    job,
+                    client,
                     rank,
                 }
             }

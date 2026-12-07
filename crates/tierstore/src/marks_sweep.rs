@@ -19,6 +19,10 @@
 //!   no longer has the hot object's current tag: a change. A mismatch hiding in the rest is found
 //!   by the compare of the eviction (5.10).
 //!
+//! A stub (the zero-byte object an eviction leaves at the key, `crate::stub`) is no stray: a
+//! zero-byte hot object with no marker is looked at once more (a hot HEAD, which says whether it
+//! is a stub) and a stub is left.
+//!
 //! No time of either store is compared with the other's: the hot and the cold tier are separate
 //! clusters, and a cold clock ahead of the hot clock by more than the real gap would hide an
 //! uncopied overwrite.
@@ -210,6 +214,9 @@ impl StraySweep {
                 if found(self.marks.head(&object.key).await)?.is_some() {
                     continue;
                 }
+                if object.size == 0 && self.is_stub(&object.key).await? {
+                    continue;
+                }
                 self.time.waiter.sleep(self.pause()).await;
                 let cold = found(self.cold.head(&object.key).await)?;
                 if cold.is_none_or(|cold| self.is_stray(object, &cold)) {
@@ -225,6 +232,13 @@ impl StraySweep {
                 None => return Ok(()),
             }
         }
+    }
+
+    /// Whether the hot object of `key` is a stub (gone since the listing counts as one: nothing to
+    /// adopt).
+    async fn is_stub(&self, key: &str) -> Result<bool, Error> {
+        let hot = found(self.hot.head(key).await)?;
+        Ok(hot.is_none_or(|meta| meta.stub.is_some()))
     }
 
     /// Whether the cold object `cold` is not a copy of the hot object `hot` (see the module).

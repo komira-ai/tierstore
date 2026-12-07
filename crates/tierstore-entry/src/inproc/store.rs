@@ -2,14 +2,16 @@
 //!
 //! **Locks.** As in the Linux store: the map of entries is locked while an entry is opened
 //! (making its directory, opening and locking its data file, replaying its journal) or removed
-//! (unlinking its files) or let go (closing it, which folds its journal), and while a holder
-//! attaches; never across a read, a write, a sync or a
-//! punch of a cell, and the read path never takes it (5.5). The order is: the map of entries, then
-//! the map of holders, then an entry's own locks.
+//! (unlinking its files), and while a holder attaches; never across a read, a write, a sync or a
+//! punch of a cell, and the read path never takes it (5.5). A let-go takes an entry out of the
+//! map under the lock and closes it (a fold of its journal: a snapshot written and synced, a
+//! rename, a directory sync) after the lock is released, so no open waits for a fold but an open
+//! of that same pack, which waits until the entry is closed and its data file unlocked. The order
+//! is: the map of entries, then the map of holders, then an entry's own locks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use tierstore_fetch_api::entry::{
     Entry, EntryError, EntryInfo, EntrySpec, EntryStore, HolderCounters,
@@ -18,6 +20,8 @@ use tierstore_fetch_api::ids::{HolderId, PackId};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_journal::{BootId, DirFiles, EntryFiles, FileKind};
 
+#[cfg(test)]
+use super::fold_hooks::{FoldHooks, Step};
 use super::{InProcEntry, lock};
 use crate::layout::{StoreError, entry_dir, packs_dir, region_end, unlink};
 
@@ -43,6 +47,17 @@ pub fn punches_inside_a_file(dir: &Path) -> bool {
     punched.is_ok()
 }
 
+/// The open entries of a store, and the packs a let-go is closing.
+#[derive(Debug, Default)]
+struct Entries {
+    open: BTreeMap<PackId, Arc<InProcEntry>>,
+    /// The packs a let-go took out of `open` and has not closed yet: the entry is folded and
+    /// dropped (which unlocks its data file) after the map's lock is released, and its pack leaves
+    /// this set, with [`InProcStore::closed`] notified, once it is. An open of such a pack waits
+    /// until then, so it never meets the data file still locked or the journal mid-fold.
+    closing: BTreeSet<PackId>,
+}
+
 /// The entries of one cache directory in process, each an [`InProcEntry`]: the store of macOS
 /// (5.6), where the NFS server runs in the tierstore process, and of any process that serves its
 /// own reads (it runs on Linux too, where the conformance suite runs it).
@@ -51,8 +66,13 @@ pub struct InProcStore {
     dir: PathBuf,
     boot: Option<BootId>,
     punch: bool,
-    entries: Mutex<BTreeMap<PackId, Arc<InProcEntry>>>,
+    entries: Mutex<Entries>,
+    /// Notified each time a let-go has closed an entry and taken its pack out of
+    /// [`Entries::closing`].
+    closed: Condvar,
     holders: Mutex<BTreeMap<HolderId, Arc<dyn HolderCounters>>>,
+    #[cfg(test)]
+    hooks: FoldHooks,
 }
 
 impl InProcStore {
@@ -68,8 +88,11 @@ impl InProcStore {
             dir,
             boot,
             punch,
-            entries: Mutex::new(BTreeMap::new()),
+            entries: Mutex::new(Entries::default()),
+            closed: Condvar::new(),
             holders: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            hooks: FoldHooks::default(),
         })
     }
 
@@ -89,14 +112,35 @@ impl InProcStore {
     /// The entry of `pack` as its concrete type, for the read path ([`InProcEntry::read_at`]).
     #[must_use]
     pub fn entry(&self, pack: &PackId) -> Option<Arc<InProcEntry>> {
-        lock(&self.entries).get(pack).cloned()
+        lock(&self.entries).open.get(pack).cloned()
+    }
+
+    /// The lock of the map of entries, taken once no let-go is closing an entry: every entry a
+    /// let-go took out of the map is closed and its data file unlocked.
+    fn lock_no_closing(&self) -> MutexGuard<'_, Entries> {
+        let mut map = lock(&self.entries);
+        while !map.closing.is_empty() {
+            #[cfg(test)]
+            self.hooks.saw(Step::AwaitsCloses);
+            map = self.wait_closed(map);
+        }
+        map
+    }
+
+    /// Waits on [`Self::closed`] with `entries`, the lock of the map of entries.
+    fn wait_closed<'a>(&self, entries: MutexGuard<'a, Entries>) -> MutexGuard<'a, Entries> {
+        self.closed
+            .wait(entries)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Closes every open entry ([`InProcEntry::close`]: a fold of its journal), as the process
-    /// does before it exits; the first error, after every entry was tried. A store dropped
-    /// without it is a process crash: the next open replays the journals.
+    /// does before it exits, once the closes of a let-go in flight have ended; the first error,
+    /// after every entry was tried. A store dropped without it is a process crash: the next open
+    /// replays the journals.
     pub fn close(&self) -> Result<(), EntryError> {
-        let entries: Vec<Arc<InProcEntry>> = lock(&self.entries).values().cloned().collect();
+        let entries: Vec<Arc<InProcEntry>> =
+            self.lock_no_closing().open.values().cloned().collect();
         let mut first = Ok(());
         for e in &entries {
             let closed = e.close();
@@ -115,31 +159,111 @@ impl InProcStore {
     /// entry still in use is kept, and let go by a later call once it is not. How many were let
     /// go.
     ///
-    /// Under the map of entries, so no [`EntryStore::get`] or [`EntryStore::open`] takes a
-    /// reference to an entry between the look and its removal.
+    /// Each entry is checked unused and taken out of the map under the map's lock, so no
+    /// [`EntryStore::get`] or [`EntryStore::open`] takes a reference to it between the look and
+    /// its removal; its close (the fold of its journal) runs after the lock is released, so an
+    /// open of any other pack does not wait for it, and an open of the same pack waits until the
+    /// entry is closed and dropped (its data file unlocked), then opens it again from the folded
+    /// snapshot.
+    ///
+    /// It returns once no entry is closing, those another let-go (the evictor's pass) took
+    /// included: every entry it let go of, or found let go of, is unlocked then.
     ///
     /// # Errors
     /// The first error of a close, after every entry was let go: an entry whose close fails is let
     /// go all the same, as a crash leaves it (its next open replays its journal).
     pub fn let_go_unused(&self) -> Result<usize, EntryError> {
-        let mut entries = lock(&self.entries);
-        let unused: Vec<PackId> = entries
-            .iter()
-            .filter(|(_, e)| Arc::strong_count(e) == 1 && e.holders() == 0)
-            .map(|(pack, _)| pack.clone())
-            .collect();
-        let let_go: Vec<Arc<InProcEntry>> = unused
-            .iter()
-            .filter_map(|pack| entries.remove(pack))
-            .collect();
+        let let_go = self.let_go_unused_past(0, usize::MAX);
+        drop(self.lock_no_closing());
+        let_go
+    }
+
+    /// Lets go, as [`Self::let_go_unused`] does, of the entries nothing but the store holds, least
+    /// recently used first (then in the order of their packs), until at most `keep` entries are
+    /// open or none is left unused: the entries in use are kept however many they are, so the open
+    /// entries (each with its data file's descriptor and lock) are at most `keep`, or the entries
+    /// in use when those are more. At most `most` are let go in one call. How many were let go.
+    ///
+    /// The entries to let go are chosen under the map's lock, then taken and closed one at a
+    /// time: each is checked again and taken out of the map under the lock, and closed after it.
+    /// An entry chosen and not reached yet stays open, so an open of its pack meanwhile takes it
+    /// back; the call then keeps it, as an entry in use.
+    ///
+    /// # Errors
+    /// The first error of a close, as [`Self::let_go_unused`].
+    pub fn let_go_unused_past(&self, keep: usize, most: usize) -> Result<usize, EntryError> {
+        let chosen: Vec<PackId> = {
+            let map = lock(&self.entries);
+            let past = map.open.len().saturating_sub(keep);
+            let mut chosen: Vec<(u64, PackId)> = map
+                .open
+                .iter()
+                .filter(|(_, e)| unused(e))
+                .map(|(pack, e)| (e.last_use(), pack.clone()))
+                .collect();
+            chosen.sort();
+            chosen.truncate(past.min(most));
+            chosen.into_iter().map(|(_, pack)| pack).collect()
+        };
         let mut first = Ok(());
-        for entry in &let_go {
-            let closed = entry.close();
+        let mut count = 0;
+        for pack in chosen {
+            let Some(taken) = self.take_unused(&pack) else {
+                continue;
+            };
+            count += 1;
+            #[cfg(test)]
+            self.hooks.before_fold(&pack);
+            let closed = taken.entry.close();
+            drop(taken);
             if first.is_ok() {
                 first = closed;
             }
         }
-        first.map(|()| let_go.len())
+        first.map(|()| count)
+    }
+
+    /// Takes the entry of `pack` out of the map and marks its pack closing, if it is still open
+    /// (no removal came first) and unused: the one reference to the entry is then the one
+    /// returned.
+    fn take_unused(&self, pack: &PackId) -> Option<Taken<'_>> {
+        let mut map = lock(&self.entries);
+        let btree_map::Entry::Occupied(slot) = map.open.entry(pack.clone()) else {
+            return None;
+        };
+        if !unused(slot.get()) {
+            return None;
+        }
+        let entry = slot.remove();
+        map.closing.insert(pack.clone());
+        Some(Taken {
+            entry,
+            _closing: Closing {
+                store: self,
+                pack: pack.clone(),
+            },
+        })
+    }
+
+    /// Drops every entry nothing but the store holds (the entries [`Self::let_go_unused`] lets
+    /// go), without closing them: no journal is folded, so the call does no file work but the
+    /// closing of each entry's descriptors, which unlocks its data file. It is what a crash
+    /// leaves: the next open of a pack replays its journal, whose committed cells come back, and
+    /// folds it then. The process an update takes over from calls it while its successor waits
+    /// for the node's writes to end; a fold per entry, of thousands, is minutes of `fdatasync`
+    /// there. What a fold would have recorded and the journal does not is lost: the entry's
+    /// last use since its last fold, and a failed recheck, which is checked again. How many
+    /// were dropped.
+    ///
+    /// Under the map of entries, so no [`EntryStore::get`] or [`EntryStore::open`] takes a
+    /// reference to an entry between the look and its removal; taken once no let-go (the
+    /// evictor's pass) is closing an entry, so every entry nothing uses is unlocked when it
+    /// returns.
+    pub fn drop_unused(&self) -> usize {
+        let mut map = self.lock_no_closing();
+        let before = map.open.len();
+        map.open.retain(|_, e| !unused(e));
+        before - map.open.len()
     }
 
     /// The store with eviction by punch turned off, as on a volume that cannot punch.
@@ -148,12 +272,59 @@ impl InProcStore {
         self.punch = false;
         self
     }
+
+    /// The test hooks of the let-go.
+    #[cfg(test)]
+    pub(crate) fn hooks(&self) -> &FoldHooks {
+        &self.hooks
+    }
+
+    /// Whether the map of entries is unlocked now, which a test checks while a fold is held.
+    #[cfg(test)]
+    pub(crate) fn map_is_free(&self) -> bool {
+        self.entries.try_lock().is_ok()
+    }
+}
+
+/// Whether nothing but the store holds the entry `e`: no holder, and no reference but the map's.
+fn unused(e: &Arc<InProcEntry>) -> bool {
+    Arc::strong_count(e) == 1 && e.holders() == 0
+}
+
+/// An entry a let-go took out of the map ([`InProcStore::take_unused`]). Dropped, it drops the
+/// entry first (fields are dropped in the order they are declared), which closes its descriptors
+/// and unlocks its data file, and then its pack's mark: so an open that waits for the pack finds
+/// the data file unlocked, also when the close panics.
+struct Taken<'a> {
+    entry: Arc<InProcEntry>,
+    _closing: Closing<'a>,
+}
+
+/// A pack a let-go is closing ([`Entries::closing`]): dropped, it takes the pack out of the set
+/// and wakes the opens that wait.
+struct Closing<'a> {
+    store: &'a InProcStore,
+    pack: PackId,
+}
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        lock(&self.store.entries).closing.remove(&self.pack);
+        self.store.closed.notify_all();
+    }
 }
 
 impl EntryStore for InProcStore {
+    /// An open of a pack a let-go is closing waits until it is closed ([`Entries::closing`]),
+    /// then opens it again; an open of any other pack does not wait for a let-go.
     fn open(&self, spec: &EntrySpec) -> Result<Arc<dyn Entry>, EntryError> {
-        let mut entries = lock(&self.entries);
-        if let Some(e) = entries.get(&spec.pack) {
+        let mut map = lock(&self.entries);
+        while map.closing.contains(&spec.pack) {
+            #[cfg(test)]
+            self.hooks.saw(Step::OpenWaits(spec.pack.clone()));
+            map = self.wait_closed(map);
+        }
+        if let Some(e) = map.open.get(&spec.pack) {
             if e.size() != spec.size {
                 return Err(EntryError::SizeMismatch {
                     pack: spec.pack.clone(),
@@ -166,12 +337,13 @@ impl EntryStore for InProcStore {
         let (dir, stem) = entry_dir(&self.dir, &spec.pack);
         let (entry, _) = InProcEntry::open(spec, &dir, &stem, self.boot, self.punch)?;
         let entry = Arc::new(entry);
-        entries.insert(spec.pack.clone(), entry.clone());
+        map.open.insert(spec.pack.clone(), entry.clone());
         Ok(entry)
     }
 
     fn get(&self, pack: &PackId) -> Option<Arc<dyn Entry>> {
         lock(&self.entries)
+            .open
             .get(pack)
             .map(|e| e.clone() as Arc<dyn Entry>)
     }
@@ -181,8 +353,8 @@ impl EntryStore for InProcStore {
     /// unlinks what is left. The lock of the old data file is released when the last reference to
     /// the entry drops; the next [`EntryStore::open`] of the pack makes new files.
     fn remove(&self, pack: &PackId) -> Result<bool, EntryError> {
-        let mut entries = lock(&self.entries);
-        let Some(entry) = entries.get(pack) else {
+        let mut map = lock(&self.entries);
+        let Some(entry) = map.open.get(pack) else {
             return Ok(false);
         };
         if entry.holders() > 0 {
@@ -195,16 +367,17 @@ impl EntryStore for InProcStore {
                 source,
             })?;
         }
-        entries.remove(pack);
+        map.open.remove(pack);
         Ok(true)
     }
 
     fn packs(&self) -> Vec<PackId> {
-        lock(&self.entries).keys().cloned().collect()
+        lock(&self.entries).open.keys().cloned().collect()
     }
 
     fn entries(&self) -> Vec<EntryInfo> {
         lock(&self.entries)
+            .open
             .values()
             .map(|e| EntryInfo {
                 pack: e.pack().clone(),
@@ -234,8 +407,9 @@ impl EntryStore for InProcStore {
         holder: HolderId,
         region: CounterRegion,
     ) -> Result<(), EntryError> {
-        let entries = lock(&self.entries);
-        let entry = entries
+        let map = lock(&self.entries);
+        let entry = map
+            .open
             .get(pack)
             .ok_or_else(|| EntryError::UnknownPack { pack: pack.clone() })?;
         let counters = lock(&self.holders)
@@ -261,7 +435,7 @@ impl EntryStore for InProcStore {
     /// longer find them, then its regions and holds on every entry.
     fn drop_holder(&self, holder: HolderId) -> u32 {
         lock(&self.holders).remove(&holder);
-        let entries: Vec<Arc<InProcEntry>> = lock(&self.entries).values().cloned().collect();
+        let entries: Vec<Arc<InProcEntry>> = lock(&self.entries).open.values().cloned().collect();
         // One entry per pack; a store does not hold 2^32 of them.
         entries.iter().filter(|e| e.forget_holder(holder)).count() as u32
     }

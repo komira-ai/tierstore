@@ -4,21 +4,30 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+#[cfg(feature = "s3")]
+use objstore_s3::s3::{OpTimes, RequestOp};
 
 use crate::{BodyDigests, Error, PutClaim, PutKind, Sha256Put, ShortObjects};
-use crate::{StoreCopy, TreeDigest};
+use crate::{StoreCopy, Stub, TreeDigest};
 
 #[path = "backend_list.rs"]
 mod list;
+#[path = "backend_open.rs"]
+mod open;
 #[path = "backend_pages.rs"]
 mod pages;
+#[path = "backend_range.rs"]
+mod range;
 #[path = "backend_staged.rs"]
 mod staged;
 
 #[cfg(feature = "s3")]
 pub(crate) use list::Cursor;
 pub use list::{ListCursor, Listed, ListedPage};
+pub(crate) use open::open_by_head;
+pub use pages::{OpenUpload, UploadedPart, UploadsAfter};
 pub(crate) use pages::{part_page, upload_page};
+pub use range::{ByteRange, Span, Window};
 pub use staged::Staged;
 
 /// The body of a part of a multipart upload, as the chunks it arrives in, so that a part of any
@@ -33,165 +42,11 @@ pub type PartBody<'a> = BoxStream<'a, Result<Bytes, Error>>;
 /// not the whole of what was asked, and a reader must not take the body for complete.
 pub type ReadBody = BoxStream<'static, Result<Bytes, Error>>;
 
-/// [`Backend::open_read`] as a HEAD and a streamed read of the range the size resolves the span
-/// to: the provided implementation, and what a backend that cannot ask for the span uses.
-pub(crate) async fn open_by_head<B: Backend + ?Sized>(
-    backend: &B,
-    key: &str,
-    span: Option<Span>,
-) -> Result<Opened, Error> {
-    let meta = backend.head(key).await?;
-    let window = Window::of(span, meta.size);
-    let body = match window {
-        Window::Whole => backend.get_stream(key, None).await?,
-        Window::Part(range) => backend.get_stream(key, Some(range)).await?,
-        Window::Unsatisfiable => futures::stream::empty().boxed(),
-    };
-    Ok(Opened { meta, window, body })
-}
-
 /// The error of a multipart call that a backend does not override.
 fn not_supported(call: &str) -> Error {
     Error::Unsupported(format!(
         "{call}: this backend does not do multipart uploads"
     ))
-}
-
-/// A byte range to read: `len` bytes from `offset`.
-///
-/// A read returns the bytes of `[offset, offset + len)` that exist, so a range running past
-/// the end of the object is cut at the end, and a range of length zero gives no bytes. An
-/// `offset` beyond the end of the object is an [`Error::Other`]; an `offset` at the end
-/// gives no bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ByteRange {
-    offset: u64,
-    len: u64,
-}
-
-impl ByteRange {
-    /// The range `[offset, offset + len)`.
-    #[must_use]
-    pub fn new(offset: u64, len: u64) -> Self {
-        Self { offset, len }
-    }
-
-    /// The first byte.
-    #[must_use]
-    pub fn offset(self) -> u64 {
-        self.offset
-    }
-
-    /// The number of bytes asked for.
-    #[must_use]
-    pub fn size(self) -> u64 {
-        self.len
-    }
-
-    /// Whether the range starts within an object of `size` bytes (at its end is within, and gives
-    /// no bytes).
-    ///
-    /// # Errors
-    /// [`Error::Other`] if `offset` is beyond the end of the object.
-    pub(crate) fn within(self, size: u64) -> Result<(), Error> {
-        if self.offset > size {
-            return Err(Error::Other(format!(
-                "range starting at {} is past the end of the {size}-byte object",
-                self.offset
-            )));
-        }
-        Ok(())
-    }
-
-    /// The bytes of `body` this range covers.
-    ///
-    /// # Errors
-    /// [`Error::Other`] if `offset` is beyond the end of `body`.
-    pub fn slice(self, body: &Bytes) -> Result<Bytes, Error> {
-        let size = body.len() as u64;
-        self.within(size)?;
-        let end = size.min(self.offset.saturating_add(self.len));
-        // Both bounds are at most `size`, which came from a `usize`.
-        Ok(body.slice(self.offset as usize..end as usize))
-    }
-}
-
-/// A range as an HTTP `Range` header names it, which depends on the size of the object and so
-/// is resolved against the size the read itself sees ([`Span::resolve`]): a read that must be
-/// one call cannot be given the bytes to ask for by a HEAD before it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Span {
-    /// From byte `first` to byte `last`, the last of the range (it may be past the end of the
-    /// object), or to the end of the object if there is none.
-    From {
-        /// The first byte.
-        first: u64,
-        /// The last byte asked for, if the range has an end.
-        last: Option<u64>,
-    },
-    /// The last bytes of the object: this many, or all of it if it is shorter.
-    Suffix(u64),
-}
-
-/// What a read of an optional [`Span`] came to, of an object of a known size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Window {
-    /// All of the object: no span was asked for.
-    Whole,
-    /// These bytes of it, cut at the end of the object.
-    Part(ByteRange),
-    /// A span that starts at or past the end of the object, or that asks for the last
-    /// none of it: no bytes are read.
-    Unsatisfiable,
-}
-
-impl Span {
-    /// The bytes of an object of `size` bytes that this span covers.
-    #[must_use]
-    pub fn resolve(self, size: u64) -> Window {
-        let (start, last) = match self {
-            Span::Suffix(count) => (size.saturating_sub(count), u64::MAX),
-            Span::From { first, last } => (first, last.unwrap_or(u64::MAX)),
-        };
-        if start >= size {
-            return Window::Unsatisfiable;
-        }
-        let end = last.min(size - 1) + 1;
-        Window::Part(ByteRange::new(start, end.saturating_sub(start)))
-    }
-}
-
-impl Window {
-    /// What `span`, if there is one, covers of an object of `size` bytes.
-    #[must_use]
-    pub fn of(span: Option<Span>, size: u64) -> Self {
-        span.map_or(Window::Whole, |span| span.resolve(size))
-    }
-
-    /// The bytes of `object`, the whole of it, that this window covers.
-    #[must_use]
-    pub fn slice(self, object: &Bytes) -> Bytes {
-        match self {
-            Window::Whole => object.clone(),
-            Window::Part(range) => {
-                let len = object.len() as u64;
-                let start = range.offset().min(len);
-                let end = range.offset().saturating_add(range.size()).min(len);
-                object.slice(start as usize..end as usize)
-            }
-            Window::Unsatisfiable => Bytes::new(),
-        }
-    }
-
-    /// The number of bytes the read gives, of an object of `size` bytes.
-    #[must_use]
-    pub fn bytes(self, size: u64) -> u64 {
-        match self {
-            Window::Whole => size,
-            Window::Part(range) => range.size(),
-            Window::Unsatisfiable => 0,
-        }
-    }
 }
 
 /// A read that is open: the object's [`Meta`], the [`Window`] of it that the body holds, and the
@@ -238,6 +93,17 @@ pub struct Meta {
     /// backend's clock counts them (a backend with a coarser clock, whole seconds as S3 has,
     /// gives equal times to objects written close together).
     pub modified: u64,
+    /// The write token the object was written with ([`BodyDigests::write_token`], 32 lower-case
+    /// hex digits), as a HEAD ([`Backend::head`]) of a backend that keeps them
+    /// ([`Backend::keeps_write_tokens`]) gives it; none for an object written without one, and
+    /// the meta of a read may leave it out. It names the write, not the content: it is no part of
+    /// [`Meta::same_content`].
+    pub write_token: Option<String>,
+    /// What the object stands for if it is a stub ([`Stub`]): the zero-byte object an eviction
+    /// left at the key of an object it took out of the hot tier, as a HEAD ([`Backend::head`]) of a
+    /// backend that writes stubs ([`Backend::put_stub`]) gives it. None for any other object; the
+    /// meta of a read may leave it out, and gives no more than its size then.
+    pub stub: Option<Stub>,
 }
 
 /// What a backend's answer to a create-only put says of the object it made, so that a caller that
@@ -258,39 +124,6 @@ impl Meta {
         (self.size, &self.tag) == (other.size, &other.tag)
     }
 }
-
-/// A multipart upload that was started and is neither completed nor aborted, as
-/// [`Backend::list_uploads`] lists it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct OpenUpload {
-    /// The key of the object the upload is for.
-    pub key: String,
-    /// The id of the upload, which names it in the calls of [`Backend::upload_part`],
-    /// [`Backend::complete_upload`] and [`Backend::abort_upload`].
-    pub id: String,
-    /// When the upload was started, in milliseconds since the Unix epoch, as the backend's
-    /// clock counts them (as for [`Meta::modified`]).
-    pub initiated: u64,
-}
-
-/// A part stored in an open upload, as [`Backend::list_parts`] lists it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct UploadedPart {
-    /// The number of the part, from 1.
-    pub number: u32,
-    /// The content tag of the part, as [`Backend::upload_part`] gave it (the tag a completion
-    /// names).
-    pub tag: String,
-    /// The size of the part in bytes.
-    pub size: u64,
-    /// When the part was stored, in milliseconds since the Unix epoch, as the backend's clock
-    /// counts them (as for [`Meta::modified`]).
-    pub modified: u64,
-}
-
-/// Where a page of [`Backend::list_uploads`] starts: after this key and, if there is one, this
-/// upload id, which is the last upload of the page before.
-pub type UploadsAfter<'a> = (&'a str, Option<&'a str>);
 
 /// An S3-compatible object store with the calls this crate needs, and no more.
 ///
@@ -315,6 +148,26 @@ pub trait Backend: Send + Sync {
         false
     }
 
+    /// Whether the backend writes the object of [`Backend::put_stream_digested`] with the write
+    /// token its [`BodyDigests::write_token`] names, and gives it back in [`Meta::write_token`]
+    /// (S3 keeps it as the object's metadata `x-amz-meta-write-token`). The proxy names the object
+    /// of a put in its marker (the marker's `put`) only over a hot tier that says `true`. The
+    /// default is `false`: the token is not kept.
+    fn keeps_write_tokens(&self) -> bool {
+        false
+    }
+
+    /// Whether the store itself judges the tag of [`Backend::delete_if_match`] in the one step
+    /// that deletes, so that an object put after the caller read the tag is never removed by it:
+    /// `true` for the in-memory backend, and for the S3 backend whose tier's `conditional_delete`
+    /// setting is on (it sends `If-Match` with the DELETE and trusts the store to enforce it). The
+    /// default is `false`: the tag is read before a plain DELETE, or the call is refused. The
+    /// proxy puts a plain put's object without a lock only over a hot tier that says `true`
+    /// (`docs/design/hot-tier-at-store-speed.md`, 4.1 and 4.3).
+    fn deletes_conditionally(&self) -> bool {
+        false
+    }
+
     /// The longest object, in bytes, that the backend writes with one request; it writes a longer
     /// one in several (an S3 multipart upload, whose completion is what a create-only write
     /// is refused at, after every part is sent). `None` for a backend with no such limit, which is
@@ -327,6 +180,14 @@ pub trait Backend: Send + Sync {
     /// was taken in (`true` for [`Proxy`](crate::Proxy)); `false`, the default, by `If-None-Match`.
     fn refuses_held_key_after_body(&self) -> bool {
         false
+    }
+
+    /// The times of the requests of `op` the backend has sent to its store so far: those of the
+    /// S3 client of a store over S3; none, the default, for a backend that sends no requests.
+    /// With the feature `s3` alone, which brings the S3 client and its operations.
+    #[cfg(feature = "s3")]
+    fn request_times(&self, _op: RequestOp) -> OpTimes {
+        OpTimes::default()
     }
 
     /// Writes an object, only if the key does not exist (`If-None-Match: *`).
@@ -680,6 +541,13 @@ pub trait Backend: Send + Sync {
         a.same_content(b)
     }
 
+    /// Whether a tag of 32 hex digits is the MD5 of the bytes, as S3 makes it of an object put in
+    /// one piece (`true`, the default); `false` where it is not (an S3 Express One Zone directory
+    /// bucket's tags are random), and a cache's copy of a read is then kept without that check.
+    fn tags_are_md5(&self) -> bool {
+        true
+    }
+
     /// Opens a read in one call: the object's [`Meta`] and the bytes of `span` of it (all of it
     /// without one) as a body that is read chunk by chunk, so that a reader that needs both (the
     /// S3 front answers with the headers of the object before the first byte) makes one request
@@ -729,6 +597,32 @@ pub trait Backend: Send + Sync {
     /// Deletes the object. Deleting a key that does not exist succeeds, so a retried delete
     /// is safe.
     async fn delete(&self, key: &str) -> Result<(), Error>;
+
+    /// Writes the zero-byte stub `stub` at `key` (`docs/design/hot-tier-at-store-speed.md`,
+    /// section 5): in place of the object whose content tag is `if_match` (`If-Match`), or, with
+    /// none, only where the key has no object (`If-None-Match: *`). A HEAD of the key then gives
+    /// the stub in [`Meta::stub`]. Gives the content tag of the stub. Sent once: a failure that
+    /// leaves the outcome unknown is read back with a HEAD.
+    ///
+    /// The provided implementation is [`Error::Unsupported`]: only a backend that keeps the
+    /// stub's metadata with the object (S3, as `x-amz-meta-tierstore-stub`, and the in-memory
+    /// backend) writes one.
+    ///
+    /// # Errors
+    /// With `if_match`: [`Error::NotFound`] if no object has the key and
+    /// [`Error::PreconditionFailed`] if the object has another content tag. Without:
+    /// [`Error::AlreadyExists`] if the key has an object. The object is left as it was then.
+    /// [`Error::Unsupported`] unless the backend overrides this call.
+    async fn put_stub(
+        &self,
+        _key: &str,
+        _stub: &Stub,
+        _if_match: Option<&str>,
+    ) -> Result<String, Error> {
+        Err(Error::Unsupported(
+            "put_stub: this backend does not do it".to_owned(),
+        ))
+    }
 
     /// Deletes the object, only if its content tag is `etag` (the tag [`Backend::head`] gives,
     /// without quotes), on a best-effort basis.

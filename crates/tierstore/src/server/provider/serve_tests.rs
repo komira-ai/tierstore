@@ -1,4 +1,4 @@
-//! The provider as the start of a build node serves it: bound beside the S3 front from the node's
+//! The provider as the start of a cache node serves it: bound beside the S3 front from the node's
 //! `mount-provider` interface, a source prepared, mounted and released over the socket from a tree
 //! list in the node's upstream, and the socket gone when the node has drained; and, on a node whose
 //! provider is not served, every `Prepare` and `Mount` answered `UNAVAILABLE` over the socket; and
@@ -37,7 +37,7 @@ fn provider_interface(socket: &std::path::Path) -> String {
     )
 }
 
-/// The settings of a build node whose file has a `mount-provider` interface on `socket` and the
+/// The settings of a cache node whose file has a `mount-provider` interface on `socket` and the
 /// `fs` interface that serves its mount, as a file must (a provider with no `fs` interface is
 /// refused at load), with the file system itself left out: the test mounts none.
 fn settings_of(node: &Node, socket: &std::path::Path) -> CacheSettings {
@@ -53,13 +53,13 @@ fn settings_of(node: &Node, socket: &std::path::Path) -> CacheSettings {
     settings
 }
 
-/// Asserts that a build node whose file has a `mount-provider` interface serves the provider on
+/// Asserts that a cache node whose file has a `mount-provider` interface serves the provider on
 /// its socket while it serves: a prepare of a tree list in the node's upstream, a mount that
 /// answers the source's directory under the interface's mount, and a release; and that the socket
 /// is gone when the node has drained. The mount is taken as served, as an `fs` interface of the
 /// file makes it (the test mounts none).
 #[tokio::test]
-async fn a_build_node_serves_its_mount_provider_beside_the_s3_front() {
+async fn a_cache_node_serves_its_mount_provider_beside_the_s3_front() {
     let node = Node::new("prov-node");
     let socket = node.cache_dir().with_file_name("provider.sock");
     let settings = settings_of(&node, &socket);
@@ -103,13 +103,13 @@ async fn a_build_node_serves_its_mount_provider_beside_the_s3_front() {
     assert!(!socket.exists());
 }
 
-/// Asserts that a build node with a mount provider has the update check's objects in front of its
+/// Asserts that a cache node with a mount provider has the update check's objects in front of its
 /// upstream: with nothing of the check in the upstream, both trees of the check are prepared and
 /// mounted over the socket (one from its sidecar, one from its list alone), read from no store, and
 /// released, and nothing is written to the upstream. Catches a node whose update check would need
 /// the objects in the store, or the network.
 #[tokio::test]
-async fn a_build_node_answers_the_check_trees_without_its_upstream() {
+async fn a_cache_node_answers_the_check_trees_without_its_upstream() {
     use crate::server::update_hook::MountProvider as _;
     use crate::server::update_hook::machine::{ProviderSocket, ProviderTimes};
 
@@ -147,7 +147,7 @@ async fn a_build_node_answers_the_check_trees_without_its_upstream() {
     assert!(memory.list("").await.unwrap().is_empty());
 }
 
-/// Asserts that a build node whose provider is not served (its mount is not served by any
+/// Asserts that a cache node whose provider is not served (its mount is not served by any
 /// process) still serves the provider's socket, and answers its `Prepare` and `Mount`
 /// `UNAVAILABLE` with the reason that names the mount no process serves, over the wire as the
 /// agent reads it, and its `Release` with success; and that the socket is gone when the node has
@@ -156,7 +156,7 @@ async fn a_build_node_answers_the_check_trees_without_its_upstream() {
 /// start whose file system is gone would leave it. Catches a node that answers the agent a
 /// directory under a mount nothing serves, which fails the job's start on every try.
 #[tokio::test]
-async fn a_build_node_with_no_fs_interface_answers_its_provider_unavailable() {
+async fn a_cache_node_with_no_fs_interface_answers_its_provider_unavailable() {
     let node = Node::new("prov-node-no-fs");
     let socket = node.cache_dir().with_file_name("provider.sock");
     let mut settings = settings_of(&node, &socket);
@@ -215,7 +215,7 @@ fn path_in(package: &str, method: &str) -> String {
     format!("/{package}.MountProvider/{method}")
 }
 
-/// Serves a build node whose upstream holds one tree, as [`tree_objects`] stores it, and runs
+/// Serves a cache node whose upstream holds one tree, as [`tree_objects`] stores it, and runs
 /// `work` with the provider's socket and the tree's key; asserts the node drains with nothing
 /// abandoned.
 async fn with_one_tree<F, Fut>(name: &str, work: F)

@@ -132,6 +132,10 @@ stats_alloc = { version = "0.1.10", features = ["nightly"] }
 # calls of the files the generated pages cite. Already in the tree through every derive; `full` for
 # items and expressions, `visit` for the walk of a function's body. MIT OR Apache-2.0.
 syn = { version = "2.0.119", features = ["full", "visit"] }
+# The boot session UUID of a Mac (`kern.bootsessionuuid`), read by `tierstore` with no process
+# started (`server::boot_source`): a safe API over `sysctlbyname(3)`, which needs `unsafe` in any
+# crate. MIT.
+sysctl = "0.7.1"
 thiserror = "2.0.21"
 # gRPC (MIT): the generated service of the mount provider contract, with tonic's own transport and
 # TLS left off; `tierstore` serves it over its own hyper listener. `tonic-prost` is its prost codec
@@ -170,11 +174,11 @@ tierstore-trees-api = { path = "crates/tierstore-trees-api" }
 tierstore-testkit = { path = "crates/tierstore-testkit" }
 # The storage tier's on-disk and on-wire formats (pure: bytes in, bytes out).
 tierstore-format = { path = "crates/tierstore-format" }
-# The frozen interfaces of the read path on a build node, and their fakes.
+# The frozen interfaces of the read path on a cache node, and their fakes.
 tierstore-fetch-api = { path = "crates/tierstore-fetch-api" }
 # The L2 tree list: its reader and writer (pure: bytes in, bytes out).
 tierstore-list = { path = "crates/tierstore-list" }
-# The fetch engine of a build node: the `Engine` of the read path.
+# The fetch engine of a cache node: the `Engine` of the read path.
 tierstore-fetch = { path = "crates/tierstore-fetch" }
 tierstore-budget = { path = "crates/tierstore-budget" }
 tierstore-plan = { path = "crates/tierstore-plan" }

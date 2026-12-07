@@ -10,7 +10,7 @@ use futures::future::{BoxFuture, Shared};
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::PackSpec;
 use tierstore_fetch_api::entry::{Entry, StateView};
-use tierstore_fetch_api::ids::{Class, JobId, PackRoot, Rank};
+use tierstore_fetch_api::ids::{Class, ClientId, PackRoot, Rank};
 use tierstore_fetch_api::upstream::{Location, Source};
 use tierstore_format::ids::Generation;
 use tokio::sync::watch;
@@ -20,6 +20,7 @@ use tierstore_fetch_api::page::CELL_SHIFT;
 
 use crate::plan::{CELL_BYTES, Piece};
 use crate::queue::{ItemRef, Queued};
+use crate::wants::WantBook;
 
 /// The bit of an item id that marks a demand sub-range (the low 32 bits are its first cell);
 /// without it, the id is a piece index.
@@ -72,7 +73,7 @@ impl Fill {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Want {
     pub class: Class,
-    pub job: JobId,
+    pub client: ClientId,
     pub rank: Rank,
 }
 
@@ -127,7 +128,11 @@ pub(crate) struct FillSched {
     pub pieces: Vec<Piece>,
     /// The first cell anyone asked for, and the cells of that request.
     pub first_touch: Option<(u32, u32)>,
+    /// Read it freely; change it only through `want`, `drop_want`, `clear_wants`, `fail` and
+    /// `prune`, which keep `book` equal to the wants of every fill.
     pub wants: BTreeMap<u32, Want>,
+    /// The engine's count of wants, which this fill's wants are part of.
+    book: Arc<WantBook>,
     /// The op that owns each claimed cell.
     pub owner: BTreeMap<u32, u64>,
     /// Ops in flight and their class.
@@ -154,7 +159,7 @@ pub(crate) struct FillSched {
 const FAILURES_KEPT: usize = 64;
 
 impl FillSched {
-    pub(crate) fn new(fill: Arc<Fill>) -> Self {
+    pub(crate) fn new(fill: Arc<Fill>, book: Arc<WantBook>) -> Self {
         let pinned = match fill.spec.id.root {
             PackRoot::Etag(g) => Some(g),
             PackRoot::Digest(_) => None,
@@ -169,6 +174,7 @@ impl FillSched {
             pieces: Vec::new(),
             first_touch: None,
             wants: BTreeMap::new(),
+            book,
             owner: BTreeMap::new(),
             ops: BTreeMap::new(),
             dispatching: Vec::new(),
@@ -184,21 +190,42 @@ impl FillSched {
         }
     }
 
-    /// Records that `job` wants `cells` at `class` and `rank`; whether any want changed.
+    /// Records that `client` wants `cells` at `class` and `rank`; whether any want changed. A cell
+    /// nobody wants yet is left unwanted when the engine's count of wants is at its bound and
+    /// the want is not `demand` (`crate::wants`).
     pub(crate) fn want(&mut self, cells: impl Iterator<Item = u32>, w: Want) -> bool {
         let mut changed = false;
         for c in cells.take_while(|c| *c < self.fill.cells) {
             self.first_touch.get_or_insert((c, 0));
-            let better = self
-                .wants
-                .get(&c)
-                .is_none_or(|old| (w.class, w.rank) < (old.class, old.rank));
-            if better {
-                self.wants.insert(c, w);
-                changed = true;
+            let old = self.wants.get(&c).map(|o| (o.class, o.rank));
+            match old {
+                Some(old) if (w.class, w.rank) < old => {
+                    self.wants.insert(c, w);
+                    changed = true;
+                }
+                Some(_) => {}
+                None => {
+                    if self.book.admit(w.class) {
+                        self.wants.insert(c, w);
+                        changed = true;
+                    }
+                }
             }
         }
         changed
+    }
+
+    /// Drops the want of `cell`, if any.
+    pub(crate) fn drop_want(&mut self, cell: u32) {
+        if self.wants.remove(&cell).is_some() {
+            self.book.release(1);
+        }
+    }
+
+    /// Drops every want of the fill.
+    pub(crate) fn clear_wants(&mut self) {
+        self.book.release(self.wants.len());
+        self.wants.clear();
     }
 
     /// Records the size of the first request, for the plan's first piece.
@@ -223,7 +250,7 @@ impl FillSched {
         self.failures.drain(..excess);
         let failed: Vec<u32> = self.wants.range(first..end).map(|(c, _)| *c).collect();
         for c in failed {
-            self.wants.remove(&c);
+            self.drop_want(c);
         }
     }
 
@@ -257,7 +284,7 @@ impl FillSched {
             })
             .collect();
         for c in done {
-            self.wants.remove(&c);
+            self.drop_want(c);
         }
     }
 
@@ -271,11 +298,11 @@ impl FillSched {
             .copied()
             .unwrap_or(Want {
                 class,
-                job: JobId::default(),
+                client: ClientId::default(),
                 rank: Rank::default(),
             });
         Queued {
-            job: w.job,
+            client: w.client,
             rank: w.rank,
             offset: self.fill.cell_range(first).0,
             size: self.fill.bytes_of(cells),

@@ -1,6 +1,12 @@
 //! The listings of the proxy: the objects of the hot and the cold tier as one, each key once.
+//!
+//! Where the hot tier may hold stubs (`crate::stub`: the proxy has a marks bucket), a zero-byte hot
+//! entry whose key the cold page also lists is resolved by one hot HEAD: a stub leaves the key to the cold entry, and a real empty
+//! object (rare) is listed from hot as any other.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use futures::future::try_join_all;
 
 use super::{Inner, is_data};
 use crate::{Backend, Error, Listed};
@@ -15,6 +21,7 @@ impl Inner {
         in_hot.retain(is_data);
         let mut in_cold = self.cold.list(prefix).await?;
         in_cold.retain(is_data);
+        let in_hot = self.drop_stubs(in_hot, &in_cold).await?;
         Ok(merge(in_hot, in_cold, usize::MAX))
     }
 
@@ -31,7 +38,34 @@ impl Inner {
         }
         let in_hot = data_page(self.hot.as_ref(), prefix, start_after, max_keys).await?;
         let in_cold = data_page(self.cold.as_ref(), prefix, start_after, max_keys).await?;
+        let in_hot = self.drop_stubs(in_hot, &in_cold).await?;
         Ok(merge(in_hot, in_cold, max_keys))
+    }
+
+    /// `hot` without the stubs of keys `cold` lists. Only a zero-byte hot entry whose key `cold`
+    /// lists costs a HEAD, and only where the hot tier may hold stubs; an entry that is gone by its HEAD is
+    /// left out too, so that the cold entry is listed as the key's.
+    pub(super) async fn drop_stubs(
+        &self,
+        hot: Vec<Listed>,
+        cold: &[Listed],
+    ) -> Result<Vec<Listed>, Error> {
+        if !self.may_hold_stubs() {
+            return Ok(hot);
+        }
+        let in_cold: BTreeSet<&str> = cold.iter().map(|object| object.key.as_str()).collect();
+        let in_cold = &in_cold;
+        let kept = hot.into_iter().map(|object| async move {
+            if object.size != 0 || !in_cold.contains(object.key.as_str()) {
+                return Ok(Some(object));
+            }
+            match self.hot.head(&object.key).await {
+                Ok(meta) if meta.stub.is_none() => Ok(Some(object)),
+                Ok(_) | Err(Error::NotFound(_)) => Ok(None),
+                Err(error) => Err(error),
+            }
+        });
+        Ok(try_join_all(kept).await?.into_iter().flatten().collect())
     }
 }
 
@@ -68,3 +102,7 @@ fn merge(in_hot: Vec<Listed>, in_cold: Vec<Listed>, max_keys: usize) -> Vec<List
     }
     merged.into_values().take(max_keys).collect()
 }
+
+#[cfg(test)]
+#[path = "listing_stub_tests.rs"]
+mod stub_tests;

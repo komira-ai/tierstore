@@ -1,33 +1,46 @@
 //! Where the identity of the machine's boot is read from: the file Linux keeps it in, or, where
-//! there is no such file (macOS), what `sysctl -n kern.bootsessionuuid` prints. The NFS front
-//! hashes it into the epoch of its table of tree numbers (`treefs/nfs/boot.rs`); the read path
-//! of a build node reads it as the [`BootId`] its journals carry (section 8 of
-//! `docs/design/fetch-cache-serve.md`), so that a restart in the same boot trusts the cells its
-//! journals say were committed, on a Mac as on Linux.
+//! there is no such file (macOS), the kernel's `kern.bootsessionuuid`, read in this process with
+//! `sysctlbyname(3)` (through the `sysctl` crate), so that no program is started and nothing
+//! depends on PATH. The NFS front hashes it into the epoch of its table of tree numbers
+//! (`treefs/nfs/boot.rs`); the read path of a cache node reads it as the [`BootId`] its journals
+//! carry (section 8 of `docs/design/fetch-cache-serve.md`), so that a restart in the same boot
+//! trusts the cells its journals say were committed, on a Mac as on Linux.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use tierstore_journal::BootId;
+
+/// The kernel's name for the boot session UUID of macOS.
+const BOOT_SESSION: &str = "kern.bootsessionuuid";
 
 /// Where the boot's identity is read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::server) struct BootSource {
     /// A file that holds it, where the system has one (Linux: [`BootId::LINUX_PATH`]).
     file: PathBuf,
-    /// The command that prints it otherwise (macOS: `sysctl -n kern.bootsessionuuid`).
-    program: String,
-    args: Vec<String>,
+    /// Where it is read from otherwise.
+    otherwise: Otherwise,
+}
+
+/// Where the boot's identity is read from when the file cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Otherwise {
+    /// The kernel's value of this name, read in this process (macOS: [`BOOT_SESSION`]).
+    Kernel(&'static str),
+    /// What this program prints with these arguments: the fixed identities of the tests.
+    #[cfg(test)]
+    Printed { program: String, args: Vec<String> },
 }
 
 impl BootSource {
     /// The sources of this machine.
     pub(in crate::server) fn system() -> Self {
-        Self::of(
-            Path::new(BootId::LINUX_PATH),
-            "sysctl",
-            &["-n", "kern.bootsessionuuid"],
-        )
+        Self {
+            file: PathBuf::from(BootId::LINUX_PATH),
+            otherwise: Otherwise::Kernel(BOOT_SESSION),
+        }
     }
 
     /// A source whose command prints a fixed identity: for the tests of the process.
@@ -36,24 +49,28 @@ impl BootSource {
         Self::of(Path::new("/nonexistent/boot_id"), "echo", &["boot-1"])
     }
 
-    /// The identity read from `file`, or, when there is none, from what `program` prints.
+    /// The identity read from `file`, or, when there is none, from what `program` prints: for
+    /// the tests.
+    #[cfg(test)]
     pub(in crate::server) fn of(file: &Path, program: &str, args: &[&str]) -> Self {
         Self {
             file: file.to_owned(),
-            program: program.to_owned(),
-            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            otherwise: Otherwise::Printed {
+                program: program.to_owned(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            },
         }
     }
 
     /// The identity of this boot, without the white space around it.
     ///
     /// # Errors
-    /// Why it could not be read: the command could not be run or failed (with what it said), or
-    /// the identity is empty.
+    /// Why it could not be read: the kernel has no such value or would not give it (with what
+    /// it said), or the identity is empty.
     pub(in crate::server) fn identity(&self) -> Result<String, String> {
         let text = match std::fs::read_to_string(&self.file) {
             Ok(text) => text,
-            Err(_) => self.printed()?,
+            Err(_) => self.otherwise.read()?,
         };
         let id = text.trim();
         if id.is_empty() {
@@ -68,22 +85,48 @@ impl BootSource {
     pub(in crate::server) fn boot_id(&self) -> Option<BootId> {
         BootId::parse(&self.identity().ok()?).ok()
     }
+}
 
-    /// What the command prints.
-    fn printed(&self) -> Result<String, String> {
-        let out = Command::new(&self.program)
-            .args(&self.args)
-            .output()
-            .map_err(|why| format!("{}: {why}", self.program))?;
-        if !out.status.success() {
-            return Err(format!(
-                "{} {}",
-                self.program,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+impl Otherwise {
+    /// The identity this source gives.
+    fn read(&self) -> Result<String, String> {
+        match self {
+            Self::Kernel(name) => kernel_value(name),
+            #[cfg(test)]
+            Self::Printed { program, args } => printed(program, args),
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
+}
+
+/// The kernel's string value of `name`, read in this process.
+#[cfg(target_os = "macos")]
+fn kernel_value(name: &str) -> Result<String, String> {
+    use sysctl::Sysctl as _;
+    sysctl::Ctl::new(name)
+        .and_then(|ctl| ctl.value_string())
+        .map_err(|why| format!("sysctl {name}: {why}"))
+}
+
+/// Only macOS has a value of the kernel that is the boot's identity; elsewhere it is the file.
+#[cfg(not(target_os = "macos"))]
+fn kernel_value(name: &str) -> Result<String, String> {
+    Err(format!("sysctl {name}: read on macOS alone"))
+}
+
+/// What `program` prints with `args`.
+#[cfg(test)]
+fn printed(program: &str, args: &[String]) -> Result<String, String> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|why| format!("{program}: {why}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{program} {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]

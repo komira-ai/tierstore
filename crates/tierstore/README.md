@@ -64,7 +64,7 @@ What waiting costs, as the code does it:
   that is still sending a large body. A client that sees the reset instead of the 503 has to treat
   it as one.
 
-## A build node: a read cache
+## A cache node: a read cache
 
 A file with `[local_cache]` and `[cold_store]` and no `[hot_store]` runs the same binary as a read
 cache in front of one upstream (`src/server/local_cache/`, the file's tables in
@@ -72,7 +72,7 @@ cache in front of one upstream (`src/server/local_cache/`, the file's tables in
 served from a directory of raw files (`<path>/obj/<aa>/<bb>/<hex>`), filled from the upstream on a
 miss, hashed as they are filled and evicted oldest-use first under a byte budget and a free-space
 floor; every other call is refused 403. It has no entries and no lease. The keys of the table and
-the rules are in "A build node" in `packaging/README.md`; `GET /metricz` shows its
+the rules are in "A cache node" in `packaging/README.md`; `GET /metricz` shows its
 counters.
 
 With `write_through = true` in `[local_cache]`
@@ -80,7 +80,7 @@ the node also takes create-only puts, presigned PUTs, multipart uploads and dele
 each to the upstream (`src/server/local_cache/write.rs`) before it answers; a create-only put
 under a `cache = true` policy is also kept on the node (`src/server/local_cache/keep.rs`), a
 multipart upload is not. The roles of the keys apply as on a storage node. The start does not test the
-upstream (tierstore verifies nothing of the stores it is given; see "What tierstore requires of a
+upstream (tierstore verifies nothing of the stores it is given but the conditional delete of an S3 hot tier that says it has one; see "What tierstore requires of a
 store" in `docs/operations.md`), so the upstream key must be one that writes, or the first write fails.
 A host updater's hook checks a file as a start does, without touching the network, with
 `tierstore --config <path> --check-config`; an operator writes the file and enables the service.
@@ -91,7 +91,7 @@ A host updater's hook checks a file as a start does, without touching the networ
 Prometheus text of the counters of the process. All are counters since the process started.
 `/metricz` renders whichever blocks the process has: the proxy's (a storage node, with a hot and
 a cold tier; the block below), the OCI read front's, and the local cache's `tierstore_cache_*`
-block (a build node, or a storage node with a cache in front of its proxy; see "Local cache"
+block (a cache node, or a storage node with a cache in front of its proxy; see "Local cache"
 below). A file with `[local_cache]`, `[hot_store]` and `[cold_store]` is one process with both the
 proxy's block and the cache's. After the blocks come the gauges of the S3 front's bounds, each
 with its limit, and the `tierstore` binary's own figures under the names the standard Prometheus
@@ -102,7 +102,7 @@ Mac shows `process_open_fds` alone; docs/metrics.md says where each comes from),
 
 The block of the proxy is one labelled family per measure, so one query serves every tier. The
 labels have a few fixed values, never a key or a client: `tier` is `hot` or `cold` here (`local`
-is the tier of the build node's cache), `op` is `get` or `head`.
+is the tier of the cache node's cache), `op` is `get` or `head`.
 
 | name | labels | meaning |
 |---|---|---|
@@ -159,7 +159,7 @@ rate(tierstore_bytes_read_total{tier="cold"}[5m]) / rate(tierstore_bytes_served_
 
 ### Local cache
 
-When the build-node cache (`local_cache`, see "A build node: a read cache" above) is configured,
+When the cache-node cache (`local_cache`, see "A cache node: a read cache" above) is configured,
 its block of `tierstore_cache_*` series renders, after the proxy's and the OCI front's. Until those
 series take the shared names, a query over every tier reads them as follows:
 
@@ -212,9 +212,9 @@ A scoped key never replaces (`If-Match`). It copies (`x-amz-copy-source`, CopyOb
 and UploadPartCopy) only from a key a `read_prefixes` entry covers into one a `write_prefixes` entry
 covers. Everything else is `403 AccessDenied`. Two uses:
 
-- the frontend's pack store: `read_prefixes: ["cas/"]`, `write_prefixes: ["cas/f/<writer>/"]`,
-  `delete_prefixes: []` (add the writer prefix to the delete list to let the frontend remove its
-  self-test object and the object of a failed write);
+- a client that writes only its own objects, a pack store for example: `read_prefixes: ["data/"]`,
+  `write_prefixes: ["data/writers/<writer>/"]`, `delete_prefixes: []` (add the writer prefix to the
+  delete list to let the client remove its self-test object and the object of a failed write);
 - an append-only history store, `--history-objects 's3://<bucket>/history?endpoint=...&conditional-put=true'`
   (without the last parameter a retried chunk gets `412` for good): `read_prefixes`
   and `write_prefixes` of `["history/"]`, `delete_prefixes: []`.
@@ -256,7 +256,7 @@ and `max_connections`, `stage_read` and the three sizes are at least 1. Several 
 every address of theirs and must agree on all but the addresses.
 
 The front runs on both shapes of the file. On a storage node it reads through the proxy. On a
-build node (`[local_cache]` and `[cold_store]`, see above) the same interfaces, with the same
+cache node (`[local_cache]` and `[cold_store]`, see above) the same interfaces, with the same
 params and rules, start the front beside the S3 listener over the node's local cache: a blob or a
 manifest is a hit on the disk when the cache holds it, and a miss under a `[[policy]]` prefix with
 `cache = true` is filled from the upstream, as an S3 GET is. The start line ends with

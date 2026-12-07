@@ -406,6 +406,7 @@ impl PutSpace {
         let uploaded = self.clock.now();
         let finished = commit.finish(outcome).map_err(|error| super::errno(&error));
         let ended = self.clock.now();
+        self.report_bounds();
         self.changes
             .notify(&[Topic::File(plan.id), Topic::Key(&plan.key)]);
         let hash = begun.saturating_sub(started).saturating_sub(waited);

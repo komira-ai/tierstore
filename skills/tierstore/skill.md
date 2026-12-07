@@ -2,16 +2,16 @@
 
 ## What it does
 
-tierstore is an S3-compatible object store with a small fast hot tier in front of a large cold tier, or a build node's disk cache in
+tierstore is an S3-compatible object store with a small fast hot tier in front of a large cold tier, or a cache node's disk cache in
 front of one upstream store. It is one binary, `tierstore`, started with `--config <file>`. Clients speak S3 to one bucket. A storage
 node writes new objects to the hot tier, copies them to the cold tier in the background and evicts them from the hot tier when it
-fills. A build node keeps a disk cache in front of one upstream store and reads through it.
+fills. A cache node keeps a disk cache in front of one upstream store and reads through it.
 
 Use it when:
 
 - you need an S3 endpoint on one machine whose data lives on two tiers (an SSD directory or bucket in front of a disk directory or
   bucket);
-- you need a read cache of an S3 store on a build machine, for content-addressed keys (keys that are their digest and never change).
+- you need a read cache of an S3 store on a machine that reads it, for content-addressed keys (keys that are their digest and never change).
 
 Not for: several buckets (a node serves one), or a key that is rewritten under a cached prefix (a cache serves the copy it keeps; see
 "What to cache" in [configure.md](../../crates/tierstore/docs/configure.md)).
@@ -58,7 +58,7 @@ and prints the refusal and exits 2 when it would not:
 
 Once it has bound its addresses it prints its start line on stdout: `tierstore <version> listen=<address> commit=<commit>` (a build
 node adds `mode=<mode>` after the address). With port 0 in the file the system picks a free port, and the address in that line is the
-port it gave. Then `GET /readyz` (unsigned) answers 200 `ready` (a build node: `ready read-write` or `ready read-only`):
+port it gave. Then `GET /readyz` (unsigned) answers 200 `ready` (a cache node: `ready read-write` or `ready read-only`):
 
 ```sh ignore (needs a running node)
 curl -s http://127.0.0.1:<port>/readyz
@@ -75,8 +75,8 @@ payload hash header too, `UNSIGNED-PAYLOAD` being one of the values the front ac
 ```sh ignore (needs a running node)
 S3='--aws-sigv4 aws:amz:us-east-1:s3 --user AKIDEXAMPLE:example-secret-change-me -H x-amz-content-sha256:UNSIGNED-PAYLOAD'
 echo hello > hello.txt
-curl -s $S3 -T hello.txt http://127.0.0.1:<port>/tierstore/cas/hello.txt     # PUT: 200
-curl -s $S3 -o out.txt   http://127.0.0.1:<port>/tierstore/cas/hello.txt     # GET: 200, the same bytes
+curl -s $S3 -T hello.txt http://127.0.0.1:<port>/tierstore/data/hello.txt    # PUT: 200
+curl -s $S3 -o out.txt   http://127.0.0.1:<port>/tierstore/data/hello.txt    # GET: 200, the same bytes
 ```
 
 SDKs and the aws CLI: see [clients.md](../../crates/tierstore/docs/clients.md) for the settings each needs.
@@ -92,8 +92,8 @@ Useful series, as [metrics.md](../../crates/tierstore/docs/metrics.md) describes
 | `tierstore_misses_total{tier,op}` | reads a tier answered "not found"; a hot miss goes on to the cold tier |
 | `tierstore_read_errors_total{tier,op}` | reads a tier failed (down, refused, timed out) |
 | `tierstore_s3_put_failures_total{reason}` | puts the front refused or could not finish |
-| `tierstore_cache_misses_total` | build node: reads the local cache did not have, read from the upstream |
-| `tierstore_cache_hits_total` | build node: reads answered from the local cache |
+| `tierstore_cache_misses_total` | cache node: reads the local cache did not have, read from the upstream |
+| `tierstore_cache_hits_total` | cache node: reads answered from the local cache |
 | `tierstore_build_info{version,commit}` | always 1; the version and commit that runs |
 
 ```sh ignore (needs a running node)
@@ -134,7 +134,7 @@ you start it.
 
 - One machine, two directories as one bucket (a storage node):
   [directory-as-bucket.md](../../crates/tierstore/docs/examples/directory-as-bucket.md).
-- A build node's cache in front of a remote S3-compatible store; it keeps only the keys under a `[[policy]]` prefix with
+- A cache node's cache in front of a remote S3-compatible store; it keeps only the keys under a `[[policy]]` prefix with
   `cache = true`, and a file with no such policy is refused:
   [cache-in-front-of-s3.md](../../crates/tierstore/docs/examples/cache-in-front-of-s3.md). The upstream can be a storage node: its
   address is the `endpoint`, its key file the `credentials_file`.

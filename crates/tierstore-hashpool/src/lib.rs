@@ -1,4 +1,4 @@
-//! The hash pool of the read path on a build node (`docs/design/fetch-cache-serve.md`, 3.3 and
+//! The hash pool of the read path on a cache node (`docs/design/fetch-cache-serve.md`, 3.3 and
 //! 4.7; task T2 of section 18): the implementation of
 //! [`Verifier`](tierstore_fetch_api::verify::Verifier) that every fill and every `recheck` cell
 //! is verified by.
@@ -15,7 +15,7 @@
 //! How many threads: [`hash_threads`] of the node's cache write ceiling and of the core's sha256
 //! rate, which [`measure_core_sha_rate`] measures at startup ([`HashPool::start_measured`] does
 //! both). The same rule serves both deployment profiles of section 21: the combined nodes of
-//! today (no SHA-NI, about 0.29 GB/s per core: 3 threads at 500 MB/s) and build nodes of a later
+//! today (no SHA-NI, about 0.29 GB/s per core: 3 threads at 500 MB/s) and cache nodes of a later
 //! CPU (with SHA-NI, about 1.5 GB/s: 1 thread). Only the target rate is configuration.
 
 #![forbid(unsafe_code)]

@@ -1,4 +1,4 @@
-//! The mount provider of a build node: the `MountProvider` protocol (`tierstore.mount.v1`, in
+//! The mount provider of a cache node: the `MountProvider` protocol (`tierstore.mount.v1`, in
 //! `tierstore-trees-api`, also answered under the name it was first served under,
 //! `jobscheduler.provider.v1`, see `listener.rs`) on a Unix socket, the `mount-provider` interface.
 //! The design is jobscheduler's `docs/design/mount-providers.md`
@@ -24,13 +24,18 @@
 //!   an open of the mount makes for it (`TreeStore::fetch_span`), so that an open of a file still
 //!   being read waits for that one read instead of starting another. With
 //!   `trees.prepare_prefetch = "none"` it reads no file and pins nothing: each file is read on its
-//!   first open.
+//!   first open. A tree whose roots (`<prefix>roots/<id>/`) are all times gets the root of its
+//!   placement's lease end before it is answered placed, and one whose every root is past is
+//!   refused, `tree <id> has expired` (module `roots`).
 //! - **`Mount(source)`** answers the tree's directory once it is placed (its files may still be
 //!   filling), with how long the preparation took from the `Prepare` that began it and each step
 //!   of it (`MountResponse.prepare_ms` and `prepare_steps`, module `timings`; none for a tree this
 //!   process did not place), or `UNAVAILABLE` "not ready" after [`MOUNT_WAIT`], and the agent asks
 //!   again; a ref the provider cannot use (a sidecar refused, no sidecar and no list or a list
-//!   refused, a tree the store refuses) is `FAILED_PRECONDITION` with the reason.
+//!   refused, a tree the store refuses) is `FAILED_PRECONDITION` with the reason. A `Mount` that
+//!   answers the directory renews the placement's lease to `trees.ttl_max` from then, so a source
+//!   mounted again within its lease stays placed, also while idle, and writes the root of the new
+//!   lease end of a tree whose roots are all times, on a task that tries it again (module `roots`).
 //! - **`Release(source)`** stops the source's reads and removes its placement at once, ending
 //!   the hold `tierstore fs`'s mount took on it at a lookup, so that it no longer counts toward
 //!   `trees.max_placements`. A tree in the mount's memory keeps serving its open files and
@@ -56,7 +61,7 @@
 //! `tierstore_prepare_seconds` and `tierstore_prepare_step_seconds{step}`
 //! (`local_cache/prepare_times.rs`).
 //!
-//! On a build node with a read path (over an S3 cold store, `[cache]`'s or its local cache's), a
+//! On a cache node with a read path (over an S3 cold store, `[cache]`'s or its local cache's), a
 //! tree placed from its L2 sidecar
 //! is served from it instead of the reads above (module `serving`, `local_cache::served`): its
 //! packs are held (through the mount protocol on Linux, in this process for the NFS front on
@@ -84,8 +89,8 @@
 //! Every call is idempotent by its source. Every read of the store has a bound,
 //! `params.fetch_timeout`; a read that passes it fails that file (an open reads it again) or, for
 //! the sidecar or the list, the preparation, which the next `Mount` starts again. A placement lasts
-//! `trees.ttl_max` from its preparation unless it is released, so a source an agent never released
-//! goes in its turn.
+//! `trees.ttl_max` from its preparation, or from the last `Mount` that answered its directory,
+//! unless it is released, so a source an agent never released goes in its turn.
 
 pub(in crate::server) mod check;
 pub(super) mod config;
@@ -95,6 +100,7 @@ mod missing;
 mod names;
 mod prepare;
 mod queued;
+mod roots;
 mod service;
 mod serving;
 mod socket;
@@ -115,6 +121,8 @@ mod content_addressed_tests;
 mod groups_tests;
 #[cfg(test)]
 mod handed_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod inherited_tests;
 #[cfg(test)]
 mod listener_tests;
 #[cfg(all(test, target_os = "linux"))]
@@ -143,6 +151,10 @@ mod prepare_turns_tests;
 mod prepare_v2_tests;
 #[cfg(test)]
 mod release_tests;
+#[cfg(test)]
+mod renew_tests;
+#[cfg(test)]
+mod roots_tests;
 #[cfg(test)]
 mod serve_tests;
 #[cfg(all(test, target_os = "linux"))]
@@ -177,6 +189,20 @@ pub(super) const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a `Mount` waits for its tree before it answers "not ready": below the 30 s the contract
 /// gives the call.
 pub(super) const MOUNT_WAIT: Duration = Duration::from_secs(25);
+
+/// How long a call waits for the cache's write role before it answers `UNAVAILABLE`
+/// ([`Provider::writer`]): with [`MOUNT_WAIT`], below the 30 s the contract gives a `Mount`.
+pub(super) const WRITER_WAIT: Duration = Duration::from_secs(4);
+
+/// What a call of an instance that handed the node over to its successor is answered
+/// (`UNAVAILABLE`), at once.
+pub(super) const HANDED_OVER: &str =
+    "this instance handed the node over to the one that took over; ask again";
+
+/// What a call is answered (`UNAVAILABLE`) when the cache did not take the write role within
+/// [`WRITER_WAIT`].
+pub(super) const NO_WRITER: &str =
+    "the cache is being handed over and has not taken the write role yet; ask again";
 
 /// What a `Mount` of a source this process holds nothing of, and finds no placement of, is
 /// answered (`UNAVAILABLE`): after a `Release`, the proof that the source's placement is gone.

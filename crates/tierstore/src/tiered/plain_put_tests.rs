@@ -210,16 +210,39 @@ impl Rig {
         Self::over(format, false, tune, |hot| hot).await
     }
 
+    /// As [`Rig::new`], over a hot tier that says it does not judge the tag of a conditional
+    /// delete itself ([`FaultyBackend::without_conditional_delete`]): the proxy's plain put is the
+    /// locked one of `docs/design/put-without-lock.md`, 5.3, and not the one-wave put.
+    pub(super) async fn locked() -> Self {
+        Self::locked_with(MARKS_FORMAT, |_| {}).await
+    }
+
+    /// As [`Rig::with`], over a hot tier as [`Rig::locked`]'s.
+    pub(super) async fn locked_with(format: &str, tune: impl FnOnce(&mut ProxyConfig)) -> Self {
+        Self::over_hot(format, false, true, tune, |hot| hot).await
+    }
+
     /// A rig whose proxies wait on the timer of the runtime (see [`Timer`]) and not on the
-    /// [`Pacer`].
-    pub(super) async fn timed() -> Self {
-        Self::over(MARKS_FORMAT, true, |_| {}, |hot| hot).await
+    /// [`Pacer`], over a hot tier as [`Rig::locked`]'s.
+    pub(super) async fn locked_timed() -> Self {
+        Self::over_hot(MARKS_FORMAT, true, true, |_| {}, |hot| hot).await
     }
 
     /// As [`Rig::with`], for a proxy whose hot tier is the rig's gate seen through `wrap`.
     pub(super) async fn over(
         format: &str,
         timed: bool,
+        tune: impl FnOnce(&mut ProxyConfig),
+        wrap: impl FnOnce(Arc<GateBackend>) -> Arc<dyn Backend>,
+    ) -> Self {
+        Self::over_hot(format, timed, false, tune, wrap).await
+    }
+
+    /// As [`Rig::over`], the hot tier saying it does not judge a conditional delete if `locked`.
+    async fn over_hot(
+        format: &str,
+        timed: bool,
+        locked: bool,
         tune: impl FnOnce(&mut ProxyConfig),
         wrap: impl FnOnce(Arc<GateBackend>) -> Arc<dyn Backend>,
     ) -> Self {
@@ -231,7 +254,12 @@ impl Rig {
         if !format.is_empty() {
             hot_mem.put(FORMAT_KEY, body(format)).await.unwrap();
         }
-        let hot_faults = Arc::new(FaultyBackend::new(hot_mem.clone()));
+        let hot_faults = FaultyBackend::new(hot_mem.clone());
+        let hot_faults = Arc::new(if locked {
+            hot_faults.without_conditional_delete()
+        } else {
+            hot_faults
+        });
         let hot = Arc::new(GateBackend::new(hot_faults.clone()));
         let marks_faults = Arc::new(FaultyBackend::new(marks_mem.clone()));
         let marks = Arc::new(GateBackend::new(marks_faults.clone()));
@@ -400,6 +428,7 @@ pub(super) fn marker(key: &str, st: MarkerState, gone: bool, owner: Option<&str>
         why: lock.then_some(MarkerWhy::Overwrite),
         owner: owner.map(str::to_owned),
         nonce: "seed".to_owned(),
+        put: None,
         extra: serde_json::Map::new(),
     }
 }
@@ -549,11 +578,13 @@ async fn a_proxy_whose_marker_settings_do_not_hold_together_does_not_open() {
     assert_eq!(registration, Err(Error::NotFound(proxy_key("p1"))));
 }
 
-/// Asserts that every request of a put is refused while the marks bucket cannot be read, and that
-/// the object is not changed: the markers fail closed.
+/// Asserts that every request of a locked overwrite (a hot tier that does not judge a conditional
+/// delete, [`Rig::locked`]) is refused while the marks bucket cannot be read, and that the object
+/// is not changed: the markers fail closed. (The one-wave put writes its object before it reads
+/// the marker, and is in `one_wave_put_tests.rs`.)
 #[tokio::test]
 async fn an_overwrite_fails_closed_while_the_marks_bucket_is_down() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     rig.marks_faults.set_down(true);
     let put = rig.put("k", "new").await;
@@ -575,10 +606,12 @@ async fn a_plain_put_succeeds_while_the_cold_tier_is_down() {
     assert!(rig.cold_faults.call_log().is_empty());
 }
 
-/// Asserts that a put whose first look at the hot tier fails is told to retry and writes nothing.
+/// Asserts that a locked put ([`Rig::locked`]: a hot tier that does not judge a conditional
+/// delete) whose first look at the hot tier fails is told to retry and writes nothing. (The
+/// one-wave put makes no look at hot before its write.)
 #[tokio::test]
 async fn a_put_whose_hot_head_fails_is_unavailable_and_writes_nothing() {
-    let rig = Rig::new().await;
+    let rig = Rig::locked().await;
     rig.seed_hot("k", "old").await;
     rig.hot_faults.fail_next(Op::Head, 1);
     assert!(is_busy(&rig.put("k", "new").await.unwrap_err()));

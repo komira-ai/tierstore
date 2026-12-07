@@ -43,7 +43,17 @@
 //!
 //! A copy within the bucket is the store's own (`copy.rs`): [`S3Store::copy_object`] and
 //! [`S3Store::upload_part_copy`], with the source's conditions sent for the store to test.
+//!
+//! A directory bucket of S3 Express One Zone (a bucket whose name ends in `--x-s3`) is reached
+//! with sessions (`express.rs`): a task of the store's own asks for them with CreateSession and
+//! renews each before it ends, never on a request's path, and every request is signed for the
+//! service `s3express` with the session's keys, its token as `x-amz-s3session-token`. The time
+//! of each request the store sends is counted by its operation (`timed.rs`,
+//! [`S3Store::request_times`]).
 
+mod answer;
+#[cfg(test)]
+mod answer_tests;
 mod bound;
 mod checksum;
 mod cleanup;
@@ -51,6 +61,7 @@ mod copy;
 mod credentials;
 mod cut_put;
 mod endpoint;
+mod express;
 mod failover;
 #[cfg(feature = "testkit")]
 pub mod fake;
@@ -59,13 +70,19 @@ mod multipart;
 mod parts;
 #[cfg(test)]
 mod read_limit_tests;
+mod signed;
 mod sigv4;
 mod streamed;
 mod tagged;
+mod timed;
 mod times;
 mod tuning;
 mod xml;
 
+pub use answer::{
+    AnswerKind, ERROR_BODY_MAX, LIST_ANSWER_MAX, OBJECT_ANSWER_MAX, PARTS_ANSWER_MAX,
+    RefusedAnswers, SMALL_ANSWER_MAX, UPLOADS_ANSWER_MAX,
+};
 pub use checksum::StoredSha256;
 pub use cleanup::Cleanups;
 pub use copy::{CopyAnswer, CopyConditions, CopySource};
@@ -79,6 +96,7 @@ pub use multipart::{
 pub use parts::{OpenUpload, PartsPage, StoredPart, UploadsPage};
 pub use streamed::{ObjectBody, ObjectRead, PutChecksums};
 pub use tagged::{ObjectHead, PutAnswer, StampedObject, StampedPage};
+pub use timed::{OpTimes, REQUEST_BOUNDS, RequestOp};
 pub use tuning::{READ_RETRIES, S3Tuning};
 
 use std::fmt;
@@ -91,7 +109,7 @@ use std::time::{Duration, SystemTime};
 use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
 use md5::Md5;
-use reqwest::header::{AUTHORIZATION, CONTENT_RANGE};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE};
 use reqwest::{Method, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
@@ -101,10 +119,10 @@ use crate::{
     BodyStream, ByteRange, Capabilities, ContentBoundPut, KeyPrefix, ListPage, ListToken,
     ObjectKey, ObjectStore, ObjectStoreError, PageSize,
 };
-use credentials::{Keys, Live, system_clock};
+use credentials::{Live, system_clock};
 use endpoint::{Target, system_roots, target_of, tls_config};
 use health::{FIRST_ASIDE, Health};
-use sigv4::{EMPTY_SHA256, Request, Signer, Utc};
+use sigv4::{EMPTY_SHA256, Utc};
 use streamed::{check_partial, too_long};
 
 /// How long [`S3Store::wait_answering`] waits between attempts.
@@ -265,8 +283,15 @@ struct Conn {
     request_timeout: Duration,
     min_body_rate: Option<NonZeroU64>,
     tuning: S3Tuning,
+    /// The sessions of a directory bucket of S3 Express One Zone, `None` for any other bucket
+    /// (`express.rs`).
+    express: Option<express::Sessions>,
+    /// The time of each request sent, by its operation (`timed.rs`).
+    times: timed::Times,
     /// What the looks after PUTs that got no answer did (`cut_put.rs`).
     cut: cut_put::CutCounts,
+    /// The caps of the answers read whole, and the answers refused for size (`answer.rs`).
+    answers: answer::Answers,
     /// The work after failed writes, in tasks of its own (`cleanup.rs`).
     cleaner: cleanup::Cleaner,
 }
@@ -373,6 +398,7 @@ impl S3Store {
         let seed = RandomState::new().hash_one(targets.len());
         let probe_hold = config.request_timeout.saturating_add(FIRST_ASIDE);
         let health = Arc::new(Health::new(targets.len(), seed, probe_hold));
+        let directory = express::is_directory_bucket(&config.bucket);
         let conn = |weak: &std::sync::Weak<Conn>| Conn {
             client,
             targets,
@@ -384,7 +410,10 @@ impl S3Store {
             request_timeout: config.request_timeout,
             min_body_rate: config.min_body_rate,
             tuning,
+            express: directory.then(|| express::Sessions::new(weak.clone(), system_clock())),
+            times: timed::Times::default(),
             cut: cut_put::CutCounts::default(),
+            answers: answer::Answers::new(),
             cleaner: cleanup::Cleaner::new(weak.clone()),
         };
         Ok(Self {
@@ -476,7 +505,8 @@ impl Conn {
         };
         let timeout = self.timeout_for(body.len());
         let idempotent = matches!(method, Method::GET | Method::HEAD);
-        self.failing_over(idempotent, |keys, target| {
+        let op = RequestOp::of(&method, key, query);
+        self.failing_over(op, idempotent, |keys, target| {
             let req = self
                 .signed_payload(
                     &keys,
@@ -488,10 +518,15 @@ impl Conn {
                     &payload,
                 )
                 .timeout(timeout);
-            let req = if body.is_empty() {
-                req
-            } else {
+            // The client sends no `Content-Length` for a body of no bytes, and S3 answers a PUT
+            // without one 411, so a PUT of no bytes states it; other requests of no body are sent
+            // without one.
+            let req = if !body.is_empty() {
                 req.body(body.clone())
+            } else if method == Method::PUT {
+                req.header(CONTENT_LENGTH, 0)
+            } else {
+                req
             };
             async move { req.send().await.map_err(failed) }
         })
@@ -507,7 +542,7 @@ impl Conn {
         headers: Vec<(&'static str, String)>,
     ) -> Result<Response, ObjectStoreError> {
         let resp = self
-            .failing_over(true, |keys, target| {
+            .failing_over(RequestOp::Get, true, |keys, target| {
                 let req = self.signed_payload(
                     &keys,
                     target,
@@ -564,77 +599,6 @@ impl Conn {
             body.extend_from_slice(&piece);
         }
         Ok(body.freeze())
-    }
-
-    /// The request signed with `keys` for a body whose hex SHA-256 is `payload` (or
-    /// `UNSIGNED-PAYLOAD`), with no limit set and no body attached, to `target`. The session
-    /// token of temporary keys is sent, and signed, as `x-amz-security-token`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the parts of one signed request, each used once; a struct of them would be built for this call alone"
-    )]
-    pub(super) fn signed_payload(
-        &self,
-        keys: &Keys,
-        target: &Target,
-        method: Method,
-        key: Option<&ObjectKey>,
-        query: &[(&str, String)],
-        mut headers: Vec<(&'static str, String)>,
-        payload: &str,
-    ) -> reqwest::RequestBuilder {
-        // The key is percent-encoded here, once, and that text is both signed and sent: `Url`
-        // keeps an escape it is given as it is (it would leave a bare `%` or `+` alone). In
-        // virtual-hosted style the bucket is in the host, and a request for the bucket is `/`.
-        let path = match key {
-            Some(k) => format!(
-                "{}/{}",
-                target.bucket_path,
-                sigv4::encode_key_path(k.as_str())
-            ),
-            None if target.bucket_path.is_empty() => "/".to_owned(),
-            None => target.bucket_path.clone(),
-        };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a request is signed with the machine's time, which the service checks; a clock for the store is a follow-up"
-        )]
-        let now = SystemTime::now();
-        let amz_date = Utc::of(now, false).amz();
-        headers.push(("x-amz-content-sha256", payload.to_owned()));
-        headers.push(("x-amz-date", amz_date.clone()));
-        if let Some(token) = &keys.session_token {
-            headers.push(("x-amz-security-token", token.clone()));
-        }
-        let authorization = Signer {
-            access_key_id: &keys.access_key_id,
-            secret_access_key: &keys.secret_access_key,
-            region: &self.region,
-        }
-        .authorization(
-            &Request {
-                method: method.as_str(),
-                host: &target.host,
-                path: &path,
-                query,
-                headers: &headers,
-                payload_sha256: payload,
-            },
-            &amz_date,
-        );
-
-        let mut url = target.base.clone();
-        url.set_path(&path);
-        let q = sigv4::canonical_query(query);
-        url.set_query((!q.is_empty()).then_some(q.as_str()));
-        let mut req = self
-            .client
-            .request(method, url)
-            .header(AUTHORIZATION, authorization);
-        for (name, value) in headers {
-            req = req.header(name, value);
-        }
-        req
     }
 }
 
@@ -785,9 +749,16 @@ impl ObjectStore for S3Store {
             let sent = self.put_whole(key, len, body, self.create_only()).await;
             return sent.map(drop);
         }
-        multipart::put(&self.conn, key, len, body, multipart::Rule::Create, None)
-            .await
-            .map(drop)
+        multipart::put(
+            &self.conn,
+            key,
+            len,
+            body,
+            multipart::Rule::Create,
+            (None, None),
+        )
+        .await
+        .map(drop)
     }
 
     /// One HEAD judges the key; then a create-only write, a replacement of a damaged object on
@@ -902,7 +873,7 @@ impl S3Store {
         if resp.status() != StatusCode::OK {
             return Err(failure(resp).await);
         }
-        resp.bytes().await.map_err(transport)
+        self.conn.read_answer(resp, AnswerKind::List).await
     }
 }
 
@@ -913,10 +884,10 @@ fn transport(e: reqwest::Error) -> ObjectStoreError {
     ObjectStoreError::Transport(std::sync::Arc::new(e.without_url()))
 }
 
-/// The error a non-success answer carries.
+/// The error a non-success answer carries, made from at most [`ERROR_BODY_MAX`] bytes of its body.
 async fn failure(resp: Response) -> ObjectStoreError {
     let status = resp.status().as_u16();
-    let body = resp.bytes().await.unwrap_or_default();
+    let body = answer::error_body(resp).await;
     let (code, message) = xml::error_code_message(&body);
     ObjectStoreError::Service {
         status,

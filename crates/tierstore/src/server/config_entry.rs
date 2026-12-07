@@ -5,7 +5,8 @@
 //! fast the last step of a put or a delete is tried again), and the keys of the proxy's reads and
 //! listings that read the markers of `docs/design/put-without-lock.md` (`read_window`,
 //! `read_retries`, `list_marker_pages`, `want_retry`, `want_recent_limit` and
-//! `copy_back_max_bytes`).
+//! `copy_back_max_bytes`), and of its create-only puts over a hot tier of stubs
+//! (`create_head_min_bytes`).
 //!
 //! Each has the value that was a constant of the code before it was a key as its default, and a
 //! range, and the relations between keys are checked here once, when the file is read, each
@@ -102,8 +103,8 @@ pub struct EntryTuning {
     /// file must also be longer than `lease_ttl`, so that an entry the previous holder of the
     /// lease left held while it copied is not reaped before that lease would have lapsed.
     pub held_ttl: Duration,
-    /// `hot_store.read_window`: the longest a hot-miss pair, or the reads of a listing after its
-    /// cold page, may take before they are read again.
+    /// `hot_store.read_window`: the longest a hot-miss pair, or the marker reads of a listing that
+    /// go with its cold page, may take before they are read again.
     pub read_window: Duration,
     /// `hot_store.read_retries`: how many times such a read is read again before it is 503.
     pub read_retries: u32,
@@ -116,6 +117,9 @@ pub struct EntryTuning {
     pub want_recent_limit: u32,
     /// `hot_store.copy_back_max_bytes`: the largest object a read asks to have copied back.
     pub copy_back_max_bytes: u64,
+    /// `hot_store.create_head_min_bytes`: over a hot tier of stubs, a create-only put of a body
+    /// longer than this sends one hot HEAD before its writes.
+    pub create_head_min_bytes: u64,
     /// `hot_store.copy_concurrency`: the keys the copier works at once under the markers.
     pub copy_concurrency: u32,
     /// `hot_store.marks_page`: the markers in one listing page of the marks bucket.
@@ -167,6 +171,7 @@ impl Default for EntryTuning {
             want_retry: MarkReads::default().want_retry,
             want_recent_limit: 100_000,
             copy_back_max_bytes: MarkReads::default().copy_back_max_bytes,
+            create_head_min_bytes: MarkedPutConfig::new().create_head_min_bytes,
             copy_concurrency: 128,
             marks_page: 1000,
             orphan_after: Duration::from_secs(120),
@@ -226,6 +231,7 @@ impl EntryTuning {
             want_recent_limit: self.want_recent_limit as usize,
             copy_back_max_bytes: self.copy_back_max_bytes,
         };
+        proxy.marks_put.create_head_min_bytes = self.create_head_min_bytes;
     }
 }
 
@@ -452,6 +458,14 @@ pub(super) fn entry_tuning(
             hot.copy_back_max_bytes
                 .map_or(old.copy_back_max_bytes, |size: Size| size.0),
             1,
+            TIB,
+        )?,
+        create_head_min_bytes: within(
+            "hot_store",
+            "create_head_min_bytes",
+            hot.create_head_min_bytes
+                .map_or(old.create_head_min_bytes, |size: Size| size.0),
+            0,
             TIB,
         )?,
         copy_concurrency: count(

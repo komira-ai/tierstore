@@ -2,15 +2,20 @@
 //! the keys of the hot and the cold tier as one, without the keys of the cold tier that a marker
 //! says are deleted.
 //!
-//! A page is read in rounds. A round reads the hot page and a page of marker names in parallel,
-//! then the cold page, merges them (hot wins), and for each key that only the cold page lists and
+//! A page is read in rounds. A round reads the hot page, then a page of marker names and the cold
+//! page in parallel, merges them (hot wins), and for each key that only the cold page lists and
 //! the marker names list too, reads its marker: `gone` means the key is dropped unless the hot tier
-//! has it by now (a HEAD of the hot tier; found, it is listed from the hot tier's answer), no
+//! has it by now (a HEAD of the hot tier; an object found, not a stub, is listed from the hot
+//! tier's answer), no
 //! marker (it vanished since the page) means the cold tier's HEAD decides, and any other marker
 //! keeps the key. A key the marker names do not list is kept, if the marker names reach it: the
 //! names are read again, one more page at a time and at most `list_marker_pages` times, until they
 //! reach the last merged key. A round whose names still stop short of it keeps only the keys they
 //! reach, and the next round starts after them.
+//!
+//! A zero-byte hot entry that the cold page also lists is resolved by a
+//! hot HEAD before the merge (`listing.rs`): a stub is taken out of the hot page, so the key is
+//! one the cold page alone lists, decided by its marker as above.
 //!
 //! A page of the [`Backend`](crate::Backend) is the whole of `max_keys` keys unless the listing has
 //! ended (a caller takes a short page for the last), so the rounds go on until the page is full or
@@ -19,10 +24,19 @@
 //! page of this trait cannot say it is short and not the last, so the proxy continues itself, each
 //! round being bounded as the design bounds a page.
 //!
-//! The reads after the cold page (more marker names, the markers of cold-only keys) are the
-//! cold-then-marker pair of I9. They are dropped and the round read again, at most `read_retries`
-//! more times, when they ended more than `read_window` after the cold page began; then the listing
-//! is [`Error::Unavailable`].
+//! The hot page is read before the marker names, as a read asks the hot tier before the marker: a
+//! put's object can land before its marker (the two are written together), so marker names read
+//! before the hot page can miss the marker of an object that a delete then removes from the hot
+//! tier, and the cold copy that object replaced would be listed (counterexample 3 of
+//! `docs/design/hot-tier-at-store-speed.md`, section 4.4).
+//!
+//! The marker names read beside the cold page and the reads after it (more marker names, the
+//! markers of cold-only keys) are the cold-and-marker pair of I9. When the merged page of the
+//! round has a key from the cold page alone, the round is dropped and read again, at most
+//! `read_retries` more times, when the cold page and those reads ended more than `read_window`
+//! after the cold page began; then the listing is [`Error::Unavailable`]. A slow cold page alone
+//! is enough: the marker names beside it may have been read at its start. A round whose every key
+//! is listed from the hot tier decides no key by a marker and is taken however long it took.
 //!
 //! A delimiter is the front's: it folds the keys this listing gives into common prefixes
 //! (`server/listing.rs`), so a prefix can be made only of keys this listing has kept. A prefix
@@ -83,7 +97,8 @@ impl Inner {
         Ok(page)
     }
 
-    /// One round for `want` keys, read again while its reads after the cold page are too late.
+    /// One round for `want` keys, read again while its cold page and the marker reads that go
+    /// with it are too far apart.
     async fn list_round(
         &self,
         markers: &Markers,
@@ -99,14 +114,15 @@ impl Inner {
             }
         }
         let why = format!(
-            "the cold page of a listing of {prefix:?} and the markers read after it were further \
+            "the cold page of a listing of {prefix:?} and the markers read with it were further \
              apart than read_window ({} ms), {rounds} times",
             millis(config.read_window)
         );
         Err(Error::Unavailable(why))
     }
 
-    /// One round, or none if the reads after the cold page took longer than `read_window`.
+    /// One round, or none if its merged page has a key from the cold page alone and the cold page
+    /// and the marker reads that go with it ended more than `read_window` after it began.
     async fn try_round(
         &self,
         markers: &Markers,
@@ -115,12 +131,13 @@ impl Inner {
         want: usize,
     ) -> Result<Option<Round>, Error> {
         let config = &self.config.mark_reads;
-        // Wave 1: the hot page and the marker names, together. Wave 2: the cold page, after both.
-        let hot = data_page(self.hot.as_ref(), prefix, after, want);
-        let (hot, first) = futures::join!(hot, markers.names(prefix, after, want));
-        let (hot, first) = (hot?, first?);
+        // Wave 1: the hot page. Wave 2: the marker names and the cold page, together.
+        let hot = data_page(self.hot.as_ref(), prefix, after, want).await?;
         let cold_began = self.config.mono.now();
-        let cold = data_page(self.cold.as_ref(), prefix, after, want).await?;
+        let cold = data_page(self.cold.as_ref(), prefix, after, want);
+        let (first, cold) = futures::join!(markers.names(prefix, after, want), cold);
+        let (first, cold) = (first?, cold?);
+        let hot = self.drop_stubs(hot, &cold).await?;
 
         // Hot wins: the merged page is the first `want` keys of the two, each marked with the tier
         // it is listed from.
@@ -142,7 +159,6 @@ impl Inner {
         let reach = |names: &[String]| names.last().filter(|_| names.len() >= want).cloned();
         let mut covered = reach(&first);
         let mut names: BTreeSet<String> = first.into_iter().collect();
-        let mut extended = false;
         for _ in 0..config.list_marker_pages {
             let Some(from) = covered.as_deref() else {
                 break;
@@ -151,7 +167,6 @@ impl Inner {
                 break;
             }
             let more = markers.names(prefix, Some(from), want).await?;
-            extended = true;
             covered = reach(&more);
             names.extend(more);
         }
@@ -164,10 +179,7 @@ impl Inner {
         // Step 3: a key only the cold page lists and a marker name lists too has its marker read.
         let needs_marker =
             |object: &Listed, from_hot: bool| !from_hot && names.contains(&object.key);
-        let reads = merged
-            .iter()
-            .filter(|(object, from_hot)| needs_marker(object, *from_hot))
-            .count();
+        let has_cold_only = merged.iter().any(|(_, from_hot)| !from_hot);
         let decided = merged.into_iter().map(|(object, from_hot)| async move {
             if needs_marker(&object, from_hot) {
                 self.decide_cold_only(markers, object).await
@@ -178,7 +190,7 @@ impl Inner {
         let decided = try_join_all(decided).await?;
         let window = millis(config.read_window);
         let late = self.config.mono.now().saturating_sub(cold_began) > window;
-        if (extended || reads > 0) && late {
+        if has_cold_only && late {
             return Ok(None);
         }
         let resume = match cut {
@@ -205,8 +217,8 @@ impl Inner {
         if !seen.marker.gone {
             return Ok(Some(object));
         }
-        // A put may have landed since the hot page was read.
-        Ok(found(self.hot.head(&key).await)?.map(|meta| listed(key, meta)))
+        // A put may have landed since the hot page was read; a stub is no object.
+        Ok(found(self.hot_head(&key).await)?.map(|meta| listed(key, meta)))
     }
 }
 

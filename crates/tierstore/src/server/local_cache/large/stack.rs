@@ -1,4 +1,4 @@
-//! The read path a build node over an S3 cold store builds at its start (`[cache]`'s, or the
+//! The read path a cache node over an S3 cold store builds at its start (`[cache]`'s, or the
 //! local cache's without it: `config_read_path`; `docs/design/fetch-cache-serve.md`, sections 4,
 //! 7, 8, 9, 12 and 13), attached to the S3 front's large objects
 //! ([`LocalCache::route_large`](crate::server::local_cache::LocalCache::route_large)).
@@ -104,6 +104,21 @@ use crate::server::provider::check::CheckObjects;
 /// The holder whose hold keeps an entry while the S3 front reads it.
 pub(crate) const FRONT: HolderId = HolderId(1);
 
+/// The open entries of the entry store a pass keeps when nothing uses them
+/// ([`InProcStore::let_go_unused_past`]): each holds its data file open and locked, so a node that
+/// kept every entry it opened held a descriptor per pack it ever served (0.3.230: past 10240 on a
+/// Mac of the farm, where no command starts then). A pass lets go of the least recently used past
+/// it, at most [`LET_GO_PER_PASS`] of them; an entry in use is kept, and let go by the first pass
+/// past the bound after its use ends.
+pub(crate) const KEEP_OPEN: usize = 1024;
+
+/// The most entries one pass lets go of past [`KEEP_OPEN`]: each is a fold of its journal (a
+/// snapshot written and synced), run out of the map of entries, so no open of the read path waits
+/// for it but an open of that same pack; the cap bounds the time a pass spends on folds before its
+/// commit and its eviction, so a backlog (thousands of entries let go of at once by their users)
+/// is let go over passes.
+pub(crate) const LET_GO_PER_PASS: usize = 64;
+
 /// How often the evictor's loop runs a pass.
 pub(crate) const EVICT_EVERY: Duration = Duration::from_secs(1);
 
@@ -168,16 +183,16 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The read path of the build node of `settings` (its `[cache]` table's, or the local cache's),
+/// The read path of the cache node of `settings` (its `[cache]` table's, or the local cache's),
 /// over its S3 cold store, attached to `cache`, on the file system `disk`; none for a node with
 /// none (a cold store not of kind `s3`). The boot is read from the source the settings name (the
-/// file of Linux, `sysctl kern.bootsessionuuid` on macOS; with neither, every restored cell is
-/// `recheck`).
+/// file of Linux, the kernel's `kern.bootsessionuuid` on macOS; with neither, every restored cell
+/// is `recheck`).
 ///
 /// # Errors
 /// What [`check`] refuses ([`InvalidFlags`], exit status 2), what [`start`] could not do, and a
 /// cold store whose client cannot be made.
-pub(in crate::server) fn for_build_node(
+pub(in crate::server) fn for_cache_node(
     settings: &CacheSettings,
     cache: &LocalCache,
     disk: &Arc<dyn Disk>,
@@ -666,15 +681,23 @@ impl Evicting {
         true
     }
 
-    /// One pass: once the served trees are handed over, the let-go of the entries nothing uses
-    /// any more (an entry a fill or a read still used at the hand-over is let go by the first pass
-    /// after); then the lock if it is not held yet, then the cells published so far committed,
-    /// then the eviction down to the target. The commit comes first so that no round of the
-    /// committer writes the journal of an entry the pass removed, which would be left without its
-    /// data.
+    /// One pass: the let-go of the entries nothing uses any more, every one once the served trees
+    /// are handed over (an entry a fill or a read still used at the hand-over is let go by the
+    /// first pass after), and before, the least recently used past [`KEEP_OPEN`], at most
+    /// [`LET_GO_PER_PASS`] of them; then the lock
+    /// if it is not held yet, then the cells published so far committed, then the eviction down to
+    /// the target. The commit comes first so that no round of the committer writes the journal of
+    /// an entry the pass removed, which would be left without its data.
+    ///
+    /// Before the hand-over the pass keeps [`KEEP_OPEN`] entries rather than none: each let-go is
+    /// a fold of the entry's journal (a snapshot written and synced), and the next use of the pack
+    /// opens it again and replays its journal; a pack in use now and then would be closed and
+    /// opened again every second.
     fn pass(&self) -> Option<EvictReport> {
         if self.served.is_handed() {
             self.served.let_go();
+        } else {
+            self.served.let_go_past(KEEP_OPEN, LET_GO_PER_PASS);
         }
         if !self.take_lock() {
             return None;
@@ -819,6 +842,7 @@ impl Exported {
                 out.push('\n');
             }
         }
+        out.push_str(&super::wants_text::render(&self.engine.stats()));
         out
     }
 

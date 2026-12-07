@@ -137,7 +137,7 @@ fn loaded() -> String {
     format!("launchd.loaded {}", mac::LABEL)
 }
 
-/// Asserts that a config update of a Mac whose files are not a build node's (no process to hand
+/// Asserts that a config update of a Mac whose files are not a cache node's (no process to hand
 /// over to: `[local_cache]` is the shape the next image is handed) restarts the job (the arm's
 /// look, which finds the job on the file before, its bootout and bootstrap), that the job then
 /// runs on the new file, and that `cleanup` ends it with the three markers and the version of the

@@ -26,10 +26,14 @@ fn a_tree_is_its_pack_its_list_under_its_key_and_its_sidecar() {
     assert!(!side.is_empty());
     assert_eq!(tree.files[0].path, "d0000/f0000000");
     assert_eq!(tree.files[299].path, "d0001/f0000299");
-    let mut digests: Vec<_> = tree.files.iter().map(|f| f.sha256.to_string()).collect();
+    let with_bytes = tree.files.iter().filter(|f| f.size > 0);
+    let mut digests: Vec<_> = with_bytes.map(|f| f.sha256.to_string()).collect();
     digests.sort();
     digests.dedup();
     assert_eq!(digests.len(), 300);
+    assert_eq!(tree.pack_key(), pack_key.as_str());
+    assert_eq!(tree.sidecar_key(), side_key.as_str());
+    assert_eq!(tree.first_file(), ("d0000/f0000000", tree.files[0].sha256));
 
     let other = Tree::new("two", 300, 16).unwrap();
     assert_ne!(other.key(), tree.key());
@@ -140,6 +144,36 @@ fn the_check_names_what_is_not_the_trees() {
     );
 }
 
+/// Asserts that one file of the tree is read by its number, counted round and round: file 1 is
+/// the second file, a number past the last is the first file again, a file that is missing is named,
+/// and a file with other bytes is named with what it has, while the other files pass.
+#[test]
+fn one_file_is_read_by_its_number_round_and_round() {
+    let dir = TestDir::under(std::env::temp_dir(), "blackbox-tree-nth");
+    let tree = Tree::new("nth", 3, 16).unwrap();
+    tree.lay_out(dir.path());
+    assert_eq!(tree.check_nth(dir.path(), 1), Ok(()));
+    assert_eq!(tree.check_nth(dir.path(), 4), Ok(()));
+    assert_eq!(tree.nth_path(1), "d0000/f0000001");
+    assert_eq!(tree.nth_path(3), "d0000/f0000000");
+    std::fs::write(dir.path().join("d0000/f0000001"), [7u8; 16]).unwrap();
+    assert_eq!(tree.check_nth(dir.path(), 0), Ok(()));
+    assert_eq!(
+        tree.check_nth(dir.path(), 1).unwrap_err().to_string(),
+        "d0000/f0000001: 16 bytes that are not the tree's 16"
+    );
+    assert_eq!(
+        tree.check_nth(dir.path(), 4).unwrap_err().to_string(),
+        "d0000/f0000001: 16 bytes that are not the tree's 16"
+    );
+    std::fs::remove_file(dir.path().join("d0000/f0000002")).unwrap();
+    let said = tree.check_nth(dir.path(), 2).unwrap_err();
+    assert!(
+        matches!(&said, TreeFault::Unreadable { path, .. } if path == "d0000/f0000002"),
+        "{said}"
+    );
+}
+
 /// Asserts that a listing of a mount of the tree finds exactly its paths, and names a path the
 /// listing lacks (a missing file, a missing directory, a root that is not there) and one it has
 /// that the tree does not.
@@ -183,4 +217,93 @@ fn the_listing_finds_exactly_the_trees_paths() {
         matches!(&said, TreeFault::Unreadable { path, .. } if path == "/"),
         "{said}"
     );
+}
+
+/// Asserts that a tree without its sidecar is the same tree, its pack and its list under the same
+/// keys, with no object at its sidecar's key; and that it reads as the tree.
+#[test]
+fn a_tree_without_its_sidecar_is_its_pack_and_its_list_alone() {
+    let whole = Tree::new("alone", 20, 16).unwrap();
+    let alone = whole.clone().without_sidecar();
+    assert_eq!(alone.key(), whole.key());
+    assert_eq!(alone.sidecar_key(), whole.sidecar_key());
+    let keys: Vec<&str> = alone.objects().iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, [whole.pack_key(), whole.key()]);
+    assert_eq!(alone.objects()[..], whole.objects()[..2]);
+    let dir = TestDir::under(std::env::temp_dir(), "blackbox-tree-alone");
+    alone.lay_out(dir.path());
+    assert_eq!(alone.check(dir.path()), Ok(()));
+}
+
+/// Asserts that the update check's two trees made here are the bytes tierstore keeps of them (so
+/// a Prepare of their keys names the trees a node serves from its memory), the sidecar of the first
+/// included; that the second has no sidecar; that both lie in one pack under
+/// [`CHECK_PACK_PREFIX`]; and that a mount of each reads as the tree and lists exactly its paths.
+/// Catches a driver whose check trees drifted from tierstore's, which would Prepare a tree the
+/// node does not hold and send the node to its upstream for it.
+#[test]
+fn the_update_check_trees_are_the_ones_tierstore_serves() {
+    let with = Tree::update_check(UpdateCheck::WithSidecar).unwrap();
+    let without = Tree::update_check(UpdateCheck::WithoutSidecar).unwrap();
+    assert!(with.objects()[1].1 == UPDATE_CHECK_LISTS[0]);
+    assert!(without.objects()[1].1 == UPDATE_CHECK_LISTS[1]);
+    let sidecar: &[u8] =
+        include_bytes!("../../tierstore/src/server/provider/check/with_sidecar.l2");
+    assert!(with.objects()[2].1 == sidecar);
+    assert_eq!(with.objects()[2].0, with.sidecar_key());
+    assert_eq!(without.objects().len(), 2);
+    assert_eq!(with.pack_key(), without.pack_key());
+    assert!(with.pack_key().starts_with(CHECK_PACK_PREFIX));
+    assert_ne!(with.key(), without.key());
+    assert_eq!(with.first_file().0, "bin/tool");
+    let dir = TestDir::under(std::env::temp_dir(), "blackbox-tree-check");
+    for (name, tree) in [("with", &with), ("without", &without)] {
+        let root = dir.path().join(name);
+        tree.lay_out(&root);
+        assert_eq!(tree.check(&root), Ok(()), "{name}");
+        assert_eq!(tree.check_listing(&root), Ok(()), "{name}");
+    }
+    let swapped = dir.path().join("swapped");
+    with.lay_out(&swapped);
+    assert_eq!(
+        without.check(&swapped),
+        Err(TreeFault::Differs {
+            path: "variant".to_owned(),
+            what: "27 bytes that are not the tree's 26".to_owned(),
+        })
+    );
+}
+
+/// Asserts that a directory the tree lists on its own is read as one: one that is not there is an
+/// error of the mount, and a file in its place is not the tree's.
+#[test]
+fn a_directory_of_the_tree_is_read_as_a_directory() {
+    let tree = Tree::update_check(UpdateCheck::WithoutSidecar).unwrap();
+    let dir = TestDir::under(std::env::temp_dir(), "blackbox-tree-dirs");
+    let gone = dir.path().join("gone");
+    tree.lay_out(&gone);
+    std::fs::remove_dir(gone.join("data/dir")).unwrap();
+    let said = tree.check(&gone).unwrap_err();
+    assert!(
+        matches!(&said, TreeFault::Unreadable { path, .. } if path == "data/dir"),
+        "{said}"
+    );
+    let filed = dir.path().join("filed");
+    tree.lay_out(&filed);
+    std::fs::remove_dir(filed.join("data/dir")).unwrap();
+    std::fs::write(filed.join("data/dir"), b"").unwrap();
+    assert_eq!(
+        tree.check(&filed),
+        Err(TreeFault::Differs {
+            path: "data/dir".to_owned(),
+            what: "not a directory".to_owned(),
+        })
+    );
+}
+
+/// Asserts the directories a path is below, nearest last, and none for a name at the root.
+#[test]
+fn a_path_is_below_each_of_its_directories() {
+    assert_eq!(ancestors("a/b/c"), ["a", "a/b"]);
+    assert_eq!(ancestors("top"), Vec::<String>::new());
 }

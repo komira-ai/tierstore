@@ -1,4 +1,4 @@
-//! The build-node shape of the configuration file.
+//! The cache-node shape of the configuration file.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use super::config_testing::{DEFAULT_DRAIN, DEFAULTS, GOLDEN, MINIMAL, oci_interf
 use super::config_unknown::{fields_of, unknown_key_warnings};
 use super::local_cache::{FILL_CHUNK, SCRUB_MIN_ROUND, SCRUB_RATE, WHOLE_FILL_LIMIT};
 
-/// A build node's file with every key given a value that is not the default.
+/// A cache node's file with every key given a value that is not the default.
 const CACHE: &str = r#"
 [[interface]]
 type   = "s3"
@@ -81,7 +81,7 @@ prefix = ""
 cache  = false
 "#;
 
-/// The least a build node's file can say.
+/// The least a cache node's file can say.
 const LEAST: &str = r#"
 [[interface]]
 type   = "s3"
@@ -127,7 +127,7 @@ prefix = "oci/"
 cache  = true
 "#;
 
-/// The settings of a build node's file.
+/// The settings of a cache node's file.
 fn cache_of(text: &str) -> CacheSettings {
     settings_from_text(text, DEFAULTS)
         .unwrap()
@@ -154,21 +154,21 @@ fn cache_with(from: &str, to: &str) -> String {
     CACHE.replacen(from, to, 1)
 }
 
-/// Asserts that a build node's `server.slot` reaches the settings of its front, as a storage
+/// Asserts that a cache node's `server.slot` reaches the settings of its front, as a storage
 /// node's does, with none when the key is left out, and that zero is refused naming the key: the
 /// hand-over's slot units run both shapes.
 #[test]
-fn a_build_node_file_takes_a_slot() {
+fn a_cache_node_file_takes_a_slot() {
     let with = |value: &str| cache_with("[server]", &format!("[server]\nslot = {value}"));
     assert_eq!(cache_of(&with("9302")).front.slot, Some(9302));
     assert_eq!(cache_of(CACHE).front.slot, None);
     assert!(refusal(&with("0")).contains("server.slot"));
 }
 
-/// Asserts that a build node's file makes the settings it says, every key to its field, and that
-/// a storage node's loader (`from_text`) says the file is a build node's.
+/// Asserts that a cache node's file makes the settings it says, every key to its field, and that
+/// a storage node's loader (`from_text`) says the file is a cache node's.
 #[test]
-fn a_build_node_file_makes_a_cache() {
+fn a_cache_node_file_makes_a_cache() {
     let cache = cache_of(CACHE);
     let front = &cache.front;
     assert_eq!(front.listen, vec!["192.0.2.10:9400".parse().unwrap()]);
@@ -244,17 +244,17 @@ fn a_build_node_file_makes_a_cache() {
     assert_eq!(cache.scrub_min_round, Duration::from_secs(30 * 60));
 
     let why = from_text(CACHE, DEFAULTS).unwrap_err().to_string();
-    assert!(why.contains("the file of a build node"), "{why}");
+    assert!(why.contains("the file of a cache node"), "{why}");
     let settings = settings_from_text(CACHE, DEFAULTS).unwrap();
     assert!(settings.into_storage().is_none());
     let storage = settings_from_text(GOLDEN, DEFAULTS).unwrap();
     assert!(storage.into_cache().is_none());
 }
 
-/// Asserts the defaults of a build node's file: marks at 90, 75 and 95 percent, a floor of 10
+/// Asserts the defaults of a cache node's file: marks at 90, 75 and 95 percent, a floor of 10
 /// percent, the region of the flags, the scrub at its default rate, and the limits of the flags.
 #[test]
-fn a_build_node_file_has_the_defaults_of_the_flags_and_of_the_cache() {
+fn a_cache_node_file_has_the_defaults_of_the_flags_and_of_the_cache() {
     let cache = cache_of(LEAST);
     let config = &cache.cache;
     assert_eq!(
@@ -327,13 +327,13 @@ fn a_list_of_endpoints_is_the_upstreams_endpoints_in_turn() {
     assert_eq!(upstream.more_endpoints, ["http://192.0.2.22:9300"]);
 }
 
-/// Asserts each refusal of a build node's file, each naming the key and what is wrong, and none
+/// Asserts each refusal of a cache node's file, each naming the key and what is wrong, and none
 /// repeating a value: a hot store with a cache that does not take writes, a layout that is not the only one, a cache that
 /// is turned off, marks out of order or out of range, a budget that is missing or zero, a rate
 /// that is not a rate, no policy that caches, more than one upstream or two ways to give it,
 /// and the keys of a storage node that do nothing here.
 #[test]
-fn a_build_node_file_is_refused_when_it_cannot_be_run() {
+fn a_cache_node_file_is_refused_when_it_cannot_be_run() {
     let no_cache_policy = cache_with(
         "prefix = \"cas/b/\"\ncache  = true",
         "prefix = \"cas/b/\"\ncache  = false",
@@ -615,10 +615,10 @@ fn a_storage_node_refuses_a_cache_policy() {
     assert!(why.contains("keeps no cache"), "{why}");
 }
 
-/// Asserts that a build node's file takes an `oci` interface with the params of a storage node's,
+/// Asserts that a cache node's file takes an `oci` interface with the params of a storage node's,
 /// each to the field it has, and that a file without one has no front.
 #[test]
-fn a_build_node_file_with_an_oci_interface_makes_the_front() {
+fn a_cache_node_file_with_an_oci_interface_makes_the_front() {
     let oci = cache_of(CACHE).oci;
     assert_eq!(oci.listen, vec!["192.0.2.10:5000".parse().unwrap()]);
     assert_eq!(
@@ -642,10 +642,10 @@ fn a_build_node_file_with_an_oci_interface_makes_the_front() {
     assert!(cache_of(LEAST).oci.listen.is_empty());
 }
 
-/// Asserts that a build node's interfaces take lists of addresses as a storage node's do, in the
+/// Asserts that a cache node's interfaces take lists of addresses as a storage node's do, in the
 /// `s3` and the `oci` entries, and are refused with the same messages when an address is twice.
 #[test]
-fn a_build_node_takes_lists_of_addresses() {
+fn a_cache_node_takes_lists_of_addresses() {
     let server = "[\"192.0.2.10:9400\", \"[::]:9400\"]";
     let oci = "[\"192.0.2.10:5000\", \"[::]:5000\"]";
     let text = CACHE.replacen("[\"192.0.2.10:9400\"]", server, 1).replacen(
@@ -672,12 +672,12 @@ fn a_build_node_takes_lists_of_addresses() {
     );
 }
 
-/// Asserts that a build node's `oci` interface is refused exactly as a storage node's is: for each
-/// case below the build node's message equals the storage node's and names the key, so a
+/// Asserts that a cache node's `oci` interface is refused exactly as a storage node's is: for each
+/// case below the cache node's message equals the storage node's and names the key, so a
 /// certificate without a key, a key without a certificate, a count of zero and a key the entry
 /// does not have are refused by the one set of rules.
 #[test]
-fn a_build_node_oci_interface_is_refused_as_a_storage_nodes_is() {
+fn a_cache_node_oci_interface_is_refused_as_a_storage_nodes_is() {
     let cases = [
         (
             ", tls_cert_file = \"/c\"",
@@ -788,6 +788,7 @@ const LOCAL_CACHE_KEYS: &[&str] = &[
     "fill_socket_concurrency",
     "fill_socket_wait",
     "put_ingest",
+    "put_ingest_prefixes",
     "path",
     "layout",
     "budget",
@@ -801,6 +802,8 @@ const LOCAL_CACHE_KEYS: &[&str] = &[
     "keep_wait",
     "keep_deadline",
     "write_through",
+    "upstream_level",
+    "outbox",
     "whole_fill_limit",
     "pin_limit",
     "cache",
@@ -817,11 +820,11 @@ const LOCAL_CACHE_KEYS: &[&str] = &[
     "head_before_put",
 ];
 
-/// Asserts that the README of the packaging documents the build-node shape: its example loads,
+/// Asserts that the README of the packaging documents the cache-node shape: its example loads,
 /// every key of `[local_cache]` has a row of the table, and the list above is every key the table
 /// has.
 #[test]
-fn the_readme_documents_the_build_node_file() {
+fn the_readme_documents_the_cache_node_file() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let readme = std::fs::read_to_string(root.join("../../packaging/README.md")).unwrap();
     let blocks = readme.split("```toml\n").skip(1);
@@ -844,7 +847,7 @@ fn the_readme_documents_the_build_node_file() {
     assert_eq!(keys, listed);
 }
 
-/// Asserts which defect a build-node file with two is refused for: an interface's is named before
+/// Asserts which defect a cache-node file with two is refused for: an interface's is named before
 /// a table's (the interfaces are read first), and with the interface mended the `[local_cache]`
 /// one is named.
 #[test]
@@ -862,7 +865,7 @@ fn an_interface_defect_is_named_before_a_local_cache_one() {
 }
 
 /// Asserts that the example in the header of `config_cache.rs` is a file the loader reads as a
-/// build node's, serving the one loopback S3 address the header names and the registry front.
+/// cache node's, serving the one loopback S3 address the header names and the registry front.
 #[test]
 fn the_example_in_the_module_header_loads() {
     let source = include_str!("config_cache.rs");
@@ -884,7 +887,7 @@ fn the_example_in_the_module_header_loads() {
     assert_eq!(cache.oci.listen, vec!["127.0.0.1:5000".parse().unwrap()]);
 }
 
-/// Asserts that a build node's file written for the release that had the prefetch queue, the holds
+/// Asserts that a cache node's file written for the release that had the prefetch queue, the holds
 /// and the hydrate call, which sets the eight keys of them (at values in range, and at values that
 /// release refused), still loads: the cache has the settings it has without them, and each key is
 /// warned about by name, once, in the order of the names, and ignored.

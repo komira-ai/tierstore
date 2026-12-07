@@ -26,8 +26,8 @@ const RUN: PerRun = PerRun {
     ..DEFAULTS
 };
 
-/// A build node's file with nothing but what one needs.
-const BUILD_NODE: &str = r#"
+/// A cache node's file with nothing but what one needs.
+const CACHE_NODE: &str = r#"
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:0"] }
@@ -50,17 +50,17 @@ prefix = "cas/"
 cache  = true
 "#;
 
-/// [`BUILD_NODE`] with `more` after it.
-fn build_node(more: &str) -> String {
-    format!("{BUILD_NODE}{more}")
+/// [`CACHE_NODE`] with `more` after it.
+fn cache_node(more: &str) -> String {
+    format!("{CACHE_NODE}{more}")
 }
 
-/// The build node `text` makes.
+/// The cache node `text` makes.
 fn cache_of(text: &str, run: PerRun) -> CacheSettings {
     settings_from_text(text, run)
         .expect("a file that loads")
         .into_cache()
-        .expect("a build node")
+        .expect("a cache node")
 }
 
 /// The refusal of `text`, as text.
@@ -80,7 +80,7 @@ fn a_file_that_names_the_folder_objs_gives_the_cache_that_folder() {
         "\n[content_addressed]\nprefix = \"objs/\"\nhash = \"sha256\"\n",
         "\n[content_addressed]\nprefix = \"objs/\"\n",
     ] {
-        let node = cache_of(&build_node(table), DEFAULTS);
+        let node = cache_of(&cache_node(table), DEFAULTS);
         assert_eq!(node.cache.content_addressed, objs, "{table}");
     }
 }
@@ -94,11 +94,11 @@ fn a_file_that_names_the_hash_md5_is_refused_at_load() {
                \"sha256\"";
     for hash in ["md5", "SHA256", "sha1", ""] {
         let table = format!("\n[content_addressed]\nhash = \"{hash}\"\n");
-        assert_eq!(refusal(&build_node(&table)), why, "{hash}");
+        assert_eq!(refusal(&cache_node(&table)), why, "{hash}");
     }
     let table = "\n[content_addressed]\nprefix = \"objs\"\n";
     assert_eq!(
-        refusal(&build_node(table)),
+        refusal(&cache_node(table)),
         "content_addressed.prefix: the prefix \"objs\" does not end in \"/\""
     );
 }
@@ -112,7 +112,7 @@ fn the_farms_files_without_the_table_keep_the_folder_cas_and_sha256() {
     let node = cache_of(&live_configs::mac_on(dir.path()), RUN);
     assert_eq!(node.cache.content_addressed, ContentAddressed::default());
     assert_eq!(node.cache.content_addressed.objects(), "cas/l/");
-    let node = cache_of(&build_node(""), DEFAULTS);
+    let node = cache_of(&cache_node(""), DEFAULTS);
     assert_eq!(node.cache.content_addressed, ContentAddressed::default());
 }
 
@@ -140,13 +140,13 @@ fn settings_of(text: &str) -> Settings {
 }
 
 /// Asserts that every node with a cache hands the folder of its file to its cache, the part that
-/// reads and checks objects named by their hash: a build node's and a storage node with a cache's,
+/// reads and checks objects named by their hash: a cache node's and a storage node with a cache's,
 /// and the default folder to the latter when its file has no table; and that a storage node and a
 /// node over the cold tier, which have no such part, load a file with the table. Catches a shape
 /// whose cache keeps the default folder, and a shape that refuses the table.
 #[test]
 fn every_node_with_a_cache_takes_the_folder_of_its_file_and_the_others_accept_it() {
-    let build = cache_of(&build_node(OBJS_TABLE), DEFAULTS);
+    let build = cache_of(&cache_node(OBJS_TABLE), DEFAULTS);
     assert_eq!(build.cache.content_addressed, objs());
 
     let cache = "\n[local_cache]\npath = \"/c\"\nbudget = 1000\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n";
@@ -174,9 +174,9 @@ fn every_node_with_a_cache_takes_the_folder_of_its_file_and_the_others_accept_it
 /// not TOML, a refusal naming the table.
 #[test]
 fn the_hook_reads_the_folder_of_a_file_and_refuses_what_a_start_refuses() {
-    assert_eq!(content_addressed_of(&build_node(OBJS_TABLE)), Ok(objs()));
+    assert_eq!(content_addressed_of(&cache_node(OBJS_TABLE)), Ok(objs()));
     assert_eq!(
-        content_addressed_of(&build_node("")),
+        content_addressed_of(&cache_node("")),
         Ok(ContentAddressed::default())
     );
     assert_eq!(
@@ -230,9 +230,9 @@ impl Write for Stderr {
 /// counts as having it.
 #[test]
 fn a_file_without_the_table_is_said_once_and_a_file_with_it_is_not() {
-    assert!(has_table(&build_node(OBJS_TABLE)));
+    assert!(has_table(&cache_node(OBJS_TABLE)));
     assert!(has_table("[content_addressed]\n"));
-    assert!(!has_table(&build_node("")));
+    assert!(!has_table(&cache_node("")));
     assert!(!has_table("[content_addressed\n"));
     assert_eq!(
         DEFAULT_NOTE,
@@ -265,7 +265,7 @@ fn a_file_without_the_table_is_said_once_and_a_file_with_it_is_not() {
 /// says its keys are ignored.
 #[test]
 fn the_keys_of_the_table_are_known_and_another_key_of_it_is_not() {
-    let file: toml::Table = toml::from_str(&build_node(
+    let file: toml::Table = toml::from_str(&cache_node(
         "\n[content_addressed]\nprefix = \"objs/\"\nhash = \"sha256\"\nfolder = \"x/\"\n",
     ))
     .expect("TOML");

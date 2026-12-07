@@ -9,6 +9,8 @@
 //! holder, lets its writes in flight end and unlocks, so that the successor started again takes the
 //! lock at its next tick rather than after this instance's whole drain.
 
+use std::time::Duration;
+
 use tokio::net::UnixStream;
 
 use crate::server::local_cache::LocalCache;
@@ -28,11 +30,14 @@ async fn closed(stream: &UnixStream) {
 /// The running instance after `bye`, when it offered its lock and the successor took the offer:
 /// `written` once its writes in flight have ended, and the unlock when the successor is gone.
 /// Runs until the successor's end of `stream` closes, or this process ends. A `written` that cannot
-/// be sent ends it without the unlock: the successor may still live.
+/// be sent is said on stderr, and the instance still waits for that end before it unlocks: the
+/// send fails when the successor has closed its end and the look below has not yet seen it (the
+/// successor is gone), and a successor that lives holds its end open.
 pub(super) async fn after_ready(stream: UnixStream, cache: LocalCache) {
     // The end of the connection is looked at first: a successor that is gone by the time the
     // writes end (the last of them, the write of the saved index, takes a moment) is not sent a
-    // `written` it cannot read, which would leave the lock locked to the end of this process.
+    // `written` it cannot read. The look sees the end only once the runtime has been told of it,
+    // so a successor gone just before may still be sent one, and that send fails.
     let gone = tokio::select! {
         biased;
         () = closed(&stream) => true,
@@ -40,10 +45,10 @@ pub(super) async fn after_ready(stream: UnixStream, cache: LocalCache) {
     };
     if !gone {
         if let Err(why) = wire::send(&stream, &[WRITTEN.to_owned()], &[]).await {
-            // The successor may live and wait for the end of the connection: the lock is left
-            // locked, to the end of this process.
-            tracing::warn!("tierstore: hand-off: written was not sent ({why}); the lock is kept");
-            return;
+            tracing::warn!(
+                "tierstore: hand-off: written was not sent ({why}); the lock is unlocked once the \
+                 successor is gone"
+            );
         }
         closed(&stream).await;
     }
@@ -93,8 +98,29 @@ impl Predecessor {
 /// The successor's side of the lock after `bye`: it takes the write role with `received` on
 /// `written` or the end of the connection, and once the predecessor is gone it may offer the lock
 /// in its turn. It runs until the predecessor has ended, and holds the connection until then.
-pub(crate) async fn follow(predecessor: Predecessor, received: Received, cache: LocalCache) {
-    let wrote = predecessor.written().await;
+///
+/// The requests of the mount wait for the hand-over while the cache is promised the write role
+/// (`LocalCache::is_promised`), and the promise ends with the take. `bound` is the longest the
+/// predecessor's part may last: its drain's (`server.drain_lb_wait` and `server.drain_deadline`),
+/// after which it has exited. A predecessor that has neither said `written` nor ended by then
+/// ends the promise, so that the requests wait as on any read-only cache again; the write role
+/// is still taken at its `written` or its end.
+pub(crate) async fn follow(
+    predecessor: Predecessor,
+    received: Received,
+    cache: LocalCache,
+    bound: Duration,
+) {
+    let wrote = match tokio::time::timeout(bound, predecessor.written()).await {
+        Ok(wrote) => wrote,
+        Err(_) => {
+            tracing::warn!(
+                "tierstore: hand-off: the instance taken over from has neither said written nor                  ended in {bound:?}, the length of its drain; the mount's requests wait for the                  write role as on any read-only cache"
+            );
+            cache.end_promise();
+            predecessor.written().await
+        }
+    };
     let taking = cache.clone();
     let took = crate::blocking::work(move || taking.take_handed(received)).await;
     match took.map_err(std::io::Error::other).and_then(|took| took) {
@@ -103,6 +129,9 @@ pub(crate) async fn follow(predecessor: Predecessor, received: Received, cache: 
             "tierstore: hand-off: the handed cache lock was not taken ({why}); the next tick tries it"
         ),
     }
+    // The hand-over is over for the requests that waited for it: read-write now, or read-only
+    // until a tick takes the lock, as any cache that waits for one.
+    cache.end_promise();
     if wrote == Wrote::Written {
         predecessor.ended().await;
     }

@@ -12,6 +12,8 @@ use tokio::time::Instant;
 
 use crate::journal::{USAGE_KEY, Usage, is_reserved, proxy_key};
 use crate::metrics::{Counters, Read, Tier};
+#[cfg(feature = "s3")]
+use crate::store_requests;
 use crate::{
     Backend, ByteRange, Clock, Entries, Error, Listed, Markers, Meta, MonotonicClock, OpenUpload,
     Opened, PartBody, PutAnswer, ReadBody, Sleeper, Span, TokioSleeper, UploadedPart, UploadsAfter,
@@ -57,6 +59,8 @@ mod marked_put;
 #[cfg(test)]
 mod marked_put_crash_tests;
 #[cfg(test)]
+mod marked_put_names_tests;
+#[cfg(test)]
 mod marked_put_rig;
 #[cfg(test)]
 mod marked_put_tests;
@@ -67,6 +71,8 @@ mod marks_delete;
 mod marks_delete_failure_tests;
 #[cfg(test)]
 pub(crate) mod marks_delete_tests;
+#[cfg(test)]
+mod one_wave_put_tests;
 mod overwrite;
 #[cfg(test)]
 mod overwrite_requests_tests;
@@ -86,6 +92,10 @@ mod put;
 mod read;
 #[cfg(test)]
 mod restart_tests;
+#[cfg(test)]
+mod stub_tests;
+#[cfg(test)]
+mod tags_md5_tests;
 mod uploads;
 #[cfg(test)]
 mod uploads_tests;
@@ -314,8 +324,9 @@ fn refuse_reserved(key: &str) -> Result<(), Error> {
 ///   retries it; a key that exists is [`Error::AlreadyExists`]. A cold tier that cannot be asked
 ///   whether it holds the key is [`Error::Unavailable`]: a new key is not accepted while it is down.
 /// - **Plain put** ([`Proxy::put_plain`]) and **landing in cold** ([`Proxy::land_in_cold`]) are
-///   made only under the format `active-marks` (`plain_put.rs`): a plain put of a key the hot tier
-///   holds replaces the object under a lock on the key's marker, and a put the hot tier refused
+///   made only under the format `active-marks` (`plain_put.rs`): a plain put writes its object
+///   and its marker in one wave over a hot tier that judges `If-Match` on a DELETE and keeps
+///   write tokens, and otherwise replaces a key hot holds under a lock on its marker; a put refused
 ///   with [`Error::Full`] before it took a byte lands in the cold tier if
 ///   [`ProxyConfig::emergency_cold_landing`] is set. Under any other format they are answered
 ///   [`Error::Unavailable`] without a request. [`Backend::put_stream_replacing`] and
@@ -348,7 +359,7 @@ fn refuse_reserved(key: &str) -> Result<(), Error> {
 ///   next). A get (also an open or streamed read), a head, a put, a delete and every
 ///   multipart call of a key under a reserved prefix is refused with [`Error::Reserved`]; any
 ///   other key, `_uploads/x` or `_entries` (no slash) for one, is an ordinary key. The S3
-///   front and the local cache of a build node refuse those keys as well, each for itself.
+///   front and the local cache of a cache node refuse those keys as well, each for itself.
 /// - **Multipart uploads** (`create_upload`, `upload_part`, `complete_upload`, `abort_upload`)
 ///   are made in the hot tier whenever it has room and in the cold tier only when it is full
 ///   (`uploads.rs`): the tier is chosen at `create_upload`, as a put's is, and is named in the id
@@ -503,16 +514,32 @@ impl Proxy {
 
     /// What this proxy has counted of its reads since it started, in the Prometheus text
     /// format: hits, misses and errors of each tier, the bytes each served and read, and the
-    /// copies into the hot tier that cold reads made. Every sample is a counter
-    /// whose labels have a few fixed values; the names and their meaning are in the README of
-    /// the crate.
+    /// copies into the hot tier that cold reads made, each a counter whose labels have a few
+    /// fixed values; then, with the feature `s3`, the time of each request its stores sent, by
+    /// store and operation (`store_requests.rs`). The names and their meaning are in
+    /// `docs/metrics.md`.
     #[must_use]
     pub fn metrics(&self) -> String {
-        self.inner.counters.render()
+        let text = self.inner.counters.render();
+        #[cfg(feature = "s3")]
+        let text = text + &store_requests::render(&self.inner.stores());
+        text
     }
 }
 
 impl Inner {
+    /// The stores of the proxy, each with the value of its `tier` label: the hot and the cold
+    /// store, and the marks bucket of the hot store if the proxy has one.
+    #[cfg(feature = "s3")]
+    fn stores(&self) -> Vec<(&str, &dyn Backend)> {
+        let mut stores: Vec<(&str, &dyn Backend)> =
+            vec![("hot", &*self.hot), ("cold", &*self.cold)];
+        if let Some(marks) = &self.config.marks {
+            stores.push(("marks", &**marks));
+        }
+        stores
+    }
+
     fn latch_full(&self) {
         let until = Instant::now() + self.config.usage_refresh;
         locked(&self.capacity).full_until = Some(until);
@@ -614,7 +641,7 @@ impl Inner {
         range: Option<ByteRange>,
     ) -> Result<Bytes, Error> {
         refuse_reserved(key)?;
-        match self.hot.get(key, range).await {
+        match self.hot_get(key, range).await {
             Ok(body) => {
                 self.count_hot_get(&body);
                 return Ok(body);
@@ -626,7 +653,7 @@ impl Inner {
             }
         }
         let cold = move || async move { Ok(self.cold_get(key, range).await?.0) };
-        let hot_again = move || self.hot.get(key, range);
+        let hot_again = move || self.hot_get(key, range);
         let (body, copy_back) = match self.miss_read(key, cold, hot_again).await? {
             Missed::Hot(body) => {
                 self.count_hot_get(&body);
@@ -657,7 +684,7 @@ impl Inner {
 
     async fn head_object(&self, key: &str) -> Result<Meta, Error> {
         refuse_reserved(key)?;
-        match self.hot.head(key).await {
+        match self.hot_head(key).await {
             Ok(meta) => {
                 self.counters.hit(Tier::Hot, Read::Head);
                 return Ok(meta);
@@ -669,7 +696,7 @@ impl Inner {
             }
         }
         let cold = || self.cold_head(key);
-        let hot_again = || self.hot.head(key);
+        let hot_again = || self.hot_head(key);
         match self.miss_read(key, cold, hot_again).await? {
             Missed::Hot(meta) => {
                 self.counters.hit(Tier::Hot, Read::Head);
@@ -726,11 +753,11 @@ impl Backend for Proxy {
         self.inner.hot.needs_length() || self.inner.cold.needs_length()
     }
 
-    /// Under the entry protocol a create-only put of a key the hot tier holds is refused only
-    /// after the whole body has been written to that tier. A proxy that runs on markers refuses
-    /// before the body, and a cache over it is told so by its own `head_before_put = false`.
+    /// Under entries (no marks bucket, or a kept format saying entries) a create-only put of a key
+    /// hot holds is refused after the whole body reached hot. On markers it is refused before the
+    /// body, or by hot's own write with a HEAD first for a large body (`marked_put.rs`).
     fn refuses_held_key_after_body(&self) -> bool {
-        true
+        self.inner.config.marks.is_none() || self.inner.kept_entries()
     }
 
     /// A put whose body is not held: the chunks go to the hot tier (or the cold tier of a full
@@ -852,6 +879,12 @@ impl Backend for Proxy {
     /// local cache (`local_cache.revalidate_after`) does not ask this: it compares the tag as well.
     fn same_version(&self, a: &Meta, b: &Meta) -> bool {
         a.size == b.size
+    }
+
+    /// The tag of an object is the tag of the tier that answers, so a tag of the form of an MD5 is
+    /// one only if both tiers' are: `false` over an S3 Express One Zone hot tier.
+    fn tags_are_md5(&self) -> bool {
+        self.inner.hot.tags_are_md5() && self.inner.cold.tags_are_md5()
     }
 
     async fn delete(&self, key: &str) -> Result<(), Error> {

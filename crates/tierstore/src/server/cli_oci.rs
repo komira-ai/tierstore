@@ -48,7 +48,7 @@ pub(super) fn oci_setup(
 }
 
 /// [`oci_setup`] for the values the flags or the `[oci]` table of a file make: the one place the
-/// front's rules are applied, for a storage node and for a build node.
+/// front's rules are applied, for a storage node and for a cache node.
 pub(super) fn oci_setup_of(
     flags: &OciFlags,
     server: &ServerConfig,

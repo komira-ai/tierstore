@@ -12,7 +12,7 @@ use crate::format::FormatPhase;
 use crate::marks_leader_tests::{MARKS_BUCKET, NOT_OPEN, Rig, Shape, bytes, dirty, secs, shape_of};
 use crate::{
     Backend, ByteRange, CopyRecords, Error, EvictConfig, Evicted, Listed, MarkEvictor, MarkerState,
-    MemoryBackend, Meta, Op, StraySweep, SweepConfig, SweepTime,
+    MemoryBackend, Meta, Op, StraySweep, Stub, SweepConfig, SweepTime,
 };
 
 #[cfg(feature = "s3")]
@@ -513,6 +513,77 @@ async fn a_marker_made_since_the_listing_is_not_overwritten() {
     let report = running.await;
     assert_eq!((report.adopted, report.failed.len()), (0, 0));
     assert_eq!(rig.marker("a").await, before);
+}
+
+// ---- zero-byte objects ----
+
+/// Asserts that a zero-byte hot object with no marker is looked at once more, with a hot HEAD, and
+/// that a stub (what an eviction leaves at the key) is no stray: it is left with no marker made
+/// and no question to the cold tier, though cold has no object at the key.
+#[tokio::test]
+async fn the_sweep_leaves_a_stub_that_an_eviction_left() {
+    let rig = Rig::new();
+    rig.activate().await;
+    let stub = Stub::of("evicted-tag", Some("token"));
+    rig.hot_mem.put_stub("stub", &stub, None).await.unwrap();
+    age(&rig);
+    let report = sweeper(&rig).run().await;
+    assert!(report.active);
+    assert_eq!((report.adopted, report.failed.len()), (0, 0));
+    assert_eq!(rig.hot.calls_on(Op::Head, "stub"), 1);
+    assert_eq!(rig.cold.calls_on(Op::Head, "stub"), 0);
+    assert_eq!(rig.marks_mem.list("").await.unwrap().len(), 0);
+}
+
+/// Asserts that an empty object that is no stub is still a stray when the cold tier has no copy of
+/// it: its hot HEAD finds it, and it is adopted with a `DIRTY(gone = false)` marker.
+#[tokio::test]
+async fn the_sweep_adopts_an_empty_object_that_is_no_stub_when_cold_lacks_it() {
+    let rig = Rig::new();
+    rig.activate().await;
+    rig.hot_mem.put("empty", bytes("")).await.unwrap();
+    age(&rig);
+    let report = sweeper(&rig).run().await;
+    assert_eq!((report.adopted, report.failed.len()), (1, 0));
+    assert_eq!(shape_of(&rig, "empty").await, Some(left_dirty()));
+    assert_eq!(rig.hot.calls_on(Op::Head, "empty"), 1);
+    assert_eq!(rig.cold.calls_on(Op::Head, "empty"), 1);
+}
+
+/// Asserts that a zero-byte object that is gone when the sweep looks at it again is skipped, with
+/// no question to the cold tier and no marker, and that the sweep goes on with the next object.
+#[tokio::test]
+async fn the_sweep_skips_a_zero_byte_object_that_is_gone_when_looked_at_again() {
+    let rig = Rig::new();
+    rig.activate().await;
+    rig.hot_mem.put("a-gone", bytes("")).await.unwrap();
+    rig.hot_mem.put("b-next", bytes("v")).await.unwrap();
+    age(&rig);
+    rig.hot
+        .fail_next_on(Op::Head, "a-gone", Error::NotFound("a-gone".into()));
+    let report = sweeper(&rig).run().await;
+    assert_eq!((report.adopted, report.failed.len()), (1, 0));
+    assert_eq!(shape_of(&rig, "a-gone").await, None);
+    assert_eq!(rig.cold.calls_on(Op::Head, "a-gone"), 0);
+    assert_eq!(shape_of(&rig, "b-next").await, Some(left_dirty()));
+}
+
+/// Asserts that a failed hot HEAD of a zero-byte object ends the sweep with the error and leaves it
+/// due, as a failed cold lookup does.
+#[tokio::test]
+async fn a_failed_hot_head_of_a_zero_byte_object_ends_the_sweep() {
+    let rig = Rig::new();
+    rig.activate().await;
+    rig.hot_mem.put("empty", bytes("")).await.unwrap();
+    age(&rig);
+    let down = Error::Unavailable("hot head".into());
+    rig.hot.fail_next_on(Op::Head, "empty", down.clone());
+    let mut sweep = sweeper(&rig);
+    let report = sweep.run().await;
+    assert_eq!(report.failed, [down]);
+    assert_eq!(report.adopted, 0);
+    assert_eq!(rig.cold.calls_on(Op::Head, "empty"), 0);
+    assert!(sweep.due());
 }
 
 // ---- abandoned uploads ----

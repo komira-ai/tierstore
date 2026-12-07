@@ -16,11 +16,11 @@ mod support;
 
 use support::{MIB, Pack, Rig, generation, hot, location, pattern};
 use tierstore_fetch_api::engine::{Engine, WaitOutcome};
-use tierstore_fetch_api::ids::JobId;
+use tierstore_fetch_api::ids::ClientId;
 use tierstore_fetch_api::upstream::DeviceRef;
 use tierstore_format::ids::{Generation, NodeId};
 
-const JOB: JobId = JobId(1);
+const CLIENT: ClientId = ClientId(1);
 
 fn generations(rig: &Rig, pack: &Pack) -> Vec<Generation> {
     rig.upstream
@@ -49,7 +49,7 @@ async fn every_get_of_a_stored_pack_carries_the_generation_of_locate() {
         &pack,
         location(generation(5), pack.spec.size, vec![hot(1, pack.spec.size)]),
     );
-    let out = rig.engine.wait(&pack.spec, pack.all(), JOB).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), CLIENT).await;
     assert_eq!(out, WaitOutcome::Ready);
     assert_eq!(
         generations(&rig, &pack),
@@ -71,7 +71,7 @@ async fn a_digest_none_object_pins_the_etag_of_its_id_on_every_get() {
         &pack,
         location(generation(7), pack.spec.size, vec![hot(1, pack.spec.size)]),
     );
-    let out = rig.engine.wait(&pack.spec, pack.all(), JOB).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), CLIENT).await;
     assert_eq!(out, WaitOutcome::Ready);
     assert_eq!(generations(&rig, &pack), vec![generation(7); 2]);
     assert_eq!(
@@ -97,7 +97,7 @@ async fn a_copy_of_another_generation_is_excluded_and_the_part_goes_to_the_other
         generation(2),
         pattern(size, 99),
     );
-    let out = rig.engine.wait(&pack.spec, pack.all(), JOB).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), CLIENT).await;
     assert_eq!(out, WaitOutcome::Ready);
     // A wait is ready once its cells are present; the op counts them just after (`until`).
     let stats = rig.until(|s| s.bytes_published >= size).await;
@@ -130,7 +130,7 @@ async fn two_copies_of_a_digest_none_object_on_different_generations_yield_only_
         generation(8),
         pattern(size, 77),
     );
-    let out = rig.engine.wait(&pack.spec, pack.all(), JOB).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), CLIENT).await;
     assert_eq!(out, WaitOutcome::Ready);
     assert_eq!(rig.engine.stats().copy_generation_mismatch, 1);
     assert_eq!(generations(&rig, &pack), vec![generation(7); 2]);
@@ -161,7 +161,7 @@ async fn with_every_copy_on_another_generation_the_fill_fails_and_a_later_wait_s
             pattern(size, 55),
         );
     }
-    let out = rig.engine.wait(&pack.spec, pack.all(), JOB).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), CLIENT).await;
     assert_eq!(out, WaitOutcome::Eio { cell: 0 });
     let stats = rig.engine.stats();
     assert_eq!(stats.fills_failed, 1);
@@ -177,7 +177,7 @@ async fn with_every_copy_on_another_generation_the_fill_fails_and_a_later_wait_s
             pack.bytes.clone(),
         );
     }
-    let again = rig.engine.wait(&pack.spec, pack.all(), JOB).await;
+    let again = rig.engine.wait(&pack.spec, pack.all(), CLIENT).await;
     assert_eq!(again, WaitOutcome::Ready);
     let stats = rig.engine.stats();
     assert_eq!(stats.fills, 2, "the second wait is a new fill life");
@@ -195,7 +195,7 @@ async fn a_location_of_a_generation_other_than_the_pinned_etag_fails_the_fill() 
     let size = pack.spec.size;
     rig.upstream
         .add(&pack, location(generation(8), size, vec![hot(1, size)]));
-    let out = rig.engine.wait(&pack.spec, pack.all(), JOB).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), CLIENT).await;
     assert_eq!(out, WaitOutcome::Eio { cell: 0 });
     assert_eq!(rig.engine.stats().fills_failed, 1);
     assert!(
@@ -222,7 +222,7 @@ async fn a_location_listing_the_pinned_etag_among_its_conflicts_is_served_at_tha
             pack.bytes.clone(),
         );
     }
-    let out = rig.engine.wait(&pack.spec, pack.all(), JOB).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), CLIENT).await;
     assert_eq!(out, WaitOutcome::Ready);
     assert_eq!(generations(&rig, &pack), vec![generation(7)]);
     assert_eq!(rig.entry_bytes(&pack, 0, size), pack.bytes.to_vec());
@@ -237,7 +237,7 @@ async fn a_location_of_another_size_fails_the_fill() {
         &pack,
         location(generation(1), 3 * MIB, vec![hot(1, 3 * MIB)]),
     );
-    let out = rig.engine.wait(&pack.spec, pack.all(), JOB).await;
+    let out = rig.engine.wait(&pack.spec, pack.all(), CLIENT).await;
     assert_eq!(out, WaitOutcome::Eio { cell: 0 });
     assert_eq!(rig.engine.stats().fills_failed, 1);
     assert!(rig.upstream.gets().is_empty());
