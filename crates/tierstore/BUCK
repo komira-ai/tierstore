@@ -2,10 +2,10 @@ load("//:buildrules.bzl", "cargo_package")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
 # declared (a unit sees its own src/, tests/ or build.rs alone). The library's tests include the
-# stored-format fixtures of tests/ and read the crate's docs, the handover design, the packaging and
-# the mount provider's `.proto` they are held to, and include the farm's host configurations of
-# tests/live_configs; the integration tests include the benchmarks of examples/ and read the
-# packaging.
+# stored-format fixtures of tests/ and read the crate's docs, the repository's README, the handover
+# design, the packaging and the mount provider's `.proto` they are held to, and include the farm's
+# host configurations of tests/live_configs; the integration tests include the benchmarks of
+# examples/ and read the packaging.
 cargo_package(
     path = ".",
     extra_srcs = [
@@ -13,6 +13,7 @@ cargo_package(
         "examples",
         "tests/live_configs",
         "tests/stored_formats/fixtures",
+        "//:README.md",
         "//:docs/design/tierstore-handover.md",
         "//:packaging",
         "//crates/tierstore-trees-api:proto",
@@ -30,6 +31,13 @@ export_file(
 export_file(
     name = "tests/live_configs/linux-build-node.toml",
     src = "tests/live_configs/linux-build-node.toml",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "tests/live_configs/mac-build-node-before-switch.toml",
+    src = "tests/live_configs/mac-build-node-before-switch.toml",
     mode = "reference",
     visibility = ["PUBLIC"],
 )
@@ -54,16 +62,3 @@ export_file(
     mode = "reference",
     visibility = ["PUBLIC"],
 )
-
-# Read by the tests of tierstore-docgen, which make the generated reference (the crate graph from the
-# manifest, the crate root's doc comment); exported by reference, so each stays at its path (the
-# manifest under another name: `cargo_package` exports a copy of it as `Cargo.toml`).
-[
-    export_file(
-        name = name,
-        src = src,
-        mode = "reference",
-        visibility = ["PUBLIC"],
-    )
-    for name, src in [("manifest", "Cargo.toml"), ("src", "src")]
-]

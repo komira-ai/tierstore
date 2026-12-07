@@ -9,15 +9,11 @@ cargo_package(
     ],
 )
 
-# Read by the tests of tierstore-docgen, which make the generated reference (the crate graph from the
-# manifest, the crate root's doc comment); exported by reference, so each stays at its path (the
-# manifest under another name: `cargo_package` exports a copy of it as `Cargo.toml`).
-[
-    export_file(
-        name = name,
-        src = src,
-        mode = "reference",
-        visibility = ["PUBLIC"],
-    )
-    for name, src in [("manifest", "Cargo.toml"), ("proto", "proto"), ("src", "src")]
-]
+# The mount provider's `.proto`, read by the tests of //crates/tierstore (its extra_srcs); exported by
+# reference, so it stays at its path.
+export_file(
+    name = "proto",
+    src = "proto",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)

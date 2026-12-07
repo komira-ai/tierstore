@@ -1,26 +1,35 @@
-//! The rules of the merge queue ([`super::merge_queue`]): the required workflow has the
+//! The rules of the merge queue ([`super::merge_queue`]): each required workflow has the
 //! `merge_group` trigger and an unfiltered `pull_request`, no other workflow has the trigger, its
-//! jobs are exactly the required checks and each reports under its own name on a Linux x86_64
-//! runner with nothing written, and no queue run is cancelled. Each rule is shown to refuse its
-//! defect by putting it into the committed workflows and reading the exact problems reported.
+//! jobs are the required checks (and beta.yml's `red`, under its condition of `main` alone), each
+//! reports under its own name with nothing written, ci.yml's on a Linux x86_64 runner for every
+//! event and beta.yml's skipped for a pull request alone, and no queue run is cancelled. Each rule
+//! is shown to refuse its defect by putting it into the committed workflows and reading the exact
+//! problems reported.
 
-use super::merge_queue::{CANCEL, GROUP_TAIL, REQUIRED, merge_queue_problems};
+use super::merge_queue::{BESIDE, CANCEL, GROUP_TAILS, Gate, REQUIRED, merge_queue_problems};
+use super::platforms_tests::in_job;
+use super::red::BETA_RED_IF;
 use super::{text_of, workflows};
 
 const CI: &str = "ci.yml";
+const BETA: &str = "beta.yml";
+
+/// The committed workflows with `file` replaced by `text`.
+fn with_file(file: &str, text: &str) -> Vec<(String, String)> {
+    workflows()
+        .into_iter()
+        .map(|(name, old)| {
+            let text = if name == file { text.to_owned() } else { old };
+            (name, text)
+        })
+        .collect()
+}
 
 /// The committed workflows with ci.yml's one occurrence of `from` replaced by `to`.
 fn ci_with(from: &str, to: &str) -> Vec<(String, String)> {
     let ci = text_of(CI);
     assert_eq!(ci.matches(from).count(), 1, "{from:?} once in ci.yml");
-    let changed = ci.replace(from, to);
-    workflows()
-        .into_iter()
-        .map(|(name, text)| {
-            let text = if name == CI { changed.clone() } else { text };
-            (name, text)
-        })
-        .collect()
+    with_file(CI, &ci.replace(from, to))
 }
 
 /// The problems of the committed workflows with ci.yml's `from` replaced by `to`.
@@ -28,9 +37,25 @@ fn problems_with(from: &str, to: &str) -> Vec<String> {
     merge_queue_problems(&ci_with(from, to))
 }
 
-/// The problems when the committed ci.yml is replaced by `text` alone.
+/// The problems of the committed workflows with beta.yml's one occurrence of `from` replaced by
+/// `to`.
+fn beta_with(from: &str, to: &str) -> Vec<String> {
+    let beta = text_of(BETA);
+    assert_eq!(beta.matches(from).count(), 1, "{from:?} once in beta.yml");
+    merge_queue_problems(&with_file(BETA, &beta.replace(from, to)))
+}
+
+/// The problems of the committed workflows with `from` replaced by `to` in beta.yml's job `job`.
+fn beta_job_with(job: &str, from: &str, to: &str) -> Vec<String> {
+    merge_queue_problems(&with_file(BETA, &in_job(&text_of(BETA), job, from, to)))
+}
+
+/// The `if:` line of beta.yml's test jobs.
+const BETA_IF: &str = "    if: ${{ github.event_name != 'pull_request' }}\n";
+
+/// The problems of the committed workflows with ci.yml replaced by `text`.
 fn problems_of_ci(text: &str) -> Vec<String> {
-    merge_queue_problems(&[(CI.to_owned(), text.to_owned())])
+    merge_queue_problems(&with_file(CI, text))
 }
 
 /// ci.yml's `on:` block, exactly.
@@ -56,16 +81,25 @@ fn the_committed_workflows_pass_every_rule() {
 }
 
 #[test]
-fn the_required_checks_are_lint_and_test_of_ci() {
-    // Catches: the table the ruleset is written from losing or gaining a check unseen; the
-    // ruleset's required status checks name exactly these.
+fn the_required_checks_are_lint_and_test_of_ci_and_the_two_beta_tests() {
+    // Catches: the table the ruleset is written from losing or gaining a check unseen, or a
+    // beta test that a pull request would run; the ruleset's required status checks name exactly
+    // these four, and beta.yml's red is the one other job of a required workflow.
     assert_eq!(
         REQUIRED
             .iter()
-            .map(|(f, j)| (*f, j.to_vec()))
+            .map(|(f, g, j)| (*f, *g, j.to_vec()))
             .collect::<Vec<_>>(),
-        [("ci.yml", vec!["lint", "test"])]
+        [
+            (
+                "beta.yml",
+                Gate::NotForAPullRequest,
+                vec!["beta-linux-arm64", "beta-macos-arm64"]
+            ),
+            ("ci.yml", Gate::Always, vec!["lint", "test"]),
+        ]
     );
+    assert_eq!(BESIDE, [("beta.yml", "red", BETA_RED_IF)]);
 }
 
 #[test]
@@ -170,7 +204,8 @@ fn another_workflow_with_the_trigger_is_refused() {
 
 #[test]
 fn a_missing_required_workflow_is_refused() {
-    // Catches: ci.yml deleted or renamed, which leaves the ruleset's checks with no workflow.
+    // Catches: ci.yml or beta.yml deleted or renamed, which leaves the ruleset's checks with no
+    // workflow.
     let files: Vec<(String, String)> = workflows().into_iter().filter(|(n, _)| n != CI).collect();
     assert_eq!(
         merge_queue_problems(&files),
@@ -178,12 +213,19 @@ fn a_missing_required_workflow_is_refused() {
             r#"ci.yml: missing, and its jobs ["lint", "test"] are the required checks of the merge queue"#
         ]
     );
+    let files: Vec<(String, String)> = workflows().into_iter().filter(|(n, _)| n != BETA).collect();
+    assert_eq!(
+        merge_queue_problems(&files),
+        [
+            r#"beta.yml: missing, and its jobs ["beta-linux-arm64", "beta-macos-arm64"] are the required checks of the merge queue"#
+        ]
+    );
 }
 
 #[test]
 fn a_workflow_that_is_not_yaml_is_named() {
     // Catches: a file the rules cannot read passing because nothing was found in it.
-    let problems = merge_queue_problems(&[(CI.to_owned(), "jobs: [".to_owned())]);
+    let problems = problems_of_ci("jobs: [");
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].starts_with("ci.yml: line "), "{problems:?}");
 }
@@ -313,7 +355,7 @@ fn a_required_job_with_a_write_scope_is_refused() {
 fn a_concurrency_that_cancels_or_shares_a_queue_run_is_refused() {
     // Catches: a queue run cancelled by a newer one (cancel-in-progress true for it), and a queue
     // run made to share a group, in which GitHub cancels a run that is still waiting.
-    let group = format!("  group: ci-{GROUP_TAIL}\n");
+    let group = format!("  group: ci-{}\n", GROUP_TAILS[0]);
     let cancel = format!("  cancel-in-progress: {}\n", CANCEL[1]);
     for value in ["true", "${{ github.event_name != 'push' }}"] {
         assert_eq!(
@@ -324,11 +366,11 @@ fn a_concurrency_that_cancels_or_shares_a_queue_run_is_refused() {
             "{value}"
         );
     }
-    for value in ["ci", "ci-${{ github.ref }}"] {
+    for value in ["ci", "ci-${{ github.ref }}", "ci${{ github.sha }}-x"] {
         assert_eq!(
             problems_with(&group, &format!("  group: {value}\n")),
             [format!(
-                "ci.yml: concurrency group Some({value:?}) must end in {GROUP_TAIL}, a group of its own for each merge queue run"
+                "ci.yml: concurrency group Some({value:?}) must end in one of {GROUP_TAILS:?}, a group of its own for each merge queue run"
             )],
             "{value}"
         );
@@ -337,7 +379,7 @@ fn a_concurrency_that_cancels_or_shares_a_queue_run_is_refused() {
     assert_eq!(
         problems_of_ci(&minimal(ON, "concurrency: ci\n")),
         [format!(
-            "ci.yml: concurrency group None must end in {GROUP_TAIL}, a group of its own for each merge queue run"
+            "ci.yml: concurrency group None must end in one of {GROUP_TAILS:?}, a group of its own for each merge queue run"
         )]
     );
     assert_eq!(
@@ -350,11 +392,19 @@ fn a_concurrency_that_cancels_or_shares_a_queue_run_is_refused() {
 
 #[test]
 fn a_concurrency_that_never_cancels_passes() {
-    // Catches: rules that refuse the shapes that keep every queue run: no concurrency at all, no
-    // cancel-in-progress (GitHub's default, false), and false.
+    // Catches: rules that refuse the shapes that keep every queue run: no concurrency at all, a
+    // group of its own per run or per commit, no cancel-in-progress (GitHub's default, false),
+    // and false.
     assert_eq!(problems_of_ci(&minimal(ON, "")), Vec::<String>::new());
-    let group = format!("concurrency:\n  group: x-{GROUP_TAIL}\n");
-    assert_eq!(problems_of_ci(&minimal(ON, &group)), Vec::<String>::new());
+    for tail in GROUP_TAILS {
+        let group = format!("concurrency:\n  group: x{tail}\n");
+        assert_eq!(
+            problems_of_ci(&minimal(ON, &group)),
+            Vec::<String>::new(),
+            "{tail}"
+        );
+    }
+    let group = format!("concurrency:\n  group: x-{}\n", GROUP_TAILS[0]);
     assert_eq!(
         problems_of_ci(&minimal(
             ON,
@@ -362,4 +412,138 @@ fn a_concurrency_that_never_cancels_passes() {
         )),
         Vec::<String>::new()
     );
+}
+
+#[test]
+fn beta_yml_without_the_queue_trigger_or_with_a_filtered_pull_request_is_refused() {
+    // Catches: merge_group dropped from beta.yml, after which every queued pull request waits for
+    // the two beta checks until the queue gives up; and a pull request that a filter (or no
+    // trigger) keeps from reporting them, which could then never be queued.
+    assert_eq!(
+        beta_with("  merge_group:\n", ""),
+        [
+            "beta.yml: no merge_group trigger, so the merge queue waits for its required checks until it gives up"
+        ]
+    );
+    let problem = [
+        "beta.yml: pull_request must be a trigger with no filter: a pull request it skips never reports the required checks and cannot be queued",
+    ];
+    for to in ["  pull_request:\n    paths: [crates/**]\n", ""] {
+        assert_eq!(beta_with("  pull_request:\n", to), problem, "{to:?}");
+    }
+}
+
+#[test]
+fn a_beta_test_that_a_queue_run_skips_or_a_pull_request_runs_is_refused() {
+    // Catches: a beta test with no `if:` (a pull request would run it on macOS or arm), or with
+    // another one, which could skip it in a queue run, where a skipped required check counts as
+    // passed; for each of the two jobs.
+    for job in ["beta-linux-arm64", "beta-macos-arm64"] {
+        for (to, got) in [
+            ("", "None".to_owned()),
+            (
+                "    if: ${{ github.event_name == 'push' }}\n",
+                format!("{:?}", Some("${{ github.event_name == 'push' }}")),
+            ),
+            (
+                "    if: ${{ github.event_name != 'merge_group' }}\n",
+                format!("{:?}", Some("${{ github.event_name != 'merge_group' }}")),
+            ),
+        ] {
+            assert_eq!(
+                beta_job_with(job, BETA_IF, to),
+                [format!(
+                    "beta.yml: job {job}: `if` is {got}, not ${{{{ github.event_name != 'pull_request' }}}}: a pull request skips it and a merge queue run runs it, and a required check that is skipped counts as passed"
+                )],
+                "{job}: {to:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_beta_test_on_an_unnamed_runner_renamed_or_writing_is_refused() {
+    // Catches: a beta test whose runner the lint cannot read (a list or an expression), one whose
+    // `name:` or matrix renames the check the queue waits for, one that calls a reusable workflow,
+    // and one that holds a write scope in a queue run; while its own runner, macOS or arm, passes.
+    for (job, runner) in [
+        ("beta-linux-arm64", "ubuntu-24.04-arm"),
+        ("beta-macos-arm64", "macos-15"),
+    ] {
+        let at = format!("    runs-on: {runner}\n");
+        for to in [
+            format!("    runs-on: [{runner}]\n"),
+            "    runs-on: ${{ matrix.os }}\n".to_owned(),
+        ] {
+            assert_eq!(
+                beta_job_with(job, &at, &to),
+                [format!(
+                    "beta.yml: job {job}: must run on one named runner, not a list or an expression"
+                )],
+                "{job}: {to:?}"
+            );
+        }
+        for (add, what) in [
+            (
+                "    name: beta tests\n",
+                "has a `name:` other than its id, which renames the check the queue waits for",
+            ),
+            (
+                "    strategy:\n      matrix:\n        os: [a]\n",
+                "has a `strategy`, whose matrix renames the check the queue waits for",
+            ),
+            (
+                "    uses: ./.github/workflows/x.yml\n",
+                "calls a reusable workflow, whose checks are named after its jobs",
+            ),
+        ] {
+            assert_eq!(
+                beta_job_with(job, &at, &format!("{at}{add}")),
+                [format!("beta.yml: job {job}: {what}")],
+                "{job}: {add:?}"
+            );
+        }
+        assert_eq!(
+            beta_job_with(
+                job,
+                "      contents: read\n",
+                "      contents: read\n      pull-requests: write\n"
+            ),
+            [format!(
+                "beta.yml: job {job}: holds a write scope, and nothing is published from a merge queue's run"
+            )],
+            "{job}"
+        );
+    }
+}
+
+#[test]
+fn a_job_beside_the_beta_tests_runs_only_under_its_condition() {
+    // Catches: a job added to beta.yml that a queue run starts but the queue does not wait for,
+    // and red given a condition that lets it run, and write its issue, in a queue run; while red
+    // under its condition of main alone stands beside the required checks.
+    assert_eq!(
+        beta_with(
+            "\njobs:\n",
+            "\njobs:\n  docs:\n    if: ${{ github.event_name != 'pull_request' }}\n    runs-on: ubuntu-24.04\n"
+        ),
+        [
+            r#"beta.yml: jobs are ["beta-linux-arm64", "beta-macos-arm64", "docs"], not the required checks of the merge queue ["beta-linux-arm64", "beta-macos-arm64"]"#
+        ]
+    );
+    for to in ["    if: ${{ !cancelled() }}\n", ""] {
+        let got = if to.is_empty() {
+            "None".to_owned()
+        } else {
+            format!("{:?}", Some("${{ !cancelled() }}"))
+        };
+        assert_eq!(
+            beta_job_with("red", &format!("    if: {BETA_RED_IF}\n"), to),
+            [format!(
+                "beta.yml: job red: `if` is {got}, not {BETA_RED_IF}, which keeps a job that is not a required check out of a merge queue run"
+            )],
+            "{to:?}"
+        );
+    }
+    assert!(BETA_RED_IF.contains("github.ref == 'refs/heads/main'"));
 }
