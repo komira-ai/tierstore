@@ -50,7 +50,7 @@ fn pages(space: &PutSpace, ino: u64) -> Vec<Vec<(u64, String)>> {
 }
 
 /// The held, limit and refused values the node shows of `holder`.
-fn shown(rig: &SpaceRig, holder: &str) -> (u64, u64, u64) {
+pub(super) fn shown(rig: &SpaceRig, holder: &str) -> (u64, u64, u64) {
     let text = rig.puts.metrics();
     let value = |family: &str| -> u64 {
         let prefix = format!("{family}{{mount=\"{MOUNT}\",holder=\"{holder}\"}} ");

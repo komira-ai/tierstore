@@ -9,7 +9,7 @@
 use rustix::io::Errno;
 use tracing::Level;
 
-use super::super::testing::{self, MOUNT, SpaceRig, logs};
+use super::super::testing::{self, SpaceRig, logs};
 use super::{PutSpace, dir_ino};
 use crate::server::treefs::{ino, locked};
 
@@ -43,26 +43,17 @@ fn walk(space: &PutSpace, path: &str) -> u64 {
 fn commit(space: &PutSpace, dir: u64, name: &str) {
     let part = format!("{name}.part");
     let (attr, fh) = space.create(dir, &part).unwrap();
-    assert_eq!(space.write((attr.ino, fh), 0, name.as_bytes()), Ok(1));
+    assert_eq!(
+        space.write((attr.ino, fh), 0, name.as_bytes()),
+        Ok(name.len())
+    );
     space.release(fh);
     space.rename((dir, &part), (dir, name), false).unwrap();
 }
 
 /// The held, limit and refused values the node shows of the directories the kernel was told of.
 fn shown(rig: &SpaceRig) -> (u64, u64, u64) {
-    let text = rig.puts.metrics();
-    let value = |family: &str| -> u64 {
-        let prefix = format!("{family}{{mount=\"{MOUNT}\",holder=\"put_dirs\"}} ");
-        let line = text.lines().find_map(|line| line.strip_prefix(&prefix));
-        line.unwrap_or_else(|| panic!("no {prefix}"))
-            .parse()
-            .unwrap()
-    };
-    (
-        value("tierstore_fs_holder_held"),
-        value("tierstore_fs_holder_limit"),
-        value("tierstore_fs_holder_refused_total"),
-    )
+    super::bounds_tests::shown(rig, "put_dirs")
 }
 
 /// The directories the put directory holds now.
@@ -73,10 +64,11 @@ fn held(space: &PutSpace) -> usize {
 /// Asserts that once jobs have looked up and finished more directories than the bound (each
 /// committed a file, the name went past the committed TTL, and the kernel forgot nothing), the
 /// directory of a new job is still found and takes a file: the bound lets go of the least recently
-/// used directory that holds nothing, the table stays at the bound, and the node is shown each
-/// directory let go in `refused`.
+/// used directory that holds nothing, the table stays at the bound, the node is shown each
+/// directory let go in `refused`, and each sweep says how many went at the bound.
 #[test]
 fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_never_forgets() {
+    let (_guard, lines) = logs(Level::INFO);
     let rig = SpaceRig::new("put-dirs-never-forgotten");
     locked(&rig.space.state).most_dirs = 8;
     let space = &rig.space;
@@ -99,6 +91,18 @@ fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_neve
     commit(space, dir, "out");
     // `cas`, `cas/b`, then two directories for each of 33 jobs: 68 told of, 8 held, 60 let go.
     assert_eq!(shown(&rig), (8, 8, 60));
+    // From the fourth job on, each job's two directories let go of two at the bound, and the
+    // sweep after it says so; the new job's two are said at the next sweep.
+    let said: Vec<String> = lines
+        .text()
+        .lines()
+        .filter(|line| line.contains("directories"))
+        .map(str::to_owned)
+        .collect();
+    let line = "tierstore fs: the put directory let go of 0 directories the kernel holds and no \
+                request named for the stage TTL, and 2 at its bound of 8, since the last sweep: it \
+                holds 8";
+    assert_eq!(said, vec![line; 30]);
 }
 
 /// Asserts that a directory let go of at the bound is `ESTALE` to a request by its number (what
