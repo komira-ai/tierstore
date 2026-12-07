@@ -45,14 +45,8 @@ async fn an_if_match_put_through_the_front_replaces_on_the_token_it_was_shown() 
 
     let stale = call(&h, "PUT", K, &[], &[("if-match", shown.as_str())], b"six").await;
     assert_eq!(stale.status(), 412);
-    let absent = call(
-        &h,
-        "PUT",
-        "builds/absent",
-        &[],
-        &[("if-match", shown.as_str())],
-        b"six",
-    );
-    assert_eq!(absent.await.status(), 404);
+    let if_match = [("if-match", shown.as_str())];
+    let absent = call(&h, "PUT", "builds/absent", &[], &if_match, b"six").await;
+    assert_eq!(absent.status(), 404);
     assert_eq!(h.hot_mem.get(K, None).await.unwrap(), "two");
 }
