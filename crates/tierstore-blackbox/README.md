@@ -52,7 +52,7 @@ as an ordinary user with no capabilities and no network.
 
 What each case needs of the host it runs on:
 
-| case | mount (`/dev/fuse`, and `CAP_SYS_ADMIN` or a setuid `fusermount3` with `user_allow_other`) | more |
+| case | mount (`/dev/fuse`, and `CAP_SYS_ADMIN` or a setuid `fusermount3`) | more |
 |---|---|---|
 | `start-without-fs` | no | nothing: an ordinary user, the package unpacked |
 | `node-file` | yes | - |
