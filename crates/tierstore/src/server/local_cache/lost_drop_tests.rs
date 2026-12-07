@@ -61,7 +61,11 @@ async fn a_read_that_finds_its_file_gone_keeps_the_object_filled_again_meanwhile
     let rig = kept("tscache-lost-gone", key).await;
     std::fs::remove_file(rig.file(key)).unwrap();
     refill_before_the_drop(&rig, key);
-    let opened = rig.cache.inner.open_kept(&name_of(key), None, true).await;
+    let opened = rig
+        .cache
+        .inner
+        .open_kept(key, &name_of(key), None, true)
+        .await;
     assert!(opened.unwrap().is_none());
     fresh_is_kept(&rig, key).await;
 }
@@ -77,7 +81,11 @@ async fn a_read_that_finds_its_file_short_keeps_the_object_filled_again_meanwhil
     std::fs::write(&short, pattern(10)).unwrap();
     std::fs::rename(&short, &path).unwrap();
     refill_before_the_drop(&rig, key);
-    let opened = rig.cache.inner.open_kept(&name_of(key), None, true).await;
+    let opened = rig
+        .cache
+        .inner
+        .open_kept(key, &name_of(key), None, true)
+        .await;
     assert!(opened.unwrap().is_none());
     fresh_is_kept(&rig, key).await;
 }
@@ -92,7 +100,11 @@ async fn a_read_that_finds_its_file_short_drops_it_when_nothing_was_filled_since
     let short = rig.config.path.join("short");
     std::fs::write(&short, pattern(10)).unwrap();
     std::fs::rename(&short, &path).unwrap();
-    let opened = rig.cache.inner.open_kept(&name_of(key), None, true).await;
+    let opened = rig
+        .cache
+        .inner
+        .open_kept(key, &name_of(key), None, true)
+        .await;
     assert!(opened.unwrap().is_none());
     assert_eq!(rig.cache.held(), (0, 0));
     assert!(!rig.has_file(key));

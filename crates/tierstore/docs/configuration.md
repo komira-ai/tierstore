@@ -118,7 +118,7 @@ endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore-cache/upstream-read.key"
 
 [[policy]]
-prefix = "cas/b/"
+prefix = "data/"
 cache  = true
 
 [content_addressed]
@@ -162,7 +162,7 @@ path   = "/var/lib/tierstore-cache"
 budget = "40GiB"
 
 [[policy]]
-prefix = "cas/b/"
+prefix = "data/"
 cache  = true
 
 [content_addressed]
@@ -280,21 +280,21 @@ owner        = "1000:1000"
 
 [server]
 proxy_id        = "c1"
-bucket          = "cas"
+bucket          = "tierstore"
 access_key_file = "/etc/tierstore/access.key"
 
 [local_cache]
-path   = "/var/lib/tierstore-cache/cas"
+path   = "/var/lib/tierstore-cache"
 budget = "185GiB"
 
 [cold_store]
 kind             = "s3"
-bucket           = "cas"
+bucket           = "tierstore"
 endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore/cold.credentials"
 
 [[policy]]
-prefix = "cas/"
+prefix = "data/"
 cache  = true
 ```
 
@@ -378,7 +378,7 @@ Both tables have `kind` and the keys it needs. `kind` is `memory` (no other key)
 | `cold_store.credentials_file` | path; for `s3`, required unless `cold_store.credential_source` names a source | the key file of the cold tier's store |
 | `cold_store.credential_source` | as `hot_store.credential_source` | where the cold tier's credentials come from |
 | `cold_store.credential_profile` | as `hot_store.credential_profile` | the profile of the shared AWS files for the cold tier |
-| `hot_store.conditional_delete` | boolean; `false` for `s3`, `true` for `memory` and `dir` | whether a conditional delete of the hot tier is sent as a DELETE with `If-Match` (`true`) or as a read of the tag before a plain DELETE (`false`). Set it `true` for a store that enforces `If-Match` on a DELETE, such as Amazon S3. `false` is refused for `memory` and `dir`, which delete conditionally in one atomic step. tierstore does not ask the store at start; `format-epoch --activate-marks --hot-conditional-delete true` checks once that it refuses a wrong `If-Match` on a DELETE; see [operations](operations.md#conditional-delete) |
+| `hot_store.conditional_delete` | boolean; `false` for `s3`, `true` for `memory` and `dir` | whether a conditional delete of the hot tier is sent as a DELETE with `If-Match` (`true`) or as a read of the tag before a plain DELETE (`false`). Set it `true` for a store that enforces `If-Match` on a DELETE, such as Amazon S3. `false` is refused for `memory` and `dir`, which delete conditionally in one atomic step. For the hot tier set `true` over `s3`, the start checks once that the store refuses a DELETE with a wrong `If-Match`, and is refused (status 2) if it does not; the setting is needed for the one-wave plain put (the object and its marker sent together); see [operations](operations.md#conditional-delete) |
 | `cold_store.conditional_delete` | boolean; as for the hot tier | the same, for the cold tier |
 
 Only `[hot_store]` has these, since only a process with a hot tier has them:
@@ -436,6 +436,7 @@ Only `[hot_store]` has these, since only a process with a hot tier has them:
 | `hot_store.want_retry` | duration, `60s` (1ms to 8760h) | how long a proxy waits before it asks again for the copy-back of a key it read from the cold tier. Used only in the phase `active-marks` |
 | `hot_store.want_recent_limit` | count, 100000 (1 to 100000000) | the most keys a proxy remembers it asked a copy-back of; when the memory is full of asks still within `want_retry`, a read asks for none |
 | `hot_store.copy_back_max_bytes` | size, `64MiB` (1B to 1TiB) | the largest object a whole read asks to have copied back into the hot tier, and the largest the leader copies back (a larger one is dropped, the lock of its key being held for the whole stream) |
+| `hot_store.create_head_min_bytes` | size, `64MiB` (0B to 1TiB) | over a hot tier of stubs (one set `conditional_delete = true` that keeps write tokens), a create-only put sends no request before its object and its marker: the hot store refuses the write of a key held in either tier. A put whose body is longer than this sends one hot HEAD first, so that a large body of a key that exists is not sent in full before the store refuses it at its end; a put whose length is not known (a chunked body, the completion of an upload) sends none. Over any other hot tier a create-only put reads both tiers and the marker first, and this key does nothing |
 | `hot_store.copy_concurrency` | count, 128 (1 to 100000) | how many keys the leader copies to the cold tier at once, once the store runs on markers (`put-without-lock.md`, 5.9). Nothing reads it before the activation |
 | `hot_store.marks_page` | count, 1000 (1 to 100000) | how many markers one listing page of the marks bucket holds when the leader looks for markers to work |
 | `hot_store.orphan_after` | duration, `2m` (1ms to 8760h) | how long a marker that says a put is in flight, with no hot object behind it, must have stood unchanged on the leader's clock before the leader clears it; more than the `reassert_after` of the puts (30 s), or a put that streams its body for longer would lose its marker |
@@ -503,9 +504,10 @@ The read cache of a cache node, or of a storage node that keeps it in front of i
 | `local_cache.fill_socket` | any value, ignored | read and ignored, with a line on stderr: `tierstore: local_cache.fill_socket is ignored: no fill socket is served, the file system of an fs interface calls the cache in this process`. The node binds no fill socket: the file system of an `fs` interface calls the node's cache in the same process. The value is not checked and no `fill.sock` is made in the state directory |
 | `local_cache.fill_socket_concurrency` | count, 16 (1 to 1024) | the most fills the file system asks of the cache that run at once, a pool of its own that `max_concurrent_fills` does not draw on; a request that finds them all running waits for one, up to `fill_socket_wait`. |
 | `local_cache.fill_socket_wait` | duration, `60s` (1ms to 1h) | the longest a fill the file system asks of the cache waits for a permit of its pool before it is answered `busy`. |
-| `local_cache.put_ingest` | path, none | the root of the put ingest of a cache node, a Mac's: the directory under which the jobs commit their objects into plain directories `cas/b/<build>/<nonce>`, which the node stores and removes (see [operations](operations.md#the-put-ingest)). An absolute path, not the cache directory, inside it or around it; it needs `write_through = true` and an upstream key that may write. Left out, nothing is ingested. A storage node with a cache refuses it. |
-| `local_cache.revalidate_after` | duration, unset (never; `0s` checks every hit) | how old a hit may be, counted from when its entry was filled or last checked, before it is checked against the upstream with one HEAD that compares the tag the entry was filled with and the size with the HEAD's (also over two tiers) and never reads the body. The same tag and size: the hit is served from the disk. Another tag or size, or no object: the entry is dropped and the read goes upstream as a miss (over two tiers, where a tier's tag is its own, an object that the other tier answers for since the fill may have another tag and is read once more). The HEAD fails: the cached copy is served, the failure is logged and counted, and the next hit asks again. An entry found on the disk at start is checked once by its first hit. Unset, a hit never calls the upstream (not in a release yet, see [limits](limits.md)) |
-| `local_cache.head_before_put` | boolean; left out: the upstream's | `true`: a create-only put asks the upstream for the key (one HEAD) before it reads the body (a plain put never does), so that an upstream which refuses a key it holds only after the whole body has arrived is not sent a large blob it has already; an object that is there is refused at once. `false`: the put goes to the upstream as it is, and its answer (with the tag of the object, where the upstream gives one) is the cache's version of the copy. Left out, only an upstream that refuses a key it holds after the whole body is asked: a proxy of two tiers in the process (under the entry protocol its hot tier takes the body before the refusal) is, an `s3` or `dir` upstream is not (S3 refuses by the put's own `If-None-Match: *`, which also decides between two puts of one key). Set it to `true` where the `s3` upstream is the front of a tierstore proxy under the entry protocol, and to `false` where the upstream is a proxy whose format is `active-marks`, which refuses a key it holds before it reads the body: the put then costs the upstream its own requests and not three more |
+| `local_cache.put_ingest` | path, none | the root of the put ingest of a cache node, a Mac's: the directory under which the jobs commit their objects into plain directories under `put_ingest_prefixes`, which the node stores and removes (see [operations](operations.md#the-put-ingest)). An absolute path, not the cache directory, inside it or around it; it needs `write_through = true` and an upstream key that may write. Left out, nothing is ingested. A storage node with a cache refuses it. |
+| `local_cache.put_ingest_prefixes` | list of strings, `["cas/b/"]` | the key prefixes of the put ingest's directories: a directory under the root is a put directory when its path, with a `/` after it, is at or under one of them, at any depth up to 32 components, as `fs.put.prefixes` rules the Linux put directory; each prefix is names joined by `/` and ends in `/`, and none is under a prefix the proxy keeps for itself (`_tiering/`, `_entries/`, `_journal/`); the list is not empty. Left out, `cas/b/`, the one layout of the files written before the key. Refused without `put_ingest`, and by a storage node with a cache. |
+| `local_cache.revalidate_after` | duration, unset (never; `0s` checks every hit) | how old a hit may be, counted from when its entry was filled or last checked, before it is checked against the upstream with one HEAD that compares the tag the entry was filled with and the size with the HEAD's (also over two tiers) and never reads the body. The same tag and size: the hit is served from the disk. Another tag or size, or no object: the entry is dropped and the read goes upstream as a miss (over two tiers, where a tier's tag is its own, an object that the other tier answers for since the fill may have another tag and is read once more). The HEAD fails: the cached copy is served, the failure is logged and counted, and the next hit asks again. An entry found on the disk at start is checked once by its first hit. It is the setting of every `[[policy]]` that has no `revalidate_after` of its own; an object named by its hash (`<prefix>l/<hex>` of `[content_addressed]`) is never checked, whatever either says. Unset, a hit never calls the upstream (not in a release yet, see [limits](limits.md)) |
+| `local_cache.head_before_put` | boolean; left out: the upstream's | `true`: a create-only put asks the upstream for the key (one HEAD) before it reads the body (a plain put never does), so that an upstream which refuses a key it holds only after the whole body has arrived is not sent a large blob it has already; an object that is there is refused at once. `false`: the put goes to the upstream as it is, and its answer (with the tag of the object, where the upstream gives one) is the cache's version of the copy. Left out, only an upstream that refuses a key it holds after the whole body is asked: a proxy of two tiers in the process (under the entry protocol its hot tier takes the body before the refusal) is, an `s3` or `dir` upstream is not (S3 refuses by the put's own `If-None-Match: *`, which also decides between two puts of one key). A proxy of two tiers whose format is `active-marks` is not asked: it refuses a key it holds before it reads the body, or, over a hot tier of stubs, by the hot store's own refusal of the write, which it precedes with a HEAD of its own for a body above `hot_store.create_head_min_bytes`; the put then costs the upstream its own requests and nothing more. Set it to `true` where the `s3` upstream is the front of a tierstore proxy under the entry protocol, and to `true` over a proxy whose format is `active-marks` to keep the HEAD for every body |
 
 A file of the `[local_cache]` table written for an earlier release that still sets `prefetch_concurrency`, `prefetch_queue`, `prefetch_queue_ttl`, `hydrate_max_trees`, `hydrate_max_blobs`, `hydrate_max_bytes`, `hold_max` or `hold_max_count` loads: these keys went with the hydrate and release calls, the holds and the prefetch queue, which were removed, and each is answered by the warning of [the keys this release does not know](configuration.md#keys-this-release-does-not-know) and ignored.
 
@@ -578,7 +580,7 @@ The params of the `fs` interface, the virtual build file system of a cache node 
 
 ### `fs.nfs`
 
-On a Mac the `fs` interface has no FUSE: the node's `tierstore` serves the same trees read-only over NFSv3 on a loopback socket and mounts the export itself with `mount_nfs` (on Linux the table is read and ignored). The table is `params.nfs` of the entry; it is optional, and every key has a default. Its hand-over is to the next image of the program (see [drain and restart](operations.md#drain-and-restart)); the hand-off keys of the two-process layout (`handoff_socket`, `handoff_wait`, `handoff_ready_wait`) are not keys of it. A Mac's `fs.mountpoint` must be a directory the mount user owns (`mount_nfs` of a loopback export then needs no root); the process refuses to mount on one that someone else owns, and says who does. It mounts with `vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,mutejukebox,deadtimeout=<fs.nfs.dead_timeout in seconds>` and the port twice: `ro` so that no read ends in a `SETATTR`, one hour of caching because everything below a tree's root is immutable, `hard` so that a client waits for a server that restarts, `mutejukebox` so that the `NFS3ERR_JUKEBOX` the server answers a read that waits for a fill with is not counted as a server that does not answer, and `deadtimeout` so that a mount whose server has not answered for that long is marked dead by the kernel and every call on it fails instead of waiting (see [the Mac's mount](operations.md#the-macs-mount-a-dead-server-a-stop-and-an-update)). The start writes the whole command on stderr, `tierstore fs: the mount command is /sbin/mount_nfs -o ...`, also when `fs.nfs.mount = false`, so a mount made by hand can use the same options. A name that was absent when it was first asked stays absent in the client's cache for that hour, so a tree must be attached before a job looks for it.
+On a Mac the `fs` interface has no FUSE: the node's `tierstore` serves the same trees read-only over NFSv3 on a loopback socket and mounts the export itself with `mount_nfs` (on Linux the table is read and ignored). The table is `params.nfs` of the entry; it is optional, and every key has a default. Its hand-over is to the next image of the program (see [drain and restart](operations.md#drain-and-restart)); the hand-off keys of the two-process layout (`handoff_socket`, `handoff_wait`, `handoff_ready_wait`) are not keys of it. A Mac's `fs.mountpoint` must be a directory the mount user owns (`mount_nfs` of a loopback export then needs no root); the process refuses to mount on one that someone else owns, and says who does. It mounts with `vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,intr,mutejukebox,deadtimeout=<fs.nfs.dead_timeout in seconds>` and the port twice: `ro` so that no read ends in a `SETATTR`, one hour of caching because everything below a tree's root is immutable, `hard` so that a client waits for a server that restarts, `intr` so that a process waiting for a server that does not answer can be killed, `mutejukebox` so that the `NFS3ERR_JUKEBOX` the server answers a read that waits for a fill with is not counted as a server that does not answer, and `deadtimeout` so that a mount whose server has not answered for that long is marked dead by the kernel and every call on it fails instead of waiting (see [the Mac's mount](operations.md#the-macs-mount-a-dead-server-a-stop-and-an-update)). The start writes the whole command on stderr, `tierstore fs: the mount command is /sbin/mount_nfs -o ...`, also when `fs.nfs.mount = false`, so a mount made by hand can use the same options. A name that was absent when it was first asked stays absent in the client's cache for that hour, so a tree must be attached before a job looks for it.
 
 | Key | Type, default | What |
 |---|---|---|
@@ -617,7 +619,7 @@ The put directory, `<mountpoint>/put/` (Linux), the `params.put` of the entry: a
 | Key | Type, default | What |
 |---|---|---|
 | `fs.put.enabled` | `true` or `false`, `false` | whether `put/` is served |
-| `fs.put.prefixes` | list of key prefixes, required when enabled | the prefixes a job may write under, each names joined by `/` and ending in `/` (`["cas/b/"]`), none under a prefix the proxy keeps for itself (`_journal/`, `_tiering/`, `_entries/`). A directory at or under one exists as soon as it is named, and takes files; `put/` and the directories that lead to a prefix take none and are never listed. A name holds no white space or control character |
+| `fs.put.prefixes` | list of key prefixes, required when enabled | the prefixes a job may write under, each names joined by `/` and ending in `/` (`["data/outputs/"]`), none under a prefix the proxy keeps for itself (`_journal/`, `_tiering/`, `_entries/`). A directory at or under one exists as soon as it is named, and takes files; `put/` and the directories that lead to a prefix take none and are never listed. A name holds no white space or control character |
 | `fs.put.stage_dir` | path, required when enabled (absolute) | where the bytes are staged, with the journal of what is staged; on the volume of `local_cache.path` (checked at the start), made with mode 0700 if it is not there |
 | `fs.put.max_object_bytes` | bytes (at least 1), no limit | the most bytes of one file; a write past it is `EFBIG` |
 | `fs.put.max_dir_bytes` | bytes (at least 1), no limit | the most staged bytes of one directory; a write past it is `EDQUOT` |
@@ -640,26 +642,26 @@ owner = "1000:1000"
 
 [interface.params.put]
 enabled = true
-prefixes = ["cas/b/"]
-stage_dir = "/var/lib/tierstore-cache/cas/put-stage"
+prefixes = ["data/outputs/"]
+stage_dir = "/var/lib/tierstore-cache/put-stage"
 
 [server]
 proxy_id        = "c1"
-bucket          = "cas"
+bucket          = "tierstore"
 access_key_file = "/etc/tierstore/access.key"
 
 [local_cache]
-path   = "/var/lib/tierstore-cache/cas"
+path   = "/var/lib/tierstore-cache"
 budget = "185GiB"
 
 [cold_store]
 kind             = "s3"
-bucket           = "cas"
+bucket           = "tierstore"
 endpoint         = "http://s3-cold.example:9000"
 credentials_file = "/etc/tierstore/cold.credentials"
 
 [[policy]]
-prefix = "cas/"
+prefix = "data/"
 cache  = true
 ```
 
@@ -714,7 +716,7 @@ hash   = "sha256"
 | `content_addressed.prefix` | string, `".tierstore/"` in a new file; `"cas/"` when left out | the folder: one or more names, each ending in `/`; not under `_journal/`, `_tiering/` or `_entries/` |
 | `content_addressed.hash` | string, `"sha256"` | the hash that names the objects; `sha256` is the only value taken |
 
-Every shape of node takes the table and refuses a bad one; only a node with a cache uses it. On a cache node (and a storage node with a cache) a key `<prefix>l/` and 64 lowercase hex digits is named by its bytes: the cache checks its bytes against the name when it fills it, keeps it under the name, and does not look at it upstream again after the fill (the check of an old hit, `local_cache.revalidate_after`, still does); the mount provider takes only such a key as the ref of a tree, and reads the tree's index of cells from `<prefix>l2/`. Every other key, `cas/l/<hex>` too when the folder is another, is an ordinary object: its bytes are not checked against its name, and it is looked at upstream again as any key that can change is.
+Every shape of node takes the table and refuses a bad one; only a node with a cache uses it. On a cache node (and a storage node with a cache) a key `<prefix>l/` and 64 lowercase hex digits is named by its bytes: the cache checks its bytes against the name when it fills it, keeps it under the name, and does not look at it upstream again after the fill, not even for the check of an old hit (`revalidate_after`, of `[local_cache]` or of a `[[policy]]`), since its bytes cannot change; the mount provider takes only such a key as the ref of a tree, and reads the tree's index of cells from `<prefix>l2/`. Every other key, `cas/l/<hex>` too when the folder is another, is an ordinary object: its bytes are not checked against its name, and it is looked at upstream again as any key that can change is.
 
 A file without the table means `prefix = "cas/"` and `hash = "sha256"`, the folder of the nodes installed before the table and what every release before it did, and a start from it says so once on stderr, after its start line:
 
@@ -726,12 +728,13 @@ tierstore: the file has no [content_addressed] table: the objects named by their
 
 ## `[[policy]]`
 
-`[[policy]]` has a `prefix` (empty for all the rest, or ending in `/`) and `cache`, and may have the keys of the levels of acknowledgement, `ack`, `writers` and `order`. Without `[local_cache]` a policy is read and checked and has no effect, and `policy.cache = true` is refused, since there is no cache. With `[local_cache]` (a cache node, or a storage node with a cache) a key is kept if the longest prefix that holds it says `cache = true`, and at least one policy must say so. Two non-empty prefixes may not nest, a prefix may not be listed twice, and none may lie under `_journal/`, `_tiering/` or `_entries/`.
+`[[policy]]` has a `prefix` (empty for all the rest, or ending in `/`) and `cache`, and may have `revalidate_after` and the keys of the levels of acknowledgement, `ack`, `writers` and `order`. Without `[local_cache]` a policy is read and checked and has no effect, and `policy.cache = true` is refused, since there is no cache. With `[local_cache]` (a cache node, or a storage node with a cache) a key is kept if the longest prefix that holds it says `cache = true`, and at least one policy must say so. Two non-empty prefixes may not nest, a prefix may not be listed twice, and none may lie under `_journal/`, `_tiering/` or `_entries/`.
 
 | Key | Type, default | What |
 |---|---|---|
 | `policy.prefix` | string, required | the keys the policy is about: empty for all the rest, or ending in `/` |
 | `policy.cache` | boolean, `false` | `true`: keep the keys under the prefix in the local cache |
+| `policy.revalidate_after` | duration, unset (`local_cache.revalidate_after` decides) | how old a hit of a key this policy decides for (the longest prefix that holds it) may be before it is checked against the upstream with one HEAD, as `local_cache.revalidate_after` says, in its place: `0s` checks every hit, so that a key several nodes write reads on each node as the upstream holds it, at one HEAD a hit; a longer one serves a node's own copy of a key another node wrote over for at most that long. An object named by its hash (`<prefix>l/<hex>` of `[content_addressed]`) is never checked. Only a policy with `cache = true` takes it: on any other it is refused |
 | `policy.ack` | `"page"`, `"disk"`, `"hot"` or `"cold"`, none | the least level of acknowledgement of a write under the prefix (see the next section); on a node with `[local_cache]`, the answer to such a write names the level it reached (without one, the policy is checked and has no effect). `"page"` and `"disk"` answer a write before the upstream has it and need `writers = "node"`, which this release refuses, so they are refused; `"cold"` is refused on a node whose writes do not reach it (every node but a cache node with `local_cache.upstream_level = "cold"`). Left out, a write is answered as before |
 | `policy.writers` | `"node"`, none | `"node"` says the prefix is this node's alone, which opens it to write-behind. No prefix is open to write-behind in this release, so the key is refused, as is any other value |
 | `policy.order` | string, none (the policy's own group) | the order group of the policy, which several policies may name; it may not be empty. No write waits for another in this release, so it changes nothing |

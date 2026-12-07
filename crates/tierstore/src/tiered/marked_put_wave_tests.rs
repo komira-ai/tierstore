@@ -1,7 +1,11 @@
 //! Wave 1 of a put on markers and the answer of a put that finds its key: 412, 409 and 503, and
 //! the marker a put that lost leaves or removes.
+//!
+//! Wave 1 is the put over a hot tier that holds no stubs (one that does not judge `If-Match` on a
+//! DELETE, [`MarkRig::locked`]); over a tier of stubs there is none, and its tests are in
+//! `marked_put_stub_tests.rs`.
 
-use super::marked_put_rig::{MARKS_FORMAT, MarkRig, body, dirty, locked, marker, secs};
+use super::marked_put_rig::{MarkRig, body, dirty, locked, marker, secs};
 use crate::{Backend, Error, MarkerState, MarkerWhy, Op, Phase};
 
 fn exists(key: &str) -> Error {
@@ -16,7 +20,7 @@ fn conflict(key: &str) -> Error {
 /// reads the marker once more, and the marker is as it was.
 #[tokio::test]
 async fn a_create_only_put_of_a_hot_key_is_412() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     rig.hot_mem.put("k", body("old")).await.unwrap();
     assert_eq!(rig.proxy.put("k", body("new")).await, Err(exists("k")));
     assert_eq!(rig.hot_mem.get("k", None).await.unwrap(), body("old"));
@@ -29,7 +33,7 @@ async fn a_create_only_put_of_a_hot_key_is_412() {
 /// or to the marks bucket.
 #[tokio::test]
 async fn a_create_only_put_of_a_cold_only_key_is_412_and_writes_nothing() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     rig.cold_mem.put("k", body("old")).await.unwrap();
     assert_eq!(rig.proxy.put("k", body("new")).await, Err(exists("k")));
     assert!(!rig.hot_has("k").await);
@@ -42,7 +46,7 @@ async fn a_create_only_put_of_a_cold_only_key_is_412_and_writes_nothing() {
 /// created: the cold copy is not the key. The marker keeps `gone`.
 #[tokio::test]
 async fn a_create_only_put_of_a_deleted_key_whose_cold_copy_remains_succeeds() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     rig.cold_mem.put("k", body("old")).await.unwrap();
     rig.seed(&dirty("k", true)).await;
     rig.proxy.put("k", body("new")).await.unwrap();
@@ -56,7 +60,7 @@ async fn a_create_only_put_of_a_deleted_key_whose_cold_copy_remains_succeeds() {
 /// marker, and after it the marker is the same marker changed by a compare-and-swap.
 #[tokio::test]
 async fn a_put_over_a_deleted_key_writes_the_object_before_the_marker_and_keeps_gone() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     rig.seed(&dirty("k", true)).await;
     let (_, before) = rig.stored("k").await.unwrap();
     let held = rig.hot.gate(Op::Put, "k", Phase::Post);
@@ -85,7 +89,7 @@ async fn a_put_over_a_deleted_key_writes_the_object_before_the_marker_and_keeps_
 /// key in the hot tier, and not 412.
 #[tokio::test]
 async fn a_create_only_put_is_409_when_the_marker_shows_a_delete_in_flight() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     rig.hot_mem.put("k", body("old")).await.unwrap();
     rig.seed(&locked("k", MarkerWhy::Delete, false)).await;
     assert_eq!(rig.proxy.put("k", body("new")).await, Err(conflict("k")));
@@ -96,7 +100,7 @@ async fn a_create_only_put_is_409_when_the_marker_shows_a_delete_in_flight() {
 /// and not 412: the re-check reads the marker, which says `gone`, and asks hot once more.
 #[tokio::test]
 async fn a_create_only_put_whose_key_was_deleted_after_its_head_is_409_and_not_412() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     rig.hot_mem.put("k", body("old")).await.unwrap();
     let held = rig.hot.gate(Op::Head, "k", Phase::Post);
     let proxy = rig.proxy.clone();
@@ -114,7 +118,7 @@ async fn a_create_only_put_whose_key_was_deleted_after_its_head_is_409_and_not_4
 /// says `gone` and hot has the key.
 #[tokio::test]
 async fn a_create_only_put_of_a_recreated_key_is_412_not_409() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     rig.hot_mem.put("k", body("new")).await.unwrap();
     rig.seed(&dirty("k", true)).await;
     assert_eq!(rig.proxy.put("k", body("newer")).await, Err(exists("k")));
@@ -125,7 +129,7 @@ async fn a_create_only_put_of_a_recreated_key_is_412_not_409() {
 /// that a hot store that fails the HEAD of the re-check does the same.
 #[tokio::test]
 async fn a_recheck_that_fails_is_the_answer() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     rig.hot_mem.put("k", body("old")).await.unwrap();
     rig.marks_faults.fail_next(Op::Get, 2);
     let put = rig.proxy.put("k", body("new")).await;
@@ -154,7 +158,7 @@ async fn a_recheck_that_fails_is_the_answer() {
 /// writes) is 412, leaves the winner's object, and removes the marker it made.
 #[tokio::test]
 async fn a_create_only_put_that_loses_a_creation_race_is_412() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     let held = rig.hot.gate(Op::Put, "k", Phase::Pre);
     let proxy = rig.proxy.clone();
     let put = tokio::spawn(async move { proxy.put("k", body("loser")).await });
@@ -175,7 +179,7 @@ async fn a_create_only_put_that_loses_a_creation_race_is_412() {
 /// refused) leaves that marker alone.
 #[tokio::test]
 async fn a_put_that_loses_a_creation_race_leaves_the_marker_of_the_writer_that_won() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     let held = rig.hot.gate(Op::Put, "k", Phase::Pre);
     let proxy = rig.proxy.clone();
     let put = tokio::spawn(async move { proxy.put("k", body("loser")).await });
@@ -194,7 +198,7 @@ async fn a_put_that_loses_a_creation_race_leaves_the_marker_of_the_writer_that_w
 /// nothing: it made no marker, and the answer is the refusal.
 #[tokio::test]
 async fn a_put_whose_marker_write_failed_and_whose_object_was_refused_is_that_refusal() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     rig.marks_faults.fail_next(Op::Put, 1);
     rig.hot_faults
         .fail_next_with(Op::Put, Error::BadDigest("k".to_owned()));
@@ -212,7 +216,7 @@ async fn a_put_whose_marker_write_failed_and_whose_object_was_refused_is_that_re
 #[tokio::test]
 async fn a_create_only_put_and_a_presigned_put_are_503_while_the_cold_tier_is_down_unless_a_gone_marker_hides_cold()
  {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     rig.cold_faults.set_down(true);
     let put = rig.proxy.put("k", body("v")).await;
     assert!(matches!(put, Err(Error::Unavailable(_))), "{put:?}");
@@ -234,7 +238,7 @@ async fn a_create_only_put_and_a_presigned_put_are_503_while_the_cold_tier_is_do
 /// a failure other than "down" fail the put with nothing written: it fails closed.
 #[tokio::test]
 async fn a_put_whose_wave_one_fails_is_refused_and_writes_nothing() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     rig.hot_faults.fail_next(Op::Head, 1);
     let put = rig.proxy.put("a", body("v")).await;
     assert!(matches!(put, Err(Error::Unavailable(_))), "{put:?}");
@@ -256,7 +260,7 @@ async fn a_put_whose_wave_one_fails_is_refused_and_writes_nothing() {
 /// decides, and the put is made.
 #[tokio::test]
 async fn a_read_pair_slower_than_the_window_is_read_again() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     let held = rig.cold.gate(Op::Head, "k", Phase::Post);
     let proxy = rig.proxy.clone();
     let put = tokio::spawn(async move { proxy.put("k", body("v")).await });
@@ -274,7 +278,7 @@ async fn a_read_pair_slower_than_the_window_is_read_again() {
 /// again and then the put is 503, with nothing written.
 #[tokio::test]
 async fn a_read_pair_slower_than_the_window_is_503_after_read_retries() {
-    let rig = MarkRig::tuned(MARKS_FORMAT, |config| config.marks_put.read_retries = 2).await;
+    let rig = MarkRig::locked_tuned(|config| config.marks_put.read_retries = 2).await;
     let waves: Vec<_> = (0..3)
         .map(|_| rig.cold.gate(Op::Head, "k", Phase::Post))
         .collect();
@@ -296,7 +300,7 @@ async fn a_read_pair_slower_than_the_window_is_503_after_read_retries() {
 /// the key is 412 at once, without another wave.
 #[tokio::test]
 async fn a_slow_wave_that_found_the_key_in_hot_is_412_without_another_wave() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     rig.hot_mem.put("k", body("old")).await.unwrap();
     let held = rig.cold.gate(Op::Head, "k", Phase::Post);
     let proxy = rig.proxy.clone();
@@ -312,7 +316,7 @@ async fn a_slow_wave_that_found_the_key_in_hot_is_412_without_another_wave() {
 /// 409: the put finds the key and is 412.
 #[tokio::test]
 async fn a_create_only_put_of_a_key_under_another_lock_is_412() {
-    let rig = MarkRig::new().await;
+    let rig = MarkRig::locked().await;
     rig.hot_mem.put("k", body("old")).await.unwrap();
     rig.seed(&locked("k", MarkerWhy::Overwrite, false)).await;
     assert_eq!(rig.proxy.put("k", body("new")).await, Err(exists("k")));

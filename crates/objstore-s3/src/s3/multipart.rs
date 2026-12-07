@@ -31,7 +31,7 @@ use bytes::Bytes;
 use reqwest::{Method, Response, StatusCode};
 use sha2::{Digest as _, Sha256};
 
-use super::{Conn, failure, transport, xml};
+use super::{AnswerKind, Conn, cut_put, failure, xml};
 use crate::body::{Parts, Unsized};
 use crate::{BodyStream, ObjectKey, ObjectStoreError};
 
@@ -105,20 +105,20 @@ pub(super) fn base64_of(digest: &[u8]) -> String {
 
 /// Writes `body`, `len` bytes, under `key` as a multipart upload that the completion makes an
 /// object by `rule`, with a SHA-256 checksum on every part and `sha256` as the object's metadata
-/// when given (see the module docs). Gives the `ETag` of the object, quotes included, if the
-/// completion carries one.
+/// when given, and `token` as its write token when given (see the module docs). Gives the `ETag`
+/// of the object, quotes included, if the completion carries one.
 pub(super) async fn put(
     conn: &Arc<Conn>,
     key: &ObjectKey,
     len: u64,
     body: BodyStream,
     rule: Rule<'_>,
-    sha256: Option<&[u8; 32]>,
+    (sha256, token): (Option<&[u8; 32]>, Option<&[u8; 16]>),
 ) -> Result<Option<String>, ObjectStoreError> {
     let size = part_size_of(len, conn.tuning.part_bytes).ok_or(ObjectStoreError::Unsupported(
         "an object larger than 10,000 parts of 5 GiB",
     ))?;
-    let upload = create(conn, key, sha256).await?;
+    let upload = create(conn, key, sha256, token).await?;
     let sent = send(&upload, len, size, body, rule).await;
     settle(upload, sent).await
 }
@@ -137,7 +137,7 @@ pub(super) async fn put_unsized(
     rest: Unsized,
     etag: &str,
 ) -> Result<Option<String>, ObjectStoreError> {
-    let upload = create(conn, key, None).await?;
+    let upload = create(conn, key, None, None).await?;
     let sent = send_unsized(&upload, first, rest, etag).await;
     settle(upload, sent).await
 }
@@ -218,24 +218,28 @@ async fn create_id_with(
     if resp.status() != StatusCode::OK {
         return Err(failure(resp).await);
     }
-    let body = resp.bytes().await.map_err(transport)?;
+    let body = conn.read_answer(resp, AnswerKind::Create).await?;
     xml::upload_id(&body)
 }
 
 /// CreateMultipartUpload, as an upload that aborts itself if it is dropped open; one whose parts
-/// carry SHA-256 checksums, and that records `sha256` as the object's metadata, if it is given.
+/// carry SHA-256 checksums, and that records `sha256` as the object's metadata, if it is given;
+/// and that records `token` as the object's write token (`x-amz-meta-write-token`), if it is
+/// given.
 async fn create(
     conn: &Arc<Conn>,
     key: &ObjectKey,
     sha256: Option<&[u8; 32]>,
+    token: Option<&[u8; 16]>,
 ) -> Result<Upload, ObjectStoreError> {
-    let headers = match sha256 {
+    let mut headers = match sha256 {
         Some(digest) => vec![
             ("x-amz-checksum-algorithm", "SHA256".to_owned()),
             (SHA256_META, hex::encode(digest)),
         ],
         None => Vec::new(),
     };
+    headers.extend(token.map(|token| (cut_put::TOKEN_META, hex::encode(token))));
     let id = create_id_with(conn, key, headers).await?;
     Ok(Upload {
         conn: Arc::clone(conn),
@@ -332,8 +336,8 @@ async fn complete(
 
 /// The `ETag` (quotes included, if the answer names one) of the object a 200 answer to a
 /// completion says was made, or the failure it carries.
-async fn completed(resp: Response) -> Result<Option<String>, ObjectStoreError> {
-    let body = resp.bytes().await.map_err(transport)?;
+async fn completed(conn: &Conn, resp: Response) -> Result<Option<String>, ObjectStoreError> {
+    let body = conn.read_answer(resp, AnswerKind::Complete).await?;
     xml::complete_answer(&body)
 }
 
@@ -355,7 +359,7 @@ pub(super) async fn complete_with(
         .send(Method::POST, Some(key), &query, headers, body)
         .await?;
     match resp.status() {
-        StatusCode::OK => completed(resp).await,
+        StatusCode::OK => completed(conn, resp).await,
         // Asked only of a store that claims conditional writes.
         StatusCode::PRECONDITION_FAILED => Err(ObjectStoreError::AlreadyExists(key.clone())),
         _ => Err(failure(resp).await),
@@ -378,7 +382,7 @@ async fn complete_plain(
         .send(Method::POST, Some(key), &query, headers, body)
         .await?;
     match resp.status() {
-        StatusCode::OK => completed(resp).await,
+        StatusCode::OK => completed(conn, resp).await,
         _ => Err(failure(resp).await),
     }
 }
@@ -404,7 +408,7 @@ pub(super) async fn complete_replacing(
         .send(Method::POST, Some(key), &query, headers, body)
         .await?;
     match resp.status() {
-        StatusCode::OK => completed(resp).await,
+        StatusCode::OK => completed(conn, resp).await,
         StatusCode::NOT_FOUND => match failure(resp).await {
             ObjectStoreError::Service { code, .. } if code == "NoSuchKey" => {
                 Err(ObjectStoreError::NotFound(key.clone()))

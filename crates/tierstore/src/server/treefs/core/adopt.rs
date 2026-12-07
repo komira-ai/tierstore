@@ -10,7 +10,6 @@
 
 use super::super::backing::{Adopted, Guard, Saved};
 use super::super::handle;
-use super::super::ino;
 use super::{Core, Errno, Handle};
 use crate::server::local_cache::opens::Source;
 use crate::server::read_buffers::ReadBuffer;
@@ -49,8 +48,11 @@ impl Core {
     ///
     /// # Errors
     /// As [`Core::read`]; and those of an open for the handle that is made again, but that a read
-    /// is never answered `ENOENT`: a handle whose tree is gone (its placement ended while the
-    /// process was replaced) is `EIO`, said on stderr, as a read of an open file that fails.
+    /// is never answered `ENOENT` or `ESTALE`: a handle whose tree is gone (its placement ended
+    /// while the process was replaced) is `EIO`, said on stderr, as a read of an open file that
+    /// fails; and so is a handle of a file of a tree read lazily that this process was not told of
+    /// (`core/lazy.rs`): the kernel looks no path up again for an open file, so its reads fail
+    /// until a lookup of the file's path tells this process of it.
     pub(in crate::server::treefs) fn read_open(
         &self,
         ino: u64,
@@ -65,6 +67,11 @@ impl Core {
                                is gone";
                     self.unreadable(ino, offset, why)
                 }
+                Errno::Stale => {
+                    let why = "the file was opened by the process before this one, in a tree read \
+                               lazily, and no lookup of its path has reached this process since";
+                    self.unreadable(ino, offset, why)
+                }
                 error => error,
             })?;
             self.handles.insert_if_absent(fh, handle);
@@ -74,9 +81,7 @@ impl Core {
 
     /// The cached open of the file `ino`, as an open of it would make it.
     fn reopen(&self, ino: u64) -> Result<Handle, Errno> {
-        let (number, index) = ino::split(ino);
-        let loaded = self.tree(number)?;
-        let entry = loaded.tree.entry(index).ok_or(Errno::NoEnt)?;
+        let (loaded, number, entry) = self.entry_at(ino)?;
         match &entry.kind {
             EntryKind::File { size: 0, .. } => Ok(Handle::Empty),
             EntryKind::File {

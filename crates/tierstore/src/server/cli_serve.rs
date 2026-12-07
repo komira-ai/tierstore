@@ -27,6 +27,7 @@ use super::memory_format::start_format;
 use super::oci::{OciError, OciFront, OciListener, OciMode};
 use super::process::Source;
 use super::rounds::Rounds;
+use super::start_probe::require_conditional_delete;
 use super::stop_watcher::{oci_cut_note, serve_fronts, serve_oci, stop_watcher};
 use super::{Drained, Server};
 
@@ -95,9 +96,11 @@ pub(super) fn bind_s3(addrs: &[SocketAddr], backlog: i32) -> Result<Vec<TcpListe
 
 /// Opens the proxy and serves it until `stop` resolves, and then drains.
 ///
-/// The tiers are not tested or probed. The proxy is opened over them, which reads and writes the
-/// hot tier's own state, so a hot tier that cannot be reached is an error here; the cold tier is
-/// first asked by the first request that needs it. `ready` is called with the address the server
+/// The tiers are not tested or probed, but for the check of an `s3:<bucket>` hot tier whose
+/// `conditional_delete` is `true` (it must refuse a DELETE with a wrong `If-Match`; see
+/// `require_conditional_delete`), made before the proxy is opened. The proxy is opened over them,
+/// which reads and writes the hot tier's own state, so a hot tier that cannot be reached is an
+/// error here; the cold tier is first asked by the first request that needs it. `ready` is called with the address the server
 /// is bound to, before the first request is taken. Returns when the drain is over. What it says on the
 /// way is `tracing` events: a caller that installs no subscriber sees none of it.
 ///
@@ -158,6 +161,7 @@ pub async fn run_handing(
     let mut built = build(cli)?;
     let gate = open_gate(cli).map_err(Error::from)?;
     start_format(cli, built.hot.as_ref()).await?;
+    require_conditional_delete(cli, built.hot.as_ref()).await?;
     built.server.bucket_created = created_at(built.hot.as_ref(), built.server.bucket_created).await;
     let (hot, cold) = (Arc::clone(&built.hot), Arc::clone(&built.cold));
     let departure = built.proxy.departure;
@@ -189,7 +193,10 @@ pub async fn run_handing(
         oci_backend,
     )
     .await?;
-    let offer = offer.map(|offer| offer.with_accept_pause(listen.accept_pause));
+    let offer = offer.map(|offer| {
+        let offer = offer.with_accept_pause(listen.accept_pause);
+        offer.with_sessions(server.handoff_sessions())
+    });
     let stop = stopped_by(stop, offer);
     ready(addresses);
     let oci_drain = oci.as_ref().map(OciListener::drain);

@@ -118,6 +118,12 @@
 //!   written.
 //!   [`read_folder_record`] reads one directory's record by its digest and refuses an object that
 //!   does not hash to it.
+//! - [`LazyTree`] reads such a tree one directory at a time from a [`FolderSource`] (every
+//!   [`ContentStore`] is one): a lookup, a listing or a stat fetches the record of the directory
+//!   it needs the first time, once for all its concurrent callers, into a cache of a bounded
+//!   number of records dropped least recently used first, and nothing else. An entry's
+//!   [`NodeNumber`] is a hash of its directory's number and its place among the sorted children,
+//!   so one path of one tree has one number whatever order it was reached in.
 //! - [`input_tree`] makes the input tree of one reader from a tree of those records: the version 2
 //!   list of the paths asked for, the directories above them and the [`ExtraBlob`]s, reading the
 //!   record of each directory on a path (and below a path that is a directory) and no other. It
@@ -214,6 +220,8 @@ mod marks_leader;
 mod marks_leader_tests;
 #[cfg(test)]
 mod marks_moves_tests;
+#[cfg(test)]
+mod marks_put_tests;
 mod marks_sweep;
 #[cfg(test)]
 mod marks_sweep_tests;
@@ -253,10 +261,12 @@ mod store_copy;
 mod store_copy_tests;
 #[cfg(feature = "s3")]
 mod store_requests;
+mod stub;
 mod tiered;
 mod tree_image;
 #[cfg(feature = "server")]
 mod tree_image_list;
+mod tree_lazy;
 mod tree_list;
 #[cfg(test)]
 mod tree_list_tests;
@@ -318,18 +328,22 @@ pub use marks_evict::{CopyRecord, CopyRecords, EvictConfig, EvictReport, Evicted
 pub use marks_leader::LeaderLease;
 pub use marks_sweep::{StraySweep, SweepConfig, SweepReport, SweepTime};
 pub use memory::{MemoryBackend, TestClock};
-pub use put_digests::{BodyDigests, PutKind, ShortObjects};
+pub use put_digests::{ANSWER_KINDS, BodyDigests, PutKind, ShortObjects};
 pub use put_sha256::{PutOutcome, Sha256Put};
 pub use reconciler::ReconcilerConfig;
 #[cfg(feature = "s3")]
 pub use s3::S3Backend;
 pub use sleeper::{RecordingSleeper, Sleeper, TokioSleeper};
 pub use store_copy::{CopyTarget, SourceConditions, StoreCopy};
+pub use stub::Stub;
 pub use tiered::{
     DeleteWait, MarkReads, MarkedPutConfig, PlainPut, Proxy, ProxyConfig, PutBody, PutClaim,
     StepRetry,
 };
 pub use tree_image::TreeImage;
+pub use tree_lazy::{
+    FileSpan, FolderSource, LazyError, LazyLimits, LazyNode, LazyStat, LazyTree, NodeNumber,
+};
 pub use tree_list::{
     LineFault, ListEntry, ListKind, MAX_NAME_BYTES, MAX_PATH_BYTES, MAX_TARGET_BYTES,
     MAX_TREE_LIST_BYTES, TREE_LIST_PREFIX, TreeList, TreeListError, parse_tree_list,

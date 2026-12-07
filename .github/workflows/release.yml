@@ -3425,7 +3425,9 @@ jobs:
   # open issue, `RELEASE-RED: tierstore release` (cargo xtask release red): opened, or commented
   # on, with the jobs of this run that failed, were cancelled or timed out; commented on and
   # closed by a run that released and in which nothing failed. Nothing here holds the deploy
-  # above: it reports what failed beside or after it. `issues: write` is its one write scope,
+  # above: it reports what failed beside or after it. When `check-mac` is red, the run's summary,
+  # the issue and the job's log also say that the Mac host group was not sent the release and
+  # keeps its version. `issues: write` is its one write scope,
   # under its exact `if:` (the workflow lint).
   red:
     needs: [plan, deploy, deploy-mac, promote-latest, promote-pkg, tap, stable-apt-write-3, stable-rpm-write-3]
@@ -3448,4 +3450,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ needs.plan.outputs.commit || github.sha }}
           COMPLETE: ${{ needs.plan.outputs.release == 'true' }}
-        run: cargo xtask release red --repo "$GITHUB_REPOSITORY" --stage release --run "$GITHUB_RUN_ID" --job red --commit "$COMMIT" --complete "$COMPLETE"
+        run: cargo xtask release red --repo "$GITHUB_REPOSITORY" --stage release --run "$GITHUB_RUN_ID" --job red --commit "$COMMIT" --complete "$COMPLETE" --summary "$GITHUB_STEP_SUMMARY"

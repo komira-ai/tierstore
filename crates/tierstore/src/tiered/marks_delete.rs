@@ -38,6 +38,9 @@
 //!    delete took effect first, and an object put after that is a later write, which stays in hot
 //!    for the copier to copy. The tag names the content: a later put of the same bytes, on a store
 //!    whose tags are digests of the bytes, is taken for the object the HEAD found and removed.
+//!    The stub an eviction leaves at a key held only in cold (`crate::stub`) is found by the HEAD
+//!    as an object is, and removed by the same DELETE on its tag; a stub the DELETE did not remove
+//!    is removed by the copier under the `gone` marker, before it deletes the cold object.
 //! 6. **204**, if the proxy is still live (`Inner::acknowledge`). No request to the cold tier.
 //! 7. **The release**, after the answer: the lock is changed by tag to `DIRTY`, keeping `gone`
 //!    (M5), tried again up to `hot_store.step_attempts` times while it fails ambiguously.

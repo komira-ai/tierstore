@@ -180,6 +180,131 @@ async fn a_put_if_match_that_fails_is_typed() {
     assert_eq!(service(&errors[3]).0, 500);
 }
 
+const CONDITIONAL: Capabilities = Capabilities {
+    conditional_put: true,
+    object_lock: false,
+};
+
+/// Asserts that a create-only stub on a store that claims conditional puts is a PUT of no bytes
+/// carrying `If-None-Match: *` and the metadata `x-amz-meta-tierstore-stub` as given, signed with
+/// them and with no `If-Match`, and that it gives the `ETag` of the answer.
+#[tokio::test]
+async fn a_create_only_stub_sends_if_none_match_and_the_stub_metadata_and_no_bytes() {
+    let created = answer("200 OK", &["etag: \"stub\""], "");
+    let (endpoint, seen) = script(vec![created]).await;
+    let s = store_with(endpoint, CONDITIONAL);
+    let got = s.put_stub(&key(), "tag=t;token=w", None).await.unwrap();
+    assert_eq!(got, "\"stub\"");
+
+    let heads = seen.lock().unwrap();
+    let put = heads[0].to_ascii_lowercase();
+    assert!(
+        put.starts_with("put /test-bucket/cas/seg-1 http/1.1\r\n"),
+        "{put}"
+    );
+    assert!(put.contains("\r\nif-none-match: *\r\n"), "{put}");
+    assert!(
+        put.contains("\r\nx-amz-meta-tierstore-stub: tag=t;token=w\r\n"),
+        "{put}"
+    );
+    assert!(put.contains("\r\ncontent-length: 0\r\n"), "{put}");
+    assert!(!put.contains("if-match"), "{put}");
+    assert!(
+        put.contains(
+            "signedheaders=host;if-none-match;x-amz-content-sha256;x-amz-date;x-amz-meta-tierstore-stub"
+        ),
+        "{put}"
+    );
+}
+
+/// Asserts that a create-only stub on a store that does not claim conditional puts is refused as
+/// `Unsupported` without a request, since without the header it would replace the object.
+#[tokio::test]
+async fn a_create_only_stub_is_unsupported_where_conditional_puts_are_not_claimed() {
+    let (endpoint, seen) = script(Vec::new()).await;
+    let s = store(endpoint);
+    let err = s.put_stub(&key(), "tag=t", None).await.unwrap_err();
+    assert!(matches!(err, ObjectStoreError::Unsupported(_)), "{err}");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// Asserts that a stub in place of the object with a tag is a PUT of no bytes carrying `If-Match`
+/// with the tag as given and the stub metadata, with no `If-None-Match`, and that it needs no
+/// claim of conditional puts.
+#[tokio::test]
+async fn a_stub_on_a_tag_sends_if_match_and_the_stub_metadata() {
+    let replaced = answer("200 OK", &["etag: \"stub\""], "");
+    let (endpoint, seen) = script(vec![replaced]).await;
+    let s = store(endpoint);
+    let got = s.put_stub(&key(), "tag=t", Some("\"old\"")).await.unwrap();
+    assert_eq!(got, "\"stub\"");
+
+    let heads = seen.lock().unwrap();
+    let put = heads[0].to_ascii_lowercase();
+    assert!(put.contains("\r\nif-match: \"old\"\r\n"), "{put}");
+    assert!(!put.contains("if-none-match"), "{put}");
+    assert!(
+        put.contains("\r\nx-amz-meta-tierstore-stub: tag=t\r\n"),
+        "{put}"
+    );
+    assert!(put.contains("\r\ncontent-length: 0\r\n"), "{put}");
+}
+
+/// Asserts that a stub is refused as the answer says: on a tag 412 is a `Service` error with its
+/// status and code and 404 is `NotFound`; create-only 412 is `AlreadyExists`; an `OK` without an
+/// `ETag` is a `Protocol` error.
+#[tokio::test]
+async fn a_stub_that_fails_is_typed() {
+    let (endpoint, _) = script(vec![
+        answer("412 Precondition Failed", &[], FAILED),
+        answer("404 Not Found", &[], NO_SUCH_KEY),
+        answer("412 Precondition Failed", &[], FAILED),
+        answer("200 OK", &[], ""),
+    ])
+    .await;
+    let s = store_with(endpoint, CONDITIONAL);
+    let old = Some("\"old\"");
+    let wrong = s.put_stub(&key(), "tag=t", old).await.unwrap_err();
+    assert_eq!(service(&wrong), (412, "PreconditionFailed"));
+    let absent = s.put_stub(&key(), "tag=t", old).await.unwrap_err();
+    assert!(
+        matches!(&absent, ObjectStoreError::NotFound(k) if *k == key()),
+        "{absent:?}"
+    );
+    let exists = s.put_stub(&key(), "tag=t", None).await.unwrap_err();
+    assert!(
+        matches!(&exists, ObjectStoreError::AlreadyExists(k) if *k == key()),
+        "{exists:?}"
+    );
+    let bare = s.put_stub(&key(), "tag=t", None).await.unwrap_err();
+    assert!(
+        matches!(&bare, ObjectStoreError::Protocol(why) if why.contains("no ETag")),
+        "{bare:?}"
+    );
+}
+
+/// Asserts that a HEAD gives the metadata `x-amz-meta-tierstore-stub` as the store sends it in
+/// `stub`, and none for an answer without it.
+#[tokio::test]
+async fn a_head_gives_the_stub_metadata_where_the_object_has_it() {
+    let stub = head_answer(
+        "200 OK",
+        &[
+            "content-length: 0",
+            ETAG,
+            MODIFIED,
+            "x-amz-meta-tierstore-stub: tag=t;token=w",
+        ],
+    );
+    let plain = head_answer("200 OK", &[LENGTH, ETAG, MODIFIED]);
+    let (endpoint, _) = script(vec![stub, plain]).await;
+    let s = store(endpoint);
+    let first = s.head(&key()).await.unwrap();
+    assert_eq!(first.size, 0);
+    assert_eq!(first.stub.as_deref(), Some("tag=t;token=w"));
+    assert_eq!(s.head(&key()).await.unwrap().stub, None);
+}
+
 /// Asserts that a HEAD is a HEAD of the key, and reads the size from `Content-Length`, the
 /// tag from `ETag` as sent (quotes included) and the time from `Last-Modified`.
 #[tokio::test]
@@ -192,6 +317,8 @@ async fn a_head_reads_the_size_the_tag_and_the_time_from_the_headers() {
         size: 7,
         etag: "\"abc\"".to_owned(),
         modified_millis: 784_111_777_000,
+        write_token: None,
+        stub: None,
     };
     assert_eq!(head, want);
     let heads = seen.lock().unwrap();

@@ -536,7 +536,8 @@ async fn an_unsized_streamed_replace_sends_a_part_while_the_producer_withholds_t
 }
 
 /// Asserts that an unsized body of at most one part is one PUT with `If-Match` and no multipart
-/// request, whether it is empty, short, or exactly one part, and that it gives the answer's tag.
+/// request, whether it is empty, short, or exactly one part, that the PUT states its length (an
+/// empty one `content-length: 0`, which S3 needs of a PUT), and that it gives the answer's tag.
 #[tokio::test]
 async fn an_unsized_streamed_replace_of_at_most_one_part_is_one_put_with_if_match() {
     for len in [0_u64, 3, 16 << 20] {
@@ -550,9 +551,9 @@ async fn an_unsized_streamed_replace_of_at_most_one_part_is_one_put_with_if_matc
         let put = seen[0].to_ascii_lowercase();
         assert!(put.starts_with("put /test-bucket/cas/seg-1 "), "{put}");
         assert!(put.contains("\r\nif-match: \"old\"\r\n"), "{put}");
-        // An empty body states no length; any other states its own.
-        let stated = put.contains(&format!("\r\ncontent-length: {len}\r\n"));
-        assert_eq!(stated, len > 0, "{put}");
+        // Every body states its own length, an empty one too.
+        let stated = format!("\r\ncontent-length: {len}\r\n");
+        assert!(put.contains(&stated), "{put}");
     }
 }
 

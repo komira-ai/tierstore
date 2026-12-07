@@ -12,7 +12,7 @@ use crate::marks_leader_tests::{
 };
 use crate::{
     Backend, CopyRecords, Error, EvictConfig, Evicted, GateBackend, LeaderLease, MarkEvictor,
-    MarkMove, MarkerState, MarkerWhy, Markers, Op, Phase,
+    MarkMove, MarkerState, MarkerWhy, Markers, Op, Phase, Stub,
 };
 
 const KEY: &str = "models/a.bin";
@@ -303,52 +303,65 @@ async fn an_eviction_never_deletes_a_version_that_replaced_the_one_it_checked() 
 }
 
 /// Asserts that over an S3 hot tier whose `conditional_delete` setting is on
-/// (`hot_store.conditional_delete = true`), an eviction never deletes an object put after its
+/// (`hot_store.conditional_delete = true`), an eviction never destroys an object put after its
 /// compare: a put that lands once the compare found the two copies equal makes the eviction's one
-/// DELETE fail, since it names the tag the eviction read and the store judges it (`If-Match`). The
-/// key is left `DIRTY` for the copier with the later object in hot, and the eviction sent the store
-/// nothing after that put but the one DELETE: no read of the tag that a later put could follow.
+/// request fail, since it names the tag the eviction read and the store judges it (`If-Match`).
+/// That request is the PUT of the stub where the hot tier keeps write tokens, and the DELETE where
+/// it does not. The key is left `DIRTY` for the copier with the later object in hot, and the
+/// eviction sent the store nothing after that put but that one request: no read of the tag that a
+/// later put could follow.
 #[cfg(feature = "s3")]
 #[tokio::test]
 async fn an_eviction_never_deletes_an_object_put_after_its_compare() {
-    let s3 = objstore_s3::s3::fake::FakeS3::start().await;
-    let config = s3.config(crate::s3::Capabilities::default());
-    let s3_hot = crate::S3Backend::new(config).unwrap();
-    let hot: Arc<dyn Backend> = Arc::new(s3_hot.with_conditional_delete(true));
-    let rig = Rig::new();
-    hot.put(KEY, bytes("old bytes")).await.unwrap();
-    rig.cold_mem.put(KEY, bytes("old bytes")).await.unwrap();
-    let records = Arc::new(CopyRecords::default());
-    let lease = rig.lease(LEADER).await;
-    let marks = Arc::new(GateBackend::new(rig.marks.clone()));
-    let create = marks.gate(Op::Put, KEY, Phase::Post);
-    let ev = evictor_over(
-        &rig,
-        hot.clone(),
-        rig.markers_over(marks, LEADER),
-        lease,
-        &records,
-        |_| {},
-    );
-    rig.mono.advance(secs(600));
-    let mut evicting = Box::pin(ev.evict_one(KEY));
-    until_parked(&create, &mut evicting).await;
-    let read = hot.head(KEY).await.unwrap().tag;
-    hot.put_if_match(KEY, bytes("new bytes"), &read)
-        .await
-        .unwrap();
-    let after_put = s3.requests().len();
-    create.release();
+    for (stubs, request) in [(true, "PUT"), (false, "DELETE")] {
+        let s3 = objstore_s3::s3::fake::FakeS3::start().await;
+        let config = s3.config(crate::s3::Capabilities::default());
+        let s3_hot = crate::S3Backend::new(config).unwrap();
+        let s3_hot: Arc<dyn Backend> = Arc::new(s3_hot.with_conditional_delete(true));
+        let hot: Arc<dyn Backend> = if stubs {
+            s3_hot
+        } else {
+            Arc::new(crate::FaultyBackend::new(s3_hot).without_write_tokens())
+        };
+        let rig = Rig::new();
+        hot.put(KEY, bytes("old bytes")).await.unwrap();
+        rig.cold_mem.put(KEY, bytes("old bytes")).await.unwrap();
+        let records = Arc::new(CopyRecords::default());
+        let lease = rig.lease(LEADER).await;
+        let marks = Arc::new(GateBackend::new(rig.marks.clone()));
+        let create = marks.gate(Op::Put, KEY, Phase::Post);
+        let ev = evictor_over(
+            &rig,
+            hot.clone(),
+            rig.markers_over(marks, LEADER),
+            lease,
+            &records,
+            |_| {},
+        );
+        rig.mono.advance(secs(600));
+        let mut evicting = Box::pin(ev.evict_one(KEY));
+        until_parked(&create, &mut evicting).await;
+        let read = hot.head(KEY).await.unwrap().tag;
+        hot.put_if_match(KEY, bytes("new bytes"), &read)
+            .await
+            .unwrap();
+        let after_put = s3.requests().len();
+        create.release();
 
-    assert_eq!(evicting.await, Ok(Evicted::Dirtied));
-    let sent: Vec<String> = s3.requests()[after_put..]
-        .iter()
-        .map(|line| line.split(' ').next().unwrap_or("").to_owned())
-        .collect();
-    assert_eq!(sent, ["DELETE"]);
-    assert_eq!(hot.get(KEY, None).await.ok(), Some(bytes("new bytes")));
-    assert_eq!(shape_of(&rig, KEY).await, Some(left_dirty()));
-    assert!(rig.cold_has(KEY).await);
+        assert_eq!(evicting.await, Ok(Evicted::Dirtied), "{request}");
+        let sent: Vec<String> = s3.requests()[after_put..]
+            .iter()
+            .map(|line| line.split(' ').next().unwrap_or("").to_owned())
+            .collect();
+        assert_eq!(sent, [request], "{request}");
+        assert_eq!(
+            hot.get(KEY, None).await.ok(),
+            Some(bytes("new bytes")),
+            "{request}"
+        );
+        assert_eq!(shape_of(&rig, KEY).await, Some(left_dirty()), "{request}");
+        assert!(rig.cold_has(KEY).await, "{request}");
+    }
 }
 
 /// Asserts that a key with a marker of any state is left: the create-only lock is refused (412),
@@ -778,6 +791,179 @@ async fn a_pass_reports_the_release_errors_of_the_locks_it_could_not_end() {
     let report = pass.await;
     assert_eq!(report.evicted, 1);
     assert_eq!(report.unreleased.len(), 1);
+}
+
+// ---- over a hot tier of stubs ----
+
+/// Asserts that over a hot tier of stubs an eviction does not delete the object: it replaces it, on
+/// its tag, by a zero-byte stub that names the tag and the write token of the object, counts the
+/// bytes freed, forgets the key's record, removes the marker, and touches cold not at all. The hot
+/// store is sent the one write of the stub and no delete.
+#[tokio::test]
+async fn an_eviction_over_a_hot_tier_of_stubs_replaces_the_object_by_its_stub_on_its_tag() {
+    let rig = Rig::stubbing();
+    both(&rig, "the bytes").await;
+    let records = Arc::new(CopyRecords::default());
+    let ev = evictor(&rig, &records).await;
+    let before = rig.hot_mem.head(KEY).await.unwrap();
+    let (hot_tag, cold_tag) = rig.tags(KEY).await;
+    records.record(KEY, &hot_tag, &cold_tag, 0, 10);
+    rig.mono.advance(secs(600));
+
+    assert_eq!(
+        ev.evict_one(KEY).await,
+        Ok(Evicted::Removed {
+            freed: 9,
+            unreleased: None
+        })
+    );
+    let left = rig.hot_mem.head(KEY).await.unwrap();
+    assert_eq!(left.size, 0);
+    assert_eq!(
+        left.stub,
+        Some(Stub::of(&before.tag, before.write_token.as_deref()))
+    );
+    assert_eq!(rig.hot_mem.get(KEY, None).await.unwrap(), bytes(""));
+    assert_eq!(
+        rig.cold_mem.get(KEY, None).await.unwrap(),
+        bytes("the bytes")
+    );
+    assert_eq!(records.get(KEY), None);
+    assert_eq!(shape_of(&rig, KEY).await, None);
+    assert_eq!(rig.hot.calls_on(Op::PutIfMatch, KEY), 1);
+    assert_eq!(rig.hot.calls_on(Op::Put, KEY), 0);
+    assert_eq!(rig.hot.calls(Op::DeleteIfMatch), 0);
+    assert_eq!(rig.hot.calls(Op::Delete), 0);
+    assert_eq!(rig.cold.calls(Op::Delete), 0);
+}
+
+/// Asserts that a key whose hot object is a stub is gone to the eviction, as a key with no hot
+/// object is: it is answered after the hot HEAD, with no request to cold and no marker made, and
+/// the stub is as it was. The same answer follows an eviction that left the stub itself.
+#[tokio::test]
+async fn a_key_whose_hot_object_is_a_stub_is_gone_to_the_eviction() {
+    let rig = Rig::stubbing();
+    both(&rig, "bytes").await;
+    let records = Arc::new(CopyRecords::default());
+    let ev = evictor(&rig, &records).await;
+    rig.mono.advance(secs(600));
+    assert!(matches!(
+        ev.evict_one(KEY).await,
+        Ok(Evicted::Removed { .. })
+    ));
+    let stub = rig.hot_mem.head(KEY).await.unwrap();
+    let cold_heads = rig.cold.calls_on(Op::Head, KEY);
+    let markers_made = rig.marks.calls(Op::Put);
+
+    assert_eq!(ev.evict_one(KEY).await, Ok(Evicted::Gone));
+    assert_eq!(rig.cold.calls_on(Op::Head, KEY), cold_heads);
+    assert_eq!(rig.marks.calls(Op::Put), markers_made);
+    assert_eq!(rig.hot.calls_on(Op::PutIfMatch, KEY), 1);
+    let again = rig.hot_mem.head(KEY).await.unwrap();
+    assert_eq!((again.tag, again.stub), (stub.tag, stub.stub));
+
+    let rig = Rig::new();
+    rig.cold_mem.put(KEY, bytes("bytes")).await.unwrap();
+    rig.hot_mem
+        .put_stub(KEY, &Stub::of("t", Some("w")), None)
+        .await
+        .unwrap();
+    let ev = evictor(&rig, &records).await;
+    rig.mono.advance(secs(600));
+    assert_eq!(ev.evict_one(KEY).await, Ok(Evicted::Gone));
+    assert_eq!(rig.cold.calls_on(Op::Head, KEY), 0);
+    assert_eq!(rig.marks.calls(Op::Put), 0);
+}
+
+/// Asserts the answers of the hot store to the write of the stub, as they are to a delete: a key
+/// gone from hot under the lock is gone, with the lock released; a tag that differs marks the key
+/// `DIRTY` for the copier; an outcome that is not known keeps the lock and is the error (the reap
+/// ends the lock); another refusal releases the lock and is the error.
+#[tokio::test]
+async fn the_answers_to_the_write_of_a_stub_are_those_of_a_delete() {
+    let rig = Rig::stubbing();
+    both(&rig, "bytes").await;
+    let records = Arc::new(CopyRecords::default());
+    let ev = evictor(&rig, &records).await;
+    rig.mono.advance(secs(600));
+
+    rig.hot
+        .fail_next_on(Op::PutIfMatch, KEY, Error::NotFound(KEY.to_owned()));
+    assert_eq!(ev.evict_one(KEY).await, Ok(Evicted::Gone));
+    assert_eq!(shape_of(&rig, KEY).await, None);
+    assert!(rig.hot_mem.head(KEY).await.unwrap().stub.is_none());
+
+    rig.hot.fail_next_on(
+        Op::PutIfMatch,
+        KEY,
+        Error::PreconditionFailed(KEY.to_owned()),
+    );
+    assert_eq!(ev.evict_one(KEY).await, Ok(Evicted::Dirtied));
+    assert_eq!(shape_of(&rig, KEY).await, Some(left_dirty()));
+    assert!(rig.hot_mem.head(KEY).await.unwrap().stub.is_none());
+    rig.marks_mem.delete(KEY).await.unwrap();
+
+    let down = Error::Unavailable("down".into());
+    rig.hot.fail_next_on(Op::PutIfMatch, KEY, down.clone());
+    assert_eq!(ev.evict_one(KEY).await, Err(down));
+    assert_eq!(shape_of(&rig, KEY).await, Some(evict_lock()));
+    assert!(rig.hot_mem.head(KEY).await.unwrap().stub.is_none());
+    let other = rig.markers("R");
+    let seen = other.read(KEY).await.unwrap().unwrap();
+    let clearing = done(other.advance(&seen, MarkMove::Reap).await.unwrap());
+    other.remove_departed(&clearing.seen).await.unwrap();
+
+    let refused = Error::Reserved(KEY.to_owned());
+    rig.hot.fail_next_on(Op::PutIfMatch, KEY, refused.clone());
+    assert_eq!(ev.evict_one(KEY).await, Err(refused));
+    assert_eq!(shape_of(&rig, KEY).await, None);
+    assert!(rig.hot_mem.head(KEY).await.unwrap().stub.is_none());
+}
+
+/// Asserts that an eviction never replaces by a stub a version that replaced the one it checked: a
+/// hot object put while the write of the stub is parked is refused by its tag, is kept as it was
+/// put, with no stub over it, and the key is left `DIRTY` for the copier.
+#[tokio::test]
+async fn an_eviction_never_stubs_an_object_put_after_its_compare() {
+    let rig = Rig::stubbing();
+    both(&rig, "old bytes").await;
+    let records = Arc::new(CopyRecords::default());
+    let lease = rig.lease(LEADER).await;
+    let hot = Arc::new(GateBackend::new(rig.hot.clone()));
+    let stubbing = hot.gate(Op::PutIfMatch, KEY, Phase::Pre);
+    let ev = evictor_over(&rig, hot, rig.markers(LEADER), lease, &records, |_| {});
+    rig.mono.advance(secs(600));
+    let mut evicting = Box::pin(ev.evict_one(KEY));
+    until_parked(&stubbing, &mut evicting).await;
+    rig.hot_mem.delete(KEY).await.unwrap();
+    rig.hot_mem.put(KEY, bytes("new bytes")).await.unwrap();
+    stubbing.release();
+
+    assert_eq!(evicting.await, Ok(Evicted::Dirtied));
+    assert_eq!(shape_of(&rig, KEY).await, Some(left_dirty()));
+    assert_eq!(
+        rig.hot_mem.get(KEY, None).await.unwrap(),
+        bytes("new bytes")
+    );
+    assert!(rig.hot_mem.head(KEY).await.unwrap().stub.is_none());
+}
+
+/// Asserts that a pass over a hot tier of stubs counts an eviction as it counts a delete, and
+/// counts the key again as gone in the next pass, which stubs nothing twice.
+#[tokio::test]
+async fn a_pass_over_a_hot_tier_of_stubs_evicts_a_key_once() {
+    let rig = Rig::stubbing();
+    rig.activate().await;
+    both(&rig, "12345").await;
+    let records = Arc::new(CopyRecords::default());
+    let ev = evictor(&rig, &records).await;
+    rig.mono.advance(secs(600));
+    let first = ev.evict_pass(vec![KEY.to_owned()], 2).await;
+    assert_eq!((first.evicted, first.freed, first.gone), (1, 5, 0));
+    let second = ev.evict_pass(vec![KEY.to_owned()], 2).await;
+    assert_eq!((second.evicted, second.freed, second.gone), (0, 0, 1));
+    assert_eq!(rig.hot.calls_on(Op::PutIfMatch, KEY), 1);
+    assert_eq!(rig.hot_mem.head(KEY).await.unwrap().size, 0);
 }
 
 // ---- the records ----

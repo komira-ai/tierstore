@@ -27,8 +27,10 @@
 //! listing, goes to the upstream as it is.
 //!
 //! - A hit (HEAD, GET, ranged GET of an object that is in the cache) is answered from the disk
-//!   and makes no call to the upstream, unless [`CacheConfig::revalidate_after`] is set and the
-//!   entry is older than it: then one HEAD checks the entry first (module `revalidate`).
+//!   and makes no call to the upstream, unless the key's setting (its policy's in
+//!   [`CacheConfig::revalidate_prefixes`], else [`CacheConfig::revalidate_after`]) is set and the
+//!   entry is older than it: then one HEAD checks the entry first (module `revalidate`). An object
+//!   named by its hash is never checked.
 //! - A miss of the S3 front's GET ([`Backend::open_read`]) is one GET of the upstream, given to
 //!   the reader as it arrives; a whole read copies the bytes into the cache as they pass, a ranged
 //!   one into a partial entry of the object, whose cells around the range (all of an object of at
@@ -116,12 +118,12 @@
 //!
 //! The cache keeps its objects under `budget` bytes. Above `high_water` percent of it, and whenever the file system's
 //! free space is under `free_floor` percent, a pass ([`LocalCache::evict`]) removes the least recently used objects
-//! until the cache is down to `low_water` percent and the free space is back at the floor. The order of use is in
-//! memory, seeded at start from the files' times or loaded from the saved index (module `saved_index`), and written
-//! back to the files (`utimensat`, once per object per pass however often it was used) so that a restart keeps it. An
-//! object with more than one link is in use by another tree: it is skipped, counted, and stays charged to the budget.
-//! So is an object that a tree pins (module `pins`), counted separately. Files in `.stage/` are never evicted and are
-//! removed at start.
+//! until the cache is down to `low_water` percent and the free space is back at the floor; the count of objects is
+//! bounded the same way (module `index_bounds`). The order of use is in memory, seeded at start from the files' times
+//! or loaded from the saved index (module `saved_index`), and written back to the files (`utimensat`, once per object
+//! per pass however often it was used) so that a restart keeps it. An object with more than one link is in use by
+//! another tree: it is skipped, counted, and stays charged to the budget. So is an object that a tree pins (module
+//! `pins`), counted separately. Files in `.stage/` are never evicted and are removed at start.
 //!
 //! # The lock and read-only mode
 //!
@@ -151,6 +153,7 @@ pub(super) mod fs_bounds;
 pub(super) mod fs_holders;
 mod hold;
 mod index;
+mod index_bounds;
 mod ingest_gauges;
 mod keep;
 pub mod large;
@@ -178,6 +181,7 @@ mod stream;
 mod tee;
 pub(super) mod tree_lists;
 pub mod trees;
+mod upstream_answers;
 mod write;
 
 #[cfg(test)]
@@ -232,6 +236,8 @@ mod ranges_tests;
 mod read_only_tasks_tests;
 #[cfg(test)]
 mod read_only_tests;
+#[cfg(test)]
+mod revalidate_prefix_tests;
 #[cfg(test)]
 mod revalidate_tests;
 #[cfg(test)]
@@ -311,7 +317,6 @@ pub(super) use source::{Blob, FillError};
 pub(super) use source::{TreeFilled, blob_path, is_list, manifest_path};
 pub(super) use starts::prepare_times::Step as PrepareStep;
 pub(super) use starts::provider_unavailable::Unavailable;
-use stream::eager;
 
 /// The most an uncached object may be, for a ranged read of it to fill the whole of it.
 pub const WHOLE_FILL_LIMIT: u64 = 64 << 20;
@@ -442,9 +447,16 @@ pub struct CacheConfig {
     /// At least one (0 is read as 1).
     pub listing_calls: u32,
     /// How old a hit may be, since its entry was filled or last checked, before it is checked
-    /// against the upstream with one HEAD (see the module `revalidate`). `None`, the default,
-    /// never checks: a hit is served from the disk until the entry is evicted.
+    /// against the upstream with one HEAD (see the module `revalidate`), for a key whose policy
+    /// has no setting in [`CacheConfig::revalidate_prefixes`]. `None`, the default, never checks:
+    /// a hit is served from the disk until the entry is evicted. An object named by its hash
+    /// (`<prefix>l/<hex>` of [`CacheConfig::content_addressed`]) is never checked.
     pub revalidate_after: Option<Duration>,
+    /// The policies of [`CacheConfig::policies`] that set their own `revalidate_after`, by prefix:
+    /// a key whose policy (the longest prefix of `policies` that holds it) is listed here is
+    /// checked by that setting instead of [`CacheConfig::revalidate_after`]. A prefix that is not
+    /// one of `policies` decides nothing.
+    pub revalidate_prefixes: Vec<(String, Duration)>,
     /// Whether a create-only put asks the upstream for the key (one HEAD) before it reads the body
     /// (a plain put never does). `None`, the default, asks only an upstream that refuses a key it
     /// holds after the whole body ([`Backend::refuses_held_key_after_body`]), which the HEAD spares
@@ -525,6 +537,12 @@ pub(super) struct Inner {
     preparations: Arc<preparations::Preparations>,
     /// The size of the put ingest's queue (`ingest_gauges`).
     ingest_gauges: Arc<ingest_gauges::IngestGauges>,
+    /// The bytes the tree store's trees of records hold (`trees::budget`).
+    record_budget: trees::RecordBudget,
+    /// The bounds of the index and what its batches have held (`index_bounds`).
+    index_bounds: index_bounds::IndexBounds,
+    /// The slots of the descents of trees the node runs, and what they hold (`source/tree_fill`).
+    tree_fills: source::TreeFills,
     /// Whether a pass of the eviction is running.
     evicting: AtomicBool,
     /// Whether this cache may write to its directory, and the lock that says so.
@@ -650,6 +668,9 @@ impl LocalCache {
             queued_reads: Arc::default(),
             preparations: Arc::default(),
             ingest_gauges: Arc::default(),
+            record_budget: trees::RecordBudget::default(),
+            index_bounds: index_bounds::IndexBounds::default(),
+            tree_fills: source::TreeFills::default(),
             evicting: AtomicBool::new(false),
             hold: Hold::new(standing, opened.snapshot),
             large: std::sync::OnceLock::new(),
@@ -693,12 +714,8 @@ impl Inner {
     /// The on-disk name of `key` if the cache keeps it. A reserved key never gets here: every
     /// read and write refuses it first.
     fn cacheable(&self, key: &str) -> Option<Name> {
-        let policies = &self.config.policies;
-        let holding = policies
-            .iter()
-            .filter(|(prefix, _)| key.starts_with(prefix.as_str()));
-        let longest = holding.max_by_key(|(prefix, _)| prefix.len());
-        longest
+        self.config
+            .policy_of(key)
             .is_some_and(|(_, keep)| *keep)
             .then(|| name_in(&self.config.content_addressed, key))
     }
@@ -876,42 +893,7 @@ impl Backend for LocalCache {
     }
 
     async fn get_stream(&self, key: &str, range: Option<ByteRange>) -> Result<ReadBody, Error> {
-        refuse_reserved(key)?;
-        let inner = &self.inner;
-        let passed = |range: Option<ByteRange>| {
-            let offset = range.map_or(0, ByteRange::offset);
-            eager(inner.chunked(key, (offset, range.map(ByteRange::size)), None, None))
-        };
-        let Some(name) = inner.served_name(key) else {
-            return passed(range).await;
-        };
-        // An old hit is checked first. An entry that is not the upstream's any more is dropped
-        // by the check, and the read below is a miss.
-        drop(inner.revalidate(key, &name).await);
-        if let Some(body) = inner.open_kept(&name, range, true).await? {
-            return Ok(body);
-        }
-        // A read of a kept key that the cache does not serve is one miss, counted here, before
-        // any call to the upstream, whatever comes of the read.
-        bump(&inner.counters.misses);
-        if !inner.read_write() {
-            // A read-only cache fills nothing: the miss goes straight to the upstream.
-            return passed(range).await;
-        }
-        if let Some(wanted) = range {
-            let meta = inner.upstream_head(key).await?;
-            if meta.size > inner.config.whole_limit {
-                return passed(Some(wanted)).await;
-            }
-        }
-        match inner.join_or_start(key, &name, fill::Plan::Object, fill::Class::S3) {
-            Ok(pending) => eager(inner.follow(key, range, pending)).await,
-            Err(fill::Filled::Kept) => match inner.open_kept(&name, range, false).await? {
-                Some(body) => Ok(body),
-                None => passed(range).await,
-            },
-            Err(fill::Filled::Skipped | fill::Filled::Changed) => passed(range).await,
-        }
+        self.read_kept(key, range, true).await
     }
 
     async fn open_read(&self, key: &str, span: Option<crate::Span>) -> Result<Opened, Error> {

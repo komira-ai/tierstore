@@ -9,18 +9,22 @@
 //! tierstore attachments --config <node file>
 //! tierstore fs [...]
 //! tierstore gc legacy --config <file> [--apply]
+//! tierstore stub-backfill --hot <tier> [--marks-bucket <name>] --cold <tier> [--apply]
+//! tierstore tree put [--config <node file>] [--key-file <key file>] [--ttl <duration>] <dir>
+//! tierstore command-helper
 //! ```
+//!
+//! `command-helper` is the node's own, not an operator's: the process that runs the commands of
+//! the mount of the `fs` interface for a node on macOS (`treefs/nfs/helper.rs`), reading requests
+//! on its standard input until it ends.
 //!
 //! `attachments` ([`attachments`]) lists the attachments of the virtual build file system, asking
 //! the control socket of the `fs` interface of the node's file; it serves nothing. `fs` ([`fs`]) is
-//! the verb of the two-process layout, gone: it exits 2 and names the interface. `gc legacy` ([`gc_legacy`]) removes the `digest-v1` layout of a cache node's cache directory and never `packs-v2/`; it is held too. `update-hook` is [`update_hook`], and `config-hook`, the hook of a package of the node's configuration files, is [`update_hook::config_hook`]. `format-epoch` ([`format_epoch`]) and `entries`
+//! the verb of the two-process layout, gone: it exits 2 and names the interface. `gc legacy` ([`gc_legacy`]) removes the `digest-v1` layout of a cache node's cache directory and never `packs-v2/`; it is held too. `stub-backfill` ([`stub_backfill`]) gives every key held only in the cold tier its stub in the hot tier; it is held too, and is the one verb that also opens the cold tier (`--cold` and its companions, as the hot tier's). `tree put` ([`tree`]) puts a folder into the node's store as a tree, through the node's own S3 front, and prints its id. `update-hook` is [`update_hook`], and `config-hook`, the hook of a package of the node's configuration files, is [`update_hook::config_hook`]. `format-epoch` ([`format_epoch`]) and `entries`
 //! ([`entries`]) are the operator's: they read and write only tierstore's own objects in the hot
-//! tier (`_tiering/format`, `_tiering/proxies/`, `_entries/`), and ask a store how it behaves at
-//! one place only: `format-epoch --activate-marks`, over a hot tier that deletes conditionally,
-//! checks with a probe object in the marks bucket that the store refuses a DELETE whose `If-Match`
-//! names another tag. Both take the hot tier by the flags of the server that name it (`--hot`,
-//! `--hot-endpoint`, `--hot-region`, `--hot-credentials-file`, `--s3-request-timeout`, and for
-//! `format-epoch` `--hot-conditional-delete`). The verbs that write are held:
+//! tier (`_tiering/format`, `_tiering/proxies/`, `_entries/`) and never ask a store how it behaves.
+//! Both take the hot tier by the flags of the server that name it (`--hot`, `--hot-endpoint`,
+//! `--hot-region`, `--hot-credentials-file`, `--s3-request-timeout`). The verbs that write are held:
 //! without `--apply` they check and print what they would write, and write nothing.
 
 mod attachments;
@@ -29,6 +33,9 @@ mod format_epoch;
 mod fs;
 mod gc_legacy;
 mod registrations;
+mod stub_backfill;
+mod tree;
+mod tree_put;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -39,12 +46,16 @@ use std::time::Duration;
 
 use clap::{Args, CommandFactory, Parser};
 
-use super::cli::{S3Flags, check_conditional_delete, open_tier, parse_duration};
+use super::cli::{S3Flags, open_tier, parse_duration};
 use super::config_tier::{SourceName, SourceSetting};
 use super::config_tuning::S3Client;
+use super::treefs::command_helper;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::update_hook;
 use crate::{Backend, SystemClock, TokioSleeper};
+
+/// The naming of a tree's roots, which the mount provider writes too (`provider/roots.rs`).
+pub(super) use tree_put::{Expiry, root_expiry};
 
 /// The name of the verb that pauses and resumes writes for a change of the stored format.
 pub(super) const FORMAT_EPOCH: &str = "format-epoch";
@@ -113,34 +124,16 @@ impl Hot {
             .map_err(|why| VerbError::Refused(format!("--hot-credential-profile: {why}")))
     }
 
-    /// Whether a conditional delete of the hot tier is judged by the store in one request, with
-    /// `conditional_delete` its setting (`hot_store.conditional_delete`, `None` for the default of
-    /// the kind): a `memory` or `dir:<path>` tier deletes conditionally in one atomic step, and an
-    /// `s3:<bucket>` tier sends `If-Match` with the DELETE when the setting is `true`.
-    fn deletes_conditionally(&self, conditional_delete: Option<bool>) -> bool {
-        !self.hot.starts_with("s3:") || conditional_delete == Some(true)
-    }
-
     /// The hot tier the flags name, with the credentials of `source` for an `s3:<bucket>` tier
-    /// (or of the key file, for none), and its `conditional_delete` setting.
-    ///
-    /// # Errors
-    /// [`VerbError::Refused`] for a tier the flags do not open, and for `conditional_delete` set
-    /// to `false` for a `memory` or `dir:<path>` tier.
-    fn open(
-        &self,
-        source: Option<&SourceSetting>,
-        conditional_delete: Option<bool>,
-    ) -> Result<Arc<dyn Backend>, VerbError> {
-        check_conditional_delete("--hot", &self.hot, conditional_delete)
-            .map_err(|why| VerbError::Refused(why.0))?;
+    /// (or of the key file, for none).
+    fn open(&self, source: Option<&SourceSetting>) -> Result<Arc<dyn Backend>, VerbError> {
         let s3 = S3Flags {
             endpoint: self.hot_endpoint.as_deref(),
             more_endpoints: &[],
             region: self.hot_region.as_deref(),
             credentials: self.hot_credentials_file.as_deref(),
             source,
-            conditional_delete,
+            conditional_delete: None,
         };
         // The verbs take no configuration file, so the S3 client has its defaults.
         open_tier(
@@ -159,9 +152,8 @@ type MarksTier = (String, Arc<dyn Backend>);
 
 impl Hot {
     /// The marks bucket of the hot store, with the name the format record gives it: for an
-    /// `s3:<bucket>` hot tier the bucket `named` or `<bucket>-marks`, with the endpoint, region,
-    /// credentials (those of `source`, as for [`Hot::open`]) and `conditional_delete` setting of
-    /// the hot tier, whose store it is; for `memory` a map of its own. A `dir:<path>` tier has none
+    /// `s3:<bucket>` hot tier the bucket `named` or `<bucket>-marks`, with the endpoint, region and
+    /// credentials of the hot tier (those of `source`, as for [`Hot::open`]); for `memory` a map of its own. A `dir:<path>` tier has none
     /// (`None`) in this release.
     ///
     /// # Errors
@@ -171,7 +163,6 @@ impl Hot {
         &self,
         source: Option<&SourceSetting>,
         named: Option<&str>,
-        conditional_delete: Option<bool>,
     ) -> Result<Option<MarksTier>, VerbError> {
         let (name, spec) = match (self.hot.strip_prefix("s3:"), named) {
             (Some(bucket), named) => {
@@ -199,7 +190,7 @@ impl Hot {
             region: self.hot_region.as_deref(),
             credentials: self.hot_credentials_file.as_deref(),
             source,
-            conditional_delete,
+            conditional_delete: None,
         };
         let tier = open_tier(
             "--hot",
@@ -246,6 +237,8 @@ pub(super) fn commands() -> Vec<clap::Command> {
         (ENTRIES, entries::Cli::command()),
         (ATTACHMENTS, attachments::Args::command()),
         (gc_legacy::VERB, gc_legacy::Args::command()),
+        (stub_backfill::VERB, stub_backfill::Args::command()),
+        (tree::VERB, tree::Args::command()),
     ]
     .into_iter()
     .map(|(verb, command)| command.bin_name(format!("tierstore {verb}")))
@@ -291,7 +284,10 @@ pub(super) fn answer(args: &[OsString]) -> Option<ExitCode> {
         Some(ENTRIES) => Some(entries::run(args, &mut out, &mut err, &SystemClock)),
         Some(ATTACHMENTS) => Some(attachments::run(args, &mut out, &mut err)),
         Some(FS) => Some(fs::run(args, &mut out, &mut err)),
+        Some(command_helper::VERB) => Some(command_helper::main()),
         Some(gc_legacy::VERB) => Some(gc_legacy::run(args, &mut out, &mut err)),
+        Some(stub_backfill::VERB) => Some(stub_backfill::run(args, &mut out, &mut err)),
+        Some(tree::VERB) => Some(tree::run(args, &mut out, &mut err)),
         _ => None,
     }
 }

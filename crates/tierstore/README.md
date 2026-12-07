@@ -80,7 +80,7 @@ the node also takes create-only puts, presigned PUTs, multipart uploads and dele
 each to the upstream (`src/server/local_cache/write.rs`) before it answers; a create-only put
 under a `cache = true` policy is also kept on the node (`src/server/local_cache/keep.rs`), a
 multipart upload is not. The roles of the keys apply as on a storage node. The start does not test the
-upstream (tierstore verifies nothing of the stores it is given; see "What tierstore requires of a
+upstream (tierstore verifies nothing of the stores it is given but the conditional delete of an S3 hot tier that says it has one; see "What tierstore requires of a
 store" in `docs/operations.md`), so the upstream key must be one that writes, or the first write fails.
 A host updater's hook checks a file as a start does, without touching the network, with
 `tierstore --config <path> --check-config`; an operator writes the file and enables the service.
@@ -212,9 +212,9 @@ A scoped key never replaces (`If-Match`). It copies (`x-amz-copy-source`, CopyOb
 and UploadPartCopy) only from a key a `read_prefixes` entry covers into one a `write_prefixes` entry
 covers. Everything else is `403 AccessDenied`. Two uses:
 
-- the frontend's pack store: `read_prefixes: ["cas/"]`, `write_prefixes: ["cas/f/<writer>/"]`,
-  `delete_prefixes: []` (add the writer prefix to the delete list to let the frontend remove its
-  self-test object and the object of a failed write);
+- a client that writes only its own objects, a pack store for example: `read_prefixes: ["data/"]`,
+  `write_prefixes: ["data/writers/<writer>/"]`, `delete_prefixes: []` (add the writer prefix to the
+  delete list to let the client remove its self-test object and the object of a failed write);
 - an append-only history store, `--history-objects 's3://<bucket>/history?endpoint=...&conditional-put=true'`
   (without the last parameter a retried chunk gets `412` for good): `read_prefixes`
   and `write_prefixes` of `["history/"]`, `delete_prefixes: []`.

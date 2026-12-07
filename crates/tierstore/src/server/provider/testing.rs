@@ -24,7 +24,7 @@ use crate::server::local_cache::testing::until;
 use crate::server::local_cache::trees::TreesConfig;
 use crate::server::local_cache::trees::testing::Bench;
 use crate::{
-    BlobSource, ContentAddressed, ListEntry, ListKind, Mode, TreeDigest, TreeList,
+    BlobSource, ContentAddressed, ListEntry, ListKind, Mode, Sleeper, TreeDigest, TreeList,
     tree_list_digest, tree_list_key,
 };
 
@@ -162,6 +162,23 @@ impl Rig {
             settings.max_queued_bytes = max_queued_bytes;
         })
         .await
+    }
+
+    /// The same, over a cache that takes writes (`write_through`), as a node that keeps trees with
+    /// a time to live has, and a provider that waits between the tries of a root on `sleeper`.
+    pub(super) async fn writing(name: &str, sleeper: Arc<dyn Sleeper>) -> Self {
+        let bench = Bench::with_cache(name, TreesConfig::default(), |cache| {
+            cache.write_through = true;
+        })
+        .await;
+        let (store, cache) = (bench.store.clone(), bench.rig.cache.clone());
+        let provider = Provider::with_sleeper(store, cache, settings(), sleeper);
+        let key = put_pack_list(&bench).await;
+        Self {
+            bench,
+            key,
+            provider,
+        }
     }
 
     /// The same, with the provider's mount at `mountpoint`, over a cache whose folder of the

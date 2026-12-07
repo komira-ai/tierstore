@@ -47,6 +47,7 @@ use super::listen::joined;
 use super::local_cache::{Disk, SystemDisk};
 use super::memory_format::start_format;
 use super::rounds::Rounds;
+use super::start_probe::require_conditional_delete;
 use super::start_times::StartTimes;
 
 /// Serves the node the settings describe, with its cache on `disk`, until `stop` resolves, and
@@ -67,6 +68,7 @@ pub(super) async fn serve_combined(
     let mut built = build(cli)?;
     let gate = open_gate(cli)?;
     start_format(cli, built.hot.as_ref()).await?;
+    require_conditional_delete(cli, built.hot.as_ref()).await?;
     built.server.bucket_created = created_at(built.hot.as_ref(), built.server.bucket_created).await;
     let (hot, cold) = (Arc::clone(&built.hot), Arc::clone(&built.cold));
     let departure = built.proxy.departure;

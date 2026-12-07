@@ -28,6 +28,8 @@ mod directory;
 mod pages;
 #[path = "entry_reconciler_marks_tests/passes.rs"]
 mod passes;
+#[path = "entry_reconciler_marks_tests/put.rs"]
+mod put;
 #[path = "entry_reconciler_marks_tests/reap.rs"]
 mod reap;
 #[path = "entry_reconciler_marks_tests/rollback.rs"]
@@ -64,17 +66,25 @@ struct Rig {
 
 impl Rig {
     /// The tiers with the tags of the memory backend (SHA-256), which the leader cannot compare
-    /// across tiers.
+    /// across tiers. The hot tier does not judge the tag of a delete itself
+    /// (`without_conditional_delete`), so the leader takes an object out of it by a delete on its
+    /// tag, as it does over a hot tier that cannot write stubs.
     fn new() -> Self {
-        Self::over(false)
+        Self::over(false, true)
     }
 
     /// The tiers with tags of 32 hex digits, the shape of an S3 ETag, which it can.
     fn with_md5_tags() -> Self {
-        Self::over(true)
+        Self::over(true, true)
     }
 
-    fn over(short: bool) -> Self {
+    /// As [`Rig::new`] with a hot tier that writes stubs: the leader replaces an object it
+    /// evicts by its stub (`crate::stub::writes_stubs`).
+    fn stubbing() -> Self {
+        Self::over(false, false)
+    }
+
+    fn over(short: bool, deleting: bool) -> Self {
         let clock = Arc::new(TestClock::new());
         clock.set(6_000_000);
         let tier = |short: bool| {
@@ -82,8 +92,13 @@ impl Rig {
             Arc::new(if short { tier.with_short_tags() } else { tier })
         };
         let (hot, cold, marks) = (tier(short), tier(short), tier(false));
+        let hot_calls = FaultyBackend::new(hot.clone());
         Self {
-            hot_calls: Arc::new(FaultyBackend::new(hot.clone())),
+            hot_calls: Arc::new(if deleting {
+                hot_calls.without_conditional_delete()
+            } else {
+                hot_calls
+            }),
             cold_calls: Arc::new(FaultyBackend::new(cold.clone())),
             marks_calls: Arc::new(FaultyBackend::new(marks.clone())),
             clock,
@@ -278,6 +293,7 @@ fn marker(key: &str, st: MarkerState, gone: bool, dirty: bool) -> Marker {
         why: None,
         owner: None,
         nonce: String::new(),
+        put: None,
         extra: serde_json::Map::new(),
     }
 }

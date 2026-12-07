@@ -231,6 +231,31 @@ Each case's directory keeps the node file and the logs of both programs (`logs/t
 `.err`, `logs/fake-s3.out`, `.err`); a program that ends before its start line is reported with the
 first line it wrote to its standard error, since a farm job leaves no log to read.
 
+## The TSTR tree path
+
+`tests/tstr_integration.rs` runs the tree path of TSTR folder records through a real node in the
+pull request's check (ci.yml's `test` job), not through a released package: the `tierstore` binary
+of the same build, beside `fake-s3` in Cargo's target directory, started by the live rig
+(`src/live.rs`) with the node file above and `write_through` on, so that its S3 front takes writes.
+The folder records of a tree and the input trees made of them are written through the front; the
+files' bytes, whole objects `cas/l/<sha256>` and packs, are put straight into `fake-s3`, so the node
+holds none of them before it reads them; `fake-s3`'s `seen <key>` counts what the node asked its
+upstream for. The tests:
+
+| test | what it checks |
+|---|---|
+| `two_pack_layouts_one_tree_digest` | the same files located as whole objects and as ranges of a pack make one root digest and equal records; the lazy mount of the root and the job mount of an input tree of the pack's ranges read the same bytes |
+| `input_tree_has_exactly_the_paths` | the job mount of an input tree lists the paths asked for, the folders above them, the whole of a folder asked for and the extra blobs, and nothing else |
+| `input_tree_reads_only_the_folders_on_its_paths` | making the input tree reads each record on its paths, each as often as each other, and no other; its job mount reads no record |
+| `lazy_worktree_mount_reads_on_demand` | a read through `trees/<root>` of one file deep in the tree reads the records on its path (each as often as each other) and that file's bytes alone; a second tree that holds the same subtree reads only its own root's record from the upstream, and the shared records and the bytes from the node's cache |
+| `tstree_job_mount_still_reads_its_tree` | the job mount of a version 2 tree list over a pack (the rig's `Tree`) still reads its tree |
+
+They mount: they need `/dev/fuse`, `fusermount3` and, since the node's mount is `allow_other`,
+`user_allow_other` in `/etc/fuse.conf`, which ci.yml's `test` job sets. A test that finds no
+`/dev/fuse` or no `fusermount3` says so on stderr and does not run (a Buck2 test action has
+neither). `cargo test -p tierstore-blackbox` alone does not build the `tierstore` binary: build it
+first (`cargo build -p tierstore --features server`), or run the workspace's tests.
+
 ## The passthrough bench
 
 `tierstore-bench` measures what a tierstore node adds to a read or a write that goes through it. It
@@ -451,7 +476,15 @@ compiled into the program) moved below `<root>/n` (`src/mac/node.rs`):
 - the S3 front and the NFS front listen on ports of the system's choosing, since the jobs of a Mac
   share its loopback;
 - the upstream, the proxy id, the account (`owner`, `client_group`: the job's own ids) and the cache
-  budget are the check's.
+  budget are the check's;
+- the S3 front takes 16384 connections at once and keeps an idle one an hour
+  (`server.max_connections`, `server.header_timeout`; the farm's file has the defaults, 8192 and
+  60 s), so that it takes and keeps the connections the step with more than 10240 descriptors
+  holds.
+
+The check raises its own soft limit of descriptors to 32768, as far as its hard limit lets it,
+before it starts the node, which takes it over (the package's launchd job gives the node
+1,048,576).
 
 A path in the file that the check does not move fails it rather than send the node outside the
 job's directory. The config update is applied as the config hook applies one to the process on a
@@ -475,6 +508,7 @@ the node is stopped:
 | `serves after the mount came back` | as after the start | as after the start |
 | `another file system at the mount point` | a disk image attached at the mount point (tried again when tierstore's watch mounted first) | `/readyz` is not 503 `not tierstore's mount: ...` within 60 s; the mount is not back with 200 within 180 s of the image's detach |
 | `serves after the other file system left` | as after the start | as after the start |
+| `mount taken away while the node holds more than 10240 descriptors` | 10,400 idle connections to the node's S3 front, each held by the check at a descriptor numbered 10240 or more (so that its own commands start); once `/metricz`'s `process_open_fds` counts more than 10240, `umount -f`; once the mount is back, a tree prepared, mounted, read through it and released; the connections let go | a connection cannot be made (the line names the check's limit); `/metricz` does not count more than 10240 descriptors within 60 s; the mount is not back with `/readyz` 200 within 180 s; the tree is not read as after the start |
 | `stop` | `SIGTERM` | the node does not end within 210 s (launchd's `ExitTimeOut`), ends with another status than 0, or leaves something mounted at its mount point |
 | `a start whose mount cannot be made` | a second node, its files below `<root>/u` and its mount point (of the `fs` interface and the mount provider) `/private/var/empty`: a directory of root's on every Mac, outside the job's directory, which no other account may mount on and which tierstore refuses before `mount_nfs` (the mount point is not the mount user's); then 180 looks a second apart; then `SIGTERM` | the node prints no start line within 60 s (no front bound), or ends first; at a look the process the check started has ended, `/readyz` is not 503 `not mounted: /private/var/empty (<why>)` (after the first look the reason without its why also passes: a look of tierstore's watch sets it while it tries the mount), or tierstore's mount is listed there; the stop fails as `stop` does |
 
@@ -483,7 +517,11 @@ absolute) is refused or it runs as root.
 
 A release whose Mac binary cannot mount fails `start`. A release before komira-ai/tierstore#656
 fails `mount taken away`: it looked at its mount once, at its start, and answered `/readyz` 200
-with no mount. 0.3.226 and 0.3.227 fail `a start whose mount cannot be made`: they ended with
+with no mount. 0.3.230 fails `mount taken away while the node holds more than 10240 descriptors`:
+macOS starts no program with a descriptor numbered 10240 or more, and it started the commands of
+its watch itself, so with that many held it could list the mounts no more and never made its mount
+again; a release since starts them from a helper process whose descriptors are few
+(`tierstore command-helper`). 0.3.226 and 0.3.227 fail `a start whose mount cannot be made`: they ended with
 status 1 before their start line. A hand-over that leaves the mount unanswered under load until
 the kernel marks it dead fails `config update under load`, at the look that finds the mount gone
 or a read failed. Every wait is a bound on a state the check looks at once a second; no step

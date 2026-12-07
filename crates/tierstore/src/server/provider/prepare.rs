@@ -83,7 +83,7 @@
 //! [`TreeStore::create_image`]: crate::server::local_cache::trees::TreeStore::create_image
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use futures::{Stream, StreamExt as _, stream};
 use tierstore_list::{OpenError, TreeListL2};
@@ -92,6 +92,7 @@ use tokio::sync::{SemaphorePermit, watch};
 use super::groups::{Group, alone, groups};
 use super::names::SourceId;
 use super::queued::{Queued, admit};
+use super::roots::{self, Lifetime};
 use super::serving::{released as forget_served, serve};
 use super::sources::{Owner, Shared, Stage};
 use super::timings::{Kept, Laps, Timings, keep};
@@ -116,6 +117,8 @@ pub(super) struct Job {
     pub began_ms: u64,
     /// Where it leaves its times once it placed its tree, for the answer to `Mount`.
     pub timings: Kept,
+    /// Where it leaves the lease end of the root it wrote, if it wrote one (module `roots`).
+    pub rooted: Arc<AtomicU64>,
 }
 
 /// The tree a preparation placed, what to read of it, how long it took, and the node's turn it
@@ -256,12 +259,17 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
     // Held until the tree is refused, or placed and its reads queued (`run`): the list is dropped
     // by then, and the spans of its walk grouped.
     let turn = turn(shared, &mut stage, &mut laps).await?;
-    // A release ends the read of the list at once, and gives the turn back.
-    let read = tokio::select! {
+    // A release ends the read of the list, and the listing of the tree's roots beside it, at
+    // once, and gives the turn back.
+    let (read, lifetime) = tokio::select! {
         biased;
         () = gone(&mut stage) => return Err(Stage::Released),
-        read = read_tree(shared, job, &mut laps) => read?,
+        both = async {
+            tokio::join!(read_tree(shared, job, &mut laps), roots::look(shared, &job.digest))
+        } => both,
     };
+    let read = read?;
+    let lifetime = lifetime.map_err(Stage::Failed)?;
     let from_list = matches!(read, Read::List(_));
     let (digest, at) = (job.digest, job.id.location());
     let (ttl, store, cache) = (
@@ -321,6 +329,16 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
     match shared.owner(&job.id, &job.released) {
         Owner::Ours => {
             laps.lap(Step::Place);
+            // A tree whose roots are all times gets the root of its lease end before its source is
+            // placed; one past its expiry, or whose root is not written, is not left placed.
+            if let Lifetime::Until(expiry) = lifetime {
+                let end = created.expires_ms;
+                if let Err(stage) = roots::prepared(shared, &job.digest, expiry, end).await {
+                    let _ = shared.store.release_now(&created.placement);
+                    return Err(stage);
+                }
+                job.rooted.fetch_max(end, Ordering::SeqCst);
+            }
             if from_list {
                 shared.cache.sidecar_fallback();
                 // Remembered only once placed: a tree refused or failed is asked for again.
@@ -486,6 +504,7 @@ fn stage_of(why: CreateError) -> Stage {
         CreateError::Disabled
         | CreateError::ReadOnly
         | CreateError::TooMany(_)
+        | CreateError::RecordsFull { .. }
         | CreateError::Io(_) => Stage::Unmade(format!("the tree was not made: {why}")),
         _ => Stage::Refused(format!("the tree is refused: {why}")),
     }

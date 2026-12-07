@@ -25,7 +25,7 @@ use super::{TREES, pack, pack_key};
 use crate::{
     Backend, BodyDigests, ByteRange, ContentAddressed, Error, Listed, Meta, OpenUpload, Opened,
     PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects, Span, StoreCopy,
-    TreeDigest, UploadedPart, UploadsAfter, Window,
+    Stub, TreeDigest, UploadedPart, UploadsAfter, Window,
 };
 
 /// An upstream with the update check's objects in front of it.
@@ -76,6 +76,8 @@ fn meta_of(body: &Bytes) -> Meta {
         size: body.len() as u64,
         tag: hex::encode(Sha256::digest(body)),
         modified: 0,
+        write_token: None,
+        stub: None,
     }
 }
 
@@ -265,6 +267,15 @@ impl Backend for CheckUpstream {
 
     async fn delete(&self, key: &str) -> Result<(), Error> {
         self.inner.delete(key).await
+    }
+
+    async fn put_stub(
+        &self,
+        key: &str,
+        stub: &Stub,
+        if_match: Option<&str>,
+    ) -> Result<String, Error> {
+        self.inner.put_stub(key, stub, if_match).await
     }
 
     async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), Error> {

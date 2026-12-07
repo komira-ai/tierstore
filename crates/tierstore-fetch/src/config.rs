@@ -72,6 +72,9 @@ pub struct EngineConfig {
     /// `min(256 MiB, 2 x node ceiling)`, [`dirty_cap_for`]). A cell is always let in when nothing
     /// is being published, so a cap below one cell publishes one cell at a time.
     pub dirty_cap_bytes: u64,
+    /// The most cells the fills want at once: a want of a cell no fill wants yet, other than
+    /// `demand`, is declined while this many are held ([`crate::MOST_WANTS`]).
+    pub most_wants: u64,
 }
 
 const MIB: u64 = 1 << 20;
@@ -150,6 +153,7 @@ impl Default for EngineConfig {
             jitter_seed: 0x9e37_79b9_7f4a_7c15,
             buffer_bytes: buffer_bytes_for(DEFAULT_CEILING_BYTES),
             dirty_cap_bytes: dirty_cap_for(DEFAULT_CEILING_BYTES),
+            most_wants: crate::wants::MOST_WANTS,
         }
     }
 }
