@@ -47,6 +47,8 @@ mod heartbeat_log_tests;
 mod heartbeat_pace_tests;
 #[cfg(test)]
 mod heartbeat_tests;
+#[cfg(test)]
+mod if_match_put_tests;
 mod listing;
 mod lock_hold;
 #[cfg(test)]
@@ -680,48 +682,6 @@ impl Inner {
         self.counters.hit(Tier::Hot, Read::Get);
         self.counters.bytes_read(Tier::Hot, body.len());
         self.counters.served(Tier::Hot, body.len());
-    }
-
-    async fn head_object(&self, key: &str) -> Result<Meta, Error> {
-        refuse_reserved(key)?;
-        match self.hot_head(key).await {
-            Ok(meta) => {
-                self.counters.hit(Tier::Hot, Read::Head);
-                return Ok(meta);
-            }
-            Err(Error::NotFound(_)) => self.counters.miss(Tier::Hot, Read::Head),
-            Err(error) => {
-                self.counters.error(Tier::Hot, Read::Head);
-                return Err(error);
-            }
-        }
-        let cold = || self.cold_head(key);
-        let hot_again = || self.hot_head(key);
-        match self.miss_read(key, cold, hot_again).await? {
-            Missed::Hot(meta) => {
-                self.counters.hit(Tier::Hot, Read::Head);
-                Ok(meta)
-            }
-            Missed::Cold { found, .. } => Ok(found),
-        }
-    }
-
-    /// A head of the cold tier, counted as a hit, a miss or an error of it.
-    async fn cold_head(&self, key: &str) -> Result<Meta, Error> {
-        match self.cold.head(key).await {
-            Ok(meta) => {
-                self.counters.hit(Tier::Cold, Read::Head);
-                Ok(meta)
-            }
-            Err(error @ Error::NotFound(_)) => {
-                self.counters.miss(Tier::Cold, Read::Head);
-                Err(error)
-            }
-            Err(error) => {
-                self.counters.error(Tier::Cold, Read::Head);
-                Err(error)
-            }
-        }
     }
 
     /// Deletes the object on the entry of its key (see `entry_delete.rs`) under the format
