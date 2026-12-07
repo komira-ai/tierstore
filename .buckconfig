@@ -25,9 +25,7 @@
   fbcode_macros = none
   buck = none
   # komira names its own `tests` cell in a few visibility lists; the alias makes those patterns resolve
-  # (to packages that are not there), as in mopm's .buckconfig. komira's README examples tool also takes
-  # test data from that cell (komira-ai/komira#2670), which no consumer can mount, so a Mojo package
-  # builds only once komira takes that data from its own cell.
+  # (to packages that are not there), as in mopm's .buckconfig.
   tests = komira
 
 [external_cells]
@@ -39,17 +37,16 @@
   git_origin = https://github.com/komira-ai/buildrules
   commit_hash = ed5d0162602fb36ab0bbdbb9fe6f6440b7d44372
 
-# komira main at the commit below, which has the packages src/ needs (`toml` for src/tierstore_config).
-# It loads under the buck2 release farm.yml installs (2026-11-15) only with komira-ai/komira#2605 (its
-# tools/build/mojo/cxx.bzl loads a prelude symbol that release dropped), and builds a Mojo package with a
-# README only with the fix of komira-ai/komira#2670; the pin moves to the komira main that has both.
+# komira main at the commit below, which has the packages src/ needs (`toml` for src/tierstore_config)
+# and komira-ai/komira#2605, whose tools/build/mojo/cxx.bzl loads under the buck2 release farm.yml
+# installs (2026-11-15).
 # komira's own .buckconfig pins buildrules at an ancestor of the commit above, whose Mojo and mopm rules are
 # the same; only the pin above is read (buildrules is one cell, and the root's pin wins). A bump is one
 # change: this line, and toolchains/mojo_pins.bzl and mopm_pins.bzl from komira's
 # tools/build/cells/toolchains/ at the new commit.
 [external_cell_komira]
   git_origin = https://github.com/komira-ai/komira.git
-  commit_hash = 9edd795b0abbe825127983e918e0c24a4b0e79b2
+  commit_hash = f8ec3efe1b50f5ca5b21af72da7fe99e7394a46a
 
 # The farm's linux x86_64 worker property set, for buildrules, which reads it from this (the root)
 # cell. In CI, komira's farm-connect action (.github/workflows/farm.yml) writes it under

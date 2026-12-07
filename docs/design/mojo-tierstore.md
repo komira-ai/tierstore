@@ -450,11 +450,9 @@ target platform (`komira//tools/build/platforms:host`) differs from the one tier
 Every cell is configured for one platform, `tierstore//platforms:linux_x86_64`, which carries buildrules'
 constraints and the prelude's, and it is also the configuration of the one execution platform, so the Rust
 targets and the Mojo targets run on the same workers. `.buckconfig` aliases komira's `tests` cell to `komira`, as
-mopm's does. Two komira changes are needed before a package builds from komira main: buck2 2026-11-15 (the
-release farm.yml installs) no longer exports a prelude symbol `tools/build/mojo/cxx.bzl` loads
-(komira-ai/komira#2605), and komira's README examples tool, which every library with a README is built through,
-takes test data from the `tests` cell, which a consumer cannot mount (komira-ai/komira#2670). With both, the
-package `src/tierstore_cache` builds and its tests pass on the farm.
+mopm's does. The komira pin is a komira main with komira-ai/komira#2605, which makes
+`tools/build/mojo/cxx.bzl` load under buck2 2026-11-15 (the release farm.yml installs); at that pin `//:mojo`,
+the packages `src/tierstore_cache` and `src/tierstore_config`, builds on the farm from this repository.
 
 So the tierstore-only Mojo code lives in this repository, under `src/`. Putting tierstore code inside komira is not
 needed. The Cargo workspace and the Mojo packages build side by side in one Buck2 graph until the last
