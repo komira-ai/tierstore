@@ -565,6 +565,8 @@ pub(super) struct TierTable {
     pub copy_back_max_bytes: Option<Size>,
     pub create_head_min_bytes: Option<Size>,
     #[serde(default)]
+    pub token_etags: Option<bool>,
+    #[serde(default)]
     pub deadline_margin: Option<Dur>,
     #[serde(default)]
     pub registration_retention: Option<Dur>,

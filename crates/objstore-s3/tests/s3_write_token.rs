@@ -121,3 +121,55 @@ async fn a_head_gives_the_token_a_put_drew_and_none_for_an_object_without_one() 
     made.await.unwrap();
     assert_eq!(store.head(&held).await.unwrap().write_token, None);
 }
+
+/// Asserts that a put with a token writes the object with that token, create-only without a tag
+/// (a second create is `AlreadyExists`) and on the object's tag with one (another tag is a 412 and
+/// leaves the object), for a body of one PUT and for one long enough to be a multipart upload; and
+/// that a GET's answer, whole or ranged, gives the token back as a HEAD does.
+/// Catches: a token that is not sent on one of the four writes, a create that is not create-only,
+/// a replace that is not on the tag, and a read that drops the token.
+#[tokio::test]
+async fn a_put_with_a_token_writes_it_on_a_create_and_a_replace_and_a_get_gives_it_back() {
+    let s3 = FakeS3::start().await;
+    let store = store(&s3);
+    let other: [u8; 16] = [0x5a; 16];
+    for len in [10, ONE_PUT + 1] {
+        let k = key(&format!("cas/tokened-{len}"));
+        let made = store.put_stream_with_token(&k, len, zeros(len), None, TOKEN);
+        let tag = made.await.unwrap();
+        let again = store.put_stream_with_token(&k, len, zeros(len), None, other);
+        let again = again.await.unwrap_err();
+        assert!(
+            matches!(again, ObjectStoreError::AlreadyExists(_)),
+            "{len}: {again:?}"
+        );
+        let read = store.get_stream(&k, None).await.unwrap();
+        assert_eq!(read.write_token.as_deref(), Some(TOKEN_HEX), "{len}");
+
+        let wrong = store.put_stream_with_token(&k, len, zeros(len), Some("\"nope\""), other);
+        assert!(wrong.await.is_err(), "{len}");
+        let head = store.head(&k).await.unwrap();
+        assert_eq!(head.write_token.as_deref(), Some(TOKEN_HEX), "{len}");
+        let swapped = store.put_stream_with_token(&k, len, zeros(len), Some(&tag), other);
+        swapped.await.unwrap();
+        let head = store.head(&k).await.unwrap();
+        assert_eq!(head.write_token, Some(hex::encode(other)), "{len}");
+        let ranged = store.get_stream(&k, objstore_s3::ByteRange::new(0, 4));
+        let ranged = ranged.await.unwrap();
+        assert_eq!(ranged.write_token, Some(hex::encode(other)), "{len}");
+    }
+}
+
+/// Asserts that a GET's answer for an object with no token gives none.
+#[tokio::test]
+async fn a_get_of_an_object_without_a_token_gives_none() {
+    let s3 = FakeS3::start().await;
+    let store = store(&s3);
+    let held = key("cas/held-read");
+    let made = store.put_new_tagged(&held, Bytes::from_static(b"held"));
+    made.await.unwrap();
+    assert_eq!(
+        store.get_stream(&held, None).await.unwrap().write_token,
+        None
+    );
+}

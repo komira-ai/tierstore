@@ -47,6 +47,7 @@ mod heartbeat_log_tests;
 mod heartbeat_pace_tests;
 #[cfg(test)]
 mod heartbeat_tests;
+mod if_match_put;
 #[cfg(test)]
 mod if_match_put_tests;
 mod listing;
@@ -782,15 +783,17 @@ impl Backend for Proxy {
         Err(Error::Other(format!("the proxy does not replace {key}")))
     }
 
-    /// Refused, with 404 and 412 as a HEAD finds them (see `refuse_swap`, in `overwrite`).
+    /// The put on the write token `etag` where `hot_store.token_etags` shows tokens (see
+    /// `if_match_put.rs`); refused otherwise, with 404 and 412 as a HEAD finds them (see
+    /// `refuse_swap`, in `overwrite`).
     async fn put_stream_if_match(
         &self,
         key: &str,
-        _len: Option<u64>,
-        _body: PartBody<'_>,
+        len: Option<u64>,
+        body: PartBody<'_>,
         etag: &str,
     ) -> Result<String, Error> {
-        self.inner.refuse_swap(key, etag).await
+        self.inner.swap_on_token(key, len, body, etag).await
     }
 
     async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes, Error> {
@@ -800,7 +803,9 @@ impl Backend for Proxy {
     /// One call to the hot tier on a hit, with the object's meta, and a body that is the hot
     /// tier's own stream (see `open_object`).
     async fn open_read(&self, key: &str, span: Option<Span>) -> Result<Opened, Error> {
-        self.inner.open_object(key, span).await
+        let mut opened = self.inner.open_object(key, span).await?;
+        opened.meta = self.inner.shown(opened.meta);
+        Ok(opened)
     }
 
     /// A streamed read: the hot tier's own stream on a hit, and not the object collected as
@@ -828,7 +833,8 @@ impl Backend for Proxy {
     }
 
     async fn head(&self, key: &str) -> Result<Meta, Error> {
-        self.inner.head_object(key).await
+        let meta = self.inner.head_object(key).await?;
+        Ok(self.inner.shown(meta))
     }
 
     /// The tag of an object is the tag of the tier that answers, and moves when the proxy copies
@@ -842,9 +848,12 @@ impl Backend for Proxy {
     }
 
     /// The tag of an object is the tag of the tier that answers, so a tag of the form of an MD5 is
-    /// one only if both tiers' are: `false` over an S3 Express One Zone hot tier.
+    /// one only if both tiers' are: `false` over an S3 Express One Zone hot tier, and where the
+    /// proxy shows write tokens, which have the form of an MD5 and are not one.
     fn tags_are_md5(&self) -> bool {
-        self.inner.hot.tags_are_md5() && self.inner.cold.tags_are_md5()
+        !self.inner.tokens_shown()
+            && self.inner.hot.tags_are_md5()
+            && self.inner.cold.tags_are_md5()
     }
 
     async fn delete(&self, key: &str) -> Result<(), Error> {

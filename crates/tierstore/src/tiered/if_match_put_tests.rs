@@ -340,3 +340,76 @@ async fn if_match_stays_501_without_the_setting_or_over_tiers_that_do_not_keep_o
         assert_eq!(rig.hot_text("k").await.as_deref(), Some("old"), "rig {n}");
     }
 }
+
+/// Asserts that an `If-Match` put of a key a client deleted, whose cold copy (with the token the
+/// client holds) still stands until the leader removes it, is 404 and writes nothing: the marker
+/// says `gone`, so the cold copy is not the key's object.
+/// Catches: a cold HEAD taken for the truth of a deleted key, which would bring the key back with a
+/// 200.
+#[tokio::test]
+async fn an_if_match_put_of_a_deleted_key_whose_cold_copy_stands_is_404() {
+    let (rig, old) = holding_old().await;
+    copy(&rig).await;
+    rig.proxy.delete("k").await.unwrap();
+    settle().await;
+    assert!(rig.marker("k").await.unwrap().gone);
+    assert_eq!(rig.cold_text("k").await.as_deref(), Some("old"));
+    let writes = || {
+        let calls = |op| rig.hot_faults.calls(op);
+        (calls(Op::Put), calls(Op::PutIfMatch))
+    };
+    let before = writes();
+
+    assert_eq!(
+        swap(&rig, "new", &old).await,
+        Err(Error::NotFound("k".to_owned()))
+    );
+    assert_eq!(rig.hot_text("k").await, None);
+    assert_eq!(writes(), before);
+}
+
+/// Asserts that an object written without a write token (as a completed multipart upload is)
+/// shows the tag of its tier with `token_etags` on, and that an `If-Match` put on that tag
+/// replaces it, on that tag, with an object that has a token, which the answer gives.
+/// Catches: an object without a token that no `If-Match` can name, and a token shown for an
+/// object that has none.
+#[tokio::test]
+async fn an_object_without_a_token_shows_its_tag_and_an_if_match_put_on_it_replaces_it() {
+    let rig = on().await;
+    rig.hot_mem
+        .put("k", super::plain_put_tests::body("old"))
+        .await
+        .unwrap();
+    let tag = rig.hot_mem.head("k").await.unwrap().tag;
+    assert_eq!(rig.proxy.head("k").await.unwrap().tag, tag);
+
+    let made = swap(&rig, "new", &tag).await.unwrap();
+    settle().await;
+    assert_eq!(token(&rig, "k").await, made);
+    assert_eq!(rig.hot_text("k").await.as_deref(), Some("new"));
+    assert_eq!(rig.hot_faults.calls(Op::PutIfMatch), 1);
+}
+
+/// Asserts that with `token_etags` on, under the entry format (the markers are not in use) the
+/// proxy shows no token and `If-Match` stays 501, and 412 on a tag the key does not hold.
+/// Catches: the `If-Match` put of the markers run where no marker orders it against the writes
+/// of the entry protocol.
+#[tokio::test]
+async fn under_the_entry_format_if_match_stays_501_with_the_setting_on() {
+    let format = super::entry_put_tests::ACTIVE_FORMAT;
+    let rig = Rig::with(format, |config| config.marks_put.token_etags = true).await;
+    let claim = PutClaim::default();
+    let put = rig
+        .proxy
+        .put_stream_replacing("k", Some(3), chunks(&["old"]), &claim);
+    put.await.unwrap();
+    let tag = rig.proxy.head("k").await.unwrap().tag;
+    let refused = swap(&rig, "new", &tag).await;
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+    let other = "0".repeat(32);
+    assert_eq!(
+        swap(&rig, "new", &other).await,
+        Err(Error::PreconditionFailed("k".to_owned()))
+    );
+    assert_eq!(rig.hot_text("k").await.as_deref(), Some("old"));
+}

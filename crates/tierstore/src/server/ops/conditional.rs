@@ -14,8 +14,11 @@
 //! - `If-Match` beside `If-None-Match`, and an `If-None-Match` other than `*`, are 501.
 //!
 //! A backend that does not replace on a tag answers [`Error::Unsupported`] with the reason, and
-//! the client is told that reason in the 501 (the two-tier store does so: the tag of its object
-//! moves when the object moves between its tiers).
+//! the client is told that reason in the 501 (the two-tier store does so, since the tag of its
+//! object moves when the object moves between its tiers, unless `hot_store.token_etags` shows the
+//! object's write token as its `ETag`: then a put with `If-Match` is judged on the token, and one
+//! whose key changed while it waited for the lock is 409 `ConditionalRequestConflict`; the
+//! completion of an upload with `If-Match` stays 501 there).
 
 use std::sync::Arc;
 

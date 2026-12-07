@@ -5,8 +5,11 @@
 //! fast the last step of a put or a delete is tried again), and the keys of the proxy's reads and
 //! listings that read the markers of `docs/design/put-without-lock.md` (`read_window`,
 //! `read_retries`, `list_marker_pages`, `want_retry`, `want_recent_limit` and
-//! `copy_back_max_bytes`), and of its create-only puts over a hot tier of stubs
-//! (`create_head_min_bytes`).
+//! `copy_back_max_bytes`), of its create-only puts over a hot tier of stubs
+//! (`create_head_min_bytes`), and of the `ETag` it shows and its `If-Match` put (`token_etags`).
+//!
+//! `token_etags` is the one key that is not a constant made a key: it is off by default and
+//! changes what a client is shown.
 //!
 //! Each has the value that was a constant of the code before it was a key as its default, and a
 //! range, and the relations between keys are checked here once, when the file is read, each
@@ -120,6 +123,9 @@ pub struct EntryTuning {
     /// `hot_store.create_head_min_bytes`: over a hot tier of stubs, a create-only put of a body
     /// longer than this sends one hot HEAD before its writes.
     pub create_head_min_bytes: u64,
+    /// `hot_store.token_etags`: whether the proxy shows an object's write token as its `ETag` and
+    /// judges `If-Match` on it, over a hot tier of stubs and a cold tier that keep write tokens.
+    pub token_etags: bool,
     /// `hot_store.copy_concurrency`: the keys the copier works at once under the markers.
     pub copy_concurrency: u32,
     /// `hot_store.marks_page`: the markers in one listing page of the marks bucket.
@@ -172,6 +178,7 @@ impl Default for EntryTuning {
             want_recent_limit: 100_000,
             copy_back_max_bytes: MarkReads::default().copy_back_max_bytes,
             create_head_min_bytes: MarkedPutConfig::new().create_head_min_bytes,
+            token_etags: false,
             copy_concurrency: 128,
             marks_page: 1000,
             orphan_after: Duration::from_secs(120),
@@ -232,6 +239,7 @@ impl EntryTuning {
             copy_back_max_bytes: self.copy_back_max_bytes,
         };
         proxy.marks_put.create_head_min_bytes = self.create_head_min_bytes;
+        proxy.marks_put.token_etags = self.token_etags;
     }
 }
 
@@ -468,6 +476,7 @@ pub(super) fn entry_tuning(
             0,
             TIB,
         )?,
+        token_etags: hot.token_etags.unwrap_or(old.token_etags),
         copy_concurrency: count(
             "copy_concurrency",
             hot.copy_concurrency,

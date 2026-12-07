@@ -17,8 +17,9 @@ pub struct FakeRead {
 }
 
 /// A GET of the whole object, or of one `bytes=first-last` range; the answer carries the entity
-/// tag and the time of last write. With `If-Match`, the answer is 412 if the object has another
-/// tag and 404 if there is none, as for a write.
+/// tag, the time of last write and the object's `x-amz-meta-*` headers, as S3's does. With
+/// `If-Match`, the answer is 412 if the object has another tag and 404 if there is none, as for a
+/// write.
 pub(super) fn get(state: &mut State, key: &str, request: &Request) -> Vec<u8> {
     let range = request.headers.get("range");
     state.reads.push(FakeRead {
@@ -34,10 +35,11 @@ pub(super) fn get(state: &mut State, key: &str, request: &Request) -> Vec<u8> {
     };
     let object = &stored.kept;
     let Some(range) = range else {
-        let headers = [
+        let mut headers = vec![
             ("etag", stored.etag()),
             ("last-modified", http_date(stored.modified)),
         ];
+        headers.extend(meta(&stored.sums.meta));
         let head = answer_sized("200 OK", object.len, &headers, b"");
         state.unsent = Some((object.clone(), 0, object.len));
         return head;
@@ -52,12 +54,19 @@ pub(super) fn get(state: &mut State, key: &str, request: &Request) -> Vec<u8> {
     let end = (last + 1).min(object.len);
     let content_range = format!("bytes {first}-{}/{}", end - 1, object.len);
     let length = end - first;
-    let headers = [
+    let mut headers = vec![
         ("etag", stored.etag()),
         ("last-modified", http_date(stored.modified)),
         ("content-range", content_range),
     ];
+    headers.extend(meta(&stored.sums.meta));
     let head = answer_sized("206 Partial Content", length, &headers, b"");
     state.unsent = Some((object.clone(), first, end));
     head
+}
+
+/// The `x-amz-meta-*` headers of an answer, from the metadata kept with the object.
+fn meta(kept: &[(String, String)]) -> impl Iterator<Item = (&str, String)> {
+    kept.iter()
+        .map(|(name, value)| (name.as_str(), value.clone()))
 }

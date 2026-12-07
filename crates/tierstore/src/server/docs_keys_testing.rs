@@ -76,6 +76,7 @@ pub(super) const FLAGLESS_KEYS: &[&str] = &[
     "hot_store.want_recent_limit",
     "hot_store.copy_back_max_bytes",
     "hot_store.create_head_min_bytes",
+    "hot_store.token_etags",
     "hot_store.copy_concurrency",
     "hot_store.marks_page",
     "hot_store.orphan_after",

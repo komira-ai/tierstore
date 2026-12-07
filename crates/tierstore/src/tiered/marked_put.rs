@@ -198,7 +198,8 @@ impl Inner {
                 .hot
                 .put_stream_digested(key, len, offered.view(), PutKind::Creates, digests)
                 .await;
-            written.map_err(|error| self.sort(&offered, error))
+            let answer = written.map_err(|error| self.sort(&offered, error));
+            answer.map(|answer| self.named(answer, write_token))
         })
         .await
     }

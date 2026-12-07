@@ -79,3 +79,12 @@ pub struct ShortObjects {
 pub const ANSWER_KINDS: [&str; 7] = [
     "list", "parts", "uploads", "create", "complete", "copy", "object",
 ];
+
+/// The bytes of a write token as [`Meta::write_token`](crate::Meta::write_token) writes it (32
+/// hex digits), which a put names in [`BodyDigests::write_token`]; none for no token or one of
+/// another form.
+pub(crate) fn token_bytes(hex: Option<&str>) -> Option<[u8; 16]> {
+    let mut token = [0; 16];
+    hex::decode_to_slice(hex?, &mut token).ok()?;
+    Some(token)
+}

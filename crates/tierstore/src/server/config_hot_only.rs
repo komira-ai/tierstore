@@ -73,6 +73,7 @@ pub(super) fn refuse_hot_keys(cold: &TierTable) -> Result<(), ConfigError> {
             "create_head_min_bytes",
             cold.create_head_min_bytes.is_some(),
         ),
+        ("token_etags", cold.token_etags.is_some()),
         ("deadline_margin", cold.deadline_margin.is_some()),
         ("reconcile_interval", cold.reconcile_interval.is_some()),
         (
