@@ -1,5 +1,5 @@
 //! The `If-Match` put over two tiers (`docs/design/hot-tier-at-store-speed.md`, section 6, and
-//! `docs/design/put-without-lock.md`, 5.4 (b)), with `token_etags` on: the client's tag is compared
+//! `docs/design/put-without-lock.md`, 5.4 (b)), with `stable_etags` on: the client's tag is compared
 //! with the write token of the object (or the token a stub keeps of the object it stands for),
 //! which is one identity in both tiers, and the `ETag` a client is shown is that token.
 //!
@@ -21,7 +21,7 @@ use crate::{
 
 /// A rig whose proxy shows write tokens as `ETag`s and compares them on `If-Match`.
 async fn on() -> Rig {
-    Rig::with(MARKS_FORMAT, |config| config.marks_put.token_etags = true).await
+    Rig::with(MARKS_FORMAT, |config| config.marks_put.stable_etags = true).await
 }
 
 /// The write token of the hot object of `key`.
@@ -54,6 +54,8 @@ async fn copy(rig: &Rig) {
         let step = leader.step().await;
         assert!(step.failed.is_empty(), "{:?}", step.failed);
         if rig.marker("k").await.is_none() {
+            // Gives the lease up, so that the evictor of `evict` can take it.
+            leader.stop().await;
             return;
         }
         rig.mono.advance(Duration::from_secs(121));
@@ -172,14 +174,14 @@ async fn an_if_match_put_of_an_evicted_key_compares_the_token_of_its_stub() {
 
 /// Asserts that the `ETag` the proxy shows (the answer to a put, a HEAD, and the meta of an open
 /// read) is the object's write token while it is in hot and, once the leader copied it (writing
-/// the token with the cold copy) and evicted it, while it is read from cold, when `token_etags` is
+/// the token with the cold copy) and evicted it, while it is read from cold, when `stable_etags` is
 /// on; and the tag of the tier that answers when it is off.
 /// Catches: a token shown on one tier only (the cold copy without the token, or a read that
 /// shows the tier's tag), and a client-facing change made without the setting.
 #[tokio::test]
 async fn the_etag_shown_is_the_write_token_on_both_tiers_only_when_the_setting_is_on() {
     for on in [false, true] {
-        let rig = Rig::with(MARKS_FORMAT, |config| config.marks_put.token_etags = on).await;
+        let rig = Rig::with(MARKS_FORMAT, |config| config.marks_put.stable_etags = on).await;
         let claim = PutClaim::default();
         let put = rig
             .proxy
@@ -305,7 +307,7 @@ async fn an_if_match_put_of_a_key_only_cold_holds_compares_the_cold_token_and_la
 }
 
 /// Asserts that `If-Match` stays 501 (`Unsupported`, nothing written) where the token is not one
-/// identity in both tiers: with `token_etags` off, over a hot tier that keeps no write tokens, and
+/// identity in both tiers: with `stable_etags` off, over a hot tier that keeps no write tokens, and
 /// over a hot tier that does not judge `If-Match` on a DELETE (no stubs, the locked put); and that
 /// a tag the key does not hold is still 412 there, as before.
 /// Catches: the compare of tokens turned on without the setting, or over tiers where an object
@@ -315,7 +317,7 @@ async fn if_match_stays_501_without_the_setting_or_over_tiers_that_do_not_keep_o
     let tokenless = |gate: Arc<GateBackend>| -> Arc<dyn Backend> {
         Arc::new(FaultyBackend::new(gate).without_write_tokens())
     };
-    let set = |config: &mut crate::ProxyConfig| config.marks_put.token_etags = true;
+    let set = |config: &mut crate::ProxyConfig| config.marks_put.stable_etags = true;
     let rigs = [
         Rig::new().await,
         Rig::over(MARKS_FORMAT, false, set, tokenless).await,
@@ -369,7 +371,7 @@ async fn an_if_match_put_of_a_deleted_key_whose_cold_copy_stands_is_404() {
 }
 
 /// Asserts that an object written without a write token (as a completed multipart upload is)
-/// shows the tag of its tier with `token_etags` on, and that an `If-Match` put on that tag
+/// shows the tag of its tier with `stable_etags` on, and that an `If-Match` put on that tag
 /// replaces it, on that tag, with an object that has a token, which the answer gives.
 /// Catches: an object without a token that no `If-Match` can name, and a token shown for an
 /// object that has none.
@@ -390,14 +392,14 @@ async fn an_object_without_a_token_shows_its_tag_and_an_if_match_put_on_it_repla
     assert_eq!(rig.hot_faults.calls(Op::PutIfMatch), 1);
 }
 
-/// Asserts that with `token_etags` on, under the entry format (the markers are not in use) the
+/// Asserts that with `stable_etags` on, under the entry format (the markers are not in use) the
 /// proxy shows no token and `If-Match` stays 501, and 412 on a tag the key does not hold.
 /// Catches: the `If-Match` put of the markers run where no marker orders it against the writes
 /// of the entry protocol.
 #[tokio::test]
 async fn under_the_entry_format_if_match_stays_501_with_the_setting_on() {
     let format = super::entry_put_tests::ACTIVE_FORMAT;
-    let rig = Rig::with(format, |config| config.marks_put.token_etags = true).await;
+    let rig = Rig::with(format, |config| config.marks_put.stable_etags = true).await;
     let claim = PutClaim::default();
     let put = rig
         .proxy

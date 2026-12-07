@@ -1,7 +1,7 @@
 //! The `If-Match` put over two tiers (`docs/design/put-without-lock.md`, 5.4 (b), and
 //! `docs/design/hot-tier-at-store-speed.md`, section 6), and the `ETag` a client is shown.
 //!
-//! **When.** Only with `hot_store.token_etags` on ([`Inner::tokens_shown`]), over a hot tier of
+//! **When.** Only with `hot_store.stable_etags` on ([`Inner::tokens_shown`]), over a hot tier of
 //! stubs (`crate::stub::writes_stubs`) and a cold tier that keeps write tokens, under the format
 //! `active-marks`. There the write token is one identity of an object in both tiers: every plain
 //! put writes its object with a token, the leader copies the token with the cold copy, and a stub
@@ -72,7 +72,7 @@ impl Inner {
     /// Whether the proxy shows write tokens as `ETag`s and compares them on `If-Match` (see the
     /// module).
     pub(super) fn tokens_shown(&self) -> bool {
-        self.config.marks_put.token_etags
+        self.config.marks_put.stable_etags
             && writes_stubs(self.hot.as_ref())
             && self.cold.keeps_write_tokens()
     }

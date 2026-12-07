@@ -1,6 +1,6 @@
 //! Whether a backend's tags of the form of an MD5 are MD5s ([`Backend::tags_are_md5`]): a memory
 //! bucket with short tags (32 hex digits of a SHA-256) says not, the proxy says so only when both
-//! of its tiers do and it does not show write tokens as its tags (`hot_store.token_etags`), and a
+//! of its tiers do and it does not show write tokens as its tags (`hot_store.stable_etags`), and a
 //! wrapper says what the backend it wraps says.
 
 use std::sync::Arc;
@@ -58,15 +58,15 @@ async fn a_proxy_that_shows_write_tokens_says_its_tags_are_not_md5() {
         (true, memory(false), false),
         (true, tokenless(), true),
     ];
-    for (token_etags, hot, md5) in cases {
+    for (stable_etags, hot, md5) in cases {
         let mut config = ProxyConfig::new("p1", 1 << 20, Arc::new(TestClock::new()));
-        config.marks_put.token_etags = token_etags;
+        config.marks_put.stable_etags = stable_etags;
         let proxy = Proxy::open(hot, memory(false), config).await;
         let proxy = proxy.expect("a proxy");
         assert_eq!(
             proxy.tags_are_md5(),
             md5,
-            "token_etags {token_etags}, md5 {md5}"
+            "stable_etags {stable_etags}, md5 {md5}"
         );
     }
 }

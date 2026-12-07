@@ -52,7 +52,7 @@ const ALL: &str = "retry_min = \"2s\"\nretry_max = \"90s\"\nstray_grace = \"20m\
     delete_poll_max = \"8s\"\nheld_ttl = \"2h\"\nemergency_cold_landing = true\nstep_attempts = 6\n\
     step_retry_min = \"50ms\"\nstep_retry_max = \"3s\"\nread_window = \"2s\"\nread_retries = 2\n\
     list_marker_pages = 6\nwant_retry = \"30s\"\nwant_recent_limit = 50\n\
-    copy_back_max_bytes = \"1MiB\"\ncreate_head_min_bytes = \"8MiB\"\ntoken_etags = true";
+    copy_back_max_bytes = \"1MiB\"\ncreate_head_min_bytes = \"8MiB\"\nstable_etags = true";
 
 /// A file that gives none of the keys has the values the code had before they were keys, in the
 /// file's settings and in what `build` makes of them: the same as the defaults of the proxy and of
@@ -73,7 +73,7 @@ fn a_file_that_gives_none_of_the_keys_has_the_old_values() {
     assert_eq!(built.proxy.mark_reads, MarkReads::default());
     assert_eq!(built.proxy.marks_put, old.marks_put);
     assert_eq!(built.proxy.marks_put.create_head_min_bytes, 64 << 20);
-    assert!(!built.proxy.marks_put.token_etags);
+    assert!(!built.proxy.marks_put.stable_etags);
     assert_eq!(
         built.proxy.emergency_cold_landing,
         old.emergency_cold_landing
@@ -139,7 +139,7 @@ fn every_key_reaches_the_setting_it_stands_for() {
     };
     assert_eq!(built.proxy.mark_reads, reads);
     assert_eq!(built.proxy.marks_put.create_head_min_bytes, 8 << 20);
-    assert!(built.proxy.marks_put.token_etags);
+    assert!(built.proxy.marks_put.stable_etags);
 }
 
 /// The key `usage_stale_after`, which sets the limit of `/usagez`, is not the proxy's limit: setting

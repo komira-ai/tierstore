@@ -783,7 +783,7 @@ impl Backend for Proxy {
         Err(Error::Other(format!("the proxy does not replace {key}")))
     }
 
-    /// The put on the write token `etag` where `hot_store.token_etags` shows tokens (see
+    /// The put on the write token `etag` where `hot_store.stable_etags` shows tokens (see
     /// `if_match_put.rs`); refused otherwise, with 404 and 412 as a HEAD finds them (see
     /// `refuse_swap`, in `overwrite`).
     async fn put_stream_if_match(

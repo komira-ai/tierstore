@@ -96,9 +96,9 @@ pub struct MarkedPutConfig {
     /// (64 MiB). A put whose length is not known sends none.
     pub create_head_min_bytes: u64,
     /// Whether the `ETag` a client is given is the object's write token on both tiers, and a put
-    /// with `If-Match` compares it (`hot_store.token_etags`, `docs/design/hot-tier-at-store-speed.md`
+    /// with `If-Match` compares it (`hot_store.stable_etags`, `docs/design/hot-tier-at-store-speed.md`
     /// section 6); off (the default): the tag of the tier that answers, and `If-Match` is refused.
-    pub token_etags: bool,
+    pub stable_etags: bool,
 }
 
 impl MarkedPutConfig {
@@ -112,7 +112,7 @@ impl MarkedPutConfig {
             read_window: Duration::from_secs(5),
             read_retries: 3,
             create_head_min_bytes: 64 << 20,
-            token_etags: false,
+            stable_etags: false,
         }
     }
 

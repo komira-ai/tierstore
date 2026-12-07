@@ -1,5 +1,5 @@
 //! `If-Match` on a put through the S3 front over two tiers whose proxy shows write tokens as
-//! `ETag`s (`hot_store.token_etags`, `docs/design/hot-tier-at-store-speed.md` section 6): the tag
+//! `ETag`s (`hot_store.stable_etags`, `docs/design/hot-tier-at-store-speed.md` section 6): the tag
 //! a client is given by a put, a HEAD and a GET is the object's write token, and a put with
 //! `If-Match` on it replaces the object.
 
@@ -16,7 +16,7 @@ fn etag(response: &reqwest::Response) -> String {
     response.headers()["etag"].to_str().unwrap().to_owned()
 }
 
-/// Asserts that, with `token_etags` on, the `ETag` of a put's answer, of a HEAD and of a GET is
+/// Asserts that, with `stable_etags` on, the `ETag` of a put's answer, of a HEAD and of a GET is
 /// the write token the hot store keeps with the object (quoted); that a put with `If-Match` on it
 /// is 200 and its `ETag` is the new object's token; that a put on the old token is then 412, one of
 /// a key no tier holds 404, and that neither writes: the key holds the bytes of the one that
@@ -25,7 +25,7 @@ fn etag(response: &reqwest::Response) -> String {
 /// answer whose `ETag` a later `If-Match` cannot use.
 #[tokio::test]
 async fn an_if_match_put_through_the_front_replaces_on_the_token_it_was_shown() {
-    let h = Harness::start_marks(|proxy| proxy.marks_put.token_etags = true, |_| {}).await;
+    let h = Harness::start_marks(|proxy| proxy.marks_put.stable_etags = true, |_| {}).await;
     let put = call(&h, "PUT", K, &[], &[], b"one").await;
     assert_eq!(put.status(), 200);
     let token = h.hot_mem.head(K).await.unwrap().write_token.unwrap();
