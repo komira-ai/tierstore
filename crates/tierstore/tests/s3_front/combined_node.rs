@@ -110,9 +110,9 @@ fn a_combined_file_that_cannot_run_exits_2_with_keys_not_flags() {
     assert!(!root.join("cache").exists());
 
     let text = std::fs::read_to_string(&good).unwrap();
-    let from = "budget = \"1MiB\"\n\n[[policy]]";
+    let from = "free_floor = 0\n\n[[policy]]";
     assert!(text.contains(from));
-    let to = "budget = \"1MiB\"\nwrite_through = false\n\n[[policy]]";
+    let to = "free_floor = 0\nwrite_through = false\n\n[[policy]]";
     let refused = files
         .secret("refused.toml", &text.replacen(from, to, 1))
         .display()
