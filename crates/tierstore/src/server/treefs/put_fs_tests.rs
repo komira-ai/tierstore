@@ -924,8 +924,9 @@ fn a_commit_that_uploads_is_parked_and_every_other_rename_is_inline() {
 /// Asserts that the requests of a mount reach the cache's room on a node whose cache sits at its
 /// floor: a CREATE that finds less than `min_free_bytes` free (the first file's WRITE took more than
 /// the room the floor leaves) is answered with the new file once the cache evicted for it, not
-/// `ENOSPC`, and a WRITE that finds the volume full is answered with its count once the cache
-/// evicted again for its bytes; the file has every byte written.
+/// `ENOSPC`, and a WRITE that finds the volume full is answered with its count once the cache made
+/// room for its bytes past `min_free_bytes` (the volume still has that much free after it); the
+/// file has every byte written.
 #[tokio::test]
 async fn a_create_and_a_write_short_of_space_are_answered_once_the_cache_made_room() {
     let node = NodeSpace::at_its_floor("putfs-room").await;
@@ -963,17 +964,17 @@ async fn a_create_and_a_write_short_of_space_are_answered_once_the_cache_made_ro
         node.free() < node.min,
         "the first file took more than the room"
     );
-    let (all, objects) = node.held();
+    let objects = node.held().1;
 
     let (second, fh) = created(30, b"b.part");
-    let after_create = node.held().1;
-    assert!(after_create < objects, "the cache evicted for the create");
+    assert!(node.held().1 < objects, "the cache evicted for the create");
     node.fill_for_the_next_write();
     let (error, out) = ask(31, op::WRITE, second, &write(fh, 0, &bytes));
     assert_eq!((error, &out[..4]), (0, count.as_slice()), "written again");
-    let (held, left) = node.held();
-    assert!(left < after_create, "the cache evicted for the write");
-    assert!(held < all);
+    assert!(
+        node.free() >= node.min,
+        "room was made for the bytes written"
+    );
     let (error, attr) = ask(32, op::GETATTR, second, &GETATTR);
     assert_eq!(error, 0);
     let size = u64::from_ne_bytes(attr[24..32].try_into().unwrap());
