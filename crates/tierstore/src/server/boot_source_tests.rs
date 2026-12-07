@@ -1,12 +1,13 @@
-//! The identity of the boot and the boot id read from it: from the file, from what the command
-//! prints where there is no file (a Mac's `sysctl -n kern.bootsessionuuid`), and each failure.
+//! The identity of the boot and the boot id read from it: from the file, from the kernel where
+//! there is no file (a Mac's `kern.bootsessionuuid`, also with no `/usr/sbin` on PATH), from
+//! what a test's command prints, and each failure.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tierstore_journal::BootId;
 use tierstore_testkit::dir::TestDir;
 
-use super::BootSource;
+use super::{BootSource, Otherwise};
 
 /// A boot session UUID as `sysctl -n kern.bootsessionuuid` prints it on a Mac: uppercase.
 const MAC_UUID: &str = "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0";
@@ -62,16 +63,49 @@ fn an_identity_that_is_not_a_uuid_gives_no_boot_id() {
     assert_eq!(BootSource::fixed().identity().unwrap(), "boot-1");
 }
 
-/// Asserts that this machine's sources are the file of Linux, then the boot session UUID of macOS.
+/// Asserts that this machine's sources are the file of Linux, then the boot session UUID of
+/// macOS read from the kernel: no program is named, so none is looked up through PATH.
 #[test]
-fn the_sources_of_the_machine_are_linuxs_file_then_the_macos_sysctl() {
+fn the_sources_of_the_machine_are_linuxs_file_then_the_macos_boot_session() {
     let system = BootSource::system();
-    let expected = BootSource::of(
-        Path::new("/proc/sys/kernel/random/boot_id"),
-        "sysctl",
-        &["-n", "kern.bootsessionuuid"],
-    );
+    let expected = BootSource {
+        file: PathBuf::from("/proc/sys/kernel/random/boot_id"),
+        otherwise: Otherwise::Kernel("kern.bootsessionuuid"),
+    };
     assert_eq!(system, expected);
+}
+
+/// Asserts that where the file cannot be read and the system is not macOS, the kernel gives no
+/// identity, with an error that says so in full.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn off_macos_the_kernel_gives_no_identity() {
+    let source = BootSource {
+        file: PathBuf::from("/nonexistent/boot_id"),
+        otherwise: Otherwise::Kernel("kern.bootsessionuuid"),
+    };
+    assert_eq!(
+        source.identity(),
+        Err("sysctl kern.bootsessionuuid: read on macOS alone".to_owned())
+    );
+    assert_eq!(source.boot_id(), None);
+}
+
+/// Asserts that on a Mac a name the kernel does not have is an error that names it, and no boot
+/// id.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_a_mac_a_name_the_kernel_lacks_is_an_error_that_names_it() {
+    let source = BootSource {
+        file: PathBuf::from("/nonexistent/boot_id"),
+        otherwise: Otherwise::Kernel("kern.no_such_value_of_tierstore"),
+    };
+    let why = source.identity().unwrap_err();
+    assert!(
+        why.starts_with("sysctl kern.no_such_value_of_tierstore: "),
+        "{why}"
+    );
+    assert_eq!(source.boot_id(), None);
 }
 
 /// What `/usr/sbin/sysctl -n kern.bootsessionuuid` prints, without the white space around it:
