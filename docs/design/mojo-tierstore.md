@@ -1,10 +1,12 @@
 # tierstore in Mojo: the package map, the threads, the build and the switch
 
-Status: **step T0 of section 6.2 is in this repository; nothing else on this page is built.** T0 is the komira cell and
-one package, `src/tierstore_cache`, which reads and writes the cache sidecar with komira's `json`, built from a commit
-of komira main (section 4.2). No other komira package work and no port work starts
-before the owner approves this page. The Rust tierstore keeps running every node until that node switches. Until then the Rust tree
-gets bug fixes, the build-agnostic clean-up, write-behind and the other changes of section 1.1, and nothing else.
+Status: **steps T0 and T2 of section 6.2 are in this repository; nothing else on this page is built.** T0 is the
+komira cell and one package, `src/tierstore_cache`, which reads and writes the cache sidecar with komira's `json`. T2
+is `src/tierstore_config`, which loads a node file with komira's `toml` and checks it as `--check-config` does. Both
+build from a commit of komira main (section 4.2). No other komira package work and
+no port work starts before the owner approves this page. The Rust tierstore keeps running every node until that node
+switches. Until then the Rust tree gets bug fixes, the build-agnostic clean-up, write-behind and the other changes of
+section 1.1, and nothing else.
 
 This page says where every part of tierstore goes when tierstore is written in Mojo on top of komira. The rule is simple.
 A part that another komira module would plausibly use goes to komira. A part that only tierstore needs stays in this
@@ -449,8 +451,9 @@ Every cell is configured for one platform, `tierstore//platforms:linux_x86_64`, 
 constraints and the prelude's, and it is also the configuration of the one execution platform, so the Rust
 targets and the Mojo targets run on the same workers. `.buckconfig` aliases komira's `tests` cell to `komira`, as
 mopm's does; komira's README examples tool adds its test on data from that cell only when the root cell lists
-`tests` under `[cells]`, which the alias is not. The komira pin is a commit of komira main that loads under buck2
-2026-11-15, the release farm.yml installs. The package `src/tierstore_cache` builds and its tests pass on the farm.
+`tests` under `[cells]`, which the alias is not. The komira pin is a komira main with komira-ai/komira#2605, which makes
+`tools/build/mojo/cxx.bzl` load under buck2 2026-11-15 (the release farm.yml installs); at that pin `//:mojo`,
+the packages `src/tierstore_cache` and `src/tierstore_config`, builds on the farm from this repository.
 
 So the tierstore-only Mojo code lives in this repository, under `src/`. Putting tierstore code inside komira is not
 needed. The Cargo workspace and the Mojo packages build side by side in one Buck2 graph until the last

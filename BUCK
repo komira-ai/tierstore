@@ -10,6 +10,7 @@ cargo_workspace(path = ".")
 # (`../../packaging/...`) resolves in the action as in a checkout.
 _READ_BY_CRATES = [
     "LICENSE",
+    "README.md",
     "docs/design/fetch-cache-serve.md",
     "docs/design/tierstore-handover.md",
     "docs/measurements",
@@ -33,5 +34,6 @@ filegroup(
     name = "mojo",
     srcs = [
         "//src/tierstore_cache:tierstore_cache",
+        "//src/tierstore_config:tierstore_config",
     ],
 )

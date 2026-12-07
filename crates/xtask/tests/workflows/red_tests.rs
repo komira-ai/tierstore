@@ -27,41 +27,54 @@ fn beta_yml_and_both_red_jobs_pass() {
 const BETA_DEFECTS: &[(&str, &str, &str, &str)] = &[
     // The tests narrowed, or let fail.
     (
-        "linux-arm64",
+        "beta-linux-arm64",
         "cargo test --locked --workspace --features tierstore/s3 --no-fail-fast",
         "cargo test --locked -p tierstore",
-        "beta.yml: linux-arm64: no step runs `cargo test --locked --workspace --features tierstore/s3 --no-fail-fast`",
+        "beta.yml: beta-linux-arm64: no step runs `cargo test --locked --workspace --features tierstore/s3 --no-fail-fast`",
     ),
     (
-        "macos-arm64",
+        "beta-macos-arm64",
         "      - name: The tests of the workspace, on macOS\n",
         "      - name: The tests of the workspace, on macOS\n        continue-on-error: true\n",
-        "beta.yml: macos-arm64: `continue-on-error` would hide a failed test from red",
+        "beta.yml: beta-macos-arm64: `continue-on-error` would hide a failed test from red",
     ),
     (
-        "linux-arm64",
+        "beta-linux-arm64",
         "    timeout-minutes: 45\n",
         "    timeout-minutes: 45\n    continue-on-error: true\n",
-        "beta.yml: linux-arm64: `continue-on-error` would hide a failed test from red",
+        "beta.yml: beta-linux-arm64: `continue-on-error` would hide a failed test from red",
     ),
     // Another platform than the one a pull request does not run.
     (
-        "macos-arm64",
+        "beta-macos-arm64",
         "    runs-on: macos-15\n",
         "    runs-on: ubuntu-24.04\n",
-        "beta.yml: macos-arm64: runs-on is Some(\"ubuntu-24.04\"), not macos-15",
+        "beta.yml: beta-macos-arm64: runs-on is Some(\"ubuntu-24.04\"), not macos-15",
+    ),
+    // Skipped where they must run (a push to main, a merge queue run), or run for a pull request.
+    (
+        "beta-linux-arm64",
+        "    if: ${{ github.event_name != 'pull_request' }}\n",
+        "    if: ${{ github.event_name == 'workflow_dispatch' }}\n",
+        "beta.yml: beta-linux-arm64: `if` is Some(\"${{ github.event_name == 'workflow_dispatch' }}\"), not ${{ github.event_name != 'pull_request' }}",
     ),
     (
-        "linux-arm64",
-        "    runs-on: ubuntu-24.04-arm\n",
-        "    if: ${{ github.event_name == 'workflow_dispatch' }}\n    runs-on: ubuntu-24.04-arm\n",
-        "beta.yml: linux-arm64: has an `if`; the tests run on every push to main",
+        "beta-macos-arm64",
+        "    if: ${{ github.event_name != 'pull_request' }}\n",
+        "    if: ${{ github.event_name != 'merge_group' }}\n",
+        "beta.yml: beta-macos-arm64: `if` is Some(\"${{ github.event_name != 'merge_group' }}\"), not ${{ github.event_name != 'pull_request' }}",
     ),
     (
-        "linux-arm64",
+        "beta-macos-arm64",
+        "    if: ${{ github.event_name != 'pull_request' }}\n",
+        "",
+        "beta.yml: beta-macos-arm64: `if` is None, not ${{ github.event_name != 'pull_request' }}",
+    ),
+    (
+        "beta-linux-arm64",
         "    runs-on: ubuntu-24.04-arm\n",
-        "    needs: [macos-arm64]\n    runs-on: ubuntu-24.04-arm\n",
-        "beta.yml: linux-arm64: needs [\"macos-arm64\"]; it needs no job",
+        "    needs: [beta-macos-arm64]\n    runs-on: ubuntu-24.04-arm\n",
+        "beta.yml: beta-linux-arm64: needs [\"beta-macos-arm64\"]; it needs no job",
     ),
     // The report: skipped when a test failed, before a test job ended, from a branch, with
     // another stage or a commit it did not test, or able to write anything but its issue.
@@ -73,9 +86,9 @@ const BETA_DEFECTS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "red",
-        "    needs: [linux-arm64, macos-arm64]\n",
-        "    needs: [linux-arm64]\n",
-        "beta.yml: red does not wait for macos-arm64: it reads the conclusion of every job of the run",
+        "    needs: [beta-linux-arm64, beta-macos-arm64]\n",
+        "    needs: [beta-linux-arm64]\n",
+        "beta.yml: red does not wait for beta-macos-arm64: it reads the conclusion of every job of the run",
     ),
     (
         "red",
@@ -119,15 +132,31 @@ fn each_defect_in_beta_yml_is_named_by_the_lint() {
 
 #[test]
 fn a_trigger_a_group_or_a_job_beside_the_tests_and_red_is_named() {
-    // Catches: the beta tests started by a pull request (the macOS and arm runners a pull request
-    // does not run on) or not by a push to main, a run of one commit cancelled by the next, a job
+    // Catches: the beta tests not started by the merge queue (which then waits for its required
+    // checks in vain) or by a push to main, a pull request that reports no beta check (so it can
+    // never be queued), a trigger beyond the four, a run of one commit cancelled by the next, a job
     // beside the three, a missing red job, and a document that does not parse read as clean.
     let text = text_of("beta.yml");
     for (replace, with, says) in [
         (
-            "on:\n  push:\n",
-            "on:\n  pull_request:\n  push:\n",
-            "beta.yml: triggers are [\"pull_request\", \"push\", \"workflow_dispatch\"], not push and workflow_dispatch",
+            "  merge_group:\n",
+            "",
+            "beta.yml: triggers are [\"pull_request\", \"push\", \"workflow_dispatch\"], not [\"merge_group\", \"pull_request\", \"push\", \"workflow_dispatch\"]",
+        ),
+        (
+            "on:\n  pull_request:\n",
+            "on:\n",
+            "beta.yml: triggers are [\"merge_group\", \"push\", \"workflow_dispatch\"], not [\"merge_group\", \"pull_request\", \"push\", \"workflow_dispatch\"]",
+        ),
+        (
+            "  workflow_dispatch:\n",
+            "  workflow_dispatch:\n  schedule:\n    - cron: '0 3 * * *'\n",
+            "beta.yml: triggers are [\"merge_group\", \"pull_request\", \"push\", \"schedule\", \"workflow_dispatch\"], not [\"merge_group\", \"pull_request\", \"push\", \"workflow_dispatch\"]",
+        ),
+        (
+            "  push:\n    branches: [main]\n",
+            "",
+            "beta.yml: triggers are [\"merge_group\", \"pull_request\", \"workflow_dispatch\"], not [\"merge_group\", \"pull_request\", \"push\", \"workflow_dispatch\"]",
         ),
         (
             "    branches: [main]\n",
@@ -147,7 +176,7 @@ fn a_trigger_a_group_or_a_job_beside_the_tests_and_red_is_named() {
         (
             "jobs:\n",
             "jobs:\n  linux-x86_64:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n\n",
-            "beta.yml: jobs are [\"linux-arm64\", \"linux-x86_64\", \"macos-arm64\", \"red\"], not linux-arm64, macos-arm64 and red",
+            "beta.yml: jobs are [\"beta-linux-arm64\", \"beta-macos-arm64\", \"linux-x86_64\", \"red\"], not beta-linux-arm64, beta-macos-arm64 and red",
         ),
         (
             "  red:\n    needs:",
@@ -266,14 +295,14 @@ fn issues_write_is_held_by_red_alone_and_only_under_its_exact_condition() {
     );
     let spoiled = in_job(
         &beta,
-        "linux-arm64",
+        "beta-linux-arm64",
         "      contents: read\n",
         "      contents: read\n      issues: write\n",
     );
     assert!(
         lint("beta.yml", &spoiled)
             .iter()
-            .any(|p| p == "job linux-arm64: `issues: write` is not allowed in beta.yml"),
+            .any(|p| p == "job beta-linux-arm64: `issues: write` is not allowed in beta.yml"),
         "a test job with issues: write"
     );
     let release = text_of("release.yml");

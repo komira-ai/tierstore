@@ -4,7 +4,7 @@ Point any S3 client at the address of an `s3` interface, with path-style address
 
 ## AWS CLI
 
-```sh
+```sh ignore (needs the aws CLI and a running tierstore)
 export AWS_ACCESS_KEY_ID=<key id> AWS_SECRET_ACCESS_KEY=<secret> AWS_DEFAULT_REGION=us-east-1
 aws configure set default.s3.addressing_style path
 aws --endpoint-url http://127.0.0.1:9000 s3api put-object --bucket tierstore --key hello.txt --body hello.txt
@@ -13,7 +13,7 @@ aws --endpoint-url http://127.0.0.1:9000 s3api list-objects-v2 --bucket tierstor
 
 ## Python (boto3)
 
-```python
+```python ignore (needs boto3 and a running tierstore)
 import boto3
 from botocore.config import Config
 
@@ -35,7 +35,7 @@ client.put_object(Bucket="tierstore", Key="hello.txt", Body=b"hello")
 
 ## JavaScript (AWS SDK v3)
 
-```js
+```js ignore (needs the AWS SDK for JavaScript and a running tierstore)
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 
 const client = new S3Client({
@@ -51,7 +51,7 @@ await client.send(new PutObjectCommand({ Bucket: "tierstore", Key: "hello.txt", 
 
 ## Go (aws-sdk-go-v2)
 
-```go
+```go ignore (an excerpt of a Go function; needs aws-sdk-go-v2 and a running tierstore)
 cfg, err := config.LoadDefaultConfig(ctx,
     config.WithRegion("us-east-1"),
     config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(keyID, secret, "")),
@@ -74,7 +74,7 @@ _, err = client.PutObject(ctx, &s3.PutObjectInput{
 
 ## Rust (aws-sdk-s3)
 
-```rust
+```rust ignore (needs the aws-sdk-s3 crate, a toolchain and a running tierstore)
 use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation};
 
 let config = aws_sdk_s3::Config::builder()
@@ -91,7 +91,7 @@ let client = aws_sdk_s3::Client::from_conf(config);
 
 ## Java (AWS SDK v2)
 
-```java
+```java ignore (needs the AWS SDK for Java and a running tierstore)
 S3Client client = S3Client.builder()
     .endpointOverride(URI.create("http://127.0.0.1:9000"))
     .region(Region.US_EAST_1)
