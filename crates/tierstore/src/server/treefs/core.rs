@@ -816,7 +816,7 @@ impl Core {
             .filter(|_| loaded.tree.location().is_none());
         // A file of a tree served from the read path (`core/served.rs`).
         #[cfg(target_os = "linux")]
-        if let Some(served) = self.served(&loaded, index, ino) {
+        if let Some(served) = self.served(&loaded, index, ino)? {
             return Ok(Opened::Cached(self.new_handle(Handle::Served(served))));
         }
         let handle = match &entry.kind {
@@ -956,6 +956,8 @@ mod restore;
 mod runs;
 mod said;
 mod served;
+#[cfg(any(target_os = "macos", test))]
+pub(in crate::server::treefs) use served::Found;
 
 pub(super) use implicit::look_every;
 pub(super) use read::FileBytes;

@@ -5,12 +5,17 @@
 //! A page is read in rounds. A round reads the hot page, then a page of marker names and the cold
 //! page in parallel, merges them (hot wins), and for each key that only the cold page lists and
 //! the marker names list too, reads its marker: `gone` means the key is dropped unless the hot tier
-//! has it by now (a HEAD of the hot tier; found, it is listed from the hot tier's answer), no
+//! has it by now (a HEAD of the hot tier; an object found, not a stub, is listed from the hot
+//! tier's answer), no
 //! marker (it vanished since the page) means the cold tier's HEAD decides, and any other marker
 //! keeps the key. A key the marker names do not list is kept, if the marker names reach it: the
 //! names are read again, one more page at a time and at most `list_marker_pages` times, until they
 //! reach the last merged key. A round whose names still stop short of it keeps only the keys they
 //! reach, and the next round starts after them.
+//!
+//! A zero-byte hot entry that the cold page also lists is resolved by a
+//! hot HEAD before the merge (`listing.rs`): a stub is taken out of the hot page, so the key is
+//! one the cold page alone lists, decided by its marker as above.
 //!
 //! A page of the [`Backend`](crate::Backend) is the whole of `max_keys` keys unless the listing has
 //! ended (a caller takes a short page for the last), so the rounds go on until the page is full or
@@ -132,6 +137,7 @@ impl Inner {
         let cold = data_page(self.cold.as_ref(), prefix, after, want);
         let (first, cold) = futures::join!(markers.names(prefix, after, want), cold);
         let (first, cold) = (first?, cold?);
+        let hot = self.drop_stubs(hot, &cold).await?;
 
         // Hot wins: the merged page is the first `want` keys of the two, each marked with the tier
         // it is listed from.
@@ -211,8 +217,8 @@ impl Inner {
         if !seen.marker.gone {
             return Ok(Some(object));
         }
-        // A put may have landed since the hot page was read.
-        Ok(found(self.hot.head(&key).await)?.map(|meta| listed(key, meta)))
+        // A put may have landed since the hot page was read; a stub is no object.
+        Ok(found(self.hot_head(&key).await)?.map(|meta| listed(key, meta)))
     }
 }
 

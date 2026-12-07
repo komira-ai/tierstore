@@ -14,7 +14,7 @@ use futures::stream;
 use crate::journal::FORMAT_KEY;
 use crate::{
     Backend, Error, FaultyBackend, GateBackend, MARKER_VERSION, Marker, MarkerState, MarkerWhy,
-    MemoryBackend, Mono, Op, PartBody, Proxy, ProxyConfig, Sleeper, TestClock, decode_marker,
+    MemoryBackend, Mono, Op, PartBody, Proxy, ProxyConfig, Sleeper, Stub, TestClock, decode_marker,
     encode_marker,
 };
 
@@ -48,6 +48,8 @@ pub(super) enum Effect {
     DeleteHot(String),
     /// Fail the next HEAD of the hot tier with this error.
     FailHotHead(Error),
+    /// Replace the hot object of the key by the stub of an eviction (on its own tag).
+    StubHot(String),
 }
 
 /// A sleeper that moves the monotonic clock by the pause it is asked for, as a real wait would,
@@ -105,6 +107,14 @@ impl Sleeper for Ticking {
                 }
                 Effect::DeleteHot(key) => self.hot.delete(&key).await.unwrap(),
                 Effect::FailHotHead(error) => self.hot_faults.fail_next_with(Op::Head, error),
+                Effect::StubHot(key) => {
+                    let tag = self.hot.head(&key).await.unwrap().tag;
+                    let stub = Stub::of(&tag, None);
+                    self.hot
+                        .put_stub(&key, &stub, Some(tag.as_str()))
+                        .await
+                        .unwrap();
+                }
             }
         }
     }
@@ -132,6 +142,18 @@ impl MarkRig {
         Self::with_format(MARKS_FORMAT).await
     }
 
+    /// As [`MarkRig::new`] over a hot tier that says it does not judge the tag of a conditional
+    /// delete itself ([`FaultyBackend::without_conditional_delete`]): it holds no stubs, and a
+    /// create-only put is the two-wave one that reads both tiers and the marker first.
+    pub(super) async fn locked() -> Self {
+        Self::locked_tuned(|_| {}).await
+    }
+
+    /// As [`MarkRig::locked`], with `tune` applied to the settings first.
+    pub(super) async fn locked_tuned(tune: impl FnOnce(&mut ProxyConfig)) -> Self {
+        Self::over(MARKS_FORMAT, tune, Hot::Locked).await
+    }
+
     /// A proxy whose format object is `format` (none if empty).
     pub(super) async fn with_format(format: &str) -> Self {
         Self::tuned(format, |_| {}).await
@@ -140,16 +162,16 @@ impl MarkRig {
     /// As [`MarkRig::new`] over a hot tier that keeps no write tokens
     /// ([`Backend::keeps_write_tokens`]).
     pub(super) async fn tokenless() -> Self {
-        Self::over(MARKS_FORMAT, |_| {}, true).await
+        Self::over(MARKS_FORMAT, |_| {}, Hot::Tokenless).await
     }
 
     /// As [`MarkRig::with_format`], with `tune` applied to the settings first.
     pub(super) async fn tuned(format: &str, tune: impl FnOnce(&mut ProxyConfig)) -> Self {
-        Self::over(format, tune, false).await
+        Self::over(format, tune, Hot::Stubs).await
     }
 
-    /// As [`MarkRig::tuned`], the hot tier keeping no write tokens if `tokenless`.
-    async fn over(format: &str, tune: impl FnOnce(&mut ProxyConfig), tokenless: bool) -> Self {
+    /// As [`MarkRig::tuned`], over the hot tier `hot`.
+    async fn over(format: &str, tune: impl FnOnce(&mut ProxyConfig), hot: Hot) -> Self {
         let clock = Arc::new(TestClock::new());
         let mono = Arc::new(Mono::new());
         let hot_mem = Arc::new(MemoryBackend::with_clock(clock.clone()));
@@ -158,7 +180,7 @@ impl MarkRig {
         if !format.is_empty() {
             hot_mem.put(FORMAT_KEY, body(format)).await.unwrap();
         }
-        let hot_faults = hot_faults(hot_mem.clone(), tokenless);
+        let hot_faults = hot_faults(hot_mem.clone(), hot);
         let hot = Arc::new(GateBackend::new(hot_faults.clone()));
         let cold_faults = Arc::new(FaultyBackend::new(cold_mem.clone()));
         let cold = Arc::new(GateBackend::new(cold_faults.clone()));
@@ -268,15 +290,25 @@ fn ops(faults: &FaultyBackend, key: &str) -> Vec<Op> {
         .collect()
 }
 
-/// The faults of the hot tier over `hot`, keeping no write tokens if `tokenless`: apart from
-/// [`MarkRig`]'s constructor, which is generic over its settings, so that the choice is made in
-/// one place.
-fn hot_faults(hot: Arc<MemoryBackend>, tokenless: bool) -> Arc<FaultyBackend> {
+/// What the hot tier of a [`MarkRig`] says of itself.
+#[derive(Clone, Copy)]
+enum Hot {
+    /// It judges `If-Match` on a DELETE and keeps write tokens: it holds stubs.
+    Stubs,
+    /// It keeps no write tokens ([`Backend::keeps_write_tokens`]).
+    Tokenless,
+    /// It does not judge the tag of a conditional delete ([`Backend::deletes_conditionally`]).
+    Locked,
+}
+
+/// The faults of the hot tier over `hot`, saying what `kind` says: apart from [`MarkRig`]'s
+/// constructor, which is generic over its settings, so that the choice is made in one place.
+fn hot_faults(hot: Arc<MemoryBackend>, kind: Hot) -> Arc<FaultyBackend> {
     let faults = FaultyBackend::new(hot);
-    Arc::new(if tokenless {
-        faults.without_write_tokens()
-    } else {
-        faults
+    Arc::new(match kind {
+        Hot::Stubs => faults,
+        Hot::Tokenless => faults.without_write_tokens(),
+        Hot::Locked => faults.without_conditional_delete(),
     })
 }
 

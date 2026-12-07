@@ -288,6 +288,12 @@ impl Inner {
         self.format_state().await.entries
     }
 
+    /// Whether the kept read of the format object says writes are made on entries, without a read
+    /// of it: false while no read has succeeded.
+    pub(super) fn kept_entries(&self) -> bool {
+        locked(&self.pause).entries
+    }
+
     /// What the format object says: what was kept, while a [`Refresher`] keeps it fresh and a read
     /// has succeeded; else as of a read of it that is at most `format_refresh` old, made now if the
     /// kept one is older.

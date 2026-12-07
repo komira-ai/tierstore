@@ -161,6 +161,29 @@ fn kind(kind: Kind) -> EntryKind {
     }
 }
 
+/// READ of `arg` of a file of a tree served from the read path, answered or parked through
+/// `reads`; the replier back if the handle is not one, or `reads` is none. A READ that parks is
+/// the tree session's to count (`launch_before_ready_total`).
+fn read_served(
+    reads: Option<&TreeReads>,
+    core: &Core,
+    arg: &ReadIn,
+    replier: Replier,
+) -> Result<Handled, Replier> {
+    let (Some(reads), Some((session, node))) = (reads, core.served_open(arg.fh)) else {
+        return Err(replier);
+    };
+    // A session read in this process is the NFS front's; the core answers its READ `EIO`.
+    let Some(tree) = session.tree() else {
+        return Err(replier);
+    };
+    let handled = reads.read(tree, node, *arg, replier);
+    if handled == Handled::Parked {
+        session.parked();
+    }
+    Ok(handled)
+}
+
 /// Answers with `result`'s payload, or its errno; whether the kernel took the answer (not when an
 /// INTERRUPT answered the request first, nor when the connection is gone).
 fn send(replier: Replier, result: Result<&[u8], Errno>) -> bool {
@@ -312,19 +335,7 @@ impl NodeFs {
     /// replier back if the handle is not one. A READ that parks is the tree session's to count
     /// (`launch_before_ready_total`).
     fn read_served(&self, arg: &ReadIn, replier: Replier) -> Result<Handled, Replier> {
-        let (Some(reads), Some((session, node))) = (&self.reads, self.core.served_open(arg.fh))
-        else {
-            return Err(replier);
-        };
-        // A session read in this process is the NFS front's; the core answers its READ `EIO`.
-        let Some(tree) = session.tree() else {
-            return Err(replier);
-        };
-        let handled = reads.read(tree, node, *arg, replier);
-        if handled == Handled::Parked {
-            session.parked();
-        }
-        Ok(handled)
+        read_served(self.reads.as_ref(), &self.core, arg, replier)
     }
 
     /// Waits until every request parked on the fetches is answered (`Fetches::drain`), then tells
@@ -425,8 +436,22 @@ impl Fs for NodeFs {
                     Err(replier) => replier,
                 };
                 if self.core.read_reopens(arg.fh) {
+                    let reads = self.reads.clone();
                     return self.park(move |core| {
-                        let read = core.read_open(node, arg.fh, arg.offset, arg.size);
+                        // The handle of the process before is made again first: one made as an
+                        // open of a served tree's session is read through it (`core/adopt.rs`).
+                        let (replier, read) = match core.adopt_open(node, arg.fh, arg.offset) {
+                            Err(error) => (replier, Err(error)),
+                            Ok(()) => match read_served(reads.as_ref(), core, &arg, replier) {
+                                Ok(handled) => {
+                                    if handled == Handled::Done {
+                                        core.request_ends(arrival, kind);
+                                    }
+                                    return;
+                                }
+                                Err(replier) => (replier, core.read(arg.fh, arg.offset, arg.size)),
+                            },
+                        };
                         send(replier, read.as_deref().map_err(|&error| errno(error)));
                         core.request_ends(arrival, kind);
                     });

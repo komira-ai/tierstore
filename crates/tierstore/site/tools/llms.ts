@@ -33,10 +33,8 @@ export function llmsTxt(docs: readonly Doc[]): string {
     '',
     ...examples.map(line),
     '',
-    '## Reference',
-    '',
-    ...generated.map(line),
-    '',
+    // The pages generated from the code, a section of their own when there are any.
+    ...(generated.length > 0 ? ['## Reference', '', ...generated.map(line), ''] : []),
     '## Optional',
     '',
     `- [Technical report](${REPORT_URL}): why tierstore exists and how its tiers work`,

@@ -228,12 +228,37 @@ async fn a_plain_put_of_a_key_that_exists_replaces_it_under_the_lock_over_a_hot_
     assert_eq!(shape(&h, K).await, Some((MarkerState::Dirty, false)));
 }
 
-/// Asserts that a put with `If-None-Match: *` of a key that exists is 412 and writes nothing, as
-/// before, after the re-check of 5.1: the hot HEAD, the marker GET and the cold HEAD, then the
-/// marker once more. The hot tier receives no write and the object is as it was.
+/// Asserts that a put with `If-None-Match: *` of a key that exists is 412 and changes nothing, as
+/// before. Over a hot tier of stubs the put is one wave: the hot tier's own create-only write,
+/// which it refuses, and the create of the marker beside it (which finds the marker of the first
+/// put), then the one look at the marker of the re-check of 5.1. No hot HEAD, no cold request. The
+/// object is as it was.
 #[tokio::test]
 async fn a_put_with_if_none_match_of_a_key_that_exists_is_412_and_writes_nothing() {
     let h = marks().await;
+    assert_eq!(create(&h, K, b"one").await.status(), 200);
+    let mut seen = Cursor::at(&h);
+    let refused = create(&h, K, b"two").await;
+    assert_eq!(refused.status(), 412);
+    assert_eq!(code(refused).await, "PreconditionFailed");
+    assert_eq!(
+        seen.take(&h, K),
+        Requests {
+            hot: vec![Op::Put],
+            marks: vec![Op::Put, Op::Get],
+            cold: vec![],
+        }
+    );
+    assert_eq!(text(&*h.hot_mem, K).await.as_deref(), Some("one"));
+}
+
+/// Asserts that over a hot tier that does not judge a conditional delete (so it holds no stubs) a
+/// put with `If-None-Match: *` of a key that exists is 412 after the two waves of 5.1, as it was:
+/// the hot HEAD, the marker GET and the cold HEAD, then the marker once more, and the hot tier
+/// receives no write.
+#[tokio::test]
+async fn a_put_with_if_none_match_of_a_key_that_exists_is_412_after_wave_1_without_stubs() {
+    let h = marks_locked().await;
     assert_eq!(create(&h, K, b"one").await.status(), 200);
     let mut seen = Cursor::at(&h);
     let refused = create(&h, K, b"two").await;
@@ -250,9 +275,75 @@ async fn a_put_with_if_none_match_of_a_key_that_exists_is_412_and_writes_nothing
     assert_eq!(text(&*h.hot_mem, K).await.as_deref(), Some("one"));
 }
 
+/// Asserts that over a hot tier of stubs a put with `If-None-Match: *` of a key that only the cold
+/// tier holds and that has no stub (nothing evicted it) is accepted: 200, the object is written to
+/// the hot tier and its marker is created, and nothing is asked of the cold tier, which keeps its
+/// own object. Over a hot tier that holds no stubs the same put is 412 after the cold HEAD, and
+/// nothing is written.
+#[tokio::test]
+async fn a_put_with_if_none_match_of_a_key_only_cold_holds_is_accepted_over_stubs_and_412_without()
+{
+    let h = marks().await;
+    h.cold_mem
+        .put(K, bytes::Bytes::from_static(b"cold"))
+        .await
+        .unwrap();
+    let mut seen = Cursor::at(&h);
+    let made = create(&h, K, b"hot").await;
+    assert_eq!(made.status(), 200);
+    assert_eq!(
+        seen.take(&h, K),
+        Requests {
+            hot: vec![Op::Put],
+            marks: vec![Op::Put],
+            cold: vec![],
+        }
+    );
+    assert_eq!(text(&*h.hot_mem, K).await.as_deref(), Some("hot"));
+    assert_eq!(text(&*h.cold_mem, K).await.as_deref(), Some("cold"));
+    assert_eq!(shape(&h, K).await, Some((MarkerState::Dirty, false)));
+
+    let locked = marks_locked().await;
+    locked
+        .cold_mem
+        .put(K, bytes::Bytes::from_static(b"cold"))
+        .await
+        .unwrap();
+    let refused = create(&locked, K, b"hot").await;
+    assert_eq!(refused.status(), 412);
+    assert_eq!(code(refused).await, "PreconditionFailed");
+    assert_eq!(text(&*locked.hot_mem, K).await, None);
+    assert_eq!(text(&*locked.cold_mem, K).await.as_deref(), Some("cold"));
+}
+
+/// Asserts that a put with `If-None-Match: *` of a new key while the cold tier is down is 200 over
+/// a hot tier of stubs, which asks the cold tier nothing, and 503 `ServiceUnavailable` over a hot
+/// tier that holds no stubs, whose wave 1 asks the cold tier and writes nothing when it fails.
+#[tokio::test]
+async fn a_put_with_if_none_match_while_cold_is_down_is_accepted_over_stubs_and_503_without() {
+    let h = marks().await;
+    h.cold
+        .fail_next_on(Op::Head, K, Error::Unavailable("cold is down".to_owned()));
+    let made = create(&h, K, b"one").await;
+    assert_eq!(made.status(), 200);
+    assert_eq!(h.cold.calls_on(Op::Head, K), 0);
+    assert_eq!(text(&*h.hot_mem, K).await.as_deref(), Some("one"));
+
+    let locked = marks_locked().await;
+    locked
+        .cold
+        .fail_next_on(Op::Head, K, Error::Unavailable("cold is down".to_owned()));
+    let refused = create(&locked, K, b"one").await;
+    assert_eq!(refused.status(), 503);
+    assert_eq!(code(refused).await, "ServiceUnavailable");
+    assert_eq!(locked.hot.calls_on(Op::Put, K), 0);
+    assert_eq!(text(&*locked.hot_mem, K).await, None);
+}
+
 /// Asserts the answer decided on 2026-11-06 to a create-only put that meets a delete: while the
-/// marker says a delete holds the key the put is 409 `ConditionalRequestConflict` and writes
-/// nothing, and once the delete has removed the key the same put creates it.
+/// marker says a delete holds the key the put is 409 `ConditionalRequestConflict` and changes
+/// nothing (the hot tier's own create-only write is the one request it receives, and it refuses
+/// it), and once the delete has removed the key the same put creates it.
 #[tokio::test]
 async fn a_put_with_if_none_match_that_meets_a_delete_is_409_and_is_free_after_it() {
     let h = marks().await;
@@ -277,13 +368,7 @@ async fn a_put_with_if_none_match_that_meets_a_delete_is_409_and_is_free_after_i
     assert_eq!(met.status(), 409);
     assert_eq!(code(met).await, "ConditionalRequestConflict");
     let requests = seen.take(&h, K);
-    assert!(
-        !requests
-            .hot
-            .iter()
-            .any(|op| matches!(op, Op::Put | Op::PutIfMatch)),
-        "{requests:?}"
-    );
+    assert_eq!(requests.hot, vec![Op::Put], "{requests:?}");
     assert_eq!(text(&*h.hot_mem, K).await.as_deref(), Some("one"));
 
     // The delete is done: the object and the marker are gone.

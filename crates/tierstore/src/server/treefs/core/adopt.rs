@@ -4,9 +4,10 @@
 //!
 //! The kernel keeps a file handle for as long as an open file lives, whichever process gave it. A
 //! read or a release then arrives for a handle this core never made. Its number says so
-//! (`handle`), and its inode says which blob it was an open of (`ino.rs`), so a cached open is
-//! made again on the first read that names it, and a release of one that no read made again has
-//! nothing to end.
+//! (`handle`), and its inode says which file it was an open of (`ino.rs`), so the open is made
+//! again on the first read that names it: an open of the tree's session if the file's tree is
+//! served from the read path (`core/served.rs`; the frontend then reads it through the session),
+//! else a cached open. A release of one that no read made again has nothing to end.
 
 use super::super::backing::{Adopted, Guard, Saved};
 use super::super::handle;
@@ -43,8 +44,9 @@ impl Core {
     }
 
     /// [`Core::read`] of the open `fh` of the file `ino`. A handle that an earlier process gave
-    /// out is made again here, as a cached open, on the first read: the page cache of the kernel
-    /// is kept, and a read it misses reaches this process.
+    /// out is made again here ([`Core::adopt_open`]) on the first read: the page cache of the
+    /// kernel is kept, and a read it misses reaches this process. A handle made again as an open
+    /// of a served tree's session is read through the session by the frontend, not here.
     ///
     /// # Errors
     /// As [`Core::read`]; and those of an open for the handle that is made again, but that a read
@@ -60,28 +62,53 @@ impl Core {
         offset: u64,
         size: u32,
     ) -> Result<ReadBuffer, Errno> {
-        if !self.handles.contains(fh) && self.foreign(fh) {
-            let handle = self.reopen(ino).map_err(|error| match error {
-                Errno::NoEnt => {
-                    let why = "the file was opened by the process before this one, and its tree \
-                               is gone";
-                    self.unreadable(ino, offset, why)
-                }
-                Errno::Stale => {
-                    let why = "the file was opened by the process before this one, in a tree read \
-                               lazily, and no lookup of its path has reached this process since";
-                    self.unreadable(ino, offset, why)
-                }
-                error => error,
-            })?;
-            self.handles.insert_if_absent(fh, handle);
-        }
+        self.adopt_open(ino, fh, offset)?;
         self.read(fh, offset, size)
     }
 
-    /// The cached open of the file `ino`, as an open of it would make it.
+    /// Makes the open `fh` of the file `ino` again if an earlier process gave it out and no read
+    /// made it again yet (`Core::read_reopens`), as [`Core::read_open`] does; nothing for any
+    /// other handle.
+    ///
+    /// # Errors
+    /// Those of an open for the handle that is made again, but that it is never `ENOENT` or
+    /// `ESTALE`: a handle whose tree is gone (its placement ended while the process was replaced),
+    /// or of a file of a tree read lazily that this process was not told of, is `EIO`, said on
+    /// stderr, as a read of an open file that fails.
+    pub(in crate::server::treefs) fn adopt_open(
+        &self,
+        ino: u64,
+        fh: u64,
+        offset: u64,
+    ) -> Result<(), Errno> {
+        if self.handles.contains(fh) || !self.foreign(fh) {
+            return Ok(());
+        }
+        let handle = self.reopen(ino).map_err(|error| match error {
+            Errno::NoEnt => {
+                let why =
+                    "the file was opened by the process before this one, and its tree is gone";
+                self.unreadable(ino, offset, why)
+            }
+            Errno::Stale => {
+                let why = "the file was opened by the process before this one, in a tree read \
+                           lazily, and no lookup of its path has reached this process since";
+                self.unreadable(ino, offset, why)
+            }
+            error => error,
+        })?;
+        self.handles.insert_if_absent(fh, handle);
+        Ok(())
+    }
+
+    /// The open of the file `ino`, as an open of it would make it: of its tree's session if the
+    /// tree is served from the read path (opened if it is not), else a cached open.
     fn reopen(&self, ino: u64) -> Result<Handle, Errno> {
         let (loaded, number, entry) = self.entry_at(ino)?;
+        #[cfg(target_os = "linux")]
+        if let Some(served) = self.served(&loaded, entry.index, ino)? {
+            return Ok(Handle::Served(served));
+        }
         match &entry.kind {
             EntryKind::File { size: 0, .. } => Ok(Handle::Empty),
             EntryKind::File {

@@ -73,14 +73,16 @@ test('an extra docs directory or a stray file under docs/ is refused (the check 
 test('the guide is read in its order (the landing page, the reference, the examples, the guide, the pages generated from the code), and a page the site has not heard of follows the guide by name', () => {
   const order = loadDocs(DOCS).map((d) => d.stem);
   assert.deepEqual(order.slice(0, 7), ['index', 'configuration', 'examples/directory-as-bucket', 'examples/cache-in-front-of-s3', 'examples/cache-hot-cold', 'overview', 'configure']);
-  const generated = order.filter(isGenerated);
-  assert.ok(generated.length > 0 && generated.includes('reference/cli'), 'the pages of docs/reference are read');
-  assert.deepEqual(order.slice(order.length - generated.length), [...generated].sort(), 'the generated pages come last, by name');
+  assert.deepEqual(order.filter(isGenerated), [], 'no page generated from the code is checked in under docs/reference');
   const dir = copyDocs('docs-order');
   writeFileSync(join(dir, 'zzz.md'), '# A page\n\nText.\n');
+  // Pages a build generates from the code come after the guide, by name.
+  mkdirSync(join(dir, 'reference'));
+  writeFileSync(join(dir, 'reference', 'b.md'), '# B\n\nMade from the code.\n');
+  writeFileSync(join(dir, 'reference', 'a.md'), '# A\n\nMade from the code.\n');
   const after = loadDocs(dir).map((d) => d.stem);
-  assert.equal(after[after.length - generated.length - 1], 'zzz');
-  assert.deepEqual(after.slice(after.length - generated.length), generated);
+  assert.deepEqual(after.slice(-3), ['zzz', 'reference/a', 'reference/b']);
+  assert.deepEqual(after.filter(isGenerated), ['reference/a', 'reference/b']);
 });
 
 test('a page added to docs/ is built, and a change to the guide changes its page', () => {

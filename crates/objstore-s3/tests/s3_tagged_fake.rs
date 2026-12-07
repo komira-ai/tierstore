@@ -141,6 +141,7 @@ async fn a_head_gives_the_size_the_tag_of_the_bytes_and_the_time_of_last_write()
         etag: tag.to_owned(),
         modified_millis: 1_255_369_830_000,
         write_token: None,
+        stub: None,
     };
     assert_eq!(a, want);
     assert_eq!(store.head(&key("b")).await.unwrap(), a);
@@ -439,4 +440,67 @@ async fn a_replace_and_a_tagged_read_of_an_absent_key_are_not_found() {
     );
     let read = store.get_all_tagged(&k).await.unwrap_err();
     assert!(matches!(read, ObjectStoreError::NotFound(_)), "{read}");
+}
+
+/// Asserts that a create-only stub against the service is an object of no bytes whose HEAD gives
+/// the tag the stub gave and the metadata it was written with, that a second one is refused
+/// (`AlreadyExists`) and leaves the first, and that a plain replace of the stub by its tag leaves
+/// an object with no stub metadata.
+#[tokio::test]
+async fn a_create_only_stub_is_an_empty_object_a_head_names_and_a_replace_clears() {
+    let s3 = FakeS3::start().await;
+    let store = s3.store(CONDITIONAL);
+    let k = key("k");
+    let tag = store.put_stub(&k, "tag=t;token=w", None).await.unwrap();
+    let head = store.head(&k).await.unwrap();
+    assert_eq!((head.size, head.etag.clone()), (0, tag.clone()));
+    assert_eq!(head.stub.as_deref(), Some("tag=t;token=w"));
+    assert_eq!(store.get_all(&k).await.unwrap(), "");
+
+    let again = store.put_stub(&k, "tag=other", None).await;
+    assert!(matches!(again, Err(ObjectStoreError::AlreadyExists(_))));
+    assert_eq!(
+        store.head(&k).await.unwrap().stub.as_deref(),
+        Some("tag=t;token=w")
+    );
+
+    store
+        .put_if_match(&k, Bytes::from("real"), &tag)
+        .await
+        .unwrap();
+    let head = store.head(&k).await.unwrap();
+    assert_eq!((head.size, head.stub), (4, None));
+}
+
+/// Asserts that a stub on a tag replaces the object with that tag by an empty object that names
+/// the stub, refuses another tag with 412 and leaves the object, and does not find a key with no
+/// object.
+#[tokio::test]
+async fn a_stub_on_a_tag_replaces_only_the_object_with_that_tag() {
+    let s3 = FakeS3::start().await;
+    let store = s3.store(CONDITIONAL);
+    let k = key("k");
+    store.put_new(&k, Bytes::from("one"), None).await.unwrap();
+    let old = store.head(&k).await.unwrap().etag;
+
+    let wrong = store
+        .put_stub(&k, "tag=t", Some("\"not-the-tag\""))
+        .await
+        .unwrap_err();
+    assert_eq!(service(&wrong).0, 412);
+    assert_eq!(store.get_all(&k).await.unwrap(), "one");
+
+    let tag = store.put_stub(&k, "tag=t", Some(&old)).await.unwrap();
+    let head = store.head(&k).await.unwrap();
+    assert_eq!((head.size, head.etag), (0, tag));
+    assert_eq!(head.stub.as_deref(), Some("tag=t"));
+
+    let missing = store
+        .put_stub(&key("none"), "tag=t", Some(&old))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(missing, ObjectStoreError::NotFound(_)),
+        "{missing}"
+    );
 }

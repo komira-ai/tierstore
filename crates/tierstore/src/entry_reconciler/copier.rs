@@ -28,8 +28,14 @@
 //!   once it has stood unchanged for `orphan_after` and hot, looked at again after that wait, still
 //!   lacks the key. A put still streaming its body re-asserts its marker when its object lands.
 //!
-//! The copier never writes hot except the marker, and takes no lock: a write to the marker during
-//! the copy is what fails its clear.
+//! A stub at the key (the zero-byte object an eviction leaves, `crate::stub`) is no hot object:
+//! the key is one hot lacks, and the stub is never copied to cold. Under a `gone` marker the stub
+//! of a deleted key is removed first, on its tag (`delete_if_match`), as the delete would have: a
+//! stub that stood with no cold copy behind it would refuse every create-only put of the key. A
+//! stub that has changed since its HEAD (a put replaced it) gives up on the key for this pass.
+//!
+//! The copier never writes hot except the marker and that stub, and takes no lock: a write to the
+//! marker during the copy is what fails its clear.
 
 use std::sync::atomic::Ordering;
 
@@ -66,13 +72,25 @@ impl EntryReconciler {
         now: u64,
     ) -> Result<Marked, Error> {
         let key = a.marker.key.as_str();
-        match found(self.hot.head(key).await)? {
+        let (hot, stub) = match found(self.hot.head(key).await)? {
+            Some(meta) if meta.stub.is_some() => (None, Some(meta.tag)),
+            hot => (hot, None),
+        };
+        match hot {
             Some(hot) if awaits_its_object(a, &hot) && !look.stale => {
                 self.tally.lags(key, hot.size);
                 Ok(Marked::Pinned)
             }
             Some(hot) => self.mark_copy(side, a, &hot, look, now).await,
             None if a.marker.gone => {
+                if let Some(tag) = stub {
+                    self.require_lease().await?;
+                    match self.hot.delete_if_match(key, &tag).await {
+                        Ok(()) | Err(Error::NotFound(_)) => {}
+                        Err(Error::PreconditionFailed(_)) => return Ok(Marked::Moved),
+                        Err(error) => return Err(error),
+                    }
+                }
                 self.tally.caught_up(key);
                 self.mark_tombstone(side, a, look, now).await
             }

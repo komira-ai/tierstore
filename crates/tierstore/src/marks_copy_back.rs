@@ -8,10 +8,12 @@
 //!   (a bounded in-memory set of `want_recent_limit` keys, no store request). A cold-only key read
 //!   a thousand times a second makes one create a minute, not a thousand a second.
 //! - [`CopyBacker`] is the leader's side. For each `WANT` marker it was given: CAS to
-//!   `LOCK(COPYBACK, dirty = false)` (M11); a hot HEAD (present: done); the cold `open_read`; a
-//!   create-only streamed write into hot, fed through the lease, the lock written again every
-//!   `lock_refresh` while the stream runs (M14); then `CLEARING` and removed (M6, M8). A hot
-//!   write answered 412 (a newer put or another copy-back created it) ends in `DIRTY` (M5), and
+//!   `LOCK(COPYBACK, dirty = false)` (M11); a hot HEAD (an object present: done); the cold
+//!   `open_read`; a create-only streamed write into hot, or, over the stub an eviction left at the
+//!   key (`crate::stub`), a write with `If-Match` on the stub's tag, fed through the lease, the
+//!   lock written again every `lock_refresh` while the stream runs (M14); then `CLEARING` and
+//!   removed (M6, M8). A hot write answered 412 (a newer put or another copy-back created it, or
+//!   the stub is no longer the one the HEAD found) ends in `DIRTY` (M5), and
 //!   the copier reconciles cold with what hot holds. A copy-back that is too old (`copy_back_ttl`
 //!   on the leader's monotonic clock from the pass that first saw the marker), beyond the oldest
 //!   `copy_back_max`, or for an object above `copy_back_max_bytes` is dropped: the lock is taken
@@ -236,8 +238,9 @@ pub struct CopyBackReport {
 
 /// What the leader finds to copy for a key.
 enum Source {
-    /// The cold object, opened.
-    Open(Opened),
+    /// The cold object, opened, and the tag of the stub at the key, which the write replaces, if
+    /// there is one.
+    Open(Opened, Option<String>),
     /// Nothing to write: the answer for the key.
     Skip(CopiedBack),
 }
@@ -380,8 +383,8 @@ impl CopyBacker {
             release(&self.markers, &held, false).await?;
             return Ok(CopiedBack::Dropped);
         }
-        let opened = match self.source(key).await {
-            Ok(Source::Open(opened)) => opened,
+        let (opened, stub) = match self.source(key).await {
+            Ok(Source::Open(opened, stub)) => (opened, stub),
             Ok(Source::Skip(skipped)) => {
                 release(&self.markers, &held, false).await?;
                 return Ok(skipped);
@@ -401,7 +404,13 @@ impl CopyBacker {
             .while_held(opened.body)
             .then(|chunk| self.keep(chunk, &held))
             .boxed();
-        let landed = self.hot.put_stream(key, Some(size), body).await;
+        let landed = match &stub {
+            None => self.hot.put_stream(key, Some(size), body).await,
+            Some(tag) => {
+                let over = self.hot.put_stream_if_match(key, Some(size), body, tag);
+                over.await.map(|_| ())
+            }
+        };
         let held = held.into_inner().unwrap_or_else(PoisonError::into_inner);
         match landed {
             Ok(()) => {
@@ -409,6 +418,10 @@ impl CopyBacker {
                 Ok(CopiedBack::Landed(size))
             }
             Err(Error::AlreadyExists(_)) => {
+                release(&self.markers, &held, true).await?;
+                Ok(CopiedBack::Raced)
+            }
+            Err(Error::PreconditionFailed(_) | Error::NotFound(_)) if stub.is_some() => {
                 release(&self.markers, &held, true).await?;
                 Ok(CopiedBack::Raced)
             }
@@ -422,19 +435,21 @@ impl CopyBacker {
         }
     }
 
-    /// The cold object to copy, opened, or why there is nothing to copy: the hot tier has the key,
-    /// the cold tier has not, or the object is larger than `copy_back_max_bytes`.
+    /// The cold object to copy, opened, with the tag of the stub at the key if there is one, or
+    /// why there is nothing to copy: the hot tier has an object at the key, the cold tier has
+    /// none, or the object is larger than `copy_back_max_bytes`.
     async fn source(&self, key: &str) -> Result<Source, Error> {
-        match self.hot.head(key).await {
+        let stub = match self.hot.head(key).await {
+            Ok(meta) if meta.stub.is_some() => Some(meta.tag),
             Ok(_) => return Ok(Source::Skip(CopiedBack::Nothing)),
-            Err(Error::NotFound(_)) => {}
+            Err(Error::NotFound(_)) => None,
             Err(error) => return Err(error),
-        }
+        };
         match self.cold.open_read(key, None).await {
             Ok(opened) if opened.meta.size > self.config.copy_back_max_bytes => {
                 Ok(Source::Skip(CopiedBack::Dropped))
             }
-            Ok(opened) => Ok(Source::Open(opened)),
+            Ok(opened) => Ok(Source::Open(opened, stub)),
             Err(Error::NotFound(_)) => Ok(Source::Skip(CopiedBack::Nothing)),
             Err(error) => Err(error),
         }
