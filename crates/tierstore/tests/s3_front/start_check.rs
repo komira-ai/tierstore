@@ -56,7 +56,7 @@ fn flags(files: &Files, shape: Shape, fake: &FakeS3) -> Vec<String> {
     let more = match shape {
         Shape::Storage => String::new(),
         Shape::Combined => format!(
-            "\n[local_cache]\npath = {:?}\nbudget = \"1MiB\"\n\n[[policy]]\nprefix = \"cas/\"\n\
+            "\n[local_cache]\npath = {:?}\nbudget = \"1MiB\"\nfree_floor = 0\n\n[[policy]]\nprefix = \"cas/\"\n\
              cache = true\n",
             root.join("cache").display().to_string()
         ),

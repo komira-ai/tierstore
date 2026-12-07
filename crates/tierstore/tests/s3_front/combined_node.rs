@@ -35,6 +35,7 @@ path = "{cold}"
 [local_cache]
 path   = "{cache}"
 budget = "1MiB"
+free_floor = 0
 
 [[policy]]
 prefix = "cas/"
