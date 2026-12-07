@@ -1,6 +1,7 @@
 //! Whether a backend's tags of the form of an MD5 are MD5s ([`Backend::tags_are_md5`]): a memory
 //! bucket with short tags (32 hex digits of a SHA-256) says not, the proxy says so only when both
-//! of its tiers do, and a wrapper says what the backend it wraps says.
+//! of its tiers do and it does not show write tokens as its tags (`hot_store.token_etags`), and a
+//! wrapper says what the backend it wraps says.
 
 use std::sync::Arc;
 
@@ -40,6 +41,33 @@ async fn a_proxy_says_its_tags_are_md5_only_when_both_tiers_do() {
         let proxy = proxy.expect("a proxy");
         let case = format!("short hot {short_hot}, short cold {short_cold}");
         assert_eq!(proxy.tags_are_md5(), md5, "{case}");
+    }
+}
+
+// Catches: a proxy that shows write tokens (32 hex digits, of the form of an MD5) saying its tags
+// are MD5s, so that a local cache in front of it would check a body against a token and drop every
+// first read; and the answer changed where the setting is on but tokens are not shown (a hot tier
+// that keeps no write tokens).
+#[tokio::test]
+async fn a_proxy_that_shows_write_tokens_says_its_tags_are_not_md5() {
+    let tokenless = || -> Arc<dyn Backend> {
+        Arc::new(FaultyBackend::new(memory(false)).without_write_tokens())
+    };
+    let cases = [
+        (false, memory(false), true),
+        (true, memory(false), false),
+        (true, tokenless(), true),
+    ];
+    for (token_etags, hot, md5) in cases {
+        let mut config = ProxyConfig::new("p1", 1 << 20, Arc::new(TestClock::new()));
+        config.marks_put.token_etags = token_etags;
+        let proxy = Proxy::open(hot, memory(false), config).await;
+        let proxy = proxy.expect("a proxy");
+        assert_eq!(
+            proxy.tags_are_md5(),
+            md5,
+            "token_etags {token_etags}, md5 {md5}"
+        );
     }
 }
 
