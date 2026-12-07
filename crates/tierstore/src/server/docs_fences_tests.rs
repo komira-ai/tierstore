@@ -242,18 +242,15 @@ fn missing_examples(name: &str, dir: &Path, text: &str) -> (usize, Vec<String>) 
 }
 
 /// The README and every page of the guide: the name, the directory its links are read in, and the
-/// text.
+/// text. A page of the guide names another from `docs/` (`examples/cache-hot-cold.md`, from a page
+/// of `docs/examples/` too), as the link check of `docs_tests` reads it; the README's links are
+/// read from the repository's root.
 fn pages() -> Vec<(String, PathBuf, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let readme = std::fs::read_to_string(root.join("README.md")).expect("the README is readable");
     let mut pages = vec![("README.md".to_owned(), root, readme)];
     for doc in read_docs() {
-        let dir = docs_dir().join(&doc.name);
-        let dir = dir
-            .parent()
-            .expect("a page is in a directory")
-            .to_path_buf();
-        pages.push((doc.name, dir, doc.text));
+        pages.push((doc.name, docs_dir(), doc.text));
     }
     pages
 }

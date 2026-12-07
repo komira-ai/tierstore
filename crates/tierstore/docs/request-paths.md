@@ -38,7 +38,7 @@ After the steps every request takes:
 ## GET of an object only the cold tier holds
 
 ```diagram
-alt: An S3 client's GET reaches the Server over its connection; the Server reads through the Proxy, whose Inner finds no object in the hot tier (a DirBackend), reads it from the cold tier (an S3Backend) and asks for its copy back into the hot tier.
+alt: An S3 client's GET reaches the Server over its connection; the Server reads through the Proxy, whose Inner finds no object in the hot tier (a DirBackend) and reads it from the cold tier (an S3Backend).
 node client 0 0 "S3 client" "GET of a key"
 node server 1 0 "Server" "the S3 front" main
 node proxy 2 0 "Proxy" "the tiers"
@@ -62,7 +62,7 @@ The first steps are those of a hit, up to `DirBackend::open_read()` in `crates/t
 ## PUT of a new key
 
 ```diagram
-alt: An S3 client's PUT reaches the Server over its connection; the Server streams the body to the backend's put, which the Proxy and its Inner land with the key's marker, and then answers the put.
+alt: An S3 client's PUT reaches the Server over its connection; the Server streams the body to the backend's put, which goes through the Proxy to its Inner, and then answers the put.
 node client 0 0 "S3 client" "PUT of a key"
 node server 1 0 "Server" "the S3 front" main
 node backend 2 0 "Backend" "streamed put"

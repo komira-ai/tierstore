@@ -7,7 +7,7 @@ In the diagram a solid arrow is a call the caller's body makes, and a dashed one
 ## An update of the release on a Linux node
 
 ```diagram
-alt: The host updater runs the update hook's cutover, which starts the unit of the new instance; the new instance takes the listening sockets from the old one on the control socket (take 1, the offer with the sockets, ack, done), and the old one drains and exits; the host updater then runs the hook's verify and cleanup.
+alt: The host updater runs the update hook's cutover, which starts the unit of the new instance; the new instance takes the listening sockets of the old one over the control socket.
 node updater 0 0 "updater" "on the host"
 node hook 0 1 "update hook" "tierstore verb"
 node new 1 1 "new" "instance" main
