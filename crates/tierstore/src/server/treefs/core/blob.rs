@@ -250,6 +250,15 @@ impl FailLog {
         Some(std::mem::take(&mut self.unsaid))
     }
 
+    /// [`FailLog::failed`] of a failure that is said whatever the time: how many failures before
+    /// it were not said, if it is the line of the interval; else none, and it is not counted.
+    pub(in crate::server::treefs) fn failed_first(&mut self, now: u64) -> u64 {
+        self.failed(now).unwrap_or_else(|| {
+            self.unsaid -= 1;
+            0
+        })
+    }
+
     /// How long before `now` the last line was said; all of `now` if none was.
     pub(in crate::server::treefs) fn quiet_for(&self, now: u64) -> u64 {
         now.saturating_sub(self.said.unwrap_or(0))
@@ -451,7 +460,11 @@ impl Core {
     /// What a read of the file `ino` at `offset` that failed for `why` is answered: `EIO`, said on
     /// stderr at warn, once in [`SAY_EVERY_MS`] for a tree (`core/said.rs`), with the tree, the
     /// path of the file in it, its blob and where it is read from, where the tree is in memory
-    /// (and, for an entry of a lazy tree, was told of), and the inode alone where it is not.
+    /// (and, for an entry of a lazy tree, was told of), and the inode alone where it is not. The
+    /// kernel is told to drop what it kept of the file (`pages.rs`), and the first such read of
+    /// the file since this process last vouched for its pages is said whatever the tree's other
+    /// lines: a read that could not be answered whole, short or of bytes that cannot be had, is
+    /// said once for every file it touched.
     pub(in crate::server::treefs) fn unreadable(&self, ino: u64, offset: u64, why: &str) -> Errno {
         let found = self.entry_in_memory(ino);
         // An entry of a lazy tree that no tree in memory was told of names no tree: number 0.
@@ -463,15 +476,33 @@ impl Core {
         let number = found.as_ref().map_or(unknown, |(_, number, _)| *number);
         let digest = found.as_ref().map(|(loaded, _, _)| loaded.digest);
         let key = (number, Failing::Read);
-        let Some(unsaid) = self.lines.failed(key, digest.as_ref(), self.now()) else {
-            return Errno::Io;
+        let unsaid = if self.pages.doubt(ino) {
+            self.lines.failed_first(key, digest.as_ref(), self.now())
+        } else {
+            let Some(unsaid) = self.lines.failed(key, digest.as_ref(), self.now()) else {
+                return Errno::Io;
+            };
+            unsaid
         };
         let more = match unsaid {
             0 => String::new(),
             1 => "; 1 more failed read of an open file of this tree since the last line".to_owned(),
             n => format!("; {n} more failed reads of open files of this tree since the last line"),
         };
-        let file = found.as_ref().and_then(|(loaded, _, entry)| {
+        let file = self.file_at(ino, offset, found.as_ref());
+        tracing::warn!("tierstore fs: cannot read {file}: {why}{more}");
+        Errno::Io
+    }
+
+    /// The file `ino` at `offset`, as a line names it: its path in its tree, the tree, and its
+    /// blob and where it is read from, where `found` has it; else the inode.
+    fn file_at(
+        &self,
+        ino: u64,
+        offset: u64,
+        found: Option<&(Arc<Loaded>, u64, TreeEntry)>,
+    ) -> String {
+        let file = found.and_then(|(loaded, number, entry)| {
             let EntryKind::File {
                 digest: blob,
                 size,
@@ -492,9 +523,7 @@ impl Core {
                 loaded.digest,
             ))
         });
-        let file = file.unwrap_or_else(|| format!("the inode {ino} at {offset}"));
-        tracing::warn!("tierstore fs: cannot read {file}: {why}{more}");
-        Errno::Io
+        file.unwrap_or_else(|| format!("the inode {ino} at {offset}"))
     }
 
     /// Records that the blob of the entry `entry` of the tree `number` could not be had, on every
