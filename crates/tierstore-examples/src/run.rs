@@ -97,7 +97,7 @@ pub fn run(options: &Options) -> Result<Report, Error> {
     // `${client_dir}` is looked for on the `PATH` the commands get. Where it holds no client of a
     // bare name, `${client_dir}` stays unknown: the check of the client, which runs before any
     // command, then says the client is missing.
-    let path = command_path(&options.path_before, search_path())?;
+    let path = command_path(&options.path_before, Some(search_path()))?;
     if let Some(dir) = program_dir(&spec.client.program, Some(path.as_os_str()), &work) {
         vars.insert("client_dir".to_owned(), dir.display().to_string());
     }

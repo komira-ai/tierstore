@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use tierstore_examples::metrics::{Reading, parse, rise, scrape};
 use tierstore_examples::server::listen_address;
 use tierstore_examples::spec::{Example, expand, port_names};
-use tierstore_examples::steps::{command_path, program_dir};
+use tierstore_examples::steps::{DEFAULT_PATH, command_path, program_dir, runner_path};
 
 use crate::scratch;
 
@@ -69,6 +69,25 @@ fn the_commands_path_puts_the_directories_to_search_first_before_the_runners() {
     assert_eq!(
         error.to_string(),
         "/a:b: a directory to search first holds the separator of a PATH"
+    );
+}
+
+/// Asserts the runner's search path is its `PATH` as it is when that is set, and the system's
+/// default, `/usr/bin:/bin`, when it is unset or empty, as a farm Mac's job starts it; so that the
+/// commands of an install check, whose `PATH` puts `<root>/usr/bin` first, still find the system's
+/// `make` there. Catches the check that gave such commands `<root>/usr/bin` alone, where
+/// examples/build-cache's `make` could not be started.
+#[test]
+fn the_runners_search_path_is_the_systems_default_when_it_has_none() {
+    let os = |s: &str| OsString::from(s);
+    assert_eq!(DEFAULT_PATH, "/usr/bin:/bin");
+    assert_eq!(runner_path(None), os("/usr/bin:/bin"));
+    assert_eq!(runner_path(Some(os(""))), os("/usr/bin:/bin"));
+    assert_eq!(runner_path(Some(os("/opt/x:/bin"))), os("/opt/x:/bin"));
+    let first = [PathBuf::from("/r/usr/bin")];
+    assert_eq!(
+        command_path(&first, Some(runner_path(None))).unwrap(),
+        os("/r/usr/bin:/usr/bin:/bin")
     );
 }
 

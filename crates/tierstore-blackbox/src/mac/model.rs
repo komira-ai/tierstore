@@ -584,7 +584,22 @@ impl Mac for Model {
                 self.files.remove(Path::new(path));
                 ok(String::new())
             }
+            // A farm job's sandbox refuses to make an image with a file system on it.
+            ("/usr/bin/hdiutil", "create") => Ran {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "hdiutil: create failed - Operation not permitted\n".to_owned(),
+            },
+            // The image attached is the file named last, which must have been written.
             ("/usr/bin/hdiutil", "attach") => {
+                let image = Path::new(args[args.len() - 1]);
+                if !self.files.contains_key(image) {
+                    return Ok(Ran {
+                        code: Some(1),
+                        stdout: String::new(),
+                        stderr: "hdiutil: attach failed - No such file or directory\n".to_owned(),
+                    });
+                }
                 self.other = true;
                 ok(String::new())
             }

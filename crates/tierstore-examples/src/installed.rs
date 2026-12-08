@@ -12,7 +12,9 @@
 //!   `usr/libexec/tierstore/tierstore` on Linux (the Debian package), `tierstore` on macOS (the
 //!   top of the release's tarball);
 //! - the client and its tools: `<root>/usr/bin` is searched before the program's own `PATH`
-//!   (`run::Options::path_before`), where the test puts the client;
+//!   (`run::Options::path_before`), where the test puts the client; a program started with no
+//!   `PATH`, as a farm Mac's job is, searches the system's default (`steps::DEFAULT_PATH`) after
+//!   it, where the Mac's `make` and `cc` are;
 //! - `cc`: Debian's `gcc` makes `/usr/bin/cc` with `update-alternatives` in its maintainer
 //!   script, which unpacking a package does not run. When `<root>/usr/bin` has `gcc` and no `cc`,
 //!   the check makes the link the script makes, `<root>/e/alternatives/cc` to that `gcc`, and

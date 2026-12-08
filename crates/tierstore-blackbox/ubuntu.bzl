@@ -3,9 +3,11 @@ the image's packages (`docker.io/library/ubuntu@sha256:f610ab94...`, noble-20260
 2026-09-17 (`https://snapshot.ubuntu.com/ubuntu/20260917T000000Z`, noble, noble-updates and noble-security: the snapshot whose libc6 is the
 image's own, 2.39-0ubuntu8.9), its SHA-256 and its size. `make` and `gcc` 13 with what they run (cpp, the assembler of binutils, the
 libraries of each); no headers and no linker's start files (libc6-dev is a recommendation of gcc's), since an example compiles each unit with
-`-c` alone. Each was unpacked over the image with no maintainer script, as the black-box runner unpacks a package, and `gcc -O2 -c` and `make`
-then ran as an ordinary user; no two of them ship one file, nor a file the image has. The one link their scripts make that a test needs, `cc`,
-is the driver's (`tierstore_examples::installed`). One line per package, in name order."""
+`-c` alone. Each was unpacked over the image with no maintainer script, and `gcc -O2 -c` and `make` then ran as an ordinary user; no two of
+them ship one file, nor a file the image has. Ubuntu's packages have a `data.tar.zst` data member, which the black-box runner of the pinned
+buildrules refuses (komira-ai/buildrules#267): `examples_linux_x86_64` cannot put them onto its image until the pin moves to a buildrules
+that reads it. The one link their scripts make that a test needs, `cc`, is the driver's (`tierstore_examples::installed`). One line per
+package, in name order."""
 
 UBUNTU_NOBLE_C_COMPILER = [
     {"url": "https://snapshot.ubuntu.com/ubuntu/20260917T000000Z/pool/main/b/binutils/binutils_2.42-4ubuntu2.10_amd64.deb", "sha256": "b3b5a84181a38fd191820b2cdcc1a3eeb1cd6333ad472f2092f96e81047e9c74", "size": 18154},

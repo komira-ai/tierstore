@@ -2,7 +2,8 @@
 //! builds, never the caller's.
 //!
 //! The environment of a command is `PATH` (the directories the run names first, then the caller's,
-//! so that the client and the tools it calls are found), `HOME` (`${work}/home`), `TMPDIR` (the
+//! or the system's default search path when the caller has none, so that the client and the tools
+//! it calls are found), `HOME` (`${work}/home`), `TMPDIR` (the
 //! run's temporary directory, `${work}/tmp` unless the caller names another) and `LC_ALL=C`, then
 //! the example's `[env]`, then its step's `env`. So a setting of the caller's (an `AWS_PROFILE`, a
 //! configuration file in its home directory) reaches no client.
@@ -229,13 +230,28 @@ pub fn program_dir(program: &str, path: Option<&OsStr>, work: &Path) -> Option<P
     })
 }
 
-/// The search path of the runner, which the commands are given so that they find the client.
+/// The search path a program with no `PATH` gets from the system, as `execvp` searches it then
+/// (macOS's `_PATH_DEFPATH`; glibc's default holds the same two directories).
+pub const DEFAULT_PATH: &str = "/usr/bin:/bin";
+
+/// The runner's search path from its `PATH`, `var`: that value as it is, or [`DEFAULT_PATH`] when
+/// it is unset or empty. A farm Mac's job is started with no `PATH`; a command given only the
+/// directories searched first would then not find the system's own tools (`make` in
+/// examples/build-cache), which the system would find for the runner itself.
+#[must_use]
+pub fn runner_path(var: Option<OsString>) -> OsString {
+    var.filter(|path| !path.is_empty())
+        .unwrap_or_else(|| OsString::from(DEFAULT_PATH))
+}
+
+/// The search path of the runner ([`runner_path`]), which the commands are given so that they
+/// find the client and the system's tools.
 #[expect(
     clippy::disallowed_methods,
     reason = "PATH is where the system looks for the example's client and its tools; it configures nothing of the runner, and is all of the caller's environment a command gets"
 )]
-pub(crate) fn search_path() -> Option<OsString> {
-    std::env::var_os("PATH")
+pub(crate) fn search_path() -> OsString {
+    runner_path(std::env::var_os("PATH"))
 }
 
 /// `path` opened to add to its end, made if it is not there.

@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::image;
 use super::listing::{self, At};
 use super::node::{self, Layout, Place};
 use super::{Asked, Exit, Mac, Signal, Started};
@@ -55,6 +56,10 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// The times the check puts another file system on the mount point before it gives up on
 /// finding tierstore's own mount gone under it.
 const COVER_TRIES: u32 = 3;
+
+/// The disk image step 7 attaches at the mount point, below the node's directory: a raw FAT12
+/// volume ([`image`]).
+pub(crate) const IMAGE: &str = "other.img";
 
 /// The start of the body of `/readyz` while another file system is at the mount point.
 pub(crate) const NOT_OURS: &str = "not tierstore's mount: ";
@@ -456,26 +461,13 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         let layout = self.layout()?.clone();
         let front = self.front()?;
         let point = layout.mountpoint.display().to_string();
-        let image = self
-            .root
-            .join(NODE_DIR)
-            .join("other.dmg")
-            .display()
-            .to_string();
-        self.must(
-            "/usr/bin/hdiutil",
-            &[
-                "create",
-                "-size",
-                "8m",
-                "-fs",
-                "HFS+",
-                "-volname",
-                "mac-check",
-                "-ov",
-                &image,
-            ],
-        )?;
+        // Written by the check, not made with `hdiutil create -fs`, which a farm job's sandbox
+        // refuses ([`image`]).
+        let image_path = self.root.join(NODE_DIR).join(IMAGE);
+        self.mac
+            .write(&image_path, &image::fat12(), 0o600)
+            .map_err(|why| format!("the image could not be written: {why}"))?;
+        let image = image_path.display().to_string();
         let mut tries = 0;
         let line = loop {
             tries += 1;
@@ -486,6 +478,8 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
                 "/usr/bin/hdiutil",
                 &[
                     "attach",
+                    "-imagekey",
+                    "diskimage-class=CRawDiskImage",
                     "-nobrowse",
                     "-noverify",
                     "-mountpoint",

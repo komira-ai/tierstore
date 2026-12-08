@@ -189,14 +189,76 @@ fn a_release_that_keeps_its_mount_passes_every_step() {
     );
     assert_eq!(mac.ran_of("/bin/rm"), [format!("/bin/rm {POINT}")]);
     assert!(!mac.files.contains_key(Path::new(POINT)));
-    let image = format!("{ROOT}/n/other.dmg");
+    let image = format!("{ROOT}/n/other.img");
     assert_eq!(
         mac.ran_of("/usr/bin/hdiutil"),
         [
-            format!("/usr/bin/hdiutil create -size 8m -fs HFS+ -volname mac-check -ov {image}"),
-            format!("/usr/bin/hdiutil attach -nobrowse -noverify -mountpoint {POINT} {image}"),
+            format!(
+                "/usr/bin/hdiutil attach -imagekey diskimage-class=CRawDiskImage -nobrowse -noverify -mountpoint {POINT} {image}"
+            ),
             format!("/usr/bin/hdiutil detach -force {POINT}"),
         ]
+    );
+}
+
+/// Asserts that the check writes the disk image of step 7 itself, the FAT12 volume of
+/// `image::fat12`, the account's alone (0600), below the node's directory, and attaches that file,
+/// with no `hdiutil create`: the model refuses `hdiutil create` as a farm job's sandbox does
+/// (`Operation not permitted`), which ended the check at this step on a farm Mac.
+#[test]
+fn the_image_is_written_by_the_check_and_not_made_with_hdiutil_create() {
+    let mut mac = Model::healthy();
+    let (passed, lines) = checked(&mut mac);
+    assert!(passed, "{lines:#?}");
+    let (bytes, mode) = &mac.files[Path::new(&format!("{ROOT}/n/other.img"))];
+    assert_eq!(*bytes, super::image::fat12());
+    assert_eq!(*mode, 0o600);
+    assert_eq!(mac.ran_of("/usr/bin/hdiutil create"), Vec::<String>::new());
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("PASS another file system at the mount point: ")),
+        "{lines:#?}"
+    );
+}
+
+/// Asserts that the model of a Mac refuses what a farm job's sandbox refuses, `hdiutil create`
+/// of an image with a file system, and an attach of an image no one wrote, so that a check that
+/// relies on either fails against it.
+#[test]
+fn the_model_refuses_hdiutil_create_and_an_attach_of_no_image() {
+    let mut mac = Model::healthy();
+    let made = mac
+        .run(
+            "/usr/bin/hdiutil",
+            &[
+                "create",
+                "-size",
+                "8m",
+                "-fs",
+                "HFS+",
+                "-volname",
+                "mac-check",
+                "-ov",
+                "/r/n/other.dmg",
+            ],
+        )
+        .expect("ran");
+    assert_eq!(made.code, Some(1));
+    assert_eq!(
+        made.stderr,
+        "hdiutil: create failed - Operation not permitted\n"
+    );
+    let attached = mac
+        .run(
+            "/usr/bin/hdiutil",
+            &["attach", "-mountpoint", POINT, "/r/n/none.img"],
+        )
+        .expect("ran");
+    assert_eq!(attached.code, Some(1));
+    assert_eq!(
+        attached.stderr,
+        "hdiutil: attach failed - No such file or directory\n"
     );
 }
 
@@ -713,7 +775,7 @@ fn the_stop_fails_when_the_node_does_not_end_as_asked() {
 }
 
 /// Asserts that a command of the steps that fails is named with its line, status and standard
-/// error: the listing of the mounts, `umount`, and `hdiutil` `create`, `attach` and `detach`
+/// error: the listing of the mounts, `umount`, the image's write, and `hdiutil` `attach` and `detach`
 /// (the plain detach, and the retry's).
 #[test]
 fn a_command_of_the_steps_that_fails_is_named() {
@@ -735,21 +797,22 @@ fn a_command_of_the_steps_that_fails_is_named() {
         failed(&mut mac),
         format!("FAIL mount taken away: /sbin/umount -f {POINT} exited Some(1): umount: busy")
     );
-    let image = format!("{ROOT}/n/other.dmg");
+    let image = format!("{ROOT}/n/other.img");
     let mut mac = Model::healthy();
-    mac.fail("/usr/bin/hdiutil create", "hdiutil: create failed");
+    mac.unwritable = Some(PathBuf::from(&image));
     assert_eq!(
         failed(&mut mac),
         format!(
-            "FAIL another file system at the mount point: /usr/bin/hdiutil create -size 8m -fs HFS+ -volname mac-check -ov {image} exited Some(1): hdiutil: create failed"
+            "FAIL another file system at the mount point: the image could not be written: {image}: Permission denied"
         )
     );
+    assert_eq!(mac.ran_of("/usr/bin/hdiutil"), Vec::<String>::new());
     let mut mac = Model::healthy();
     mac.fail("/usr/bin/hdiutil attach", "hdiutil: attach failed");
     assert_eq!(
         failed(&mut mac),
         format!(
-            "FAIL another file system at the mount point: /usr/bin/hdiutil attach -nobrowse -noverify -mountpoint {POINT} {image} exited Some(1): hdiutil: attach failed"
+            "FAIL another file system at the mount point: /usr/bin/hdiutil attach -imagekey diskimage-class=CRawDiskImage -nobrowse -noverify -mountpoint {POINT} {image} exited Some(1): hdiutil: attach failed"
         )
     );
     let detach = format!(
