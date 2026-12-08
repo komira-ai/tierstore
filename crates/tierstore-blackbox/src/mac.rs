@@ -233,7 +233,7 @@ pub(crate) trait Mac {
     fn prepare(&mut self, socket: &Path, source: &Source, tree: &str) -> Result<(), Asked>;
     /// Mount of `source`: the directory of its tree.
     fn mount(&mut self, socket: &Path, source: &Source) -> Result<PathBuf, Asked>;
-    /// Release of `source`.
+    /// Release of `source`: [`Asked::Again`] and [`Asked::Refused`] as for a Prepare.
     fn release(&mut self, socket: &Path, source: &Source) -> Result<(), Asked>;
     /// Lists every directory below `dir` and reads every file, against `tree`.
     fn read_tree(&mut self, tree: &Tree, dir: &Path) -> Result<(), String>;
