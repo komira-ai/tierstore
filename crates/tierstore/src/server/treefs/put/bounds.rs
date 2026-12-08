@@ -50,8 +50,9 @@ pub(super) const MOST_COMMITTED: usize = 262_144;
 /// one: a new directory past the bound lets go of the least recently named directory whose answer
 /// stays the same without it (nothing of the store at or below it, not the prefix or above it;
 /// `space_dirs.rs`), and a sweep lets go of those no request named for the stage TTL. A directory
-/// let go of is found again by a lookup of its path, under the number it had; a request by its
-/// number alone is `ESTALE` until then. Only when no directory may go is a lookup of a new one
+/// let go of is kept in a record of its own (`let_go.rs`, bounded by 48 hours and 524,288
+/// directories), from which a request by its number or a lookup of its path tells of it again as
+/// it was, under the number it had. Only when no directory may go is a lookup of a new one
 /// answered that the name is not there (`ENOENT`), a `mkdir` `EDQUOT`; a directory already told
 /// of is never refused.
 #[cfg(any(target_os = "linux", test))]

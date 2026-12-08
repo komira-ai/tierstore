@@ -50,6 +50,8 @@ pub(in crate::server) mod config;
 mod error;
 mod hasher;
 mod journal;
+#[cfg(any(target_os = "linux", test))]
+mod let_go;
 mod names;
 mod replay;
 #[cfg(any(target_os = "linux", test))]
@@ -76,6 +78,8 @@ mod error_tests;
 mod hasher_tests;
 #[cfg(test)]
 mod journal_tests;
+#[cfg(test)]
+mod let_go_tests;
 #[cfg(test)]
 mod names_tests;
 #[cfg(test)]

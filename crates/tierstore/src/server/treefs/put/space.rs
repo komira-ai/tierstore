@@ -50,6 +50,7 @@ use super::bounds::{Gauge, Listings, MOST_PUT_DIRS};
 use super::carry::{Handed, HeldDir};
 use super::changes::{Changes, Topic};
 use super::error::PutError;
+use super::let_go::LetGo;
 use super::names::{PutDir, check_component, is_part};
 use super::store::{Handle, Kind, StagedStore};
 use super::upload::Uploader;
@@ -126,10 +127,16 @@ struct State {
     ticks: u64,
     /// The directories let go of at the bound since the start.
     dirs_let_go_full: u64,
-    /// The directories let go of at a sweep since the start.
-    dirs_let_go_idle: u64,
     /// `dirs_let_go_full` when a sweep last said it.
     dirs_said_full: u64,
+    /// The directories told of again from `let_go` since the start.
+    dirs_recalled: u64,
+    /// `dirs_recalled` when a sweep last said it.
+    dirs_said_recalled: u64,
+    /// `let_go`'s forgotten directories when a sweep last said them.
+    dirs_said_forgotten: u64,
+    /// The directories let go of while the kernel may hold them (`let_go.rs`).
+    let_go: LetGo,
 }
 
 /// An entry of a directory, for a listing.
@@ -338,6 +345,9 @@ impl PutSpace {
             Some(PutIno::Dir) => {
                 let now = self.clock.now();
                 let mut state = locked(&self.state);
+                if !state.dirs.contains_key(&ino) {
+                    let _ = self.recall(&mut state, ino, now);
+                }
                 let path = state.dirs.get(&ino).map(|dir| dir.path.clone());
                 let path = path.ok_or(Errno::STALE)?;
                 state.touch(ino, Some(now));
@@ -360,8 +370,11 @@ impl PutSpace {
         let attr = self.dir_attr(path);
         let now = self.clock.now();
         let mut state = locked(&self.state);
+        if !state.dirs.contains_key(&attr.ino) {
+            let _ = self.recall(&mut state, attr.ino, now);
+        }
         let full = !state.dirs.contains_key(&attr.ino) && state.dirs.len() >= state.most_dirs;
-        if full && !self.make_room(&mut state) {
+        if full && !self.make_room(&mut state, now) {
             state.dirs_refused += 1;
             drop(state);
             self.report_bounds();
@@ -391,12 +404,16 @@ impl PutSpace {
         Ok(Some(attr))
     }
 
-    /// Whether `mkdir` made `path` and the kernel has not forgotten it.
+    /// Whether `mkdir` made `path` and the kernel has not forgotten it (told of, or let go of and
+    /// still in the record, `let_go.rs`).
     fn made(&self, path: &str) -> bool {
-        locked(&self.state)
-            .dirs
-            .get(&dir_ino(path))
-            .is_some_and(|dir| dir.made && dir.path == path)
+        let ino = dir_ino(path);
+        let state = locked(&self.state);
+        let told = state.dirs.get(&ino);
+        told.map_or_else(
+            || state.let_go.made(ino, path),
+            |dir| dir.made && dir.path == path,
+        )
     }
 
     /// The name `name` of the directory `parent`: its attributes, or none when it is not there
@@ -438,6 +455,7 @@ impl PutSpace {
     pub(in crate::server) fn forget(&self, ino: u64, nlookup: u64) {
         let mut state = locked(&self.state);
         let Some(dir) = state.dirs.get_mut(&ino) else {
+            state.let_go.forget(ino, nlookup);
             return;
         };
         if let Some(lookups) = dir.lookups.as_mut() {
@@ -761,12 +779,14 @@ impl PutSpace {
             Gauge {
                 held: state.dirs.len(),
                 limit: state.most_dirs,
-                refused: state.dirs_refused + state.dirs_let_go_full + state.dirs_let_go_idle,
+                refused: state.dirs_refused,
             }
         };
+        let let_go = locked(&self.state).let_go.gauge();
         self.report_bound(Holder::PutStaged, staged);
         self.report_bound(Holder::PutCommitted, committed);
         self.report_bound(Holder::PutDirs, dirs);
+        self.report_bound(Holder::PutDirsLetGo, let_go);
         self.report_bound(Holder::PutReaddirItems, self.listings.gauge());
     }
 

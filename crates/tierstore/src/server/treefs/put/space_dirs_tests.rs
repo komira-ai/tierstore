@@ -2,13 +2,14 @@
 //! a FORGET only when it evicts a directory, which a node with free memory may never do, so these
 //! tests send none: the table of the directories the kernel was told of must still take every new
 //! job's directory at its bound, let go only of directories whose answer does not change when it is
-//! let go, find a directory it let go of again by its path, under the number it had, and let go of
-//! the directories no request named for the stage TTL at a sweep. The bound is lowered through the
-//! space, as the constant is too large to reach.
+//! let go, tell of a directory it let go of again as it was when a request names it by number or
+//! by path, under the number it had, and let go of the directories no request named for the stage
+//! TTL at a sweep. The bound is lowered through the space, as the constant is too large to reach.
 
 use rustix::io::Errno;
 use tracing::Level;
 
+use super::super::let_go::{LET_GO_KEPT, MOST_LET_GO};
 use super::super::testing::{self, SpaceRig, logs};
 use super::{PutSpace, dir_ino};
 use crate::server::treefs::{ino, locked};
@@ -56,16 +57,53 @@ fn shown(rig: &SpaceRig) -> (u64, u64, u64) {
     super::bounds_tests::shown(rig, "put_dirs")
 }
 
+/// The held, limit and refused values the node shows of the directories let go of.
+fn shown_let_go(rig: &SpaceRig) -> (u64, u64, u64) {
+    super::bounds_tests::shown(rig, "put_dirs_let_go")
+}
+
 /// The directories the put directory holds now.
 fn held(space: &PutSpace) -> usize {
     locked(&space.state).dirs.len()
 }
 
+/// Whether the put directory holds the directory `ino` now (not let go of), asked without a
+/// request, which would tell of it again.
+fn told(space: &PutSpace, ino: u64) -> bool {
+    locked(&space.state).dirs.contains_key(&ino)
+}
+
+/// The line a sweep says of what changed since the sweep before.
+fn line(
+    went: (u64, u64, u64),
+    forgotten: u64,
+    (most, held, kept): (usize, usize, usize),
+) -> String {
+    let (idle, full, recalled) = went;
+    format!(
+        "tierstore fs: the put directory let go of {idle} directories the kernel holds and no \
+         request named for the stage TTL and {full} at its bound of {most}, told of {recalled} \
+         again that a request named, and forgot {forgotten} it had let go of, since the last \
+         sweep: it holds {held} and keeps {kept} let go of"
+    )
+}
+
+/// The lines the sweeps said, of what changed among the directories.
+fn said(lines: &testing::Warnings) -> Vec<String> {
+    lines
+        .text()
+        .lines()
+        .filter(|line| line.contains("directories"))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Asserts that once jobs have looked up and finished more directories than the bound (each
 /// committed a file, the name went past the committed TTL, and the kernel forgot nothing), the
 /// directory of a new job is still found and takes a file: the bound lets go of the least recently
-/// used directory that holds nothing, the table stays at the bound, the node is shown each
-/// directory let go in `refused`, and each sweep says how many went at the bound.
+/// used directory that holds nothing, the table stays at the bound, nothing is refused, the node
+/// is shown each directory let go in a gauge of its own, and each sweep says how many went at the
+/// bound.
 #[test]
 fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_never_forgets() {
     let (_guard, lines) = logs(Level::INFO);
@@ -90,60 +128,122 @@ fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_neve
     let dir = walk(space, "cas/b/build-new/job-new");
     commit(space, dir, "out");
     // `cas`, `cas/b`, then two directories for each of 33 jobs: 68 told of, 8 held, 60 let go.
-    assert_eq!(shown(&rig), (8, 8, 60));
+    assert_eq!(shown(&rig), (8, 8, 0));
+    assert_eq!(shown_let_go(&rig), (60, MOST_LET_GO as u64, 60));
     // From the fourth job on (29 of the 32 in the loop), each job's two directories let go of two
-    // at the bound, and the
-    // sweep after it says so; the new job's two are said at the next sweep.
-    let said: Vec<String> = lines
-        .text()
-        .lines()
-        .filter(|line| line.contains("directories"))
-        .map(str::to_owned)
+    // at the bound, and the sweep after it says so; the new job's two are said at the next sweep.
+    let expected: Vec<String> = (1..=29)
+        .map(|sweep| line((0, 2, 0), 0, (8, 8, 2 * sweep)))
         .collect();
-    let line = "tierstore fs: the put directory let go of 0 directories the kernel holds and no \
-                request named for the stage TTL, and 2 at its bound of 8, since the last sweep: it \
-                holds 8";
-    assert_eq!(said, vec![line; 29]);
+    assert_eq!(said(&lines), expected);
 }
 
-/// Asserts that a directory let go of at the bound is `ESTALE` to a request by its number (what
-/// the kernel holds of it), as is a create in it; that a lookup of its path finds it again with the
-/// number it had, after which those requests are answered again; and that the lookup counted on
-/// it then is forgotten like any other.
+/// Asserts that a running job's directory, held by the kernel (the root of its bind mount) with no
+/// name in it, let go of at the bound as the least recently named and still let go of after a
+/// sweep past the stage TTL, is answered by its number as if it had never gone: its attributes, a
+/// create in it and the commit of the file. And that the record of the directories let go of
+/// forgets one 48 hours after it was let go of, after which a request by its number alone is
+/// `ESTALE` and a lookup of its path tells of it again under the number it had.
 #[test]
-fn a_directory_let_go_of_is_found_again_by_its_path_with_the_number_it_had() {
+fn a_running_jobs_directory_let_go_of_is_still_served_by_its_number() {
+    let (_guard, lines) = logs(Level::INFO);
+    let rig = SpaceRig::new("put-dirs-running-job");
+    locked(&rig.space.state).most_dirs = 4;
+    let space = &rig.space;
+    let job = walk(space, "cas/b/job");
+    let _ = walk(space, "cas/b/n1");
+    let n2 = walk(space, "cas/b/n2");
+    assert!(!told(space, job));
+    rig.rig.clock.advance(STAGE_TTL_MS);
+    space.sweep();
+    assert!(!told(space, job));
+    assert!(!told(space, n2));
+    let attr = space.getattr(job).unwrap();
+    assert!(attr.dir);
+    assert_eq!(attr.ino, job);
+    assert!(told(space, job));
+    commit(space, job, "out");
+    assert!(!space.lookup(job, "out").unwrap().unwrap().dir);
+    // 48 hours on, the name is gone and `job` is let go of again, and the record forgets `n1` and
+    // `n2`: `job` is still served by its number, `n2` is `ESTALE` by number and found by path.
+    rig.rig.clock.advance(LET_GO_KEPT);
+    space.sweep();
+    assert!(!told(space, job));
+    assert!(space.getattr(job).unwrap().dir);
+    assert_eq!(space.getattr(n2), Err(Errno::STALE));
+    let b = walk(space, "cas/b");
+    assert_eq!(
+        space.lookup(b, "n2").unwrap().map(|attr| attr.ino),
+        Some(n2)
+    );
+    assert_eq!(
+        said(&lines),
+        [line((2, 1, 0), 0, (4, 2, 3)), line((1, 0, 1), 2, (4, 2, 1))]
+    );
+}
+
+/// Asserts that a directory let go of at the bound is told of again as it was by a request by its
+/// number (a create in it works), letting go of another; that the lookups the kernel holds are
+/// kept, so the kernel's FORGET of them lets it go (and only then is it `ESTALE`); that a lookup of
+/// a path let go of tells of it again under the number it had and counts one more lookup; and that a
+/// FORGET of a directory while it is let go of is counted in the record, which then forgets it.
+#[test]
+fn a_directory_let_go_of_is_told_of_again_as_it_was_by_number_or_by_path() {
     let rig = SpaceRig::new("put-dirs-found-again");
     locked(&rig.space.state).most_dirs = 4;
     let space = &rig.space;
     let old = walk(space, "cas/b/old");
     let b = walk(space, "cas/b");
-    let _ = walk(space, "cas/b/one");
-    let _ = walk(space, "cas/b/two");
+    let one = walk(space, "cas/b/one");
+    let two = walk(space, "cas/b/two");
     assert_eq!(held(space), 4);
-    assert_eq!(space.getattr(old), Err(Errno::STALE));
-    assert_eq!(space.create(old, "x.part").map(|_| ()), Err(Errno::STALE));
-    assert_eq!(space.lookup(old, "x.part"), Err(Errno::STALE));
-    let again = space.lookup(b, "old").unwrap().unwrap();
-    assert_eq!(again.ino, old);
-    assert_eq!(again.ino, dir_ino("cas/b/old"));
+    assert!(!told(space, old));
     assert!(space.getattr(old).unwrap().dir);
+    assert!(!told(space, one));
     let (_, fh) = space.create(old, "x.part").unwrap();
     space.release(fh);
     assert_eq!(held(space), 4);
-    // `one` went for `old`, and `old` holds a file now; a forget of the one lookup counted since
-    // lets it go.
-    assert_eq!(space.getattr(dir_ino("cas/b/one")), Err(Errno::STALE));
     space.unlink(old, "x.part").unwrap();
     space.forget(old, 1);
     assert_eq!(space.getattr(old), Err(Errno::STALE));
-    assert_eq!(held(space), 3);
+    let again = space.lookup(b, "one").unwrap().unwrap();
+    assert_eq!(again.ino, one);
+    assert_eq!(again.ino, dir_ino("cas/b/one"));
+    space.forget(one, 1);
+    assert!(space.getattr(one).is_ok());
+    space.forget(one, 1);
+    assert_eq!(space.getattr(one), Err(Errno::STALE));
+    let _ = walk(space, "cas/b/three");
+    let _ = walk(space, "cas/b/four");
+    assert!(!told(space, two));
+    space.forget(two, 1);
+    assert_eq!(space.getattr(two), Err(Errno::STALE));
+    assert_eq!(locked(&space.state).let_go.gauge().held, 0);
+}
+
+/// Asserts that a directory taken back from the record when none of the table's may go is told of
+/// over the bound, rather than refused: the table and the record together stay within their two
+/// bounds.
+#[test]
+fn a_directory_taken_back_when_nothing_may_go_is_told_of_over_the_bound() {
+    let rig = SpaceRig::new("put-dirs-over");
+    locked(&rig.space.state).most_dirs = 3;
+    let space = &rig.space;
+    let a = walk(space, "cas/b/a");
+    let c = walk(space, "cas/b/c");
+    let (_, fh) = space.create(c, "f.part").unwrap();
+    space.release(fh);
+    assert!(!told(space, a));
+    assert!(space.getattr(a).unwrap().dir);
+    assert_eq!(held(space), 4);
+    assert!(told(space, c));
 }
 
 /// Asserts what the bound never lets go of: `cas` and `cas/b` (they lead to or are the prefix,
 /// however long unused), and a directory with a name of the store at or below it (a staged file,
 /// in it or in a directory below it); that when every directory is one of those, a lookup of a new
-/// one is not there (`ENOENT`) and a `mkdir` `EDQUOT`, each counted with the directories let go;
-/// and that a directory whose name is gone can go again.
+/// one is not there (`ENOENT`) and a `mkdir` `EDQUOT`, each counted; and that a directory whose name
+/// is gone can go again.
 #[test]
 fn the_bound_keeps_the_prefix_and_what_holds_a_name_and_refuses_when_nothing_can_go() {
     let rig = SpaceRig::new("put-dirs-kept");
@@ -169,19 +269,20 @@ fn the_bound_keeps_the_prefix_and_what_holds_a_name_and_refuses_when_nothing_can
     let new = walk(space, "cas/b/new");
     assert_eq!(held(space), 5);
     assert!(space.getattr(new).unwrap().dir);
-    assert_eq!(space.getattr(dir_ino("cas/b/deep")), Err(Errno::STALE));
+    assert!(!told(space, dir_ino("cas/b/deep")));
     assert!(space.getattr(deep).is_ok());
     assert!(space.getattr(job).is_ok());
     assert!(space.getattr(ino::PUT).is_ok());
     assert!(space.getattr(dir_ino("cas")).is_ok());
     space.release(open);
-    assert_eq!(shown(&rig), (5, 5, 3));
+    assert_eq!(shown(&rig), (5, 5, 2));
+    assert_eq!(shown_let_go(&rig), (1, MOST_LET_GO as u64, 1));
 }
 
 /// Asserts that a directory `mkdir` made is let go of at the bound only when its answer stays the
-/// same once let go: one in a directory that holds a file is kept (let go of, a lookup of it
-/// would be the name of a commit, not there), one in a directory that holds no file goes and is a
-/// directory again at its next lookup.
+/// same once let go: one in a directory that holds a file is kept, one in a directory that holds no
+/// file goes; and that the record keeps that `mkdir` made it, so its next lookup is a directory
+/// under the number it had even after the directory above it took a file.
 #[test]
 fn a_made_directory_goes_only_where_it_is_a_directory_without_being_made() {
     let rig = SpaceRig::new("put-dirs-made");
@@ -198,20 +299,23 @@ fn a_made_directory_goes_only_where_it_is_a_directory_without_being_made() {
     let _ = walk(space, "cas/b/n1");
     let _ = walk(space, "cas/b/n2");
     assert_eq!(held(space), 6);
-    assert_eq!(space.getattr(empty), Err(Errno::STALE));
-    assert_eq!(space.getattr(free), Err(Errno::STALE));
+    assert!(!told(space, empty));
+    assert!(!told(space, free));
+    assert!(told(space, sub));
     assert_eq!(space.lookup(job, "sub").unwrap().map(|a| a.ino), Some(sub));
     let empty = walk(space, "cas/b/empty");
+    commit(space, empty, "f");
     let again = space.lookup(empty, "free").unwrap().unwrap();
     assert!(again.dir);
     assert_eq!(again.ino, free);
+    assert_eq!(space.mkdir(empty, "free"), Err(Errno::EXIST));
 }
 
 /// Asserts that a sweep lets go of the directories no request named for the stage TTL, and of no
 /// other: not one named since, not one that holds a name, not `cas` or `cas/b`; that a request
 /// by number keeps a directory as a lookup does; that a held put directory does not sweep; and that
-/// the sweep says what it let go of, the node is shown the table going down, and a sweep that lets
-/// go of nothing says nothing.
+/// the sweep says what it let go of, the node is shown the table going down and the directories let
+/// go of, and a sweep that changes nothing says nothing.
 #[test]
 fn a_sweep_lets_go_of_the_directories_no_request_named_for_the_stage_ttl() {
     let (_guard, lines) = logs(Level::INFO);
@@ -236,25 +340,14 @@ fn a_sweep_lets_go_of_the_directories_no_request_named_for_the_stage_ttl() {
     space.hold(false);
     space.sweep();
     for dir in idle {
-        assert_eq!(space.getattr(dir), Err(Errno::STALE));
+        assert!(!told(space, dir));
     }
     for dir in [busy, below, asked, young, dir_ino("cas"), dir_ino("cas/b")] {
         assert!(space.getattr(dir).is_ok());
     }
-    assert_eq!(shown(&rig), (6, 65_536, 2));
+    assert_eq!(shown(&rig), (6, 65_536, 0));
+    assert_eq!(shown_let_go(&rig), (2, MOST_LET_GO as u64, 2));
     space.sweep();
     space.release(open);
-    let said: Vec<String> = lines
-        .text()
-        .lines()
-        .filter(|line| line.contains("directories"))
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(
-        said,
-        [
-            "tierstore fs: the put directory let go of 2 directories the kernel holds and no request \
-             named for the stage TTL, and 0 at its bound of 65536, since the last sweep: it holds 6"
-        ]
-    );
+    assert_eq!(said(&lines), [line((2, 0, 0), 0, (65_536, 6, 2))]);
 }
