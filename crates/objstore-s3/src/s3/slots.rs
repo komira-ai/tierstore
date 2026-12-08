@@ -1,0 +1,268 @@
+//! The connections of a store to each of its endpoints, bounded by construction: a fixed pool of
+//! [`S3Tuning::connections_per_endpoint`] for each endpoint, and a bounded queue of the requests
+//! that wait for one ([`S3Tuning::requests_waiting`]).
+//!
+//! The client speaks HTTP/1.1, one request on a connection at a time, and its pool (hyper's) has no
+//! bound of its own on the connections it opens to an address: it opens one for each request
+//! that finds none idle. So every request of the store takes a place of its endpoint before it is
+//! sent ([`Conn::failing_over_as`](super::Conn)), and holds it in its answer until the answer is
+//! dropped, body and all: the connection is in use exactly that long. So at most
+//! `connections_per_endpoint` connections to an endpoint carry a request at once, and the pool
+//! keeps at most as many idle (`pool_max_idle_per_host`), each closed after
+//! [`S3Tuning::pool_idle_timeout`] unused. A connection opened for a request that was then given
+//! one of those idle joins them only if there is room, and is closed if not. Sending again to the
+//! next endpoint takes a place of that endpoint, after the place of the failed send was let go.
+//!
+//! A request that finds every place of its endpoint taken waits for one, in a queue shared by the
+//! endpoints of the store (and of the stores that share its connections,
+//! [`S3Store::new_sharing`](super::S3Store::new_sharing)), of at most `requests_waiting`, and for
+//! at most the store's `request_timeout`. A request that finds the queue full, or that waited that
+//! long and got no place, is not sent: it fails with [`ObjectStoreError::Transport`] whose cause
+//! is a [`NoConnection`], and is counted ([`ConnectionCounts::queue_full`],
+//! [`ConnectionCounts::waited_out`]); the first of each, and each after it whose count is a power
+//! of two, is logged. A waiting request holds no descriptor, only its task. The wait's limit also
+//! ends the wait of a caller that holds the answers of an endpoint's every place and asks it for
+//! one more: it fails, as a request to a stalled store does, rather than waiting for ever.
+//!
+//! The health probes of endpoints set aside (`health.rs`) take no place: at most one runs for each
+//! endpoint aside, on a connection of its own.
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::ObjectStoreError;
+
+/// How many connections to one endpoint a store carries requests on at once, and keeps idle at
+/// most besides. A Mac whose upstream has six endpoints then holds at most 384 connections in use
+/// and 384 idle for each client, well under the 10,240 descriptors past which macOS starts no
+/// program, and a node still sends 64 requests at once to each endpoint. This is the default of
+/// [`S3Tuning::connections_per_endpoint`].
+///
+/// [`S3Tuning::connections_per_endpoint`]: super::S3Tuning::connections_per_endpoint
+pub const CONNECTIONS_PER_ENDPOINT: usize = 64;
+
+/// How many requests of a store wait for a connection at most, all endpoints together; one more
+/// is refused at once, as is one that waited the store's `request_timeout`. A waiting request holds a task and its request's headers, some KiB, so the
+/// queue holds some MiB at most. This is the default of [`S3Tuning::requests_waiting`].
+///
+/// [`S3Tuning::requests_waiting`]: super::S3Tuning::requests_waiting
+pub const REQUESTS_WAITING: usize = 4096;
+
+/// The cause of the [`ObjectStoreError::Transport`] of a request that got no connection, so was
+/// not sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NoConnection {
+    /// Every connection of its endpoint was in use, and the queue of the requests waiting for one
+    /// already held its bound,
+    /// [`S3Tuning::requests_waiting`](super::S3Tuning::requests_waiting).
+    QueueFull {
+        /// The bound of the queue.
+        waiting: usize,
+    },
+    /// It waited the store's `request_timeout` for a connection of its endpoint, and none came
+    /// free.
+    WaitedOut {
+        /// How long it waited.
+        waited: Duration,
+    },
+}
+
+impl fmt::Display for NoConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QueueFull { waiting } => write!(
+                f,
+                "not sent: {waiting} requests already wait for a connection to the store"
+            ),
+            Self::WaitedOut { waited } => write!(
+                f,
+                "not sent: no connection to the store came free in {waited:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NoConnection {}
+
+/// The places of the connections of a store, one pool for each endpoint, and the queue of the
+/// requests waiting for one. Cloned, it is the same pools: [`S3Store::connections`] and
+/// [`S3Store::new_sharing`] share them between stores of the same endpoints.
+///
+/// [`S3Store::connections`]: super::S3Store::connections
+/// [`S3Store::new_sharing`]: super::S3Store::new_sharing
+#[derive(Clone)]
+pub struct Connections {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    /// One pool of places for each endpoint, in the order of the store's endpoints.
+    endpoints: Vec<(String, Arc<Semaphore>)>,
+    per_endpoint: usize,
+    waiting: AtomicUsize,
+    most_waiting: usize,
+    queue_full: AtomicU64,
+    waited_out: AtomicU64,
+}
+
+impl fmt::Debug for Connections {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connections")
+            .field("counts", &self.counts())
+            .finish()
+    }
+}
+
+/// A place of an endpoint's pool, held in the answer of the request that took it
+/// ([`reqwest::Response::extensions_mut`]) until the answer is dropped.
+#[derive(Clone)]
+pub(super) struct Place {
+    /// Let go when the last clone of the place is dropped.
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+/// A request counted in the queue while it waits.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// What the connections of a store are doing now ([`S3Store::connection_counts`]).
+///
+/// [`S3Store::connection_counts`]: super::S3Store::connection_counts
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConnectionCounts {
+    /// The connections of an endpoint that carry a request at once at most (and the idle ones
+    /// kept at most besides): [`S3Tuning::connections_per_endpoint`](super::S3Tuning::connections_per_endpoint).
+    pub per_endpoint: usize,
+    /// Each endpoint as the store was given it, with the requests that hold one of its
+    /// connections now.
+    pub in_use: Vec<(String, usize)>,
+    /// The requests waiting for a connection now, all endpoints together.
+    pub waiting: usize,
+    /// The most requests that may wait: [`S3Tuning::requests_waiting`](super::S3Tuning::requests_waiting).
+    pub waiting_limit: usize,
+    /// The requests refused so far because the queue was full ([`NoConnection::QueueFull`]).
+    pub queue_full: u64,
+    /// The requests that waited the store's `request_timeout` so far and got no connection
+    /// ([`NoConnection::WaitedOut`]).
+    pub waited_out: u64,
+}
+
+impl Connections {
+    /// Pools of `per_endpoint` places (at least one) for each of `endpoints`, and a queue of
+    /// `most_waiting` requests.
+    pub(super) fn new(endpoints: Vec<String>, per_endpoint: usize, most_waiting: usize) -> Self {
+        let per_endpoint = per_endpoint.max(1);
+        let endpoints = endpoints
+            .into_iter()
+            .map(|endpoint| (endpoint, Arc::new(Semaphore::new(per_endpoint))))
+            .collect();
+        Self {
+            shared: Arc::new(Shared {
+                endpoints,
+                per_endpoint,
+                waiting: AtomicUsize::new(0),
+                most_waiting,
+                queue_full: AtomicU64::new(0),
+                waited_out: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// The endpoints the pools are for, in order.
+    pub(super) fn endpoints(&self) -> impl Iterator<Item = &str> {
+        self.shared.endpoints.iter().map(|(e, _)| e.as_str())
+    }
+
+    /// The connections of an endpoint that carry a request at once at most.
+    pub(super) fn per_endpoint(&self) -> usize {
+        self.shared.per_endpoint
+    }
+
+    /// A place of endpoint `index`: at once if one is free; else after a wait in the queue, if it
+    /// has room, of at most `wait` ([`NoConnection`] if it has none, or none came free).
+    pub(super) async fn take(
+        &self,
+        index: usize,
+        wait: Duration,
+    ) -> Result<Place, ObjectStoreError> {
+        let shared = &*self.shared;
+        let pool = Arc::clone(&shared.endpoints[index].1);
+        if let Ok(permit) = Arc::clone(&pool).try_acquire_owned() {
+            return Ok(Place {
+                _permit: Arc::new(permit),
+            });
+        }
+        let before = shared.waiting.fetch_add(1, Ordering::AcqRel);
+        let waiting = Waiting(&shared.waiting);
+        if before >= shared.most_waiting {
+            drop(waiting);
+            let full = NoConnection::QueueFull {
+                waiting: shared.most_waiting,
+            };
+            return Err(self.refuse(&shared.queue_full, full));
+        }
+        let waited = tokio::time::timeout(wait, pool.acquire_owned()).await;
+        drop(waiting);
+        match waited {
+            // The pools are never closed, so a wait that ends in time ends with a place.
+            Ok(permit) => Ok(Place {
+                _permit: Arc::new(
+                    permit.map_err(|closed| ObjectStoreError::Transport(Arc::new(closed)))?,
+                ),
+            }),
+            Err(_) => {
+                Err(self.refuse(&shared.waited_out, NoConnection::WaitedOut { waited: wait }))
+            }
+        }
+    }
+
+    /// Counts a request that got no connection in `count`, logs it if its count is 1 or a power
+    /// of two, and gives its error.
+    fn refuse(&self, count: &AtomicU64, why: NoConnection) -> ObjectStoreError {
+        let shared = &*self.shared;
+        let refused = count.fetch_add(1, Ordering::Relaxed) + 1;
+        if refused.is_power_of_two() {
+            tracing::warn!(
+                refused,
+                waiting = shared.most_waiting,
+                per_endpoint = shared.per_endpoint,
+                "a request got no connection to the store and is not sent: {why}"
+            );
+        }
+        ObjectStoreError::Transport(Arc::new(why))
+    }
+
+    /// What the connections are doing now.
+    pub(super) fn counts(&self) -> ConnectionCounts {
+        let shared = &*self.shared;
+        ConnectionCounts {
+            per_endpoint: shared.per_endpoint,
+            in_use: shared
+                .endpoints
+                .iter()
+                .map(|(endpoint, pool)| {
+                    let free = pool.available_permits();
+                    (endpoint.clone(), shared.per_endpoint.saturating_sub(free))
+                })
+                .collect(),
+            waiting: shared.waiting.load(Ordering::Acquire),
+            waiting_limit: shared.most_waiting,
+            queue_full: shared.queue_full.load(Ordering::Relaxed),
+            waited_out: shared.waited_out.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

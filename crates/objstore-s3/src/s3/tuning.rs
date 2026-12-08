@@ -1,10 +1,11 @@
 //! The settings of an [`S3Store`](super::S3Store) that no bucket decides: how long an idle
-//! connection is kept, how a read that failed in transport is sent again, and how a write is
+//! connection is kept, how many connections an endpoint has, how a read that failed in transport is sent again, and how a write is
 //! cut into requests.
 
 use std::time::Duration;
 
 use super::multipart::{PART_BYTES, SINGLE_PUT_MAX};
+use super::slots::{CONNECTIONS_PER_ENDPOINT, REQUESTS_WAITING};
 
 /// How many times a ranged read is sent again after its transport failed (not timed
 /// out by the store's caller or by a limit of the client): a connection the store, or the path to it,
@@ -72,6 +73,14 @@ pub struct S3Tuning {
     /// wrong length the PUT left (`cut_put.rs`). The look runs in a task of its own; the failed
     /// put gives its error at once (`cleanup.rs`).
     pub cut_put_look_after: Duration,
+    /// How many connections to one endpoint carry a request at once at most, and how many idle
+    /// ones are kept at most besides (`slots.rs`); 0 is taken as 1. A request that finds them all
+    /// in use waits for one. See [`CONNECTIONS_PER_ENDPOINT`](super::CONNECTIONS_PER_ENDPOINT).
+    pub connections_per_endpoint: usize,
+    /// How many requests of the store wait for a connection at most, all endpoints together; one
+    /// more fails at once, not sent ([`NoConnection`](super::NoConnection)). See
+    /// [`REQUESTS_WAITING`](super::REQUESTS_WAITING).
+    pub requests_waiting: usize,
 }
 
 impl Default for S3Tuning {
@@ -84,6 +93,8 @@ impl Default for S3Tuning {
             single_put_max: SINGLE_PUT_MAX,
             part_bytes: PART_BYTES,
             cut_put_look_after: CUT_PUT_LOOK_AFTER,
+            connections_per_endpoint: CONNECTIONS_PER_ENDPOINT,
+            requests_waiting: REQUESTS_WAITING,
         }
     }
 }
@@ -103,5 +114,12 @@ mod tests {
         assert_eq!(tuning.single_put_max, 5 << 30);
         assert_eq!(tuning.part_bytes, 16 << 20);
         assert_eq!(tuning.cut_put_look_after, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_connections_of_an_endpoint_are_64_and_the_queue_4096_by_default() {
+        let tuning = S3Tuning::default();
+        assert_eq!(tuning.connections_per_endpoint, 64);
+        assert_eq!(tuning.requests_waiting, 4096);
     }
 }

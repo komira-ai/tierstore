@@ -13,6 +13,7 @@ use tokio_rustls::TlsAcceptor;
 
 use super::super::endpoint::system_roots;
 use super::super::{S3Config, S3ConfigError, S3Store, S3Tuning};
+use super::conns::{Count, Counted};
 use super::escape::unescape;
 use super::{FakeS3, Request, State, serve};
 
@@ -133,7 +134,14 @@ impl FakeS3 {
         let addr = self.addr;
         let resolving =
             |client: reqwest::ClientBuilder| client.resolve(name, addr).resolve(&hosted, addr);
-        S3Store::build(config, S3Tuning::default(), &[], resolving, system_roots)
+        S3Store::build(
+            config,
+            S3Tuning::default(),
+            &[],
+            None,
+            resolving,
+            system_roots,
+        )
     }
 }
 
@@ -146,6 +154,7 @@ async fn connection(
     changed: Arc<Notify>,
     front: usize,
 ) -> Option<()> {
+    let _open = Counted::begin(&state, &changed, front, Count::Open);
     // A body written in pieces is not held back for the ACK of the piece before it.
     sock.set_nodelay(true).ok()?;
     match tls {
