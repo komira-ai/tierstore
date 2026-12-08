@@ -21,7 +21,10 @@
 //!   post-read recheck. A read whose cells are not all `present` (or changed while read) is
 //!   [`Handled::Parked`]: a task on the parker runtime waits ([`Tree::wait`]) and reads again
 //!   from the start, and its reply goes to the request's own device. An INTERRUPT ends the wait
-//!   (the session answered `EINTR`).
+//!   (the session answered `EINTR`). A READ answered `EIO`, at once or after its wait, is handed
+//!   with why to the mount's hook, if it has one: the node's mount says it on stderr
+//!   (`node_fs.rs`), where a parked READ waits for the fetch engine's answer within the bounds of
+//!   `InProcess::parker`; a tree mount has no hook and no bound.
 //! - The lost path (4.6): a wait answered `lost` marks the tree lost; every parked read of the
 //!   tree, whatever pack it waits on, is answered `EIO`, and from then on every READ, STATFS,
 //!   READDIR and READDIRPLUS is answered `EIO` until the mount is released (the tree dropped).
@@ -81,18 +84,41 @@ pub(in crate::server) struct TreeFs {
     opens_refused: AtomicU64,
 }
 
+/// What the READs of a session do with a READ answered `EIO`: called with the file's inode, the
+/// READ's offset and why. The node's mount says it on stderr (`Core::unreadable`); a tree mount
+/// does nothing with it.
+pub(in crate::server) type SayEio = Arc<dyn Fn(u64, u64, &str) + Send + Sync>;
+
 /// The READs of a session's trees: their replies go through the session's reply path, and a READ
 /// that waits for its cells is parked on the parker runtime until its wait ends, or, with a
 /// bound, at most that long, and then answered `EIO`. The node's mount reads the files of the
-/// trees served from the read path through it (`node_fs.rs`), with `fs.fetch_timeout` as the
-/// bound, as its other parked requests have; a tree mount has none.
-#[derive(Clone, Debug)]
+/// trees served from the read path through it (`node_fs.rs`), with a bound past the time the
+/// fetch engine keeps asking an unavailable store for the cells (`InProcess::parker`), so that it
+/// is the engine's answer that ends the wait; a tree mount has none. Every READ answered `EIO`, at
+/// once or after its wait, is handed to `say` with why, if there is one.
+#[derive(Clone)]
 pub(in crate::server) struct TreeReads {
     reply: Arc<ReplyPath>,
     parker: tokio::runtime::Handle,
-    bound: Option<std::time::Duration>,
+    bounds: Bounds,
+    say: Option<SayEio>,
     answered: Arc<AtomicU64>,
     parked: Arc<Parked>,
+    /// Set while [`TreeReads::drain`] runs.
+    draining: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+/// The bounds of a parked READ's wait: the longest from when it parked, and the longest from when
+/// a drain began (`TreeReads::drain`); none, no bound.
+pub(in crate::server) type Bounds = (Option<std::time::Duration>, Option<std::time::Duration>);
+
+impl std::fmt::Debug for TreeReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TreeReads")
+            .field("bounds", &self.bounds)
+            .field("answered", &self.answered)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The READs parked now, which a drain waits for.
@@ -129,41 +155,51 @@ impl Drop for ParkedGuard {
 
 impl TreeReads {
     /// The READs of a session whose replies go through `reply`, parked on `parker`, each waiting
-    /// at most `bound` if one is given.
+    /// within its `bounds`, and each answered `EIO` handed to `say`, if one is given.
     pub(in crate::server) fn new(
         reply: Arc<ReplyPath>,
         parker: tokio::runtime::Handle,
-        bound: Option<std::time::Duration>,
+        bounds: Bounds,
+        say: Option<SayEio>,
     ) -> Self {
         Self {
             reply,
             parker,
-            bound,
+            bounds,
+            say,
             answered: Arc::new(AtomicU64::new(0)),
             parked: Arc::new(Parked::default()),
+            draining: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
     }
 
-    /// READ of `arg` of the file `node` of `tree`, answered now or parked.
+    /// READ of `arg` of the file `node` of `tree` (inode `ino`), answered now or parked.
     pub(in crate::server) fn read(
         &self,
         tree: &Arc<Tree>,
-        node: NodeIndex,
+        (node, ino): (NodeIndex, u64),
         arg: ReadIn,
         replier: Replier,
     ) -> Handled {
         let cancel = replier.cancel_token();
         match read_once(tree, &self.reply, node, &arg, replier) {
             Next::Done => Handled::Done,
+            Next::Failed(why) => {
+                say(self.say.as_ref(), (ino, arg.offset), &why);
+                Handled::Done
+            }
             Next::Park(replier, wait) => {
                 let read = ParkedRead {
                     tree: Arc::clone(tree),
                     path: Arc::clone(&self.reply),
                     node,
+                    ino,
                     arg,
                     cancel,
                     answered: Arc::clone(&self.answered),
-                    bound: self.bound,
+                    bounds: self.bounds,
+                    draining: self.draining.subscribe(),
+                    say: self.say.clone(),
                     _parked: self.parked.enter(),
                 };
                 self.parker.spawn(parked(read, replier, wait));
@@ -177,8 +213,11 @@ impl TreeReads {
         self.answered.load(Ordering::Relaxed)
     }
 
-    /// Returns once no READ is parked: each is answered by its bound, if there is one.
+    /// Returns once no READ is parked: each is answered by its bound from when it parked, or by
+    /// its drain's bound from now, whichever is sooner, if it has one. A READ parked after this
+    /// returns waits by its first bound again.
     pub(in crate::server) fn drain(&self) {
+        self.draining.send_replace(true);
         let mut count = self
             .parked
             .count
@@ -191,6 +230,8 @@ impl TreeReads {
                 .wait(count)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        drop(count);
+        self.draining.send_replace(false);
     }
 }
 
@@ -238,12 +279,43 @@ impl<'p> Staged for Filling<'p> {
     }
 }
 
-/// The errno of a failed read.
-fn read_errno(failure: &ReadFailure) -> Errno {
+/// The errno of a failed read, and why for one answered `EIO`.
+fn read_errno(failure: &ReadFailure) -> (Errno, Option<String>) {
     match failure {
-        ReadFailure::NotFound => ENOENT,
-        ReadFailure::NotAFile => EISDIR,
-        ReadFailure::Bad { .. } | ReadFailure::Lost | ReadFailure::Broken(_) => Errno::EIO,
+        ReadFailure::NotFound => (ENOENT, None),
+        ReadFailure::NotAFile => (EISDIR, None),
+        ReadFailure::Bad { cell } => (Errno::EIO, Some(format!("its cell {cell} is bad"))),
+        ReadFailure::Lost => (Errno::EIO, Some(LOST.to_owned())),
+        ReadFailure::Broken(error) => (Errno::EIO, Some(broken(error))),
+    }
+}
+
+/// Why a READ of a tree that is lost is answered `EIO`.
+const LOST: &str = "the tree is lost";
+
+/// Why a READ whose bytes could not be staged for its reply is answered `EIO`.
+const UNSTAGED: &str = "its bytes could not be staged for the reply";
+
+/// Why a READ of a pack that cannot be read is answered `EIO`: `error`.
+fn broken(error: &impl std::fmt::Display) -> String {
+    format!("its pack cannot be read: {error}")
+}
+
+/// Why a parked READ whose wait was answered `waited` is answered `EIO`; none for
+/// [`Waited::Retry`], when it reads again.
+fn waited_why(waited: &Waited) -> Option<String> {
+    match waited {
+        Waited::Retry => None,
+        Waited::Eio { cell } => Some(format!("the fill of its cell {cell} failed")),
+        Waited::Lost => Some(LOST.to_owned()),
+        Waited::Broken(error) => Some(broken(error)),
+    }
+}
+
+/// Hands the READ at `offset` of the file `ino`, answered `EIO` for `why`, to `say`, if any.
+fn say(say: Option<&SayEio>, (ino, offset): (u64, u64), why: &str) {
+    if let Some(say) = say {
+        say(ino, offset, why);
     }
 }
 
@@ -260,6 +332,8 @@ fn answer(replier: Replier, result: Result<&[u8], Errno>) {
 enum Next {
     /// Answered.
     Done,
+    /// Answered `EIO`, for this reason.
+    Failed(String),
     /// Wait, then read again.
     Park(Replier, Wait),
 }
@@ -284,12 +358,13 @@ fn settle(step: ReadStep<Reply<'_>>) -> Next {
             Next::Done
         }
         ReadStep::Failed(reply, failure) => {
-            answer(reply.replier, Err(read_errno(&failure)));
-            Next::Done
+            let (errno, why) = read_errno(&failure);
+            answer(reply.replier, Err(errno));
+            why.map_or(Next::Done, Next::Failed)
         }
         ReadStep::FillFailed(failed) => {
             answer(failed.replier, Err(Errno::EIO));
-            Next::Done
+            Next::Failed(UNSTAGED.to_owned())
         }
         ReadStep::Park(reply, wait) => Next::Park(reply.replier, wait),
     }
@@ -300,48 +375,69 @@ struct ParkedRead {
     tree: Arc<Tree>,
     path: Arc<ReplyPath>,
     node: NodeIndex,
+    /// The file's inode, which a READ answered `EIO` is said with.
+    ino: u64,
     arg: ReadIn,
     cancel: CancelToken,
     answered: Arc<AtomicU64>,
-    /// The longest it waits, if it has a bound.
-    bound: Option<std::time::Duration>,
+    /// The longest it waits, if it has a bound, and the longest once a drain began.
+    bounds: Bounds,
+    /// Whether a drain of the reads has begun.
+    draining: tokio::sync::watch::Receiver<bool>,
+    say: Option<SayEio>,
     _parked: ParkedGuard,
 }
 
 /// A parked READ: waits, reads again, until it is answered, interrupted, the tree is lost or its
-/// bound (if it has one) passes, when it is answered `EIO`.
+/// bound (if it has one) passes, when it is answered `EIO`; every `EIO` is handed to `say` with
+/// why.
 async fn parked(read: ParkedRead, mut replier: Replier, mut wait: Wait) {
     let ParkedRead {
         tree,
         path,
         node,
+        ino,
         arg,
         cancel,
         answered,
-        bound,
+        bounds,
+        mut draining,
+        say: said,
         _parked,
     } = read;
-    let deadline = async move {
-        match bound {
-            Some(bound) => tokio::time::sleep(bound).await,
-            None => std::future::pending::<()>().await,
-        }
-    };
-    tokio::pin!(deadline);
+    let at = (ino, arg.offset);
+    let mut end = End::of(bounds.0);
+    let mut drained = false;
     loop {
-        let waited = tokio::select! {
-            waited = tree.wait(&wait) => waited,
-            // The session answered the INTERRUPT with `EINTR`; the replier writes nothing more.
-            () = cancel.cancelled() => return,
-            // The bound passed: the READ is answered as a fill that failed.
-            () = &mut deadline => {
-                answer(replier, Err(Errno::EIO));
-                answered.fetch_add(1, Ordering::Relaxed);
-                return;
+        let waited = {
+            let waiting = tree.wait(&wait);
+            tokio::pin!(waiting);
+            loop {
+                tokio::select! {
+                    waited = &mut waiting => break waited,
+                    // The session answered the INTERRUPT with `EINTR`; the replier writes nothing
+                    // more.
+                    () = cancel.cancelled() => return,
+                    // The end passed: the READ is answered as a fill that failed.
+                    () = until(end.at) => {
+                        answer(replier, Err(Errno::EIO));
+                        say(said.as_ref(), at, &end.why());
+                        answered.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    // A drain began, before the READ parked or since (or the reads went): the READ
+                    // waits at most the drain's bound more.
+                    () = async { drop(draining.wait_for(|draining| *draining).await) },
+                        if !drained => {
+                        drained = true;
+                        end.drain(bounds.1);
+                    }
+                }
             }
         };
-        if waited != Waited::Retry {
+        if let Some(why) = waited_why(&waited) {
             answer(replier, Err(Errno::EIO));
+            say(said.as_ref(), at, &why);
             answered.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -350,11 +446,66 @@ async fn parked(read: ParkedRead, mut replier: Replier, mut wait: Wait) {
                 answered.fetch_add(1, Ordering::Relaxed);
                 return;
             }
+            Next::Failed(why) => {
+                say(said.as_ref(), at, &why);
+                answered.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             Next::Park(back, again) => {
                 replier = back;
                 wait = again;
             }
         }
+    }
+}
+
+/// Resolves at `at`; never, with none.
+async fn until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// When a parked READ is answered `EIO` if its wait has not ended, and why: its bound after it
+/// parked, or the drain's bound after a drain began, whichever is sooner; never, with neither.
+struct End {
+    at: Option<tokio::time::Instant>,
+    /// The bound that set `at`, and whether it is the drain's.
+    by: (std::time::Duration, bool),
+}
+
+impl End {
+    /// The end of a READ parked now with `bound`, if it has one.
+    fn of(bound: Option<std::time::Duration>) -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            at: bound.map(|bound| now + bound),
+            by: (bound.unwrap_or_default(), false),
+        }
+    }
+
+    /// A drain began now: the end is `bound` from now, if there is one and it is sooner.
+    fn drain(&mut self, bound: Option<std::time::Duration>) {
+        let Some(bound) = bound else {
+            return;
+        };
+        let at = tokio::time::Instant::now() + bound;
+        if self.at.is_none_or(|end| at < end) {
+            self.at = Some(at);
+            self.by = (bound, true);
+        }
+    }
+
+    /// Why a READ is answered `EIO` at the end.
+    fn why(&self) -> String {
+        let (bound, drain) = self.by;
+        let of_drain = if drain {
+            " of the drain of the reads"
+        } else {
+            ""
+        };
+        format!("the fetch of its cells did not answer within {bound:?}{of_drain}")
     }
 }
 
@@ -370,10 +521,24 @@ impl TreeFs {
     ) -> Self {
         Self {
             tree,
-            reads: TreeReads::new(reply, parker, None),
+            reads: TreeReads::new(reply, parker, (None, None), None),
             owner,
             opens_refused: AtomicU64::new(0),
         }
+    }
+
+    /// Makes this mount's parked READs wait within `bounds` (none: no bound) and hand every READ
+    /// answered `EIO` to `say`, as the node's mount reads the trees served from the read path.
+    #[cfg(test)]
+    pub(in crate::server) fn say_into(&mut self, bounds: Bounds, say: SayEio) {
+        self.reads.bounds = bounds;
+        self.reads.say = Some(say);
+    }
+
+    /// [`TreeReads::drain`] of this mount's READs.
+    #[cfg(test)]
+    pub(in crate::server) fn drain(&self) {
+        self.reads.drain();
     }
 
     /// The counts of the mount's answers.
@@ -535,7 +700,7 @@ impl TreeFs {
             answer(replier, Err(ENOENT));
             return Handled::Done;
         };
-        self.reads.read(&self.tree, node, arg, replier)
+        self.reads.read(&self.tree, (node, nodeid), arg, replier)
     }
 }
 

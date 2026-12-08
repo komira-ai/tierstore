@@ -101,6 +101,13 @@ use crate::server::local_cache::served::{ServedParts, ServedTrees};
 use crate::server::local_cache::{CacheConfig, Disk, LocalCache, percent_of};
 use crate::server::provider::check::CheckObjects;
 
+/// The configuration the read path's fetch engine is built with: the engine's defaults. Its
+/// `unavailable_wait` is how long a fill keeps asking a store that does not answer before its
+/// cells fail, which a READ of a served tree waits past (`InProcess::parker`).
+pub(crate) fn engine_config() -> EngineConfig {
+    EngineConfig::default()
+}
+
 /// The holder whose hold keeps an entry while the S3 front reads it.
 pub(crate) const FRONT: HolderId = HolderId(1);
 
@@ -409,7 +416,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
             // The engine's dirty bytes and writeback stalls count into the node cache's families.
             cache_metrics: Some(cache.clone()),
         },
-        EngineConfig::default(),
+        engine_config(),
         &tokio::runtime::Handle::current(),
     ));
     let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });

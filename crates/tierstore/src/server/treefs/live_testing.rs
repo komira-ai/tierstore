@@ -130,6 +130,11 @@ impl Live {
             .expect("a placement")
     }
 
+    /// How long the core waits for an answer: its `fs.fetch_timeout`.
+    pub(in crate::server) fn fetch_timeout(&self) -> Duration {
+        self.fetch_timeout
+    }
+
     /// Runs `work` on the core, on a thread of its own: the core's requests block on the tasks of
     /// the cache that this runtime runs.
     pub(in crate::server) async fn on_core<T: Send + 'static>(
