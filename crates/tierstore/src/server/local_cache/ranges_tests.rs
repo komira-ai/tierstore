@@ -329,7 +329,11 @@ async fn cells_whose_sync_fails_are_not_held() {
     })
     .await;
     assert_eq!(front.cache.extents_held(), (1, len), "only the teed range");
-    assert_eq!(front.cache.held(), (0, 0));
+    assert_eq!(
+        front.cache.held(),
+        (len, 0),
+        "its bytes, and no whole object"
+    );
 }
 
 // Catches: a range of an object over `whole_fill_limit` that keeps nothing, so that the same range
