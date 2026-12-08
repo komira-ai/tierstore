@@ -94,6 +94,45 @@ async fn a_free_space_floor_evicts_below_the_budget() {
     assert_eq!(counters.evictions(Evicted::Budget), 0);
 }
 
+/// Asserts that a fill refused for the free-space floor alone has the next pass free its room past
+/// the floor, so that the fill asked for again is kept. With a floor of a hundred and a hundred
+/// bytes free (the floor exactly, as another writer of the file system leaves it), a pass frees
+/// nothing; an object of forty asked for is served and not kept; the pass after it frees forty
+/// bytes, counted as the floor's; with those bytes free (the fake file system is told), the object
+/// is kept; and the pass after that, with nothing refused since, frees nothing. A pass that frees
+/// only back to the floor frees nothing here, and every fill is refused for as long as the other
+/// writer keeps the file system at its floor.
+#[tokio::test]
+async fn a_fill_refused_for_the_floor_has_the_next_pass_free_its_room() {
+    let rig = filled("tscache-evict-floor-room", 10, 4, 40).await;
+    rig.put("cas/b/wanted", &pattern(40)).await;
+    rig.disk.set_space(1000, 100);
+    assert_eq!(rig.cache.evict(), Pass::default());
+    assert_eq!(rig.get("cas/b/wanted").await.unwrap(), pattern(40));
+    assert!(!rig.has_file("cas/b/wanted"));
+    assert_eq!(rig.cache.held(), (160, 4));
+
+    let pass = rig.cache.evict();
+    assert_eq!(
+        pass,
+        Pass {
+            evicted: 1,
+            freed: 40,
+            pinned: 0,
+            pin_skips: 0
+        }
+    );
+    let counters = rig.cache.counters();
+    assert_eq!(counters.evictions(Evicted::Floor), 1);
+    assert_eq!(counters.evictions(Evicted::Budget), 0);
+
+    rig.disk.set_space(1000, 140);
+    assert_eq!(rig.get("cas/b/wanted").await.unwrap(), pattern(40));
+    assert!(rig.has_file("cas/b/wanted"));
+    assert_eq!(rig.cache.held(), (160, 4));
+    assert_eq!(rig.cache.evict(), Pass::default());
+}
+
 /// Asserts that when both are due the first bytes freed are the budget's and the rest the
 /// floor's: with 800 bytes held, 300 over the low water mark, and 500 due for the floor, five
 /// objects go, three counted for the budget and two for the floor.

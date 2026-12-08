@@ -60,7 +60,8 @@ impl Inner {
 
     /// One pass: removes the least recently used objects until the cache is down to its low water
     /// mark, if it is above its high water mark, and until the free space is back at the floor, if
-    /// it is below it, and until the objects are down to the low water mark of their bound
+    /// it is below it, with room past it for the largest fill refused for the floor since the last
+    /// pass (`reserve`), and until the objects are down to the low water mark of their bound
     /// (`index_bounds`), if they are above its high water mark. It works out what is due first and
     /// takes no name when nothing is; otherwise it takes the oldest in batches of `EVICT_BATCH`.
     /// Does nothing if a pass is running, or if the cache is read-only.
@@ -87,7 +88,12 @@ impl Inner {
         let objects_need = bounds.objects_need(objects, config.high_water, config.low_water);
         let nothing = Space { total: 0, free: 0 };
         let space = self.disk.space(&config.path).unwrap_or(nothing);
-        let floor_need = percent_of(space.total, config.free_floor).saturating_sub(space.free);
+        // The floor, and past it the room of the largest fill refused for it since the last pass:
+        // a pass that freed only back to the floor would leave every fill refused while another
+        // writer of the file system keeps it there.
+        let wanted = self.floor_wanted.swap(0, Ordering::SeqCst);
+        let floor = percent_of(space.total, config.free_floor).saturating_add(wanted);
+        let floor_need = floor.saturating_sub(space.free);
         let need = budget_need.max(floor_need);
         let mut pass = Pass::default();
         // The names are taken only when something is due, a batch at a time, the oldest first.
