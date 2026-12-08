@@ -225,6 +225,50 @@ async fn a_served_read_that_waits_counts_before_prepare_and_is_eio_once_the_tree
     assert_eq!(replies[0].0, EIO);
 }
 
+/// The inode and the offset of a `FUSE_NOTIFY_INVAL_INODE` a [`Recorder`] took: its code (2,
+/// where a reply has its error) and its body.
+fn dropped((code, body): &(i32, Vec<u8>)) -> (i32, u64, i64) {
+    let ino = u64::from_le_bytes(body[..8].try_into().unwrap());
+    let off = i64::from_le_bytes(body[8..16].try_into().unwrap());
+    (*code, ino, off)
+}
+
+/// Asserts that a served READ the fetch engine answers `EIO` (a bad cell) is answered `EIO` with
+/// no bytes, never with the bytes before the cell, and that the kernel is told to drop what it
+/// keeps of the file: its attributes at the open, the first of the file in the process, and its
+/// pages and attributes once the READ failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_read_of_a_bad_cell_is_eio_and_has_the_kernel_drop_the_file() {
+    let (live, served, session) = served("nodefs-served-bad-cell").await;
+    let notified = Arc::new(Recorder::default());
+    let device: Arc<dyn ReplyDevice> = notified.clone();
+    live.core.pages().notify_through(device).unwrap();
+    let pack = session.tree().unwrap().image().packs()[0].id.clone();
+    served.engine.park(pack.clone());
+    let core = Arc::clone(&live.core);
+    let front = Arc::new(live.on_core(move |_| Front::over(&core)).await);
+    let core = Arc::clone(&live.core);
+    let reading = Arc::clone(&front);
+    let tool = live
+        .on_core(move |_| {
+            let tool = walk(&core, &["jobs", "bin", "tool"]);
+            let fh = reading.open(tool);
+            assert_eq!(reading.read(2, tool, fh, 4096), Handled::Parked);
+            tool
+        })
+        .await;
+    until(|| served.engine.parked(&pack) == 1);
+    served.engine.complete(&pack, WaitOutcome::Eio { cell: 0 });
+    let draining = Arc::clone(&front);
+    tokio::task::spawn_blocking(move || draining.fs.drain())
+        .await
+        .unwrap();
+    assert_eq!(front.device.take(), [(EIO, vec![])]);
+    live.core.pages().settled();
+    let told: Vec<_> = notified.take().iter().map(dropped).collect();
+    assert_eq!(told, [(2, tool, -1), (2, tool, 0)]);
+}
+
 /// Asserts that the node's mount does not read a file of a tree whose session reads in this
 /// process (the NFS front's): the open names the session, and the READ is answered `EIO` by the
 /// core, as any READ of a served file that does not go through a session of the mount protocol.

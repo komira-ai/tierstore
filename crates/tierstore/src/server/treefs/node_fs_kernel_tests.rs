@@ -336,6 +336,38 @@ fn a_file_whose_fill_fails_is_an_io_error_until_the_blob_can_be_had() {
     });
 }
 
+/// Asserts, through a real mount, that a file whose cache file ends before its size reads as
+/// `EIO`, never as the bytes the file has followed by zeros, and keeps its whole size; and that
+/// once the cache file holds the blob again a new open of it reads it whole, with nothing kept of
+/// the failure: the kernel was told to drop the file, and its next open keeps no page.
+#[test]
+fn a_file_read_short_is_eio_and_reads_whole_once_its_bytes_are_back() {
+    with_fuse(|| {
+        let whole = |content: &[u8]| crate::server::treefs::testing::Node::File {
+            content: content.to_vec(),
+            exec: false,
+            packed: false,
+        };
+        let content = [b'x'; 9000];
+        let m = mounted(
+            "tfs-fuse-short",
+            Built::of(vec![("one", whole(&content)), ("two", whole(b"two bytes"))]),
+        );
+        let path = crate::server::local_cache::blob_path(&m.rig.cache, &sha(&content));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let cache_file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        cache_file.set_len(5000).unwrap();
+        for _ in 0..2 {
+            let short = std::fs::read(m.at("one")).unwrap_err();
+            assert_eq!(errno_of(&short), rustix::io::Errno::IO.raw_os_error());
+            assert_eq!(std::fs::metadata(m.at("one")).unwrap().len(), 9000);
+        }
+        assert_eq!(std::fs::read(m.at("two")).unwrap(), b"two bytes");
+        std::os::unix::fs::FileExt::write_all_at(&cache_file, &content, 0).unwrap();
+        assert_eq!(std::fs::read(m.at("one")).unwrap(), content);
+    });
+}
+
 /// Asserts that a name that is not text is not there.
 #[test]
 fn a_name_that_is_not_text_is_not_there() {

@@ -67,6 +67,16 @@ pub(super) fn init_config() -> InitConfig {
     InitConfig::put()
 }
 
+/// Has `core` tell the kernel through a copy of `device` to drop what it keeps of a file this
+/// process does not vouch for (`pages.rs`).
+///
+/// # Errors
+/// What the system said when the descriptor cannot be copied or the thread started.
+fn notify_through(core: &Core, device: &OwnedFd) -> io::Result<()> {
+    let notifier = DevFd::from_fd(device.try_clone()?);
+    core.pages().notify_through(Arc::new(notifier))
+}
+
 /// An error of `tsfuse` as the system error the process reports.
 fn system(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::other(error)
@@ -226,6 +236,7 @@ impl Serving {
         saved: &[Saved],
     ) -> io::Result<Self> {
         adopt_backing(core, settings, &outcome, Some(saved));
+        notify_through(core, &device)?;
         Ok(Self {
             readers: None,
             fs: Arc::new(
@@ -247,6 +258,7 @@ impl Serving {
         (device, negotiated): (OwnedFd, Negotiated),
         (mount, resend_failed): (Option<Mount>, bool),
     ) -> io::Result<Self> {
+        notify_through(core, &device)?;
         let fs = NodeFs::new(Arc::clone(core), fetchers)?
             .reading_trees(ReplyConfig::for_session(&negotiated, fetchers.get()))?;
         let fs = Arc::new(fs);
