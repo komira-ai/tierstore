@@ -26,7 +26,7 @@ fn calls(list: &[(Op, &str)]) -> Vec<(Op, String)> {
 
 /// The leader `r1` evicts `key` from the rig's hot tier, its lease taken and its cold copy old
 /// enough at once.
-async fn evict(rig: &Rig, key: &str) -> Evicted {
+pub(super) async fn evict(rig: &Rig, key: &str) -> Evicted {
     let mut base = ReconcilerConfig::new("r1", 1 << 20, rig.hot_mem.clock());
     base.mono = rig.mono.clone();
     base.lease_ttl = Duration::from_secs(3600);
