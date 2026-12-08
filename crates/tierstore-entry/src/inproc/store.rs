@@ -42,6 +42,7 @@ use tierstore_journal::{BootId, DirFiles, EntryFiles, FileKind};
 use super::closed::{self, Closed};
 #[cfg(test)]
 use super::fold_hooks::{FoldHooks, Step};
+use super::holes::REMOVAL_ORDER;
 use super::{InProcEntry, lock};
 use crate::layout::{StoreError, entry_dir, packs_dir, region_end, unlink};
 
@@ -587,7 +588,7 @@ impl EntryStore for InProcStore {
             pack: pack.clone(),
         };
         entry.retire();
-        for file in FileKind::ALL {
+        for file in REMOVAL_ORDER {
             if let Err(source) = unlink(&entry.path(file)) {
                 lock(&self.entries).open.insert(pack.clone(), entry);
                 return Err(EntryError::Io {

@@ -732,4 +732,22 @@ impl<F: EntryFiles> EntryJournal<F> {
     pub fn retire(&self) {
         lock(&self.log).retired = true;
     }
+
+    /// Of `cells`, those committed in this boot (`present` at the open) whose bytes the entry
+    /// found are not on the disk (a hole of its data file, which reads as zeros): from now on they
+    /// are cells to recheck, as a cell of another boot is, and the next fold writes them so. Each
+    /// of `cells` that was trusted, in order; the entry starts those `recheck`. Called once, after
+    /// [`EntryJournal::open`] and before the entry is used.
+    pub fn distrust(&self, cells: &[u32]) -> Vec<u32> {
+        let mut log = lock(&self.log);
+        let mut moved = Vec::new();
+        for &c in cells {
+            if log.trusted.contains(c) {
+                log.trusted.remove(c);
+                log.untrusted.insert(c);
+                moved.push(c);
+            }
+        }
+        moved
+    }
 }

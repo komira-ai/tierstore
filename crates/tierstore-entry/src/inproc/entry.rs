@@ -24,6 +24,7 @@ use tierstore_journal::{
 };
 
 use super::cells::Cells;
+use super::holes::{cells_in, holes};
 use super::{SEQ, lock};
 
 /// A holder's region of this entry and the counters it lives in.
@@ -138,7 +139,10 @@ impl InProcEntry {
     /// it), locks it, gives it the pack's size if it has another (a power loss can lose an
     /// `ftruncate` that was never synced), syncs the directory when it created the file, then
     /// replays the snapshot and journal ([`EntryJournal::open`]). Cells committed in this boot
-    /// come back `present` (and durable), cells of another boot `recheck`, every other `absent`.
+    /// come back `present` (and durable), cells of another boot `recheck`, every other `absent`;
+    /// a cell committed in this boot over a hole of the data file comes back `recheck` too. A
+    /// data file the open made, or one of another size, has its journal and snapshot removed
+    /// first: they name the cells of the file before it.
     ///
     /// Nothing is changed on disk unless the lock is won: a data file another process (or another
     /// store in this one: `flock` is per open file) has locked is [`EntryError::Io`] with the op
@@ -169,11 +173,12 @@ impl InProcEntry {
             .metadata()
             .map_err(io_err(pack, "stat data file"))?
             .len();
-        if len != spec.size {
-            // A data file not of the entry's size is new (another process's sweep removed the one
-            // before between its unlinks, or it was never sized) or was cut short: the journal and
-            // snapshot beside it name cells of another file, which would be read from its hole.
-            // Made durable before the file is sized: a sized file is never left beside them.
+        if created || len != spec.size {
+            // A data file this open made, or one not of the entry's size, is new (another
+            // process's sweep removed the one before between its unlinks, or it was never sized)
+            // or was cut short: the journal and snapshot beside it name cells of another file,
+            // which would be read from its hole. Made durable before the file is sized: a sized
+            // file is never left beside them.
             remove_journal_state(&files)
                 .and_then(|()| files.sync_dir())
                 .map_err(io_err(
@@ -189,7 +194,17 @@ impl InProcEntry {
                 .sync_dir()
                 .map_err(io_err(pack, "fsync entry directory"))?;
         }
-        let (journal, recovery) = EntryJournal::open(files.clone(), spec, boot)?;
+        let (journal, mut recovery) = EntryJournal::open(files.clone(), spec, boot)?;
+        if recovery.count(CellState::Present) > 0 {
+            // A cell committed in this boot over a hole of the data file (a data file made again
+            // beside the journal state of the one before) reads as zeros: it is re-hashed before
+            // it is served, never trusted.
+            let found = holes(files.data(), spec.size)
+                .map_err(io_err(pack, "find the holes of the data file"))?;
+            for cell in journal.distrust(&cells_in(&found)) {
+                recovery.cells[cell as usize] = CellByte::new(CellState::Recheck, false);
+            }
+        }
         let groups = layout.group_count();
         let cells =
             Cells::new(layout, &recovery.cells).map_err(io_err(pack, "create state memfd"))?;
