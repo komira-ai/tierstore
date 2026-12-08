@@ -279,8 +279,19 @@ fn answer_open(
             let keep = core.pages().keeps(node);
             if !keep {
                 core.pages().drop_attrs(node);
+                // Vouched for before the answer is written: once the kernel has it, the opener can
+                // read, close and open the file again before this thread goes on, and that open is
+                // to keep the pages this one has the kernel drop.
+                core.pages().vouch(node);
             }
             let open_flags = if keep { fopen::KEEP_CACHE } else { 0 };
+            // What the answer says, as the kernel reads it.
+            #[cfg(test)]
+            super::locked(&core.answered).push(super::testing::Answered::Open {
+                ino: node,
+                fh,
+                keep: open_flags & fopen::KEEP_CACHE != 0,
+            });
             let out = OpenOut {
                 fh,
                 open_flags,
@@ -288,8 +299,10 @@ fn answer_open(
             };
             if !send(replier, Ok(out.as_bytes())) {
                 core.release(fh);
-            } else if !keep {
-                core.pages().vouch(node);
+                if !keep {
+                    // The kernel did not take the answer, so it dropped nothing.
+                    core.pages().unvouch(node);
+                }
             }
             return true;
         }
