@@ -78,7 +78,7 @@ path = "${work}/cold"
 
 # The keys the cache keeps: the dataset's.
 [[policy]]
-prefix = "event/"
+prefix = "events/"
 cache  = true
 ```
 
