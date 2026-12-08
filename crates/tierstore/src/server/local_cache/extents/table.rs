@@ -241,10 +241,9 @@ impl Index {
     /// it, see `Index::insert_from`).
     pub(in crate::server::local_cache) fn extent_take(&mut self, hex: &str) -> Option<Partial> {
         let entry = self.partials.entries.remove(hex)?;
-        // An entry moved into `obj/` is the same file: what was checked of it holds.
-        if self.get(hex).is_none() {
-            self.span_checks.forget(hex);
-        }
+        // The whole object kept in its place, if any, is another file but for a promotion,
+        // which carries the record over itself (`Inner::move_whole`).
+        self.span_checks.forget(hex);
         self.partials.order.remove(&entry.used);
         self.partials.bytes -= entry.map.bytes();
         self.touched.remove(hex);

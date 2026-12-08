@@ -310,3 +310,21 @@ async fn a_span_past_the_end_of_its_file_is_a_mismatch() {
     assert_eq!(check(&again, &pack, 2).await, Err(SpanError::Mismatch));
     assert_eq!(again.extents_held(), (0, 0));
 }
+
+/// Asserts that a whole object kept in place of an entry by extents (a whole read of the pack,
+/// fetched apart from the entry's file) does not inherit what was checked of the entry: its span
+/// is not given to an open that takes no wait, and its first check hashes it from the disk.
+#[tokio::test]
+async fn a_whole_object_kept_over_an_entry_is_checked_again() {
+    let rig = Rig::new("tsspan-kept-over");
+    let pack = pack_in(&rig).await;
+    fill(&rig.cache, &pack, 1).await;
+    let (_, offset, len) = pack.blobs[1];
+    assert!(rig.cache.checked_span(&pack.key, offset, len).is_some());
+    assert_eq!(rig.get(&pack.key).await.unwrap(), pack.bytes());
+    assert!(rig.has_file(&pack.key), "whole in obj/");
+    assert_eq!(rig.cache.extents_held(), (0, 0));
+    assert_eq!(rig.cache.checked_span(&pack.key, offset, len), None);
+    assert!(check(&rig.cache, &pack, 1).await.unwrap().is_some());
+    assert_eq!(checks(&rig.cache), (1, len, 0));
+}

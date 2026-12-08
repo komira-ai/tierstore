@@ -5,8 +5,10 @@
 //! fill itself is hashed once before its first read.
 //!
 //! The record of a name is forgotten whenever its entry is removed or replaced (by the index,
-//! see `Index::detach` and `Index::extent_take`): the ranges of the entry made after it are
-//! checked again. A check that ran without the lock of the index notes its range only if the
+//! see `Index::detach` and `Index::extent_take`), and also when an entry by extents gives way to
+//! a whole object fetched or kept apart from it: the ranges of the file in its place are checked
+//! again. Only the promotion of an entry, whose file is linked into `obj/` as it is, carries the
+//! record over. A check that ran without the lock of the index notes its range only if the
 //! record it started from is still the name's (its token).
 
 use std::collections::HashMap;
@@ -15,7 +17,7 @@ use super::extents::map::ExtentMap;
 
 /// The checked ranges of one name, and the token of the record.
 #[derive(Debug, Default)]
-struct Checked {
+pub(super) struct Checked {
     token: u64,
     ranges: ExtentMap,
 }
@@ -68,6 +70,19 @@ impl SpanChecks {
     /// Forgets what was checked of `hex`: its entry is gone or is another.
     pub(super) fn forget(&mut self, hex: &str) {
         let _ = self.by_name.remove(hex);
+    }
+
+    /// Takes the record of `hex` out, to be put back by [`restore`](Self::restore) once the
+    /// entry has moved to a name that holds the same file.
+    pub(super) fn take(&mut self, hex: &str) -> Option<Checked> {
+        self.by_name.remove(hex)
+    }
+
+    /// Puts back the record `checked` took of `hex`, token and all.
+    pub(super) fn restore(&mut self, hex: &str, checked: Option<Checked>) {
+        if let Some(checked) = checked {
+            let _ = self.by_name.insert(hex.to_owned(), checked);
+        }
     }
 
     /// The number of names with a record.

@@ -730,14 +730,16 @@ impl Inner {
         match published {
             Ok(Published::New) if same => {
                 index.insert_from(hex, kept, Some(self.clock.now()), Origin::Object);
+                // The file of `obj/` is the entry's own, linked: what was checked of it holds.
+                let checked = index.span_checks.take(hex);
                 let _ = index.extent_take(hex);
+                index.span_checks.restore(hex, checked);
                 files::remove(&self.config.path, hex);
                 bump(&self.extents.counters.promotions);
             }
             Ok(Published::New) => self.remove_linked(hex),
             Ok(Published::Existed) if same => {
-                // The file of `obj/` is not the one that was checked.
-                index.span_checks.forget(hex);
+                // The file of `obj/` is not the one that was checked: `extent_take` forgets it.
                 let _ = index.extent_take(hex);
                 files::remove(&self.config.path, hex);
             }
