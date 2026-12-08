@@ -35,19 +35,19 @@ pub struct Runner<'a> {
 }
 
 impl<'a> Runner<'a> {
-    /// The runner of the commands of an example, with `tmp` as their `TMPDIR`. `path` is the
-    /// `PATH` of the commands ([`command_path`]), and the example's `[env]`.
+    /// The runner of the commands of an example whose `[env]` is `env`, with `path` as their
+    /// `PATH` ([`command_path`]) and `tmp` as their `TMPDIR`.
     ///
     /// # Errors
-    /// A value of the `[env]` names an unknown value of the run.
+    /// A value of `env` names an unknown value of the run.
     pub fn new(
         work: &'a Path,
         tmp: &Path,
         example: &'a Path,
         vars: &'a BTreeMap<String, String>,
-        path: (OsString, &BTreeMap<String, String>),
+        path: OsString,
+        env: &BTreeMap<String, String>,
     ) -> Result<Self, Error> {
-        let (path, env) = path;
         let mut base = BTreeMap::new();
         base.insert("PATH".to_owned(), path);
         base.insert("HOME".to_owned(), work.join("home").into_os_string());

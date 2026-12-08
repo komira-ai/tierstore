@@ -20,8 +20,8 @@
 //!
 //! In `tierstore.toml` and in the commands and environment of `example.toml`, `${name}` is a
 //! value of the run ([`spec::expand`]): `${work}` (the work directory, absolute), `${example}`
-//! (the example's directory, absolute), `${client_dir}` (the directory the search path finds the
-//! client's program in, [`steps::program_dir`]; not in `tierstore.toml`), `${endpoint}`
+//! (the example's directory, absolute), `${client_dir}` (the directory the commands' `PATH` finds
+//! the client's program in, [`steps::program_dir`]; not in `tierstore.toml`), `${endpoint}`
 //! (`http://127.0.0.1:<port>` of tierstore's S3 front; not in `tierstore.toml`), `${bucket}` (the
 //! `server.bucket` of `tierstore.toml`), `${access_key_id}` and `${secret_access_key}` (the key the
 //! runner writes to `${work}/access.key`), and `${port:NAME}`, a free loopback port picked once for

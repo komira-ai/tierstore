@@ -101,7 +101,7 @@ pub fn run(options: &Options) -> Result<Report, Error> {
     if let Some(dir) = program_dir(&spec.client.program, Some(path.as_os_str()), &work) {
         vars.insert("client_dir".to_owned(), dir.display().to_string());
     }
-    let runner = Runner::new(&work, &tmp, &example, &vars, (path, &spec.env))?;
+    let runner = Runner::new(&work, &tmp, &example, &vars, path, &spec.env)?;
     runner.check_client(&spec.client)?;
     generate(&example, &work, &spec.generate)?;
     let steps = run_steps(&runner, &spec, addr);
