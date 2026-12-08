@@ -63,8 +63,10 @@ fn written_at(path: &Path, seconds: u64) {
 }
 
 /// Reads `key` through `front` (its bytes are `bytes`, of the generation `g`) into the read path
-/// `stack`, lets the store go of the entry, its data file last written `seconds` after the epoch,
-/// and runs a pass of the evictor's loop (`looked` is called before it): the entry's data file.
+/// `stack`, and lets the store go of the entry, its data file last written `seconds` after the
+/// epoch: a pass of the evictor's loop first commits its cells (the committer holds the entry
+/// until then), the let-go closes it, and a second pass counts it against the budget (`looked` is
+/// called before each pass). The entry's data file.
 async fn read_and_let_go(
     (front, stack, looked): (&Front, &Stack, &dyn Fn()),
     (key, bytes, g): (&str, &Bytes, u8),
@@ -77,6 +79,8 @@ async fn read_and_let_go(
         .unwrap()
         .path(FileKind::Data);
     written_at(&data, seconds);
+    looked();
+    assert!(stack.pass().is_some());
     assert_eq!(stack.store().let_go_unused().unwrap(), 1, "{key} let go");
     looked();
     assert!(stack.pass().is_some());
