@@ -3,7 +3,8 @@
 //! of an endpoint opens no more connections to it than the pool, the rest wait in the store's
 //! queue and are served as places come free, and the connections close once idle; a request past
 //! the queue is refused at once, and one that waits its limit fails, neither sent; an answer whose
-//! body is held holds its connection, and lets it go when dropped.
+//! body is held holds its connection, and lets it go when dropped; a request whose endpoint has no
+//! place free is sent to another endpoint that has one.
 //!
 //! No test reads a clock to pass or fail: each waits for the services' counts and the store's
 //! own, which change at events (a request read, a place taken, a connection closed).
@@ -283,4 +284,48 @@ async fn stores_that_share_their_connections_take_them_from_one_pool() {
         refused.to_string(),
         "the endpoints are not those of the connections shared"
     );
+}
+
+/// Asserts that a read picked for an endpoint whose every place is held (an answer held unread)
+/// is sent to the other endpoint, which has a place free, and answered, rather than waiting the
+/// store's `request_timeout` and failing: with one place on each of two endpoints, a store holds
+/// an answer of one of them, and a store sharing the places reads twice, its picks going to each
+/// endpoint in turn, so one of them to the endpoint held. Nothing waits, and nothing is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_whose_endpoint_is_full_is_sent_to_an_endpoint_with_a_place_free() {
+    let first = FakeS3::start().await;
+    let second = first.start_front().await;
+    let also = [second.endpoint().to_owned()];
+    let tuning = S3Tuning {
+        connections_per_endpoint: 1,
+        ..S3Tuning::default()
+    };
+    let holder = S3Store::new_rotating(first.config(caps()), tuning, &also).unwrap();
+    let object = key(0);
+    holder
+        .put_new(&object, Bytes::from_static(b"bytes"), None)
+        .await
+        .unwrap();
+    let held = holder.get_stream(&object, None).await.unwrap();
+    let in_use = |store: &S3Store| -> Vec<usize> {
+        let counts = store.connection_counts();
+        let mut used: Vec<usize> = counts.in_use.iter().map(|(_, used)| *used).collect();
+        used.sort_unstable();
+        used
+    };
+    assert_eq!(in_use(&holder), [0, 1], "one endpoint is held");
+
+    let mut short = first.config(caps());
+    short.request_timeout = Duration::from_secs(5);
+    let reader = S3Store::new_sharing(short, tuning, &also, &holder.connections()).unwrap();
+    for _ in 0..2 {
+        let read = reader.get_range(&object, range()).await.unwrap();
+        assert_eq!(&read[..], b"byte");
+    }
+    let counts = reader.connection_counts();
+    assert_eq!((counts.waited_out, counts.queue_full), (0, 0));
+    assert_eq!(in_use(&reader), [0, 1], "the held answer only");
+    assert_eq!(first.most_requests_at_once(), 1);
+    assert_eq!(second.most_requests_at_once(), 1);
+    drop(held);
 }
