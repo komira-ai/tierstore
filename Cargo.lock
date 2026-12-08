@@ -3574,6 +3574,7 @@ dependencies = [
  "rustix",
  "thiserror",
  "tierstore 0.3.0",
+ "tierstore-examples",
  "tierstore-list 0.1.0",
  "tierstore-testkit",
  "tierstore-trees-api 0.1.0",
