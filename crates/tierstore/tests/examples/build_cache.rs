@@ -9,22 +9,7 @@ use tierstore_examples::report::Report;
 use tierstore_examples::run::{Options, run};
 use tierstore_testkit::dir::TestDir;
 
-use crate::{examples, scratch, tierstore};
-
-/// Every log of the run in `work`, each after its name, for the message of a failed run: the
-/// steps', tierstore's and sccache's own (`SCCACHE_ERROR_LOG`).
-fn logs(work: &std::path::Path) -> String {
-    let mut text = String::new();
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(work.join("logs"))
-        .map(|dir| dir.filter_map(|e| e.ok().map(|e| e.path())).collect())
-        .unwrap_or_default();
-    paths.sort();
-    for path in paths {
-        let log = std::fs::read_to_string(&path).unwrap_or_default();
-        text.push_str(&format!("--- {}\n{log}", path.display()));
-    }
-    text
-}
+use crate::{examples, logs, scratch, tierstore};
 
 /// The example run with `config` in place of its tierstore.toml, or `None` where sccache is not
 /// installed.

@@ -141,8 +141,11 @@ jobs:
       LLVM_COV_SHA256: b3f68e625481fed9b16444174f3fa5ebcdbde4a1878803a35eabe2dcefcdc41a
       NEXTEST_VERSION: 0.9.146
       NEXTEST_SHA256: 682c21b777c333e96fd532e114d3a5a894e0729ab88d94c0a9f20f8419695428
+      EXAMPLE_PYTHON_VERSION: 3.12.16
       EXAMPLE_SCCACHE_VERSION: 0.19.0
       EXAMPLE_SCCACHE_SHA256: aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd
+      EXAMPLE_UV_VERSION: 0.13.8
+      EXAMPLE_UV_SHA256: 61fb26dabc4f0cf1d050fc6c67d40e43e4fae2994af21ebc1e050b233bf2b5ed
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -165,6 +168,23 @@ jobs:
       # example's two tests say so on stderr and end.
       - name: Install sccache for the compiler-cache example (pinned version and checksum)
         run: cargo "+$COVERAGE_TOOLCHAIN" xtask fetch --url "https://github.com/mozilla/sccache/releases/download/v$EXAMPLE_SCCACHE_VERSION/sccache-v$EXAMPLE_SCCACHE_VERSION-x86_64-unknown-linux-musl.tar.gz" --sha256 "$EXAMPLE_SCCACHE_SHA256" --out "$HOME/.cargo/bin/sccache" --extract tar.gz --member "sccache-v$EXAMPLE_SCCACHE_VERSION-x86_64-unknown-linux-musl/sccache"
+      # The LanceDB example (examples/lancedb-vector), which crates/tierstore/tests/examples runs,
+      # drives LanceDB from Python against tierstore. uv, checked against its SHA-256, makes an
+      # environment with the CPython build it pins for that version (it checks the download
+      # against the SHA-256 it carries) and installs LanceDB and every package it needs into it,
+      # each wheel checked against the SHA-256 in the example's requirements.txt. The example calls
+      # that Python `lancedb-python`, a link in the environment's bin/, which the last step puts on
+      # PATH. Without it on PATH the example's two tests say so on stderr and end.
+      - name: Install uv for the LanceDB example (pinned version and checksum)
+        run: cargo "+$COVERAGE_TOOLCHAIN" xtask fetch --url "https://github.com/astral-sh/uv/releases/download/$EXAMPLE_UV_VERSION/uv-x86_64-unknown-linux-musl.tar.gz" --sha256 "$EXAMPLE_UV_SHA256" --out "$HOME/.cargo/bin/uv" --extract tar.gz --member uv-x86_64-unknown-linux-musl/uv
+      - name: Make the LanceDB example's Python environment (pinned CPython)
+        run: uv venv --python "$EXAMPLE_PYTHON_VERSION" --python-preference only-managed "$RUNNER_TEMP/lancedb"
+      - name: Install LanceDB into it (pinned versions and checksums)
+        run: uv pip install --python "$RUNNER_TEMP/lancedb/bin/python" --require-hashes --only-binary ':all:' -r examples/lancedb-vector/requirements.txt
+      - name: Name its Python lancedb-python
+        run: ln -s python "$RUNNER_TEMP/lancedb/bin/lancedb-python"
+      - name: Put lancedb-python on PATH
+        run: echo "$RUNNER_TEMP/lancedb/bin" >> "$GITHUB_PATH"
       # This job's own cache key: no other job's cache is restored here (the lint job's holds a
       # build without coverage instrumentation).
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

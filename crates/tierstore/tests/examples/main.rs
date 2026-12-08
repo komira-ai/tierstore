@@ -2,6 +2,7 @@
 //! crate's `tierstore` binary.
 //!
 //! - `build_cache`: the compiler-cache example as it is, and over a cache that keeps nothing.
+//! - `lancedb_vector`: the LanceDB example as it is, and over a cache that keeps nothing.
 //! - `runner`: the runner over small examples of the tests' own, whose client is the `tierstore`
 //!   binary itself (`--version` answers 0, an unknown flag 2): every kind of check, a report that
 //!   differs, an expected failure that passes, and each way a run ends with an error.
@@ -19,6 +20,7 @@
 )]
 
 mod build_cache;
+mod lancedb_vector;
 mod pages;
 mod parts;
 mod runner;
@@ -35,6 +37,21 @@ pub fn tierstore() -> PathBuf {
 /// The repository's `examples/`.
 pub fn examples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples")
+}
+
+/// Every log of the run in `work`, each after its name, for the message of a failed run: the
+/// steps', tierstore's and the client's own (sccache's `SCCACHE_ERROR_LOG`, say).
+pub fn logs(work: &Path) -> String {
+    let mut text = String::new();
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(work.join("logs"))
+        .map(|dir| dir.filter_map(|e| e.ok().map(|e| e.path())).collect())
+        .unwrap_or_default();
+    paths.sort();
+    for path in paths {
+        let log = std::fs::read_to_string(&path).unwrap_or_default();
+        text.push_str(&format!("--- {}\n{log}", path.display()));
+    }
+    text
 }
 
 /// A scratch directory of the test.
