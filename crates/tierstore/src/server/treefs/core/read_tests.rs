@@ -404,8 +404,10 @@ fn file_bytes_reads_are_clipped_to_the_size_at_the_base() {
     assert_eq!(bytes.read(u64::MAX, 1).unwrap(), Vec::<u8>::new());
 }
 
-/// Asserts that the bytes of a whole file are the file from its start, and that a size that
-/// reaches past the end of the file gives the bytes the file has.
+/// Asserts that the bytes of a whole file are the file from its start, that a read past their
+/// size gives the bytes up to it, and that bytes whose size reaches past the end of the file that
+/// holds them (a span of a pack cut short) are not read short: the read fails `UnexpectedEof`,
+/// naming where the file ended.
 #[test]
 fn file_bytes_of_a_whole_file_start_at_zero_and_end_where_the_file_ends() {
     let (_dir, file) = counting_file("tfs-bytes-whole");
@@ -417,7 +419,12 @@ fn file_bytes_of_a_whole_file_start_at_zero_and_end_where_the_file_ends() {
         base: 35,
         size: 100,
     };
-    assert_eq!(long.read(0, 100).unwrap(), [35, 36, 37, 38, 39]);
+    let short = long.read(0, 100).unwrap_err();
+    assert_eq!(short.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(
+        short.to_string(),
+        "the file ended at 5 of the 100 bytes asked for at 35"
+    );
 }
 
 /// Asserts that a read of a descriptor that is a directory fails with what the system said
