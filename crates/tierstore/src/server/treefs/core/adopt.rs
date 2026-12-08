@@ -75,7 +75,7 @@ impl Core {
     /// Those of an open for the handle that is made again, but that it is never `ENOENT` or
     /// `ESTALE`: a handle whose tree is gone (its placement ended while the process was replaced),
     /// or of a file of a tree read lazily that this process was not told of, is `EIO`, said on
-    /// stderr, as a read of an open file that fails.
+    /// stderr, as a read of an open file that fails. An `EIO` has the kernel drop the file.
     pub(in crate::server::treefs) fn adopt_open(
         &self,
         ino: u64,
@@ -95,6 +95,12 @@ impl Core {
                 let why = "the file was opened by the process before this one, in a tree read \
                            lazily, and no lookup of its path has reached this process since";
                 self.unreadable(ino, offset, why)
+            }
+            Errno::Io => {
+                // A fill that failed or was refused: what the kernel kept of the file is not
+                // vouched for (`pages.rs`); the fill's failure is said where it is recorded.
+                let _ = self.pages.doubt(ino);
+                Errno::Io
             }
             error => error,
         })?;

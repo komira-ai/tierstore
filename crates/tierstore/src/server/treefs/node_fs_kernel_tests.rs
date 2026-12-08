@@ -353,6 +353,8 @@ fn a_file_read_short_is_eio_and_reads_whole_once_its_bytes_are_back() {
             "tfs-fuse-short",
             Built::of(vec![("one", whole(&content)), ("two", whole(b"two bytes"))]),
         );
+        // The open fills the cache file; it reads no page.
+        let _filled = std::fs::File::open(m.at("one")).unwrap();
         let path = crate::server::local_cache::blob_path(&m.rig.cache, &sha(&content));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let cache_file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();

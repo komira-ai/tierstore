@@ -166,8 +166,8 @@ fn the_first_read_of_each_file_answered_eio_is_said_whatever_its_tree_said() {
 
 /// Asserts that a READ of a handle the process before gave out whose fill the cache refuses for
 /// space (a whole blob of 200,000 bytes, a cache of 100,000) is `EIO` with no bytes; that the
-/// kernel is told to drop the file's pages and attributes, once, though an OPEN of it fails the
-/// same way after; and that a READ of a handle of the process before that is made again has the
+/// kernel is told at that READ to drop the file's pages and attributes, and not again when an
+/// OPEN of it fails the same way after; and that a READ of a handle of the process before that is made again has the
 /// kernel drop what it kept of that file, which this process did not serve.
 #[test]
 fn a_read_whose_fill_is_refused_for_space_is_eio_and_drops_what_the_kernel_kept() {
@@ -183,10 +183,12 @@ fn a_read_whose_fill_is_refused_for_space_is_eio_and_drops_what_the_kernel_kept(
         (read.error, read.body),
         (reads(rustix::io::Errno::IO), vec![])
     );
+    wire.rig.core.pages().settled();
+    assert_eq!(told.take(), [(node(1), 0)]);
     let refused = wire.error(op::OPEN, node(1), &open_in(0));
     assert_eq!(refused, reads(rustix::io::Errno::IO));
     wire.rig.core.pages().settled();
-    assert_eq!(told.take(), [(node(1), 0)]);
+    assert_eq!(told.take(), []);
     let read = wire.ask(op::READ, node(2), &read_in(handle::make(7, 4), 0, 100));
     assert_eq!((read.error, read.body), (0, b"small".to_vec()));
     wire.rig.core.pages().settled();

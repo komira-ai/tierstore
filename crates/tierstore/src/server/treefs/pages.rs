@@ -155,8 +155,11 @@ impl Pages {
     /// Has the kernel drop the attributes of `ino`, now, on this thread: before the answer to an
     /// open of it that does not keep its pages. It waits on no page.
     pub(super) fn drop_attrs(&self, ino: u64) {
-        if let Some(notifier) = locked(&self.notifier).as_ref() {
-            inval(notifier.device.as_ref(), ino, -1);
+        let device = locked(&self.notifier)
+            .as_ref()
+            .map(|notifier| Arc::clone(&notifier.device));
+        if let Some(device) = device {
+            inval(device.as_ref(), ino, -1);
         }
     }
 
