@@ -14,8 +14,9 @@ use tierstore_testkit::dir::TestDir;
 
 use crate::s3::{Capabilities, S3Tuning};
 use crate::server::auth::sign;
+use crate::server::local_cache::testing::FakeDisk;
 use crate::server::local_cache::testing::{Rig, never_expires, until};
-use crate::server::local_cache::{CacheConfig, LocalCache, SystemDisk};
+use crate::server::local_cache::{CacheConfig, LocalCache};
 use crate::server::ops_tests::completion;
 use crate::server::testing::{BUCKET, KEY_ID, NOW, Reply, SECRET, texts};
 use crate::server::{Server, ServerConfig};
@@ -134,7 +135,7 @@ impl Deploy {
         config.head_before_put = head_before_put;
         never_expires(&mut config);
         let clock = Arc::new(TestClock::new());
-        let opened = LocalCache::open(config, upstream.clone(), Arc::new(SystemDisk), clock);
+        let opened = LocalCache::open(config, upstream.clone(), Arc::new(FakeDisk::new()), clock);
         let cache = opened.unwrap();
         let front = Front::over(&cache);
         Self {

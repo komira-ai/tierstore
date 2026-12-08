@@ -21,7 +21,8 @@ use super::config::settings_from_text;
 use super::config_cache::CacheSettings;
 use super::config_testing::oci_interface;
 use super::handoff::HandoffError;
-use super::local_cache::{Disk, SystemDisk};
+use super::local_cache::Disk;
+use crate::server::local_cache::testing::FakeDisk;
 use crate::{Backend, MemoryBackend};
 
 /// What a client sends to ask `/healthz`, keeping the connection alive.
@@ -84,7 +85,7 @@ where
     Fut: Future<Output = ()>,
 {
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let (old_told, old_bound) = oneshot::channel::<Addresses>();
     let (new_told, new_bound) = oneshot::channel::<Addresses>();
     let (old_done, old_ended) = oneshot::channel::<()>();
@@ -312,7 +313,7 @@ async fn settings_naming_other_addresses_than_the_running_node_are_refused() {
     let first = handing(&node, &socket, "1h", "127.0.0.1:0", "");
     let other = handing(&node, &socket, "1h", "127.0.0.2:0", "");
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let seen = socket.clone();
     let work = |at: SocketAddr| {
         let (upstream, disk) = (Arc::clone(&upstream), Arc::clone(&disk));
@@ -360,7 +361,7 @@ async fn with_no_node_on_the_socket_the_cache_node_binds_its_own() {
         }
         let settings = handing(&node, &socket, "1h", "127.0.0.1:0", "");
         let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-        let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+        let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
         let seen = socket.clone();
         let work = |at: SocketAddr| async move {
             let (status, text) = probe(at, "/readyz").await;
@@ -384,7 +385,7 @@ async fn an_instance_that_never_answers_fails_the_cache_node_start() {
     let silent = UnixListener::bind(&socket).unwrap();
     let settings = handing(&node, &socket, "50ms", "127.0.0.1:0", "");
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let error = serve_cache(&settings, upstream, disk, async {}, |at| {
         panic!("bound {at:?}")
     })

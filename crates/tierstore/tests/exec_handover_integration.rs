@@ -35,7 +35,7 @@ fn node_file(dir: &Path, key: &Path) -> String {
         "[[interface]]\ntype = \"s3\"\nparams = {{ addresses = [\"127.0.0.1:0\"] }}\n\n\
          [server]\nproxy_id = \"exec-handover\"\nbucket = \"b\"\naccess_key_file = \"{}\"\n\
          drain_lb_wait = \"50ms\"\n\n\
-         [local_cache]\npath = \"{}\"\nbudget = \"64MiB\"\n\n\
+         [local_cache]\npath = \"{}\"\nbudget = \"64MiB\"\nfree_floor = 0\n\n\
          [cold_store]\nkind = \"memory\"\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
         key.display(),
         dir.join("cache").display(),

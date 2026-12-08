@@ -26,9 +26,10 @@ use super::combined_cli::serve_combined;
 use super::combined_cli_tests::Node as CombinedNode;
 use super::config::{PerRun, settings_from_text};
 use super::config_testing::oci_interface;
+use super::local_cache::Disk;
 use super::local_cache::testing::pattern;
-use super::local_cache::{Disk, SystemDisk};
 use super::{Drained, ServerConfig};
+use crate::server::local_cache::testing::FakeDisk;
 use crate::{Backend, FaultyBackend, MemoryBackend, Op, SystemClock};
 
 const KEY_ID: &str = "AKIDCACHE";
@@ -232,7 +233,7 @@ impl Rig {
         };
         let (told, bound) = oneshot::channel::<Addresses>();
         let ready = move |at: Addresses| drop(told.send(at));
-        let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+        let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
         let run: Pin<Box<dyn Future<Output = Result<Drained, String>>>> = match self.shape {
             Shape::Build => {
                 let settings = settings_from_text(&text, knobs)

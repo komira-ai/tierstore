@@ -18,7 +18,7 @@ use super::combined_cli::serve_combined;
 use super::config::{PerRun, Settings, settings_from_text};
 use super::config_combined::CombinedSettings;
 use super::local_cache::testing::{FakeDisk, Quirk};
-use super::local_cache::{Disk, LocalCache, Mode, SystemDisk};
+use super::local_cache::{Disk, LocalCache, Mode};
 use crate::{Backend, Clock, DirBackend, Error as BackendError, MemoryBackend, SystemClock};
 use objstore_s3::ObjectStore;
 use std::os::unix::fs::PermissionsExt;
@@ -176,7 +176,7 @@ async fn a_combined_node_serves_a_put_and_answers_the_next_read_from_its_cache()
     let node = Node::new("tscombined-serve");
     node.activate().await;
     let settings = node.settings("");
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let hot = node.hot();
     let work = |addr: SocketAddr| async move {
         let store = client(addr);
@@ -216,7 +216,7 @@ async fn a_delete_through_a_combined_node_removes_the_object_everywhere() {
     let node = Node::new("tscombined-delete");
     node.activate().await;
     let settings = node.settings("");
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let hot = node.hot();
     let work = |addr: SocketAddr| async move {
         let store = client(addr);
@@ -244,7 +244,7 @@ async fn a_combined_node_over_a_held_directory_is_read_only_and_still_writes_thr
     let node = Node::new("tscombined-held");
     node.activate().await;
     let settings = node.settings("");
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let elsewhere: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let config = settings.cache.config.clone();
@@ -277,7 +277,7 @@ async fn a_combined_node_with_a_lock_file_serves() {
     node.activate().await;
     let lock = node.dir.path().join("instance.lock");
     let settings = node.settings(&format!("lock_file = \"{}\"", lock.display()));
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let work = |addr: SocketAddr| async move {
         let (status, text) = probe(addr, "/readyz").await;
         assert_eq!((status, text.as_str()), (200, "ready read-write"));
@@ -295,7 +295,7 @@ async fn a_combined_node_with_a_lock_file_serves() {
 #[tokio::test]
 async fn a_combined_node_that_cannot_start_exits_with_the_status_of_the_reason() {
     let nothing = |_addr: SocketAddr| async {};
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
 
     let node = Node::new("tscombined-refused");
     let late = node.settings("usage_stale_after = \"10s\"");

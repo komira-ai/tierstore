@@ -152,11 +152,6 @@ jobs:
       # would then report.
       - name: Install fuse3 for the mount tests
         run: sudo apt-get install --yes --no-install-recommends fuse3
-      # The black-box tests of the TSTR tree path (crates/tierstore-blackbox/tests/tstr_integration.rs)
-      # start the node, whose mount is `allow_other`: through `fusermount3`, a user other than root
-      # mounts with it only when /etc/fuse.conf says `user_allow_other`.
-      - name: Let the job's user mount with allow_other
-        run: echo user_allow_other | sudo tee --append /etc/fuse.conf
       - name: Install cargo-llvm-cov (pinned version and checksum)
         run: cargo "+$COVERAGE_TOOLCHAIN" xtask fetch --url "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$LLVM_COV_VERSION/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz" --sha256 "$LLVM_COV_SHA256" --out "$HOME/.cargo/bin/cargo-llvm-cov" --extract tar.gz --member cargo-llvm-cov
       - run: cargo "+$COVERAGE_TOOLCHAIN" llvm-cov --version

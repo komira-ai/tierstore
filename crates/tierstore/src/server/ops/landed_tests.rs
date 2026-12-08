@@ -14,8 +14,9 @@ use tierstore_testkit::dir::TestDir;
 
 use crate::s3::{Addressing, Capabilities, Credentials, S3Config, S3Tuning};
 use crate::server::auth::sign;
+use crate::server::local_cache::testing::FakeDisk;
 use crate::server::local_cache::testing::{never_expires, pattern};
-use crate::server::local_cache::{CacheConfig, LocalCache, SystemDisk};
+use crate::server::local_cache::{CacheConfig, LocalCache};
 use crate::server::presign::presign_url;
 use crate::server::presign::tests::{SECRET as PRESIGN_SECRET, access, grant, request};
 use crate::server::testing::{BUCKET, KEY_ID, NOW, Reply, Rig, SECRET};
@@ -289,7 +290,7 @@ fn cache_front(upstream: Arc<FaultyBackend>, dir: &TestDir) -> (Arc<Server>, Ser
     never_expires(&mut cache);
     let clock = Arc::new(TestClock::new());
     clock.set(NOW);
-    let opened = LocalCache::open(cache, upstream, Arc::new(SystemDisk), clock.clone());
+    let opened = LocalCache::open(cache, upstream, Arc::new(FakeDisk::new()), clock.clone());
     let cache = opened.unwrap();
     let mut config = ServerConfig::new(BUCKET, KEY_ID, SECRET, clock);
     config.cache = Some(cache.clone());

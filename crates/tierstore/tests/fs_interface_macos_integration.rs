@@ -97,7 +97,7 @@ impl Node {
              drain_wait = \"1s\"\ndead_timeout = \"5s\"\nunmount_wait = \"10s\"\n\n\
              [server]\nproxy_id = \"fs-interface\"\nbucket = \"b\"\naccess_key_file = {key:?}\n\
              drain_lb_wait = \"50ms\"\n\n\
-             [local_cache]\npath = {cache:?}\nbudget = \"64MiB\"\n\n\
+             [local_cache]\npath = {cache:?}\nbudget = \"64MiB\"\nfree_floor = 0\n\n\
              [cold_store]\nkind = \"memory\"\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
         );
         let config = dir.path().join("node.toml");
@@ -387,7 +387,7 @@ fn check(name: &str, group: &str, owner: &str) -> (std::process::Output, TestDir
          [[interface]]\ntype = \"fs\"\n[interface.params]\nmountpoint = {mountpoint:?}\n\
          runtime_dir = {runtime:?}\nclient_group = \"{group}\"\nowner = \"{owner}\"\n\n\
          [server]\nproxy_id = \"fs-interface\"\nbucket = \"b\"\naccess_key_file = {key:?}\n\n\
-         [local_cache]\npath = {cache:?}\nbudget = \"64MiB\"\n\n\
+         [local_cache]\npath = {cache:?}\nbudget = \"64MiB\"\nfree_floor = 0\n\n\
          [cold_store]\nkind = \"memory\"\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
     );
     let file = dir.path().join("node.toml");

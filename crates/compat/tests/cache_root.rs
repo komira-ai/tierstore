@@ -153,11 +153,14 @@ async fn the_release_before_opens_a_cache_directory_with_packs_v2_and_leaves_it(
             .any(|(path, _)| path.extension().is_some_and(|e| e == "pack"))
     );
 
-    let config = tierstore_prev::server::local_cache::CacheConfig::new(
+    let mut config = tierstore_prev::server::local_cache::CacheConfig::new(
         root.clone(),
         64 << 20,
         vec![("cas/".to_owned(), true)],
     );
+    // No floor of free space: what the cache keeps does not hang on the free space of the machine
+    // the test runs on.
+    config.free_floor = 0;
     let upstream: Arc<dyn tierstore_prev::Backend> = Arc::new(tierstore_prev::MemoryBackend::new());
     let disk = Arc::new(tierstore_prev::server::local_cache::SystemDisk);
     let clock = Arc::new(tierstore_prev::SystemClock);
