@@ -1,6 +1,6 @@
 //! The eviction pass: what it removes, in what order, and why.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -9,7 +9,7 @@ use super::LocalCache;
 use super::evict::{Pass, joined};
 use super::layout::name_of;
 use super::metrics::{Evicted, read};
-use super::testing::{Rig, pattern};
+use super::testing::{Quirk, Rig, pattern, until};
 use super::{Disk, SystemDisk, locked};
 use crate::Backend;
 
@@ -256,4 +256,111 @@ async fn a_task_that_panicked_or_was_cancelled_gives_nothing() {
     let waiting = tokio::spawn(std::future::pending::<u8>());
     waiting.abort();
     assert_eq!(joined(waiting.await, "a pass"), None);
+}
+
+/// Asserts that a pass for room evicts past the floor until the free space asked for is there,
+/// counted as the floor's, and through the cache's [`LocalCache::room`] the same: with 150 bytes
+/// free of a thousand (over the floor of a hundred), room for 250 takes the three oldest objects
+/// of forty (the least that frees the hundred due). Room for no more than is free evicts nothing,
+/// and a file system that does not say its free space asks for nothing.
+#[tokio::test]
+async fn a_pass_for_room_evicts_past_the_floor_until_the_room_asked_is_free() {
+    let rig = filled("tscache-room", 10, 5, 40).await;
+    rig.disk.set_space(1000, 150);
+    assert_eq!(rig.cache.evict(), Pass::default());
+    assert_eq!(rig.cache.make_room(150), Pass::default());
+    (rig.cache.room())(250);
+    assert_eq!(rig.cache.held(), (80, 2));
+    for gone in 0..3 {
+        assert!(!rig.has_file(&format!("cas/b/k{gone}")), "k{gone}");
+    }
+    assert_eq!(rig.cache.counters().evictions(Evicted::Floor), 3);
+    let pass = rig.cache.make_room(190);
+    assert_eq!((pass.evicted, pass.freed), (1, 40));
+    rig.disk.set(Quirk::SpaceFails);
+    assert_eq!(rig.cache.make_room(1000), Pass::default());
+    assert_eq!(rig.cache.held(), (40, 1));
+}
+
+/// Asserts that a pass for room that comes while a pass of the loop runs waits for it and then
+/// runs its own, from the free space it reads then, instead of returning at once as a second
+/// pass of the loop does: the loop's pass is held inside its look at the free space, and the
+/// room asked for 250 bytes is evicted once it is let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_for_room_waits_for_the_pass_that_runs() {
+    let rig = filled("tscache-room-wait", 10, 5, 40).await;
+    rig.disk.set_space(1000, 150);
+    let gate = rig.disk.hold_space();
+    let looping = {
+        let cache = rig.cache.clone();
+        std::thread::spawn(move || cache.evict())
+    };
+    until("the loop's pass looks at the free space", || {
+        rig.disk.space_waiting() >= 1
+    })
+    .await;
+    assert_eq!(
+        rig.cache.evict(),
+        Pass::default(),
+        "a second pass of the loop"
+    );
+    let room = {
+        let cache = rig.cache.clone();
+        std::thread::spawn(move || cache.make_room(250))
+    };
+    gate.open();
+    assert_eq!(
+        looping.join().unwrap(),
+        Pass::default(),
+        "the floor was free"
+    );
+    assert_eq!(room.join().unwrap().evicted, 3);
+    assert_eq!(rig.cache.held(), (80, 2));
+}
+
+/// Asserts that the room of the read path is asked, with the free space the writer needs, only
+/// while the file system still has less free after the cache's own pass, and not when it does
+/// not say its free space; and that it is attached once only. The free space is injected and does
+/// not change with what the pass removes, so after the pass for 250 the file system is still
+/// short.
+#[tokio::test]
+async fn the_room_of_the_read_path_is_asked_only_while_the_file_system_is_still_short() {
+    let rig = filled("tscache-room-beside", 10, 5, 40).await;
+    let asked = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let beside = {
+        let asked = asked.clone();
+        Arc::new(move |free: u64| asked.lock().unwrap().push(free))
+    };
+    assert!(rig.cache.share_room(beside.clone()));
+    assert!(!rig.cache.share_room(beside), "attached once only");
+    rig.disk.set_space(1000, 150);
+    let _ = rig.cache.make_room(150);
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "the file system has it free"
+    );
+    let _ = rig.cache.make_room(250);
+    assert_eq!(*asked.lock().unwrap(), vec![250]);
+    rig.disk.set(Quirk::SpaceFails);
+    let _ = rig.cache.make_room(250);
+    assert_eq!(*asked.lock().unwrap(), vec![250], "no free space was said");
+}
+
+/// Asserts that a pass that panicked does not stop the passes after it: the lock that keeps one
+/// pass at a time is taken again though a panic left it poisoned, by the loop's pass and by a
+/// pass for room.
+#[tokio::test]
+async fn a_pass_that_panicked_leaves_the_passes_after_it_running() {
+    let rig = filled("tscache-room-poisoned", 10, 5, 40).await;
+    let inner = rig.cache.inner.clone();
+    let panicked = std::thread::spawn(move || {
+        let _one = inner.passes.lock().unwrap();
+        panic!("a pass that panics");
+    });
+    assert!(panicked.join().is_err());
+    assert!(rig.cache.inner.passes.is_poisoned());
+    rig.disk.set_space(1000, 60);
+    assert_eq!(rig.cache.evict().evicted, 1);
+    assert_eq!(rig.cache.make_room(130).evicted, 2);
+    assert_eq!(rig.cache.held(), (80, 2));
 }

@@ -33,7 +33,7 @@ use super::names::{PutDir, Sha256Digest, check_component, check_prefixes, is_par
 use super::store::{Body, DirUse, Entry, PutSettings, StagedStore, Table, open_beneath, stage_id};
 use super::sweep::Orphan;
 use crate::Clock;
-use crate::server::local_cache::Disk;
+use crate::server::local_cache::{Disk, Room};
 
 /// What a start found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -184,7 +184,7 @@ fn open_dir(path: &Path) -> io::Result<OwnedFd> {
 impl StagedStore {
     /// Opens the store over the stage directory `stage` (made, mode 0700, if it is not there), which
     /// must be on the volume of the cache directory `cache`, and replays its journal (see the
-    /// module).
+    /// module). `room` asks the cache on that volume to make room there (see `create`).
     ///
     /// # Errors
     /// - [`OpenError::Prefix`]: a prefix of the settings is not a key prefix ending in `/`.
@@ -196,7 +196,7 @@ impl StagedStore {
         stage: &Path,
         cache: &Path,
         clock: Arc<dyn Clock>,
-        disk: Arc<dyn Disk>,
+        (disk, room): (Arc<dyn Disk>, Room),
     ) -> Result<(Self, Replayed), OpenError> {
         check_prefixes(&settings.prefixes).map_err(OpenError::Prefix)?;
         let at = |path: &Path| {
@@ -295,6 +295,9 @@ impl StagedStore {
             stage_fd,
             clock,
             disk,
+            room,
+            #[cfg(test)]
+            failing_writes: Mutex::new(Vec::new()),
             table: Mutex::new(table),
             rewriting: Mutex::new(()),
             #[cfg(test)]
