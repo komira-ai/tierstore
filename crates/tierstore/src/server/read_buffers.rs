@@ -197,6 +197,11 @@ impl ReadBuffer {
         &mut self.buf[..want]
     }
 
+    /// Keeps the first `len` bytes of the buffer only (all of them when it holds fewer).
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+
     /// The bytes read, as [`Bytes`] that give the buffer back once the last of them is dropped.
     pub(crate) fn into_bytes(self) -> Bytes {
         Bytes::from_owner(self)

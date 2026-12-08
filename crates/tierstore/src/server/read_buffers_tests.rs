@@ -20,7 +20,7 @@ async fn until(mut done: impl FnMut() -> bool) {
 
 /// Asserts that a buffer given back is the next one taken, empty, with its allocation and the
 /// bytes a read left in it, so that a read into it again writes over them with no zeroing; that
-/// a buffer grows for a longer read and keeps what it held; and that
+/// a buffer grows for a longer read and keeps what it held, and is cut to what was read; and that
 /// the pool counts the buffers its lanes hold.
 #[tokio::test]
 async fn a_buffer_given_back_is_used_again_with_its_allocation() {
@@ -38,7 +38,10 @@ async fn a_buffer_given_back_is_used_again_with_its_allocation() {
     let into = again.fill(MIB);
     assert_eq!((into.as_ptr(), into[MIB - 1]), (at, 7));
     into[0] = 1;
-    assert_eq!((again[0], again.len()), (1, MIB));
+    again.truncate(1);
+    assert_eq!(&again[..], [1]);
+    again.truncate(5);
+    assert_eq!(again.len(), 1);
     let grown = again.fill(MIB + 1);
     assert_eq!((grown[MIB - 1], grown[MIB]), (7, 0));
     assert_eq!(again.as_ref().len(), MIB + 1);
