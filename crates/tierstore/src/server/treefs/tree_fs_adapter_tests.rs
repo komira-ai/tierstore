@@ -112,7 +112,10 @@ fn a_fill_that_the_data_file_ends_before_is_eio_not_a_short_reply() {
         };
         let ended = format!("the data file ended at {have} of the {asked} bytes asked for at 0");
         assert_eq!(failed.error.to_string(), ended);
-        assert!(!has_reply_on(&kernel), "nothing is written before it is answered");
+        assert!(
+            !has_reply_on(&kernel),
+            "nothing is written before it is answered"
+        );
         let next = settle(ReadStep::FillFailed(failed));
         let want = format!("{UNSTAGED}: {ended}");
         assert!(matches!(&next, Next::Failed(why) if *why == want));

@@ -268,7 +268,9 @@ impl<'p> Stage for Reply<'p> {
                 replier: filled.discard(),
                 error: std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    format!("the data file ended at {got} of the {len} bytes asked for at {offset}"),
+                    format!(
+                        "the data file ended at {got} of the {len} bytes asked for at {offset}"
+                    ),
                 ),
             });
         }
