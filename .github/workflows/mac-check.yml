@@ -1,11 +1,20 @@
-# The black-box test of a release's macOS build, on a farm Mac, which `deploy-mac` of release.yml
-# waits for (docs/mac-farm.md, "The check before the Macs are sent a release"). release.yml calls this
-# workflow once the release is published (its job `check-mac`); nothing else starts it.
+# A black-box test of a release on the farm, by the input `check`:
 #
-# The test is the Buck2 target `//crates/tierstore-blackbox:released_macos_arm64`: it takes the
+# - `mac`: the release's macOS build on a farm Mac, which `deploy-mac` of release.yml waits for
+#   (docs/mac-farm.md, "The check before the Macs are sent a release"; release.yml's job `check-mac`);
+# - `examples`: the examples of examples/ on a clean install of the release, on Linux and on a farm
+#   Mac, which `promote-check` of release.yml waits for (docs/ci-and-release.md, "The examples on a
+#   clean install"; release.yml's job `check-examples`).
+#
+# release.yml calls this workflow once for each, once the release is published; nothing else starts it.
+#
+# `mac` is the Buck2 target `//crates/tierstore-blackbox:released_macos_arm64`: it takes the
 # release's own files on a farm Mac, the tarball of `tierstore` and the tarball of the Mac check
 # (`tierstore-mac-check-<commit>-macos-arm64.tar.gz`), and runs the check from the second against
-# the first (crates/tierstore-blackbox). It runs through
+# the first (crates/tierstore-blackbox). `examples` is the targets
+# `//crates/tierstore-blackbox:examples_linux_x86_64` (the bare Ubuntu 24.04 image of the farm with
+# the release's .deb unpacked onto it) and `:examples_macos_arm64` (a fresh account on a farm Mac
+# with the release's tarball), which run the examples against the installed binary. They run through
 # komira's buck2-farm action, as farm.yml's build does: the same pinned buck2, the same Zig and
 # assert_remote sources, the same komira commit for farm-connect and buck2-farm, and the farm's
 # address and tailnet identity from the organisation's variables. farm-connect is given farm.yml's
@@ -15,13 +24,14 @@
 # below its directory) and FARM_MACOS_MOUNT_PROPERTIES (the properties that give it a mount below its
 # directory), which sit beside the farm's other FARM_* variables (docs/mac-farm.md).
 #
-# The arguments of the test are made by one xtask step (`cargo xtask release mac-check-args`) from
-# the run's `release-assets` artifact, the files `verify` checked and `publish` published: it finds
-# the two tarballs in `dist`, holds each to its line of SHA256SUMS, and gives each to the test by
-# the URL it has on the release, its SHA-256 and its size. It refuses an empty property set, so an
-# unset variable fails this job and the Macs are not sent the release, rather than Buck2 skipping
-# the test as incompatible. buck2-farm takes exactly that step's output as its arguments, and fails
-# the step unless every summary line says `local: 0`.
+# The arguments of the test are made by one xtask step (`cargo xtask release mac-check-args --check
+# <check>`) from the run's `release-assets` artifact, the files `verify` checked and `publish`
+# published: it finds the files of the check in `dist` (the two tarballs, and for `examples` the
+# .deb for x86_64), holds each to its line of SHA256SUMS, and gives each to the test by the URL it
+# has on the release, its SHA-256 and its size. It refuses an empty property set the check reads, so
+# an unset variable fails this job, rather than Buck2 skipping the test as incompatible. buck2-farm
+# takes exactly that step's output as its arguments, and fails the step unless every summary line
+# says `local: 0`.
 #
 # Every step has a time limit of its own under the job's (docs/farm.md, "Time limits"; the workflow
 # lint holds both). The job holds `id-token: write` for farm-connect's tailnet join alone, and only
@@ -31,6 +41,10 @@ name: mac-check
 on:
   workflow_call:
     inputs:
+      check:
+        description: "The test: mac (the macOS build) or examples (the examples on a clean install)"
+        type: string
+        required: true
       tag:
         description: "The release tag, v<major>.<minor>.<patch>"
         type: string
@@ -115,13 +129,14 @@ jobs:
         id: args
         timeout-minutes: 10
         env:
+          CHECK: ${{ inputs.check }}
           TAG: ${{ inputs.tag }}
           COMMIT: ${{ inputs.commit }}
           MACOS_PROPERTIES: ${{ vars.FARM_DARWIN_ARM64_PROPERTIES }}
           LOOPBACK_PROPERTIES: ${{ vars.FARM_MACOS_LOOPBACK_PROPERTIES }}
           MOUNT_PROPERTIES: ${{ vars.FARM_MACOS_MOUNT_PROPERTIES }}
-        run: cargo xtask release mac-check-args --dist dist --repository "$GITHUB_REPOSITORY" --tag "$TAG" --commit "$COMMIT" --macos-properties "$MACOS_PROPERTIES" --loopback-properties "$LOOPBACK_PROPERTIES" --mount-properties "$MOUNT_PROPERTIES" --output "$GITHUB_OUTPUT"
-      - name: The black-box test of the macOS release on a farm Mac, local 0
+        run: cargo xtask release mac-check-args --check "$CHECK" --dist dist --repository "$GITHUB_REPOSITORY" --tag "$TAG" --commit "$COMMIT" --macos-properties "$MACOS_PROPERTIES" --loopback-properties "$LOOPBACK_PROPERTIES" --mount-properties "$MOUNT_PROPERTIES" --output "$GITHUB_OUTPUT"
+      - name: The black-box test of the release on the farm, local 0
         uses: komira-ai/komira/.github/actions/buck2-farm@b2080fe989248adf9b47d4bd14c0ecefa0802f79
         timeout-minutes: 90
         with:

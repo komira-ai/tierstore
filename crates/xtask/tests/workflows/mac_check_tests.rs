@@ -6,8 +6,8 @@
 use super::desired_tests::deploy;
 use super::lint::{RELEASE_IF, entries, entry, lint, release_problems};
 use super::mac_check::{
-    ARGS_RUN, CALL, CALLER, COMMANDS, FILE, JOB, KILL_RUN, caller_problems, local_call_allowed,
-    problems,
+    ARGS_RUN, CALL, CALLER, CALLERS, COMMANDS, FILE, JOB, KILL_RUN, caller_problems,
+    local_call_allowed, problems,
 };
 use super::macos_farm::{assets_step_problems, hosted_commands};
 use super::platforms::pull_request_runner_problems;
@@ -86,12 +86,22 @@ const FILE_DEFECTS: &[(&str, &str, &str)] = &[
     (
         "on:\n  workflow_call:\n",
         "on:\n  pull_request:\n  workflow_call:\n",
-        "mac-check.yml: `on` is not exactly `workflow_call` with the two required string inputs `commit` and `tag`",
+        "mac-check.yml: `on` is not exactly `workflow_call` with the three required string inputs `check`, `commit` and `tag`",
     ),
     (
         "on:\n  workflow_call:\n",
         "on:\n  workflow_dispatch:\n  workflow_call:\n",
-        "mac-check.yml: `on` is not exactly `workflow_call` with the two required string inputs `commit` and `tag`",
+        "mac-check.yml: `on` is not exactly `workflow_call` with the three required string inputs `check`, `commit` and `tag`",
+    ),
+    (
+        "      check:\n        description: \"The test: mac (the macOS build) or examples (the examples on a clean install)\"\n        type: string\n        required: true\n",
+        "",
+        "mac-check.yml: `on` is not exactly `workflow_call` with the three required string inputs `check`, `commit` and `tag`",
+    ),
+    (
+        "      check:\n        description: \"The test: mac (the macOS build) or examples (the examples on a clean install)\"\n        type: string\n        required: true\n",
+        "      check:\n        description: \"The test: mac (the macOS build) or examples (the examples on a clean install)\"\n        type: string\n        required: false\n",
+        "mac-check.yml: `on` is not exactly `workflow_call` with the three required string inputs `check`, `commit` and `tag`",
     ),
     (
         "permissions: {}\n",
@@ -199,6 +209,16 @@ const FILE_DEFECTS: &[(&str, &str, &str)] = &[
         "mac-check.yml check: the step `args` does not run",
     ),
     (
+        "          CHECK: ${{ inputs.check }}\n",
+        "          CHECK: mac\n",
+        "mac-check.yml check: the step `args` does not run",
+    ),
+    (
+        " --check \"$CHECK\"",
+        "",
+        "mac-check.yml check: the step `args` does not run",
+    ),
+    (
         "          TAG: ${{ inputs.tag }}\n",
         "          TAG: ${{ secrets.TAG }}\n",
         "mac-check.yml: reads a secret",
@@ -299,16 +319,16 @@ fn a_step_out_of_order_or_without_its_own_bound_is_refused() {
     // the farm rule's exact problems.
     let text = text_of(FILE);
     let stop = "      # The daemon outlives the test: stop it however the test ended.\n      - name: Stop buck2\n        if: ${{ always() }}\n        timeout-minutes: 5\n        run: '\"$RUNNER_TEMP/bin/buck2\" kill'\n";
-    let test = "      - name: The black-box test of the macOS release on a farm Mac, local 0\n";
+    let test = "      - name: The black-box test of the release on the farm, local 0\n";
     let moved = once(&once(&text, stop, ""), test, &format!("{stop}{test}"));
     assert_named(
         &all_problems_of(&moved),
         "mac-check.yml check: the step that uses buck2-farm must come before the step that stops buck2",
         "buck2 stopped before the test",
     );
-    let args_step = "        timeout-minutes: 10\n        env:\n          TAG:";
+    let args_step = "        timeout-minutes: 10\n        env:\n          CHECK:";
     assert_named(
-        &all_problems_of(&once(&text, args_step, "        env:\n          TAG:")),
+        &all_problems_of(&once(&text, args_step, "        env:\n          CHECK:")),
         "job check, step 10 (The arguments of the test, from the release's files): no whole-number timeout-minutes of its own",
         "the arguments step without a bound",
     );
@@ -318,7 +338,7 @@ fn a_step_out_of_order_or_without_its_own_bound_is_refused() {
             "        timeout-minutes: 90\n",
             "        timeout-minutes: 120\n",
         )),
-        "job check, step 11 (The black-box test of the macOS release on a farm Mac, local 0): timeout-minutes 120 is not from 1 and under the job's 120",
+        "job check, step 11 (The black-box test of the release on the farm, local 0): timeout-minutes 120 is not from 1 and under the job's 120",
         "the test at the job's bound",
     );
     assert_named(
@@ -330,22 +350,24 @@ fn a_step_out_of_order_or_without_its_own_bound_is_refused() {
 
 #[test]
 fn the_write_scope_and_the_komira_pins_are_held_to_this_file_and_its_caller() {
-    // Asserts: the tailnet token is held by `check-mac` of release.yml under its exact condition
-    // and by `check` of mac-check.yml on main alone, and by no other job of those files or of a
-    // file of another name; the unversioned komira pins are allowed in this file and not in
-    // another; a local call is allowed to release.yml's `check-mac` and to no other file.
+    // Asserts: the tailnet token is held by `check-mac` and `check-examples` of release.yml under
+    // their exact condition and by `check` of mac-check.yml on main alone, and by no other job of
+    // those files or of a file of another name; the unversioned komira pins are allowed in this file and not in
+    // another; a local call is allowed to release.yml's callers and to no other file.
     let release = text_of("release.yml");
-    let spoiled = in_job(
-        &release,
-        CALLER,
-        &format!("    if: {RELEASE_IF}\n"),
-        "    if: ${{ github.ref == 'refs/heads/main' }}\n",
-    );
-    assert_named(
-        &lint("release.yml", &spoiled),
-        &format!("job {CALLER}: `id-token: write` needs the exact `if: {RELEASE_IF}`"),
-        "check-mac under another condition",
-    );
+    for (caller, _) in CALLERS {
+        let spoiled = in_job(
+            &release,
+            caller,
+            &format!("    if: {RELEASE_IF}\n"),
+            "    if: ${{ github.ref == 'refs/heads/main' }}\n",
+        );
+        assert_named(
+            &lint("release.yml", &spoiled),
+            &format!("job {caller}: `id-token: write` needs the exact `if: {RELEASE_IF}`"),
+            &format!("{caller} under another condition"),
+        );
+    }
     let text = text_of(FILE);
     let found = lint("other.yml", &text);
     assert_named(
@@ -364,8 +386,9 @@ fn the_write_scope_and_the_komira_pins_are_held_to_this_file_and_its_caller() {
         "release.yml",
         "./.github/workflows/farm.yml"
     ));
-    let other = once(
+    let other = in_job(
         &release,
+        CALLER,
         "    uses: ./.github/workflows/mac-check.yml\n",
         "    uses: ./.github/workflows/farm.yml\n",
     );
@@ -384,66 +407,107 @@ fn the_write_scope_and_the_komira_pins_are_held_to_this_file_and_its_caller() {
 
 #[test]
 fn each_way_of_changing_the_call_of_the_check_is_named() {
-    // Asserts: `check-mac` is exactly a call of mac-check.yml that needs `plan` and `publish`,
-    // under the release's condition, with `contents: read` and `id-token: write`, handing on the
-    // plan's tag and commit; a missing job, another workflow, other needs, another condition,
-    // other rights, other inputs, a secret or a key a call has not are each named.
+    // Asserts: each of `check-mac` and `check-examples` is exactly a call of mac-check.yml that
+    // needs `plan` and `publish`, under the release's condition, with `contents: read` and
+    // `id-token: write`, handing on the plan's tag and commit and its own `check`; a missing job,
+    // another workflow, other needs, another condition, other rights, other inputs (the other
+    // job's check among them), a secret or a key a call has not are each named.
     let text = text_of("release.yml");
-    let defects: &[(&str, &str, &str)] = &[
-        (
-            "    needs: [plan, publish]\n    if: ${{ needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' }}\n    permissions:\n      contents: read\n      id-token: write\n    uses: ./.github",
-            "    needs: [plan]\n    if: ${{ needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' }}\n    permissions:\n      contents: read\n      id-token: write\n    uses: ./.github",
-            "check-mac: does not need exactly [\"plan\", \"publish\"]",
-        ),
-        (
-            "    if: ${{ needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' }}\n    permissions:\n      contents: read\n      id-token: write\n    uses: ./.github",
-            "    if: ${{ !cancelled() }}\n    permissions:\n      contents: read\n      id-token: write\n    uses: ./.github",
-            "check-mac: does not run under `if: ${{ needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' }}`",
-        ),
-        (
-            "      id-token: write\n    uses: ./.github",
-            "      id-token: write\n      actions: write\n    uses: ./.github",
-            "check-mac: permissions are not exactly `contents: read` and `id-token: write`",
-        ),
-        (
-            "      contents: read\n      id-token: write\n    uses: ./.github",
-            "      id-token: write\n    uses: ./.github",
-            "check-mac: permissions are not exactly `contents: read` and `id-token: write`",
-        ),
-        (
-            "    uses: ./.github/workflows/mac-check.yml\n",
-            "    uses: ./.github/workflows/farm.yml\n",
-            "check-mac: does not call ./.github/workflows/mac-check.yml",
-        ),
-        (
-            "      commit: ${{ needs.plan.outputs.commit }}\n\n  # DEPLOY",
-            "      commit: ${{ github.sha }}\n\n  # DEPLOY",
-            "check-mac: does not hand on exactly the tag and the commit of the plan",
-        ),
-        (
-            "      tag: ${{ needs.plan.outputs.tag }}\n      commit: ${{ needs.plan.outputs.commit }}\n\n  # DEPLOY",
-            "      tag: ${{ needs.plan.outputs.tag }}\n      commit: ${{ needs.plan.outputs.commit }}\n      note: x\n\n  # DEPLOY",
-            "check-mac: does not hand on exactly the tag and the commit of the plan",
-        ),
-        (
-            "    uses: ./.github/workflows/mac-check.yml\n",
-            "    uses: ./.github/workflows/mac-check.yml\n    secrets: inherit\n",
-            "check-mac: has `secrets`, which a call of ./.github/workflows/mac-check.yml does not",
-        ),
-        (
-            "    uses: ./.github/workflows/mac-check.yml\n",
-            "    runs-on: macos-15\n    uses: ./.github/workflows/mac-check.yml\n",
-            "check-mac: has `runs-on`, which a call of ./.github/workflows/mac-check.yml does not",
-        ),
-    ];
-    for (from, to, says) in defects {
-        let found = call_problems_of(&once(&text, from, to));
-        assert_named(&found, says, &format!("{from:?} -> {to:?}"));
+    for (caller, check) in CALLERS {
+        let other = if check == "mac" { "examples" } else { "mac" };
+        let with = format!("      check: {check}\n");
+        let defects: [(&str, String, String); 11] = [
+            (
+                "    needs: [plan, publish]\n",
+                "    needs: [plan]\n".to_owned(),
+                format!("{caller}: does not need exactly [\"plan\", \"publish\"]"),
+            ),
+            (
+                "    if: ${{ needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' }}\n",
+                "    if: ${{ !cancelled() }}\n".to_owned(),
+                format!(
+                    "{caller}: does not run under `if: ${{{{ needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' }}}}`"
+                ),
+            ),
+            (
+                "      id-token: write\n",
+                "      id-token: write\n      actions: write\n".to_owned(),
+                format!(
+                    "{caller}: permissions are not exactly `contents: read` and `id-token: write`"
+                ),
+            ),
+            (
+                "      contents: read\n      id-token: write\n",
+                "      id-token: write\n".to_owned(),
+                format!(
+                    "{caller}: permissions are not exactly `contents: read` and `id-token: write`"
+                ),
+            ),
+            (
+                "    uses: ./.github/workflows/mac-check.yml\n",
+                "    uses: ./.github/workflows/farm.yml\n".to_owned(),
+                format!("{caller}: does not call ./.github/workflows/mac-check.yml"),
+            ),
+            (
+                "      commit: ${{ needs.plan.outputs.commit }}\n",
+                "      commit: ${{ github.sha }}\n".to_owned(),
+                format!(
+                    "{caller}: does not hand on exactly the tag and the commit of the plan and `check: {check}`"
+                ),
+            ),
+            (
+                with.as_str(),
+                format!("{with}      note: x\n"),
+                format!(
+                    "{caller}: does not hand on exactly the tag and the commit of the plan and `check: {check}`"
+                ),
+            ),
+            (
+                with.as_str(),
+                format!("      check: {other}\n"),
+                format!(
+                    "{caller}: does not hand on exactly the tag and the commit of the plan and `check: {check}`"
+                ),
+            ),
+            (
+                with.as_str(),
+                String::new(),
+                format!(
+                    "{caller}: does not hand on exactly the tag and the commit of the plan and `check: {check}`"
+                ),
+            ),
+            (
+                "    uses: ./.github/workflows/mac-check.yml\n",
+                "    uses: ./.github/workflows/mac-check.yml\n    secrets: inherit\n".to_owned(),
+                format!(
+                    "{caller}: has `secrets`, which a call of ./.github/workflows/mac-check.yml does not"
+                ),
+            ),
+            (
+                "    uses: ./.github/workflows/mac-check.yml\n",
+                "    runs-on: macos-15\n    uses: ./.github/workflows/mac-check.yml\n".to_owned(),
+                format!(
+                    "{caller}: has `runs-on`, which a call of ./.github/workflows/mac-check.yml does not"
+                ),
+            ),
+        ];
+        for (from, to, says) in &defects {
+            let found = call_problems_of(&in_job(&text, caller, from, to));
+            assert_named(&found, says, &format!("{caller}: {from:?} -> {to:?}"));
+        }
+        let gone = once(
+            &text,
+            &format!("\n  {caller}:\n"),
+            &format!("\n  {caller}-gone:\n"),
+        );
+        assert_eq!(call_problems_of(&gone), [format!("{caller}: no such job")]);
+        let listed = release_problems(&gone);
+        assert_named(
+            &listed,
+            "jobs are [",
+            &format!("the job list without {caller}"),
+        );
     }
-    let gone = once(&text, "\n  check-mac:\n", "\n  check-macs:\n");
-    assert_eq!(call_problems_of(&gone), ["check-mac: no such job"]);
-    let listed = release_problems(&gone);
-    assert_named(&listed, "jobs are [", "the job list without check-mac");
 }
 
 #[test]
@@ -533,7 +597,7 @@ fn the_program_is_built_in_both_macos_paths_by_the_same_commands() {
     assert_named(
         &assets_step_problems(&shown, &without, "1.2.3", COMMIT, "target/macos-assets"),
         &format!(
-            "release macos-assets: runs `cargo xtask package --binary target/aarch64-apple-darwin/release/tierstore-mac-check --licenses target/macos-assets/mac-check-licenses.txt --dir tierstore-mac-check --platform macos-arm64 --commit {COMMIT} --out dist`, which is not one of its commands"
+            "release macos-assets: runs `cargo xtask package --binary target/aarch64-apple-darwin/release/tierstore-mac-check --also target/aarch64-apple-darwin/release/tierstore-examples-check --licenses target/macos-assets/mac-check-licenses.txt --dir tierstore-mac-check --platform macos-arm64 --commit {COMMIT} --out dist`, which is not one of its commands"
         ),
         "a hosted job without the package of the program",
     );
@@ -543,7 +607,7 @@ fn the_program_is_built_in_both_macos_paths_by_the_same_commands() {
     assert_named(
         &assets_step_problems(&shown, &changed, "1.2.3", COMMIT, "target/macos-assets"),
         &format!(
-            "release macos-assets: does not run `cargo xtask package --binary target/aarch64-apple-darwin/release/tierstore-mac-check --licenses target/macos-assets/mac-check-licenses.txt --platform macos-arm64 --commit {COMMIT} --out dist`"
+            "release macos-assets: does not run `cargo xtask package --binary target/aarch64-apple-darwin/release/tierstore-mac-check --also target/aarch64-apple-darwin/release/tierstore-examples-check --licenses target/macos-assets/mac-check-licenses.txt --platform macos-arm64 --commit {COMMIT} --out dist`"
         ),
         "a hosted package without the directory",
     );
@@ -556,23 +620,33 @@ fn each_way_of_changing_the_hosted_build_of_the_program_is_named() {
     // gives one another argument: another package, another binary, an SBOM, no directory (the
     // tarball would unpack over the tierstore tarball's files), or no `--locked`.
     let text = text_of("artifacts.yml");
-    let build = "      - name: Build the Mac check\n        run: cargo build --locked --release --target \"$TARGET\" -p tierstore-blackbox --bin tierstore-mac-check\n";
-    let package = "cargo xtask package --binary \"target/$TARGET/release/tierstore-mac-check\" --licenses \"$RUNNER_TEMP/mac-check-licenses.txt\" --dir tierstore-mac-check --platform macos-arm64 --commit \"$GITHUB_SHA\" --out dist";
+    let build = "      - name: Build the Mac check\n        run: cargo build --locked --release --target \"$TARGET\" -p tierstore-blackbox --bin tierstore-mac-check --bin tierstore-examples-check\n";
+    let package = "cargo xtask package --binary \"target/$TARGET/release/tierstore-mac-check\" --also \"target/$TARGET/release/tierstore-examples-check\" --licenses \"$RUNNER_TEMP/mac-check-licenses.txt\" --dir tierstore-mac-check --platform macos-arm64 --commit \"$GITHUB_SHA\" --out dist";
     let defects: &[(&str, &str, &str)] = &[
         (
             build,
             "",
-            "macos-arm64: does not run `cargo build --locked --release --target \"$TARGET\" -p tierstore-blackbox --bin tierstore-mac-check`",
+            "macos-arm64: does not run `cargo build --locked --release --target \"$TARGET\" -p tierstore-blackbox --bin tierstore-mac-check --bin tierstore-examples-check`",
         ),
         (
             " -p tierstore-blackbox --bin tierstore-mac-check",
             " -p tierstore --bin tierstore-mac-check",
-            "macos-arm64: does not run `cargo build --locked --release --target \"$TARGET\" -p tierstore-blackbox --bin tierstore-mac-check`",
+            "macos-arm64: does not run `cargo build --locked --release --target \"$TARGET\" -p tierstore-blackbox --bin tierstore-mac-check --bin tierstore-examples-check`",
         ),
         (
             "cargo build --locked --release --target \"$TARGET\" -p tierstore-blackbox",
             "cargo build --release --target \"$TARGET\" -p tierstore-blackbox",
             "macos-arm64: does not run `cargo build --locked --release --target \"$TARGET\" -p tierstore-blackbox",
+        ),
+        (
+            " --bin tierstore-examples-check",
+            "",
+            "macos-arm64: does not run `cargo build --locked --release --target \"$TARGET\" -p tierstore-blackbox --bin tierstore-mac-check --bin tierstore-examples-check`",
+        ),
+        (
+            " --also \"target/$TARGET/release/tierstore-examples-check\"",
+            "",
+            "macos-arm64: does not run `cargo xtask package --binary \"target/$TARGET/release/tierstore-mac-check\" --also",
         ),
         (
             " --dir tierstore-mac-check",
@@ -654,9 +728,11 @@ fn each_way_of_changing_the_attestation_of_the_program_is_named() {
 
 #[test]
 fn the_args_run_is_the_one_the_verb_documents() {
-    // Asserts: the lint's command is the verb's name with its eight flags, each value read from
+    // Asserts: the lint's command is the verb's name with its flags, each value read from
     // a variable of the step's `env`, and the stop is buck2's own `kill`.
-    assert!(ARGS_RUN.starts_with("cargo xtask release mac-check-args --dist dist "));
+    assert!(
+        ARGS_RUN.starts_with("cargo xtask release mac-check-args --check \"$CHECK\" --dist dist ")
+    );
     for flag in [
         "--repository \"$GITHUB_REPOSITORY\"",
         "--tag \"$TAG\"",

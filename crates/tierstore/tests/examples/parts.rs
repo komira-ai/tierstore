@@ -2,7 +2,7 @@
 //! and a reading of it, and tierstore's start line.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use tierstore_examples::metrics::{Reading, parse, rise, scrape};
 use tierstore_examples::server::listen_address;
 use tierstore_examples::spec::{Example, expand, port_names};
-use tierstore_examples::steps::program_dir;
+use tierstore_examples::steps::{command_path, program_dir};
 
 use crate::scratch;
 
@@ -42,6 +42,34 @@ fn a_placeholder_is_its_value_and_an_unknown_one_is_refused() {
     );
     let names = port_names(&["${port:b} ${port:a}", "${port:a}", "${port:open"]);
     assert_eq!(names.into_iter().collect::<Vec<_>>(), ["a", "b"]);
+}
+
+/// Asserts the commands' `PATH` is the runner's own when no directory is searched first (unset
+/// is empty), the directories to search first before it otherwise (alone when the runner's own
+/// is unset or empty), and that a directory holding `:` is refused, naming it.
+#[test]
+fn the_commands_path_puts_the_directories_to_search_first_before_the_runners() {
+    let os = |s: &str| OsString::from(s);
+    let first = [PathBuf::from("/r/alt"), PathBuf::from("/r/usr/bin")];
+    assert_eq!(
+        command_path(&[], Some(os("/bin::/x"))).unwrap(),
+        os("/bin::/x")
+    );
+    assert_eq!(command_path(&[], None).unwrap(), os(""));
+    assert_eq!(
+        command_path(&first, Some(os("/usr/bin:/bin"))).unwrap(),
+        os("/r/alt:/r/usr/bin:/usr/bin:/bin")
+    );
+    assert_eq!(command_path(&first, None).unwrap(), os("/r/alt:/r/usr/bin"));
+    assert_eq!(
+        command_path(&first, Some(os(""))).unwrap(),
+        os("/r/alt:/r/usr/bin")
+    );
+    let error = command_path(&[PathBuf::from("/a:b")], None).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "/a:b: a directory to search first holds the separator of a PATH"
+    );
 }
 
 /// The smallest spec that parses, with `step` and `check` as its last tables.

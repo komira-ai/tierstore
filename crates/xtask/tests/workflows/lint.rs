@@ -10,7 +10,7 @@
 //!   [`farm_lane::FILE`] and mac-check.yml alone, farm-connect and buck2-farm are pinned by commit
 //!   with no version comment: komira tags no release of them; in `artifacts.yml` alone, the job
 //!   [`macos_farm::CALLER`] calls [`macos_farm::CALL`], the workflow of the same commit, by its
-//!   path, and in `release.yml` alone `check-mac` calls mac-check.yml ([`macos_farm::local_call_allowed`]);
+//!   path, and in `release.yml` alone `check-mac` and `check-examples` call mac-check.yml ([`macos_farm::local_call_allowed`]);
 //! - a job's `permissions` is not a mapping, or grants `write` for a scope that is not in
 //!   [`WRITE_ALLOWED`] (or [`macos_farm::WRITE_ALLOWED`]) for that workflow file and job, or
 //!   grants it under another `if:` than
@@ -26,7 +26,7 @@
 //!   job of the farm lane's `farm.yml`, the one job a pull request starts that holds a write scope
 //!   (the token the farm's network trusts, for farm-connect's join), and for the same join by
 //!   artifacts.yml's [`macos_farm::CALLER`] and the job it calls ([`macos_farm::FILE`]), and by
-//!   release.yml's `check-mac` and the job it calls ([`super::mac_check::WRITE_ALLOWED`]); a token
+//!   release.yml's `check-mac` and `check-examples` and the job they call ([`super::mac_check::WRITE_ALLOWED`]); a token
 //!   issued in a called workflow names that file, so it cannot sign as artifacts.yml; `contents: write`
 //!   by the release's `publish` job alone; `issues` by `advisories.yml` and by the `red` job of
 //!   `release.yml` and of `beta.yml` (the issue `RELEASE-RED: tierstore <stage>`).
@@ -569,6 +569,7 @@ pub fn release_problems(text: &str) -> Vec<String> {
     let mut expected = vec![
         "check-apt",
         "check-brew",
+        "check-examples",
         "check-install-sh",
         "check-mac",
         "check-rpm",
@@ -607,13 +608,12 @@ pub fn release_problems(text: &str) -> Vec<String> {
             let scope = scope.as_str().unwrap_or_default();
             // `testing-upload` and `promote-latest` hold `id-token: write` for the release-files role, the apt
             // jobs for the apt role, `farm`, `deploy` and `deploy-mac` for the hostkeeper coordinator,
-            // `check-mac` for the farm's network, none anything that writes to the repository; `red`
+            // `check-mac` and `check-examples` for the farm's network, none anything that writes to the repository; `red`
             // `issues: write` alone. The channels, apt, farm, desired, mac_check and red checks pin them.
             let oidc = (name == "testing-upload"
                 || name == "promote-latest"
-                || name == "farm"
-                || name == "deploy"
-                || ["deploy-mac", super::mac_check::CALLER].contains(&name)
+                || ["farm", "deploy", "deploy-mac"].contains(&name)
+                || super::mac_check::is_caller(name)
                 || super::apt::is_role_job(name))
                 && scope == "id-token"
                 && level == "write";
