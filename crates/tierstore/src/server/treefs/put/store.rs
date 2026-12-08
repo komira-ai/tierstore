@@ -376,35 +376,23 @@ impl StagedStore {
         if !is_part(name) {
             return Err(PutError::NotPermitted("a new file's name ends in .part"));
         }
-        let mut asked = false;
-        let mut table = loop {
-            let mut table = locked(&self.table);
-            if table.id_of(dir, name).is_some() {
-                return Err(PutError::Exists);
-            }
-            let files = table.dirs.get(dir.as_str()).map_or(0, |use_| use_.files);
-            if self.settings.max_dir_files.is_some_and(|max| files >= max) {
-                return Err(PutError::Quota("files"));
-            }
-            if table.staged_full() {
-                return Err(PutError::Quota("staged files in all"));
-            }
-            let Some(min) = self.settings.min_free_bytes else {
-                break table;
-            };
+        let mut table = locked(&self.table);
+        if table.id_of(dir, name).is_some() {
+            return Err(PutError::Exists);
+        }
+        let files = table.dirs.get(dir.as_str()).map_or(0, |use_| use_.files);
+        if self.settings.max_dir_files.is_some_and(|max| files >= max) {
+            return Err(PutError::Quota("files"));
+        }
+        if table.staged_full() {
+            return Err(PutError::Quota("staged files in all"));
+        }
+        if let Some(min) = self.settings.min_free_bytes {
             let free = self.disk.space(&self.stage)?.free;
-            if free >= min {
-                break table;
-            }
-            if asked {
+            if free < min {
                 return Err(PutError::NoSpace { free, min });
             }
-            // The cache's eviction may take a while: the table is let go for it, and every check
-            // is made again after it (another create may have taken the name meanwhile).
-            drop(table);
-            (self.room)(min);
-            asked = true;
-        };
+        }
         let id = table.next_id;
         let file = self.make_stage_file(id)?;
         let ms = self.clock.now();
@@ -467,18 +455,7 @@ impl StagedStore {
         };
         let mut body = locked(&body);
         let growth = self.reserve(id, end)?;
-        let mut written = self.write_at(&body.file, bytes, offset);
-        if written
-            .as_ref()
-            .is_err_and(|error| error.kind() == io::ErrorKind::StorageFull)
-        {
-            // The volume is full: the cache on it is asked for this write's bytes past the free
-            // space the store keeps, and the write is made once more. Only the body is held.
-            let keep = self.settings.min_free_bytes.unwrap_or(0);
-            (self.room)(keep.saturating_add(bytes.len() as u64));
-            written = self.write_at(&body.file, bytes, offset);
-        }
-        if let Err(error) = written {
+        if let Err(error) = self.write_at(&body.file, bytes, offset) {
             body.hash = InlineHash::unknown();
             self.unreserve(id, growth);
             return Err(error.into());
