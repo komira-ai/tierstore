@@ -797,9 +797,9 @@ fn a_manifest_file_is_read_up_to_one_byte_past_the_limit() {
 fn the_path_of_an_entry_is_its_names_from_the_root() {
     let rig = attached("tfs-core-path");
     let loaded = rig.core.tree(1).unwrap();
-    assert_eq!(super::blob::path_of(&loaded.tree, 0), "/");
-    assert_eq!(super::blob::path_of(&loaded.tree, 3), "/bin/cc");
-    assert_eq!(super::blob::path_of(&loaded.tree, 7), "/include/a.h");
+    assert_eq!(super::said::path_of(&loaded.tree, 0), "/");
+    assert_eq!(super::said::path_of(&loaded.tree, 3), "/bin/cc");
+    assert_eq!(super::said::path_of(&loaded.tree, 7), "/include/a.h");
 }
 
 /// Asserts that a blob pinned for a tree is pinned again when the tree is attached again after its

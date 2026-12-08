@@ -27,6 +27,8 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::tree_manifest::TreeDigest;
 
+use super::{Core, Loaded};
+
 /// The locks of the sets of trees.
 pub(super) struct PinLocks {
     sets: [RwLock<()>; 256],
@@ -137,6 +139,35 @@ impl PinLocks {
     #[cfg(test)]
     pub(super) fn free(&self, digest: &TreeDigest) -> bool {
         self.of(digest).try_write().is_ok()
+    }
+}
+
+impl Core {
+    /// Asks the cache to keep the blob for `loaded`, the tree `number`, the first time it is opened
+    /// under it while the tree is attached: a tree no run and no lookup has attached is kept by
+    /// recency alone, since nothing would take its pins away. A blob pinned already is seen without
+    /// any lock the core shares; the pins of different opens are asked at once. The set of
+    /// pinned blobs and the state are never locked together.
+    pub(super) fn pin_once(&self, (loaded, number): (&Loaded, u64), digest: &TreeDigest) {
+        if loaded.pinned.contains(digest) {
+            return;
+        }
+        let _pinning = self.pins.pin(&loaded.digest);
+        if loaded.pinned.contains(digest) {
+            return;
+        }
+        if !self.attached(number) {
+            return;
+        }
+        let sha = digest.to_string();
+        self.fills.touch(&[&sha]);
+        let pinned = self.settled().and_then(|()| {
+            self.fills
+                .pin(&self.settings.mount_id, &loaded.digest.to_string(), &[&sha])
+        });
+        if pinned.is_ok_and(|answer| answer.starts_with("ok")) {
+            loaded.pinned.insert(*digest);
+        }
     }
 }
 

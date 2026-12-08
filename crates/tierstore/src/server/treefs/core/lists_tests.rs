@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use super::super::blob::SAY_EVERY_MS;
 use super::super::placed::key_of;
+use super::super::said::SAY_EVERY_MS;
 use super::super::{Core, Entry, Errno, Looked};
 use crate::TreeDigest;
 use crate::server::local_cache::trees::testing::{fs_at, open_image};

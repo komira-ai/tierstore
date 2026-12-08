@@ -7,7 +7,8 @@
 //! before the grace window; an entry locked by a second process is never evicted" (the lock
 //! half); "Eviction removes an unheld entry's path" (the in-process part).
 //!
-//! Catches: two openers of one data file, or an opener that changes the file before it wins the
+//! Catches: a lookup of a key's entries that misses one of another root or finds one of another
+//! key; two openers of one data file, or an opener that changes the file before it wins the
 //! lock; a restart that loses committed cells, restores uncommitted ones, or trusts cells of
 //! another boot (or of an unknown boot) without a recheck; a close that leaves the journal to
 //! replay; a removal that leaves a file behind, removes a held entry, or drops an entry whose
@@ -20,8 +21,9 @@
 use std::sync::Arc;
 
 use tierstore_fetch_api::cell::CellState;
-use tierstore_fetch_api::entry::{Entry, EntryError, EntryStore, Settle, StateView};
-use tierstore_fetch_api::ids::HolderId;
+use tierstore_fetch_api::entry::{Entry, EntryError, EntrySpec, EntryStore, Settle, StateView};
+use tierstore_fetch_api::ids::{HolderId, PackId, PackKey, PackRoot};
+use tierstore_format::ids::Generation;
 use tierstore_journal::FileKind;
 
 use super::{
@@ -90,6 +92,41 @@ fn a_pack_too_large_is_refused_before_any_file_is_made() {
     assert!(matches!(err, EntryError::TooLarge { size: got, .. } if got == size));
     let entries: Vec<_> = std::fs::read_dir(s.dir()).unwrap().collect();
     assert!(entries.is_empty(), "no directory or file was made");
+}
+
+#[test]
+fn the_entries_of_a_key_are_those_open_under_it_whatever_their_roots() {
+    let dir = scratch("inproc-entries-of");
+    let s = store(&dir, Some(BOOT));
+    let key = PackKey("k".to_owned());
+    let etag = PackId {
+        key: key.clone(),
+        root: PackRoot::Etag(Generation([2; 16])),
+    };
+    assert!(s.entries_of(&key).is_empty(), "nothing is open yet");
+    // Keys that sort just before `k` and just after it, `k` a prefix of them, are not its.
+    for other in ["j", "k0", "kk"] {
+        open(&s, other, MIB);
+    }
+    let digest = open(&s, "k", MIB);
+    s.open(&EntrySpec {
+        pack: etag.clone(),
+        size: 2 * MIB,
+    })
+    .unwrap();
+    let packs: Vec<PackId> = s
+        .entries_of(&key)
+        .iter()
+        .map(|e| e.pack().clone())
+        .collect();
+    assert_eq!(packs, [digest.pack().clone(), etag.clone()]);
+    assert!(s.remove(&etag).unwrap());
+    let packs: Vec<PackId> = s
+        .entries_of(&key)
+        .iter()
+        .map(|e| e.pack().clone())
+        .collect();
+    assert_eq!(packs, [pack("k")], "a removed entry is not found");
 }
 
 #[test]

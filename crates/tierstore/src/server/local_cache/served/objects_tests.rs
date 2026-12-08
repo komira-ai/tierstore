@@ -1,0 +1,449 @@
+//! The session of a tree of folder records over a read path started on the fake cold store of
+//! `tierstore-fetch-api`: what a record and a file read ask the cold store, what is kept, what
+//! is checked, and each way a read fails.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use sha2::{Digest as _, Sha256};
+use tierstore_fetch_api::clock::ManualClock;
+use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
+use tierstore_fetch_api::fake::{FakeObject, FakeUpstream};
+use tierstore_fetch_api::ids::{PackId, PackKey, PackRoot};
+use tierstore_fetch_api::upstream::{Located, Location, NotDefinitive, UpstreamError};
+use tierstore_format::ids::Generation;
+use tierstore_journal::BootId;
+use tierstore_testkit::dir::TestDir;
+
+use super::super::super::large::stack::{self, Stack, StackParts};
+use super::super::super::large::testing::{MIB, hot};
+use super::super::super::large::upstream::STORE;
+use super::super::super::testing::FakeDisk;
+use super::{ObjectError, ObjectSession, RECORD_LIMIT};
+
+/// The generation every object of these tests is stored at.
+const GENERATION: Generation = Generation([3; 16]);
+
+/// A session over a read path of `budget` bytes whose cold store is `upstream`, and what it runs
+/// on.
+struct Rig {
+    session: ObjectSession,
+    upstream: Arc<FakeUpstream>,
+    stack: Stack,
+    _dir: TestDir,
+}
+
+impl Rig {
+    /// A rig of a read path of 64 MiB.
+    fn new(name: &str) -> Self {
+        Self::budget(name, 64 * MIB)
+    }
+
+    /// A rig of a read path of `budget` bytes.
+    fn budget(name: &str, budget: u64) -> Self {
+        let dir = TestDir::under(std::env::temp_dir(), name);
+        let upstream = Arc::new(FakeUpstream::new());
+        let disk = Arc::new(FakeDisk::new());
+        disk.set_space(1 << 40, 1 << 39);
+        let stack = stack::start(StackParts {
+            root: dir.path().to_owned(),
+            budget,
+            beside: None,
+            legacy: dir.path().join("legacy"),
+            upstream: upstream.clone(),
+            boot: Some(BootId([5; 16])),
+            clock: Arc::new(ManualClock::new()),
+            evict_every: Duration::from_secs(3600),
+            tags: None,
+            disk,
+            free_floor: 10,
+            read_buffers: super::super::super::large::READ_BUFFERS,
+        })
+        .unwrap();
+        let session = stack.served().objects().unwrap();
+        Self {
+            session,
+            upstream,
+            stack,
+            _dir: dir,
+        }
+    }
+
+    /// Stores `bytes` as the object `key`.
+    fn put(&self, key: &str, bytes: &[u8]) {
+        self.put_sized(key, bytes, bytes.len() as u64);
+    }
+
+    /// Stores `bytes` as the object `key`, said to be `size` bytes.
+    fn put_sized(&self, key: &str, bytes: &[u8], size: u64) {
+        let location = Location {
+            generation: GENERATION,
+            size: Some(size),
+            sources: vec![hot(size)],
+            conflicts: Vec::new(),
+        };
+        let object = FakeObject {
+            generation: GENERATION,
+            bytes: Bytes::copy_from_slice(bytes),
+            location,
+        };
+        self.upstream.insert(PackKey(key.to_owned()), object);
+    }
+
+    /// The keys of the parts the cold store was asked for, in order.
+    fn gets(&self) -> Vec<String> {
+        self.upstream
+            .gets()
+            .into_iter()
+            .map(|get| get.key.0)
+            .collect()
+    }
+
+    /// The id of the entry of the object `key`.
+    fn id(key: &str) -> PackId {
+        PackId {
+            key: PackKey(key.to_owned()),
+            root: PackRoot::Etag(GENERATION),
+        }
+    }
+}
+
+/// The SHA-256 of `bytes`.
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// Asserts that a record is read whole from one part of the cold store and given once its bytes
+/// hash to its digest, and that a second read of it asks the cold store for no part (its entry is
+/// kept): the reads of the trees that share a directory share its record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_is_read_whole_and_kept() {
+    let rig = Rig::new("objects-record");
+    let record = b"a folder record".as_slice();
+    rig.put("trees/r", record);
+    let read = rig
+        .session
+        .record("trees/r", &digest(record))
+        .await
+        .unwrap();
+    assert_eq!(read, record);
+    assert_eq!(rig.gets(), ["trees/r"]);
+    let again = rig
+        .session
+        .record("trees/r", &digest(record))
+        .await
+        .unwrap();
+    assert_eq!(again, record);
+    assert_eq!(rig.gets(), ["trees/r"]);
+}
+
+/// Asserts that a record and a file the cold store does not have are `Absent`, named by key, and
+/// ask for no part.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_the_cold_store_has_not_is_absent() {
+    let rig = Rig::new("objects-absent");
+    let record = rig.session.record("trees/none", &[0; 32]).await;
+    assert_eq!(
+        record.unwrap_err().to_string(),
+        "the cold store has no object trees/none"
+    );
+    let file = rig.session.file("cas/l/none", 3, &[0; 32]).await;
+    assert!(matches!(file, Err(ObjectError::Absent(key)) if key == "cas/l/none"));
+    assert!(rig.gets().is_empty());
+}
+
+/// Asserts that a record whose bytes do not hash to its digest is refused with the whole
+/// message, and that its entry is not kept: the next read asks the cold store again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_does_not_hash_is_refused_and_not_kept() {
+    let rig = Rig::new("objects-record-bad");
+    rig.put("trees/r", b"not the record");
+    let want = digest(b"the record");
+    let refused = rig.session.record("trees/r", &want).await.unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "the 14 bytes of the object trees/r do not hash to {}",
+            hex::encode(want)
+        )
+    );
+    assert!(rig.stack.store().get(&Rig::id("trees/r")).is_none());
+    let _ = rig.session.record("trees/r", &want).await.unwrap_err();
+    assert_eq!(rig.gets(), ["trees/r", "trees/r"]);
+}
+
+/// Asserts that a record of no bytes reads no part and is checked all the same: given for the
+/// digest of no bytes, refused for any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_of_no_bytes_is_checked_with_no_read() {
+    let rig = Rig::new("objects-record-empty");
+    rig.put("trees/e", b"");
+    let empty = rig.session.record("trees/e", &digest(b"")).await.unwrap();
+    assert!(empty.is_empty());
+    let refused = rig.session.record("trees/e", &[1; 32]).await.unwrap_err();
+    assert!(matches!(refused, ObjectError::Mismatch { size: 0, .. }));
+    assert!(rig.gets().is_empty());
+}
+
+/// Asserts that a record the cold store says is over [`RECORD_LIMIT`] is refused before any part
+/// of it is read, with the whole message; one at the limit is not refused for its size.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_over_the_limit_is_refused_unread() {
+    let rig = Rig::new("objects-record-large");
+    rig.put_sized("trees/big", b"", RECORD_LIMIT + 1);
+    let refused = rig.session.record("trees/big", &[0; 32]).await.unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "the record trees/big is {} bytes, over the {RECORD_LIMIT} bytes a record may have",
+            RECORD_LIMIT + 1
+        )
+    );
+    assert!(rig.gets().is_empty());
+}
+
+/// Asserts that a file is read whole at its check and then read from its entry: every byte
+/// asked for, a part at an offset, none past the end, its cells ready; and that the session keeps
+/// it, so a second check of it locates nothing and reads nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_checked_once_and_read_from_its_entry() {
+    let rig = Rig::new("objects-file");
+    let bytes = b"the bytes of a file".as_slice();
+    rig.put("cas/l/f", bytes);
+    let file = rig
+        .session
+        .file("cas/l/f", bytes.len() as u64, &digest(bytes))
+        .await
+        .unwrap();
+    assert_eq!(file.size(), bytes.len() as u64);
+    assert_eq!(file.read(0, 100).await.unwrap(), bytes);
+    assert_eq!(file.read(4, 5).await.unwrap(), b"bytes");
+    assert!(file.read(100, 5).await.unwrap().is_empty());
+    assert!(file.ready(0, 100) && file.ready(100, 5));
+    let locates = rig.upstream.locates().len();
+    let again = rig
+        .session
+        .file("cas/l/f", bytes.len() as u64, &digest(bytes))
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&file, &again));
+    assert!(Arc::ptr_eq(&rig.session.kept("cas/l/f").unwrap(), &file));
+    assert_eq!(rig.upstream.locates().len(), locates);
+    assert_eq!(rig.gets(), ["cas/l/f"]);
+}
+
+/// Asserts that a file whose object is not of the size its record says is refused before any
+/// part of it is read, with the whole message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_of_another_size_is_refused_unread() {
+    let rig = Rig::new("objects-file-size");
+    rig.put("cas/l/s", b"four");
+    let refused = rig.session.file("cas/l/s", 5, &digest(b"four")).await;
+    assert_eq!(
+        refused.err().unwrap().to_string(),
+        "the object cas/l/s is 4 bytes, and its record says 5"
+    );
+    assert!(rig.gets().is_empty());
+    assert!(rig.session.kept("cas/l/s").is_none());
+}
+
+/// Asserts that a file whose bytes do not hash to its record's SHA-256 is refused, not kept by the
+/// session, and its entry removed, so the next check reads it from the cold store again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_does_not_hash_is_refused_and_its_entry_removed() {
+    let rig = Rig::new("objects-file-bad");
+    rig.put("cas/l/b", b"other");
+    let want = digest(b"right");
+    let refused = rig.session.file("cas/l/b", 5, &want).await;
+    assert!(matches!(
+        refused,
+        Err(ObjectError::Mismatch { size: 5, .. })
+    ));
+    assert!(rig.session.kept("cas/l/b").is_none());
+    assert!(rig.stack.store().get(&Rig::id("cas/l/b")).is_none());
+    let _ = rig.session.file("cas/l/b", 5, &want).await.err().unwrap();
+    assert_eq!(rig.gets(), ["cas/l/b", "cas/l/b"]);
+}
+
+/// Asserts that a file of no bytes asks the cold store nothing, and reads nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_of_no_bytes_asks_nothing() {
+    let rig = Rig::new("objects-file-empty");
+    let file = rig.session.file("cas/l/e", 0, &digest(b"")).await.unwrap();
+    assert!(file.read(0, 10).await.unwrap().is_empty());
+    assert!(file.ready(0, 10));
+    assert!(rig.upstream.locates().is_empty());
+}
+
+/// Asserts that a second session, a second tree, reads a record and a file the store holds whole
+/// with no request to the cold store, not even a HEAD, and checks them all the same; and that an
+/// entry the store holds only part of, or under a root that is not a generation, is not taken for
+/// the object: the cold store is asked where it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_session_reads_what_the_store_holds_whole_and_asks_nothing() {
+    let rig = Rig::new("objects-second");
+    let record = b"a shared record".as_slice();
+    let bytes = vec![7_u8; usize::try_from(2 * MIB + 5).unwrap()];
+    let size = bytes.len() as u64;
+    rig.put("trees/s", record);
+    rig.put("cas/l/s", &bytes);
+    rig.session
+        .record("trees/s", &digest(record))
+        .await
+        .unwrap();
+    drop(
+        rig.session
+            .file("cas/l/s", size, &digest(&bytes))
+            .await
+            .unwrap(),
+    );
+    let (locates, gets) = (rig.upstream.locates(), rig.gets());
+
+    let second = rig.stack.served().objects().unwrap();
+    let read = second.record("trees/s", &digest(record)).await.unwrap();
+    assert_eq!(read, record);
+    let file = second.file("cas/l/s", size, &digest(&bytes)).await.unwrap();
+    assert_eq!(file.read(0, size).await.unwrap(), bytes);
+    let shown = r#"ObjectFile { key: "cas/l/s", size: 2097157, .. }"#;
+    assert_eq!(format!("{file:?}"), shown);
+    assert_eq!(rig.upstream.locates(), locates, "no HEAD");
+    assert_eq!(rig.gets(), gets, "no part");
+    let other = digest(b"other");
+    let refused = second.record("trees/s", &other).await.err().unwrap();
+    assert!(matches!(refused, ObjectError::Mismatch { .. }), "{refused}");
+
+    // An entry of no cell yet at the object's generation, and one under a digest root.
+    let partial = b"a record read in part".as_slice();
+    rig.put("trees/p", partial);
+    let store = rig.stack.store();
+    store
+        .open(&EntrySpec {
+            pack: Rig::id("trees/p"),
+            size: partial.len() as u64,
+        })
+        .unwrap();
+    let digest_root = PackId {
+        key: PackKey("trees/p".to_owned()),
+        root: PackRoot::Digest([1; 32]),
+    };
+    store
+        .open(&EntrySpec {
+            pack: digest_root,
+            size: MIB,
+        })
+        .unwrap();
+    let read = second.record("trees/p", &digest(partial)).await.unwrap();
+    assert_eq!(read, partial);
+    let located = rig.upstream.locates();
+    assert_eq!(located.last(), Some(&PackKey("trees/p".to_owned())));
+}
+
+/// Asserts that the session keeps the most recent files it checked, and lets go of the one it
+/// used longest ago past its bound: a file read again is made the most recent.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_keeps_the_files_it_used_last() {
+    let mut rig = Rig::new("objects-kept");
+    rig.session = rig.stack.served().objects().unwrap().keeping(2);
+    for (key, bytes) in [("cas/l/1", b"1"), ("cas/l/2", b"2"), ("cas/l/3", b"3")] {
+        rig.put(key, bytes);
+    }
+    let check = |key: &'static str, bytes: &'static [u8]| {
+        let session = &rig.session;
+        async move { session.file(key, 1, &digest(bytes)).await.unwrap() }
+    };
+    let _ = check("cas/l/1", b"1").await;
+    let _ = check("cas/l/2", b"2").await;
+    // `1` is used again: `2` is now the one used longest ago, and goes when `3` comes.
+    let _ = check("cas/l/1", b"1").await;
+    let _ = check("cas/l/3", b"3").await;
+    assert!(rig.session.kept("cas/l/1").is_some());
+    assert!(rig.session.kept("cas/l/2").is_none());
+    assert!(rig.session.kept("cas/l/3").is_some());
+}
+
+/// Asserts that an object the cold store cannot say where it is now is `Unlocated` with what the
+/// store said: an error, a miss that is not definitive, and a location with no size.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_that_cannot_be_located_is_unlocated() {
+    let rig = Rig::new("objects-unlocated");
+    let key = PackKey("cas/l/u".to_owned());
+    let unavailable = UpstreamError::Transport {
+        key: key.clone(),
+        device: STORE,
+        reason: "reset".to_owned(),
+    };
+    rig.upstream.script_locate(key.clone(), Err(unavailable));
+    let indexing = Ok(Located::NotDefinitive(NotDefinitive::Indexing));
+    rig.upstream.script_locate(key.clone(), indexing);
+    let sizeless = Location {
+        generation: GENERATION,
+        size: None,
+        sources: Vec::new(),
+        conflicts: Vec::new(),
+    };
+    rig.upstream
+        .script_locate(key.clone(), Ok(Located::Found(sizeless)));
+    let mut said = Vec::new();
+    for _ in 0..3 {
+        let why = rig
+            .session
+            .file("cas/l/u", 1, &[0; 32])
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(why, ObjectError::Unlocated { .. }));
+        said.push(why.to_string());
+    }
+    assert_eq!(
+        said,
+        [
+            "the object cas/l/u could not be located: PackKey(\"cas/l/u\"): transport to \
+             Hot(NodeId(0)): reset",
+            "the object cas/l/u could not be located: Indexing",
+            "the object cas/l/u could not be located: no size",
+        ]
+    );
+}
+
+/// Asserts that a file whose bytes the evictor's admission cannot hold is refused before any part
+/// of it is read, naming the object.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_the_cache_cannot_hold_is_refused_unread() {
+    let rig = Rig::budget("objects-refused", 8 * MIB);
+    rig.put_sized("cas/l/huge", b"", 9 * MIB);
+    let refused = rig.session.file("cas/l/huge", 9 * MIB, &[0; 32]).await;
+    let refused = refused.err().unwrap();
+    assert!(matches!(refused, ObjectError::Refused { .. }));
+    assert!(
+        refused
+            .to_string()
+            .starts_with("the cache cannot hold the object cas/l/huge: ")
+    );
+    assert!(rig.gets().is_empty());
+}
+
+/// Asserts that a file the engine finds gone when its fill begins (the cold store said it was
+/// there, then that it is not) fails as a read with no copy, and is not kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_lost_at_its_fill_fails_its_read() {
+    let rig = Rig::new("objects-lost");
+    rig.put("cas/l/l", b"lost");
+    let key = PackKey("cas/l/l".to_owned());
+    let location = Location {
+        generation: GENERATION,
+        size: Some(4),
+        sources: vec![hot(4)],
+        conflicts: Vec::new(),
+    };
+    rig.upstream
+        .script_locate(key.clone(), Ok(Located::Found(location)));
+    rig.upstream.script_locate(key, Ok(Located::DefinitiveMiss));
+    let lost = rig.session.file("cas/l/l", 4, &digest(b"lost")).await;
+    assert_eq!(
+        lost.err().unwrap().to_string(),
+        "the object cas/l/l: no copy of it could be read"
+    );
+    assert!(rig.session.kept("cas/l/l").is_none());
+    assert!(rig.gets().is_empty());
+}

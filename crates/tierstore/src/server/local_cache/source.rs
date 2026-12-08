@@ -292,28 +292,6 @@ impl LocalCache {
         self.fill_manifest_via(sha256, Via::Fill).await
     }
 
-    /// Keeps the TSTR folder record `trees/<digest>`, whole, if it is at most
-    /// [`WHOLE_FILL_LIMIT`] bytes; the path of its file. The record is named by its content: its
-    /// bytes are hashed on their way to the disk and kept only if they hash to `digest`, so a
-    /// record the upstream gave wrong is not kept, and the next fill reads it again.
-    ///
-    /// # Errors
-    /// Why nothing was kept: see [`FillError`]; `mismatch` for bytes that are not the digest's.
-    pub(in crate::server) async fn fill_record(
-        &self,
-        digest: &crate::TreeDigest,
-    ) -> Result<std::path::PathBuf, FillError> {
-        let key = crate::tree_record_key(digest);
-        let name = Name {
-            content: Some(digest.to_string()),
-            ..name_in(&self.inner.config.content_addressed, &key)
-        };
-        let path = data_path(&self.inner.config.path, &name.hex);
-        let plan = Plan::Manifest;
-        let wanted = Wanted { key, name, plan };
-        self.inner.source_fill(wanted).await.map(|()| path)
-    }
-
     /// [`LocalCache::fill_manifest`], asked for by `via`: timed on the cache's clock, from the
     /// request to its answer, as a fill of that way.
     async fn fill_manifest_via(&self, sha256: &str, via: Via) -> Result<(), FillError> {

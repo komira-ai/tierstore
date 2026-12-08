@@ -145,6 +145,16 @@ impl Core {
         if wanted == 0 {
             return Ok(Vec::new());
         }
+        // A file of a tree of folder records is read from the read path (`core/lazy.rs`).
+        if ino::is_lazy(ino) {
+            let file = self
+                .lazy_file(ino, &mut self.open_begins())?
+                .ok_or(Errno::Io)?;
+            return self
+                .fills
+                .read_object(&file, offset, wanted)
+                .map_err(|why| self.unreadable(ino, offset, &why));
+        }
         let (bytes, _) = self
             .blob_file(ino, &mut self.open_begins())?
             .ok_or(Errno::Io)?;
