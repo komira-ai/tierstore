@@ -25,7 +25,8 @@
   fbcode_macros = none
   buck = none
   # komira names its own `tests` cell in a few visibility lists; the alias makes those patterns resolve
-  # (to packages that are not there), as in mopm's .buckconfig.
+  # (to packages that are not there), as in mopm's .buckconfig. komira's README examples tool adds a test
+  # on data from that cell only when the root cell lists `tests` under [cells], which an alias is not.
   tests = komira
 
 [external_cells]
