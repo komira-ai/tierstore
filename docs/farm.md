@@ -219,8 +219,8 @@ percentile), farm-connect 1.6, every other step 0.3 or less. `macos-farm.yml` ha
 caller in `artifacts.yml` was skipped in all 49 of its runs among the 60 newest successful pushes),
 so its steps' bounds come from the same steps elsewhere: checkout and `rustup toolchain install`
 0.2 minutes at most, `Compile xtask` (cold, no cache) 1.0 in `artifacts.yml`'s `version` job, and
-the farm step keeps its bound. `mac-check.yml` (the black-box test of a release's macOS build, called
-by `release.yml`) has never run either: its steps reuse `farm.yml`'s bounds, and the test step's 90
+the farm step keeps its bound. `mac-check.yml` (the black-box tests of a release on the farm, the macOS build's and the
+examples' on a clean install, called by `release.yml`) has never run either: its steps reuse `farm.yml`'s bounds, and the test step's 90
 minutes is a bound chosen under the job's 120, not a measurement.
 
 | workflow | step | longest green run | bound (minutes) |
@@ -236,7 +236,7 @@ minutes is a bound chosen under the job's 120, not a measurement.
 | | Compile xtask, Install buck2 | 0.3 | 20 |
 | | Install Zig | new | 10 |
 | | Connect to the farm | 1.6 | 30 |
-| | the black-box test of the macOS release through buck2-farm | never run | 90 |
+| | the black-box test of the release through buck2-farm | never run | 90 |
 | | Stop buck2 | new | 5 |
 | `macos-farm.yml` (job 90) | checkout, `rustup toolchain install`, the tailnet join, the two uploads | 0.2 | 10 |
 | | Compile xtask | 1.0 | 20 |

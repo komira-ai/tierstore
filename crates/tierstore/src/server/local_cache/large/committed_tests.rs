@@ -201,3 +201,21 @@ fn an_open_the_store_refuses_at_its_bound_is_given_as_the_store_gives_it() {
     assert_eq!(inner.open_counts(), counts);
     assert_eq!(store.open(&spec(2)).unwrap().pack(), held.pack());
 }
+
+/// Asserts that the bytes of the closed entries are the wrapped store's: the admission counts
+/// them as room the evictor can give, and a wrapper that answered the trait's 0 would hide them.
+#[test]
+fn the_closed_bytes_are_the_wrapped_stores() {
+    let dir = TestDir::under(std::env::temp_dir(), "tscommitted-closed");
+    let inner = Arc::new(InProcStore::new(dir.path(), None).unwrap());
+    let entry = inner.open(&spec(1)).unwrap();
+    let won = entry.claim(CellRun { first: 0, count: 1 }).remove(0);
+    entry.publish(won, &vec![7; MIB]).unwrap();
+    drop(entry);
+    assert_eq!(inner.let_go_unused().unwrap(), 1);
+    assert!(inner.closed_bytes() >= MIB as u64);
+    let committer = Arc::new(Committer::new(CommitPolicy::default()));
+    let wrapped: Arc<dyn EntryStore> = inner.clone();
+    let store = Committed::new(wrapped, committer, Arc::new(Wake::default()));
+    assert_eq!(store.closed_bytes(), inner.closed_bytes());
+}

@@ -149,6 +149,11 @@ pub const MAC_CHECK: &str = "tierstore-mac-check";
 /// that ship the same path.
 pub const MAC_CHECK_DIR: &str = MAC_CHECK;
 
+/// The second program of [`MAC_CHECK`]'s tarball (`tierstore-blackbox`'s
+/// `tierstore-examples-check`): the driver of the examples on a clean install, which the black-box
+/// test of the examples on a farm Mac runs from that tarball.
+pub const EXAMPLES_CHECK: &str = "tierstore-examples-check";
+
 /// The tarball of [`MAC_CHECK`] for `commit`, `tierstore-mac-check-<commit>-macos-arm64.tar.gz`:
 /// macOS arm64 alone, and with no SBOM.
 pub fn mac_check_asset(commit: &str) -> String {

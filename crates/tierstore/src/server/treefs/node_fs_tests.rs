@@ -562,18 +562,19 @@ fn getattr_answers_the_attributes_and_readlink_the_target() {
     assert_eq!(file, reads(rustix::io::Errno::INVAL));
 }
 
-/// Asserts that an OPEN is a cached open (`FOPEN_KEEP_CACHE`, no backing id) with a handle, that a
-/// READ of the handle gives the file's bytes, that a RELEASE ends the open, that a READ of the
+/// Asserts that an OPEN is a cached open (no backing id; the first of the file in the process
+/// without `FOPEN_KEEP_CACHE`, a later one with it) with a handle, that a READ of the handle gives
+/// the file's bytes, that a RELEASE ends the open, that a READ of the
 /// closed handle is `EINVAL`, and that a file of no bytes opens and reads as empty.
 #[test]
 fn an_open_is_cached_and_its_reads_reach_the_core_until_it_is_released() {
     let wire = Wire::new("nodefs-open");
     let opened = open_out(&wire.ask(op::OPEN, node(CC), &open_in(0)));
-    assert_eq!(
-        (opened.open_flags, opened.backing_id),
-        (fopen::KEEP_CACHE, 0)
-    );
+    assert_eq!((opened.open_flags, opened.backing_id), (0, 0));
     assert_eq!(wire.rig.core.open_files(), 1);
+    let again = open_out(&wire.ask(op::OPEN, node(CC), &open_in(0)));
+    assert_eq!((again.open_flags, again.backing_id), (fopen::KEEP_CACHE, 0));
+    assert_eq!(wire.error(op::RELEASE, node(CC), &release_in(again.fh)), 0);
     let read = wire.ask(op::READ, node(CC), &read_in(opened.fh, 0, 16));
     let first: Vec<u8> = (0..16u32).map(|i| (i % 241) as u8).collect();
     assert_eq!((read.error, read.body), (0, first));
@@ -635,7 +636,7 @@ fn an_open_of_a_blob_with_an_adopted_id_is_answered_with_the_id() {
     );
     assert_eq!(wire.rig.core.open_files(), 1);
     let other = open_out(&wire.ask(op::OPEN, node(TOOL), &open_in(0)));
-    assert_eq!((other.open_flags, other.backing_id), (fopen::KEEP_CACHE, 0));
+    assert_eq!((other.open_flags, other.backing_id), (0, 0));
 }
 
 /// Asserts that an open of a blob the core holds an adopted id for, which the frontend cannot
@@ -655,7 +656,7 @@ fn an_adopted_id_too_large_or_of_another_kind_fails_the_open_and_ends_it() {
         assert_eq!(refused, reads(rustix::io::Errno::IO));
         assert_eq!(wire.rig.core.open_files(), 0);
         let other = open_out(&wire.ask(op::OPEN, node(TOOL), &open_in(0)));
-        assert_eq!(other.open_flags, fopen::KEEP_CACHE);
+        assert_eq!(other.open_flags, 0);
     }
 }
 
@@ -936,6 +937,9 @@ mod stall;
 
 #[path = "node_fs_open_tests.rs"]
 mod opens;
+
+#[path = "node_fs_pages_tests.rs"]
+mod pages;
 
 #[path = "node_fs_fault_tests.rs"]
 mod faults;

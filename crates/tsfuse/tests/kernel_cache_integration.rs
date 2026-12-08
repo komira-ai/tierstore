@@ -1,7 +1,8 @@
-//! Kernel checks of the read path of a FUSE file (`docs/design/tsfuse-kernel-findings.md`, K15
-//! and K17 to K21): the page cache across opens under `NO_OPEN_SUPPORT` and with or without
-//! `FOPEN_KEEP_CACHE`, the size of a direct READ under `max_pages`, and a READ answered by
-//! `splice(2)` from a pipe.
+//! Kernel checks of the read path of a FUSE file (`docs/design/tsfuse-kernel-findings.md`, K15,
+//! K17 to K21 and K27): the page cache across opens under `NO_OPEN_SUPPORT` and with or without
+//! `FOPEN_KEEP_CACHE`, the size of a direct READ under `max_pages`, a READ answered by
+//! `splice(2)` from a pipe, and what a READ answered short inside the file leaves in the cache
+//! and what drops it.
 //!
 //! The tree's server here answers every request; `FUSE_ASYNC_READ` is not asked for, so every
 //! READ of a buffered read is answered before the caller's `read(2)` returns, and the counts a
@@ -27,6 +28,7 @@ use kernel::{
 };
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::pipe::{SpliceFlags, fcntl_setpipe_size, pipe, splice};
+use tsfuse::ReplyDevice as _;
 use tsfuse::abi::OutHeader;
 
 /// Reads the whole of `name` through the mount and checks its bytes.
@@ -112,6 +114,101 @@ fn keep_cache_keeps_the_page_cache_across_opens_and_an_open_without_it_drops_it(
             false => assert!(second.count(op::READ) > first, "read again"),
         }
     }
+}
+
+/// The bytes a READ of `f` is answered with in [`read_short`]: fewer than the READ asks for,
+/// inside the file's 4 MiB.
+const SHORT: u64 = 100;
+
+/// Reads the whole of `f` through a new open, which the server answers with `open`; the bytes
+/// read.
+fn read_all(conn: &Conn) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(conn.path("f"))
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    bytes
+}
+
+/// Mounts the tiny tree and reads the whole of `f`, the first READ of which is answered with its
+/// first [`SHORT`] bytes and no error; then serves every other request with `open`. The mount,
+/// its server and what the read gave, or `None` where no mount can be made.
+fn read_short(name: &str, open: Open) -> Option<(Conn, Server, Vec<u8>)> {
+    let conn = Conn::mount(name, &Setup::default())?;
+    let path = conn.path("f");
+    let reading = caller(move || {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes
+    });
+    let first = serve_until(&conn.dev, open, |r| is_read_of(r, "f"));
+    let asked = first.read_in();
+    assert_eq!(asked.offset, 0);
+    assert!(u64::from(asked.size) > SHORT);
+    reply(&conn.dev, first.h.unique, 0, &[&content(2, 0, SHORT)]).unwrap();
+    let server = Server::spawn(dup(&conn.dev), open);
+    let read = reading.join().unwrap();
+    Some((conn, server, read))
+}
+
+/// K27. A READ answered with fewer bytes than it asked for, inside the file's size and with no
+/// error, is taken as the end of the file: the reader gets the bytes sent, and the file is that
+/// long (the kernel shrinks its size, `fuse_short_read`; where it does not, the rest of the page
+/// is zeros, `fuse_copy_folio`). Under `FOPEN_KEEP_CACHE` a later open sees the same wrong file
+/// and sends no READ, for as long as the attributes are valid (an hour here, a year on the node's
+/// mount). A `FUSE_NOTIFY_INVAL_INODE` of the inode from offset 0 drops its pages and its
+/// attributes: the next read through a `KEEP_CACHE` open asks the size again and reads the whole
+/// file right.
+#[test]
+fn a_short_read_reply_stays_cached_until_an_inval_inode_drops_it() {
+    let Some((conn, server, first)) = read_short("k27-short-kept", Open::Flags(FOPEN_KEEP_CACHE))
+    else {
+        return;
+    };
+    let whole = content(2, 0, FILE_SIZE);
+    assert_eq!(
+        first,
+        whole[..SHORT as usize],
+        "the reply's bytes, as the whole file"
+    );
+    let reads = server.seen().count(op::READ);
+    assert_eq!(read_all(&conn), first, "the same wrong file again");
+    assert_eq!(
+        server.seen().count(op::READ),
+        reads,
+        "served from the cache"
+    );
+    conn.dev
+        .send(&[&tsfuse::abi::inval_inode(2, 0, 0)])
+        .unwrap();
+    assert_eq!(read_all(&conn), whole);
+    let seen = server.seen();
+    assert!(seen.count(op::READ) > reads, "read again");
+    assert!(seen.refused.is_empty(), "{:?}", seen.refused);
+}
+
+/// K27. An open answered without `FOPEN_KEEP_CACHE` drops the pages of a file read short, but
+/// not the size the short READ left: the next whole read still ends there. With the attributes
+/// dropped as well, by a `FUSE_NOTIFY_INVAL_INODE` of a negative offset (attributes alone, which
+/// waits on no page), the open that drops the pages reads the whole file right.
+#[test]
+fn an_open_without_keep_cache_after_an_attribute_inval_reads_a_short_read_file_whole() {
+    let Some((conn, server, first)) = read_short("k27-short-open", Open::Flags(0)) else {
+        return;
+    };
+    let whole = content(2, 0, FILE_SIZE);
+    assert_eq!(first, whole[..SHORT as usize]);
+    assert_eq!(read_all(&conn), first, "pages dropped, the short size kept");
+    conn.dev
+        .send(&[&tsfuse::abi::inval_inode(2, -1, 0)])
+        .unwrap();
+    assert_eq!(read_all(&conn), whole);
+    let seen = server.seen();
+    assert!(seen.refused.is_empty(), "{:?}", seen.refused);
 }
 
 /// The `fs.fuse.max_pages_limit` sysctl: the cap the kernel puts on `max_pages`.

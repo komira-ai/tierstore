@@ -105,6 +105,7 @@ on the state memfd of the store (also "What is left").
 | K24 | `F_SEAL_FUTURE_WRITE` forbids new writable mappings and `write(2)` (5.1) | changed: shared mappings only | run (writes), source (mappings) |
 | K25 | `F_SEAL_SHRINK`, `F_SEAL_GROW`, `F_SEAL_SEAL`, `MFD_ALLOW_SEALING` (5.1) | changed | run (`vm.memfd_noexec` 1 and 2: source) |
 | K26 | DONTNEED on a dirty page does nothing (4.8) | changed | run (synced cells); dirty cells measured |
+| K27 | A READ answered short inside the file stays cached; what drops it (5.3 Opens) | new | run (the zero tail and the size race: source) |
 
 ## Go or no-go per feature
 
@@ -556,6 +557,37 @@ kernel, since `RWF_NOWAIT` sets `IOCB_NOWAIT` but not `IOCB_NOIO` (`include/linu
 writeback of dirty pages (unbatched I/O, not durability) and keeps them; it drops only clean pages
 nobody holds, so the server issues it only on `durable` cells, from a thread that may block, and
 `fadvise_dontneed_bytes_total` counts bytes asked for, not dropped.
+
+### K27. A READ answered short inside the file stays cached: new (run; the zero tail and the size race: source)
+
+**Kernel.** A READ reply with fewer bytes than asked and no error is a valid reply (READ's out
+argument is variable). The pages of the request are zeroed past the bytes sent
+(`fuse_copy_folio`) and marked up to date (`fuse_readpages_end`, `folio_end_read(folio, !err)`), and
+`fuse_short_read` takes the end of the bytes sent as the end of the file: `fuse_read_update_size`
+shrinks the size, unless the attributes changed since the READ was sent (`attr_ver <
+fi->attr_version`) or a size change is in flight (`FUSE_I_SIZE_UNSTABLE`), when the size stays and
+the zeros are read as the file's bytes. Either way the reader gets wrong bytes with no error, and
+nothing undoes them while the attributes are valid and the opens keep the cache: a reread past the
+shrunk end asks the size only once the attributes are stale. An open without `FOPEN_KEEP_CACHE`
+drops the pages (`fuse_open`, `invalidate_inode_pages2`) and not the attributes.
+`FUSE_NOTIFY_INVAL_INODE` (`fuse_reverse_inval_inode`) drops the attributes, and with an offset of 0
+or more the pages from it; it takes no inode lock and queues no request, but waits on the lock of
+each page it drops, which a READ in flight holds until it is answered: a server sends it from a
+thread that answers no READ, or with a negative offset (attributes alone, no page waited on). Any
+descriptor of the connection takes it. An answer `EIO` marks no page up to date.
+
+**Run.** `a_short_read_reply_stays_cached_until_an_inval_inode_drops_it` (the first READ of `f`
+answered with 100 bytes: the reader gets those 100 bytes as the whole file, a later `KEEP_CACHE`
+open gets them again and sends no READ, and after `FUSE_NOTIFY_INVAL_INODE` from offset 0 the
+whole file reads right); `an_open_without_keep_cache_after_an_attribute_inval_reads_a_short_read_file_whole`
+(an open without `KEEP_CACHE` still reads 100 bytes; after the notification of the attributes alone
+the next open reads the whole file).
+
+**Design.** The node's mount never answers a READ short inside a file: a READ whose bytes cannot all
+be had is `EIO`. A process vouches only for the pages it served, so the first open of each file in
+a process drops the file's attributes (a notification of a negative offset, sent inline) and its
+pages (an open without `KEEP_CACHE`), and a READ answered `EIO` drops them from a thread of their own
+(`docs/design/virtual-build-fs.md` section 6.3; `treefs/pages.rs`).
 
 ## What changes in the design
 

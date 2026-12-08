@@ -190,6 +190,37 @@ fn read_ino_of_a_cache_file_that_cannot_be_read_is_eio() {
     assert_eq!(rig.core.read_ino(ino::of(1, 4), 0, 10), Err(Errno::Io));
 }
 
+/// Asserts that a cache file shorter than its blob is `EIO`, never the bytes it has: with the
+/// cache file of a 10-byte blob cut to 4 bytes after it was filled whole, a read inside the blob
+/// that the file ends before (4 of 10 bytes), and one past the file's end (none of 4 at 6), are
+/// each `EIO`, and a read of the bytes the file still has gives them. A short answer inside the
+/// file's size would be taken by the kernel as the end of the file.
+#[test]
+fn read_ino_of_a_cache_file_shorter_than_its_blob_is_eio() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let rig = attached("tfs-read-short");
+    let core = &rig.core;
+    let tool = blob_with_length(&rig, 10);
+    let ino = ino::of(1, 4);
+    assert_eq!(core.read_ino(ino, 0, 10).unwrap(), tool);
+    let sha = {
+        let built = rig.upstream.built.lock().unwrap();
+        let found = built.blobs.iter().find(|(_, bytes)| **bytes == tool);
+        found.map(|(sha, _)| sha.clone()).unwrap()
+    };
+    let path = crate::server::local_cache::blob_path(&rig.cache, &sha);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(4)
+        .unwrap();
+    assert_eq!(core.read_ino(ino, 0, 10), Err(Errno::Io));
+    assert_eq!(core.read_ino(ino, 6, 4), Err(Errno::Io));
+    assert_eq!(core.read_ino(ino, 0, 4).unwrap(), tool[..4]);
+}
+
 fn bin_of(core: &Core, root: &str) -> u64 {
     let Looked::Found(_) = core.lookup(ino::TREES, root).unwrap() else {
         panic!("the tree is not found");
@@ -373,8 +404,10 @@ fn file_bytes_reads_are_clipped_to_the_size_at_the_base() {
     assert_eq!(bytes.read(u64::MAX, 1).unwrap(), Vec::<u8>::new());
 }
 
-/// Asserts that the bytes of a whole file are the file from its start, and that a size that
-/// reaches past the end of the file gives the bytes the file has.
+/// Asserts that the bytes of a whole file are the file from its start, that a read past their
+/// size gives the bytes up to it, and that bytes whose size reaches past the end of the file that
+/// holds them (a span of a pack cut short) are not read short: the read fails `UnexpectedEof`,
+/// naming where the file ended.
 #[test]
 fn file_bytes_of_a_whole_file_start_at_zero_and_end_where_the_file_ends() {
     let (_dir, file) = counting_file("tfs-bytes-whole");
@@ -386,7 +419,12 @@ fn file_bytes_of_a_whole_file_start_at_zero_and_end_where_the_file_ends() {
         base: 35,
         size: 100,
     };
-    assert_eq!(long.read(0, 100).unwrap(), [35, 36, 37, 38, 39]);
+    let short = long.read(0, 100).unwrap_err();
+    assert_eq!(short.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(
+        short.to_string(),
+        "the file ended at 5 of the 100 bytes asked for at 35"
+    );
 }
 
 /// Asserts that a read of a descriptor that is a directory fails with what the system said

@@ -16,9 +16,9 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::{Request, StatusCode};
 use tierstore_entry::inproc::InProcStore;
 use tierstore_fetch_api::clock::ManualClock;
-use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
+use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::fake::{FakeObject, FakeUpstream};
-use tierstore_fetch_api::ids::PackKey;
+use tierstore_fetch_api::ids::{CellRun, PackKey};
 use tierstore_fetch_api::upstream::Location;
 use tierstore_format::ids::Generation;
 use tierstore_journal::{BootId, FileKind};
@@ -529,6 +529,81 @@ async fn entries_left_by_an_earlier_process_are_removed_oldest_first_past_the_bu
     assert!(paths[2].exists(), "the newest entry fits the budget");
 }
 
+/// Opens the pack `key` of `cells` cells in the store of `stack` and publishes every cell, as a
+/// fill does: the path of its data file. Nothing holds the entry or uses it once this returns.
+fn written(stack: &Stack, key: &str, cells: u32) -> PathBuf {
+    let spec = EntrySpec {
+        pack: pack_id(key, generation(1)),
+        size: u64::from(cells) * MIB,
+    };
+    stack.store().open(&spec).unwrap();
+    let entry = stack.store().entry(&spec.pack).unwrap();
+    for cell in entry.claim(CellRun {
+        first: 0,
+        count: cells,
+    }) {
+        entry.publish(cell, &vec![7; MIB as usize]).unwrap();
+    }
+    entry.path(FileKind::Data)
+}
+
+/// Asserts that the entries let go of, whose files stay on the volume, count against the budget:
+/// once they take more than it, a pass removes the oldest of them (the first let go) until the
+/// rest fit, and removes no open entry for them; `/metricz` shows the bytes of those left in
+/// `tierstore_closed_bytes`. Catches entries let go that no pass counts or removes, which fill the
+/// volume of a node that serves more packs than it keeps open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entries_let_go_count_against_the_budget_and_the_oldest_are_removed() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-closed");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let stack = stack::start(parts(&root, 8 * MIB, &legacy, &holding(&[]))).unwrap();
+    let front = Front::over("tsstack-closed-front", &stack);
+    let mut data = Vec::new();
+    for key in ["cas/a", "cas/b", "cas/c"] {
+        data.push(written(&stack, key, 3));
+        assert_eq!(stack.store().let_go_unused().unwrap(), 1, "{key} let go");
+    }
+    assert!(stack.store().entries().is_empty());
+    let report = stack.pass().unwrap();
+    assert!(!data[0].exists(), "the oldest entry let go is removed");
+    assert!(data[1].exists() && data[2].exists(), "the newest two fit");
+    let closed = stack.store().closed_bytes();
+    assert!((6 * MIB..=8 * MIB).contains(&closed), "{closed}");
+    assert_eq!((report.used_before, report.entries_removed), (0, 0));
+    let page = front.rig.cache.metrics();
+    let shown = format!("\ntierstore_closed_bytes {closed}\n");
+    assert!(page.contains(&shown), "{shown} in {page}");
+}
+
+/// Asserts that a pass on a file system short of its free floor takes the room from an entry let
+/// go before it touches an open one: the closed entry is removed, and the open entry keeps every
+/// cell. Catches a pass that, not counting the closed entry, takes what the floor lacks from the
+/// open entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_the_floor_a_pass_removes_a_closed_entry_before_an_open_one() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-closed-floor");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    // A floor of 10 MiB with 7 free: the pass lacks 3 MiB.
+    let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
+    stack_parts.disk = disk(100 * MIB, 7 * MIB);
+    let stack = stack::start(stack_parts).unwrap();
+    let closed = written(&stack, "cas/closed", 3);
+    assert_eq!(stack.store().let_go_unused().unwrap(), 1);
+    let open = written(&stack, "cas/open", 3);
+    let report = stack.pass().unwrap();
+    assert!(!closed.exists(), "the closed entry gives the room");
+    assert!(open.exists(), "the open entry is kept");
+    assert_eq!(
+        (
+            report.used_before,
+            report.entries_removed,
+            report.cells_punched
+        ),
+        (3 * MIB, 0, 0)
+    );
+    assert_eq!(stack.store().closed_bytes(), 0);
+}
+
 /// Asserts that `/metricz` shows, after the cache's own counters, the families of the read path
 /// with the engine's counts: the bytes the engine fetched for one read of 3 MiB, the same when the
 /// page is shown again (the counts are copied once), the budget's ceiling, on Linux the
@@ -715,4 +790,145 @@ async fn the_let_go_past_the_bound_counts_and_lets_go_an_entry_whose_close_fails
     );
     assert!(stack.store().packs().is_empty());
     std::fs::remove_dir_all(&blocker).unwrap();
+}
+
+/// An entry of `key` opened in the store of `stack` and let go of, its data file then holding
+/// `mib` MiB on disk last written `seconds` after the epoch: no entry of the store counts it, and
+/// no process has it open. Its data file.
+fn closed(stack: &Stack, key: &str, mib: u64, seconds: u64) -> PathBuf {
+    let spec = EntrySpec {
+        pack: pack_id(key, generation(1)),
+        size: mib * MIB,
+    };
+    let entry = stack.store().open(&spec).unwrap();
+    let data = stack
+        .store()
+        .entry(&spec.pack)
+        .unwrap()
+        .path(FileKind::Data);
+    drop(entry);
+    assert_eq!(stack.served().let_go_past(0, usize::MAX), 1);
+    std::fs::write(&data, vec![1_u8; usize::try_from(mib * MIB).unwrap()]).unwrap();
+    let file = std::fs::File::options().write(true).open(&data).unwrap();
+    file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+        .unwrap();
+    data
+}
+
+/// Asserts that a pass while the file system is short of its floor first removes the entries
+/// that no process has open, oldest first, until what it lacks is freed: two entries of 1 MiB let
+/// go of (as past the bound of open entries) are counted by no entry of the store, so a pass with
+/// the floor free removes neither, and a pass 1 MiB short of it removes the older one (its data,
+/// journal and snapshot) and keeps the newer. A pass that judged the store's open entries alone
+/// would remove neither, and the floor would stay short.
+#[tokio::test]
+async fn a_pass_short_of_the_floor_removes_the_entries_no_process_has_open_oldest_first() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-closed");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
+    let space = disk(100 * MIB, 10 * MIB);
+    stack_parts.disk = space.clone();
+    let stack = stack::start(stack_parts).unwrap();
+    let older = closed(&stack, "cas/a", 1, 10);
+    let newer = closed(&stack, "cas/b", 1, 20);
+    assert!(stack.store().packs().is_empty());
+    assert_eq!(stack.pass().unwrap().used_before, 0);
+    assert!(older.exists() && newer.exists(), "the floor is free");
+    space.set_space(100 * MIB, 9 * MIB);
+    assert!(stack.pass().is_some());
+    for suffix in [".pack", ".jnl", ".meta"] {
+        let mut name = older.with_extension("").into_os_string();
+        name.push(suffix);
+        assert!(!PathBuf::from(name).exists(), "{suffix} of the older entry");
+    }
+    assert!(newer.exists(), "what the floor lacked is freed");
+}
+
+/// Asserts that a writer beside the cache gets room from the read path through the cache: room
+/// asked for no more than the floor makes nothing; room asked for 2 MiB past it finds the cache's
+/// own pass freeing nothing (it holds no object) and the file system still short, so the read
+/// path's room removes the entry of 3 MiB that no process has open.
+#[tokio::test]
+async fn the_room_a_writer_asks_of_the_cache_is_made_by_the_read_path_too() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-room");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
+    stack_parts.disk = disk(100 * MIB, 10 * MIB);
+    let stack = stack::start(stack_parts).unwrap();
+    let front = Front::over("tsstack-room-front", &stack);
+    let left = closed(&stack, "cas/a", 3, 10);
+    let cache = &front.rig.cache;
+    front.rig.disk.set_space(100 * MIB, 10 * MIB);
+    assert!(cache.share_room(stack.room()));
+    let _ = cache.make_room(10 * MIB);
+    assert!(left.exists(), "nothing past the floor was asked");
+    let _ = cache.make_room(12 * MIB);
+    assert!(!left.exists(), "the entry no process has open");
+}
+
+/// Asserts that the room of a read path removes the entries no process has open while the stack
+/// runs, and does nothing once the stack is gone (the cache that holds the room does not keep
+/// the stack's store): room asked while no entry is on disk removes nothing, an empty entry let go of is removed by room asked 1 MiB past the free
+/// space, and another, let go of the same way, is kept when the room is asked after the stop.
+#[tokio::test]
+async fn the_room_of_a_read_path_does_nothing_once_its_stack_is_gone() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-room-gone");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let mut stack_parts = parts(&root, 8 * MIB, &legacy, &holding(&[]));
+    stack_parts.disk = disk(100 * MIB, 10 * MIB);
+    let stack = stack::start(stack_parts).unwrap();
+    let closed = |key: &str| {
+        let spec = EntrySpec {
+            pack: pack_id(key, generation(1)),
+            size: MIB,
+        };
+        let entry = stack.store().open(&spec).unwrap();
+        let data = stack
+            .store()
+            .entry(&spec.pack)
+            .unwrap()
+            .path(FileKind::Data);
+        drop(entry);
+        assert_eq!(stack.served().let_go_past(0, usize::MAX), 1);
+        data
+    };
+    let room = stack.room();
+    room(11 * MIB);
+    assert!(
+        stack.store().packs().is_empty(),
+        "short, with nothing to remove"
+    );
+    let first = closed("a");
+    room(11 * MIB);
+    assert!(!first.exists(), "removed while the stack runs");
+    let second = closed("b");
+    let store = Arc::downgrade(stack.store());
+    drop(stack);
+    gone(store).await;
+    room(11 * MIB);
+    assert!(second.exists(), "kept once the stack is gone");
+}
+
+/// Asserts that a read path is attached to the cache with its room only when `packs-v2/` is on
+/// the cache's file system: on another, the room the cache shares is still free to attach.
+#[tokio::test]
+async fn a_read_path_shares_its_room_only_on_the_file_system_of_the_cache() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-attach");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let stack = stack::start(parts(&root, 8 * MIB, &legacy, &holding(&[]))).unwrap();
+    let nothing = || -> crate::server::local_cache::Room { Arc::new(|_| {}) };
+    let elsewhere = Rig::new("tsstack-attach-elsewhere");
+    stack::attach(&elsewhere.cache, &stack, false);
+    assert!(elsewhere.cache.large().is_some());
+    assert!(elsewhere.cache.served().is_some());
+    assert!(
+        elsewhere.cache.share_room(nothing()),
+        "no room was attached"
+    );
+    let beside = Rig::new("tsstack-attach-beside");
+    stack::attach(&beside.cache, &stack, true);
+    assert!(
+        !beside.cache.share_room(nothing()),
+        "the read path's room is"
+    );
 }

@@ -58,7 +58,7 @@ fn the_steps_name_the_runs_version_commit_and_scratch() {
     // with no SBOM, after everything of `tierstore`.
     assert_eq!(
         shown[21],
-        "cargo build --locked --release --target aarch64-apple-darwin -p tierstore-blackbox --bin tierstore-mac-check"
+        "cargo build --locked --release --target aarch64-apple-darwin -p tierstore-blackbox --bin tierstore-mac-check --bin tierstore-examples-check"
     );
     assert_eq!(
         shown[22],
@@ -71,7 +71,7 @@ fn the_steps_name_the_runs_version_commit_and_scratch() {
     assert_eq!(
         shown[24],
         format!(
-            "cargo xtask package --binary target/aarch64-apple-darwin/release/tierstore-mac-check --licenses s/mac-check-licenses.txt --dir tierstore-mac-check --platform macos-arm64 --commit {COMMIT} --out dist"
+            "cargo xtask package --binary target/aarch64-apple-darwin/release/tierstore-mac-check --also target/aarch64-apple-darwin/release/tierstore-examples-check --licenses s/mac-check-licenses.txt --dir tierstore-mac-check --platform macos-arm64 --commit {COMMIT} --out dist"
         )
     );
 }
@@ -133,7 +133,7 @@ fn every_step_runs_in_order_from_the_checkout() {
     );
     assert!(
         log.ends_with(&format!(
-            "macos-assets: step 25 of 25: cargo xtask package --binary target/aarch64-apple-darwin/release/tierstore-mac-check --licenses s/mac-check-licenses.txt --dir tierstore-mac-check --platform macos-arm64 --commit {COMMIT} --out dist\n"
+            "macos-assets: step 25 of 25: cargo xtask package --binary target/aarch64-apple-darwin/release/tierstore-mac-check --also target/aarch64-apple-darwin/release/tierstore-examples-check --licenses s/mac-check-licenses.txt --dir tierstore-mac-check --platform macos-arm64 --commit {COMMIT} --out dist\n"
         )),
         "{log}"
     );

@@ -1,15 +1,16 @@
 //! The commands of an example: each run in the work directory with an environment the runner
 //! builds, never the caller's.
 //!
-//! The environment of a command is `PATH` (the caller's, so that the client and the tools it
-//! calls are found), `HOME` (`${work}/home`), `TMPDIR` (the run's temporary directory, `${work}/tmp`
-//! unless the caller names another) and `LC_ALL=C`, then the
-//! example's `[env]`, then its step's `env`. So a setting of the caller's (an `AWS_PROFILE`, a
+//! The environment of a command is `PATH` (the directories the run names first, then the caller's,
+//! so that the client and the tools it calls are found), `HOME` (`${work}/home`), `TMPDIR` (the
+//! run's temporary directory, `${work}/tmp` unless the caller names another) and `LC_ALL=C`, then
+//! the example's `[env]`, then its step's `env`. So a setting of the caller's (an `AWS_PROFILE`, a
 //! configuration file in its home directory) reaches no client.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 
@@ -34,8 +35,8 @@ pub struct Runner<'a> {
 }
 
 impl<'a> Runner<'a> {
-    /// The runner of the commands of an example whose `[env]` is `env`, with `tmp` as their
-    /// `TMPDIR`.
+    /// The runner of the commands of an example whose `[env]` is `env`, with `path` as their
+    /// `PATH` ([`command_path`]) and `tmp` as their `TMPDIR`.
     ///
     /// # Errors
     /// A value of `env` names an unknown value of the run.
@@ -44,10 +45,11 @@ impl<'a> Runner<'a> {
         tmp: &Path,
         example: &'a Path,
         vars: &'a BTreeMap<String, String>,
+        path: OsString,
         env: &BTreeMap<String, String>,
     ) -> Result<Self, Error> {
         let mut base = BTreeMap::new();
-        base.insert("PATH".to_owned(), search_path().unwrap_or_default());
+        base.insert("PATH".to_owned(), path);
         base.insert("HOME".to_owned(), work.join("home").into_os_string());
         base.insert("TMPDIR".to_owned(), tmp.as_os_str().to_owned());
         base.insert("LC_ALL".to_owned(), OsString::from("C"));
@@ -180,12 +182,59 @@ impl<'a> Runner<'a> {
     }
 }
 
+/// The `PATH` of the commands: the directories `first`, then `caller` (the runner's own `PATH`)
+/// as it is. With `first` empty it is `caller`.
+///
+/// # Errors
+/// A directory of `first` holds the separator of a `PATH` (`:`), so no `PATH` can name it.
+pub fn command_path(first: &[PathBuf], caller: Option<OsString>) -> Result<OsString, Error> {
+    let mut parts: Vec<OsString> = Vec::new();
+    for dir in first {
+        if std::env::join_paths([dir]).is_err() {
+            return Err(Error::Invalid {
+                file: dir.clone(),
+                why: "a directory to search first holds the separator of a PATH".to_owned(),
+            });
+        }
+        parts.push(dir.clone().into_os_string());
+    }
+    parts.extend(caller.filter(|caller| !caller.is_empty()));
+    let mut path = OsString::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            path.push(":");
+        }
+        path.push(part);
+    }
+    Ok(path)
+}
+
+/// The directory of the program `program` as a command run in `work` with the search path `path`
+/// starts it: for a name with a `/`, the directory of that path (taken from `work` when it is
+/// relative; whether the file is there is not looked at, and `/` has none); for a bare name, the
+/// first directory of `path` (each taken from `work` when it is relative, an empty one being
+/// `work` itself, and no `path` being one empty directory) that holds a file of that name with an
+/// execute bit, and `None` when no directory holds one. The runner gives it as `${client_dir}`,
+/// so that a command can name a file the client's installation keeps beside it (DuckDB's httpfs
+/// extension, in examples/duckdb-dashboards).
+#[must_use]
+pub fn program_dir(program: &str, path: Option<&OsStr>, work: &Path) -> Option<PathBuf> {
+    if program.contains('/') {
+        return work.join(program).parent().map(Path::to_path_buf);
+    }
+    let dirs = std::env::split_paths(path.unwrap_or_default());
+    dirs.map(|dir| work.join(dir)).find(|dir| {
+        let found = std::fs::metadata(dir.join(program));
+        found.is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
+}
+
 /// The search path of the runner, which the commands are given so that they find the client.
 #[expect(
     clippy::disallowed_methods,
     reason = "PATH is where the system looks for the example's client and its tools; it configures nothing of the runner, and is all of the caller's environment a command gets"
 )]
-fn search_path() -> Option<OsString> {
+pub(crate) fn search_path() -> Option<OsString> {
     std::env::var_os("PATH")
 }
 

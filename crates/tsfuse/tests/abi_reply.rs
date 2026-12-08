@@ -13,6 +13,8 @@
 //!   of `fuse_attr` out of place;
 //! - a directory record not padded to 8 bytes, with the wrong `DT_*` type, or a record that
 //!   overflows the request's size or is half written;
+//! - a `FUSE_NOTIFY_INVAL_INODE` message with a unique, a length or a code other than the
+//!   kernel's, or its inode, offset and length out of place;
 //! - an empty name, one with `/` or NUL, or one longer than the kernel's limit, written to a
 //!   list (the kernel fails the whole READDIR on it).
 
@@ -392,4 +394,21 @@ fn a_readdirplus_record_is_the_entry_then_the_dirent_then_the_padded_name() {
         Err(DirPushError::Full)
     );
     assert_eq!(tight, before);
+}
+
+/// A `FUSE_NOTIFY_INVAL_INODE` message is the out header (length 40, the code 2 where a reply has
+/// its error, unique 0) and the inode, the offset and the length, each 64 bits little-endian; a
+/// negative offset (the attributes alone) is written as itself.
+#[test]
+fn an_inval_inode_notification_is_its_header_and_three_words() {
+    let message = tsfuse::abi::inval_inode(0x0102_0304_0506_0708, 4096, 0);
+    let mut want = vec![40, 0, 0, 0, 2, 0, 0, 0];
+    want.extend_from_slice(&[0; 8]);
+    want.extend_from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]);
+    want.extend_from_slice(&[0, 16, 0, 0, 0, 0, 0, 0]);
+    want.extend_from_slice(&[0; 8]);
+    assert_eq!(message.to_vec(), want);
+    let attrs = tsfuse::abi::inval_inode(7, -1, 0);
+    assert_eq!(attrs[24..32], [0xff; 8]);
+    assert_eq!(tsfuse::abi::notify::INVAL_INODE, 2);
 }
