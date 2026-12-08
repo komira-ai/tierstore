@@ -71,21 +71,23 @@ fn files_of(tree: &TreeInfo, first: u64, most: usize) -> Vec<(u64, ScrubSpan)> {
     match &tree.content {
         Content::Records { sources, .. } => {
             let skip = usize::try_from(first).unwrap_or(usize::MAX);
-            for (place, (sha256, source)) in sources.files.iter().enumerate().skip(skip) {
-                if spans.len() == most {
-                    break;
-                }
-                let pack = sources.packs.get(source.pack as usize);
-                if let Some(pack) = pack.filter(|_| source.size > 0) {
-                    let span = ScrubSpan {
-                        pack: Arc::from(pack.as_str()),
-                        offset: source.offset,
-                        len: source.size,
-                        sha256: hex::encode(sha256),
-                    };
-                    spans.push((place as u64, span));
-                }
-            }
+            let records = sources.files.iter().enumerate().skip(skip);
+            spans.extend(
+                records
+                    .filter_map(|(place, (sha256, source))| {
+                        // A file of no bytes, or of a pack the tree does not list, has no span.
+                        let pack = sources.packs.get(source.pack as usize);
+                        let pack = pack.filter(|_| source.size > 0)?;
+                        let span = ScrubSpan {
+                            pack: Arc::from(pack.as_str()),
+                            offset: source.offset,
+                            len: source.size,
+                            sha256: hex::encode(sha256),
+                        };
+                        Some((place as u64, span))
+                    })
+                    .take(most),
+            );
         }
         Content::Image(image) => {
             let len = image.len() as u64;

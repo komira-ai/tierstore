@@ -98,17 +98,19 @@ enum Held {
     Partial(u64),
 }
 
-/// What the hash of a span found: its digest, the bytes read, and the file, kept open until a
-/// drop is decided (its inode is not given to another file while it is).
+/// What the hash of a span found: its digest, the bytes read, and the identity of the file,
+/// kept open until a drop is decided (its inode is not given to another file while it is).
 struct Hashed {
     digest: String,
     read: u64,
-    file: File,
+    identity: (u64, u64),
+    _file: File,
 }
 
 /// The SHA-256 of the `len` bytes of `file` from `offset`, as lower-case hex, and the bytes read:
 /// fewer than `len` if the file ends first, whose digest then is not the file's. None if `stop`
-/// was set before a chunk; `chunk` runs after each chunk.
+/// was set before a chunk; `chunk` runs after each chunk. A read the system interrupted is an
+/// error, as any other: a `pread` of a file on a local disk is not interrupted.
 pub(in crate::server::local_cache) fn hash_range(
     file: &File,
     (offset, len): (u64, u64),
@@ -126,7 +128,6 @@ pub(in crate::server::local_cache) fn hash_range(
         let got = match file.read_at(&mut buffer[..want], offset + read) {
             Ok(0) => break,
             Ok(got) => got,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
         hasher.update(&buffer[..got]);
@@ -136,12 +137,25 @@ pub(in crate::server::local_cache) fn hash_range(
     Ok(Some((hex::encode(hasher.finalize()), read)))
 }
 
+/// The file at `path`, open, and its identity: what a drop of the whole object compares with the
+/// file on the path.
+fn open_identified(path: &Path) -> io::Result<(File, (u64, u64))> {
+    let file = File::open(path)?;
+    let identity = identity(&file.metadata()?);
+    Ok((file, identity))
+}
+
 /// [`hash_range`] of the file at `path`, kept open.
 fn hash_at(path: &Path, range: (u64, u64)) -> io::Result<Hashed> {
-    let file = File::open(path)?;
+    let (file, identity) = open_identified(path)?;
     let never = AtomicBool::new(false);
     let (digest, read) = hash_range(&file, range, &never, &|| {})?.unwrap_or_default();
-    Ok(Hashed { digest, read, file })
+    Ok(Hashed {
+        digest,
+        read,
+        identity,
+        _file: file,
+    })
 }
 
 impl LocalCache {
@@ -189,10 +203,8 @@ impl LocalCache {
         trusted: bool,
     ) -> Result<Option<Span>, SpanError> {
         let inner = &self.inner;
-        let Some(span) = self.span_of(pack, offset, len) else {
-            return Ok(None);
-        };
-        let Some(name) = inner.cacheable(pack) else {
+        // A pack the cache does not keep has no span.
+        let Some((span, name)) = self.span_of(pack, offset, len).zip(inner.cacheable(pack)) else {
             return Ok(None);
         };
         let end = offset + len;
@@ -227,7 +239,7 @@ impl LocalCache {
                 .note(&name.hex, token, (offset, end));
             return Ok(Some(span));
         }
-        inner.drop_span(&name.hex, held, &hashed.file);
+        inner.drop_span(&name.hex, held, hashed.identity);
         bump(&counters.span_mismatches[0]);
         tracing::warn!(
             "tierstore: the span {offset}+{len} of {pack} does not hash to {sha256}, the digest of \
@@ -245,15 +257,13 @@ impl LocalCache {
 
 impl Inner {
     /// Drops the entry of `hex` that a span did not match in: the entry by extents of the
-    /// serial, or the whole object if its data file is still `file` and no fill of it runs.
-    fn drop_span(&self, hex: &str, held: Option<Held>, file: &File) {
+    /// serial, or the whole object if its data file is still the file of `identity` (the one
+    /// hashed, kept open meanwhile) and no fill of it runs.
+    fn drop_span(&self, hex: &str, held: Option<Held>, identity: (u64, u64)) {
         match held {
             Some(Held::Partial(serial)) => self.drop_partial_of(hex, serial),
             Some(Held::Whole) => {
-                // Without the file's identity nothing is dropped: it may not be the one on the path.
-                if let Ok(meta) = file.metadata() {
-                    let _ = self.drop_if_unchanged(hex, Some(identity(&meta)));
-                }
+                let _ = self.drop_if_unchanged(hex, Some(identity));
             }
             None => {}
         }
@@ -300,7 +310,7 @@ impl Inner {
         if held == Held::Whole && self.filling(&name.hex) {
             return Verdict::Left;
         }
-        let Ok(file) = File::open(&path) else {
+        let Ok((file, identity)) = open_identified(&path) else {
             return Verdict::Left;
         };
         let (digest, read) = match hash_range(&file, (span.offset, span.len), stop, chunk) {
@@ -319,7 +329,7 @@ impl Inner {
                 .note(&name.hex, token, range);
             return Verdict::Intact(read);
         }
-        self.drop_span(&name.hex, Some(held), &file);
+        self.drop_span(&name.hex, Some(held), identity);
         bump(&self.extents.counters.span_mismatches[1]);
         tracing::warn!(
             "tierstore: scrub: the span {}+{} of {} does not hash to {}, the digest of the file \

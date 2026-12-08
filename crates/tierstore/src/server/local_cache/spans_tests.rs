@@ -4,6 +4,7 @@
 
 use std::io::Write;
 use std::os::unix::fs::FileExt as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tracing::Level;
@@ -13,7 +14,9 @@ use super::extents::files::data_of;
 use super::layout::name_of;
 use super::metrics::read;
 use super::pack_testing::Pack;
+use super::scrub::Verdict;
 use super::span_checks::SpanChecks;
+use super::spans::{ScrubSpan, hash_range};
 use super::testing::Rig;
 use super::{LocalCache, RangeWant, Span, SpanError, locked};
 use crate::server::build_info::stderr_log::LineLog;
@@ -327,4 +330,67 @@ async fn a_whole_object_kept_over_an_entry_is_checked_again() {
     assert_eq!(rig.cache.checked_span(&pack.key, offset, len), None);
     assert!(check(&rig.cache, &pack, 1).await.unwrap().is_some());
     assert_eq!(checks(&rig.cache), (1, len, 0));
+}
+
+/// Asserts that a hash told to stop before its first chunk reads nothing, runs no chunk and gives
+/// no digest: the scrub's stop between two chunks.
+#[tokio::test]
+async fn a_hash_told_to_stop_reads_nothing() {
+    let rig = Rig::new("tsspan-stop");
+    let path = rig.config.path.join("bytes");
+    std::fs::write(&path, b"abc").unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let chunks = AtomicU64::new(0);
+    let hashed = hash_range(&file, (0, 3), &AtomicBool::new(true), &|| {
+        chunks.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!((hashed.unwrap(), chunks.load(Ordering::SeqCst)), (None, 0));
+}
+
+/// Asserts that the scrub leaves, hashing nothing, a span it cannot judge: of a pack the cache
+/// does not keep, past the end of the object held whole, of an object loaded from the saved
+/// index and not checked since, and of an object whose data file is gone; and that it hashes the
+/// same span once it can.
+#[tokio::test]
+async fn the_scrub_leaves_a_span_it_cannot_judge() {
+    let rig = Rig::new("tsspan-scrub-left");
+    let pack = pack_in(&rig).await;
+    for blob in 0..3 {
+        fill(&rig.cache, &pack, blob).await;
+    }
+    assert!(rig.has_file(&pack.key), "the pack is whole in obj/");
+    let (sha256, offset, len) = pack.blobs[2].clone();
+    let span = |key: &str, len: u64| ScrubSpan {
+        pack: Arc::from(key),
+        offset,
+        len,
+        sha256: sha256.clone(),
+    };
+    let never = AtomicBool::new(false);
+    let scrub = |cache: &LocalCache, span: &ScrubSpan| cache.inner.scrub_span(span, &never, &|| {});
+    assert_eq!(scrub(&rig.cache, &span("not/kept", len)), Verdict::Left);
+    assert_eq!(
+        scrub(&rig.cache, &span(&pack.key, len + 1)),
+        Verdict::Left,
+        "past the end of the object"
+    );
+    assert_eq!(
+        scrub(&rig.cache, &span(&pack.key, len)),
+        Verdict::Intact(len)
+    );
+    rig.cache.tick().unwrap();
+    let again = rig.reopen();
+    assert_eq!(
+        scrub(&again, &span(&pack.key, len)),
+        Verdict::Left,
+        "loaded, not checked"
+    );
+    std::fs::remove_file(rig.file(&pack.key)).unwrap();
+    assert_eq!(
+        scrub(&rig.cache, &span(&pack.key, len)),
+        Verdict::Left,
+        "no data file"
+    );
+    let scrubbed = |cache: &LocalCache| read(&cache.inner.extents.counters.scrubbed_spans);
+    assert_eq!((scrubbed(&rig.cache), scrubbed(&again)), (1, 0));
 }
