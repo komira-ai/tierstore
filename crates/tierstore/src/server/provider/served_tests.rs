@@ -116,9 +116,13 @@ async fn with_none_prepare_issues_no_ensure_and_takes_no_hold() {
     let turns = every_turn(&rig);
     rig.prepared("js.1", 0);
     let path = Rig::place_of("js.1", 0);
-    assert!(!served.trees.holds(&path), "nothing is placed without a turn");
-    until("the tree is placed", || served.trees.holds(&path)).await;
+    assert!(
+        !served.trees.holds(&path),
+        "nothing is placed without a turn"
+    );
     drop(turns);
+    rig.placed("js.1", 0).await;
+    assert!(served.trees.holds(&path), "the read path holds the tree");
     assert!(served.trees.at(&path).is_none(), "no session");
     assert!(served.store.packs().is_empty(), "no pack opened");
     assert_eq!(served.trees.reserved(), 0);
@@ -328,7 +332,7 @@ async fn with_none_the_first_read_is_timed_from_the_prepare_not_the_mount() {
     let (rig, served) = served_rig("prov-served-none-first", config, 1 << 30, 1 << 40).await;
     rig.prepared("js.1", 0);
     let path = Rig::place_of("js.1", 0);
-    until("the tree is placed", || served.trees.holds(&path)).await;
+    rig.placed("js.1", 0).await;
     served.clock.advance(400);
     rig.provider
         .mount(source("js.1", 0))
@@ -432,7 +436,7 @@ async fn with_none_a_first_mount_that_cannot_open_the_session_is_unavailable_and
     let pack = unopenable(&rig, &served);
     rig.prepared("js.1", 0);
     let path = Rig::place_of("js.1", 0);
-    until("the tree is placed", || served.trees.holds(&path)).await;
+    rig.placed("js.1", 0).await;
     mount_is_unopened(&rig, &served, "js.1").await;
     assert!(served.trees.holds(&path), "the source stays held");
     assert!(served.store.remove(&pack).expect("removed"));
@@ -459,7 +463,7 @@ async fn with_none_the_first_mount_answers_the_refusal_of_the_admission() {
     let (rig, served) = served_rig("prov-served-none-refused", config, 1 << 30, 0).await;
     rig.prepared("js.1", 0);
     let path = Rig::place_of("js.1", 0);
-    until("the tree is placed", || served.trees.holds(&path)).await;
+    rig.placed("js.1", 0).await;
     let why = ReserveError::Enospc {
         estimate: pack_size(&rig),
         held: 0,
