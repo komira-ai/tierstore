@@ -290,7 +290,7 @@ fn answer_open(
                 fh,
                 keep,
             });
-            let open_flags = if keep { fopen::KEEP_CACHE } else { 0 };
+            let open_flags = if keep && node == 0 { fopen::KEEP_CACHE } else { 0 };
             let out = OpenOut {
                 fh,
                 open_flags,
