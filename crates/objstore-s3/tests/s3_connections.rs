@@ -76,6 +76,7 @@ fn reads(
 /// every request unanswered, send 3 requests to each endpoint on 3 connections and keep the
 /// other 34 waiting in the store; that once let go every read gets its answer (no such key) with
 /// never more than 3 requests on an endpoint at once; and that the connections close once idle.
+/// While the services hold the 6 requests, each has had 3 connections open at most.
 /// Catches a client that opens a connection for each request it sends at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_burst_of_reads_opens_no_more_connections_to_an_endpoint_than_its_places_and_they_close_once_idle()
@@ -119,6 +120,8 @@ async fn a_burst_of_reads_opens_no_more_connections_to_an_endpoint_than_its_plac
     );
     assert_eq!(first.connections_open(), PLACES);
     assert_eq!(second.connections_open(), PLACES);
+    assert_eq!(first.most_connections_open(), PLACES);
+    assert_eq!(second.most_connections_open(), PLACES);
 
     first.serve_as(Serving::All);
     for read in reads {
@@ -141,6 +144,11 @@ async fn a_burst_of_reads_opens_no_more_connections_to_an_endpoint_than_its_plac
     first
         .wait_for(|_| first.connections_open() == 0 && second.connections_open() == 0)
         .await;
+    // The most open at once is still told once all are closed. It is not asserted equal to the
+    // places here: a connection the pool lets go of idle, and one it opens in its stead, can both
+    // be open at the service for the moment before it reads the first one's close.
+    assert!(first.most_connections_open() >= PLACES);
+    assert!(second.most_connections_open() >= PLACES);
 }
 
 /// Asserts that with one place and a queue of 2, eight reads at once send one request, keep two
