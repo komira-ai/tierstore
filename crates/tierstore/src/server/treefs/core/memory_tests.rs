@@ -8,8 +8,8 @@ use std::time::Duration;
 use super::super::{Core, Errno, Looked};
 use super::{SLOW_READ_MS, STOPPED, said};
 use crate::server::local_cache::manifest_path;
-use crate::server::treefs::core::blob::SAY_EVERY_MS;
 use crate::server::treefs::core::placed::Unread;
+use crate::server::treefs::core::said::SAY_EVERY_MS;
 use crate::server::treefs::ino;
 use crate::server::treefs::testing::{Logged, Rig, TREE_IDLE, logged, sample, until};
 use std::sync::atomic::Ordering;
@@ -24,7 +24,11 @@ fn root_ino() -> u64 {
 /// A rig over the sample tree with `RUN` attached (tree number 1), and the inode of `bin` below
 /// its root, looked up once.
 fn attached(name: &str) -> (Rig, u64) {
-    let rig = Rig::new(name, sample());
+    attached_on(Rig::new(name, sample()))
+}
+
+/// [`attached`] over `rig`.
+fn attached_on(rig: Rig) -> (Rig, u64) {
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let _ = rig.core.attach(&root, RUN).unwrap();
     let bin = found(&rig.core, root_ino(), "bin");
@@ -360,7 +364,9 @@ fn read_line(rig: &Rig, times: u64, how: &str, why: &str) -> String {
 /// root manifest of the tree with `answer`: none for a 404, as for a tree the upstream does not
 /// have.
 fn unread_tree(name: &str, answer: Option<&str>) -> (Rig, Arc<Core>) {
-    let (rig, bin) = attached(name);
+    // With a read path, which a tree whose root manifest is not there is looked for in as a tree
+    // of folder records (`core/lazy.rs`).
+    let (rig, bin) = attached_on(Rig::reading(name, sample()));
     out_of_memory(&rig, bin);
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let answer = answer.unwrap_or("upstream 404");

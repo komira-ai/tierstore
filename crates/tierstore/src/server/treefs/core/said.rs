@@ -10,16 +10,20 @@
 //! that leaves memory says its counts as it leaves ([`Lines::unsaid`]).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use crate::tree_manifest::TreeDigest;
+use crate::tree_manifest::{EntryKind, TreeDigest, TreeEntry};
 
 use crate::server::local_cache::descriptors::Descriptors;
 
 use super::super::fills::Report;
+use super::super::ino;
 use super::super::locked;
-use super::Core;
-use super::blob::{FailLog, SAY_EVERY_MS};
+use super::super::tree::Tree;
+use super::{Core, Errno, Loaded};
+
+/// The least time between two lines about the failures of one tree and kind, in milliseconds.
+pub(in crate::server::treefs) const SAY_EVERY_MS: u64 = 10_000;
 
 /// What kind of request failed: the lines of each kind are counted apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -145,6 +149,49 @@ fn line((number, what): (u64, Failing), digest: Option<&TreeDigest>, unsaid: u64
     )
 }
 
+/// The lines said about the failures of one tree and kind: when the last was said, and how many
+/// failures came since.
+#[derive(Debug, Default)]
+pub(in crate::server::treefs) struct FailLog {
+    said: Option<u64>,
+    unsaid: u64,
+}
+
+impl FailLog {
+    /// Counts one more failure at `now`; whether to say it, and how many failures before it were
+    /// not said, if none was said in the last [`SAY_EVERY_MS`].
+    pub(in crate::server::treefs) fn failed(&mut self, now: u64) -> Option<u64> {
+        if self
+            .said
+            .is_some_and(|said| now.saturating_sub(said) < SAY_EVERY_MS)
+        {
+            self.unsaid += 1;
+            return None;
+        }
+        self.said = Some(now);
+        Some(std::mem::take(&mut self.unsaid))
+    }
+
+    /// [`FailLog::failed`] of a failure that is said whatever the time: how many failures before
+    /// it were not said, if it is the line of the interval; else none, and it is not counted.
+    pub(in crate::server::treefs) fn failed_first(&mut self, now: u64) -> u64 {
+        self.failed(now).unwrap_or_else(|| {
+            self.unsaid -= 1;
+            0
+        })
+    }
+
+    /// How long before `now` the last line was said; all of `now` if none was.
+    pub(in crate::server::treefs) fn quiet_for(&self, now: u64) -> u64 {
+        now.saturating_sub(self.said.unwrap_or(0))
+    }
+
+    /// The failures not said, which are not counted from now on.
+    pub(in crate::server::treefs) fn take_unsaid(&mut self) -> u64 {
+        std::mem::take(&mut self.unsaid)
+    }
+}
+
 impl Core {
     /// Says the line `line` of a failure of `what` in the tree `number` (0: of no tree), of
     /// `digest` where known, at warn, once in [`SAY_EVERY_MS`] for a tree and kind, with the count
@@ -191,6 +238,100 @@ impl Core {
         }
         self.say_memory();
     }
+}
+
+impl Core {
+    /// What a read of the file `ino` at `offset` that failed for `why` is answered: `EIO`, said on
+    /// stderr at warn, once in [`SAY_EVERY_MS`] for a tree (`core/said.rs`), with the tree, the
+    /// path of the file in it, its blob and where it is read from, where the tree is in memory
+    /// (and, for an entry of a lazy tree, was told of), and the inode alone where it is not. The
+    /// kernel is told to drop what it kept of the file (`pages.rs`), and the first such read of
+    /// the file since this process last vouched for its pages is said whatever the tree's other
+    /// lines: a read that could not be answered whole, short or of bytes that cannot be had, is
+    /// said once for every file it touched.
+    pub(in crate::server::treefs) fn unreadable(&self, ino: u64, offset: u64, why: &str) -> Errno {
+        let found = self.entry_in_memory(ino);
+        // An entry of a lazy tree that no tree in memory was told of names no tree: number 0.
+        let unknown = if ino::is_lazy(ino) {
+            0
+        } else {
+            ino::split(ino).0
+        };
+        let number = found.as_ref().map_or(unknown, |(_, number, _)| *number);
+        let digest = found.as_ref().map(|(loaded, _, _)| loaded.digest);
+        let key = (number, Failing::Read);
+        let unsaid = if self.pages.doubt(ino) {
+            self.lines.failed_first(key, digest.as_ref(), self.now())
+        } else {
+            let Some(unsaid) = self.lines.failed(key, digest.as_ref(), self.now()) else {
+                return Errno::Io;
+            };
+            unsaid
+        };
+        let more = match unsaid {
+            0 => String::new(),
+            1 => "; 1 more failed read of an open file of this tree since the last line".to_owned(),
+            n => format!("; {n} more failed reads of open files of this tree since the last line"),
+        };
+        let file = self.file_at(ino, offset, found.as_ref());
+        tracing::warn!("tierstore fs: cannot read {file}: {why}{more}");
+        Errno::Io
+    }
+
+    /// The file `ino` at `offset`, as a line names it: its path in its tree, the tree, and its
+    /// blob and where it is read from, where `found` has it; else the inode.
+    fn file_at(
+        &self,
+        ino: u64,
+        offset: u64,
+        found: Option<&(Arc<Loaded>, u64, TreeEntry)>,
+    ) -> String {
+        let file = found.and_then(|(loaded, number, entry)| {
+            let EntryKind::File {
+                digest: blob,
+                size,
+                source,
+                ..
+            } = &entry.kind
+            else {
+                return None;
+            };
+            let from = source.as_ref().map_or_else(
+                || format!("{}{blob}", self.fills.objects()),
+                |source| format!("{} @ {}", source.key, source.offset),
+            );
+            Some(format!(
+                "{} in the tree {} (number {number}) at {offset}: the blob {blob} of {size} bytes \
+                 from {from}",
+                entry_path(&loaded.tree, entry),
+                loaded.digest,
+            ))
+        });
+        file.unwrap_or_else(|| format!("the inode {ino} at {offset}"))
+    }
+}
+
+/// The path of `entry` in `tree`, from the root: an entry of a lazy tree is named by its path
+/// (`core/lazy.rs`).
+pub(super) fn entry_path(tree: &Tree, entry: &TreeEntry) -> String {
+    match tree.lazily() {
+        Some(_) => entry.name.to_string(),
+        None => path_of(tree, entry.index),
+    }
+}
+
+/// The path of the entry `index` in its tree, from the root: `/a/b/c`.
+pub(in crate::server::treefs) fn path_of(tree: &Tree, index: u32) -> String {
+    let mut names = Vec::new();
+    let mut at = tree.entry(index);
+    while let Some(entry) = at {
+        if entry.parent.is_some() {
+            names.push(entry.name.to_string());
+        }
+        at = entry.parent.and_then(|parent| tree.entry(parent));
+    }
+    names.reverse();
+    format!("/{}", names.join("/"))
 }
 
 #[cfg(test)]

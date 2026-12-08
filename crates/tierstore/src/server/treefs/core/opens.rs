@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::server::local_cache::attaches::{BUCKETS, bucket_of};
 use crate::server::local_cache::opens::{KINDS, Opens, Outcome, Source, Spans, kind};
 
-use super::super::fills::Report;
+use super::super::fills::{Report, Until};
 use super::Core;
 
 /// The opens of this process, by kind of [`KINDS`], and the opens waiting now. Every number is
@@ -77,6 +77,16 @@ impl Drop for Timing {
 }
 
 impl Core {
+    /// The end every try of one open that began at `begun` (on the core's clock) is answered by:
+    /// `fs.fetch_timeout` after it.
+    pub(super) fn open_until(&self, begun: u64) -> Until<'_> {
+        let wait = u64::try_from(self.fills.answer_timeout().as_millis()).unwrap_or(u64::MAX);
+        Until {
+            clock: &*self.settings.clock,
+            end_ms: begun.saturating_add(wait),
+        }
+    }
+
     /// An open whose request arrives now: it waits until the timing is dropped, and is counted
     /// when it is given back to [`Core::open_ends`].
     pub(in crate::server::treefs) fn open_begins(&self) -> Timing {

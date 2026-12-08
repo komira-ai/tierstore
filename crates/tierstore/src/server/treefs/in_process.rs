@@ -57,8 +57,9 @@ use crate::server::local_cache::trees::{
 };
 use crate::server::local_cache::{Blob, FillError, LocalCache, Mode, PinError};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use crate::server::local_cache::large::stack::engine_config;
+use crate::server::local_cache::served::{ObjectError, ObjectFile, ObjectSession};
 
 use super::fills::{AskError, FillFailure, PAUSE, Place, PlacedTree, Report, TreeAnswer, Until};
 use checks::{Refusal, check_blob};
@@ -132,6 +133,27 @@ async fn write_role(
             Ok(Err(_)) | Err(_) => return (false, end),
         }
     }
+}
+
+/// Why a node with no read path reads no tree of folder records.
+pub(super) const NO_READ_PATH: &str = "this node reads no tree of folder records: it has no read \
+     path (its cold store is not of kind s3)";
+
+/// Why an object of a tree of folder records gave no bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ObjectFailure {
+    /// The cold store has no such object.
+    Absent,
+    /// The words of any other failure.
+    Failed(String),
+}
+
+/// How long a read of a file of a tree of folder records is waited for: `fetch_timeout` past the
+/// wait of the engine for a cold store that does not answer, as a served read's.
+#[cfg(any(target_os = "linux", test))]
+fn object_read_bound(fetch_timeout: Duration) -> Duration {
+    let unavailable = Duration::from_millis(engine_config().unavailable_wait_ms);
+    unavailable.saturating_add(fetch_timeout)
 }
 
 /// The node's cache and tree store, called in this process.
@@ -332,18 +354,107 @@ impl InProcess {
         )
     }
 
-    /// Puts the TSTR folder record `trees/<digest>` in the cache, checked against the digest,
-    /// answered by `until`; the path of its file.
+    /// A session of the read path for a tree of folder records mounted lazily (`core/lazy.rs`),
+    /// which reads the tree's records and files as whole objects.
+    ///
+    /// None on a node with no read path (its cold store is not of kind `s3`).
     ///
     /// # Errors
-    /// As [`InProcess::fill_manifest`].
-    pub(super) fn fill_record(
+    /// The words of the refusal: the trees are handed over to the instance that took over this
+    /// one.
+    pub(super) fn object_session(&self) -> Result<Option<Arc<ObjectSession>>, String> {
+        let Some(served) = self.cache.served() else {
+            return Ok(None);
+        };
+        served
+            .objects()
+            .map(|session| Some(Arc::new(session)))
+            .map_err(|error| error.to_string())
+    }
+
+    /// The bytes of the TSTR folder record `trees/<digest>`, read whole through `session` and
+    /// checked against the digest, answered by `until`.
+    ///
+    /// # Errors
+    /// [`ObjectFailure::Absent`] when the cold store has no such record; the words of any other
+    /// failure, or that it was not answered in time.
+    pub(super) fn read_record(
         &self,
+        session: &Arc<ObjectSession>,
         digest: &TreeDigest,
         until: Until<'_>,
-    ) -> Result<PathBuf, FillFailure> {
-        let (cache, digest) = (self.cache.clone(), *digest);
-        self.fill(async move { cache.fill_record(&digest).await }, Some(until))
+    ) -> Result<Vec<u8>, ObjectFailure> {
+        let (session, digest) = (Arc::clone(session), *digest);
+        let key = crate::tree_record_key(&digest);
+        self.fetched(
+            async move { session.record(&key, digest.as_bytes()).await },
+            Some(until),
+        )
+    }
+
+    /// The file whose bytes are the whole object `<prefix>l/<sha256>` of `size` bytes, read
+    /// through `session` and checked against `sha256`, answered by `until` where given.
+    ///
+    /// # Errors
+    /// As [`InProcess::read_record`].
+    pub(super) fn open_object(
+        &self,
+        session: &Arc<ObjectSession>,
+        (sha256, size): (&TreeDigest, u64),
+        until: Option<Until<'_>>,
+    ) -> Result<Arc<ObjectFile>, ObjectFailure> {
+        let (session, sha256) = (Arc::clone(session), *sha256);
+        let key = format!("{}{sha256}", self.objects());
+        self.fetched(
+            async move { session.file(&key, size, sha256.as_bytes()).await },
+            until,
+        )
+    }
+
+    /// At most `size` bytes at `offset` of `file`, read on the runtime, waiting for cells the
+    /// evictor took meanwhile up to `fs.fetch_timeout` past the engine's wait for an unanswering
+    /// cold store.
+    ///
+    /// # Errors
+    /// The words of the read's failure, or that it was not answered in time.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn read_object(
+        &self,
+        file: &Arc<ObjectFile>,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<u8>, String> {
+        let file = Arc::clone(file);
+        let read = async move { file.read(offset, size).await };
+        let wait = object_read_bound(self.fetch_timeout);
+        let (answer, answered) = sync_channel(1);
+        drop(self.runtime.spawn(async move {
+            let got = tokio::time::timeout(wait, read).await;
+            let _ = answer.send(got);
+        }));
+        match answered.recv() {
+            Ok(Ok(read)) => read.map_err(|error| error.to_string()),
+            Ok(Err(_)) => Err(AskError::TimedOut.to_string()),
+            Err(_) => Err("the runtime of the cache is gone".to_owned()),
+        }
+    }
+
+    /// What `fetch` of the read path gave, run on the runtime once the cache is read-write, as a
+    /// fill is, answered by `until` where given.
+    fn fetched<T: Send + 'static>(
+        &self,
+        fetch: impl Future<Output = Result<T, ObjectError>> + Send + 'static,
+        until: Option<Until<'_>>,
+    ) -> Result<T, ObjectFailure> {
+        let (wait, late) = self
+            .wait(until)
+            .map_err(|spent| ObjectFailure::Failed(spent.to_string()))?;
+        match self.call(wait, fetch) {
+            Ok(Ok(fetched)) => Ok(fetched),
+            Ok(Err(ObjectError::Absent(_))) => Err(ObjectFailure::Absent),
+            Ok(Err(why)) => Err(ObjectFailure::Failed(why.to_string())),
+            Err(missed) => Err(ObjectFailure::Failed(unfilled(&missed, late))),
+        }
     }
 
     /// Puts the new manifests of the tree whose root manifest is `root` in the cache, the cache
@@ -675,8 +786,7 @@ fn unread(why: &FlatError) -> &'static str {
 /// not fail it.
 #[cfg(target_os = "linux")]
 pub(super) fn served_read_bound(fetch_timeout: Duration) -> Duration {
-    let unavailable = Duration::from_millis(engine_config().unavailable_wait_ms);
-    unavailable.saturating_add(fetch_timeout)
+    object_read_bound(fetch_timeout)
 }
 
 #[cfg(test)]

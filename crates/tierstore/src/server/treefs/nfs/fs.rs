@@ -54,7 +54,7 @@ use super::fdcache::FdCache;
 use super::handle;
 use crate::server::local_cache::opens::requests::RequestKind;
 #[cfg(any(target_os = "macos", test))]
-use crate::server::local_cache::served::Session;
+use crate::server::local_cache::served::{ObjectFile, Session};
 #[cfg(any(target_os = "macos", test))]
 use crate::server::treefs::core::Found;
 use crate::server::treefs::core::{Attr, Core, Errno, FIXED_MTIME, FileBytes, Kind, Looked};
@@ -337,6 +337,10 @@ impl TreeNfs {
             return Ok((Vec::new(), offset >= attr.size));
         }
         #[cfg(any(target_os = "macos", test))]
+        if let Some(file) = self.lazy(id).await? {
+            return self.read_object(id, &file, offset, wanted).await;
+        }
+        #[cfg(any(target_os = "macos", test))]
         if let Some((session, node)) = self.served(id).await? {
             return self
                 .read_served(id, (&session, node), offset, wanted, attr.size)
@@ -370,6 +374,59 @@ impl TreeNfs {
             }
             Found::Not => Ok(None),
         }
+    }
+
+    /// The file `id` if it is of a tree of folder records (`core/lazy.rs`): checked in the read
+    /// path, on a blocking thread of the wait lane if its tree's session does not keep it yet,
+    /// as an open of it is; `NFS3ERR_JUKEBOX` if that is not done by the patience (the check goes
+    /// on, and the client's next READ finds the file kept).
+    ///
+    /// # Errors
+    /// `NFS3ERR_IO` when its bytes could not be had, `NFS3ERR_STALE` for an entry this process
+    /// was not told of.
+    #[cfg(any(target_os = "macos", test))]
+    async fn lazy(&self, id: fileid3) -> Result<Option<Arc<ObjectFile>>, nfsstat3> {
+        match self.core.lazy_file_now(id) {
+            Found::Open(file) => Ok(Some(file)),
+            Found::Unopened => {
+                let core = Arc::clone(&self.core);
+                let checked = crate::blocking::wait(move || {
+                    let mut timing = core.open_begins();
+                    let file = core.lazy_file(id, &mut timing);
+                    core.open_ends(timing, file.is_ok());
+                    file
+                });
+                tokio::select! {
+                    biased;
+                    file = checked => file.unwrap_or(Err(Errno::Io)).map_err(status),
+                    () = (self.patience)() => Err(nfsstat3::NFS3ERR_JUKEBOX),
+                }
+            }
+            Found::Not => Ok(None),
+        }
+    }
+
+    /// The answer to READ of `wanted` bytes at `offset` of `file`, the file `id` of a tree of
+    /// folder records: the bytes, read from the read path; `NFS3ERR_JUKEBOX` if a cell the evictor
+    /// took since is not there again by the patience; `NFS3ERR_IO` for a read that failed.
+    #[cfg(any(target_os = "macos", test))]
+    async fn read_object(
+        &self,
+        id: fileid3,
+        file: &ObjectFile,
+        offset: u64,
+        wanted: u64,
+    ) -> Result<(Vec<u8>, bool), nfsstat3> {
+        let read = tokio::select! {
+            // A read of cells that are present is answered whatever the patience.
+            biased;
+            read = file.read(offset, wanted) => read,
+            () = (self.patience)() => return Err(nfsstat3::NFS3ERR_JUKEBOX),
+        };
+        let data =
+            read.map_err(|error| status(self.core.unreadable(id, offset, &error.to_string())))?;
+        let end = offset + data.len() as u64 >= file.size();
+        Ok((data, end))
     }
 
     /// The answer to READ of `wanted` bytes at `offset` of the file `id` of `size` bytes, the file

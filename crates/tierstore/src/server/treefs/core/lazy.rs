@@ -6,13 +6,21 @@
 //! [`LazyTree`]: a directory's record is fetched the first time a lookup, a listing or a stat
 //! needs it, and nothing else of the tree is read.
 //!
-//! - A record is fetched through the node's cache, as a fill (`InProcess::fill_record`): the cache
-//!   keeps it only if its bytes hash to its digest, and concurrent lookups, and the other trees of
-//!   the node that hold the same directory, share it. The reader keeps up to
-//!   [`LazyLimits::RECORDS`] records of each tree in memory.
-//! - A file's bytes are filled from the whole object `<prefix>l/<sha256>` on its first open, as
-//!   those of a tree of manifests are (`core/blob.rs`), and checked against the entry's SHA-256. A
-//!   record says no location: a file whose bytes are only inside a pack cannot be read.
+//! - The tree is read through a session of the read path of its own (`local_cache/served/
+//!   objects.rs`), made when the tree is read into memory: a record and a file's bytes are whole
+//!   objects of the cold store, each an entry of the read path's store filled by its engine. A
+//!   node with no read path (a cold store that is not of kind `s3`) reads no such tree: its digest
+//!   is not there (`ENOENT`), with the reason said.
+//! - A record is read whole through the session (`InProcess::read_record`) and kept by the read
+//!   path only if its bytes hash to its digest; concurrent lookups share the engine's fill, and the
+//!   other trees of the node that hold the same directory read it from the read path's store. The
+//!   reader keeps up to [`LazyLimits::RECORDS`] records of each tree in memory.
+//! - A file's bytes are the whole object `<prefix>l/<sha256>`, read through the session on its
+//!   first open (`InProcess::open_object`) and checked against the entry's SHA-256: the open is
+//!   answered once every byte is in the read path's store and checked, and its reads read them
+//!   there (a handle of the file, `Handle::Object`; on the NFS front, which opens nothing, the
+//!   first READ). A record says no location: a file whose bytes are only inside a pack cannot be
+//!   read.
 //! - The root is index 0 of the tree's number. An entry below it is numbered by its node number,
 //!   a function of its path, mixed with the tree number ([`ino::lazy`]); the core keeps, for each
 //!   tree in memory, the entries a lookup or a listing told the kernel of, by number. A request
@@ -43,45 +51,50 @@ use crate::{
     TreeStoreError, tree_record_key,
 };
 
+use crate::server::local_cache::opens::Source;
+use crate::server::local_cache::served::{ObjectFile, ObjectSession};
+
 use super::super::fills::Until;
-use super::super::in_process::InProcess;
+use super::super::in_process::{InProcess, NO_READ_PATH, ObjectFailure};
 use super::super::ino;
 use super::super::locked;
 use super::super::tree::Tree;
+#[cfg(any(target_os = "macos", test))]
+use super::Found;
+#[cfg(any(target_os = "linux", test))]
+use super::Handle;
 use super::loaded::Loaded;
-use super::placed::{ABSENT, TREE_READ, Unread};
+#[cfg(any(target_os = "macos", test))]
+use super::opens::Timing;
+use super::placed::{TREE_READ, Unread};
 use super::said::Failing;
 use super::{Attr, Core, DirItem, Entry, Errno, Kind, Looked, TREE_TTL};
 
 /// The mode a directory is listed with: its own is in its record, which a listing does not fetch.
 const LISTED_DIR_MODE: u16 = 0o755;
 
-/// The folder records of a tree, filled through the node's cache: what the lazy reader reads.
+/// The folder records of a tree, read through the tree's session of the read path: what the lazy
+/// reader reads.
 pub(in crate::server::treefs) struct Records {
     fills: Arc<InProcess>,
+    session: Arc<ObjectSession>,
     clock: Arc<dyn Clock>,
 }
 
 impl FolderSource for Records {
-    /// The bytes of the record `trees/<digest>`, filled whole through the node's cache, which
-    /// keeps them only if they hash to the digest, within [`TREE_READ`].
+    /// The bytes of the record `trees/<digest>`, read whole through the read path, which keeps
+    /// them only if they hash to the digest, within [`TREE_READ`].
     async fn folder(&self, digest: &TreeDigest) -> Result<Bytes, Error> {
-        let key = tree_record_key(digest);
         let read = u64::try_from(TREE_READ.as_millis()).unwrap_or(u64::MAX);
         let until = Until {
             clock: &*self.clock,
             end_ms: self.clock.now().saturating_add(read),
         };
-        let path = self.fills.fill_record(digest, until).map_err(|why| {
-            if why == ABSENT {
-                Error::NotFound(key.clone())
-            } else {
-                Error::Unavailable(why)
-            }
-        })?;
-        std::fs::read(&path)
-            .map(Bytes::from)
-            .map_err(|error| Error::Unavailable(format!("the cache's file of {key}: {error}")))
+        match self.fills.read_record(&self.session, digest, until) {
+            Ok(bytes) => Ok(Bytes::from(bytes)),
+            Err(ObjectFailure::Absent) => Err(Error::NotFound(tree_record_key(digest))),
+            Err(ObjectFailure::Failed(why)) => Err(Error::Unavailable(why)),
+        }
     }
 }
 
@@ -107,6 +120,8 @@ pub(in crate::server::treefs) struct Lazy {
     tree: LazyTree<Records>,
     root: TreeDigest,
     told: Mutex<Told>,
+    /// The tree's session of the read path, which its records and files are read through.
+    session: Arc<ObjectSession>,
 }
 
 impl std::fmt::Debug for Lazy {
@@ -213,11 +228,21 @@ impl Core {
     /// fetched and checked, and nothing else.
     ///
     /// # Errors
-    /// [`Unread::Gone`] if the upstream has no record `trees/<digest>` either; [`Unread::Failed`]
-    /// if the record cannot be had now, does not hash to the digest or is not a record.
+    /// [`Unread::Gone`] if the upstream has no record `trees/<digest>` either, or the node has no
+    /// read path to read one through; [`Unread::Failed`] if the record cannot be had now, does not
+    /// hash to the digest or is not a record, or the read path opens no session (its trees are
+    /// handed over).
     pub(super) fn read_lazy(&self, digest: &TreeDigest, absent: &str) -> Result<Tree, Unread> {
+        let session = self
+            .fills
+            .object_session()
+            .map_err(|why| {
+                Unread::Failed(format!("the folder record of the tree {digest}: {why}"))
+            })?
+            .ok_or_else(|| Unread::Gone(format!("{absent}, and {NO_READ_PATH}")))?;
         let records = Records {
             fills: Arc::clone(&self.fills),
+            session: Arc::clone(&session),
             clock: Arc::clone(&self.settings.clock),
         };
         let tree = LazyTree::new(Arc::new(records), *digest, LazyLimits::default());
@@ -226,6 +251,7 @@ impl Core {
                 tree,
                 root: *digest,
                 told: Mutex::default(),
+                session,
             }))),
             Err(LazyError::Record(TreeStoreError::Missing { key })) => Err(Unread::Gone(format!(
                 "{absent}, and the upstream has no folder record {key}"
@@ -546,6 +572,119 @@ impl Core {
             }
         }
         Ok(())
+    }
+}
+
+impl Core {
+    /// The key of the whole object a file of a lazy tree whose bytes hash to `sha256` is read
+    /// from: `<prefix>l/<sha256>`.
+    fn object_key(&self, sha256: &TreeDigest) -> String {
+        format!("{}{sha256}", self.fills.objects())
+    }
+
+    /// The bytes of the file `entry` (the inode `ino`) of the lazy tree `lazy`, read whole through
+    /// the tree's session and checked against the entry's SHA-256, answered by `fs.fetch_timeout`
+    /// after `begun` on the core's clock; none for a file of no bytes. `source` is set to
+    /// [`Source::Filled`] where the session does not keep the file checked, so the read path is
+    /// asked for it (`core/opens.rs`).
+    ///
+    /// # Errors
+    /// [`Errno::IsDir`] for a directory, [`Errno::Inval`] for a link, and [`Errno::Io`] for bytes
+    /// that cannot be had, said on stderr ([`Core::unreadable`]).
+    fn lazy_object(
+        &self,
+        lazy: &Lazy,
+        ino: u64,
+        entry: &TreeEntry,
+        (begun, source): (u64, &mut Source),
+    ) -> Result<Option<Arc<ObjectFile>>, Errno> {
+        let (digest, size) = match &entry.kind {
+            EntryKind::Dir { .. } => return Err(Errno::IsDir),
+            EntryKind::Symlink { .. } => return Err(Errno::Inval),
+            EntryKind::File { size: 0, .. } => return Ok(None),
+            EntryKind::File { digest, size, .. } => (digest, *size),
+        };
+        if lazy.session.kept(&self.object_key(digest)).is_none() {
+            *source = Source::Filled;
+        }
+        let until = self.open_until(begun);
+        self.fills
+            .open_object(&lazy.session, (digest, size), Some(until))
+            .map(Some)
+            .map_err(|failure| {
+                let why = match failure {
+                    ObjectFailure::Absent => {
+                        format!("the cold store has no object {}", self.object_key(digest))
+                    }
+                    ObjectFailure::Failed(why) => why,
+                };
+                self.unreadable(ino, 0, &why)
+            })
+    }
+
+    /// The open of the file `entry` (the inode `ino`) of the lazy tree `lazy`, which began at
+    /// `begun` and asks the read path as `source` says: a handle whose reads read the file's bytes from the read path once they are all
+    /// there and checked ([`Core::lazy_object`]), or an empty one for a file of no bytes.
+    ///
+    /// # Errors
+    /// As [`Core::lazy_object`].
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn lazy_open(
+        &self,
+        lazy: &Lazy,
+        ino: u64,
+        entry: &TreeEntry,
+        opening: (u64, &mut Source),
+    ) -> Result<Handle, Errno> {
+        Ok(match self.lazy_object(lazy, ino, entry, opening)? {
+            Some(file) => Handle::Object { file, ino },
+            None => Handle::Empty,
+        })
+    }
+
+    /// Whether a read of `size` bytes at `offset` of the open file `fh` may wait: a file of a tree
+    /// read lazily some of whose cells there the evictor took since the open, which the read asks
+    /// the read path for again. A frontend answers such a read off the thread that reads the
+    /// requests.
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::server::treefs) fn read_waits(&self, fh: u64, offset: u64, size: u32) -> bool {
+        self.handles
+            .get(fh)
+            .is_some_and(|handle| match handle.as_ref() {
+                Handle::Object { file, .. } => !file.ready(offset, u64::from(size)),
+                _ => false,
+            })
+    }
+
+    /// The file `ino` of a lazy tree, if its tree's session keeps it checked, with no request of
+    /// the read path: for the NFS front, which opens nothing.
+    #[cfg(any(target_os = "macos", test))]
+    pub(in crate::server::treefs) fn lazy_file_now(&self, ino: u64) -> Found<Arc<ObjectFile>> {
+        if !ino::is_lazy(ino) {
+            return Found::Not;
+        }
+        let kept = self.known_at(ino).and_then(|at| {
+            let span = at.node.file()?;
+            at.lazy.session.kept(&self.object_key(&span.sha256))
+        });
+        kept.map_or(Found::Unopened, Found::Open)
+    }
+
+    /// The file `ino` of a lazy tree, read whole through its tree's session and checked, as an
+    /// open of it is, timed by `timing` (`core/opens.rs`); none for a file of no bytes.
+    ///
+    /// # Errors
+    /// [`Errno::NoEnt`] for an inode of no lazy tree, [`Errno::Stale`] for an entry the core was
+    /// not told of, and those of [`Core::lazy_object`].
+    #[cfg(any(target_os = "macos", test))]
+    pub(in crate::server::treefs) fn lazy_file(
+        &self,
+        ino: u64,
+        timing: &mut Timing,
+    ) -> Result<Option<Arc<ObjectFile>>, Errno> {
+        let at = self.lazy_at(ino).unwrap_or(Err(Errno::NoEnt))?;
+        let opening = (timing.begun, &mut timing.source);
+        self.lazy_object(&at.lazy, ino, &at.entry(), opening)
     }
 }
 

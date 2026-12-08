@@ -73,6 +73,7 @@ use tokio::sync::Notify;
 
 mod auth;
 mod checksums;
+mod conns;
 mod copy;
 mod cut;
 mod dates;
@@ -284,6 +285,8 @@ struct State {
     answer_delay: Duration,
     /// Listings are a directory bucket's ([`FakeS3::list_as_directory_bucket`]).
     directory: bool,
+    /// The connections and requests each front holds, by front ([`FakeS3::connections_open`]).
+    conns: BTreeMap<usize, conns::FrontCounts>,
 }
 
 /// An S3 service on loopback (module docs). It serves until the runtime it was
@@ -536,6 +539,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         let mut request = parse_head(&head, front)?;
         state.lock().unwrap_or_else(PoisonError::into_inner).begun += 1;
         changed.notify_waiters();
+        let busy = conns::Counted::begin(&state, &changed, front, conns::Count::Busy);
         let len: usize = request
             .headers
             .get("content-length")
@@ -571,6 +575,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         if let Some((kept, from, to)) = unsent {
             kept.write_to(&mut sock, from, to).await.ok()?;
         }
+        drop(busy);
     }
 }
 

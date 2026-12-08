@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use super::super::blob::SAY_EVERY_MS;
+use super::super::said::SAY_EVERY_MS;
 use super::super::{Errno, Opened};
 use crate::server::treefs::ino;
 use crate::server::treefs::testing::{Logged, Rig, logged, sample};

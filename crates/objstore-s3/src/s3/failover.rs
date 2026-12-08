@@ -31,7 +31,11 @@ impl Conn {
     /// sent and the error is [`ObjectStoreError::Credentials`] (for a directory bucket, the error
     /// of the CreateSession that failed last, `express.rs`). An answer, of any status, also
     /// begins a pass over the aborts that failed (`cleanup.rs`). Each send's time is counted
-    /// under `op` (`timed.rs`).
+    /// under `op` (`timed.rs`). Each send first takes a place of its endpoint's connections, held
+    /// in the answer until the answer is dropped, after a wait in the store's queue of at most
+    /// `request_timeout` if all are in use; a request the full queue refuses, or whose wait ran
+    /// out, fails with [`NoConnection`](super::NoConnection), unsent and not sent again
+    /// (`slots.rs`).
     pub(super) async fn failing_over<F, Fut>(
         &self,
         op: RequestOp,
@@ -79,17 +83,31 @@ impl Conn {
     {
         let mut sends = 1;
         loop {
+            // Before the place: the keys of a session may wait for a CreateSession, which takes
+            // a place of its own.
             let keys = self.keys_of(scheme).await.map_err(|error| Failed {
                 error,
                 unsent: true,
                 stalled: false,
             })?;
-            let index = self.pick();
+            let picked = self.pick();
+            // A place of the endpoint's connections, or of the next endpoint in turn with one
+            // free, held in the answer until it is dropped (`slots.rs`); a request the queue has
+            // no room for is not sent, here or elsewhere.
+            let wait = self.request_timeout;
+            let aside = || self.health.aside();
+            let taken = self.connections.take(picked, aside, wait).await;
+            let (index, place) = taken.map_err(|error| Failed {
+                error,
+                unsent: true,
+                stalled: false,
+            })?;
             let began = Instant::now();
             let sent = attempt(keys, &self.targets[index]).await;
             self.times.record(op, began.elapsed());
             let failed = match sent {
-                Ok(resp) => {
+                Ok(mut resp) => {
+                    resp.extensions_mut().insert(place);
                     self.answered(index);
                     self.cleaner.answered();
                     return Ok(resp);
