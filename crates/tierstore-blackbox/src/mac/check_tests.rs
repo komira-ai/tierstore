@@ -553,6 +553,19 @@ fn a_provider_that_answers_not_now_is_asked_again_within_the_bound() {
     );
 }
 
+/// Asserts that a Release answered "not now" is asked again a second later, and that one never
+/// answered fails the step only once the agent's 120 s are spent, naming the last answer.
+#[test]
+fn a_release_answered_not_now_is_asked_again_within_the_bound() {
+    let mut mac = Model::healthy();
+    mac.release_fails = true;
+    assert_eq!(
+        failed(&mut mac),
+        "FAIL serves after the start: the Release of js.tierstore-mac-check-1: not now (no answer within 5s)"
+    );
+    assert!(mac.now() >= TREE_WITHIN, "{:?}", mac.now());
+}
+
 /// Asserts that a start that cannot be done fails it, naming what, each with its exact line: a
 /// farm file that cannot be used (and then nothing is started and no log printed), the upstream
 /// refusing the tree, a directory or a file that cannot be made, and a node that ends before its

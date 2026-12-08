@@ -12,7 +12,8 @@
 //! [`Model::release_0_3_230`] started the commands of its watch itself, so that once it held more
 //! than 10240 descriptors none could be started, and a mount taken away was never made again.
 //! [`Model::cannot_mount`] is a release whose binary cannot mount at all. The other switches each
-//! take away one thing a release must do.
+//! take away one thing a release must do. [`Model::handover_closes_connection`] is a Mac's real
+//! hand-over: the exec of the next image closes the connection the check keeps to the provider.
 //!
 //! The readers of the trees end one pass each at every pause of the check: whole while
 //! tierstore's mount is there and answers, failed while it is not.
@@ -124,6 +125,15 @@ pub(crate) struct Model {
     pub handover_drops_mount: bool,
     /// How the node ends on `SIGUSR2`, in place of handing over.
     pub handover_ends: Option<Exit>,
+    /// Whether a hand-over closes the connection to the provider's socket the check keeps, as the
+    /// exec of the next image does on a Mac: the next Prepare or Release gets no answer, and the
+    /// call after it is made on a new connection. The check's first call after a hand-over is one
+    /// of those two.
+    pub handover_closes_connection: bool,
+    /// Whether the connection the check keeps to the provider is closed.
+    closed: bool,
+    /// The calls that got no answer because the connection was closed.
+    pub closed_calls: u32,
     /// Whether the node takes no `SIGUSR2` (its file is read again by no one).
     pub ignores_usr2: bool,
     /// How the node ends on `SIGTERM`; `None`: it does not.
@@ -244,6 +254,9 @@ impl Model {
             serving: String::new(),
             handover_drops_mount: false,
             handover_ends: None,
+            handover_closes_connection: false,
+            closed: false,
+            closed_calls: 0,
             ignores_usr2: false,
             term_ends: Some(Exit::Code(0)),
             leaves_mount: false,
@@ -433,6 +446,17 @@ impl Model {
             self.dead = false;
             self.nfs = false;
         }
+    }
+
+    /// A call on the connection the check keeps: no answer while a hand-over closed it, as the
+    /// check's client answers a call on a closed connection, which it then drops.
+    fn connected(&mut self) -> Result<(), Asked> {
+        if self.closed {
+            self.closed = false;
+            self.closed_calls += 1;
+            return Err(Asked::Again("NoAnswer: operation was canceled".to_owned()));
+        }
+        Ok(())
     }
 
     /// The node's descriptors: [`FDS`] and the connections the check holds.
@@ -690,6 +714,7 @@ impl Mac for Model {
                 None if self.handover_front_gone => self.front_down = true,
                 None => {
                     self.serving = self.config_digest();
+                    self.closed = self.handover_closes_connection;
                     if self.handover_drops_mount {
                         self.nfs = false;
                     }
@@ -739,6 +764,7 @@ impl Mac for Model {
     }
 
     fn prepare(&mut self, _socket: &Path, _source: &Source, _tree: &str) -> Result<(), Asked> {
+        self.connected()?;
         if self.again > 0 {
             self.again -= 1;
             return Err(Asked::Again("Unavailable: too many placements".to_owned()));
@@ -761,6 +787,7 @@ impl Mac for Model {
     }
 
     fn release(&mut self, _socket: &Path, _source: &Source) -> Result<(), Asked> {
+        self.connected()?;
         if self.releases_good > 0 {
             self.releases_good -= 1;
             return Ok(());
