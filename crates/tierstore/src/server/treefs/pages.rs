@@ -230,7 +230,9 @@ impl Pages {
     }
 }
 
-// The tests tell through a `tsfuse` descriptor, which is Linux's alone.
-#[cfg(all(test, target_os = "linux"))]
+// The tests tell through a `tsfuse` descriptor, which is Linux's alone. `cfg(test)` stands alone,
+// as in `treefs/mod.rs`, so that clippy takes the module for tests.
+#[cfg(test)]
+#[cfg(target_os = "linux")]
 #[path = "pages_tests.rs"]
 mod tests;
