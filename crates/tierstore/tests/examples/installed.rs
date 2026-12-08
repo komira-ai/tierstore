@@ -8,7 +8,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use tierstore_examples::bundled::{Bundled, EXAMPLES, differences};
+use tierstore_examples::bundled::{Bundled, EXAMPLES, LEFT_OUT, differences};
 use tierstore_examples::installed::{WORK, cc_alternative, installed_binary, main_with};
 use tierstore_testkit::dir::TestDir;
 
@@ -72,12 +72,13 @@ fn check(args: &[&Path], os: &str, examples: &[Bundled]) -> (u8, String, String)
     (status, text(out), text(err))
 }
 
-/// Asserts the examples compiled into the program are the repository's `examples/`: the same
-/// examples, the same files, the same text.
+/// Asserts the examples compiled into the program and those left out are the repository's
+/// `examples/`: each example compiled in or left out by name, and each compiled in with the same
+/// files and the same text.
 #[test]
 fn the_compiled_in_examples_are_the_examples_directory() {
     assert_eq!(
-        differences(&examples(), EXAMPLES).unwrap(),
+        differences(&examples(), EXAMPLES, LEFT_OUT).unwrap(),
         Vec::<String>::new()
     );
     assert!(!EXAMPLES.is_empty());
@@ -85,7 +86,9 @@ fn the_compiled_in_examples_are_the_examples_directory() {
 
 /// Asserts the comparison names an example only on disk and one only compiled in, a file only
 /// on disk, a file only compiled in, and a file whose text differs, and nothing for a file that
-/// is the same; and that a directory that is not there is an error.
+/// is the same or an example on disk that is left out; that it names an example left out that is
+/// compiled in, and one left out that is not on disk; and that a directory that is not there is an
+/// error.
 #[test]
 fn the_comparison_names_each_example_and_file_that_differs() {
     let dir = scratch("installed-differences");
@@ -95,6 +98,7 @@ fn the_comparison_names_each_example_and_file_that_differs() {
         ("both/other.txt", "on disk\n"),
         ("both/extra.txt", "x\n"),
         ("disk-only/a.txt", "a\n"),
+        ("skipped/a.txt", "a\n"),
     ] {
         let file = on_disk.join(path);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -115,10 +119,13 @@ fn the_comparison_names_each_example_and_file_that_differs() {
         },
     ];
     let shown = on_disk.display();
+    let left_out = ["both", "gone-skipped", "skipped"];
     assert_eq!(
-        differences(&on_disk, &bundled).unwrap(),
+        differences(&on_disk, &bundled, &left_out).unwrap(),
         [
             format!("disk-only: in {shown} and not compiled in"),
+            "both: compiled in and left out".to_owned(),
+            format!("gone-skipped: left out and not in {shown}"),
             format!("compiled-only: compiled in and not in {shown}"),
             "both/extra.txt: not compiled in".to_owned(),
             "both/missing.txt: compiled in and not there".to_owned(),
@@ -126,7 +133,7 @@ fn the_comparison_names_each_example_and_file_that_differs() {
         ]
     );
     let gone = dir.path().join("gone");
-    let error = differences(&gone, &bundled).unwrap_err().to_string();
+    let error = differences(&gone, &bundled, &[]).unwrap_err().to_string();
     assert!(
         error.starts_with(&format!("{}: ", gone.display())),
         "{error}"

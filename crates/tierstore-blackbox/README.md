@@ -478,11 +478,14 @@ is each of those releases by a switch. The real Mac's parts are tested on any sy
 
 ## The examples on a clean install
 
-`tierstore-examples-check <root>` runs every example of `examples/` (the runner of
+`tierstore-examples-check <root>` runs the examples of `examples/` (the runner of
 `crates/tierstore-examples`) against the `tierstore` a release's package put below `<root>`, before
 the release is promoted (docs/ci-and-release.md, "The examples on a clean install"). The examples
 are compiled into the program, so the repository is not needed where it runs; a test of
-`crates/tierstore` holds them equal to `examples/`. It is the driver of two `blackbox_test`s:
+`crates/tierstore` holds them equal to `examples/`, each example compiled in or left out by name.
+Left out are `duckdb-dashboards` and `lancedb-vector`, whose clients the clean systems below do not
+carry yet (`tierstore_examples::bundled::LEFT_OUT`, komira-ai/tierstore#805). It is the driver of
+two `blackbox_test`s:
 
 - `//crates/tierstore-blackbox:examples_linux_x86_64`: a container of the farm's bare Ubuntu 24.04
   image, as an ordinary user, with loopback alone, and unpacked onto its root `/`: the release's

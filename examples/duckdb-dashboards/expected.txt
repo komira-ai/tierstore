@@ -1,0 +1,15 @@
+load.tierstore.puts 8
+pass1.results same, 1 files
+pass1.tierstore.hits 171
+pass1.tierstore.upstream_gets 0
+pass2.results same, 1 files
+pass2.tierstore.hits 171
+pass2.tierstore.misses 0
+pass2.tierstore.upstream_gets 0
+pass2.tierstore.upstream_heads 0
+pass2.tierstore.upstream_bytes 0
+pass2.tierstore.upstream_lists 6
+refresh.tierstore.rewrite_refused 1 (expected failure: komira-ai/tierstore#599)
+pass3.results differ at local-refreshed.csv (expected failure: komira-ai/tierstore#599)
+store.objects 8
+tierstore.stop exit status: 0

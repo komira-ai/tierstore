@@ -495,7 +495,8 @@ impl Inner {
     /// both, which only makes the count high), never in neither. A refused reservation
     /// is counted while it is held, so a reservation made at the same time can be refused for it:
     /// that costs a skipped fill, never room. The file system is asked last, and only for a
-    /// reservation the budget allows.
+    /// reservation the budget allows; one it refuses leaves its room, the bytes reserved with it,
+    /// for the next pass to free past the floor (`floor_wanted`).
     pub(super) fn reserve_between(
         self: &Arc<Self>,
         size: u64,
@@ -512,7 +513,17 @@ impl Inner {
         let critical = percent_of(self.config.budget, self.config.critical);
         let total = held.saturating_add(before).saturating_add(size);
         let budgeted = size <= self.config.budget && total <= critical;
-        (budgeted && self.on_disk(before, size)).then_some(reservation)
+        if !budgeted {
+            return None;
+        }
+        if self.on_disk(before, size) {
+            return Some(reservation);
+        }
+        // Refused for the floor alone: the next pass frees this room past the floor.
+        let _ = self
+            .floor_wanted
+            .fetch_max(before.saturating_add(size), Ordering::SeqCst);
+        None
     }
 
     /// The fill of `key` to wait for (`Ok`), started if none is running; or (`Err`) the answer

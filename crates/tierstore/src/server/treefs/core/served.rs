@@ -155,12 +155,15 @@ impl Core {
         Ok(served.map(|served| (served.session, served.node)))
     }
 
-    /// The runtime the READs of a served tree park on, and the longest one waits
-    /// (`fs.fetch_timeout`).
+    /// The runtime the READs of a served tree park on, the longest one waits, and the longest once
+    /// a drain of the reads began (`InProcess::parker`).
     #[cfg(target_os = "linux")]
     pub(in crate::server::treefs) fn parker(
         &self,
-    ) -> (tokio::runtime::Handle, std::time::Duration) {
+    ) -> (
+        tokio::runtime::Handle,
+        (std::time::Duration, std::time::Duration),
+    ) {
         self.fills.parker()
     }
 

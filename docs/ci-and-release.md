@@ -766,7 +766,8 @@ and says in the run's summary that the Macs were not sent the release. A failed 
 
 Every release is installed on a clean Linux and a clean Mac, and the examples of `examples/` (the
 runner `tierstore-example`, `crates/tierstore-examples`) run against the installed `tierstore`
-before the release is promoted. Both are black-box tests on the farm, Buck2 targets of
+before the release is promoted, but `duckdb-dashboards` and `lancedb-vector`, whose clients the
+clean systems do not carry yet (komira-ai/tierstore#805). Both are black-box tests on the farm, Buck2 targets of
 `crates/tierstore-blackbox` with their own image (its README, "The examples on a clean install");
 the hosted runner only starts them and reads their result:
 
@@ -779,7 +780,8 @@ the hosted runner only starts them and reads their result:
   root, and Unix sockets below its directory (`access = ["loopback"]`; sccache binds one).
 
 The driver of both is `tierstore-examples-check <root>` (`tierstore_examples::installed`), which
-has the examples compiled in (a test holds them equal to `examples/`), writes them below
+has the examples compiled in (a test holds them equal to `examples/`, each example compiled in or
+left out by name, `tierstore_examples::bundled::LEFT_OUT`), writes them below
 `<root>/e`, and runs each against the `tierstore` the release's package put below the root
 (`usr/libexec/tierstore/tierstore` on Linux, `tierstore` on a Mac), with `<root>/usr/bin` searched
 first for the client. It prints `PASS` and the report of each example that passed and `FAIL` and

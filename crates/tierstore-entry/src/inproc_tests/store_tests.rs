@@ -14,7 +14,8 @@
 //! files could not all be unlinked; a let-go that keeps an unused entry locked, unlocks one still
 //! in use, or keeps one whose close failed; a drop of the unused entries that folds a journal,
 //! loses a committed cell or unlocks an entry still in use; an open failure that does not name
-//! its step.
+//! its step; cells restored from a journal or snapshot over a data file that is not the one they
+//! were written for (removed and made again, or cut short), which read as zeros.
 
 use std::sync::Arc;
 
@@ -219,6 +220,91 @@ fn a_data_file_of_another_length_is_sized_to_the_pack_at_open() {
         std::fs::metadata(e.path(FileKind::Data)).unwrap().len(),
         2 * MIB
     );
+}
+
+/// Asserts that the cells a journal or snapshot names are not trusted over a data file that is
+/// not the one they were written for: with the data file removed (an evictor's sweep unlinks it
+/// first, and another process opens the pack before the journal and snapshot are unlinked: its
+/// open makes a new, empty data file) or cut to 10 bytes (a power loss), an entry committed and
+/// then crashed (journal only) or closed (snapshot) opens with every cell absent, and none comes
+/// back at the open after it. Trusted, the cells would be read from the new file's hole: zeros,
+/// at full length and with no error.
+#[test]
+fn cells_are_not_restored_over_a_data_file_that_was_removed_or_cut_short() {
+    for (name, closed, cut) in [
+        ("crash-removed", false, None),
+        ("close-removed", true, None),
+        ("crash-cut", false, Some(10)),
+        ("close-cut", true, Some(10)),
+    ] {
+        let dir = scratch(&format!("inproc-stale-{name}"));
+        let paths: Vec<_> = {
+            let s = store(&dir, Some(BOOT));
+            let e = open(&s, "p", 2 * MIB);
+            publish(&e, 0, 7);
+            publish(&e, 1, 8);
+            e.commit_batch().unwrap();
+            let paths = FileKind::ALL.iter().map(|k| e.path(*k)).collect();
+            if closed {
+                s.close().unwrap();
+            }
+            // Otherwise dropped without close: a process crash.
+            paths
+        };
+        match cut {
+            None => std::fs::remove_file(&paths[0]).unwrap(),
+            Some(len) => std::fs::OpenOptions::new()
+                .write(true)
+                .open(&paths[0])
+                .unwrap()
+                .set_len(len)
+                .unwrap(),
+        }
+        {
+            let s = store(&dir, Some(BOOT));
+            let e = open(&s, "p", 2 * MIB);
+            assert_eq!(state(&e, 0), CellState::Absent, "{name}");
+            assert_eq!(state(&e, 1), CellState::Absent, "{name}");
+            assert_eq!(e.counts().present, 0, "{name}");
+            s.close().unwrap();
+        }
+        // Closed again, nothing of the old cells comes back.
+        let s = store(&dir, Some(BOOT));
+        let e = open(&s, "p", 2 * MIB);
+        assert_eq!(e.counts().present, 0, "{name}");
+    }
+}
+
+/// Asserts that an open that cannot remove the stale journal state beside a new data file fails,
+/// naming its step, and restores nothing: here a directory in the place of the snapshot.
+#[test]
+fn an_open_that_cannot_remove_stale_state_fails_and_names_its_step() {
+    let dir = scratch("inproc-stale-fails");
+    let paths: Vec<_> = {
+        let s = store(&dir, Some(BOOT));
+        let e = open(&s, "p", MIB);
+        publish(&e, 0, 7);
+        e.commit_batch().unwrap();
+        s.close().unwrap();
+        FileKind::ALL.iter().map(|k| e.path(*k)).collect()
+    };
+    std::fs::remove_file(&paths[0]).unwrap();
+    std::fs::remove_file(&paths[2]).unwrap();
+    std::fs::create_dir(&paths[2]).unwrap();
+    std::fs::write(paths[2].join("x"), b"x").unwrap();
+    let s = store(&dir, Some(BOOT));
+    let err = s.open(&spec("p", MIB)).err().unwrap();
+    assert!(
+        matches!(
+            err,
+            EntryError::Io {
+                op: "remove the journal state of another data file",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(s.packs().is_empty());
 }
 
 #[test]

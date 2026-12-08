@@ -1,9 +1,10 @@
-//! `tierstore-examples-check <root>`: every example of `examples/` ([`EXAMPLES`], compiled into the
-//! program) run by [`run`] against the `tierstore` a release's package put below `<root>`. It is
-//! the driver of the black-box test of a clean install (crates/tierstore-blackbox, README.md, "The
-//! examples on a clean install"): the runner of that test unpacks the release's package and the
-//! example's client onto a clean system and runs this program with the root it unpacked them
-//! onto, `/` in a container of a bare Linux image, a fresh directory of the job's on a Mac.
+//! `tierstore-examples-check <root>`: every example of `examples/` compiled into the program
+//! ([`EXAMPLES`]; those of [`bundled::LEFT_OUT`] are not) run by [`run`] against the `tierstore`
+//! a release's package put below `<root>`. It is the driver of the black-box test of a clean
+//! install (crates/tierstore-blackbox, README.md, "The examples on a clean install"): the runner
+//! of that test unpacks the release's package and the example's client onto a clean system and
+//! runs this program with the root it unpacked them onto, `/` in a container of a bare Linux
+//! image, a fresh directory of the job's on a Mac.
 //!
 //! What it takes from the root:
 //!
@@ -184,7 +185,7 @@ pub fn main_with(
     }
 }
 
-/// The program: [`main_with`] with every example of `examples/`.
+/// The program: [`main_with`] with every example compiled in ([`EXAMPLES`]).
 pub fn main(
     args: impl IntoIterator<Item = OsString>,
     os: &str,

@@ -2,15 +2,18 @@
 //! and a reading of it, and tierstore's start line.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 
 use tierstore_examples::metrics::{Reading, parse, rise, scrape};
 use tierstore_examples::server::listen_address;
 use tierstore_examples::spec::{Example, expand, port_names};
-use tierstore_examples::steps::command_path;
+use tierstore_examples::steps::{command_path, program_dir};
+
+use crate::scratch;
 
 fn vars() -> BTreeMap<String, String> {
     BTreeMap::from([
@@ -309,4 +312,56 @@ fn a_metrics_page_that_cannot_be_read_is_an_error() {
             .starts_with(&format!("reading /metricz of {gone}: ")),
         "{error}"
     );
+}
+
+/// Asserts where the runner finds the client's program, as `${client_dir}`: a name with a `/` is
+/// its own directory (taken from the work directory when relative, and none for `/`); a bare name
+/// is in the first directory of the search path that holds an executable file of that name,
+/// passing a directory of that name and a file without an execute bit, with relative and empty
+/// directories taken from the work directory and no search path searching the work directory
+/// alone; and a name no directory holds is nowhere.
+#[test]
+fn the_client_is_found_where_the_system_would_start_it() {
+    let dir = scratch("program-dir");
+    let work = dir.path().join("work");
+    let make = |path: &Path, mode: u32| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let (subdir, plain, exec) = (
+        dir.path().join("a"),
+        dir.path().join("b"),
+        dir.path().join("c"),
+    );
+    std::fs::create_dir_all(subdir.join("tool")).unwrap();
+    make(&plain.join("tool"), 0o644);
+    make(&exec.join("tool"), 0o700);
+    make(&work.join("rel/tool"), 0o755);
+    make(&work.join("tool"), 0o755);
+
+    assert_eq!(
+        program_dir("/opt/x/tool", None, &work),
+        Some(PathBuf::from("/opt/x"))
+    );
+    assert_eq!(program_dir("bin/tool", None, &work), Some(work.join("bin")));
+    assert_eq!(program_dir("/", None, &work), None);
+
+    let path = std::env::join_paths([&subdir, &plain, &exec, &work.join("rel")]).unwrap();
+    assert_eq!(program_dir("tool", Some(&path), &work), Some(exec.clone()));
+    let path = std::env::join_paths([subdir.as_path(), Path::new("rel"), exec.as_path()]).unwrap();
+    assert_eq!(
+        program_dir("tool", Some(&path), &work),
+        Some(work.join("rel"))
+    );
+    let path = std::env::join_paths([plain.as_path(), Path::new("")]).unwrap();
+    assert_eq!(program_dir("tool", Some(&path), &work), Some(work.clone()));
+    assert_eq!(program_dir("tool", None, &work), Some(work.clone()));
+    assert_eq!(
+        program_dir("tool", Some(OsStr::new("")), &work),
+        Some(work.clone())
+    );
+    let path = std::env::join_paths([&subdir, &plain]).unwrap();
+    assert_eq!(program_dir("tool", Some(&path), &work), None);
+    assert_eq!(program_dir("other", Some(&path), &work), None);
 }

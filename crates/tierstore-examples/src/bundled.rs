@@ -1,7 +1,8 @@
 //! The examples of `examples/`, compiled into the program, for a run where the repository is not
 //! there ([`crate::installed`], a check of a clean install): each example's files by name, with
 //! the text they have in the repository. [`differences`] compares them with a directory, so a test
-//! holds [`EXAMPLES`] to `examples/` as it is.
+//! holds [`EXAMPLES`] and [`LEFT_OUT`] to `examples/` as it is: each example of it is compiled in
+//! or left out by name.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -18,7 +19,12 @@ pub struct Bundled {
     pub files: &'static [(&'static str, &'static str)],
 }
 
-/// Every example of `examples/`, in name order.
+/// The examples of `examples/` the check of a clean install leaves out, in name order: the clean
+/// systems of that check carry no client for them yet (komira-ai/tierstore#805), DuckDB's CLI and
+/// its httpfs extension, and Node with LanceDB's packages.
+pub const LEFT_OUT: &[&str] = &["duckdb-dashboards", "lancedb-vector"];
+
+/// Every example of `examples/` but those of [`LEFT_OUT`], in name order.
 pub const EXAMPLES: &[Bundled] = &[Bundled {
     name: "build-cache",
     files: &[
@@ -72,18 +78,34 @@ fn names(dir: &Path) -> Result<BTreeSet<String>, Error> {
     Ok(found)
 }
 
-/// One line per way `bundled` differs from the examples in `dir` (the repository's `examples/`,
-/// one directory per example): an example or a file that is in one and not the other, and a file
-/// whose text differs.
+/// One line per way `bundled` and `left_out` differ from the examples in `dir` (the repository's
+/// `examples/`, one directory per example): an example in `dir` neither compiled in nor left
+/// out, one left out that is compiled in or not in `dir`, an example or a file compiled in and not
+/// in `dir` or the other way round, and a file whose text differs.
 ///
 /// # Errors
 /// `dir`, an example's directory or one of its files cannot be read.
-pub fn differences(dir: &Path, bundled: &[Bundled]) -> Result<Vec<String>, Error> {
+pub fn differences(
+    dir: &Path,
+    bundled: &[Bundled],
+    left_out: &[&str],
+) -> Result<Vec<String>, Error> {
     let mut lines = Vec::new();
     let on_disk = names(dir)?;
     let held: BTreeSet<String> = bundled.iter().map(|e| e.name.to_owned()).collect();
+    let skipped: BTreeSet<String> = left_out.iter().map(|&name| name.to_owned()).collect();
     for name in on_disk.difference(&held) {
-        lines.push(format!("{name}: in {} and not compiled in", dir.display()));
+        if !skipped.contains(name) {
+            lines.push(format!("{name}: in {} and not compiled in", dir.display()));
+        }
+    }
+    for name in &skipped {
+        if held.contains(name) {
+            lines.push(format!("{name}: compiled in and left out"));
+        }
+        if !on_disk.contains(name) {
+            lines.push(format!("{name}: left out and not in {}", dir.display()));
+        }
     }
     for name in held.difference(&on_disk) {
         lines.push(format!("{name}: compiled in and not in {}", dir.display()));
