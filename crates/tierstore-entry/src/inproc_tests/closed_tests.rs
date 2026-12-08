@@ -43,11 +43,13 @@ fn gone(data: &Path) -> bool {
         .all(|kind| !file_of(data, *kind).exists())
 }
 
-/// Opens pack `name` of 2 MiB in `s`, publishes its first cell and lets it go (nothing else is
-/// open and unused): the path of its data file.
+/// Opens pack `name` of 2 MiB in `s`, publishes its first cell and commits it, and lets it go
+/// (nothing else is open and unused): the path of its data file. The let-go's fold records the
+/// committed cell in the snapshot, so a later open of the pack has it.
 fn closed_one(s: &InProcStore, name: &str) -> PathBuf {
     let e = open(s, name, 2 * MIB);
     publish(&e, 0, 7);
+    e.commit_batch().unwrap();
     let data = e.path(FileKind::Data);
     drop(e);
     assert_eq!(s.let_go_unused().unwrap(), 1, "{name} let go");

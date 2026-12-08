@@ -22,7 +22,7 @@
 //!   entries by age, then punches cells of held ones, down to its target: the budget (less what
 //!   the local cache holds, when the two share `local_cache.budget`: see the overlap below), or
 //!   less when the file system of `cache.root` has less free space than `local_cache.free_floor`
-//!   percent of its size, by as much as is missing (`Evicting::target`); while it has less, the
+//!   percent of its size, by as much as is missing (`Evicting::target_of`); while it has less, the
 //!   closed entries removed free at least what is missing. A writer beside
 //!   the cache on the same file system (the put directory) asks for room through the local cache
 //!   ([`LocalCache::make_room`](crate::server::local_cache::LocalCache::make_room)), which calls
@@ -691,28 +691,23 @@ impl Evicting {
             .saturating_add(self.packs.closed_bytes())
     }
 
-    /// What a pass brings the store down to: [`target_for`](Self::target_for) the floor alone.
+    /// What a pass brings the store down to, for the floor alone: [`target_of`](Self::target_of)
+    /// what the store takes now.
     #[cfg(test)]
     fn target(&self) -> u64 {
-        self.target_for(0)
+        self.target_of(self.used(), self.lacking(0))
     }
 
-    /// What a pass brings the store down to: the budget (less what the local cache holds, when
-    /// the two share it), less what the file system of the root lacks of `free_floor` percent of
-    /// its size free, or of `free` bytes when that is more, and never more than the store takes
-    /// less that. A file system whose space cannot be read is judged by the budget alone.
-    fn target_for(&self, free: u64) -> u64 {
-        self.target_of(self.used(), self.lacking(free))
-    }
-
-    /// [`Self::target_for`] for a store that takes `used` bytes on a file system that lacks
-    /// `lacking` bytes of the free space kept.
+    /// What a pass brings a store that takes `used` bytes down to, on a file system that lacks
+    /// `lacking` bytes of the free space kept ([`lacking`](Self::lacking)): the budget (less what
+    /// the local cache holds, when the two share it), less what is lacking, and never more than
+    /// the store takes less that. A file system whose space cannot be read lacks nothing, and is
+    /// judged by the budget alone.
     fn target_of(&self, used: u64, lacking: u64) -> u64 {
         let budget = self
             .beside
             .as_ref()
             .map_or(self.budget, |held| self.budget.saturating_sub(held()));
-        let lacking = self.lacking(free);
         if lacking == 0 {
             return budget;
         }
